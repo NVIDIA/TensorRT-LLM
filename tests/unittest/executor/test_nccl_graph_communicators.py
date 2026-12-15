@@ -15,6 +15,7 @@ import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -183,7 +184,7 @@ def _runner_methods(runtime: SimpleNamespace, class_name: str) -> type:
     ]
     for node in original.body:
         node.decorator_list = []
-    namespace = {
+    namespace: dict[str, Any] = {
         "torch": runtime.torch,
         "contextlib": contextlib,
         "release_nccl_window_graph_owner": lambda pool: runtime.events.append(("pool",)),
@@ -278,7 +279,7 @@ def test_late_break_capture_keeps_owner_and_steady_replay_is_async(
             runtime.events.append(("reset",))
 
     runtime.torch.cuda.CUDAGraph = Graph
-    namespace = {
+    namespace: dict[str, Any] = {
         "torch": runtime.torch,
         "nullcontext": contextlib.nullcontext,
         "preparing_nccl_communicators": runtime.module.preparing_nccl_communicators,
@@ -346,3 +347,226 @@ def test_policy_selects_one_protection_strategy(
     assert (("create",) in runtime.events) is expect_isolation
     if not expect_isolation:
         assert runtime.events == []
+
+
+def _piecewise_runner(runtime: SimpleNamespace, owner: Any = None) -> Any:
+    source = _ROOT / "tensorrt_llm/_torch/compilation/piecewise_optimizer.py"
+    original = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "PiecewiseRunner"
+    )
+    runtime.capturing = False
+    runtime.attrs = {}
+
+    class Graph:
+        def reset(self) -> None:
+            runtime.events.append(("reset",))
+            if getattr(runtime, "fail_reset", False):
+                raise RuntimeError("reset")
+
+        def replay(self) -> None:
+            runtime.events.append(("replay",))
+
+    @contextlib.contextmanager
+    def capture(graph: Any, pool: Any) -> Any:
+        assert runtime.stack[-1] == ("capture", 7)
+        runtime.capturing = True
+        try:
+            yield
+        finally:
+            runtime.capturing = False
+
+    runtime.torch.Tensor = type("Tensor", (), {})
+    runtime.torch.cuda.CUDAGraph = Graph
+    runtime.torch.cuda.current_stream = lambda: "stream"
+    runtime.torch.cuda.is_current_stream_capturing = lambda: runtime.capturing
+
+    def entry(shape: int, **kwargs: Any) -> Any:
+        return SimpleNamespace(
+            shape=shape,
+            compiled=False,
+            warmup_count=0,
+            cuda_graph=None,
+            input_addresses=None,
+            output_addresses=None,
+            output=None,
+            **kwargs,
+        )
+
+    namespace: dict[str, Any] = {
+        "torch": runtime.torch,
+        "Entry": entry,
+        "NcclGraphCommunicators": runtime.module.NcclGraphCommunicators,
+        "preparing_nccl_communicators": runtime.module.preparing_nccl_communicators,
+        "get_piecewise_cuda_graph_flag": lambda: True,
+        "get_per_request_prefill_cuda_graph_flag": lambda: True,
+        "get_capture_piecewise_cuda_graph_flag": lambda: True,
+        "set_piecewise_running": lambda _: None,
+        "get_model_extra_attrs": lambda: runtime.attrs,
+        "nccl_window_graph_capture": capture,
+        "make_weak_ref": lambda output: output,
+        "enable_llm_debug": lambda: False,
+        "_PWCG_NVTX_PROBE": False,
+        "patch": patch,
+    }
+    module = ast.fix_missing_locations(ast.Module(body=[original], type_ignores=[]))
+    exec(
+        compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace
+    )
+
+    def body() -> list:
+        if runtime.capturing:
+            assert runtime.stack[-1] == ("capture", 7)
+            runtime.events.append(("captured_body",))
+        else:
+            runtime.events.append(("eager_body",))
+        return []
+
+    options = {} if owner is None else {"nccl_graph_comms": owner}
+    return namespace["PiecewiseRunner"](
+        graph=None,
+        name="piece",
+        compile_time_num_tokens=1,
+        runtime_num_tokens_idx=None,
+        capture_num_tokens=[1],
+        graph_pool_handle=(1, 2),
+        default_callable=body,
+        enable_inductor=False,
+        is_first_runner=True,
+        is_last_runner=True,
+        **options,
+    )
+
+
+def _capture_piece(runner: Any) -> Any:
+    for _ in range(runner.WARMUP_STEPS + 1):
+        runner()
+    return runner.entries[1].cuda_graph
+
+
+def test_piecewise_capture_owns_comms_and_eager_miss_is_async(runtime: SimpleNamespace) -> None:
+    runner = _piecewise_runner(runtime)
+    graph = _capture_piece(runner)
+    assert graph is not None
+    assert hasattr(graph, "_nccl_communicator_lease")
+    assert runtime.stack == []
+    assert sum(event[0] == "create" for event in runtime.events) == 1
+    assert sum(event[0] == "captured_body" for event in runtime.events) == 1
+    runtime.events.clear()
+    runner()
+    runner.compile_time_num_tokens = 2
+    runner()
+    assert runtime.events == [("replay",), ("eager_body",)]
+    runner.clear_cuda_graphs()
+    assert not hasattr(graph, "_nccl_communicator_lease")
+    assert runner._nccl_graph_comms._owner is None
+
+
+def test_piecewise_nested_capture_uses_outer_owner(runtime: SimpleNamespace) -> None:
+    runner = _piecewise_runner(runtime)
+    _capture_piece(runner)
+    with runtime.owner.prepare(), runtime.owner.capturing():
+        runtime.events.clear()
+        runtime.capturing = True
+        try:
+            runner()
+        finally:
+            runtime.capturing = False
+        assert runtime.events == [("captured_body",)]
+
+
+def _piecewise_backend(runtime: SimpleNamespace, runners: list[Any]) -> Any:
+    source = _ROOT / "tensorrt_llm/_torch/compilation/backend.py"
+    original = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "Backend"
+    )
+    original.body = [
+        node
+        for node in original.body
+        if isinstance(node, ast.FunctionDef) and node.name == "clear_piecewise_cuda_graphs"
+    ]
+    runtime.torch.cuda.graph_pool_handle = lambda: (3, 4)
+    namespace: dict[str, Any] = {
+        "torch": runtime.torch,
+        "release_nccl_window_graph_owner": lambda pool: runtime.events.append(("pool", pool)),
+    }
+    module = ast.fix_missing_locations(ast.Module(body=[original], type_ignores=[]))
+    exec(
+        compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace
+    )
+    backend = namespace["Backend"]()
+    backend._piecewise_runners = runners
+    backend._piecewise_nccl_comms = runtime.owner
+    return backend
+
+
+@pytest.mark.parametrize("release", [True, False])
+def test_piecewise_backend_resets_every_graph_before_retirement(
+    runtime: SimpleNamespace, release: bool
+) -> None:
+    runners = [_piecewise_runner(runtime, runtime.owner) for _ in range(2)]
+    graphs = [_capture_piece(runner) for runner in runners]
+    assert sum(event[0] == "create" for event in runtime.events) == 1
+    backend = _piecewise_backend(runtime, runners)
+    runtime.events.clear()
+    backend.clear_piecewise_cuda_graphs(release_nccl_window_owners=release)
+    expected = [("sync", 0), ("reset",), ("reset",)]
+    if release:
+        expected += [("pool", (1, 2)), ("retire", 7)]
+    assert runtime.events == expected
+    assert all(not hasattr(graph, "_nccl_communicator_lease") for graph in graphs)
+    assert all(runner.entries[1].warmup_count == 0 for runner in runners)
+    assert all(runner.graph_pool_handle == (3, 4) for runner in runners)
+    if not release:
+        assert runtime.owner._owner == 7
+        for runner in runners:
+            _capture_piece(runner)
+        assert sum(event[0] == "create" for event in runtime.events) == 0
+
+
+def test_piecewise_failed_reset_preserves_lease_and_owner(runtime: SimpleNamespace) -> None:
+    runner = _piecewise_runner(runtime, runtime.owner)
+    graph = _capture_piece(runner)
+    backend = _piecewise_backend(runtime, [runner])
+    runtime.fail_reset = True
+    runtime.events.clear()
+    with pytest.raises(RuntimeError, match="reset"):
+        backend.clear_piecewise_cuda_graphs()
+    assert hasattr(graph, "_nccl_communicator_lease")
+    assert runtime.owner._owner == 7
+    assert not any(event[0] == "retire" for event in runtime.events)
+
+
+def test_piecewise_outer_preparation_warms_outer_owner(runtime: SimpleNamespace) -> None:
+    runner = _piecewise_runner(runtime)
+    with runtime.owner.prepare():
+        runtime.events.clear()
+        runner()
+        assert runtime.stack == [("warmup", 7)]
+        assert runtime.events == [("eager_body",)]
+        assert runner.entries[1].warmup_count == 0
+        assert runner._nccl_graph_comms._owner is None
+
+
+def test_piecewise_capture_failure_keeps_owner_and_can_retry(runtime: SimpleNamespace) -> None:
+    runner = _piecewise_runner(runtime, runtime.owner)
+    for _ in range(runner.WARMUP_STEPS):
+        runner()
+    original = runner.entries[1].callable
+
+    def fail() -> None:
+        assert runtime.capturing
+        raise RuntimeError("capture")
+
+    runner.entries[1].callable = fail
+    with pytest.raises(RuntimeError, match="capture"):
+        runner()
+    assert runtime.stack == []
+    assert runner.entries[1].cuda_graph is None
+    assert runtime.owner._owner == 7
+    runner.entries[1].callable = original
+    runner()
+    assert hasattr(runner.entries[1].cuda_graph, "_nccl_communicator_lease")

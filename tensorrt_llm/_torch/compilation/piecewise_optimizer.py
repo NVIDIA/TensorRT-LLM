@@ -15,6 +15,7 @@ from torch.fx.passes.split_module import split_module
 
 from tensorrt_llm.llmapi.utils import enable_llm_debug
 
+from ..nccl_utils import NcclGraphCommunicators, preparing_nccl_communicators
 from ..nccl_window_graph import nccl_window_graph_capture
 from ..utils import (get_model_extra_attrs,
                      get_per_request_prefill_cuda_graph_flag,
@@ -61,6 +62,7 @@ class PiecewiseInterpreter(Interpreter):
         garbage_collect_values: bool = True,
         graph=None,
         max_num_streams: int = 1,
+        nccl_graph_comms: Optional[NcclGraphCommunicators] = None,
     ):
         super().__init__(module, garbage_collect_values, graph)
 
@@ -76,6 +78,7 @@ class PiecewiseInterpreter(Interpreter):
         self.num_events = 0
         self.max_num_streams = max_num_streams
         self.runners: List["PiecewiseRunner"] = []
+        self.nccl_graph_comms = nccl_graph_comms or NcclGraphCommunicators()
 
     def run(self, *args):
         fake_args = [
@@ -130,6 +133,7 @@ class PiecewiseInterpreter(Interpreter):
                 self.enable_inductor,
                 self.piecewise_runner_idx == 0,
                 self.piecewise_runner_idx == self.piecewise_runner_num - 1,
+                nccl_graph_comms=self.nccl_graph_comms,
             )
             self.module.__dict__[target] = runner
             self.runners.append(runner)
@@ -170,6 +174,7 @@ class PiecewiseRunner(object):
         enable_inductor: bool,
         is_first_runner: bool,
         is_last_runner: bool,
+        nccl_graph_comms: Optional[NcclGraphCommunicators] = None,
     ):
         if runtime_num_tokens_idx != None:
             assert isinstance(compile_time_num_tokens, torch.SymInt)
@@ -186,6 +191,8 @@ class PiecewiseRunner(object):
         self.entries: dict[int, Entry] = {}
         self.is_first_runner = is_first_runner
         self.is_last_runner = is_last_runner
+        self._nccl_graph_comms = nccl_graph_comms or NcclGraphCommunicators()
+        self._owns_nccl_graph_comms = nccl_graph_comms is None
 
         for num_tokens in capture_num_tokens:
             self.entries[num_tokens] = Entry(
@@ -194,16 +201,20 @@ class PiecewiseRunner(object):
                 callable=default_callable,
             )
 
-    def clear_cuda_graphs(self):
+    def clear_cuda_graphs(self, *, synchronize: bool = True):
         """Release captures while retaining buckets for a later warmup."""
+        if synchronize:
+            self._nccl_graph_comms.synchronize()
         for entry in self.entries.values():
             if entry.cuda_graph is not None:
-                entry.cuda_graph.reset()
+                self._nccl_graph_comms.reset(entry.cuda_graph)
             entry.cuda_graph = None
             entry.warmup_count = 0
             entry.input_addresses = None
             entry.output_addresses = None
             entry.output = None
+        if self._owns_nccl_graph_comms:
+            self._nccl_graph_comms.release()
 
     def __call__(self, *args):
         if _PWCG_NVTX_PROBE:
@@ -223,7 +234,9 @@ class PiecewiseRunner(object):
         elif isinstance(self.compile_time_num_tokens, int):
             runtime_num_of_token = self.compile_time_num_tokens
 
-        if (runtime_num_of_token is None
+        if (preparing_nccl_communicators() is not None
+                or torch.cuda.is_current_stream_capturing()
+                or runtime_num_of_token is None
                 or runtime_num_of_token not in self.entries
                 or not get_piecewise_cuda_graph_flag()
                 or not get_per_request_prefill_cuda_graph_flag()):
@@ -247,8 +260,10 @@ class PiecewiseRunner(object):
                 return entry.callable(*args)
 
             if entry.warmup_count < self.WARMUP_STEPS:
+                with self._nccl_graph_comms.prepare():
+                    output = entry.callable(*args)
                 entry.warmup_count += 1
-                return entry.callable(*args)
+                return output
 
             entry.input_addresses = [
                 i.data_ptr() for i in args if isinstance(i, torch.Tensor)
@@ -258,15 +273,18 @@ class PiecewiseRunner(object):
 
             # Torch's cuda graph will call gc.collect() internally. This will slow down the performance.
             # We patch it to do nothing.
-            with patch("gc.collect", lambda: None):
+            with self._nccl_graph_comms.prepare(), patch(
+                    "gc.collect", lambda: None):
                 # TODO: consider to use `make_graphed_callables()` when
                 # it's ready rather than capture it ourselves
                 # Graph Capture would override the stream. We need to setup the stream correctly.
                 extra_attrs = get_model_extra_attrs()
-                with nccl_window_graph_capture(graph, self.graph_pool_handle):
+                with self._nccl_graph_comms.capturing(
+                ), nccl_window_graph_capture(graph, self.graph_pool_handle):
                     extra_attrs["global_stream"] = torch.cuda.current_stream()
                     output = entry.callable(*args)
                 extra_attrs["global_stream"] = torch.cuda.current_stream()
+                self._nccl_graph_comms.retain(graph)
 
             entry.cuda_graph = graph
             # Mark weak ref here. The intermediate activation tensor should be freed properly.
@@ -300,6 +318,7 @@ def piecewise_optimizer(
     input_num_tokens: Union[int | torch.SymInt],
     capture_num_tokens: Sequence[int],
     max_num_streams: int = 1,
+    nccl_graph_comms: Optional[NcclGraphCommunicators] = None,
 ) -> tuple[GraphModule, int, List[PiecewiseRunner]]:
     graph_pool_handle = torch.cuda.graph_pool_handle()
     graph = gm.graph
@@ -344,6 +363,7 @@ def piecewise_optimizer(
         len(set(node_to_graph_id.values())) - len(exclude_modules_id),
         graph_pool_handle,
         max_num_streams=max_num_streams,
+        nccl_graph_comms=nccl_graph_comms,
     )
 
     interpreter.run(*example_inputs)

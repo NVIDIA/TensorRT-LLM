@@ -25,6 +25,7 @@ l0_dgx_b200:
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_bounded_replay[world2]
   - unittest/_torch/misc/test_autotuner.py::test_autotuner_distributed_strategy
   - unittest/_torch/multi_gpu/test_minimax_m3_piecewise.py::test_minimax_m3_piecewise_empty_adp_rank_preserves_caches
+  - unittest/_torch/multi_gpu/test_piecewise_nccl_graphs.py::test_piecewise_native_nccl_graph_eager_miss
   # One process: the MNNVL workspace's capture guard raises before any MNNVL call.
   - unittest/_torch/multi_gpu/test_mnnvl_allreduce.py::test_mnnvl_workspace_creation_refuses_graph_capture
   # Lamport all-reduces of mixed dtypes and odd sizes sharing one workspace.
