@@ -56,13 +56,13 @@ __device__ void addDigit(uint32_t* histogram, uint32_t key, bool active, int shi
 
 #endif
 
-template <int kItems>
 __global__ void gb3CandBucketedTopk(CandBucketedTopkParams const __grid_constant__ a)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1030
     static_cast<void>(a);
     __trap();
 #else
+    constexpr int kItems = kCandBucketedTopkMaxWidth / kThreads;
     using Scan = cub::BlockScan<uint32_t, kThreads>;
     __shared__ typename Scan::TempStorage scan;
     __shared__ alignas(16) uint32_t histogram[kBins];
@@ -229,23 +229,8 @@ __global__ void gb3CandBucketedTopk(CandBucketedTopkParams const __grid_constant
 
 void runCandBucketedTopk(CandBucketedTopkParams const& params, cudaStream_t stream)
 {
-    auto launch = [&](auto kernel)
-    {
-        common::launchWithPdl(
-            "gb3_cand_bucketed_topk", params.enablePdl, kernel, dim3(params.rows), dim3(kThreads), 0, stream, params);
-    };
-    if (params.width <= kThreads * 8)
-    {
-        launch(gb3CandBucketedTopk<8>);
-    }
-    else if (params.width <= kThreads * 16)
-    {
-        launch(gb3CandBucketedTopk<16>);
-    }
-    else
-    {
-        launch(gb3CandBucketedTopk<32>);
-    }
+    common::launchWithPdl("gb3_cand_bucketed_topk", params.enablePdl, gb3CandBucketedTopk, dim3(params.rows),
+        dim3(kThreads), 0, stream, params);
 }
 
 } // namespace kernels::csa2Indexer

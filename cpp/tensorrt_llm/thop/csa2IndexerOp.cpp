@@ -124,7 +124,8 @@ void csa2CandBucketedTopkSm103(
             && logits.size(0) <= 16 && logits.size(1) > 0 && logits.size(1) <= csa2::kCandBucketedTopkMaxWidth
             && logits.size(1) % 4 == 0 && logits.stride(1) == 1 && logits.stride(0) % 4 == 0
             && isAlignedPtr(logits.data_ptr(), 16),
-        "csa2_cand_bucketed_topk_sm103: expected 16-B aligned FP32 logits [1..16, width <= 16384]");
+        "csa2_cand_bucketed_topk_sm103: expected 16-B aligned FP32 logits [1..16, width <= ",
+        csa2::kCandBucketedTopkMaxWidth, "]");
     auto const rows = logits.size(0);
     auto const width = logits.size(1);
     TORCH_CHECK(valid.device() == logits.device() && valid.scalar_type() == at::kBool && valid.dim() == 2
@@ -139,10 +140,17 @@ void csa2CandBucketedTopkSm103(
         "csa2_cand_bucketed_topk_sm103: expected int32 output [rows, 1..2048]");
     c10::cuda::CUDAGuard const guard(logits.device());
     TORCH_CHECK(csa2::isSupported(), "csa2_cand_bucketed_topk_sm103 requires an SM103 GPU and sm_103a build");
-    csa2::runCandBucketedTopk(
-        {logits.data_ptr<float>(), valid.data_ptr<bool>(), visible.data_ptr<int32_t>(), output.data_ptr<int32_t>(),
-            logits.stride(0), valid.stride(0), output.stride(0), static_cast<int32_t>(rows),
-            static_cast<int32_t>(width), static_cast<int32_t>(output.size(1)), enablePdl},
+    csa2::runCandBucketedTopk({.logits = logits.data_ptr<float>(),
+                                  .validPages = valid.data_ptr<bool>(),
+                                  .visible = visible.data_ptr<int32_t>(),
+                                  .out = output.data_ptr<int32_t>(),
+                                  .logitStride = logits.stride(0),
+                                  .validStride = valid.stride(0),
+                                  .outStride = output.stride(0),
+                                  .rows = static_cast<int32_t>(rows),
+                                  .width = static_cast<int32_t>(width),
+                                  .topK = static_cast<int32_t>(output.size(1)),
+                                  .enablePdl = enablePdl},
         at::cuda::getCurrentCUDAStream(logits.get_device()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -193,12 +201,19 @@ std::optional<at::Tensor> csa2SparsePagedMqaLogitsSm103(at::Tensor const& q, at:
     auto const stride = (width + 511) / 512 * 512;
     auto logits = at::empty({rows, stride}, q.options().dtype(at::kBFloat16));
     auto counter = at::zeros({1}, q.options().dtype(at::kInt));
-    csa2::runSparsePagedMqa(
-        {static_cast<uint8_t const*>(q.data_ptr()), scales.data_ptr<int32_t>(),
-            static_cast<uint16_t const*>(weights.data_ptr()), pages.data_ptr<uint8_t>(), schedule.data_ptr<uint8_t>(),
-            static_cast<uint16_t*>(logits.data_ptr()), static_cast<uint32_t*>(counter.data_ptr()),
-            static_cast<int32_t>(rows), static_cast<int32_t>(stride), static_cast<int32_t>(pages.stride(0)),
-            static_cast<int32_t>(blocks), weights.stride(0), enablePdl},
+    csa2::runSparsePagedMqa({.q = static_cast<uint8_t const*>(q.data_ptr()),
+                                .scales = scales.data_ptr<int32_t>(),
+                                .weights = static_cast<uint16_t const*>(weights.data_ptr()),
+                                .pages = pages.data_ptr<uint8_t>(),
+                                .schedule = schedule.data_ptr<uint8_t>(),
+                                .logits = static_cast<uint16_t*>(logits.data_ptr()),
+                                .tailCursor = static_cast<uint32_t*>(counter.data_ptr()),
+                                .rows = static_cast<int32_t>(rows),
+                                .logitsStride = static_cast<int32_t>(stride),
+                                .pageStride = static_cast<int32_t>(pages.stride(0)),
+                                .blocks = static_cast<int32_t>(blocks),
+                                .weightStride = weights.stride(0),
+                                .enablePdl = enablePdl},
         static_cast<int32_t>(numSms), at::cuda::getCurrentCUDAStream(q.get_device()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return logits.narrow(1, 0, width);

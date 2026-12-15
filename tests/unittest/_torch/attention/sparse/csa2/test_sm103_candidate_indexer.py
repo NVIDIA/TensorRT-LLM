@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import decode_select
 from tensorrt_llm._torch.attention.backends.sparse.csa2.decode_select import fused_decode_select_
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
@@ -68,6 +69,7 @@ def test_candidate_bucketed_topk_graph(sm103, monkeypatch):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         fused_decode_select_(logits, valid, visible, out, 64)
+    assert calls == [True, True]
 
     for replay in range(2):
         if replay:
@@ -95,7 +97,7 @@ def test_fp4_paged_sparse_mqa_logits_graph(sm103, monkeypatch, enable_pdl):
     torch.manual_seed(103)
     device = "cuda"
     rows, blocks, page_rows, sparse_block = 1025, 2048, 64, 8
-    pages_count = blocks * sparse_block // page_rows
+    pages_count = 2 * blocks * sparse_block // page_rows
     packed = pack_rows(
         torch.randn((pages_count, page_rows, 128), device=device, dtype=torch.bfloat16), "index"
     )
@@ -108,17 +110,23 @@ def test_fp4_paged_sparse_mqa_logits_graph(sm103, monkeypatch, enable_pdl):
     )
     scales = scales.view(torch.int32).reshape(rows, 32)
     weights = torch.randn((rows, 32), device=device, dtype=torch.bfloat16)
-    ids = torch.arange(blocks, device=device, dtype=torch.int32).expand(rows, -1).contiguous()
     requests = torch.arange(rows, device=device, dtype=torch.int32) // 3
-    table = torch.arange(pages_count, device=device, dtype=torch.int32).expand(rows, -1).clone()
+    # DeepGEMM requires increasing block IDs and matching tables within a request.
+    ids = 2 * torch.arange(blocks, device=device, dtype=torch.int32) + requests[:, None] % 2
+    physical_pages = torch.randperm(pages_count, device=device, dtype=torch.int32)
+    table = physical_pages[
+        (torch.arange(pages_count, device=device) + requests[:, None]) % pages_count
+    ]
     counts = torch.full((rows,), blocks * sparse_block, device=device, dtype=torch.int32)
     counts[:7] = torch.tensor([0, 1, 7, 64, 639, 640, 641], device=device, dtype=torch.int32)
     cols = torch.arange(blocks * sparse_block, device=device)
-    positions = cols.to(torch.int32).expand(rows, -1).contiguous()
+    positions = (ids[..., None] * sparse_block + cols[:sparse_block].to(torch.int32)).flatten(1)
     layout = CSA2Layout((1, 1), (0,), (0, 1), 0, candidate_topk_blocks=blocks)
     indexer = CSA2Indexer(layout, 1, 32, 128)
     native_calls = []
+    mapped_calls = []
     native_score = fp4_paged_sparse_mqa_logits.try_fp4_paged_sparse_mqa_logits
+    native_mapped_topk = decode_select.sm103_sparse_topk_blocks_
 
     def dispatch(*args):
         out = native_score(*args)
@@ -126,6 +134,12 @@ def test_fp4_paged_sparse_mqa_logits_graph(sm103, monkeypatch, enable_pdl):
         return out
 
     monkeypatch.setattr(fp4_paged_sparse_mqa_logits, "try_fp4_paged_sparse_mqa_logits", dispatch)
+
+    def mapped_topk(*args, **kwargs):
+        mapped_calls.append(True)
+        return native_mapped_topk(*args, **kwargs)
+
+    monkeypatch.setattr(decode_select, "sm103_sparse_topk_blocks_", mapped_topk)
 
     def score():
         schedule = get_paged_sparse_mqa_logits_metadata(
@@ -135,7 +149,9 @@ def test_fp4_paged_sparse_mqa_logits_graph(sm103, monkeypatch, enable_pdl):
             q, scales, weights, ids, paged=(pages, table, counts, requests, schedule)
         )
         output = torch.empty((rows, layout.index_topk), device=device, dtype=torch.int32)
-        return logits, indexer._select_mapped_logits(logits, positions, output, counts, False)
+        return logits, indexer._select_mapped_logits(
+            logits, positions, output, counts, False, sparse_blocks=ids
+        )
 
     def check(actual, selected):
         with monkeypatch.context() as disabled:
@@ -147,14 +163,17 @@ def test_fp4_paged_sparse_mqa_logits_graph(sm103, monkeypatch, enable_pdl):
 
     check(*score())
     assert native_calls == [True, False]
+    assert mapped_calls == [True]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         weights.neg_()
         actual, selected = score()
     assert native_calls[-1] is True
+    assert mapped_calls == [True, True]
     for replay in range(2):
         if replay:
             table.copy_(table.roll(1, 1))
             counts[::3] = 129
         graph.replay()
         check(actual, selected)
+    assert mapped_calls == [True, True]

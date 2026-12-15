@@ -3,34 +3,11 @@
 #
 # Let the AOT SM103 sparse paged scorer reuse DeepGEMM's byte-exact
 # MMA and epilogue while load-balancing its final schedule waves.
-diff --git a/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh b/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh
---- a/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh
-+++ b/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh
-@@ -25,5 +25,8 @@
-     uint32_t num_kv_splits;
-     uint32_t num_waves;
-     uint32_t use_unaligned_ks;
-+    uint16_t num_sms;
-+    uint16_t num_max_sparse_blocks;
- };
-+static_assert(sizeof(MetadataHeader) == 16);
- 
-diff --git a/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh b/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh
---- a/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh
-+++ b/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh
-@@ -460,6 +460,8 @@
-         header->num_kv_splits = total_kv_splits;
-         header->num_waves = num_waves;
-         header->use_unaligned_ks = kUseUnalignedKs;
-+        header->num_sms = kNumSMs;
-+        header->num_max_sparse_blocks = NUM_MAX_SPARSE_BLOCKS;
-         workspace_state->num_kv_splits = 0;
-         workspace_state->next_q_offset = 0;
-         workspace_state->num_finished_ctas = 0;
 diff --git a/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh b/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh
+index ee061fd..2c10b30 100644
 --- a/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh
 +++ b/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh
-@@ -137,11 +137,12 @@
+@@ -137,11 +137,12 @@ struct PagedSparseKVAccessor {
  template <uint32_t SPARSE_BLOCK_KV, uint32_t kNumQStages, uint32_t kNumKVStages,
            uint32_t kNumTmemStages, uint32_t kNumMathWarpGroups,
            uint32_t kNumSMs, uint32_t BLOCK_Q, bool kUseUnalignedKs,
@@ -45,7 +22,8 @@ diff --git a/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh b/dee
      using namespace sparse_mqa_detail;
      using namespace layout::sparse_mqa_logits;
  
-@@ -255,12 +256,17 @@
+@@ -254,13 +255,18 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
+ 
          const auto header = reinterpret_cast<const MetadataHeader*>(metadata);
          DG_DEVICE_ASSERT(header->use_unaligned_ks == kUseUnalignedKs);
 +        if constexpr (kBalanceTail) {
@@ -59,14 +37,14 @@ diff --git a/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh b/dee
              kv_splits + header->num_kv_splits);
 -        for (uint32_t wave_idx = 0; wave_idx < num_waves; ++ wave_idx) {
 -            const auto entry = schedule_entries[wave_idx * kNumSMs + blockIdx.x];
-+        auto process = [&](const ScheduleEntry& entry) {
++        auto process = [&](ScheduleEntry entry) {
              if (entry.kv_split_begin == entry.kv_split_end)
 -                continue;
 +                return;
  
              CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
              smem.empty_q_barriers[q_stage_idx].wait(q_phase ^ 1u);
-@@ -291,6 +297,40 @@
+@@ -291,6 +297,40 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
                  cutlass::arch::cpasync_barrier_arrive_noinc(reinterpret_cast<uint64_t*>(&smem.full_metadata_barriers[kv_stage_idx]));
              }
              smem.empty_q_barriers[q_stage_idx].arrive();
@@ -107,3 +85,31 @@ diff --git a/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh b/dee
          }
  
          CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
+diff --git a/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh b/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh
+index 0189185..98098a8 100644
+--- a/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh
++++ b/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh
+@@ -25,7 +25,10 @@ struct alignas(16) MetadataHeader {
+     uint32_t num_kv_splits;
+     uint32_t num_waves;
+     uint32_t use_unaligned_ks;
++    uint16_t num_sms;
++    uint16_t num_max_sparse_blocks;
+ };
++static_assert(sizeof(MetadataHeader) == 16);
+ 
+ struct alignas(16) KVSplitHeader {
+     static constexpr uint32_t kContiguousFlag = 0x80000000u;
+diff --git a/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh b/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh
+index c11a403..e8cb659 100644
+--- a/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh
++++ b/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh
+@@ -460,6 +460,8 @@ void sm100_sparse_mqa_logits_metadata(
+         header->num_kv_splits = total_kv_splits;
+         header->num_waves = num_waves;
+         header->use_unaligned_ks = kUseUnalignedKs;
++        header->num_sms = kNumSMs;
++        header->num_max_sparse_blocks = NUM_MAX_SPARSE_BLOCKS;
+         workspace_state->num_kv_splits = 0;
+         workspace_state->next_q_offset = 0;
+         workspace_state->num_finished_ctas = 0;

@@ -69,7 +69,7 @@ struct BlockSelectParams
 //! Select exact FP32 positions with optional 8-position candidate publication on SM103.
 void runBlockSelect(BlockSelectParams const& params, cudaStream_t stream);
 
-constexpr int kCandBucketedTopkMaxWidth = 16384;
+constexpr int kCandBucketedTopkMaxWidth = 4096;
 
 struct CandBucketedTopkParams
 {
@@ -97,11 +97,11 @@ struct SparsePagedMqaParams
     uint8_t const* pages;
     uint8_t const* schedule;
     uint16_t* logits;
-    uint32_t* tailCursor;
+    uint32_t* tailCursor; //!< Zeroed for each launch.
     int32_t rows;
     int32_t logitsStride;
-    int32_t pageStride;
-    int32_t blocks;
+    int32_t pageStride; //!< Bytes between pages.
+    int32_t blocks;     //!< Maximum number of 8-token candidate blocks per row.
     int64_t weightStride;
     bool enablePdl;
 };

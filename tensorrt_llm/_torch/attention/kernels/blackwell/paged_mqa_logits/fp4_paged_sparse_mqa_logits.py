@@ -24,7 +24,8 @@ def try_fp4_paged_sparse_mqa_logits(
         or sparse_block != 8
         # Small schedules do not amortize the native tail cursor initialization and claims.
         or blocks != 2048
-        or not 1024 <= q.shape[0] <= 8192
+        # The full-width GB300 sweep showed a gain through 4096 rows.
+        or not 1024 <= q.shape[0] <= 4096
         or q.shape[1:] != (32, 64)
         or q.dtype != torch.int8
         or pages.shape[1:] != (64, 1, 68)

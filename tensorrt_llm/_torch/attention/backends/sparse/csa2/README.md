@@ -475,6 +475,10 @@ Native CUDA and CuTe DSL paths on SM103 also accelerate decode,
 context staging, and bounded replay while retaining the upstream CuTe DSL /
 DeepGEMM / PyTorch paths as fallbacks:
 FP32 BlockSelect with optional candidate publication (`csa2_block_select_sm103`),
+FP32 bucketed fused decode Top-K (`csa2_cand_bucketed_topk_sm103`,
+1,024–4,096 columns with 64-row pages) and MXFP4 paged sparse MQA
+(`csa2_fp4_paged_sparse_mqa_logits_sm103`, 1,024–4,096 rows,
+2,048 candidate blocks, and 148 or 152 SMs) in the built-in CSA2 indexer,
 block-mapped Top-K (`csa2_sparse_topk_blocks_sm103`, width 16384 -> 512),
 single-CTA mapped radix Top-K (`csa2_mapped_radix_topk_sm103`, width <= 16384 -> 512),
 1-wave multi-CTA/SM ReindexSelect (`csa2_reindex_select_sm103` for batches above
