@@ -123,14 +123,10 @@ def chunked_window_rule(manager: "KVCacheManagerV2") -> bool:
     choice, capacity = manager._level_plan.choice, manager._cache_levels_capacity
     if choice.feature != MIXED_DTYPE or not choice.chunked_prefill or capacity is None:
         return False
-    # Window demotion requires full chunks to be committed mid-prefill.
+    # Window demotion requires committed blocks (block reuse enabled).
     kv_cfg = getattr(manager, "_cache_levels_kv_cache_config", None)
-    if kv_cfg is not None:
-        if getattr(kv_cfg, "enable_block_reuse", True) is False:
-            return False
-        reuse_mode = str(getattr(kv_cfg, "block_reuse_mode", "") or "").lower()
-        if reuse_mode in ("per_request", "per_conversation"):
-            return False
+    if kv_cfg is not None and getattr(kv_cfg, "enable_block_reuse", True) is False:
+        return False
     native = manager.impl
     rewind = int(manager.max_draft_len or 0) + int(manager.num_extra_kv_tokens or 0)
     per_block = int(manager.tokens_per_block)
