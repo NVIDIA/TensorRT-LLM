@@ -596,8 +596,7 @@ def test_prepare_compiles_the_push_kernel_of_an_accepted_group(monkeypatch) -> N
     checks a rank makes alone and that ``prepare`` declines (ranks on two nodes) compiles
     nothing and keeps the all-to-all exchange. A kernel that cannot run on the device turns the
     push off for the layers of its group, which keep the peer-write exchange, and rank 0 says
-    so once; so does one that does not compile (``warm`` returns False). Any other error is a
-    load error."""
+    so once. A compile error is a load error."""
     warmed, outcome = [], [True]
 
     def warm(size: int) -> bool:
@@ -668,17 +667,16 @@ def test_prepare_compiles_the_push_kernel_of_an_accepted_group(monkeypatch) -> N
         assert layer(runtime, one_node).peer_push and warmed == [2, 4, 2]
         assert not lines(emitted)
 
-        # An error other than a failed compile leaves prepare(), at load, and again when
-        # prepare() is repeated. It strikes behind the collective checks of every group, so no
-        # peer waits in one.
+        # A compile error leaves prepare(), at load, and again when prepare() is repeated. It
+        # strikes behind the collective checks of every group, so no peer waits in one.
         del warmed[:]
-        outcome[0] = RuntimeError("push kernel setup error")
+        outcome[0] = RuntimeError("push kernel compile error")
         runtime, group, later = H3AttentionRuntime(), Group(), Group()
         verdicts.update({group: "", later: ""})
         layer(runtime, group)
         behind = layer(runtime, later, size=4)
         for _ in range(2):
-            with pytest.raises(RuntimeError, match="push kernel setup error"):
+            with pytest.raises(RuntimeError, match="push kernel compile error"):
                 prepare(runtime)
             assert behind.peer_write.available
         # The layers of the first group still wait for their kernel.
@@ -701,10 +699,7 @@ def test_prepare_compiles_the_push_kernel_of_an_accepted_group(monkeypatch) -> N
             prepare(runtime, rank)
             assert warmed == [2]
         assert lines(emitted) == [
-            (
-                logger.INFO,
-                f"{_KEEPS_LOCAL_QKV}the PUSH kernel cannot run or compile on this device.",
-            )
+            (logger.INFO, f"{_KEEPS_LOCAL_QKV}the PUSH kernel cannot run on this device.")
         ]
 
         # An accepted group none of whose layers pushes needs no kernel: nothing is compiled.
@@ -741,29 +736,12 @@ def test_push_kernel_is_compiled_at_load_time_only_where_it_can_run(monkeypatch)
     push_module.run_push(x, x, x, x, x, x, destinations)
     assert requested == [4, destinations]
 
-    # A kernel that does not compile is reported as one that cannot run, and is tried again on
-    # the next warm-up. Any other error reaches the caller: a load error on its rank.
-    attempts = []
-
-    def no_compile(device, size):
-        attempts.append(size)
-        raise OSError("push kernel compile error")
-
-    monkeypatch.setattr(push_module, "_COMPILE_ERRORS", (OSError,))
-    monkeypatch.setattr(push_module, "_get_compiled", no_compile)
-    # Every rank reports its own failure: the group's decline line comes from rank 0 alone.
-    with patch.object(push_module.logger, "warning") as warned:
-        assert h3_qkv_qk_norm_rope_push.warm(group_size=2) is False
-        assert h3_qkv_qk_norm_rope_push.warm(group_size=2) is False
-    assert attempts == [2, 2]
-    assert len(warned.call_args_list) == 2
-    assert "push kernel compile error" in warned.call_args_list[0].args[0]
-
+    # A compile error reaches the caller: a load error on the rank where it happens.
     def broken(device, size):
-        raise RuntimeError("push kernel launch setup error")
+        raise RuntimeError("push kernel compile error")
 
     monkeypatch.setattr(push_module, "_get_compiled", broken)
-    with pytest.raises(RuntimeError, match="push kernel launch setup error"):
+    with pytest.raises(RuntimeError, match="push kernel compile error"):
         h3_qkv_qk_norm_rope_push.warm(group_size=2)
 
 

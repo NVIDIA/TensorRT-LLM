@@ -135,9 +135,8 @@ class H3UlyssesPeerWriteExchanges:
         weights are on the GPU and before the first forward. Repeated calls return at once.
 
         Then, on this rank alone, the PUSH kernel is compiled for every accepted group with
-        layers that push (``add_push_layer``). A kernel that does not compile turns the push off
-        for those layers on this rank, which project Q/K/V locally. A declined group compiles
-        nothing.
+        layers that push (``add_push_layer``). A compile error is raised here, as a load error
+        of this rank. A declined group compiles nothing.
         """
         for exchange in self.exchanges.values():
             exchange.prepare()
@@ -154,19 +153,16 @@ class H3UlyssesPeerWriteExchanges:
         """
         if not exchange.available:
             return
-        # Compile now, not at the first attention call, where an error would strike between the
-        # kernel's stores and the barrier the peers wait in. Any error other than a failed
-        # compile is a load error on this rank; the layers then keep waiting, so that a repeated
-        # prepare() raises again.
+        # Compile now, where an error is a load error on this rank. At the first attention call
+        # it would strike between the kernel's stores and the barrier the peers wait in. After
+        # an error the layers keep waiting, so that a repeated prepare() raises again.
         can_run = h3_qkv_qk_norm_rope_push.warm(group_size=exchange.size)
         layers = self._push_layers.pop(exchange)
         if can_run:
             return
         for layer in layers:
             layer.peer_push = False
-        _log_decline(
-            exchange.group, _KEEPS_LOCAL_QKV, "the PUSH kernel cannot run or compile on this device"
-        )
+        _log_decline(exchange.group, _KEEPS_LOCAL_QKV, "the PUSH kernel cannot run on this device")
 
     def recover(self) -> None:
         """Collectively close, per group, an attention call that every rank abandoned.
