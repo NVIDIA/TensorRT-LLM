@@ -33,6 +33,25 @@ from tensorrt_llm.bindings import DataType
 pytestmark = pytest.mark.cpu_only
 
 
+def test_draft_position_capacity():
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
+        _draft_position_capacity,
+    )
+
+    spec = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True),
+        max_draft_len=7,
+        tokens_per_gen_step=8,
+    )
+    limit = 1 << 20
+    # Two overlapping steps add 14 rows, the KV manager adds six, then the
+    # last draft block can address another eight positions.
+    assert _draft_position_capacity(limit, limit, spec) == limit + 14 + 6 + 8
+    assert _draft_position_capacity(8192, limit, spec) == limit
+    with pytest.raises(ValueError, match="drafter supports"):
+        _draft_position_capacity(limit, limit - 1, spec)
+
+
 @pytest.mark.parametrize(
     "ids,end_id,lora,valid",
     [
