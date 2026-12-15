@@ -199,8 +199,8 @@ slurm_install_setup() {
         gpuUuids=$(nvidia-smi -q | grep "GPU UUID" | awk '{print $4}' | tr '\n' ',' || true)
         hostNodeName="${HOST_NODE_NAME:-$(hostname -f || hostname)}"
         echo "HOST_NODE_NAME = $hostNodeName ; GPU_UUIDS = $gpuUuids ; STAGE_NAME = $stageName"
-        # JIT kernel caches that earlier runs of the stage kept (a no-op unless the launch script
-        # names a store), loaded before the lock lets the node's other tasks start.
+        # JIT kernels that earlier runs added to the store (a no-op unless the launch script
+        # names one), loaded before the lock lets the node's other tasks start.
         source "$llmSrcNode/jenkins/scripts/slurm_kernel_cache.sh"
         kernel_cache_load
         echo "(Writing install lock) Current directory: $(pwd)"

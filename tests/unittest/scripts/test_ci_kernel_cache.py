@@ -12,10 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The JIT kernel caches of a CI stage, kept between its runs.
+"""The JIT kernels that CI stages share between their runs through a store.
 
 Covers the slurm_kernel_cache.sh steps of slurm_install.sh and slurm_run.sh and their wiring in
-L0_Test.groovy. tests/unittest/test_kernel_cache.py covers the snapshots themselves.
+L0_Test.groovy. tests/unittest/test_kernel_cache.py covers the store itself.
 """
 
 import importlib.util
@@ -58,7 +58,7 @@ case "$1" in
         mkdir -p "$2" && touch "$2/.trtllm_kernel_cache.json"
         echo "${STUB_LOAD:-cold}"
         exit 0 ;;
-    store|quarantine) exit 0 ;;
+    store) exit 0 ;;
 esac
 exit 1
 """
@@ -98,6 +98,7 @@ def _run_steps(
         fi
         kernel_cache_export
         echo "KERNEL_CACHE_DIR=${{TRTLLM_KERNEL_CACHE_DIR:-}}"
+        echo "KERNEL_CACHE_NODES=${{TRTLLM_CI_KERNEL_CACHE_NODES:-}}"
         set +e
         pytest_exit_code={exit_code}
         kernel_cache_finish "$pytest_exit_code"
@@ -150,14 +151,22 @@ def test_steps_store_a_passing_post_merge_run(tmp_path: Path):
     assert [call[0] for call in calls] == ["load", "store"]
     load, store = calls
     state_dir = tmp_path / "ws" / "kernel_cache_job_77"
-    for call in (load, store):
-        assert (_option(call, "--store"), _option(call, "--scope")) == ("/store", STAGE)
-        assert (_option(call, "--node-index"), _option(call, "--dir")) == (
-            "0",
-            str(tmp_path / "kernel_cache"),
-        )
-    assert _option(load, "--summary") == str(state_dir / "load_node0.json")
-    assert (_option(store, "--name"), _option(store, "--restored")) == ("3118-job", "warm:3114-job")
+    kernel_cache = str(tmp_path / "kernel_cache")
+    # Every job loads the same pool, whatever its stage and node.
+    assert load[1:] == [
+        "--store",
+        "/store",
+        "--dir",
+        kernel_cache,
+        "--summary",
+        str(state_dir / "load_node0.json"),
+    ]
+    assert (_option(store, "--store"), _option(store, "--dir")) == ("/store", kernel_cache)
+    assert (
+        _option(store, "--name"),
+        _option(store, "--scope"),
+        _option(store, "--node-index"),
+    ) == ("3118-job", STAGE, "0")
     assert (state_dir / "load_node0").read_text() == "warm:3114-job\n"
     phases = (tmp_path / "ws" / "phase_timeline.jsonl").read_text().splitlines()
     assert [json.loads(line)["phase_id"] for line in phases] == [
@@ -166,15 +175,10 @@ def test_steps_store_a_passing_post_merge_run(tmp_path: Path):
     ]
 
 
-def test_steps_quarantine_after_a_failed_warm_run(tmp_path: Path):
-    output, calls = _run_steps(tmp_path, {**_POST_MERGE, **_WARM}, exit_code=1)
+@pytest.mark.parametrize("loaded", ["warm:3114-job", "cold"])
+def test_steps_add_nothing_and_quarantine_nothing_after_a_failed_run(tmp_path: Path, loaded: str):
+    output, calls = _run_steps(tmp_path, {**_POST_MERGE, "STUB_LOAD": loaded}, exit_code=1)
     assert "DONE exit=1" in output
-    assert [call[0] for call in calls] == ["load", "quarantine"]
-    assert "--all" in calls[-1]
-
-
-def test_steps_keep_snapshots_after_a_failed_cold_run(tmp_path: Path):
-    _, calls = _run_steps(tmp_path, {**_POST_MERGE, "STUB_LOAD": "cold"}, exit_code=1)
     assert [call[0] for call in calls] == ["load"]
 
 
@@ -208,20 +212,16 @@ def test_steps_use_the_node_index_of_their_node(tmp_path: Path):
     (state_dir / "verdict").write_text("0\n")
     env = {**_POST_MERGE, **_WARM, "SLURM_JOB_NUM_NODES": "2", "SLURM_NODEID": "1"}
     _, calls = _run_steps(tmp_path, {**env, "SLURM_PROCID": "4"})
-    assert [(call[0], _option(call, "--node-index")) for call in calls] == [
-        ("load", "1"),
-        ("store", "1"),
-    ]
+    assert [call[0] for call in calls] == ["load", "store"]
     assert _option(calls[0], "--summary") == str(state_dir / "load_node1.json")
-    assert (state_dir / "done_node1").exists()
+    assert _option(calls[1], "--node-index") == "1"
 
 
-def test_steps_wait_for_the_nodes_of_their_own_step(tmp_path: Path):
-    # Rank 0 of a failed run waits for every node of its step to finish, not for the job's others.
+def test_steps_count_the_nodes_of_their_own_step(tmp_path: Path):
+    # The tests of the step look for the load of each of its nodes, not of the job's others.
     env = {**_POST_MERGE, **_WARM, "SLURM_JOB_NUM_NODES": "4", "SLURM_STEP_NUM_NODES": "1"}
-    output, calls = _run_steps(tmp_path, env, exit_code=1)
-    assert "DONE exit=1" in output
-    assert [call[0] for call in calls] == ["load", "quarantine"]
+    output, _ = _run_steps(tmp_path, env)
+    assert "KERNEL_CACHE_NODES=1\n" in output
 
 
 def test_steps_store_nothing_from_a_disaggregated_server(tmp_path: Path):
@@ -270,7 +270,7 @@ def _groovy_function(name: str) -> str:
     return text[start : text.index("\n}\n", start)]
 
 
-def test_l0_test_stores_snapshots_only_from_post_merge_pipelines():
+def test_l0_test_adds_to_the_store_only_from_post_merge_pipelines():
     body = _groovy_function("getKernelCacheLaunch")
     # A pull request can set IS_POST_MERGE or select post-merge stages, but cannot set this.
     assert "globalVars[POST_MERGE_BUILD_NUMBER]" in body

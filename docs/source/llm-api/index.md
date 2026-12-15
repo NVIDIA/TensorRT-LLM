@@ -381,32 +381,35 @@ variable takes precedence, and `TRTLLM_CACHE_DIR` still supplies the other
 caches, such as the AutoTuner's, whose results apply only to the setup that
 tuned them.
 
-The `tensorrt_llm.kernel_cache` commands keep the directory between jobs as
-snapshots in a store directory:
+The `tensorrt_llm.kernel_cache` commands share the directory between jobs
+through a store directory:
 
 ```bash
-python3 -m tensorrt_llm.kernel_cache load --store /path/to/store --scope my-job --dir /tmp/kernel_cache
+python3 -m tensorrt_llm.kernel_cache load --store /path/to/store --dir /tmp/kernel_cache
 export TRTLLM_KERNEL_CACHE_DIR=/tmp/kernel_cache
 # ... run TensorRT-LLM ...
-python3 -m tensorrt_llm.kernel_cache store --store /path/to/store --scope my-job \
-    --dir /tmp/kernel_cache --name 42-my-job
+python3 -m tensorrt_llm.kernel_cache store --store /path/to/store --dir /tmp/kernel_cache \
+    --name 42-my-run --scope my-job --node-index 0
 ```
 
-`load` copies the newest complete snapshot of the scope that is not
-quarantined, checking the SHA-256 of each file, and prints `warm:<name>`; with
-none, it leaves the directory empty and prints `cold`. `store` hard-links the
-files that the previous snapshot holds unchanged and keeps the newest 20
-snapshots (`--keep`). Snapshots are kept apart by GPU architecture, CUDA version,
-Python ABI and versions of the JIT libraries (PyTorch, Triton, FlashInfer, TVM
-FFI and the CuTe DSL), and by `--node-index`, so that each node of a multi-node
-job keeps the kernels of its own ranks; a node index without snapshots loads
-those of node index 0. `quarantine` keeps later loads from using the snapshots
-of a scope, for instance after a failure that a snapshot may have caused. Load a
-snapshot at the path where it was stored, since some caches record absolute
-paths. Snapshots contain executable GPU code: `load` refuses snapshots that
-another user owns or can write to, and only trusted users may write to the
-store. `python3 -I <path of tensorrt_llm/kernel_cache.py>` runs the same
-commands without importing TensorRT-LLM.
+The store keeps one pool of kernels for all the jobs that use it, whatever they
+run and on whichever node, as the units that one build makes, such as a Triton
+kernel's directory. `load` copies every unit that suits the node, checking the
+SHA-256 of each file, and prints `warm:<name>`, where `<name>` is the newest run
+that added units; with none, it leaves the directory empty and prints `cold`.
+`store` adds the units that the pool lacks, each file once by its SHA-256, and
+records which units of the pool the job read; it then removes the units that no
+job of the newest 20 runs (`--keep`) added or read. Units are kept apart by GPU
+architecture and Python ABI, and each cache's units also by what its own keys
+leave out: the CUDA version, the GPU driver for the CUDA cache, and the versions
+of the JIT libraries that build them (PyTorch, Triton, FlashInfer, TVM FFI and
+the CuTe DSL). `quarantine --name <run>` keeps later loads from using the units
+that the jobs of a run added, for instance after a failure that they may have
+caused. Give every job the same `--dir`, since some caches record absolute
+paths. The pool contains executable GPU code: `load` refuses files that another
+user owns or can write to, and only trusted users may write to the store.
+`python3 -I <path of tensorrt_llm/kernel_cache.py>` runs the same commands
+without importing TensorRT-LLM.
 
 ### Launcher process ownership
 

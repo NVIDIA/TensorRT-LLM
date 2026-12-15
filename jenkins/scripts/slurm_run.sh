@@ -114,7 +114,7 @@ env | sort | sed -E 's/^([^=]*(TOKEN|SECRET|PASSWORD|CREDENTIALS)[^=]*)=.*/\1=<r
 
 echo "Full Command: $pytestCommand"
 
-# JIT kernel caches kept between runs of the stage, which slurm_install.sh loaded (a no-op unless
+# JIT kernels that earlier runs added to the store, which slurm_install.sh loaded (a no-op unless
 # the launch script names a store).
 source "$llmSrcNode/jenkins/scripts/slurm_kernel_cache.sh"
 kernel_cache_init

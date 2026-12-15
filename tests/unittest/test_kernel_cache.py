@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The reusable kernel cache directory and its snapshots (tensorrt_llm/kernel_cache.py).
+"""The reusable kernel cache directory and the store that shares it (tensorrt_llm/kernel_cache.py).
 
 The module is loaded from its file, as ``python3 -I`` runs it, without importing TensorRT-LLM.
 """
@@ -26,7 +26,9 @@ import json
 import os
 import shutil
 import subprocess
-from pathlib import Path
+import sysconfig
+import time
+from pathlib import Path, PurePosixPath
 from types import ModuleType
 
 import pytest
@@ -37,14 +39,27 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 MODULE = REPO_ROOT / "tensorrt_llm" / "kernel_cache.py"
 BOOTSTRAP = REPO_ROOT / "tensorrt_llm" / "_bootstrap.py"
 SCOPE = "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-Post-Merge-1_of_4"
-KEY = "sm103-cuda13.1-test"
 DIGESTS = {
     "include/trtllm_gen_kernels": "1111111111111111",
     "deep_gemm/include": "2222222222222222",
 }
+VERSIONS = {
+    "architecture": "sm100",
+    "driver": "580.1",
+    "cuda": "13.1",
+    "abi": "cpython-312-x86_64-linux-gnu",
+    "torch": "2.10",
+    "triton": "3.5",
+    "flashinfer-python": "0.7.3",
+    "apache-tvm-ffi": "0.1",
+    "nvidia-cutlass-dsl": "4.3",
+    "nvidia-cutlass-dsl-libs-base": "4.3",
+}
 MTIME_NS = 1_600_000_000_000_000_000
 # A FlashInfer JIT build in a rank's workspace.
 OP = ".cache/flashinfer/0.7.3/103a/cached_ops/op"
+# The units of the files that _fill writes.
+FILLED_UNITS = 8
 
 
 def _module() -> ModuleType:
@@ -61,10 +76,16 @@ def installed() -> dict[str, list[tuple[Path, str]]]:
 
 
 @pytest.fixture
-def kc(monkeypatch: pytest.MonkeyPatch, installed: dict):
-    """The module on a node with a fixed version key, header digests and installed files."""
+def versions() -> dict[str, str]:
+    """The versions of the node of a test, which the test may change."""
+    return dict(VERSIONS)
+
+
+@pytest.fixture
+def kc(monkeypatch: pytest.MonkeyPatch, installed: dict, versions: dict):
+    """The module on a node with fixed versions, header digests and installed files."""
     module = _module()
-    monkeypatch.setattr(module, "version_key", lambda: KEY)
+    monkeypatch.setattr(module, "node_versions", lambda: dict(versions))
     monkeypatch.setattr(module, "source_digests", lambda package_dir=None: dict(DIGESTS))
     monkeypatch.setattr(module, "_installed_files", lambda name: installed.get(name, []))
     # main() sets this umask; the tests call the functions directly.
@@ -80,9 +101,16 @@ def store(tmp_path: Path) -> Path:
     return path
 
 
-def _load(kc: ModuleType, store: Path, dest: Path, node: int = 0, timeout: float = 60.0) -> str:
-    state, _ = kc.load_snapshot(store, SCOPE, node, dest, timeout, reserve_bytes=0)
-    return state
+def _load(
+    kc: ModuleType, store: Path, dest: Path, timeout: float = 60.0, reserve_bytes: int = 0
+) -> tuple[str, dict]:
+    return kc.load_pool(store, dest, timeout, reserve_bytes)
+
+
+def _publish(kc: ModuleType, store: Path, root: Path, name: str, **kwargs) -> bool:
+    args = dict(scope=SCOPE, node=0, commit="abc", keep=20, max_bytes=1 << 30, timeout=60.0)
+    args.update(kwargs)
+    return kc.publish_units(store, name=name, source=root, **args)
 
 
 def _dirs(kc: ModuleType, root: Path) -> dict[str, Path]:
@@ -121,34 +149,77 @@ def _fill(kc: ModuleType, root: Path) -> dict[str, Path]:
     return dirs
 
 
-def _store(kc: ModuleType, store: Path, root: Path, name: str, node: int = 0, **kwargs) -> bool:
-    args = dict(restored=None, commit="abc", keep=20, max_bytes=1 << 30, timeout=60.0)
-    args.update(kwargs)
-    return kc.store_snapshot(store, SCOPE, node, name, root, **args)
-
-
-def _snapshot_dir(store: Path, name: str, node: int = 0, key: str = KEY) -> Path:
-    return store / "v1" / SCOPE / f"node-{node}" / key / name
+def _first_run(kc: ModuleType, store: Path, tmp_path: Path, name: str = "1-job") -> None:
+    """A job that starts cold, writes the files of _fill and adds them to the pool."""
+    run_dir = tmp_path / f"run-{name}"
+    assert _load(kc, store, run_dir)[0] == "cold"
+    _fill(kc, run_dir)
+    assert _publish(kc, store, run_dir, name)
 
 
 def _files(root: Path) -> set[str]:
     return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
 
 
+def _records(store: Path, name: str) -> list[Path]:
+    """The records of the jobs of run ``name``, of every type."""
+    return sorted((store / "layout-2").rglob(f"units/{name}-*.json"))
+
+
+def _triton_record(store: Path, name: str) -> Path:
+    return next(r for r in _records(store, name) if "/triton/" in str(r))
+
+
+def _object(store: Path, data: bytes) -> Path:
+    sha256 = hashlib.sha256(data).hexdigest()
+    return next((store / "layout-2").rglob(f"objects/{sha256[:2]}/{sha256}"))
+
+
+def _read_later(path: Path) -> None:
+    """What the first read after a load does to a file's atime."""
+    os.utime(path, ns=(path.stat().st_mtime_ns + 1, path.stat().st_mtime_ns))
+
+
+def test_units_are_what_one_build_makes(kc: ModuleType):
+    caches = {cache.subdir: cache for cache in kc.CACHES}
+
+    def key(subdir: str, path: str) -> str:
+        return kc.unit_key(caches[subdir], PurePosixPath(path))
+
+    assert key("triton", "abc/kernel.cubin") == key("triton", "abc/__grp__kernel.json") == "abc/"
+    assert key("deep_gemm", "cache/kernel.123/kernel.cubin") == "cache/kernel.123/"
+    assert key("inductor", "triton/0/abc/kernel.cubin") == "triton/0/abc/"
+    assert key("inductor", "fxgraph/ab/graph") == "fxgraph/ab/graph"
+    # A FlashInfer module's build and generated sources, in the workspace whose paths they record.
+    workspace = "rank-1/.cache/flashinfer/0.7.3/103a"
+    assert key("flashinfer", f"{workspace}/cached_ops/op/op.so") == f"{workspace}/op/"
+    assert key("flashinfer", f"{workspace}/generated/op/op.cu") == f"{workspace}/op/"
+    assert key("flashinfer", f"{OP}/op.so") == ".cache/flashinfer/0.7.3/103a/op/"
+    assert key("trtllm_cute_dsl", "ab/key.mlir") == "ab/key.mlir"
+    assert key("cuda", "ab/123.bin") == "ab/123.bin"
+
+
 def test_store_then_load_round_trip(
     kc: ModuleType, store: Path, tmp_path: Path, capfd: pytest.CaptureFixture
 ):
     run_dir = tmp_path / "run1"
-    assert _load(kc, store, run_dir) == "cold"
+    assert _load(kc, store, run_dir)[0] == "cold"
     assert _files(run_dir) == {kc.MARKER}
-    _fill(kc, run_dir)
-    series = ["--store", str(store), "--scope", SCOPE]
-    assert kc.main(["store", *series, "--dir", str(run_dir), "--name", "3118-job"]) == 0
+    dirs = _fill(kc, run_dir)
+    # The CUDA driver's size count and eviction lock, and FlashInfer's log of its builds, describe
+    # the node's cache only.
+    for name in (".metadata", ".gclock"):
+        (dirs["CUDA_CACHE_PATH"] / name).write_bytes(b"node")
+    workspace = dirs["FLASHINFER_WORKSPACE_BASE"] / "rank-0" / ".cache/flashinfer/0.7.3/103a"
+    (workspace / "flashinfer_jit.log").write_bytes(b"node")
+    pool = ["--store", str(store)]
+    store_args = ["store", *pool, "--dir", str(run_dir), "--scope", SCOPE, "--node-index", "1"]
+    assert kc.main([*store_args, "--name", "3118-job"]) == 0
 
     dest = tmp_path / "run2"
     summary_path = tmp_path / "load.json"
     capfd.readouterr()
-    assert kc.main(["load", *series, "--dir", str(dest), "--summary", str(summary_path)]) == 0
+    assert kc.main(["load", *pool, "--dir", str(dest), "--summary", str(summary_path)]) == 0
     assert capfd.readouterr().out == "warm:3118-job\n"
     assert _files(dest) == {
         kc.MARKER,
@@ -163,121 +234,250 @@ def test_store_then_load_round_trip(
         "deep_gemm/2222222222222222/cache/kernel.cubin",
     }
     summary = json.loads(summary_path.read_text())
-    assert (summary["state"], summary["node"], summary["files"]) == ("warm:3118-job", 0, 9)
+    assert (summary["state"], summary["units"], summary["files"], summary["failed_units"]) == (
+        "warm:3118-job",
+        FILLED_UNITS,
+        9,
+        0,
+    )
     loaded = dest / "triton" / "abc" / "kernel.cubin"
     assert loaded.read_bytes() == b"cubin"
     # Ninja compares modification times, and the libraries rewrite their entries.
     assert loaded.stat().st_mtime_ns == MTIME_NS
     assert os.access(loaded, os.W_OK)
-    manifest = json.loads((_snapshot_dir(store, "3118-job") / "COMPLETE.json").read_text())
-    assert (manifest["scope"], manifest["node"], manifest["generation"]) == (SCOPE, 0, 0)
+    # One record per type of the node, named after the job.
+    records = _records(store, "3118-job")
+    assert [r.name for r in records] == [f"3118-job-{SCOPE}-node1.json"] * len(kc.CACHES)
+    triton = json.loads(_triton_record(store, "3118-job").read_text())
+    assert (triton["name"], triton["scope"], triton["node"]) == ("3118-job", SCOPE, 1)
+    assert set(triton["units"]) == {"abc/"}
+    key = json.loads((records[0].parent.parent / "KEY.json").read_text())
+    assert key["cache"] in {cache.subdir for cache in kc.CACHES}
+    # The ranks' identical builds are stored once.
+    flashinfer = next(r for r in records if "/flashinfer/" in str(r))
+    assert len(json.loads(flashinfer.read_text())["units"]) == 2
+    objects = flashinfer.parent.parent / "objects"
+    assert sorted(p.read_bytes() for p in objects.rglob("*") if p.is_file()) == [b"log", b"so"]
 
 
-def test_load_uses_the_newest_complete_snapshot_not_quarantined(
+def test_store_adds_the_units_the_pool_lacks_and_load_takes_the_first_record_of_each(
     kc: ModuleType, store: Path, tmp_path: Path
+):
+    _first_run(kc, store, tmp_path)
+    second = tmp_path / "second"
+    assert _load(kc, store, second)[0] == "warm:1-job"
+    triton = _dirs(kc, second)["TRITON_CACHE_DIR"]
+    # The second job rebuilds a loaded kernel with other bytes and builds a new one.
+    (triton / "abc" / "kernel.cubin").write_bytes(b"rebuilt")
+    (triton / "def").mkdir()
+    (triton / "def" / "kernel.cubin").write_bytes(b"new")
+    assert _publish(kc, store, second, "2-job", scope="another stage")
+    records = _records(store, "2-job")
+    assert len(records) == 1
+    assert set(json.loads(records[0].read_text())["units"]) == {"def/"}
+
+    dest = tmp_path / "dest"
+    state, summary = _load(kc, store, dest)
+    assert (state, summary["units"]) == ("warm:2-job", FILLED_UNITS + 1)
+    assert (dest / "triton" / "abc" / "kernel.cubin").read_bytes() == b"cubin"
+    assert (dest / "triton" / "def" / "kernel.cubin").read_bytes() == b"new"
+    # A job of the same name, scope and node adds nothing.
+    (triton / "ghi").mkdir()
+    (triton / "ghi" / "kernel.cubin").write_bytes(b"again")
+    assert not _publish(kc, store, second, "2-job", scope="another stage")
+    assert len(_records(store, "2-job")) == 1
+    with pytest.raises(StopIteration):
+        _object(store, b"again")
+
+
+def test_store_keeps_the_record_of_the_job_that_stored_first(
+    kc: ModuleType, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     run_dir = tmp_path / "run"
     _load(kc, store, run_dir)
+    dirs = _fill(kc, run_dir)
+    assert _publish(kc, store, run_dir, "1-job")
+    first = {record: record.read_bytes() for record in _records(store, "1-job")}
+    (dirs["TRITON_CACHE_DIR"] / "def").mkdir()
+    (dirs["TRITON_CACHE_DIR"] / "def" / "kernel.cubin").write_bytes(b"new")
+    # Another job of the same name, scope and node looked for its record before the first wrote it.
+    record_name = f"1-job-{SCOPE}-node0.json"
+    lexists = os.path.lexists
+    messages = []
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "lexists", lambda p: not str(p).endswith(record_name) and lexists(p))
+        patch.setattr(kc, "log", messages.append)
+        assert not _publish(kc, store, run_dir, "1-job")
+    assert any("another job stored" in message for message in messages), messages
+    assert {record: record.read_bytes() for record in _records(store, "1-job")} == first
+
+
+def test_store_adds_nothing_over_the_size_limit(kc: ModuleType, store: Path, tmp_path: Path):
+    run_dir = tmp_path / "run"
+    _load(kc, store, run_dir)
     _fill(kc, run_dir)
-    for name in ("1-job", "2-job", "3-job"):
-        assert _store(kc, store, run_dir, name)
-    kc.quarantine([kc.read_snapshot(_snapshot_dir(store, "3-job"), KEY)], "test")
-    # Neither an unfinished store nor a snapshot without COMPLETE.json is used.
-    (_snapshot_dir(store, ".incoming-4-job-host-1") / "tree").mkdir(parents=True)
-    (_snapshot_dir(store, "5-job") / "tree").mkdir(parents=True)
-    assert _load(kc, store, tmp_path / "dest") == "warm:2-job"
+    assert not _publish(kc, store, run_dir, "1-job", max_bytes=1)
+    assert not (store / "layout-2").exists()
 
 
-def test_each_node_index_has_a_series_and_falls_back_to_node_index_0(
+def test_store_keeps_the_units_that_the_newest_runs_added_or_read(
     kc: ModuleType, store: Path, tmp_path: Path
 ):
-    for node in (0, 1):
-        run_dir = tmp_path / f"run-node{node}"
-        _load(kc, store, run_dir, node=node)
-        dirs = _fill(kc, run_dir)
-        (dirs["TRITON_CACHE_DIR"] / "abc" / "kernel.cubin").write_bytes(f"node {node}".encode())
-        assert _store(kc, store, run_dir, "1-job", node=node)
-    for node, source in ((0, 0), (1, 1), (3, 0)):
-        dest = tmp_path / f"dest-node{node}"
-        state, summary = kc.load_snapshot(store, SCOPE, node, dest, 60.0, reserve_bytes=0)
-        assert (state, summary["node"]) == ("warm:1-job", source)
-        assert (dest / "triton" / "abc" / "kernel.cubin").read_bytes() == f"node {source}".encode()
+    def run(name: str, kernels: dict[str, bytes], read: tuple[str, ...] = ()) -> None:
+        run_dir = tmp_path / name
+        _load(kc, store, run_dir)
+        triton = _dirs(kc, run_dir)["TRITON_CACHE_DIR"]
+        for kernel in read:
+            _read_later(triton / kernel / "kernel.cubin")
+        for kernel, data in kernels.items():
+            (triton / kernel).mkdir(parents=True)
+            (triton / kernel / "kernel.cubin").write_bytes(data)
+        assert _publish(kc, store, run_dir, name, keep=2)
+
+    run("1-job", {"abc": b"abc", "old": b"old"})
+    run("2-job", {"def": b"def"})
+    # Objects that no record names go when they are a day old.
+    day_ago = time.time() - 2 * 24 * 3600
+    for data in (b"abc", b"old"):
+        os.utime(_object(store, data), (day_ago, day_ago))
+    run("3-job", {}, read=("abc",))
+
+    dest = tmp_path / "dest"
+    # A run that only read units added none.
+    assert _load(kc, store, dest)[0] == "warm:2-job"
+    assert {p for p in _files(dest) if p.startswith("triton/")} == {
+        "triton/abc/kernel.cubin",
+        "triton/def/kernel.cubin",
+    }
+    assert set(json.loads(_records(store, "1-job")[0].read_text())["units"]) == {"abc/"}
+    assert _object(store, b"abc").is_file()
+    with pytest.raises(StopIteration):
+        _object(store, b"old")
 
 
-def test_quarantine_covers_every_node_index(kc: ModuleType, store: Path, tmp_path: Path):
-    for node in (0, 1):
-        run_dir = tmp_path / f"run-node{node}"
-        _load(kc, store, run_dir, node=node)
-        _fill(kc, run_dir)
-        for name in ("1-job", "2-job"):
-            assert _store(kc, store, run_dir, name, node=node)
-    args = ["quarantine", "--store", str(store), "--scope", SCOPE]
-    assert kc.main([*args, "--name", "2-job", "--reason", "test"]) == 0
-    assert [_load(kc, store, tmp_path / f"a{node}", node=node) for node in (0, 1)] == [
-        "warm:1-job",
-        "warm:1-job",
-    ]
-    assert kc.main([*args, "--all"]) == 0
-    assert [_load(kc, store, tmp_path / f"b{node}", node=node) for node in (0, 1, 2)] == [
-        "cold"
-    ] * 3
+def test_store_refuses_a_store_others_can_write(kc: ModuleType, store: Path, tmp_path: Path):
+    run_dir = tmp_path / "run"
+    _load(kc, store, run_dir)
+    _fill(kc, run_dir)
+    store.chmod(0o777)
+    with pytest.raises(kc.StoreError):
+        _publish(kc, store, run_dir, "1-job")
+    args = ["--store", str(store), "--dir", str(run_dir), "--name", "1-job"]
+    assert kc.main(["store", *args]) == 1
 
 
-def _tamper_symlink(snapshot: Path) -> None:
-    target = snapshot / "tree" / "triton" / "abc" / "kernel.cubin"
-    target.unlink()
-    target.symlink_to("/etc/hostname")
+def test_quarantine_keeps_loads_from_the_units_of_a_run(
+    kc: ModuleType, store: Path, tmp_path: Path
+):
+    _first_run(kc, store, tmp_path)
+    args = ["quarantine", "--store", str(store), "--name", "1-job", "--reason", "test"]
+    assert kc.main(args) == 0
+    assert _load(kc, store, tmp_path / "dest")[0] == "cold"
+    # A later job adds the units again.
+    _first_run(kc, store, tmp_path, "2-job")
+    state, summary = _load(kc, store, tmp_path / "dest2")
+    assert (state, summary["units"]) == ("warm:2-job", FILLED_UNITS)
 
 
-def _tamper_content(snapshot: Path) -> None:
-    target = snapshot / "tree" / "triton" / "abc" / "kernel.cubin"
-    target.chmod(0o644)
-    target.write_bytes(b"CUBIN")
-    target.chmod(0o444)
+def test_types_follow_the_versions_of_each_cache(
+    kc: ModuleType, versions: dict, store: Path, tmp_path: Path
+):
+    _first_run(kc, store, tmp_path)
+    # Triton's version keys the units of Triton and of Inductor.
+    versions["triton"] = "3.6"
+    state, summary = _load(kc, store, tmp_path / "dest")
+    assert (state, summary["units"]) == ("warm:1-job", FILLED_UNITS - 2)
+    assert not {"triton/abc/kernel.cubin", "inductor/fxgraph/ab/graph"} & _files(tmp_path / "dest")
+    versions["architecture"] = "sm103"
+    assert _load(kc, store, tmp_path / "other")[0] == "cold"
 
 
-def _tamper_manifest_path(snapshot: Path) -> None:
-    complete = snapshot / "COMPLETE.json"
-    manifest = json.loads(complete.read_text())
-    manifest["files"]["../escape"] = manifest["files"].pop("triton/abc/kernel.cubin")
-    complete.chmod(0o644)
-    complete.write_text(json.dumps(manifest))
-    complete.chmod(0o444)
+def _damage_missing(obj: Path) -> None:
+    obj.unlink()
 
 
-def _tamper_writable(snapshot: Path) -> None:
-    (snapshot / "tree" / "triton" / "abc" / "kernel.cubin").chmod(0o666)
+def _damage_changed(obj: Path) -> None:
+    obj.chmod(0o644)
+    obj.write_bytes(b"JSON")
 
 
-def _tamper_series(snapshot: Path) -> None:
-    snapshot.parents[1].chmod(0o777)
+def _damage_symlink(obj: Path) -> None:
+    obj.unlink()
+    obj.symlink_to("/etc/hostname")
 
 
-def _tamper_store(snapshot: Path) -> None:
-    snapshot.parents[4].chmod(0o777)
+def _damage_writable(obj: Path) -> None:
+    obj.chmod(0o666)
 
 
 @pytest.mark.parametrize(
-    "tamper",
-    [
-        _tamper_symlink,
-        _tamper_content,
-        _tamper_manifest_path,
-        _tamper_writable,
-        _tamper_series,
-        _tamper_store,
-    ],
+    "damage", [_damage_missing, _damage_changed, _damage_symlink, _damage_writable]
 )
-def test_load_refuses_a_snapshot_it_cannot_trust(
-    kc: ModuleType, store: Path, tmp_path: Path, tamper
+def test_load_leaves_out_a_unit_it_cannot_copy_whole(
+    kc: ModuleType, store: Path, tmp_path: Path, damage
 ):
     run_dir = tmp_path / "run"
     _load(kc, store, run_dir)
-    _fill(kc, run_dir)
-    assert _store(kc, store, run_dir, "1-job")
-    tamper(_snapshot_dir(store, "1-job"))
+    dirs = _fill(kc, run_dir)
+    (dirs["TRITON_CACHE_DIR"] / "abc" / "kernel.json").write_bytes(b"json")
+    assert _publish(kc, store, run_dir, "1-job")
+    damage(_object(store, b"json"))
     dest = tmp_path / "dest"
-    assert _load(kc, store, dest) == "cold"
+    state, summary = _load(kc, store, dest)
+    assert (state, summary["units"], summary["failed_units"]) == ("warm:1-job", FILLED_UNITS - 1, 1)
+    # The files of the unit that were copied are removed with it.
+    assert not [p for p in _files(dest) if p.startswith("triton/")]
+    assert "trtllm_cute_dsl/ab/key.mlir" in _files(dest)
+
+
+def _rewrite(record: Path, data: dict) -> None:
+    record.chmod(0o644)
+    record.write_text(json.dumps(data))
+    record.chmod(0o444)
+
+
+def _tamper_other_unit(record: Path) -> None:
+    data = json.loads(record.read_text())
+    data["units"]["abc/"] = {"def/kernel.cubin": data["units"]["abc/"]["abc/kernel.cubin"]}
+    _rewrite(record, data)
+
+
+def _tamper_escape(record: Path) -> None:
+    data = json.loads(record.read_text())
+    data["units"]["abc/"] = {"../escape": data["units"]["abc/"]["abc/kernel.cubin"]}
+    _rewrite(record, data)
+
+
+def _tamper_name(record: Path) -> None:
+    data = json.loads(record.read_text())
+    data["name"] = "../1-job"
+    _rewrite(record, data)
+
+
+def _tamper_writable(record: Path) -> None:
+    record.chmod(0o666)
+
+
+@pytest.mark.parametrize(
+    "tamper", [_tamper_other_unit, _tamper_escape, _tamper_name, _tamper_writable]
+)
+def test_load_skips_a_record_it_cannot_trust(kc: ModuleType, store: Path, tmp_path: Path, tamper):
+    _first_run(kc, store, tmp_path)
+    tamper(_triton_record(store, "1-job"))
+    dest = tmp_path / "dest"
+    state, summary = _load(kc, store, dest)
+    assert (state, summary["units"]) == ("warm:1-job", FILLED_UNITS - 1)
+    assert not [p for p in _files(dest) if p.startswith("triton/")]
+
+
+@pytest.mark.parametrize("part", ["store", "type"])
+def test_load_refuses_a_store_that_others_can_write(
+    kc: ModuleType, store: Path, tmp_path: Path, part: str
+):
+    _first_run(kc, store, tmp_path)
+    (store if part == "store" else _triton_record(store, "1-job").parents[1]).chmod(0o777)
+    dest = tmp_path / "dest"
+    assert _load(kc, store, dest)[0] == "cold"
     assert _files(dest) == {kc.MARKER}
     assert not list(tmp_path.glob("dest.partial-*"))
 
@@ -286,22 +486,19 @@ def test_load_refuses_a_snapshot_it_cannot_trust(
 def test_load_that_cannot_finish_starts_cold(
     kc: ModuleType, store: Path, tmp_path: Path, timeout: float, reserve_bytes: int
 ):
-    run_dir = tmp_path / "run"
-    _load(kc, store, run_dir)
-    _fill(kc, run_dir)
-    assert _store(kc, store, run_dir, "1-job")
+    _first_run(kc, store, tmp_path)
     dest = tmp_path / "dest"
-    state, _ = kc.load_snapshot(store, SCOPE, 0, dest, timeout, reserve_bytes)
-    assert state == "cold"
+    assert _load(kc, store, dest, timeout, reserve_bytes)[0] == "cold"
     assert _files(dest) == {kc.MARKER}
     assert not list(tmp_path.glob("dest.partial-*"))
 
 
 def test_load_leaves_a_foreign_directory_alone(kc: ModuleType, store: Path, tmp_path: Path):
+    _first_run(kc, store, tmp_path)
     dest = tmp_path / "dest"
     dest.mkdir()
     (dest / "data").write_text("not a cache")
-    assert _load(kc, store, dest) == "cold"
+    assert _load(kc, store, dest)[0] == "cold"
     assert _files(dest) == {"data"}
 
 
@@ -342,11 +539,11 @@ def test_warm_load_settles_the_sources_of_ninja_builds(
     assert _record_hash(b"") == "sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
     header, module, changed = _installed_sources(tmp_path, installed)
     run_dir = tmp_path / "run"
-    assert _load(kc, store, run_dir) == "cold"
+    assert _load(kc, store, run_dir)[0] == "cold"
     assert header.stat().st_mtime == _INSTALLED_AT
     _fill(kc, run_dir)
-    assert _store(kc, store, run_dir, "1-job")
-    state, summary = kc.load_snapshot(store, SCOPE, 0, tmp_path / "dest", 60.0, reserve_bytes=0)
+    assert _publish(kc, store, run_dir, "1-job")
+    state, summary = _load(kc, store, tmp_path / "dest")
     assert (state, summary["settled_sources"], summary["changed_sources"]) == ("warm:1-job", 1, 1)
     assert header.stat().st_mtime == kc.SOURCE_MTIME
     # Python files keep the mtime that their bytecode caches record, and a changed file the one
@@ -354,9 +551,11 @@ def test_warm_load_settles_the_sources_of_ninja_builds(
     assert module.stat().st_mtime == changed.stat().st_mtime == _INSTALLED_AT
 
 
-def test_the_version_key_pins_the_sources_of_ninja_builds(kc: ModuleType):
-    sources = {name for cache in kc.CACHES for name in cache.ninja_sources}
-    assert sources and sources <= set(kc.VERSIONED_DISTRIBUTIONS)
+def test_the_type_keys_pin_the_sources_of_ninja_builds(kc: ModuleType):
+    caches = [cache for cache in kc.CACHES if cache.ninja_sources]
+    assert caches
+    for cache in caches:
+        assert set(cache.ninja_sources) <= set(cache.pool_key) & set(kc.VERSIONED_DISTRIBUTIONS)
 
 
 @pytest.mark.parametrize("settle", [True, False])
@@ -375,118 +574,34 @@ def test_ninja_keeps_a_loaded_build_of_reinstalled_sources(
         f"rule cp\n  command = cp $in $out\nbuild {build}/op.so: cp {header}\n"
     )
     subprocess.run([ninja, "-C", str(build)], check=True, capture_output=True)
-    assert _store(kc, store, run_dir, "1-job")
+    assert _publish(kc, store, run_dir, "1-job")
     # The next run's container installs the same file again, later than the build.
     reinstalled_at = (build / "op.so").stat().st_mtime + 100
     os.utime(header, (reinstalled_at, reinstalled_at))
     if not settle:
         installed.clear()
-    assert _load(kc, store, run_dir) == "warm:1-job"
+    assert _load(kc, store, run_dir)[0] == "warm:1-job"
     dry_run = subprocess.run(
         [ninja, "-C", str(build), "-n"], check=True, capture_output=True, text=True
     )
     assert ("no work to do" in dry_run.stdout) == settle
 
 
-def test_store_links_unchanged_files_and_keeps_the_first_of_a_name(
-    kc: ModuleType, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    run_dir = tmp_path / "run"
-    _load(kc, store, run_dir)
-    dirs = _fill(kc, run_dir)
-    assert _store(kc, store, run_dir, "1-job")
-    first_complete = (_snapshot_dir(store, "1-job") / "COMPLETE.json").read_bytes()
-    assert not _store(kc, store, run_dir, "1-job")
-    # Another job listed the snapshots before the first one renamed its own into place.
-    messages = []
-    with monkeypatch.context() as patch:
-        patch.setattr(kc, "list_snapshots", lambda key_dir, key: [])
-        patch.setattr(kc, "log", messages.append)
-        assert not _store(kc, store, run_dir, "1-job")
-    assert any("another job stored" in message for message in messages), messages
-    assert [p.name for p in _snapshot_dir(store, "1-job").parent.iterdir()] == ["1-job"]
-    assert (_snapshot_dir(store, "1-job") / "COMPLETE.json").read_bytes() == first_complete
-    # The ranks' identical builds are stored once.
-    tree = _snapshot_dir(store, "1-job") / "tree" / "flashinfer"
-    ranks = [(tree / rank / OP / "op.so").stat().st_ino for rank in ("rank-0", "rank-1")]
-    assert ranks[0] == ranks[1]
-    first = json.loads(first_complete)
-    assert first["new_bytes"] == first["total_bytes"] - len(b"so")
-    (dirs["TRITON_CACHE_DIR"] / "new").mkdir()
-    (dirs["TRITON_CACHE_DIR"] / "new" / "kernel.cubin").write_bytes(b"new")
-    assert _store(kc, store, run_dir, "2-job", restored="1-job")
-    first_tree, second_tree = (
-        _snapshot_dir(store, name) / "tree" / "triton" for name in ("1-job", "2-job")
-    )
-    assert (first_tree / "abc" / "kernel.cubin").stat().st_ino == (
-        second_tree / "abc" / "kernel.cubin"
-    ).stat().st_ino
-    manifest = json.loads((_snapshot_dir(store, "2-job") / "COMPLETE.json").read_text())
-    assert (manifest["restored_from"], manifest["generation"], manifest["new_bytes"]) == (
-        "1-job",
-        1,
-        len(b"new"),
-    )
-
-
-def test_store_over_the_size_limit_quarantines_the_series_of_its_node(
-    kc: ModuleType, store: Path, tmp_path: Path
-):
-    run_dir = tmp_path / "run"
-    _load(kc, store, run_dir)
-    _fill(kc, run_dir)
-    for node in (0, 1):
-        assert _store(kc, store, run_dir, "1-job", node=node)
-    assert not _store(kc, store, run_dir, "2-job", max_bytes=4)
-    assert not _snapshot_dir(store, "2-job").exists()
-    assert _load(kc, store, tmp_path / "dest-node0") == "cold"
-    assert _load(kc, store, tmp_path / "dest-node1", node=1) == "warm:1-job"
-
-
-def test_store_keeps_the_newest_snapshots_of_its_node_index(
-    kc: ModuleType, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    run_dir = tmp_path / "run"
-    _load(kc, store, run_dir)
-    _fill(kc, run_dir)
-    assert _store(kc, store, run_dir, "1-job", node=1)
-    for build in range(1, 5):
-        assert _store(kc, store, run_dir, f"{build}-job", keep=2)
-    key_dir = _snapshot_dir(store, "any").parent
-    assert sorted(p.name for p in key_dir.iterdir()) == ["3-job", "4-job"]
-    # After a dependency upgrade, the snapshots of the old versions count too.
-    monkeypatch.setattr(kc, "version_key", lambda: "sm103-cuda13.1-upgraded")
-    assert _store(kc, store, run_dir, "5-job", keep=2)
-    assert sorted(p.name for p in key_dir.iterdir()) == ["4-job"]
-    assert _store(kc, store, run_dir, "6-job", keep=2)
-    assert not any(key_dir.iterdir())
-    upgraded = _snapshot_dir(store, "any", key="sm103-cuda13.1-upgraded").parent
-    assert sorted(p.name for p in upgraded.iterdir()) == ["5-job", "6-job"]
-    # Another node index keeps its own.
-    assert [p.name for p in _snapshot_dir(store, "any", node=1).parent.iterdir()] == ["1-job"]
-
-
-def test_store_refuses_a_store_others_can_write(kc: ModuleType, store: Path, tmp_path: Path):
-    run_dir = tmp_path / "run"
-    _load(kc, store, run_dir)
-    store.chmod(0o777)
-    with pytest.raises(kc.SnapshotError):
-        _store(kc, store, run_dir, "1-job")
-    args = ["--store", str(store), "--scope", SCOPE, "--dir", str(run_dir), "--name", "1-job"]
-    assert kc.main(["store", *args]) == 1
-
-
-def test_version_key_names_the_libraries(monkeypatch: pytest.MonkeyPatch):
+def test_node_versions_name_the_gpu_and_the_libraries(monkeypatch: pytest.MonkeyPatch):
     module = _module()
-    monkeypatch.setattr(module, "_gpu_architecture", lambda: "sm103")
+    monkeypatch.setattr(module, "_query_gpu", lambda *fields: ["10.3", "580.1"])
     monkeypatch.setattr(module, "_cuda_version", lambda: "13.1.0")
     monkeypatch.setattr(module, "_distribution_versions", lambda: {"torch": "2.10"})
-    key = module.version_key()
-    assert key.startswith("sm103-cuda13.1.0-")
-    monkeypatch.setattr(module, "_distribution_versions", lambda: {"torch": "2.11"})
-    assert module.version_key() not in (None, key)
-    monkeypatch.setattr(module, "_gpu_architecture", lambda: None)
-    assert module.version_key() is None
+    assert module.node_versions() == {
+        "architecture": "sm103",
+        "driver": "580.1",
+        "cuda": "13.1.0",
+        "abi": sysconfig.get_config_var("SOABI"),
+        "torch": "2.10",
+    }
+    for gpu in (None, ["10.3", "[N/A]"], ["unknown", "580.1"]):
+        monkeypatch.setattr(module, "_query_gpu", lambda *fields, gpu=gpu: gpu)
+        assert module.node_versions() is None
 
 
 def test_configure_points_the_caches_that_are_not_set_into_the_directory(
@@ -599,3 +714,28 @@ def test_every_cache_of_trtllm_cache_dir_is_kept_or_left_out_on_purpose(kc: Modu
     kept = {cache.env for cache in kc.CACHES}
     assert not kept & set(kc.NOT_KEPT)
     assert set(_assigned_names(BOOTSTRAP, "_UNIFIED_CACHE_ENV_VARS")) <= kept | set(kc.NOT_KEPT)
+
+
+def test_usage_tells_the_loaded_files_that_processes_read_from_new_ones(
+    kc: ModuleType, store: Path, tmp_path: Path
+):
+    _first_run(kc, store, tmp_path)
+    run_dir = tmp_path / "run"
+    _load(kc, store, run_dir)
+    triton = _dirs(kc, run_dir)["TRITON_CACHE_DIR"]
+    _read_later(triton / "abc" / "kernel.cubin")
+    (triton / "def").mkdir()
+    (triton / "def" / "kernel.cubin").write_bytes(b"new")
+    summary_path = tmp_path / "usage.json"
+    assert kc.main(["usage", "--dir", str(run_dir), "--summary", str(summary_path)]) == 0
+    report = json.loads(summary_path.read_text())
+    assert report["atime"] in (True, False)
+    rows = report["caches"]
+    assert {k: rows["triton"][k] for k in ("loaded_units", "used_units", "new_units")} == {
+        "loaded_units": 1,
+        "used_units": 1,
+        "new_units": 1,
+    }
+    assert (rows["triton"]["used_bytes"], rows["triton"]["new_bytes"]) == (5, 3)
+    cute = rows["trtllm_cute_dsl"]
+    assert (cute["loaded_files"], cute["used_files"], cute["new_files"]) == (1, 0, 0)

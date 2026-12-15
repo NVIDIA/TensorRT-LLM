@@ -1760,9 +1760,9 @@ def warmup_time_fields(
     return fields
 
 
-#: Directory where each node of a CI job records whether it loaded a snapshot of
-#: the stage's JIT kernel caches (jenkins/scripts/slurm_kernel_cache.sh), and the
-#: job's number of nodes. Unset when the stage keeps no kernel caches.
+#: Directory where each node of a CI job records whether it loaded JIT kernels
+#: from the store (jenkins/scripts/slurm_kernel_cache.sh), and the job's number
+#: of nodes. Unset when the stage shares no kernels.
 KERNEL_CACHE_STATE_DIR_ENV = "TRTLLM_CI_KERNEL_CACHE_STATE_DIR"
 KERNEL_CACHE_NODES_ENV = "TRTLLM_CI_KERNEL_CACHE_NODES"
 
@@ -1770,10 +1770,11 @@ KERNEL_CACHE_NODES_ENV = "TRTLLM_CI_KERNEL_CACHE_NODES"
 def kernel_cache_fields() -> Dict[str, object]:
     """Return the OpenSearch fields that tell which kernel caches the job started with.
 
-    s_kernel_cache is cold when no node loaded a snapshot of the stage's kernel
-    caches, warm when every node did and mixed otherwise. l_kernel_cache_build is
-    the post-merge build that stored the snapshot of the first node that loaded
-    one, or -1. A job whose stage keeps no kernel caches gets no fields.
+    s_kernel_cache is cold when no node loaded kernels from the store, warm when
+    every node did and mixed otherwise. l_kernel_cache_build is the newest
+    post-merge build that had added kernels to the store when the first node
+    that loaded some did, or -1. A job whose stage shares no kernels gets no
+    fields.
     """
     state_dir = os.environ.get(KERNEL_CACHE_STATE_DIR_ENV)
     if not state_dir:

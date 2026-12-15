@@ -357,15 +357,15 @@ COMMON_SSH_OPTIONS = Utils.DEFAULT_CUSTOM_SSH_OPTIONS
 // Per-stage CBTS coverage exclusions applied on top of the upstream eligibility decision.
 CBTS_EXCLUDE_STAGES = [] as Set
 
-// Stages whose JIT kernel caches carry over between runs (tensorrt_llm/kernel_cache.py), when the
-// Jenkins environment variable TRTLLM_CI_KERNEL_CACHE_HOST_DIR names the snapshot store: a
-// directory that exists on every node of the stages' pool and that only the CI user can write to.
+// Stages that share their JIT kernels between runs (tensorrt_llm/kernel_cache.py), when the
+// Jenkins environment variable TRTLLM_CI_KERNEL_CACHE_HOST_DIR names the store: a directory that
+// exists on every node of the stages' pool and that only the CI user can write to.
 KERNEL_CACHE_STAGES = [
     "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-Post-Merge-1_of_4",
     "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-KimiK31-Post-Merge-1_of_4",
     "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-KimiK31-Post-Merge-2_of_4",
 ] as Set
-// Where the snapshot store is mounted in the test container.
+// Where the store is mounted in the test container.
 KERNEL_CACHE_STORE_MOUNT = "/trtllm_ci_kernel_cache_store"
 
 def isInfraDryRun() {
@@ -2087,10 +2087,10 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
     return mounts
 }
 
-// Returns the container mount and the launch-script exports that keep the stage's JIT kernel
-// caches between runs (jenkins/scripts/slurm_kernel_cache.sh), or null when it keeps none. Only a
+// Returns the container mount and the launch-script exports that share the stage's JIT kernels
+// between runs (jenkins/scripts/slurm_kernel_cache.sh), or null when it shares none. Only a
 // post-merge pipeline, which L0_MergeRequest.groovy marks with POST_MERGE_BUILD_NUMBER, mounts the
-// store writable and stores snapshots: a pull request can select post-merge stages, but its code
+// store writable and adds kernels to it: a pull request can select post-merge stages, but its code
 // must not reach later runs.
 def getKernelCacheLaunch(String stageName)
 {
