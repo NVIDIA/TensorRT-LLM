@@ -831,12 +831,12 @@ class PrometheusExposure:
              "lookups and warmup. Batched work is not per-request latency."),
             buckets=_PROCESSING_TIME_BUCKETS,
             labelnames=self.labels.keys())
-        # Rank 0's encoder cache, by the multimodalEncoderStats.cache field
-        # that feeds each metric.
-        encoder_cache_name = self.metric_prefix + "multimodal_encoder_cache_"
+        # Rank 0's multimodal encoder cache, by the
+        # multimodalEncoderStats.cache field that feeds each metric.
+        encoder_cache_prefix = self.metric_prefix + "multimodal_encoder_cache_"
         self._multimodal_encoder_cache_counters = {
             field:
-            Counter(name=encoder_cache_name + name,
+            Counter(name=encoder_cache_prefix + name,
                     documentation=description,
                     labelnames=self.labels.keys())
             for field, name, description in (
@@ -853,7 +853,7 @@ class PrometheusExposure:
         }
         self._multimodal_encoder_cache_gauges = {
             field:
-            Gauge(name=encoder_cache_name + name,
+            Gauge(name=encoder_cache_prefix + name,
                   documentation=description,
                   labelnames=self.labels.keys())
             for field, name, description in (
@@ -867,7 +867,7 @@ class PrometheusExposure:
                  "Capacity of the rank-0 multimodal encoder cache in bytes."),
             )
         }
-        self._prev_multimodal_encoder_cache: dict[str, int] = {}
+        self._prev_multimodal_encoder_cache_totals: dict[str, int] = {}
 
         # HTTP error counter
         self.labelname_http_code = "http_code"
@@ -1587,7 +1587,7 @@ class PrometheusExposure:
             for field in self._multimodal_encoder_cache_counters
             if isinstance(value := cache.get(field), int) and value >= 0
         }
-        previous = self._prev_multimodal_encoder_cache
+        previous = self._prev_multimodal_encoder_cache_totals
         if any(value < previous.get(field, 0)
                for field, value in totals.items()):
             previous.clear()

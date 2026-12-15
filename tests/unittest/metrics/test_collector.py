@@ -142,8 +142,10 @@ class TestIterationStatsTopLevel:
             "trtllm_multimodal_encoder_gpu_time_seconds_sum", labels
         ) == pytest.approx(0.006)
 
-    def test_encoder_cache_counters_advance_by_the_change_between_snapshots(self, collector):
-        def samples(*names):
+    def test_encoder_cache_counters_advance_by_the_change_between_snapshots(
+        self, collector: MetricsCollector
+    ) -> None:
+        def samples(*names: str) -> list[float | None]:
             return [
                 REGISTRY.get_sample_value(
                     f"trtllm_multimodal_encoder_cache_{name}", collector.labels
@@ -151,7 +153,9 @@ class TestIterationStatsTopLevel:
                 for name in names
             ]
 
-        def log(hits, misses, evictions, current_bytes, item_count):
+        def log(
+            hits: int, misses: int, evictions: int, current_bytes: int, item_count: int
+        ) -> None:
             cache = {
                 "hits": hits,
                 "misses": misses,

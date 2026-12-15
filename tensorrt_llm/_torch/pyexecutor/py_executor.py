@@ -378,6 +378,31 @@ def _stats_buffer_is_unbounded(max_stats_len: int) -> bool:
     return max_stats_len == _UNBOUNDED_STATS_MAX_LEN
 
 
+def _row_with_mm_encoder_stats(row: str, mm_encoder_stats: dict) -> str:
+    """Add ``multimodalEncoderStats`` to a serialized ``/metrics`` row.
+
+    Rank 0's attention-DP fanout row is ``json.dumps`` of a non-empty dict
+    without this key (ADPIterStatsBuffer._rank_rows), so the field is appended
+    to its text, as IterationStatsRecord.to_json does. The row can carry
+    every request's stats, and the other attention-DP ranks wait while rank 0
+    exports it, so it is not parsed again. A row of any other form is.
+
+    Args:
+        row: One serialized JSON object.
+        mm_encoder_stats: The value of the field.
+
+    Returns:
+        The row with the field added, or replaced if the row already had it.
+    """
+    key = '"multimodalEncoderStats"'
+    body = row[:-1].rstrip()
+    if row.endswith("}") and not body.endswith("{") and key not in row:
+        return f"{body}, {key}: {json.dumps(mm_encoder_stats)}}}"
+    parsed = json.loads(row)
+    parsed["multimodalEncoderStats"] = mm_encoder_stats
+    return json.dumps(parsed)
+
+
 # Environment variable to enable PyTorch profiler tracing.
 # Set to a path to save detailed tracing of PyTorch operations.
 PROFILE_TRACE_ENV_VAR_NAME = "TLLM_TORCH_PROFILE_TRACE"
@@ -2318,7 +2343,10 @@ class PyExecutor:
             raise
 
     def _setup_encoder_perf_metrics(self) -> None:
-        """Install optional encoder timing on the module that owns encoder methods."""
+        """Install optional encoder timing on the module that owns encoder methods.
+
+        Rank 0 also picks the multimodal encoder cache it reports.
+        """
         # torch.compile delegates encoder methods with self bound to _orig_mod.
         model = getattr(self.model_engine.model, "_orig_mod",
                         self.model_engine.model)
@@ -5586,7 +5614,7 @@ class PyExecutor:
 
     def _take_mm_encoder_stats(self) -> Optional[dict]:
         """Completed rank-0 encoder calls, including side-stream prefetch,
-        and rank 0's encoder reuse cache.
+        and rank 0's multimodal encoder cache.
 
         The calls can finish after the iteration that launched them, so each
         call is taken once, for the next exported row. The cache counts are
@@ -5594,7 +5622,7 @@ class PyExecutor:
         catches up on the next one.
         """
         encoder_gpu_times_ms = self.perf_manager.take_encoder_gpu_times_ms()
-        cache = getattr(self, "_mm_encoder_reuse_cache", None)
+        cache = self._mm_encoder_reuse_cache
         if cache is None:
             return {
                 "gpuTimesMS": encoder_gpu_times_ms
@@ -5623,16 +5651,18 @@ class PyExecutor:
             rows: The rows to append.
             take_encoder_stats: Whether the rows are rank 0's attention-DP
                 fanout in rank order, led by rank 0's own row. Rank 0's
-                encoder calls go on that row only, not on every rank's row.
-                Idle heartbeats and queue snapshots can be replaced or
-                dropped, so they leave the calls for the next such fanout.
+                encoder calls and cache totals go on that row only, not on
+                every rank's row. Idle heartbeats and queue snapshots can be
+                replaced or dropped, so they leave the calls for the next
+                such fanout.
         """
         if take_encoder_stats:
             mm_encoder_stats = self._take_mm_encoder_stats()
             if mm_encoder_stats is not None:
-                rank0_row = json.loads(rows[0])
-                rank0_row["multimodalEncoderStats"] = mm_encoder_stats
-                rows = [json.dumps(rank0_row), *rows[1:]]
+                rows = [
+                    _row_with_mm_encoder_stats(rows[0], mm_encoder_stats),
+                    *rows[1:]
+                ]
         # See _append_queue_snapshot.
         self._queue_snapshot_counters = None
         with self.stats_lock:
