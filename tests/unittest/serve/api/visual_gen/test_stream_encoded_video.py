@@ -618,23 +618,22 @@ def test_a_format_other_than_mp4_is_refused_and_removed(tmp_path) -> None:
     assert not directory.exists()
 
 
-@pytest.mark.parametrize(
+_HANDLERS = pytest.mark.parametrize(
     "handler",
     [
         routes._VideoRoutesMixin.openai_video_generation_sync,
         routes._VideoRoutesMixin.openai_video_generation_async,
     ],
+    ids=["sync", "async"],
 )
-@pytest.mark.parametrize(
-    ("request_format", "expects_mp4"), [("auto", True), ("safetensors", False)]
-)
-def test_video_handler_sets_mp4_flag_before_submission(
-    handler, request_format, expects_mp4, monkeypatch
-):
+
+
+def _run_handler(handler, request_format: str, monkeypatch, *, accepts_before: bool = False):
+    """Run ``handler`` up to the submission, which a stub refuses; returns the stub and server."""
     monkeypatch.setattr(encoding, "_check_ffmpeg_available", lambda: True)
     params = VisualGenParams()
-    # Ensure the handler writes the flag for either format.
-    params._accepts_encoded_mp4 = not expects_mp4
+    # The handler must write the flag whatever it held.
+    params._accepts_encoded_mp4 = accepts_before
     request = SimpleNamespace(format=request_format, prompt="test", response_format="file")
     generate = Mock(side_effect=ValueError("stop after submission"))
     server = SimpleNamespace(
@@ -652,6 +651,61 @@ def test_video_handler_sets_mp4_flag_before_submission(
     )
     raw_request = SimpleNamespace(state=SimpleNamespace(server_arrival_time=0))
     asyncio.run(handler(server, raw_request))
+    return generate, server
 
-    generate.assert_called_once_with(request.prompt, params)
+
+@_HANDLERS
+@pytest.mark.parametrize(
+    ("request_format", "expects_mp4"), [("auto", True), ("safetensors", False)]
+)
+def test_video_handler_sets_mp4_flag_before_submission(
+    handler, request_format, expects_mp4, monkeypatch
+):
+    generate, _ = _run_handler(handler, request_format, monkeypatch, accepts_before=not expects_mp4)
+
+    generate.assert_called_once()
     assert generate.call_args.args[1]._accepts_encoded_mp4 is expects_mp4
+
+
+@_HANDLERS
+@pytest.mark.parametrize(
+    ("exported", "client_selected", "expects_mp4"),
+    [
+        (None, False, True),
+        ("chunked", False, True),
+        ("serial", False, False),
+        (" Serial ", False, False),
+        ("serial", True, True),
+        ("parallel", False, False),
+    ],
+    ids=["unset", "chunked", "serial", "padded-serial", "client-selected-serial", "invalid"],
+)
+def test_an_exported_serial_feed_keeps_every_mp4_on_the_server(
+    handler, exported, client_selected, expects_mp4, monkeypatch
+):
+    """An operator's ``serial`` hands the MP4 back to the server's serial saver.
+
+    The ``serial`` that the client selects for a process hosting a worker thread leaves it with
+    the worker. An invalid value is submitted for the server's encoder, which reports it when it
+    saves, as for models that return frames.
+    """
+    if exported is None:
+        monkeypatch.delenv(encoding._PIPE_MODE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(encoding._PIPE_MODE_ENV, exported)
+    monkeypatch.setattr(encoding, "_client_selected_serial", client_selected)
+
+    generate, _ = _run_handler(handler, "mp4", monkeypatch, accepts_before=not expects_mp4)
+
+    generate.assert_called_once()
+    assert generate.call_args.args[1]._accepts_encoded_mp4 is expects_mp4
+
+
+@_HANDLERS
+def test_an_invalid_feed_does_not_touch_a_tensor_request(handler, monkeypatch):
+    monkeypatch.setenv(encoding._PIPE_MODE_ENV, "parallel")
+
+    generate, _ = _run_handler(handler, "safetensors", monkeypatch, accepts_before=True)
+
+    generate.assert_called_once()
+    assert generate.call_args.args[1]._accepts_encoded_mp4 is False

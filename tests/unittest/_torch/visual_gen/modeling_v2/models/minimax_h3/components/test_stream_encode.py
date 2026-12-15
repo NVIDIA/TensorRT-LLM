@@ -34,11 +34,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tiled_vae import (
     TiledAutoencoderKLMiniMaxH3,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.pipeline import (
-    _H3_STREAM_ENCODE_ENV,
-    H3PipelineBase,
-    _stream_encode_enabled,
-)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.pipeline import H3PipelineBase
 from tensorrt_llm._torch.visual_gen.stream_encode import StreamingMp4Encoder
 from tensorrt_llm.visual_gen.params import VisualGenParams
 
@@ -164,16 +160,12 @@ def test_streamed_encoder_reports_a_failed_encode(when: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("switch", "consumer_takes_mp4", "expected"),
-    [(None, False, False), (None, True, True), ("0", True, False)],
+    ("encoding_rank", "consumer_takes_mp4", "expected"),
+    [(True, False, False), (True, True, True), (False, True, False)],
 )
 def test_streams_only_for_a_consumer_that_takes_the_mp4(
-    monkeypatch, switch: str | None, consumer_takes_mp4: bool, expected: bool
+    encoding_rank: bool, consumer_takes_mp4: bool, expected: bool
 ) -> None:
-    if switch is None:
-        monkeypatch.delenv(_H3_STREAM_ENCODE_ENV, raising=False)
-    else:
-        monkeypatch.setenv(_H3_STREAM_ENCODE_ENV, switch)
     params = VisualGenParams(seed=1, height=64, width=64, num_frames=9, num_inference_steps=2)
     params._accepts_encoded_mp4 = consumer_takes_mp4
     # The request crosses processes as a copy: the consumer's answer must survive it.
@@ -182,47 +174,13 @@ def test_streams_only_for_a_consumer_that_takes_the_mp4(
     pipeline = SimpleNamespace(
         forward=lambda **kwargs: calls.append(kwargs),
         _request_conditions=lambda req: {},
-        _stream_encode=_stream_encode_enabled(0),
+        _stream_encode=encoding_rank,
     )
     request = SimpleNamespace(prompt=["a"], params=params)
 
     H3PipelineBase.infer(pipeline, request)
 
     assert calls[0]["stream_encode"] is expected
-
-
-@pytest.mark.parametrize(
-    ("switch", "expected"),
-    [
-        ("", True),
-        ("1", True),
-        ("ON", True),
-        ("0", False),
-        (" 0 ", False),
-        ("false", False),
-        ("off", False),
-    ],
-)
-def test_stream_encode_switch_reads_on_and_off_words(
-    monkeypatch, switch: str, expected: bool
-) -> None:
-    monkeypatch.setenv(_H3_STREAM_ENCODE_ENV, switch)
-
-    assert _stream_encode_enabled(0) is expected
-
-
-def test_invalid_stream_encode_switch_names_the_setting(monkeypatch) -> None:
-    monkeypatch.setenv(_H3_STREAM_ENCODE_ENV, "flase")
-
-    with pytest.raises(ValueError, match=_H3_STREAM_ENCODE_ENV):
-        _stream_encode_enabled(0)
-
-
-def test_only_the_encoding_rank_reads_the_stream_encode_switch(monkeypatch) -> None:
-    # A value on another rank cannot change the outcome, since only rank 0 builds the encoder.
-    monkeypatch.setenv(_H3_STREAM_ENCODE_ENV, "flase")
-
-    assert _stream_encode_enabled(1) is False
 
 
 @pytest.mark.parametrize(("rank", "ffmpeg_available"), [(0, False), (1, True)])

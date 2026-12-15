@@ -102,6 +102,37 @@ _PIPE_GROUP_BYTES = 16 * 1024 * 1024
 _PIPE_CAPACITY_BYTES = 1024 * 1024
 
 
+# Whether this process's ``serial`` came from :func:`select_serial_feed_unless_exported`.
+_client_selected_serial = False
+
+
+def select_serial_feed_unless_exported() -> None:
+    """Select the ``serial`` feed for this process unless the operator exported a pipe mode.
+
+    The VisualGen client calls it in a process that also hosts a rank's worker thread. The value
+    it sets governs this frontend's feed only and does not take MP4 encoding away from the worker.
+    """
+    global _client_selected_serial
+    if _PIPE_MODE_ENV not in os.environ:
+        os.environ[_PIPE_MODE_ENV] = "serial"
+        _client_selected_serial = True
+
+
+def server_encodes_every_mp4() -> bool:
+    """Whether the operator's ``TRTLLM_VIDEO_ENCODING_PIPE`` keeps every MP4 on this server.
+
+    True for an exported ``serial``: the server encodes each MP4 itself, on the serial feed,
+    as it does for models that return frames. True also for a value that is not a pipe mode,
+    which the server's encoder then reports when it saves. A ``serial`` from
+    :func:`select_serial_feed_unless_exported` answers False.
+    """
+    try:
+        mode = _pipe_mode()
+    except ValueError:
+        return True
+    return mode == "serial" and not _client_selected_serial
+
+
 def _pipe_mode() -> str:
     """How the frames reach ffmpeg; ``TRTLLM_VIDEO_ENCODING_PIPE`` overrides the chunked default.
 
@@ -112,9 +143,9 @@ def _pipe_mode() -> str:
     the CPU is laid out while ffmpeg starts. Both modes give ffmpeg the same command, the same
     bytes on stdin and the same audio file, so the encoded file is the same.
 
-    This setting governs the frontend's encode only. MiniMax-H3 can encode an eligible served MP4
-    on its decoding rank during the VAE decode instead, which this setting does not affect;
-    ``TRTLLM_H3_STREAM_ENCODE=0`` hands every MP4 back to the frontend and to this setting.
+    MiniMax-H3 can encode an eligible served MP4 on its decoding rank during the VAE decode
+    instead. A ``serial`` that the operator exports keeps every MP4 on this frontend path (see
+    :func:`server_encodes_every_mp4`); the ``serial`` the client selects for itself does not.
 
     Chunked mode feeds a dense, non-empty uint8 ``[T, H, W, 3]`` clip; any other clip takes
     the serial path. The VisualGen client selects ``serial`` in a process that also hosts a

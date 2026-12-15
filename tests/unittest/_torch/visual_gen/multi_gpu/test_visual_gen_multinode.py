@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tensorrt_llm._torch.visual_gen.executor import run_diffusion_worker
+from tensorrt_llm.media import encoding
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 from tensorrt_llm.visual_gen.visual_gen import DiffusionRemoteClient, _detect_external_launch
 
@@ -280,6 +281,8 @@ class TestExternalLaunchVideoPipe:
         monkeypatch.setenv(pipe_env, "chunked")
         if not exported:
             monkeypatch.delenv(pipe_env)
+        # The client marks a value it selected; teardown restores the mark.
+        monkeypatch.setattr(encoding, "_client_selected_serial", False)
 
         args = VisualGenArgs(
             model="/tmp/model",
@@ -308,5 +311,7 @@ class TestExternalLaunchVideoPipe:
             client = DiffusionRemoteClient(args=args)
         try:
             assert os.environ[pipe_env] == ("chunked" if exported else "serial")
+            # Its own serial feed does not hand MP4 encoding back from the worker.
+            assert not encoding.server_encodes_every_mp4()
         finally:
             client._close_memory_report_gatherer()

@@ -36,7 +36,6 @@ from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, R
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._torch.visual_gen.stream_encode import StreamingMp4Encoder
 from tensorrt_llm._torch.visual_gen.utils import synchronize_media_prepare_status
-from tensorrt_llm._utils import env_switch
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
@@ -78,18 +77,6 @@ from .packing import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.sleep import PipelineSleepManager, SleepRestoreMode
-
-
-_H3_STREAM_ENCODE_ENV = "TRTLLM_H3_STREAM_ENCODE"
-
-
-def _stream_encode_enabled(rank: int) -> bool:
-    """Whether this rank encodes an MP4 request during the VAE decode: rank 0, unless the switch is off.
-
-    Only rank 0 builds the encoder, so only rank 0 reads the switch. It raises ValueError naming
-    the variable for a value that is neither on nor off.
-    """
-    return rank == 0 and env_switch(_H3_STREAM_ENCODE_ENV) is not False
 
 
 def _component_skipped(
@@ -208,8 +195,8 @@ class H3PipelineBase(BasePipeline):
         self._sleep_manager: Optional["PipelineSleepManager"] = None
         self._sleep_loading: bool = False
         self.attention_runtime = H3AttentionRuntime()
-        # Read once at load, so an invalid value fails the load rather than a request.
-        self._stream_encode = _stream_encode_enabled(self.rank)
+        # Rank 0 encodes an MP4 that the server accepts from the worker (``_accepts_encoded_mp4``).
+        self._stream_encode = self.rank == 0
         super().__init__(pipeline_config)
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:

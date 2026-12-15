@@ -524,6 +524,41 @@ def test_pipe_mode_rejects_unknown_value(monkeypatch: pytest.MonkeyPatch, value:
 
 
 @pytest.mark.parametrize(
+    ("exported", "expected"),
+    [(None, False), ("chunked", False), ("serial", True), (" SERIAL ", True), ("turbo", True)],
+    ids=["unset", "chunked", "serial", "padded-serial", "invalid"],
+)
+def test_server_encodes_every_mp4_reads_the_exported_mode(
+    monkeypatch: pytest.MonkeyPatch, exported: Optional[str], expected: bool
+) -> None:
+    """An invalid value keeps the MP4 on the server, whose encoder reports it when it saves."""
+    if exported is not None:
+        monkeypatch.setenv(encoding._PIPE_MODE_ENV, exported)
+    assert encoding.server_encodes_every_mp4() is expected
+
+
+@pytest.mark.parametrize(
+    "exported", [None, "serial", "chunked"], ids=["unset", "serial", "chunked"]
+)
+def test_the_client_serial_feed_leaves_the_mp4_with_the_worker(
+    monkeypatch: pytest.MonkeyPatch, exported: Optional[str]
+) -> None:
+    """The client's ``serial`` governs the frontend's feed only.
+
+    An exported value stays the operator's, also for the MP4 hand-off.
+    """
+    # setenv records the variable, so teardown also removes what the call writes.
+    monkeypatch.setenv(encoding._PIPE_MODE_ENV, exported or "chunked")
+    if exported is None:
+        monkeypatch.delenv(encoding._PIPE_MODE_ENV)
+
+    encoding.select_serial_feed_unless_exported()
+
+    assert encoding._pipe_mode() == (exported or "serial")
+    assert encoding.server_encodes_every_mp4() is (exported == "serial")
+
+
+@pytest.mark.parametrize(
     "device, contiguous, with_audio, frames_that_fit, groups",
     [
         pytest.param("cpu", False, False, 2.5, [2, 2, 2, 1], id="cpu-whole-frames-only"),

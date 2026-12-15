@@ -29,7 +29,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import ValidationError
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.media.encoding import resolve_video_format
+from tensorrt_llm.media.encoding import resolve_video_format, server_encodes_every_mp4
 from tensorrt_llm.media.tensor_payload import is_tensor_format
 from tensorrt_llm.serve._visual_gen_errors import render_visual_gen_validation_error
 from tensorrt_llm.serve.openai_protocol import VideoGenerationRequest, VideoJob, VideoJobList
@@ -287,6 +287,15 @@ def _generate_unless_cancelled(generator, prompt, params, cancelled: threading.E
     return generator.generate_async(prompt, params)
 
 
+def _accepts_worker_mp4(encoder_format: Optional[str]) -> bool:
+    """Whether the server takes an MP4 that the pipeline encoded, in place of the frames.
+
+    ``encoder_format`` is :func:`_preflight_encoder_format`'s answer. An MP4 request takes it,
+    unless the operator's feed setting keeps every MP4 on this server.
+    """
+    return encoder_format == "mp4" and not server_encodes_every_mp4()
+
+
 async def _submit_video(generator, prompt, params: VisualGenParams) -> _VideoResult:
     """``generator.generate_async`` on a worker thread.
 
@@ -356,7 +365,7 @@ class _VideoRoutesMixin:
                     request.format, params.extra_params, generator.extra_param_specs
                 )
                 resolved_encoder_fmt = _preflight_encoder_format(request_format)
-                params._accepts_encoded_mp4 = resolved_encoder_fmt == "mp4"
+                params._accepts_encoded_mp4 = _accepts_worker_mp4(resolved_encoder_fmt)
                 logger.info(
                     f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
                 )
@@ -616,7 +625,9 @@ class _VideoRoutesMixin:
             request_format = _resolve_tensor_only_format(
                 request.format, params.extra_params, generator.extra_param_specs
             )
-            params._accepts_encoded_mp4 = _preflight_encoder_format(request_format) == "mp4"
+            params._accepts_encoded_mp4 = _accepts_worker_mp4(
+                _preflight_encoder_format(request_format)
+            )
             logger.info(
                 f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
             )
