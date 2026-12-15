@@ -7,7 +7,8 @@ Extents that follow the engine or the step (pool pages, block-table shape and ro
 count) are `do_not_specialize` and the metadata pointers `do_not_specialize_on_alignment`;
 geometry, strides and launch tiles stay constexpr. Outputs are bitwise equal to the shared
 launchers': the bodies differ only in unsigned range compares under `tl.assume` (decode and
-store kernels) and row-major split-K partials in the 64-split bucket.
+store kernels) and row-major split-K partials in the 64-split bucket, and prefill-sized K/V
+appends store several rows a program (a move either way).
 """
 
 from __future__ import annotations
@@ -52,6 +53,10 @@ def _pdl_enabled(rows: int) -> bool:
 
 #: Warps of a K/V append program (a store is a move: the warp count cannot change the result).
 _KV_STORE_WARPS = 4
+#: Rows a program of the multi-row K/V append, and the fewest rows it takes: more than a decode
+#: step's 1024, so decode steps keep the one-row kernel.
+_KV_STORE_ROWS = 16
+_KV_STORE_ROWS_MIN = 2048
 
 
 def splitk_launch_config(rows: int, num_kv_heads: int, selected_width: int) -> tuple[int, int, int]:
@@ -172,6 +177,109 @@ def _qsa_kv_store_stable_kernel(
     )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "num_rows",
+        "num_pages",
+        "num_requests",
+        "page_table_width",
+        "block_table_stride_request",
+    ],
+    do_not_specialize_on_alignment=["request_indices", "logical_positions", "block_table"],
+)
+def _qsa_kv_store_rows_stable_kernel(
+    k,
+    v,
+    k_cache,
+    v_cache,
+    request_indices,
+    logical_positions,
+    block_table,
+    num_rows,
+    num_pages,
+    num_requests,
+    page_table_width,
+    k_stride_row: tl.constexpr,
+    k_stride_head: tl.constexpr,
+    v_stride_row: tl.constexpr,
+    v_stride_head: tl.constexpr,
+    k_cache_stride_page: tl.constexpr,
+    k_cache_stride_head: tl.constexpr,
+    k_cache_stride_token: tl.constexpr,
+    v_cache_stride_page: tl.constexpr,
+    v_cache_stride_head: tl.constexpr,
+    v_cache_stride_token: tl.constexpr,
+    block_table_stride_request,
+    HEAD_DIM: tl.constexpr,
+    TOKENS_PER_BLOCK: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """`_qsa_kv_store_stable_kernel` over `ROWS` rows of one KV head a program, for unit inner
+    strides and a power-of-two head dim."""
+    tl.assume(num_pages > 0)
+    tl.assume(num_requests > 0)
+    tl.assume(page_table_width > 0)
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    head = tl.program_id(1)
+    dims = tl.arange(0, HEAD_DIM)
+    in_range = rows < num_rows
+    request = tl.load(request_indices + rows, mask=in_range, other=-1).to(tl.int32)
+    logical = tl.load(logical_positions + rows, mask=in_range, other=-1).to(tl.int32)
+    page_column = logical // TOKENS_PER_BLOCK
+    token_in_page = logical % TOKENS_PER_BLOCK
+    valid_page_lookup = (
+        in_range
+        & (request.to(tl.uint32) < num_requests.to(tl.uint32))
+        & (logical.to(tl.uint32) < (page_table_width * TOKENS_PER_BLOCK).to(tl.uint32))
+    )
+    page32 = tl.load(
+        block_table + request * block_table_stride_request + page_column,
+        mask=valid_page_lookup,
+        other=-1,
+    )
+    valid = (valid_page_lookup & (page32.to(tl.uint32) < num_pages.to(tl.uint32)))[:, None]
+    page = page32.to(tl.int64)[:, None]
+    rows64 = rows.to(tl.int64)[:, None]
+    slot = token_in_page[:, None]
+    k_values = tl.load(
+        k + rows64 * k_stride_row + head * k_stride_head + dims[None, :], mask=valid, other=0.0
+    )
+    v_values = tl.load(
+        v + rows64 * v_stride_row + head * v_stride_head + dims[None, :], mask=valid, other=0.0
+    )
+    tl.store(
+        k_cache
+        + page * k_cache_stride_page
+        + head * k_cache_stride_head
+        + slot * k_cache_stride_token
+        + dims[None, :],
+        k_values,
+        mask=valid,
+    )
+    tl.store(
+        v_cache
+        + page * v_cache_stride_page
+        + head * v_cache_stride_head
+        + slot * v_cache_stride_token
+        + dims[None, :],
+        v_values,
+        mask=valid,
+    )
+
+
+def _kv_store_rows_layout(k, v, k_cache, v_cache, request_indices, logical_positions, block_table):
+    """Whether a checked call takes `_qsa_kv_store_rows_stable_kernel`."""
+    head_dim = k.shape[2]
+    return (
+        k.shape[0] >= _KV_STORE_ROWS_MIN
+        and head_dim & (head_dim - 1) == 0
+        and k.stride(2) == v.stride(2) == k_cache.stride(3) == v_cache.stride(3) == 1
+        and block_table.stride(1) == 1
+        and request_indices.is_contiguous()
+        and logical_positions.is_contiguous()
+    )
+
+
 def _qsa_paged_kv_store(
     *,
     k: torch.Tensor,
@@ -183,7 +291,8 @@ def _qsa_paged_kv_store(
     block_table: torch.Tensor,
     tokens_per_block: int,
 ) -> None:
-    """`triton_qsa_paged_kv_store`'s contract and checks, on `_qsa_kv_store_stable_kernel`."""
+    """`triton_qsa_paged_kv_store`'s contract and checks, on `_qsa_kv_store_stable_kernel`
+    (from `_KV_STORE_ROWS_MIN` rows `_qsa_kv_store_rows_stable_kernel`)."""
     if k.shape != v.shape or k.ndim != 3:
         raise ValueError("QSA K and V inputs must have matching [tokens, heads, dim] shapes")
     if k_cache.shape != v_cache.shape or k_cache.ndim != 4:
@@ -227,6 +336,20 @@ def _qsa_paged_kv_store(
     if k_cache.shape[0] == 0 or block_table.shape[0] == 0 or block_table.shape[1] == 0:
         raise ValueError("QSA K/V store requires non-empty cache and block-table geometry")
 
+    if _kv_store_rows_layout(
+        k, v, k_cache, v_cache, request_indices, logical_positions, block_table
+    ):
+        _qsa_kv_store_rows_stable_kernel[(triton.cdiv(rows, _KV_STORE_ROWS), num_kv_heads)](
+            k, v, k_cache, v_cache, request_indices, logical_positions, block_table,
+            rows, k_cache.shape[0], block_table.shape[0], block_table.shape[1],
+            k.stride(0), k.stride(1), v.stride(0), v.stride(1),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+            block_table.stride(0),
+            HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, ROWS=_KV_STORE_ROWS,
+            num_warps=_KV_STORE_WARPS,
+        )  # fmt: skip
+        return
     block_dim = triton.next_power_of_2(head_dim)
     _qsa_kv_store_stable_kernel[(rows, num_kv_heads)](
         k,
@@ -265,9 +388,10 @@ def _qsa_paged_kv_store(
 
 
 class QsaPagedKvStoreStable(OpWrapper):
-    """`triton_qsa_paged_kv_store` on `_qsa_kv_store_stable_kernel`: every row's K and V into
-    its request's page of the HND pool, in place. The entry `qsa_paged_kv_store` (its own
-    module) calls this and carries the cells."""
+    """`triton_qsa_paged_kv_store` on `_qsa_kv_store_stable_kernel` (from `_KV_STORE_ROWS_MIN`
+    rows `_qsa_kv_store_rows_stable_kernel`): every row's K and V into its request's page of the
+    HND pool, in place. The entry `qsa_paged_kv_store` (its own module) calls this and carries
+    the cells."""
 
     def __call__(
         self,

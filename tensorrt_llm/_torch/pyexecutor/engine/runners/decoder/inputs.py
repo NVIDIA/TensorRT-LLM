@@ -1062,10 +1062,6 @@ class DecoderInputPreparer:
             attn_metadata.num_chunked_ctx_requests = 0
             attn_metadata.kv_cache_params = kv_cache_params
             attn_metadata.kv_cache_manager = kv_cache_manager
-            if hasattr(self.model.model_config.pretrained_config, "chunk_size"):
-                attn_metadata.mamba_chunk_size = (
-                    self.model.model_config.pretrained_config.chunk_size
-                )
             with nvtx_range("steady_gen_metadata_prepare"):
                 attn_metadata.prepare()
 
@@ -1263,8 +1259,6 @@ class DecoderInputPreparer:
             use_full_generation_page_table=record.use_full_generation_page_table,
         )
         attn_metadata.kv_cache_manager = kv_cache_manager
-        if hasattr(self.model.model_config.pretrained_config, "chunk_size"):
-            attn_metadata.mamba_chunk_size = self.model.model_config.pretrained_config.chunk_size
         if steady_mtp.steady_decode_prepare:
             prepare_context_replay = getattr(attn_metadata, "prepare_context_replay", None)
             if prepare_context_replay is not None:
@@ -3312,8 +3306,6 @@ class DecoderInputPreparer:
                 host, scheduled_requests, kv_cache_manager, attn_metadata
             )
 
-        if hasattr(self.model.model_config.pretrained_config, "chunk_size"):
-            attn_metadata.mamba_chunk_size = self.model.model_config.pretrained_config.chunk_size
         # Some sparse backends (RocketKV) clamp
         # kv_cache_params.num_cached_tokens_per_seq in place during prepare(),
         # and KVCacheParams holds the list by reference. Snapshot the true
