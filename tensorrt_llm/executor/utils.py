@@ -199,6 +199,27 @@ def is_context_length_exceeded_message(message: str) -> bool:
     return bool(_CONTEXT_LENGTH_EXCEEDED_RE.search(message))
 
 
+_EVENT_LOOP_TERMINATED_PREFIX = "Event loop terminated with error: "
+
+
+def event_loop_terminated_message(error: BaseException) -> str:
+    """Message every pending request fails with when the executor's event loop dies.
+
+    It reports an engine-wide failure, not a failure of the request, and its text can
+    hold internal detail. Keep in sync with ``is_event_loop_terminated_message``.
+    """
+    return f"{_EVENT_LOOP_TERMINATED_PREFIX}{error}"
+
+
+def is_event_loop_terminated_message(message: str) -> bool:
+    """True if ``message`` is an ``event_loop_terminated_message``.
+
+    The message crosses the executor IPC boundary as a plain string
+    (``RequestError``), so only its text tells it apart from a request's error.
+    """
+    return message.startswith(_EVENT_LOOP_TERMINATED_PREFIX)
+
+
 class EngineDeadError(RuntimeError):
     """Raised by pending and new requests once the engine is known dead.
 
