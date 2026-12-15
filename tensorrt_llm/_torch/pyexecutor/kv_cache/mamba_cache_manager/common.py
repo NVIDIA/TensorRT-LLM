@@ -19,7 +19,7 @@ import math
 import os
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, List, Literal, Optional, Protocol, Tuple
 
@@ -34,6 +34,7 @@ import triton.language as tl
 
 from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, upload
+from tensorrt_llm._torch.pyexecutor.kv_cache.checkpoint import CheckpointPolicy, estimate_snapshots
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
@@ -56,6 +57,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.pyexecutor.kv_cache.regions import Region
     from tensorrt_llm._torch.recurrent_state_spec import StatePlaneSpec
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
@@ -1024,7 +1026,26 @@ def _get_local_mamba_cache_layout(
     is_draft: bool = False,
     use_separate_draft_kv_cache: bool = False,
 ) -> tuple[RecurrentStateSpec | MambaKVCacheParams, int, int]:
-    """Return the model's recurrent declaration (or legacy params) and local layer counts.
+    """Return the recurrent declaration and rank-local layer counts."""
+    source, layers, attention_count = _local_state_layers(
+        model_config,
+        mapping,
+        spec_config=spec_config,
+        is_draft=is_draft,
+        use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+    )
+    return source, len(layers), attention_count
+
+
+def _local_state_layers(
+    model_config: ModelConfig,
+    mapping: Mapping,
+    *,
+    spec_config: DecodingBaseConfig | None = None,
+    is_draft: bool = False,
+    use_separate_draft_kv_cache: bool = False,
+) -> tuple[RecurrentStateSpec | MambaKVCacheParams, dict[int, int], int]:
+    """Resolve layer positions before an estimator or manager declares its local state.
 
     Cache construction and affine sizing must follow the model's PP layout:
     partition base layers first, then place appended speculative layers on the
@@ -1062,7 +1083,11 @@ def _get_local_mamba_cache_layout(
         spec_config=spec_config,
         layer_mask=combined_layer_mask,
     )
-    local_mamba_layers = sum(mamba_layer_mask[layer_idx] for layer_idx in local_layer_indices)
+    local_mamba_layers = {
+        layer_idx: offset
+        for offset, layer_idx in enumerate(local_layer_indices)
+        if mamba_layer_mask[layer_idx]
+    }
     local_attention_layers = sum(
         full_attention_layer_mask[layer_idx] for layer_idx in local_layer_indices
     )
@@ -1081,6 +1106,9 @@ def _estimate_mamba_hybrid_cache_cost(
     include_explicit_snapshots: bool,
     cap_partial_attention_snapshots: bool,
     extra_state_bytes_per_rank: int = 0,
+    checkpoint_policies: dict[str, CheckpointPolicy] | None = None,
+    checkpoint_provider: Callable[[MambaBaseGeometry, dict[int, int]], Sequence[Region]]
+    | None = None,
     is_draft: bool = False,
     use_separate_draft_kv_cache: bool = False,
     attention_slope_override: int | None = None,
@@ -1095,13 +1123,43 @@ def _estimate_mamba_hybrid_cache_cost(
     attention layers here, and the caller charges the draft layers.
     """
     spec_config = kwargs.get("spec_config")
-    source, local_mamba_layers, local_attention_layers = _get_local_mamba_cache_layout(
-        model_config,
-        mapping,
-        spec_config=spec_config,
-        is_draft=is_draft,
-        use_separate_draft_kv_cache=use_separate_draft_kv_cache,
-    )
+    state_bytes_per_rank = 0
+    fixed_region_bytes = 0
+    regions: Sequence[Region] = ()
+    if checkpoint_provider is None:
+        source, local_mamba_layers, local_attention_layers = _get_local_mamba_cache_layout(
+            model_config,
+            mapping,
+            spec_config=spec_config,
+            is_draft=is_draft,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+        )
+        if local_mamba_layers:
+            if isinstance(source, RecurrentStateSpec):
+                bytes_per_layer = resolve_mamba_base_geometry(
+                    source, mapping
+                ).base_state_bytes_per_layer
+            else:
+                bytes_per_layer = source.get_states_bytes_per_layer(mapping)
+            state_bytes_per_rank = local_mamba_layers * bytes_per_layer
+    else:
+        source, offsets, local_attention_layers = _local_state_layers(
+            model_config,
+            mapping,
+            spec_config=spec_config,
+            is_draft=is_draft,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+        )
+        if offsets:
+            geometry = (
+                resolve_mamba_base_geometry(source, mapping)
+                if isinstance(source, RecurrentStateSpec)
+                else _resolve_base_geometry_from_source(source, mapping)
+            )
+            declared = checkpoint_provider(geometry, offsets)
+            fixed_region_bytes = sum(region.fixed_bytes() for region in declared)
+            regions = tuple(region for region in declared if region.fixed_slot_count is None)
+            state_bytes_per_rank = sum(region.bytes_per_slot() for region in regions)
     attention_slope = attention_slope_override
     if attention_slope is None:
         attention_slope = (
@@ -1114,16 +1172,6 @@ def _estimate_mamba_hybrid_cache_cost(
             if local_attention_layers > 0
             else 0
         )
-    if local_mamba_layers > 0:
-        if isinstance(source, RecurrentStateSpec):
-            bytes_per_layer = resolve_mamba_base_geometry(
-                source, mapping
-            ).base_state_bytes_per_layer
-        else:
-            bytes_per_layer = source.get_states_bytes_per_layer(mapping)
-        state_bytes_per_rank = local_mamba_layers * bytes_per_layer
-    else:
-        state_bytes_per_rank = 0
     state_bytes_per_rank += extra_state_bytes_per_rank
     max_resident_sequences = max_batch_size * mapping.pp_size + int(
         kwargs.get("gen_preemption_headroom", 0)
@@ -1136,27 +1184,38 @@ def _estimate_mamba_hybrid_cache_cost(
     else:
         fixed_rules = 0
         unaligned_fixed_rules = 0
-    fixed_state_slots = (
-        max_resident_sequences + num_reserved_dummy_slots + max_resident_sequences * fixed_rules
-    )
+    live_slots = max_resident_sequences + num_reserved_dummy_slots
+    live_bytes = live_slots * state_bytes_per_rank + fixed_region_bytes
     attention_block_bytes = attention_slope * tokens_per_block
 
     interval = _mamba_regular_snapshot_interval(kv_cache_config, max_seq_len)
     has_unaligned_periodic_snapshot = interval is not None and interval % tokens_per_block != 0
+    # A custom policy prices retained copies of its own planes. Keep live memory independent.
+    policy_bytes = 0
+    if checkpoint_policies and kv_cache_config.enable_block_reuse and max_seq_len:
+        capacity = max_resident_sequences * max_seq_len
+        default = max_resident_sequences * fixed_rules + (capacity // interval if interval else 0)
+        for region in regions:
+            policy = checkpoint_policies.get(region.name)
+            if policy is not None:
+                count = estimate_snapshots(policy, capacity, max_resident_sequences, default)
+                policy_bytes += count * region.bytes_per_slot()
+                state_bytes_per_rank -= region.bytes_per_slot()
     if cap_partial_attention_snapshots:
         # Snapshot alignment is unknown while estimating cache cost. Once a
         # snapshot is possible, reserve one retained partial attention page
         # per resident lineage. Dummy requests carry no attention capacity.
-        has_non_live_ssm_capacity = fixed_rules > 0 or interval is not None
+        has_non_live_ssm_capacity = fixed_rules > 0 or interval is not None or policy_bytes > 0
         partial_attention_slots = max_resident_sequences if has_non_live_ssm_capacity else 0
     else:
         partial_attention_slots = max_resident_sequences * unaligned_fixed_rules
     # attention_page_bytes_override adds the per-sequence attention state
     # that a retained partial page also pins (an attention layout's ring of
     # recent tokens).
-    intercept = fixed_state_slots * state_bytes_per_rank + partial_attention_slots * (
-        attention_block_bytes + attention_page_bytes_override
+    intercept = (
+        live_bytes + policy_bytes + max_resident_sequences * fixed_rules * state_bytes_per_rank
     )
+    intercept += partial_attention_slots * (attention_block_bytes + attention_page_bytes_override)
 
     if interval is None:
         regular_slope = 0
