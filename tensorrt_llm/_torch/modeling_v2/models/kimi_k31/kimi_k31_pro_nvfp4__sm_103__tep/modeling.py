@@ -9510,7 +9510,7 @@ class K31TepHybridCacheManager(KimiK3DSAHybridCacheManager):
             layers = config.layers
             for layer in layers:
                 local_layer = int(layer.layer_id)
-                if not self._is_local_mamba_layer(
+                if not self.is_local_recurrent_layer(
                     local_layer
                 ) and not self._is_standalone_draft_layer(local_layer):
                     buffers = layer.buffers
@@ -9526,7 +9526,7 @@ class K31TepHybridCacheManager(KimiK3DSAHybridCacheManager):
     ) -> int:
         if (
             self._k31_layer_latents
-            and not self._is_local_mamba_layer(layer_id)
+            and not self.is_local_recurrent_layer(layer_id)
             and not self._is_standalone_draft_layer(layer_id)
         ):
             return 0

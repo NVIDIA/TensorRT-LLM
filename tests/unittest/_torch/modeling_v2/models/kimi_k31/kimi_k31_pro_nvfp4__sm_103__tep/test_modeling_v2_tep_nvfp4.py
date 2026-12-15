@@ -1966,8 +1966,8 @@ def test_tep_hybrid_cache_manager_layer_latents_config_pointers_and_lifecycle(mo
         mgr.pp_layers = [0, 1, 3, 5]
         mgr._attention_local_layers = [1, 3]
         mgr._indexer_layer_ids = frozenset({1, 5})
-        mgr._is_local_mamba_layer = lambda lid: lid == 0
-        mgr._is_standalone_draft_layer = lambda lid: lid == 2
+        mgr._mamba_layer_mask = [True, False, False, False, False, False]
+        mgr._unified_draft_layer_specs = {2: None}
         return mgr
 
     mgr = _make_mgr()

@@ -3231,6 +3231,112 @@ def test_pp_aggregated_role_propagates_stage0_context_suspensions_end_to_end():
 
 
 @pytest.mark.cpu_only
+def test_pp_pool_alignment_uses_real_is_local_recurrent_layer_predicate():
+    """Patched _allocate_cache_pools classifies MLA vs KDA pools and caps SSM via real MRO predicate."""
+    from tensorrt_llm import _utils as utils_mod
+    from tensorrt_llm._torch import distributed as dist_mod
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_dsa_cache_manager import (
+        KimiK3DSAHybridCacheManager,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
+        MambaRole,
+    )
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.delenv("TRTLLM_K31_PP_STAGE0_CACHE_MARGIN", raising=False)
+        captured: list[dict] = []
+
+        class _FakeCache:
+            cache_tier_list = [0]
+            num_locality_domains = 1
+            buffer_grouping = [
+                [SimpleNamespace(layer_id=0)],  # local 0 -> global 0 (KDA/SSM)
+                [SimpleNamespace(layer_id=1)],  # local 1 -> global 1 (MLA/KV)
+            ]
+
+            def get_storage_statistics(self, _lvl):
+                return [SimpleNamespace(total=64), SimpleNamespace(total=128)]
+
+            def get_life_cycle_pool_group_indices(self, _lvl):
+                return [0, 1]
+
+            def shutdown(self):
+                pass
+
+        fake_cache = _FakeCache()
+        orig_alloc = KVCacheManagerV2._allocate_cache_pools
+        try:
+            monkeypatch.setattr(
+                KVCacheManagerV2, "_k31_pp_pool_align_patched", False, raising=False
+            )
+            monkeypatch.setattr(
+                KVCacheManagerV2,
+                "_allocate_cache_pools",
+                lambda self, *a, **kw: fake_cache,
+            )
+            monkeypatch.setattr(utils_mod, "mpi_world_size", lambda: 2)
+            monkeypatch.setattr(
+                dist_mod.Distributed,
+                "get",
+                staticmethod(
+                    lambda m: SimpleNamespace(
+                        rank=m.rank,
+                        is_first_pp_rank=m.pp_rank == 0,
+                        pp_allgather=lambda v: [v, v],
+                    )
+                ),
+            )
+            monkeypatch.setattr(
+                pp_runtime,
+                "_align_pp_pool_level",
+                lambda cache, lvl, dist, get_totals, *, role_caps=None, read_hot_layout=None: (
+                    captured.append({"totals": get_totals(lvl), "role_caps": role_caps})
+                ),
+            )
+            monkeypatch.setattr(pp_runtime, "_prewarm_pp_kv_stream_pool", lambda *_a, **_kw: None)
+            pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+
+            mgr = object.__new__(KimiK3DSAHybridCacheManager)
+            mgr.mapping = Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)
+            mgr.is_estimating_kv_cache = False
+            mgr.is_draft = False
+            mgr.pp_layers = [0, 1]
+            mgr._mamba_layer_mask = [True, False]
+            mgr._unified_draft_layer_specs = {}
+            mgr.conv_state_dtype = torch.bfloat16
+
+            conv_bytes = 256
+            cfg = SimpleNamespace(
+                cache_tiers=[],
+                layers=[
+                    SimpleNamespace(
+                        layer_id=0,
+                        buffers=[
+                            SimpleNamespace(role=MambaRole.SSM_STATE, size=4096),
+                            SimpleNamespace(role=MambaRole.CONV_STATE, size=conv_bytes),
+                        ],
+                    ),
+                    SimpleNamespace(
+                        layer_id=1,
+                        buffers=[SimpleNamespace(role=None, size=2048)],
+                    ),
+                ],
+            )
+            out_cache = KVCacheManagerV2._allocate_cache_pools(
+                mgr, cfg, event_manager=None, cold_page_codec=None
+            )
+            assert out_cache is fake_cache
+            assert len(captured) == 1
+            assert captured[0]["totals"] == {"ssm": 64, "kv": 128}
+            conv_elems = conv_bytes // 2
+            expected_cap = (2**31 - conv_elems - 1) // conv_elems
+            assert captured[0]["role_caps"] == {"ssm": expected_cap}
+        finally:
+            KVCacheManagerV2._allocate_cache_pools = orig_alloc
+            KVCacheManagerV2._k31_pp_pool_align_patched = True
+
+
+@pytest.mark.cpu_only
 def test_pp_post_poll_ctx_first_arrival_defers_across_8slot_outage_and_recovers():
     """A first claim must wait for recovery even if a stale ring vote still allows admission."""
 

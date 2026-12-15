@@ -2491,7 +2491,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
 
             dist = Distributed.get(mapping)
             local_ssm_cap = None
-            if alloc_exc is None and hasattr(self, "_is_local_mamba_layer"):
+            if alloc_exc is None:
                 try:
                     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
                         MambaRole,
@@ -2502,7 +2502,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     kda_conv_bytes = []
                     for layer_cfg in getattr(config, "layers", ()) or ():
                         lid = int(layer_cfg.layer_id)
-                        if not self._is_local_mamba_layer(lid):
+                        if not self.is_local_recurrent_layer(lid):
                             continue
                         bufs = getattr(layer_cfg, "buffers", ()) or ()
                         conv_sizes = [
@@ -2563,11 +2563,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 lids = [int(buf.layer_id) for buf in cache.buffer_grouping[lc_idx]]
                 if lids and all(lid in draft_local_ids for lid in lids):
                     return "draft"
-                if (
-                    lids
-                    and hasattr(self, "_is_local_mamba_layer")
-                    and all(self._is_local_mamba_layer(lid) for lid in lids)
-                ):
+                if lids and all(self.is_local_recurrent_layer(lid) for lid in lids):
                     return "ssm"
                 return "kv"
 
