@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Switch for the MiniMax-H3 Ulysses-8 BF16 GateUp bundle on SM100.
+"""Selection rule for the MiniMax-H3 Ulysses-8 BF16 GateUp bundle on SM100.
 
-On when ``TRTLLM_H3_U8_PROJECTION_BUNDLE`` is unset or ``1``; any other value turns it off.
 On SM100 at Ulysses size 8, trunk calls with 1,024 <= M <= 8,192 rows use the U8 2-CTA
 GateUp + SwiGLU kernel, which produces the same bytes as the default path at the served rows;
 every other configuration keeps the default dispatch. ``u8_projection_variants`` decides once per
@@ -11,7 +10,6 @@ model load which kernel variants the trunk layers use.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable
 
 import torch
@@ -28,15 +26,13 @@ from ..kernels.ffn_swiglu_cute_u8 import (
     ffn_swiglu_cute_u8_variants,
 )
 
-U8_PROJECTION_BUNDLE_ENV = "TRTLLM_H3_U8_PROJECTION_BUNDLE"
 U8_PROJECTION_ULYSSES_SIZE = 8
 
 
 def u8_projection_bundle_enabled(ulysses_size: int) -> bool:
-    """Return True when the bundle is on (flag unset or ``1``) and the topology and device match."""
+    """Return True at Ulysses size 8 on an SM100 device, the only configuration the bundle serves."""
     return (
-        os.environ.get(U8_PROJECTION_BUNDLE_ENV, "1") == "1"
-        and int(ulysses_size) == U8_PROJECTION_ULYSSES_SIZE
+        int(ulysses_size) == U8_PROJECTION_ULYSSES_SIZE
         and torch.cuda.is_available()
         and get_sm_version() == 100
     )

@@ -58,26 +58,16 @@ requires_sm100 = pytest.mark.skipif(not _sm100(), reason="bundle kernels are SM1
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("env", "ulysses", "sm", "expected"),
+    ("ulysses", "sm", "expected"),
     [
-        ("1", 8, 100, True),
-        ("0", 8, 100, False),
-        ("", 8, 100, False),
-        ("false", 8, 100, False),
-        (None, 8, 100, True),
-        (None, 4, 100, False),
-        (None, 8, 107, False),
-        ("1", 4, 100, False),
-        ("1", 1, 100, False),
-        ("1", 8, 103, False),
-        ("1", 8, 107, False),
+        (8, 100, True),
+        (4, 100, False),
+        (1, 100, False),
+        (8, 103, False),
+        (8, 107, False),
     ],
 )
-def test_switch_defaults_on_at_ulysses8_on_sm100(monkeypatch, env, ulysses, sm, expected):
-    if env is None:
-        monkeypatch.delenv(u8_projection_module.U8_PROJECTION_BUNDLE_ENV, raising=False)
-    else:
-        monkeypatch.setenv(u8_projection_module.U8_PROJECTION_BUNDLE_ENV, env)
+def test_rule_selects_the_bundle_at_ulysses8_on_sm100(monkeypatch, ulysses, sm, expected):
     monkeypatch.setattr(u8_projection_module.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(u8_projection_module, "get_sm_version", lambda: sm)
     assert u8_projection_module.u8_projection_bundle_enabled(ulysses) is expected
@@ -369,9 +359,8 @@ def _gated_mlp(
 
 
 @requires_sm100
-def test_trunk_mlp_built_at_ulysses8_runs_the_u8_kernel(monkeypatch):
-    """The trunk MLP as an H3 load at Ulysses 8 builds it: bundle on, both variants, one U8 launch."""
-    monkeypatch.delenv(u8_projection_module.U8_PROJECTION_BUNDLE_ENV, raising=False)
+def test_trunk_mlp_built_at_ulysses8_runs_the_u8_kernel():
+    """The trunk MLP as an H3 load at Ulysses 8 builds it: both variants, one U8 launch."""
     model_config = DiffusionModelConfig(
         pretrained_config=SimpleNamespace(),
         quant_config=QuantConfig(),
