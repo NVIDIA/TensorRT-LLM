@@ -64,6 +64,60 @@ _REMOTE_METADATA_PATTERNS: list[str] = [
 ]
 
 
+def tokenizer_source(spec: object) -> Path | str | None:
+    """Return a canonical local directory or the normalized Hub identifier."""
+    if not isinstance(spec, (str, Path)) or not (raw := str(spec).strip()):
+        return None
+    path = Path(os.path.expanduser(raw))
+    return path.resolve() if path.is_dir() else raw.rstrip("/")
+
+
+def resolve_remote_tokenizer_dir(
+    tokenizer_spec: str | Path,
+    *,
+    model_spec: object,
+    revision: str | None,
+    tokenizer_revision: str | None,
+    trust_remote_code: bool,
+    strict_revision: bool = True,
+) -> Path | None:
+    """Resolve tokenizer metadata without weights. Require pinned snapshots for tokenizer loading."""
+    source = tokenizer_source(tokenizer_spec)
+    if isinstance(source, Path):
+        return source
+    if not source or source.startswith((".", "/", "~")):
+        return None
+
+    from httpx import HTTPError
+
+    from .utils import download_hf_partial as download_metadata
+
+    same_as_model = source == tokenizer_source(model_spec)
+    pin = tokenizer_revision or (revision if same_as_model else None)
+    patterns = list(_REMOTE_METADATA_PATTERNS)
+    if trust_remote_code:
+        patterns.append("*.py")
+    try:
+        snapshot = download_metadata(source,
+                                     allow_patterns=patterns,
+                                     revision=pin)
+    except (OSError, RuntimeError, ValueError, HTTPError) as exc:
+        if strict_revision and pin is not None:
+            raise ValueError(
+                f"Failed to resolve tokenizer snapshot for {source!r} "
+                f"at revision {pin!r}: {exc}") from exc
+        logger.warning(
+            f"Failed to download tokenizer metadata for {source!r}: {exc}")
+        return None
+    if snapshot.is_dir():
+        return snapshot
+    if strict_revision and pin is not None:
+        raise ValueError(
+            f"Tokenizer snapshot for {source!r} at revision {pin!r} "
+            f"did not resolve to a local directory: {snapshot}")
+    return None
+
+
 class ModelLoader:
     """The ModelLoader is used to build an end-to-end model for a single-gpu.
 

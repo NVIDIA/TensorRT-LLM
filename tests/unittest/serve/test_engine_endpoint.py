@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -1718,6 +1719,53 @@ def test_llm_construction_via_env_endpoint_on_cpu(
             llm.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("TLLM_ENGINE_ENDPOINT", "localhost:1234"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "1"),
+        ("TLLM_ENGINE_READY_TIMEOUT", "15"),
+        ("TLLM_ENGINE_CONTROL_TIMEOUT", "2"),
+    ],
+)
+def test_llm_rejects_engine_overrides_before_mutating_env(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    """Reject a conflicting option before applying any part of the mapping."""
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
+    monkeypatch.setenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "0")
+    monkeypatch.delenv("OTHER_SETTING", raising=False)
+    before = os.getenv(name)
+    with pytest.raises(ValueError, match=f"{name} .*env_overrides"):
+        LLM(model="org/model", env_overrides={"OTHER_SETTING": "x", name: value})
+    assert "OTHER_SETTING" not in os.environ
+    assert os.getenv(name) == before
+
+
+def test_llm_does_not_retry_failed_tokenizer_metadata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The executor must use the in-memory fingerprint after a failed metadata lookup."""
+    download = Mock(side_effect=OSError("offline"))
+    connect = Mock(side_effect=RuntimeError("stop at connection"))
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.download_hf_partial", download)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.llm_args.tokenizer_factory", Mock(return_value=_WrappedChatTokenizer())
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.grpc_proxy.GenerationExecutorGrpcProxy", connect
+    )
+    with pytest.raises(RuntimeError, match="stop at connection"):
+        LLM(model=str(_make_minimal_model_dir(tmp_path)), tokenizer="org/separate")
+    download.assert_called_once()
+    assert download.call_args.args == ("org/separate",)
+    connect.assert_called_once()
+    assert connect.call_args.kwargs["tokenizer_dir"] is None
+    assert connect.call_args.kwargs["verify_tokenizer_files"] is False
+
+
 def test_llm_rejects_malformed_env_endpoint_before_downloads(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2098,6 +2146,11 @@ def test_remote_tokenizer_revision_resolved_before_llm_args(
         )
     assert download_calls == [("org/separate-tokenizer", None)]
     assert factory_inputs == [tok_snap_dir]
+
+    download_calls.clear()
+    with pytest.raises(_StopAfterArgs):
+        LLM(model="org/model", revision="pinned", tokenizer="org/model/")
+    assert download_calls == [("org/model", "pinned")]
 
     # 3. tokenizer=None + explicit tokenizer_revision resolves model repo at tokenizer_revision.
     download_calls.clear()

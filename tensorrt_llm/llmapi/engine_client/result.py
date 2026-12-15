@@ -1017,11 +1017,21 @@ class GenerationResultBase:
             if output.prompt_logprobs and prompt_token_ids:
                 try:
                     prompt_lps = []
-                    for i, entry in enumerate(output.prompt_logprobs):
-                        if i >= len(prompt_token_ids):
+                    # Each row predicts the next token. The last row
+                    # predicts the first token that the engine generates.
+                    for pos, entry in enumerate(output.prompt_logprobs, 1):
+                        if pos > len(prompt_token_ids):
                             break
-                        token_id = prompt_token_ids[i]
                         if isinstance(entry, dict):
+                            if pos < len(prompt_token_ids):
+                                token_id = prompt_token_ids[pos]
+                            else:
+                                prefix = self.sampling_params._decoder_output_token_prefix
+                                idx = output._wire_prompt_len + len(prefix)
+                                if not output.token_ids or idx >= len(
+                                        output.token_ids):
+                                    break
+                                token_id = output.token_ids[idx]
                             if token_id in entry:
                                 lp_obj = entry[token_id]
                                 lp = lp_obj.logprob if hasattr(
