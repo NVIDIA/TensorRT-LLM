@@ -2129,6 +2129,8 @@ def test_h3_forward_decodes_only_on_vae_ranks(
         world_size=4, rank=rank, ulysses_size=4, parallel_vae_size=size
     )
     monkeypatch.setattr(MiniMaxH3Pipeline, "rank", property(lambda self: rank))
+    # This rank-local fixture models a VAE group with no CPU collective backend.
+    monkeypatch.setattr(torch.distributed, "get_backend_config", lambda group: "cuda:nccl")
     calls = []
     video_decode, audio_decode = pipeline._decode_video, pipeline._decode_audio
 
