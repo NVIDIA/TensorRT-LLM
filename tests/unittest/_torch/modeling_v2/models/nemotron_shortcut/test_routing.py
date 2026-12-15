@@ -1080,6 +1080,11 @@ def test_sm90_rejects_unsupported_indexer_dims_and_mixed_mtp_experts() -> None:
         moe_load_balancer=MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=0),
     )
     assert cls_static.__module__.split(".")[-2] == "bf16__sm_90__default"
+    # SM90 rejects online EPLB via the real _ONLINE_EPLB_LAYOUTS allowlist.
+    online_lb = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)
+    for quant in (QuantAlgo.MXFP8, QuantAlgo.MIXED_PRECISION):
+        with pytest.raises(NoTarget, match=r"not validated on SM \(9, 0\)"):
+            _route(quant, 4, 1, capability=(9, 0), moe_load_balancer=online_lb)
 
 
 def test_rejects_non_covering_static_expert_placement():

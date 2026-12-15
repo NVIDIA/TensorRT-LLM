@@ -17,6 +17,7 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import _qsa_pdl_e
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SM10X_ARCHS
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+from tensorrt_llm._utils import get_sm_version
 
 #: Base-2 online softmax: scores are scaled by log2(e) once.
 _LOG2_E = tl.constexpr(1.4426950408889634)
@@ -711,6 +712,7 @@ def _sparse_gqa_nvfp4(
     query_positions: Optional[torch.Tensor] = None,
     compress_ratio: Optional[int] = None,
     batch_invariant: bool = False,
+    enable_pdl: Optional[bool] = None,
     has_fp4_cvt: bool = True,
 ) -> torch.Tensor:
     """Sparse GQA over the selected tokens of an NVFP4 HND paged pool (see the entry)."""
@@ -861,7 +863,11 @@ def _sparse_gqa_nvfp4(
             rows, num_kv_heads, selected_tokens.shape[1]
         )
     num_tiles = triton.cdiv(selected_tokens.shape[1], block_n)
-    use_pdl = num_splits > 1 and _qsa_pdl_enabled(rows)
+    use_pdl = num_splits > 1 and (
+        _qsa_pdl_enabled(rows)
+        if enable_pdl is None
+        else (enable_pdl and rows <= 4 and get_sm_version() >= 90)
+    )
     if num_splits == 1:
         partial_output = partial_lse = output
     else:
@@ -1155,6 +1161,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
         query_positions: Optional[torch.Tensor] = None,
         compress_ratio: Optional[int] = None,
         batch_invariant: bool = False,
+        enable_pdl: bool = True,
     ) -> torch.Tensor:
         return _sparse_gqa_nvfp4(
             q=q,
@@ -1171,6 +1178,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
             query_positions=query_positions,
             compress_ratio=compress_ratio,
             batch_invariant=batch_invariant,
+            enable_pdl=enable_pdl,
             has_fp4_cvt=True,
         )
 
@@ -1190,6 +1198,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
         query_positions: Optional[torch.Tensor] = None,
         compress_ratio: Optional[int] = None,
         batch_invariant: bool = False,
+        enable_pdl: bool = True,
     ) -> torch.Tensor:
         """fp32 sparse GQA over every resident selected token, rounded once.
 
@@ -1199,6 +1208,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
         entries. `batch_invariant` only changes the kernel's reduction schedule.
         Walked 32 rows at a time to bound the gathered K/V.
         """
+        del enable_pdl
         rows, num_q_heads, head_dim = q.shape
         num_pages, num_kv_heads = k_cache.shape[0], k_cache.shape[1]
         groups = num_q_heads // num_kv_heads
@@ -1266,6 +1276,7 @@ class QsaPagedSparseGqaNvfp4Sm90(OpWrapper):
         query_positions: Optional[torch.Tensor] = None,
         compress_ratio: Optional[int] = None,
         batch_invariant: bool = False,
+        enable_pdl: bool = True,
     ) -> torch.Tensor:
         return _sparse_gqa_nvfp4(
             q=q,
@@ -1282,6 +1293,7 @@ class QsaPagedSparseGqaNvfp4Sm90(OpWrapper):
             query_positions=query_positions,
             compress_ratio=compress_ratio,
             batch_invariant=batch_invariant,
+            enable_pdl=enable_pdl,
             has_fp4_cvt=False,
         )
 
@@ -1301,6 +1313,7 @@ class QsaPagedSparseGqaNvfp4Sm90(OpWrapper):
         query_positions: Optional[torch.Tensor] = None,
         compress_ratio: Optional[int] = None,
         batch_invariant: bool = False,
+        enable_pdl: bool = True,
     ) -> torch.Tensor:
         return qsa_paged_sparse_gqa_nvfp4.reference(
             q,
@@ -1317,6 +1330,7 @@ class QsaPagedSparseGqaNvfp4Sm90(OpWrapper):
             query_positions=query_positions,
             compress_ratio=compress_ratio,
             batch_invariant=batch_invariant,
+            enable_pdl=enable_pdl,
         )
 
 
