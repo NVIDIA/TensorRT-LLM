@@ -53,14 +53,15 @@ def device_supports_fabric(ordinal: int) -> bool:
     """Whether the CUDA device supports fabric handles, independent of IMEX permissions."""
     from cuda.bindings import driver as cuda
 
-    from tensorrt_llm._utils import CUASSERT
+    from tensorrt_llm._ipc_utils import _raise_if_error
 
-    (device,) = CUASSERT(cuda.cuDeviceGet(ordinal))
-    (fabric,) = CUASSERT(
-        cuda.cuDeviceGetAttribute(
-            cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device
-        )
+    _raise_if_error(cuda.cuInit(0)[0])
+    error, device = cuda.cuDeviceGet(ordinal)
+    _raise_if_error(error)
+    error, fabric = cuda.cuDeviceGetAttribute(
+        cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device
     )
+    _raise_if_error(error)
     return bool(fabric)
 
 
@@ -216,4 +217,11 @@ class PeerBuffers:
         return cls(peers[mapping.tp_rank], peers, nbytes, PeerTransport.MNNVL, mem)
 
 
-__all__ = ["PeerBuffers", "PeerTransport"]
+__all__ = [
+    "PeerBuffers",
+    "PeerTransport",
+    "device_supports_fabric",
+    "peer_host_ids",
+    "peer_host_info",
+    "probe_worker_placement",
+]

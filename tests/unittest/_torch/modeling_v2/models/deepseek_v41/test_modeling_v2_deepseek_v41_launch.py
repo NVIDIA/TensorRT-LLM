@@ -240,6 +240,13 @@ def test_peer_memory_uses_worker_hosts(monkeypatch, world, local, visible, fabri
         mapping.enable_attention_dp = False
         with pytest.raises(RuntimeError, match="gpus_per_node=8"):
             limits.require_peer_memory(config)
+    if mapping.is_multi_node():
+        # Cross-host attention TP needs MNNVL even on a fabric-capable GPU.
+        with monkeypatch.context() as mp:
+            mp.setattr(mapping, "enable_attention_dp", False)
+            mp.setattr(limits, "_no_mnnvl", lambda: True)
+            with pytest.raises(NoTarget, match="MNNVL"):
+                limits.require_peer_memory(config)
     if fabric:
         # On x86, the one-sided all-to-all uses POSIX FDs even on a fabric-capable GPU.
         allocation.requestedHandleTypes = handles.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
@@ -266,27 +273,55 @@ def test_peer_memory_reports_remote_probe_failure(monkeypatch):
         limits.require_peer_memory(NS(mapping=mapping))
 
 
-@pytest.mark.parametrize("probe_error", [False, True])
-def test_peer_memory_agrees_on_mnnvl_before_single_host_return(monkeypatch, tmp_path, probe_error):
-    from tensorrt_llm._torch.distributed.communicator import Distributed
-    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+@pytest.mark.parametrize(
+    "target,world,attention_dp,moe_tp",
+    [
+        ("dep2", 2, True, 1),
+        ("dep", 8, True, 1),
+        ("tep8", 8, False, 4),
+        ("default", 4, True, 1),
+        ("default", 8, False, 1),
+    ],
+)
+def test_mnnvl_probe_is_deferred_only_at_construction(
+    monkeypatch, tmp_path, target, world, attention_dp, moe_tp
+):
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41 import limits
 
     mapping = NS(
-        world_size=2,
-        tp_size=2,
+        world_size=world,
+        tp_size=world,
         pp_size=1,
         cp_size=1,
-        moe_tp_size=1,
-        moe_ep_size=2,
-        enable_attention_dp=True,
-        gpus_per_node=2,
-        is_multi_node=lambda: False,
+        moe_tp_size=moe_tp,
+        moe_ep_size=world // moe_tp,
+        enable_attention_dp=attention_dp,
+        gpus_per_node=4,
     )
     config = NS(
         mapping=mapping,
         pretrained_config=NS(_name_or_path=str(tmp_path), candidate_source_layer_id=2),
     )
+    llm_args = NS(kv_cache_config=NS(tokens_per_block=limits.TOKENS_PER_BLOCK))
+    refused = getattr(limits, f"{target}_refused")
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(limits, "_no_mnnvl", probe)
+
+    # Direct construction must let the affected worker enter the collective.
+    assert not any("MNNVL" in reason for reason in refused(config))
+    probe.assert_not_called()
+    # Routing already agrees on refusals across ranks.
+    assert any("MNNVL" in reason for reason in refused(config, llm_args))
+
+
+@pytest.mark.parametrize("probe_error", [False, True])
+def test_peer_memory_agrees_on_mnnvl_before_single_host_return(monkeypatch, probe_error):
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41 import limits
+
+    mapping = NS(enable_attention_dp=True, gpus_per_node=2, is_multi_node=lambda: False)
+    config = NS(mapping=mapping)
     dist = Mock()
     monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
     monkeypatch.setattr(limits, "_no_mnnvl", lambda: False)
@@ -294,11 +329,8 @@ def test_peer_memory_agrees_on_mnnvl_before_single_host_return(monkeypatch, tmp_
     limits.require_peer_memory(config)
     healthy = dist.tp_allgather.call_args.args[0]
 
-    # Direct construction must let the affected worker enter the collective.
     probe = Mock(return_value=True, side_effect=OSError("probe failed") if probe_error else None)
     monkeypatch.setattr(limits, "_no_mnnvl", probe)
-    limits.dep2_refused(config)
-    probe.assert_not_called()
     dist.tp_allgather.side_effect = lambda value, **kw: [healthy, value]
     exc, message = (RuntimeError, "probe failed") if probe_error else (NoTarget, "MNNVL")
     with pytest.raises(exc, match=rf"[Rr]ank 1.*{message}") as failure:

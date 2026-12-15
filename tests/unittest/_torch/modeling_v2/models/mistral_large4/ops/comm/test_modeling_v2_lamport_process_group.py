@@ -417,16 +417,28 @@ def test_probe_worker_placement_uses_installed_module_and_rank_ordinal(monkeypat
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda ordinal: f"NVIDIA B300 #{ordinal}")
     ok = cuda.CUresult.CUDA_SUCCESS
+    init = Mock(return_value=(ok,))
+    monkeypatch.setattr(cuda, "cuInit", init)
     get_device = Mock(return_value=(ok, 50))
     get_attr = Mock(return_value=(ok, 0))
     monkeypatch.setattr(cuda, "cuDeviceGet", get_device)
     monkeypatch.setattr(cuda, "cuDeviceGetAttribute", get_attr)
 
     assert unpickled() == (("hgx-b300-02", "boot-id"), "NVIDIA B300 #5", False)
+    init.assert_called_once_with(0)
     get_device.assert_called_once_with(5)
     get_attr.assert_called_once_with(
         cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 50
     )
+
+    # A driver failure must not be reported as a device without fabric support.
+    get_attr.return_value = (cuda.CUresult.CUDA_ERROR_INVALID_VALUE, 0)
+    with pytest.raises(RuntimeError, match="CUDA Driver API error.*CUDA_ERROR_INVALID_VALUE"):
+        unpickled()
+
+    init.return_value = (cuda.CUresult.CUDA_ERROR_NOT_INITIALIZED,)
+    with pytest.raises(RuntimeError, match="CUDA_ERROR_NOT_INITIALIZED"):
+        peer_buffers.device_supports_fabric(5)
 
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
     with pytest.raises(RuntimeError, match="no CUDA devices visible"):
