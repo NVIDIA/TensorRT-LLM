@@ -203,9 +203,12 @@ worker failure during executor-worker startup runs
   worker remains blocked past the grace period; workers that cannot be verified
   locally can remain alive.
 - **Interrupts and settings:** Interrupting the 60 s wait (for example with
-  Ctrl-C / `KeyboardInterrupt`) disarms the abort watchdog and releases pool
-  exit joins so the caller regains control without a delayed `MPI_Abort(1)` or
-  an exit-time join hang. No environment variable changes or disables the 60 s
+  Ctrl-C / `KeyboardInterrupt`) disarms the abort watchdog and performs
+  best-effort pool exit-join release (deregistering the manager thread from
+  `mpi4py` and, on CPython 3.9–3.12, `threading._shutdown_locks`; newer
+  CPython runtimes without `_shutdown_locks` may still wait for a stuck
+  manager thread at interpreter exit) so the caller regains control without a
+  delayed `MPI_Abort(1)`. No environment variable changes or disables the 60 s
   `shutdown_abort()` grace period (`TLLM_RANK_CRASH_HARD_KILL_GRACE` controls
   the worker-side crash watchdog, not the IPC parent's `shutdown_abort()`).
 

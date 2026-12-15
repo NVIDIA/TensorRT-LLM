@@ -412,7 +412,11 @@ class GenerationExecutorProxy(GenerationExecutor):
             owns_mpi_session: When ``mpi_session`` is ``None``, the proxy
                 creates and always owns the session. When a session is supplied,
                 it is borrowed by default (``None``/``False``); pass ``True`` to
-                delegate init-failure abort and teardown to this proxy.
+                delegate init-failure abort and teardown of a supplied spawned-pool
+                session to this proxy. Supplied ``MpiCommSession`` and
+                ``RemoteMpiCommSessionClient`` instances remain borrowed so
+                communicator-wide ``MPI_Abort`` is never armed on a shared
+                communicator.
         """
         # Set first: __del__ -> shutdown() reads these even if __init__ raises.
         self.workers_started = False
@@ -466,9 +470,15 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._admission_lock = threading.Lock()
 
         mpi_process_pre_spawned: bool = get_spawn_proxy_process_env()
-        # Take ownership when this proxy creates the session or when the caller
-        # explicitly delegates teardown and init-failure abort ownership.
-        self._owns_mpi_session = (mpi_session is None) or bool(owns_mpi_session)
+        # Take ownership when this proxy creates the session, or when the caller
+        # explicitly delegates ownership of a supplied non-comm (spawned-pool)
+        # session. Supplied MpiCommSession / RemoteMpiCommSessionClient instances
+        # stay borrowed so owns_mpi_session=True never arms communicator-wide
+        # MPI_Abort on a shared communicator.
+        self._owns_mpi_session = (mpi_session is None) or (
+            bool(owns_mpi_session)
+            and not isinstance(mpi_session,
+                               (MpiCommSession, RemoteMpiCommSessionClient)))
 
         with _StartupTimer("mpi_session_setup"):
             if mpi_session is None:

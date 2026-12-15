@@ -627,7 +627,6 @@ class MpiPoolSession(MpiSession):
             self.mpi_pool.shutdown(wait=wait)
             logger.info("MpiPoolSession.shutdown: done")
             self.mpi_pool = None
-            self._pool_manager_thread = None
             if self._wait_shutdown:
                 self._wait_workers_exit()
             self._worker_identity_futures = []
@@ -735,9 +734,15 @@ class MpiPoolSession(MpiSession):
             "MPI pool manager thread died (worker spawn failed?)")
 
     def release_exit_joins(self):
-        manager_thread = getattr(self, "_pool_manager_thread", None)
-        if self.mpi_pool is not None or manager_thread is not None:
-            _abandon_mpi_pool_threads(self.mpi_pool, manager_thread)
+        pool = self.mpi_pool
+        manager_thread = getattr(getattr(pool, '_pool', None), 'thread', None)
+        if manager_thread is None:
+            manager_thread = getattr(self, "_pool_manager_thread", None)
+        if pool is not None or manager_thread is not None:
+            _abandon_mpi_pool_threads(pool, manager_thread)
+        if (manager_thread is not None and getattr(self, "_pool_manager_thread",
+                                                   None) is manager_thread):
+            self._pool_manager_thread = None
         self._pool_dead = True
 
     def _prepare_abort(self) -> Callable[[], None]:

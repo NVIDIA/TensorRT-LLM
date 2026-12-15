@@ -131,7 +131,7 @@ def _worker_start_time(pid: int) -> bytes | None:
     return _process_start_time(pid)
 
 
-def _kill_recorded_workers(real: _PoolSession) -> int:
+def _kill_recorded_workers(real: _PoolSession, *, allow_pid_fallback: bool = True) -> int:
     """SIGKILL this pool's recorded workers, guarded against PID reuse.
 
     Where the kernel supports it, the signal goes through a pidfd. Opening the
@@ -165,9 +165,10 @@ def _kill_recorded_workers(real: _PoolSession) -> int:
             try:
                 if handle is not None:
                     send_via_pidfd(handle, signal.SIGKILL)
-                else:
+                    killed += 1
+                elif allow_pid_fallback:
                     os.kill(pid, signal.SIGKILL)
-                killed += 1
+                    killed += 1
             except (ProcessLookupError, PermissionError, OSError):
                 pass
         finally:
@@ -189,7 +190,11 @@ def _recorded_workers_exited(real: _PoolSession, deadline: float) -> bool:
 
 
 def _escalate_pool_shutdowns(
-    pools: list[_PoolSession], threads: list[threading.Thread], timeout: float
+    pools: list[_PoolSession],
+    threads: list[threading.Thread],
+    timeout: float,
+    *,
+    allow_pid_fallback: bool = True,
 ) -> list[_PoolSession]:
     """Bound graceful shutdowns already running on ``threads``, one per pool.
 
@@ -216,14 +221,14 @@ def _escalate_pool_shutdowns(
         elif not _recorded_workers_exited(pool, deadline):
             lingering.append(pool)
     for pool, _ in wedged:
-        killed = _kill_recorded_workers(pool)
+        killed = _kill_recorded_workers(pool, allow_pid_fallback=allow_pid_fallback)
         print(
             "[session-reuse] WARNING: pool shutdown did not finish within "
             f"{timeout:g}s; sent SIGKILL to {killed} recorded worker(s)",
             flush=True,
         )
     for pool in lingering:
-        killed = _kill_recorded_workers(pool)
+        killed = _kill_recorded_workers(pool, allow_pid_fallback=allow_pid_fallback)
         print(
             "[session-reuse] WARNING: pool shut down but its workers were still "
             f"alive after {timeout:g}s; sent SIGKILL to {killed} recorded worker(s)",
@@ -347,7 +352,7 @@ class _ReusableSession:
             return None
         self._dead = True
         self._cache._forget(self._real)
-        self._cache._retire(self._real, broken=True)
+        self._cache._retire(self._real, broken=True, allow_pid_fallback=False)
         return None
 
 
@@ -388,7 +393,9 @@ class SessionReuseCache:
         return int(os.environ.get("TRTLLM_TEST_REUSE_MAX_USES", "16"))
 
     @staticmethod
-    def _retire(real: _PoolSession, broken: bool = False) -> None:
+    def _retire(
+        real: _PoolSession, broken: bool = False, *, allow_pid_fallback: bool = True
+    ) -> None:
         """Dispose of a pool in the background without blocking the test.
 
         Other retires (lifetime cap, stale env snapshot, duplicate cache
@@ -422,7 +429,7 @@ class SessionReuseCache:
 
         def _dispose() -> None:
             if broken:
-                _kill_recorded_workers(real)
+                _kill_recorded_workers(real, allow_pid_fallback=allow_pid_fallback)
                 real.release_exit_joins()
             # The one shutdown runs on its own thread so that this thread can
             # bound it; daemon for the same reason as drain()'s threads.
@@ -430,7 +437,9 @@ class SessionReuseCache:
                 target=_shutdown, name="session-reuse-shutdown", daemon=True
             )
             shutdown.start()
-            if _escalate_pool_shutdowns([real], [shutdown], timeout):
+            if _escalate_pool_shutdowns(
+                [real], [shutdown], timeout, allow_pid_fallback=allow_pid_fallback
+            ):
                 print(
                     "[session-reuse] WARNING: a retired pool's shutdown thread "
                     "remains after worker termination",
