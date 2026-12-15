@@ -109,6 +109,7 @@ async def mirror_request(fleet, target, method, path, headers, body, user):
         _mirror_count(fleet, target, "dropped")
         return
     host, port = target
+    need_save = False
     async with fleet.mirror_slots:
         up_reader = up_writer = None
         try:
@@ -174,7 +175,7 @@ async def mirror_request(fleet, target, method, path, headers, body, user):
                 # response. Not a transport failure and not an answer either.
                 _mirror_count(fleet, target, "no_response")
                 if _mirror_missed(fleet, target, "no parsable response"):
-                    await save_router_state(fleet)
+                    need_save = True
             else:
                 # A target rejecting every copy is as useless as one that is
                 # down, so it counts against the same budget. Without this the
@@ -183,14 +184,14 @@ async def mirror_request(fleet, target, method, path, headers, body, user):
                 # none of it.
                 _mirror_count(fleet, target, "rejected_%dxx" % (status // 100))
                 if _mirror_missed(fleet, target, "HTTP %d" % status):
-                    await save_router_state(fleet)
+                    need_save = True
         except asyncio.CancelledError:
             _mirror_count(fleet, target, "failed")
             raise
         except (OSError, ConnectionError, TimeoutError, asyncio.TimeoutError) as exc:
             _mirror_count(fleet, target, "failed")
             if _mirror_missed(fleet, target, exc):
-                await save_router_state(fleet)
+                need_save = True
             # One line per distinct failure would be one line per request when
             # a target is down, so this is deliberately quiet; the counters in
             # /_gateway/fleet are the place to notice.
@@ -201,3 +202,5 @@ async def mirror_request(fleet, target, method, path, headers, body, user):
         finally:
             if up_writer is not None:
                 await close(up_writer)
+    if need_save:
+        await save_router_state(fleet)

@@ -21,6 +21,7 @@ import json
 import math
 import os
 import time
+import weakref
 
 from .fleet import Backend, decode_json_object, extra_pool
 from .handover import HANDLERS, HANDOVER_REASONS, INFLIGHT, Handover, spawn
@@ -98,11 +99,33 @@ def _registration_lock(reg):
             os.close(fd)
 
 
-def _write_manual_registration(reg, record):
-    """Write a manual registration under `<reg>.lock`, refusing to overwrite managed files."""
-    with _registration_lock(reg):
+@contextlib.contextmanager
+def _cross_pool_registration_lock(fleet_dir):
+    """Serialize cross-pool manual registration commits across coroutines and gateway processes."""
+    lock_path = os.path.join(fleet_dir, ".registration.lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _write_manual_registration(reg, record, cross_pool_dir=None, other_pool_regs=()):
+    """Write a manual registration under cross-pool and `<reg>.lock`, enforcing uniqueness and managed ownership."""
+    stack = contextlib.ExitStack()
+    with stack:
+        if cross_pool_dir is not None:
+            stack.enter_context(_cross_pool_registration_lock(cross_pool_dir))
+            for other_pool, other_reg in other_pool_regs:
+                if os.path.exists(other_reg):
+                    return ("other_pool", other_pool)
+        stack.enter_context(_registration_lock(reg))
         if _is_managed_registration_file(reg):
-            return False
+            return ("managed", None)
         tmp = "%s.http.%d.%d.tmp" % (reg, os.getpid(), time.time_ns())
         try:
             with open(tmp, "w") as handle:
@@ -114,17 +137,73 @@ def _write_manual_registration(reg, record):
                     os.unlink(tmp)
                 except OSError:
                     pass
-        return True
+        return ("ok", None)
 
 
-def _remove_manual_registration(reg):
-    """Remove a manual registration under `<reg>.lock`, refusing to delete managed files."""
-    with _registration_lock(reg):
+_UNCHECKED_STAMP = object()
+
+
+def _registration_file_stamp(reg):
+    """Return a version stamp for a registration file, or None if absent."""
+    try:
+        with open(reg, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            data = handle.read(65536)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, data)
+
+
+def _remove_manual_registration(reg, cross_pool_dir=None, expected_stamp=_UNCHECKED_STAMP):
+    """Remove a manual registration under cross-pool and `<reg>.lock`.
+
+    Returns ``"removed"``, ``"managed"``, ``"replaced"``, or ``"missing"``.
+    ``expected_stamp=None`` asserts the file was absent at request start (so a
+    concurrently created file is treated as ``"replaced"`` rather than deleted).
+    """
+    with contextlib.ExitStack() as stack:
+        if cross_pool_dir is not None:
+            stack.enter_context(_cross_pool_registration_lock(cross_pool_dir))
+        stack.enter_context(_registration_lock(reg))
         if _is_managed_registration_file(reg):
-            return False
+            return "managed"
+        if expected_stamp is not _UNCHECKED_STAMP:
+            current_stamp = _registration_file_stamp(reg)
+            if current_stamp != expected_stamp:
+                if expected_stamp is not None and current_stamp is None:
+                    return "missing"
+                return "replaced"
         if os.path.exists(reg):
             os.remove(reg)
-        return True
+        return "removed"
+
+
+def _fleet_reg_lock(fleet):
+    """Per-event-loop lock serializing registration commits across pools."""
+    loop = asyncio.get_running_loop()
+    locks = getattr(fleet, "_reg_locks", None)
+    if locks is None:
+        locks = weakref.WeakKeyDictionary()
+        fleet._reg_locks = locks
+    lock = locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[loop] = lock
+    return lock
+
+
+def _find_other_pool_registration(fleet, job_id, exclude_pool):
+    """Return the pool name where job_id already exists (in memory or on disk), or None."""
+    other = fleet.backends.get(job_id)
+    if other is not None and other.pool != exclude_pool:
+        return other.pool
+    for name in fleet.pool_names():
+        if name == exclude_pool:
+            continue
+        other_reg = registration_path(fleet.pool_dir(name), job_id)
+        if other_reg is not None and os.path.exists(other_reg):
+            return name
+    return None
 
 
 class Gateway:
@@ -1060,12 +1139,13 @@ class Gateway:
                 }
             if not isinstance(url, str) or not url.startswith(("http://", "https://")):
                 return 400, {"error": "url is required and must be http(s)://", "url": url}
-            other = self.fleet.backends.get(job_id)
-            if other is not None and other.pool != pool:
+            other_pool = _find_other_pool_registration(self.fleet, job_id, pool)
+            if other_pool is not None:
                 return 409, {
-                    "error": "job %s is already registered in pool %s" % (job_id, other.pool),
+                    "error": "job %s is already registered in pool %s" % (job_id, other_pool),
                     "job_id": job_id,
                 }
+            other = self.fleet.backends.get(job_id)
             if (other is not None and not other.manual) or _is_managed_registration_file(reg):
                 return 409, {
                     "error": "job %s is managed by the fleet directory and cannot be overwritten over HTTP"
@@ -1103,34 +1183,56 @@ class Gateway:
                         "url": record["url"],
                         "hint": 'pass "probe": false to register it anyway',
                     }
-            # Re-check after any await so a controller registration arriving
-            # during probing is never clobbered.
-            other = self.fleet.backends.get(job_id)
-            if other is not None and other.pool != pool:
-                return 409, {
-                    "error": "job %s is already registered in pool %s" % (job_id, other.pool),
-                    "job_id": job_id,
-                }
-            if (other is not None and not other.manual) or _is_managed_registration_file(reg):
-                return 409, {
-                    "error": "job %s is managed by the fleet directory and cannot be overwritten over HTTP"
-                    % job_id,
-                    "job_id": job_id,
-                }
-            existing = job_id in self.fleet.backends
-            try:
-                wrote = await in_thread(_write_manual_registration, reg, record)
-            except OSError as exc:
-                return 500, {"error": "could not write registration: %s" % exc}
-            if not wrote:
-                return 409, {
-                    "error": "job %s is managed by the fleet directory and cannot be overwritten over HTTP"
-                    % job_id,
-                    "job_id": job_id,
-                }
-            # Take effect now rather than at the next sweep, so the caller can
-            # send the next request to a fleet that already contains this.
-            self.fleet.discover()
+            # Re-check and commit under both a fleet-wide asyncio lock and a
+            # cross-pool OS flock so concurrent registrations (even across
+            # coroutine cancellation or overlapping gateway processes during
+            # handover) cannot create duplicate job_ids in different pools.
+            other_pool_regs = [
+                (name, other_reg)
+                for name in self.fleet.pool_names()
+                if name != pool
+                for other_reg in (registration_path(self.fleet.pool_dir(name), job_id),)
+                if other_reg is not None
+            ]
+            async with _fleet_reg_lock(self.fleet):
+                other_pool = _find_other_pool_registration(self.fleet, job_id, pool)
+                if other_pool is not None:
+                    return 409, {
+                        "error": "job %s is already registered in pool %s" % (job_id, other_pool),
+                        "job_id": job_id,
+                    }
+                other = self.fleet.backends.get(job_id)
+                if (other is not None and not other.manual) or _is_managed_registration_file(reg):
+                    return 409, {
+                        "error": "job %s is managed by the fleet directory and cannot be overwritten over HTTP"
+                        % job_id,
+                        "job_id": job_id,
+                    }
+                existing = job_id in self.fleet.backends
+                try:
+                    outcome, detail = await in_thread(
+                        _write_manual_registration,
+                        reg,
+                        record,
+                        self.fleet.args.fleet_dir,
+                        other_pool_regs,
+                    )
+                except OSError as exc:
+                    return 500, {"error": "could not write registration: %s" % exc}
+                if outcome == "other_pool":
+                    return 409, {
+                        "error": "job %s is already registered in pool %s" % (job_id, detail),
+                        "job_id": job_id,
+                    }
+                if outcome != "ok":
+                    return 409, {
+                        "error": "job %s is managed by the fleet directory and cannot be overwritten over HTTP"
+                        % job_id,
+                        "job_id": job_id,
+                    }
+                # Take effect now rather than at the next sweep, so the caller can
+                # send the next request to a fleet that already contains this.
+                self.fleet.discover()
             LOG.info(
                 "%sbackend registered by hand: %s at %s (probe %s)",
                 self.fleet.tag_for(pool),
@@ -1155,7 +1257,8 @@ class Gateway:
             # a deregistration that does not name one must still find a
             # backend that lives in another pool's directory.
             known = self.fleet.backends.get(job_id) if isinstance(job_id, str) else None
-            pool = request.get("pool") or (known.pool if known is not None else DEFAULT_POOL)
+            requested_pool = request.get("pool")
+            pool = requested_pool or (known.pool if known is not None else DEFAULT_POOL)
             if not isinstance(pool, str) or not self.fleet.known_pool(pool):
                 return 400, {
                     "error": "no such pool",
@@ -1165,6 +1268,12 @@ class Gateway:
             reg = registration_path(self.fleet.pool_dir(pool), job_id)
             if reg is None:
                 return 400, {"error": "job_id is not a usable name", "job_id": job_id}
+            if known is not None and requested_pool and known.pool != pool:
+                return 409, {
+                    "error": "job %s is registered in pool %s, not %s" % (job_id, known.pool, pool),
+                    "job_id": job_id,
+                    "pool": known.pool,
+                }
             if not os.path.exists(reg) and job_id not in self.fleet.backends:
                 return 404, {
                     "error": "no such backend",
@@ -1183,50 +1292,159 @@ class Gateway:
             # flight finish where their cache is. Pass "drain": false to take
             # it out immediately.
             drained = False
+            initial_backend = self.fleet.backends.get(job_id)
+            initial_stamp = _registration_file_stamp(reg)
             was_paused = job_id in router.paused
-            if request.get("drain", True):
-                router.paused.add(job_id)
+            pause_tokens = getattr(router, "_pause_tokens", None)
+            if pause_tokens is None:
+                pause_tokens = {}
+                router._pause_tokens = pause_tokens
+            my_pause_token = None
+            keep_pause = False
+
+            def _discard_owned_pause():
+                if my_pause_token is None:
+                    return False
+                holders = pause_tokens.get(job_id)
+                if not holders or my_pause_token not in holders:
+                    return False
+                holders.discard(my_pause_token)
+                if holders:
+                    return False
+                pause_tokens.pop(job_id, None)
+                router.paused.discard(job_id)
                 router.dirty = True
-                await save_router_state(self.fleet)
-                drained = True
-            current = self.fleet.backends.get(job_id)
-            if (current is not None and not current.manual) or _is_managed_registration_file(reg):
-                if drained and not was_paused:
-                    router.paused.discard(job_id)
-                    router.dirty = True
+                return True
+
+            async def _rollback_pause():
+                if _discard_owned_pause():
                     await save_router_state(self.fleet)
-                return 409, {
-                    "error": "job %s is managed by the fleet directory and cannot be removed over HTTP"
-                    % job_id,
-                    "job_id": job_id,
-                }
-            still = router.counts([job_id]).get(job_id, 0)
-            if drained and still and not request.get("force"):
-                return 202, {
-                    "draining": job_id,
-                    "conversations_still_here": still,
-                    "message": "held out of new placement; call again with "
-                    '"force": true to remove it now, or wait for '
-                    "these to finish",
-                }
+
             try:
-                removed = await in_thread(_remove_manual_registration, reg)
-            except OSError as exc:
-                return 500, {"error": "could not remove registration: %s" % exc}
-            if not removed:
-                if drained and not was_paused:
-                    router.paused.discard(job_id)
+                if request.get("drain", True):
+                    router.paused.add(job_id)
+                    if not was_paused or job_id in pause_tokens:
+                        my_pause_token = object()
+                        pause_tokens.setdefault(job_id, set()).add(my_pause_token)
                     router.dirty = True
                     await save_router_state(self.fleet)
-                return 409, {
-                    "error": "job %s is managed by the fleet directory and cannot be removed over HTTP"
-                    % job_id,
-                    "job_id": job_id,
-                }
-            self.fleet.discover()
-            router.paused.discard(job_id)
-            router.dirty = True
-            await save_router_state(self.fleet)
+                    drained = True
+
+                current = self.fleet.backends.get(job_id)
+                current_stamp = _registration_file_stamp(reg)
+                if (current is None and current_stamp is None) or (
+                    initial_stamp is not None and current_stamp is None
+                ):
+                    await _rollback_pause()
+                    return 404, {"error": "unknown backend: %s" % job_id}
+                if (initial_backend is not None and current is not initial_backend) or (
+                    current_stamp != initial_stamp
+                ):
+                    await _rollback_pause()
+                    return 409, {
+                        "error": "backend %s was replaced concurrently" % job_id,
+                        "job_id": job_id,
+                    }
+                if current is not None and requested_pool and current.pool != pool:
+                    await _rollback_pause()
+                    return 409, {
+                        "error": "job %s is registered in pool %s, not %s"
+                        % (job_id, current.pool, pool),
+                        "job_id": job_id,
+                        "pool": current.pool,
+                    }
+                if (current is not None and not current.manual) or _is_managed_registration_file(
+                    reg
+                ):
+                    await _rollback_pause()
+                    return 409, {
+                        "error": "job %s is managed by the fleet directory and cannot be removed over HTTP"
+                        % job_id,
+                        "job_id": job_id,
+                    }
+                still = router.counts([job_id]).get(job_id, 0)
+                if drained and still and not request.get("force"):
+                    # Confirming 202 draining claims ownership of the pause so no
+                    # concurrent cancelled removal can roll it back. Do not re-add
+                    # to router.paused if a concurrent force-remove or resume
+                    # already cleared it.
+                    pause_tokens.pop(job_id, None)
+                    keep_pause = True
+                    return 202, {
+                        "draining": job_id,
+                        "conversations_still_here": still,
+                        "message": "held out of new placement; call again with "
+                        '"force": true to remove it now, or wait for '
+                        "these to finish",
+                    }
+                failure = None
+                async with _fleet_reg_lock(self.fleet):
+                    current = self.fleet.backends.get(job_id)
+                    if current is None and not os.path.exists(reg):
+                        failure = (404, {"error": "unknown backend: %s" % job_id})
+                    elif initial_backend is not None and current is not initial_backend:
+                        failure = (
+                            409,
+                            {
+                                "error": "backend %s was replaced concurrently" % job_id,
+                                "job_id": job_id,
+                            },
+                        )
+                    elif current is not None and requested_pool and current.pool != pool:
+                        failure = (
+                            409,
+                            {
+                                "error": "job %s is registered in pool %s, not %s"
+                                % (job_id, current.pool, pool),
+                                "job_id": job_id,
+                                "pool": current.pool,
+                            },
+                        )
+                    else:
+                        try:
+                            outcome = await in_thread(
+                                _remove_manual_registration,
+                                reg,
+                                self.fleet.args.fleet_dir,
+                                initial_stamp,
+                            )
+                        except OSError as exc:
+                            failure = (500, {"error": "could not remove registration: %s" % exc})
+                        else:
+                            if outcome == "managed":
+                                failure = (
+                                    409,
+                                    {
+                                        "error": (
+                                            "job %s is managed by the fleet directory "
+                                            "and cannot be removed over HTTP" % job_id
+                                        ),
+                                        "job_id": job_id,
+                                    },
+                                )
+                            elif outcome == "replaced":
+                                failure = (
+                                    409,
+                                    {
+                                        "error": "backend %s was replaced concurrently" % job_id,
+                                        "job_id": job_id,
+                                    },
+                                )
+                            elif outcome == "missing":
+                                failure = (404, {"error": "unknown backend: %s" % job_id})
+                            else:
+                                self.fleet.discover()
+                if failure is not None:
+                    await _rollback_pause()
+                    return failure
+                pause_tokens.pop(job_id, None)
+                router.paused.discard(job_id)
+                router.dirty = True
+                keep_pause = True
+                await save_router_state(self.fleet)
+            finally:
+                if not keep_pause:
+                    _discard_owned_pause()
             LOG.info(
                 "backend deregistered by hand: %s (%d conversations were pinned)", job_id, still
             )
@@ -1249,6 +1467,9 @@ class Gateway:
         accepting = request.get("accepting")
         if not isinstance(accepting, bool):
             return 400, {"error": "accepting must be true or false"}
+        pause_tokens = getattr(router, "_pause_tokens", None)
+        if pause_tokens is not None:
+            pause_tokens.pop(job_id, None)
         if accepting:
             router.paused.discard(job_id)
         else:

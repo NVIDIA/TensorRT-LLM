@@ -17,6 +17,7 @@
 import argparse
 import asyncio
 import logging
+import math
 import os
 import signal
 import sys
@@ -528,6 +529,8 @@ def parse_args(argv):
             parser.error("--slurm-wrapper %s does not exist" % args.slurm_wrapper)
         if not os.access(args.slurm_wrapper, os.X_OK):
             parser.error("--slurm-wrapper %s is not executable" % args.slurm_wrapper)
+    if not math.isfinite(args.client_head_timeout) or args.client_head_timeout < 0:
+        parser.error("--client-head-timeout must be 0 or a finite positive number")
     if args.relay_per_instance and not args.fleet_config:
         parser.error("--relay-per-instance requires --fleet-config")
     if not args.no_relay:
@@ -667,10 +670,32 @@ async def main_async(args):
     drain_requested = asyncio.Event()
     install_drain_signals(asyncio.get_running_loop(), drain_requested)
 
+    supervisor_task = asyncio.create_task(supervisor_loop(fleet))
+    gateway.handover.attach_supervisor(supervisor_task)
+
+    async def _supervise_until_shutdown():
+        try:
+            await supervisor_task
+        except asyncio.CancelledError:
+            # Handover step 7 cancels supervisor_task after marking the lock
+            # retired. Keep background alive so main_async does not wake up and
+            # run a second drain while Handover._run() finishes its exit.
+            lock = getattr(fleet, "supervisor_lock", None)
+            if lock is not None and getattr(lock, "retired", False):
+                await asyncio.Future()
+            raise
+        finally:
+            if not supervisor_task.done():
+                supervisor_task.cancel()
+                try:
+                    await supervisor_task
+                except asyncio.CancelledError:
+                    pass
+
     background = asyncio.gather(
         discovery_loop(fleet),
         health_loop(fleet),
-        supervisor_loop(fleet),
+        _supervise_until_shutdown(),
         router_state_loop(fleet),
     )
     signalled = asyncio.ensure_future(drain_requested.wait())

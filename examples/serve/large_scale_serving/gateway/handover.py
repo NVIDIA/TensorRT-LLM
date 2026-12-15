@@ -357,6 +357,7 @@ class Handover:
         self.detail = "no handover has been started"
         # Held so the task is not collected mid-handover; see _run().
         self.task = None
+        self.supervisor_task = None
         # Pools the operator retired with this handover. Any other pool this
         # process serves, the successor has to serve too; see _wait_ready().
         self.dropping = ()
@@ -364,6 +365,10 @@ class Handover:
     def attach(self, server):
         """Take the listener. Called once the bind has succeeded, never before."""
         self.server = server
+
+    def attach_supervisor(self, task):
+        """Record the supervisor loop task so handover can quiesce it before lock release."""
+        self.supervisor_task = task
 
     def listening(self):
         # Server.close() drops the socket list, so this is the question
@@ -477,6 +482,13 @@ class Handover:
                 "phase": self.phase,
                 "detail": self.detail,
             }
+        lock = getattr(self.fleet, "supervisor_lock", None)
+        if lock is not None and (not lock.held or getattr(lock, "retired", False)):
+            return 409, {
+                "status": "not_supervisor",
+                "detail": "this gateway does not hold the supervisor lock; handover refused",
+                "phase": self.phase,
+            }
         unknown = sorted(set(drop_pools) - set(self.fleet.pools))
         if unknown:
             return 400, {
@@ -572,22 +584,33 @@ class Handover:
         self.server.close()
 
         # -- step 7 --------------------------------------------------------
-        await self._release_lock()
+        # Past step 6 this process must reach os._exit(0) regardless of
+        # cancellation or exceptions; normal teardown would SIGKILL the
+        # successor that now owns the listener.
+        cancelled = False
+        try:
+            await self._release_lock()
+        except asyncio.CancelledError:
+            cancelled = True
+            LOG.warning("handover: lock release cancelled; completing handoff anyway")
+        except Exception:
+            LOG.exception("handover: releasing the supervisor lock failed")
 
         # -- step 8 --------------------------------------------------------
-        try:
-            await self._drain()
-        except asyncio.CancelledError:
-            # Deliberately not re-raised, which nothing else in this file does.
-            # A cancel here means the process is winding down some other way,
-            # and winding down is the one thing that must not happen now: see
-            # the exit below for what an orderly shutdown does to the
-            # successor. Fall through to it instead.
-            LOG.warning("handover: drain cancelled; leaving without finishing it")
-        except Exception:
-            # Exiting is still right: this process has no listener and no lock,
-            # so staying up serves nobody. Say what went wrong and go.
-            LOG.exception("handover: drain failed; exiting anyway")
+        if not cancelled:
+            try:
+                await self._drain()
+            except asyncio.CancelledError:
+                # Deliberately not re-raised, which nothing else in this file does.
+                # A cancel here means the process is winding down some other way,
+                # and winding down is the one thing that must not happen now: see
+                # the exit below for what an orderly shutdown does to the
+                # successor. Fall through to it instead.
+                LOG.warning("handover: drain cancelled; leaving without finishing it")
+            except Exception:
+                # Exiting is still right: this process has no listener and no lock,
+                # so staying up serves nobody. Say what went wrong and go.
+                LOG.exception("handover: drain failed; exiting anyway")
         self._set("done", "handed over to %d" % self.successor_pid)
         LOG.info("handover complete; exiting 0")
         # os._exit, and not for speed. asyncio's subprocess transport kills the
@@ -733,13 +756,97 @@ class Handover:
             if not getattr(lock, "held", True):
                 LOG.info("handover: supervisor lock was not held here; nothing to release")
                 return
-            # Stop accepting new router-state writes before dropping flock, and
-            # wait for any in-flight worker-thread snapshot to finish so this
-            # process cannot overwrite the successor's router_state.json.
+            # Stop accepting new router-state writes and supervisor actions
+            # before dropping flock.
             lock.retired = True
+            timeout = min(
+                float(getattr(self.fleet.args, "handover_drain_deadline", 10.0) or 10.0),
+                10.0,
+            )
+            sup_task = self.supervisor_task
+            if sup_task is not None and not sup_task.done():
+                sup_task.cancel()
+                deadline = time.monotonic() + timeout
+                while not sup_task.done():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        LOG.warning(
+                            "handover: supervisor task did not stop within %.1fs; proceeding",
+                            timeout,
+                        )
+                        break
+                    try:
+                        await asyncio.wait_for(asyncio.shield(sup_task), remaining)
+                    except asyncio.TimeoutError:
+                        LOG.warning(
+                            "handover: supervisor task did not stop within %.1fs; proceeding",
+                            timeout,
+                        )
+                        break
+                    except asyncio.CancelledError:
+                        if sup_task.done():
+                            break
+                    except Exception:
+                        break
             wait_pending = getattr(self.fleet.router, "wait_pending_saves", None)
             if callable(wait_pending):
-                await wait_pending()
+                deadline = time.monotonic() + timeout
+                drained = False
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        drained = await wait_pending(timeout=remaining)
+                        break
+                    except TypeError:
+                        await wait_pending()
+                        drained = True
+                        break
+                    except asyncio.CancelledError:
+                        # Do not skip the pending-save wait on cancellation.
+                        continue
+                if not drained:
+                    LOG.warning(
+                        "handover: pending router state write did not finish within %.1fs; "
+                        "fencing commits before releasing supervisor lock",
+                        timeout,
+                    )
+            fence = getattr(self.fleet.router, "fence_commits", None)
+            fenced = True
+            if callable(fence):
+                # Bound BOTH thread-pool queueing and lock acquisition so a
+                # stalled os.replace() or saturated executor cannot hang step 7.
+                fence_deadline = time.monotonic() + timeout
+                fenced = False
+                while True:
+                    remaining = fence_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        try:
+                            fenced = await asyncio.wait_for(
+                                asyncio.to_thread(fence, remaining), timeout=remaining
+                            )
+                        except TypeError:
+                            await asyncio.wait_for(asyncio.to_thread(fence), timeout=remaining)
+                            fenced = True
+                        break
+                    except asyncio.TimeoutError:
+                        fenced = False
+                        break
+                    except asyncio.CancelledError:
+                        continue
+            if not fenced:
+                # A worker thread may still be inside os.replace(). Keep flock
+                # held until os._exit(0) terminates the thread and releases the
+                # lock atomically, preventing any overwrite of the successor.
+                LOG.warning(
+                    "handover: router commit fence did not complete within %.1fs; "
+                    "holding supervisor lock until process exit",
+                    timeout,
+                )
+                return
             lock.release()
         except OSError:
             # Nothing to do about it from here, and the listener is already

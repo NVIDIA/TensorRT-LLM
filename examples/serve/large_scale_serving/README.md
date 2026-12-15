@@ -61,6 +61,8 @@ Day-to-day:
 pytest --confcutdir=../../../tests/unittest/serve/large_scale_serving ../../../tests/unittest/serve/large_scale_serving  # pure stdlib CPU tests, no GPUs needed
 ```
 
+> **Network security note:** This example gateway listens on plain HTTP without built-in TLS, so `x-api-key` headers (including `serve.sh gateway --start/--stop` control calls) travel unencrypted. Run the gateway only on an isolated/trusted cluster network or place it behind a TLS-terminating proxy and publish the `https://` address.
+
 ## What is here
 
 | path | runs where | role |

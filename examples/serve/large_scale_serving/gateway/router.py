@@ -433,6 +433,7 @@ class Router:
         self.ttl = ttl
         self.capacity = capacity
         self.policy = policy
+        self.policies = None
         self.key_sources = list(key_sources)
         self.state_path = state_path
         self.pool_affinity = pool_affinity
@@ -494,11 +495,14 @@ class Router:
         # save and flush_now -- and os.replace makes the loser of a race
         # invisible rather than obviously wrong. See write_snapshot.
         self._write_lock = threading.Lock()
+        self._commit_lock = threading.Lock()
+        self._commit_fenced = False
         self._snapshots = itertools.count(1)
         self._written_seq = 0
         self._pending_saves = 0
         self._saves_idle = None
         self._save_tasks = set()
+        self._pause_tokens = {}
 
     # -- persistence ------------------------------------------------------
     def load(self):
@@ -720,8 +724,16 @@ class Router:
                     if fsync:
                         handle.flush()
                         os.fsync(handle.fileno())
-                os.replace(tmp, self.state_path)
-                self._written_seq = max(self._written_seq, seq)
+                with self._commit_lock:
+                    if self._commit_fenced:
+                        if os.path.exists(tmp):
+                            try:
+                                os.unlink(tmp)
+                            except OSError:
+                                pass
+                        return
+                    os.replace(tmp, self.state_path)
+                    self._written_seq = max(self._written_seq, seq)
                 if fsync:
                     self._fsync_directory()
         except OSError as exc:
@@ -772,12 +784,38 @@ class Router:
         await asyncio.shield(write_task)
         return True
 
-    async def wait_pending_saves(self):
-        """Wait until every in-flight background snapshot write finishes."""
+    def fence_commits(self, timeout=None):
+        """Prevent any late worker-thread snapshot from replacing state_path."""
+        self._commit_fenced = True
+        if timeout is None:
+            with self._commit_lock:
+                self._commit_fenced = True
+            return True
+        acquired = self._commit_lock.acquire(timeout=max(0.0, float(timeout)))
+        if acquired:
+            try:
+                self._commit_fenced = True
+            finally:
+                self._commit_lock.release()
+        return acquired
+
+    async def wait_pending_saves(self, timeout=None):
+        """Wait until every in-flight background snapshot write finishes (or timeout)."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         while self._pending_saves > 0:
             if self._saves_idle is None:
                 self._saves_idle = asyncio.Event()
-            await self._saves_idle.wait()
+            if deadline is None:
+                await self._saves_idle.wait()
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    await asyncio.wait_for(self._saves_idle.wait(), remaining)
+                except asyncio.TimeoutError:
+                    return self._pending_saves == 0
+        return True
 
     async def flush_now(self):
         """Persist the pin table right now, changed or not, and wait for it.

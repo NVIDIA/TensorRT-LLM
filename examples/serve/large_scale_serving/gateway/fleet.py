@@ -209,6 +209,7 @@ class Pool:
         self.seen_running = set()
         self.superseded = set()
         self.draining = {}
+        self.reclaim_retry = {}
         self.relaying = {}
         self.relay_jobs = {}
         self.lost = {}
@@ -249,6 +250,7 @@ class Fleet:
         self.backends = {}  # job_id -> Backend
         self.active = None  # job_id currently taking new requests
         self.draining = {}  # job_id -> reclaim deadline (unix ts)
+        self.reclaim_retry = {}  # job_id -> (attempts, next_retry_ts)
         # A default dict on purpose. Requests outlive their backend's entry --
         # discovery can retire a job while its streams are still draining -- and
         # the release below runs in a finally that also closes the client
@@ -653,6 +655,7 @@ class Fleet:
             state.lost.setdefault(job_id, (backend.run_dir, now))
             self.backends.pop(job_id, None)
             state.draining.pop(job_id, None)
+            state.reclaim_retry.pop(job_id, None)
             state.superseded.discard(job_id)
             # Keep the counter while anything is still streaming off this
             # backend; a later sweep collects it once the count reaches zero.
@@ -864,6 +867,7 @@ class Fleet:
             self.superseded.discard(winner)
             if winner in self.draining:
                 self.draining.pop(winner, None)
+                self.reclaim_retry.pop(winner, None)
                 LOG.info("%scancelled drain of re-elected backend %s", tag, winner)
 
         # Only a forward handover marks the predecessor. Falling back to an
@@ -927,6 +931,7 @@ class PoolView:
         "seen_running",
         "superseded",
         "draining",
+        "reclaim_retry",
         "relaying",
         "relay_jobs",
         "lost",
@@ -965,6 +970,10 @@ class PoolView:
     @property
     def revived(self):
         return self.fleet.revived
+
+    @property
+    def supervisor_lock(self):
+        return self.fleet.supervisor_lock
 
     def __getattr__(self, attr):
         if attr in PoolView.STATE:

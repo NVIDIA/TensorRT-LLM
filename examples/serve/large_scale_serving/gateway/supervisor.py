@@ -53,7 +53,43 @@ def trusted_run_dir(fleet, backend):
     return run_dir if isinstance(run_dir, str) else ""
 
 
+def _supervisor_lock_retired(fleet):
+    root = getattr(fleet, "fleet", fleet)
+    lock = getattr(root, "supervisor_lock", None) or getattr(fleet, "supervisor_lock", None)
+    return lock is not None and bool(getattr(lock, "retired", False))
+
+
+async def _communicate_or_terminate(proc):
+    try:
+        out, _ = await proc.communicate()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        pass
+        raise
+    return proc.returncode, out.decode(errors="replace").strip()
+
+
 async def run_serve_sh(fleet, *serve_args):
+    if _supervisor_lock_retired(fleet):
+        LOG.info(
+            "skipping %s %s: supervisor lock retired", fleet.args.serve_sh, " ".join(serve_args)
+        )
+        return 1, "supervisor lock retired"
     try:
         proc = await asyncio.create_subprocess_exec(
             fleet.args.serve_sh,
@@ -69,12 +105,16 @@ async def run_serve_sh(fleet, *serve_args):
         # while having already spent its retry budget.
         LOG.error("cannot run %s: %s", fleet.args.serve_sh, exc)
         return None, ""
-    out, _ = await proc.communicate()
-    return proc.returncode, out.decode(errors="replace").strip()
+    return await _communicate_or_terminate(proc)
 
 
 async def run_fleetctl(fleet, *fleetctl_args):
     """Invoke fleetctl, the only thing that knows the configured fleet."""
+    if _supervisor_lock_retired(fleet):
+        LOG.info(
+            "skipping %s %s: supervisor lock retired", fleet.args.fleetctl, " ".join(fleetctl_args)
+        )
+        return 1, "supervisor lock retired"
     try:
         proc = await asyncio.create_subprocess_exec(
             fleet.args.fleetctl,
@@ -87,8 +127,7 @@ async def run_fleetctl(fleet, *fleetctl_args):
     except OSError as exc:
         LOG.error("cannot run %s: %s", fleet.args.fleetctl, exc)
         return None, ""
-    out, _ = await proc.communicate()
-    return proc.returncode, out.decode(errors="replace").strip()
+    return await _communicate_or_terminate(proc)
 
 
 SLURM_WRAPPER = ""
@@ -111,8 +150,7 @@ async def run_slurm_command(*command):
     except OSError as exc:
         LOG.error("cannot run %s: %s", command[0], exc)
         return None, ""
-    out, _ = await proc.communicate()
-    return proc.returncode, out.decode(errors="replace").strip()
+    return await _communicate_or_terminate(proc)
 
 
 async def slurm_job_status(job_id):
@@ -205,8 +243,12 @@ async def submit_successor(fleet, now, label):
 
 async def release_job(fleet, job_id, run_dir):
     """Stop one serving job. `quit` needs a live control dir; else scancel."""
+    if _supervisor_lock_retired(fleet):
+        return False
     if run_dir:
         code, out = await run_serve_sh(fleet, "quit", run_dir)
+        if _supervisor_lock_retired(fleet):
+            return False
         if code == 0:
             LOG.info("released %s via quit (%s)", job_id, run_dir)
             return True
@@ -267,6 +309,7 @@ async def stop_server(fleet):
 
     inflight = sum(fleet.inflight.get(job_id, 0) for job_id, _ in targets)
     fleet.draining.clear()
+    fleet.reclaim_retry.clear()
     fleet.superseded.clear()
     # Stop routing before the servers go down: a clean 503 beats a truncated
     # response mid-stream.
@@ -322,9 +365,13 @@ async def supervise_pending(fleet, now):
     if backend is not None:
         if not backend.healthy and attempt_failed(backend):
             LOG.warning("successor %s failed to start; restarting its retained allocation", job_id)
+            if _supervisor_lock_retired(fleet):
+                return
             run_dir = trusted_run_dir(fleet, backend)
             if run_dir:
                 code, out = await run_serve_sh(fleet, "restart", run_dir)
+                if _supervisor_lock_retired(fleet):
+                    return
             else:
                 code, out = 1, "no trusted run_dir for %s" % job_id
             if code == 0:
@@ -385,6 +432,8 @@ async def supervise_pending(fleet, now):
     # retrying so a delayed job cannot later appear as a duplicate successor.
     should_cancel = state == "RUNNING" or "held" in reason.lower()
     if should_cancel:
+        if _supervisor_lock_retired(fleet):
+            return
         LOG.warning(
             "successor %s is %s without registering (%s); cancelling and retrying",
             job_id,
@@ -491,6 +540,8 @@ async def revive_dead_backends(fleet, now):
         # there admits ten minutes of new requests that are then all cut
         # mid-stream together; Slurm requeues the job on its own afterwards.
         notice = await slurm_preemption_notice(job_id)
+        if _supervisor_lock_retired(fleet):
+            return
         if notice is not None:
             if _PREEMPTION_NOTED.get(job_id) != notice:
                 _PREEMPTION_NOTED[job_id] = notice
@@ -1136,25 +1187,43 @@ async def _supervise_pool(fleet):
 
     # Reclaim: the drained job is already past being useful, and its allocation
     # is worth releasing a little early.
+    reclaim_retry = fleet.reclaim_retry
     for job_id, deadline in list(fleet.draining.items()):
         if job_id == fleet.active:
             LOG.warning("%scancelled stale drain of active backend %s", tag, job_id)
             fleet.draining.pop(job_id, None)
+            reclaim_retry.pop(job_id, None)
             continue
         backend = fleet.backends.get(job_id)
         if backend is None:
             fleet.draining.pop(job_id, None)
+            reclaim_retry.pop(job_id, None)
+            continue
+        if getattr(backend, "manual", False):
+            fleet.draining.pop(job_id, None)
+            reclaim_retry.pop(job_id, None)
             continue
         inflight = fleet.inflight.get(job_id, 0)
         why = reclaim_due(fleet, inflight, deadline, now)
         if why is None:
             continue
+        attempts, next_retry = reclaim_retry.get(job_id, (0, 0.0))
+        if now < next_retry:
+            continue
         LOG.info("%sreclaiming %s (%s, inflight=%d)", tag, job_id, why, inflight)
         run_dir = trusted_run_dir(fleet, backend)
         if run_dir:
             code, out = await run_serve_sh(fleet, "quit", run_dir)
-            if code != 0:
-                LOG.error("%squit %s failed (rc=%d): %s", tag, job_id, code, out)
+            if _supervisor_lock_retired(fleet):
+                return
+            if fleet.draining.get(job_id) != deadline or job_id == fleet.active:
+                continue
+            if code == 0:
+                fleet.draining.pop(job_id, None)
+                reclaim_retry.pop(job_id, None)
+                continue
+            LOG.error("%squit %s failed (rc=%s): %s", tag, job_id, code, out)
         else:
             LOG.warning("%sskipping quit for %s: no trusted run_dir", tag, job_id)
-        fleet.draining.pop(job_id, None)
+        delay = min(300.0, 30.0 * (2 ** min(attempts, 10)))
+        reclaim_retry[job_id] = (attempts + 1, now + delay)
