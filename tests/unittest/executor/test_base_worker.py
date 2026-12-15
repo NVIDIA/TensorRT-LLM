@@ -549,7 +549,9 @@ def test_submit_invalid_disaggregated_params_delivers_error_via_postproc(
 
         valid_inp = by_client_id[valid_request.id]
         assert isinstance(valid_inp, PostprocWorker.Input)
+        assert not isinstance(valid_inp.rsp, ErrorResponse)
         assert valid_inp.rsp.client_id == valid_request.id
+        assert valid_inp.rsp.result is not None
         assert valid_inp.rsp.result.is_final
         assert valid_inp.sampling_params is not None
         assert worker._results == {}
