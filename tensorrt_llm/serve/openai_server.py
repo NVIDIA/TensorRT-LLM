@@ -5,6 +5,7 @@
 import array
 import asyncio
 import base64
+import copy
 import functools
 import json
 import os
@@ -106,7 +107,8 @@ from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
                                                    AnthropicMessagesRequest)
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
-from tensorrt_llm.serve.chat_utils import (load_chat_template,
+from tensorrt_llm.serve.chat_utils import (MM_EMBEDS_MAX_BYTES_ENV,
+                                           load_chat_template,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
@@ -156,6 +158,7 @@ from tensorrt_llm.serve.postprocess_handlers import (
     responses_api_streaming_post_processor)
 from tensorrt_llm.serve.prompt_embeds import (DISABLED_MESSAGE,
                                               ChatPromptEmbedsPart,
+                                              byte_limit_from_env,
                                               decode_prompt_embeds,
                                               has_prompt_embeds_parts,
                                               model_hidden_size,
@@ -947,9 +950,21 @@ class OpenAIServer(_VideoRoutesMixin):
         self.allow_request_chat_template = allow_request_chat_template
         # Clients may send tensor payloads (prompt_embeds) only when enabled.
         self.enable_prompt_embeds = enable_prompt_embeds
-        # Read at startup so a bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES fails here.
+        # Read at startup so a bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES or
+        # TRTLLM_MM_EMBEDS_MAX_BYTES fails here.
         self._prompt_embeds_max_bytes = (prompt_embeds_max_bytes()
                                          if enable_prompt_embeds else None)
+        # A copy, so the limit stays this server's when another one is built
+        # from the same config.
+        self.multimodal_server_config = copy.copy(self.multimodal_server_config
+                                                  or MultimodalServerConfig())
+        self.multimodal_server_config.embeds_max_bytes = byte_limit_from_env(
+            MM_EMBEDS_MAX_BYTES_ENV,
+            self.multimodal_server_config.embeds_max_bytes)
+        logger.info(
+            "Per-request embeddings limits: image/video embeddings "
+            f"{self.multimodal_server_config.embeds_max_bytes} bytes, "
+            f"prompt_embeds {self._prompt_embeds_max_bytes or 'disabled'}.")
         self._internal_disagg_auth_key = internal_disagg_auth_key
         self._enable_rl_control_endpoints = enable_rl_control_endpoints
         self._rl_control_api_key = rl_control_api_key
@@ -1736,6 +1751,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 harmony_adapter_factory=get_harmony_adapter
                 if self.use_harmony else None,
                 chat_template=self.chat_template,
+                multimodal_server_config=self.multimodal_server_config,
             )
             self.resource_governor.register_routes(self.app)
         else:

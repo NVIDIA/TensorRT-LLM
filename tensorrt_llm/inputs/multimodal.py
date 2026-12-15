@@ -1448,6 +1448,9 @@ def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping],
 @dataclass
 class MultimodalServerConfig():
     media_io_kwargs: Optional[dict] = None
+    # Per-request limit on decoded image/video embedding bytes; trtllm-serve
+    # sets it at startup from TRTLLM_MM_EMBEDS_MAX_BYTES.
+    embeds_max_bytes: int = 256 * 1024 * 1024
 
     def __post_init__(self) -> None:
         _validate_media_io_kwargs(self.media_io_kwargs, from_server=True)

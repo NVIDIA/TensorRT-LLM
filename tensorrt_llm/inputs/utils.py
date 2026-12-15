@@ -495,6 +495,27 @@ def _check_values(tensor: torch.Tensor, max_abs: float) -> None:
                              f"outside +-{max_abs}.")
 
 
+def base64_line_breaks(num_chars: int) -> int:
+    """Return the most line-break characters MIME-wrapped base64 text of ``num_chars`` holds.
+
+    Line wrapping adds up to two characters per 76.
+    """
+    return num_chars // 38 + 2
+
+
+def base64_char_limit(max_bytes: int,
+                      text_chars: int,
+                      num_payloads: int = 1) -> int:
+    """Return the most base64 characters payloads may hold under ``max_bytes``.
+
+    The ``text_chars`` characters sent earn the allowance for line breaks, so
+    wrapped text is not refused for them.
+    """
+    encoded_limit = 4 * ((max_bytes + 2) // 3)
+    return (encoded_limit + base64_line_breaks(min(text_chars, encoded_limit)) +
+            2 * (num_payloads - 1))
+
+
 def load_base64_tensor(data: str,
                        *,
                        max_bytes: int,
@@ -549,8 +570,7 @@ def load_base64_tensor_sized(
         raise TypeError(f"Tensor payload must be a base64 string, got "
                         f"{type(data).__name__}.")
     encoded_limit = 4 * ((max_bytes + 2) // 3)
-    # Line-wrapped (MIME style) text adds up to two characters per 76.
-    if len(data) > encoded_limit + encoded_limit // 38 + 2:
+    if len(data) > base64_char_limit(max_bytes, len(data)):
         raise ValueError(
             f"Tensor payload is {len(data)} base64 characters, over the "
             f"{max_bytes}-byte limit.")
@@ -609,6 +629,19 @@ async def async_load_base64_tensor(
     """
     kwargs = {} if max_abs is None else {"max_abs": max_abs}
     return await BaseMediaIO._run_in_executor(load_base64_tensor,
+                                              data,
+                                              max_bytes=max_bytes,
+                                              **kwargs)
+
+
+async def async_load_base64_tensor_sized(
+        data: str,
+        *,
+        max_bytes: int,
+        max_abs: Optional[float] = None) -> tuple[torch.Tensor, int]:
+    """Run :func:`load_base64_tensor_sized` off the event loop, as :func:`async_load_base64_tensor` does."""
+    kwargs = {} if max_abs is None else {"max_abs": max_abs}
+    return await BaseMediaIO._run_in_executor(load_base64_tensor_sized,
                                               data,
                                               max_bytes=max_bytes,
                                               **kwargs)
@@ -946,6 +979,8 @@ class MultimodalDataTracker:
         self._placeholder_order: list[dict[str, Union[str, int]]] = []
         # Base64 characters charged for the request's embeddings parts so far.
         self._embedding_payload_chars = 0
+        # Decoded bytes of the request's embeddings parts so far.
+        self._embedding_decoded_bytes = 0
         # Embeddings parts of this request that may decode at once, so one
         # request cannot queue thousands of jobs on the shared media pool.
         self.embedding_decode_slots = asyncio.Semaphore(8)
@@ -1045,23 +1080,44 @@ class MultimodalDataTracker:
                                  min_part_bytes: int = 0) -> None:
         """Charge a base64 embeddings payload against the request's byte limit.
 
-        Each payload counts as at least `min_part_bytes` decoded bytes, so the
-        limit also bounds how many parts a request carries. Raises
-        `ValueError` once the request's payloads together could decode to more
-        than `max_bytes`, before any of them is decoded. `setting` names where
-        the limit is configured, for the error message.
+        This is a preliminary estimate before decoding; `charge_decoded_embedding`
+        then charges each decoded archive exactly. Each payload counts as at
+        least `min_part_bytes` decoded bytes, so the limit also bounds how many
+        parts a request carries. Raises `ValueError` once the request's
+        payloads together, less the most line breaks they could hold, exceed
+        `max_bytes` in base64. `setting` names where the limit is configured,
+        for the error message.
         """
         if not self._charge_embeddings:
             return
-        self._embedding_payload_chars += max(num_chars, min_part_bytes * 4 // 3)
-        max_chars = 4 * ((max_bytes + 2) // 3)
-        if self._embedding_payload_chars > max_chars:
+        # A part's line breaks are not charged, but it never counts below
+        # the minimum.
+        self._embedding_payload_chars += max(
+            num_chars - base64_line_breaks(num_chars), min_part_bytes * 4 // 3)
+        if self._embedding_payload_chars > 4 * ((max_bytes + 2) // 3):
             source = f" set by {setting}" if setting else ""
             floor = (f"; each part counts as at least {min_part_bytes} bytes"
                      if min_part_bytes else "")
             raise ValueError(
                 f"Embedding payloads in this request exceed the {max_bytes}-"
                 f"byte limit{source}{floor}.")
+
+    def charge_decoded_embedding(self,
+                                 num_bytes: int,
+                                 max_bytes: int,
+                                 *,
+                                 setting: Optional[str] = None) -> None:
+        """Charge a decoded embeddings tensor against the request's byte limit.
+
+        Raises `ValueError` once the request's decoded embeddings together
+        exceed `max_bytes`.
+        """
+        self._embedding_decoded_bytes += num_bytes
+        if self._embedding_decoded_bytes > max_bytes:
+            source = f" set by {setting}" if setting else ""
+            raise ValueError(
+                f"Embedding payloads in this request exceed the {max_bytes}-"
+                f"byte limit{source}.")
 
     def add_data(self,
                  media_type: str,

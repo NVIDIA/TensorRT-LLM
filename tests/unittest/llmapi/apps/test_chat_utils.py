@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -14,7 +15,11 @@ from tensorrt_llm.inputs import MultimodalDataTracker, media_io
 from tensorrt_llm.inputs.media_io import AudioMediaIO, VideoMediaIO
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
-from tensorrt_llm.inputs.utils import retrieve_multimodal_placeholder
+from tensorrt_llm.inputs.utils import (
+    base64_char_limit,
+    load_base64_tensor_sized,
+    retrieve_multimodal_placeholder,
+)
 from tensorrt_llm.serve import chat_utils as _chat_utils
 from tensorrt_llm.serve.chat_utils import (
     _make_media_io,
@@ -1378,12 +1383,12 @@ class TestEmbedsParts:
         with pytest.raises(ValueError, match="unsupported pickle opcode"):
             await result["data"]
 
-    def test_request_byte_limit_spans_parts(self, mm_tracker, monkeypatch):
+    def test_request_byte_limit_spans_parts(self, mm_tracker):
         import torch
 
         data = _b64_tensor(torch.zeros(16, 16))
         min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
-        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(min_part * 3 // 2))
+        mm_tracker._multimodal_server_config.embeds_max_bytes = min_part * 3 // 2
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
         first = parse_chat_message_content_part(part, mm_tracker)
         first["data"].close()
@@ -1392,28 +1397,62 @@ class TestEmbedsParts:
         ):
             parse_chat_message_content_part(part, mm_tracker)
 
-    def test_each_part_is_charged_at_least_the_minimum(self, mm_tracker, monkeypatch):
+    def test_each_part_is_charged_at_least_the_minimum(self, mm_tracker):
         import torch
 
         min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
-        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(4 * min_part))
-        tiny = {"type": "image_embeds", "image_embeds": {"data": _b64_tensor(torch.zeros(1, 1))}}
-        for _ in range(4):
-            parse_chat_message_content_part(tiny, mm_tracker)["data"].close()
+        mm_tracker._multimodal_server_config.embeds_max_bytes = 100 * min_part
+        # Parts just under the minimum, whose line-break allowance must not
+        # bring their charge below it.
+        data = _b64_tensor(torch.zeros(16, 980))
+        assert len(data) < min_part * 4 // 3 < len(data) + len(data) // 38
+        part = {"type": "image_embeds", "image_embeds": {"data": data}}
+        for _ in range(100):
+            parse_chat_message_content_part(part, mm_tracker)["data"].close()
         with pytest.raises(ValueError, match=f"exceed the .*at least {min_part} bytes"):
-            parse_chat_message_content_part(tiny, mm_tracker)
+            parse_chat_message_content_part(part, mm_tracker)
 
-    def test_part_above_the_minimum_is_charged_its_length(self, mm_tracker, monkeypatch):
+    def test_part_above_the_minimum_is_charged_its_length(self, mm_tracker):
         import torch
 
         min_part = _chat_utils._MM_EMBEDS_MIN_PART_BYTES
-        monkeypatch.setenv(_chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(4 * min_part))
+        mm_tracker._multimodal_server_config.embeds_max_bytes = 3 * min_part
         data = _b64_tensor(torch.zeros(128, 256))
         assert len(data) > 2 * min_part * 4 // 3
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
         parse_chat_message_content_part(part, mm_tracker)["data"].close()
         with pytest.raises(ValueError, match="exceed the"):
             parse_chat_message_content_part(part, mm_tracker)
+
+    @pytest.mark.asyncio
+    async def test_line_breaks_are_not_charged(self, mm_tracker):
+        import torch
+
+        embedding = torch.zeros(128, 256)
+        raw = base64.b64decode(_b64_tensor(embedding))
+        wrapped = base64.encodebytes(raw).decode("ascii").replace("\n", "\r\n")
+        assert len(wrapped) > 4 * ((len(raw) + 2) // 3)
+        mm_tracker._multimodal_server_config.embeds_max_bytes = len(raw)
+        part = {"type": "image_embeds", "image_embeds": {"data": wrapped}}
+        loaded = await parse_chat_message_content_part(part, mm_tracker)["data"]
+        assert torch.equal(loaded, embedding)
+
+    @pytest.mark.asyncio
+    async def test_decoded_bytes_are_charged(self, mm_tracker):
+        import torch
+
+        data = _b64_tensor(torch.zeros(128, 256))
+        archive = len(base64.b64decode(data))
+        # Two parts pass the base64 check, whose allowance for line breaks
+        # lets unwrapped text decode past the limit, but not the decoded one,
+        # which charges whole archives, not only their storage.
+        limit = 2 * archive - 1
+        assert 2 * len(data) <= base64_char_limit(limit, 2 * len(data), 2)
+        mm_tracker._multimodal_server_config.embeds_max_bytes = limit
+        part = {"type": "image_embeds", "image_embeds": {"data": data}}
+        loads = [parse_chat_message_content_part(part, mm_tracker)["data"] for _ in range(2)]
+        with pytest.raises(ValueError, match="exceed the"):
+            await asyncio.gather(*loads)
 
     @pytest.mark.asyncio
     async def test_at_most_eight_parts_of_a_request_decode_at_once(self, mm_tracker, monkeypatch):
@@ -1428,17 +1467,19 @@ class TestEmbedsParts:
             peak = max(peak, in_flight)
             await asyncio.sleep(0)
             in_flight -= 1
-            return data
+            return load_base64_tensor_sized(data, **kwargs)
 
-        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", counting_decoder)
-        payloads = [_b64_tensor(torch.full((1, 1), float(i))) for i in range(20)]
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor_sized", counting_decoder)
+        tensors = [torch.full((1, 1), float(i)) for i in range(20)]
+        payloads = [_b64_tensor(t) for t in tensors]
         loads = [
             parse_chat_message_content_part(
                 {"type": "image_embeds", "image_embeds": {"data": data}}, mm_tracker
             )["data"]
             for data in payloads
         ]
-        assert await asyncio.wait_for(asyncio.gather(*loads), timeout=10) == payloads
+        loaded = await asyncio.wait_for(asyncio.gather(*loads), timeout=10)
+        assert all(torch.equal(a, b) for a, b in zip(loaded, tensors, strict=True))
         assert peak == 8
 
     @pytest.mark.asyncio
@@ -1450,11 +1491,11 @@ class TestEmbedsParts:
         import torch
 
         data = _b64_tensor(torch.zeros(16, 16))
-        monkeypatch.setenv(
-            _chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(_chat_utils._MM_EMBEDS_MIN_PART_BYTES)
+        server_config = MultimodalServerConfig(
+            embeds_max_bytes=_chat_utils._MM_EMBEDS_MIN_PART_BYTES
         )
         decoder = AsyncMock()
-        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", decoder)
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor_sized", decoder)
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
         messages = [{"role": "user", "content": [part, part]}]
 
@@ -1462,7 +1503,7 @@ class TestEmbedsParts:
             return parse_chat_messages_coroutines(
                 messages,
                 MagicMock(),
-                None,
+                server_config,
                 model_type_override="qwen2_vl",
                 resolve_media=resolve_media,
             )
@@ -1498,11 +1539,11 @@ class TestEmbedsParts:
 
         data = _b64_tensor(torch.zeros(16, 16))
         parts = 3 if failure == "registration" else 1
-        monkeypatch.setenv(
-            _chat_utils.MM_EMBEDS_MAX_BYTES_ENV, str(parts * _chat_utils._MM_EMBEDS_MIN_PART_BYTES)
+        server_config = MultimodalServerConfig(
+            embeds_max_bytes=parts * _chat_utils._MM_EMBEDS_MIN_PART_BYTES
         )
         decoder = AsyncMock()
-        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", decoder)
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor_sized", decoder)
         loads = []
         parse_embeds_part = _chat_utils._parse_embeds_part
 
@@ -1537,7 +1578,7 @@ class TestEmbedsParts:
             warnings.simplefilter("always")
             with pytest.raises((ValueError, TypeError), match=match):
                 parse_chat_messages_coroutines(
-                    messages, MagicMock(), None, model_type_override=model_type
+                    messages, MagicMock(), server_config, model_type_override=model_type
                 )
             gc.collect()
         assert loads
@@ -1549,7 +1590,11 @@ class TestEmbedsParts:
     async def test_mixed_embeds_keep_send_order(self, monkeypatch):
         import torch
 
-        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", AsyncMock())
+        monkeypatch.setattr(
+            _chat_utils,
+            "async_load_base64_tensor_sized",
+            AsyncMock(return_value=(torch.zeros(1), 4)),
+        )
         data = _b64_tensor(torch.zeros(4, 8))
 
         def video():
@@ -1590,7 +1635,11 @@ class TestEmbedsParts:
 
         # This model's template ranks image before video across the request.
         model_type = "NemotronH_Nano_VL_V2"
-        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", AsyncMock())
+        monkeypatch.setattr(
+            _chat_utils,
+            "async_load_base64_tensor_sized",
+            AsyncMock(return_value=(torch.zeros(1), 4)),
+        )
         data = _b64_tensor(torch.zeros(4, 8))
         messages = [
             {

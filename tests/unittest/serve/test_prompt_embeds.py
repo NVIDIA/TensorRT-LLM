@@ -20,9 +20,10 @@ from test_common.llm_data import llm_models_root
 from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
 from test_common.serve.fakes import FakeLLM
 
+from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
-from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV, parse_chat_messages_coroutines
 from tensorrt_llm.serve.openai_protocol import ResponsesRequest
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.prompt_embeds import (
@@ -221,16 +222,43 @@ def test_completion_byte_limit_counts_whole_archive(
         assert len(_generator(server).generate_calls) == (2 if status == 200 else 0)
 
 
+@pytest.mark.parametrize("env", [PROMPT_EMBEDS_MAX_BYTES_ENV, MM_EMBEDS_MAX_BYTES_ENV])
 @pytest.mark.parametrize("value", ["256MiB", "", "0", "-1", str(2**64)])
 def test_bad_byte_limit_fails_startup(
-    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch, value: str
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch, env: str, value: str
 ) -> None:
-    """A bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES stops a server that enables prompt_embeds."""
-    monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, value)
-    with pytest.raises(ValueError, match=PROMPT_EMBEDS_MAX_BYTES_ENV):
+    """A bad embeddings byte limit stops the server at startup."""
+    monkeypatch.setenv(env, value)
+    with pytest.raises(ValueError, match=env):
         _client(serve_env)
-    # The variable is not read when prompt_embeds are disabled.
-    _client(serve_env, enabled=False)
+    if env == PROMPT_EMBEDS_MAX_BYTES_ENV:
+        # The variable is not read when prompt_embeds are disabled.
+        _client(serve_env, enabled=False)
+    else:
+        with pytest.raises(ValueError, match=env):
+            _client(serve_env, enabled=False)
+
+
+def test_mm_byte_limit_is_read_at_startup(
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A valid multimodal embeddings limit set at startup holds for the server's life."""
+    shared = MultimodalServerConfig()
+    config = AggConfig(hidden_size=HIDDEN, governor_queue=True, multimodal_server_config=shared)
+    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, "100000")
+    server = serve_env.build_openai_server(config)
+    client = serve_env.client(server.app, lifespan=False)
+    assert server.resource_governor.multimodal_server_config is server.multimodal_server_config
+    # Neither a later environment nor another server built from the same
+    # config changes this server's limit.
+    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, str(2**30))
+    serve_env.build_openai_server(config)
+    part = {"type": "image_embeds", "image_embeds": {"data": _b64(torch.zeros(512, HIDDEN))}}
+    with client:
+        response = _chat(client, [{"role": "user", "content": [part]}])
+    assert response.status_code == 400
+    assert f"100000-byte limit set by {MM_EMBEDS_MAX_BYTES_ENV}" in response.text
+    assert not _generator(server).generate_calls
 
 
 @pytest.mark.parametrize("prompt", ["", None])

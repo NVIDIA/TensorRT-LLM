@@ -14,14 +14,18 @@ import tracemalloc
 import warnings
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import pytest
 import torch
 
 from tensorrt_llm.inputs import utils
 from tensorrt_llm.inputs.media_io import BaseMediaIO
-from tensorrt_llm.inputs.utils import async_load_base64_tensor, load_base64_tensor
+from tensorrt_llm.inputs.utils import (
+    async_load_base64_tensor,
+    async_load_base64_tensor_sized,
+    load_base64_tensor,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -253,20 +257,27 @@ def test_hand_built_pickle_accepted() -> None:
     assert decoded.shape == (4, 2)
 
 
-def test_async_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The async wrapper decodes on the media executor, else on the loop's default one."""
+@pytest.mark.parametrize("sized", [False, True], ids=["tensor", "sized"])
+def test_async_round_trip(monkeypatch: pytest.MonkeyPatch, sized: bool) -> None:
+    """The async wrappers decode on the media executor, else on the loop's default one."""
     threads = []
-    load = utils.load_base64_tensor
+    name = "load_base64_tensor_sized" if sized else "load_base64_tensor"
+    load = getattr(utils, name)
 
-    def spy(data: str, *, max_bytes: int) -> torch.Tensor:
+    def spy(data: str, *, max_bytes: int) -> Any:
         threads.append(threading.current_thread().name)
         return load(data, max_bytes=max_bytes)
 
     async def run(pool: Optional[ThreadPoolExecutor]) -> torch.Tensor:
+        data = _encode(tensor)
         with BaseMediaIO.use_executor(pool):
-            return await async_load_base64_tensor(_encode(tensor), max_bytes=_LIMIT)
+            if not sized:
+                return await async_load_base64_tensor(data, max_bytes=_LIMIT)
+            loaded, size = await async_load_base64_tensor_sized(data, max_bytes=_LIMIT)
+        assert size == len(base64.b64decode(data))
+        return loaded
 
-    monkeypatch.setattr(utils, "load_base64_tensor", spy)
+    monkeypatch.setattr(utils, name, spy)
     tensor = torch.arange(12.0).reshape(3, 4)
     with ThreadPoolExecutor(1, thread_name_prefix="media_test") as pool:
         assert torch.equal(asyncio.run(run(pool)), tensor)

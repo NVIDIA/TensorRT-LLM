@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 import torch
 
 from tensorrt_llm.inputs.prompt_embeds import PLACEHOLDER_TOKEN_ID  # noqa: F401 (re-exported)
-from tensorrt_llm.inputs.utils import load_base64_tensor_sized
+from tensorrt_llm.inputs.utils import base64_char_limit, load_base64_tensor_sized
 
 if TYPE_CHECKING:
     from starlette.requests import Request
@@ -51,26 +51,34 @@ class ChatPromptEmbedsPart:
     data: str
 
 
-def prompt_embeds_max_bytes() -> int:
-    """Return the per-request limit on decoded ``prompt_embeds`` bytes.
+def byte_limit_from_env(env: str, default: int) -> int:
+    """Return the byte limit set by environment variable ``env``, else ``default``.
+
+    Servers call this at startup, so a bad value fails the launch.
 
     Raises:
-        ValueError: ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` is set but is not a
-            positive integer of at most ``sys.maxsize``.
+        ValueError: The limit is not a positive integer of at most
+            ``sys.maxsize``.
     """
-    value = os.environ.get(PROMPT_EMBEDS_MAX_BYTES_ENV)
-    if value is None:
-        return DEFAULT_PROMPT_EMBEDS_MAX_BYTES
-    try:
-        limit = int(value)
-    except ValueError:
-        limit = 0
-    if not 0 < limit <= sys.maxsize:
+    value = os.environ.get(env)
+    limit = default
+    if value is not None:
+        try:
+            limit = int(value)
+        except ValueError:
+            limit = 0
+    if type(limit) is not int or not 0 < limit <= sys.maxsize:
+        source = env if value is not None else f"The default for {env}"
         raise ValueError(
-            f"{PROMPT_EMBEDS_MAX_BYTES_ENV} must be a positive integer byte count of at "
-            f"most {sys.maxsize}, got {value!r}."
+            f"{source} must be a positive integer byte count of at most {sys.maxsize}, "
+            f"got {value if value is not None else limit!r}."
         )
     return limit
+
+
+def prompt_embeds_max_bytes() -> int:
+    """Return the per-request limit on decoded ``prompt_embeds`` bytes."""
+    return byte_limit_from_env(PROMPT_EMBEDS_MAX_BYTES_ENV, DEFAULT_PROMPT_EMBEDS_MAX_BYTES)
 
 
 def new_chat_part(part: dict[str, Any]) -> ChatPromptEmbedsPart:
@@ -105,10 +113,8 @@ def decode_prompt_embeds(
     Returns:
         The tensors, in payload order.
     """
-    encoded_limit = 4 * ((max_bytes + 2) // 3)
-    # load_base64_tensor's allowance for line-wrapped (MIME) text.
-    encoded_limit += encoded_limit // 38 + 2 * len(payloads)
-    if sum(len(p) for p in payloads) > encoded_limit:
+    num_chars = sum(len(p) for p in payloads)
+    if num_chars > base64_char_limit(max_bytes, num_chars, len(payloads)):
         raise ValueError(
             f"prompt_embeds payloads exceed the {max_bytes}-byte request limit "
             f"({PROMPT_EMBEDS_MAX_BYTES_ENV})."
