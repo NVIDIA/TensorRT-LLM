@@ -70,40 +70,37 @@ def test_cli_custom_module_dirs_runs_before_parser_selection(tmp_path: Path) -> 
         "    pass\n"
     )
     stop_sentinel = RuntimeError("stop-after-parser-selection")
-    try:
-        with TOOL_PARSERS.isolated():
-            with patch(
-                "tensorrt_llm.commands.serve.get_is_diffusion_only_model",
-                side_effect=stop_sentinel,
-            ):
-                explicit = CliRunner().invoke(
-                    serve,
-                    [
-                        str(model_dir),
-                        "--tool_parser",
-                        "plugin_tool_parser",
-                        "--custom_module_dirs",
-                        str(plugin_dir),
-                    ],
-                )
-                assert explicit.exception is stop_sentinel, explicit.output
-                auto = CliRunner().invoke(
-                    serve,
-                    [
-                        str(model_dir),
-                        "--tool_parser",
-                        "auto",
-                        "--custom_module_dirs",
-                        str(plugin_dir),
-                    ],
-                )
-                assert auto.exception is stop_sentinel, auto.output
-            invalid = CliRunner().invoke(serve, [str(model_dir), "--tool_parser", "no_such_parser"])
-            assert invalid.exit_code == 2, invalid.output
-    finally:
-        sys.modules.pop(pkg_name, None)
-        if str(tmp_path) in sys.path:
-            sys.path.remove(str(tmp_path))
+    parent_dirs = {str(tmp_path), str(plugin_dir.resolve().parent)}
+    for parser_arg in ("plugin_tool_parser", "auto"):
+        try:
+            with TOOL_PARSERS.isolated():
+                assert TOOL_PARSERS.get("plugin_tool_parser") is None
+                with patch(
+                    "tensorrt_llm.commands.serve.get_is_diffusion_only_model",
+                    side_effect=stop_sentinel,
+                ):
+                    result = CliRunner().invoke(
+                        serve,
+                        [
+                            str(model_dir),
+                            "--tool_parser",
+                            parser_arg,
+                            "--custom_module_dirs",
+                            str(plugin_dir),
+                        ],
+                    )
+                assert result.exception is stop_sentinel, result.output
+        finally:
+            for mod_name in [
+                name for name in sys.modules if name == pkg_name or name.startswith(f"{pkg_name}.")
+            ]:
+                sys.modules.pop(mod_name, None)
+            for parent_dir in parent_dirs:
+                while parent_dir in sys.path:
+                    sys.path.remove(parent_dir)
+    with TOOL_PARSERS.isolated():
+        invalid = CliRunner().invoke(serve, [str(model_dir), "--tool_parser", "no_such_parser"])
+        assert invalid.exit_code == 2, invalid.output
 
 
 def test_override_before_first_lookup() -> None:
