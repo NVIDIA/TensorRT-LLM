@@ -1650,6 +1650,9 @@ class HelixDSAMetadataMixin:
 
     #: Whether the attention call under way is a token-sparse MLA call (``token_sparse_call``).
     _token_sparse_call = False
+    #: Helix context tokens persist owner-only (latent KV and indexer K) with or without the cached-KV context
+    #: feature; the DSA metadata builds its own context indptrs.
+    helix_context_slots_need_cached_kv = False
 
     # --- init ---
 

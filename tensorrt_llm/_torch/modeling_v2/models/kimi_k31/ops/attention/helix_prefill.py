@@ -45,8 +45,18 @@ if TYPE_CHECKING:
         DSAtrtllmAttentionMetadata,
     )
 
-#: Query heads of one FlashMLA sparse prefill call.
-FLASH_MLA_HEADS = 128
+#: Query head counts FlashMLA sparse prefill runs, smallest first.
+FLASH_MLA_HEADS = (64, 128)
+
+
+def _flash_mla_heads(heads: int) -> int:
+    """The FlashMLA sparse prefill head count that ``heads`` query heads pad to."""
+    for padded in FLASH_MLA_HEADS:
+        if heads <= padded:
+            return padded
+    raise NotImplementedError(
+        f"Helix DSA prefill runs at most {FLASH_MLA_HEADS[-1]} query heads per rank, not {heads}"
+    )
 
 
 class HelixSparsePrefillMLA(OpWrapper):
@@ -66,17 +76,18 @@ class HelixSparsePrefillMLA(OpWrapper):
         for cp in (2, 4, 8)
     )
     note = (
-        "FlashMLA sparse prefill runs 128 query heads per call: the padding heads are computed and dropped, so a "
-        "rank with fewer heads pays for 128."
+        "FlashMLA sparse prefill runs 64 or 128 query heads per call: the padding heads are computed and dropped, "
+        "so a rank with fewer heads pays for 64 (every K3.1 cell: 48 heads or fewer)."
     )
 
     def __call__(self, q_heads, w_uk, w_uv, kv, indices, softmax_scale, out):
         n, heads, _ = q_heads.shape
         kv_lora, nope = w_uk.shape[1], w_uk.shape[2]
         q_nope, q_pe = q_heads.split([nope, q_heads.shape[2] - nope], dim=-1)
-        # The padding heads stay uninitialized: FlashMLA computes every head independently and their outputs are
-        # sliced off below.
-        q_concat = q_heads.new_empty(n, FLASH_MLA_HEADS, kv.shape[-1])
+        # FlashMLA computes every head independently and the padding heads' outputs are sliced off below; they are
+        # zeroed so the kernel never reads uninitialized memory.
+        q_concat = q_heads.new_empty(n, _flash_mla_heads(heads), kv.shape[-1])
+        q_concat[:, heads:].zero_()
         bmm_out(
             q_nope.transpose(0, 1),
             w_uk.transpose(1, 2),
