@@ -384,6 +384,23 @@ class H3PipelineBase(BasePipeline):
                 encoder.discard()
             raise
 
+    @staticmethod
+    def _finish_stream_encoder(
+        encoder: Optional[StreamingMp4Encoder],
+    ) -> tuple[Optional[str], float]:
+        """Return the encoder's MP4 and the host seconds spent waiting for it.
+
+        The decode is synchronized first, so its tail stays in generation time
+        and only the wait after the decode counts as encoding.
+        """
+        if encoder is None:
+            return None, 0.0
+        if torch.cuda.is_available():
+            torch.cuda.current_stream().synchronize()
+        finish_start = time.perf_counter()
+        encoded_video_path = encoder.finish()
+        return encoded_video_path, time.perf_counter() - finish_start
+
     def load_weights(self, weights: dict) -> None:
         transformer_weights = weights.get(PipelineComponent.TRANSFORMER, weights)
         self.transformer.load_weights(transformer_weights)
@@ -1306,7 +1323,7 @@ class H3PipelineBase(BasePipeline):
                 audio_first=stream_encode,
             )
             timer.mark_end()
-            encoded_video_path = encoder.finish() if encoder is not None else None
+            encoded_video_path, encode_wait = self._finish_stream_encoder(encoder)
             logger.info(f"MiniMax-H3 inference completed in {time.time() - pipeline_start:.2f}s")
             return timer.fill(
                 PipelineOutput(
@@ -1315,5 +1332,6 @@ class H3PipelineBase(BasePipeline):
                     frame_rate=float(MINIMAX_H3_FPS),
                     audio_sample_rate=int(self.audio_vae.config.sampling_rate),
                     encoded_video_path=encoded_video_path,
+                    encode_wait=encode_wait,
                 )
             )

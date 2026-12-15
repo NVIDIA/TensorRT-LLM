@@ -792,7 +792,10 @@ class DiffusionExecutor:
             output = self.pipeline.run_inference(req)
             if log_cuda_memory:
                 self._log_cuda_peak_memory(req.request_id)
-            generation = time.perf_counter() - generation_start  # seconds
+            # seconds; the wait for a pipeline's own encoder is encoding, not generation.
+            generation = time.perf_counter() - generation_start
+            if isinstance(output, PipelineOutput):
+                generation -= output.encode_wait
 
             if self.rank == 0:
                 outputs = split_batch_output(output, req.batch_info) if req.batch_info else [output]

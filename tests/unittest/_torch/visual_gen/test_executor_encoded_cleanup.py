@@ -75,6 +75,21 @@ def test_a_failed_handoff_removes_the_mp4_and_reports_the_error(tmp_path) -> Non
     assert not directory.exists()
 
 
+def test_generation_leaves_out_the_pipeline_encoder_wait(tmp_path, monkeypatch) -> None:
+    output, _ = _encoded_output(tmp_path)
+    output.encode_wait = 3.0
+    executor = _executor(output, queue.Queue())
+    clock = iter((100.0, 105.0))
+    monkeypatch.setattr(executor_module.time, "perf_counter", lambda: next(clock, 105.0))
+
+    with patch.object(PipelineOutput, "to_handle"):
+        executor.process_request(_request(7))
+
+    response = executor.response_queue.get_nowait()
+    assert response.error_msg is None
+    assert response.generation == pytest.approx(2.0)
+
+
 class _FirstPutFails(queue.Queue):
     def put(self, item, block=True, timeout=None):
         if not getattr(self, "failed", False):

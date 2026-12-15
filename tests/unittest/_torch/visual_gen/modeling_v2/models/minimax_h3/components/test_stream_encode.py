@@ -29,6 +29,7 @@ from diffusers import AutoencoderKLMiniMaxH3
 from diffusers.configuration_utils import FrozenDict
 
 from tensorrt_llm._torch.visual_gen import stream_encode
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import pipeline as h3_pipeline
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import vae as h3_vae
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tiled_vae import (
     TiledAutoencoderKLMiniMaxH3,
@@ -292,6 +293,47 @@ def test_each_pipeline_encodes_under_its_own_root_while_another_creates_encoders
 
     for root, directories in zip(roots, results):
         assert [os.path.dirname(directory) for directory in directories] == [str(root)] * 3
+
+
+def test_encode_wait_counts_only_the_finish_after_the_decode(tmp_path, monkeypatch) -> None:
+    now = [100.0]
+    events = []
+    monkeypatch.setattr(h3_pipeline, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+
+    def delayed_probe() -> bool:
+        now[0] += 30.0
+        events.append("probe")
+        return True
+
+    class DecodeStream:
+        def synchronize(self) -> None:
+            now[0] += 5.0
+            events.append("decode synchronized")
+
+    def finish(encoder: StreamingMp4Encoder) -> str:
+        now[0] += 2.0
+        events.append("finish")
+        return encoder.output_path
+
+    monkeypatch.setattr(StreamingMp4Encoder, "is_available", delayed_probe)
+    monkeypatch.setattr(StreamingMp4Encoder, "finish", finish)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: DecodeStream())
+    pipeline = SimpleNamespace(
+        rank=0,
+        audio_vae=SimpleNamespace(config=SimpleNamespace(sampling_rate=24000)),
+        stream_encode_root=str(tmp_path),
+    )
+
+    with H3PipelineBase._stream_encoder(pipeline, num_frames=9, enabled=True) as encoder:
+        path, encode_wait = H3PipelineBase._finish_stream_encoder(encoder)
+        encoder.discard()
+
+    assert events == ["probe", "decode synchronized", "finish"]
+    assert path == encoder.output_path
+    # The probe and the decode tail stay in generation; only the finish is encoding.
+    assert encode_wait == pytest.approx(2.0)
+    assert H3PipelineBase._finish_stream_encoder(None) == (None, 0.0)
 
 
 def test_encoder_timeout_kills_a_child_that_never_reads(monkeypatch) -> None:

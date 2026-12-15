@@ -78,6 +78,8 @@ class PipelineOutput:
         encoded_video_path: MP4 the pipeline encoded on its decoding rank, in
             place of ``video``. Set only by a pipeline that streams frames into
             the encoder while it decodes; the consumer takes ownership of the file.
+        encode_wait: Host seconds the pipeline waited for that encoder after the
+            decode finished. The executor leaves it out of ``generation``.
     """
 
     image: Optional[torch.Tensor] = None
@@ -90,6 +92,7 @@ class PipelineOutput:
     denoise: float = 0.0
     post_denoise: float = 0.0
     encoded_video_path: Optional[str] = None
+    encode_wait: float = 0.0
 
     def discard_encoded_video(self) -> None:
         """Release the staged MP4 if its result cannot be handed to the caller."""
