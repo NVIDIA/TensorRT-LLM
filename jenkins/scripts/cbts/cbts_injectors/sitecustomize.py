@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Iterable, Mapping, Optional
 
 from cbts.coverage.collection import hooks, process_roles
 from cbts.coverage.collection.import_watch import ImportCompletionWatcher
+from cbts.coverage.collection.native_runtime import scan_loaded_native_modules
 from cbts.coverage.collection.pystart import PyStartTracker, read_source_config
 
 if TYPE_CHECKING:
@@ -222,6 +223,15 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
         # A pytest process is already running product-independent code worth recording (collection,
         # fixtures), and an inner pytest carries a real CBTS_TEST_ID from the start, so its import
         # phase belongs to that entry.
+        sys.meta_path.insert(
+            0,
+            ImportCompletionWatcher(
+                {
+                    "torch._ops": scan_loaded_native_modules,
+                    "torch._classes": scan_loaded_native_modules,
+                }
+            ),
+        )
         _tracker.start()
     else:
 
@@ -364,7 +374,11 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
         # pytest_configure, the inner one above -- and a process that never builds a pool just
         # leaves the patch unused. It's usually the *coordinator* (not a worker) that constructs
         # the pool.
-        _watched_imports = {"mpi4py.futures": _install_pool_patch}
+        _watched_imports = {
+            "mpi4py.futures": _install_pool_patch,
+            "torch._ops": scan_loaded_native_modules,
+            "torch._classes": scan_loaded_native_modules,
+        }
         if process_roles.is_mpi_pool_worker():
             # This process's channel address arrives only through mpi4py's own sync
             # handshake, not at exec like an ordinary child's -- see

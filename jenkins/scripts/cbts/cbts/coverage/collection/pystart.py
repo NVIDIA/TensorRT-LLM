@@ -24,10 +24,17 @@ import sys
 import threading
 from fnmatch import fnmatchcase
 from pathlib import Path
-from types import CodeType
+from types import CodeType, FunctionType
 from typing import Iterable, Mapping, Optional
 
 from cbts.coverage.collection.compact_db import canonicalize_path, write_leaf_database
+from cbts.coverage.collection.native_runtime import (
+    NATIVE_PORTAL_SENTINEL,
+    install_native_runtime_probes,
+    portal_tracker,
+    record_c_call_event,
+    scan_loaded_native_modules,
+)
 
 _MON = getattr(sys, "monitoring", None)
 _DEFAULT_TOOL_ID = int(os.environ.get("CBTS_PYSTART_TOOL_ID", "4"))
@@ -118,6 +125,13 @@ class PyStartTracker:
         # Disable this code object's PY_START (for this tool) until the next test's restart_events().
         return _MON.DISABLE
 
+    def _on_py_call(self, code: CodeType, offset: int, fn: object, arg0: object):
+        if type(fn) is not FunctionType:
+            record_c_call_event(fn, arg0)
+        # Keep `CALL` active at `(code, offset)` so polymorphic call sites (`for cb in ...: cb()`)
+        # never mute subsequent C-extension callable/method invocations after a Python lambda.
+        return None
+
     def start(self) -> bool:
         if not self.available:
             return False
@@ -126,16 +140,43 @@ class PyStartTracker:
         except ValueError:
             return False
         try:
+            events = _MON.events.PY_START
             _MON.register_callback(self.tool_id, _MON.events.PY_START, self._on_py_start)
-            _MON.set_events(self.tool_id, _MON.events.PY_START)
+            call_ev = getattr(_MON.events, "CALL", 0)
+            if call_ev:
+                _MON.register_callback(self.tool_id, call_ev, self._on_py_call)
+                events |= call_ev
+            _MON.set_events(self.tool_id, events)
         except Exception:
             with contextlib.suppress(Exception):
                 _MON.free_tool_id(self.tool_id)
             return False
         self._active = True
+        if self.data_dir:
+            os.environ.setdefault("CBTS_NATIVE_SPOOL_DIR", self.data_dir)
+        with contextlib.suppress(Exception):
+            install_native_runtime_probes(self.source_roots)
         return True
 
+    def _flush_native_portals(self) -> None:
+        with contextlib.suppress(Exception):
+            hits, had_overflow = portal_tracker.drain_with_status()
+            if self._ctx:
+                sticky = portal_tracker.sticky_portals()
+                if sticky:
+                    hits = hits | sticky
+            if hits:
+                bucket = self._data.setdefault(self._ctx, set())
+                for h in hits:
+                    bucket.add((NATIVE_PORTAL_SENTINEL, h))
+            if had_overflow:
+                # Stage-scope (`nodeid=""`) because an overflowed stream/graph table in one test
+                # could under-record a graph replayed in a later test of the same stage.
+                self.note_taint(None, "", "incomplete", "native_cuda_hook_overflow")
+
     def switch_test_context(self, nodeid: Optional[str]) -> None:
+        if self._active:
+            self._flush_native_portals()
         self._ctx = nodeid or ""
         if self._active:
             # Same contract as _on_py_start: a tracker fault must never propagate into
@@ -143,6 +184,7 @@ class PyStartTracker:
             # subscriber's context-channel callback) -- never the place to decide
             # whether a test runs.
             with contextlib.suppress(Exception):
+                scan_loaded_native_modules()
                 _MON.restart_events()
 
     def record_outcome(self, nodeid: Optional[str], outcome: str) -> None:
@@ -175,6 +217,8 @@ class PyStartTracker:
 
     def save(self) -> Optional[str]:
         # Write a compact per-process SQLite that downstream reducers can union directly.
+        if self._active:
+            self._flush_native_portals()
         snap = self._data.copy()  # atomic shallow copy; each set snapshotted below
         outcomes = dict(self._outcomes)
         taints = set(self._taints)
