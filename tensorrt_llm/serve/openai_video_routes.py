@@ -13,6 +13,7 @@ is strictly unchanged from the inlined version.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import shutil
@@ -274,16 +275,43 @@ class _VideoResult:
             self._task.add_done_callback(_remove_encoder_dir)
 
 
-def _release_late_submission(submit: "asyncio.Future") -> None:
-    if not submit.cancelled() and submit.exception() is None and submit.result() is not None:
-        _VideoResult(submit.result(), retain_result=True).release()
+class _Submission(asyncio.Future):
+    """The handle of an MP4 request's ``generate_async`` call on a worker thread.
 
+    The task awaiting it cancels it as soon as that task is cancelled, before the task resumes;
+    ``cancel`` marks the call abandoned at that moment, so a thread that takes the call later
+    skips it. A call that already started hands its handle to the loop: to the caller, or to
+    cleanup when the caller has left.
+    """
 
-def _generate_unless_cancelled(generator, prompt, params, cancelled: threading.Event):
-    """``generator.generate_async``, or None when the caller left before a thread took the call."""
-    if cancelled.is_set():
-        return None
-    return generator.generate_async(prompt, params)
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(loop=loop)
+        self._abandoned = threading.Event()
+
+    def cancel(self, msg=None) -> bool:
+        self._abandoned.set()
+        return super().cancel(msg)
+
+    def run(self, generator, prompt, params) -> None:
+        """Worker thread: start the call unless the caller has left."""
+        if self._abandoned.is_set():
+            return
+        try:
+            handle = generator.generate_async(prompt, params)
+        except BaseException as exc:
+            self.get_loop().call_soon_threadsafe(self._fail, exc)
+            return
+        self.get_loop().call_soon_threadsafe(self._deliver, handle)
+
+    def _deliver(self, handle: "VisualGenResult") -> None:
+        if self.cancelled():
+            _VideoResult(handle, retain_result=True).release()
+        else:
+            self.set_result(handle)
+
+    def _fail(self, exc: BaseException) -> None:
+        if not self.cancelled():
+            self.set_exception(exc)
 
 
 def _accepts_worker_mp4(encoder_format: Optional[str]) -> bool:
@@ -300,23 +328,25 @@ async def _submit_video(
 ) -> _VideoResult:
     """``generator.generate_async`` on a worker thread.
 
-    A caller cancelled before a thread starts an MP4 request's submission skips it, so no video
-    is generated for it. A caller cancelled once the submission runs hands the request's result
-    to cleanup when the submission returns its handle.
+    An MP4 request's call is skipped by a thread that takes it after the caller was cancelled,
+    even before the caller resumes. A call that had started hands its handle to cleanup when the
+    caller has left, whether it returns before or after the caller resumes.
     """
     if not retain_result:
         handle = await asyncio.to_thread(generator.generate_async, prompt, params)
         return _VideoResult(handle, retain_result=False)
 
-    cancelled = threading.Event()
-    submit = asyncio.ensure_future(
-        asyncio.to_thread(_generate_unless_cancelled, generator, prompt, params, cancelled)
+    loop = asyncio.get_running_loop()
+    submission = _Submission(loop)
+    loop.run_in_executor(
+        None, contextvars.copy_context().run, submission.run, generator, prompt, params
     )
     try:
-        handle = await asyncio.shield(submit)
+        handle = await submission
     except asyncio.CancelledError:
-        cancelled.set()
-        submit.add_done_callback(_release_late_submission)
+        # The handle can arrive between the caller's cancellation and its resumption.
+        if submission.done() and not submission.cancelled() and submission.exception() is None:
+            _VideoResult(submission.result(), retain_result=True).release()
         raise
     return _VideoResult(handle, retain_result=True)
 

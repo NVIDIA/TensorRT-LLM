@@ -638,7 +638,6 @@ def test_cancelled_mp4_submission_does_not_run_when_queued(monkeypatch) -> None:
         finally:
             release.set()
             await blocker
-        # The shielded submission still runs on the freed thread; it must return without generating.
         await submit(None, lambda: None)
         await asyncio.sleep(0)
 
@@ -646,6 +645,134 @@ def test_cancelled_mp4_submission_does_not_run_when_queued(monkeypatch) -> None:
 
     assert not invoked.is_set()
     assert not routes._OWNED_RESULTS
+
+
+class _RecordingExecutor(ThreadPoolExecutor):
+    """A one-thread pool that keeps every future it hands out."""
+
+    def __init__(self) -> None:
+        super().__init__(max_workers=1)
+        self.submitted = []
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = super().submit(fn, *args, **kwargs)
+        self.submitted.append(future)
+        return future
+
+
+def test_a_queued_mp4_submission_taken_before_the_cancelled_caller_resumes_does_not_run() -> None:
+    release = threading.Event()
+    invoked = threading.Event()
+    executor = _RecordingExecutor()
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(executor)
+        blocker = loop.run_in_executor(None, release.wait, _TIMEOUT)
+        generator = SimpleNamespace(generate_async=lambda *args: invoked.set())
+        params = SimpleNamespace(_accepts_encoded_mp4=True)
+        caller = asyncio.create_task(
+            routes._submit_video(generator, "a", params, retain_result=True)
+        )
+        try:
+            while len(executor.submitted) < 2:
+                await asyncio.sleep(0)
+            caller.cancel()
+            # The slot frees and a thread takes the queued call before the caller resumes.
+            release.set()
+            executor.submitted[1].result(timeout=_TIMEOUT)
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        finally:
+            release.set()
+            await blocker
+        await loop.run_in_executor(None, lambda: None)
+
+    asyncio.run(scenario())
+
+    assert not invoked.is_set()
+    assert not routes._OWNED_RESULTS
+
+
+def test_a_handle_returned_before_the_caller_resumes_is_released_once(tmp_path) -> None:
+    output, directory = _encoded_output(tmp_path)
+    started, release = threading.Event(), threading.Event()
+    handle = _OneShotHandle(output)
+    executor = _RecordingExecutor()
+
+    def generate_async(prompt, params):
+        started.set()
+        assert release.wait(_TIMEOUT)
+        return handle
+
+    async def scenario() -> None:
+        asyncio.get_running_loop().set_default_executor(executor)
+        generator = SimpleNamespace(generate_async=generate_async)
+        params = SimpleNamespace(_accepts_encoded_mp4=True)
+        caller = asyncio.create_task(
+            routes._submit_video(generator, "a", params, retain_result=True)
+        )
+        while not executor.submitted:
+            await asyncio.sleep(0)
+        # Wait on the loop thread: the pool's only worker is running the submission.
+        assert started.wait(_TIMEOUT)
+        caller.cancel()
+        release.set()
+        # Block the loop until the submission has returned, so its handle exists before the
+        # caller sees the cancellation.
+        executor.submitted[-1].result(timeout=_TIMEOUT)
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        await asyncio.wait_for(handle.entered.wait(), timeout=_TIMEOUT)
+        handle.delivered.set()
+        await asyncio.wait_for(asyncio.gather(*routes._OWNED_RESULTS), timeout=_TIMEOUT)
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+
+    assert handle.waits == 1
+    assert not directory.exists()
+
+
+def test_a_handle_delivered_before_the_caller_is_cancelled_is_released_once(tmp_path) -> None:
+    output, directory = _encoded_output(tmp_path)
+    started, release = threading.Event(), threading.Event()
+    handle = _OneShotHandle(output)
+    executor = _RecordingExecutor()
+
+    def generate_async(prompt, params):
+        started.set()
+        assert release.wait(_TIMEOUT)
+        return handle
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(executor)
+        generator = SimpleNamespace(generate_async=generate_async)
+        params = SimpleNamespace(_accepts_encoded_mp4=True)
+        caller = asyncio.create_task(
+            routes._submit_video(generator, "a", params, retain_result=True)
+        )
+        while not executor.submitted:
+            await asyncio.sleep(0)
+        # Wait on the loop thread: the pool's only worker is running the submission.
+        assert started.wait(_TIMEOUT)
+        release.set()
+        # Block the loop until the submission has returned: its delivery is queued first, so
+        # the cancellation lands after the result is set and before the caller resumes.
+        executor.submitted[-1].result(timeout=_TIMEOUT)
+        loop.call_soon(caller.cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        await asyncio.wait_for(handle.entered.wait(), timeout=_TIMEOUT)
+        handle.delivered.set()
+        await asyncio.wait_for(asyncio.gather(*routes._OWNED_RESULTS), timeout=_TIMEOUT)
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+
+    assert handle.waits == 1
+    assert not directory.exists()
 
 
 def test_a_consumer_that_takes_the_mp4_keeps_it(tmp_path) -> None:
