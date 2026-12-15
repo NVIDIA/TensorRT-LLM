@@ -16,9 +16,10 @@
 
 The encoder is the one the frontend runs (:class:`tensorrt_llm.media.encoding._FfmpegCliEncoder`):
 the same ffmpeg command line, the same padded WAV and the same ``rgb24`` frame bytes in the same
-order, so the MP4 is the one the frontend would have written from the whole clip. ffmpeg starts
-once the audio is decoded, since the WAV is one of its inputs; frame chunks pushed before then
-wait in host memory.
+order. libx264 picks its thread count from the CPUs its process may use, and the thread count
+changes the bitstream, so the MP4 bytes match a frontend encode only on an equal CPU set. ffmpeg
+starts once the audio is decoded, since the WAV is one of its inputs; frame chunks pushed before
+then wait in host memory.
 """
 
 import os
@@ -36,7 +37,8 @@ import torch
 from tensorrt_llm.logger import logger
 from tensorrt_llm.media.encoding import _check_ffmpeg_available, _FfmpegCliEncoder, batch_item_audio
 
-_FINISH_TIMEOUT_SECONDS = 120.0
+_STALL_TIMEOUT_SECONDS = 120.0
+_PROGRESS_POLL_SECONDS = 1.0
 
 
 class StreamingMp4Encoder:
@@ -105,10 +107,19 @@ class StreamingMp4Encoder:
         if self._thread is None:
             raise RuntimeError("No frames were pushed to the streaming encoder.")
         self._chunks.put(None)
-        self._thread.join(timeout=_FINISH_TIMEOUT_SECONDS)
-        if self._thread.is_alive():
-            self.discard()
-            raise RuntimeError("Streaming MP4 encode timed out waiting for ffmpeg.")
+        progress = self._progress()
+        last_progress = time.monotonic()
+        while self._thread.is_alive():
+            self._thread.join(timeout=_PROGRESS_POLL_SECONDS)
+            now, current = time.monotonic(), self._progress()
+            if current != progress:
+                progress, last_progress = current, now
+            elif self._thread.is_alive() and now - last_progress > _STALL_TIMEOUT_SECONDS:
+                self.discard()
+                raise RuntimeError(
+                    f"Streaming MP4 encode timed out: ffmpeg made no progress for "
+                    f"{_STALL_TIMEOUT_SECONDS:g} s."
+                )
         if self._error is not None:
             raise RuntimeError(f"Streaming MP4 encode failed: {self._error}") from self._error
         if self.frames_written != self.num_frames:
@@ -128,6 +139,16 @@ class StreamingMp4Encoder:
                     self._process.kill()
             self._thread.join()
         shutil.rmtree(self.directory, ignore_errors=True)
+
+    def _progress(self) -> tuple[int, int, int]:
+        """Frames written to ffmpeg and the sizes of its MP4 and log; any advance is progress."""
+        sizes = []
+        for path in (self.output_path, os.path.join(self.directory, "ffmpeg.log")):
+            try:
+                sizes.append(os.path.getsize(path))
+            except OSError:
+                sizes.append(-1)
+        return (self.frames_written, *sizes)
 
     @staticmethod
     def _read_log(path: str) -> str:

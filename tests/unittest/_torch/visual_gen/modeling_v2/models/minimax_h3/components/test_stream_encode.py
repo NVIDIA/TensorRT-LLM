@@ -271,7 +271,8 @@ def test_encoder_timeout_kills_a_child_that_never_reads(monkeypatch) -> None:
         return child
 
     monkeypatch.setattr(stream_encode.subprocess, "Popen", observe_spawn)
-    monkeypatch.setattr(stream_encode, "_FINISH_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
     encoder._encoder.command = lambda *args: [sys.executable, "-c", "import time; time.sleep(30)"]
     try:
         encoder.set_audio(None)
@@ -281,6 +282,28 @@ def test_encoder_timeout_kills_a_child_that_never_reads(monkeypatch) -> None:
             encoder.finish()
         assert encoder._process is not None and encoder._process.poll() is not None
         assert not os.path.exists(encoder.directory)
+    finally:
+        encoder.discard()
+
+
+def test_encoder_timeout_spares_a_flush_that_keeps_writing(monkeypatch) -> None:
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
+    # Reads every frame, then writes the output for longer than the stall timeout.
+    flush = (
+        "import sys, time\n"
+        "sys.stdin.buffer.read()\n"
+        "with open(sys.argv[1], 'ab') as out:\n"
+        "    for _ in range(10):\n"
+        "        out.write(b'x'); out.flush(); time.sleep(0.1)\n"
+    )
+    encoder._encoder.command = lambda *args: [sys.executable, "-c", flush, args[-1]]
+    try:
+        encoder.set_audio(None)
+        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        assert encoder.finish() == encoder.output_path
+        assert os.path.getsize(encoder.output_path) == 10
     finally:
         encoder.discard()
 
