@@ -18,7 +18,7 @@ from __future__ import annotations
 import datetime
 import struct
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import fields, is_dataclass
 
@@ -580,6 +580,8 @@ def proxy_send_request(
     which happens only in ``auto`` mode; in ``strict`` mode such a request raises
     StrictProtoWireError.
     """
+    if mode == "off":
+        return False
     handles = []
     local_handles: list[object] = []
     unmaterializable_handles: list[object] = []
@@ -601,6 +603,7 @@ def proxy_send_request(
             )
         seen_handle_ids: set[int] = set()
         seen_local_keys: set[tuple[int, int]] = set()
+        seen_export_indices: set[int] = set()
 
         def _local_key(handle_obj: object) -> tuple[int, int] | None:
             try:
@@ -611,6 +614,13 @@ def proxy_send_request(
                 return (int(encoded.local.producer_pid), int(encoded.local.local_token))
             return None
 
+        def _export_index(handle_obj: object) -> int | None:
+            if isinstance(handle_obj, pb.common_pb2.ExternalTensorHandle) and handle_obj.HasField(
+                "request_export_index"
+            ):
+                return int(handle_obj.request_export_index)
+            return None
+
         for h in unmaterializable_handles:
             if is_local_tensor_handle(h):
                 local_key = _local_key(h)
@@ -618,6 +628,12 @@ def proxy_send_request(
                     if local_key in seen_local_keys:
                         continue
                     seen_local_keys.add(local_key)
+            else:
+                export_index = _export_index(h)
+                if export_index is not None:
+                    if export_index in seen_export_indices:
+                        continue
+                    seen_export_indices.add(export_index)
             if id(h) not in seen_handle_ids:
                 seen_handle_ids.add(id(h))
                 handles.append(h)
@@ -632,9 +648,15 @@ def proxy_send_request(
                     continue
                 seen_handle_ids.add(id(h))
                 local_handles.append(h)
-            elif id(h) not in seen_handle_ids:
-                seen_handle_ids.add(id(h))
-                handles.append(h)
+            else:
+                export_index = _export_index(h)
+                if export_index is not None:
+                    if export_index in seen_export_indices:
+                        continue
+                    seen_export_indices.add(export_index)
+                if id(h) not in seen_handle_ids:
+                    seen_handle_ids.add(id(h))
+                    handles.append(h)
     export_lock = threading.Lock() if (handles or local_handles) else None
 
     def _release_exports(*, include_local: bool = True) -> None:
@@ -650,8 +672,6 @@ def proxy_send_request(
                         if is_external_tensor_handle(handle):
                             release_external_tensor_handle(handle)
 
-    if mode == "off":
-        return False
     strict = mode == "strict"
     if any(is_local_tensor_handle(handle) for handle in unmaterializable_handles):
         if strict:
@@ -684,6 +704,7 @@ def proxy_send_request(
     state_key = _seq_state_key(frontend_id, session_key)
     with _PROXY_SEQ_LOCK:
         consumed_seq = _PROXY_CONSUMED_SEQ.get(state_key, 0)
+    release_restored_on_abort: Callable[[], None] | None = None
     try:
         if isinstance(request, GenerationRequest):
             if peer_protocol_minor is not None and peer_protocol_minor < 2:
@@ -756,16 +777,22 @@ def proxy_send_request(
                 or rb_journal.cuda_ipc
             )
             cleaned = False
+            restored_released = False
             cleanup_lock = threading.Lock()
 
             def _release_restored_legacy_handles() -> None:
-                if not legacy_materialized_cpu:
+                nonlocal restored_released
+                if not legacy_materialized_cpu or restored_released:
                     return
+                restored_released = True
                 seen_restored: set[int] = set()
                 for restored in request_tensor_handles(request):
                     if not is_local_tensor_handle(restored) and id(restored) not in seen_restored:
                         seen_restored.add(id(restored))
                         release_external_tensor_handle(restored)
+
+            if legacy_materialized_cpu:
+                release_restored_on_abort = _release_restored_legacy_handles
 
             def _cleanup_on_unsent(*, release_restored: bool = False) -> None:
                 nonlocal cleaned
@@ -925,6 +952,11 @@ def proxy_send_request(
             )
         _bump_stat("pickle_fallbacks")
         return False
+    except BaseException:
+        if release_restored_on_abort is not None:
+            release_restored_on_abort()
+        _release_exports()
+        raise
 
 
 # Optional scalar/object RowExtra-derived fields on ZmqStepResult merged by taking the first

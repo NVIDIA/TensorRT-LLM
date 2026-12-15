@@ -524,7 +524,7 @@ def test_legacy_precomputed_embedding_with_missing_items_is_rejected(
             ),
         )
     cuda_handle = _cuda_handle()
-    mm.model_inputs.add(path="image.pixel_values").handle.CopyFrom(
+    mm.model_inputs.add(path="image.pixel_values").external_tensor.CopyFrom(
         encode_external_tensor_handle(cuda_handle)
     )
     msg = encode_generation_requests([_request()])
@@ -1751,3 +1751,263 @@ def test_worker_rejects_mode_none_with_external_tensor_payload_and_releases_once
     assert isinstance(err, ErrorResponse)
     assert "MULTIMODAL_MODE_NONE" in err.error_msg
     assert len(released) == (1 if transport == "cuda" else 0)
+
+
+def test_proxy_send_request_off_mode_is_noop_for_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(dict(handle))),
+    )
+    tensor = torch.full((2, 2), 3.0)
+    local_handle = SharedTensorContainer.from_tensor(tensor, local=True).dump_to_dict()
+    cuda_handle = _cuda_handle()
+    mm = MultimodalParams(multimodal_data={"multimodal_embedding": [local_handle]})
+    disagg = DisaggregatedParams(
+        request_type="context_only",
+        multimodal_embedding_handles=[local_handle],
+        mrope_position_ids_handle=cuda_handle,
+    )
+    req = _request(mm, disagg, request_id=711)
+    queue = _Queue()
+
+    assert proxy_send_request(queue, req, mode="off") is False
+    assert queue.sent == []
+    assert released == []
+    # Local handle was neither consumed nor released.
+    assert SharedTensorContainer.from_dict(local_handle).get_local_view() is tensor
+
+
+def test_shared_local_handle_across_model_inputs_and_embeddings_materializes_once() -> None:
+    tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    local_dict = SharedTensorContainer.from_tensor(tensor, local=True).dump_to_dict()
+    local_proto = encode_external_tensor_handle(local_dict)
+
+    # Same local handle referenced across model_inputs (dict + protobuf copy) and embeddings.
+    mm = MultimodalParams(
+        multimodal_data={
+            "image": {
+                "pixel_values": local_dict,
+                "pixel_values_proto": local_proto,
+            },
+            "multimodal_embedding": [dict(local_dict), local_proto],
+        }
+    )
+    msg = encode_generation_requests([_request(mm, request_id=712)], strict=True)
+    decoded = decode_request_proto(msg.submit_batch.requests[0]).mm
+    assert decoded is not None
+    model_inputs = cast(dict[str, torch.Tensor], decoded["model_inputs"])
+    embeddings = cast(list[torch.Tensor], decoded["embeddings"])
+    assert torch.equal(model_inputs["image.pixel_values"], tensor)
+    assert torch.equal(model_inputs["image.pixel_values_proto"], tensor)
+    assert len(embeddings) == 2
+    assert torch.equal(embeddings[0], tensor)
+    assert torch.equal(embeddings[1], tensor)
+
+    # Same local handle (dict copy + protobuf copy) also works on legacy v1.2 wire.
+    legacy_tensor = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    legacy_dict = SharedTensorContainer.from_tensor(legacy_tensor, local=True).dump_to_dict()
+    legacy_proto = encode_external_tensor_handle(legacy_dict)
+    legacy_mm = MultimodalParams(
+        multimodal_data={
+            "image": {"a": legacy_dict, "b": legacy_proto},
+            "multimodal_embedding": [dict(legacy_dict), legacy_proto],
+        }
+    )
+    legacy_msg = encode_generation_requests(
+        [_request(legacy_mm, request_id=716)], strict=True, legacy_multimodal=True
+    )
+    legacy_decoded = decode_request_proto(legacy_msg.submit_batch.requests[0]).mm
+    assert legacy_decoded is not None
+    legacy_inputs = cast(dict[str, torch.Tensor], legacy_decoded["model_inputs"])
+    assert torch.equal(legacy_inputs["image.a"], legacy_tensor)
+    assert torch.equal(legacy_inputs["image.b"], legacy_tensor)
+    assert torch.equal(legacy_inputs["multimodal_embedding.__list__.0"], legacy_tensor)
+    assert torch.equal(legacy_inputs["multimodal_embedding.__list__.1"], legacy_tensor)
+
+    # Rollback on late encode error restores the single local token cleanly.
+    tensor2 = torch.full((2, 2), 5.0)
+    local_dict2 = SharedTensorContainer.from_tensor(tensor2, local=True).dump_to_dict()
+    failing_mm = MultimodalParams(
+        multimodal_data={
+            "image": {"a": local_dict2, "b": encode_external_tensor_handle(local_dict2)},
+            "multimodal_embedding": [dict(local_dict2), object()],
+        }
+    )
+    queue = _Queue()
+    assert proxy_send_request(queue, _request(failing_mm, request_id=713), mode="auto") is False
+    reset_global_wire_stats()
+    assert SharedTensorContainer.from_dict(local_dict2).get_local_view() is tensor2
+
+
+@pytest.mark.parametrize(
+    ("mode", "field_kind", "expected_msg"),
+    [
+        (
+            pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+            "legacy_embeddings",
+            "MULTIMODAL_MODE_MEDIA cannot carry multimodal embeddings",
+        ),
+        (
+            pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+            "v13_embeddings",
+            "MULTIMODAL_MODE_MEDIA cannot carry multimodal embeddings",
+        ),
+        (
+            pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            "v13_embeddings",
+            "MULTIMODAL_MODE_PREPROCESSED cannot carry embedding_items or embedding_structure",
+        ),
+        (
+            pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS,
+            "empty",
+            "MULTIMODAL_MODE_EMBEDDINGS requires an embeddings payload",
+        ),
+        (
+            pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS,
+            "null_structure",
+            "MULTIMODAL_MODE_EMBEDDINGS requires an embeddings payload",
+        ),
+    ],
+)
+def test_decode_multimodal_rejects_mode_payload_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: int,
+    field_kind: str,
+    expected_msg: str,
+) -> None:
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(dict(handle))),
+    )
+    msg = encode_generation_requests([_request(request_id=714)], strict=True)
+    wire = msg.submit_batch.requests[0]
+    wire.mm.mode = mode
+    expect_release = 0
+    if field_kind == "legacy_embeddings":
+        wire.mm.embeddings.add(
+            item_index=0,
+            tensor=pb.common_pb2.TensorRef(
+                dtype=pb.common_pb2.DTYPE_F32, shape=[1], inline_bytes=struct.pack("<f", 1.0)
+            ),
+        )
+    elif field_kind == "v13_embeddings":
+        desc = encode_external_tensor_handle(_cuda_handle())
+        desc.request_export_index = 0
+        wire.mm.embedding_items.add().handle.CopyFrom(desc)
+        wire.mm.embedding_structure.sequence.values.add().embedding_index = 0
+        expect_release = 1
+    elif field_kind == "null_structure":
+        wire.mm.embedding_structure.null_value.SetInParent()
+
+    queue = _Queue()
+    raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+    (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(err, ErrorResponse)
+    assert expected_msg in err.error_msg
+    assert len(released) == expect_release
+
+
+def test_mixed_pre_encoded_and_native_handles_have_distinct_export_indices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(dict(handle))),
+    )
+    pre_handle = _cuda_handle()
+    pre_desc = encode_external_tensor_handle(pre_handle)
+    pre_desc.request_export_index = 0
+
+    native_handle = _cuda_handle()
+    native_handle["storage_handle"] = base64.b64encode(b"N" * 64).decode("ascii")
+
+    # Pre-encoded handle with request_export_index=0 in model_inputs + native handle dict in disagg.
+    mm = MultimodalParams(
+        multimodal_data={
+            "mrope_config": {"mrope_position_ids": pre_desc},
+            "multimodal_embedding": [pre_desc],
+        }
+    )
+    disagg = DisaggregatedParams(
+        request_type="context_only",
+        mrope_position_deltas_handle=native_handle,
+    )
+    msg = encode_generation_requests([_request(mm, disagg, request_id=715)], strict=True)
+    wire = msg.submit_batch.requests[0]
+
+    pre_wire = wire.mm.embedding_items[0].handle
+    native_wire = wire.mm.mrope_position_deltas
+    assert pre_wire.request_export_index == 0
+    assert native_wire.request_export_index != pre_wire.request_export_index
+
+    # Worker rejects disagg-only mrope_position_deltas_handle (not attached to multimodal_data)
+    # and must release BOTH distinct handles (no index collision dropping one).
+    queue = _Queue()
+    raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+    (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(err, ErrorResponse)
+    assert len(released) == 2
+    assert {h["storage_handle"] for h in released} == {
+        pre_handle["storage_handle"],
+        native_handle["storage_handle"],
+    }
+
+
+def test_proxy_send_request_deduplicates_pre_encoded_export_index_on_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(dict(handle))),
+    )
+    desc = encode_external_tensor_handle(_cuda_handle())
+    desc.request_export_index = 0
+    mm = pb.request_pb2.MultimodalInput(mode=pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS)
+    mm.embedding_items.add().handle.CopyFrom(desc)
+    mm.model_inputs.add(path="image.a").external_tensor.CopyFrom(desc)
+    req = _request(cast(MultimodalParams, mm), request_id=717)
+
+    # Strict protocol rejection releases the shared export index only once.
+    queue = _Queue()
+    with pytest.raises(StrictProtoWireError, match="protocol v1.3"):
+        proxy_send_request(queue, req, mode="strict", peer_protocol_minor=2)
+    assert len(released) == 1
+
+    # Async drop callback also releases the shared export index only once.
+    class _AsyncDropSender:
+        def __init__(self) -> None:
+            self.on_drop = None
+
+        def send(self, _frame: object, *, on_drop=None, **_kwargs: object) -> bool:
+            self.on_drop = on_drop
+            return True
+
+    released.clear()
+    sender = _AsyncDropSender()
+    assert proxy_send_request(queue, req, mode="strict", request_sender=sender) is True
+    assert sender.on_drop is not None
+    sender.on_drop()
+    assert len(released) == 1
+
+    # Synchronous send_raw ZMQError releases the shared export index once in both auto and strict.
+    import zmq
+
+    class _FailingQueue(_Queue):
+        def send_raw(self, data: bytes) -> None:
+            raise zmq.ZMQError(zmq.ENOTSOCK)
+
+    for wire_mode in ("auto", "strict"):
+        released.clear()
+        with pytest.raises(zmq.ZMQError):
+            proxy_send_request(_FailingQueue(), req, mode=wire_mode)
+        assert len(released) == 1

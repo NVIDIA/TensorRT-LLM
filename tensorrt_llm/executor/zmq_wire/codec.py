@@ -55,11 +55,13 @@ from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 from tensorrt_llm.logger import logger
 
 from .tensor_handles import (
+    _collect_external_tensor_handles,
     decode_external_tensor_handle,
     encode_external_tensor_handle,
     is_external_tensor_handle,
     is_local_tensor_handle,
     release_external_tensor_handle,
+    request_tensor_handles,
 )
 from .transport import StrictProtoWireError, UnsupportedCallableError
 
@@ -1397,6 +1399,37 @@ def _is_multimodal_tensor(value: object) -> bool:
     return isinstance(value, torch_tensor)
 
 
+def _materialize_local_tensor_handle(
+    value: object,
+    local_handles: dict[tuple[int, int], object] | None = None,
+) -> tuple[tuple[int, int], object]:
+    """Resolve a REBUILD_LOCAL handle (dict or protobuf) once per request with rollback."""
+    local_dict = decode_external_tensor_handle(encode_external_tensor_handle(value))
+    key = (int(local_dict["producer_pid"]), int(local_dict["local_token"]))
+    if local_handles is not None and key in local_handles:
+        return key, local_handles[key]
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
+
+    token = key[1]
+    try:
+        tensor = SharedTensorContainer.from_dict(local_dict).get_local_view()
+    except RuntimeError as exc:
+        raise StrictProtoWireError(
+            f"Cannot resolve local tensor handle on serve_engine.v1 wire: {exc}"
+        ) from exc
+
+    def _restore_local(tok: int = token, t: object = tensor) -> None:
+        with _LocalTensorStore._lock:
+            if tok not in _LocalTensorStore._store:
+                _LocalTensorStore._store[tok] = t
+
+    _record_encode_rollback(_restore_local)
+    if local_handles is not None:
+        local_handles[key] = tensor
+    return key, tensor
+
+
 def _encode_model_input(
     dst: pb.request_pb2.ModelInput,
     value: object,
@@ -1404,6 +1437,7 @@ def _encode_model_input(
     *,
     encode_handle: Callable[[object], pb.common_pb2.ExternalTensorHandle],
     add_embedding: Callable[[object], int] | None = None,
+    local_handles: dict[tuple[int, int], object] | None = None,
     depth: int = 0,
 ) -> None:
     if depth > _MAX_MODEL_INPUT_DEPTH:
@@ -1412,23 +1446,7 @@ def _encode_model_input(
         if add_embedding is not None:
             dst.embedding_index = add_embedding(value)
         elif is_local_tensor_handle(value):
-            from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-            from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
-
-            token = int(value["local_token"])
-            try:
-                tensor = SharedTensorContainer.from_dict(dict(value)).get_local_view()
-            except RuntimeError as exc:
-                raise StrictProtoWireError(
-                    f"Cannot resolve local tensor handle on serve_engine.v1 wire: {exc}"
-                ) from exc
-
-            def _restore_local(tok: int = token, t: object = tensor) -> None:
-                with _LocalTensorStore._lock:
-                    if tok not in _LocalTensorStore._store:
-                        _LocalTensorStore._store[tok] = t
-
-            _record_encode_rollback(_restore_local)
+            _, tensor = _materialize_local_tensor_handle(value, local_handles)
             dst.tensor.CopyFrom(tensor_ref(tensor))
         elif is_external_tensor_handle(value):
             dst.external_tensor.CopyFrom(encode_handle(value))
@@ -1459,6 +1477,7 @@ def _encode_model_input(
                 tensor_ref,
                 encode_handle=encode_handle,
                 add_embedding=add_embedding if not item or key == "mm_embeddings" else None,
+                local_handles=local_handles,
                 depth=depth + 1,
             )
     elif isinstance(value, (list, tuple)):
@@ -1475,6 +1494,7 @@ def _encode_model_input(
                     tensor_ref,
                     encode_handle=encode_handle,
                     add_embedding=add_embedding,
+                    local_handles=local_handles,
                     depth=depth + 1,
                 )
     else:
@@ -1595,28 +1615,20 @@ def _encode_legacy_multimodal_inputs(
     msg: pb.request_pb2.MultimodalInput,
     tensor_ref: Callable[[object], ProtoMessage],
     encode_handle: Callable[[object], pb.common_pb2.ExternalTensorHandle],
+    *,
+    local_handles: dict[tuple[int, int], object] | None = None,
 ) -> None:
     # v1.2 peers cannot receive typed exports. Resolve CPU and local leases by
     # value, leaving them restorable until the containing request has been sent.
+    if local_handles is None:
+        local_handles = {}
+
     def _is_shared_tensor_dict(obj: object) -> bool:
         return is_local_tensor_handle(obj) or (
             isinstance(obj, Mapping)
             and "method_key" in obj
             and ("tensor_size" in obj and ("storage_handle" in obj or "local_token" in obj))
         )
-
-    restorable_local_handles: list[tuple[int, object]] = []
-
-    def _restore_local_handles(handles: list[tuple[int, object]]) -> None:
-        if not handles:
-            return
-        from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
-
-        with _LocalTensorStore._lock:
-            for token, tensor in reversed(handles):
-                if token not in _LocalTensorStore._store:
-                    _LocalTensorStore._store[token] = tensor
-        handles.clear()
 
     def _restore_cpu_handles(handles: list[tuple[dict[str, object], object]]) -> None:
         if not handles:
@@ -1644,19 +1656,20 @@ def _encode_legacy_multimodal_inputs(
     restorable_cpu_handles: list[tuple[dict[str, object], object]] = []
     resolved_handles: dict[int, object] = {}
 
-    def _resolve_shared_tensor_dict(obj: Mapping[str, object]) -> object:
+    def _resolve_shared_tensor_dict(obj: object) -> object:
+        if is_local_tensor_handle(obj):
+            _, tensor = _materialize_local_tensor_handle(obj, local_handles)
+            return tensor
         obj_id = id(obj)
         if obj_id in resolved_handles:
             return resolved_handles[obj_id]
+        assert isinstance(obj, Mapping)
         from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
         from tensorrt_llm._torch.shared_tensor.shared_tensor import (
             _SharedTensorRebuildMethodRegistry,
         )
 
         method_key = obj.get("method_key")
-        is_local = (
-            method_key == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL and "local_token" in obj
-        )
         is_cpu = method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CPU and isinstance(
             obj, dict
         )
@@ -1677,13 +1690,16 @@ def _encode_legacy_multimodal_inputs(
                 err._unrecoverable_export = True
             raise err from exc
         resolved_handles[obj_id] = tensor
-        if is_local:
-            restorable_local_handles.append((int(obj["local_token"]), tensor))
-        elif is_cpu:
+        if is_cpu:
             restorable_cpu_handles.append((obj, tensor))
         return tensor
 
-    def _validate_shared_tensor_dict(path: str, obj: Mapping[str, object]) -> None:
+    def _validate_shared_tensor_dict(path: str, obj: object) -> None:
+        if is_local_tensor_handle(obj):
+            encode_external_tensor_handle(obj)
+            return
+        if not isinstance(obj, Mapping):
+            return
         from tensorrt_llm._torch.shared_tensor.shared_tensor import (
             _SharedTensorRebuildMethodRegistry,
         )
@@ -1697,8 +1713,6 @@ def _encode_legacy_multimodal_inputs(
                 f"model_input {path!r} holds a REBUILD_CUDA SharedTensorContainer handle that "
                 "cannot be resolved in the exporting process on serve_engine.v1 wire"
             )
-        if obj.get("method_key") == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL:
-            encode_external_tensor_handle(obj)
 
     def _validate_model_inputs(prefix: str, obj: object, depth: int = 0) -> None:
         if depth > _MAX_MODEL_INPUT_DEPTH:
@@ -1809,11 +1823,14 @@ def _encode_legacy_multimodal_inputs(
                 _append_model_input(f"{path}.__list__.{index}", item)
         else:
             _encode_model_input(
-                msg.model_inputs.add(path=path), value, tensor_ref, encode_handle=encode_handle
+                msg.model_inputs.add(path=path),
+                value,
+                tensor_ref,
+                encode_handle=encode_handle,
+                local_handles=local_handles,
             )
 
     _validate_model_inputs("", mm_data)
-    _record_encode_rollback(lambda: _restore_local_handles(restorable_local_handles))
     _record_encode_rollback(lambda: _restore_cpu_handles(restorable_cpu_handles))
     _flatten_model_inputs("", mm_data)
 
@@ -1984,30 +2001,14 @@ def _encode_multimodal(
         )
 
     embedding_indices: dict[object, int] = {}
+    local_handles: dict[tuple[int, int], object] = {}
 
     def add_embedding(value: object) -> int:
         if is_local_tensor_handle(value):
-            local_dict = decode_external_tensor_handle(encode_external_tensor_handle(value))
-            key: object = ("local", int(local_dict["producer_pid"]), int(local_dict["local_token"]))
+            local_key, tensor = _materialize_local_tensor_handle(value, local_handles)
+            key: object = ("local", *local_key)
             if key in embedding_indices:
                 return embedding_indices[key]
-            from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-            from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
-
-            token = int(local_dict["local_token"])
-            try:
-                tensor = SharedTensorContainer.from_dict(local_dict).get_local_view()
-            except RuntimeError as exc:
-                raise StrictProtoWireError(
-                    f"Cannot resolve local tensor handle on serve_engine.v1 wire: {exc}"
-                ) from exc
-
-            def _restore_local(tok: int = token, t: object = tensor) -> None:
-                with _LocalTensorStore._lock:
-                    if tok not in _LocalTensorStore._store:
-                        _LocalTensorStore._store[tok] = t
-
-            _record_encode_rollback(_restore_local)
             index = len(msg.embedding_items)
             embedding_indices[key] = index
             emb = msg.embedding_items.add()
@@ -2049,7 +2050,11 @@ def _encode_multimodal(
                 flatten_model_inputs(path, value, depth + 1)
             else:
                 _encode_model_input(
-                    msg.model_inputs.add(path=path), value, tensor_ref, encode_handle=encode_handle
+                    msg.model_inputs.add(path=path),
+                    value,
+                    tensor_ref,
+                    encode_handle=encode_handle,
+                    local_handles=local_handles,
                 )
 
     embeddings = (
@@ -2080,7 +2085,9 @@ def _encode_multimodal(
         if _MM_EMBEDDINGS in mm_data and mm_data[_MM_EMBEDDINGS] is not None:
             embeddings = mm_data[_MM_EMBEDDINGS]
         if legacy_multimodal:
-            _encode_legacy_multimodal_inputs(mm_data, msg, tensor_ref, encode_handle)
+            _encode_legacy_multimodal_inputs(
+                mm_data, msg, tensor_ref, encode_handle, local_handles=local_handles
+            )
             if _MM_EMBEDDINGS in mm_data and embeddings is mm_data[_MM_EMBEDDINGS]:
                 embeddings = None
         else:
@@ -2103,6 +2110,7 @@ def _encode_multimodal(
             tensor_ref,
             encode_handle=encode_handle,
             add_embedding=add_embedding,
+            local_handles=local_handles,
         )
         _set_embedding_item_metadata(msg)
 
@@ -2358,19 +2366,42 @@ def _encode_requests_into(
 
         # Same-process dictionaries can appear in both processor inputs and the E/P handoff.
         encoded_handles: dict[int, pb.common_pb2.ExternalTensorHandle] = {}
+        mm_params = getattr(req, "multimodal_params", None)
+        pre_encoded_handles: list[object] = list(request_tensor_handles(req))
+        if isinstance(mm_params, pb.request_pb2.MultimodalInput):
+            pre_encoded_handles.extend(external_tensor_handles_in(mm_params))
+        elif mm_params is not None and not isinstance(mm_params, Mapping):
+            pre_encoded_handles.extend(
+                _collect_external_tensor_handles(getattr(mm_params, "embeddings", None))
+            )
+        used_indices: set[int] = {
+            int(existing.request_export_index)
+            for existing in pre_encoded_handles
+            if isinstance(existing, pb.common_pb2.ExternalTensorHandle)
+            and existing.HasField("request_export_index")
+        }
+        next_index = 0
 
         def encode_handle(value: object) -> pb.common_pb2.ExternalTensorHandle:
+            nonlocal next_index
             if isinstance(value, pb.common_pb2.ExternalTensorHandle):
-                return encode_external_tensor_handle(value)
+                descriptor = encode_external_tensor_handle(value)
+                if descriptor.HasField("request_export_index"):
+                    used_indices.add(int(descriptor.request_export_index))
+                return descriptor
             key = id(value)
             if key not in encoded_handles:
                 descriptor = encode_external_tensor_handle(value)
-                descriptor.request_export_index = len(encoded_handles)
+                while next_index in used_indices:
+                    next_index += 1
+                descriptor.request_export_index = next_index
+                used_indices.add(next_index)
+                next_index += 1
                 encoded_handles[key] = descriptor
             return encoded_handles[key]
 
         mm_msg = _encode_multimodal(
-            getattr(req, "multimodal_params", None),
+            mm_params,
             delivery_pref=delivery_pref,
             max_inline_bytes=max_inline_bytes,
             blob_store=blob_store,
@@ -2526,6 +2557,8 @@ def _decode_multimodal(
         ),
     }
     if msg.mode == pb.request_pb2.MULTIMODAL_MODE_MEDIA:
+        if msg.embeddings or msg.embedding_items or msg.HasField("embedding_structure"):
+            raise ValueError("MULTIMODAL_MODE_MEDIA cannot carry multimodal embeddings")
         media_list = []
         for item in msg.media:
             src_kind = item.WhichOneof("source")
@@ -2576,7 +2609,20 @@ def _decode_multimodal(
     ]
     res["has_null_uuids"] = msg.has_null_uuids
     res["model_inputs"] = _decode_model_input_mapping(msg.model_inputs, tensor_ref, decode_handle)
-    if msg.embeddings and (msg.embedding_items or msg.HasField("embedding_structure")):
+    has_v13_embeddings = bool(msg.embedding_items or msg.HasField("embedding_structure"))
+    if msg.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED and has_v13_embeddings:
+        raise ValueError(
+            "MULTIMODAL_MODE_PREPROCESSED cannot carry embedding_items or embedding_structure"
+        )
+    if msg.mode == pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS and (
+        not (msg.embeddings or has_v13_embeddings)
+        or (
+            msg.HasField("embedding_structure")
+            and msg.embedding_structure.WhichOneof("value") == "null_value"
+        )
+    ):
+        raise ValueError("MULTIMODAL_MODE_EMBEDDINGS requires an embeddings payload")
+    if msg.embeddings and has_v13_embeddings:
         raise ValueError("Multiple representations of multimodal embeddings")
     if msg.embeddings:
         ordered = sorted(msg.embeddings, key=lambda emb: emb.item_index)

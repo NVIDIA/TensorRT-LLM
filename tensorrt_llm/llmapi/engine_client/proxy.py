@@ -1906,11 +1906,9 @@ class GenerationExecutorProxy(GenerationExecutor):
             dropped by a closed ``_request_sender`` during shutdown.
         """
         wire_mode = self._serve_engine_wire_mode
-        if wire_mode != "off" or (isinstance(request, GenerationRequest) and
-                                  (request.multimodal_params is not None or
-                                   request.disaggregated_params is not None)):
+        if wire_mode != "off":
             original_request = None
-            if (wire_mode != "off" and self._frontend_postproc_pool is not None
+            if (self._frontend_postproc_pool is not None
                     and isinstance(request, GenerationRequest)
                     and request.postproc_params is not None):
                 original_request = request
