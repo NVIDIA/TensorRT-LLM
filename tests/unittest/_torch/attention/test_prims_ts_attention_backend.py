@@ -46,6 +46,13 @@ def _trtllm_backend_only(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
 
 
+@pytest.fixture(autouse=True)
+def _validate_prims_ts_mla_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validate every MLA context run, so a request that breaks the zero-offset
+    causal promise derived from the host lengths fails the test."""
+    monkeypatch.setenv("TLLM_PRIMS_TS_VALIDATE_MLA_CONTEXT", "1")
+
+
 _QWEN2_7B = {
     "num_heads": 28,
     "num_kv_heads": 4,

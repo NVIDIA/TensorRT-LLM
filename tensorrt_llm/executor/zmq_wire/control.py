@@ -83,6 +83,51 @@ _OK = b"\x00"
 _ERROR = b"\x01"
 _HWM = 64
 _POLL_MS = 50
+# Matches tensorrt_llm.executor.request.PROFILE_EXPORT_FAILED without importing torch.
+_PROFILE_EXPORT_FAILED_PREFIX = "stop_profile: trace export failed"
+
+
+class _CallHandoff:
+    """Coordinate caller cancellation/timeout with the socket thread."""
+
+    def __init__(self, target_future: Future[Message] | None = None) -> None:
+        self.lock = Lock()
+        self.abandoned = False
+        self.handed_off = False
+        self._target_future = target_future
+        self._future_notified = False
+
+    def abandon(self) -> bool:
+        with self.lock:
+            self.abandoned = True
+            return self.handed_off
+
+    def try_claim(self) -> bool:
+        """Atomically claim caller delivery; return False if caller timed out or cancelled."""
+        with self.lock:
+            if self.abandoned:
+                return False
+            if self._target_future is not None and not self._future_notified:
+                self._future_notified = True
+                if not self._target_future.set_running_or_notify_cancel():
+                    self.abandoned = True
+                    return False
+            self.handed_off = True
+            return True
+
+    def notify_for_completion(self) -> bool:
+        """Notify target_future once so wait()/as_completed() always wake on cancellation."""
+        with self.lock:
+            if self._target_future is None:
+                return False
+            if not self._future_notified:
+                self._future_notified = True
+                if not self._target_future.set_running_or_notify_cancel():
+                    self.abandoned = True
+                    return False
+                self.handed_off = True
+                return True
+            return self.handed_off
 
 
 class ZmqControlError(ServeEngineZmqError):
@@ -127,6 +172,9 @@ class ZmqControlClient:
         self._completion_thread: Thread | None = None
         self._socket: zmq.Socket | None = None
         self._call_id = 0
+        self._timed_out_stop_profile_ids: set[int] = set()
+        self._timed_out_start_profile_ids: set[int] = set()
+        self._late_stop_profile_error: str | None = None
 
     def _run_completions(self) -> None:
         while (callback := self._completion_queue.get()) is not None:
@@ -144,14 +192,31 @@ class ZmqControlClient:
             )
             self._completion_thread.start()
 
-    def _enqueue(self, method: ControlMethod, request: Message, deadline: float) -> Future[Message]:
+    def _enqueue(
+        self,
+        method: ControlMethod,
+        request: Message,
+        deadline: float,
+        handoff: _CallHandoff | None = None,
+    ) -> Future[Message]:
         request_type, response_type = _METHOD_TYPES[method]
         if not isinstance(request, request_type):
             raise TypeError(f"{method.name} requires a {request_type.__name__}")
         if self._closed.is_set():
             raise RuntimeError("Control client is closed")
+        admin_command = (
+            request.WhichOneof("command")
+            if method == ControlMethod.ADMIN and isinstance(request, control_pb2.AdminRequest)
+            else None
+        )
         return self._executor.submit(
-            self._call, method, request.SerializeToString(), response_type, deadline
+            self._call,
+            method,
+            request.SerializeToString(),
+            response_type,
+            deadline,
+            admin_command,
+            handoff,
         )
 
     def _deadline(self, timeout: float | None) -> float:
@@ -162,9 +227,10 @@ class ZmqControlClient:
     ) -> Future[Message]:
         deadline = self._deadline(timeout)
         result: Future[Message] = Future()
+        handoff = _CallHandoff(target_future=result)
 
         def complete(response: Future[Message]) -> None:
-            if result.set_running_or_notify_cancel():
+            if handoff.notify_for_completion():
                 if (error := response.exception()) is not None:
                     result.set_exception(error)
                 else:
@@ -176,23 +242,50 @@ class ZmqControlClient:
             self._completion_queue.put(lambda: complete(response))
 
         with self._lock:
-            pending = self._enqueue(method, request, deadline)
+            pending = self._enqueue(method, request, deadline, handoff=handoff)
             self._ensure_completion_thread_locked()
             pending.add_done_callback(schedule_complete)
-        result.add_done_callback(lambda future: pending.cancel() if future.cancelled() else None)
+
+        def on_result_done(future: Future[Message]) -> None:
+            if future.cancelled():
+                handoff.abandon()
+                handoff.notify_for_completion()
+                pending.cancel()
+
+        result.add_done_callback(on_result_done)
         return result
 
     def call(
         self, method: ControlMethod, request: Message, *, timeout: float | None = None
     ) -> Message:
         deadline = self._deadline(timeout)
+        handoff = _CallHandoff()
         with self._lock:
-            future = self._enqueue(method, request, deadline)
+            future = self._enqueue(method, request, deadline, handoff=handoff)
         try:
             return future.result(timeout=max(0.0, deadline - time.monotonic()))
         except TimeoutError as exc:
+            if handoff.abandon():
+                return future.result()
             future.cancel()
             raise TimeoutError(f"Control RPC {method.name} timed out") from exc
+
+    def _record_stale_profile_reply(self, reply_method: int, reply_id: int, reply: bytes) -> None:
+        if reply_method != ControlMethod.ADMIN:
+            return
+        if reply_id in self._timed_out_stop_profile_ids:
+            self._timed_out_stop_profile_ids.remove(reply_id)
+            if reply[:1] == _ERROR:
+                try:
+                    error = common_pb2.ErrorInfo.FromString(reply[1:])
+                except DecodeError:
+                    return
+                if error.message.startswith(_PROFILE_EXPORT_FAILED_PREFIX):
+                    self._late_stop_profile_error = error.message
+        elif reply_id in self._timed_out_start_profile_ids:
+            self._timed_out_start_profile_ids.remove(reply_id)
+            if reply[:1] == _OK:
+                self._late_stop_profile_error = None
 
     def _poll(
         self, socket: zmq.Socket, events: int, method: ControlMethod, deadline: float
@@ -206,7 +299,13 @@ class ZmqControlClient:
         raise RuntimeError("Control client is closed")
 
     def _call(
-        self, method: ControlMethod, payload: bytes, response_type: type[Message], deadline: float
+        self,
+        method: ControlMethod,
+        payload: bytes,
+        response_type: type[Message],
+        deadline: float,
+        admin_command: str | None = None,
+        handoff: _CallHandoff | None = None,
     ) -> Message:
         if self._socket is None:
             socket = _open_socket(zmq.DEALER)
@@ -228,27 +327,59 @@ class ZmqControlClient:
         socket.send(raw, flags=zmq.DONTWAIT)
         _bump_stat("control_frames_sent")
 
-        while True:
-            self._poll(socket, zmq.POLLIN, method, deadline)
-            parts = socket.recv_multipart(flags=zmq.DONTWAIT)
-            if len(parts) != 1:
-                continue
-            try:
-                reply_method, reply_id, reply = _unpack_control(parts[0], self._hmac_key)
-            except (FrameAuthError, FrameFormatError):
-                continue
-            _bump_stat("control_frames_recv")
-            if reply_method != method or reply_id != call_id:
-                continue
-            status, body = reply[:1], reply[1:]
-            if status == _OK:
-                return response_type.FromString(body)
-            if status == _ERROR:
-                error = common_pb2.ErrorInfo.FromString(body)
-                if error.code == common_pb2.ERROR_CODE_FAILED_PRECONDITION:
-                    raise RequestError(error.message)
-                raise ZmqControlError(error)
-            raise FrameFormatError(f"Control RPC {method.name} returned an invalid status")
+        try:
+            while True:
+                self._poll(socket, zmq.POLLIN, method, deadline)
+                parts = socket.recv_multipart(flags=zmq.DONTWAIT)
+                if len(parts) != 1:
+                    continue
+                try:
+                    reply_method, reply_id, reply = _unpack_control(parts[0], self._hmac_key)
+                except (FrameAuthError, FrameFormatError):
+                    continue
+                _bump_stat("control_frames_recv")
+                if reply_method != method or reply_id != call_id:
+                    self._record_stale_profile_reply(reply_method, reply_id, reply)
+                    continue
+                status, body = reply[:1], reply[1:]
+                if status == _OK:
+                    response = response_type.FromString(body)
+                    if admin_command == "start_profile":
+                        self._timed_out_stop_profile_ids.clear()
+                        self._late_stop_profile_error = None
+                    elif (
+                        admin_command == "stop_profile"
+                        and self._late_stop_profile_error is not None
+                    ):
+                        if handoff is not None and not handoff.try_claim():
+                            raise RequestError(self._late_stop_profile_error)
+                        late_error = self._late_stop_profile_error
+                        self._late_stop_profile_error = None
+                        raise RequestError(late_error)
+                    if handoff is not None:
+                        handoff.try_claim()
+                    return response
+                if status == _ERROR:
+                    error = common_pb2.ErrorInfo.FromString(body)
+                    if (
+                        admin_command == "stop_profile"
+                        and error.message.startswith(_PROFILE_EXPORT_FAILED_PREFIX)
+                        and handoff is not None
+                    ):
+                        if not handoff.try_claim():
+                            self._late_stop_profile_error = error.message
+                    elif handoff is not None:
+                        handoff.try_claim()
+                    if error.code == common_pb2.ERROR_CODE_FAILED_PRECONDITION:
+                        raise RequestError(error.message)
+                    raise ZmqControlError(error)
+                raise FrameFormatError(f"Control RPC {method.name} returned an invalid status")
+        except TimeoutError:
+            if admin_command == "stop_profile":
+                self._timed_out_stop_profile_ids.add(call_id)
+            elif admin_command == "start_profile":
+                self._timed_out_start_profile_ids.add(call_id)
+            raise
 
     def _close_socket(self) -> None:
         if self._socket is not None:
@@ -884,6 +1015,10 @@ class ZmqControlServer:
                 num_steps=cmd.num_steps if cmd.HasField("num_steps") else None,
                 start_step=cmd.start_step,
                 activities=list(cmd.activities) or None,
+                with_stack=cmd.with_stack if cmd.HasField("with_stack") else False,
+                record_shapes=cmd.record_shapes if cmd.HasField("record_shapes") else True,
+                profile_memory=cmd.profile_memory if cmd.HasField("profile_memory") else False,
+                profile_prefix=cmd.profile_prefix if cmd.HasField("profile_prefix") else None,
             )
         elif command == "stop_profile":
             worker.stop_profile()

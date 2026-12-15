@@ -25,6 +25,7 @@ _VISUAL_GEN_SERVICES = {
     "models.modeling.BaseDiffusionModel",
     "output.CudaPhaseTimer",
     "output.PipelineOutput",
+    "parallel.ulysses_peer_write.UlyssesPeerWrite",
     "pipeline.BasePipeline",
     "pipeline.ExtraParamSchema",
     "pipeline.RefSlotSpec",
