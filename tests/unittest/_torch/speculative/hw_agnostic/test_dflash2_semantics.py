@@ -1263,6 +1263,9 @@ def test_narrow_block_decode_adapts_in_and_out_of_the_target_width():
     weights = _narrow_weights()
     drafter = _narrow_drafter().to("cuda")
     drafter.load_weights(dict(weights))
+    # The checkpoint stores the adapters in FP32; the drafter runs them in its BF16.
+    assert drafter.input_adapter.weight.dtype == torch.bfloat16
+    assert drafter.output_adapter.weight.dtype == torch.bfloat16
 
     generator = torch.Generator().manual_seed(42)
     captured = torch.randn(CTX_LEN, TARGET_HIDDEN * NUM_CAPTURE, generator=generator) * 0.5
