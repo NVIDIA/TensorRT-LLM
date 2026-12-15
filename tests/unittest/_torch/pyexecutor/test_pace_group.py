@@ -331,10 +331,13 @@ def _waits_again(follower: PaceGroup) -> threading.Event:
     return started
 
 
-def test_a_stale_go_costs_a_wake_not_a_pace(ranks):
+def test_a_stale_go_costs_a_wake_not_a_pace(ranks, monkeypatch):
     """A go for an earlier pace (one the follower left at its bound) does not end a later one. The
-    later pace's go comes only once the follower has read the stale one and waits again.
-    Fail-before (a fixed sleep): a follower that started late and took any go passed."""
+    later pace's go comes only once the follower has read the stale one and waits again, and that
+    go ends the pace: the follower's own bound, 30 s here, is past the test's wait for it.
+    Fail-before (a fixed sleep): a follower that started late and took any go passed; then, with
+    the 2 s bound, one that dropped the matching go too."""
+    monkeypatch.setattr(pace_group, "FOLLOWER_BOUND_S", 30.0)
     lead, follow, leader, follower = ranks
     leader.pace(1, lead.rings(), 0.0)  # go(1); the follower was not pacing
     waits_again = _waits_again(follower)
@@ -343,7 +346,7 @@ def test_a_stale_go_costs_a_wake_not_a_pace(ranks):
     assert not ended, "a stale go ended the pace"
     leader.pace(2, lead.rings(), 0.0)
     thread.join(5)
-    assert ended
+    assert ended, "the matching go did not end the follower's pace"
 
 
 def _relay_landed(leader: PaceGroup) -> bool:
@@ -970,7 +973,9 @@ def test_go_reaches_every_remote_follower_and_the_node_in_one_call():
 
 def test_a_gone_tcp_follower_does_not_hold_up_another_ones_go():
     """NIQL for real: one follower's end is closed, as a killed process's is. Every pace still ends
-    at once, never raises, and the other follower gets each go."""
+    at once, never raises, and the other follower gets each go. The leader paces until a go to the
+    closed end fails (the end's reset can reach the leader's socket only after a go to it), then
+    once more. Fail-before: a 50 ms sleep after each pace stood in for the reset's arrival."""
     library = _group_library()
     with contextlib.ExitStack() as opened:
         lead = _doorbell()
@@ -985,13 +990,17 @@ def test_a_gone_tcp_follower_does_not_hold_up_another_ones_go():
         opened.pop_all()  # the test closes them from here on
     try:
         pairs[0][1].close()
-        for epoch in (1, 2, 3):
+        until = time.monotonic() + 5
+        epoch, failed = 0, False
+        while not failed:
+            failed = leader.link_failed  # the pace after the failed go is the last
+            epoch += 1
             start = time.monotonic()
             leader.pace(epoch, lead.rings(), 0.0)
             assert time.monotonic() - start < 0.5
             data = pairs[1][1].receive(time.monotonic() + 5)
             assert remote_wake.open_pace(go[1][2], data, go=True) == epoch
-            time.sleep(0.05)  # the closed end's reset reaches the leader's socket
+            assert failed or time.monotonic() < until, "no go to the closed end failed within 5 s"
         assert leader.link_failed
     finally:
         leader.close()
@@ -1029,6 +1038,91 @@ def test_a_go_link_under_backpressure_holds_neither_the_leader_nor_another_follo
         data = pairs[0][1].receive(time.monotonic() + 5)
         assert remote_wake.open_pace(go[0][2], data, go=True) == 1
         assert leader.link_failed
+
+
+def test_a_torn_relay_then_a_refused_one_leave_the_pace_to_the_leaders_bound():
+    """NIQL for real, on a remote follower's relay pair: relays that the leader does not read fill
+    the link until the kernel takes one in part (torn), and the next finds no room (refused).
+    Neither relay waits, where finishing a frame waits up to its 10 s deadline: the torn frame's
+    rest stays in the follower's end, and the refused record does not go. The leader's pace takes
+    the relays that came whole as it arms. Once it has read them all, the torn frame's first part
+    is no relay, so the next pace runs to the leader's bound. The follower's next relay sends the
+    rest first, then its own record, which ends the leader's next pace at once."""
+    lead, follow, leader, follower = _remote_ranks()
+    try:
+        (_, end, _), (_, leader_end, _) = follower._relays[0], leader._relays[0]
+        counters = ("sends", "send_full", "sends_torn", "tails_completed")
+
+        def sends() -> dict:
+            """The follower's relay end's send counters: whole frames (a torn one once its rest
+            went), frames refused, frames torn and rests sent."""
+            stats = end.stats()
+            return {name: stats[name] for name in counters}
+
+        def relay() -> dict:
+            """One relay, as a new pace's, which must not wait; the send counters after it."""
+            follower._relayed = False  # a pace's claim, open
+            start = time.monotonic()
+            follower.relay()
+            took = time.monotonic() - start
+            assert took < 5.0, f"a relay waited {took:.3f} s"
+            return sends()
+
+        sent, read = sends()["sends"], leader_end.stats()["recvs"]
+        # Relays fill the link until one tears. A relay refused whole (the link was full where its
+        # frame would start) has the leader take what came, which moves the frames against the
+        # kernel's buffers, and the relays go on.
+        before = sends()
+        until = time.monotonic() + 30
+        while True:
+            assert time.monotonic() < until, "no relay tore within 30 s"
+            torn = relay()
+            if torn["sends_torn"] > before["sends_torn"]:
+                break
+            if torn["send_full"] > before["send_full"]:
+                leader._drain_relays(leader._relays)
+            before = torn
+        assert torn["tails_completed"] == before["tails_completed"], "the torn relay finished it"
+        refused = relay()
+        assert (refused["send_full"], refused["sends"], refused["tails_completed"]) == (
+            torn["send_full"] + 1,
+            torn["sends"],
+            torn["tails_completed"],
+        ), f"the relay after the torn one was not refused at once: {torn} then {refused}"
+        polled = leader._poller = _PollSignal(leader._poller)
+        leader.pace(1, lead.rings(), None)
+        assert polled.polls == 0, "pace 1 waited: it did not take the relays as it armed"
+        # The leader takes every relay that came whole; the torn frame's first part stays unread.
+        until = time.monotonic() + 10
+        while leader_end.stats()["recvs"] - read < refused["sends"] - sent:
+            left = until - time.monotonic()
+            assert left > 0, "the relays that came whole did not all reach the leader within 10 s"
+            if not leader_end.arm():
+                select.select([leader_end.wait_fd()], [], [], left)
+            leader._drain_relays(leader._relays)
+        start = time.monotonic()
+        leader.pace(2, lead.rings(), None)
+        took = time.monotonic() - start
+        assert pace_group.LEADER_BOUND_S - 0.05 <= took < 5.0, (
+            f"pace 2 took {took:.3f} s: the torn frame ended it, or its bound did not"
+        )
+        after = relay()
+        assert (after["tails_completed"], after["sends"]) == (
+            refused["tails_completed"] + 1,
+            refused["sends"] + 2,
+        ), f"the next relay did not send the rest, then its own record: {refused} then {after}"
+        assert _relay_landed(leader), "the next relay did not reach the leader"
+        polls = polled.polls
+        leader.pace(3, lead.rings(), None)
+        assert polled.polls == polls, "pace 3 waited: the next relay did not end it at once"
+    finally:
+        try:
+            leader.close()
+        finally:
+            try:
+                follower.close()
+            finally:
+                _close_doorbells(lead, follow)
 
 
 def test_only_a_leader_with_remote_followers_has_a_wake_group():
@@ -1894,6 +1988,15 @@ def test_the_setup_on_two_hosts_leaves_every_rank_active(two_hosts):
         assert leader._fanout is wake_group
         assert (wake_group.followers, wake_group.word) == (leader._go, leader._word.wake_word())
         assert beside._word is not None and beside._leader_fd is not None and not beside._go
+        # The handed-off descriptor is the leader's eventfd: a relay through it rings the leader's
+        # doorbell (here every rank's), whose nonblocking read raises when nothing was written.
+        beside._relayed = False  # a pace's claim, open
+        beside.relay()
+        try:
+            written = os.eventfd_read(pace_group.TRANSFER_PROGRESS.fileno())
+        except BlockingIOError:
+            written = 0
+        assert written == 1, f"a relay through the handed-off descriptor wrote {written}"
         for follower in elsewhere:
             assert (len(follower._go), len(follower._relays), follower._word) == (1, 1, None)
         assert all(group._fanout is None for group in (beside, *elsewhere))
@@ -2626,12 +2729,12 @@ def test_the_paces_keep_the_sleep_where_a_change_rings_nothing_or_the_vote_misse
 
 @pytest.mark.parametrize("veto", [False, True], ids=["no_veto", "veto_on_the_last_rank"])
 @pytest.mark.parametrize(
-    "tp_size, cp_size, packed",
-    [(4, 1, False), (2, 2, False), (4, 1, True)],
-    ids=["tp4", "tp2_cp2", "tp4_packed"],
+    "tp_size, cp_size, packed, waiting_slice",
+    [(4, 1, False, None), (2, 2, False, None), (2, 2, False, 1), (4, 1, True, None)],
+    ids=["tp4", "tp2_cp2", "tp2_cp2_one_slice_waits", "tp4_packed"],
 )
 def test_attention_dp_takes_one_pace_verdict_on_every_rank(
-    monkeypatch, tp_size, cp_size, packed, veto
+    monkeypatch, tp_size, cp_size, packed, waiting_slice, veto
 ):
     """Attention DP on four ranks run as threads (PP1): TP4, or TP2 with CP2. With TP4 every
     rank's pace vote rides the loop head's TP allgather. With CP that allgather reaches only a
@@ -2643,7 +2746,10 @@ def test_attention_dp_takes_one_pace_verdict_on_every_rank(
     the loop head, the executor's ``_can_queue`` and ``pace_idle``. Every rank then paces together
     or none does, and every rank keeps the same epoch: with a transfer waiting everywhere they all
     pace, and work that only polling advances, on the last rank alone (with CP, in the other CP
-    slice), keeps every rank on the fixed sleep."""
+    slice), keeps every rank on the fixed sleep. With CP, a transfer may wait on the ranks of one
+    CP slice only (``waiting_slice``): here the slice without the leader, whose waiting bits
+    alone let the group pace. Without a transfer, a rank has nothing to pace: it neither paces nor
+    sleeps."""
     import numpy as np
 
     from tensorrt_llm._torch.disaggregation.orchestration import coordinator
@@ -2723,8 +2829,13 @@ def test_attention_dp_takes_one_pace_verdict_on_every_rank(
                 ExecutorRequestQueue=ExecutorRequestQueue,
             ),
         )
-        # A transfer waits on every rank; with the veto, polled-only work only on the last rank.
-        c = _coordinator(leader=rank == 0, polled_only=veto and rank == world_size - 1)
+        # A transfer waits on every rank, or on waiting_slice's; with the veto, polled-only work
+        # only on the last rank.
+        c = _coordinator(
+            leader=rank == 0,
+            waiting=waiting_slice is None or cp_rank == waiting_slice,
+            polled_only=veto and rank == world_size - 1,
+        )
         c._enable_attention_dp, c._dist = True, dist
         if not owner._pace_group_eligible:  # group_pace installs a group only where eligible
             c._pace_group, c._pace_leader = None, False
@@ -2776,9 +2887,13 @@ def test_attention_dp_takes_one_pace_verdict_on_every_rank(
     assert [paths for paths, _, _ in results] == [[want, want]] * world_size
     assert len({tuple(epochs) for _, epochs, _ in results}) == 1
     assert results[0][1] == ([0, 0] if veto else [1, 2])
-    # A vetoed pass takes the fixed sleep once; a parked pass sleeps not at all.
+    # A vetoed pass takes the fixed sleep once where a transfer waits; a parked pass sleeps not at
+    # all.
     nap = [coordinator._PACE_IDLE_SECONDS] if veto else []
-    assert [sleeps for _, _, sleeps in results] == [[nap, nap]] * world_size
+    assert [sleeps for _, _, sleeps in results] == [
+        [nap, nap] if waiting_slice is None or rank // tp_size == waiting_slice else [[], []]
+        for rank in range(world_size)
+    ]
 
 
 def test_the_packed_loop_head_starts_its_pass_as_handle_errors_synced_does() -> None:

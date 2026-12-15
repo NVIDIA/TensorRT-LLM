@@ -149,7 +149,8 @@ def test_a_ring_while_parked_writes_the_eventfd_and_ends_the_wait(doorbell, writ
 class _ArmedPoll:
     """Wraps a doorbell's poller. Each poll, which runs with the wait armed, sets ``armed`` and,
     given ``release``, waits for it (bounded) before polling; ``asked`` gets each poll's bound in
-    ms, and ``returned`` what each poll returned."""
+    ms, and ``returned`` what each poll returned. A poll unbounded or longer than any wait of these
+    tests (5 s) fails before it arms, rather than hang the test where nothing ends it."""
 
     def __init__(self, poller, release=None):
         self._poller = poller
@@ -165,6 +166,7 @@ class _ArmedPoll:
         self._poller.unregister(fd)
 
     def poll(self, timeout_ms):
+        assert 0 <= timeout_ms <= 5000, f"an unbounded poll ({timeout_ms} ms)"
         self.armed.set()
         self.asked.append(timeout_ms)
         if self.release is not None:
@@ -688,8 +690,10 @@ def test_each_executors_ring_stream_is_a_private_stream_of_its_own(doorbell, mon
 
 def test_stop_ends_every_executors_helper_after_its_queued_fences(doorbell):
     """stop(), as at exit, ends each executor's helper once it has rung after the fences queued
-    before: none is left writing while the interpreter finalizes, and none rings late."""
+    before: none is left writing while the interpreter finalizes, and none rings late. stop()
+    forgets the helpers, so the test keeps them to join, on a failure too."""
     owners, held = [object(), object()], [_HeldFence(), _HeldFence()]
+    threads = []
     try:
         for owner, fence in zip(owners, held):
             doorbell._ring_when_done(fence, owner)
@@ -707,6 +711,9 @@ def test_stop_ends_every_executors_helper_after_its_queued_fences(doorbell):
     finally:
         for fence in held:
             fence.done.set()
+        for thread in threads:
+            if thread is not None:  # None: that executor's helper never started
+                thread.join(5)
         _stop(doorbell)
 
 
@@ -1503,7 +1510,9 @@ def test_each_clock_event_is_registered_once_and_an_earlier_one_at_once(monkeypa
     and the pass that the standing deadline ends registers the next. One that passed only after
     the pass's clock observation stands too: the pass did not act on its event, so the next wait
     must still end at once. No event, no deadline. Each registration is the executor's clock slot.
-    Fail-before: a deadline that passed after the observation was registered over."""
+    Fail-before: a deadline that passed after the observation was registered over. The
+    executor's clock moves only where the test moves it, so a stalled test thread cannot let a
+    standing deadline pass."""
     from tensorrt_llm._torch.pyexecutor import py_executor
 
     registered, slots = [], set()
@@ -1513,29 +1522,30 @@ def test_each_clock_event_is_registered_once_and_an_earlier_one_at_once(monkeypa
         slots.add(slot)
 
     monkeypatch.setattr(py_executor, "TRANSFER_PROGRESS", SimpleNamespace(wake_by=wake_by))
+    clock = [100.0]
+    monkeypatch.setattr(py_executor, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     executor = _clock_paced_executor(object())
     wake = py_executor._wake_on_clock_due
-    start = time.monotonic()
+    margin = py_executor._CLOCK_WAKE_MARGIN_S
     wake(executor, None)
     assert registered == []
     wake(executor, 5.0)
     wake(executor, 5.0)
     wake(executor, 9.0)
-    assert len(registered) == 1
-    assert registered[0] - start == pytest.approx(5.0 + py_executor._CLOCK_WAKE_MARGIN_S, abs=0.5)
+    assert registered == [pytest.approx(105.0 + margin)]
     wake(executor, 2.0)  # earlier: at once
-    assert len(registered) == 2 and registered[1] < registered[0]
-    executor._clock_wake = (executor._pacing_owner, time.monotonic() - 1.0)  # it passed
+    assert registered[1:] == [pytest.approx(102.0 + margin)]
+    clock[0] = 103.0  # it passed
     wake(executor, 9.0)
-    assert len(registered) == 3 and registered[2] > registered[0]
+    assert registered[2:] == [pytest.approx(112.0 + margin)]
     # Passed after this pass's observation: its event came after the clock the pass acts on.
-    now = time.monotonic()
-    executor._clock_wake = (executor._pacing_owner, now - 0.5)
-    wake(executor, 9.0, now - 1.0)
+    clock[0] = 120.0
+    executor._clock_wake = (executor._pacing_owner, 119.5)
+    wake(executor, 9.0, 119.0)
     assert len(registered) == 3
     # Passed before the observation: the pass acted on its event, so the next one replaces it.
-    wake(executor, 9.0, now - 0.25)
-    assert len(registered) == 4 and registered[3] == pytest.approx(now + 8.75, abs=0.01)
+    wake(executor, 9.0, 119.75)
+    assert registered[3:] == [pytest.approx(128.75 + margin)]
     assert slots == {(executor._pacing_owner, "clock")}
 
 

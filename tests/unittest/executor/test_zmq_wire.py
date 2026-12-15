@@ -6071,9 +6071,11 @@ def test_zeromq_queue_fileno_after_close_raises_the_documented_error(used) -> No
         socket_type=_pyzmq.PUSH,
         name="test_fileno_after_close",
     )
-    if used:
-        assert q.fileno() >= 0
-    q.close()
+    try:
+        if used:
+            assert q.fileno() >= 0
+    finally:
+        q.close()  # also when the first fileno() fails: the queue holds a context and a socket
     with pytest.raises(RuntimeError, match="is closed"):
         q.fileno()
 

@@ -4082,10 +4082,16 @@ def test_the_receivers_listener_rings_for_a_failure_and_the_last_result(monkeypa
     nothing, since the receive status poll would read nothing new. The last result rings, and so
     does a failure, with a writer still out. After a failure, the other writer's last result rings
     too: it ends the failed receive's hold, which the next poll retires, and nothing else rings
-    for that.
+    for that. Each ring comes once its result is published: it records what the receive status
+    poll reads then (failed, settled, held for a writer; the hold read without starting its
+    clock). Fail-before: a ring before the result was published passed too.
     """
     rings = []
-    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
+    monkeypatch.setattr(
+        transfer_mod.TRANSFER_PROGRESS,
+        "ring",
+        lambda: rings.append((session.has_failed(), session.settled, session._writer_hold()[0])),
+    )
     rid = 143
     receiver, session, _, _ = _two_writer_receive_failed_by_one(rid, first_result=False)
     listeners = []
@@ -4103,14 +4109,17 @@ def test_the_receivers_listener_rings_for_a_failure_and_the_last_result(monkeypa
 
     assert listen(result(3, first)) is True
     if first is AgentResult.FAILED:
-        assert rings == [1] and session.has_failed()
+        # The failure, with the other writer still out.
+        assert rings == [(True, True, True)], f"the failure rang with {rings}"
         assert session.failed_receive_awaits_writers()
         assert listen(result(4, AgentResult.SUCCESS)) is True
-        assert rings == [1, 1] and not session.failed_receive_awaits_writers()
+        # The other writer's last result, which ended the hold.
+        assert rings[1:] == [(True, True, False)], f"the last result rang with {rings[1:]}"
+        assert not session.failed_receive_awaits_writers()
         return
     assert rings == [] and not session.settled
     assert listen(result(4, AgentResult.SUCCESS)) is True
-    assert rings == [1] and session.settled
+    assert rings == [(False, True, False)], f"the last result rang with {rings}"
 
 
 @pytest.mark.cpu_only

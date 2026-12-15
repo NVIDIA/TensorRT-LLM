@@ -3281,47 +3281,91 @@ class TestIdleDisaggLoopPacing:
 
         assert sleep.called is expect_sleep
 
-    def test_does_not_pace_while_a_request_is_queued(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A request already queued is work the next iteration fetches."""
-        sleep = Mock()
-        monkeypatch.setattr(
-            "tensorrt_llm._torch.disaggregation.orchestration.coordinator.time.sleep", sleep
+    @staticmethod
+    def _paces_recorded(monkeypatch: pytest.MonkeyPatch, on_progress: bool) -> tuple[Mock, Mock]:
+        """Record the pace's fixed sleep and its wait for transfer progress. With ``on_progress``,
+        report this process's doorbell started, as the executor's setup leaves it: the coordinator
+        then paces on progress (it reads TRANSFER_PROGRESS.started when it is built)."""
+        from tensorrt_llm._torch.disaggregation.orchestration import (
+            coordinator as coordinator_module,
         )
+
+        sleep, wait = Mock(), Mock(return_value=False)
+        monkeypatch.setattr(coordinator_module.time, "sleep", sleep)
+        monkeypatch.setattr(coordinator_module.TRANSFER_PROGRESS, "wait", wait)
+        if on_progress:
+            monkeypatch.setattr(
+                type(coordinator_module.TRANSFER_PROGRESS), "started", property(lambda _: True)
+            )
+        return sleep, wait
+
+    @staticmethod
+    def _sending_executor(on_progress: bool, queued: int = 0, accumulated=()) -> PyExecutor:
+        """A single-rank executor with a context send in flight and nothing else pending but
+        ``queued`` requests in its queue and ``accumulated`` ones behind a control request that
+        fired. With ``on_progress`` it paces on transfer progress, from the pass's ring snapshot."""
+        from tensorrt_llm._torch.disaggregation.orchestration import (
+            coordinator as coordinator_module,
+        )
+
         executor = object.__new__(PyExecutor)
-        executor.kv_cache_transceiver = Mock()
+        executor.kv_cache_transceiver = Mock(kv_transfer_timeout_ms=None)
+        executor.kv_cache_transceiver.next_progress_deadline.return_value = None
         executor.async_transfer_manager = Mock()
         executor.async_transfer_manager.has_any_inflight_requests.return_value = True
+        executor.async_transfer_manager.requests_in_transfer.return_value = {}
         executor.active_requests = []
-        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 1})
+        executor.executor_request_queue = Mock(
+            **{"request_queue_size_snapshot.return_value": queued}
+        )
         executor.control_requests = []
-        executor.request_accumulated = []
+        executor.request_accumulated = list(accumulated)
+        executor._paces_on_transfer_progress = on_progress
+        executor.disagg._progress_seen = coordinator_module.TRANSFER_PROGRESS.rings()
+        return executor
+
+    @pytest.mark.parametrize("on_progress", [False, True], ids=["fixed_sleep", "on_progress"])
+    def test_does_not_pace_while_a_request_is_queued(
+        self, monkeypatch: pytest.MonkeyPatch, on_progress: bool
+    ) -> None:
+        """A request already queued is work the next iteration fetches: the pass neither sleeps
+        nor, pacing on transfer progress, waits. The put that queued it may have rung before the
+        pass's ring snapshot, so no later ring would end that wait."""
+        sleep, wait = self._paces_recorded(monkeypatch, on_progress)
+        executor = self._sending_executor(on_progress, queued=1)
 
         executor.disagg.pace_idle()
 
         sleep.assert_not_called()
+        wait.assert_not_called()
 
+    @pytest.mark.parametrize("on_progress", [False, True], ids=["fixed_sleep", "on_progress"])
     def test_does_not_pace_while_requests_wait_behind_a_fired_control(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, on_progress: bool
     ) -> None:
         """Requests that came behind a control request wait in request_accumulated
         once it fires. The next fetch takes them, and no put rings for them, so
-        they are queued work too."""
-        sleep = Mock()
-        monkeypatch.setattr(
-            "tensorrt_llm._torch.disaggregation.orchestration.coordinator.time.sleep", sleep
-        )
-        executor = object.__new__(PyExecutor)
-        executor.kv_cache_transceiver = Mock()
-        executor.async_transfer_manager = Mock()
-        executor.async_transfer_manager.has_any_inflight_requests.return_value = True
-        executor.active_requests = []
-        executor.executor_request_queue = Mock(**{"request_queue_size_snapshot.return_value": 0})
-        executor.control_requests = []
-        executor.request_accumulated = [Mock()]
+        they are queued work too: the pass neither sleeps nor waits."""
+        sleep, wait = self._paces_recorded(monkeypatch, on_progress)
+        executor = self._sending_executor(on_progress, accumulated=[Mock()])
 
         executor.disagg.pace_idle()
 
         sleep.assert_not_called()
+        wait.assert_not_called()
+
+    def test_waits_for_transfer_progress_with_no_request_ready(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The two tests above with no request queued or accumulated: the same pass, pacing on
+        transfer progress, waits once and does not sleep."""
+        sleep, wait = self._paces_recorded(monkeypatch, on_progress=True)
+        executor = self._sending_executor(on_progress=True)
+
+        executor.disagg.pace_idle()
+
+        sleep.assert_not_called()
+        wait.assert_called_once()
 
     def test_paces_while_a_pending_control_holds_back_a_queued_request(
         self, monkeypatch: pytest.MonkeyPatch
