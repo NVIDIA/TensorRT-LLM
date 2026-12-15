@@ -199,8 +199,7 @@ def open_with_prompt(model, cache, text_len=TEXT_LEN):
 def cached_kv(cache, layer, start, stop):
     """Copies of the K and the V the cache holds at logical positions ``[start, stop)``."""
     buf = cache.kv_buffer(layer)
-    pos = torch.arange(start, stop, device=DEVICE)
-    page, slot = cache.table.long()[pos // cache.tokens_per_page], pos % cache.tokens_per_page
+    page, slot = (torch.from_numpy(x).to(DEVICE) for x in cache.locate(range(start, stop)))
     return buf[page, 0, :, slot].clone(), buf[page, 1, :, slot].clone()
 
 
