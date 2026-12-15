@@ -90,41 +90,57 @@ class ZMQMessenger(MessengerInterface):
             raise ValueError(
                 f"Invalid mode '{mode}'. Allowed modes are {list(self.SOCKET_MODES.keys())}"
             )
-        self._context = zmq.Context()
+        if endpoint is None and mode in ["DEALER", "REQ"]:
+            raise ValueError("endpoint is required for DEALER/REQ modes")
+        # Initialize every attribute stop() touches first, so a construction
+        # failure at any stage can clean up whatever was created.
         self._mode = mode
-        self._socket = self._context.socket(self.SOCKET_MODES[mode])
         self._endpoint: Optional[str] = None
         self._lock = Lock()
         self._closed = False
         self._stop_event = Event()
         self._listener_thread: Optional[Thread] = None
-        self._initialize_control_sockets()
-
-        if endpoint is None:
-            if mode in ["DEALER", "REQ"]:
-                raise ValueError("endpoint is required for DEALER/REQ modes")
-            endpoint = f"tcp://{get_local_ip()}:*"
-
-        if mode in ["ROUTER", "REP"]:
-            self._socket.bind(endpoint)
-            self._endpoint = self._socket.getsockopt_string(zmq.LAST_ENDPOINT)
-        elif mode in ["DEALER", "REQ"]:
-            self._socket.connect(endpoint)
-            self._endpoint = endpoint
+        self._context: Optional[zmq.Context] = None
+        self._socket: Optional[zmq.Socket] = None
+        self._control_socket: Optional[zmq.Socket] = None
+        self._internal_socket: Optional[zmq.Socket] = None
+        self._control_ready = False
+        try:
+            self._context = zmq.Context()
+            # The context is already ours: a socket() failure must still let
+            # stop() terminate it.
+            socket = self._socket = self._context.socket(self.SOCKET_MODES[mode])
+            self._initialize_control_sockets()
+            if endpoint is None:
+                endpoint = f"tcp://{get_local_ip()}:*"
+            if mode in ["ROUTER", "REP"]:
+                socket.bind(endpoint)
+                self._endpoint = socket.getsockopt_string(zmq.LAST_ENDPOINT)
+            elif mode in ["DEALER", "REQ"]:
+                socket.connect(endpoint)
+                self._endpoint = endpoint
+        except BaseException:
+            # A rejected address or a failed context leaves nothing usable;
+            # release whichever sockets and context were created.
+            self.stop()
+            raise
 
         logger.info(f"Initialized ZMQMessenger(mode={mode}, endpoint={self._endpoint})")
 
     def _initialize_control_sockets(self) -> None:
+        assert self._context is not None
         self._control_socket = self._context.socket(zmq.PAIR)
         self._internal_socket = self._context.socket(zmq.PAIR)
         inproc_endpoint = "inproc://stop_listener"
         self._control_socket.bind(inproc_endpoint)
         self._internal_socket.connect(inproc_endpoint)
+        self._control_ready = True
 
     def start(self) -> None:
         pass
 
     def send(self, messages: list[bytes], recipient: Optional[bytes] = None) -> None:
+        assert self._socket is not None
         if recipient:
             self._socket.send_multipart([recipient] + messages)
         else:
@@ -144,6 +160,7 @@ class ZMQMessenger(MessengerInterface):
         """
         if self._mode != "DEALER":
             raise ValueError("try_send requires a DEALER socket")
+        assert self._socket is not None
         try:
             self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
         except zmq.Again:
@@ -151,6 +168,7 @@ class ZMQMessenger(MessengerInterface):
         return True
 
     def receive(self, timeout_ms: Optional[int] = None) -> list[bytes]:
+        assert self._socket is not None
         if timeout_ms is not None and not self._socket.poll(timeout_ms, zmq.POLLIN):
             raise TimeoutError("Timed out waiting for a peer response")
         return self._socket.recv_multipart()
@@ -176,16 +194,19 @@ class ZMQMessenger(MessengerInterface):
                 self._stop_event.set()
 
         def listener() -> None:
+            socket = self._socket
+            control_socket = self._control_socket
+            assert socket is not None and control_socket is not None
             poller = zmq.Poller()
-            poller.register(self._socket, zmq.POLLIN)
-            poller.register(self._control_socket, zmq.POLLIN)
+            poller.register(socket, zmq.POLLIN)
+            poller.register(control_socket, zmq.POLLIN)
 
             while not self._stop_event.is_set():
                 events = dict(poller.poll(timeout=100))
                 try:
-                    if self._control_socket in events:
+                    if control_socket in events:
                         self._stop_event.set()
-                    elif self._socket in events:
+                    elif socket in events:
                         messages = self.receive()
                         persist = on_message(messages)
                         if persist is False:
@@ -200,14 +221,21 @@ class ZMQMessenger(MessengerInterface):
             self._stop_event.set()
 
         logger.info(f"Starting Messenger listener thread for {self._endpoint}")
-        self._listener_thread = Thread(target=listener, daemon=True)
-        self._listener_thread.start()
+        thread = Thread(target=listener, daemon=True)
+        thread.start()
+        self._listener_thread = thread
 
     def stop(self, timeout: int = 5) -> None:
-        def _close_socket(socket: zmq.Socket) -> None:
+        def _close_socket(socket: Optional[zmq.Socket]) -> None:
+            if socket is None:
+                return
             try:
                 if not socket.closed:
                     socket.setsockopt(zmq.LINGER, 0)
+            except Exception as e:
+                logger.error(f"Error setting socket linger: {e}")
+            try:
+                if not socket.closed:
                     socket.close()
             except Exception as e:
                 logger.error(f"Error closing socket: {e}")
@@ -219,9 +247,16 @@ class ZMQMessenger(MessengerInterface):
             logger.debug("Stopping ZMQMessenger...")
 
             self._stop_event.set()
-            self._internal_socket.send(b"STOP")
-            if self._listener_thread:
-                self._internal_socket.send(b"STOP")
+            if (
+                self._listener_thread is not None
+                and self._control_ready
+                and self._internal_socket is not None
+            ):
+                try:
+                    self._internal_socket.send(b"STOP", flags=zmq.DONTWAIT)
+                except zmq.ZMQError as e:
+                    logger.warning(f"Failed to signal the listener to stop: {e}")
+            if self._listener_thread is not None and self._listener_thread.ident is not None:
                 self._listener_thread.join(timeout)
                 if self._listener_thread.is_alive():
                     logger.warning("Listener thread did not terminate within timeout")
@@ -230,11 +265,12 @@ class ZMQMessenger(MessengerInterface):
             _close_socket(self._internal_socket)
             _close_socket(self._control_socket)
 
-            try:
-                if not self._context.closed:
-                    self._context.term()
-            except Exception as e:
-                logger.error(f"Error terminating ZMQ context: {e}")
+            if self._context is not None:
+                try:
+                    if not self._context.closed:
+                        self._context.term()
+                except Exception as e:
+                    logger.error(f"Error terminating ZMQ context: {e}")
 
     @property
     def endpoint(self) -> str:
@@ -270,7 +306,11 @@ def receive_ready_replies(
     Raises:
         TimeoutError: The deadline expires with replies outstanding.
     """
-    pending = {messenger._socket: messenger for messenger in messengers}
+    pending: dict[zmq.Socket, ZMQMessenger] = {}
+    for messenger in messengers:
+        socket = messenger._socket
+        assert socket is not None
+        pending[socket] = messenger
     poller = zmq.Poller()
     for socket in pending:
         poller.register(socket, zmq.POLLIN)

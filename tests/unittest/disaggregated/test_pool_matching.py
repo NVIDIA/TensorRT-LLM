@@ -502,3 +502,27 @@ def test_state_group_unmatched_role_on_shared_layer_raises() -> None:
         name="peer", rank=2, page_table=_page_table([peer_lg_disjoint], pool_specs=pools)
     )
     assert reg.get_pool_mapping(disjoint_peer) == {}
+
+
+def test_rejected_peer_replacement_preserves_current_mapping() -> None:
+    def published_view(layer_ids: list[int]) -> PoolView:
+        view = _kv_pool_view(0, layer_ids)
+        view.num_kv_heads = 2
+        return view
+
+    group = _attn_lg(0, [(0, 10), (1, 11)], [published_view([0, 1])])
+    reg = _registrar(_page_table([group]))
+    current = _rank_info(name="peer", rank=1, page_table=_page_table([group]))
+    reg.register("peer", 1, current)
+    original_extractor = reg.peer_extractor("peer", 1)
+    original_mapping = reg.get_pool_mapping(current)
+    first = _attn_lg(0, [(0, 10)], [published_view([0])])
+    second = _attn_lg(1, [(0, 11)], [published_view([0])])
+    replacement = _rank_info(name="peer", rank=1, page_table=_page_table([first, second]))
+    with pytest.raises(ValueError, match="multiple peer layer groups"):
+        reg.register("peer", 1, replacement)
+    assert reg.get_peer_rank_info("peer", 1) is current
+    assert reg.peer_extractor("peer", 1) is original_extractor
+    # The registered mapping object, not one recomputed from the page table.
+    assert reg.get_pool_mapping(current) is original_mapping
+    assert original_mapping == {(0, 0): (0, 0)}
