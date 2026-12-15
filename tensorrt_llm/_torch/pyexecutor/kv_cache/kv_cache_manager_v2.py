@@ -20,7 +20,7 @@ import os
 import sys
 import weakref
 from collections import OrderedDict, defaultdict, deque
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from functools import cached_property
@@ -2936,9 +2936,12 @@ class KVCacheManagerV2(BaseResourceManager):
     independent_draft_layer_ids: frozenset[int] = frozenset()
     # Block width of a drafter whose layers share this manager, else 0.
     _shared_draft_block_width: int = 0
-    # Deferred KvCache closes of finished generation-only requests (enable_deferred_close);
+    # Deferred closes of finished disaggregated requests (enable_deferred_close);
     # __init__ gives each instance its own queue.
     _defer_close_enabled: bool = False
+    _defer_ctx_close = False
+    _ctx_commit_is_end = False
+    _defer_gen_close = False
     _deferred_closes: "deque[tuple[int, _KVCache]] | tuple[()]" = ()
     # Local layer id -> storage of the draft-owned layers a subclass appends
     # after the layers it describes itself (KimiK3HybridCacheManager).
@@ -4547,8 +4550,11 @@ class KVCacheManagerV2(BaseResourceManager):
             index_mapper_capacity, max_beam_width, self.max_copy_beam_width
         )
         self._early_freed_index_requests: set[int] = set()
-        # Finished generation-only requests whose KvCache.close() (a host-side
-        # page release) waits for flush_deferred_closes, oldest first.
+        disagg_fast_path = self._supports_disagg_host_fast_paths()
+        self._ctx_commit_is_end = disagg_fast_path
+        self._defer_ctx_close = (
+            disagg_fast_path and not disable_overlap_scheduler and mapping.pp_size == 1
+        )
         self._defer_close_enabled = False
         self._deferred_closes: deque[tuple[int, _KVCache]] = deque()
         # Requests whose pages a connector is still reading from, so the
@@ -8695,13 +8701,13 @@ class KVCacheManagerV2(BaseResourceManager):
         locality_domain_id: Optional[int] = None,
     ) -> bool:
         """Retry ``op`` after flushing deferred closes and releasing optional prealloc blocks."""
-        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
-            return False
         deferred_closes = getattr(self, "_deferred_closes", None)
         if isinstance(deferred_closes, deque) and deferred_closes:
             self.flush_deferred_closes()
             if op():
                 return True
+        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+            return False
         attempted: set[int] = set()
         while KVCacheManagerV2._reclaim_one_disagg_prealloc(
             self,
@@ -8728,8 +8734,6 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         if ok:
             return True
-        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
-            return False
         return KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
             self,
             lambda: (
@@ -8754,8 +8758,6 @@ class KVCacheManagerV2(BaseResourceManager):
         if optional_reuse_groups is None and optional_reuse_endpoints is None:
             if kv_cache.resume(stream):
                 return True
-            if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
-                return False
             return KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
                 self,
                 lambda: kv_cache.resume(stream),
@@ -8767,8 +8769,6 @@ class KVCacheManagerV2(BaseResourceManager):
             optional_reuse_endpoints=optional_reuse_endpoints,
         ):
             return True
-        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
-            return False
         return KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
             self,
             lambda: kv_cache.resume(
@@ -8974,6 +8974,17 @@ class KVCacheManagerV2(BaseResourceManager):
         self._record_gen_draft_slots(request_id, draft_slots)
         return True
 
+    def _c1mk_prealloc(self, request_id: int, cache: _KVCache, extra_tokens: int) -> bool:
+        """Reserve graph follow-ups inside the scheduler's block-rounded allocation."""
+        logical = self._logical_cap[request_id] + extra_tokens
+        if self._lazy_max_cap is not None and logical > self._lazy_max_cap:
+            return False
+        if logical > self._cpp_cap[request_id]:
+            if not self._resize_lazy_cap(request_id, cache, self._round_up_lazy_cap(logical)):
+                return False
+        self._logical_cap[request_id] = logical
+        return True
+
     def reserve_generation_tokens(self, req: LlmRequest, extra_tokens: int) -> bool:
         """Extend the ordinary allocation for follow-up steps of a single-request batch."""
         request_id = req.py_request_id
@@ -8991,6 +9002,8 @@ class KVCacheManagerV2(BaseResourceManager):
             or request_id in self._retained_generation_allocations
         ):
             return False
+        if request_id in self._logical_cap:
+            return self._c1mk_prealloc(request_id, cache, extra_tokens)
         capacity = cache.capacity
         try:
             if not cache.resize(capacity + extra_tokens):
@@ -9015,6 +9028,14 @@ class KVCacheManagerV2(BaseResourceManager):
             return
         cache = self.kv_cache_map.get(req.py_request_id)
         if cache is None:
+            return
+        logical = self._logical_cap.get(req.py_request_id)
+        if logical is not None:
+            # The next forward can already own slots. The regular update or
+            # rollback releases unneeded blocks after accounting for both steps.
+            if not 0 < unused_tokens <= logical:
+                raise RuntimeError(f"Invalid multi-step KV release for request {req.py_request_id}")
+            self._logical_cap[req.py_request_id] = logical - unused_tokens
             return
         if unused_tokens < 0 or not cache.resize(cache.capacity - unused_tokens):
             raise RuntimeError(
@@ -10353,6 +10374,12 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Under GUARANTEED_NO_EVICT they must fit below the resume watermark.
         """
+        if self._completion_blocks_available(blocks):
+            return True
+        # Retired requests no longer have a bound but may still hold pages.
+        return self.flush_deferred_closes() and self._completion_blocks_available(blocks)
+
+    def _completion_blocks_available(self, blocks: int) -> bool:
         if self._reserves_completion:
             return blocks <= self._completion_free_blocks()
         stats = self._get_storage_statistics(GPU_LEVEL)
@@ -13306,8 +13333,19 @@ class KVCacheManagerV2(BaseResourceManager):
                 start=kv_cache.num_committed_tokens,
                 end=commit_end,
             )
-            # TODO: On a disaggregated prefill server, pass is_end=True for
-            # the last context chunk to improve performance.
+            if (
+                self._ctx_commit_is_end
+                and request.is_context_only_request
+                and request.context_remaining_length == 0
+                # A partial minimum snapshot may attach SWA pages to a longer
+                # sibling in the reuse tree. Only the ordinary commit does that.
+                and (
+                    self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
+                    or commit_end % self._ledger_tokens_per_block == 0
+                )
+            ):
+                kv_cache.commit(tokens, is_end=True)
+                return
             kv_cache.commit(tokens)
         keep_committing = self._can_commit_generation_blocks(request)
         if request.context_remaining_length == 0 and not keep_committing:
@@ -13531,12 +13569,29 @@ class KVCacheManagerV2(BaseResourceManager):
 
             publish_donation_failure(planned, error)
 
-    def enable_deferred_close(self, enabled: bool) -> None:
-        """Turn the deferred close of finished generation-only requests on or off
-        (the overlap executor's switch). Turning it off runs any closes still pending."""
+    def _supports_disagg_host_fast_paths(self) -> bool:
+        device = getattr(self._stream, "device", None)
+        return (
+            self.is_disagg
+            and not self.is_draft
+            and self.max_beam_width == 1
+            and self.kv_connector_manager is None
+            and isinstance(device, torch.device)
+            and device.type == "cuda"
+            and torch.cuda.get_device_capability(device) == (10, 3)
+        )
+
+    @property
+    def defer_context_only_release(self) -> bool:
+        """Whether the overlap loop can defer completed context transfers."""
+        return self._defer_ctx_close
+
+    def enable_deferred_close(self, enabled: bool, *, generation: bool = True) -> None:
+        """Enable deferred release during overlap. Drain the queue when overlap ends."""
+        self._defer_close_enabled = enabled and not self.is_draft
+        self._defer_gen_close = self._defer_close_enabled and generation
         if not enabled:
             self.flush_deferred_closes()
-        self._defer_close_enabled = bool(enabled) and not self.is_draft
 
     def _defer_remove_kv_cache(self, request_id: int) -> bool:
         """`_remove_kv_cache` except for the close, which `flush_deferred_closes` runs later.
@@ -13549,9 +13604,12 @@ class KVCacheManagerV2(BaseResourceManager):
         if request_id not in self._early_freed_index_requests:
             self.release_index_slot(request_id)
         # Nothing of the id is left to free, so a new request with the same id takes the normal path.
-        self._early_freed_index_requests.discard(request_id)
-        self.kv_cache_map.pop(request_id, None)
         kv_cache.discard_pending_stats()
+        self._early_freed_index_requests.discard(request_id)
+        self.kv_cache_map.pop(request_id)
+        self._mixed_precision_low_prefix_len.pop(request_id, None)
+        if self.num_locality_domains > 1:
+            self._locality_domain_load[kv_cache.locality_domain_id] -= 1
         if isinstance(self._deferred_closes, tuple):
             self._deferred_closes = deque()
         self._deferred_closes.append((request_id, kv_cache))
@@ -13560,19 +13618,26 @@ class KVCacheManagerV2(BaseResourceManager):
     def flush_deferred_closes(self) -> bool:
         """Close the KvCaches `_defer_remove_kv_cache` left open, oldest first.
 
-        Returns whether any was pending. A close that raises leaves the later ones queued; its own
-        request is forgotten all the same.
+        Keep failed closes for a retry. A failure must not strand later requests.
         """
-        if not self._deferred_closes:
+        pending = self._deferred_closes
+        if not pending:
             return False
-        while self._deferred_closes:
-            request_id, kv_cache = self._deferred_closes.popleft()
+        assert isinstance(pending, deque)
+        error = None
+        for _ in range(len(pending)):
+            request_id, kv_cache = pending.popleft()
             try:
                 if self._sharing is not None:
                     self._sharing._on_free(request_id, kv_cache)
                 kv_cache.close()
-            finally:
                 self.impl.clear_stats_excluded(request_id)
+            except Exception as exc:  # noqa: BLE001 - drain other caches before propagating
+                pending.append((request_id, kv_cache))
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
         return True
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
@@ -13641,7 +13706,18 @@ class KVCacheManagerV2(BaseResourceManager):
         # Dummies reuse request ids, so their closes stay immediate.
         if (
             self._defer_close_enabled
-            and request.is_generation_only_request
+            and (
+                (self._defer_gen_close and request.is_generation_only_request)
+                or (
+                    self._defer_ctx_close
+                    and self._sharing is None
+                    and request.is_context_only_request
+                    and request.state == LlmRequestState.DISAGG_CONTEXT_COMPLETE
+                    and request.py_kv_transfer_committed_cause is None
+                    and not request.py_kv_transfer_timed_out
+                    and not request.py_nonfinite_logits
+                )
+            )
             and not pin_on_release
             and not request.is_dummy
             # Host history reservations back admission; keep their release with the close.
@@ -14067,7 +14143,12 @@ class KVCacheManagerV2(BaseResourceManager):
         return None
 
     def shutdown(self):
+        close_error = None
         try:
+            try:
+                self.enable_deferred_close(False)
+            except Exception as exc:  # noqa: BLE001 - propagate after teardown
+                close_error = exc
             self._shutdown_caches()
         finally:
             # A construction that shuts down on an error withdraws the donation with that error itself
@@ -14082,15 +14163,22 @@ class KVCacheManagerV2(BaseResourceManager):
         if isinstance(self.event_manager, StreamingKVCacheEventManager):
             self.event_manager.shutdown()
 
+        if close_error is not None:
+            raise close_error
+
     def _shutdown_caches(self) -> None:
-        # impl.shutdown() raises while any cache is open, deferred ones included.
-        self.enable_deferred_close(False)
-        # Before the caches close: a lender waiting on a lease has to be told to stop while
-        # the caches it lent against are still alive.
-        if self._sharing is not None:
-            self._sharing._on_shutdown()
-        for kv_cache in self.kv_cache_map.values():
-            kv_cache.close()
+        # Retry only failed closes before shutting down the native manager.
+        try:
+            if self._deferred_closes:
+                self.flush_deferred_closes()
+        finally:
+            # Stop the lender while its caches are still alive. Try every live cache
+            # even if a deferred close failed. Native close is idempotent on retry.
+            with ExitStack() as stack:
+                for kv_cache in reversed(self.kv_cache_map.values()):
+                    stack.callback(kv_cache.close)
+                if self._sharing is not None:
+                    self._sharing._on_shutdown()
         self.kv_cache_map.clear()
         if self._reserves_disagg_completion:
             self._disagg_completion_limits.clear()

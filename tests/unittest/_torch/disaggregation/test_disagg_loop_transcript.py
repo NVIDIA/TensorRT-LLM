@@ -295,7 +295,9 @@ def _deferred_close_executor(monkeypatch, calls: list) -> PyExecutor:
     executor.dist = Mock(tp_size=1, world_size=1)
     executor._defer_generation_only_release = True
     executor.kv_cache_manager = SimpleNamespace(
-        enable_deferred_close=lambda enabled: calls.append(("enable_deferred_close", enabled)),
+        enable_deferred_close=lambda enabled, generation=True: calls.append(
+            ("enable_deferred_close", enabled, generation)
+        ),
         flush_deferred_closes=lambda: calls.append(("flush_deferred_closes",)),
     )
     return executor
@@ -318,7 +320,9 @@ def test_executor_loop_overlap_flushes_deferred_closes(monkeypatch) -> None:
         ("flush_deferred_closes",),
         ("pace_idle",),
     ]
-    assert calls == [("enable_deferred_close", True)] + idle_pass + _SHUTDOWN_PASS
+    assert calls == [("enable_deferred_close", True, True)] + idle_pass + _SHUTDOWN_PASS + [
+        ("enable_deferred_close", False, True)
+    ]
 
 
 def test_executor_loop_overlap_flushes_deferred_closes_on_a_retried_iteration(monkeypatch) -> None:
@@ -335,11 +339,24 @@ def test_executor_loop_overlap_flushes_deferred_closes_on_a_retried_iteration(mo
         ("flush_pending_transfer_responses",),
         ("flush_deferred_closes",),
     ]
-    assert calls == [("enable_deferred_close", True)] + retried_pass + _SHUTDOWN_PASS
+    assert calls == [("enable_deferred_close", True, True)] + retried_pass + _SHUTDOWN_PASS + [
+        ("enable_deferred_close", False, True)
+    ]
 
 
-@pytest.mark.parametrize("defer", [False, True], ids=["release_now", "defer_release"])
-def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) -> None:
+def test_context_close_scope_drains_on_loop_failure(monkeypatch) -> None:
+    calls = []
+    executor = _deferred_close_executor(monkeypatch, calls)
+    executor._defer_generation_only_release = False
+    executor._defer_context_only_release = True
+    executor.hang_detector.checkpoint.side_effect = RuntimeError("loop failed")
+    with pytest.raises(RuntimeError, match="loop failed"):
+        PyExecutor._executor_loop_overlap(executor)
+    assert calls == [("enable_deferred_close", True, False), ("enable_deferred_close", False, True)]
+
+
+@pytest.mark.parametrize("defer", ["none", "generation", "context"])
+def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: str) -> None:
     """adjust() moves pages, so a deferred close must not hold any: the rebalance closes them before it suspends
     the active requests and adjusts."""
     executor = object.__new__(PyExecutor)
@@ -351,7 +368,8 @@ def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) ->
         members=("model_engine", "dense_dwdp_manager"),
     )
     executor._reset_scheduler_failure_state()
-    executor._defer_generation_only_release = defer
+    executor._defer_generation_only_release = defer == "generation"
+    executor._defer_context_only_release = defer == "context"
     manager = Mock()
     manager.is_request_active.return_value = True
     executor.kv_cache_manager = manager
@@ -364,7 +382,7 @@ def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) ->
 
     names = [name for name, _, _ in manager.mock_calls]
     head = ["is_request_active", "suspend_request", "impl.adjust", "resume_request"]
-    assert names == (["flush_deferred_closes"] if defer else []) + head
+    assert names == (["flush_deferred_closes"] if defer != "none" else []) + head
 
 
 def test_executor_loop_publishes_kv_events_after_the_flush_on_every_pass(monkeypatch) -> None:

@@ -86,6 +86,7 @@ from tensorrt_llm.serve.router import (
     CoordinatorDelegatingRouter,
     KeyedRouter,
     KvCacheAwareRouter,
+    LoadBalancingRouter,
     ReservationNotFoundError,
     Router,
     build_disagg_routers,
@@ -848,6 +849,21 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 "generation": list(self._gen_router.servers),
             },
         }
+        # A single live server in a dynamic pool is not a static route. Only
+        # the owner knows whether discovery can change the pool.
+        gen = self._gen_router
+        if (
+            self._metadata_config is None
+            and self._config.disagg_cluster_config is None
+            and type(gen) is LoadBalancingRouter
+            and not gen.routing_key_is_cpu_bound
+            and len(gen.servers) == 1
+            and self._output_length_predictor is None
+        ):
+            server = gen.servers[0]
+            info["static_generation_route"] = self._compact_route_info(
+                {"server_info": gen.server_infos().get(server, {})}
+            )
         routing_key_configs = {}
         for role, router in (("context", self._ctx_router), ("generation", self._gen_router)):
             if isinstance(router, KvCacheAwareRouter):
@@ -1127,7 +1143,8 @@ class CoordinatorClient(DisaggCoordinator):
         while True:
             try:
                 async with self.session.get(
-                    f"{self._remote_url}/cluster_info", timeout=self._request_timeout_s
+                    f"{self._remote_url}/cluster_info?static_generation_route=1",
+                    timeout=self._request_timeout_s,
                 ) as resp:
                     if resp.status == 401 and not refused:
                         # aiohttp sends an idempotent request again, with the same
@@ -1253,6 +1270,8 @@ class CoordinatorClient(DisaggCoordinator):
         self._is_ready = False
         self._sync_delegating_router_configs(info)
         await self._sync_router_server_lists(info)
+        if isinstance(self._gen_router, CoordinatorDelegatingRouter):
+            self._gen_router.set_static_generation_route(info.get("static_generation_route"))
         self._sync_render_fingerprints(info)
         self._is_ready = info.get("is_ready", False)
 
@@ -1305,7 +1324,8 @@ class CoordinatorClient(DisaggCoordinator):
     async def cluster_info(self) -> Dict[str, Any]:
         try:
             async with self.session.get(
-                f"{self._remote_url}/cluster_info", timeout=self._request_timeout_s
+                f"{self._remote_url}/cluster_info?static_generation_route=1",
+                timeout=self._request_timeout_s,
             ) as resp:
                 if resp.status == 200:
                     return msgpack.unpackb(await resp.read(), raw=False)

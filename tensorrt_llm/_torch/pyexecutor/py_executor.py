@@ -1115,6 +1115,7 @@ class PyExecutor:
     # Whether the overlap loop defers the KV cache close of finished
     # generation-only requests (kv_cache_config.defer_generation_only_release).
     _defer_generation_only_release = False
+    _defer_context_only_release = False
     # Whether the model forward runs under torch.compile; read once at construction.
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
@@ -1665,6 +1666,9 @@ class PyExecutor:
         self._defer_generation_only_release = (
             self._is_kv_manager_v2
             and self._execution_config.defer_generation_only_release)
+        self._defer_context_only_release = (
+            self._is_kv_manager_v2
+            and self.kv_cache_manager.defer_context_only_release)
         # The KV cache manager takes Mamba snapshots inside the forward and
         # finishes them on the execution stream right after it (_forward_step).
         self._finish_inforward_snapshots = (
@@ -10183,7 +10187,7 @@ class PyExecutor:
         underneath whatever holds them.
         """
         mgr = self.kv_cache_manager
-        if self._defer_generation_only_release:
+        if self._defer_generation_only_release or self._defer_context_only_release:
             # adjust() moves pages; a deferred close must not hold any.
             mgr.flush_deferred_closes()
 
@@ -10506,24 +10510,34 @@ class PyExecutor:
             finally:
                 self._loop_on_execution_stream = False
 
+    @contextmanager
+    def _deferred_close_scope(self) -> Iterator[bool]:
+        """Drain retired caches before the overlap loop leaves its execution stream."""
+        if not (self._defer_generation_only_release
+                or self._defer_context_only_release):
+            yield False
+            return
+        manager = self.kv_cache_manager
+        manager.enable_deferred_close(
+            True, generation=self._defer_generation_only_release)
+        try:
+            yield True
+        finally:
+            manager.enable_deferred_close(False)
+
     def _executor_loop_overlap(self) -> None:
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
         CUASSERT(cudart.cudaSetDevice(self.device_id))
         if self._executor_events is not None:
             self._executor_events.before_overlap_loop()
-        # A finished generation-only request's KV cache close (a host-side page
-        # release) runs after the next forward is queued instead of before the
-        # next batch's preparation.
-        defer_kv_close = self._defer_generation_only_release
         io_gate = self._r0_io_gate
-        if defer_kv_close:
-            self.kv_cache_manager.enable_deferred_close(True)
         # The events' optional per-iteration call (ExecutorEvents).
         on_iteration = (getattr(self._executor_events, "on_iteration", None)
                         if self._executor_events is not None else None)
         multistep = self._multistep
-        with self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
+        with self._overlap_loop_stream_scope(), self._deferred_close_scope() as defer_kv_close, \
+                self._profiler() as profile_step, \
                 self.hang_detector, self._postlaunch_admission_scope():
             iter_start_time = time.time()
             iter_stats = None

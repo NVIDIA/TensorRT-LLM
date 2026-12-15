@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import copy
 import heapq
 import importlib
 import inspect
@@ -3300,6 +3301,8 @@ class CoordinatorDelegatingRouter(Router):
         self._finish_batch_lat = PeriodicLatencyLogger(
             f"client.finish_batch[{role}]")
         self._batch_finish_supported = True
+        self._static_gen_route: Optional[tuple[str, dict]] = None
+        self._local_placements: set[int] = set()
 
     def __getattr__(self, name):
         # servers / prepare_servers / num_prepared_servers / start_server_monitoring
@@ -3386,10 +3389,36 @@ class CoordinatorDelegatingRouter(Router):
                 "(disagg_request_id/ctx_request_id) on the request")
         return rid
 
+    def set_static_generation_route(self, info: Optional[dict]) -> None:
+        """Use the coordinator's compact route only for a fixed generation pool."""
+        self._static_gen_route = None
+        if (self._role == "generation" and not self.pooled
+                and type(self._local) is LoadBalancingRouter
+                and not self._local.routing_key_is_cpu_bound
+                and len(self._local.servers) == 1 and info is not None):
+            self._static_gen_route = (self._local.servers[0], info)
+
+    def _single_static_lb_server(
+            self, exclude_server: Optional[str]) -> Optional[tuple[str, dict]]:
+        route = self._static_gen_route
+        if (route is None or self._predict_output_length
+                or route[0] == exclude_server):
+            return None
+        servers = self._local.servers
+        return route if len(servers) == 1 and servers[0] == route[0] else None
+
     async def get_next_server(self,
                               request: OpenAIRequest,
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
+        request_id = self._request_id(request, req_id)
+        route = self._single_static_lb_server(exclude_server)
+        if route is not None:
+            # Remember ownership across refreshes. A later topology change
+            # must not turn a local placement into a remote lease.
+            self._local_placements.add(request_id)
+            return route[0], copy.deepcopy(route[1]) if route[1] else {}
+        self._local_placements.discard(request_id)
         # Offload routing_key() to a worker thread only for routers that perform
         # CPU-bound work (such as tokenization or block hashing).
         if self._local.routing_key_needs_thread(request):
@@ -3405,7 +3434,7 @@ class CoordinatorDelegatingRouter(Router):
         payload = {
             "role": self._role,
             "routing_key": key,
-            "req_id": self._request_id(request, req_id),
+            "req_id": request_id,
             "exclude_server": exclude_server
         }
         _t0 = time.monotonic()
@@ -3524,6 +3553,9 @@ class CoordinatorDelegatingRouter(Router):
         # coordinator outage; overflow relies on coordinator-side expiration.
         del session
         req_id = self._request_id(request, req_id)
+        if req_id in self._local_placements:
+            self._local_placements.remove(req_id)
+            return
         self._ensure_finish_workers()
         try:
             self._finish_queue.put_nowait((req_id, success))
@@ -3535,6 +3567,12 @@ class CoordinatorDelegatingRouter(Router):
                     f"CoordinatorDelegatingRouter finish queue full; "
                     f"coordinator expiration will release dropped requests "
                     f"(dropped={self._dropped_finishes})")
+
+    def is_local_placement(self, request: OpenAIRequest,
+                           req_id: Optional[int]) -> bool:
+        """A refresh cannot change which requests acquired coordinator leases."""
+        return bool(self._local_placements) and self._request_id(
+            request, req_id) in self._local_placements
 
     @property
     def reservation_renewal_interval_s(self) -> Optional[float]:
@@ -3549,6 +3587,8 @@ class CoordinatorDelegatingRouter(Router):
                             req_id: Optional[int] = None,
                             timeout_s: Optional[float] = None) -> None:
         req_id = self._request_id(request, req_id)
+        if req_id in self._local_placements:
+            return
         payload = {"role": self._role, "req_id": req_id}
         renew_timeout = (
             min(self._request_timeout_s, COORDINATOR_FINISH_TIMEOUT_S)
@@ -3752,6 +3792,7 @@ class CoordinatorDelegatingRouter(Router):
         if self._session is not None:
             await self._session.close()
             self._session = None
+        self._local_placements.clear()
         await self._local.close()
 
 

@@ -81,7 +81,7 @@ from tensorrt_llm.serve.responses_utils import (
     UCompletionResponseOrGenerator,
     get_steady_clock_now_in_seconds,
 )
-from tensorrt_llm.serve.router import ReservationNotFoundError, Router
+from tensorrt_llm.serve.router import CoordinatorDelegatingRouter, ReservationNotFoundError, Router
 
 # yapf: enable
 
@@ -723,6 +723,10 @@ class OpenAIHttpClient(OpenAIClient):
         started_at: Optional[float] = None,
     ) -> Optional[asyncio.Task[None]]:
         if self._closing:
+            return None
+        if isinstance(
+            self._router, CoordinatorDelegatingRouter
+        ) and self._router.is_local_placement(request, req_id):
             return None
         interval_s = self._reservation_renewal_interval_s()
         if interval_s is None:
