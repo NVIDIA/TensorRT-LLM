@@ -17,7 +17,6 @@
 
 """TRT-LLM VisualGen pipeline for MiniMax-H3 FL2VA and Ref2VA checkpoints."""
 
-import os
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -36,6 +35,7 @@ from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._torch.visual_gen.stream_encode import StreamingMp4Encoder
+from tensorrt_llm._utils import env_switch
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
@@ -80,6 +80,15 @@ if TYPE_CHECKING:
 
 
 _H3_STREAM_ENCODE_ENV = "TRTLLM_H3_STREAM_ENCODE"
+
+
+def _stream_encode_enabled(rank: int) -> bool:
+    """Whether this rank encodes an MP4 request during the VAE decode: rank 0, unless the switch is off.
+
+    Only rank 0 builds the encoder, so only rank 0 reads the switch. It raises ValueError naming
+    the variable for a value that is neither on nor off.
+    """
+    return rank == 0 and env_switch(_H3_STREAM_ENCODE_ENV) is not False
 
 
 def _component_skipped(
@@ -198,6 +207,8 @@ class H3PipelineBase(BasePipeline):
         self._sleep_manager: Optional["PipelineSleepManager"] = None
         self._sleep_loading: bool = False
         self.attention_runtime = H3AttentionRuntime()
+        # Read once at load, so an invalid value fails the load rather than a request.
+        self._stream_encode = _stream_encode_enabled(self.rank)
         super().__init__(pipeline_config)
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:
@@ -567,9 +578,7 @@ class H3PipelineBase(BasePipeline):
             num_frames=req.params.num_frames,
             frame_rate=req.params.frame_rate,
             num_inference_steps=req.params.num_inference_steps,
-            stream_encode=(
-                req.params._accepts_encoded_mp4 and os.environ.get(_H3_STREAM_ENCODE_ENV) != "0"
-            ),
+            stream_encode=req.params._accepts_encoded_mp4 and self._stream_encode,
             **self._request_conditions(req),
         )
 

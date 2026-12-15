@@ -112,6 +112,10 @@ def _pipe_mode() -> str:
     the CPU is laid out while ffmpeg starts. Both modes give ffmpeg the same command, the same
     bytes on stdin and the same audio file, so the encoded file is the same.
 
+    This setting governs the frontend's encode only. MiniMax-H3 can encode an eligible served MP4
+    on its decoding rank during the VAE decode instead, which this setting does not affect;
+    ``TRTLLM_H3_STREAM_ENCODE=0`` hands every MP4 back to the frontend and to this setting.
+
     Chunked mode feeds a dense, non-empty uint8 ``[T, H, W, 3]`` clip; any other clip takes
     the serial path. The VisualGen client selects ``serial`` in a process that also hosts a
     rank's worker thread (a server under torchrun or srun) unless the variable is exported.
