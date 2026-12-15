@@ -13,7 +13,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -96,10 +96,18 @@ def test_recovered_autotuner_oom_is_not_fatal(
     assert "at line 2" in caplog.records[0].message
 
 
+@pytest.fixture
+def minimax_workload(gates: SimpleNamespace):
+    return gates._StressConfig.from_yaml(_CONFIG_DIR / "minimax_m31_flash_1p1d_dep4.yaml").stress
+
+
 @pytest.mark.parametrize(
     ("cancelled", "successful", "errors", "failure"),
     [
-        (5000, 45000, 0, None),
+        (5100, 44900, 0, None),
+        (4500, 40500, 0, "45000 requests; expected exactly 50000"),
+        (5100, 44899, 0, "49999 requests; expected exactly 50000"),
+        (5100, 44901, 0, "50001 requests; expected exactly 50000"),
         (9999, 40000, 1, None),
         (49999, 1, 0, "1 successful requests"),
         (10000, 39999, 1, "39999 successful requests"),
@@ -108,6 +116,7 @@ def test_recovered_autotuner_oom_is_not_fatal(
 )
 def test_request_coverage(
     gates: SimpleNamespace,
+    minimax_workload,
     tmp_path: Path,
     cancelled: int,
     successful: int,
@@ -123,17 +132,38 @@ def test_request_coverage(
         ):
             stream.write((json.dumps({"metrics": {}, "error": error}) + "\n") * count)
     if failure is None:
-        gates._check_aiperf_request_counts(tmp_path, 2500, 40000)
+        gates._check_aiperf_request_counts(tmp_path, minimax_workload)
     else:
         with pytest.raises(AssertionError, match=failure):
-            gates._check_aiperf_request_counts(tmp_path, 2500, 40000)
+            gates._check_aiperf_request_counts(tmp_path, minimax_workload)
 
 
-def test_metadata_cancellations_are_not_successes(gates: SimpleNamespace, tmp_path: Path) -> None:
+def test_metadata_cancellations_are_not_successes(
+    gates: SimpleNamespace, minimax_workload, tmp_path: Path
+) -> None:
+    workload = replace(
+        minimax_workload, request_count=1, min_cancelled_requests=0, min_successful_requests=1
+    )
     record = {"metrics": {}, "metadata": {"was_cancelled": True}}
     (tmp_path / "profile_export.jsonl").write_text(json.dumps(record) + "\n")
     with pytest.raises(AssertionError, match="0 successful requests"):
-        gates._check_aiperf_request_counts(tmp_path, 1, 1)
+        gates._check_aiperf_request_counts(tmp_path, workload)
+
+
+def test_invalid_require_all_records(minimax_workload) -> None:
+    with pytest.raises(ValueError, match="require_all_records must be boolean"):
+        replace(minimax_workload, require_all_records="false")
+
+
+def test_partial_export_requires_opt_in(gates: SimpleNamespace, tmp_path: Path) -> None:
+    workload = gates._StressConfig.from_yaml(_CONFIG_DIR / "glm_53_flash_1p1d_dep4.yaml").stress
+    workload = replace(
+        workload, request_count=10, min_cancelled_requests=0, min_successful_requests=9
+    )
+    (tmp_path / "profile_export.jsonl").write_text('{"metrics": {}}\n' * 9 + "{}\n")
+    gates._check_aiperf_request_counts(tmp_path, workload)
+    with pytest.raises(AssertionError, match="9 requests; expected exactly 10"):
+        gates._check_aiperf_request_counts(tmp_path, replace(workload, require_all_records=True))
 
 
 @pytest.mark.parametrize(

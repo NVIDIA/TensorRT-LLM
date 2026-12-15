@@ -67,6 +67,7 @@ env:
 
 stress:
   request_count: 50000
+  require_all_records: true
   concurrency: 512
   input_len_mean: 8192
   input_len_std: 0
