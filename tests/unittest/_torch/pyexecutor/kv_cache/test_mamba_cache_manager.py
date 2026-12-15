@@ -4994,6 +4994,14 @@ def test_region_policies_commit_only_the_selected_request_slots() -> None:
         conv_state_layout="q_k_v",
     )
     try:
+        state_bytes = manager.region_layout.region(RECURRENT_STATE_REGION).bytes_per_slot()
+        for length, copies in ((0, 0), (32, state_bytes), (64, 2 * state_bytes + 16)):
+            # A retained partial attention page needs its own allowance once checkpoints start.
+            attention = KVCacheManagerV2._get_quota_from_max_tokens(manager, length)
+            if length:
+                attention += manager._attention_cache_bytes_per_token() * manager.tokens_per_block
+            live = (1 + manager._num_reserved_dummy_slots) * (state_bytes + 16)
+            assert manager._get_quota_from_max_tokens(length) == attention + live + copies
         source = _make_v2_prompt_request(1, list(range(96)))
         manager.prepare_expect_snapshot_points([source])
         assert source.expect_snapshot_points == [32, 64, 96]
@@ -10259,6 +10267,7 @@ def test_v2_kimi_k3_recurrent_region_survives_config_preparation(monkeypatch, mo
         **kwargs,
     )
     try:
+        assert isinstance(mgr, KimiK3HybridCacheManager)
         config = mgr.kv_cache_manager_py_config
         region_names = [region.name for region in config.regions]
         assert len(config.layers) == mgr.num_local_layers
