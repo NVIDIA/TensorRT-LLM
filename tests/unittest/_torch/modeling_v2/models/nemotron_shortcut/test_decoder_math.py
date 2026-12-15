@@ -1068,9 +1068,10 @@ def test_pp_eplb_registers_only_local_moe_layers(monkeypatch: pytest.MonkeyPatch
     for pp_rank, expected_prefixes in ((0, ["l0_"]), (1, ["l2_", "l3_"])):
         registered: list[tuple[tuple[int, ...], int]] = []
 
-        def _fake_register(slots, topk, _reg=registered):
+        def _fake_register(slots, topk, repeat_count=1, *, aux_stream=None, _reg=registered):
+            del repeat_count, aux_stream
             _reg.append((slots.global_assignments, topk))
-            return SimpleNamespace(slots=slots)
+            return SimpleNamespace(slots=slots, _order=None, online=False)
 
         monkeypatch.setattr(ep_mod.EplbLayer, "register", staticmethod(_fake_register))
         mapping = Mapping(
@@ -1103,6 +1104,7 @@ def test_pp_non_last_forward_returns_empty_dict_and_validates_spec(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Non-last PP stage skips dummy LMHead logits allocation and validates spec_metadata symmetrically."""
+    from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayers
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
 
     super_calls = 0
@@ -1128,6 +1130,7 @@ def test_pp_non_last_forward_returns_empty_dict_and_validates_spec(
 
             def __init__(self, mtp: bool) -> None:
                 self.mtp_enabled = mtp
+                self.eplb = EplbLayers()
 
             def __call__(self, **kwargs):
                 return _fake_model(**kwargs)
@@ -1185,6 +1188,8 @@ def test_sm90_nvfp4_lm_head_hook_routes_through_fp8_projection_sm90(
     monkeypatch.setattr(nvfp4_mod, "fp8_projection_sm90", _fake_fp8)
 
     class _FakeLMHead:
+        has_any_quant = True
+
         def __init__(self) -> None:
             gen = torch.Generator().manual_seed(41)
             self.weight = (torch.randn((32, 16), generator=gen) * 0.5).to(torch.float8_e4m3fn)
@@ -1218,9 +1223,34 @@ def test_sm90_nvfp4_lm_head_hook_routes_through_fp8_projection_sm90(
         ),
     )
 
-    mc = SimpleNamespace(pretrained_config=SimpleNamespace(hidden_size=16, vocab_size=32))
+    mc = SimpleNamespace(
+        pretrained_config=SimpleNamespace(hidden_size=16, vocab_size=32),
+        mapping=SimpleNamespace(enable_attention_dp=False),
+    )
+
+    # Shared ShortcutForCausalLM uses FixedRowsLogitsProcessor under FORCE_DETERMINISTIC=1
+    # while keeping stock LMHead apply_linear for SM10x targets.
+    class _FakeBlackwellCausalLM(dec_mod.ShortcutForCausalLM):
+        decoder_cls = staticmethod(
+            lambda _mc: SimpleNamespace(
+                batch_invariant=True,
+                _apply_rows=dec_mod.ShortcutDecoder._fixed_rows,
+                head_dim=64,
+                tp_size=1,
+                mtp_enabled=False,
+                is_last_pp=True,
+            )
+        )
+
+    bw_obj = _FakeBlackwellCausalLM(mc)
+    assert isinstance(bw_obj.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert bw_obj.logits_processor.allow_context_logits_plan is False
+    with pytest.raises(AssertionError, match="stock cublas_scaled_mm"):
+        bw_obj.lm_head.apply_linear(torch.zeros((1, 16), dtype=torch.bfloat16), None)
+
     obj = nvfp4_mod.ShortcutNvfp4Sm90ForCausalLM(mc)
     assert isinstance(obj.lm_head, _FakeLMHead)
+    assert isinstance(obj.logits_processor, dec_mod.FixedRowsLogitsProcessor)
     assert obj.logits_processor.allow_context_logits_plan is False
 
     x_full = torch.randn(

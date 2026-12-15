@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from tensorrt_llm.llmapi import MTPDecodingConfig
+
 from .....conftest import skip_pre_blackwell
 from .._common import ShortcutTextAccuracy, assert_mtp_greedy_matches_ordinary_decode
 from .._engine import skip_no_sm10x

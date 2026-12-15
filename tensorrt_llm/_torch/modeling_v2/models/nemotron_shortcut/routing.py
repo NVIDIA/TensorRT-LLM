@@ -504,6 +504,13 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                 "The mixed-precision FP8 output head does not support explicit lm_head_output_dtype."
             )
         if compute_capability == (9, 0):
+            if getattr(model_config, "force_dynamic_quantization", False) or getattr(
+                llm_args, "force_dynamic_quantization", False
+            ):
+                raise NoTarget(
+                    "The SM90 mixed-precision decoder uses calibrated static FP8 scales and does "
+                    "not support force_dynamic_quantization=True."
+                )
             if layout not in _SM90_QUANTIZED_LAYOUTS:
                 raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")
             from .nvfp4__sm_90__default.weights import plan_weights
