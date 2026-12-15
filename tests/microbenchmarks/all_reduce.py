@@ -404,7 +404,6 @@ _STRATEGY_MAP = {
     "AUTO": AllReduceStrategy.AUTO,
     "MNNVL": AllReduceStrategy.MNNVL,
 }
-_UB_STRATEGIES = {AllReduceStrategy.NCCL_SYMMETRIC, AllReduceStrategy.UB}
 _FUSION_MAP = {
     "NONE":
     AllReduceFusionOp.NONE,
@@ -600,19 +599,23 @@ def allreduce_benchmark_all(
                 shape_list.append((total_elems // 4096, 4096))
             nbytes *= ratio
 
-    # init user-buffers
-    need_ub = bool(_UB_STRATEGIES & set(strategies))
-    if need_ub:
-        if ub.ub_supported():
-            max_elems = max(s[0] * s[1] for s in shape_list)
+    # init user-buffers (only AllReduceStrategy.UB uses UserBuffers;
+    # NCCL_SYMMETRIC uses its own NCCL symmetric window allocator)
+    if AllReduceStrategy.UB in strategies:
+        max_elems = max(s[0] * s[1] for s in shape_list)
+        max_bytes = max_elems * elem_size
+        ub_ready = False
+        if ub.ub_supported() and os.environ.get("UB_SKIPMC") is None:
             ub.initialize_userbuffers_manager(world_size, 1, 1, rank,
                                               torch.cuda.device_count(),
-                                              max_elems * elem_size)
-        else:
+                                              max_bytes)
+            ub_ready = ub.ub_mc_supported()
+        if not ub_ready:
             if rank == 0:
-                print("[WARN] ub not supported, skipping UB-based strategies.",
-                      flush=True)
-            strategies = [s for s in strategies if s not in _UB_STRATEGIES]
+                print(
+                    "[WARN] UserBuffers multicast not available, skipping UB strategy.",
+                    flush=True)
+            strategies = [s for s in strategies if s != AllReduceStrategy.UB]
             strategy_names = [s.name for s in strategies]
 
     # create AllReduce instances

@@ -15,7 +15,9 @@
  */
 #pragma once
 #include "tensorrt_llm/runtime/worldConfig.h"
+#include <atomic>
 #include <memory>
+#include <mutex>
 #if ENABLE_MULTI_DEVICE
 #include "nccl.h"
 #include "userbuffers.h"
@@ -66,11 +68,12 @@ public:
     virtual UBBuffer registerUBBuffer(size_t bytes);
 
 private:
-    communicator* mUbComm;
+    communicator* mUbComm{nullptr};
+    std::mutex mInitMutex;
 
 protected:
     std::vector<UBBuffer> mBuffers;
-    bool mIsInitialized;
+    std::atomic<bool> mIsInitialized{false};
     ::tensorrt_llm::runtime::WorldConfig mWorldConfig;
 };
 

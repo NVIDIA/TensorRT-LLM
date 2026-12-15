@@ -31,6 +31,7 @@ void ub_deallocate(void* addr);
 UBBuffer ub_get(int idx);
 communicator* ub_comm();
 bool ub_supported();
+bool ub_mc_supported();
 }; // namespace tensorrt_llm::runtime::ub
 
 TRTLLM_NAMESPACE_BEGIN

@@ -234,22 +234,30 @@ def _init_userbuffers(
         )
         return False
 
-    # Disable UB for unsupported platforms
-    if not ub.ub_supported():
+    # Disable UB when multicast is unsupported or explicitly skipped
+    if not ub.ub_supported() or os.environ.get("UB_SKIPMC") is not None:
         return False
     # NCCL_SYMMETRIC strategy no longer requires UserBuffer allocator initialization.
     # It uses NCCLWindowAllocator from ncclUtils directly.
     if llm_args.allreduce_strategy == "NCCL_SYMMETRIC":
         # Skip UB initialization for NCCL_SYMMETRIC - it uses NCCLWindowAllocator directly
         return False
+    buffer_size = hidden_size * max_num_tokens * 2
     ub.initialize_userbuffers_manager(
         mapping.tp_size,
         mapping.pp_size,
         mapping.cp_size,
         mapping.rank,
         mapping.gpus_per_node,
-        hidden_size * max_num_tokens * 2,
+        buffer_size,
     )
+    if not ub.ub_mc_supported():
+        logger.warning(
+            "Disabling userbuffers: multicast is unavailable after "
+            "UserBuffers initialization; fused UserBuffers allreduce "
+            "kernels require multicast."
+        )
+        return False
 
     return True
 
