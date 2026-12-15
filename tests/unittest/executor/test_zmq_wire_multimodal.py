@@ -24,15 +24,18 @@ from tensorrt_llm.executor.utils import ErrorResponse
 from tensorrt_llm.executor.zmq_wire import (
     ChannelTag,
     StrictProtoWireError,
-    ZmqStepResponse,
-    ZmqStepResult,
     decode_step_frame,
     encode_generation_requests,
     encode_step_responses,
     pack_raw_frame,
     unpack_raw_frame,
 )
-from tensorrt_llm.executor.zmq_wire.codec import decode_request_proto, multimodal_requires_v1_3
+from tensorrt_llm.executor.zmq_wire.codec import (
+    ZmqStepResponse,
+    ZmqStepResult,
+    decode_request_proto,
+    multimodal_requires_v1_3,
+)
 from tensorrt_llm.executor.zmq_wire.tensor_handles import (
     decode_external_tensor_handle,
     encode_external_tensor_handle,
