@@ -1196,6 +1196,36 @@ def test_rejects_drafters_without_side_state_rollback(
         Qwen4ExpForCausalLM(model_config)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config",
+    [
+        pytest.param(MTPDecodingConfig(max_draft_len=1, use_mtp_vanilla=True), id="vanilla-mtp"),
+        pytest.param(MTPDecodingConfig(max_draft_len=3), id="linear-mtp-eagle"),
+    ],
+)
+def test_accepts_linear_mtp(
+    monkeypatch: pytest.MonkeyPatch, spec_config: MTPDecodingConfig
+) -> None:
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.models import modeling_qwen4_exp
+
+    class DecoderReached(Exception):
+        pass
+
+    def stop_before_gpu_init(model_config: ModelConfig) -> None:
+        assert model_config.pretrained_config.num_nextn_predict_layers == 1
+        raise DecoderReached
+
+    monkeypatch.setattr(modeling_qwen4_exp, "Qwen4ExpModel", stop_before_gpu_init)
+    config = Qwen4ExpTextConfig.from_dict(_text_config_dict())
+    config.num_nextn_predict_layers = 0
+    model_config = ModelConfig(pretrained_config=config, spec_config=spec_config)
+    with pytest.raises(DecoderReached):
+        modeling_qwen4_exp.Qwen4ExpForCausalLM(model_config)
+
+
 def test_mapper_normalizes_bf16_and_per_expert_fp8_weights() -> None:
     from tensorrt_llm._torch.models.checkpoints.hf.qwen4_exp_weight_mapper import (
         _normalize_moe_module_weights,
