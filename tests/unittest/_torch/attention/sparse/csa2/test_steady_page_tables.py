@@ -854,48 +854,72 @@ def test_decode_buckets_share_arenas_and_replay_exactly() -> None:
 
 @skip_pre_blackwell
 @torch.inference_mode()
-def test_split_decode_replays_staged_main_rows() -> None:
+@pytest.mark.parametrize("layout", ["split", "shared", "shared_fp8"])
+def test_decode_replays_staged_main_rows(layout: str) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
         CSA2BackendForwardArgs,
         CSA2ForwardState,
     )
     from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows
 
+    split, bank = layout == "split", layout == "shared_fp8"
+    if bank and torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("The FP8 generation bank requires SM103")
+    dtype = torch.float8_e4m3fn if bank else torch.bfloat16
     manager = _manager(False, False, False)
     try:
-        source = _metadata(manager).create_cuda_graph_metadata(4)
-        source.seq_lens = torch.tensor([6, 6, 6, 1], dtype=torch.int32)
-        q = torch.zeros(19, 8, 512, device="cuda", dtype=torch.bfloat16)
-        rows = torch.full((2, 512), 6.0, device="cuda", dtype=q.dtype)
-        rows[1].neg_()
-        state = CSA2ForwardState(metadata=source, swa_kv=q[:, 0])
+        base = _metadata(manager)
+        q = torch.zeros(19, 64 if bank else 8, 512, device="cuda", dtype=torch.bfloat16)
+        rows = torch.tensor([6.0, -6.0], device="cuda", dtype=q.dtype)[:, None].expand(2, 512)
+        main = pack_rows(rows, "main")
+        swa = pack_rows(torch.zeros_like(rows), "swa")
+
+        def bucket(lengths):
+            source = base.create_cuda_graph_metadata(len(lengths))
+            source.seq_lens = torch.tensor(lengths, dtype=torch.int32)
+            return source
+
+        first = bucket([6, 6, 6, 1] if split else [6])
+        second = first if split else bucket([6, 6])
         parts = []
-        for i, (start, end) in enumerate(((0, 16), (16, 19))):
-            tile = source.get_query_tile_metadata(q[start:end], 128)
-            ids = torch.full((end - start, 1), i, device="cuda", dtype=torch.int64)
+        for i, source in enumerate((first, second)):
+            start, count = ((0, 16), (16, 3))[i] if split else (0, source.num_tokens)
+            tile = source.get_query_tile_metadata(q[:count], 128, staging_dtype=dtype)
+            assert (tile.gen_fmha_bank is not None) == bank
             args = CSA2BackendForwardArgs(
-                state=state,
+                state=CSA2ForwardState(metadata=source, swa_kv=q[:, 0]),
                 query_start=start,
                 stage_group=(1, 1, start),
-                swa_pool=pack_rows(rows, "swa"),
-                swa_indices=torch.full_like(ids, -1),
-                main_pool=pack_rows(rows, "main"),
-                topk_indices=ids,
+                swa_pool=swa,
+                # Fill the SWA prefix so MAIN occupies the first extra row.
+                swa_indices=torch.zeros((count, 128), device="cuda", dtype=torch.int64),
+                main_pool=main,
+                topk_indices=torch.full((count, 1), i, device="cuda", dtype=torch.int64),
             )
             parts.append((tile, args))
+        assert len({tile.swa_pool.data_ptr() for tile, _ in parts}) == (2 if split else 1)
 
-        def stage():
-            # FULL stages both tiles. REUSE can skip MAIN writes for the first tile.
-            for tile, args in (*parts, parts[0]):
-                tile.stage_selected(args)
-            return tile.swa_pool[:, 0].clone()
+        def stage(tiles):
+            for tile, args in tiles:
+                tile.stage_selected(args, bank=bank)
+            # REUSE must still see the MAIN rows from the first FULL stage.
+            tile, args = tiles[0]
+            tile.stage_selected(args, bank=bank)
+            return tile.extra_pool[:, 0].float()
 
-        stage()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            output = stage()
-        graph.replay()
-        assert torch.equal(output, rows[:1].expand(16, -1))
+        captures = []
+        for i, tiles in enumerate([parts] if split else [[part] for part in parts]):
+            expected = stage(tiles)
+            assert torch.equal(expected, rows[i].expand_as(expected))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = stage(tiles)
+            captures.append((graph, output, expected, tiles[0][0].extra_pool))
+        for graph, output, expected, pool in captures * 2:
+            # The smaller FP8 tile does not overwrite the larger tile's MAIN rows.
+            pool[:, 0].view(torch.uint8).zero_()
+            graph.replay()
+            assert torch.equal(output, expected)
     finally:
         manager.shutdown()
 
