@@ -2657,11 +2657,17 @@ def test_trtllm_gen_moe_balanced_dummy_topk_balances_across_pure_ep_ranks(
             1.5,
             use_dp=False)
 
+    if ep_size >= top_k:
+        ranks = (ids // local_num_experts).tolist()
+        assert all(len(set(row)) == top_k for row in ranks)
     counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
     assert int(counts.max().item()) - int(counts.min().item()) <= 1
     per_rank = counts.view(ep_size, local_num_experts).sum(dim=1)
-    assert int(per_rank.max().item()) - int(
-        per_rank.min().item()) <= local_num_experts
+    if (num_tokens * top_k) % num_experts == 0:
+        assert int(per_rank.max().item()) == int(per_rank.min().item())
+    else:
+        assert int(per_rank.max().item()) - int(
+            per_rank.min().item()) <= local_num_experts
 
 
 def test_fp4_moe_tunes_on_dummy_topk_and_runs_on_runtime_topk(monkeypatch):
