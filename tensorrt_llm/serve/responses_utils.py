@@ -432,10 +432,13 @@ class ConversationHistoryStore:
             return
 
         while len(conversation) > self.conversation_capacity:
-            self._pop_conversation_by_conversation_id(conversation_id)
+            self._pop_conversation_by_conversation_id(
+                conversation_id,
+                len(conversation) - self.conversation_capacity)
 
     def _pop_conversation_by_conversation_id(self,
-                                             conversation_id: str) -> None:
+                                             conversation_id: str,
+                                             overflow: int = 1) -> None:
         conversation = self.conversations.get(conversation_id)
         if conversation is None or len(conversation) == 0:
             return
@@ -444,7 +447,7 @@ class ConversationHistoryStore:
 
         def get_first_conversation_range_harmony():
             start_index = 0
-            end_index = 0
+            end_index = None
             for i, msg in enumerate(conversation):
                 if msg.author.role == Role.USER:
                     start_index = i
@@ -456,7 +459,7 @@ class ConversationHistoryStore:
 
         def get_first_conversation_range():
             start_index = 0
-            end_index = 0
+            end_index = None
             for i, msg in enumerate(conversation):
                 if msg.get("role", "") == "user":
                     start_index = i
@@ -471,6 +474,21 @@ class ConversationHistoryStore:
             start_index, end_index = get_first_conversation_range_harmony()
         else:
             start_index, end_index = get_first_conversation_range()
+
+        if end_index is None:
+            # No complete turn. Drop the oldest non-instructions in one pass
+            # so a long unfinished history is not rescanned for each eviction.
+            kept = []
+            for msg in conversation:
+                role = msg.author.role if isinstance(msg, Message) else msg.get(
+                    "role", "")
+                if overflow and role not in (Role.SYSTEM, Role.DEVELOPER):
+                    overflow -= 1
+                else:
+                    kept.append(msg)
+            # Any remaining overflow consists entirely of instructions.
+            conversation[:] = kept[overflow:]
+            return
 
         del conversation[start_index:end_index + 1]
 

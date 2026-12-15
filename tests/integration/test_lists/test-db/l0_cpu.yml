@@ -339,6 +339,7 @@ l0_cpu:
   - unittest/llmapi/test_reasoning_parser.py
   - unittest/llmapi/test_beam_reasoning_parser.py
   - unittest/llmapi/test_request_priority.py
+  - unittest/llmapi/test_responses_utils.py
   - unittest/llmapi/test_rl_control_auth.py
   - unittest/llmapi/test_rlhf_utils.py
   - unittest/llmapi/test_runtime_control.py
