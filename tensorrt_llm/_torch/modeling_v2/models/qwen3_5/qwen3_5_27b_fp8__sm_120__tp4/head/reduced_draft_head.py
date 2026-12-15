@@ -40,7 +40,9 @@ def validate_draft_vocab(ids: object, vocab_size: int) -> list[int]:
     if not isinstance(ids, list) or not ids:
         raise ValueError("draft vocabulary must be a non-empty JSON list of token ids")
     if vocab_size > MAX_VOCAB_ID_EXCLUSIVE:
-        raise ValueError(f"vocabulary of {vocab_size} ids exceeds the supported {MAX_VOCAB_ID_EXCLUSIVE}")
+        raise ValueError(
+            f"vocabulary of {vocab_size} ids exceeds the supported {MAX_VOCAB_ID_EXCLUSIVE}"
+        )
     # bool is an int subclass; a True/False entry is a malformed file, not token 1/0.
     if not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
         raise ValueError("draft vocabulary entries must be integers")
@@ -54,7 +56,9 @@ def validate_draft_vocab(ids: object, vocab_size: int) -> list[int]:
 def check_head_weight(weight: torch.Tensor, tp_size: int, vocab_size: int) -> None:
     """The head must be a plain vocabulary-sharded bf16/fp16 matrix: rank ``r`` holds rows ``[r*S, (r+1)*S)``."""
     if weight.dim() != 2 or weight.dtype not in (torch.bfloat16, torch.float16):
-        raise ValueError(f"reduced draft head needs a bf16/fp16 [rows, hidden] weight, got {weight.dtype} {tuple(weight.shape)}")
+        raise ValueError(
+            f"reduced draft head needs a bf16/fp16 [rows, hidden] weight, got {weight.dtype} {tuple(weight.shape)}"
+        )
     if weight.shape[0] * tp_size < vocab_size:
         raise ValueError(
             f"head shard of {weight.shape[0]} rows x tp {tp_size} does not cover vocabulary {vocab_size}"
@@ -84,12 +88,16 @@ class ReducedVocabDraftHead:
         shard = weight.shape[0]
         # Rank r serves ids[k] for k % tp == r. The rows come from the owning ranks through one all-gather,
         # at load time (never in forward).
-        per_rank = [sorted(i for i in ids if r * shard <= i < (r + 1) * shard) for r in range(tp_size)]
+        per_rank = [
+            sorted(i for i in ids if r * shard <= i < (r + 1) * shard) for r in range(tp_size)
+        ]
         pad = max(len(x) for x in per_rank)
         lo = self.rank * shard
         mine_all = per_rank[self.rank] or [lo]
         rows = mine_all + [mine_all[0]] * (pad - len(mine_all))
-        contrib = weight.index_select(0, torch.tensor(rows, dtype=torch.int64, device=weight.device) - lo)
+        contrib = weight.index_select(
+            0, torch.tensor(rows, dtype=torch.int64, device=weight.device) - lo
+        )
         gathered = all_gather(contrib) if tp_size > 1 else contrib
         slot = {}
         for r in range(tp_size):
@@ -114,7 +122,9 @@ class ReducedVocabDraftHead:
         winner = gathered[best, torch.arange(best.shape[0], device=best.device), 1]
         return winner.to(torch.int32)
 
-    def sample(self, hidden_states: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def sample(
+        self, hidden_states: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         """Tokens, copied into ``out`` when given."""
         tokens = self.tokens(hidden_states)
         if out is None:

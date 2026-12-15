@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""4-rank host-mailbox all-reduce op: its CELLS against NCCL and its own reference, the fallback above max_tokens, the guard."""
+"""4-rank host-mailbox all-reduce op: its CELLS against NCCL and its own reference, the fallback
+above max_tokens, the guard."""
+
 import importlib
 import os
 import socket
@@ -11,8 +13,10 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-_MOD = ("tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4."
-        "ops.comm.host_mailbox_allreduce")
+_MOD = (
+    "tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4."
+    "ops.comm.host_mailbox_allreduce"
+)
 HIDDEN = 5120
 
 
@@ -20,10 +24,20 @@ def _worker(rank, port, q):
     try:
         os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
         torch.cuda.set_device(rank)
-        dist.init_process_group("nccl", rank=rank, world_size=4, device_id=torch.device("cuda", rank))
+        dist.init_process_group(
+            "nccl", rank=rank, world_size=4, device_id=torch.device("cuda", rank)
+        )
         mod = importlib.import_module(_MOD)
-        mapping = SimpleNamespace(tp_size=4, tp_rank=rank, pp_size=1, cp_size=1, world_size=4,
-                                  gpus_per_node=8, node_rank=0, enable_attention_dp=False)
+        mapping = SimpleNamespace(
+            tp_size=4,
+            tp_rank=rank,
+            pp_size=1,
+            cp_size=1,
+            world_size=4,
+            gpus_per_node=8,
+            node_rank=0,
+            enable_attention_dp=False,
+        )
 
         def bcast(obj):
             lst = [obj]
@@ -68,8 +82,9 @@ def _worker(rank, port, q):
         assert mod.is_supported(bad) is not None
         assert mod.is_supported(mapping, enable_attention_dp=True) is not None
         q.put((rank, None, max_err))
-    except BaseException as e:  # noqa: BLE001 - reported to parent
+    except BaseException:  # noqa: BLE001 - reported to parent
         import traceback
+
         q.put((rank, traceback.format_exc(), 0.0))
     finally:
         if dist.is_initialized():

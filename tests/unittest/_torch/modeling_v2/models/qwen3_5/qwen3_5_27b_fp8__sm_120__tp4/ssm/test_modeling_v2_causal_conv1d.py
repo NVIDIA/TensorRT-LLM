@@ -5,8 +5,13 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.causal_conv1d_fwd import causal_conv1d_fwd
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.causal_conv1d_update import QKVZ_DIM, causal_conv1d_update
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.causal_conv1d_fwd import (
+    causal_conv1d_fwd,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.causal_conv1d_update import (
+    QKVZ_DIM,
+    causal_conv1d_update,
+)
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(get_sm_version() != 120, reason="certified on sm_120")
@@ -35,7 +40,9 @@ def test_update_matches_reference(cell):
     if s.get("pad") and rows > 1:
         idx[1] = -1
     causal_conv1d_update.is_valid(x, pool, weight, None, True, None, idx, -1)
-    want_x, want_pool = causal_conv1d_update.reference(x.clone(), pool, weight, None, True, None, idx, -1)
+    want_x, want_pool = causal_conv1d_update.reference(
+        x.clone(), pool, weight, None, True, None, idx, -1
+    )
     got_x = x.clone()
     got_pool = pool.clone()
     causal_conv1d_update(got_x, got_pool, weight, None, True, None, idx, -1)
@@ -51,12 +58,16 @@ def test_fwd_matches_reference(cell):
     x_t = x.t()  # channel-last [dim, T]
     weight = _rnd(DIM, W, seed=5, scale=0.5)
     states = _rnd(16, DIM, W - 1, seed=6)
-    qsl = torch.tensor([0, *torch.tensor(seqlens).cumsum(0).tolist()], dtype=torch.int32, device=DEV)
+    qsl = torch.tensor(
+        [0, *torch.tensor(seqlens).cumsum(0).tolist()], dtype=torch.int32, device=DEV
+    )
     cache = torch.arange(n, dtype=torch.int32, device=DEV) + 3
     has_init = torch.tensor(init, dtype=torch.bool, device=DEV)
     out_t = torch.empty(T, DIM, dtype=torch.bfloat16, device=DEV).t()
     causal_conv1d_fwd.is_valid(x_t, weight, None, states, qsl, cache, has_init, True, -1, out_t)
-    want_out, want_states = causal_conv1d_fwd.reference(x_t, weight, None, states, qsl, cache, has_init, True, -1, out_t)
+    want_out, want_states = causal_conv1d_fwd.reference(
+        x_t, weight, None, states, qsl, cache, has_init, True, -1, out_t
+    )
     got_states = states.clone()
     causal_conv1d_fwd(x_t, weight, None, got_states, qsl, cache, has_init, True, -1, out_t)
     torch.testing.assert_close(out_t, want_out)

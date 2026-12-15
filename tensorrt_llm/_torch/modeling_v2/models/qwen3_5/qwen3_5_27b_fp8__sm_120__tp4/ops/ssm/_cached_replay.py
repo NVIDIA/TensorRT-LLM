@@ -33,13 +33,18 @@ def input_guard(fn=None, *, exclude_args: Optional[list] = None):
                         first = value
                     if name not in (exclude_args or ()):
                         bound.arguments[name] = value.contiguous()
-            ctx = torch.cuda.device(first.device.index) if first is not None else contextlib.nullcontext()
+            ctx = (
+                torch.cuda.device(first.device.index)
+                if first is not None
+                else contextlib.nullcontext()
+            )
             with ctx:
                 return func(*bound.args, **bound.kwargs)
 
         return wrapper
 
     return decorator if fn is None else decorator(fn)
+
 
 # Column of a replay work item that holds its history slot (width-5 items).
 REPLAY_WORK_REPLAY_SLOT = 4

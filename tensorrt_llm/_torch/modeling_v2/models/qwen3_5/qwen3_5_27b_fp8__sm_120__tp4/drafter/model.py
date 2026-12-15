@@ -152,7 +152,11 @@ class Qwen3DFlashDrafter(nn.Module):
         self._fused_kv_weight: Optional[torch.Tensor] = None
         self._k_norm_stacked: Optional[torch.Tensor] = None
         self._inv_freq = 1.0 / (
-            dims.rope_theta ** (torch.arange(0, dims.head_dim, 2, dtype=torch.float32, device=self._device) / dims.head_dim)
+            dims.rope_theta
+            ** (
+                torch.arange(0, dims.head_dim, 2, dtype=torch.float32, device=self._device)
+                / dims.head_dim
+            )
         )
 
     @property
@@ -172,7 +176,9 @@ class Qwen3DFlashDrafter(nn.Module):
     def load_weights(self, weights: Dict[str, torch.Tensor], weight_mapper=None, **kwargs) -> None:
         """The engine's draft loader hands the whole checkpoint as a dict; this rank keeps its shards."""
         del weight_mapper, kwargs
-        self.load_rank_tensors(load_rank_weights(DictReader(weights), self.dims, self.rank, self._device))
+        self.load_rank_tensors(
+            load_rank_weights(DictReader(weights), self.dims, self.rank, self._device)
+        )
 
     def load_checkpoint(self, reader) -> None:
         """Load straight from a ``weights.CheckpointReader`` (only this rank's slices are read)."""
@@ -199,7 +205,9 @@ class Qwen3DFlashDrafter(nn.Module):
             return
         qs, ks = self.dims.q_size, self.dims.kv_size
         layers = self.model.layers
-        self._fused_kv_weight = torch.cat([layer.qkv_proj.weight[qs : qs + 2 * ks] for layer in layers]).contiguous()
+        self._fused_kv_weight = torch.cat(
+            [layer.qkv_proj.weight[qs : qs + 2 * ks] for layer in layers]
+        ).contiguous()
         self._k_norm_stacked = torch.stack([layer.k_norm.weight for layer in layers])
 
     # -- context ---------------------------------------------------------------
@@ -221,11 +229,17 @@ class Qwen3DFlashDrafter(nn.Module):
             self._build_fused_kv_buffers()
         n = projected_hidden.shape[0]
         L, nkv, hd = self._num_attn_layers, self._num_kv_heads, self._head_dim
-        kv = F.linear(projected_hidden.to(self._fused_kv_weight.dtype), self._fused_kv_weight).view(n, L, 2, nkv, hd)
+        kv = F.linear(projected_hidden.to(self._fused_kv_weight.dtype), self._fused_kv_weight).view(
+            n, L, 2, nkv, hd
+        )
         k = kv[:, :, 0]
         v = kv[:, :, 1].contiguous()
         kf = k.float()
-        kf = kf * torch.rsqrt(kf.pow(2).mean(dim=-1, keepdim=True) + self.dims.eps) * self._k_norm_stacked.float().view(1, L, 1, hd)
+        kf = (
+            kf
+            * torch.rsqrt(kf.pow(2).mean(dim=-1, keepdim=True) + self.dims.eps)
+            * self._k_norm_stacked.float().view(1, L, 1, hd)
+        )
         cos, sin = self._cos_sin(positions)
         k = _rope_neox(kf, cos.view(n, 1, 1, -1), sin.view(n, 1, 1, -1)).to(kv.dtype)
         return k.contiguous(), v
@@ -268,7 +282,9 @@ class Qwen3DFlashDrafter(nn.Module):
         normed = _rms(x, layers[0].input_layernorm.weight, d.eps)
         for i, layer in enumerate(layers):
             qkv = F.linear(normed, layer.qkv_proj.weight)
-            q, k = qk_rms_rope(qkv, layer.q_norm.weight, layer.k_norm.weight, cos, sin, d.eps, hq, hkv)
+            q, k = qk_rms_rope(
+                qkv, layer.q_norm.weight, layer.k_norm.weight, cos, sin, d.eps, hq, hkv
+            )
             v = qkv[:, qs + ks :].reshape(-1, hkv, hd)
             ctx_k_cache[append_slot, i, append_pos] = k
             ctx_v_cache[append_slot, i, append_pos] = v
@@ -282,8 +298,18 @@ class Qwen3DFlashDrafter(nn.Module):
                 d.layer_windows[i],
             )
             attn = self._allreduce(F.linear(out.reshape(B * block, qs), layer.o_proj.weight))
-            normed, residual = add_rmsnorm(attn, residual, layer.post_attention_layernorm.weight, d.eps)
-            mlp = self._allreduce(F.linear(silu_mul(F.linear(normed, layer.gate_up_proj.weight)), layer.down_proj.weight))
-            nxt = layers[i + 1].input_layernorm.weight if i + 1 < len(layers) else self.model.norm.weight
+            normed, residual = add_rmsnorm(
+                attn, residual, layer.post_attention_layernorm.weight, d.eps
+            )
+            mlp = self._allreduce(
+                F.linear(
+                    silu_mul(F.linear(normed, layer.gate_up_proj.weight)), layer.down_proj.weight
+                )
+            )
+            nxt = (
+                layers[i + 1].input_layernorm.weight
+                if i + 1 < len(layers)
+                else self.model.norm.weight
+            )
             normed, residual = add_rmsnorm(mlp, residual, nxt, d.eps)
         return normed

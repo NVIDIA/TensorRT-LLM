@@ -26,6 +26,8 @@ def test_tp_allreduce_four_ranks() -> None:
         pytest.skip("four visible GPUs are required")
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="0,1,2,3")
     script = Path(__file__).resolve().parent / "_tp_allreduce_op_matrix.py"
-    proc = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=1200)
+    proc = subprocess.run(
+        [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=1200
+    )
     assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-4000:]
     assert "OK" in proc.stdout

@@ -6,7 +6,8 @@ import torch
 
 
 def gdn_recurrence_reference(q, k, v, a, b, A_log, dt_bias, state, use_qk_l2norm, scale=None):
-    """One sequence. ``q/k`` ``[T, H, K]``, ``v`` ``[T, HV, V]``, ``a/b`` ``[T, HV]``, ``state`` ``[HV, V, K]`` (fp64, copied).
+    """One sequence. ``q/k`` ``[T, H, K]``, ``v`` ``[T, HV, V]``, ``a/b`` ``[T, HV]``, ``state``
+    ``[HV, V, K]`` (fp64, copied).
     Returns ``(out [T, HV, V] fp64, final_state [HV, V, K] fp64)``."""
     T, H, K = q.shape
     HV, V = v.shape[1], v.shape[2]
@@ -15,7 +16,9 @@ def gdn_recurrence_reference(q, k, v, a, b, A_log, dt_bias, state, use_qk_l2norm
     if use_qk_l2norm:
         q = q / torch.sqrt((q * q).sum(-1, keepdim=True) + 1e-6)
         k = k / torch.sqrt((k * k).sum(-1, keepdim=True) + 1e-6)
-    g = -A_log.double().exp() * torch.nn.functional.softplus(a.double() + dt_bias.double())  # [T, HV]
+    g = -A_log.double().exp() * torch.nn.functional.softplus(
+        a.double() + dt_bias.double()
+    )  # [T, HV]
     beta = torch.sigmoid(b.double())
     h = state.double().clone()  # [HV, V, K]
     out = torch.empty(T, HV, V, dtype=torch.float64, device=q.device)

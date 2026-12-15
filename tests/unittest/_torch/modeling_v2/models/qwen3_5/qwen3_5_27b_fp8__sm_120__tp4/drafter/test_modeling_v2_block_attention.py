@@ -7,7 +7,9 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter.ops.block_attention import block_attention as op
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter.ops.block_attention import (
+    block_attention as op,
+)
 from tensorrt_llm._utils import get_sm_version
 
 __extra_import_path__ = ["../../../.."]
@@ -25,7 +27,10 @@ def _build(spec, seed):
     q = rnd(B, blk, hq, d)
     k_cache, v_cache = rnd(pool, S, hkv, d), rnd(pool, S, hkv, d)
     # Requests sit at shuffled slots with different context lengths.
-    lens = torch.tensor([max(ctx - 37 * b, 0) for b in range(B)], dtype=torch.int32, device="cuda") + blk
+    lens = (
+        torch.tensor([max(ctx - 37 * b, 0) for b in range(B)], dtype=torch.int32, device="cuda")
+        + blk
+    )
     slots = torch.randperm(pool, generator=g, device="cuda")[:B].to(torch.int32)
     return q, k_cache, v_cache, lens, slots
 

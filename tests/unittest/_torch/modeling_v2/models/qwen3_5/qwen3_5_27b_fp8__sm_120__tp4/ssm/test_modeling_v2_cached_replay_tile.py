@@ -22,7 +22,18 @@ DEV = "cuda"
 SLOTS = 8
 
 
-def _inputs(n: int, t: int, h: int, hv: int, k: int, v: int, hist: int, state_dtype, seed: int, commit: bool = True):
+def _inputs(
+    n: int,
+    t: int,
+    h: int,
+    hv: int,
+    k: int,
+    v: int,
+    hist: int,
+    state_dtype,
+    seed: int,
+    commit: bool = True,
+):
     g = torch.Generator(device=DEV).manual_seed(seed)
 
     def rnd(*shape, dtype=torch.bfloat16, scale=1.0):
@@ -61,12 +72,16 @@ def _run(args: dict, tile):
 @pytest.mark.parametrize("n,t", [(1, 4), (2, 4), (4, 4), (5, 4), (1, 2), (3, 3)])
 def test_tile32_is_bitwise_equal_to_stock(n: int, t: int, state_dtype, commit: bool) -> None:
     args = _inputs(n, t, 4, 12, 128, 128, 16, state_dtype, seed=100 * n + t, commit=commit)
-    assert _default_cached_replay_block_v(False, n * 12, 128) == 128  # the stock tile being compared against
+    assert (
+        _default_cached_replay_block_v(False, n * 12, 128) == 128
+    )  # the stock tile being compared against
     tiled, stock = _run(args, 32), _run(args, None)
     for name, a, b in zip(("output", "ssm_states", "old_u", "old_k", "old_G"), tiled, stock):
         assert torch.equal(a, b), f"{name} differs between the 32-wide tile and the stock launch"
     assert torch.isfinite(tiled[0].float()).all()
-    assert torch.equal(tiled[1], args["ssm_states"]) != commit, "the checkpoint commit did not match the case"
+    assert torch.equal(tiled[1], args["ssm_states"]) != commit, (
+        "the checkpoint commit did not match the case"
+    )
 
 
 def test_guard_refuses_other_head_dims() -> None:

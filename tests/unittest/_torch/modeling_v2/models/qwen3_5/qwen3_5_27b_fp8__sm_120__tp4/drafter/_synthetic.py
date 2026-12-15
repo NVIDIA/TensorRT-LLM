@@ -17,7 +17,9 @@ HF_CONFIG = dict(
     block_size=16,
     vocab_size=1000,
     max_position_embeddings=4096,
-    dflash_config=dict(mask_token_id=7, target_layer_ids=[1, 3, 5], use_swa=True, swa_window_size=48),
+    dflash_config=dict(
+        mask_token_id=7, target_layer_ids=[1, 3, 5], use_swa=True, swa_window_size=48
+    ),
 )
 
 
@@ -33,9 +35,13 @@ def checkpoint(seed=0, device="cpu"):
     def norm(n):
         return (1 + 0.1 * torch.randn(n, generator=g)).to(torch.bfloat16)
 
-    w = {"fc.weight": rnd(h, 3 * h, scale=3 * h**-0.5 / 3), "hidden_norm.weight": norm(h), "norm.weight": norm(h)}
-    for l in range(c["num_hidden_layers"]):
-        p = f"layers.{l}."
+    w = {
+        "fc.weight": rnd(h, 3 * h, scale=3 * h**-0.5 / 3),
+        "hidden_norm.weight": norm(h),
+        "norm.weight": norm(h),
+    }
+    for li in range(c["num_hidden_layers"]):
+        p = f"layers.{li}."
         w[p + "input_layernorm.weight"] = norm(h)
         w[p + "post_attention_layernorm.weight"] = norm(h)
         w[p + "self_attn.q_proj.weight"] = rnd(hq * d, h, scale=h**-0.5)

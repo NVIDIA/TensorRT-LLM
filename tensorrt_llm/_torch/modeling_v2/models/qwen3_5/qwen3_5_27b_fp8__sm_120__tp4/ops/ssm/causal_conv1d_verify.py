@@ -115,7 +115,9 @@ class CausalConv1dVerify(OpWrapper):
         assert weight.shape[1] == WIDTH, "width 4"
         live = conv_state_indices.tolist()
         assert len(set(live)) == len(live), "two rows naming one slot race on its window"
-        assert intermediate_conv_window.shape[1] >= x.shape[2], "window buffer shorter than the step"
+        assert intermediate_conv_window.shape[1] >= x.shape[2], (
+            "window buffer shorter than the step"
+        )
 
 
 causal_conv1d_verify = CausalConv1dVerify()

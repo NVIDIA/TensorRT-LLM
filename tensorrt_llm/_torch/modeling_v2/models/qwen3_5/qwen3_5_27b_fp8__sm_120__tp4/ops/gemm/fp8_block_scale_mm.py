@@ -105,9 +105,7 @@ class Fp8BlockScaleMm(OpWrapper):
         with true_fp32_matmul():
             return (x.float() @ dequantize_weight(weight, grid).t()).to(x.dtype)
 
-    def is_valid(
-        self, x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
-    ) -> None:
+    def is_valid(self, x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> None:
         assert supports(x, weight, weight_scale), (
             "x must be dense bf16 [M, K] on SM120 with K a multiple of 128 and a matching "
             "fp32 block-scale grid"

@@ -17,10 +17,12 @@ import triton.language as tl
 from ._fla.utils import custom_device_ctx
 
 
-@triton.heuristics({
-    "USE_INITIAL_STATE": lambda args: args["h0_source"] is not None,
-    "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-})
+@triton.heuristics(
+    {
+        "USE_INITIAL_STATE": lambda args: args["h0_source"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)
 @triton.jit(do_not_specialize=["T"])
 def fused_sigmoid_gating_delta_rule_update_kernel(
     A_log,
@@ -104,13 +106,11 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         if USE_INITIAL_STATE:
             idx = tl.load(h0_indices + i_n).to(tl.int64)
             if idx >= 0:
-                tl.device_assert(idx < h0_dim0,
-                                 "idx out of bounds in h0_source load")
+                tl.device_assert(idx < h0_dim0, "idx out of bounds in h0_source load")
                 # Pool layout [slots, HV, V, K] with K innermost (stride 1).
                 # b_h is logically [BK, BV]; element [k, v] lives at
                 # offset v*K + k within a (V, K) tile.
-                p_h0 = (h0_source + idx * s_h0_0 + i_hv * V * K + o_k[:, None] +
-                        o_v[None, :] * K)
+                p_h0 = h0_source + idx * s_h0_0 + i_hv * V * K + o_k[:, None] + o_v[None, :] * K
                 b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
         for _ in range(0, seq_T):
@@ -175,11 +175,9 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         if USE_INITIAL_STATE:
             idx = tl.load(h0_indices + i_n).to(tl.int64)
             if idx >= 0:
-                tl.device_assert(idx < h0_dim0,
-                                 "idx out of bounds in h0_source store")
+                tl.device_assert(idx < h0_dim0, "idx out of bounds in h0_source store")
                 # Pool layout [slots, HV, V, K] with K innermost (stride 1).
-                p_h0 = (h0_source + idx * s_h0_0 + i_hv * V * K + o_k[:, None] +
-                        o_v[None, :] * K)
+                p_h0 = h0_source + idx * s_h0_0 + i_hv * V * K + o_k[:, None] + o_v[None, :] * K
                 tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
 
         i_nh += grid_stride_nh
@@ -227,7 +225,9 @@ def fused_sigmoid_gating_delta_rule_update(
     if initial_state_source is not None:
         s_h0_0, s_h0_1, s_h0_2, s_h0_3 = initial_state_source.stride()
         slot_num = initial_state_source.shape[0]
-        assert s_h0_3 == 1 and s_h0_2 == K and s_h0_1 == V * K, "state pool must be [slots, HV, V, K]"
+        assert s_h0_3 == 1 and s_h0_2 == K and s_h0_1 == V * K, (
+            "state pool must be [slots, HV, V, K]"
+        )
     else:
         s_h0_0 = 0
         slot_num = 0

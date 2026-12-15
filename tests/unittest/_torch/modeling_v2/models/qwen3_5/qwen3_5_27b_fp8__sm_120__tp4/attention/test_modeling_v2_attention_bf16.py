@@ -9,7 +9,13 @@ K/V histories and checks the pool holds the appended K/V."""
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.attention.attention_bf16 import AttentionBatch, attention_bf16 as op, make_spec_decode_params
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.attention.attention_bf16 import (
+    AttentionBatch,
+    make_spec_decode_params,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.attention.attention_bf16 import (
+    attention_bf16 as op,
+)
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(get_sm_version() != 120, reason="certified on sm_120")
@@ -25,7 +31,9 @@ class Env:
         self.pool_pointers = torch.zeros(1, 2, dtype=torch.int64)
         self.pool_pointers[0, 0] = self.pool.data_ptr()
         self.pool_mapping = torch.zeros(1, 2, dtype=torch.int32)
-        self.block_offsets = torch.zeros(1, MAX_SEQS, 2, MAX_BLOCKS, dtype=torch.int32, device="cuda")
+        self.block_offsets = torch.zeros(
+            1, MAX_SEQS, 2, MAX_BLOCKS, dtype=torch.int32, device="cuda"
+        )
         self.workspace = torch.empty(0, dtype=torch.int8, device="cuda")
         self.pages = {}
         self.next_page = 0
@@ -54,7 +62,9 @@ class Env:
         batch = AttentionBatch(
             kv_lens=torch.tensor(kv_lens, dtype=torch.int32, device="cuda"),
             host_kv_lens=torch.tensor(kv_lens, dtype=torch.int32),
-            host_total_kv_lens=torch.tensor([sum(kv_lens[:num_contexts]), sum(kv_lens[num_contexts:])], dtype=torch.int32),
+            host_total_kv_lens=torch.tensor(
+                [sum(kv_lens[:num_contexts]), sum(kv_lens[num_contexts:])], dtype=torch.int32
+            ),
             context_lengths=torch.tensor(ctx_lens, dtype=torch.int32, device="cuda"),
             host_context_lengths=torch.tensor(ctx_lens, dtype=torch.int32),
             request_types=types,
@@ -69,8 +79,30 @@ class Env:
         )
         out = torch.empty(qkv.shape[0], self.h * self.d, dtype=torch.bfloat16, device="cuda")
         num_ctx_tokens = sum(new_lens[:num_contexts])
-        op.is_valid(qkv, out, batch, layer_idx=0, num_contexts=num_contexts, num_ctx_tokens=num_ctx_tokens, predicted_tokens_per_seq=p, num_heads=self.h, num_kv_heads=self.hkv, head_size=self.d)
-        op(qkv, out, batch, layer_idx=0, num_contexts=num_contexts, num_ctx_tokens=num_ctx_tokens, predicted_tokens_per_seq=p, num_heads=self.h, num_kv_heads=self.hkv, head_size=self.d)
+        op.is_valid(
+            qkv,
+            out,
+            batch,
+            layer_idx=0,
+            num_contexts=num_contexts,
+            num_ctx_tokens=num_ctx_tokens,
+            predicted_tokens_per_seq=p,
+            num_heads=self.h,
+            num_kv_heads=self.hkv,
+            head_size=self.d,
+        )
+        op(
+            qkv,
+            out,
+            batch,
+            layer_idx=0,
+            num_contexts=num_contexts,
+            num_ctx_tokens=num_ctx_tokens,
+            predicted_tokens_per_seq=p,
+            num_heads=self.h,
+            num_kv_heads=self.hkv,
+            head_size=self.d,
+        )
         torch.cuda.synchronize()
         qw, kw = self.h * self.d, self.hkv * self.d
         start = 0

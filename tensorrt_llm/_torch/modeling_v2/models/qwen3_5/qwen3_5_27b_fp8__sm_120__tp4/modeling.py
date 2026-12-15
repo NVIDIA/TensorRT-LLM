@@ -38,29 +38,6 @@ from tensorrt_llm._utils import mpi_barrier, mpi_broadcast
 
 from . import weights as _weights
 from .cache_manager import Qwen3527BSm120Tp4CacheManager
-from .ops.activation.fused_sigmoid_mul_inplace import fused_sigmoid_mul_inplace
-from .ops.activation.silu_mul import silu_mul
-from .ops.attention.attention_bf16 import (
-    AttentionBatch,
-    attention_bf16,
-    make_spec_decode_params,
-)
-from .ops.attention.qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_rope_gate
-from .ops.comm.host_mailbox_allreduce import host_mailbox_allreduce
-from .ops.comm.tp_allreduce import NONE as _AR_NONE
-from .ops.comm.tp_allreduce import allreduce_group_args, tp_allreduce
-from .ops.embedding.masked_embedding_gather import masked_embedding_gather
-from .ops.gemm.fp8_block_scale_mm import fp8_block_scale_mm
-from .ops.gemm.sm120_inproj_ba import sm120_inproj_ba
-from .ops.norm.gemma_add_rmsnorm import gemma_add_rmsnorm
-from .ops.norm.rms_norm_gated import rms_norm_gated
-from .ops.ssm.causal_conv1d_fwd import causal_conv1d_fwd
-from .ops.ssm.causal_conv1d_update import causal_conv1d_update
-from .ops.ssm.causal_conv1d_verify import causal_conv1d_verify
-from .ops.ssm.cached_replay import cached_replay
-from .ops.ssm.gdn_decode import gdn_decode
-from .ops.ssm._fla.index import seed_chunk_plan
-from .ops.ssm.gdn_prefill import gdn_prefill
 from .drafter.config import DrafterDims
 from .drafter.model import Qwen3DFlashDrafter
 from .drafter.worker import Qwen3DFlashWorker
@@ -71,6 +48,25 @@ from .mtp import (
     build_attention_step,
     install_reduced_draft_head,
 )
+from .ops.activation.fused_sigmoid_mul_inplace import fused_sigmoid_mul_inplace
+from .ops.activation.silu_mul import silu_mul
+from .ops.attention.attention_bf16 import AttentionBatch, attention_bf16, make_spec_decode_params
+from .ops.attention.qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_rope_gate
+from .ops.comm.host_mailbox_allreduce import host_mailbox_allreduce
+from .ops.comm.tp_allreduce import NONE as _AR_NONE
+from .ops.comm.tp_allreduce import allreduce_group_args, tp_allreduce
+from .ops.embedding.masked_embedding_gather import masked_embedding_gather
+from .ops.gemm.fp8_block_scale_mm import fp8_block_scale_mm
+from .ops.gemm.sm120_inproj_ba import sm120_inproj_ba
+from .ops.norm.gemma_add_rmsnorm import gemma_add_rmsnorm
+from .ops.norm.rms_norm_gated import rms_norm_gated
+from .ops.ssm._fla.index import seed_chunk_plan
+from .ops.ssm.cached_replay import cached_replay
+from .ops.ssm.causal_conv1d_fwd import causal_conv1d_fwd
+from .ops.ssm.causal_conv1d_update import causal_conv1d_update
+from .ops.ssm.causal_conv1d_verify import causal_conv1d_verify
+from .ops.ssm.gdn_decode import gdn_decode
+from .ops.ssm.gdn_prefill import gdn_prefill
 from .options import Sm120Tp4Options, options_of
 from .runtime_options import Sm120Tp4Runtime, build_runtime
 
@@ -385,7 +381,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
                 "the cache manager built no replay history for the Gated-DeltaNet layers"
             )
             self._spec_params = make_spec_decode_params(md.max_num_requests, self.draft_len)
-            self._arange = torch.arange(md.max_num_requests, dtype=torch.int32, device=conv[g0].device)
+            self._arange = torch.arange(
+                md.max_num_requests, dtype=torch.int32, device=conv[g0].device
+            )
 
     # ------------------------------------------------------------- prepare ---
 
@@ -623,7 +621,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         n, t = st.num_gen_seqs, st.gen_rows_per_seq
         lc = self._layer_caches[i]
         x = mq.reshape(n, t, self.conv_dim).transpose(1, 2)
-        y = causal_conv1d_verify(x, conv, conv_w, st.si_d, lc.intermediate_conv_window, self._arange[:n])
+        y = causal_conv1d_verify(
+            x, conv, conv_w, st.si_d, lc.intermediate_conv_window, self._arange[:n]
+        )
         packed = y.transpose(1, 2).reshape(n * t, self.conv_dim)
         q, k, v = self._split_qkv(packed, n, t)
         return cached_replay(
@@ -689,7 +689,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         # Layer 0's input norm: x = h, residual = 0 gives norm(h) and residual = h.
         residual = torch.zeros_like(h)
         x = h.clone()
-        x, residual = gemma_add_rmsnorm(x, residual, w["layers.0.input_layernorm.weight"], self.eps, False)
+        x, residual = gemma_add_rmsnorm(
+            x, residual, w["layers.0.input_layernorm.weight"], self.eps, False
+        )
         for i in range(self.num_layers):
             if self.is_attn[i]:
                 x = self._attention(i, x, positions, st)
@@ -761,7 +763,9 @@ class _Qwen3527BShell:
         """The engine's LM head allocates its own weight shard; this target's weights live in the core, so that
         allocation is released until `_alias_head_weight` points the head at the core's shard."""
         self.lm_head.weight = nn.Parameter(
-            torch.empty(0, self.lm_head.weight.shape[1], dtype=self.lm_head.weight.dtype, device="cuda"),
+            torch.empty(
+                0, self.lm_head.weight.shape[1], dtype=self.lm_head.weight.dtype, device="cuda"
+            ),
             requires_grad=False,
         )
 

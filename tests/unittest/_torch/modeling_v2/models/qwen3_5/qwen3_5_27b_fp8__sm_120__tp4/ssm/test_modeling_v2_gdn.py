@@ -6,9 +6,16 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm._gdn_gating import gdn_gating, gdn_gating_reference
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.gdn_decode import gdn_decode
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.gdn_prefill import gdn_prefill
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm._gdn_gating import (
+    gdn_gating,
+    gdn_gating_reference,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.gdn_decode import (
+    gdn_decode,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.gdn_prefill import (
+    gdn_prefill,
+)
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(get_sm_version() != 120, reason="certified on sm_120")
@@ -32,13 +39,22 @@ def _make(seed, n_tokens_shape, h, hv, k, v, state=True):
         A_log=(torch.rand(hv, generator=g, device=DEV) * 2).float().log(),
         dt_bias=rnd(hv, scale=0.5, dtype=torch.float32),
     )
-    d["pool"] = rnd(SLOTS, hv, v, k, scale=0.05, dtype=torch.float32) if state else torch.zeros(SLOTS, hv, v, k, device=DEV)
+    d["pool"] = (
+        rnd(SLOTS, hv, v, k, scale=0.05, dtype=torch.float32)
+        if state
+        else torch.zeros(SLOTS, hv, v, k, device=DEV)
+    )
     return d
 
 
 def test_gating_matches_reference():
     d = _make(0, (37,), 4, 12, 128, 128)
-    torch.testing.assert_close(gdn_gating(d["A_log"], d["a"], d["dt_bias"]).double(), gdn_gating_reference(d["A_log"], d["a"], d["dt_bias"]), rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(
+        gdn_gating(d["A_log"], d["a"], d["dt_bias"]).double(),
+        gdn_gating_reference(d["A_log"], d["a"], d["dt_bias"]),
+        rtol=1e-4,
+        atol=1e-5,
+    )
 
 
 @pytest.mark.parametrize("cell", gdn_decode.CELLS, ids=lambda c: c.why)
@@ -79,7 +95,39 @@ def test_prefill_then_decode_equals_one_pass():
     cu = torch.tensor([0, 40], dtype=torch.int64, device=DEV)
     pool = d["pool"].clone()
     sl = lambda x, a, b: x[:, a:b]  # noqa: E731
-    gdn_prefill(d["A_log"], sl(d["a"], 0, 40), d["dt_bias"], sl(d["q"], 0, 40), sl(d["k"], 0, 40), sl(d["v"], 0, 40), sl(d["b"], 0, 40), pool, idx, cu)
-    got = gdn_decode(d["A_log"], d["a"][:, 40:41], d["dt_bias"], d["q"][:, 40:41], d["k"][:, 40:41], d["v"][:, 40:41], d["b"][:, 40:41], pool, idx)
-    want_all, _ = gdn_prefill.reference(d["A_log"], d["a"], d["dt_bias"], d["q"], d["k"], d["v"], d["b"], d["pool"], idx, torch.tensor([0, 41], dtype=torch.int64, device=DEV))
+    gdn_prefill(
+        d["A_log"],
+        sl(d["a"], 0, 40),
+        d["dt_bias"],
+        sl(d["q"], 0, 40),
+        sl(d["k"], 0, 40),
+        sl(d["v"], 0, 40),
+        sl(d["b"], 0, 40),
+        pool,
+        idx,
+        cu,
+    )
+    got = gdn_decode(
+        d["A_log"],
+        d["a"][:, 40:41],
+        d["dt_bias"],
+        d["q"][:, 40:41],
+        d["k"][:, 40:41],
+        d["v"][:, 40:41],
+        d["b"][:, 40:41],
+        pool,
+        idx,
+    )
+    want_all, _ = gdn_prefill.reference(
+        d["A_log"],
+        d["a"],
+        d["dt_bias"],
+        d["q"],
+        d["k"],
+        d["v"],
+        d["b"],
+        d["pool"],
+        idx,
+        torch.tensor([0, 41], dtype=torch.int64, device=DEV),
+    )
     torch.testing.assert_close(got.double()[0], want_all[0, 40:41], rtol=3e-2, atol=3e-2)

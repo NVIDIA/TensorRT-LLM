@@ -132,8 +132,12 @@ class CachedReplay(OpWrapper):
         )
 
     def is_valid(self, q, k, v, g, beta, ssm_states, *args, replay_value_tile=None, **kw) -> None:
-        assert q.shape[-1] == 128 and v.shape[-1] == 128, "the value tile is certified for K = V = 128"
-        assert replay_value_tile in (None, REPLAY_VALUE_TILE), "replay_value_tile must be 32 or None"
+        assert q.shape[-1] == 128 and v.shape[-1] == 128, (
+            "the value tile is certified for K = V = 128"
+        )
+        assert replay_value_tile in (None, REPLAY_VALUE_TILE), (
+            "replay_value_tile must be 32 or None"
+        )
 
 
 cached_replay = CachedReplay()

@@ -21,8 +21,12 @@ CONV, VALUE, HEADS, HIDDEN = 640, 256, 12, 128
 def _fuse():
     torch.manual_seed(0)
     w = {
-        "layers.0.linear_attn.in_proj_qkvz.weight": torch.randn(CONV + VALUE, HIDDEN, dtype=torch.bfloat16, device="cuda"),
-        "layers.0.linear_attn.in_proj_ba.weight": torch.randn(2 * HEADS, HIDDEN, dtype=torch.bfloat16, device="cuda"),
+        "layers.0.linear_attn.in_proj_qkvz.weight": torch.randn(
+            CONV + VALUE, HIDDEN, dtype=torch.bfloat16, device="cuda"
+        ),
+        "layers.0.linear_attn.in_proj_ba.weight": torch.randn(
+            2 * HEADS, HIDDEN, dtype=torch.bfloat16, device="cuda"
+        ),
     }
     ref = {k: v.clone() for k, v in w.items()}
     core = SimpleNamespace(w=w, gdn_layers=[0], num_v_heads=HEADS, conv_dim=CONV, value_dim=VALUE)
@@ -46,7 +50,11 @@ def test_gate_columns_are_32_byte_aligned_and_match_the_separate_projections():
     want_qkvz = F.linear(x, ref["layers.0.linear_attn.in_proj_qkvz.weight"])
     want_ba = F.linear(x, ref["layers.0.linear_attn.in_proj_ba.weight"])
     torch.testing.assert_close(proj[:, :qkvz_cols], want_qkvz, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(proj[:, b_col : b_col + HEADS], want_ba[:, :HEADS], rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(proj[:, a_col : a_col + HEADS], want_ba[:, HEADS:], rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(
+        proj[:, b_col : b_col + HEADS], want_ba[:, :HEADS], rtol=2e-2, atol=2e-2
+    )
+    torch.testing.assert_close(
+        proj[:, a_col : a_col + HEADS], want_ba[:, HEADS:], rtol=2e-2, atol=2e-2
+    )
     for view in (proj[:, b_col : b_col + HEADS], proj[:, a_col : a_col + HEADS]):
         assert view.data_ptr() % 32 == 0

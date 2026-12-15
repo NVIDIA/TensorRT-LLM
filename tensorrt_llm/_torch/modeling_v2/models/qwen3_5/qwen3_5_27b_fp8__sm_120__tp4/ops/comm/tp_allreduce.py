@@ -43,11 +43,26 @@ class TpAllreduce(Allreduce):
     ARCHS = frozenset({Arch.SM_120})
 
     CELLS: tuple[Cell, ...] = (
-        Cell(why="decode, one token, fused residual+norm", spec=dict(world=4, rows=1, op=RESIDUAL_RMS_NORM, **_CKPT)),
-        Cell(why="decode batch of 16, fused", spec=dict(world=4, rows=16, op=RESIDUAL_RMS_NORM, **_CKPT)),
-        Cell(why="decode batch of 64, fused", spec=dict(world=4, rows=64, op=RESIDUAL_RMS_NORM, **_CKPT)),
-        Cell(why="prefill chunk of 2048, fused", spec=dict(world=4, rows=2048, op=RESIDUAL_RMS_NORM, **_CKPT)),
-        Cell(why="plain sum, 8 rows (embedding / unfused sites)", spec=dict(world=4, rows=8, op=NONE, **_CKPT)),
+        Cell(
+            why="decode, one token, fused residual+norm",
+            spec=dict(world=4, rows=1, op=RESIDUAL_RMS_NORM, **_CKPT),
+        ),
+        Cell(
+            why="decode batch of 16, fused",
+            spec=dict(world=4, rows=16, op=RESIDUAL_RMS_NORM, **_CKPT),
+        ),
+        Cell(
+            why="decode batch of 64, fused",
+            spec=dict(world=4, rows=64, op=RESIDUAL_RMS_NORM, **_CKPT),
+        ),
+        Cell(
+            why="prefill chunk of 2048, fused",
+            spec=dict(world=4, rows=2048, op=RESIDUAL_RMS_NORM, **_CKPT),
+        ),
+        Cell(
+            why="plain sum, 8 rows (embedding / unfused sites)",
+            spec=dict(world=4, rows=8, op=NONE, **_CKPT),
+        ),
     )
 
 

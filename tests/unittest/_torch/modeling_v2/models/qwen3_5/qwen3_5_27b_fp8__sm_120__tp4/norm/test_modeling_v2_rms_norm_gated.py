@@ -5,7 +5,9 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.norm.rms_norm_gated import rms_norm_gated as op
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.norm.rms_norm_gated import (
+    rms_norm_gated as op,
+)
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(get_sm_version() != 120, reason="certified on sm_120")

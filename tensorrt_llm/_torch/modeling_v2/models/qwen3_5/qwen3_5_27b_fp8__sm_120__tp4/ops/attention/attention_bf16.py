@@ -3,7 +3,8 @@
 """Gated-GQA attention core of the 16 full-attention layers over a bf16 paged KV cache.
 
 A narrow front for the catalog's ``thop_attention`` (TensorRT-LLM's native phased AttentionOp via
-``FallbackFmha``): packed ``[Q | K | V]`` rows with RoPE and the q/k norms already applied (``qkv_gemma_rmsnorm_rope_gate``
+``FallbackFmha``): packed ``[Q | K | V]`` rows with RoPE and the q/k norms already applied
+(``qkv_gemma_rmsnorm_rope_gate``
 writes exactly this layout), K/V appended to the paged cache, then causal attention (context rows over their cached
 prefix and themselves; generation rows, including MTP verify blocks of ``predicted_tokens_per_seq`` rows, over their
 whole history). The softmax scale is the default ``1/sqrt(head_size)``. No in-kernel RoPE, no sinks, no window.
@@ -42,7 +43,9 @@ class AttentionBatch:
 
     kv_lens: torch.Tensor  # device int32 [num_seqs]: cached + new tokens per sequence
     host_kv_lens: torch.Tensor  # host int32 [num_seqs]
-    host_total_kv_lens: torch.Tensor  # host int32 [2]: sum of context kv lens, sum of generation kv lens
+    host_total_kv_lens: (
+        torch.Tensor
+    )  # host int32 [2]: sum of context kv lens, sum of generation kv lens
     context_lengths: torch.Tensor  # device int32 [num_seqs]
     host_context_lengths: torch.Tensor  # host int32 [num_seqs]
     request_types: torch.Tensor  # host int32 [num_seqs]: 0 context, 1 generation
@@ -63,10 +66,14 @@ class SpecDecodeParams:
 
     generation_lengths: torch.Tensor  # device int32 [max_num_requests], all draft_len + 1
     position_offsets: torch.Tensor  # device int32 [max_num_requests, draft_len + 1], 0..draft_len
-    packed_mask: torch.Tensor  # device int32 [max_num_requests, draft_len + 1, ceil((draft_len + 1) / 32)]
+    packed_mask: (
+        torch.Tensor
+    )  # device int32 [max_num_requests, draft_len + 1, ceil((draft_len + 1) / 32)]
 
 
-def make_spec_decode_params(max_num_requests: int, draft_len: int, device="cuda") -> SpecDecodeParams:
+def make_spec_decode_params(
+    max_num_requests: int, draft_len: int, device="cuda"
+) -> SpecDecodeParams:
     """The causal (lower-triangular) packed mask of a linear draft chain, as the in-tree backend builds it."""
     width = draft_len + 1
     num_blocks = -(-width // 32)
@@ -96,11 +103,26 @@ class AttentionBf16(OpWrapper):
     # spec: cached (tokens already in the pool per sequence), new (rows this call appends per sequence),
     # num_contexts, predicted_tokens_per_seq.
     CELLS: tuple[Cell, ...] = (
-        Cell(why="context, one 40-token prompt", spec=dict(_GEOM, cached=(0,), new=(40,), num_contexts=1, p=1)),
-        Cell(why="decode, two sequences over histories 70 and 35", spec=dict(_GEOM, cached=(70, 35), new=(1, 1), num_contexts=0, p=1)),
-        Cell(why="MTP-3 verify (P=4), two sequences", spec=dict(_GEOM, cached=(70, 35), new=(4, 4), num_contexts=0, p=4)),
-        Cell(why="mixed: a 20-row context ahead of two P=4 blocks", spec=dict(_GEOM, cached=(0, 31, 64), new=(20, 4, 4), num_contexts=1, p=4)),
-        Cell(why="chunked prefill: 33 new rows over a 48-token cached prefix", spec=dict(_GEOM, cached=(48,), new=(33,), num_contexts=1, p=1)),
+        Cell(
+            why="context, one 40-token prompt",
+            spec=dict(_GEOM, cached=(0,), new=(40,), num_contexts=1, p=1),
+        ),
+        Cell(
+            why="decode, two sequences over histories 70 and 35",
+            spec=dict(_GEOM, cached=(70, 35), new=(1, 1), num_contexts=0, p=1),
+        ),
+        Cell(
+            why="MTP-3 verify (P=4), two sequences",
+            spec=dict(_GEOM, cached=(70, 35), new=(4, 4), num_contexts=0, p=4),
+        ),
+        Cell(
+            why="mixed: a 20-row context ahead of two P=4 blocks",
+            spec=dict(_GEOM, cached=(0, 31, 64), new=(20, 4, 4), num_contexts=1, p=4),
+        ),
+        Cell(
+            why="chunked prefill: 33 new rows over a 48-token cached prefix",
+            spec=dict(_GEOM, cached=(48,), new=(33,), num_contexts=1, p=1),
+        ),
     )
 
     note = """
@@ -231,8 +253,25 @@ class AttentionBf16(OpWrapper):
             q, k, v, q_lens, kv_lens, num_heads, num_kv_heads, head_size, head_size, head_size**-0.5
         )
 
-    def is_valid(self, qkv, output, batch, *, layer_idx, num_contexts, num_ctx_tokens, predicted_tokens_per_seq=1, num_heads=6, num_kv_heads=1, head_size=256, use_paged_context_fmha=True) -> None:
-        assert qkv.dtype == torch.bfloat16 and qkv.shape[1] == (num_heads + 2 * num_kv_heads) * head_size
+    def is_valid(
+        self,
+        qkv,
+        output,
+        batch,
+        *,
+        layer_idx,
+        num_contexts,
+        num_ctx_tokens,
+        predicted_tokens_per_seq=1,
+        num_heads=6,
+        num_kv_heads=1,
+        head_size=256,
+        use_paged_context_fmha=True,
+    ) -> None:
+        assert (
+            qkv.dtype == torch.bfloat16
+            and qkv.shape[1] == (num_heads + 2 * num_kv_heads) * head_size
+        )
         assert output.shape == (qkv.shape[0], num_heads * head_size)
         assert batch.pool_pointers.device.type == "cpu" and batch.pool_mapping.device.type == "cpu"
         assert predicted_tokens_per_seq == 1 or batch.spec is not None, (

@@ -17,7 +17,6 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.kernels._masked_embedding_gather import (
     masked_embedding_gather as _gather,
 )
@@ -36,8 +35,13 @@ class MaskedEmbeddingGather(OpWrapper):
     CELLS: tuple[Cell, ...] = (
         Cell(why="decode 1 token, rank 0 shard", spec=dict(tokens=1, shard=0, ids="random")),
         Cell(why="decode 128 tokens, rank 3 shard", spec=dict(tokens=128, shard=3, ids="random")),
-        Cell(why="shard edges and out-of-vocab ids read as zero rows", spec=dict(tokens=16, shard=1, ids="edges")),
-        Cell(why="prefill 8192 tokens, rank 2 shard", spec=dict(tokens=8192, shard=2, ids="random")),
+        Cell(
+            why="shard edges and out-of-vocab ids read as zero rows",
+            spec=dict(tokens=16, shard=1, ids="edges"),
+        ),
+        Cell(
+            why="prefill 8192 tokens, rank 2 shard", spec=dict(tokens=8192, shard=2, ids="random")
+        ),
     )
 
     note = """
@@ -46,17 +50,25 @@ class MaskedEmbeddingGather(OpWrapper):
     Numerics: a gather; bitwise the masked F.embedding chain of the legacy vocab-parallel embedding.
     """
 
-    def __call__(self, input_ids: torch.Tensor, weight: torch.Tensor, vocab_start_index: int = 0) -> torch.Tensor:
+    def __call__(
+        self, input_ids: torch.Tensor, weight: torch.Tensor, vocab_start_index: int = 0
+    ) -> torch.Tensor:
         return _gather(input_ids, weight, vocab_start_index, vocab_start_index + weight.shape[0])
 
-    def reference(self, input_ids: torch.Tensor, weight: torch.Tensor, vocab_start_index: int = 0) -> torch.Tensor:
+    def reference(
+        self, input_ids: torch.Tensor, weight: torch.Tensor, vocab_start_index: int = 0
+    ) -> torch.Tensor:
         local = input_ids.long() - vocab_start_index
         valid = (local >= 0) & (local < weight.shape[0])
         rows = torch.where(valid, local, torch.zeros_like(local))
         return torch.nn.functional.embedding(rows, weight).masked_fill(~valid.unsqueeze(-1), 0)
 
-    def is_valid(self, input_ids: torch.Tensor, weight: torch.Tensor, vocab_start_index: int = 0) -> None:
-        assert not input_ids.dtype.is_floating_point, f"input_ids must be integer, got {input_ids.dtype}"
+    def is_valid(
+        self, input_ids: torch.Tensor, weight: torch.Tensor, vocab_start_index: int = 0
+    ) -> None:
+        assert not input_ids.dtype.is_floating_point, (
+            f"input_ids must be integer, got {input_ids.dtype}"
+        )
         assert weight.stride(-1) == 1, "the table's hidden dim must be contiguous"
 
 

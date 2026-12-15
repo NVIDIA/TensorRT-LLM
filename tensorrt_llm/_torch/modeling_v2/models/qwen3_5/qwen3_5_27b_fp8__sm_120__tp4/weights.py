@@ -121,7 +121,9 @@ class CheckpointReader:
             assert cols is None
             return sl[rows]
         if len(shape) == 2:
-            return sl[rows if rows is not None else slice(None), cols if cols is not None else slice(None)]
+            return sl[
+                rows if rows is not None else slice(None), cols if cols is not None else slice(None)
+            ]
         assert cols is None, f"{key}: column slice on a {len(shape)}-D tensor"
         return sl[rows]
 
@@ -384,9 +386,7 @@ def _layer_weights(
     n = d.inter_r
     gw, gs = _read_fp8(rd, f"{src}.mlp.gate_proj", _rows(r * n, n), device=device)
     uw, us = _read_fp8(rd, f"{src}.mlp.up_proj", _rows(r * n, n), device=device)
-    yield from _emit_fp8(
-        f"{dst}.mlp.gate_up", torch.cat([gw, uw]), torch.cat([gs, us]), finalize
-    )
+    yield from _emit_fp8(f"{dst}.mlp.gate_up", torch.cat([gw, uw]), torch.cat([gs, us]), finalize)
     dw, ds = _read_fp8(rd, f"{src}.mlp.down_proj", cols=_rows(r * n, n), device=device)
     yield from _emit_fp8(f"{dst}.mlp.down", dw, ds, finalize)
 
@@ -443,7 +443,10 @@ def _layer_weights(
         torch.cat([_bf16(rd, f"{la}.conv1d.weight", device, rw) for rw in qkv_rows]),
     )
     for nm in ("A_log", "dt_bias"):
-        yield f"{dst}.linear_attn.{nm}", _bf16(rd, f"{la}.{nm}", device, _rows(r * d.vheads, d.vheads))
+        yield (
+            f"{dst}.linear_attn.{nm}",
+            _bf16(rd, f"{la}.{nm}", device, _rows(r * d.vheads, d.vheads)),
+        )
     yield f"{dst}.linear_attn.norm.weight", _bf16(rd, f"{la}.norm.weight", device)
     ow, os_ = _read_fp8(rd, f"{la}.out_proj", cols=_rows(r * d.lv, d.lv), device=device)
     yield from _emit_fp8(f"{dst}.linear_attn.out_proj", ow, os_, finalize)

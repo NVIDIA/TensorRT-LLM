@@ -12,24 +12,25 @@ import triton.language as tl
 
 from .index import prepare_chunk_indices
 from .op import exp, safe_exp
-from .utils import (check_shared_mem,
-                                                   is_nvidia_hopper)
+from .utils import check_shared_mem, is_nvidia_hopper
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
 
 
-@triton.heuristics({
-    "USE_G": lambda args: args["g"] is not None,
-    "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-})
+@triton.heuristics(
+    {
+        "USE_G": lambda args: args["g"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)
 @triton.autotune(
     configs=[
-        triton.Config({
-            "BK": BK,
-            "BV": BV
-        }, num_warps=nw, num_stages=ns) for BK in BKV_LIST for BV in BKV_LIST
-        for nw in NUM_WARPS for ns in [2, 3, 4]
+        triton.Config({"BK": BK, "BV": BV}, num_warps=nw, num_stages=ns)
+        for BK in BKV_LIST
+        for BV in BKV_LIST
+        for nw in NUM_WARPS
+        for ns in [2, 3, 4]
     ],
     key=["H", "K", "V", "BT"],
 )
@@ -60,10 +61,14 @@ def chunk_fwd_kernel_o(
 
     if IS_VARLEN:
         i_tg = i_t
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(
-            tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(
-            tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+        i_n, i_t = (
+            tl.load(chunk_indices + i_t * 2).to(tl.int32),
+            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
+        )
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int32),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+        )
         T = eos - bos
         NT = tl.cdiv(T, BT)
     else:
@@ -84,34 +89,37 @@ def chunk_fwd_kernel_o(
     for i_k in range(tl.cdiv(K, BK)):
         p_q_offsets_0 = (i_t * BT) + tl.arange(0, BT)
         p_q_offsets_1 = (i_k * BK) + tl.arange(0, BK)
-        p_q = (q) + p_q_offsets_0[:, None].to(
-            tl.int64) * (Hg * K) + p_q_offsets_1[None, :].to(tl.int64) * (1)
+        p_q = (
+            (q)
+            + p_q_offsets_0[:, None].to(tl.int64) * (Hg * K)
+            + p_q_offsets_1[None, :].to(tl.int64) * (1)
+        )
         p_q_mask_0 = (p_q_offsets_0 >= 0) & (p_q_offsets_0 < (T))
         p_q_mask_1 = (p_q_offsets_1 >= 0) & (p_q_offsets_1 < (K))
         p_k_offsets_0 = (i_k * BK) + tl.arange(0, BK)
         p_k_offsets_1 = (i_t * BT) + tl.arange(0, BT)
-        p_k = (k) + p_k_offsets_0[:, None].to(
-            tl.int64) * (1) + p_k_offsets_1[None, :].to(tl.int64) * (Hg * K)
+        p_k = (
+            (k)
+            + p_k_offsets_0[:, None].to(tl.int64) * (1)
+            + p_k_offsets_1[None, :].to(tl.int64) * (Hg * K)
+        )
         p_k_mask_0 = (p_k_offsets_0 >= 0) & (p_k_offsets_0 < (K))
         p_k_mask_1 = (p_k_offsets_1 >= 0) & (p_k_offsets_1 < (T))
         p_h_offsets_0 = (i_k * BK) + tl.arange(0, BK)
         p_h_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-        p_h = (h) + p_h_offsets_0[:, None].to(
-            tl.int64) * (V) + p_h_offsets_1[None, :].to(tl.int64) * (1)
+        p_h = (
+            (h)
+            + p_h_offsets_0[:, None].to(tl.int64) * (V)
+            + p_h_offsets_1[None, :].to(tl.int64) * (1)
+        )
         p_h_mask_0 = (p_h_offsets_0 >= 0) & (p_h_offsets_0 < (K))
         p_h_mask_1 = (p_h_offsets_1 >= 0) & (p_h_offsets_1 < (V))
         # [BT, BK]
-        b_q = tl.load(p_q,
-                      mask=p_q_mask_0[:, None] & p_q_mask_1[None, :],
-                      other=0)
+        b_q = tl.load(p_q, mask=p_q_mask_0[:, None] & p_q_mask_1[None, :], other=0)
         # [BK, BT]
-        b_k = tl.load(p_k,
-                      mask=p_k_mask_0[:, None] & p_k_mask_1[None, :],
-                      other=0)
+        b_k = tl.load(p_k, mask=p_k_mask_0[:, None] & p_k_mask_1[None, :], other=0)
         # [BK, BV]
-        b_h = tl.load(p_h,
-                      mask=p_h_mask_0[:, None] & p_h_mask_1[None, :],
-                      other=0)
+        b_h = tl.load(p_h, mask=p_h_mask_0[:, None] & p_h_mask_1[None, :], other=0)
 
         # [BT, BK] @ [BK, BV] -> [BT, BV]
         b_o += tl.dot(b_q, b_h)
@@ -133,14 +141,20 @@ def chunk_fwd_kernel_o(
 
     p_v_offsets_0 = (i_t * BT) + tl.arange(0, BT)
     p_v_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-    p_v = (v) + p_v_offsets_0[:, None].to(
-        tl.int64) * (H * V) + p_v_offsets_1[None, :].to(tl.int64) * (1)
+    p_v = (
+        (v)
+        + p_v_offsets_0[:, None].to(tl.int64) * (H * V)
+        + p_v_offsets_1[None, :].to(tl.int64) * (1)
+    )
     p_v_mask_0 = (p_v_offsets_0 >= 0) & (p_v_offsets_0 < (T))
     p_v_mask_1 = (p_v_offsets_1 >= 0) & (p_v_offsets_1 < (V))
     p_o_offsets_0 = (i_t * BT) + tl.arange(0, BT)
     p_o_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-    p_o = (o) + p_o_offsets_0[:, None].to(
-        tl.int64) * (H * V) + p_o_offsets_1[None, :].to(tl.int64) * (1)
+    p_o = (
+        (o)
+        + p_o_offsets_0[:, None].to(tl.int64) * (H * V)
+        + p_o_offsets_1[None, :].to(tl.int64) * (1)
+    )
     p_o_mask_0 = (p_o_offsets_0 >= 0) & (p_o_offsets_0 < (T))
     p_o_mask_1 = (p_o_offsets_1 >= 0) & (p_o_offsets_1 < (V))
     b_v = tl.load(p_v, mask=p_v_mask_0[:, None] & p_v_mask_1[None, :], other=0)
@@ -148,9 +162,7 @@ def chunk_fwd_kernel_o(
     # to fix mma -> mma layout conversion
     # already solved by triton v3.2 or higher
     b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
-    tl.store(p_o,
-             b_o.to(p_o.dtype.element_ty),
-             mask=p_o_mask_0[:, None] & p_o_mask_1[None, :])
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=p_o_mask_0[:, None] & p_o_mask_1[None, :])
 
 
 def chunk_fwd_o(
@@ -167,11 +179,10 @@ def chunk_fwd_o(
     B, T, Hg, K, V = *q.shape, v.shape[-1]
     H = v.shape[-2]
     BT = min(chunk_size, max(16, triton.next_power_of_2(T)))
-    chunk_indices = (prepare_chunk_indices(cu_seqlens, BT)
-                     if cu_seqlens is not None else None)
+    chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     if scale is None:
-        scale = k.shape[-1]**-0.5
+        scale = k.shape[-1] ** -0.5
 
     o = output if output is not None else torch.empty_like(v)
 

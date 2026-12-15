@@ -68,13 +68,19 @@ class DrafterDims:
         return len(self.target_layer_ids) * self.hidden
 
     @classmethod
-    def from_config(cls, cfg: Any, tp_size: int = 1, block_size: Optional[int] = None) -> "DrafterDims":
+    def from_config(
+        cls, cfg: Any, tp_size: int = 1, block_size: Optional[int] = None
+    ) -> "DrafterDims":
         """``cfg``: the parsed ``config.json`` (dict) or an object with the same attributes."""
         dflash = _get(cfg, "dflash_config") or {}
         heads = int(_get(cfg, "num_attention_heads"))
         kv_heads = int(_get(cfg, "num_key_value_heads"))
         inter = int(_get(cfg, "intermediate_size"))
-        for what, n in (("num_attention_heads", heads), ("num_key_value_heads", kv_heads), ("intermediate_size", inter)):
+        for what, n in (
+            ("num_attention_heads", heads),
+            ("num_key_value_heads", kv_heads),
+            ("intermediate_size", inter),
+        ):
             if n % tp_size:
                 raise ValueError(f"{what}={n} does not split over tp_size={tp_size}")
         layers = int(_get(cfg, "num_hidden_layers"))

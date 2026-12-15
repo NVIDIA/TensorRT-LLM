@@ -66,28 +66,25 @@ def l2norm_fwd_kernel(
     i_t = tl.program_id(0)
     p_x_offsets_0 = (i_t * BT) + tl.arange(0, BT)
     p_x_offsets_1 = (0) + tl.arange(0, BD)
-    p_x = (x) + p_x_offsets_0[:, None].to(
-        tl.int64) * (D) + p_x_offsets_1[None, :].to(tl.int64) * (1)
+    p_x = (
+        (x) + p_x_offsets_0[:, None].to(tl.int64) * (D) + p_x_offsets_1[None, :].to(tl.int64) * (1)
+    )
     p_x_mask_0 = (p_x_offsets_0 >= 0) & (p_x_offsets_0 < (T))
     p_x_mask_1 = (p_x_offsets_1 >= 0) & (p_x_offsets_1 < (D))
-    b_x = tl.load(p_x, mask=p_x_mask_0[:, None] & p_x_mask_1[None, :],
-                  other=0).to(tl.float32)
+    b_x = tl.load(p_x, mask=p_x_mask_0[:, None] & p_x_mask_1[None, :], other=0).to(tl.float32)
     b_var = tl.sum(b_x * b_x, axis=1)
     b_y = b_x / tl.sqrt(b_var + eps)[:, None]
     p_y_offsets_0 = (i_t * BT) + tl.arange(0, BT)
     p_y_offsets_1 = (0) + tl.arange(0, BD)
-    p_y = (y) + p_y_offsets_0[:, None].to(
-        tl.int64) * (D) + p_y_offsets_1[None, :].to(tl.int64) * (1)
+    p_y = (
+        (y) + p_y_offsets_0[:, None].to(tl.int64) * (D) + p_y_offsets_1[None, :].to(tl.int64) * (1)
+    )
     p_y_mask_0 = (p_y_offsets_0 >= 0) & (p_y_offsets_0 < (T))
     p_y_mask_1 = (p_y_offsets_1 >= 0) & (p_y_offsets_1 < (D))
-    tl.store(p_y,
-             b_y.to(p_y.dtype.element_ty),
-             mask=p_y_mask_0[:, None] & p_y_mask_1[None, :])
+    tl.store(p_y, b_y.to(p_y.dtype.element_ty), mask=p_y_mask_0[:, None] & p_y_mask_1[None, :])
 
 
-def l2norm_fwd(x: torch.Tensor,
-               eps: float = 1e-6,
-               output_dtype: Optional[torch.dtype] = None):
+def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.dtype] = None):
     x_shape_og = x.shape
     x = x.view(-1, x.shape[-1])
     # allocate output
@@ -107,7 +104,7 @@ def l2norm_fwd(x: torch.Tensor,
     if D <= 512:
 
         def grid(meta):
-            return (triton.cdiv(T, meta["BT"]), )
+            return (triton.cdiv(T, meta["BT"]),)
 
         l2norm_fwd_kernel[grid](
             x,
@@ -121,7 +118,7 @@ def l2norm_fwd(x: torch.Tensor,
             num_stages=3,
         )
     else:
-        l2norm_fwd_kernel1[(T, )](
+        l2norm_fwd_kernel1[(T,)](
             x,
             y,
             eps=eps,
@@ -135,16 +132,15 @@ def l2norm_fwd(x: torch.Tensor,
 
 
 class L2NormFunction(torch.autograd.Function):
-
     @staticmethod
     @input_guard
     def forward(ctx, x, eps=1e-6, output_dtype=None):
         return l2norm_fwd(x, eps, output_dtype)
 
 
-def l2norm(x: torch.Tensor,
-           eps: float = 1e-6,
-           output_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+def l2norm(
+    x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.dtype] = None
+) -> torch.Tensor:
     return L2NormFunction.apply(x, eps, output_dtype)
 
 
@@ -152,10 +148,7 @@ l2_norm = l2norm
 
 
 class L2Norm(nn.Module):
-
-    def __init__(self,
-                 eps: float = 1e-6,
-                 output_dtype: Optional[torch.dtype] = None):
+    def __init__(self, eps: float = 1e-6, output_dtype: Optional[torch.dtype] = None):
         super().__init__()
         self.eps = eps
         self.output_dtype = output_dtype

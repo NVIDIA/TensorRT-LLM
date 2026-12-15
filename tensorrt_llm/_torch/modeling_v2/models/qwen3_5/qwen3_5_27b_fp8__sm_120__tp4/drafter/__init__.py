@@ -19,24 +19,36 @@ Integration (target side). The target keeps its forward and adds three things.
    ``hidden_states, residual`` and the metadata adds them)::
 
        if spec_metadata is not None and spec_metadata.is_layer_capture(i):
-           spec_metadata.maybe_capture_hidden_states(i, residual_out)       # residual=None: already summed
+           spec_metadata.maybe_capture_hidden_states(
+               i, residual_out
+           )  # residual=None: already summed
 
 2. Drafter and worker, built by the shell (``SpecDecOneEngineForCausalLM`` builds neither for DFlash here, as the
    Kimi K3.1 shell does)::
 
-       dims = DrafterDims.from_config(draft_hf_config, tp_size)       # block_size: the trained 16
-       drafter = Qwen3DFlashDrafter(dims, rank=mapping.tp_rank, allreduce=self._sum_allreduce,
-                                    embed_tokens=MtpEmbedTokens(lambda: self.w["embed_tokens.weight"]))
-       drafter.load_weights(draft_weights)                    # the draft checkpoint's dict (or load_checkpoint)
-       drafter.load_weights_from_target_model(shell)           # lm_head, logits_processor
-       worker = Qwen3DFlashWorker(spec_config, mapping.mapping_for_full_rows(), use_separate_draft_kv_cache=False)
-       worker.set_draft_model(drafter); worker.set_target_model(shell)
-       shell.draft_model, shell.spec_worker = drafter, worker; shell.epilogue.extend([drafter, worker])
+       dims = DrafterDims.from_config(draft_hf_config, tp_size)  # block_size: the trained 16
+       drafter = Qwen3DFlashDrafter(
+           dims,
+           rank=mapping.tp_rank,
+           allreduce=self._sum_allreduce,
+           embed_tokens=MtpEmbedTokens(lambda: self.w["embed_tokens.weight"]),
+       )
+       drafter.load_weights(draft_weights)  # the draft checkpoint's dict (or load_checkpoint)
+       drafter.load_weights_from_target_model(shell)  # lm_head, logits_processor
+       worker = Qwen3DFlashWorker(
+           spec_config, mapping.mapping_for_full_rows(), use_separate_draft_kv_cache=False
+       )
+       worker.set_draft_model(drafter)
+       worker.set_target_model(shell)
+       shell.draft_model, shell.spec_worker = drafter, worker
+       shell.epilogue.extend([drafter, worker])
 
    ``_sum_allreduce`` is the target's TP sum: ``lambda x: tp_allreduce(x, None, None, None, None, op=NONE, **group)``.
    ``use_separate_draft_kv_cache`` is false: the worker keeps the drafter's context in its own arena.
 
-3. Claim and routing. ``check_speculative`` admits ``is_dflash()`` (``max_draft_len`` 1..7, ``attention_backend`` VANILLA) beside MTP-Eagle; the draft checkpoint's tensors are read by the engine's draft loader and reach
+3. Claim and routing. ``check_speculative`` admits ``is_dflash()`` (``max_draft_len`` 1..7,
+   ``attention_backend`` VANILLA) beside MTP-Eagle; the draft checkpoint's tensors are read by the
+   engine's draft loader and reach
    ``drafter.load_weights``.
 
 The target's ``_LMHead`` is not the engine's ``LMHead``, so the worker takes the gathered-logits path

@@ -97,7 +97,9 @@ class CausalConv1dUpdate(OpWrapper):
         width = weight.shape[1]
         out = x.clone()
         new_state = conv_state.clone()
-        slots = list(range(x.shape[0])) if conv_state_indices is None else conv_state_indices.tolist()
+        slots = (
+            list(range(x.shape[0])) if conv_state_indices is None else conv_state_indices.tolist()
+        )
         for row, slot in enumerate(slots):
             if conv_state_indices is not None and slot == pad_slot_id:
                 continue
@@ -127,7 +129,9 @@ class CausalConv1dUpdate(OpWrapper):
             return
         live = [s for s in conv_state_indices.tolist() if s != pad_slot_id]
         assert len(set(live)) == len(live), "two rows naming one slot race on its window"
-        assert all(0 <= s < conv_state.shape[0] for s in live), "a slot outside [0, S) is an illegal access"
+        assert all(0 <= s < conv_state.shape[0] for s in live), (
+            "a slot outside [0, S) is an illegal access"
+        )
 
 
 causal_conv1d_update = CausalConv1dUpdate()

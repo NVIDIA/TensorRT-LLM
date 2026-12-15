@@ -270,7 +270,9 @@ def test_speculative_options_without_speculation_are_an_error(option, tmp_path):
         modeling_v2_resolve(config, _args("auto"))
 
 
-@pytest.mark.parametrize("text, why", [("[0, 1, 248320]", "must lie in"), ("[3, 3]", "unique"), ("{}", "non-empty")])
+@pytest.mark.parametrize(
+    "text, why", [("[0, 1, 248320]", "must lie in"), ("[3, 3]", "unique"), ("{}", "non-empty")]
+)
 def test_draft_vocab_file_contents_are_checked_at_routing(tmp_path, text, why):
     ids = tmp_path / "ids.json"
     ids.write_text(text)

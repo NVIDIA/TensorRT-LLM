@@ -233,9 +233,7 @@ class TestModelingV2Qwen3527BFp8Sm120Tp4(LlmapiAccuracyTestHarness):
                 env_overrides=rank_env,
             ) as llm,
         ):
-            GSM8K(self.MODEL_NAME).evaluate(
-                llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS
-            )
+            GSM8K(self.MODEL_NAME).evaluate(llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
             acceptance_length = compute_acceptance_length(llm)
         print(f"[AL] mtp3 acceptance_length = {acceptance_length:.3f}")
         assert_acceptance_length(self.MTP3_ACCEPTANCE_KEY, acceptance_length)
@@ -265,9 +263,7 @@ class TestModelingV2Qwen3527BFp8Sm120Tp4(LlmapiAccuracyTestHarness):
                 env_overrides=rank_env,
             ) as llm,
         ):
-            GSM8K(self.MODEL_NAME).evaluate(
-                llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS
-            )
+            GSM8K(self.MODEL_NAME).evaluate(llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
             acceptance_length = compute_acceptance_length(llm)
         print(f"[AL] dflash7 acceptance_length = {acceptance_length:.3f}")
         assert_acceptance_length(self.DFLASH7_ACCEPTANCE_KEY, acceptance_length)

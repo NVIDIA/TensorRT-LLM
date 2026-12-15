@@ -13,6 +13,7 @@ up to that many rows the mailbox kernel runs, more rows run the mailbox's ``fall
 caller's NCCL sum). A bounded poll that times out sets a device-side error flag (see
 :meth:`HostMailbox.has_error`) instead of silently returning stale data.
 """
+
 import ctypes
 import mmap
 import os
@@ -23,14 +24,16 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-_CUDA_SRC = r'''
+_CUDA_SRC = r"""
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
 
 __device__ __forceinline__ uint2 ld_vol(const uint2* p) {
-  uint2 v; asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory"); return v; }
+  uint2 v;
+  asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
+  return v; }
 __device__ __forceinline__ void st_vol(uint2* p, uint32_t a, uint32_t b) {
   asm volatile("st.volatile.global.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(a), "r"(b) : "memory"); }
 __device__ __forceinline__ float2 unpack(uint32_t w) {
@@ -84,10 +87,12 @@ void host_ar(torch::Tensor x, torch::Tensor out, int64_t mail, int64_t rank, int
       nwords, slot_stride, rank_stride, (uint32_t*)ctr.data_ptr(), (uint32_t*)done.data_ptr(),
       (uint32_t*)err.data_ptr(), (long)max_spin);
 }
-'''
-_CPP_SRC = ('void host_ar(torch::Tensor x, torch::Tensor out, int64_t mail, int64_t rank, int64_t world, '
-            'int64_t slot_stride, int64_t rank_stride, torch::Tensor ctr, torch::Tensor done, '
-            'torch::Tensor err, int64_t blocks, int64_t max_spin);')
+"""
+_CPP_SRC = (
+    "void host_ar(torch::Tensor x, torch::Tensor out, int64_t mail, int64_t rank, int64_t world, "
+    "int64_t slot_stride, int64_t rank_stride, torch::Tensor ctr, torch::Tensor done, "
+    "torch::Tensor err, int64_t blocks, int64_t max_spin);"
+)
 
 _MAX_SPIN = 100_000_000
 
@@ -103,7 +108,8 @@ def is_supported(mapping, enable_attention_dp: bool = False) -> Optional[str]:
     if enable_attention_dp or getattr(mapping, "enable_attention_dp", False):
         return "not supported with attention data parallelism"
     if getattr(mapping, "node_rank", 0) != 0 or mapping.world_size > getattr(
-            mapping, "gpus_per_node", mapping.world_size):
+        mapping, "gpus_per_node", mapping.world_size
+    ):
         return "requires a single node"
     return None
 
@@ -116,15 +122,17 @@ class HostMailbox:
         raise TypeError("use HostMailbox.create(...)")
 
     @classmethod
-    def create(cls,
-               mapping,
-               hidden_size: int,
-               max_tokens: int,
-               num_blocks: int,
-               broadcast: Callable[[object], object],
-               barrier: Callable[[], None],
-               fallback: Callable[[torch.Tensor], torch.Tensor],
-               enable_attention_dp: bool = False) -> "HostMailbox":
+    def create(
+        cls,
+        mapping,
+        hidden_size: int,
+        max_tokens: int,
+        num_blocks: int,
+        broadcast: Callable[[object], object],
+        barrier: Callable[[], None],
+        fallback: Callable[[torch.Tensor], torch.Tensor],
+        enable_attention_dp: bool = False,
+    ) -> "HostMailbox":
         """Build the mailbox; every TP rank must call this collectively after weights are loaded.
 
         ``broadcast(obj)`` returns rank 0's ``obj`` on every rank; ``barrier()`` syncs the
@@ -137,13 +145,15 @@ class HostMailbox:
         if hidden_size % 2 or max_tokens < 1 or num_blocks < 1:
             raise ValueError("invalid host all-reduce sizes")
         self = object.__new__(cls)
-        self._init(mapping, hidden_size, max_tokens, num_blocks,
-                   broadcast(uuid.uuid4().hex), barrier)
+        self._init(
+            mapping, hidden_size, max_tokens, num_blocks, broadcast(uuid.uuid4().hex), barrier
+        )
         self.fallback = fallback
         return self
 
     def _init(self, mapping, hidden_size, max_tokens, num_blocks, key, barrier):
         from torch.utils.cpp_extension import load_inline
+
         self.rank = mapping.tp_rank
         self.world = mapping.tp_size
         self.hidden = hidden_size
@@ -152,10 +162,15 @@ class HostMailbox:
         self._registered = False
         self._mm = None
         self._buf = None
-        self.mod = load_inline(f"v2_hostmail_ar_{self.rank}", cpp_sources=_CPP_SRC,
-                               cuda_sources=_CUDA_SRC, functions=["host_ar"],
-                               extra_cuda_cflags=["-O3", "-arch=sm_120"],
-                               build_directory=self._build_dir(), verbose=False)
+        self.mod = load_inline(
+            f"v2_hostmail_ar_{self.rank}",
+            cpp_sources=_CPP_SRC,
+            cuda_sources=_CUDA_SRC,
+            functions=["host_ar"],
+            extra_cuda_cflags=["-O3", "-arch=sm_120"],
+            build_directory=self._build_dir(),
+            verbose=False,
+        )
         self.slot_stride = max_tokens * hidden_size // 2 * 8
         self.rank_stride = 3 * self.slot_stride
         total = self.rank_stride * self.world
@@ -247,12 +262,25 @@ class HostMailboxAllReduce(OpWrapper):
         if x.shape[0] > mailbox.max_tokens or not x.is_contiguous():
             return mailbox.fallback(x)
         out = torch.empty_like(x)
-        mailbox.mod.host_ar(x, out, mailbox.addr, mailbox.rank, mailbox.world, mailbox.slot_stride,
-                            mailbox.rank_stride, mailbox.ctr, mailbox.done, mailbox.err,
-                            mailbox.blocks, _MAX_SPIN)
+        mailbox.mod.host_ar(
+            x,
+            out,
+            mailbox.addr,
+            mailbox.rank,
+            mailbox.world,
+            mailbox.slot_stride,
+            mailbox.rank_stride,
+            mailbox.ctr,
+            mailbox.done,
+            mailbox.err,
+            mailbox.blocks,
+            _MAX_SPIN,
+        )
         return out
 
-    def reference(self, x: Sequence[torch.Tensor], mailbox: Optional[HostMailbox] = None) -> torch.Tensor:
+    def reference(
+        self, x: Sequence[torch.Tensor], mailbox: Optional[HostMailbox] = None
+    ) -> torch.Tensor:
         """A collective: ``x`` is the group's inputs in rank order (this is not ``__call__``'s ``x``).
         Returns the fp32 rank-order sum rounded once to BF16. ``mailbox`` is ignored."""
         acc = x[0].float()

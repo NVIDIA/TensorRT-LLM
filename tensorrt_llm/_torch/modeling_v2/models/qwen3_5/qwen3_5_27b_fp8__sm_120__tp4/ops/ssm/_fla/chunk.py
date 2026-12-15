@@ -9,11 +9,9 @@ from typing import Optional
 import torch
 from einops import rearrange
 
-from .chunk_delta_h import \
-    chunk_gated_delta_rule_fwd_h
+from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from .chunk_o import chunk_fwd_o
-from .chunk_scaled_dot_kkt import \
-    chunk_scaled_dot_kkt_fwd
+from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from .cumsum import chunk_local_cumsum
 from .l2norm import l2norm_fwd
 from .solve_tril import solve_tril
@@ -37,11 +35,9 @@ def chunk_gated_delta_rule_fwd(
 ):
     g = chunk_local_cumsum(g, chunk_size=64, cu_seqlens=cu_seqlens)
     # obtain WY representation. u is actually the new v.
-    A = chunk_scaled_dot_kkt_fwd(k=k,
-                                 beta=beta,
-                                 g_cumsum=g,
-                                 cu_seqlens=cu_seqlens,
-                                 output_dtype=torch.float32)
+    A = chunk_scaled_dot_kkt_fwd(
+        k=k, beta=beta, g_cumsum=g, cu_seqlens=cu_seqlens, output_dtype=torch.float32
+    )
     A = solve_tril(A=A, cu_seqlens=cu_seqlens, output_dtype=k.dtype)
     w, u = recompute_w_u_fwd(
         k=k,
@@ -76,7 +72,6 @@ def chunk_gated_delta_rule_fwd(
 
 
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
-
     @staticmethod
     @input_guard(exclude_args=["initial_state", "output"])
     @autocast_custom_fwd
@@ -119,23 +114,22 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
 
 @torch.compiler.disable
 def chunk_gated_delta_rule(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        scale: float = None,
-        initial_state: torch.Tensor = None,
-        initial_state_indices: Optional[torch.Tensor] = None,
-        inplace_indexed_state_update: bool = False,
-        output_final_state: bool = False,
-        cu_seqlens: Optional[torch.LongTensor] = None,
-        head_first: bool = False,
-        use_qk_l2norm_in_kernel: bool = False,
-        output: Optional[torch.Tensor] = None,
-        use_cp="auto",  # accepted for call-site parity with the FlashInfer adapter; the Triton path has no CP variant
-        g_is_linear:
-    bool = False,  # call-site parity: the Triton kernels want log space, so convert back
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float = None,
+    initial_state: torch.Tensor = None,
+    initial_state_indices: Optional[torch.Tensor] = None,
+    inplace_indexed_state_update: bool = False,
+    output_final_state: bool = False,
+    cu_seqlens: Optional[torch.LongTensor] = None,
+    head_first: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    output: Optional[torch.Tensor] = None,
+    use_cp="auto",  # accepted for call-site parity with the FlashInfer adapter; the Triton path has no CP variant
+    g_is_linear: bool = False,  # call-site parity: the Triton kernels want log space, so convert back
 ):
     r"""
     Args:
@@ -211,22 +205,23 @@ def chunk_gated_delta_rule(
     if g_is_linear:
         g = torch.log(g)
     assert q.dtype == k.dtype == v.dtype
-    assert (
-        q.dtype != torch.float32
-    ), "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
-    assert (
-        len(beta.shape) == 3
-    ), "beta must be of shape [B, T, H] if head_first=False, or [B, H, T] otherwise."
+    assert q.dtype != torch.float32, (
+        "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
+    )
+    assert len(beta.shape) == 3, (
+        "beta must be of shape [B, T, H] if head_first=False, or [B, H, T] otherwise."
+    )
 
     if head_first:
         raise DeprecationWarning(
             "head_first is deprecated and will be removed in a future version. "
-            "Please use head_first=False for now instead.")
-        q, k, v, beta, g = map(lambda x: rearrange(x, "b h t ... -> b t h ..."),
-                               (q, k, v, beta, g))
+            "Please use head_first=False for now instead."
+        )
+        q, k, v, beta, g = map(lambda x: rearrange(x, "b h t ... -> b t h ..."), (q, k, v, beta, g))
     # if not head_first and q.shape[1] < q.shape[2]:
     #     warnings.warn(
-    #         f"Input tensor shape suggests potential format mismatch: seq_len ({q.shape[1]}) < num_heads ({q.shape[2]}). "
+    #         f"Input tensor shape suggests potential format mismatch: "
+    #         f"seq_len ({q.shape[1]}) < num_heads ({q.shape[2]}). "
     #         "This may indicate the inputs were passed in head-first format [B, H, T, ...] "
     #         "when head_first=False was specified. "
     #         "Please verify your input tensor format matches the expected shape [B, T, H, ...]."
@@ -235,7 +230,8 @@ def chunk_gated_delta_rule(
         if q.shape[0] != 1:
             raise ValueError(
                 f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
-                f"Please flatten variable-length inputs before processing.")
+                f"Please flatten variable-length inputs before processing."
+            )
         num_sequences = len(cu_seqlens) - 1
         if initial_state_indices is not None:
             if initial_state_indices.shape[0] != num_sequences:
@@ -243,13 +239,13 @@ def chunk_gated_delta_rule(
                     f"The number of initial-state indices is expected to be equal to the number of input "
                     f"sequences, i.e., {num_sequences} rather than {initial_state_indices.shape[0]}."
                 )
-        elif initial_state is not None and initial_state.shape[
-                0] != num_sequences:
+        elif initial_state is not None and initial_state.shape[0] != num_sequences:
             raise ValueError(
                 f"The number of initial states is expected to be equal to the number of input sequences, "
-                f"i.e., {num_sequences} rather than {initial_state.shape[0]}.")
+                f"i.e., {num_sequences} rather than {initial_state.shape[0]}."
+            )
     if scale is None:
-        scale = k.shape[-1]**-0.5
+        scale = k.shape[-1] ** -0.5
     o, final_state = ChunkGatedDeltaRuleFunction.apply(
         q,
         k,

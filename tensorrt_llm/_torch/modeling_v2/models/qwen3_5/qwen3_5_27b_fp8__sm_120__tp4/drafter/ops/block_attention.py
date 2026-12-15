@@ -35,11 +35,26 @@ class BlockAttention(OpWrapper):
     ARCHS = frozenset({Arch.SM_120})
 
     CELLS: tuple[Cell, ...] = (
-        Cell(why="sliding layer, causal window 2048, long context", spec=dict(batch=2, block=8, ctx=6000, causal=True, window=(2047, 2047), **_HEADS)),
-        Cell(why="sliding layer, context shorter than the window", spec=dict(batch=2, block=8, ctx=300, causal=True, window=(2047, 2047), **_HEADS)),
-        Cell(why="full layer, non-causal, folded query heads", spec=dict(batch=3, block=8, ctx=5000, causal=False, window=(-1, -1), **_HEADS)),
-        Cell(why="full layer, empty context (first block)", spec=dict(batch=1, block=8, ctx=0, causal=False, window=(-1, -1), **_HEADS)),
-        Cell(why="decode batch 8, 16-wide block, full", spec=dict(batch=8, block=16, ctx=2500, causal=False, window=(-1, -1), **_HEADS)),
+        Cell(
+            why="sliding layer, causal window 2048, long context",
+            spec=dict(batch=2, block=8, ctx=6000, causal=True, window=(2047, 2047), **_HEADS),
+        ),
+        Cell(
+            why="sliding layer, context shorter than the window",
+            spec=dict(batch=2, block=8, ctx=300, causal=True, window=(2047, 2047), **_HEADS),
+        ),
+        Cell(
+            why="full layer, non-causal, folded query heads",
+            spec=dict(batch=3, block=8, ctx=5000, causal=False, window=(-1, -1), **_HEADS),
+        ),
+        Cell(
+            why="full layer, empty context (first block)",
+            spec=dict(batch=1, block=8, ctx=0, causal=False, window=(-1, -1), **_HEADS),
+        ),
+        Cell(
+            why="decode batch 8, 16-wide block, full",
+            spec=dict(batch=8, block=16, ctx=2500, causal=False, window=(-1, -1), **_HEADS),
+        ),
     )
 
     note = """
@@ -64,7 +79,11 @@ class BlockAttention(OpWrapper):
         group = hq // hkv
         fold = group > 1 and not causal and tuple(window) == (-1, -1)
         if fold:
-            q_in = q.reshape(B, block, hkv, group, d).permute(0, 3, 1, 2, 4).reshape(B, group * block, hkv, d)
+            q_in = (
+                q.reshape(B, block, hkv, group, d)
+                .permute(0, 3, 1, 2, 4)
+                .reshape(B, group * block, hkv, d)
+            )
         else:
             q_in = q
         out = flash_attn_with_kvcache(

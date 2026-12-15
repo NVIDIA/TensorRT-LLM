@@ -17,9 +17,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter import config as C
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter import weights as W
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter.model import Qwen3DFlashDrafter
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter import (
+    config as C,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter.model import (
+    Qwen3DFlashDrafter,
+)
 from tensorrt_llm._utils import get_sm_version
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -43,11 +46,15 @@ def _rope(x, pos, theta=1e7):
     return torch.cat([x1 * ang.cos() - x2 * ang.sin(), x2 * ang.cos() + x1 * ang.sin()], dim=-1)
 
 
-def _ref_ctx_kv(full, proj, pos, l):
-    """Reference context K/V of layer l for projected hidden rows ``proj`` at positions ``pos``."""
-    c, p = HF_CONFIG, f"layers.{l}.self_attn."
-    k = (proj.float() @ full[p + "k_proj.weight"].float().T).view(-1, c["num_key_value_heads"], c["head_dim"])
-    v = (proj.float() @ full[p + "v_proj.weight"].float().T).view(-1, c["num_key_value_heads"], c["head_dim"])
+def _ref_ctx_kv(full, proj, pos, li):
+    """Reference context K/V of layer li for projected hidden rows ``proj`` at positions ``pos``."""
+    c, p = HF_CONFIG, f"layers.{li}.self_attn."
+    k = (proj.float() @ full[p + "k_proj.weight"].float().T).view(
+        -1, c["num_key_value_heads"], c["head_dim"]
+    )
+    v = (proj.float() @ full[p + "v_proj.weight"].float().T).view(
+        -1, c["num_key_value_heads"], c["head_dim"]
+    )
     return _rope(_rms(k, full[p + "k_norm.weight"].float()), pos), v
 
 
@@ -58,25 +65,39 @@ def _ref_forward(full, dims, noise, qpos, ctx_proj):
     n, blk = ctx_proj.shape[0], noise.shape[0]
     x = noise.float()
     g = lambda k: full[k].float()  # noqa: E731
-    for l in range(dims.layers):
-        p = f"layers.{l}."
+    for li in range(dims.layers):
+        p = f"layers.{li}."
         h = _rms(x, g(p + "input_layernorm.weight"))
-        q = _rope(_rms((h @ g(p + "self_attn.q_proj.weight").T).view(blk, hq, d), g(p + "self_attn.q_norm.weight")), qpos)
-        kb = _rope(_rms((h @ g(p + "self_attn.k_proj.weight").T).view(blk, hkv, d), g(p + "self_attn.k_norm.weight")), qpos)
+        q = _rope(
+            _rms(
+                (h @ g(p + "self_attn.q_proj.weight").T).view(blk, hq, d),
+                g(p + "self_attn.q_norm.weight"),
+            ),
+            qpos,
+        )
+        kb = _rope(
+            _rms(
+                (h @ g(p + "self_attn.k_proj.weight").T).view(blk, hkv, d),
+                g(p + "self_attn.k_norm.weight"),
+            ),
+            qpos,
+        )
         vb = (h @ g(p + "self_attn.v_proj.weight").T).view(blk, hkv, d)
-        kc, vc = _ref_ctx_kv(full, ctx_proj, torch.arange(n, device=noise.device), l)
+        kc, vc = _ref_ctx_kv(full, ctx_proj, torch.arange(n, device=noise.device), li)
         k = torch.cat([kc, kb]).repeat_interleave(hq // hkv, dim=1)
         v = torch.cat([vc, vb]).repeat_interleave(hq // hkv, dim=1)
         scores = torch.einsum("qhd,khd->hqk", q, k) * d**-0.5
         kpos = torch.arange(n + blk, device=noise.device).view(1, -1)
         qi = (n + torch.arange(blk, device=noise.device)).view(-1, 1)
-        left, _ = dims.layer_windows[l]
+        left, _ = dims.layer_windows[li]
         allowed = torch.ones(blk, n + blk, dtype=torch.bool, device=noise.device)
-        if dims.layer_causal[l]:
+        if dims.layer_causal[li]:
             allowed &= kpos <= qi
         if left >= 0:
             allowed &= kpos >= qi - left
-        a = torch.einsum("hqk,khd->qhd", torch.softmax(scores.masked_fill(~allowed, float("-inf")), -1), v)
+        a = torch.einsum(
+            "hqk,khd->qhd", torch.softmax(scores.masked_fill(~allowed, float("-inf")), -1), v
+        )
         x = x + a.reshape(blk, -1) @ g(p + "self_attn.o_proj.weight").T
         h = _rms(x, g(p + "post_attention_layernorm.weight"))
         gate, up = h @ g(p + "mlp.gate_proj.weight").T, h @ g(p + "mlp.up_proj.weight").T
@@ -114,7 +135,9 @@ def _fill_cache(m, caps, slots):
     kc = torch.zeros(len(CTX) + 1, L, S, hkv, hd, dtype=torch.bfloat16, device="cuda")
     vc = torch.zeros_like(kc)
     for cap, slot in zip(caps, slots):
-        k, v = m.precompute_context_kv(m.project_target_hidden(cap), torch.arange(cap.shape[0], device="cuda"))
+        k, v = m.precompute_context_kv(
+            m.project_target_hidden(cap), torch.arange(cap.shape[0], device="cuda")
+        )
         kc[slot, :, : cap.shape[0]] = k.transpose(0, 1)
         vc[slot, :, : cap.shape[0]] = v.transpose(0, 1)
     return kc, vc
@@ -123,7 +146,9 @@ def _fill_cache(m, caps, slots):
 def _block(m, noise, kc, vc, slots):
     n = torch.tensor(CTX, dtype=torch.int32, device="cuda")
     qpos = n.view(-1, 1) + torch.arange(BLOCK, device="cuda", dtype=torch.int32)
-    return m.dflash_forward(noise, qpos, n, kc, vc, torch.tensor(slots, dtype=torch.int32, device="cuda"))
+    return m.dflash_forward(
+        noise, qpos, n, kc, vc, torch.tensor(slots, dtype=torch.int32, device="cuda")
+    )
 
 
 def test_projection_and_context_kv_match_reference(full, inputs):
@@ -135,9 +160,9 @@ def test_projection_and_context_kv_match_reference(full, inputs):
     pos = torch.arange(caps[0].shape[0], device="cuda")
     k, v = m.precompute_context_kv(proj, pos)
     assert k.shape == (CTX[0], 3, 4, 64) and v.shape == k.shape
-    for l in range(3):
-        rk, rv = _ref_ctx_kv(full, proj, pos, l)
-        assert _rel(k[:, l], rk) < 1e-2 and _rel(v[:, l], rv) < 1e-2
+    for li in range(3):
+        rk, rv = _ref_ctx_kv(full, proj, pos, li)
+        assert _rel(k[:, li], rk) < 1e-2 and _rel(v[:, li], rv) < 1e-2
 
 
 def test_block_forward_matches_reference(full, inputs):
@@ -149,10 +174,19 @@ def test_block_forward_matches_reference(full, inputs):
     assert out.shape == (len(CTX) * BLOCK, HF_CONFIG["hidden_size"]) and out.dtype == torch.bfloat16
     dims = m.dims
     for b, cap in enumerate(caps):
-        ref = _ref_forward(full, dims, noise[b], torch.arange(CTX[b], CTX[b] + BLOCK, device="cuda"), m.project_target_hidden(cap))
+        ref = _ref_forward(
+            full,
+            dims,
+            noise[b],
+            torch.arange(CTX[b], CTX[b] + BLOCK, device="cuda"),
+            m.project_target_hidden(cap),
+        )
         assert _rel(out[b * BLOCK : (b + 1) * BLOCK], ref) < 3e-2, f"request {b}"
     # The block's own K/V were appended after the context, the context left alone.
-    assert kc[0, 0, CTX[1] : CTX[1] + BLOCK].abs().sum() > 0 and kc[0, 0, CTX[1] + BLOCK :].abs().sum() == 0
+    assert (
+        kc[0, 0, CTX[1] : CTX[1] + BLOCK].abs().sum() > 0
+        and kc[0, 0, CTX[1] + BLOCK :].abs().sum() == 0
+    )
 
 
 def test_forward_is_deterministic_and_slot_independent(full, inputs):
@@ -218,9 +252,10 @@ def _spec_config(**kw):
 
 
 def test_worker_binds_the_drafter(full):
+    from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter.worker import (
+        Qwen3DFlashWorker,
+    )
     from tensorrt_llm.mapping import Mapping
-
-    from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter.worker import Qwen3DFlashWorker
 
     mapping = Mapping(world_size=1, rank=0, tp_size=1)
     m = _drafter(full)
@@ -228,17 +263,26 @@ def test_worker_binds_the_drafter(full):
     worker.set_draft_model(m)
     assert worker._dflash_attention_backend == "VANILLA"
     # What the worker reads when it sizes its context arena and embeds the block.
-    assert (m._num_attn_layers, m._num_heads, m._num_kv_heads, m._head_dim, m._kv_factor) == (3, 8, 4, 64, 2)
+    assert (m._num_attn_layers, m._num_heads, m._num_kv_heads, m._head_dim, m._kv_factor) == (
+        3,
+        8,
+        4,
+        64,
+        2,
+    )
     assert m.draft_model_full.model.d2t is None and m.mask_token_id == 7 and m.block_size == 16
-    m.set_embed_tokens(lambda ids: torch.zeros(ids.shape[0], 256, device=ids.device, dtype=torch.bfloat16))
+    m.set_embed_tokens(
+        lambda ids: torch.zeros(ids.shape[0], 256, device=ids.device, dtype=torch.bfloat16)
+    )
     assert m.draft_model_full.model.embed_tokens is not None
     assert worker.block_width_for(worker.spec_config) == 8
 
 
 def test_worker_refuses_what_the_drafter_cannot_serve(full):
+    from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter.worker import (
+        Qwen3DFlashWorker,
+    )
     from tensorrt_llm.mapping import Mapping
-
-    from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.drafter.worker import Qwen3DFlashWorker
 
     mapping = Mapping(world_size=1, rank=0, tp_size=1)
     with pytest.raises(ValueError, match="VANILLA"):

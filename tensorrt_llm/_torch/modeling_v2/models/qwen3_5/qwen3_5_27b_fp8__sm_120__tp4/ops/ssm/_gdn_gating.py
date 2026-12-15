@@ -35,10 +35,14 @@ def gdn_gating(A_log: torch.Tensor, a: torch.Tensor, dt_bias: torch.Tensor) -> t
     """``a`` ``[rows, HV]`` (a row-strided view is fine) -> fp32 ``g`` ``[rows, HV]``."""
     rows, heads = a.shape
     g = torch.empty(rows, heads, dtype=torch.float32, device=a.device)
-    _gating_kernel[(rows, triton.cdiv(heads, 8))](g, A_log, a, dt_bias, a.stride(0), heads, 1.0, 20.0, 8, num_warps=1)
+    _gating_kernel[(rows, triton.cdiv(heads, 8))](
+        g, A_log, a, dt_bias, a.stride(0), heads, 1.0, 20.0, 8, num_warps=1
+    )
     return g
 
 
-def gdn_gating_reference(A_log: torch.Tensor, a: torch.Tensor, dt_bias: torch.Tensor) -> torch.Tensor:
+def gdn_gating_reference(
+    A_log: torch.Tensor, a: torch.Tensor, dt_bias: torch.Tensor
+) -> torch.Tensor:
     x = a.double() + dt_bias.double()
     return -A_log.double().exp() * torch.nn.functional.softplus(x)

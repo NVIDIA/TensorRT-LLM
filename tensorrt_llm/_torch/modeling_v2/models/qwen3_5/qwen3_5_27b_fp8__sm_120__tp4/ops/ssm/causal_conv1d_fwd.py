@@ -36,7 +36,10 @@ class CausalConv1dFwd(OpWrapper):
 
     CELLS: tuple[Cell, ...] = (
         Cell(why="one 100-token context, fresh state", spec=dict(seqlens=(100,), init=(False,))),
-        Cell(why="three contexts, one with prior state", spec=dict(seqlens=(70, 1, 33), init=(False, True, True))),
+        Cell(
+            why="three contexts, one with prior state",
+            spec=dict(seqlens=(70, 1, 33), init=(False, True, True)),
+        ),
         Cell(why="one 2048-token chunk", spec=dict(seqlens=(2048,), init=(False,))),
         Cell(why="sequence shorter than the window", spec=dict(seqlens=(2, 5), init=(True, False))),
     )
@@ -97,7 +100,11 @@ class CausalConv1dFwd(OpWrapper):
             if slot == pad_slot_id:
                 continue
             xs = x_t[:, b:e]
-            prior = conv_states[slot] if bool(has_initial_state[n]) else torch.zeros_like(conv_states[slot])
+            prior = (
+                conv_states[slot]
+                if bool(has_initial_state[n])
+                else torch.zeros_like(conv_states[slot])
+            )
             hist = torch.cat([prior, xs], dim=1)  # [dim, W-1 + L]
             acc = torch.zeros(dim, e - b, dtype=dt, device=x_t.device)
             for j in range(width):
@@ -110,9 +117,25 @@ class CausalConv1dFwd(OpWrapper):
             states[slot] = hist[:, -(width - 1) :]
         return out, states
 
-    def is_valid(self, x_t, weight, bias, conv_states, query_start_loc, cache_indices, has_initial_state, silu_activation, pad_slot_id, out_t) -> None:
-        assert x_t.stride(0) == 1 and out_t.stride(0) == 1, "pass the channel-last [dim, T] view of the [T, dim] activations"
-        assert x_t.data_ptr() != out_t.data_ptr(), "out must not overlap x (each chunk reads a halo written by the previous one)"
+    def is_valid(
+        self,
+        x_t,
+        weight,
+        bias,
+        conv_states,
+        query_start_loc,
+        cache_indices,
+        has_initial_state,
+        silu_activation,
+        pad_slot_id,
+        out_t,
+    ) -> None:
+        assert x_t.stride(0) == 1 and out_t.stride(0) == 1, (
+            "pass the channel-last [dim, T] view of the [T, dim] activations"
+        )
+        assert x_t.data_ptr() != out_t.data_ptr(), (
+            "out must not overlap x (each chunk reads a halo written by the previous one)"
+        )
         live = [s for s in cache_indices.tolist() if s != pad_slot_id]
         assert len(set(live)) == len(live), "two sequences naming one slot race on its state"
 

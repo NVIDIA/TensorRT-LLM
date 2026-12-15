@@ -39,20 +39,32 @@ Integration (target side)::
 
     # core (``Qwen3527BTp4ModelingV2``)
     @property
-    def mtp_layer_cls(self): return Qwen3527BMtpLayer       # read by MTPForCausalLM
-    aux_stream_dict = {}                                    # MTPForCausalLM passes it on
+    def mtp_layer_cls(self):
+        return Qwen3527BMtpLayer  # read by MTPForCausalLM
+
+
+    aux_stream_dict = {}  # MTPForCausalLM passes it on
     embed_tokens = MtpEmbedTokens(lambda: self.w["embed_tokens.weight"])
     # in post_load_weights, after load_weights and ``build_runtime``:
     services = MtpHostServices(
-        weights=self.w, eps=self.eps, tp_size=tp, tp_rank=rank,
-        heads_q=self.heads_q, heads_kv=self.heads_kv, head_dim=self.head_dim,
-        rotary_dim=self.rotary_dim, mrope_section=self.mrope_section, cos_sin=self._cos_sin,
-        fp8=self._fp8, allreduce=self._allreduce,
+        weights=self.w,
+        eps=self.eps,
+        tp_size=tp,
+        tp_rank=rank,
+        heads_q=self.heads_q,
+        heads_kv=self.heads_kv,
+        head_dim=self.head_dim,
+        rotary_dim=self.rotary_dim,
+        mrope_section=self.mrope_section,
+        cos_sin=self._cos_sin,
+        fp8=self._fp8,
+        allreduce=self._allreduce,
         attention_step=make_attention_step_builder(self._spec_params),
         pool_row=lambda md: md.kv_cache_manager.layer_offsets[self.num_layers],
     )
-    for layer in draft_model.mtp_layers: layer.attach(services)
-    install_reduced_draft_head(spec_worker, self.runtime.draft_head)   # draft_vocab_file only
+    for layer in draft_model.mtp_layers:
+        layer.attach(services)
+    install_reduced_draft_head(spec_worker, self.runtime.draft_head)  # draft_vocab_file only
 
 The shell must be a ``SpecDecOneEngineForCausalLM`` (it builds the drafter and the worker); the
 drafter's ``lm_head`` is the shell's and is never called: the head reads ``weights["lm_head.weight"]``
@@ -226,11 +238,16 @@ class Qwen3527BMtpLayer(nn.Module):
         super().__init__()
         cfg = model_config.pretrained_config
         n_layers = int(cfg.num_hidden_layers)
-        nextn = int(getattr(cfg, "num_nextn_predict_layers", None) or getattr(cfg, "mtp_num_hidden_layers", 0))
+        nextn = int(
+            getattr(cfg, "num_nextn_predict_layers", None)
+            or getattr(cfg, "mtp_num_hidden_layers", 0)
+        )
         if nextn != 1:
             raise ValueError(f"the drafter repeats one MTP layer; the checkpoint has {nextn}")
         if layer_idx != n_layers:
-            raise ValueError(f"the MTP layer's index is num_hidden_layers ({n_layers}), got {layer_idx}")
+            raise ValueError(
+                f"the MTP layer's index is num_hidden_layers ({n_layers}), got {layer_idx}"
+            )
         self.model_config = model_config
         self.layer_idx = layer_idx
         self.shared_head = Qwen3527BMtpHead()
@@ -272,7 +289,9 @@ class Qwen3527BMtpLayer(nn.Module):
         zero = torch.zeros_like(emb)
         emb, _ = gemma_add_rmsnorm(emb, zero, w["mtp.pre_fc_norm_embedding.weight"], eps, False)
         hid = hidden_states.clone()
-        hid, _ = gemma_add_rmsnorm(hid, torch.zeros_like(hid), w["mtp.pre_fc_norm_hidden.weight"], eps, False)
+        hid, _ = gemma_add_rmsnorm(
+            hid, torch.zeros_like(hid), w["mtp.pre_fc_norm_hidden.weight"], eps, False
+        )
         cat = torch.cat([emb, hid], dim=-1)
         cols = cat.shape[1] // host.tp_size
         x = yield F.linear(cat[:, host.tp_rank * cols : (host.tp_rank + 1) * cols], self._fc)
@@ -296,7 +315,9 @@ class Qwen3527BMtpLayer(nn.Module):
             host.rotary_dim,
             host.mrope_section,
         )
-        attn = torch.empty([x.shape[0], host.heads_q * host.head_dim], dtype=x.dtype, device=x.device)
+        attn = torch.empty(
+            [x.shape[0], host.heads_q * host.head_dim], dtype=x.dtype, device=x.device
+        )
         attention_bf16(
             qkv,
             attn,
@@ -312,7 +333,9 @@ class Qwen3527BMtpLayer(nn.Module):
         fused_sigmoid_mul_inplace(attn, gate)
         x = yield host.fp8(attn, f"{p}.o_proj")
 
-        x, residual = gemma_add_rmsnorm(x, residual, w[f"{_P}.post_attention_layernorm.weight"], eps, False)
+        x, residual = gemma_add_rmsnorm(
+            x, residual, w[f"{_P}.post_attention_layernorm.weight"], eps, False
+        )
         m = f"{_P}.mlp"
         x = yield host.fp8(silu_mul(host.fp8(x, f"{m}.gate_up")), f"{m}.down")
         x, residual = gemma_add_rmsnorm(x, residual, w["mtp.norm.weight"], eps, False)
@@ -374,11 +397,15 @@ class ReducedDraftHeadAdapter:
     def supports(self, rows: int) -> bool:
         return 0 < rows <= self.max_rows
 
-    def sample(self, hidden_states: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def sample(
+        self, hidden_states: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         return self._head.sample(hidden_states, out)
 
 
-def install_reduced_draft_head(worker, head: Optional[ReducedVocabDraftHead], max_rows: int = 64) -> None:
+def install_reduced_draft_head(
+    worker, head: Optional[ReducedVocabDraftHead], max_rows: int = 64
+) -> None:
     """Set the worker's ``draft_head`` to the reduced head (no-op when the option is off). The
     worker takes it for greedy MTP-Eagle passes without guided decoding or advanced sampling and
     falls back to the shard logits otherwise."""

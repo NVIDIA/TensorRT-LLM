@@ -16,7 +16,6 @@ from typing import Tuple
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.kernels._qkv_gemma_rmsnorm_rope_gate import (  # noqa: E501
     qkv_gemma_rmsnorm_mrope,
 )

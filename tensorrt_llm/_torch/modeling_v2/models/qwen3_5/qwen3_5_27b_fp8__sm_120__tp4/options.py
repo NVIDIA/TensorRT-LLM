@@ -39,7 +39,8 @@ class Sm120Tp4Options:
     host_allreduce: bool = False
     host_allreduce_max_tokens: int = 16
     host_allreduce_num_blocks: int = 32
-    # JSON file with the token ids the drafter's lm_head (MTP head or DFlash drafter) is restricted to; None = full vocab.
+    # JSON file with the token ids the drafter's lm_head (MTP head or DFlash drafter) is restricted
+    # to; None = full vocab.
     draft_vocab_file: Optional[str] = None
 
     def __post_init__(self) -> None:

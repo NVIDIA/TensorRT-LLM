@@ -60,7 +60,9 @@ def check_speculative(spec_config) -> None:
         return
     mode = spec_config.spec_dec_mode
     if not (mode.is_mtp_eagle_one_model() or mode.is_dflash()):
-        raise NoTarget(f"speculative decoding {mode.name}; the target runs MTP and DFlash one-model")
+        raise NoTarget(
+            f"speculative decoding {mode.name}; the target runs MTP and DFlash one-model"
+        )
     draft_len = getattr(spec_config, "max_draft_len", None)
     if not draft_len or not 1 <= draft_len <= MAX_DRAFT_LEN:
         raise NoTarget(

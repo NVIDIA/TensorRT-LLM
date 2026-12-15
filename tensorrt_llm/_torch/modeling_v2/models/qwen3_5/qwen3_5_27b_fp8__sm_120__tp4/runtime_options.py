@@ -76,7 +76,9 @@ def build_runtime(
         )
     if options.draft_vocab_file is not None:
         if not speculative:
-            raise ValueError("draft_vocab_file needs MTP or DFlash speculative decoding (no drafter runs)")
+            raise ValueError(
+                "draft_vocab_file needs MTP or DFlash speculative decoding (no drafter runs)"
+            )
         if lm_head_weight is None:
             raise ValueError("draft_vocab_file needs the lm_head weight shard")
         ids = load_draft_vocab(options.draft_vocab_file, vocab_size)

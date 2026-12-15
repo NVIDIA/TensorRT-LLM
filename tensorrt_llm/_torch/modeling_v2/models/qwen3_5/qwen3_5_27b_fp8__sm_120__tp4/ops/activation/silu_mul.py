@@ -19,13 +19,15 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 
 @triton.jit
-def _kernel(X, Y, stride_x, stride_y, I, BLOCK: tl.constexpr):
+def _kernel(X, Y, stride_x, stride_y, inter, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    mask = cols < I
+    mask = cols < inter
     gate = tl.load(X + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(X + row * stride_x + I + cols, mask=mask, other=0.0).to(tl.float32)
-    tl.store(Y + row * stride_y + cols, (gate * tl.sigmoid(gate) * up).to(Y.dtype.element_ty), mask=mask)
+    up = tl.load(X + row * stride_x + inter + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(
+        Y + row * stride_y + cols, (gate * tl.sigmoid(gate) * up).to(Y.dtype.element_ty), mask=mask
+    )
 
 
 class SiluMul(OpWrapper):
@@ -44,10 +46,12 @@ class SiluMul(OpWrapper):
 
     def __call__(self, gate_up: torch.Tensor) -> torch.Tensor:
         T, two_i = gate_up.shape
-        I = two_i // 2
-        out = torch.empty(T, I, dtype=gate_up.dtype, device=gate_up.device)
+        inter = two_i // 2
+        out = torch.empty(T, inter, dtype=gate_up.dtype, device=gate_up.device)
         if T:
-            _kernel[(T, triton.cdiv(I, 1024))](gate_up, out, gate_up.stride(0), out.stride(0), I, BLOCK=1024)
+            _kernel[(T, triton.cdiv(inter, 1024))](
+                gate_up, out, gate_up.stride(0), out.stride(0), inter, BLOCK=1024
+            )
         return out
 
     def reference(self, gate_up: torch.Tensor) -> torch.Tensor:

@@ -5,7 +5,8 @@ against this drafter.
 
 Nothing of the speculation is re-implemented: slot management, context storage, acceptance and the draft loop are the
 engine's. The subclass refuses configurations the drafter cannot serve, at construction and when the drafter is
-bound, instead of failing inside a step, and can draft greedily over a reduced vocabulary (`install_reduced_draft_head`).
+bound, instead of failing inside a step, and can draft greedily over a reduced vocabulary
+(`install_reduced_draft_head`).
 """
 
 from __future__ import annotations
@@ -38,9 +39,13 @@ class Qwen3DFlashWorker(DFlashWorker):
 
     def set_draft_model(self, draft_model) -> None:
         if not isinstance(draft_model, Qwen3DFlashDrafter):
-            raise TypeError(f"{type(self).__name__} drafts with Qwen3DFlashDrafter, got {type(draft_model).__name__}")
+            raise TypeError(
+                f"{type(self).__name__} drafts with Qwen3DFlashDrafter, got {type(draft_model).__name__}"
+            )
         if draft_model.dims.tp_size != self.mapping.tp_size:
-            raise ValueError(f"the drafter is split for tp {draft_model.dims.tp_size}, the mapping is tp {self.mapping.tp_size}")
+            raise ValueError(
+                f"the drafter is split for tp {draft_model.dims.tp_size}, the mapping is tp {self.mapping.tp_size}"
+            )
         if self.max_draft_len + 1 > draft_model.block_size:
             raise ValueError(
                 f"the checkpoint was trained with block_size={draft_model.block_size}: max_draft_len must be at "

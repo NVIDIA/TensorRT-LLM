@@ -6,7 +6,8 @@ Call signature::
 
     add_rmsnorm(x, residual, weight, eps) -> (normed, new_residual)
 
-``x`` and ``residual`` ``[rows, hidden]`` bf16 contiguous, ``weight`` ``[hidden]``. The sum ``x + residual`` is formed in
+``x`` and ``residual`` ``[rows, hidden]`` bf16 contiguous, ``weight`` ``[hidden]``. The sum ``x +
+residual`` is formed in
 fp32; ``new_residual`` is that sum rounded once to bf16 and ``normed`` is the fp32 sum normalized and scaled by ``w``
 (not ``1 + w``), rounded once. Both outputs are new tensors; the inputs are not written.
 """
@@ -25,7 +26,9 @@ def _kernel(X, R, W, Y, RO, N, eps, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK)
     mask = cols < N
-    h = tl.load(X + row * N + cols, mask=mask, other=0.0).to(tl.float32) + tl.load(R + row * N + cols, mask=mask, other=0.0).to(tl.float32)
+    h = tl.load(X + row * N + cols, mask=mask, other=0.0).to(tl.float32) + tl.load(
+        R + row * N + cols, mask=mask, other=0.0
+    ).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(h * h, axis=0) / N + eps)
     w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
     tl.store(Y + row * N + cols, (h * rstd * w).to(Y.dtype.element_ty), mask=mask)
@@ -53,7 +56,17 @@ class AddRmsnorm(OpWrapper):
         rows, n = x.shape
         normed = torch.empty_like(x)
         new_residual = torch.empty_like(x)
-        _kernel[(rows,)](x, residual, weight, normed, new_residual, n, eps, BLOCK=triton.next_power_of_2(n), num_warps=8)
+        _kernel[(rows,)](
+            x,
+            residual,
+            weight,
+            normed,
+            new_residual,
+            n,
+            eps,
+            BLOCK=triton.next_power_of_2(n),
+            num_warps=8,
+        )
         return normed, new_residual
 
     def reference(self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float):
@@ -61,7 +74,9 @@ class AddRmsnorm(OpWrapper):
         y = h * torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + eps)
         return (y * weight.float()).to(x.dtype), h.to(x.dtype)
 
-    def is_valid(self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float) -> None:
+    def is_valid(
+        self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+    ) -> None:
         assert x.dim() == 2 and x.dtype == torch.bfloat16 and x.is_contiguous()
         assert residual.shape == x.shape and residual.dtype == x.dtype and residual.is_contiguous()
         assert weight.shape == (x.shape[1],)

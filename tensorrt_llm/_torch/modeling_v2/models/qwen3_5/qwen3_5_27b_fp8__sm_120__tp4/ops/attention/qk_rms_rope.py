@@ -7,8 +7,10 @@ Call signature::
     qk_rms_rope(qkv, q_weight, k_weight, cos, sin, eps, heads, kv_heads) -> (q, k)
 
 ``qkv`` ``[rows, heads * D + kv_heads * D + ...]`` bf16 with unit column stride (q columns first, then k; any columns
-after k are not read), ``q_weight`` / ``k_weight`` ``[D]``, ``cos`` / ``sin`` ``[rows, D / 2]`` fp32 contiguous. Each head
-row is normalized in fp32 and scaled by its weight (plain ``w``), rounded to bf16, then rotated (NeoX halves) in fp32 and
+after k are not read), ``q_weight`` / ``k_weight`` ``[D]``, ``cos`` / ``sin`` ``[rows, D / 2]`` fp32
+contiguous. Each head
+row is normalized in fp32 and scaled by its weight (plain ``w``), rounded to bf16, then rotated
+(NeoX halves) in fp32 and
 rounded again. Returns new contiguous ``q [rows, heads, D]`` and ``k [rows, kv_heads, D]``.
 """
 
@@ -33,7 +35,9 @@ def _kernel(QKV, QW, KW, COS, SIN, Q, K, stride_qkv, HQ, eps, HD: tl.constexpr):
     b = tl.load(src + HALF + cols).to(tl.float32)
     rstd = tl.rsqrt((tl.sum(a * a, axis=0) + tl.sum(b * b, axis=0)) / HD + eps)
     wa = tl.where(is_q, tl.load(QW + cols).to(tl.float32), tl.load(KW + cols).to(tl.float32))
-    wb = tl.where(is_q, tl.load(QW + HALF + cols).to(tl.float32), tl.load(KW + HALF + cols).to(tl.float32))
+    wb = tl.where(
+        is_q, tl.load(QW + HALF + cols).to(tl.float32), tl.load(KW + HALF + cols).to(tl.float32)
+    )
     na = (a * rstd * wa).to(tl.bfloat16).to(tl.float32)
     nb = (b * rstd * wb).to(tl.bfloat16).to(tl.float32)
     c = tl.load(COS + row * HALF + cols)
@@ -52,9 +56,18 @@ class QkRmsRope(OpWrapper):
     ARCHS = frozenset({Arch.SM_120})
 
     CELLS: tuple[Cell, ...] = (
-        Cell(why="TP4 shard of the drafter, one block of 8 rows", spec=dict(rows=8, heads=8, kv_heads=2, head_dim=128, extra=2 * 256)),
-        Cell(why="eight requests of 8 rows (64 rows)", spec=dict(rows=64, heads=8, kv_heads=2, head_dim=128, extra=2 * 256)),
-        Cell(why="one row, no columns after k", spec=dict(rows=1, heads=8, kv_heads=2, head_dim=128, extra=0)),
+        Cell(
+            why="TP4 shard of the drafter, one block of 8 rows",
+            spec=dict(rows=8, heads=8, kv_heads=2, head_dim=128, extra=2 * 256),
+        ),
+        Cell(
+            why="eight requests of 8 rows (64 rows)",
+            spec=dict(rows=64, heads=8, kv_heads=2, head_dim=128, extra=2 * 256),
+        ),
+        Cell(
+            why="one row, no columns after k",
+            spec=dict(rows=1, heads=8, kv_heads=2, head_dim=128, extra=0),
+        ),
     )
 
     note = """
@@ -68,7 +81,9 @@ class QkRmsRope(OpWrapper):
         rows, hd = qkv.shape[0], q_weight.shape[0]
         q = torch.empty(rows, heads, hd, dtype=qkv.dtype, device=qkv.device)
         k = torch.empty(rows, kv_heads, hd, dtype=qkv.dtype, device=qkv.device)
-        _kernel[(rows, heads + kv_heads)](qkv, q_weight, k_weight, cos, sin, q, k, qkv.stride(0), heads, eps, HD=hd, num_warps=1)
+        _kernel[(rows, heads + kv_heads)](
+            qkv, q_weight, k_weight, cos, sin, q, k, qkv.stride(0), heads, eps, HD=hd, num_warps=1
+        )
         return q, k
 
     def reference(self, qkv, q_weight, k_weight, cos, sin, eps: float, heads: int, kv_heads: int):
@@ -76,7 +91,11 @@ class QkRmsRope(OpWrapper):
 
         def one(x, w):
             xf = x.float()
-            y = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps) * w.float()).to(x.dtype).float()
+            y = (
+                (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps) * w.float())
+                .to(x.dtype)
+                .float()
+            )
             x1, x2 = y.chunk(2, dim=-1)
             c, s = cos.view(rows, 1, -1), sin.view(rows, 1, -1)
             return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1).to(x.dtype)
@@ -85,11 +104,17 @@ class QkRmsRope(OpWrapper):
         k = one(qkv[:, heads * hd : (heads + kv_heads) * hd].reshape(rows, kv_heads, hd), k_weight)
         return q, k
 
-    def is_valid(self, qkv, q_weight, k_weight, cos, sin, eps: float, heads: int, kv_heads: int) -> None:
+    def is_valid(
+        self, qkv, q_weight, k_weight, cos, sin, eps: float, heads: int, kv_heads: int
+    ) -> None:
         hd = q_weight.shape[0]
         assert qkv.dim() == 2 and qkv.dtype == torch.bfloat16 and qkv.stride(1) == 1
         assert qkv.shape[1] >= (heads + kv_heads) * hd and hd % 2 == 0 and k_weight.shape == (hd,)
-        assert cos.shape == (qkv.shape[0], hd // 2) and cos.dtype == torch.float32 and cos.is_contiguous()
+        assert (
+            cos.shape == (qkv.shape[0], hd // 2)
+            and cos.dtype == torch.float32
+            and cos.is_contiguous()
+        )
         assert sin.shape == cos.shape and sin.dtype == torch.float32 and sin.is_contiguous()
 
 

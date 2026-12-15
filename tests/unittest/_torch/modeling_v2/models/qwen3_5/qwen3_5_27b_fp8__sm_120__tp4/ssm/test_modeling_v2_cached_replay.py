@@ -20,7 +20,18 @@ DEV = "cuda"
 SLOTS = 8
 
 
-def _inputs(n: int, t: int, h: int, hv: int, k: int, v: int, hist: int, state_dtype, seed: int, commit: bool = True):
+def _inputs(
+    n: int,
+    t: int,
+    h: int,
+    hv: int,
+    k: int,
+    v: int,
+    hist: int,
+    state_dtype,
+    seed: int,
+    commit: bool = True,
+):
     g = torch.Generator(device=DEV).manual_seed(seed)
 
     def rnd(*shape, dtype=torch.bfloat16, scale=1.0):
@@ -55,7 +66,9 @@ def _clone(args: dict) -> dict:
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("commit", [True, False], ids=["commit", "read-only"])
 @pytest.mark.parametrize("n,t", [(1, 4), (2, 4), (4, 4), (5, 4), (1, 2), (3, 3)])
-def test_default_launch_is_bitwise_equal_to_reference(n: int, t: int, state_dtype, commit: bool) -> None:
+def test_default_launch_is_bitwise_equal_to_reference(
+    n: int, t: int, state_dtype, commit: bool
+) -> None:
     args = _inputs(n, t, 4, 12, 128, 128, 16, state_dtype, seed=100 * n + t, commit=commit)
     a, b = _clone(args), _clone(args)
     out = op(**a, use_qk_l2norm_in_kernel=True)
@@ -64,7 +77,9 @@ def test_default_launch_is_bitwise_equal_to_reference(n: int, t: int, state_dtyp
     for name in ("ssm_states", "old_u", "old_k", "old_G"):
         assert torch.equal(a[name], b[name]), name
     assert torch.isfinite(out.float()).all()
-    assert torch.equal(a["ssm_states"], args["ssm_states"]) != commit, "the checkpoint commit did not match the case"
+    assert torch.equal(a["ssm_states"], args["ssm_states"]) != commit, (
+        "the checkpoint commit did not match the case"
+    )
 
 
 def test_guard_refuses_other_head_dims() -> None:

@@ -69,7 +69,10 @@ def _full(reader, key, **kw):
 
 def _same(a, b):
     assert a.shape == b.shape and a.dtype == b.dtype, (a.shape, b.shape, a.dtype, b.dtype)
-    assert torch.equal(a.view(torch.uint8) if a.dtype == W.e4m3 else a, b.view(torch.uint8) if b.dtype == W.e4m3 else b)
+    assert torch.equal(
+        a.view(torch.uint8) if a.dtype == W.e4m3 else a,
+        b.view(torch.uint8) if b.dtype == W.e4m3 else b,
+    )
 
 
 def _fp8_tiles(reader, ranks, name, ckpt_keys, dim):
@@ -93,7 +96,6 @@ def test_global_tensors(reader, dims):
 def test_mlp_tiles_checkpoint(reader, dims, layer):
     ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
     p, n = f"{_LM}.layers.{layer}.mlp", dims.inter_r
-    gu_w, gu_s = _cat(ranks, f"layers.{layer}.mlp.gate_up.weight"), None
     # Each rank holds [gate_r ; up_r]; collect the gate and up halves across ranks.
     gate = torch.cat([r[f"layers.{layer}.mlp.gate_up.weight"][:n].cpu() for r in ranks])
     up = torch.cat([r[f"layers.{layer}.mlp.gate_up.weight"][n:].cpu() for r in ranks])
@@ -120,7 +122,12 @@ def test_gdn_layer_tiles_checkpoint(reader, dims):
     got = {
         k: (
             torch.cat([r[f"{base}.in_proj_qkvz.weight"][o : o + n].cpu() for r in ranks]),
-            torch.cat([r[f"{base}.in_proj_qkvz.weight_scale"][o // 128 : (o + n) // 128].cpu() for r in ranks]),
+            torch.cat(
+                [
+                    r[f"{base}.in_proj_qkvz.weight_scale"][o // 128 : (o + n) // 128].cpu()
+                    for r in ranks
+                ]
+            ),
         )
         for k, (o, n) in parts.items()
     }
@@ -141,8 +148,14 @@ def test_gdn_layer_tiles_checkpoint(reader, dims):
 
     # in_proj_ba rows [b ; a], A_log, dt_bias split by value head.
     h = d.vheads
-    _same(torch.cat([r[f"{base}.in_proj_ba.weight"][:h].cpu() for r in ranks]), _full(reader, f"{la}.in_proj_b.weight"))
-    _same(torch.cat([r[f"{base}.in_proj_ba.weight"][h:].cpu() for r in ranks]), _full(reader, f"{la}.in_proj_a.weight"))
+    _same(
+        torch.cat([r[f"{base}.in_proj_ba.weight"][:h].cpu() for r in ranks]),
+        _full(reader, f"{la}.in_proj_b.weight"),
+    )
+    _same(
+        torch.cat([r[f"{base}.in_proj_ba.weight"][h:].cpu() for r in ranks]),
+        _full(reader, f"{la}.in_proj_a.weight"),
+    )
     _same(_cat(ranks, f"{base}.A_log"), _full(reader, f"{la}.A_log"))
     _same(_cat(ranks, f"{base}.dt_bias"), _full(reader, f"{la}.dt_bias"))
     _same(ranks[2][f"{base}.norm.weight"].cpu(), _full(reader, f"{la}.norm.weight"))
@@ -161,7 +174,9 @@ def test_default_qkvz_is_bf16_dequant(reader, dims):
     assert "layers.0.linear_attn.in_proj_qkvz.weight_scale" not in ranks[1]
     la = f"{_LM}.layers.0.linear_attn"
     z = reader.read(f"{la}.in_proj_z.weight", slice(1 * d.lv, 2 * d.lv))
-    zs = reader.read(f"{la}.in_proj_z.weight_scale_inv", slice(1 * d.lv // 128, 2 * d.lv // 128)).float()
+    zs = reader.read(
+        f"{la}.in_proj_z.weight_scale_inv", slice(1 * d.lv // 128, 2 * d.lv // 128)
+    ).float()
     ref = fp8mm.dequantize_weight(z.to(DEV), zs.to(DEV)).to(torch.bfloat16)
     assert torch.equal(w[2 * d.lk + d.lv :].cpu(), ref.cpu())
 
@@ -171,8 +186,14 @@ def test_attention_layer_tiles_checkpoint(reader, dims):
     ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
     a, base = f"{_LM}.layers.3.self_attn", "layers.3.self_attn"
     name = f"{base}.qkv_proj.weight"
-    for key, o, n in (("q_proj", 0, d.q_rows), ("k_proj", d.q_rows, d.kv_rows), ("v_proj", d.q_rows + d.kv_rows, d.kv_rows)):
-        _same(torch.cat([r[name][o : o + n].cpu() for r in ranks]), _full(reader, f"{a}.{key}.weight"))
+    for key, o, n in (
+        ("q_proj", 0, d.q_rows),
+        ("k_proj", d.q_rows, d.kv_rows),
+        ("v_proj", d.q_rows + d.kv_rows, d.kv_rows),
+    ):
+        _same(
+            torch.cat([r[name][o : o + n].cpu() for r in ranks]), _full(reader, f"{a}.{key}.weight")
+        )
         assert torch.equal(
             torch.cat([r[f"{name}_scale"][o // 128 : (o + n) // 128].cpu() for r in ranks]),
             _full(reader, f"{a}.{key}.weight_scale_inv").float(),
@@ -189,7 +210,9 @@ def test_mtp_tiles_checkpoint(reader, dims):
     for nm in ("pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"):
         _same(ranks[2][f"mtp.{nm}.weight"].cpu(), _full(reader, f"mtp.{nm}.weight"))
     a = "mtp.layers.0.self_attn"
-    _same(_cat(ranks, "mtp.layers.0.self_attn.o_proj.weight", 1), _full(reader, f"{a}.o_proj.weight"))
+    _same(
+        _cat(ranks, "mtp.layers.0.self_attn.o_proj.weight", 1), _full(reader, f"{a}.o_proj.weight")
+    )
     gate = torch.cat([r["mtp.layers.0.mlp.gate_up.weight"][: dims.inter_r].cpu() for r in ranks])
     _same(gate, _full(reader, "mtp.layers.0.mlp.gate_proj.weight"))
 
@@ -229,7 +252,9 @@ def test_resmoothed_weights_stay_close(reader, dims):
         assert rel < 0.05, (name, rel)
 
 
-@pytest.mark.skipif(os.environ.get("QWEN36_FP8_FULL_LOAD") != "1", reason="set QWEN36_FP8_FULL_LOAD=1")
+@pytest.mark.skipif(
+    os.environ.get("QWEN36_FP8_FULL_LOAD") != "1", reason="set QWEN36_FP8_FULL_LOAD=1"
+)
 @pytest.mark.parametrize("keep", [False, True])
 def test_full_load_rank0(reader, dims, keep):
     out = W.load_rank_weights(reader, dims, 0, Sm120Tp4Options(keep_fp8_qkvz=keep), "cuda")

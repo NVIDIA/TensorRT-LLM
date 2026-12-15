@@ -7,6 +7,8 @@
 import torch
 import triton
 
+from tensorrt_llm._utils import maybe_pin_memory
+
 from .utils import tensor_cache
 
 
@@ -25,14 +27,14 @@ def _chunk_indices_from_lens(lens, chunk_size: int, like: torch.Tensor) -> torch
     indices = torch.cat([torch.arange(n) for n in n_chunks])
     host = torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).to(torch.int64)
     if like.is_cuda:
-        host = host.pin_memory()
+        host = maybe_pin_memory(host)
     return host.to(like.device, non_blocking=True).to(like.dtype)
 
 
 def _chunk_offsets_from_lens(lens, chunk_size: int, like: torch.Tensor) -> torch.Tensor:
     host = torch.tensor([0] + [-(-n // chunk_size) for n in lens], dtype=torch.int64).cumsum(-1)
     if like.is_cuda:
-        host = host.pin_memory()
+        host = maybe_pin_memory(host)
     return host.to(like.device, non_blocking=True).to(like.dtype)
 
 
@@ -48,25 +50,21 @@ def seed_chunk_plan(cu_seqlens: torch.Tensor, lens, chunk_sizes=(16, 64)) -> Non
 
 
 @tensor_cache
-def prepare_chunk_indices(cu_seqlens: torch.LongTensor,
-                          chunk_size: int) -> torch.LongTensor:
+def prepare_chunk_indices(cu_seqlens: torch.LongTensor, chunk_size: int) -> torch.LongTensor:
     seeded = _SEEDED.get(id(cu_seqlens))
     if seeded is not None and seeded[0] is cu_seqlens and chunk_size in seeded[1]:
         return seeded[1][chunk_size]
-    indices = torch.cat([
-        torch.arange(n)
-        for n in triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()
-    ])
+    indices = torch.cat(
+        [torch.arange(n) for n in triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()]
+    )
     return torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).to(cu_seqlens)
 
 
 @tensor_cache
-def prepare_chunk_offsets(cu_seqlens: torch.LongTensor,
-                          chunk_size: int) -> torch.LongTensor:
+def prepare_chunk_offsets(cu_seqlens: torch.LongTensor, chunk_size: int) -> torch.LongTensor:
     seeded = _SEEDED.get(id(cu_seqlens))
     if seeded is not None and seeded[0] is cu_seqlens and chunk_size in seeded[2]:
         return seeded[2][chunk_size]
-    return torch.cat([
-        cu_seqlens.new_tensor([0]),
-        triton.cdiv(prepare_lens(cu_seqlens), chunk_size)
-    ]).cumsum(-1)
+    return torch.cat(
+        [cu_seqlens.new_tensor([0]), triton.cdiv(prepare_lens(cu_seqlens), chunk_size)]
+    ).cumsum(-1)

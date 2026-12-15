@@ -10,8 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .index import (prepare_chunk_indices,
-                                                   prepare_chunk_offsets)
+from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, safe_exp
 from .utils import is_nvidia_hopper
 
@@ -25,8 +24,7 @@ def _save_autotune_state(args: dict, reset_only: bool = False) -> None:
     # Match N in chunk_gated_delta_rule_fwd_h and the kernel's
     # state_index = tl.load(h0_i + i_n) for i_n < N.
     cu_seqlens = args["cu_seqlens"]
-    num_seqs = (len(cu_seqlens) -
-                1 if cu_seqlens is not None else args["k"].shape[0])
+    num_seqs = len(cu_seqlens) - 1 if cu_seqlens is not None else args["k"].shape[0]
     indices = args["h0_i"][:num_seqs].to(torch.long)
     # Only these slots are updated by the indexed kernel. The pool may be
     # much larger than the active batch, so never clone the whole pool.
@@ -42,18 +40,22 @@ def _restore_autotune_state(args: dict, exception: Exception | None) -> None:
         args["h0"].index_copy_(0, indices, state)
 
 
-@triton.heuristics({
-    "USE_G": lambda args: args["g"] is not None,
-    "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
-    "USE_INDEXED_STATE": lambda args: args["h0_i"] is not None,
-    "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
-    "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
-    "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-})
+@triton.heuristics(
+    {
+        "USE_G": lambda args: args["g"] is not None,
+        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
+        "USE_INDEXED_STATE": lambda args: args["h0_i"] is not None,
+        "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
+        "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)
 @triton.autotune(
     configs=[
         triton.Config({"BV": BV}, num_warps=nw, num_stages=ns)
-        for nw in NUM_WARPS for ns in [2, 3, 4] for BV in [32, 64]
+        for nw in NUM_WARPS
+        for ns in [2, 3, 4]
+        for BV in [32, 64]
     ],
     key=["H", "K", "V", "BT", "USE_G"],
     # Custom hooks replace Triton's reset_to_zero/restore_value handling.
@@ -93,8 +95,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(
-            tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int32),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+        )
         T = eos - bos
         NT = tl.cdiv(T, BT)
         boh = tl.load(chunk_offsets + i_n).to(tl.int32)
@@ -140,154 +144,190 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     if USE_INITIAL_STATE:
         p_h0_1_offsets_0 = (0) + tl.arange(0, 64)
         p_h0_1_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-        p_h0_1 = (h0) + p_h0_1_offsets_0[:, None].to(
-            tl.int64) * (1) + p_h0_1_offsets_1[None, :].to(tl.int64) * (K)
+        p_h0_1 = (
+            (h0)
+            + p_h0_1_offsets_0[:, None].to(tl.int64) * (1)
+            + p_h0_1_offsets_1[None, :].to(tl.int64) * (K)
+        )
         p_h0_1_mask_0 = (p_h0_1_offsets_0 >= 0) & (p_h0_1_offsets_0 < (K))
         p_h0_1_mask_1 = (p_h0_1_offsets_1 >= 0) & (p_h0_1_offsets_1 < (V))
-        b_h1 += tl.load(p_h0_1,
-                        mask=p_h0_1_mask_0[:, None] & p_h0_1_mask_1[None, :],
-                        other=0).to(tl.float32)
+        b_h1 += tl.load(p_h0_1, mask=p_h0_1_mask_0[:, None] & p_h0_1_mask_1[None, :], other=0).to(
+            tl.float32
+        )
         if K > 64:
             p_h0_2_offsets_0 = (64) + tl.arange(0, 64)
             p_h0_2_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_h0_2 = (h0) + p_h0_2_offsets_0[:, None].to(
-                tl.int64) * (1) + p_h0_2_offsets_1[None, :].to(tl.int64) * (K)
+            p_h0_2 = (
+                (h0)
+                + p_h0_2_offsets_0[:, None].to(tl.int64) * (1)
+                + p_h0_2_offsets_1[None, :].to(tl.int64) * (K)
+            )
             p_h0_2_mask_0 = (p_h0_2_offsets_0 >= 0) & (p_h0_2_offsets_0 < (K))
             p_h0_2_mask_1 = (p_h0_2_offsets_1 >= 0) & (p_h0_2_offsets_1 < (V))
-            b_h2 += tl.load(p_h0_2,
-                            mask=p_h0_2_mask_0[:, None]
-                            & p_h0_2_mask_1[None, :],
-                            other=0).to(tl.float32)
+            b_h2 += tl.load(
+                p_h0_2, mask=p_h0_2_mask_0[:, None] & p_h0_2_mask_1[None, :], other=0
+            ).to(tl.float32)
         if K > 128:
             p_h0_3_offsets_0 = (128) + tl.arange(0, 64)
             p_h0_3_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_h0_3 = (h0) + p_h0_3_offsets_0[:, None].to(
-                tl.int64) * (1) + p_h0_3_offsets_1[None, :].to(tl.int64) * (K)
+            p_h0_3 = (
+                (h0)
+                + p_h0_3_offsets_0[:, None].to(tl.int64) * (1)
+                + p_h0_3_offsets_1[None, :].to(tl.int64) * (K)
+            )
             p_h0_3_mask_0 = (p_h0_3_offsets_0 >= 0) & (p_h0_3_offsets_0 < (K))
             p_h0_3_mask_1 = (p_h0_3_offsets_1 >= 0) & (p_h0_3_offsets_1 < (V))
-            b_h3 += tl.load(p_h0_3,
-                            mask=p_h0_3_mask_0[:, None]
-                            & p_h0_3_mask_1[None, :],
-                            other=0).to(tl.float32)
+            b_h3 += tl.load(
+                p_h0_3, mask=p_h0_3_mask_0[:, None] & p_h0_3_mask_1[None, :], other=0
+            ).to(tl.float32)
         if K > 192:
             p_h0_4_offsets_0 = (192) + tl.arange(0, 64)
             p_h0_4_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_h0_4 = (h0) + p_h0_4_offsets_0[:, None].to(
-                tl.int64) * (1) + p_h0_4_offsets_1[None, :].to(tl.int64) * (K)
+            p_h0_4 = (
+                (h0)
+                + p_h0_4_offsets_0[:, None].to(tl.int64) * (1)
+                + p_h0_4_offsets_1[None, :].to(tl.int64) * (K)
+            )
             p_h0_4_mask_0 = (p_h0_4_offsets_0 >= 0) & (p_h0_4_offsets_0 < (K))
             p_h0_4_mask_1 = (p_h0_4_offsets_1 >= 0) & (p_h0_4_offsets_1 < (V))
-            b_h4 += tl.load(p_h0_4,
-                            mask=p_h0_4_mask_0[:, None]
-                            & p_h0_4_mask_1[None, :],
-                            other=0).to(tl.float32)
+            b_h4 += tl.load(
+                p_h0_4, mask=p_h0_4_mask_0[:, None] & p_h0_4_mask_1[None, :], other=0
+            ).to(tl.float32)
 
     # main recurrence
     for i_t in range(NT):
         p_h1_offsets_0 = (0) + tl.arange(0, 64)
         p_h1_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-        p_h1 = (h + i_t * stride_h) + p_h1_offsets_0[:, None].to(
-            tl.int64) * (V) + p_h1_offsets_1[None, :].to(tl.int64) * (1)
+        p_h1 = (
+            (h + i_t * stride_h)
+            + p_h1_offsets_0[:, None].to(tl.int64) * (V)
+            + p_h1_offsets_1[None, :].to(tl.int64) * (1)
+        )
         p_h1_mask_0 = (p_h1_offsets_0 >= 0) & (p_h1_offsets_0 < (K))
         p_h1_mask_1 = (p_h1_offsets_1 >= 0) & (p_h1_offsets_1 < (V))
-        tl.store(p_h1,
-                 b_h1.to(p_h1.dtype.element_ty),
-                 mask=p_h1_mask_0[:, None] & p_h1_mask_1[None, :])
+        tl.store(
+            p_h1, b_h1.to(p_h1.dtype.element_ty), mask=p_h1_mask_0[:, None] & p_h1_mask_1[None, :]
+        )
         if K > 64:
             p_h2_offsets_0 = (64) + tl.arange(0, 64)
             p_h2_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_h2 = (h + i_t * stride_h) + p_h2_offsets_0[:, None].to(
-                tl.int64) * (V) + p_h2_offsets_1[None, :].to(tl.int64) * (1)
+            p_h2 = (
+                (h + i_t * stride_h)
+                + p_h2_offsets_0[:, None].to(tl.int64) * (V)
+                + p_h2_offsets_1[None, :].to(tl.int64) * (1)
+            )
             p_h2_mask_0 = (p_h2_offsets_0 >= 0) & (p_h2_offsets_0 < (K))
             p_h2_mask_1 = (p_h2_offsets_1 >= 0) & (p_h2_offsets_1 < (V))
-            tl.store(p_h2,
-                     b_h2.to(p_h2.dtype.element_ty),
-                     mask=p_h2_mask_0[:, None] & p_h2_mask_1[None, :])
+            tl.store(
+                p_h2,
+                b_h2.to(p_h2.dtype.element_ty),
+                mask=p_h2_mask_0[:, None] & p_h2_mask_1[None, :],
+            )
         if K > 128:
             p_h3_offsets_0 = (128) + tl.arange(0, 64)
             p_h3_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_h3 = (h + i_t * stride_h) + p_h3_offsets_0[:, None].to(
-                tl.int64) * (V) + p_h3_offsets_1[None, :].to(tl.int64) * (1)
+            p_h3 = (
+                (h + i_t * stride_h)
+                + p_h3_offsets_0[:, None].to(tl.int64) * (V)
+                + p_h3_offsets_1[None, :].to(tl.int64) * (1)
+            )
             p_h3_mask_0 = (p_h3_offsets_0 >= 0) & (p_h3_offsets_0 < (K))
             p_h3_mask_1 = (p_h3_offsets_1 >= 0) & (p_h3_offsets_1 < (V))
-            tl.store(p_h3,
-                     b_h3.to(p_h3.dtype.element_ty),
-                     mask=p_h3_mask_0[:, None] & p_h3_mask_1[None, :])
+            tl.store(
+                p_h3,
+                b_h3.to(p_h3.dtype.element_ty),
+                mask=p_h3_mask_0[:, None] & p_h3_mask_1[None, :],
+            )
         if K > 192:
             p_h4_offsets_0 = (192) + tl.arange(0, 64)
             p_h4_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_h4 = (h + i_t * stride_h) + p_h4_offsets_0[:, None].to(
-                tl.int64) * (V) + p_h4_offsets_1[None, :].to(tl.int64) * (1)
+            p_h4 = (
+                (h + i_t * stride_h)
+                + p_h4_offsets_0[:, None].to(tl.int64) * (V)
+                + p_h4_offsets_1[None, :].to(tl.int64) * (1)
+            )
             p_h4_mask_0 = (p_h4_offsets_0 >= 0) & (p_h4_offsets_0 < (K))
             p_h4_mask_1 = (p_h4_offsets_1 >= 0) & (p_h4_offsets_1 < (V))
-            tl.store(p_h4,
-                     b_h4.to(p_h4.dtype.element_ty),
-                     mask=p_h4_mask_0[:, None] & p_h4_mask_1[None, :])
+            tl.store(
+                p_h4,
+                b_h4.to(p_h4.dtype.element_ty),
+                mask=p_h4_mask_0[:, None] & p_h4_mask_1[None, :],
+            )
 
         p_v_offsets_0 = (i_t * BT) + tl.arange(0, BT)
         p_v_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-        p_v = (v) + p_v_offsets_0[:, None].to(
-            tl.int64) * (stride_v) + p_v_offsets_1[None, :].to(tl.int64) * (1)
+        p_v = (
+            (v)
+            + p_v_offsets_0[:, None].to(tl.int64) * (stride_v)
+            + p_v_offsets_1[None, :].to(tl.int64) * (1)
+        )
         p_v_mask_0 = (p_v_offsets_0 >= 0) & (p_v_offsets_0 < (T))
         p_v_mask_1 = (p_v_offsets_1 >= 0) & (p_v_offsets_1 < (V))
         b_v_new = tl.zeros([BT, BV], dtype=tl.float32)
         p_w_offsets_0 = (i_t * BT) + tl.arange(0, BT)
         p_w_offsets_1 = (0) + tl.arange(0, 64)
-        p_w = (w) + p_w_offsets_0[:, None].to(
-            tl.int64) * (stride_w) + p_w_offsets_1[None, :].to(tl.int64) * (1)
+        p_w = (
+            (w)
+            + p_w_offsets_0[:, None].to(tl.int64) * (stride_w)
+            + p_w_offsets_1[None, :].to(tl.int64) * (1)
+        )
         p_w_mask_0 = (p_w_offsets_0 >= 0) & (p_w_offsets_0 < (T))
         p_w_mask_1 = (p_w_offsets_1 >= 0) & (p_w_offsets_1 < (K))
-        b_w = tl.load(p_w,
-                      mask=p_w_mask_0[:, None] & p_w_mask_1[None, :],
-                      other=0)
+        b_w = tl.load(p_w, mask=p_w_mask_0[:, None] & p_w_mask_1[None, :], other=0)
         b_v_new += tl.dot(b_w, b_h1.to(b_w.dtype))
         if K > 64:
             p_w_offsets_0 = (i_t * BT) + tl.arange(0, BT)
             p_w_offsets_1 = (64) + tl.arange(0, 64)
-            p_w = (w) + p_w_offsets_0[:, None].to(tl.int64) * (
-                stride_w) + p_w_offsets_1[None, :].to(tl.int64) * (1)
+            p_w = (
+                (w)
+                + p_w_offsets_0[:, None].to(tl.int64) * (stride_w)
+                + p_w_offsets_1[None, :].to(tl.int64) * (1)
+            )
             p_w_mask_0 = (p_w_offsets_0 >= 0) & (p_w_offsets_0 < (T))
             p_w_mask_1 = (p_w_offsets_1 >= 0) & (p_w_offsets_1 < (K))
-            b_w = tl.load(p_w,
-                          mask=p_w_mask_0[:, None] & p_w_mask_1[None, :],
-                          other=0)
+            b_w = tl.load(p_w, mask=p_w_mask_0[:, None] & p_w_mask_1[None, :], other=0)
             b_v_new += tl.dot(b_w, b_h2.to(b_w.dtype))
         if K > 128:
             p_w_offsets_0 = (i_t * BT) + tl.arange(0, BT)
             p_w_offsets_1 = (128) + tl.arange(0, 64)
-            p_w = (w) + p_w_offsets_0[:, None].to(tl.int64) * (
-                stride_w) + p_w_offsets_1[None, :].to(tl.int64) * (1)
+            p_w = (
+                (w)
+                + p_w_offsets_0[:, None].to(tl.int64) * (stride_w)
+                + p_w_offsets_1[None, :].to(tl.int64) * (1)
+            )
             p_w_mask_0 = (p_w_offsets_0 >= 0) & (p_w_offsets_0 < (T))
             p_w_mask_1 = (p_w_offsets_1 >= 0) & (p_w_offsets_1 < (K))
-            b_w = tl.load(p_w,
-                          mask=p_w_mask_0[:, None] & p_w_mask_1[None, :],
-                          other=0)
+            b_w = tl.load(p_w, mask=p_w_mask_0[:, None] & p_w_mask_1[None, :], other=0)
             b_v_new += tl.dot(b_w, b_h3.to(b_w.dtype))
         if K > 192:
             p_w_offsets_0 = (i_t * BT) + tl.arange(0, BT)
             p_w_offsets_1 = (192) + tl.arange(0, 64)
-            p_w = (w) + p_w_offsets_0[:, None].to(tl.int64) * (
-                stride_w) + p_w_offsets_1[None, :].to(tl.int64) * (1)
+            p_w = (
+                (w)
+                + p_w_offsets_0[:, None].to(tl.int64) * (stride_w)
+                + p_w_offsets_1[None, :].to(tl.int64) * (1)
+            )
             p_w_mask_0 = (p_w_offsets_0 >= 0) & (p_w_offsets_0 < (T))
             p_w_mask_1 = (p_w_offsets_1 >= 0) & (p_w_offsets_1 < (K))
-            b_w = tl.load(p_w,
-                          mask=p_w_mask_0[:, None] & p_w_mask_1[None, :],
-                          other=0)
+            b_w = tl.load(p_w, mask=p_w_mask_0[:, None] & p_w_mask_1[None, :], other=0)
             b_v_new += tl.dot(b_w, b_h4.to(b_w.dtype))
-        b_v_new = -b_v_new + tl.load(
-            p_v, mask=p_v_mask_0[:, None] & p_v_mask_1[None, :], other=0)
+        b_v_new = -b_v_new + tl.load(p_v, mask=p_v_mask_0[:, None] & p_v_mask_1[None, :], other=0)
 
         if SAVE_NEW_VALUE:
             p_v_new_offsets_0 = (i_t * BT) + tl.arange(0, BT)
             p_v_new_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_v_new = (v_new) + p_v_new_offsets_0[:, None].to(tl.int64) * (
-                stride_v) + p_v_new_offsets_1[None, :].to(tl.int64) * (1)
-            p_v_new_mask_0 = (p_v_new_offsets_0 >= 0) & (p_v_new_offsets_0
-                                                         < (T))
-            p_v_new_mask_1 = (p_v_new_offsets_1 >= 0) & (p_v_new_offsets_1
-                                                         < (V))
-            tl.store(p_v_new,
-                     b_v_new.to(p_v_new.dtype.element_ty),
-                     mask=p_v_new_mask_0[:, None] & p_v_new_mask_1[None, :])
+            p_v_new = (
+                (v_new)
+                + p_v_new_offsets_0[:, None].to(tl.int64) * (stride_v)
+                + p_v_new_offsets_1[None, :].to(tl.int64) * (1)
+            )
+            p_v_new_mask_0 = (p_v_new_offsets_0 >= 0) & (p_v_new_offsets_0 < (T))
+            p_v_new_mask_1 = (p_v_new_offsets_1 >= 0) & (p_v_new_offsets_1 < (V))
+            tl.store(
+                p_v_new,
+                b_v_new.to(p_v_new.dtype.element_ty),
+                mask=p_v_new_mask_0[:, None] & p_v_new_mask_1[None, :],
+            )
 
         if USE_G:
             last_idx = min((i_t + 1) * BT, T) - 1
@@ -308,89 +348,111 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_v_new = b_v_new.to(k.dtype.element_ty)
         p_k_offsets_0 = (0) + tl.arange(0, 64)
         p_k_offsets_1 = (i_t * BT) + tl.arange(0, BT)
-        p_k = (k) + p_k_offsets_0[:, None].to(
-            tl.int64) * (1) + p_k_offsets_1[None, :].to(tl.int64) * (stride_k)
+        p_k = (
+            (k)
+            + p_k_offsets_0[:, None].to(tl.int64) * (1)
+            + p_k_offsets_1[None, :].to(tl.int64) * (stride_k)
+        )
         p_k_mask_0 = (p_k_offsets_0 >= 0) & (p_k_offsets_0 < (K))
         p_k_mask_1 = (p_k_offsets_1 >= 0) & (p_k_offsets_1 < (T))
-        b_k = tl.load(p_k,
-                      mask=p_k_mask_0[:, None] & p_k_mask_1[None, :],
-                      other=0)
+        b_k = tl.load(p_k, mask=p_k_mask_0[:, None] & p_k_mask_1[None, :], other=0)
         b_h1 += tl.dot(b_k, b_v_new)
         if K > 64:
             p_k_offsets_0 = (64) + tl.arange(0, 64)
             p_k_offsets_1 = (i_t * BT) + tl.arange(0, BT)
-            p_k = (k) + p_k_offsets_0[:, None].to(tl.int64) * (
-                1) + p_k_offsets_1[None, :].to(tl.int64) * (stride_k)
+            p_k = (
+                (k)
+                + p_k_offsets_0[:, None].to(tl.int64) * (1)
+                + p_k_offsets_1[None, :].to(tl.int64) * (stride_k)
+            )
             p_k_mask_0 = (p_k_offsets_0 >= 0) & (p_k_offsets_0 < (K))
             p_k_mask_1 = (p_k_offsets_1 >= 0) & (p_k_offsets_1 < (T))
-            b_k = tl.load(p_k,
-                          mask=p_k_mask_0[:, None] & p_k_mask_1[None, :],
-                          other=0)
+            b_k = tl.load(p_k, mask=p_k_mask_0[:, None] & p_k_mask_1[None, :], other=0)
             b_h2 += tl.dot(b_k, b_v_new)
         if K > 128:
             p_k_offsets_0 = (128) + tl.arange(0, 64)
             p_k_offsets_1 = (i_t * BT) + tl.arange(0, BT)
-            p_k = (k) + p_k_offsets_0[:, None].to(tl.int64) * (
-                1) + p_k_offsets_1[None, :].to(tl.int64) * (stride_k)
+            p_k = (
+                (k)
+                + p_k_offsets_0[:, None].to(tl.int64) * (1)
+                + p_k_offsets_1[None, :].to(tl.int64) * (stride_k)
+            )
             p_k_mask_0 = (p_k_offsets_0 >= 0) & (p_k_offsets_0 < (K))
             p_k_mask_1 = (p_k_offsets_1 >= 0) & (p_k_offsets_1 < (T))
-            b_k = tl.load(p_k,
-                          mask=p_k_mask_0[:, None] & p_k_mask_1[None, :],
-                          other=0)
+            b_k = tl.load(p_k, mask=p_k_mask_0[:, None] & p_k_mask_1[None, :], other=0)
             b_h3 += tl.dot(b_k, b_v_new)
         if K > 192:
             p_k_offsets_0 = (192) + tl.arange(0, 64)
             p_k_offsets_1 = (i_t * BT) + tl.arange(0, BT)
-            p_k = (k) + p_k_offsets_0[:, None].to(tl.int64) * (
-                1) + p_k_offsets_1[None, :].to(tl.int64) * (stride_k)
+            p_k = (
+                (k)
+                + p_k_offsets_0[:, None].to(tl.int64) * (1)
+                + p_k_offsets_1[None, :].to(tl.int64) * (stride_k)
+            )
             p_k_mask_0 = (p_k_offsets_0 >= 0) & (p_k_offsets_0 < (K))
             p_k_mask_1 = (p_k_offsets_1 >= 0) & (p_k_offsets_1 < (T))
-            b_k = tl.load(p_k,
-                          mask=p_k_mask_0[:, None] & p_k_mask_1[None, :],
-                          other=0)
+            b_k = tl.load(p_k, mask=p_k_mask_0[:, None] & p_k_mask_1[None, :], other=0)
             b_h4 += tl.dot(b_k, b_v_new)
 
     # epilogue — write final state back to pool-layout [slots, HV, V, K].
     if STORE_FINAL_STATE or USE_INDEXED_STATE:
         p_ht_offsets_0 = (0) + tl.arange(0, 64)
         p_ht_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-        p_ht = (ht) + p_ht_offsets_0[:, None].to(
-            tl.int64) * (1) + p_ht_offsets_1[None, :].to(tl.int64) * (K)
+        p_ht = (
+            (ht)
+            + p_ht_offsets_0[:, None].to(tl.int64) * (1)
+            + p_ht_offsets_1[None, :].to(tl.int64) * (K)
+        )
         p_ht_mask_0 = (p_ht_offsets_0 >= 0) & (p_ht_offsets_0 < (K))
         p_ht_mask_1 = (p_ht_offsets_1 >= 0) & (p_ht_offsets_1 < (V))
-        tl.store(p_ht,
-                 b_h1.to(p_ht.dtype.element_ty),
-                 mask=p_ht_mask_0[:, None] & p_ht_mask_1[None, :])
+        tl.store(
+            p_ht, b_h1.to(p_ht.dtype.element_ty), mask=p_ht_mask_0[:, None] & p_ht_mask_1[None, :]
+        )
         if K > 64:
             p_ht_offsets_0 = (64) + tl.arange(0, 64)
             p_ht_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_ht = (ht) + p_ht_offsets_0[:, None].to(
-                tl.int64) * (1) + p_ht_offsets_1[None, :].to(tl.int64) * (K)
+            p_ht = (
+                (ht)
+                + p_ht_offsets_0[:, None].to(tl.int64) * (1)
+                + p_ht_offsets_1[None, :].to(tl.int64) * (K)
+            )
             p_ht_mask_0 = (p_ht_offsets_0 >= 0) & (p_ht_offsets_0 < (K))
             p_ht_mask_1 = (p_ht_offsets_1 >= 0) & (p_ht_offsets_1 < (V))
-            tl.store(p_ht,
-                     b_h2.to(p_ht.dtype.element_ty),
-                     mask=p_ht_mask_0[:, None] & p_ht_mask_1[None, :])
+            tl.store(
+                p_ht,
+                b_h2.to(p_ht.dtype.element_ty),
+                mask=p_ht_mask_0[:, None] & p_ht_mask_1[None, :],
+            )
         if K > 128:
             p_ht_offsets_0 = (128) + tl.arange(0, 64)
             p_ht_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_ht = (ht) + p_ht_offsets_0[:, None].to(
-                tl.int64) * (1) + p_ht_offsets_1[None, :].to(tl.int64) * (K)
+            p_ht = (
+                (ht)
+                + p_ht_offsets_0[:, None].to(tl.int64) * (1)
+                + p_ht_offsets_1[None, :].to(tl.int64) * (K)
+            )
             p_ht_mask_0 = (p_ht_offsets_0 >= 0) & (p_ht_offsets_0 < (K))
             p_ht_mask_1 = (p_ht_offsets_1 >= 0) & (p_ht_offsets_1 < (V))
-            tl.store(p_ht,
-                     b_h3.to(p_ht.dtype.element_ty),
-                     mask=p_ht_mask_0[:, None] & p_ht_mask_1[None, :])
+            tl.store(
+                p_ht,
+                b_h3.to(p_ht.dtype.element_ty),
+                mask=p_ht_mask_0[:, None] & p_ht_mask_1[None, :],
+            )
         if K > 192:
             p_ht_offsets_0 = (192) + tl.arange(0, 64)
             p_ht_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_ht = (ht) + p_ht_offsets_0[:, None].to(
-                tl.int64) * (1) + p_ht_offsets_1[None, :].to(tl.int64) * (K)
+            p_ht = (
+                (ht)
+                + p_ht_offsets_0[:, None].to(tl.int64) * (1)
+                + p_ht_offsets_1[None, :].to(tl.int64) * (K)
+            )
             p_ht_mask_0 = (p_ht_offsets_0 >= 0) & (p_ht_offsets_0 < (K))
             p_ht_mask_1 = (p_ht_offsets_1 >= 0) & (p_ht_offsets_1 < (V))
-            tl.store(p_ht,
-                     b_h4.to(p_ht.dtype.element_ty),
-                     mask=p_ht_mask_0[:, None] & p_ht_mask_1[None, :])
+            tl.store(
+                p_ht,
+                b_h4.to(p_ht.dtype.element_ty),
+                mask=p_ht_mask_0[:, None] & p_ht_mask_1[None, :],
+            )
 
 
 def chunk_gated_delta_rule_fwd_h(
@@ -410,8 +472,9 @@ def chunk_gated_delta_rule_fwd_h(
     H = u.shape[-2]
     BT = chunk_size
 
-    chunk_indices = (prepare_chunk_indices(cu_seqlens, chunk_size)
-                     if cu_seqlens is not None else None)
+    chunk_indices = (
+        prepare_chunk_indices(cu_seqlens, chunk_size) if cu_seqlens is not None else None
+    )
     # N: the actual number of sequences in the batch with either equal or variable lengths
     if cu_seqlens is None:
         N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
@@ -426,14 +489,13 @@ def chunk_gated_delta_rule_fwd_h(
     h = k.new_empty(B, NT, H, K, V)
     use_indexed_state = initial_state is not None and initial_state_indices is not None
     if use_indexed_state and not inplace_indexed_state_update:
-        raise ValueError(
-            "Indexed chunk state updates require inplace_indexed_state_update=True."
-        )
+        raise ValueError("Indexed chunk state updates require inplace_indexed_state_update=True.")
     store_final_state_in_kernel = output_final_state and not use_indexed_state
     # Kernel writes final state in [V, K] layout (K innermost) to match the
     # pool layout. Allocate accordingly so the tensor's shape reflects memory.
-    final_state = (k.new_empty(N, H, V, K, dtype=torch.float32)
-                   if store_final_state_in_kernel else None)
+    final_state = (
+        k.new_empty(N, H, V, K, dtype=torch.float32) if store_final_state_in_kernel else None
+    )
 
     v_new = torch.empty_like(u) if save_new_value else None
 
@@ -463,6 +525,5 @@ def chunk_gated_delta_rule_fwd_h(
     if output_final_state and use_indexed_state:
         # The indexed kernel path updates h0 in-place, so returning
         # the final state means gathering those updated slots back out.
-        final_state = initial_state.index_select(
-            0, initial_state_indices.to(torch.long))
+        final_state = initial_state.index_select(0, initial_state_indices.to(torch.long))
     return h, v_new, final_state

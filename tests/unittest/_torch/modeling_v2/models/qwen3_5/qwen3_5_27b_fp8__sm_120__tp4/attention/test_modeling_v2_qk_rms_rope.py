@@ -5,7 +5,9 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.attention.qk_rms_rope import qk_rms_rope as op
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.attention.qk_rms_rope import (
+    qk_rms_rope as op,
+)
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(get_sm_version() != 120, reason="certified on sm_120")
@@ -16,7 +18,9 @@ def test_cells(cell):
     s = cell.spec
     rows, hq, hkv, hd = s["rows"], s["heads"], s["kv_heads"], s["head_dim"]
     g = torch.Generator(device="cuda").manual_seed(9)
-    qkv = torch.randn(rows, (hq + hkv) * hd + s["extra"], generator=g, device="cuda").to(torch.bfloat16)
+    qkv = torch.randn(rows, (hq + hkv) * hd + s["extra"], generator=g, device="cuda").to(
+        torch.bfloat16
+    )
     qw = (torch.randn(hd, generator=g, device="cuda") * 0.5 + 1).to(torch.bfloat16)
     kw = (torch.randn(hd, generator=g, device="cuda") * 0.5 + 1).to(torch.bfloat16)
     pos = torch.randint(0, 20000, (rows,), generator=g, device="cuda").float()

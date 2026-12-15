@@ -5,7 +5,14 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.embedding.masked_embedding_gather import HIDDEN, TP, VOCAB, masked_embedding_gather as op
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.embedding.masked_embedding_gather import (  # noqa: E501
+    HIDDEN,
+    TP,
+    VOCAB,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.embedding.masked_embedding_gather import (  # noqa: E501
+    masked_embedding_gather as op,
+)
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(get_sm_version() != 120, reason="certified on sm_120")
@@ -28,7 +35,9 @@ def _ids(spec):
     ids = torch.randint(0, VOCAB, (spec["tokens"],), generator=g, device="cuda")
     if spec["ids"] == "edges":
         s = spec["shard"] * LOCAL
-        edges = torch.tensor([-1, s - 1, s, s + LOCAL - 1, s + LOCAL, VOCAB, VOCAB + 5, 2**31 - 1, -(2**31)])
+        edges = torch.tensor(
+            [-1, s - 1, s, s + LOCAL - 1, s + LOCAL, VOCAB, VOCAB + 5, 2**31 - 1, -(2**31)]
+        )
         ids[: edges.numel()] = edges.clamp(min=-(2**31), max=2**31 - 1).to(ids.device)
     return ids.to(torch.int32)
 

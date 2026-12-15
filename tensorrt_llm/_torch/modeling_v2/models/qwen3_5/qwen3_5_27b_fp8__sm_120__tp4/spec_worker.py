@@ -16,5 +16,7 @@ def make_spec_worker(spec_config, model_config, mapping):
         mapping,
         use_separate_draft_kv_cache=should_use_separate_draft_kv_cache(spec_config),
     )
-    assert worker is not None, f"the engine resolved no spec worker for {spec_config.spec_dec_mode!r}"
+    assert worker is not None, (
+        f"the engine resolved no spec worker for {spec_config.spec_dec_mode!r}"
+    )
     return worker

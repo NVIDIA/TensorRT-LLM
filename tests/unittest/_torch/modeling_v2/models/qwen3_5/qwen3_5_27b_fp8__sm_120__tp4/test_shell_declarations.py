@@ -22,5 +22,7 @@ def test_runtime_hooks_readable_from_class(shell):
 
 def test_dflash_shell_builds_no_builtin_drafter():
     # The built-in one-engine base would build its own drafter and worker for DFlash.
-    assert not issubclass(modeling.ModelingV2Qwen3527BFp8Sm120Tp4DFlash, SpecDecOneEngineForCausalLM)
+    assert not issubclass(
+        modeling.ModelingV2Qwen3527BFp8Sm120Tp4DFlash, SpecDecOneEngineForCausalLM
+    )
     assert issubclass(modeling.ModelingV2Qwen3527BFp8Sm120Tp4, SpecDecOneEngineForCausalLM)

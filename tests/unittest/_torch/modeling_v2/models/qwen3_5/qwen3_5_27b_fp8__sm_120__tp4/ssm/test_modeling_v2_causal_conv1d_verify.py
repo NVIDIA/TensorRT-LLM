@@ -36,7 +36,9 @@ def test_verify_matches_reference(cell):
     pool_before = pool.clone()
     live = idx.long()
     got_y = causal_conv1d_verify(x, pool, weight, idx, inter, ii)
-    torch.testing.assert_close(got_y, want_y, rtol=2e-2, atol=1.5e-2)  # fp32 vs fp64 taps: one bf16 ulp
+    torch.testing.assert_close(
+        got_y, want_y, rtol=2e-2, atol=1.5e-2
+    )  # fp32 vs fp64 taps: one bf16 ulp
     assert torch.equal(inter[:n], want_w), "saved per-step windows"
     assert torch.equal(pool[live], want_w[:, -1]), "conv_state advanced past every row"
     others = torch.ones(pool.shape[0], dtype=torch.bool, device=DEV)

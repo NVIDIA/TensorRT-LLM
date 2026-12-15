@@ -14,10 +14,12 @@ from .index import prepare_chunk_indices
 from .op import safe_exp
 
 
-@triton.heuristics({
-    "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    "USE_G": lambda args: args["g_cumsum"] is not None,
-})
+@triton.heuristics(
+    {
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "USE_G": lambda args: args["g_cumsum"] is not None,
+    }
+)
 # @triton.autotune(
 #     configs=[
 #         triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
@@ -47,10 +49,14 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(
-            tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(
-            tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+        i_n, i_t = (
+            tl.load(chunk_indices + i_t * 2).to(tl.int32),
+            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
+        )
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int32),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+        )
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
@@ -65,14 +71,14 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     for i_k in range(tl.cdiv(K, BK)):
         p_k_offsets_0 = (i_t * BT) + tl.arange(0, BT)
         p_k_offsets_1 = (i_k * BK) + tl.arange(0, BK)
-        p_k = (k + (bos * Hg + i_h //
-                    (H // Hg)) * K) + p_k_offsets_0[:, None].to(tl.int64) * (
-                        Hg * K) + p_k_offsets_1[None, :].to(tl.int64) * (1)
+        p_k = (
+            (k + (bos * Hg + i_h // (H // Hg)) * K)
+            + p_k_offsets_0[:, None].to(tl.int64) * (Hg * K)
+            + p_k_offsets_1[None, :].to(tl.int64) * (1)
+        )
         p_k_mask_0 = (p_k_offsets_0 >= 0) & (p_k_offsets_0 < (T))
         p_k_mask_1 = (p_k_offsets_1 >= 0) & (p_k_offsets_1 < (K))
-        b_k = tl.load(p_k,
-                      mask=p_k_mask_0[:, None] & p_k_mask_1[None, :],
-                      other=0)
+        b_k = tl.load(p_k, mask=p_k_mask_0[:, None] & p_k_mask_1[None, :], other=0)
         b_kb = b_k * b_beta[:, None]
         b_A += tl.dot(b_kb.to(b_k.dtype), tl.trans(b_k))
 
@@ -87,13 +93,14 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     b_A = tl.where(o_t[:, None] > o_t[None, :], b_A, 0)
     p_A_offsets_0 = (i_t * BT) + tl.arange(0, BT)
     p_A_offsets_1 = (0) + tl.arange(0, BT)
-    p_A = (A + (bos * H + i_h) * BT) + p_A_offsets_0[:, None].to(
-        tl.int64) * (BT * H) + p_A_offsets_1[None, :].to(tl.int64) * (1)
+    p_A = (
+        (A + (bos * H + i_h) * BT)
+        + p_A_offsets_0[:, None].to(tl.int64) * (BT * H)
+        + p_A_offsets_1[None, :].to(tl.int64) * (1)
+    )
     p_A_mask_0 = (p_A_offsets_0 >= 0) & (p_A_offsets_0 < (T))
     p_A_mask_1 = (p_A_offsets_1 >= 0) & (p_A_offsets_1 < (BT))
-    tl.store(p_A,
-             b_A.to(p_A.dtype.element_ty),
-             mask=p_A_mask_0[:, None] & p_A_mask_1[None, :])
+    tl.store(p_A, b_A.to(p_A.dtype.element_ty), mask=p_A_mask_0[:, None] & p_A_mask_1[None, :])
 
 
 def chunk_scaled_dot_kkt_fwd(
@@ -131,8 +138,7 @@ def chunk_scaled_dot_kkt_fwd(
 
     H = beta.shape[-1]
     BT = chunk_size
-    chunk_indices = (prepare_chunk_indices(cu_seqlens, BT)
-                     if cu_seqlens is not None else None)
+    chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
     chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](

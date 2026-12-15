@@ -55,7 +55,9 @@ class CheckpointReader:
     def keys(self):
         return self._file_of.keys()
 
-    def read(self, key: str, rows: Optional[slice] = None, cols: Optional[slice] = None) -> torch.Tensor:
+    def read(
+        self, key: str, rows: Optional[slice] = None, cols: Optional[slice] = None
+    ) -> torch.Tensor:
         fn = self._file_of[key]
         if fn not in self._open:
             self._open[fn] = self._safe_open(os.path.join(self._path, fn), "pt")
@@ -65,7 +67,9 @@ class CheckpointReader:
         if len(sl.get_shape()) == 1:
             assert cols is None
             return sl[rows]
-        return sl[rows if rows is not None else slice(None), cols if cols is not None else slice(None)]
+        return sl[
+            rows if rows is not None else slice(None), cols if cols is not None else slice(None)
+        ]
 
 
 class DictReader:
@@ -83,7 +87,9 @@ class DictReader:
             return t
         if t.dim() == 1:
             return t[rows]
-        return t[rows if rows is not None else slice(None), cols if cols is not None else slice(None)]
+        return t[
+            rows if rows is not None else slice(None), cols if cols is not None else slice(None)
+        ]
 
 
 def weight_manifest(dims: DrafterDims) -> Dict[str, Tuple[Tuple[int, ...], torch.dtype]]:
@@ -125,7 +131,11 @@ def iter_rank_weights(
     i_rows = _rank_slice(dims.inter, tp, rank)
 
     def get(key, rows=None, cols=None):
-        return reader.read(key, rows=rows, cols=cols).to(device=device, dtype=torch.bfloat16).contiguous()
+        return (
+            reader.read(key, rows=rows, cols=cols)
+            .to(device=device, dtype=torch.bfloat16)
+            .contiguous()
+        )
 
     for key in ("fc.weight", "hidden_norm.weight", "norm.weight"):
         yield key, get(key)
@@ -136,7 +146,13 @@ def iter_rank_weights(
         a = c + "self_attn."
         yield (
             p + "self_attn.qkv_proj.weight",
-            torch.cat([get(a + "q_proj.weight", rows=q_rows), get(a + "k_proj.weight", rows=kv_rows), get(a + "v_proj.weight", rows=kv_rows)]),
+            torch.cat(
+                [
+                    get(a + "q_proj.weight", rows=q_rows),
+                    get(a + "k_proj.weight", rows=kv_rows),
+                    get(a + "v_proj.weight", rows=kv_rows),
+                ]
+            ),
         )
         yield p + "self_attn.o_proj.weight", get(a + "o_proj.weight", cols=q_rows)
         yield p + "self_attn.q_norm.weight", get(a + "q_norm.weight")
@@ -144,7 +160,9 @@ def iter_rank_weights(
         m = c + "mlp."
         yield (
             p + "mlp.gate_up_proj.weight",
-            torch.cat([get(m + "gate_proj.weight", rows=i_rows), get(m + "up_proj.weight", rows=i_rows)]),
+            torch.cat(
+                [get(m + "gate_proj.weight", rows=i_rows), get(m + "up_proj.weight", rows=i_rows)]
+            ),
         )
         yield p + "mlp.down_proj.weight", get(m + "down_proj.weight", cols=i_rows)
 
@@ -157,10 +175,14 @@ def load_rank_weights(
     out = dict(iter_rank_weights(reader, dims, rank, device))
     manifest = weight_manifest(dims)
     if set(out) != set(manifest):
-        raise ValueError(f"drafter tensors differ from the manifest: {sorted(set(out) ^ set(manifest))[:8]}")
+        raise ValueError(
+            f"drafter tensors differ from the manifest: {sorted(set(out) ^ set(manifest))[:8]}"
+        )
     for name, (shape, dtype) in manifest.items():
         if tuple(out[name].shape) != shape or out[name].dtype != dtype:
-            raise ValueError(f"{name}: got {tuple(out[name].shape)} {out[name].dtype}, expected {shape} {dtype}")
+            raise ValueError(
+                f"{name}: got {tuple(out[name].shape)} {out[name].dtype}, expected {shape} {dtype}"
+            )
     if strict:
         consumed = {"fc.weight", "hidden_norm.weight", "norm.weight"}
         for i in range(dims.layers):
@@ -168,13 +190,22 @@ def load_rank_weights(
             consumed.update(
                 c + s
                 for s in (
-                    "input_layernorm.weight", "post_attention_layernorm.weight",
-                    "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
-                    "self_attn.o_proj.weight", "self_attn.q_norm.weight", "self_attn.k_norm.weight",
-                    "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight",
+                    "input_layernorm.weight",
+                    "post_attention_layernorm.weight",
+                    "self_attn.q_proj.weight",
+                    "self_attn.k_proj.weight",
+                    "self_attn.v_proj.weight",
+                    "self_attn.o_proj.weight",
+                    "self_attn.q_norm.weight",
+                    "self_attn.k_norm.weight",
+                    "mlp.gate_proj.weight",
+                    "mlp.up_proj.weight",
+                    "mlp.down_proj.weight",
                 )
             )
         extra = sorted(set(reader.keys()) - consumed)
         if extra:
-            raise ValueError(f"the drafter checkpoint holds tensors this loader does not read: {extra[:8]}")
+            raise ValueError(
+                f"the drafter checkpoint holds tensors this loader does not read: {extra[:8]}"
+            )
     return out
