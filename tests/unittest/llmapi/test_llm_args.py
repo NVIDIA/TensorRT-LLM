@@ -2597,6 +2597,25 @@ class TestKvCacheManagerV2AutoResolution:
 
         assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is False
 
+        if (backend, runtime) == ("NIXL", "CPP"):
+            for kwargs, match in (
+                ({
+                    "defer_decode_resize": True
+                }, "defer_decode_resize requires"),
+                ({
+                    "disagg_gen_prealloc_tokens": 96
+                }, "disagg_gen_prealloc_tokens requires"),
+            ):
+                demoted = TorchLlmArgs(
+                    model="/tmp/dummy_model",
+                    kv_cache_config=KvCacheConfig(
+                        use_kv_cache_manager_v2="auto", **kwargs),
+                    cache_transceiver_config=CacheTransceiverConfig(
+                        backend=backend, transceiver_runtime=runtime),
+                )
+                with pytest.raises(ValueError, match=match):
+                    _resolve_kv_cache_manager_v2_auto(demoted, self._PreferV2)
+
     def test_auto_v2_keeps_python_nixl_preference(self):
         llm_args = TorchLlmArgs(
             model="/tmp/dummy_model",
