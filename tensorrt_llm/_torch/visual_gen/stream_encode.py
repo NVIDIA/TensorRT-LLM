@@ -53,13 +53,23 @@ class StreamingMp4Encoder:
     audio output with the event that marks it complete. ``finish`` waits for ffmpeg and returns
     the MP4 path, which the caller owns (its directory is removed with :meth:`discard`). Both waits
     fail after ``_STALL_TIMEOUT_SECONDS`` in which neither the bytes fed to ffmpeg nor its MP4 grow.
+
+    ``scratch_root``: the directory to create the encoder's directory under (``None``: the system
+    temporary directory). The coordinator that owns it removes the directories no response
+    delivered once its worker group has stopped.
     """
 
-    def __init__(self, num_frames: int, frame_rate: float, audio_sample_rate: int) -> None:
+    def __init__(
+        self,
+        num_frames: int,
+        frame_rate: float,
+        audio_sample_rate: int,
+        scratch_root: Optional[str] = None,
+    ) -> None:
         self.num_frames = num_frames
         self.frame_rate = frame_rate
         self.audio_sample_rate = audio_sample_rate
-        self.directory = tempfile.mkdtemp(prefix="trtllm-stream-encode-")
+        self.directory = tempfile.mkdtemp(prefix="trtllm-stream-encode-", dir=scratch_root)
         self.output_path = os.path.join(self.directory, "video.mp4")
         self.frames_written = 0
         self.bytes_fed = 0

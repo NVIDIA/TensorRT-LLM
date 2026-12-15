@@ -243,6 +243,7 @@ def test_worker_encode_failure_discards_partial_mp4(monkeypatch) -> None:
     pipeline = SimpleNamespace(
         rank=0,
         audio_vae=SimpleNamespace(config=SimpleNamespace(sampling_rate=24000)),
+        stream_encode_root=None,
     )
 
     def fail(encoder: StreamingMp4Encoder) -> str:
@@ -258,6 +259,39 @@ def test_worker_encode_failure_discards_partial_mp4(monkeypatch) -> None:
             encoder.finish()
 
     assert not os.path.exists(encoder.directory)
+
+
+def test_each_pipeline_encodes_under_its_own_root_while_another_creates_encoders(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(StreamingMp4Encoder, "is_available", lambda: True)
+    roots = [tmp_path / "first", tmp_path / "second"]
+    for root in roots:
+        root.mkdir()
+    pipelines = [
+        SimpleNamespace(
+            rank=0,
+            audio_vae=SimpleNamespace(config=SimpleNamespace(sampling_rate=24000)),
+            stream_encode_root=str(root),
+        )
+        for root in roots
+    ]
+    both_open = threading.Barrier(2, timeout=15)
+
+    def encode(pipeline: SimpleNamespace) -> list[str]:
+        directories = []
+        for _ in range(3):
+            with H3PipelineBase._stream_encoder(pipeline, num_frames=9, enabled=True) as encoder:
+                both_open.wait()
+                directories.append(encoder.directory)
+                encoder.discard()
+        return directories
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(encode, pipelines))
+
+    for root, directories in zip(roots, results):
+        assert [os.path.dirname(directory) for directory in directories] == [str(root)] * 3
 
 
 def test_encoder_timeout_kills_a_child_that_never_reads(monkeypatch) -> None:

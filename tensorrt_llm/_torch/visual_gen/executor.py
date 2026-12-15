@@ -5,7 +5,9 @@ import asyncio
 import atexit
 import os
 import queue
+import shutil
 import socket
+import tempfile
 import threading
 import time
 import traceback
@@ -79,6 +81,22 @@ def _reap_worker_process(process: mp.Process) -> bool:
             process.kill()
             process.join(timeout=WORKER_TIMEOUT)
     return True
+
+
+def _reclaim_stream_encode_dirs(root: str, handed_off: Set[str]) -> None:
+    """Remove the encoder directories under ``root`` that no waiter received.
+
+    Call only once the worker group that encodes under ``root`` has stopped. A delivered
+    directory belongs to the consumer of its response, which removes it after reading the MP4.
+    """
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return
+    for name in names:
+        path = os.path.join(root, name)
+        if path not in handed_off:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def _release_output_handles(output: PipelineOutput) -> None:
@@ -867,6 +885,7 @@ def run_diffusion_worker(
     report_addr: Optional[str] = None,
     report_hmac_key: Optional[bytes] = None,
     executor_factory: Optional[Callable[..., DiffusionExecutor]] = None,
+    stream_encode_dir: Optional[str] = None,
 ):
     """Entry point for worker process.
 
@@ -884,6 +903,9 @@ def run_diffusion_worker(
 
     ``executor_factory``: Builds the executor this worker runs; called with
     ``DiffusionExecutor``'s arguments. ``None`` builds a ``DiffusionExecutor``.
+
+    ``stream_encode_dir``: The coordinator-owned directory under which this worker's pipeline
+    makes its MP4 encoder directories (``BasePipeline.stream_encode_root``).
     """
     # This native watchdog starts before CUDA, distributed, or model
     # initialization and does not depend on the Python GIL. It follows the
@@ -960,6 +982,8 @@ def run_diffusion_worker(
             report_addr=report_addr,
             report_hmac_key=report_hmac_key,
         )
+        if executor.pipeline is not None:
+            executor.pipeline.stream_encode_root = stream_encode_dir
         try:
             executor.serve_forever()
         finally:
@@ -1108,6 +1132,12 @@ class DiffusionRemoteClient:
             self._monitor_worker_liveness = False
             self._worker_failure: Optional[str] = None
             self._request_to_send: Optional[DiffusionRequest] = None
+            # Private to this client: the worker group's MP4 encoders make their directories
+            # here, and the directories no waiter received are removed once the group stops.
+            self._stream_encode_root: Optional[str] = tempfile.mkdtemp(
+                prefix="trtllm-visualgen-encode-"
+            )
+            self._stream_encode_handed_off: Set[str] = set()
 
             self.background_thread = _Thread(target=self._serve_forever_thread, daemon=True)
 
@@ -1125,6 +1155,10 @@ class DiffusionRemoteClient:
         except BaseException:
             self._close_memory_report_gatherer()
             self._rendezvous_store = None
+            # No worker has started yet, so nothing can write under the root.
+            root = getattr(self, "_stream_encode_root", None)
+            if root is not None:
+                shutil.rmtree(root, ignore_errors=True)
             raise
 
         try:
@@ -1155,6 +1189,7 @@ class DiffusionRemoteClient:
                             "parent_pid": parent_pid,
                             "use_client_store": True,
                             "executor_factory": self._executor_factory(),
+                            "stream_encode_dir": self._stream_encode_root,
                         },
                     )
                     self.worker_processes.append(p)
@@ -1190,6 +1225,7 @@ class DiffusionRemoteClient:
                         "local_rank": local_rank,
                         "in_client_process": True,
                         "executor_factory": self._executor_factory(),
+                        "stream_encode_dir": self._stream_encode_root,
                     },
                     daemon=True,
                 )
@@ -1267,42 +1303,53 @@ class DiffusionRemoteClient:
 
         start_time = time.time()
         results = {}
+        # Taken from completed_responses by this call; given back if it is cancelled.
+        popped: Dict[int, DiffusionResponse] = {}
 
-        while len(results) < len(ids):
-            async with self.lock:
-                for req_id in ids:
-                    if req_id in self.completed_responses:
-                        results[req_id] = self.completed_responses.pop(req_id)
+        try:
+            while len(results) < len(ids):
+                async with self.lock:
+                    for req_id in ids:
+                        if req_id in self.completed_responses:
+                            results[req_id] = popped[req_id] = self.completed_responses.pop(req_id)
 
-            # All responses collected
-            if len(results) == len(ids):
-                break
-
-            if self._worker_failure is not None:
-                for req_id in ids:
-                    if req_id not in results:
-                        results[req_id] = DiffusionResponse(
-                            request_id=req_id,
-                            error_msg=self._worker_failure,
-                        )
-                break
-
-            # Check if overall timeout exceeded
-            if timeout is not None:
-                elapsed = time.time() - start_time
-                if elapsed >= timeout:
+                # All responses collected
+                if len(results) == len(ids):
                     break
-                # Wait for remaining time or AWAIT_TIMEOUT, whichever is shorter
-                wait_time = min(timeout - elapsed, AWAIT_TIMEOUT)
-            else:
-                wait_time = AWAIT_TIMEOUT
 
-            try:
-                await asyncio.wait_for(self.response_event.wait(), timeout=wait_time)
-            except asyncio.TimeoutError:
-                pass
-            self.response_event.clear()
+                if self._worker_failure is not None:
+                    for req_id in ids:
+                        if req_id not in results:
+                            results[req_id] = DiffusionResponse(
+                                request_id=req_id,
+                                error_msg=self._worker_failure,
+                            )
+                    break
 
+                # Check if overall timeout exceeded
+                if timeout is not None:
+                    elapsed = time.time() - start_time
+                    if elapsed >= timeout:
+                        break
+                    # Wait for remaining time or AWAIT_TIMEOUT, whichever is shorter
+                    wait_time = min(timeout - elapsed, AWAIT_TIMEOUT)
+                else:
+                    wait_time = AWAIT_TIMEOUT
+
+                try:
+                    await asyncio.wait_for(self.response_event.wait(), timeout=wait_time)
+                except asyncio.TimeoutError:
+                    pass
+                self.response_event.clear()
+        except BaseException:
+            self._give_back(popped)
+            raise
+
+        # Only now has a caller received the outputs, and with them their MP4 directories.
+        for req_id, response in results.items():
+            results[req_id] = self._unless_reclaimed(response)
+            if isinstance(results[req_id].output, PipelineOutput):
+                self._claim_encoded_video(results[req_id].output)
         out = [results.get(rid) for rid in ids]
         return out[0] if is_single else out
 
@@ -1405,6 +1452,71 @@ class DiffusionRemoteClient:
             logger.error(f"DiffusionClient: Error sending request: {e}")
             logger.error(traceback.format_exc())
 
+    def _claim_encoded_video(self, output: PipelineOutput) -> None:
+        """Keep the directory of ``output``'s MP4 out of the reclaim: its waiter owns it now.
+
+        Directories their consumer has already removed are dropped from the record first.
+        """
+        if output.encoded_video_path is None:
+            return
+        handed_off = getattr(self, "_stream_encode_handed_off", set())
+        self._stream_encode_handed_off = {path for path in handed_off if os.path.isdir(path)}
+        self._stream_encode_handed_off.add(os.path.dirname(output.encoded_video_path))
+
+    def _reclaim_stream_encodes(self, *, remove_root: bool) -> None:
+        """Remove the encoder directories no waiter received; the worker group has stopped.
+
+        Skipped while a local worker process is still alive, since its encoder may still write.
+        ``remove_root`` also removes the root if no delivered MP4 is left in it; a root that still
+        holds one stays, and is empty once their consumers have removed them.
+        """
+        root = getattr(self, "_stream_encode_root", None)
+        if root is None or any(
+            process.is_alive() for process in getattr(self, "worker_processes", [])
+        ):
+            return
+        _reclaim_stream_encode_dirs(root, getattr(self, "_stream_encode_handed_off", set()))
+        if remove_root:
+            try:
+                os.rmdir(root)
+            except OSError:
+                return
+            self._stream_encode_root = None
+
+    def _unless_reclaimed(self, response: DiffusionResponse) -> DiffusionResponse:
+        """``response``, or the worker failure if its MP4 belongs to a failed worker group.
+
+        After a failure the reclaim removes every MP4 directory no caller received, so an
+        output that still names one cannot be delivered. Outputs without an MP4 are kept.
+        """
+        output = response.output
+        if (
+            self._worker_failure is None
+            or not isinstance(output, PipelineOutput)
+            or output.encoded_video_path is None
+        ):
+            return response
+        output.discard_encoded_video()
+        return DiffusionResponse(request_id=response.request_id, error_msg=self._worker_failure)
+
+    def _fail_buffered_outputs(self) -> None:
+        """Replace each buffered output with an MP4 by the worker failure.
+
+        Runs on the event loop thread, so no waiter is between its check and its pop.
+        """
+        for request_id, response in list(self.completed_responses.items()):
+            self.completed_responses[request_id] = self._unless_reclaimed(response)
+
+    def _give_back(self, popped: Dict[int, DiffusionResponse]) -> None:
+        """Return the responses a cancelled waiter took, so a later waiter or the reclaim gets them."""
+        for request_id, response in popped.items():
+            if request_id in self._abandoned_request_ids:
+                self._abandoned_request_ids.discard(request_id)
+                if isinstance(response.output, PipelineOutput):
+                    response.output.discard_encoded_video()
+                continue
+            self.completed_responses[request_id] = self._unless_reclaimed(response)
+
     def _process_responses(self, max_responses: int = 1):
         """Poll once, then drain a bounded burst of already-ready responses."""
         try:
@@ -1457,7 +1569,7 @@ class DiffusionRemoteClient:
                         response.request_id, self.pending_requests.qsize()
                     )
                 return
-            self.completed_responses[response.request_id] = response
+            self.completed_responses[response.request_id] = self._unless_reclaimed(response)
         # Record completion outside the asyncio lock to avoid blocking the
         # event loop on the (uncontended) tracker mutex.  The READY signal
         # uses request_id == -1 and is not tracked as a real request.
@@ -1633,6 +1745,10 @@ class DiffusionRemoteClient:
             else:
                 for process in self.worker_processes:
                     _reap_worker_process(process)
+            # A worker killed before publishing its MP4 leaves its encoder directory here, and a
+            # waiter now gets the failure instead of a buffered output, whose MP4 goes too.
+            self._fail_buffered_outputs()
+            self._reclaim_stream_encodes(remove_root=False)
         finally:
             self._discard_unsent_request(request_to_discard)
 
@@ -1736,6 +1852,9 @@ class DiffusionRemoteClient:
                         f"{EXT_WORKER_TEARDOWN_TIMEOUT:.0f}s; the other ranks may hang in "
                         "destroy_process_group"
                     )
+            # Once the coordinator loop has stopped, no waiter can take a buffered output.
+            if not self.background_thread.is_alive():
+                self._reclaim_stream_encodes(remove_root=True)
         except BaseException as e:
             if shutdown_error is None:
                 shutdown_error = e

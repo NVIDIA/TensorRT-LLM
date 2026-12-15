@@ -368,7 +368,10 @@ class H3PipelineBase(BasePipeline):
         if enabled and self.rank == 0 and StreamingMp4Encoder.is_available():
             try:
                 encoder = StreamingMp4Encoder(
-                    num_frames, float(MINIMAX_H3_FPS), int(self.audio_vae.config.sampling_rate)
+                    num_frames,
+                    float(MINIMAX_H3_FPS),
+                    int(self.audio_vae.config.sampling_rate),
+                    scratch_root=self.stream_encode_root,
                 )
             except OSError as error:
                 logger.warning(
