@@ -10,6 +10,7 @@ The Helix prefill of a whole layer is the general target's ``test_modeling_v2_he
 """
 
 import zlib
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,7 +18,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.helix_prefill_kv import (
     rebase_topk_to_compact_kv,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import helix_prefill
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix_prefill import (
+    forward_context_sparse_attn_helix,
     helix_sparse_prefill_mla,
 )
 
@@ -47,16 +50,19 @@ def _cell_inputs(spec, rows=64, kv_rows=4096, seed=0):
     return q_heads, w_uk, w_uv, kv, indices, (nope + rope) ** -0.5
 
 
+_CELLS = list(helix_sparse_prefill_mla.CELLS)
+# More heads than one 64-head call: the 128-head FlashMLA path.
+_WIDE = dict(_CELLS[0].spec, heads=96)
+
+
 @on_sm(103)
 @pytest.mark.parametrize(
-    "cell",
-    helix_sparse_prefill_mla.CELLS,
-    ids=[c.why[-12:] for c in helix_sparse_prefill_mla.CELLS],
+    "spec, seed",
+    [(c.spec, zlib.crc32(c.why.encode())) for c in _CELLS] + [(_WIDE, 0)],
+    ids=[c.why[-12:] for c in _CELLS] + ["96 heads"],
 )
-def test_sparse_prefill_matches_reference(cell):
-    q_heads, w_uk, w_uv, kv, indices, scale = _cell_inputs(
-        cell.spec, seed=zlib.crc32(cell.why.encode())
-    )
+def test_sparse_prefill_matches_reference(spec, seed):
+    q_heads, w_uk, w_uv, kv, indices, scale = _cell_inputs(spec, seed=seed)
     out = torch.empty(
         q_heads.shape[0], q_heads.shape[1], w_uv.shape[1], dtype=torch.bfloat16, device="cuda"
     )
@@ -77,3 +83,43 @@ def test_rebase_topk_moves_request_local_positions_to_compact_rows():
     out = rebase_topk_to_compact_kv(topk, req_idx, kv_indptr)
     expected = [[0, 9, -1, -1], [10, 24, -1, 13], [-1, -1, 12, 17]]
     assert out.squeeze(1).tolist() == expected
+
+
+@pytest.mark.cpu_only
+def test_flash_mla_head_padding():
+    assert [helix_prefill._flash_mla_heads(h) for h in (12, 48, 64, 65, 128)] == [
+        64,
+        64,
+        64,
+        128,
+        128,
+    ]
+    with pytest.raises(NotImplementedError, match="at most 128"):
+        helix_prefill._flash_mla_heads(129)
+
+
+class _Appended(Exception):
+    """Raised by the stub latent append: the prefill got past its cached-token check."""
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cached", [0, 5])
+def test_prefill_refuses_context_requests_with_cached_tokens(monkeypatch, cached):
+    """A context request with cached tokens would attend without its cached prefix, so the prefill refuses it; one
+    without goes on to the latent append."""
+    monkeypatch.setattr(helix_prefill, "_check_supported", lambda *args: None)
+
+    def append(*args, **kwargs):
+        raise _Appended
+
+    mla = SimpleNamespace(
+        num_heads_tp=1, mqa=SimpleNamespace(mla_rope_append_paged_kv_assign_q=append)
+    )
+    metadata = SimpleNamespace(
+        num_contexts=2,
+        kv_cache_params=SimpleNamespace(num_cached_tokens_per_seq=[0, cached, 7]),
+    )
+    q = torch.zeros(4, 1)
+    expected = NotImplementedError if cached else _Appended
+    with pytest.raises(expected):
+        forward_context_sparse_attn_helix(mla, q, q, metadata, q, [])

@@ -30,10 +30,12 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
 from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
                                  mpi_disabled, normalize_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
-from tensorrt_llm.llmapi.llm_args import (
-    _MIXED_PRECISION_KV_DTYPES, CacheTransceiverConfig, CapacitySchedulerPolicy,
-    ContextChunkingPolicy, ExecutorMemoryType, GuidedDecodingConfig,
-    KvCacheConfig, SpeculativeConfig, TorchLlmArgs)
+from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
+                                          CapacitySchedulerPolicy,
+                                          ContextChunkingPolicy,
+                                          ExecutorMemoryType,
+                                          GuidedDecodingConfig, KvCacheConfig,
+                                          SpeculativeConfig, TorchLlmArgs)
 from tensorrt_llm.llmapi.tokenizer import (TokenizerBase,
                                            _llguidance_tokenizer_info,
                                            _xgrammar_tokenizer_info)
@@ -331,13 +333,13 @@ def _check_dense_dwdp_launch(llm_args: TorchLlmArgs) -> Optional[DenseMode]:
     return None
 
 
-def _check_agg_helix_sparse_attention(
-        sparse_attention_config,
-        fp4_kv_cache: bool,
-        metadata_cls: Optional[type] = None) -> None:
+def _check_agg_helix_sparse_attention(sparse_attention_config,
+                                      fp4_kv_cache: bool,
+                                      metadata_cls: Optional[type] = None,
+                                      block_reuse: bool = False) -> None:
     """Refuse sparse attention that aggregated Helix cannot run: only opted-in,
-    non-FP4 DSA on metadata with helix_agg_plan_summary passes. metadata_cls is
-    known only after the model is built."""
+    non-FP4 DSA without block reuse, on metadata with helix_agg_plan_summary,
+    passes. metadata_cls is known only after the model is built."""
     algorithm = getattr(sparse_attention_config, "algorithm", None)
     if algorithm is None:
         return
@@ -350,6 +352,13 @@ def _check_agg_helix_sparse_attention(
             "DSA under aggregated Helix context parallelism is experimental: "
             "requests with cached tokens are not supported yet. Set "
             "TLLM_HELIX_AGG_ENABLE_DSA=1 to enable it anyway.")
+    if block_reuse:
+        raise NotImplementedError(
+            "DSA under aggregated Helix context parallelism does not support "
+            "requests with cached tokens yet, so it needs "
+            "kv_cache_config.enable_block_reuse=False. It is for testing "
+            "prompts that fit in one context chunk: a request whose prompt is "
+            "split into chunks fails.")
     if fp4_kv_cache or getattr(sparse_attention_config, "indexer_k_dtype",
                                None) == "fp4":
         raise NotImplementedError(
@@ -364,8 +373,9 @@ def _check_agg_helix_sparse_attention(
 
 
 def _is_fp4_kv_cache_dtype(dtype: str) -> bool:
-    """Whether a kv_cache_config.dtype stores the KV cache in FP4."""
-    return dtype == "nvfp4" or dtype in _MIXED_PRECISION_KV_DTYPES
+    """Whether a kv_cache_config.dtype stores the KV cache in FP4 (nvfp4, or
+    a mixed-precision mixed_nvfp4_<high> dtype)."""
+    return dtype == "nvfp4" or dtype.startswith("mixed_nvfp4_")
 
 
 def _validate_agg_helix_args(llm_args: TorchLlmArgs) -> None:
@@ -381,7 +391,9 @@ def _validate_agg_helix_args(llm_args: TorchLlmArgs) -> None:
     _check_agg_helix_sparse_attention(
         llm_args.sparse_attention_config,
         _is_fp4_kv_cache_dtype(
-            getattr(llm_args.kv_cache_config, "dtype", "auto")))
+            getattr(llm_args.kv_cache_config, "dtype", "auto")),
+        block_reuse=getattr(llm_args.kv_cache_config, "enable_block_reuse",
+                            False))
     if not llm_args.enable_chunked_prefill:
         raise ValueError(
             "Aggregated Helix context parallelism requires chunked prefill; "
@@ -1449,7 +1461,8 @@ def _create_py_executor(
             _is_fp4_kv_cache_dtype(kv_cache_config.dtype)
             or (quant_config is not None
                 and quant_config.layer_quant_mode.has_fp4_kv_cache()),
-            model_engine.attn_backend.Metadata)
+            model_engine.attn_backend.Metadata,
+            block_reuse=kv_cache_config.enable_block_reuse)
 
     config = model_engine.model.model_config.pretrained_config
     max_num_seq_slots = model_engine.max_num_seq_slots

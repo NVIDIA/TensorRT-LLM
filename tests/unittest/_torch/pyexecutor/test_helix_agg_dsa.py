@@ -67,6 +67,16 @@ def test_agg_helix_sparse_gate(
             _check_agg_helix_sparse_attention(sparse, fp4_kv_cache, metadata_cls)
 
 
+def test_agg_helix_dsa_refuses_block_reuse(monkeypatch):
+    """Block reuse gives context requests cached tokens, which the Helix DSA prefill cannot run yet."""
+    monkeypatch.setenv("TLLM_HELIX_AGG_ENABLE_DSA", "1")
+    sparse = SimpleNamespace(algorithm="dsa", indexer_k_dtype="fp8")
+    with pytest.raises(NotImplementedError, match="enable_block_reuse=False"):
+        _check_agg_helix_sparse_attention(sparse, False, block_reuse=True)
+    # Dense MLA under aggregated Helix keeps block reuse.
+    _check_agg_helix_sparse_attention(None, False, block_reuse=True)
+
+
 class _FakeDist:
     def __init__(self, summaries):
         self.summaries = summaries

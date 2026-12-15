@@ -89,9 +89,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     # The DSA target validated for ragged verification is DeepSeek-V4, whose KV
     # compressor metadata helpers the engine compiles at warmup and requires.
     needs_ragged_compressor_warmup: ClassVar[bool] = True
-    # Helix context tokens persist owner-only (latent KV and indexer K) with or
-    # without the cached-KV context feature; DSA builds its own context indptrs.
-    helix_context_slots_need_cached_kv: ClassVar[bool] = False
     sparse_metadata_params: Optional[DSAMetadataParams] = None
     use_fp8_ds_mla: bool = field(default=False, init=False)
     # Store reference to indexer for preparation stage
@@ -751,12 +748,14 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             # Helix: a context token's indexer K goes to its owner rank's local
             # slot; other ranks skip it (-1).
             helix_ctx_slots = self.helix_context_local_slots
+            helix_ctx_skip = None
             if helix_ctx_slots is not None:
                 num_ctx_tokens = self.num_ctx_tokens
                 ctx_slots = helix_ctx_slots[:num_ctx_tokens].to(torch.int64)
                 global_positions = torch.cat(
                     (ctx_slots.clamp(min=0), global_positions[num_ctx_tokens:])
                 )
+                helix_ctx_skip = ctx_slots < 0
             # Honor MXFP4 indexer K cache layout (½ byte per value vs FP8's
             # 1 byte) when the cache manager exposes a use_fp4 flag.
             index_head_dim = self.kv_cache_manager.index_head_dim
@@ -771,9 +770,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 self.indexer_quant_block_size,
                 data_bytes_per_token=data_bytes_per_token,
             )
-            if helix_ctx_slots is not None:
+            if helix_ctx_skip is not None:
                 skip = torch.zeros_like(fp8_indices, dtype=torch.bool)
-                skip[:num_ctx_tokens] = ctx_slots < 0
+                skip[: helix_ctx_skip.shape[0]] = helix_ctx_skip
                 fp8_indices = fp8_indices.masked_fill(skip, -1)
                 scale_indices = scale_indices.masked_fill(skip, -1)
             self.slot_mapping_fp8[: self.num_tokens] = fp8_indices

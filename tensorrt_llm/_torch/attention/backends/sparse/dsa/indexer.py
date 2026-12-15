@@ -256,14 +256,16 @@ def _helix_context_index_keys(
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     """The context rows' indexer keys under Helix CP, whose cache keeps only this rank's keys.
 
-    These are this pass's keys, every context token's when no context request
-    has cached tokens. None outside Helix.
+    These are this pass's keys of the context tokens, which are every context
+    key only when no context request has cached tokens. None outside Helix.
     """
     if not (getattr(metadata, "enable_helix", False) and metadata.mapping.cp_size > 1):
         return None
-    if metadata.num_ctx_kv_tokens != num_ctx_tokens:
+    # With compress_ratio 1, num_ctx_kv_tokens counts only this pass's tokens,
+    # so it cannot tell whether a context request has cached ones.
+    if metadata.num_ctx_cached_tokens > 0 or metadata.num_ctx_kv_tokens != num_ctx_tokens:
         raise NotImplementedError("Helix DSA prefill of cached tokens needs their gathered keys")
-    return k_fp8, k_scale
+    return k_fp8[:num_ctx_tokens], k_scale[:num_ctx_tokens]
 
 
 def _compute_slot_mappings(
@@ -1329,6 +1331,7 @@ class Indexer(nn.Module):
         # Helix: a context token's indexer K goes to its owner rank's local
         # slot; other ranks skip it (-1). Context tokens lead the batch.
         helix_ctx_slots = getattr(metadata, "host_helix_context_local_slots", None)
+        helix_ctx_skip = None
         if helix_ctx_slots is not None:
             num_helix_ctx = helix_ctx_slots.shape[0]
             if int(new_kv_tokens[: metadata.num_contexts].sum()) != num_helix_ctx:
@@ -1336,6 +1339,7 @@ class Indexer(nn.Module):
                     "Helix DSA prefill needs one indexer key per context token (no compression)"
                 )
             global_positions[:num_helix_ctx] = helix_ctx_slots.to(torch.int64).clamp(min=0)
+            helix_ctx_skip = helix_ctx_slots < 0
 
         # Block indices/pos for all kv tokens in the batch
         block_indices_in_seq = global_positions // tokens_per_block
@@ -1354,10 +1358,10 @@ class Indexer(nn.Module):
             indexer_params.quant_block_size,
             data_bytes_per_token=data_bytes_per_token,
         )
-        if helix_ctx_slots is not None:
-            skip = helix_ctx_slots < 0
-            fp8_flat_indices[:num_helix_ctx].masked_fill_(skip, -1)
-            scale_flat_indices[:num_helix_ctx].masked_fill_(skip, -1)
+        if helix_ctx_skip is not None:
+            num_helix_ctx = helix_ctx_skip.shape[0]
+            fp8_flat_indices[:num_helix_ctx].masked_fill_(helix_ctx_skip, -1)
+            scale_flat_indices[:num_helix_ctx].masked_fill_(helix_ctx_skip, -1)
 
         metadata.host_slot_mapping_fp8[:total_new_kv_tokens] = fp8_flat_indices
         metadata.host_slot_mapping_scale[:total_new_kv_tokens] = scale_flat_indices

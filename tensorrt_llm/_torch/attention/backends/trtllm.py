@@ -410,8 +410,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     helix_is_inactive_rank_cpu: Optional[torch.Tensor] = None
 
     # Whether the Helix context slots below need the cached-KV context
-    # indptrs (enable_context_mla_with_cached_kv). Sparse MLA metadata builds
-    # its own context indptrs and opts out.
+    # indptrs (enable_context_mla_with_cached_kv). Metadata that builds its
+    # own context indptrs can opt out (Kimi K3.1's Helix DSA metadata).
     helix_context_slots_need_cached_kv: ClassVar[bool] = True
     # Int32 slots in each request's rank-local KV cache, one per context
     # token. -1 skips persistence; temporary Q/K still cover every token.
