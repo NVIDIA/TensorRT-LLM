@@ -1,25 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Maintenance jobs must stay full-size and vendor changes must preserve code selection."""
+"""Vendor metadata must preserve selection for managed source changes."""
 
 import difflib
-import json
 from pathlib import Path
 
 import pytest
 import yaml
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import Stage
 from cbts.command.main import Selector
 from cbts.coverage.tier import coverage_preflight
 from cbts.rules.base import PRInputs
-from cbts.rules.maintenance import MaintenanceRule
 from cbts.rules.vendor import VendorRule
 
 pytestmark = pytest.mark.cpu_only
 
-_CONFIG = "jenkins/config/maintenance_stages.txt"
 _LOCK = "3rdparty/vendor_sources.lock.yaml"
 _PATCH = "3rdparty/vendor_patches/example.patch"
 _SOURCE = "src/vendor/nested/kernel.py"
@@ -30,41 +26,6 @@ def _edit(root: Path, name: str, old: str, new: str) -> str:
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(new, encoding="utf-8")
     return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True)))
-
-
-def test_restored_stages_keep_all_shards_and_dynamic_jobs(tmp_path: Path) -> None:
-    stages = {
-        name: Stage(name, "gpu", "x86", i, 2)
-        for i, name in enumerate(("A.1-1", "A.1-2", "AB1-1"), 1)
-    }
-    diff = _edit(
-        tmp_path,
-        _CONFIG,
-        "Reason: outage\nA.1-*\nX-PackageSanityCheck-PY312\nC-*\n",
-        "Reason: partial recovery\nC-*\nD-*\n",
-    )
-    pr = PRInputs([_CONFIG], {}, raw_diffs={_CONFIG: diff})
-    rule = MaintenanceRule(stages, tmp_path)
-    result = Selector(stages).run(pr, [rule])
-    assert result.scope == "maintenanceonly"
-    assert result.affected_stages == {"A.1-1", "A.1-2", "X-PackageSanityCheck-PY312"}
-    assert json.loads(result.to_json())["restored_stage_patterns"] == ["A.1-*"]
-    assert result.sanity_required and not result.block_filters
-    pr.changed_files.append("other.py")
-    assert rule.apply(pr) is None
-
-
-def test_maintenance_pause_keeps_sanity_and_rejects_unverified_diff(tmp_path: Path) -> None:
-    diff = _edit(tmp_path, _CONFIG, "# old\n", "Reason: outage\nA-*\n")
-    rule = MaintenanceRule({}, tmp_path)
-    pr = PRInputs([_CONFIG], {_CONFIG: diff})
-    result = Selector({}).run(pr, [rule])
-    assert result.scope == "maintenanceonly" and result.sanity_required
-    assert not result.affected_stages and not result.restored_stage_patterns
-    assert rule.apply(PRInputs([_CONFIG], {})) is None
-    assert rule.apply(PRInputs([_CONFIG], {_CONFIG: diff.replace("A-*", "other")})) is None
-    invalid = _edit(tmp_path, _CONFIG, "Reason: outage\nA-*\n", "A-*\n")
-    assert rule.apply(PRInputs([_CONFIG], {_CONFIG: invalid})) is None
 
 
 @pytest.fixture

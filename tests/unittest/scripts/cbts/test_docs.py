@@ -707,6 +707,7 @@ def test_out_of_scope_rule_preserves_non_lint_and_ambiguous_toml_impact(
         ".nspect-allowlist.toml",
         "scripts/bandit.yaml",
         "jenkins/license_cpp.json",
+        "jenkins/config/maintenance_stages.txt",
         "legacy-files.txt",
         "ruff-legacy.toml",
         "ruff-legacy-baseline.json",
@@ -778,6 +779,7 @@ def test_out_of_scope_rule_handles_added_and_deleted_dedicated_configs(
 @pytest.mark.parametrize(
     "path",
     (
+        "jenkins/config/other_stages.txt",
         ".dockerignore",
         ".gitattributes",
         ".devcontainer/devcontainer.env",
@@ -944,6 +946,7 @@ def test_unreviewed_agent_flow_config_keeps_its_backend_tests(tmp_path: Path) ->
     "paths",
     (
         [".pre-commit-config.yaml"],
+        ["jenkins/config/maintenance_stages.txt"],
         ["tests/integration/test_lists/qa/multinode.yml"],
         ["tests/integration/test_lists/dev/local.yml", ".github/CODEOWNERS"],
         [".codex/config.toml", "cpp/kernels/.clang-format", "nested/.gitignore"],
