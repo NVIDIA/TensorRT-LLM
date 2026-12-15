@@ -265,6 +265,7 @@ def _parse_handoff_readonly(
     *,
     proto_err: bool,
     max_handoff_bytes: int | None = None,
+    require_unsigned_gen_first: bool = False,
 ) -> tuple[disagg_pb2.SignedHandoff, disagg_pb2.KvHandoff]:
     fail = EngineProtocolError if proto_err else _herr
     raw_mv = _byte_view(raw, proto_err=proto_err)
@@ -277,8 +278,10 @@ def _parse_handoff_readonly(
         if signed.mac and len(signed.mac) != 32:
             raise fail("SignedHandoff.mac must be 32 bytes when present.")
         kv.ParseFromString(signed.handoff_bytes)
-        if int(kv.schedule_style) == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST) and (
-            signed.mac or signed.key_id
+        if (
+            require_unsigned_gen_first
+            and int(kv.schedule_style) == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
+            and (signed.mac or signed.key_id)
         ):
             raise fail("GENERATION_FIRST SignedHandoff must not carry mac or key_id.")
     except DecodeError as exc:
@@ -452,12 +455,13 @@ def decode_context_response(
         ctx_usage=ctx_usage,
         prefer_torch=prefer_torch,
     )
+    is_gen_first = int(kv.schedule_style) == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
     terminal_case = (
         ContextTerminalCase.REMOTE_TAIL_NEEDS_GEN if is_tail else ContextTerminalCase.CONTEXT_DONE
     )
     return ContextResponseHandoff(
         terminal_case=terminal_case,
-        needs_generation=True,
+        needs_generation=not is_gen_first,
         finish_reason="length",
         output_token_ids=[],
         completion_tokens=0,
@@ -479,7 +483,9 @@ def apply_generation_request_disagg(
     limit = _validate_max_handoff_bytes(max_handoff_bytes)
     omitted = _uint(prompt_tail_omitted_tokens, _U32_MAX, "disagg.prompt_tail_omitted_tokens", "n")
     raw = unwrap_signed_handoff_from_opaque_state(params.opaque_state, max_handoff_bytes=limit)
-    signed, kv = _parse_handoff_readonly(raw, proto_err=False, max_handoff_bytes=limit)
+    signed, kv = _parse_handoff_readonly(
+        raw, proto_err=False, max_handoff_bytes=limit, require_unsigned_gen_first=True
+    )
     env_id = int(kv.disagg_request_id)
     exp_ctx = int(kv.ctx_engine_request_id) if kv.HasField("ctx_engine_request_id") else env_id
     env_tail = int(kv.remote_tail_start) if kv.HasField("remote_tail_start") else None

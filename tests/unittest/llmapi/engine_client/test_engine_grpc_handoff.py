@@ -8,6 +8,7 @@ import base64
 import dataclasses
 import hashlib
 import hmac
+import math
 import struct
 from http import HTTPStatus
 from unittest.mock import MagicMock, patch
@@ -25,6 +26,7 @@ from tensorrt_llm.contracts.engine.v1.bindings import (
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.llmapi.engine_client.grpc import handoff as h
 from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineProtocolError, EngineValidationError
+from tensorrt_llm.serve.openai_protocol import PromptTokensDetails, UsageInfo
 
 pytestmark = pytest.mark.cpu_only
 _KEY = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
@@ -187,11 +189,24 @@ def test_context_response_three_terminal_cases() -> None:
     assert dp1.ctx_dp_rank == 0 and dp1.ctx_request_id == 42
     assert dp1.disagg_request_id == (1 << 40) + 77 and dp1.ctx_info_endpoint == "10.0.0.1:9001"
     assert dp1.first_gen_tokens == [55] and dp1.draft_tokens == [56, 57]
-    assert dp1.ctx_usage == h.decode_prefill_usage(pu)
+    assert dp1.ctx_usage == {
+        "prompt_tokens": 4,
+        "completion_tokens": 0,
+        "total_tokens": 4,
+        "prompt_tokens_details": {"cached_tokens": 1},
+    }
     assert h.unwrap_signed_handoff_from_opaque_state(dp1.opaque_state) == raw_hmac
     dp_r = dec(fin_cd, row_extra=extra, prefer_torch=False).disaggregated_params
-    assert dp_r.first_gen_log_probs is not None and 55 in dp_r.first_gen_log_probs[0]
-    assert dp_r.first_gen_logits is not None
+    assert dp_r.first_gen_log_probs is not None and len(dp_r.first_gen_log_probs) == 1
+    lp_map = dp_r.first_gen_log_probs[0]
+    assert isinstance(lp_map, dict) and set(lp_map) == {55, 9}
+    assert lp_map[55].logprob == pytest.approx(-0.25) and lp_map[55].rank == 1
+    assert lp_map[9].logprob == pytest.approx(-1.5) and lp_map[9].rank == 2
+    assert dp_r.first_gen_logits is not None and len(dp_r.first_gen_logits) == 1
+    logit_arr = dp_r.first_gen_logits[0]
+    assert isinstance(logit_arr, np.ndarray)
+    assert logit_arr.shape == (2,) and logit_arr.dtype == np.float32
+    assert np.array_equal(logit_arr, np.array([1.0, 2.0], np.float32))
     raw_none, _ = _signed(dp_rank=None, cid=None, key=None)
     dp_n = dec(fin_cd, raw_signed_handoff=raw_none).disaggregated_params
     assert dp_n.ctx_dp_rank is None and dp_n.ctx_request_id == dp_n.disagg_request_id
@@ -232,7 +247,7 @@ def test_generation_request_roundtrip_and_mirror_conflicts() -> None:
     assert d_req.disagg.request_id == meta.disagg_request_id == (1 << 40) + 77
     assert d_req.disagg.prompt_tail_omitted_tokens == 16 and d_req.stop.max_tokens == 128
     assert d_req.stop.min_tokens == 5 and meta.raw_signed_handoff == raw_hmac
-    assert d_req.disagg.prefill_usage == h.encode_prefill_usage(p_dp.ctx_usage)
+    assert d_req.disagg.prefill_usage == common_pb2.PrefillUsage(prompt_tokens=12, cached_tokens=4)
     kv_v = wire_codec.verify_and_unpack_handoff(
         d_req.disagg.handoff, keys={"k2026-01": _KEY}, require_signature=True
     )
@@ -370,22 +385,38 @@ def test_envelope_schedule_style_and_mac_invariants() -> None:
             assert exc.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
             assert exc.value.field == "disagg.schedule_style"
 
-    bad_mac_raws = (
-        _signed(mac_override=b"\x01" * 16, key_id_override="k2026-01")[0],
-        _signed(schedule_style=2, key=_KEY)[0],
-        _signed(schedule_style=2, mac_override=b"\x02" * 32, key_id_override="")[0],
-        _signed(schedule_style=2, mac_override=b"", key_id_override="k2026-01")[0],
-    )
-    for raw_bad in bad_mac_raws:
+    raw_bad_mac_len = _signed(mac_override=b"\x01" * 16, key_id_override="k2026-01")[0]
+    raw_gf_signed = _signed(schedule_style=2, key=_KEY)[0]
+    raw_gf_mac_only = _signed(schedule_style=2, mac_override=b"\x02" * 32, key_id_override="")[0]
+    raw_gf_kid_only = _signed(schedule_style=2, mac_override=b"", key_id_override="k2026-01")[0]
+    for raw_bad in (raw_bad_mac_len, raw_gf_signed, raw_gf_mac_only, raw_gf_kid_only):
         with pytest.raises(EngineValidationError) as exc:
             apply_gen(_req(), _gen_dp(raw_bad))
         assert exc.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
         assert exc.value.field == "disagg.handoff"
+    for raw_proto_bad in (raw_bad_mac_len, raw_gf_kid_only):
         with pytest.raises(EngineProtocolError):
-            dec(fin_cd, raw_signed_handoff=raw_bad)
+            dec(fin_cd, raw_signed_handoff=raw_proto_bad)
+
+    # Signed GENERATION_FIRST CONTEXT_DONE from the context host is valid and already paired.
+    ctx_gf_signed = dec(fin_cd, raw_signed_handoff=raw_gf_signed)
+    assert ctx_gf_signed.terminal_case is h.ContextTerminalCase.CONTEXT_DONE
+    assert not ctx_gf_signed.needs_generation
+    assert ctx_gf_signed.disaggregated_params.schedule_style is gf
+    assert (
+        h.unwrap_signed_handoff_from_opaque_state(ctx_gf_signed.disaggregated_params.opaque_state)
+        == raw_gf_signed
+    )
+    raw_gf_tail = _signed(schedule_style=2, tail=64, key=_KEY)[0]
+    ctx_gf_tail = dec(fin_cd, raw_signed_handoff=raw_gf_tail)
+    assert ctx_gf_tail.terminal_case is h.ContextTerminalCase.REMOTE_TAIL_NEEDS_GEN
+    assert not ctx_gf_tail.needs_generation
+    assert ctx_gf_tail.disaggregated_params.remote_tail_start == 64
 
     raw_gf_ok, _ = _signed(schedule_style=2, key=None)
     ctx_gf = dec(fin_cd, raw_signed_handoff=raw_gf_ok)
+    assert ctx_gf.terminal_case is h.ContextTerminalCase.CONTEXT_DONE
+    assert not ctx_gf.needs_generation
     assert ctx_gf.disaggregated_params.schedule_style is gf
     meta_gf = apply_gen(
         _req(), dataclasses.replace(ctx_gf.disaggregated_params, request_type="generation_only")
@@ -465,3 +496,76 @@ def test_handoff_dataclasses_redact_sensitive_repr() -> None:
     for marker in markers:
         assert marker not in ctx_repr and marker not in gen_repr
     assert "CONTEXT_DONE" in ctx_repr and str(gen_h.disagg_request_id) in gen_repr
+
+
+def test_prefill_usage_encoding_precedence_and_usage_info() -> None:
+    decoded = h.decode_prefill_usage(common_pb2.PrefillUsage(prompt_tokens=12, cached_tokens=4))
+    assert decoded == {
+        "prompt_tokens": 12,
+        "completion_tokens": 0,
+        "total_tokens": 12,
+        "prompt_tokens_details": {"cached_tokens": 4},
+    }
+    assert h.encode_prefill_usage(None) is None
+    assert h.encode_prefill_usage({"prompt_tokens": 12, "cached_tokens": 4}) == (
+        common_pb2.PrefillUsage(prompt_tokens=12, cached_tokens=4)
+    )
+    # Nested prompt_tokens_details.cached_tokens=0 overrides flat cached_tokens=4.
+    assert h.encode_prefill_usage(
+        {
+            "prompt_tokens": 12,
+            "cached_tokens": 4,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        }
+    ) == common_pb2.PrefillUsage(prompt_tokens=12, cached_tokens=0)
+    usage_info = UsageInfo(
+        prompt_tokens=12,
+        total_tokens=12,
+        prompt_tokens_details=PromptTokensDetails(cached_tokens=4),
+    )
+    assert h.encode_prefill_usage(usage_info) == common_pb2.PrefillUsage(
+        prompt_tokens=12, cached_tokens=4
+    )
+    assert h.encode_prefill_usage(UsageInfo(prompt_tokens=12, total_tokens=12)) == (
+        common_pb2.PrefillUsage(prompt_tokens=12, cached_tokens=0)
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected_kind"),
+    [
+        (disagg_pb2.FirstTokenLogprob(token_id=7, logprob=-0.5, rank=0), "simple"),
+        (disagg_pb2.FirstTokenLogprob(token_id=-1, logprob=math.nan, rank=0), "empty"),
+        (
+            disagg_pb2.FirstTokenLogprob(
+                token_id=55,
+                logprob=-0.25,
+                rank=1,
+                topk=[
+                    disagg_pb2.TopLogprob(token_id=55, logprob=-0.25),
+                    disagg_pb2.TopLogprob(token_id=9, logprob=-1.5),
+                ],
+            ),
+            "rich",
+        ),
+    ],
+)
+def test_first_token_logprobs_representations(
+    entry: disagg_pb2.FirstTokenLogprob, expected_kind: str
+) -> None:
+    _, kv = _signed(key=None, unk_kv=False)
+    kv.first_gen_logprobs.append(entry)
+    raw = disagg_pb2.SignedHandoff(handoff_bytes=kv.SerializeToString()).SerializeToString()
+    lps = h.decode_context_response(
+        common_pb2.FINISH_REASON_CONTEXT_DONE, raw_signed_handoff=raw
+    ).disaggregated_params.first_gen_log_probs
+    assert lps is not None and len(lps) == 1
+    item = lps[0]
+    if expected_kind == "simple":
+        assert isinstance(item, float) and item == pytest.approx(-0.5)
+    elif expected_kind == "empty":
+        assert item == {}
+    else:
+        assert isinstance(item, dict) and set(item) == {55, 9}
+        assert item[55].logprob == pytest.approx(-0.25) and item[55].rank == 1
+        assert item[9].logprob == pytest.approx(-1.5) and item[9].rank == 2
