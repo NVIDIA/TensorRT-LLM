@@ -35,7 +35,8 @@ Precision comes down to which qualname a changed line lands on. The shared
 | A function or method body | `Class.method` / `func` | precise |
 | A closure body | `outer.<locals>.inner` | also precise: recorded under its own qualname, same as any function |
 | A module-level statement | `<module>` | module body, executed once at import |
-| A class body (class attribute) | `ClassName` | class body, executed once at import |
+| A class body outside a function | `ClassName` or `Outer.Inner` | runs at import |
+| A class body inside a function | the enclosing function | runs when the function builds the class. Methods keep their own qualnames. |
 | **A signature or decorator line** | **the enclosing scope** | a method's `def` line lands on `ClassName`, not on the method |
 | A lambda or genexpr body | **the nearest enclosing named def** | `_collect_scopes` only discovers named `def`/`class` statements; changing a lambda in `def outer(): f = lambda: ...` lands on `outer` |
 
@@ -105,6 +106,9 @@ existing precise analysis. Supported literal bindings, static imports and safe d
 first use `analyze_python_changes`, target validation, repository reference checks, local
 consumer/caller bounds and the configured coverage no-data policy. Successful bounds retain
 their impacted tests without requesting package sanity solely for those imports.
+An impacted test or incomplete capture in a package sanity family keeps the Jenkins
+gate open. This includes dynamically generated `PackageSanityCheck` jobs outside
+the static stage map.
 
 Changing the default of an existing parameter keeps the function's runtime tests and
 package sanity. This includes adding or removing a default on an existing parameter.
