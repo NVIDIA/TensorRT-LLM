@@ -5483,15 +5483,111 @@ class TestMiniMaxM2ToolParser:
 
         # Values that json.loads would coerce if not short-circuited.
         assert _parse_param_value("42", "string") == "42"
+        assert _parse_param_value("  line  ", "string") == "  line  "
+        assert _parse_param_value("NaN", "string") == "NaN"
         assert _parse_param_value("true", "string") == "true"
         assert _parse_param_value("null", "string") == "null"
         assert _parse_param_value('{"k": 1}', "string") == '{"k": 1}'
         assert _parse_param_value("[1,2]", "string") == "[1,2]"
-        # Non-string types should still be parsed.
+        # Non-string types should still be parsed, excluding non-finite floats.
         assert _parse_param_value("42", "integer") == 42
         assert _parse_param_value("3.14", "number") == 3.14
+        assert _parse_param_value("NaN", "number") == "NaN"
+        assert _parse_param_value("Infinity", "number") == "Infinity"
         assert _parse_param_value("true", "boolean") is True
         assert _parse_param_value('{"k": 1}', "object") == {"k": 1}
+
+    def test_ref_schema_and_strict_json_and_repeated_param_parity(self):
+        """Cover $defs $ref resolution, non-finite numbers, and repeated params."""
+        tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function=FunctionDefinition(
+                    name="compute",
+                    description="Compute",
+                    parameters={
+                        "type": "object",
+                        "$defs": {
+                            "CodeStr": {
+                                "type": "string"
+                            }
+                        },
+                        "properties": {
+                            "code": {
+                                "$ref": "#/$defs/CodeStr"
+                            },
+                            "x": {
+                                "type": "number"
+                            },
+                        },
+                    },
+                ),
+            ),
+        ]
+
+        def _strict_loads(s: str):
+
+            def _reject(token: str):
+                raise ValueError(f"Non-standard JSON constant: {token}")
+
+            return json.loads(s, parse_constant=_reject)
+
+        # $ref into $defs keeps numeric-looking value and indentation as string,
+        # and non-finite numeric arg followed by a valid call both emit strict JSON.
+        text = ('<minimax:tool_call>'
+                '<invoke name="compute">'
+                '<parameter name="code">  42</parameter>'
+                '<parameter name="x">NaN</parameter>'
+                '</invoke>'
+                '<invoke name="compute">'
+                '<parameter name="x">3.5</parameter>'
+                '</invoke>'
+                '</minimax:tool_call>')
+        one_shot = MiniMaxM2ToolParser().detect_and_parse(text, tools)
+        assert len(one_shot.calls) == 2
+        assert _strict_loads(one_shot.calls[0].parameters) == {
+            "code": "  42",
+            "x": "NaN",
+        }
+        assert _strict_loads(one_shot.calls[1].parameters) == {"x": 3.5}
+
+        def _streamed_strict(chunks: list[str]) -> list[tuple[str, dict]]:
+            parser = MiniMaxM2ToolParser()
+            acc: dict[int, list[str]] = {}
+            names: dict[int, str] = {}
+            for chunk in chunks:
+                res = parser.parse_streaming_increment(chunk, tools)
+                for call in res.calls:
+                    if call.name:
+                        names[call.tool_index] = call.name
+                    if call.parameters:
+                        acc.setdefault(call.tool_index,
+                                       []).append(call.parameters)
+            return [(names[i], _strict_loads("".join(acc.get(i, []))))
+                    for i in sorted(names)]
+
+        streamed = _streamed_strict([text[:45], text[45:]])
+        assert streamed == [
+            ("compute", {
+                "code": "  42",
+                "x": "NaN"
+            }),
+            ("compute", {
+                "x": 3.5
+            }),
+        ]
+
+        # Repeated parameter split across streaming increments matches one-shot.
+        dup_chunks = [
+            '<minimax:tool_call><invoke name="compute">'
+            '<parameter name="x">1</parameter>',
+            '<parameter name="x">2</parameter></invoke></minimax:tool_call>',
+        ]
+        dup_text = "".join(dup_chunks)
+        dup_whole = _whole_calls(MiniMaxM2ToolParser(), dup_text, tools)
+        dup_streamed = _streamed_calls(MiniMaxM2ToolParser(), dup_chunks, tools)
+        assert dup_streamed == dup_whole == [("compute", {"x": 1})]
+        assert _streamed_strict(dup_chunks) == [("compute", {"x": 1})]
 
     def test_detect_and_parse_preserves_suffix(self, sample_tools):
         """Test that text after </minimax:tool_call> is preserved."""
@@ -5919,16 +6015,22 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
         assert result.calls[0].name == "get_weather"
 
     def test_parse_streaming_increment_multi_chunk(self, sample_tools, parser):
-        """Tool call split across two chunks."""
-        chunk1 = (f'{BOT_TOKEN}{CALL_PREFIX}'
-                  f'get_weather{{location:')
-        result1 = parser.parse_streaming_increment(chunk1, sample_tools)
-        assert len(result1.calls) == 1
-        assert result1.calls[0].name == "get_weather"
-
-        chunk2 = f'{_g4_s("Tokyo")}}}{EOT_TOKEN}'
-        result2 = parser.parse_streaming_increment(chunk2, sample_tools)
-        assert len(result2.calls) >= 1
+        """Tool call split across multiple chunks concatenates to valid JSON."""
+        full = _g4_tc("get_weather", f'location:{_g4_s("Tokyo")}')
+        cut1 = full.index("{") + len("{location:")
+        cut2 = full.index("Tokyo") + 2
+        chunks = [full[:cut1], full[cut1:cut2], full[cut2:]]
+        names = []
+        args_by_idx = {}
+        for chunk in chunks:
+            res = parser.parse_streaming_increment(chunk, sample_tools)
+            for call in res.calls:
+                if call.name:
+                    names.append(call.name)
+                args_by_idx[call.tool_index] = args_by_idx.get(
+                    call.tool_index, "") + call.parameters
+        assert names == ["get_weather"]
+        assert json.loads(args_by_idx[0]) == {"location": "Tokyo"}
 
     def test_parse_streaming_increment_multiple_tools(self, sample_tools,
                                                       parser):
@@ -5964,6 +6066,41 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
             "unit": "fahrenheit",
         }
 
+    def test_streaming_multi_chunk_and_non_finite_emit_strict_json(
+            self, sample_tools):
+        """Multi-chunk streaming and overflowing numeric literals emit strict JSON."""
+
+        def _strict_loads(raw: str) -> dict:
+
+            def _reject(token: str):
+                raise ValueError(f"non-standard JSON constant: {token}")
+
+            return json.loads(raw, parse_constant=_reject)
+
+        text = _g4_tc("get_weather", f'location:{_g4_s("NYC")},x:1e400')
+        one_shot = Gemma4ToolParser().detect_and_parse(text, sample_tools)
+        assert len(one_shot.calls) == 1
+        assert _strict_loads(one_shot.calls[0].parameters) == {
+            "location": "NYC",
+            "x": "1e400",
+        }
+
+        parser = Gemma4ToolParser()
+        acc: dict[int, list[str]] = {}
+        names: dict[int, str] = {}
+        for chunk in [text[:28], text[28:46], text[46:]]:
+            res = parser.parse_streaming_increment(chunk, sample_tools)
+            for call in res.calls:
+                if call.name:
+                    names[call.tool_index] = call.name
+                if call.parameters:
+                    acc.setdefault(call.tool_index, []).append(call.parameters)
+        assert names == {0: "get_weather"}
+        assert _strict_loads("".join(acc[0])) == {
+            "location": "NYC",
+            "x": "1e400",
+        }
+
     def test_factory_creates_gemma4_parser(self):
         from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
@@ -5990,6 +6127,7 @@ class TestAutoToolParserDeepSeekAndMiniMax:
 
     @pytest.mark.parametrize(("tokenizer_template", "jinja", "expected"), [
         (V31, None, "deepseek_v31"),
+        ("{# ```json #}" + V31, None, "deepseek_v31"),
         (V3, None, "deepseek_v3"),
         (None, None, "deepseek_v3"),
         (None, V31, "deepseek_v31"),
@@ -6000,6 +6138,20 @@ class TestAutoToolParserDeepSeekAndMiniMax:
             "name": "default",
             "template": V31
         }], None, "deepseek_v31"),
+        ([{
+            "name": "default",
+            "template": V3
+        }, {
+            "name": "tool_use",
+            "template": V31
+        }], None, "deepseek_v31"),
+        ([{
+            "name": "default",
+            "template": V31
+        }, {
+            "name": "tool_use",
+            "template": V3
+        }], None, "deepseek_v3"),
         ([{
             "name": "other",
             "template": V31
@@ -6017,16 +6169,31 @@ class TestAutoToolParserDeepSeekAndMiniMax:
             (tmp_path / "chat_template.jinja").write_text(jinja)
         assert resolve_auto_tool_parser(str(tmp_path)) == expected
 
-    def test_registry(self, tmp_path):
+    def test_registry(self, tmp_path, sample_tools):
         from tensorrt_llm.serve.parsers.tool.deepseekv3_parser import _TOOL_SEP
         from tensorrt_llm.serve.parsers.tool.registry import (
             MODEL_TYPE_TO_TOOL_PARSER, TOOL_PARSERS, resolve_auto_tool_parser)
 
-        assert _TOOL_SEP in DeepSeekV31Parser().func_detail_regex
+        v31_dir = tmp_path / "v31"
+        v31_dir.mkdir()
+        (v31_dir / "config.json").write_text('{"model_type":"deepseek_v3"}')
+        (v31_dir / "chat_template.jinja").write_text(self.V31)
+        resolved = resolve_auto_tool_parser(str(v31_dir))
+        assert resolved == "deepseek_v31"
+        parser = ToolParserFactory.create_tool_parser(resolved)
+        call_text = (
+            f"<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather{_TOOL_SEP}"
+            f'{{"location": "Tokyo"}}<｜tool▁call▁end｜><｜tool▁calls▁end｜>')
+        parsed = parser.detect_and_parse(call_text, sample_tools)
+        assert len(parsed.calls) == 1
+        assert parsed.calls[0].name == "get_weather"
+        assert json.loads(parsed.calls[0].parameters) == {"location": "Tokyo"}
         assert TOOL_PARSERS.has_resolver("deepseek_v3")
         assert MODEL_TYPE_TO_TOOL_PARSER["minimax_m2"] == "minimax_m2"
-        (tmp_path / "config.json").write_text('{"model_type":"minimax_m2"}')
-        assert resolve_auto_tool_parser(str(tmp_path)) == "minimax_m2"
+        m2_dir = tmp_path / "m2"
+        m2_dir.mkdir()
+        (m2_dir / "config.json").write_text('{"model_type":"minimax_m2"}')
+        assert resolve_auto_tool_parser(str(m2_dir)) == "minimax_m2"
 
 
 class TestToolParserFactory:
@@ -9423,6 +9590,56 @@ def test_deepseek_streaming_reports_each_call_of_the_last_increment(
 
     assert len(streamed) > 1
     assert streamed == _whole_calls(test.make_parser(), text, sample_tools)
+
+
+def test_deepseek_v31_streaming_keeps_call_open_until_closing_marker(
+        sample_tools):
+    """A closing marker arriving in the next chunk must not leak as normal text."""
+    calls_begin = "<｜tool▁calls▁begin｜>"
+    calls_end = "<｜tool▁calls▁end｜>"
+    call_begin = "<｜tool▁call▁begin｜>"
+    call_end = "<｜tool▁call▁end｜>"
+    sep = "<｜tool▁sep｜>"
+    chunks = [
+        f"{calls_begin}{call_begin}get_weather{sep}",
+        '{"location": "Paris"}',
+        f"{call_end[:6]}",
+        f'{call_end[6:]}{call_begin}search_web{sep}{{"query": "AI"}}{call_end}',
+        f"{calls_end[:8]}",
+        f"{calls_end[8:]}",
+    ]
+    full_text = "".join(chunks)
+    for stream in (chunks, list(full_text)):
+        parser = DeepSeekV31Parser()
+        normal_text = ""
+        names = {}
+        args = {}
+        for chunk in stream:
+            res = parser.parse_streaming_increment(chunk, sample_tools)
+            normal_text += res.normal_text
+            for c in res.calls:
+                if c.name:
+                    names[c.tool_index] = c.name
+                args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
+        tail = parser.finish(sample_tools)
+        normal_text += tail.normal_text
+        for c in tail.calls:
+            if c.name:
+                names[c.tool_index] = c.name
+            args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
+
+        assert normal_text == ""
+        assert names == {0: "get_weather", 1: "search_web"}
+        assert json.loads(args[0]) == {"location": "Paris"}
+        assert json.loads(args[1]) == {"query": "AI"}
+
+    # Truncated stream ending with a partial end marker must flush prefix and tail.
+    trunc_parser = DeepSeekV31Parser()
+    first = trunc_parser.parse_streaming_increment(f"hello {calls_end[:8]}",
+                                                   sample_tools)
+    end = trunc_parser.finish(sample_tools)
+    assert first.normal_text == "hello "
+    assert first.normal_text + end.normal_text == f"hello {calls_end[:8]}"
 
 
 def _minimax_m2_invoke(name, key, value):

@@ -260,7 +260,7 @@ def normalize_reasoning_effort(effort: str, model_type: Optional[str]) -> Option
 def validate_tools_for(reasoning_parser: Optional[str], tools: Optional[List[Any]]) -> None:
     """Validate tools against the active reasoning parser before generation."""
     if reasoning_parser and tools:
-        entry = REASONING_PARSERS.get(reasoning_parser)
+        entry = REASONING_PARSERS.get(reasoning_parser.lower())
         if entry is not None:
             entry[0].validate_tools(tools)
 

@@ -51,24 +51,35 @@ class AutoReasoningParserResult(ParserSelection):
     no_parser_needed: bool = False
 
 
-def _select_default_chat_template(chat_template: Any) -> Optional[str]:
-    """Return the template that a tokenizer applies by default, if any.
+def _select_default_chat_template(
+        chat_template: Any,
+        preferred_names: tuple[str, ...] = ("default", ),
+) -> Optional[str]:
+    """Return the template that a tokenizer applies for ``preferred_names``, if any.
 
     A ``chat_template`` entry is either a single template string or a list
-    of ``{"name": ..., "template": ...}`` entries, of which the one named
-    ``"default"`` is applied when no template is requested by name.
+    of ``{"name": ..., "template": ...}`` entries. Names in ``preferred_names``
+    are tried in order (defaulting to ``("default",)``).
     """
     if isinstance(chat_template, str):
         return chat_template if chat_template.strip() else None
     if isinstance(chat_template, list):
-        for entry in chat_template:
-            if (isinstance(entry, dict) and entry.get("name") == "default"
-                    and isinstance(entry.get("template"), str)):
-                return _select_default_chat_template(entry["template"])
+        for preferred in preferred_names:
+            for entry in chat_template:
+                if (isinstance(entry, dict) and entry.get("name") == preferred
+                        and isinstance(entry.get("template"), str)):
+                    selected = _select_default_chat_template(
+                        entry["template"], preferred_names)
+                    if selected is not None:
+                        return selected
     return None
 
 
-def read_chat_template(model: str) -> Optional[str]:
+def read_chat_template(
+        model: str,
+        *,
+        preferred_names: tuple[str, ...] = ("default", ),
+) -> Optional[str]:
     """Return the chat template of a local HF checkpoint, or None if absent.
 
     As in the ``transformers`` tokenizer, a standalone ``chat_template.jinja``
@@ -76,7 +87,7 @@ def read_chat_template(model: str) -> Optional[str]:
     ``tokenizer_config.json``. ``chat_template.json``, which only the
     processor reads, is consulted last. Templates under
     ``additional_chat_templates/`` are not read, and a list of named templates
-    without a ``"default"`` entry counts as no template. Empty or
+    without any entry in ``preferred_names`` counts as no template. Empty or
     whitespace-only templates and files that cannot be read or parsed are
     skipped, so detection falls through to the next source.
     """
@@ -85,7 +96,7 @@ def read_chat_template(model: str) -> Optional[str]:
     if jinja_path.is_file():
         try:
             template = _select_default_chat_template(
-                jinja_path.read_text(encoding="utf-8"))
+                jinja_path.read_text(encoding="utf-8"), preferred_names)
         except (OSError, UnicodeDecodeError) as e:
             logger.warning("Cannot read '%s': %s", jinja_path, e)
             template = None
@@ -103,7 +114,8 @@ def read_chat_template(model: str) -> Optional[str]:
             logger.warning("Cannot read '%s': %s", path, e)
             continue
         template = _select_default_chat_template(
-            config.get("chat_template") if isinstance(config, dict) else None)
+            config.get("chat_template") if isinstance(config, dict) else None,
+            preferred_names)
         if template is not None:
             return template
 

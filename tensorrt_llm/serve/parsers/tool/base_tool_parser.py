@@ -73,7 +73,6 @@ class BaseToolParser(ABC):
     needs_raw_special_tokens: bool = False
     # XTML tag names must be adjacent to their surrounding special tokens.
     needs_compact_special_tokens: bool = False
-    markup_tokens: tuple[str, ...] = ()
     # Parsers whose forced/named ``tool_choice`` output still carries the
     # model's native tool-call markup (rather than grammar-constrained bare
     # JSON arguments) set this to True so the serving layer runs extraction

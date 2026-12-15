@@ -31,6 +31,7 @@ from .resolvers import (DEEPSEEK_R1_ONLY_MODEL_TYPES, _r1_in_model_path,
                            resolver=_resolve_qwen3_reasoning_parser)
 @register_reasoning_parser("minimax_m2",
                            reasoning_at_start=True,
+                           prefilled_reasoning_start=True,
                            model_types=("minimax_m2", ))
 @register_reasoning_parser("minimax_m2_append_think", reasoning_at_start=True)
 class DeepSeekR1Parser(BaseReasoningParser):
@@ -44,13 +45,23 @@ class DeepSeekR1Parser(BaseReasoningParser):
     def __init__(self,
                  *,
                  reasoning_at_start: bool = False,
+                 prefilled_reasoning_start: bool = False,
                  chat_template_kwargs: Optional[dict[str, Any]] = None) -> None:
         super().__init__(chat_template_kwargs=chat_template_kwargs)
         self.reasoning_start = "<think>"
         self.reasoning_end = "</think>"
         self.reasoning_at_start = reasoning_at_start
+        self.prefilled_reasoning_start = prefilled_reasoning_start
         self.in_reasoning = self.reasoning_at_start
         self._buffer = ""
+
+    def structured_output_format(
+        self, content: dict[str, Any],
+        chat_template_kwargs: Optional[dict[str,
+                                            Any]]) -> Optional[dict[str, Any]]:
+        if self.prefilled_reasoning_start:
+            return self._reasoning_sequence(content, prefilled=True)
+        return super().structured_output_format(content, chat_template_kwargs)
 
     def _create_reasoning_end_result(self, content: str,
                                      reasoning_content: str):

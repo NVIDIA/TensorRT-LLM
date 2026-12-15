@@ -9,6 +9,7 @@ from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -45,12 +46,64 @@ def test_parser_discovery() -> None:
 
 def test_cli(tmp_path: Path) -> None:
     option = next(param for param in serve.params if param.name == "tool_parser")
+    assert isinstance(option.type, click.Choice)
     assert list(option.type.choices) == ["auto", *TOOL_PARSERS.names()]
     (tmp_path / "config.json").write_text('{"model_type":"not_a_model"}')
     result = CliRunner().invoke(serve, [str(tmp_path), "--tool_parser", "auto"])
     assert result.exit_code == 2, result.output
     assert ", ".join(TOOL_PARSERS.model_types()) in result.output
     assert str(TOOL_PARSERS.names()) in result.output
+
+
+def test_cli_custom_module_dirs_runs_before_parser_selection(tmp_path: Path) -> None:
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type":"plugin_tool_type"}')
+    pkg_name = "plugin_tool_cli_pkg"
+    plugin_dir = tmp_path / pkg_name
+    plugin_dir.mkdir()
+    (plugin_dir / "__init__.py").write_text(
+        "from tensorrt_llm.serve.parsers.tool import register_tool_parser\n"
+        "from tensorrt_llm.serve.parsers.tool.qwen3_tool_parser import Qwen3ToolParser\n"
+        "@register_tool_parser('plugin_tool_parser', model_types=('plugin_tool_type',))\n"
+        "class PluginToolParser(Qwen3ToolParser):\n"
+        "    pass\n"
+    )
+    stop_sentinel = RuntimeError("stop-after-parser-selection")
+    try:
+        with TOOL_PARSERS.isolated():
+            with patch(
+                "tensorrt_llm.commands.serve.get_is_diffusion_only_model",
+                side_effect=stop_sentinel,
+            ):
+                explicit = CliRunner().invoke(
+                    serve,
+                    [
+                        str(model_dir),
+                        "--tool_parser",
+                        "plugin_tool_parser",
+                        "--custom_module_dirs",
+                        str(plugin_dir),
+                    ],
+                )
+                assert explicit.exception is stop_sentinel, explicit.output
+                auto = CliRunner().invoke(
+                    serve,
+                    [
+                        str(model_dir),
+                        "--tool_parser",
+                        "auto",
+                        "--custom_module_dirs",
+                        str(plugin_dir),
+                    ],
+                )
+                assert auto.exception is stop_sentinel, auto.output
+            invalid = CliRunner().invoke(serve, [str(model_dir), "--tool_parser", "no_such_parser"])
+            assert invalid.exit_code == 2, invalid.output
+    finally:
+        sys.modules.pop(pkg_name, None)
+        if str(tmp_path) in sys.path:
+            sys.path.remove(str(tmp_path))
 
 
 def test_override_before_first_lookup() -> None:

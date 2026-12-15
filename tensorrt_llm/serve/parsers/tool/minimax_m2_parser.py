@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import math
 import re
 from typing import Any, Dict, List, Optional
 
@@ -31,22 +32,33 @@ def _get_param_types(param_name: str, func_name: str, tools: List[Tool]) -> Opti
             continue
         if param_name not in properties:
             continue
-        return infer_type_from_json_schema(properties[param_name])
+        return infer_type_from_json_schema(properties[param_name], root=parameters)
     return None
+
+
+def _is_json_finite(value: Any) -> bool:
+    """Whether ``value`` serializes to strict JSON without NaN/Infinity."""
+    try:
+        json.dumps(value, allow_nan=False)
+        return True
+    except (ValueError, TypeError):
+        return False
 
 
 def _parse_param_value(value_str: str, param_type: Optional[str]) -> Any:
     """Parse a parameter value string into the appropriate Python type."""
-    value_str = value_str.strip()
-
-    # Short-circuit: declared strings should never be coerced.
+    # Short-circuit: declared strings preserve leading/trailing whitespace and
+    # are never coerced.
     if param_type == "string":
         return value_str
+
+    value_str = value_str.strip()
 
     # Try JSON parsing for structured types (object, array, null, etc.).
     try:
         parsed = json.loads(value_str)
-        return parsed
+        if _is_json_finite(parsed):
+            return parsed
     except (json.JSONDecodeError, ValueError):
         pass
 
@@ -54,8 +66,11 @@ def _parse_param_value(value_str: str, param_type: Optional[str]) -> Any:
     if param_type in ("number", "integer"):
         try:
             if "." in value_str or "e" in value_str.lower():
-                return float(value_str)
-            return int(value_str)
+                number = float(value_str)
+                if math.isfinite(number):
+                    return number
+            else:
+                return int(value_str)
         except (ValueError, TypeError):
             pass
 
@@ -141,6 +156,8 @@ class MiniMaxM2ToolParser(BaseToolParser):
                 arguments: Dict[str, Any] = {}
                 for param_name, param_value in params:
                     param_name = param_name.strip()
+                    if param_name in arguments:
+                        continue
                     param_type = _get_param_types(param_name, func_name, tools)
                     arguments[param_name] = _parse_param_value(param_value, param_type)
 
@@ -148,7 +165,7 @@ class MiniMaxM2ToolParser(BaseToolParser):
                     ToolCallItem(
                         tool_index=tool_index,
                         name=func_name,
-                        parameters=json.dumps(arguments, ensure_ascii=False),
+                        parameters=json.dumps(arguments, ensure_ascii=False, allow_nan=False),
                     )
                 )
                 tool_index += 1
@@ -222,10 +239,12 @@ class MiniMaxM2ToolParser(BaseToolParser):
                 arguments: Dict[str, Any] = {}
                 for param_name, param_value in params:
                     param_name = param_name.strip()
+                    if param_name in arguments:
+                        continue
                     param_type = _get_param_types(param_name, func_name, tools)
                     arguments[param_name] = _parse_param_value(param_value, param_type)
 
-                args_json = json.dumps(arguments, ensure_ascii=False)
+                args_json = json.dumps(arguments, ensure_ascii=False, allow_nan=False)
                 if self.current_tool_name_sent:
                     # The name and an argument prefix were already streamed
                     # while this invoke was partial; send only the remainder.
@@ -276,11 +295,15 @@ class MiniMaxM2ToolParser(BaseToolParser):
                         arguments = {}
                         for param_name, param_value in complete_params:
                             param_name = param_name.strip()
+                            if param_name in arguments:
+                                continue
                             param_type = _get_param_types(param_name, func_name, tools)
                             arguments[param_name] = _parse_param_value(param_value, param_type)
                         # Leave the object open so that later parameters
                         # extend the already-streamed prefix.
-                        new_args_json = json.dumps(arguments, ensure_ascii=False)[:-1]
+                        new_args_json = json.dumps(arguments, ensure_ascii=False, allow_nan=False)[
+                            :-1
+                        ]
                         prev_json = self._json_buffers.get(self.current_tool_id, "")
                         if len(new_args_json) > len(prev_json):
                             calls.append(

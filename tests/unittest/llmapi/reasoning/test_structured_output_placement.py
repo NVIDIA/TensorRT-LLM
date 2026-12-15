@@ -71,11 +71,6 @@ def test_structured_output_placement() -> None:
             expected = _EXPECTED["placements"][key]
             for fmt, content in _FORMATS:
                 case = (name, kwargs, fmt.type)
-                if key == "missing_delimiter":
-                    with pytest.raises(AttributeError) as error:
-                        _response_format_to_guided_decoding_params(fmt, builder, kwargs)
-                    assert [type(error.value).__name__, str(error.value)] == expected, case
-                    continue
                 params = _response_format_to_guided_decoding_params(fmt, builder, kwargs)
                 assert params is not None, case
                 if expected == "raw":

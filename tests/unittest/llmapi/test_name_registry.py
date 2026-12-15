@@ -21,10 +21,14 @@ def test_duplicate_builtin_is_atomic(registry: NameRegistry[int]) -> None:
     registry.register("x", 1, origin="builtin.A", model_types=("m",))
     with pytest.raises(ValueError, match="builtin.A.*builtin.B"):
         registry.register("x", 2, origin="builtin.B")
+    assert registry.get("x") == 1
+    assert registry.resolve("m", "") == "x"
     with pytest.raises(ValueError, match="model type 'm'.*builtin.A.*builtin.B"):
         registry.register("y", 2, origin="builtin.B", model_types=("n", "m"))
     assert registry.names() == ["x"]
     assert registry.model_types() == ["m"]
+    assert registry.get("x") == 1
+    assert registry.resolve("m", "") == "x"
 
 
 def test_stacked_decorators(registry: NameRegistry[int]) -> None:
@@ -83,3 +87,17 @@ def test_failed_load_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     registry.load_builtins()
     registry.load_builtins()
     assert imports == ["one", "two", "one", "two"]
+
+
+def test_preloaded_nested_class_keeps_module_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = NameRegistry[int](
+        "parser", builtin_package="builtin", builtin_modules=("builtin.first", "builtin.second")
+    )
+    registry.register("second", 2, origin="builtin.second.Outer.Inner")
+
+    def load(module: str) -> None:
+        if module == "builtin.first":
+            registry.register("first", 1, origin="builtin.first.Outer.Inner")
+
+    monkeypatch.setattr(_name_registry, "import_module", load)
+    assert registry.names() == ["first", "second"]

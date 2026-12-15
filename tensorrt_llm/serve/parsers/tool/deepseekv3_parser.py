@@ -5,7 +5,7 @@ import json
 import re
 from typing import List
 
-from tensorrt_llm.llmapi.reasoning.resolvers import read_chat_template
+from tensorrt_llm.llmapi.reasoning.resolvers import _JINJA_COMMENT, read_chat_template
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
 from tensorrt_llm.serve.parsers.tool.base_tool_parser import BaseToolParser
@@ -28,10 +28,12 @@ def resolve_deepseek_v3_tool_parser(model: str) -> str:
     V3 and R1 fence arguments in a JSON code block. V3.1 puts the arguments
     immediately after the separator that follows the function name.
     """
-    template = read_chat_template(model)
-    if template and _TOOL_SEP in template and "```json" not in template:
-        logger.info("Detected the DeepSeek-V3.1 tool-call format in the chat template.")
-        return "deepseek_v31"
+    template = read_chat_template(model, preferred_names=("tool_use", "default"))
+    if template:
+        active_template = _JINJA_COMMENT.sub("", template)
+        if _TOOL_SEP in active_template and "```json" not in active_template:
+            logger.info("Detected the DeepSeek-V3.1 tool-call format in the chat template.")
+            return "deepseek_v31"
     return "deepseek_v3"
 
 

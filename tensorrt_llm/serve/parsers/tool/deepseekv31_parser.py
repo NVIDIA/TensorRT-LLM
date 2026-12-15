@@ -104,13 +104,21 @@ class DeepSeekV31Parser(BaseToolParser):
         has_tool_call = bool(start_indices)
 
         if not has_tool_call:
-            if any(
-                self._ends_with_partial_token(current_text, b_token) for b_token in start_tokens
-            ):
-                return StreamingParseResult()
-            normal_text = current_text
-            self._buffer = ""
-            for e_token in [self.eot_token, "<｜tool▁call▁end｜>"]:
+            end_tokens = [self.eot_token, "<｜tool▁call▁end｜>"]
+            partial_len = max(
+                (
+                    self._ends_with_partial_token(current_text, token)
+                    for token in (*start_tokens, *end_tokens)
+                ),
+                default=0,
+            )
+            if partial_len:
+                normal_text = current_text[:-partial_len]
+                self._buffer = current_text[-partial_len:]
+            else:
+                normal_text = current_text
+                self._buffer = ""
+            for e_token in end_tokens:
                 normal_text = normal_text.replace(e_token, "")
             return StreamingParseResult(normal_text=normal_text)
 
@@ -166,6 +174,11 @@ class DeepSeekV31Parser(BaseToolParser):
                         "arguments": {},
                     }
                 else:
+                    if not is_tool_end:
+                        hold = self._ends_with_partial_token(func_args_raw, "<｜tool▁call▁end｜>")
+                        if hold:
+                            func_args_raw = func_args_raw[:-hold].rstrip()
+
                     argument_diff = (
                         func_args_raw[len(self._last_arguments) :]
                         if func_args_raw.startswith(self._last_arguments)
@@ -183,7 +196,7 @@ class DeepSeekV31Parser(BaseToolParser):
                         self._last_arguments += argument_diff
                         self.streamed_args_for_tool[self.current_tool_id] += argument_diff
 
-                    if is_complete_json(func_args_raw):
+                    if is_tool_end and is_complete_json(func_args_raw):
                         # Update the stored arguments
                         try:
                             parsed_args = json.loads(func_args_raw)
@@ -191,12 +204,8 @@ class DeepSeekV31Parser(BaseToolParser):
                         except json.JSONDecodeError:
                             pass
 
-                        # Find the end of the current tool call and remove only that part from buffer
-                        if is_tool_end:
-                            # Remove the completed tool call from buffer, keep any remaining content
-                            self._buffer = current_text[partial_match.end(3) :]
-                        else:
-                            self._buffer = ""
+                        # Remove the completed tool call from buffer, keep any remaining content
+                        self._buffer = current_text[partial_match.end(3) :]
 
                         result = StreamingParseResult(normal_text=normal_text, calls=calls)
                         self.current_tool_id += 1
@@ -209,6 +218,23 @@ class DeepSeekV31Parser(BaseToolParser):
         except Exception as e:
             logger.error(f"Error in parse_streaming_increment: {e}")
             return StreamingParseResult(normal_text=normal_text + current_text)
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Drain remaining calls and flush any truncated partial-marker buffer."""
+        result = super().finish(tools)
+        if self._buffer and not any(
+            token in self._buffer for token in (self.bot_token, "<｜tool▁call▁begin｜>")
+        ):
+            leftover = self._buffer
+            self._buffer = ""
+            for e_token in (self.eot_token, "<｜tool▁call▁end｜>"):
+                leftover = leftover.replace(e_token, "")
+            if leftover:
+                return StreamingParseResult(
+                    normal_text=result.normal_text + leftover,
+                    calls=result.calls,
+                )
+        return result
 
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(

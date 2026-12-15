@@ -4077,7 +4077,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 vocab_size=self._logit_bias_vocab_size(),
                 structured_output_format=resolve_structured_output_format(
                     use_harmony=self.use_harmony,
-                    extension=RenderResources.from_server(self).extension,
+                    extension=get_serving_extension("gpt_oss"),
                     reasoning_parser=None))
             if sampling_params.thinking_token_budget is not None:
                 raise ValueError(

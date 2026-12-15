@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import json
+import math
 from typing import List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
@@ -98,7 +99,8 @@ def _parse_gemma4_value(text: str):
     # Number
     try:
         if "." in text or "e" in text.lower():
-            return float(text)
+            val = float(text)
+            return val if math.isfinite(val) else text
         return int(text)
     except ValueError:
         return text
@@ -347,7 +349,7 @@ class Gemma4ToolParser(BaseToolParser):
                 ToolCallItem(
                     tool_index=tool_index,
                     name=func_name,
-                    parameters=json.dumps(parsed_args, ensure_ascii=False),
+                    parameters=json.dumps(parsed_args, ensure_ascii=False, allow_nan=False),
                 )
             )
 
@@ -441,24 +443,6 @@ class Gemma4ToolParser(BaseToolParser):
                                 ]
                             )
 
-                # Stream raw argument text incrementally
-                if self._current_func_name is not None:
-                    prefix = BOT_TOKEN + CALL_PREFIX + self._current_func_name + "{"
-                    if current_text.startswith(prefix) and len(current_text) > len(prefix):
-                        args_so_far = current_text[len(prefix) :]
-                        already_sent = self.streamed_args_for_tool[self.current_tool_id]
-                        if len(args_so_far) > len(already_sent):
-                            diff = args_so_far[len(already_sent) :]
-                            self.streamed_args_for_tool[self.current_tool_id] += diff
-                            return StreamingParseResult(
-                                calls=[
-                                    ToolCallItem(
-                                        tool_index=self.current_tool_id,
-                                        parameters=diff,
-                                    )
-                                ]
-                            )
-
                 return StreamingParseResult()
 
             # Found end token - complete the tool call
@@ -477,7 +461,7 @@ class Gemma4ToolParser(BaseToolParser):
 
                     try:
                         parsed_args = _parse_gemma4_args(args_str)
-                        args_json = json.dumps(parsed_args, ensure_ascii=False)
+                        args_json = json.dumps(parsed_args, ensure_ascii=False, allow_nan=False)
                     except (ValueError, IndexError, TypeError, KeyError):
                         args_json = "{}"
 

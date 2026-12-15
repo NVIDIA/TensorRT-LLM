@@ -94,26 +94,37 @@ class MiniMaxM3ReasoningParser(DeepSeekR1Parser):
             # The prompt ends with the opening tag, so the output begins
             # inside the reasoning block.
             text = self.reasoning_start + text
-        start_idx = text.find(self.reasoning_start)
-        end_idx = text.find(self.reasoning_end)
-        if start_idx != -1 and (end_idx == -1 or start_idx < end_idx):
-            prefix = text[:start_idx]
-            body = text[start_idx + len(self.reasoning_start):]
-            if end_idx == -1:
-                # An opening tag with no closing tag is reasoning cut off
-                # (e.g. by max_tokens); streaming reports it as reasoning.
-                return self._create_reasoning_end_result(prefix, body)
-            reasoning_content, _, content = body.partition(self.reasoning_end)
-            return self._create_reasoning_end_result(prefix + content,
-                                                     reasoning_content)
-        if end_idx == -1:
-            # No tags at all: no reasoning block in this response.
-            return ReasoningParserResult(content=text)
-        # A closing tag with no opening tag is the empty-reasoning sentinel:
-        # a delimiter, dropped; what follows is parsed by the same rules.
-        rest = self.parse(text[end_idx + len(self.reasoning_end):])
-        return self._create_reasoning_end_result(text[:end_idx] + rest.content,
-                                                 rest.reasoning_content)
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            start_idx = text.find(self.reasoning_start, i)
+            end_idx = text.find(self.reasoning_end, i)
+            if start_idx != -1 and (end_idx == -1 or start_idx < end_idx):
+                content_parts.append(text[i:start_idx])
+                body_start = start_idx + len(self.reasoning_start)
+                close_idx = text.find(self.reasoning_end, body_start)
+                if close_idx == -1:
+                    # An opening tag with no closing tag is reasoning cut off
+                    # (e.g. by max_tokens); streaming reports it as reasoning.
+                    reasoning_parts.append(text[body_start:])
+                    break
+                reasoning_parts.append(text[body_start:close_idx])
+                i = close_idx + len(self.reasoning_end)
+            elif end_idx != -1:
+                # A closing tag with no opening tag is the empty-reasoning
+                # sentinel: a delimiter, dropped; what follows is parsed by
+                # the same rules.
+                content_parts.append(text[i:end_idx])
+                i = end_idx + len(self.reasoning_end)
+            else:
+                content_parts.append(text[i:])
+                break
+        if not reasoning_parts:
+            return ReasoningParserResult(content="".join(content_parts))
+        return self._create_reasoning_end_result("".join(content_parts),
+                                                 "".join(reasoning_parts))
 
     def parse_delta(self, delta_text: str) -> ReasoningParserResult:
         # Outside a reasoning block the inherited parser only looks for the
@@ -121,27 +132,49 @@ class MiniMaxM3ReasoningParser(DeepSeekR1Parser):
         # content; it drops text that precedes an opening tag in the same
         # delta although it reports that text as content when it arrives on
         # its own; and it only withholds a partial tag when the whole delta
-        # is one. Resolve the three here so streaming matches ``parse`` for
-        # every chunking; inside a reasoning block the inherited behaviour
-        # already does.
-        if self.in_reasoning:
-            return super().parse_delta(delta_text)
-        pending = self._buffer + delta_text
-        self._buffer = ""
-        start_idx = pending.find(self.reasoning_start)
-        end_idx = pending.find(self.reasoning_end)
-        if end_idx != -1 and (start_idx == -1 or end_idx < start_idx):
-            # Sentinel: a delimiter, dropped; the rest is parsed as usual.
-            before = pending[:end_idx]
-            after = pending[end_idx + len(self.reasoning_end):]
-        elif start_idx != -1:
-            # Text before the opening tag is content; the inherited parser
-            # takes over at the tag.
-            rest = super().parse_delta(pending[start_idx:])
-            return ReasoningParserResult(
-                content=pending[:start_idx] + rest.content,
-                reasoning_content=rest.reasoning_content)
-        else:
+        # is one. Resolve these iteratively so streaming matches ``parse`` for
+        # every chunking and any number of blocks without recursion limits.
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        remaining = delta_text
+        while True:
+            if self.in_reasoning:
+                res = super().parse_delta(remaining)
+                if res.reasoning_content:
+                    reasoning_parts.append(res.reasoning_content)
+                if not self.in_reasoning and res.content:
+                    remaining = res.content
+                    continue
+                if res.content:
+                    content_parts.append(res.content)
+                break
+
+            pending = self._buffer + remaining
+            self._buffer = ""
+            start_idx = pending.find(self.reasoning_start)
+            end_idx = pending.find(self.reasoning_end)
+            if end_idx != -1 and (start_idx == -1 or end_idx < start_idx):
+                # Sentinel: a delimiter, dropped; continue on the remainder.
+                if end_idx:
+                    content_parts.append(pending[:end_idx])
+                remaining = pending[end_idx + len(self.reasoning_end):]
+                if not remaining:
+                    break
+                continue
+            if start_idx != -1:
+                # Text before the opening tag is content; the inherited parser
+                # takes over at the tag.
+                if start_idx:
+                    content_parts.append(pending[:start_idx])
+                rest = super().parse_delta(pending[start_idx:])
+                if rest.reasoning_content:
+                    reasoning_parts.append(rest.reasoning_content)
+                if not self.in_reasoning and rest.content:
+                    remaining = rest.content
+                    continue
+                if rest.content:
+                    content_parts.append(rest.content)
+                break
             # Withhold a trailing fragment that could still grow into a tag.
             tag_start = pending.rfind("<")
             if tag_start != -1 and (
@@ -149,7 +182,9 @@ class MiniMaxM3ReasoningParser(DeepSeekR1Parser):
                     or self.reasoning_end.startswith(pending[tag_start:])):
                 self._buffer = pending[tag_start:]
                 pending = pending[:tag_start]
-            return ReasoningParserResult(content=pending)
-        rest = (self.parse_delta(after) if after else ReasoningParserResult())
-        return ReasoningParserResult(content=before + rest.content,
-                                     reasoning_content=rest.reasoning_content)
+            if pending:
+                content_parts.append(pending)
+            break
+
+        return ReasoningParserResult(content="".join(content_parts),
+                                     reasoning_content="".join(reasoning_parts))

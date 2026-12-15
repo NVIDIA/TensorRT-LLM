@@ -118,8 +118,15 @@ class NameRegistry(Generic[T]):
                     order = {module: i for i, module in enumerate(self.builtin_modules)}
 
                     def position(name: str) -> int:
-                        module = self._origins.get(name, "").rpartition(".")[0]
-                        return order.get(module, len(order))
+                        origin = self._origins.get(name, "")
+                        matched = [
+                            mod
+                            for mod in self.builtin_modules
+                            if origin == mod or origin.startswith(mod + ".")
+                        ]
+                        if not matched:
+                            return len(order)
+                        return order[max(matched, key=len)]
 
                     for name in sorted(self.table, key=position):
                         self.table[name] = self.table.pop(name)

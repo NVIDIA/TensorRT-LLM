@@ -1275,6 +1275,30 @@ def launch_visual_gen_server(
             )
 
 
+class _DeferredParserChoice(click.Choice):
+    """Choice type whose validation runs after ``--custom_module_dirs`` loads plugins."""
+
+    def convert(self, value, param, ctx):
+        if value is None:
+            return None
+        return str(value)
+
+
+def _validate_parser_choice(value: str, choices: list[str],
+                            param_name: str) -> str:
+    ctx = click.get_current_context(silent=True)
+    param = (next((p for p in ctx.command.params
+                   if p.name == param_name), None) if ctx is not None else None)
+    try:
+        return click.Choice(choices).convert(value, param, ctx)
+    except click.BadParameter as exc:
+        if exc.param is None and exc.param_hint is None:
+            raise click.BadParameter(exc.message,
+                                     ctx=ctx,
+                                     param_hint=f"'--{param_name}'") from exc
+        raise
+
+
 @click.command("serve")
 @click.argument("model", type=str)
 @stability_option(
@@ -1484,15 +1508,15 @@ def launch_visual_gen_server(
     "applied after --config and dedicated CLI flags. Not supported for "
     "startup, telemetry, environment, server-only, or VisualGen settings.",
     status="prototype")
-@stability_option("--reasoning_parser",
-                  type=click.Choice(["auto"] +
-                                    list(ReasoningParserFactory.keys())),
-                  default=None,
-                  help="Specify the parser for reasoning models. "
-                  "Use 'auto' to automatically select based on the model.",
-                  status="prototype")
+@stability_option(
+    "--reasoning_parser",
+    type=_DeferredParserChoice(["auto"] + list(ReasoningParserFactory.keys())),
+    default=None,
+    help="Specify the parser for reasoning models. "
+    "Use 'auto' to automatically select based on the model.",
+    status="prototype")
 @stability_option("--tool_parser",
-                  type=click.Choice(["auto"] + TOOL_PARSERS.names()),
+                  type=_DeferredParserChoice(["auto"] + TOOL_PARSERS.names()),
                   default=None,
                   help="Specify the parser for tool models. "
                   "Use 'auto' to automatically select based on the model.",
@@ -1930,6 +1954,23 @@ def serve(
             "no longer supported. This option will be removed in a future release."
         )
 
+    for custom_module_dir in custom_module_dirs:
+        try:
+            import_custom_module_from_dir(custom_module_dir)
+        except Exception as e:
+            logger.error(
+                f"Failed to import custom module from {custom_module_dir}: {e}")
+            raise e
+
+    if tool_parser is not None:
+        tool_parser = _validate_parser_choice(tool_parser,
+                                              ["auto"] + TOOL_PARSERS.names(),
+                                              "tool_parser")
+    if reasoning_parser is not None:
+        reasoning_parser = _validate_parser_choice(
+            reasoning_parser, ["auto"] + list(ReasoningParserFactory.keys()),
+            "reasoning_parser")
+
     if tool_parser == "auto":
         resolved = resolve_auto_tool_parser(model)
         if resolved is None:
@@ -1965,14 +2006,6 @@ def serve(
         reasoning_parser = detected.parser
     if "--revision" in sys.argv:
         logger.warning("--revision is deprecated, use --hf_revision instead.")
-
-    for custom_module_dir in custom_module_dirs:
-        try:
-            import_custom_module_from_dir(custom_module_dir)
-        except Exception as e:
-            logger.error(
-                f"Failed to import custom module from {custom_module_dir}: {e}")
-            raise e
 
     explicit_cli_keys = collect_explicit_cli_keys(
         exclude=("extra_llm_api_options", "config", "config_overrides"))

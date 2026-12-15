@@ -65,8 +65,9 @@ def test_beam_tools_rejected_before_generation(serve_env, endpoint: str, stream:
 
 def test_tool_validation_is_scoped_to_beam_parser() -> None:
     tools = [{"type": "function", "function": {"name": "get_weather"}}]
-    with pytest.raises(ValueError, match="Tool calling is not supported"):
-        validate_tools_for("beam_harmony_text", tools)
+    for parser_name in ("beam_harmony_text", "Beam_Harmony_Text"):
+        with pytest.raises(ValueError, match="Tool calling is not supported"):
+            validate_tools_for(parser_name, tools)
     for empty in (None, []):
         validate_tools_for("beam_harmony_text", empty)
     for parser in (None, "deepseek-r1", "unregistered-parser"):

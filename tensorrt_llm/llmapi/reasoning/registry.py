@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import json
 from collections.abc import Callable, Iterable, KeysView
 from pathlib import Path
@@ -57,11 +58,13 @@ MODEL_TYPE_TO_REASONING_PARSER = REASONING_PARSERS.model_type_names
 # trailing whitespace, without copying a prompt that may be very long.
 _PROMPT_TAIL_CHARS = 64
 
+_UNSET: Any = object()
+
 
 def register_reasoning_parser(
         *keys: str,
-        model_types: Iterable[str] = (),
-        resolver: Resolver | None = None,
+        model_types: Iterable[str] = _UNSET,
+        resolver: Resolver | None = _UNSET,
         **default_kwargs: Any) -> Callable[[type[_Parser]], type[_Parser]]:
     """Decorator that registers a BaseReasoningParser under one or more keys.
 
@@ -87,12 +90,47 @@ def register_reasoning_parser(
                         f"{parser_cls.__name__} sets "
                         f"resolves_thinking_from_prompt but does not define "
                         f"{attr} as a class attribute")
+        ctor_kwargs = dict(default_kwargs)
+        sig_params = inspect.signature(parser_cls.__init__).parameters
+        init_params = {
+            name: param
+            for name, param in sig_params.items()
+            if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                              inspect.Parameter.KEYWORD_ONLY)
+        }
+        has_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD
+                         for param in sig_params.values())
+        reg_model_types: tuple[str, ...]
+        if model_types is _UNSET:
+            reg_model_types = ()
+        elif "model_types" in init_params or (has_var_kw and (isinstance(
+                model_types,
+            (str, bytes)) or not isinstance(model_types, Iterable))):
+            ctor_kwargs["model_types"] = model_types
+            reg_model_types = ()
+        else:
+            reg_model_types = tuple(model_types)
+        resolver_param = init_params.get("resolver")
+        resolver_required = (resolver_param is not None and
+                             resolver_param.default is inspect.Parameter.empty)
+        reg_resolver: Resolver | None
+        if resolver is _UNSET:
+            reg_resolver = None
+        elif (resolver_required
+              or (resolver is not None and not callable(resolver) and
+                  (resolver_param is not None or has_var_kw))
+              or (not reg_model_types and
+                  (resolver_param is not None or has_var_kw))):
+            ctor_kwargs["resolver"] = resolver
+            reg_resolver = None
+        else:
+            reg_resolver = resolver
         for index, key in enumerate(keys):
             REASONING_PARSERS.register(
-                key, (parser_cls, default_kwargs),
+                key, (parser_cls, ctor_kwargs),
                 origin=f"{parser_cls.__module__}.{parser_cls.__qualname__}",
-                model_types=model_types if index == 0 else (),
-                resolver=resolver)
+                model_types=reg_model_types if index == 0 else (),
+                resolver=reg_resolver)
         return parser_cls
 
     return decorator

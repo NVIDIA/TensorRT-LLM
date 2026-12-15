@@ -2367,6 +2367,9 @@ def _m3_parser(kwargs: dict | None):
         ({
             "thinking": True
         }, f"{M3_START}a{M3_END}b", "b", "a"),
+        # Multiple reasoning blocks in one response agree between parse and streaming.
+        (M3_ADAPTIVE, f"{M3_START}a{M3_END}x{M3_START}b{M3_END}y", "xy", "ab"),
+        (M3_ENABLED, f"a{M3_END}x{M3_START}b{M3_END}y", "xy", "ab"),
         # The mode resolved from the rendered prompt wins over `thinking_mode`.
         ({
             "thinking_mode": "enabled",
@@ -2439,6 +2442,8 @@ def _m3_stream(kwargs: dict | None, chunks: list[str]) -> tuple[str, str]:
     "a",
     f"x{M3_START}a{M3_END}b",
     f"x{M3_END}b",
+    f"{M3_START}a{M3_END}x{M3_START}b{M3_END}y",
+    f"a{M3_END}x{M3_START}b{M3_END}y",
 ])
 def test_minimax_m3_reasoning_parser_stream_matches_non_stream(
         kwargs: dict | None, text: str) -> None:

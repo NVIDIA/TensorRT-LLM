@@ -44,6 +44,9 @@ class Gemma4ReasoningParser(BaseReasoningParser):
 
     CHANNEL_OPEN = "<|channel>"
     CHANNEL_CLOSE = "<channel|>"
+    reasoning_start = CHANNEL_OPEN
+    reasoning_end = CHANNEL_CLOSE
+    reasoning_at_start = False
 
     def __init__(self,
                  *,
