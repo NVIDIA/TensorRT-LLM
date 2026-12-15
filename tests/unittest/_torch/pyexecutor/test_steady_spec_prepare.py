@@ -578,8 +578,8 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
     t = draft_len + 1
     attention_dp = mode == "attention_dp_padded"
     opted_in = mode != "plain"
-    if mode == "tp":
-        monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2")
+    first_mask = [False, True, False] if mode == "tp" else None
+    monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2" if first_mask else "0")
 
     class SteadyMetadata(SpecMetadata):
         supports_steady_prepare = not attention_dp
@@ -754,9 +754,9 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
                 if joining:
                     for request in requests:
                         request.py_batch_idx = None
-                if mode == "tp" and (step == 0 or joining):
+                if first_mask and (step == 0 or joining):
                     # Both arms share requests. Restore the first step's mask for each arm.
-                    for request, real in zip(requests, [False, True, False]):
+                    for request, real in zip(requests, first_mask, strict=True):
                         request.py_has_real_drafts = real
                 if use_stores:
                     previous = _sample_stores(sampler, stored, requests)
@@ -801,8 +801,9 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
                         prepared.kwargs, enable_spec_decode=True, runtime_draft_len=draft_len
                     )
                 torch.cuda.synchronize()
-                if mode == "tp":
-                    expected = [False, True, False] if step == 0 or joining else [True] * 3
+                if first_mask:
+                    expected = first_mask if step == 0 or joining else [True] * len(requests)
+                    assert spec_metadata.real_draft_rows is not None
                     assert spec_metadata.real_draft_rows.tolist() == expected, (arm, step)
                 assert steady.called == (arm == "steady" and step in steady_steps), (arm, step)
                 if steady.called:

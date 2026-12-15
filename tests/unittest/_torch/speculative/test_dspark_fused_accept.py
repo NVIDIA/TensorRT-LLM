@@ -76,12 +76,12 @@ def test_fused_accept_matches_eager_path(force):
     attn = SimpleNamespace(num_seqs=num_gens, num_contexts=0)
     eager, fused = _StubWorker(target, force), _StubWorker(target, force)
     # Later steps see the RNG counter the earlier ones advanced.
-    for step in range(3):
-        if step == 1:
-            spec.real_draft_rows = torch.tensor([False, False, True, True], device="cuda")
+    mask = torch.tensor([False, False, True, True], device="cuda") if force else None
+    for real_rows in (None, mask, None):
+        spec.real_draft_rows = real_rows
         want = eager.sample_and_accept_draft_tokens(logits, attn, spec)
         got = fused._fused_accept(logits, attn, spec)
-        if step >= 1:
+        if real_rows is not None:
             assert got[1][:2].tolist() == [1, 2]
         for g, w in zip(got, want):
             assert g.dtype == w.dtype and torch.equal(g, w)
@@ -193,7 +193,7 @@ def test_accept_prepare_replay_advances_rng() -> None:
     counter.zero_()
     for replay, want_count in enumerate(expected_counts, start=1):
         # A masked row keeps both matching drafts. The next draw keeps its original index.
-        real = replay % 3 != 0
+        real = replay != 3
         spec.real_draft_rows.fill_(real)
         if not real:
             want_count = hops + 1

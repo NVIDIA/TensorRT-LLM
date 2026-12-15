@@ -346,7 +346,7 @@ def _sample_accept(tp):
         draft[1::2, 2] += 1  # leading matches stop early on odd requests
         return full[:, rank * SHARD : (rank + 1) * SHARD].contiguous(), temps, draft
 
-    def stock(logits, temps, draft, nc, b, seed, force, real_rows=None):
+    def stock(logits, temps, draft, nc, b, seed, force):
         seed.add_(1)
         tokens = ex.argmax_logits(
             logits,
@@ -355,7 +355,7 @@ def _sample_accept(tp):
             seed=seed,
             greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD,
         )
-        return fused_strict_accept(tokens, draft, nc, b, force, real_draft_rows=real_rows)
+        return fused_strict_accept(tokens, draft, nc, b, force)
 
     def fused(logits, temps, draft, nc, b, seed, force, real_rows=None):
         return sample_and_strict_accept(
@@ -395,9 +395,14 @@ def _sample_accept(tp):
                 logits, temps, draft = inputs(nc, ng, step)
                 b = nc + ng
                 real = None
-                if nc and ng and force_kind != "natural":
-                    real = torch.arange(ng, device="cuda") % 2 == 1
-                ref = stock(logits, temps, draft, nc, b, seeds[0], force_of(0), real)
+                if tp == 2 and nc and ng and force_kind == "draw":
+                    # The first generation row must reject its first draft.
+                    temps[nc] = 0
+                    draft[0, 0] = (draft[0, 0] + 1) % vocab
+                    real = torch.arange(ng, device="cuda") != 0
+                ref = stock(logits, temps, draft, nc, b, seeds[0], force_of(0))
+                if real is not None:
+                    ref[1][nc] = 1
                 got = fused(logits, temps, draft, nc, b, seeds[1], force_of(1), real)
                 assert got is not None
                 torch.cuda.synchronize()

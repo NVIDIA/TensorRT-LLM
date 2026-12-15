@@ -25,7 +25,11 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.sampler import penalties as penalty_ops
 from tensorrt_llm._torch.speculative import interface as interface_ops
 from tensorrt_llm._torch.speculative import spec_sampler_base as sampler_ops
-from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
+from tensorrt_llm._torch.speculative.interface import (
+    SpecMetadata,
+    SpeculativeDecodingMode,
+    SpecWorkerBase,
+)
 from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
 
 pytestmark = pytest.mark.cpu_only
@@ -205,6 +209,60 @@ def test_ragged_strict_acceptance_stops_at_each_request_window(force_accept):
     )
 
     assert accepted.tolist() == ([2, 4] if force_accept == 3.0 else [2, 2])
+
+
+@pytest.mark.parametrize(
+    "mode,first_count",
+    [(SpeculativeDecodingMode.DFLASH, 1), (SpeculativeDecodingMode.MTP, 3)],
+    ids=["parallel-draft", "draft-on-prefill"],
+)
+def test_forced_acceptance_follows_draft_availability(mode, first_count):
+    """Follow a request from prefill through a step that produces no drafts."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
+        DecoderInputPreparer,
+        HostLists,
+    )
+
+    worker = _make_worker(2.0)
+    request = types.SimpleNamespace()
+    steady = types.SimpleNamespace(py_has_real_drafts=True)
+    arriving = types.SimpleNamespace()
+    config = types.SimpleNamespace(spec_dec_mode=mode)
+
+    def prepare(draft_len, *, context=(), extend=(), generation=()):
+        host = types.SimpleNamespace(
+            lists=HostLists(extend_requests=list(extend), generation_requests=list(generation))
+        )
+        DecoderInputPreparer._mark_real_draft_rows(
+            host, types.SimpleNamespace(context_requests=context), config, draft_len
+        )
+        return torch.tensor(host.lists.real_draft_rows, dtype=torch.bool)
+
+    prepare(3, context=[request])
+    attn = types.SimpleNamespace(num_contexts=0, num_seqs=3)
+    spec = SpecMetadata(
+        max_num_requests=3,
+        max_draft_len=3,
+        max_total_draft_tokens=3,
+        runtime_draft_len=3,
+        verify_lens=torch.tensor([3, 4, 3], dtype=torch.int32),
+        qo_indptr=torch.tensor([0, 3, 7, 10], dtype=torch.int32),
+        total_verify_tokens=10,
+        draft_tokens=torch.zeros(7, dtype=torch.int32),
+    )
+    # The same zero token can be a placeholder or a real draft. The rows match 0, 3, and 1 tokens.
+    target = torch.tensor([1, 1, 1, 0, 0, 0, 1, 0, 1, 1])
+    logits = torch.nn.functional.one_hot(target, num_classes=2).float()
+
+    def counts():
+        spec.real_draft_rows = prepare(3, extend=[request, steady], generation=[arriving])
+        return worker.sample_and_accept_draft_tokens(logits, attn, spec)[1].tolist()
+
+    assert counts() == [first_count, 3, 2]
+    assert counts() == [3, 3, 3]
+    prepare(0, extend=[request, steady, arriving])
+    assert counts() == [1, 4, 2]
+    assert counts() == [3, 3, 3]
 
 
 @pytest.mark.parametrize(
