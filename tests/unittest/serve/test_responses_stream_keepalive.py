@@ -101,7 +101,10 @@ async def _generation(steps, produced, opening=None):
         yield frame
     text = ""
     for i, (pause, diff) in enumerate(steps):
-        await asyncio.sleep(pause)
+        if isinstance(pause, asyncio.Event):
+            await pause.wait()
+        else:
+            await asyncio.sleep(pause)
         text += diff
         result = _step(text, diff, done=i == len(steps) - 1)
         frames = processor.process_single_output(result)
@@ -112,7 +115,7 @@ async def _generation(steps, produced, opening=None):
             yield frame
 
 
-async def _send(monkeypatch, steps, interval=_INTERVAL, opening=None):
+async def _send(monkeypatch, steps, interval=_INTERVAL, opening=None, on_frame=None):
     """(produced, sent): the frames made, and (arrival time, frame) of what a client gets."""
     monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", interval)
     produced, sent = [], []
@@ -121,10 +124,22 @@ async def _send(monkeypatch, steps, interval=_INTERVAL, opening=None):
     async def drain():
         async for frame in keep_responses_stream_alive(_generation(steps, produced, opening)):
             sent.append((loop.time(), frame))
+            if on_frame is not None:
+                on_frame(sent, frame)
             assert len(sent) < 500, "the stream does not end"
 
     await asyncio.wait_for(drain(), timeout=10)
     return produced, sent
+
+
+def _release_after_keepalives(gate: asyncio.Event, count: int):
+    """Return an ``on_frame`` callback that sets ``gate`` once ``count`` keepalives arrive."""
+
+    def on_frame(sent, _frame):
+        if len(_repeats(sent)) >= count:
+            gate.set()
+
+    return on_frame
 
 
 def _repeats(sent):
@@ -146,7 +161,10 @@ def _first(sent, event_type):
 
 @pytest.mark.asyncio
 async def test_the_repeated_frame_is_the_opening_in_progress(monkeypatch):
-    produced, sent = await _send(monkeypatch, [(0.25, "Hello")])
+    gate = asyncio.Event()
+    produced, sent = await _send(
+        monkeypatch, [(gate, "Hello")], on_frame=_release_after_keepalives(gate, 1)
+    )
 
     repeats = _repeats(sent)
     assert repeats
@@ -160,23 +178,30 @@ async def test_the_repeated_frame_is_the_opening_in_progress(monkeypatch):
 @pytest.mark.asyncio
 async def test_nothing_before_the_interval_then_the_frame(monkeypatch):
     """A pause shorter than the interval sends nothing; a longer one sends the frame."""
-    _, sent = await _send(monkeypatch, [(0.03, "Hello"), (0.25, " world")])
+    gate = asyncio.Event()
+    _, sent = await _send(
+        monkeypatch,
+        [(0.03, "Hello"), (gate, " world")],
+        on_frame=_release_after_keepalives(gate, 1),
+    )
 
     repeats = _repeats(sent)
     first_delta = _first(sent, "response.output_text.delta")
     assert [i for i in repeats if i < first_delta] == []
-    assert 1 <= len([i for i in repeats if i > first_delta]) <= 2
+    assert len([i for i in repeats if i > first_delta]) >= 1
     _assert_never_early(sent, _INTERVAL)
 
 
 @pytest.mark.asyncio
 async def test_each_silent_interval_gets_one_keepalive(monkeypatch):
     """A silence of several intervals draws one frame per interval, each a whole interval apart."""
-    _, sent = await _send(monkeypatch, [(0.55, "Hello")])
+    gate = asyncio.Event()
+    _, sent = await _send(
+        monkeypatch, [(gate, "Hello")], on_frame=_release_after_keepalives(gate, 3)
+    )
 
     repeats = _repeats(sent)
-    # Five intervals fit the silence; a loaded loop may be late with the last ones.
-    assert 3 <= len(repeats) <= 5, repeats
+    assert len(repeats) >= 3, repeats
     assert repeats[0] == 2
     _assert_never_early(sent, _INTERVAL)
 
@@ -184,8 +209,9 @@ async def test_each_silent_interval_gets_one_keepalive(monkeypatch):
 @pytest.mark.asyncio
 async def test_frames_reset_the_silence(monkeypatch):
     """A stream longer than the interval that is never silent for it gets no keepalive."""
-    steps = [(0.03, f"w{i} ") for i in range(8)] + [(0.25, "done")]
-    _, sent = await _send(monkeypatch, steps)
+    gate = asyncio.Event()
+    steps = [(0.03, f"w{i} ") for i in range(8)] + [(gate, "done")]
+    _, sent = await _send(monkeypatch, steps, on_frame=_release_after_keepalives(gate, 1))
 
     repeats = _repeats(sent)
     deltas = [i for i, (_, f) in enumerate(sent) if _event_type(f) == "response.output_text.delta"]
@@ -212,8 +238,9 @@ async def test_the_egress_stream_stays_numbered_and_says_nothing_new(monkeypatch
     carries the opening response and nothing else; every other frame leaves as
     it was made, except for its place in the stream.
     """
-    steps = [(0, "Let me check."), (0.25, ""), (0, " Done.")]
-    produced, sent = await _send(monkeypatch, steps)
+    gate = asyncio.Event()
+    steps = [(0, "Let me check."), (gate, ""), (0, " Done.")]
+    produced, sent = await _send(monkeypatch, steps, on_frame=_release_after_keepalives(gate, 2))
 
     frames = [frame for _, frame in sent]
     assert [_event_data(f)["sequence_number"] for f in frames] == list(range(len(frames)))
@@ -285,12 +312,14 @@ async def test_the_responses_route_keeps_a_silent_stream_alive(monkeypatch, tmp_
     repeat the opening, one sequence of numbers, and the end of the stream.
     """
     from test_common.serve.app_factory import AggConfig, isolated_serve_env
-    from test_common.serve.fakes import ScriptedOutput, ScriptedStep
+    from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedStep
 
     monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.05)
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(AggConfig())
-        server.generator.script(
+        generator = server.generator
+        assert isinstance(generator, FakeLLM)
+        generator.script(
             ScriptedOutput(
                 steps=(ScriptedStep(text="Hello", token_ids=(6,)),), hold_after_steps=True
             )
@@ -302,7 +331,7 @@ async def test_the_responses_route_keeps_a_silent_stream_alive(monkeypatch, tmp_
             if message.get("body", b"").startswith(b"event: response.in_progress\n"):
                 in_progress += 1
                 if in_progress == 3:
-                    server.generator.generate_calls[-1].result.release()
+                    generator.generate_calls[-1].result.release()
 
         body = {"model": "fake-model", "input": "hi", "stream": True, "store": False}
         messages = await _post_responses(server.app, body, release_on_the_second_keepalive)
@@ -323,3 +352,4 @@ async def test_the_responses_route_keeps_a_silent_stream_alive(monkeypatch, tmp_
     opening = _without_number(frames[1])
     assert all(_without_number(frames[i]) == opening for i in repeats)
     assert [_event_data(f)["sequence_number"] for f in frames] == list(range(len(frames)))
+    assert types[-1] == "response.completed"
