@@ -128,6 +128,7 @@ def test_slot_from_zero_skips_a_context_store_past_the_trail(
     worker = object.__new__(DFlashWorker)
     worker._ctx_block_tables = object()
     worker._ctx_kv_manager = None
+    worker._managed_cache_bindings = {7: object(), 9: object()}
     worker._ctx_block_counts = torch.tensor([300])
     worker._ctx_page_size = 64
     worker._max_ctx = 1 << 17
@@ -167,6 +168,7 @@ def test_slot_from_zero_skips_a_context_store_past_the_trail(
     )
 
     assert 7 not in worker._req_to_slot and 7 not in worker._req_ctx_pos
+    assert set(worker._managed_cache_bindings) == {9}
     assert list(worker._free_slots) == [2]
     assert worker._ctx_len_host[2] == 0 and worker._ctx_len.tolist()[2] == 0
     assert len(warnings) == 1

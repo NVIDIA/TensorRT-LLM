@@ -93,7 +93,12 @@ def _recording_allgather(monkeypatch, vocab):
     return calls
 
 
-def test_sharded_logits_are_gathered_for_post_processors(monkeypatch):
+@pytest.mark.parametrize("helix", [False, True], ids=["tp", "helix_attention_dp"])
+def test_sharded_logits_are_gathered_for_post_processors(
+    monkeypatch: pytest.MonkeyPatch, helix: bool
+) -> None:
+    from tensorrt_llm.mapping import CpType, Mapping
+
     calls = _recording_allgather(monkeypatch, vocab=32)
     seen = []
     request = _generation_request(
@@ -101,20 +106,33 @@ def test_sharded_logits_are_gathered_for_post_processors(monkeypatch):
     )
     shard = torch.ones(1, 8, dtype=torch.bfloat16)
     engine = _engine()
+    if helix:
+        engine._mapping = Mapping(
+            world_size=4,
+            rank=0,
+            tp_size=1,
+            cp_size=4,
+            cp_config={"cp_type": CpType.HELIX},
+            enable_attention_dp=True,
+        )
 
     engine._execute_logit_post_processors(
         _scheduled(request), {"logits": shard, "logits_vocab_shard": True}
     )
 
-    assert len(calls) == 1
-    assert calls[0][0] is shard and calls[0][1] is engine._mapping and calls[0][2] == -1
+    ((tensor, group, dim),) = calls
+    assert tensor is shard and dim == -1
+    if helix:
+        assert group.tp_size == 4 and group.cp_size == 1 and group.tp_group_shares_requests
+    else:
+        assert group is engine._mapping
     assert seen == [(1, 1, 32)]  # the post-processor sees the whole vocabulary
 
 
 def test_sharded_logits_without_post_processors_are_not_gathered(monkeypatch):
     calls = _recording_allgather(monkeypatch, vocab=32)
 
-    _engine()._execute_logit_post_processors(
+    _engine(attention_dp=True)._execute_logit_post_processors(
         _scheduled(_generation_request(None)),
         {"logits": torch.ones(1, 8, dtype=torch.bfloat16), "logits_vocab_shard": True},
     )
@@ -149,32 +167,6 @@ def test_sharded_logits_drop_the_vocab_padding(monkeypatch):
     )
 
     assert seen == [(1, 1, 30)]
-
-
-def test_helix_post_processor_gathers_only_request_sharing_ranks(monkeypatch):
-    from tensorrt_llm.mapping import CpType, Mapping
-
-    engine = _engine(attention_dp=True)
-    engine._mapping = Mapping(
-        world_size=4,
-        rank=0,
-        tp_size=1,
-        cp_size=4,
-        cp_config={"cp_type": CpType.HELIX},
-        enable_attention_dp=True,
-    )
-    calls = _recording_allgather(monkeypatch, vocab=32)
-    seen = []
-    request = _generation_request(
-        [lambda req_id, rows, tokens, stream, client: seen.append(rows.shape[-1])]
-    )
-    engine._execute_logit_post_processors(
-        _scheduled(request),
-        {"logits": torch.ones(1, 8, dtype=torch.bfloat16), "logits_vocab_shard": True},
-    )
-    assert seen == [32]
-    ((_, group, _),) = calls
-    assert group.tp_size == 4 and group.cp_size == 1 and group.tp_group_shares_requests
 
 
 def test_sharded_logits_under_attention_dp_raise(monkeypatch):

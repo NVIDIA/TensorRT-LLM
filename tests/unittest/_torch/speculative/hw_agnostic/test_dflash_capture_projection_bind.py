@@ -12,15 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The engine DFlash worker binds a context-KV-only drafter's capture projection.
+"""CPU coverage for DFlash capture projection and retained prefill writes."""
 
-With speculative_config.context_kv_only the spec metadata folds the drafter's fc
-into the target's capture hooks (project_captures). The worker binds the
-drafter's fc blocks before every forward, and the prefill store finishes the
-projection (finish_capture_projection) instead of projecting the captures.
-"""
-
-import math
 from collections import deque
 from types import SimpleNamespace
 
@@ -33,224 +26,186 @@ from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
 
-HIDDEN = 16  # target hidden size
-LAYERS = (3, 7, 11)  # captured target layers
-OUT = 8  # drafter hidden size: fc maps 3 * HIDDEN -> OUT
-LATENT = 4  # drafter context latent per layer
+LAYERS = (3, 7)
+HIDDEN = 4
+OUT = 2
 
 
-def _metadata(*, project_captures=True, max_num_tokens=32):
-    """A DFlashSpecMetadata without __post_init__, which allocates on the GPU."""
+def _metadata(*, project: bool = True) -> DFlashSpecMetadata:
+    # Supply CPU storage in place of the CUDA buffers allocated by __post_init__.
     metadata = object.__new__(DFlashSpecMetadata)
-    metadata.project_captures = project_captures
+    metadata.project_captures = project
     metadata.layers_to_capture = list(LAYERS)
     metadata.num_capture_layers = len(LAYERS)
     metadata._layer_to_idx = {layer: i for i, layer in enumerate(LAYERS)}
-    metadata._capture_layer_set = frozenset(LAYERS)
     metadata.hidden_size = HIDDEN
-    metadata.max_num_tokens = max_num_tokens
-    metadata.dtype = torch.float32
-    metadata.captured_hidden_states = None
-    metadata.projected_captures = None
+    metadata.max_num_tokens = 8
     metadata._capture_projection = None
     metadata._projected_captures_by_width = {}
-    metadata._warned_capture_dtype = False
-    metadata.batch_indices_cuda = torch.empty(1, dtype=torch.int)
-    metadata.host_position_ids = None
-    metadata.request_ids = None
+    metadata.batch_indices_cuda = torch.empty(2, dtype=torch.int)
     return metadata
 
 
-class _Container:
-    """A context-KV-only drafter container: fc, hidden_norm and the latent path.
+class _Drafter:
+    context_kv_only = True
 
-    ``tp_size`` models a TEP context server: a history-only container keeps the
-    full fc there (the capture projection needs whole blocks), whatever the TP size.
-    """
+    def __init__(self) -> None:
+        self.weight = torch.arange(OUT * HIDDEN * len(LAYERS), dtype=torch.float32).view(OUT, -1)
 
-    def __init__(self, *, context_kv_only=True, tp_size=1, seed=0):
-        generator = torch.Generator().manual_seed(seed)
-        self.context_kv_only = context_kv_only
-        self.mapping = Mapping(world_size=tp_size, tp_size=tp_size)
-        self.fc = SimpleNamespace(
-            weight=torch.randn(OUT, HIDDEN * len(LAYERS), generator=generator) / math.sqrt(HIDDEN)
-        )
-        self.hidden_norm = SimpleNamespace(eps=1e-6)
-        self.kv_proj = torch.randn(LATENT, OUT, generator=generator)
-        self.calls = []
+    def capture_projection_blocks(self, num_captures: int) -> list[torch.Tensor]:
+        return list(self.weight.chunk(num_captures, dim=1))
 
-    def _norm(self, x):
-        x = x.float()
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.hidden_norm.eps)
-
-    def capture_projection_blocks(self, num_captures):
-        self.calls.append(("blocks", num_captures))
-        return list(self.fc.weight.split(HIDDEN, dim=1))
-
-    def finish_capture_projection(self, projected):
-        self.calls.append(("finish", tuple(projected.shape)))
-        return self._norm(projected)
-
-    def project_target_hidden(self, captured):
-        self.calls.append(("project", tuple(captured.shape)))
-        return self._norm(captured.float() @ self.fc.weight.t())
-
-    def precompute_context_kv(self, projected, positions):
-        latent = projected.float() @ self.kv_proj.t() + positions[:, None].float()
-        return latent.view(-1, 1, 1, LATENT), None
+    @staticmethod
+    def project_capture_tap(
+        hidden: torch.Tensor, block: torch.Tensor, out: torch.Tensor, first: bool
+    ) -> None:
+        # CPU implementation of the optional model hook.
+        out.addmm_(hidden, block.t(), beta=0 if first else 1)
 
 
-def _worker():
+def _worker() -> DFlashWorker:
     return DFlashWorker(DFlashDecodingConfig(max_draft_len=3), Mapping())
 
 
-# --- Binding ------------------------------------------------------------------
+def test_capture_uses_current_weights_and_reuses_the_accumulator() -> None:
+    worker, metadata, draft = _worker(), _metadata(), _Drafter()
+    hidden = torch.arange(3 * HIDDEN, dtype=torch.float32).view(3, HIDDEN)
+    residual = torch.ones_like(hidden)
+    buffer = None
+    for _ in range(2):
+        worker.prepare_managed_draft_cache(draft, metadata, SimpleNamespace(), None)
+        if buffer is not None:
+            assert metadata.projected_captures is buffer
+        buffer = metadata.projected_captures
+        assert buffer is not None and buffer.shape == (metadata.max_num_tokens, OUT)
+        assert buffer.dtype == torch.float32 and metadata.captured_hidden_states is None
+        metadata.maybe_capture_hidden_states(LAYERS[0], hidden, residual)
+        metadata.maybe_capture_hidden_states(LAYERS[1], hidden * 2)
+        expected = torch.cat([hidden + residual, hidden * 2], dim=1) @ draft.weight.t()
+        torch.testing.assert_close(metadata.get_projected_captures(3), expected)
+        draft.weight = -draft.weight
 
 
-@pytest.mark.parametrize("tp_size", [1, 8], ids=["ctx", "tep_ctx"])
-def test_context_kv_only_drafter_binds_full_fc_blocks_before_the_forward(tp_size):
-    worker, metadata, container = _worker(), _metadata(), _Container(tp_size=tp_size)
-    # No resource manager: the binding does not depend on a managed draft cache.
-    worker.prepare_managed_draft_cache(container, metadata, SimpleNamespace(), None)
-
-    assert container.calls == [("blocks", len(LAYERS))]
-    blocks = metadata._capture_projection
-    assert len(blocks) == len(LAYERS)
-    for i, block in enumerate(blocks):
-        # Whole [out_features, hidden] blocks of the full fc, also on a TP context server.
-        assert tuple(block.shape) == (OUT, HIDDEN)
-        assert torch.equal(block, container.fc.weight[:, i * HIDDEN : (i + 1) * HIDDEN])
-    assert tuple(metadata.projected_captures.shape) == (metadata.max_num_tokens, OUT)
-    assert metadata.projected_captures.dtype == torch.float32
-    # The plain capture buffer is never allocated.
-    assert metadata.captured_hidden_states is None
-
-
-def test_binding_repeats_every_forward_and_reuses_the_buffer():
-    worker, metadata, container = _worker(), _metadata(), _Container()
-    worker.prepare_managed_draft_cache(container, metadata, SimpleNamespace(), None)
-    buffer = metadata.projected_captures
-    container.fc.weight = container.fc.weight * 2  # a reloaded fc
-    worker.prepare_managed_draft_cache(container, metadata, SimpleNamespace(), None)
-    assert metadata.projected_captures is buffer
-    assert torch.equal(metadata._capture_projection[0], container.fc.weight[:, :HIDDEN])
-
-
-def test_rows_size_the_accumulator_and_keep_their_own_buffer():
-    """A context-parallel target binds an accumulator of a rank's share of the rows; it sits
-    beside the max_num_tokens one, and each binding keeps reusing its own."""
-    metadata, container = _metadata(), _Container()
-    blocks = container.capture_projection_blocks(len(LAYERS))
+def test_rank_local_and_full_captures_reuse_distinct_buffers() -> None:
+    metadata = _metadata()
+    blocks = _Drafter().capture_projection_blocks(len(LAYERS))
     metadata.bind_capture_projection(blocks, rows=5)
     share = metadata.projected_captures
-    assert share.shape == (5, OUT) and share.dtype == torch.float32
+    assert share is not None and share.shape == (5, OUT) and share.dtype == torch.float32
     metadata.bind_capture_projection(blocks)
     whole = metadata.projected_captures
-    assert whole.shape == (metadata.max_num_tokens, OUT)
+    assert whole is not None and whole.shape == (metadata.max_num_tokens, OUT)
     metadata.bind_capture_projection(blocks, rows=5)
     assert metadata.projected_captures is share
     metadata.bind_capture_projection(blocks, rows=metadata.max_num_tokens)
     assert metadata.projected_captures is whole
 
 
-@pytest.mark.parametrize("kind", ["not_context_kv_only", "no_projection_blocks"])
-def test_drafter_that_cannot_project_its_captures_is_refused(kind):
-    """context_kv_only on a drafter that is not context-KV-only fails at the first forward, before
-    anything is bound: running the full drafter on the context server would only hide it."""
-    if kind == "not_context_kv_only":
-        container = _Container(context_kv_only=False)
-    else:
-        container = SimpleNamespace(context_kv_only=True, calls=[])
-    worker, metadata = _worker(), _metadata()
+@pytest.mark.parametrize("context_only", [False, True], ids=["full_drafter", "missing_blocks"])
+def test_projection_requires_a_supported_context_drafter(context_only: bool) -> None:
+    draft = SimpleNamespace(context_kv_only=context_only)
+    if not context_only:
+        draft.capture_projection_blocks = _Drafter().capture_projection_blocks
+    metadata = _metadata()
     with pytest.raises(ValueError, match="context_kv_only"):
-        worker.prepare_managed_draft_cache(container, metadata, SimpleNamespace(), None)
-    assert container.calls == []
-    assert metadata._capture_projection is None
+        _worker().prepare_managed_draft_cache(draft, metadata, SimpleNamespace(), None)
+    assert metadata.get_projected_captures(1) is None
     assert metadata.captured_hidden_states is None and metadata.projected_captures is None
 
 
-def test_nothing_is_bound_without_project_captures():
-    worker, metadata, container = _worker(), _metadata(project_captures=False), _Container()
-    worker.prepare_managed_draft_cache(container, metadata, SimpleNamespace(), None)
-    assert container.calls == []
-    assert metadata._capture_projection is None and metadata.projected_captures is None
-
-
-# --- Prefill store ------------------------------------------------------------
-
-
-def _store_worker(num_slots=4, max_ctx=64):
-    """A worker on the private dense arena, bound by hand (no GPU, no manager)."""
+def _store_worker() -> DFlashWorker:
     worker = _worker()
-    worker._ctx_buf_inited = True
-    worker._max_ctx = max_ctx
-    worker._dummy_slot = num_slots
-    worker._free_slots = deque(range(num_slots))
-    worker._ctx_len = torch.zeros(num_slots + 1, dtype=torch.long)
-    worker._ctx_len_host = [0] * (num_slots + 1)
+    worker._max_ctx = 8
+    # Reverse the slots so page-table row and slot cannot be confused.
+    worker._free_slots = deque([1, 0])
+    worker._ctx_len = torch.zeros(2, dtype=torch.long)
+    worker._ctx_len_host = [0, 0]
     worker._ctx_base_pages = torch.zeros_like(worker._ctx_len)
-    worker._ctx_base_host = [0] * (num_slots + 1)
-    worker._ctx_position_offset = torch.zeros(num_slots + 1, dtype=torch.long)
-    worker._ctx_paged = False
-    worker._ctx_k_buf = torch.zeros(num_slots + 1, 1, max_ctx, 1, LATENT)
-    worker._ctx_v_buf = None
+    worker._ctx_base_host = [0, 0]
     return worker
 
 
-def _captures(num_tokens, seed=1):
-    generator = torch.Generator().manual_seed(seed)
-    return [torch.randn(num_tokens, HIDDEN, generator=generator) for _ in LAYERS]
+def test_projection_and_plain_capture_store_the_same_context() -> None:
+    positions = torch.tensor([0, 1, 2, 0, 1])
+    attn = SimpleNamespace(num_ctx_tokens=5, num_contexts=2, _seq_lens=[3, 2])
+    hidden = torch.arange(5 * HIDDEN, dtype=torch.float32).view(5, HIDDEN)
+    draft = _Drafter()
+    captured = torch.cat([hidden, -hidden], dim=1)
+    expected = (captured @ draft.weight.t()) + 1 + positions[:, None]
 
-
-def _run_store(*, project):
-    lengths = [5, 3]
-    num_tokens = sum(lengths)
-    container = _Container()
-    worker, metadata = _store_worker(), _metadata()
-    hidden = _captures(num_tokens)
-    if project:
-        worker.prepare_managed_draft_cache(container, metadata, SimpleNamespace(), None)
-        # What the capture hooks accumulate: sum_i hidden_i @ block_i.T in FP32.
-        metadata.projected_captures[:num_tokens] = sum(
-            h @ block.t() for h, block in zip(hidden, metadata._capture_projection)
-        )
-    else:
-        metadata.captured_hidden_states = torch.cat(hidden, dim=1)
-    container.calls.clear()
-    metadata.request_ids = [10, 11]
-    metadata.host_position_ids = torch.cat([torch.arange(n) for n in lengths]).int()
-    attn = SimpleNamespace(
-        num_ctx_tokens=num_tokens,
-        num_contexts=len(lengths),
-        _seq_lens=torch.tensor(lengths, dtype=torch.int),
-        kv_cache_params=None,
-    )
-    position_ids = metadata.host_position_ids.clone()
-    store = container
-    if project:
-        # A CEP rank has already gathered the projected rows for this step.
+    for project in (False, True):
+        worker, metadata = _store_worker(), _metadata(project=project)
+        worker._ctx_paged = False
+        worker._ctx_k_buf = torch.zeros(2, 1, 8, 1, OUT)
+        worker._ctx_v_buf = None
+        metadata.request_ids = [10, 11]
+        metadata.host_position_ids = positions
+        worker.prepare_managed_draft_cache(draft, metadata, attn, None)
         store = SimpleNamespace(
-            finish_capture_projection=container.finish_capture_projection,
-            precompute_context_kv=container.precompute_context_kv,
+            precompute_context_kv=lambda proj, pos: ((proj + pos[:, None])[:, None, None, :], None)
         )
-    worker._store_prefill_context(store, metadata, attn, position_ids, num_tokens)
-    slots = [worker._req_to_slot[rid] for rid in metadata.request_ids]
-    stored = [worker._ctx_k_buf[slot, 0, :n, 0] for slot, n in zip(slots, lengths)]
-    return container, worker, slots, stored
+        if project:
+            metadata.maybe_capture_hidden_states(LAYERS[0], hidden)
+            metadata.maybe_capture_hidden_states(LAYERS[1], -hidden)
+            store.finish_capture_projection = lambda proj: proj + 1
+        else:
+            assert metadata.projected_captures is None
+            metadata.captured_hidden_states = captured
+            store.project_target_hidden = lambda hs: hs @ draft.weight.t() + 1
+
+        worker._store_prefill_context(store, metadata, attn, positions, len(positions))
+        assert worker._ctx_len_host == worker._ctx_len.tolist() == [2, 3]
+        torch.testing.assert_close(worker._ctx_k_buf[1, 0, :3, 0], expected[:3])
+        torch.testing.assert_close(worker._ctx_k_buf[0, 0, :2, 0], expected[3:])
 
 
-def test_prefill_store_finishes_the_bound_projection():
-    container, worker, slots, stored = _run_store(project=True)
-    # The store reads the projected rows of the context tokens and never re-projects.
-    assert container.calls == [("finish", (8, OUT))]
-    assert [worker._ctx_len_host[slot] for slot in slots] == [5, 3]
-    assert worker._ctx_len[slots].tolist() == [5, 3]
+@pytest.mark.parametrize("fused", [False, True], ids=["generic", "fused_with_fallback"])
+def test_retained_prefill_writes_each_row_once(fused: bool) -> None:
+    worker = _store_worker()
+    worker._ctx_paged = True
+    pages = torch.full((3, 1, 1, 4, 1), -1.0)
+    worker._ctx_kv_buf = [pages]
+    worker._ctx_block_tables = torch.tensor([[2, 0], [1, -1]], dtype=torch.int32)
+    worker._ctx_page_size = 4
+    worker._ctx_block_counts_host = [2, 1]
+    worker._ctx_kv_manager = SimpleNamespace(draft_retention_window_size=4)
+    attempts = []
+    generic_positions = []
 
+    def store(
+        draft: object,
+        projected: torch.Tensor,
+        start: int,
+        end: int,
+        row: int,
+        block_table: torch.Tensor,
+        buffers: list[torch.Tensor],
+    ) -> bool:
+        attempts.append(row)
+        if row == 1:
+            return False
+        pos = torch.arange(start, end)
+        buffers[0][block_table[row, pos // 4], 0, 0, pos % 4] = projected
+        return True
 
-def test_projected_latents_equal_the_projection_path_up_to_fp32_reordering():
-    container, _, _, projected = _run_store(project=True)
-    assert container.calls[0][0] == "finish"
-    container, _, _, reference = _run_store(project=False)
-    assert container.calls[0][0] == "project"
-    for got, want in zip(projected, reference):
-        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+    def precompute(proj: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, None]:
+        generic_positions.append(pos.tolist())
+        return proj[:, None, None, :], None
+
+    worker.enable_fused_prefill_store(store if fused else None)
+    draft = SimpleNamespace(
+        project_target_hidden=lambda hidden: hidden, precompute_context_kv=precompute
+    )
+    hidden = torch.arange(9, dtype=torch.float32).view(9, 1)
+    positions = torch.tensor([0, 1, 2, 3, 4, 5, 0, 1, 2])
+    metadata = SimpleNamespace(
+        request_ids=[101, 102], host_position_ids=positions, get_hidden_states=lambda n: hidden[:n]
+    )
+    attn = SimpleNamespace(num_contexts=2, num_ctx_tokens=9, _seq_lens=[6, 3])
+    worker._store_prefill_context(draft, metadata, attn, positions, len(positions))
+
+    assert attempts == ([0, 1] if fused else [])
+    assert generic_positions == ([[0, 1, 2]] if fused else [[2, 3, 4, 5], [0, 1, 2]])
+    # Row 0 retains positions 2..5 across pages 2 and 0. Row 1 fits on page 1.
+    assert pages.view(3, 4).tolist() == [[4, 5, -1, -1], [6, 7, 8, -1], [-1, -1, 2, 3]]
+    assert worker._ctx_len_host == worker._ctx_len.tolist() == [3, 6]

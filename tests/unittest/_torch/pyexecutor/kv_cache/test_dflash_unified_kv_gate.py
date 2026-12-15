@@ -191,6 +191,82 @@ def test_dspark_checkpoint_width_reaches_shared_cache_cost_and_construction(
         assert call.call_args.kwargs["layer_specs"] == runtime_specs
 
 
+def test_disaggregated_target_builds_one_kv_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The target owns the drafter's FP8 MLA history in both sizing and allocation."""
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_dsa_cache_manager import (
+        KimiK3DSAHybridCacheManager,
+    )
+    from tensorrt_llm._torch.pyexecutor import _util
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+    from tensorrt_llm.llmapi import DFlashDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    target_config = _mla_model_config()
+    target_config.is_generation = True
+    target_config.dkv_config = None
+    draft_config = _mla_model_config()
+    draft_config.mapping = Mapping()
+    draft_config.pretrained_config.dflash_config = {"attention_mode": "mla"}
+    creator = _creator(is_disagg=True, target=target_config, draft=draft_config)
+    creator._model_engine.model.draft_model = SimpleNamespace(
+        _kv_factor=1, _num_attn_layers=2, _head_dim=576, context_kv_fp8=True
+    )
+    manager_cls = KimiK3DSAHybridCacheManager
+    creator._kv_cache_manager_cls = manager_cls
+    creator._kv_cache_config = KvCacheConfig(max_attention_window=[128])
+    creator._speculative_config = DFlashDecodingConfig(max_draft_len=7, attention_backend="VANILLA")
+    creator._max_batch_size = 2
+    creator._max_num_tokens = 128
+    creator._max_beam_width = 1
+    creator._kv_connector_manager = creator._execution_stream = None
+    creator._sparse_attention_config = None
+    creator._disable_overlap_scheduler = True
+    creator._llm_args = SimpleNamespace(kv_cache_config=creator._kv_cache_config)
+    creator._mapping = Mapping(world_size=4, tp_size=4, rank=0)
+    creator._model_engine.model.modules = lambda: ()
+    creator._skip_est = False
+    creator._max_seq_len = 128
+    creator._remote_donor = None
+    creator._fp8_ctx_mla_kv_len_cap = None
+    monkeypatch.setattr(creator, "_is_encoder_decoder", lambda: False)
+    monkeypatch.setattr(
+        creator, "_warn_if_admitted_concurrency_outruns_graph_capture", lambda: None
+    )
+    monkeypatch.setattr(creator, "_create_kv_cache_compression_manager", lambda _: None)
+    monkeypatch.setattr(creator, "_get_model_kv_cache_manager_cls", lambda *_: manager_cls)
+    monkeypatch.setattr(creator, "_enable_kv_cache_stats", lambda: False)
+    target = MagicMock(spec=manager_cls)
+    target.max_seq_len = creator._max_seq_len
+    allocate = Mock(return_value=target)
+    estimate = Mock(return_value=(100, 0))
+    monkeypatch.setattr(_util, "_create_kv_cache_manager", allocate)
+    monkeypatch.setattr(manager_cls, "get_cache_size_per_token", estimate)
+    monkeypatch.setattr(_util, "_register_kv_cache_monitor_providers", lambda *_: None)
+
+    creator._per_manager_cache_cost(manager_cls, target_config)
+    resources = {}
+    creator.build_managers(resources)
+    for call in (estimate, allocate):
+        assert call.call_count == 1
+        args = call.call_args.kwargs
+        assert args.get("layer_specs") is None
+        assert {k: v for k, v in args.items() if k.startswith("draft_")} == {
+            "draft_num_layers": 2,
+            "draft_num_kv_heads": 1,
+            "draft_total_num_kv_heads": 1,
+            "draft_head_dim": 576,
+            "draft_kv_factor": 1,
+            "draft_scratch_tokens": 8,
+            "draft_dtype": DataType.FP8,
+            "draft_cp_size": 1,
+        }
+    assert allocate.call_args.kwargs["kv_cache_manager_cls"] is manager_cls
+    assert resources[ResourceManagerType.KV_CACHE_MANAGER] is target
+    assert resources[ResourceManagerType.DRAFT_KV_CACHE_MANAGER] is None
+
+
 def test_mismatched_draft_kv_heads_unify_only_in_aggregated_serving() -> None:
     target = _model_config(kv_heads=8, head_dim=128)
     draft = _model_config(kv_heads=4, head_dim=128)
