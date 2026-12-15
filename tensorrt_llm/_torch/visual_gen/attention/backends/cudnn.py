@@ -1006,7 +1006,13 @@ class CuDNNAttention(AttentionBackend):
         if kwargs.get("kv") is not None:
             raise NotImplementedError("forward_with_lse does not support a K/V cache.")
         output, lse = self._run(
-            q, k, v, is_causal=self._resolve_mask(attention_mask, key_padding_mask), with_lse=True
+            q,
+            k,
+            v,
+            is_causal=self._resolve_mask(attention_mask, key_padding_mask),
+            with_lse=True,
+            q_descale=kwargs.get("q_descale"),
+            out_inv_scale=kwargs.get("out_inv_scale"),
         )
         assert lse is not None, "cuDNN graph was built with stats but returned none."
         return output, lse

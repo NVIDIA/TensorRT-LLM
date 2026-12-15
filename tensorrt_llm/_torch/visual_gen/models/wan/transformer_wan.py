@@ -1321,26 +1321,7 @@ class WanTransformer3DModel(BaseDiffusionModel):
         if not token_sharded:  # per-token AdaLN kernels stay off on token shards
             x = self._pertoken_adaln_runtime.prepare(x, temb_proj)
 
-        # Transformer blocks (attention handles distributed communication internally). Between
-        # two static-FP8 blocks the FFN residual of the first runs in the AdaLN1 pass of the second.
-        handoff = self._ffn_residual_handoff(temb_proj, x.shape[0])
-        ffn_residual = None
-        for idx, block in enumerate(self.blocks):
-            block_kwargs = {}
-            if ffn_residual is not None:
-                block_kwargs["ffn_residual"] = ffn_residual
-            if handoff[idx]:
-                block_kwargs["defer_ffn_residual"] = True
-            out = block(
-                x,
-                encoder_hidden_states,
-                temb_proj,
-                freqs_cos,
-                freqs_sin,
-                timestep=timestep,
-                **block_kwargs,
-            )
-            x, ffn_residual = out if isinstance(out, tuple) else (out, None)
+        x = self._run_blocks(x, encoder_hidden_states, temb_proj, freqs_cos, freqs_sin, timestep)
 
         # All-gather sequence from all ranks: [B, S/P] -> [B, S] (no-op when inactive).
         x = self.sharder.gather(x, dim=1)
@@ -1362,6 +1343,40 @@ class WanTransformer3DModel(BaseDiffusionModel):
             x = x.to(hidden_states.dtype)
 
         return self.unpatchify(self.proj_out(x), original_shape)
+
+    def _run_blocks(
+        self,
+        x: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        temb_proj: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
+        timestep: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Transformer blocks (attention handles distributed communication internally). Between
+        two static-FP8 blocks the FFN residual of the first runs in the AdaLN1 pass of the second.
+        Returns only the final ``x``: the loop's locals (the last block's output tuple and the
+        previous FFN residual, a bf16 [B, S, hidden] tensor each) die with this frame instead of
+        staying alive through the output projection."""
+        handoff = self._ffn_residual_handoff(temb_proj, x.shape[0])
+        ffn_residual = None
+        for idx, block in enumerate(self.blocks):
+            block_kwargs = {}
+            if ffn_residual is not None:
+                block_kwargs["ffn_residual"] = ffn_residual
+            if handoff[idx]:
+                block_kwargs["defer_ffn_residual"] = True
+            out = block(
+                x,
+                encoder_hidden_states,
+                temb_proj,
+                freqs_cos,
+                freqs_sin,
+                timestep=timestep,
+                **block_kwargs,
+            )
+            x, ffn_residual = out if isinstance(out, tuple) else (out, None)
+        return x
 
     def _modulate_output(
         self, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, out_dtype: torch.dtype

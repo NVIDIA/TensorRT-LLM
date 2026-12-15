@@ -255,10 +255,10 @@ def _rnq_run(x, y, y_bias, gate, mode, weight, bias, inv_scale, seq):
 @pytest.mark.parametrize(
     "hidden,batch,mode,has_y,has_gate,has_bias",
     [
-        # Every mode with all inputs, across widths.
+        # Every mode with all inputs, across widths; 6144 runs the one-row kernel above kMaxPersistentHidden.
         (3072, 1, RNM.RESIDUAL_ONLY, True, True, True),
         (5120, 2, RNM.LAYER_NORM, True, True, True),
-        (4096, 2, RNM.ADA_LAYER_NORM, True, True, True),
+        (6144, 2, RNM.ADA_LAYER_NORM, True, True, True),
         # Optional inputs left out.
         (3072, 1, RNM.LAYER_NORM, True, False, True),
         (5120, 2, RNM.ADA_LAYER_NORM, True, True, False),

@@ -359,6 +359,13 @@ def test_cudnn_fp8_attention_static_fp8_io():
     cosine = F.cosine_similarity(out_fp8.float().flatten(), expected.float().flatten(), dim=0)
     assert cosine > 0.9999
 
+    # Both together, as the cross-attention with a static-FP8 to_out runs it.
+    out_both = attention.forward(q8, k, v, q_descale=q_descale, out_inv_scale=out_inv_scale)
+    expected = (out_static_q.float() * out_inv_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+    assert out_both.dtype == torch.float8_e4m3fn
+    same = (out_both.view(torch.uint8) == expected.view(torch.uint8)).float().mean().item()
+    assert same > 0.95, f"only {same:.4f} of FP8 bytes match"
+
 
 @pytest.mark.parametrize(
     "quant_dtype, case, error, match",
@@ -398,6 +405,6 @@ def test_cudnn_static_fp8_io_rejections(quant_dtype, case, error, match):
         kwargs["kv"] = object()
     with pytest.raises(error, match=match):
         if case == "out_scale_with_lse":
-            attention._run(kwargs.pop("q"), k, v, is_causal=False, with_lse=True, **kwargs)
+            attention.forward_with_lse(kwargs.pop("q"), k, v, **kwargs)
         else:
             attention.forward(kwargs.pop("q"), k, v, **kwargs)

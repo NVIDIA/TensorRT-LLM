@@ -155,17 +155,15 @@ def _inputs(batch, seq, text_len=64, temb_std=TEMB_STD):
 
 @_FP8_GPU
 @pytest.mark.parametrize(
-    "backend,quant_attention",
+    "backend,quant_attention,lossy_attention",
     [
-        ("VANILLA", None),
-        pytest.param(
-            "TRTLLM",
-            _TRTLLM_FP8,
-            marks=_SM107_ONLY,
-        ),
+        # VANILLA has neither the deferred rescale nor static FP8 cross-attention, so the lossy
+        # setup would rerun the same forward; the BF16 rejection is test_static_fp8_cross_attention_is_off.
+        ("VANILLA", None, False),
+        pytest.param("TRTLLM", _TRTLLM_FP8, False, marks=_SM107_ONLY),
+        pytest.param("TRTLLM", _TRTLLM_FP8, True, marks=_SM107_ONLY),
     ],
 )
-@pytest.mark.parametrize("lossy_attention", [False, True])
 def test_fused_block_matches_unfused(backend, quant_attention, lossy_attention):
     """The fused FP8 block matches the unfused block, with or without the lossy attention steps
     (lossy_attention is the enable_fp8_lossy_attention setup)."""
@@ -433,8 +431,8 @@ def _backend(backend, heads, quant=_TRTLLM_FP8):
     )
 
 
-def _model_config(backend, quant=_TRTLLM_FP8, heads=12):
-    """Model config for a Wan attention layer."""
+def _model_config(backend, quant=_TRTLLM_FP8, heads=12, fp8_linears=False):
+    """Model config for a Wan attention layer, with static-FP8 Linears when ``fp8_linears``."""
     config = DiffusionModelConfig(
         pretrained_config=SimpleNamespace(
             hidden_size=heads * HEAD_DIM,
@@ -442,6 +440,7 @@ def _model_config(backend, quant=_TRTLLM_FP8, heads=12):
             attention_head_dim=HEAD_DIM,
             eps=1e-6,
         ),
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8) if fp8_linears else QuantConfig(),
         attention=AttentionConfig(backend=backend, quant_attention_config=quant),
     )
     config.attention_metadata_state = create_attention_metadata_state()
@@ -734,13 +733,15 @@ def test_prequantized_path_defers_the_output_rescale_only_when_asked():
 
 
 def _wan_cross_attention(backend, heads=12, quant=_TRTLLM_FP8, **kwargs):
+    """Wan cross-attention with static-FP8 Linears (so to_out takes an e4m3 input) and seeded
+    weights."""
     attn = Attention(
         hidden_size=heads * HEAD_DIM,
         num_attention_heads=heads,
         qkv_mode=QKVMode.SEPARATE_QKV,
         qk_norm=True,
         qk_norm_mode="full",
-        config=_model_config(backend, quant, heads),
+        config=_model_config(backend, quant, heads, fp8_linears=True),
         enable_sequence_parallel=False,
         **kwargs,
     ).cuda()
@@ -749,8 +750,18 @@ def _wan_cross_attention(backend, heads=12, quant=_TRTLLM_FP8, **kwargs):
         for name, p in attn.named_parameters():
             if "norm" in name:
                 p.copy_(1.0 + 0.1 * torch.randn(p.shape, device="cuda", generator=g))
-            else:
+            elif p.dtype != E4M3:
                 p.copy_(0.02 * torch.randn(p.shape, device="cuda", generator=g))
+        for module in attn.modules():
+            if isinstance(module, Linear) and module.weight.dtype == E4M3:
+                w = 0.02 * torch.randn(module.weight.shape, device="cuda", generator=g)
+                module.weight.copy_((w / WEIGHT_SCALE).to(E4M3))
+                module.weight_scale.fill_(WEIGHT_SCALE)
+                module.input_scale.fill_(INPUT_SCALE)
+                module.inv_input_scale.fill_(1.0 / INPUT_SCALE)
+    for module in attn.modules():
+        if isinstance(module, Linear):
+            module.post_load_weights()
     return attn
 
 
@@ -782,8 +793,9 @@ def test_static_fp8_cross_attention(heads, calibrated):
         qn, kn = attn.apply_qk_norm(q, k)
         dynamic = attn._attn_impl(qn, kn, v)
     assert static.shape == dynamic.shape
-    assert (static.dtype == E4M3) == attn._fp8_cross_output
-    out = static.float() * attn.to_out[0].input_scale if static.dtype == E4M3 else static
+    # to_out is static FP8, so the attention hands it an e4m3 output.
+    assert attn._fp8_cross_output and static.dtype == E4M3
+    out = static.float() * attn.to_out[0].input_scale
     assert _cosine(out, dynamic) > 0.995
     # The static scale and the fp32 norm weight follow the module across devices.
     attn.cpu()
@@ -833,7 +845,8 @@ def test_static_fp8_cross_attention_edge_cases():
         static = attn.fp8_cross_attention(q, k, v)
         qn, kn = attn.apply_qk_norm(q, k)
         dynamic = attn._attn_impl(qn, kn, v)
-    out = static.float() * attn.to_out[0].input_scale if static.dtype == E4M3 else static.float()
+    assert static.dtype == E4M3
+    out = static.float() * attn.to_out[0].input_scale
     assert torch.isfinite(out).all()
     assert _cosine(out, dynamic) > 0.995
 
