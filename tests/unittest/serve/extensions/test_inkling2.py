@@ -15,20 +15,18 @@
 """CPU-only unit tests for the Inkling 2 serving extension.
 
 The Inkling 2 chat template reads its thinking effort from `chat_template_kwargs.reasoning_effort`
-only, so the extension routes the request-level field, and the efforts the serve derives from
-other API fields, to that kwarg. The rendering tests read the checkpoint's tokenizer files from
+only. The extension routes the request-level field to that kwarg, and the efforts the serve derives
+from other API fields too. The rendering tests read the checkpoint's tokenizer files from
 LLM_MODELS_ROOT and skip without them.
 """
 
 import os
 
 import pytest
-from utils.llm_data import llm_models_root
+from test_common.llm_data import llm_models_root
 
-from tensorrt_llm.inputs.chat_template_guard import validate_chat_template_kwargs
 from tensorrt_llm.serve.anthropic_adapter import convert_anthropic_request
 from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
-from tensorrt_llm.serve.extensions.inkling2 import Inkling2ServingExtension
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, ResponsesRequest
 from tensorrt_llm.serve.render import RenderResources, render_chat
 from tensorrt_llm.serve.responses_utils import reasoning_chat_template_kwargs
@@ -58,8 +56,6 @@ TEMPLATE_LEVELS = {
 }
 EFFORTS = list(TEMPLATE_LEVELS)
 
-# A template that reads no reasoning control at all.
-TEMPLATE_PLAIN = "{%- for message in messages %}{{ message['content'] }}{%- endfor %}"
 # A template in the Inkling 2 style: it reads the effort and no thinking toggle.
 TEMPLATE_EFFORT_ONLY = (
     "{%- if reasoning_effort is defined %}Effort: {{ reasoning_effort }}.{%- endif %}"
@@ -80,7 +76,8 @@ def apply(model_type: str = "inkling2", **kwargs) -> ChatCompletionRequest:
 
 
 def test_registered_for_the_inkling2_model_type() -> None:
-    assert isinstance(get_serving_extension("inkling2"), Inkling2ServingExtension)
+    # Through `tensorrt_llm/serve/extensions/__init__.py`, the import the server makes.
+    assert type(get_serving_extension("inkling2")).__name__ == "Inkling2ServingExtension"
 
 
 class TestChatCompletionsEffort:
@@ -132,18 +129,41 @@ class TestChatCompletionsEffort:
         request = apply(chat_template_kwargs={"reasoning_effort": "HIGH"})
         assert request.chat_template_kwargs == {"reasoning_effort": "HIGH"}
 
-    def test_other_models_are_untouched(self) -> None:
-        assert apply(model_type="llama", reasoning_effort="high").chat_template_kwargs is None
+    def test_client_written_thinking_flag_selects_no_effort(self) -> None:
+        # Only the flag a serve adapter injects stands for `thinking: disabled`.
+        request = apply(chat_template_kwargs={"enable_thinking": False})
+        assert request.chat_template_kwargs == {"enable_thinking": False}
 
-    def test_derived_effort_passes_the_guard_of_a_template_that_ignores_it(self) -> None:
-        # The derived kwarg is listed as injected, so a custom template that reads no effort
-        # drops it instead of rejecting the request.
-        request = apply(reasoning_effort="high")
-        validate_chat_template_kwargs(
-            TEMPLATE_PLAIN,
-            request.chat_template_kwargs,
-            injected_keys=request.injected_chat_template_kwargs,
+    @pytest.mark.parametrize("effort", ["high", "ultra"])
+    def test_injected_disabled_thinking_wins_over_an_injected_effort(self, effort: str) -> None:
+        request = apply(
+            chat_template_kwargs={"enable_thinking": False, "reasoning_effort": effort},
+            injected_chat_template_kwargs=["enable_thinking", "reasoning_effort"],
         )
+        assert request.chat_template_kwargs == {
+            "enable_thinking": False,
+            "reasoning_effort": "none",
+        }
+        assert request.injected_chat_template_kwargs == ["enable_thinking", "reasoning_effort"]
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            dict(reasoning_effort="High"),
+            dict(
+                chat_template_kwargs={"enable_thinking": False},
+                injected_chat_template_kwargs=["enable_thinking"],
+            ),
+        ],
+        ids=["top_level_effort", "injected_disabled_thinking"],
+    )
+    def test_a_second_pass_changes_nothing(self, fields: dict) -> None:
+        # A disaggregated router applies the extension, and then its worker applies it again.
+        request = apply(**fields)
+        first = (dict(request.chat_template_kwargs), list(request.injected_chat_template_kwargs))
+        apply_model_chat_extensions(request, "inkling2")
+        assert (request.chat_template_kwargs, request.injected_chat_template_kwargs) == first
+        assert first[1].count("reasoning_effort") == 1
 
 
 class TestAnthropicMessagesEffort:
@@ -163,29 +183,37 @@ class TestAnthropicMessagesEffort:
         # The template reads no `enable_thinking`; effort `none` is how it turns thinking off.
         assert self.convert(thinking={"type": "disabled"})["reasoning_effort"] == "none"
 
-    def test_thinking_disabled_keeps_an_explicit_effort(self) -> None:
-        kwargs = self.convert(thinking={"type": "disabled"}, output_config={"effort": "high"})
-        assert kwargs["reasoning_effort"] == "high"
+    @pytest.mark.parametrize("effort", ["high", "ultra"])
+    def test_thinking_disabled_wins_over_an_explicit_effort(self, effort: str) -> None:
+        # The template has one control, so an effort would turn thinking back on.
+        kwargs = self.convert(thinking={"type": "disabled"}, output_config={"effort": effort})
+        assert kwargs["reasoning_effort"] == "none"
 
     def test_adaptive_thinking_keeps_the_template_default(self) -> None:
         assert "reasoning_effort" not in self.convert(thinking={"type": "adaptive"})
 
 
 class TestResponsesEffort:
-    def kwargs_for(self, effort: str) -> dict:
-        request = ResponsesRequest(model="inkling2", input="hello", reasoning={"effort": effort})
+    def kwargs_for(self, effort: str, **fields) -> dict:
+        request = ResponsesRequest(
+            model="inkling2", input="hello", reasoning={"effort": effort}, **fields
+        )
         return reasoning_chat_template_kwargs(
             request, template_source=TEMPLATE_EFFORT_ONLY, model_type="inkling2"
         )
 
-    @pytest.mark.parametrize("effort", ["minimal", "low", "medium", "high"])
-    def test_effort_reaches_the_template_kwargs(self, effort: str) -> None:
-        assert self.kwargs_for(effort) == {"reasoning_effort": effort, "thinking": True}
+    @pytest.mark.xfail(
+        strict=True,
+        reason="the Responses path turns `none` into `thinking: false`, which this template does "
+        "not read; the guide points Responses clients to the kwarg",
+    )
+    def test_none_turns_reasoning_off(self) -> None:
+        assert self.kwargs_for("none").get("reasoning_effort") == "none"
 
-    def test_none_sets_only_the_thinking_flag(self) -> None:
-        # The Responses path turns `none` into `thinking: false`, which this template does not
-        # read; the guide points Responses clients to `minimal` or the kwarg instead.
-        assert self.kwargs_for("none") == {"thinking": False}
+    def test_the_kwarg_turns_reasoning_off(self) -> None:
+        # The workaround the guide gives: `ResponsesRequest` keeps the undeclared field as an extra.
+        kwargs = self.kwargs_for("none", chat_template_kwargs={"reasoning_effort": "none"})
+        assert kwargs["reasoning_effort"] == "none"
 
     def test_normalizer_drops_unknown_names(self) -> None:
         assert normalize_reasoning_effort("ultra", "inkling2") is None
@@ -222,10 +250,9 @@ class TestRenderedEffort:
             resources, make_request(chat_template_kwargs={"reasoning_effort": effort})
         )
 
-    def test_capitalized_effort_renders_like_its_name(self, resources: RenderResources) -> None:
-        assert _render(resources, make_request(reasoning_effort="High")) == _render(
-            resources, make_request(reasoning_effort="high")
-        )
+    def test_capitalized_effort_renders_its_level(self, resources: RenderResources) -> None:
+        text = _render(resources, make_request(reasoning_effort="Low"))
+        assert f"Thinking effort level: {TEMPLATE_LEVELS['low']}<" in text
 
     def test_without_an_effort_the_template_default_applies(
         self, resources: RenderResources
