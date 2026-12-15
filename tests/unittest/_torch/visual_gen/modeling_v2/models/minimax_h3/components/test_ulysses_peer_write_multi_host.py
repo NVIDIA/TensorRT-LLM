@@ -9,8 +9,7 @@ each running this file, for example on two nodes of four GPUs
     torchrun --nnodes 2 --nproc-per-node 4 --rdzv-backend c10d --rdzv-endpoint HOST:29500 \\
         -m pytest -q -p no:cacheprovider test_ulysses_peer_write_multi_host.py
 
-with ``TRTLLM_ULYSSES_PEER_WRITE_MULTI_NODE=1`` on every rank. Without such a launch, or when
-the ranks share one host, it skips.
+Without such a launch, or when the ranks share one host, it skips.
 """
 
 import faulthandler
@@ -32,7 +31,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.uly
     H3UlyssesPeerWriteAttention,
     H3UlyssesPeerWriteExchanges,
 )
-from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import MULTI_NODE_ENV
 
 from .._peer_write_fixtures import SumAttention, poison, rank_inputs, released_on_success
 
@@ -49,9 +47,6 @@ def _launched_across_ranks() -> bool:
 @pytest.mark.no_xdist
 @pytest.mark.skipif(
     not _launched_across_ranks(), reason="needs an external launch of one process per GPU"
-)
-@pytest.mark.skipif(
-    os.environ.get(MULTI_NODE_ENV) != "1", reason=f"needs {MULTI_NODE_ENV}=1 on every rank"
 )
 def test_peer_write_across_hosts_matches_the_all_to_all_exchange(monkeypatch) -> None:
     """Two exchanges across hosts into NaN-poisoned, already reserved receive buffers, bit for

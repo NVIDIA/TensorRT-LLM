@@ -180,7 +180,6 @@ graphs.
 """
 
 import ctypes
-import os
 import socket
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -215,13 +214,7 @@ from .symm_mem_pool import (
     probe_symmetric_memory,
 )
 
-__all__ = ["MULTI_NODE_ENV", "UlyssesPeerWrite"]
-
-# Ranks on several hosts exchange through a multi-node NVLink fabric only when every rank opts in:
-# A driver error on one rank during the probe or first reservation can leave peers waiting for
-# the rendezvous timeout (symm_mem_pool, "Allocation failures"). Restart the workers without the
-# opt-in after one. A reserved cross-host pool never grows during serving.
-MULTI_NODE_ENV = "TRTLLM_ULYSSES_PEER_WRITE_MULTI_NODE"
+__all__ = ["UlyssesPeerWrite"]
 
 _CROSS_HOST_POOL_CAPACITY = "the call exceeds the initial cross-host peer-write pool capacity"
 
@@ -471,7 +464,6 @@ class UlyssesPeerWrite:
         if reason:
             return reason
         hostname, uuid, arch, error = "", "", (None, None), ""
-        multi_node = os.environ.get(MULTI_NODE_ENV, "0") == "1"
         try:
             hostname = socket.gethostname()
             if self.device.type != "cuda":
@@ -483,8 +475,8 @@ class UlyssesPeerWrite:
                 uuid, arch = str(props.uuid), (props.major, props.minor)
         except (OSError, RuntimeError, AttributeError, AssertionError) as exc:
             error = f"cannot inspect the local node or device: {type(exc).__name__}: {exc}"
-        members = [("", "", (None, None), "", False)] * self.size
-        dist.all_gather_object(members, (hostname, uuid, arch, error, multi_node), group=self.group)
+        members = [("", "", (None, None), "")] * self.size
+        dist.all_gather_object(members, (hostname, uuid, arch, error), group=self.group)
         for rank, member in enumerate(members):
             if member[3]:
                 return f"rank {rank}: {member[3]}"
@@ -497,11 +489,6 @@ class UlyssesPeerWrite:
                 f"{sorted(archs, key=str)}"
             )
         if self.spans_hosts:
-            if not all(member[4] for member in members):
-                return (
-                    f"ranks span hosts; the multi-node exchange is opt-in ({MULTI_NODE_ENV}=1 on "
-                    "every rank)"
-                )
             # Ranks on several hosts need one multi-node NVLink domain. The symmetric-memory
             # probe below proves stores through the mapped peer memory and checks the signal pad's
             # capacity; it does not exercise the barrier's signals across hosts. Every rank saw

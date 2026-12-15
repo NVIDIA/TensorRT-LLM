@@ -10,7 +10,6 @@ on real ranks are in ``test_ulysses_peer_write_multi_gpu.py``.
 """
 
 import ctypes
-import os
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
@@ -951,7 +950,6 @@ def test_prepare_declines_by_rule() -> None:
         verdicts=None,
         domains=None,
         probe=(True, ""),
-        multi_node=(False, False),
     )
 
     def prepare(rank: int = 0, **changes) -> SimpleNamespace:
@@ -973,7 +971,6 @@ def test_prepare_declines_by_rule() -> None:
                         f"GPU-{peer}",
                         facts["archs"][peer],
                         "",
-                        facts["multi_node"][peer % len(facts["multi_node"])],
                     )
                     for peer in range(size)
                 ]
@@ -1006,10 +1003,6 @@ def test_prepare_declines_by_rule() -> None:
             ),
             patch.object(
                 peer_write_module, "probe_symmetric_memory", lambda *args, **kwargs: facts["probe"]
-            ),
-            patch.dict(
-                os.environ,
-                {peer_write_module.MULTI_NODE_ENV: "1" if facts["multi_node"][rank] else "0"},
             ),
             patch.object(logger, "log", wraps=logger.log) as emitted,
         ):
@@ -1045,10 +1038,11 @@ def test_prepare_declines_by_rule() -> None:
         assert prepare(size=size, world=size, hosts=hosts, archs=archs).available
     for arch in ((10, 3), (10, 7)):
         assert prepare(archs=(arch, arch)).available
-    # Two nodes of one multi-node NVLink domain, every rank opted in: one more collective, for
-    # the domains.
-    spanning = prepare(hosts=("node", "other"), multi_node=(True, True))
+    # Two nodes of one multi-node NVLink domain: one more collective, for the domains.
+    spanning = prepare(hosts=("node", "other"))
     assert spanning.available and spanning.collectives == 3 and spanning.spans_hosts
+    peer = prepare(rank=1, hosts=("node", "other"))
+    assert peer.available and peer.collectives == 3 and peer.spans_hosts
 
     declines = (
         # what differs from the eligible group, the reason, collectives before the verdict
@@ -1057,26 +1051,17 @@ def test_prepare_declines_by_rule() -> None:
         (dict(size=16, world=16), "validated for groups of (2, 4, 8) ranks, the group has 16", 0),
         (dict(world=4), "symmetric memory does not support this subgroup", 0),
         (dict(device="cpu"), "rank 0: device cpu is not a CUDA device", 1),
-        # Spanning hosts is opt-in, and every rank must opt in; the ranks agree from round one.
-        (dict(hosts=("node", "other")), "the multi-node exchange is opt-in", 1),
-        (
-            dict(hosts=("node", "other"), multi_node=(True, False)),
-            "the multi-node exchange is opt-in",
-            1,
-        ),
         (
             dict(
                 hosts=("node", "other"),
-                multi_node=(True, True),
-                domains=[("", "no fabric")] * 2,
+                domains=[("cluster/0", ""), ("", "no fabric")],
             ),
-            "ranks span hosts without a multi-node NVLink fabric: rank 0: no fabric",
+            "ranks span hosts without a multi-node NVLink fabric: rank 1: no fabric",
             2,
         ),
         (
             dict(
                 hosts=("node", "other"),
-                multi_node=(True, True),
                 domains=[("a/0", ""), ("b/0", "")],
             ),
             "ranks span hosts in different multi-node NVLink domains",
