@@ -1270,7 +1270,6 @@ def _check_shared_caps(
     *,
     strict_files_sha256: bool,
     require_a_key: bool,
-    require_digest: bool = False,
 ) -> list[str]:
     err: list[str] = []
     am = a.model if a.HasField("model") else None
@@ -1315,7 +1314,7 @@ def _check_shared_caps(
 
     a_dig = {int(v) for v in ad.digest_versions if 1 <= int(v) <= 65535} if ad else set()
     b_dig = {int(v) for v in bd.digest_versions if 1 <= int(v) <= 65535} if bd else set()
-    if (require_digest or a_dig or b_dig) and not (a_dig & b_dig):
+    if (a_dig or b_dig) and not (a_dig & b_dig):
         err.append("disagg.digest_versions disjoint")
     if bool(ad and ad.uses_engine_state) != bool(bd and bd.uses_engine_state):
         err.append("disagg.uses_engine_state mismatch")
@@ -1397,12 +1396,7 @@ def validate_pd_peer_pair(
     shared_styles = p_st & d_st
     if not shared_styles:
         err.append("disagg.schedule_styles disjoint or empty")
-    req_dig = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST in shared_styles
-    err.extend(
-        _check_shared_caps(
-            p, d, strict_files_sha256=False, require_a_key=True, require_digest=req_dig
-        )
-    )
+    err.extend(_check_shared_caps(p, d, strict_files_sha256=False, require_a_key=True))
     if d_max > 0 and (p_max == 0 or d_max < p_max):
         err.append(f"disagg.max_handoff_bytes (D={d_max} < P={p_max})")
     if err:

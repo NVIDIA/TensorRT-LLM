@@ -355,6 +355,9 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
     cap_m.validate_pd_peer_pair(cap_m.CapabilityCache(p), cap_m.CapabilityCache(d))
     cap_m.validate_pd_peer_pair(p, _mut(d, "tokenizer.files_sha256", b""))
     cap_m.validate_pd_peer_pair(p, _mut(d, "disagg.max_handoff_bytes", 0))
+    cap_m.validate_pd_peer_pair(
+        _mut(p, "disagg.digest_versions", []), _mut(d, "disagg.digest_versions", [])
+    )
     gf_p = _mut(_mut(p, "disagg.schedule_styles", [_GF]), "disagg.digest_versions", [])
     gf_d = _mut(_mut(d, "disagg.schedule_styles", [_GF]), "disagg.digest_versions", [])
     cap_m.validate_pd_peer_pair(gf_p, gf_d)
@@ -398,7 +401,7 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
         (("disagg.schedule_styles", [0, _CF]), ("disagg.schedule_styles", [0, _GF])),
         (("disagg.schedule_styles", []), ("disagg.schedule_styles", [])),
         (("disagg.digest_versions", [0, 1]), ("disagg.digest_versions", [0, 2])),
-        (("disagg.digest_versions", []), ("disagg.digest_versions", [])),
+        (("disagg.digest_versions", []), ("disagg.digest_versions", [1])),
         (("disagg.integrity.scheme", 99), ("disagg.integrity.scheme", 99)),
         (("disagg.integrity.key_ids", [""]), ("disagg.integrity.key_ids", [""])),
     ]
