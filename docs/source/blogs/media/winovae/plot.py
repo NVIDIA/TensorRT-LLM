@@ -235,98 +235,6 @@ def upsample_fold() -> None:
     save(fig, "upsample_fold")
 
 
-def frame_strip(
-    ax: plt.Axes,
-    x: float,
-    y: float,
-    columns: range,
-    step: float,
-    *,
-    halos: tuple[int, ...] = (),
-    labels_above: bool = False,
-) -> None:
-    # An illustrative channel of the feature frame, indexed by row and global column.
-    pixels = (
-        (2, 4, 6, 8, 3, 5, 7, 9),
-        (3, 1, 4, 2, 7, 6, 5, 8),
-        (6, 5, 2, 4, 1, 3, 8, 7),
-    )
-    height = len(pixels) * step
-    for i, j in enumerate(columns):
-        left = x + i * step
-        padding = j < 0 or j >= len(pixels[0])
-        fill, edge = (PALE_BLUE, BLUE) if j < 4 else (PALE_GREEN, GREEN)
-        for row, values in enumerate(pixels):
-            bottom = y + height - (row + 1) * step
-            ax.add_patch(
-                Rectangle(
-                    (left, bottom),
-                    step,
-                    step,
-                    facecolor=PALE_GREY if padding else fill,
-                    edgecolor="white",
-                )
-            )
-            ax.text(
-                left + step / 2,
-                bottom + step / 2,
-                str(0 if padding else values[j]),
-                ha="center",
-                va="center",
-                color=GREY if padding else DARK,
-                fontsize=12,
-            )
-        if padding:
-            continue
-        if j in halos:
-            ax.add_patch(
-                Rectangle((left, y), step, height, fill=False, edgecolor=edge, ls="--", lw=1.4)
-            )
-        ax.text(
-            left + step / 2,
-            y + height + 0.09 if labels_above else y - 0.12,
-            str(j),
-            ha="center",
-            va="bottom" if labels_above else "top",
-            fontsize=11,
-        )
-
-
-def halo() -> None:
-    fig, ax = canvas(4.45)
-    step = 0.45
-    origin = 1.75
-    for rank, first, last, y, halo_column in [(0, -1, 4, 2.72, 4), (1, 3, 8, 0.32, 3)]:
-        ax.text(0.78, y + 1.5 * step, f"GPU {rank}", va="center", ha="right", fontsize=14)
-        frame_strip(
-            ax,
-            origin + first * step,
-            y,
-            range(first, last + 1),
-            step,
-            halos=(halo_column,),
-            labels_above=rank == 0,
-        )
-    for j, start, end, color in [
-        (3, 2.72, 0.32 + 3 * step, BLUE),
-        (4, 0.32 + 3 * step, 2.72, GREEN),
-    ]:
-        x = origin + (j + 0.5) * step
-        arrow(ax, (x, start), (x, end), color)
-    save(fig, "halo_exchange")
-
-    fig, ax = canvas(3.70)
-    step = 0.36
-    ax.text(1.82, 3.46, "Local strip", ha="center", fontsize=14)
-    ax.text(4.83, 3.46, "After all-gather", ha="center", fontsize=14)
-    for rank, y in [(0, 2.08), (1, 0.32)]:
-        ax.text(0.87, y + 1.5 * step, f"GPU {rank}", va="center", ha="right", fontsize=14)
-        frame_strip(ax, 1.1, y, range(4 * rank, 4 * rank + 4), step)
-        arrow(ax, (2.62, y + 1.5 * step), (3.28, y + 1.5 * step))
-        frame_strip(ax, 3.39, y, range(8), step)
-    save(fig, "strip_allgather")
-
-
 def costs(data: dict) -> None:
     rows = data["spatial_cost_model"]["rows"]
     xs = np.arange(len(rows))
@@ -409,108 +317,6 @@ def sweep(data: dict) -> None:
     save(fig, "cudnn_sweep")
 
 
-def halo_latency(data: dict) -> None:
-    values = np.array(data["halo_exchange"]["width_split"])
-    fig, ax = plt.subplots(figsize=(6.4, 4.7), layout="constrained")
-    y = np.arange(4)
-    ax.barh(y - 0.18, values[:, 0], height=0.32, color=GREY, label="NCCL")
-    ax.barh(y + 0.18, values[:, 1], height=0.32, color=GREEN, label="Fused GPUDirect P2P")
-    for i in range(4):
-        for j, offset in [(0, -0.18), (1, 0.18)]:
-            ax.text(values[i, j] + 6, i + offset, f"{values[i, j]:.0f}", va="center", fontsize=15)
-    ax.set_yticks(y, ["720p\ndecode", "720p\nencode", "480p\ndecode", "480p\nencode"])
-    ax.set(xlim=(0, 570), xlabel="Whole-call latency (ms)")
-    ax.invert_yaxis()
-    ax.legend(frameon=False, loc="lower right", fontsize=15)
-    clean(ax)
-    save(fig, "halo_latency")
-
-
-def motivation(data: dict) -> None:
-    fig, ax = plt.subplots(figsize=(5.45, 4.25))
-    fig.subplots_adjust(left=0.08, right=0.92, top=0.98, bottom=0.23)
-    values = data["motivation"]["seconds"]
-    total = sum(values)
-    labels = ["VAE decode", "Transformer rollout", "Prompt + VAE encode"]
-    wedges, _ = ax.pie(
-        values,
-        colors=["#76B900", "#4C5B6B", "#9AA7B3"],
-        startangle=90,
-        counterclock=False,
-        wedgeprops={"width": 0.38, "edgecolor": "white", "linewidth": 3},
-        explode=[0.04, 0, 0],
-    )
-    ax.legend(
-        wedges,
-        [
-            f"{label}: {value:.1f} s ({100 * value / total:.0f}%)"
-            for label, value in zip(labels, values)
-        ],
-        loc="upper center",
-        bbox_to_anchor=(0.5, 0.02),
-        frameon=False,
-        fontsize=13,
-        handlelength=1.2,
-    )
-    ax.text(
-        0,
-        0.07,
-        f"{total:.1f} s",
-        ha="center",
-        va="center",
-        fontsize=23,
-        weight="bold",
-        color="#1F2933",
-    )
-    ax.text(
-        0,
-        -0.17,
-        f"per {data['motivation']['frames']}-frame clip",
-        ha="center",
-        va="center",
-        fontsize=11,
-        color="#5F6B76",
-    )
-    save(fig, "motivation")
-
-
-def bars(data: dict) -> None:
-    fig, ax = plt.subplots(figsize=(6.4, 2.5), layout="constrained")
-    values = np.array(data["latency"]["median_ms"]) / 1000
-    ax.barh(["BF16\nWan VAE", "WinoVAE"], values, color=[BLUE, GREEN], height=0.5)
-    for i, value in enumerate(values):
-        ax.text(value + 0.12, i, f"{value:.2f} s", va="center")
-    ax.invert_yaxis()
-    ax.set(xlim=(0, 7.6), xticks=[0, 2, 4, 6], xlabel="Decode latency (seconds)")
-    clean(ax)
-    save(fig, "latency")
-    methods = data["nvfp4"]["methods"]
-    values = np.array([row["errors"] for row in methods]) * 100
-    means = values.mean(axis=1)
-    errors = np.array([means - values.min(axis=1), values.max(axis=1) - means])
-    fig, ax = plt.subplots(figsize=(6.4, 3.9), layout="constrained")
-    ax.barh(
-        [
-            "Direct",
-            "Winograd\n{0, 1, −1, 2, −½, ∞}",
-            "Winograd\nsearched points",
-            "Winograd\nimplemented",
-            "Fourier68",
-        ],
-        means,
-        xerr=errors,
-        color=[BLUE, ORANGE, ORANGE, ORANGE, GREEN],
-        capsize=3,
-        height=0.6,
-    )
-    for i, value in enumerate(means):
-        ax.text(value + 2, i, f"{value:.1f}%", va="center", fontsize=15)
-    ax.invert_yaxis()
-    ax.set(xlim=(0, 121), xticks=[0, 25, 50, 75, 100], xlabel="Relative-L2 error (%)")
-    clean(ax)
-    save(fig, "nvfp4_error")
-
-
 def main() -> None:
     data = json.loads((ROOT / "data.json").read_text())
     plt.rcParams.update(
@@ -521,7 +327,6 @@ def main() -> None:
             "axes.labelcolor": DARK,
             "xtick.color": GREY,
             "ytick.color": GREY,
-            "svg.fonttype": "path",
         }
     )
     flow()
@@ -529,13 +334,9 @@ def main() -> None:
     gemm()
     fusion()
     upsample_fold()
-    halo()
     costs(data)
     sweep(data)
-    halo_latency(data)
-    motivation(data)
-    bars(data)
-    overview_plots.main()
+    overview_plots.render(data)
 
 
 if __name__ == "__main__":
