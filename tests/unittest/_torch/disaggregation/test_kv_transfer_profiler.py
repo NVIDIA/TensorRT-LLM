@@ -514,12 +514,12 @@ def test_v2_failed_receive_safe_cancellation_preserves_failure(
     assert not wrapper._records
 
 
-@pytest.mark.parametrize("failed", [False, True], ids=["cancelled", "failed"])
+@pytest.mark.parametrize("error_at", ["never", "before_cancel", "after_cancel"])
 @pytest.mark.parametrize("retirement_path", ["cancel", "poll"])
 def test_v2_send_cancellation_preserves_retirement_outcome(
     monkeypatch: pytest.MonkeyPatch,
     events: list,
-    failed: bool,
+    error_at: str,
     retirement_path: str,
     request: pytest.FixtureRequest,
 ) -> None:
@@ -530,7 +530,9 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     owner._send_reqs = {}
     owner._recv_sessions = {}
     owner._recv_reqs = {}
-    owner._ever_had_send_session = False
+    owner._ever_had_send_session = True
+    owner._dist = Mock()
+    owner._transfer_worker = Mock()
     owner._ctx_need_tp_sync = False
     owner._ctx_need_pp_sync = False
     monkeypatch.setattr(
@@ -546,8 +548,7 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     request.addfinalizer(watchdog.stop)
     sender = SimpleNamespace(
         _enforce_physical_ownership=True,
-        _sessions_lock=Lock(),
-        _pre_cancelled_rids={},
+        dispatch_task=Mock(),
         _get_req_info=Mock(return_value=None),
         setup_session=Mock(),
         clear_session=Mock(),
@@ -555,25 +556,35 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     )
     session = TxSession(
         req.request_id,
-        DisaggregatedParams(disagg_request_id=17, schedule_style=DisaggScheduleStyle.CONTEXT_FIRST),
+        DisaggregatedParams(
+            disagg_request_id=17, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
         sender,
         prompt_embeds_digest=None,
         overall_timeout_s=5.0,
         retirement_watchdog=watchdog,
     )
     request.addfinalizer(session.close)
-    retirement = session._retirement
-    assert retirement is not None
-    claim = object()
-    request.addfinalizer(lambda: retirement.settle(claim))
-    assert retirement.expose(claim)
+    aux = session.send_aux()
+    aux.status = TaskStatus.TRANSFERRING
+    assert aux.begin_physical_operation(0)
+    aux.begin_backend_submission(0, Mock())
+    aux.record_backend_submission(0, Mock())
+    request.addfinalizer(lambda: aux.retire_backend_done_physical_operation(0))
     owner._send_sessions[17] = session
     owner._send_reqs[17] = req
+    failed = error_at == "before_cancel"
     if failed:
         session.set_exception("original send failure")
     original_outcome = session._logical_outcomes.terminal
 
     assert wrapper.cancel_request(req) is False
+    if error_at == "after_cancel":
+        session.set_exception("late auxiliary worker failure")
+    assert (session.exception is not None) is (error_at != "never")
+    assert session.committed_failure is failed
+    assert not session.resources_drained()
+    assert not wrapper.check_context_transfer_status(0).error_request_ids
     assert session._terminal_status is SessionStatus.CANCELLED
     expected_status = SessionStatus.ERROR if failed else SessionStatus.CANCELLED
     assert session.status is expected_status
@@ -586,7 +597,7 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     assert [name for name, _ in events] == ["trtllm::kv_transfer_submit"]
     sender.clear_session.assert_not_called()
 
-    assert retirement.settle(claim)
+    assert aux.retire_backend_done_physical_operation(0)
     if retirement_path == "cancel":
         assert wrapper.cancel_request(req) is True
     else:
@@ -597,6 +608,7 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
         assert result.completed_request_ids == []
         assert result.error_request_ids == []
     assert wrapper.cancel_request(req) is True
+    assert not wrapper.check_context_transfer_status(0).error_request_ids
     assert session.status is expected_status
     assert req.state == LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
     assert req.py_kv_send_session_retired

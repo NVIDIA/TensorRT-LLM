@@ -1669,10 +1669,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 and rid in self._profile_send_observers
             ):
                 try:
-                    # A peer cancellation can hide a failure already committed on the request.
-                    if (
-                        getattr(req, "py_kv_transfer_committed_cause", None) == "error"
-                        or getattr(session, "status", None) == SessionStatus.ERROR
+                    # A deadline can force cancellation before any local writer fails.
+                    cause = getattr(req, "py_kv_transfer_committed_cause", None)
+                    if cause in ("error", "timeout"):
+                        observed_outcome = "failed"
+                    elif isinstance(session, TxSession):
+                        # A late AUX exception is diagnostic if cancellation committed first.
+                        observed_outcome = "failed" if session.committed_failure else "cancelled"
+                    elif (
+                        getattr(session, "status", None) == SessionStatus.ERROR
                         or session.exception is not None
                     ):
                         observed_outcome = "failed"
