@@ -407,10 +407,20 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
             result = llm.generate_async(
                 request, params, streaming=streaming, cache_salt=uuid.uuid4().hex
             )
-            for _ in result:
-                pass
-            assert len(result.outputs) == n
+            seen = [list(item.outputs[0].token_ids) for item in result]
+            if streaming:
+                # Tokens arrive over several responses, each extending the last.
+                assert len(seen) > 1, seen
+                assert all(a == b[: len(a)] for a, b in zip(seen, seen[1:])), seen
+            assert result.finished and len(result.outputs) == n
             return result.outputs
+
+        def assert_same_acceptance(want: object, got: object) -> None:
+            accepted = [
+                o.request_perf_metrics.speculative_decoding.total_accepted_draft_tokens
+                for o in (want, got)
+            ]
+            assert accepted[0] > 0 and accepted[1] == accepted[0], accepted
 
         for want_request, got_request in zip(ids, embeds):
             for streaming in (False, True):
@@ -420,16 +430,13 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
                 assert len(got.token_ids) == len(want.token_ids), streaming
                 for step, pair in enumerate(zip(want.token_ids, got.token_ids, strict=True)):
                     assert pair[0] == pair[1], (streaming, step, pair)
-                accepted = [
-                    o.request_perf_metrics.speculative_decoding.total_accepted_draft_tokens
-                    for o in (want, got)
-                ]
-                assert accepted[0] > 0 and accepted[1] == accepted[0], (streaming, accepted)
+                assert_same_acceptance(want, got)
         want = greedy(ids[0], n=2)
         got = greedy(embeds[0], n=2)
         for w, g in zip(want, got, strict=True):
             assert len(w.token_ids) > 0
             assert list(g.token_ids) == list(w.token_ids)
+            assert_same_acceptance(w, g)
 
 
 @pytest.mark.gpu2
