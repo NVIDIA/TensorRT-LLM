@@ -367,9 +367,9 @@ The step metadata of the recurrent layers is a `Mamba2Metadata` or a subclass of
 Both read `keeps_recurrent_state`, which the manager class declares, and not the layout of the
 rank. Under pipeline parallelism a rank can hold none of the recurrent layers; its hybrid manager
 then has no state layer, and the metadata is still read there. The speculative worker runs on the
-last pipeline rank whatever layers that rank holds and reads `mamba_metadata.state_indices` before
-calling `update_mamba_states`, and GLM5Next's kpool attention keeps its block tables on the
-metadata object.
+last pipeline rank whatever layers that rank holds. Its cache manager reads
+`mamba_metadata.state_indices` when committing the base state, and GLM5Next's kpool attention
+keeps its block tables on the metadata object.
 
 ### Warmup and CUDA graphs
 
@@ -413,7 +413,7 @@ A main-tree worker does not look at the class of the manager. It raises one even
 | `BASE_STATE` | The state the model declares | `MambaHybridCacheManager` (`common.py`), the base of the V1 and V2 hybrid managers: it calls `update_mamba_states()`. The V2 manager's ends in the family's `update(MambaAcceptanceBatch)`; the V1 managers promote the state themselves |
 | `AUXILIARY_STATE` | State a manager keeps beside it | `_commit_auxiliary_speculative_state()`, which does nothing unless a family manager overrides it. `Qwen4ExpHybridCacheManager` commits the records that its PLE layer and the QSA indexers of the target's layers left on it during the target forward |
 
-Which worker raises which phase:
+Which worker raises which phase when drafting:
 
 | Worker | `BASE_STATE` | `AUXILIARY_STATE` |
 |---|---|---|
@@ -441,10 +441,10 @@ Rules:
   second stream beside the draft loop and joins it before the step ends. The declaration is for a
   target that has recurrent state.
 - **`BASE_STATE` needs a generation request.** A batch of context requests raises only the
-  auxiliary phase, so a worker that raises no auxiliary phase sends no event for it. A worker that
-  skips drafting for a step (`runtime_draft_len == 0`) returns before the verification and raises
-  neither; for a manager whose `commits_every_generation_step` is true, `skip_drafting()` still
-  commits generation rows through `update_mamba_states()` directly.
+  auxiliary phase, so a worker that raises no auxiliary phase sends no event for it.
+- **Steps without drafts.** After sampling, `skip_drafting()` raises only `BASE_STATE`, and only
+  for a batch with generation requests whose cache sets `commits_every_generation_step` to true.
+  The default on `BaseResourceManager` is false. KDA MTP replay verifies even single-token steps.
 - **Only the last pipeline-parallel rank raises the event.** The worker is part of the model's
   epilogue, which the other ranks skip, so their managers keep the state as the verification
   wrote it.
