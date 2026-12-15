@@ -34,6 +34,7 @@ _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
 # other towers (``vision_tower.encoder.layers.``) are left alone.
 _DECODER_LAYER_PREFIX = r"(?:.*\b(?:language_)?model\.)?layers\."
 _LAYER_KEY = re.compile(rf"^({_DECODER_LAYER_PREFIX})(\d+)(\..*)$")
+_LAYER_NAME = re.compile(rf"^({_DECODER_LAYER_PREFIX})(\d+)(?=\.|$)")
 _LAYER_IN_PATTERN = re.compile(rf"^(\*?{_DECODER_LAYER_PREFIX})(\d+)\b")
 _NESTED = ("text_config", "llm_config", "language_config")
 _INDEX_LIST_ATTRS = ("full_attn_layers",)
@@ -137,6 +138,17 @@ def checkpoint_num_layers(checkpoint_dir: Optional[str]) -> Optional[int]:
         if isinstance(nested.get("num_hidden_layers"), int):
             return nested["num_hidden_layers"]
     return None
+
+
+def original_layer_name(name: str, *, n: int, total: int, start: int) -> str:
+    """Restore the checkpoint index of a retained decoder or MTP module."""
+    match = _LAYER_NAME.match(name)
+    if match is None:
+        return name
+    index = int(match.group(2))
+    width = n - start
+    original_index = index + (start if index < width else total - width)
+    return f"{match.group(1)}{original_index}{name[match.end() :]}"
 
 
 def renumber_layer_patterns(patterns: List[str], n: int, total: int, start: int = 0) -> List[str]:

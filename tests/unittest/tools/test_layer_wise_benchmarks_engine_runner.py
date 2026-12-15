@@ -15,6 +15,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import registered_routes
 from tensorrt_llm._torch.pyexecutor import model_loader
+from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.tools.layer_wise_benchmarks import engine_runner
 from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import (
     EngineRunner,
@@ -117,7 +118,7 @@ def test_truncate_layers_ctx_hooks(tmp_path, monkeypatch, start):
         return types.SimpleNamespace(
             pretrained_config=model_config_module.load_pretrained_config(path),
             quant_config_dict={f"model.layers.{i}.mlp": f"q{i}" for i in range(4)},
-            quant_config=types.SimpleNamespace(
+            quant_config=QuantConfig(
                 exclude_modules=["lm_head", "model.layers.0.mlp", "model.layers.4*"]
             ),
         )
@@ -197,6 +198,41 @@ def test_truncate_layers_ctx_hooks(tmp_path, monkeypatch, start):
             raise KeyError("build failed")
     assert loader._load_checkpoint_into_model is load_checkpoint
     assert _router_index._ROUTES["LwbTestForCausalLM"] is route
+
+
+@pytest.mark.cpu_only
+def test_truncate_layers_ctx_preserves_quantization_selectors(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 20}))
+    selectors = [
+        "model.layers.1*.mlp",
+        r"re:model[.]layers[.]13[.]self_attn",
+        "model.layers.0.norm",
+        "model.layers.20.mtp.*",
+        "vision_tower.encoder.layers.1.norm",
+    ]
+    original = QuantConfig(exclude_modules=selectors)
+
+    def from_pretrained(cls, path, *args, **kwargs):
+        return types.SimpleNamespace(quant_config=original.model_copy(), quant_config_dict=None)
+
+    monkeypatch.setattr(ModelConfig, "from_pretrained", classmethod(from_pretrained))
+    with Runner.truncate_layers_ctx(str(tmp_path), 15, reads_checkpoint=False, start_layer=12):
+        sliced_config: Any = ModelConfig.from_pretrained(str(tmp_path))
+        other_config: Any = ModelConfig.from_pretrained(str(tmp_path / "drafter"))
+    sliced = sliced_config.quant_config
+    other = other_config.quant_config
+
+    for index in range(4):
+        original_index = 12 + index if index < 3 else 20
+        for part in ("mlp.gate_proj", "self_attn.q_proj", "norm", "mtp.proj", "mtp"):
+            old_name = f"model.layers.{original_index}.{part}"
+            new_name = f"model.layers.{index}.{part}"
+            assert sliced.is_module_excluded_from_quantization(
+                new_name
+            ) == original.is_module_excluded_from_quantization(old_name)
+    vision_name = "vision_tower.encoder.layers.1.norm"
+    assert sliced.is_module_excluded_from_quantization(vision_name)
+    assert other.is_module_excluded_from_quantization("model.layers.0.norm")
 
 
 @pytest.mark.cpu_only

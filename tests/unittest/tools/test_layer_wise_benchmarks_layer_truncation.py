@@ -40,20 +40,22 @@ def test_text_config_only():
 
 
 def test_cuts_per_layer_lists_inside_dicts_and_restores():
-    sparse = {"sparse_attention_freq": [1, 0] * 5, "block_size": 64, "heads": [8, 8]}
-    cfg = _config(10, sparse_attention_config=sparse, layer_types=list("abcdefghij"))
-    assert lt.truncate_config(cfg, 4)
-    assert cfg.sparse_attention_config == {
-        "sparse_attention_freq": [1, 0, 1, 0],
+    schedule = [0, 0, 1, 1, 0, 1]
+    sparse = {"sparse_attention_freq": schedule, "block_size": 64, "heads": [8, 8]}
+    cfg = _config(6, sparse_attention_config=sparse, layer_types=list("abcdef"))
+    assert lt.truncate_config(cfg, 4, start=1)
+    sliced = {
+        "sparse_attention_freq": [0, 1, 1],
         "block_size": 64,
         "heads": [8, 8],
     }
-    assert sparse["sparse_attention_freq"] == [1, 0] * 5  # the caller's dict is not mutated
+    assert cfg.sparse_attention_config == sliced
+    assert schedule == [0, 0, 1, 1, 0, 1]
     with lt.untruncated(cfg):
-        assert cfg.num_hidden_layers == 10 and cfg.sparse_attention_config is sparse
-        assert cfg.layer_types == list("abcdefghij")
-    assert cfg.num_hidden_layers == 4 and cfg.layer_types == list("abcd")
-    assert cfg.sparse_attention_config["sparse_attention_freq"] == [1, 0, 1, 0]
+        assert cfg.num_hidden_layers == 6 and cfg.sparse_attention_config is sparse
+        assert cfg.layer_types == list("abcdef")
+    assert cfg.num_hidden_layers == 3 and cfg.layer_types == list("bcd")
+    assert cfg.sparse_attention_config == sliced
 
 
 def test_renumber_layer_patterns():

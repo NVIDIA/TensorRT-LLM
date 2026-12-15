@@ -718,6 +718,14 @@ class Runner:
                 )
             quant_config = model_config.quant_config
             if quant_config is not None and quant_config.exclude_modules:
+                # Evaluate glob and regex selectors in the original namespace.
+                # Model adapters that read literal indexed entries still need the sliced indices.
+                quant_config._exclusion_source = (
+                    functools.partial(
+                        layer_truncation.original_layer_name, n=stop, total=total, start=start_layer
+                    ),
+                    tuple(quant_config.exclude_modules),
+                )
                 quant_config.exclude_modules = layer_truncation.renumber_layer_patterns(
                     quant_config.exclude_modules, stop, total, start=start_layer
                 )
