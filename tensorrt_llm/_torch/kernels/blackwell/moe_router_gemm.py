@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MoE router GEMM of decode steps: BF16 x [M, K] @ W [E, K].T -> BF16 logits [M, E] in one launch.
+"""MoE router GEMM of decode steps: BF16 x [M, K] @ W [E, K].T -> BF16 or FP32 logits [M, E] in one launch.
 
 tcgen05 MMA with the router weight as the M operand (128 experts per CTA, "swap AB") and token tiles of 32 or 64 as
 N; a cluster of ``SPLITS`` CTAs splits K and sums the partials in split order (``MoeRouterGemmKernel``), so a token's
@@ -25,6 +25,7 @@ from ...cute_dsl_utils import smem_optin_bytes
 from .moe_decode_front import (
     _add,
     _asm,
+    _f32,
     _gdc_launch,
     _gdc_wait,
     _i32,
@@ -108,8 +109,22 @@ def _tcgen05_after_sync(*, loc=None, ip=None) -> None:
     _asm(None, [], "tcgen05.fence::after_thread_sync;", "~{memory}", loc=loc, ip=ip)
 
 
+@dsl_user_op
+def _store_logits(
+    addr: Int64, a: Float32, b: Float32, c: Float32, d: Float32, *, loc=None, ip=None
+) -> None:
+    _asm(
+        None,
+        [addr.ir_value(loc=loc, ip=ip)] + [_f32(x, loc, ip) for x in (a, b, c, d)],
+        "st.global.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
 class MoeRouterGemmKernel:
-    """logits [M, E] (BF16, row-major, contiguous) = x [M, K] (BF16, row stride ``a_stride``) @ w [E, K].T.
+    """logits [M, E] (BF16 or FP32, row-major, contiguous) = x [M, K] (BF16, row stride ``a_stride``) @ w [E, K].T.
 
     Grid: ``E / 128`` expert tiles x ``ceil(M / token_tile)`` token tiles x ``SPLITS`` K ranges; clusters of
     ``SPLITS`` CTAs along the K ranges (block index = split + SPLITS * (expert tile + E / 128 * token tile)).
@@ -120,6 +135,9 @@ class MoeRouterGemmKernel:
     (the MMAs are done with it), then pushes token slice o (``token_tile / SPLITS`` tokens) to CTA o with one
     bulk copy that completes bytes on CTA o's receive mbarrier; each CTA waits for its ``SPLITS`` slices and
     sums them in split order 0 .. SPLITS - 1.
+
+    ``fp32_split_k`` selects the sum order of the FP32 DSpark draft router. The longer
+    K ranges reuse the staging buffers after the MMA warp releases them.
 
     ``route_top_k`` (compile time; 0 is the plain GEMM): the epilogue a routing MoE engine reads.
 
@@ -141,10 +159,20 @@ class MoeRouterGemmKernel:
         a_stride: int,
         token_tile: int,
         route_top_k: int = 0,
+        fp32_split_k: int = 0,
     ) -> Optional[str]:
+        if fp32_split_k and (
+            fp32_split_k != (4 if num_rows <= 128 else 3)
+            or route_top_k
+            or k_extent != 5120
+            or num_experts != 128
+            or not 65 <= num_rows <= 192
+            or token_tile != 16
+        ):
+            return "Unsupported DSpark FP32 router configuration"
         if num_experts % EXPERT_TILE:
             return f"num_experts={num_experts} must be a multiple of {EXPERT_TILE}"
-        if token_tile not in TOKEN_TILES:
+        if token_tile not in TOKEN_TILES and not (fp32_split_k and token_tile == 16):
             return f"token_tile must be one of {TOKEN_TILES}"
         if k_extent % (SPLITS * K_TILE):
             return f"k_extent={k_extent} must split into {SPLITS} ranges of whole {K_TILE} tiles"
@@ -180,7 +208,9 @@ class MoeRouterGemmKernel:
         token_tile: int,
         use_pdl: bool = True,
         route_top_k: int = 0,
+        fp32_split_k: int = 0,
     ) -> None:
+        self.fp32_output = fp32_split_k != 0
         err = self._shape_error(
             num_rows=num_rows,
             k_extent=k_extent,
@@ -188,6 +218,7 @@ class MoeRouterGemmKernel:
             a_stride=a_stride,
             token_tile=token_tile,
             route_top_k=route_top_k,
+            fp32_split_k=fp32_split_k,
         )
         if err is not None:
             raise ValueError(err)
@@ -195,20 +226,22 @@ class MoeRouterGemmKernel:
         self.k_extent = k_extent
         self.num_experts = num_experts
         self.a_stride = a_stride
-        self.splits = SPLITS
+        self.splits = fp32_split_k or SPLITS
         self.tn = token_tile
         self.token_tiles = -(-num_rows // token_tile)
         self.use_pdl = use_pdl
         self.route_top_k = route_top_k
         self.route = route_top_k > 0
         self.n_etiles = num_experts // EXPERT_TILE
-        self.k_tiles = k_extent // SPLITS // K_TILE
-        self.tps = token_tile // SPLITS  # tokens of a CTA's output slice
+        # The FP32 variant pipelines the longer K ranges through a shallow ring.
+        self.k_tiles = 6 if self.fp32_output else k_extent // SPLITS // K_TILE
+        self.range_tiles = -(-k_extent // (self.splits * K_TILE))
+        self.tps = -(-token_tile // self.splits)
         self.slice_bytes = self.tps * EXPERT_TILE * 4
-        self.ctas = self.n_etiles * self.token_tiles * SPLITS
+        self.ctas = self.n_etiles * self.token_tiles * self.splits
         self.tmem_cols = max(32, token_tile)
         self.smem_bytes = (
-            self.k_tiles * (EXPERT_TILE + token_tile) * K_TILE * 2 + token_tile * EXPERT_TILE * 4
+            self.k_tiles * (EXPERT_TILE + token_tile) * K_TILE * 2 + self.splits * self.slice_bytes
         )
 
     @cute.jit
@@ -371,6 +404,7 @@ class MoeRouterGemmKernel:
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         splits: cutlass.Constexpr = self.splits
         k_tiles: cutlass.Constexpr = self.k_tiles
+        range_tiles: cutlass.Constexpr = self.range_tiles
         tps: cutlass.Constexpr = self.tps
         tn: cutlass.Constexpr = self.tn
         slice_bytes: cutlass.Constexpr = self.slice_bytes
@@ -392,6 +426,8 @@ class MoeRouterGemmKernel:
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
+        if const_expr(self.fp32_output):
+            empty_mbar = smem.allocate_array(cutlass.Int64, k_tiles, byte_alignment=8)
         sA = smem.allocate_tensor(
             element_type=BFloat16,
             layout=a_smem_staged.outer,
@@ -405,7 +441,7 @@ class MoeRouterGemmKernel:
             swizzle=b_smem_staged.inner,
         )
         recv = smem.allocate_tensor(
-            Float32, cute.make_layout((tn * EXPERT_TILE,)), byte_alignment=128
+            Float32, cute.make_layout((splits * tps * EXPERT_TILE,)), byte_alignment=128
         )
         full_mbar = storage.full_mbar.data_ptr()
         acc_mbar = storage.acc_mbar.data_ptr()
@@ -415,6 +451,8 @@ class MoeRouterGemmKernel:
             with cute.arch.elect_one():
                 for kt in cutlass.range_constexpr(k_tiles):
                     cute.arch.mbarrier_init(full_mbar + kt, 1)
+                    if const_expr(self.fp32_output):
+                        cute.arch.mbarrier_init(empty_mbar + kt, 1)
                 cute.arch.mbarrier_init(acc_mbar, 1)
                 cute.arch.mbarrier_init(recv_mbar, 1)
                 # This CTA's own arrive: one slice from every split of the cluster.
@@ -426,7 +464,7 @@ class MoeRouterGemmKernel:
         _cluster_arrive_release()
         cute.arch.sync_threads()
 
-        # Tile views: A (weights) tile e_tile, B (x) tile t_tile, K tiles [s * k_tiles, (s + 1) * k_tiles).
+        # Tile views: A (weights) tile e_tile, B (x) tile t_tile, TMA zero-fills a partial last range.
         gA = cute.local_tile(
             mA, cute.slice_((EXPERT_TILE, tn, K_TILE), (None, 0, None)), (None, None, None)
         )
@@ -452,7 +490,7 @@ class MoeRouterGemmKernel:
         )
         tAgA_t = tAgA[(None, e_tile, None, 0)]
         tBgB_t = tBgB[(None, t_tile, None, 0)]
-        k0 = s * Int32(k_tiles)
+        k0 = s * Int32(range_tiles)
 
         # Producer: static weights before the dependency wait, x after it.
         if warp == 0:
@@ -478,6 +516,25 @@ class MoeRouterGemmKernel:
                     tma_bar_ptr=full_mbar + kt,
                 )
 
+            if const_expr(self.fp32_output):
+                for kt in cutlass.range_constexpr(k_tiles, range_tiles):
+                    stage = kt % k_tiles
+                    cute.arch.mbarrier_wait(empty_mbar + stage, (kt // k_tiles - 1) % 2)
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(full_mbar + stage, tx_bytes)
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA_t[(None, k0 + kt)],
+                        tAsA[(None, stage)],
+                        tma_bar_ptr=full_mbar + stage,
+                    )
+                    cute.copy(
+                        tma_atom_b,
+                        tBgB_t[(None, k0 + kt)],
+                        tBsB[(None, stage)],
+                        tma_bar_ptr=full_mbar + stage,
+                    )
+
         # MMA warp: K tiles in order, 4 instructions each, one accumulator.
         tmem_ptr = cute.arch.retrieve_tmem_ptr(Float32, 16, storage.tmem_holding_buf)
         tCrA = tiled_mma.make_fragment_A(sA)
@@ -486,17 +543,21 @@ class MoeRouterGemmKernel:
         tCtAcc = cute.make_tensor(tmem_ptr, tiled_mma.make_fragment_C(acc_shape).layout)
         if warp == 1:
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-            for kt in cutlass.range_constexpr(k_tiles):
-                cute.arch.mbarrier_wait(full_mbar + kt, 0)
+            for kt in cutlass.range_constexpr(range_tiles):
+                stage = kt % k_tiles
+                cute.arch.mbarrier_wait(full_mbar + stage, (kt // k_tiles) % 2)
                 for kb in cutlass.range_constexpr(K_TILE // mma_inst_k):
                     cute.gemm(
                         tiled_mma,
                         tCtAcc,
-                        tCrA[(None, None, kb, kt)],
-                        tCrB[(None, None, kb, kt)],
+                        tCrA[(None, None, kb, stage)],
+                        tCrB[(None, None, kb, stage)],
                         tCtAcc,
                     )
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                if const_expr(kt + k_tiles < range_tiles):
+                    with cute.arch.elect_one():
+                        tcgen05.commit(empty_mbar + stage)
             with cute.arch.elect_one():
                 tcgen05.commit(acc_mbar)
 
@@ -504,7 +565,8 @@ class MoeRouterGemmKernel:
             # K tiles 0-3 of x now: the staging tile overwrites them next
             self._quant_phase(sB, full_mbar, gs_ptr, xq_ptr, xsf_ptr, s, e_tile, t_tile, tidx, 0)
             cute.arch.sync_threads()
-        # Epilogue: thread = TMEM lane = expert. Stage the partial as [token][expert] FP32 over the x buffers.
+        # Stage the partial as [token][expert] FP32 over the x buffers.
+        # Non-divisible splits transfer a padded slice and skip its tail on output.
         cute.arch.mbarrier_wait(acc_mbar, 0)
         _tcgen05_after_sync()
         tmem_base = _ld_shared(_smem_addr(storage.tmem_holding_buf.ptr))
@@ -546,7 +608,10 @@ class MoeRouterGemmKernel:
         e4 = lane * Int32(4)
         for i in cutlass.range_constexpr(-(-tps // 4)):
             lt = warp + Int32(4 * i)
-            if lt < Int32(tps):
+            active = lt < Int32(tps)
+            if const_expr(tps * splits != tn):
+                active = active & (s * Int32(tps) + lt < Int32(tn))
+            if active:
                 base = recv_addr + (lt * Int32(EXPERT_TILE) + e4) * Int32(4)
                 a0, a1, a2, a3 = _ld_shared_v4_f32(base)
                 for p in cutlass.range_constexpr(1, splits):
@@ -557,15 +622,18 @@ class MoeRouterGemmKernel:
                     a3 = _add(a3, b3)
                 row = t_tile * Int32(tn) + s * Int32(tps) + lt
                 if row < Int32(self.num_rows):
-                    dst = out_ptr + (
-                        Int64(row) * Int64(self.num_experts)
-                        + Int64(e_tile * Int32(EXPERT_TILE) + e4)
-                    ) * Int64(2)
-                    p01 = _pack_bf16x2_rn(a0, a1)
-                    p23 = _pack_bf16x2_rn(a2, a3)
-                    _st_v2(dst, p01, p23)
-                    if const_expr(self.route):
-                        self._tile_candidates(cand_ptr, row, e_tile, e4, lane, p01, p23)
+                    offset = Int64(row) * Int64(self.num_experts) + Int64(
+                        e_tile * Int32(EXPERT_TILE) + e4
+                    )
+                    if const_expr(self.fp32_output):
+                        _store_logits(out_ptr + offset * Int64(4), a0, a1, a2, a3)
+                    else:
+                        dst = out_ptr + offset * Int64(2)
+                        p01 = _pack_bf16x2_rn(a0, a1)
+                        p23 = _pack_bf16x2_rn(a2, a3)
+                        _st_v2(dst, p01, p23)
+                        if const_expr(self.route):
+                            self._tile_candidates(cand_ptr, row, e_tile, e4, lane, p01, p23)
         # Every peer received its slices, so no outgoing copy still reads the staging tile (the bulk wait_group does
         # not track copies that complete on an mbarrier).
         _cluster_wait_acquire()
@@ -575,6 +643,11 @@ class MoeRouterGemmKernel:
             cute.arch.dealloc_tmem(tmem_ptr, self.tmem_cols)
         if const_expr(self.use_pdl and not self.route):
             _gdc_launch()
+
+
+MoeRouterGemmKernel.kernel.set_name_prefix(
+    MoeRouterGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 def router_gemm_token_tile(m: int) -> Optional[int]:

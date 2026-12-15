@@ -126,6 +126,11 @@ _SLOT_PARAM_NAMES = (
     "mega_fc1_weight_sf",
     "mega_fc2_weight",
     "mega_fc2_weight_sf",
+    # DeepGEMM retains w2_weight by alias. Its other three live tensors
+    # replace the raw checkpoint parameters after the weight transform.
+    "_t_l1_weight",
+    "_t_l1_scale_slot",
+    "_t_l2_scale_slot",
     "fc1_norm_const",
     "act_alpha",
     "act_beta",

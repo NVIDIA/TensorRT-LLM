@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.distributed as dist
 
-from tensorrt_llm._utils import is_sm_100f
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
@@ -602,6 +602,26 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         self.quant_method = None
         if not model_config.skip_create_weights_in_init:
             self.create_weights()
+
+        # Warmup checks for this callback before it moves any weights. Only
+        # the SM103 DSpark draft owns this independent replicated layout.
+        if (
+            getattr(model_config, "moe_row_space", "main") == "draft"
+            and self.ep_size > 1
+            and getattr(model_config.moe_load_balancer, "num_slots", None)
+            == num_experts + self.ep_size
+            and get_sm_version() == 103
+        ):
+            self.on_expert_placement_changed = self._refresh_draft_views
+
+    def _refresh_draft_views(self, global_assignments: List[int]) -> None:
+        """Restore the MN-major views of the migrated scales. The balancer owns routing."""
+        if len(global_assignments) != self.num_slots:
+            raise ValueError("Unexpected number of DSpark draft slots after warmup")
+        self._t_l1_scale = self._t_l1_scale_slot.transpose(-2, -1)
+        self._t_l2_scale = self._t_l2_scale_slot.transpose(-2, -1)
+        self._t_l1 = (self._t_l1_weight, self._t_l1_scale)
+        self._t_l2 = (self._t_l2_weight, self._t_l2_scale)
 
     def _supports_load_balancer(self) -> bool:
         # The DeepGEMM mega kernel routes by `topk_idx` interpreted as slot id

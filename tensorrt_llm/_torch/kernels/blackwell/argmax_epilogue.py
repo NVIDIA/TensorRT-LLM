@@ -81,6 +81,7 @@ __all__ = [
     "mxfp8_head_argmax_keys",
     "mxfp8_head_gumbel",
     "mxfp8_head_gumbel_keys",
+    "select_add_base_tile",
     "supports_bf16_argmax_head",
     "supports_blackwell_fused_argmax",
     "supports_mxfp8_argmax_head",
@@ -1168,7 +1169,7 @@ def bf16_argmax_bucket_rows(max_rows: int, n: int, *, add_base: bool = False) ->
     """Return the minimal representative row count for each distinct BF16 compile bucket <= max_rows."""
     if max_rows <= 0:
         return []
-    candidates = (1, 129, 257) if add_base else (1, 64, 129, 257, 2049)
+    candidates = (1, 129, 256, 257) if add_base else (1, 64, 129, 257, 2049)
     seen: set[tuple[tuple[int, int], tuple[int, int], bool, int]] = set()
     reps: list[int] = []
     for rows in candidates:
@@ -1206,14 +1207,28 @@ def mxfp8_argmax_bucket_rows(
     return reps
 
 
+def select_add_base_tile(
+    rows: int, device: torch.device | None = None
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Select the BF16 single-step draft head tile and cluster."""
+    if rows <= 128:
+        return (128, 128), (1, 1)
+    if (
+        rows >= 256
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability(device) == (10, 3)
+    ):
+        return (256, 256), (2, 1)
+    return (256, 128), (2, 1)
+
+
 def _select_bf16_spec(
-    rows: int, n: int, *, add_base: bool = False
+    rows: int, n: int, *, add_base: bool = False, device: torch.device | None = None
 ) -> tuple[tuple[int, int], tuple[int, int], bool, int]:
     """Return ``(mma_tiler_mn, cluster_shape_mn, use_2cta, argmax_mslots)`` for BF16 heads."""
     if add_base:
-        if rows <= 128:
-            return (128, 128), (1, 1), False, 0
-        return (256, 128), (2, 1), True, 0 if rows <= 256 else 8
+        tiler, cluster = select_add_base_tile(rows, device)
+        return tiler, cluster, cluster[0] == 2, 0 if rows <= 256 else 8
     if rows <= 128:
         cluster = (1, 1) if (rows >= 64 or n < 256) else (1, 2)
         return (128, 128), cluster, False, 0
@@ -1327,7 +1342,9 @@ def supports_mxfp8_argmax_head(
 def _bf16_cache_key(
     mode: str, rows: int, n: int, device: torch.device
 ) -> tuple[str, str, tuple[int, int], tuple[int, int], bool, int, int]:
-    tiler, cluster, use_2cta, mslots = _select_bf16_spec(rows, n, add_base=(mode == "base"))
+    tiler, cluster, use_2cta, mslots = _select_bf16_spec(
+        rows, n, add_base=(mode == "base"), device=device
+    )
     return ("bf16", mode, tiler, cluster, use_2cta, mslots, _device_index(device))
 
 
@@ -1384,6 +1401,9 @@ def _compile_bf16_head(
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Compile the BF16 fused argmax GEMM before CUDA graph capture")
         _, _, tiler, cluster, use_2cta, mslots, _ = key
+        PersistentDenseGemmKernel.kernel.set_name_prefix(
+            PersistentDenseGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+        )
         gemm = PersistentDenseGemmKernel(
             cutlass.Float32,
             use_2cta,
