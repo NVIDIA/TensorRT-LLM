@@ -21,8 +21,8 @@ class _Entry(NamedTuple):
 class PageTableBounds:
     """Track the columns past which each destination row holds BAD_PAGE_INDEX.
 
-    The metadata bank owns disjoint buffers of fixed shape. Manager destinations
-    may be overlapping views and must be claimed before writing.
+    Eager metadata uses disjoint buffers. Manager destinations and decode graph
+    buckets can share storage. Each write must invalidate the overlapping views.
     """
 
     def __init__(self, *, track_overlaps: bool = False, allow_same_view: bool = False) -> None:
@@ -77,7 +77,7 @@ class PageTableBounds:
 
     def invalidate_overlaps(self, targets: tuple[torch.Tensor, ...]) -> bool:
         """Forget tracked views that another writer may overwrite."""
-        if not self._entries:
+        if not self._track_overlaps or not self._entries:
             return False
         return self._invalidate_ranges(tuple(self._address_range(target) for target in targets))
 
