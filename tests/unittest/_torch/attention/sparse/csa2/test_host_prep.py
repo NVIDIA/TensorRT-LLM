@@ -434,6 +434,7 @@ def test_ctx_batch_last_pages_bitwise(monkeypatch: pytest.MonkeyPatch, width: in
     )
     manager._batch_page_pools = {}
     snapshot = host.clone()
+    cached_host = manager._host_block_offsets_np()
     dispatched: list[np.ndarray] = []
 
     def dispatch(
@@ -446,6 +447,7 @@ def test_ctx_batch_last_pages_bitwise(monkeypatch: pytest.MonkeyPatch, width: in
         bad: int,
         scratch: np.ndarray | None,
     ) -> np.ndarray:
+        assert host is cached_host
         result = native.batch_last_pages(
             host, host_pool_of, pools, rows, inverse, width, bad, scratch
         )
@@ -459,12 +461,16 @@ def test_ctx_batch_last_pages_bitwise(monkeypatch: pytest.MonkeyPatch, width: in
     assert len(dispatched) == int(width > 0)
     if width > 0:
         assert actual is dispatched[0]
+    if width == 12:
+        assert not np.shares_memory(actual, manager.batch_last_pages(specs, 3, width))
     monkeypatch.setattr(host_prep, "_module", SimpleNamespace())
     expected = manager.batch_last_pages(specs, 3, width)
     assert actual.dtype == expected.dtype == np.int64
+    assert actual.flags.writeable and expected.flags.writeable
     np.testing.assert_array_equal(actual, expected)
     assert torch.equal(host, snapshot)
     if width == 12:
+        assert not np.shares_memory(expected, manager.batch_last_pages(specs, 3, width))
         np.testing.assert_array_equal(actual, [[5, 0, 0], [0, 7, 10], [5, 0, 0]])
         strided_rows = np.repeat(manager._batch_rows, 2)[::2]
         pools, inverse = manager._batch_pools(specs)

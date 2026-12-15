@@ -1804,8 +1804,13 @@ class CSA2CacheManager(KVCacheManagerV2):
 
     def batch_last_pages(self, specs, count: int, width: int) -> np.ndarray:
         """One past the last mapped page of each of the first ``count`` batch rows, as int64
-        ``[specs, count]``: ``batch_pages_allocated`` over columns ``[0, width)``, reduced per row."""
-        base = self.host_kv_cache_block_offsets.numpy()
+        ``[specs, count]``: ``batch_pages_allocated`` over columns ``[0, width)``, reduced per row.
+
+        Each call returns a fresh, writable array that the caller may modify in place.
+        """
+        base = self._host_block_offsets_np()
+        if base is None:
+            base = self.host_kv_cache_block_offsets.numpy()
         limit = min(width, base.shape[-1])
         if not count or limit == 0:
             return np.zeros((len(specs), count), dtype=np.int64)
