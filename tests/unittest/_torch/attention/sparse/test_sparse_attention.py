@@ -28,6 +28,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends import trtllm as trtllm_backend
 from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionBackend,
     AttentionForwardArgs,
     AttentionInputType,
 )
@@ -509,3 +510,83 @@ def test_trtllm_fallback_without_sparse_params_remains_dense(
     monkeypatch.setattr(attention_backend_utils, "IS_FLASHINFER_AVAILABLE", False)
 
     assert attention_backend_utils.get_attention_backend(backend_name) is TrtllmAttention
+
+
+class _NoBlockSizeSparseParams(SparseParams):
+    algorithm: str = "no_block_size"
+
+
+class _ConfiguredSparseBackend(AttentionBackend):
+    def __init__(
+        self,
+        sparse_params: SparseParams | None,
+        kv_prediction: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None),
+        attn_prediction: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None),
+        block_sparse_inputs: BlockSparseForwardInputs | None = None,
+    ) -> None:
+        super().__init__(layer_idx=0, num_heads=1, head_dim=64)
+        self.sparse_params = sparse_params
+        self.kv_prediction = kv_prediction
+        self.attn_prediction = attn_prediction
+        self.block_sparse_inputs = block_sparse_inputs
+
+    def sparse_kv_predict(self, q, k, metadata, forward_args: AttentionForwardArgs):
+        return self.kv_prediction
+
+    def sparse_attn_predict(self, q, k, metadata, forward_args: AttentionForwardArgs):
+        return self.attn_prediction
+
+    def block_sparse_attn_predict(self, q, k, v, metadata, forward_args: AttentionForwardArgs):
+        return self.block_sparse_inputs
+
+
+@pytest.mark.cpu_only
+def test_prepare_sparse_runtime_params_reuses_unchanged_and_requires_block_size() -> None:
+    base = SparseRuntimeParams(
+        sparse_attn_kv_lens=torch.tensor([3]),
+        aux_kv_cache_pool_ptr=42,
+        max_num_ctas_per_seq_kv=8,
+        threshold_scale_factor_prefill=0.25,
+        threshold_scale_factor_decode=0.5,
+    )
+    forward_args = AttentionForwardArgs(sparse_runtime_params=base)
+
+    unchanged_backend = _ConfiguredSparseBackend(_StubSparseParams())
+    reused = prepare_sparse_runtime_params(
+        unchanged_backend, torch.empty(0), None, None, None, forward_args
+    )
+    assert reused is base
+
+    attn_indices = torch.tensor([2], dtype=torch.int32)
+    predicting_backend = _ConfiguredSparseBackend(
+        _StubSparseParams(), attn_prediction=(attn_indices, None)
+    )
+    updated = prepare_sparse_runtime_params(
+        predicting_backend, torch.empty(0), None, None, None, forward_args
+    )
+    assert updated is not base
+    assert updated.sparse_attn_indices is attn_indices
+    assert updated.sparse_attn_indices_block_size == 1
+    assert updated.sparse_attn_kv_lens is base.sparse_attn_kv_lens
+    assert updated.aux_kv_cache_pool_ptr == 42
+    assert updated.max_num_ctas_per_seq_kv == 8
+    assert updated.threshold_scale_factor_prefill == 0.25
+    assert updated.threshold_scale_factor_decode == 0.5
+
+    reused_populated = prepare_sparse_runtime_params(
+        predicting_backend,
+        torch.empty(0),
+        None,
+        None,
+        None,
+        AttentionForwardArgs(sparse_runtime_params=updated),
+    )
+    assert reused_populated is updated
+
+    missing_block_size_backend = _ConfiguredSparseBackend(
+        _NoBlockSizeSparseParams(), attn_prediction=(attn_indices, None)
+    )
+    with pytest.raises(AttributeError, match="indices_block_size"):
+        prepare_sparse_runtime_params(
+            missing_block_size_backend, torch.empty(0), None, None, None, forward_args
+        )
