@@ -411,3 +411,27 @@ def test_tower_calls_are_bounded_by_the_encoder_budget() -> None:
     calls.clear()
     assert step(request(_Y, _X, _Z), request(_X)) == [1.0] * 5 + [-1.0] * 4 + [0.0] * 5 + [-1.0] * 4
     assert calls == [[1, -1], [0, -1]]
+
+
+@pytest.mark.parametrize(
+    "limits, largest",
+    [
+        (dict(patch_size=14, downsample_ratio=3, max_image_tokens=1024), 9189),
+        (dict(patch_size=14, downsample_ratio=3), 9189),
+        (dict(patch_size=2, downsample_ratio=2, max_image_tokens=40), 148),
+    ],
+    ids=["released", "default-limit", "small"],
+)
+def test_tower_declares_the_largest_image_the_processor_plans(
+    limits: dict[str, int], largest: int
+) -> None:
+    """The KV profiler must account for the widest image the processor can plan."""
+    tokenizer = Mock(unk_token_id=None, all_special_tokens=[], all_special_ids=[])
+    tokenizer.convert_tokens_to_ids.return_value = _IMG
+    config = _image_config(_IMG, text_hidden=6, **limits)
+    processor = DeepseekV41InputProcessor("unused", config, tokenizer)
+    tower = DeepseekV41ImageTower(config.vision_config, torch.float32, text_hidden=6)
+    assert tower.max_call_tokens == processor.get_mm_max_tokens_per_item()["image"] == largest
+    _, _, height, width = processor._plan_grid(10**6, 1)
+    patch = limits["patch_size"]
+    assert (height // patch) * (width // patch) == largest

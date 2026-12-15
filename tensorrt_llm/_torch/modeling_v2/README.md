@@ -361,6 +361,22 @@ such as a prefill worker with `TLLM_MULTIMODAL_DISAGGREGATED=1`, builds no
 tower and serves text only. Admission refuses media and attached
 embeddings one request at a time.
 
+The DeepSeek-V4.1 processor supplies encoder costs and item partitions. Its
+image tower declares its largest image in `max_call_tokens`.
+The tower runs one encoder pass per image.
+The tower does not support GPU vision normalization, item scheduling or
+encoder CUDA graphs.
+
+For disaggregated image serving, leave `bounded_replay_on_generation` off.
+Remote-tail replay supports only text prompts. Without
+`conditional_disagg_config`, context servers handle all prefill.
+You can then set `disable_mm_encoder: true` under `generation_servers`.
+Omit this setting at the top level because context servers inherit it.
+Generation servers then skip tower construction and encoder profiling.
+They still accept generation-only requests for image prompts. With
+`conditional_disagg_config`, keep the encoder enabled because generation
+servers can prefill image prompts locally.
+
 Name a new composite `<Target>ForConditionalGenerationV2`. Its decoder
 keeps the name `ModelingV2<Target>`.
 

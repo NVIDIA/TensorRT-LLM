@@ -38,7 +38,7 @@ from ..image_input import (  # noqa: F401 (re-exported to the targets)
     refuse_image_request,
     refuse_image_step,
 )
-from .encoder import DeepseekV41ImageEncoder
+from .encoder import DeepseekV41ImageEncoder, _field
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -96,6 +96,11 @@ class DeepseekV41ImageTower(nn.Module):
     ) -> None:
         super().__init__()
         self.encoder = DeepseekV41ImageEncoder(vision_config, text_hidden, dtype)
+        # The widest image spans one line with two separators and one line break.
+        # Each remaining token covers a square of ratio by ratio patches.
+        self.max_call_tokens = self.encoder.ratio**2 * (
+            _field(vision_config, "max_image_tokens", 1024) - 3
+        )
 
     def load_weights(self, weights: Mapping[str, torch.Tensor]) -> None:
         self.encoder.load(weights, torch.device("cuda", torch.cuda.current_device()))
