@@ -65,7 +65,16 @@ _REMOTE_METADATA_PATTERNS: list[str] = [
 
 
 def tokenizer_source(spec: object) -> Path | str | None:
-    """Return a canonical local directory or the normalized Hub identifier."""
+    """Normalize a tokenizer or model specification for source comparison.
+
+    Args:
+        spec: Local directory path, HuggingFace Hub repo identifier, or other value.
+
+    Returns:
+        Resolved ``Path`` when ``spec`` points to an existing local directory, a
+        trimmed Hub identifier string with trailing slashes removed, or ``None``
+        when ``spec`` is empty or not a ``str``/``Path``.
+    """
     if not isinstance(spec, (str, Path)) or not (raw := str(spec).strip()):
         return None
     path = Path(os.path.expanduser(raw))
@@ -81,7 +90,31 @@ def resolve_remote_tokenizer_dir(
     trust_remote_code: bool,
     strict_revision: bool = True,
 ) -> Path | None:
-    """Resolve tokenizer metadata without weights. Require pinned snapshots for tokenizer loading."""
+    """Resolve a tokenizer directory by downloading metadata files without weights.
+
+    Args:
+        tokenizer_spec: Local tokenizer directory or HuggingFace Hub repo ID.
+        model_spec: Associated model directory or Hub repo ID; used to inherit
+            ``revision`` when ``tokenizer_spec`` refers to the same source.
+        revision: Optional model revision pin inherited when ``tokenizer_revision``
+            is unset and ``tokenizer_spec`` matches ``model_spec``.
+        tokenizer_revision: Explicit tokenizer revision pin (takes precedence over
+            ``revision``).
+        trust_remote_code: Whether to also download ``*.py`` files for custom
+            tokenizers.
+        strict_revision: When ``True`` and a revision pin is active, raise
+            ``ValueError`` if downloading or resolving the pinned snapshot fails;
+            when ``False`` (or unpinned), log a warning and return ``None``.
+
+    Returns:
+        Local directory ``Path`` containing tokenizer metadata, or ``None`` when
+        ``tokenizer_spec`` is a non-existent local-looking path or metadata
+        download fails in non-strict/unpinned mode.
+
+    Raises:
+        ValueError: If ``strict_revision`` is ``True``, an effective revision pin is
+            present, and the Hub metadata snapshot cannot be resolved to a directory.
+    """
     source = tokenizer_source(tokenizer_spec)
     if isinstance(source, Path):
         return source
@@ -610,6 +643,8 @@ __all__ = [
     'update_llm_args_with_extra_dict',
     'update_llm_args_with_extra_options',
     'apply_model_defaults_to_llm_args',
+    'tokenizer_source',
+    'resolve_remote_tokenizer_dir',
 ]
 
 

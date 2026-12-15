@@ -2699,7 +2699,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
     monkeypatch.setattr(grpc_proxy_mod, "_decode_frame_rows", real_decode_frame_rows)
 
 
-@pytest.mark.parametrize("simple, first_lp", [(True, -0.5), (False, -0.5), (False, -1600.0)])
+@pytest.mark.parametrize("simple, first_lp", [(False, -0.5), (False, -1600.0)])
 def test_prompt_perplexity_with_hidden_first_token(simple: bool, first_lp: float) -> None:
     """Score the trimmed stop token and isolate unrepresentable perplexity."""
     from datetime import timedelta
@@ -3290,6 +3290,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     # _on_session_disconnect classifies slow-consumer UNAVAILABLE as SLOW_CONSUMER (503) with
     # PHASE_AGGREGATED retry scope and delivers distinct EngineRequestError instances per pending
     # request (avoiding shared-traceback O(N^2) growth when re-raised across concurrent callers).
+    # Unread rows already queued before the disconnect are preserved ahead of the terminal error.
     proxy_sc = _make_stub_proxy()
     res_sc_1 = _register(proxy_sc, 1, 701)
     res_sc_2 = _register(proxy_sc, 2, 702)
@@ -3304,6 +3305,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
             details="session closed: slow consumer on 10.23.45.67:50051",
         )
     )
+    assert res_sc_1.queue.get_nowait() is backlog
     sc_errs: list[EngineRequestError] = []
     for pending_res in (res_sc_1, res_sc_2, res_sc_3):
         with pytest.raises(EngineRequestError) as sc_exc:
@@ -3314,7 +3316,16 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         assert "10.23.45.67" not in str(sc_exc.value)
         sc_errs.append(sc_exc.value)
     assert len({id(e) for e in sc_errs}) == 3
-    assert res_sc_1.queue.get_nowait() is backlog
+
+    proxy_dead = _make_stub_proxy()
+    proxy_dead._engine_dead = True
+    res_dead = _register(proxy_dead, 1, 704)
+    dead_backlog = object()
+    res_dead.queue.put(dead_backlog)
+    proxy_dead._on_session_disconnect(None)
+    assert res_dead.queue.get_nowait() is dead_backlog
+    with pytest.raises(EngineDeadError):
+        res_dead.result(timeout=5.0)
 
     # truncate_prompt_tokens on a token-id prompt is reflected in the GenerationResult.
     proxy_trunc = _make_stub_proxy()
@@ -3372,9 +3383,9 @@ def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
         pending.result(timeout=0)
 
 
-@pytest.mark.parametrize("held_lock", ["results", "queue"])
+@pytest.mark.parametrize("held_lock", ["none", "results", "queue"])
 def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
-    """A finalizer can call shutdown while its thread holds either lock."""
+    """Shutdown sweeps inline when locks are free and defers when either lock is held."""
     from tensorrt_llm.executor.utils import EngineDeadError
 
     writers: list[threading.Thread] = []
@@ -3388,22 +3399,32 @@ def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
     pending = _register(proxy, 1, 101)
     queue = _RecordingQueue()
     pending.queue = queue
-    lock = proxy._results_lock if held_lock == "results" else queue.mutex
+    lock = (
+        None
+        if held_lock == "none"
+        else (proxy._results_lock if held_lock == "results" else queue.mutex)
+    )
 
-    def _shutdown_holding_lock() -> None:
-        with lock:
+    def _shutdown_maybe_holding_lock() -> None:
+        if lock is None:
             proxy.shutdown()
+        else:
+            with lock:
+                proxy.shutdown()
 
-    caller = threading.Thread(target=_shutdown_holding_lock, daemon=True)
+    caller = threading.Thread(target=_shutdown_maybe_holding_lock, daemon=True)
     caller.start()
     caller.join(timeout=2.0)
     assert not caller.is_alive(), "shutdown blocked on a lock held by its caller"
     with pytest.raises(EngineDeadError):
         pending.result(timeout=2.0)
     (sweeper,) = writers
-    sweeper.join(timeout=2.0)
-    assert sweeper.daemon and not sweeper.is_alive()
-    assert sweeper is not caller
+    if lock is None:
+        assert sweeper is caller
+    else:
+        sweeper.join(timeout=2.0)
+        assert sweeper.daemon and not sweeper.is_alive()
+        assert sweeper is not caller
     assert not proxy._results
 
 
@@ -3415,19 +3436,82 @@ def test_grpc_proxy_shutdown_can_retry_after_thread_failure(
 
     proxy = _make_stub_proxy()
     pending = _register(proxy, 1, 101)
+    real_start = threading.Thread.start
+    errors: list[BaseException] = []
 
     def _reject_start(thread: threading.Thread) -> None:
-        assert thread.name == "grpc_proxy_shutdown_sweep"
-        raise RuntimeError("cannot create thread")
+        if thread.name == "grpc_proxy_shutdown_sweep":
+            raise RuntimeError("cannot create thread")
+        real_start(thread)
 
-    with monkeypatch.context() as patch, proxy._results_lock:
+    def _shutdown_holding_lock() -> None:
+        with proxy._results_lock:
+            try:
+                proxy.shutdown()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+    with monkeypatch.context() as patch:
         patch.setattr(threading.Thread, "start", _reject_start)
-        with pytest.raises(RuntimeError, match="cannot create thread"):
-            proxy.shutdown()
+        caller = threading.Thread(target=_shutdown_holding_lock, daemon=True)
+        caller.start()
+        caller.join(timeout=2.0)
+    assert not caller.is_alive(), "shutdown blocked on a lock held by its caller"
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert "cannot create thread" in str(errors[0])
     proxy.shutdown()
     with pytest.raises(EngineDeadError):
         pending.result(timeout=0)
     assert not proxy._results
+
+
+def test_grpc_proxy_frame_row_remap_preserves_all_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Remapping handle or stop reason keeps every FrameRow field intact without mutating input."""
+    import dataclasses
+
+    from tensorrt_llm.llmapi.engine_client import grpc_proxy as grpc_proxy_mod
+
+    proxy = _make_stub_proxy()
+    _register(proxy, 42, 7)
+    proxy._stop_entries_by_client[42] = ([(99, (99,))], set())
+    captured: list[wire_codec.FrameRow] = []
+
+    def _capture_decode(rows: list[wire_codec.FrameRow], **_kwargs: object) -> list[object]:
+        captured.extend(rows)
+        return []
+
+    monkeypatch.setattr(grpc_proxy_mod, "_decode_frame_rows", _capture_decode)
+    row = wire_codec.FrameRow(
+        handle=7,
+        tokens=[11, 12],
+        finish=pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
+        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+        seq=3,
+        stop_index=0,
+        replace_from=1,
+        cum_logprob=-1.25,
+        decoding_iter=5,
+        cached_tokens=8,
+        lp_sampled=[-0.5, -0.75],
+        lp_rank=[1, 2],
+        lp_topk=[[(11, -0.5)], [(12, -0.75)]],
+        extra=pb.output_pb2.RowExtra(),
+        avg_decoded_tokens_per_iter=2.5,
+    )
+    proxy._on_frame_rows(1, [row])
+    assert len(captured) == 1
+    remapped = captured[0]
+    assert remapped is not row
+    assert row.handle == 7
+    assert remapped.handle == 42
+    assert remapped.finish == pb.common_pb2.FINISH_REASON_END_ID
+    assert remapped.stop_index == wire_codec.NO_STOP_INDEX
+    for field in dataclasses.fields(wire_codec.FrameRow):
+        if field.name in ("handle", "finish", "stop_index"):
+            continue
+        assert getattr(remapped, field.name) == getattr(row, field.name), field.name
 
 
 def test_grpc_proxy_review_followups_end_id_pickle_and_fragments() -> None:

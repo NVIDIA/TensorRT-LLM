@@ -1720,27 +1720,67 @@ def test_llm_construction_via_env_endpoint_on_cpu(
 
 
 @pytest.mark.parametrize(
-    ("name", "value"),
+    ("name", "process_value", "override_value"),
     [
-        ("TLLM_ENGINE_ENDPOINT", "localhost:1234"),
-        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "1"),
-        ("TLLM_ENGINE_READY_TIMEOUT", "15"),
-        ("TLLM_ENGINE_CONTROL_TIMEOUT", "2"),
+        ("TLLM_ENGINE_ENDPOINT", "localhost:50051", "localhost:1234"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "0", "1"),
+        ("TLLM_ENGINE_READY_TIMEOUT", None, "15"),
+        ("TLLM_ENGINE_CONTROL_TIMEOUT", "5", "2"),
     ],
 )
 def test_llm_rejects_engine_overrides_before_mutating_env(
-    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    process_value: str | None,
+    override_value: str,
 ) -> None:
     """Reject a conflicting option before applying any part of the mapping."""
-    monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
     monkeypatch.setenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "0")
+    if process_value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, process_value)
     monkeypatch.delenv("OTHER_SETTING", raising=False)
     before = os.getenv(name)
     with pytest.raises(ValueError, match=f"{name} .*env_overrides"):
-        LLM(model="org/model", env_overrides={"OTHER_SETTING": "x", name: value})
+        LLM(model="org/model", env_overrides={"OTHER_SETTING": "x", name: override_value})
     assert "OTHER_SETTING" not in os.environ
     assert os.getenv(name) == before
+
+
+@pytest.mark.parametrize(
+    ("name", "process_value", "override_value"),
+    [
+        ("TLLM_ENGINE_ENDPOINT", "localhost:50051", " localhost:50051 "),
+        ("TLLM_ENGINE_READY_TIMEOUT", "15", "15.0"),
+        ("TLLM_ENGINE_CONTROL_TIMEOUT", "5.0", "5"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "1", True),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "false", "0"),
+    ],
+)
+def test_llm_accepts_matching_engine_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    process_value: str,
+    override_value: object,
+) -> None:
+    """Accept overrides that repeat the active process setting semantically."""
+    connect = Mock(side_effect=RuntimeError("stop at connection"))
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
+    monkeypatch.setenv(name, process_value)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.utils.download_hf_partial", Mock(side_effect=OSError("offline"))
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.llm_args.tokenizer_factory", Mock(return_value=_WrappedChatTokenizer())
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.grpc_proxy.GenerationExecutorGrpcProxy", connect
+    )
+    with pytest.raises(RuntimeError, match="stop at connection"):
+        LLM(model="org/model", env_overrides={name: override_value})
+    assert connect.call_count == 1
 
 
 def test_llm_does_not_retry_failed_tokenizer_metadata(

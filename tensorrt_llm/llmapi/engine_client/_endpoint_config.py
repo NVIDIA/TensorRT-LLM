@@ -24,6 +24,24 @@ ENGINE_READY_TIMEOUT_ENV = "TLLM_ENGINE_READY_TIMEOUT"
 ENGINE_CONTROL_TIMEOUT_ENV = "TLLM_ENGINE_CONTROL_TIMEOUT"
 ENGINE_SERVER_INFO_DEBUG_ENV = "TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG"
 _TIMEOUTS = (ENGINE_READY_TIMEOUT_ENV, ENGINE_CONTROL_TIMEOUT_ENV)
+_TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes", "on"})
+
+__all__ = [
+    "ENGINE_CONTROL_TIMEOUT_ENV",
+    "ENGINE_ENDPOINT_ENV",
+    "ENGINE_READY_TIMEOUT_ENV",
+    "ENGINE_SERVER_INFO_DEBUG_ENV",
+    "is_truthy_env_flag",
+    "parse_engine_timeout_env",
+    "read_engine_endpoint",
+    "validate_engine_endpoint",
+    "validate_engine_env_overrides",
+]
+
+
+def is_truthy_env_flag(raw: str) -> bool:
+    """Return True when ``raw`` matches the truthy boolean environment flag set."""
+    return raw.strip().lower() in _TRUTHY_FLAG_VALUES
 
 
 def _valid_target(target: str, family: str = "") -> bool:
@@ -107,7 +125,20 @@ def validate_engine_env_overrides(
     process_endpoint: str | None,
     environ: Mapping[str, str] | None = None,
 ) -> None:
-    """Reject changes to the process settings that select or configure the engine."""
+    """Reject ``env_overrides`` entries that attempt to alter external-engine env settings.
+
+    Args:
+        env_overrides: Mapping of requested environment overrides, or ``None``.
+        process_endpoint: Validated ``TLLM_ENGINE_ENDPOINT`` already set in the process
+            environment, or ``None`` if unset.
+        environ: Process environment mapping to inspect for non-endpoint variables;
+            defaults to ``os.environ``.
+
+    Raises:
+        ValueError: If any protected ``TLLM_ENGINE_*`` variable in ``env_overrides`` is
+            unset in the process environment, has an invalid timeout value, or differs
+            from the active process value.
+    """
     if not env_overrides:
         return
     env = os.environ if environ is None else environ
@@ -119,6 +150,9 @@ def validate_engine_env_overrides(
         if current is not None:
             if name in _TIMEOUTS:
                 if _timeout(name, override) == _timeout(name, current):
+                    continue
+            elif name == ENGINE_SERVER_INFO_DEBUG_ENV:
+                if is_truthy_env_flag(override) == is_truthy_env_flag(current):
                     continue
             elif override == current.strip():
                 continue

@@ -9,6 +9,7 @@ import concurrent.futures
 import copy
 import dataclasses
 import math
+import operator
 import os
 import queue as stdlib_queue
 import struct
@@ -45,6 +46,7 @@ from tensorrt_llm.llmapi.engine_client._endpoint_config import (
     ENGINE_CONTROL_TIMEOUT_ENV,
     ENGINE_READY_TIMEOUT_ENV,
     ENGINE_SERVER_INFO_DEBUG_ENV,
+    is_truthy_env_flag,
     parse_engine_timeout_env,
     validate_engine_endpoint,
 )
@@ -538,6 +540,16 @@ def _put_front(queue: object, item: object) -> None:
     put = getattr(queue, "put", None)
     if callable(put):
         put(item)
+
+
+_FRAME_ROW_VALUES = operator.attrgetter(
+    *(field.name for field in dataclasses.fields(wire_codec.FrameRow) if field.init)
+)
+
+
+def _copy_frame_row(row: wire_codec.FrameRow) -> wire_codec.FrameRow:
+    """Shallow-copy a FrameRow preserving every dataclass field without per-call introspection."""
+    return wire_codec.FrameRow(*_FRAME_ROW_VALUES(row))
 
 
 def _engine_fatal_message(row: wire_codec.FrameRow) -> str | None:
@@ -1079,7 +1091,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             self._frag_states.pop(key, None)
 
     def _fail_all_pending_results(
-        self, error: BaseException | str, *, blocking: bool = True, front: bool = False
+        self, error: BaseException | str, *, blocking: bool = True
     ) -> bool:
         """Fail all pending results. Return False if a lock prevents an immediate sweep."""
         async_queues_by_loop: dict[asyncio.AbstractEventLoop, list[_SyncQueue]] = {}
@@ -1120,14 +1132,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
                 queue = result.queue
                 try:
-                    if front:
-                        _put_front(queue, item)
-                    elif isinstance(queue, _SyncQueue):
+                    if isinstance(queue, _SyncQueue):
                         queue.put_nowait(item)
+                        async_queues_by_loop.setdefault(queue.loop, []).append(queue)
                     else:
                         queue.put(item)
-                    if isinstance(queue, _SyncQueue):
-                        async_queues_by_loop.setdefault(queue.loop, []).append(queue)
                 except Exception as queue_exc:
                     logger.debug(
                         f"Failed to enqueue terminal error for request {client_id} "
@@ -1157,15 +1166,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             self._verified_ready = False
         err_code, public_reason = classify_disconnect_error(exc)
         if self._engine_dead or self._fatal_error is not None:
-            self._fail_all_pending_results(EngineDeadError(self._fatal_error), front=True)
+            self._fail_all_pending_results(EngineDeadError(self._fatal_error))
         else:
             self._fail_all_pending_results(
                 EngineRequestError(
                     err_code,
                     public_reason,
                     retry_scope=retry_scope_for_phase(pb.common_pb2.PHASE_AGGREGATED),
-                ),
-                front=True,
+                )
             )
 
     def _on_session_sink_error(self, handle: int, exc: Exception) -> None:
@@ -1752,11 +1760,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             return row
         label, _seq_tokens = entries[idx]
         if isinstance(label, int) and label not in user_stop_token_ids:
-            return dataclasses.replace(
-                row,
-                finish=pb.common_pb2.FINISH_REASON_END_ID,
-                stop_index=wire_codec.NO_STOP_INDEX,
-            )
+            remapped = _copy_frame_row(row)
+            remapped.finish = pb.common_pb2.FINISH_REASON_END_ID
+            remapped.stop_index = wire_codec.NO_STOP_INDEX
+            return remapped
         return row
 
     def _on_frame_rows(self, frame_seq: int, rows: list[wire_codec.FrameRow]) -> None:
@@ -1777,7 +1784,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
                 stop_meta = self._stop_entries_by_client.get(client_id)
                 if client_id != int(row.handle):
-                    row = dataclasses.replace(row, handle=client_id)
+                    remapped = _copy_frame_row(row)
+                    remapped.handle = client_id
+                    row = remapped
                 row = self._resolve_stop_sequence_row(row, stop_meta)
                 remapped_rows.append(row)
 
@@ -2665,8 +2674,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             "host_build": host_build,
             "instance_id": caps.disagg.instance_id if caps.HasField("disagg") else "",
         }
-        debug_val = os.getenv(ENGINE_SERVER_INFO_DEBUG_ENV, "").strip().lower()
-        if debug_val in ("1", "true", "yes", "on"):
+        if is_truthy_env_flag(os.getenv(ENGINE_SERVER_INFO_DEBUG_ENV, "")):
             block["endpoint"] = self.endpoint
             block["session_id"] = int(self._session.session_id) if self._session else 0
         return block
@@ -2733,7 +2741,19 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         return self.endpoint.startswith(("unix:", "unix-abstract:"))
 
     def shutdown(self) -> None:
-        """Idempotently close session/channel, stop the event loop thread, and fail pending results."""
+        """Close the session/channel, stop the event-loop thread, and fail pending results.
+
+        Safe to call repeatedly once teardown succeeds. When both ``_results_lock`` and
+        every pending result queue mutex are free, pending results are failed inline before
+        returning; if either lock is held concurrently (for example during a GC finalizer
+        or an active consumer ``Queue.get``), the sweep is handed off to a daemon thread
+        and may complete shortly after ``shutdown()`` returns.
+
+        Raises:
+            RuntimeError: If a lock prevents an inline sweep and starting the background
+                cleanup thread fails; the proxy marks itself for retry so a subsequent
+                ``shutdown()`` call after releasing the lock completes the sweep.
+        """
         with self._shutdown_lock:
             if (
                 self._closing
@@ -2825,7 +2845,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         )
 
     def _fail_pending_on_shutdown(self, error: EngineDeadError) -> None:
-        """Defer the sweep if the caller can hold the results lock or a queue mutex."""
+        """Sweep inline when both locks are free, or defer to a daemon thread if busy."""
         if self._fail_all_pending_results(error, blocking=False):
             return
         sweeper = threading.Thread(
