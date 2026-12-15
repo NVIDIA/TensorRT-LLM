@@ -33,6 +33,7 @@ Its window selects the pages a match needs. The pool is sized by ratio.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -63,6 +64,8 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager
 
 LayerConfig = Union[AttentionLayerConfig, SsmLayerConfig]
@@ -156,6 +159,26 @@ class Plane:
 
 
 @dataclass(frozen=True)
+class TensorPlane:
+    """A dense tensor in one slot on this rank. The provider resolves its local storage shape."""
+
+    role: DataRole
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    coalescing_group: int = 0
+
+    def __post_init__(self) -> None:
+        if any(dim <= 0 for dim in self.shape):
+            raise ValueError(f"Plane {self.role} requires positive dimensions, got {self.shape}")
+
+    @property
+    def page_bytes(self) -> int:
+        """The native copy kernel moves each physical page in 16-byte units."""
+        size = math.prod(self.shape) * self.dtype.itemsize
+        return (size + 15) // 16 * 16
+
+
+@dataclass(frozen=True)
 class RegionLayer:
     """The planes a region stores for one rank-local model layer.
 
@@ -166,7 +189,7 @@ class RegionLayer:
     """
 
     model_layer: int
-    planes: Tuple[Plane, ...]
+    planes: Tuple[Plane | TensorPlane, ...]
 
     def __post_init__(self) -> None:
         if not self.planes:
@@ -212,6 +235,10 @@ class Region:
         ):
             raise ValueError(f"Token-block region {self.name!r} cannot have a fixed_slot_count")
 
+    def declare_regions(self) -> tuple[Region, ...]:
+        """A resolved region can serve as its own provider."""
+        return (self,)
+
     def bytes_per_slot(self) -> int:
         """Bytes of one slot across the region's layers."""
         return sum(plane.page_bytes for layer in self.layers for plane in layer.planes)
@@ -252,6 +279,30 @@ class RegionLayout:
     def __contains__(self, name: object) -> bool:
         """Whether a region named ``name`` is declared."""
         return any(region.name == name for region in self.regions)
+
+    def checkpoint_regions(self) -> tuple[Region, ...]:
+        """Return the regions that can publish a request snapshot."""
+        return tuple(
+            region
+            for region in self.regions
+            if region.life_cycle.hand_off == HandOff.DECLARED_POINTS
+        )
+
+    def variable_checkpoints(self) -> tuple[Region, ...]:
+        """Return checkpoint regions whose slots come from the variable part of the quota."""
+        return tuple(
+            region for region in self.checkpoint_regions() if region.fixed_slot_count is None
+        )
+
+    def request_planes(self) -> dict[tuple[int, DataRole], Plane | TensorPlane]:
+        """Index request planes before native storage assigns group IDs."""
+        return {
+            (layer.model_layer, plane.role): plane
+            for region in self.regions
+            if region.life_cycle.allocation == AllocationUnit.REQUEST
+            for layer in region.layers
+            for plane in layer.planes
+        }
 
     def fixed_bytes(self) -> int:
         """GPU bytes of the declared regions' fixed pools."""
@@ -423,5 +474,6 @@ __all__ = [
     "RegionLayout",
     "RegionLifeCycle",
     "RegionProvider",
+    "TensorPlane",
     "lay_out_regions",
 ]

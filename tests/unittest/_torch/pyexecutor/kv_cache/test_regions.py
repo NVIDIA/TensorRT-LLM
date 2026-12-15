@@ -15,7 +15,15 @@
 """Laying persistent-state regions out as native KV cache manager V2 region configs."""
 
 import pytest
+import torch
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.checkpoint import (
+    CheckpointContext,
+    CompositeCheckpoint,
+    PeriodicCheckpoint,
+    estimate_snapshots,
+    plan_checkpoints,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
     AllocationUnit,
     HandOff,
@@ -24,6 +32,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
     RegionLayer,
     RegionLayout,
     RegionLifeCycle,
+    TensorPlane,
     lay_out_regions,
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
@@ -268,3 +277,40 @@ def test_renumbered_follows_the_compacted_layers():
     assert layout.region("replay").fixed_slot_count == 5
     with pytest.raises(ValueError, match="dropped"):
         RegionLayout(regions=(_replay(),)).renumbered([0, 2])
+
+
+def test_local_tensor_planes_share_a_lifecycle_without_sharing_geometry() -> None:
+    matrix = TensorPlane(SSM, (4, 128, 128), torch.float32)
+    window = TensorPlane(CONV, (1536, 3), torch.bfloat16)
+    scalar = TensorPlane(COUNT, (), torch.int64)
+    region = Region(
+        "checkpoint",
+        SNAPSHOTTED_SLOT,
+        (RegionLayer(1, (matrix, window)), RegionLayer(2, (scalar,))),
+    )
+    layers = [SsmLayerConfig(layer_id=LayerId(i), buffers=[]) for i in (1, 2)]
+    native, layout = lay_out_regions([region], layers)
+    assert [entry.buffer.size for entry in native[0].buffers] == [262144, 9216, 16]
+    assert region.bytes_per_slot() == 262144 + 9216 + 16
+    assert layout.request_planes() == {(1, SSM): matrix, (1, CONV): window, (2, COUNT): scalar}
+    assert layout.checkpoint_regions() == (region,)
+    with pytest.raises(ValueError, match="positive dimensions"):
+        TensorPlane(SSM, (0, 8), torch.float16)
+
+
+def test_per_region_checkpoint_plans_align_before_merging() -> None:
+    context = CheckpointContext(request_id=3, prompt_len=384, default_points=(143, 270))
+    policies = {
+        2: CompositeCheckpoint((PeriodicCheckpoint(128), PeriodicCheckpoint(256))),
+        3: PeriodicCheckpoint(256),
+        4: None,
+    }
+    plan = plan_checkpoints(context, policies, lambda points: [p // 32 * 32 for p in points])
+    assert plan == {128: [2, 4], 256: [2, 3, 4], 384: [2]}
+    assert estimate_snapshots(PeriodicCheckpoint(128), 384, 1, 0) == 3
+    assert estimate_snapshots(CompositeCheckpoint(()), 384, 1, 7) == 7
+    assert estimate_snapshots(CompositeCheckpoint((PeriodicCheckpoint(128),)), 384, 1, 0) == 3
+    with pytest.raises(ValueError, match="positive integer"):
+        PeriodicCheckpoint(0)
+    with pytest.raises(ValueError, match="Invalid snapshot point"):
+        plan_checkpoints(CheckpointContext(3, 10, (11,)), {1: None}, lambda points: points)
