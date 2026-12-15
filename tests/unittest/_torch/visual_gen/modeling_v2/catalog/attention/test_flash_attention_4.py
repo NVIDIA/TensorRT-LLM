@@ -564,6 +564,20 @@ def test_two_cta_call_stays_off(monkeypatch, fake, operator, fa4_loaded):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(("disabled", "enabled"), [(True, False), (False, True), (None, True)])
+@pytest.mark.parametrize("operator", [None, "1", "0"])
+def test_fa4_without_the_getter_uses_the_policy_it_kept_at_import(
+    monkeypatch, operator, disabled, enabled
+):
+    # The environment now may differ from the one FA4 was imported under; only FA4's flag counts.
+    utils = _fake_fa4_utils(monkeypatch, disabled=disabled, hooks=False)
+    if disabled is None:
+        del utils._fa_disable_2cta_enabled
+    _policy(monkeypatch, operator=operator)
+    assert fa4._fa4_2cta_forward_enabled() is enabled
+
+
+@pytest.mark.cpu_only
 def test_nested_default_call_inside_a_two_cta_call_sees_the_default(monkeypatch):
     _fake_fa4_utils(monkeypatch, disabled=True)
     _policy(monkeypatch, operator=None)

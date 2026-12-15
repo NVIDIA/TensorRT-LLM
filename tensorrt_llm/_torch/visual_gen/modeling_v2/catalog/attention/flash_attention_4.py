@@ -146,7 +146,13 @@ def _fa4_2cta_forward_enabled() -> bool:
     except (ImportError, OSError):
         return False
     get_default = getattr(fa_utils, "_get_disable_2cta_default", None)
-    return get_default is not None and not get_default(is_fwd=True)
+    if get_default is None:
+        # Such a build fixed its policy when it was imported. Use the flag it kept then; without
+        # one the policy is unknown, so the one-CTA rules below do not apply and every call stays
+        # single.
+        disabled = getattr(fa_utils, "_fa_disable_2cta_enabled", None)
+        return not disabled if isinstance(disabled, bool) else True
+    return not get_default(is_fwd=True)
 
 
 # Query rows one FA4 CTA owns on SM100-class GPUs for a non-causal call longer than one tile: two
