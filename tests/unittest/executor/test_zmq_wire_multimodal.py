@@ -2011,3 +2011,91 @@ def test_proxy_send_request_deduplicates_pre_encoded_export_index_on_release(
         with pytest.raises(zmq.ZMQError):
             proxy_send_request(_FailingQueue(), req, mode=wire_mode)
         assert len(released) == 1
+
+
+def test_unindexed_protobuf_handles_share_identity_cache_without_mutating_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pre_raw = _cuda_handle()
+    pre_indexed = encode_external_tensor_handle(pre_raw)
+    pre_indexed.request_export_index = 0
+
+    raw_shared = _cuda_handle()
+    raw_shared["storage_handle"] = base64.b64encode(b"S" * 64).decode("ascii")
+    shared_unindexed = encode_external_tensor_handle(raw_shared)
+    assert not shared_unindexed.HasField("request_export_index")
+
+    raw_distinct = _cuda_handle()
+    raw_distinct["storage_handle"] = base64.b64encode(b"D" * 64).decode("ascii")
+    distinct_unindexed = encode_external_tensor_handle(raw_distinct)
+    assert not distinct_unindexed.HasField("request_export_index")
+
+    mm = MultimodalParams(
+        multimodal_data={
+            "image": {
+                "pre": pre_indexed,
+                "first": shared_unindexed,
+                "second": shared_unindexed,
+                "other": distinct_unindexed,
+            }
+        }
+    )
+    msg = encode_generation_requests([_request(mm, request_id=718)], strict=True)
+    wire = msg.submit_batch.requests[0]
+    by_path = {entry.path: entry.external_tensor for entry in wire.mm.model_inputs}
+
+    # Caller protobuf inputs were not mutated in place.
+    assert not shared_unindexed.HasField("request_export_index")
+    assert not distinct_unindexed.HasField("request_export_index")
+
+    # Shared unindexed protobuf gets one shared request_export_index avoiding pre_indexed (0)
+    # and distinct from the other unindexed protobuf handle.
+    assert by_path["image.pre"].request_export_index == 0
+    assert by_path["image.first"].HasField("request_export_index")
+    assert (
+        by_path["image.first"].request_export_index == by_path["image.second"].request_export_index
+    )
+    assert by_path["image.first"].request_export_index != 0
+    assert by_path["image.other"].HasField("request_export_index")
+    assert by_path["image.other"].request_export_index not in {
+        0,
+        by_path["image.first"].request_export_index,
+    }
+
+    # Worker decodes both references to the exact same descriptor dict so one-shot
+    # MultimodalParams.to_tensor() consumes the shared export only once.
+    decoded_inputs = decode_request_proto(wire).mm["model_inputs"]
+    assert decoded_inputs["image.first"] is decoded_inputs["image.second"]
+    assert decoded_inputs["image.first"] is not decoded_inputs["image.other"]
+
+    consumed: list[str] = []
+
+    class _FakeContainer:
+        def __init__(self, handle: dict) -> None:
+            self._handle = handle
+            self.method_key = handle["method_key"]
+
+        def get_local_view(self) -> torch.Tensor:
+            consumed.append(self._handle["storage_handle"])
+            return torch.zeros((2, 2), dtype=torch.float32)
+
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "from_dict",
+        staticmethod(lambda handle: _FakeContainer(handle)),
+    )
+    queue = _Queue()
+    raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+    (rebuilt,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    rebuilt_handles = rebuilt.multimodal_params.multimodal_data["image"]
+    assert rebuilt_handles["first"] is rebuilt_handles["second"]
+    assert rebuilt_handles["first"] is not rebuilt_handles["other"]
+
+    rebuilt.multimodal_params.to_tensor("multimodal_data")
+    rebuilt_image = rebuilt.multimodal_params.multimodal_data["image"]
+    assert rebuilt_image["first"] is rebuilt_image["second"]
+    assert rebuilt_image["first"] is not rebuilt_image["other"]
+    assert len(consumed) == 3
+    assert consumed.count(pre_raw["storage_handle"]) == 1
+    assert consumed.count(raw_shared["storage_handle"]) == 1
+    assert consumed.count(raw_distinct["storage_handle"]) == 1

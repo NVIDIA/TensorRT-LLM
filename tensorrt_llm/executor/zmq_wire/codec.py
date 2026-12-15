@@ -2384,14 +2384,19 @@ def _encode_requests_into(
 
         def encode_handle(value: object) -> pb.common_pb2.ExternalTensorHandle:
             nonlocal next_index
-            if isinstance(value, pb.common_pb2.ExternalTensorHandle):
+            if isinstance(value, pb.common_pb2.ExternalTensorHandle) and value.HasField(
+                "request_export_index"
+            ):
                 descriptor = encode_external_tensor_handle(value)
-                if descriptor.HasField("request_export_index"):
-                    used_indices.add(int(descriptor.request_export_index))
+                used_indices.add(int(descriptor.request_export_index))
                 return descriptor
             key = id(value)
             if key not in encoded_handles:
                 descriptor = encode_external_tensor_handle(value)
+                if descriptor is value:
+                    copied = pb.common_pb2.ExternalTensorHandle()
+                    copied.CopyFrom(descriptor)
+                    descriptor = copied
                 while next_index in used_indices:
                     next_index += 1
                 descriptor.request_export_index = next_index
