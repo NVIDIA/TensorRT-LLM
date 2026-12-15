@@ -16,7 +16,7 @@
  */
 
 #include "tensorrt_llm/common/envUtils.h"
-#include "tensorrt_llm/kernels/lmHeadArgmax/gb3Bf16LmHeadArgmaxSm103.h"
+#include "tensorrt_llm/kernels/lmHeadArgmax/bf16LmHeadArgmaxSm103.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/ops/empty.h>

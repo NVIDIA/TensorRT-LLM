@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-#include "gb3Bf16LmHeadArgmaxSm103.h"
+#include "bf16LmHeadArgmaxSm103.h"
 
 #include <algorithm>
 #include <cstdint>
