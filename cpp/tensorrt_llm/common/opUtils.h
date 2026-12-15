@@ -153,6 +153,8 @@ void const* getCommSessionHandle();
 std::unordered_map<tensorrt_llm::DataType, ncclDataType_t>* getDtypeMap();
 
 std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group);
+//! Creation is collective over group. Zero shares the default communicator;
+//! each other CTA hint has its own cached communicator.
 std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group, int minCtas);
 
 #endif // ENABLE_MULTI_DEVICE

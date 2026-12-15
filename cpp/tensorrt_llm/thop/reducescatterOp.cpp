@@ -16,6 +16,7 @@
  */
 
 #include "tensorrt_llm/common/envUtils.h"
+#include "tensorrt_llm/common/ncclUtils.h"
 #include "tensorrt_llm/common/opUtils.h"
 #include "tensorrt_llm/runtime/torchUtils.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
@@ -60,10 +61,8 @@ public:
     {
         TLLM_LOG_TRACE("%s start for rank %d", __PRETTY_FUNCTION__, -1);
         mNcclComm = getComm(mGroup);
-#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
         static bool const enablePrefill = common::getBoolEnv("TRTLLM_ENABLE_PREFILL_REDUCESCATTER");
-        constexpr size_t kMinGroupSize = 8;
-        if (enablePrefill && mGroup.size() >= kMinGroupSize)
+        if (enablePrefill && mGroup.size() >= common::nccl_util::kTunedReduceScatterGroupSize)
         {
             static std::map<std::set<int>, std::shared_ptr<ncclComm_t>> prefillComms;
             static std::mutex prefillMutex;
@@ -75,36 +74,35 @@ public:
                 TLLM_CUDA_CHECK(cudaStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &captureStatus));
                 if (captureStatus != cudaStreamCaptureStatusNone)
                 {
-                    // Capture can reuse the base communicator but cannot run the cold eligibility synchronization.
-                    // Leave the cache empty so a later eager call still agrees on eligibility across all ranks.
                     TLLM_LOG_TRACE("%s stop for rank %d", __PRETTY_FUNCTION__, -1);
                     return 0;
                 }
-                constexpr int kTargetSmMajor = 10;
-                constexpr int kTargetSmMinor = 3;
-                constexpr int kMinRuntimeVersion = NCCL_VERSION(2, 31, 0);
-                constexpr int kMaxRuntimeVersionExclusive = NCCL_VERSION(2, 32, 7);
-                // TODO: Remove this tuning once the upstream NCCL ReduceScatter regression is fixed.
                 constexpr int kPrefillCtas = 64;
-                auto const* properties = at::cuda::getCurrentDeviceProperties();
+                auto const smVersion = common::getSMVersion();
                 int runtimeVersion = 0;
                 NCCLCHECK_THROW(ncclGetVersion(&runtimeVersion));
-                bool const locallyEligible = properties->major == kTargetSmMajor && properties->minor == kTargetSmMinor
-                    && runtimeVersion >= kMinRuntimeVersion && runtimeVersion < kMaxRuntimeVersionExclusive;
-                auto eligible = torch::full(
-                    {1}, locallyEligible ? 1 : 0, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
-                NCCLCHECK_THROW(ncclAllReduce(eligible.data_ptr(), eligible.mutable_data_ptr(), 1, ncclInt32, ncclMin,
-                    *mNcclComm, at::cuda::getCurrentCUDAStream()));
+                bool const launchOrderImplicit = common::getBoolEnv("NCCL_LAUNCH_ORDER_IMPLICIT");
+                bool const nvlsDisabled = common::getIntEnv("NCCL_NVLS_ENABLE") == 0;
+                bool const locallyEligible = common::nccl_util::isTunedReduceScatterCommEligible(
+                    smVersion, runtimeVersion, mGroup.size(), launchOrderImplicit, nvlsDisabled);
                 std::shared_ptr<ncclComm_t> prefillComm;
-                if (eligible.item<int32_t>() != 0)
+                if (common::nccl_util::hostAllTrue(*mNcclComm, locallyEligible))
                 {
                     prefillComm = getComm(mGroup, kPrefillCtas);
+                    TLLM_LOG_INFO("ReduceScatter tuning enabled for %zu ranks with %d CTAs (NCCL %d)", mGroup.size(),
+                        kPrefillCtas, runtimeVersion);
+                }
+                else
+                {
+                    TLLM_LOG_WARNING(
+                        "ReduceScatter tuning disabled for %zu ranks: SM=%d NCCL=%d "
+                        "NCCL_LAUNCH_ORDER_IMPLICIT=%d NVLS_disabled=%d",
+                        mGroup.size(), smVersion, runtimeVersion, launchOrderImplicit, nvlsDisabled);
                 }
                 cached = prefillComms.emplace(mGroup, std::move(prefillComm)).first;
             }
             mPrefillNcclComm = cached->second;
         }
-#endif
         TLLM_LOG_TRACE("%s stop for rank %d", __PRETTY_FUNCTION__, -1);
         return 0;
     }
@@ -146,15 +144,13 @@ public:
             auto output = torch::empty(outputShape, input.options());
             if (use_nccl_reducescatter)
             {
-                constexpr size_t kMinPrefillBytes = 2 * 1024 * 1024;
-                constexpr size_t kMaxPrefillBytes = 16 * 1024 * 1024;
-                auto const outputBytes = output.nbytes();
-                auto const& communicator = mPrefillNcclComm != nullptr && input.scalar_type() == at::kBFloat16
-                        && outputBytes >= kMinPrefillBytes && outputBytes <= kMaxPrefillBytes
+                auto const ncclType = (*getDtypeMap())[type];
+                auto const& communicator = mPrefillNcclComm != nullptr
+                        && common::nccl_util::isTunedReduceScatterMessage(ncclType, output.nbytes())
                     ? mPrefillNcclComm
                     : mNcclComm;
-                ncclReduceScatter(input.data_ptr(), output.mutable_data_ptr(), output.numel(), (*getDtypeMap())[type],
-                    ncclSum, *communicator, stream);
+                ncclReduceScatter(input.data_ptr(), output.mutable_data_ptr(), output.numel(), ncclType, ncclSum,
+                    *communicator, stream);
             }
             else
             {

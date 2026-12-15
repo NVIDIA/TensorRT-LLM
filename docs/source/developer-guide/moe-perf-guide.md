@@ -136,15 +136,21 @@ The value must be one of the strategy names in the table above.
 
 ##### Opt-in prefill ReduceScatter tuning
 
-The legacy group-based NCCL ReduceScatter operators can use a separate communicator with a minimum of 64 CTAs for equal-split BF16 outputs from 2 to 16 MiB on SM103 groups of at least eight ranks. This tuning is disabled by default. To enable it, set the same value on every rank before starting the workers:
+The MPI-based NCCL ReduceScatter operators can use a separate communicator with a minimum of 64 CTAs for equal-split BF16 outputs from 2 to 16 MiB on SM103 groups of exactly eight ranks with NVLS disabled. Selection depends on dtype and output size, not the prefill/decode phase: in-window decode messages can use it, and out-of-window prefill messages do not. This tuning is disabled by default. To enable it, set these variables consistently on every rank before starting the workers:
 
 ```bash
 export TRTLLM_ENABLE_PREFILL_REDUCESCATTER=1
+export NCCL_LAUNCH_ORDER_IMPLICIT=1
+export NCCL_NVLS_ENABLE=0
 ```
 
-Leaving the variable unset or setting it to `0` keeps the base communicator and avoids the additional communicator's allocation and eligibility synchronization. When enabled, perform eager warm-up before final KV-cache sizing: the extra communicator is initialized during eager warm-up and remains cached, including when later messages bypass it. Opting in can therefore reserve memory even for workloads whose messages do not use the tuned communicator. Benchmark the representative workload to decide whether the latency benefit justifies the memory cost.
+Only the value `1` enables `TRTLLM_ENABLE_PREFILL_REDUCESCATTER`; leaving it unset or setting it to `0` keeps the base communicator without the extra allocation or eligibility vote. The vote also requires implicit launch ordering and NVLS disabled on every rank. `NCCL_LAUNCH_ORDER_IMPLICIT=1` orders launches across communicators, including the AllGather and ReduceScatter operations that chunked MoE schedules on different streams. Both NCCL variables affect every NCCL user in the process, not just this operator; benchmark the representative workload before opting in.
 
-Runtime eligibility is limited to NCCL versions greater than or equal to 2.31.0 and less than 2.32.7. The upper bound excludes unverified newer versions; it does not identify a release containing an upstream fix. Ragged reductions, other dtypes, outputs outside the size window, and the explicit-process-group operators retain their existing communication paths.
+The tuned communicator is created at the first eager ReduceScatter of each eligible group, regardless of that message's dtype or size, and stays allocated when later messages bypass it. KV-cache sizing accounts for it only when that allocation occurs in the KV-cache estimation run. If estimation is skipped (`TRTLLM_SKIP_KV_CACHE_ESTIMATION=1`, or the startup log says KV-cache estimation is disabled), it instead consumes memory left free after the KV cache is sized. Leave room in whichever limit controls the cache (`free_gpu_memory_fraction`, `max_tokens`, or `max_gpu_total_bytes`); there is no separate serve/API warm-up step before final sizing. Compare the memory monitor's `NCCL communicators` item with the option off and on (`TLLM_MEM_MONITOR=1`), using `TLLM_MEM_MONITOR_INTERVAL` for later reports if the first eager ReduceScatter happens after startup.
+
+`NCCL_MIN_CTAS` and the deprecated `NCCL_MIN_NCHANNELS` override communicator-level CTA hints. With either set, this option cannot establish a higher channel floor than the base communicator and can add memory without that benefit. Avoid the extra communicator in that configuration. Reported latency and memory measurements use a single eight-B300 node with NVLS disabled; they do not establish results for NVLS-enabled, larger, or multi-node groups.
+
+Runtime eligibility is limited to NCCL versions greater than or equal to 2.31.0 and less than 2.32.7. The upper bound is the first unverified release, not a release known to fix the upstream regression. Ragged reductions, other dtypes, outputs outside the size window, and groups that fail eligibility retain the base path. The setting is ignored when MPI is disabled (`TLLM_DISABLE_MPI=1`, including the Ray executor), where the frontend uses process-group operators instead.
 
 ##### `NVLINK_ONE_SIDED`: how arrival is detected
 

@@ -215,17 +215,13 @@ endif()
 
 if(ENABLE_MULTI_DEVICE AND BUILD_PYT)
   add_tllm_gtest(
-    getCommLegacyConfigTest
+    ncclTuningSupportTest
     OWNER
     common
     SOURCES
-    getCommLegacyConfigTest.cpp
-    FULL_STACK
+    ncclTuningSupportTest.cpp
     LINK_LIBRARIES
-    pg_utils
-    ${TORCH_LIBRARIES}
-    ${Python3_LIBRARIES}
+    tllm::common_nccl
     LABELS
-    "unit;common;full-stack;gpu")
-  target_compile_definitions(getCommLegacyConfigTest PRIVATE BUILD_PYT)
+    "unit;common;nccl;host")
 endif()

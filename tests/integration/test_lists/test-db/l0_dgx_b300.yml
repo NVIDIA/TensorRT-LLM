@@ -19,7 +19,8 @@ l0_dgx_b300:
       backend: cpp
   tests:
   - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledByDefault-103]
-  - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledExplicitly-103]
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledBelowLowerBound-103]
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledWithoutLaunchOrdering-103]
   - cpp/test_multi_gpu.py::test_prefill_reducescatter[EnabledBelowUpperBound-103]
   - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledAtUpperBound-103]
 - condition:

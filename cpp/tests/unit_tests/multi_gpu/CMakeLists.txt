@@ -103,8 +103,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
     common
     SOURCES
     reduceScatterPrefillTest.cpp
-    FULL_STACK
     LINK_LIBRARIES
+    tllm::common_nccl_comm
+    tllm::common_environment
     pg_utils
     ${TORCH_LIBRARIES}
     ${Python3_LIBRARIES}
@@ -112,6 +113,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
     LABELS
     "unit;multi-gpu;prefill-reducescatter;gpu")
   target_compile_definitions(reduceScatterPrefillTest PRIVATE BUILD_PYT)
-  target_link_options(reduceScatterPrefillTest PRIVATE
-                      "-Wl,--export-dynamic-symbol=ncclGetVersion")
+  target_link_options(
+    reduceScatterPrefillTest PRIVATE
+    "-Wl,--export-dynamic-symbol=ncclGetVersion"
+    "-Wl,--export-dynamic-symbol=ncclReduceScatter")
 endif()

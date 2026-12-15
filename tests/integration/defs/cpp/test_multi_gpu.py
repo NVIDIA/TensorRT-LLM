@@ -162,7 +162,8 @@ def run_nccl_utils_tests(build_dir: _pl.Path, nprocs=2, timeout=300):
 
 @pytest.mark.parametrize("build_google_tests", ["103"], indirect=True)
 @pytest.mark.parametrize("case_name", [
-    "DisabledByDefault", "DisabledExplicitly", "EnabledBelowUpperBound",
+    "DisabledByDefault", "DisabledBelowLowerBound",
+    "DisabledWithoutLaunchOrdering", "EnabledBelowUpperBound",
     "DisabledAtUpperBound"
 ])
 def test_prefill_reducescatter(build_google_tests: None, build_dir: _pl.Path,
@@ -171,7 +172,13 @@ def test_prefill_reducescatter(build_google_tests: None, build_dir: _pl.Path,
     tests_dir = build_dir / "tests" / "unit_tests" / "multi_gpu"
     env = get_multi_gpu_env()
     env.pop("TLLM_DISABLE_MPI", None)
-    env.pop("TRTLLM_ENABLE_PREFILL_REDUCESCATTER", None)
+    if case_name == "DisabledByDefault":
+        env.pop("TRTLLM_ENABLE_PREFILL_REDUCESCATTER", None)
+    else:
+        env["TRTLLM_ENABLE_PREFILL_REDUCESCATTER"] = "1"
+    env["NCCL_LAUNCH_ORDER_IMPLICIT"] = (
+        "0" if case_name == "DisabledWithoutLaunchOrdering" else "1")
+    env["NCCL_NVLS_ENABLE"] = "0"
     command = [
         "mpirun", "--allow-run-as-root", "--bind-to", "none", "--timeout", "90",
         "-n", "8",
