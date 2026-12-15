@@ -573,6 +573,16 @@ def test_prepare_sparse_runtime_params_reuses_unchanged_and_requires_block_size(
     assert updated.threshold_scale_factor_prefill == 0.25
     assert updated.threshold_scale_factor_decode == 0.5
 
+    reused_populated = prepare_sparse_runtime_params(
+        predicting_backend,
+        torch.empty(0),
+        None,
+        None,
+        None,
+        AttentionForwardArgs(sparse_runtime_params=updated),
+    )
+    assert reused_populated is updated
+
     missing_block_size_backend = _ConfiguredSparseBackend(
         _NoBlockSizeSparseParams(), attn_prediction=(attn_indices, None)
     )
