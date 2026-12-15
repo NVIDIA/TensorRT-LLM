@@ -711,7 +711,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         if self._qsa_enabled and self.dtype == DataType.NVFP4:
             for layer_id in self.pp_layers:
                 local_idx = self.layer_offsets[layer_id]
-                if self._is_local_mamba_layer(local_idx):
+                if self.is_local_recurrent_layer(local_idx):
                     continue
                 data_scale = self.impl.get_page_index_scale(local_idx, Role.KEY)
                 scale_scale = self.impl.get_page_index_scale(local_idx, Role.KEY_BLOCK_SCALE)
