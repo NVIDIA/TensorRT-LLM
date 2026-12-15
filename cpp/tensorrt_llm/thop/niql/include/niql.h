@@ -74,7 +74,7 @@ extern "C" {
  * (niql_remote_netdev_rules) and the #21362 review's fixes; rc8.29: niql_load; rc8.28: the team's
  * TCP links; rc8.27: niql_remote_team */
 #define NIQL_ABI_MINOR 9
-#define NIQL_VERSION "1.0.0-rc8.34.1"
+#define NIQL_VERSION "1.0.0-rc8.34.2"
 
 #define NIQL_NO_WAIT ((uint64_t)0)
 #define NIQL_FOREVER UINT64_MAX
@@ -596,7 +596,9 @@ niql_slice_repark(niql_slice *s);
  * niql_timer_release). They are the thread's own: a forked child starts with
  * no timers, and its arms and disarms never touch its parent's (rc8.34). The
  * child's copies of the parent's timerfds (every thread's) stay open, unused,
- * until exec closes them (TFD_CLOEXEC) or the child exits.
+ * until exec closes them (TFD_CLOEXEC) or the child exits. A process that
+ * cannot register that fork handler gets no timers: every arm returns -ENOMEM
+ * (rc8.34.2).
  * Darwin test backend: one kqueue per thread.
  * Arm calls return the number of timers armed, -EBUSY if this thread already
  * has timers armed, -EINVAL, -E2BIG (more than NIQL_TIMER_MAX), or -errno

@@ -587,7 +587,8 @@ niql_remote_reason_name(int32_t reason);
  *     its target); IPv4 or IPv6 (rc8.34), an IPv6 target by the kernel's route to it; an SRP
  *     host naming it; GPUDirect Storage (cufile.json, $CUFILE_ENV_PATH_JSON else
  *     /etc/cufile.json: an address of rdma_dev_addr_list on it); GPFS's verbsPorts naming it when
- *     mmfs.cfg can be read;
+ *     mmfs.cfg can be read (GPFS counts as attributed by it only when it is read whole, up to
+ *     64 KiB: rc8.34.2);
  *   - a storage client's RDMA resources on it, from the kernel's resource table (RDMA netlink,
  *     unprivileged): a kernel module (ko2iblnd, rpcrdma, nvme_rdma, ib_iser, ib_srp, rds_rdma and
  *     their targets) or a process (mmfsd, beegfs, weka, dfuse/daos, ceph) by name;
@@ -651,7 +652,9 @@ enum {
                                       the rules' list holds (64), so they cannot clear it */
     /* rc8.34: its port's state, or its device's ports (port 0), could not be read, or (rc8.34's
      * re-review, entries 93, 98 and 100) its link layer or its own facts ran out of memory (its PCI
-     * path, NUMA node, GIDs, netdevs, or a GID's VRF); it is never chosen, and is unchecked with
+     * path, NUMA node, GIDs, netdevs, or a GID's VRF), or (rc8.34.2) its GIDs could not be read for
+     * another cause (a GID's or its netdev's read, other than absent, or EINVAL for a GID with no
+     * netdev), with that cause; it is never chosen, and is unchecked with
      * its reason saying what could not be read and why. What it read stands; what it lacks is
      * judged in its favour (an unknown link layer InfiniBand; a node unknown the caller's; a VRF; a
      * PCI path unknown its GPU's card, behind the GPU's switch). niql_remote_topo.why: such a card
@@ -1827,9 +1830,10 @@ typedef struct niql_remote_team_info {
      * failed at, unless that member offered no TCP (ENODEV: no tcp_if, and no card or none with an
      * address; ENOTSUP: no TCP links on this platform; ERANGE: slots smaller than tcp_from), then
      * the first member RDMA failed at (ENODEV: no card). TCP's own: ENOENT (tcp_if has no IPv4
-     * address), ENOTUNIQ (several netdevs of the card's port hold addresses), ENETUNREACH (an
-     * address or route the path screen refused). The describe line names the other kind's failure
-     * too */
+     * address) or, rc8.34.2, the errno tcp_if's addresses could not be read with; ENOTUNIQ (several
+     * netdevs of the card's port hold addresses, or, rc8.34.2, one's addresses could not be read);
+     * ENETUNREACH (an address or route the path screen refused). The describe line names the other
+     * kind's failure too */
     int32_t remote_errno;
     uint32_t remote_member;
     /* ABI 2.4. The remote half's links, the same on every member (NIQL_TEAM_LINK_*: NONE without
