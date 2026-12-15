@@ -302,9 +302,8 @@ def test_sm103_block_select_coarse_visible_tail():
     ids = torch.empty((1, 2048), dtype=torch.int32, device=device)
     counts = torch.empty_like(visible)
 
-    torch.ops.trtllm.csa2_block_select_sm103(
-        logits, maxima, valid, visible, output, positions, ids, counts, False
-    )
+    select = torch.ops.trtllm.csa2_block_select_sm103
+    select(logits, maxima, valid, visible, output, positions, ids, counts, False)
 
     # The last position wins outright. Ties fill the remaining slots from the front.
     expected = torch.arange(512, dtype=torch.int32, device=device)
@@ -319,9 +318,7 @@ def test_sm103_block_select_coarse_visible_tail():
     assert torch.equal(positions[0], expected_positions)
     assert counts.item() == 2048 * 8 - 7
     output.fill_(-1)
-    torch.ops.trtllm.csa2_block_select_sm103(
-        logits, maxima, valid, visible, output, None, None, None, False
-    )
+    select(logits, maxima, valid, visible, output, None, None, None, False)
     assert torch.equal(output[0], expected)
 
 
@@ -337,19 +334,19 @@ def test_sm103_block_select_zero_publication_budget(monkeypatch):
     maxima = logits.view(rows, -1, 32).amax(-1)
     valid = torch.ones((rows, width // 64), dtype=torch.bool, device=device)
     visible = torch.full((rows,), width, dtype=torch.int32, device=device)
-    output = torch.empty((rows, 512), dtype=torch.int32, device=device)
-    publication = (
+    output = torch.full((rows, 512), -1, dtype=torch.int32, device=device)
+    buffers = (
         torch.full((rows, width), -7, dtype=torch.int32, device=device),
         torch.full((rows, width // 8), -7, dtype=torch.int32, device=device),
-        torch.full((rows,), -7, dtype=torch.int32, device=device),
+        torch.full_like(visible, -7),
     )
 
-    block_select.block_select_(
-        logits, maxima, valid, visible, output, publication, publish_blocks=0
-    )
+    block_select.block_select_(logits, maxima, valid, visible, output, buffers, publish_blocks=0)
 
     native_op.assert_called_once()
-    assert all(torch.all(tensor == -7) for tensor in publication)
+    expected = torch.arange(width, dtype=torch.int32, device=device)
+    assert torch.equal(output, expected.expand_as(output))
+    assert all(torch.all(tensor == -7) for tensor in buffers)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA tensor validation")

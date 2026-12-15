@@ -53,7 +53,7 @@ struct BlockSelectParams
     int32_t* output;         //!< 512 ascending positions per row, padded with -1.
     int32_t* published;      //!< Optional published positions, [rows, publishedWidth].
     int32_t* sparseIds;      //!< Optional published 8-position block IDs.
-    int32_t* sparseCounts;   //!< Optional contiguous published block count per row.
+    int32_t* sparseCounts;   //!< Optional count of published positions per row, excluding padding.
     int64_t logitsStride;    //!< Logit row stride in elements.
     int64_t maximaStride;    //!< Maxima row stride in elements.
     int64_t validStride;     //!< Page flag row stride in elements.

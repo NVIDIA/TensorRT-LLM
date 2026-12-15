@@ -7,7 +7,7 @@ import torch
 
 import tensorrt_llm  # noqa: F401  (loads the torch.ops.trtllm library)
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend as csa2_backend
-from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha, sm103_support
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout, CSA2Mode
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows, unpack_rows
@@ -753,6 +753,7 @@ def _large_decode_step(manager, requests, cached, cuda_graph=False):
 def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
     """A large decode step: the ratio-2 staging group attends with the gen_fmha core within the staged
     cubin's error, the other layers keep the fused decode, and graph replays equal eager steps."""
+    monkeypatch.delenv(sm103_support.DISABLE_SM103_INDEXER_ENV, raising=False)
     manager, requests = large_decode_cache
     layers = _attention_layers(manager.layout)
     assert [model.backend.gen_fmha_layer for model in layers] == GEN_FMHA_LAYERS
@@ -836,7 +837,7 @@ def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
     with torch.cuda.graph(graph):
         captured = _forward(layers, metadata, hidden)
     assert len(cores) == sum(GEN_FMHA_LAYERS)
-    if torch.ops.trtllm.csa2_indexer_sm103_supported():
+    if sm103_support.sm103_indexer_supported(hidden.device):
         assert launches and all(flags == (False, True) for flags in launches)
     for _ in range(2):
         hidden.normal_()
