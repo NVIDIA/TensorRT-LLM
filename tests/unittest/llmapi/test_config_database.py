@@ -72,11 +72,7 @@ async def _header_middleware(request, call_next):
 
 
 def _load_config_path_to_lookup_entry() -> dict[str, dict]:
-    """Build config_path -> {model, arch?} from database and curated lookup.yaml files.
-
-    A curated recipe-page record (``config_paths``, no model) maps each of its configs to an
-    entry without model or architecture.
-    """
+    """Build config_path -> {model, arch?} from database and curated lookup.yaml files."""
     result = {}
     for lookup_path in ALL_LOOKUP_PATHS:
         if not lookup_path.exists():
@@ -86,11 +82,7 @@ def _load_config_path_to_lookup_entry() -> dict[str, dict]:
         if not entries:
             continue
         for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            for key in entry.get("config_paths", []):
-                result[key] = {"model": None, "arch": None}
-            if "config_path" not in entry:
+            if not isinstance(entry, dict) or "config_path" not in entry:
                 continue
             key = entry["config_path"]
             result[key] = {"model": entry.get("model"), "arch": entry.get("arch")}

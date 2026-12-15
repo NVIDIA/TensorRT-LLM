@@ -1,6 +1,4 @@
 # arch: MODEL_CLASS_MAPPING key; required when model has get_model_defaults. Add when adding entries.
-# Recipe-page records (title, recipe_page, config_paths, gpu_compatibility) name no model and no
-# command: the selector links the documented deployment page and its configs.
 - model: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4
   arch: NemotronNASForCausalLM
   config_path: examples/configs/curated/nemotron-3-super-throughput.yaml
@@ -233,12 +231,18 @@
   config_path: examples/configs/curated/deepseek-v4-pro-throughput.yaml
   scenario: Max Throughput
   gpu_compatibility: "B200"
-- title: Beam NVFP4 on four GB300 GPUs
+- model: reflection/Beam-1.0-501B-A23B-NVFP4
+  arch: BeamForCausalLM
+  config_path: examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml
+  scenario: BF16 KV baseline
+  gpu_compatibility: "4x GB300"
   recipe_page: docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
-  config_paths:
-    - examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml
-    - examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml
-  gpu_compatibility: "GB300: one 4-GPU node (aggregated)"
+- model: reflection/Beam-1.0-501B-A23B-NVFP4
+  arch: BeamForCausalLM
+  config_path: examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml
+  scenario: DFlash2 with FP8 KV
+  gpu_compatibility: "4x GB300"
+  recipe_page: docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
 - model: meta-models/Muse-Spark-Open-816B-A42B-NVFP4
   arch: MuseSparkForConditionalGeneration
   config_path: examples/configs/curated/musespark-open.yaml
