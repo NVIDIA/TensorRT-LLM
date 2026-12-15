@@ -701,7 +701,10 @@ def test_prepare_compiles_the_push_kernel_of_an_accepted_group(monkeypatch) -> N
             prepare(runtime, rank)
             assert warmed == [2]
         assert lines(emitted) == [
-            (logger.INFO, f"{_KEEPS_LOCAL_QKV}the PUSH kernel cannot run on this device.")
+            (
+                logger.INFO,
+                f"{_KEEPS_LOCAL_QKV}the PUSH kernel cannot run or compile on this device.",
+            )
         ]
 
         # An accepted group none of whose layers pushes needs no kernel: nothing is compiled.
@@ -748,9 +751,13 @@ def test_push_kernel_is_compiled_at_load_time_only_where_it_can_run(monkeypatch)
 
     monkeypatch.setattr(push_module, "_COMPILE_ERRORS", (OSError,))
     monkeypatch.setattr(push_module, "_get_compiled", no_compile)
-    assert h3_qkv_qk_norm_rope_push.warm(group_size=2) is False
-    assert h3_qkv_qk_norm_rope_push.warm(group_size=2) is False
+    # Every rank reports its own failure: the group's decline line comes from rank 0 alone.
+    with patch.object(push_module.logger, "warning") as warned:
+        assert h3_qkv_qk_norm_rope_push.warm(group_size=2) is False
+        assert h3_qkv_qk_norm_rope_push.warm(group_size=2) is False
     assert attempts == [2, 2]
+    assert len(warned.call_args_list) == 2
+    assert "push kernel compile error" in warned.call_args_list[0].args[0]
 
     def broken(device, size):
         raise RuntimeError("push kernel launch setup error")

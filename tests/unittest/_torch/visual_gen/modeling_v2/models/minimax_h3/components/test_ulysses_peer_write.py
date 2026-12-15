@@ -362,16 +362,16 @@ def test_cross_host_pool_declines_growth_without_dropping_its_reservation(monkey
     with torch.inference_mode():
         assert all(e.push_decline_reason(1, 3, heads, dim) is None for e in exchanges)
         _exchange_and_compare(exchanges, short)
-        # A longer shape that fits the first reservation's headroom keeps that reservation.
-        assert all(e.push_decline_reason(1, 4, heads, dim) is None for e in exchanges)
-        _exchange_and_compare(exchanges, _cpu_inputs(size, 4, heads, dim, generator))
-        assert all(e.reallocations == 1 for e in exchanges)
         for exchange, qkv in zip(exchanges, long, strict=True):
             assert exchange.decline_reason(*qkv) == reason
             assert exchange.push_decline_reason(1, 150, heads, dim) == reason
             with pytest.raises(RuntimeError, match=reason):
                 exchange.exchange_qkv(*qkv)
             assert exchange.available and exchange.reallocations == 1
+        # A longer shape that fits the first reservation's headroom keeps that reservation.
+        assert all(e.push_decline_reason(1, 4, heads, dim) is None for e in exchanges)
+        _exchange_and_compare(exchanges, _cpu_inputs(size, 4, heads, dim, generator))
+        assert all(e.reallocations == 1 for e in exchanges)
         _exchange_and_compare(exchanges, short)
     assert all(e.reallocations == 1 for e in exchanges)
 
