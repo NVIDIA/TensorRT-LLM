@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Enqueue a PR without CODEOWNERS approval via `/bot skip-code-owner-review --comment "reason"`.
+# Enqueue a PR without CODEOWNERS approval via `/bot skip-code-owner-review --comment "reason" [--commit FULL_SHA]`.
 #
 # With GitHub Merge Queue enabled, standard ruleset bypass actors cannot bypass
 # a ruleset on enqueue unless they are exempt
@@ -59,7 +59,7 @@ jobs:
         with:
           github-token: ${{ secrets.TRTLLM_AGENT_SHARED_TOKEN }}
           script: |
-            const usage = 'Usage: `/bot skip-code-owner-review --comment "reason"`';
+            const usage = 'Usage: `/bot skip-code-owner-review --comment "reason" [--commit FULL_SHA]`';
             const teamOrg = process.env.ALLOWED_TEAM_ORG;
             const teamSlug = process.env.ALLOWED_TEAM_SLUG;
             const pullNumber = context.payload.issue.number;
@@ -75,6 +75,7 @@ jobs:
               const tokens = [];
               let current = '';
               let inToken = false;
+              let tokenQuoted = false;
               let quote = null;
 
               for (let i = 0; i < line.length; i += 1) {
@@ -109,11 +110,13 @@ jobs:
                 if (ch === '"' || ch === "'") {
                   quote = ch;
                   inToken = true;
+                  tokenQuoted = true;
                 } else if (/\s/.test(ch)) {
                   if (inToken) {
-                    tokens.push(current);
+                    tokens.push({ value: current, quoted: tokenQuoted });
                     current = '';
                     inToken = false;
+                    tokenQuoted = false;
                   }
                 } else if (ch === '\\' && i + 1 < line.length) {
                   current += line[i + 1];
@@ -129,7 +132,7 @@ jobs:
                 return { error: `Unclosed quote in command. ${usage}` };
               }
               if (inToken) {
-                tokens.push(current);
+                tokens.push({ value: current, quoted: tokenQuoted });
               }
               return { tokens };
             }
@@ -142,24 +145,70 @@ jobs:
               }
 
               const { tokens } = parsed;
-              if (tokens[0] !== '/bot' || tokens[1] !== 'skip-code-owner-review') {
+              if (
+                tokens.length < 2 ||
+                tokens[0].value !== '/bot' ||
+                tokens[1].value !== 'skip-code-owner-review'
+              ) {
                 return { error: `Invalid command format. ${usage}` };
               }
 
-              let rawReason = null;
-              if (tokens.length === 4 && tokens[2] === '--comment') {
-                rawReason = tokens[3];
-              } else if (tokens.length === 3 && tokens[2].startsWith('--comment=')) {
-                rawReason = tokens[2].slice('--comment='.length);
-              } else {
-                return { error: `Invalid arguments. ${usage}` };
+              let reason = null;
+              let commit = null;
+
+              for (let i = 2; i < tokens.length; i += 1) {
+                const { value, quoted } = tokens[i];
+                if (value === '--comment' || value.startsWith('--comment=')) {
+                  if (reason !== null) {
+                    return { error: `Duplicate \`--comment\` option. ${usage}` };
+                  }
+                  let rawReason;
+                  let reasonQuoted = quoted;
+                  if (value === '--comment') {
+                    if (i + 1 >= tokens.length) {
+                      return { error: `Missing value for \`--comment\`. ${usage}` };
+                    }
+                    i += 1;
+                    rawReason = tokens[i].value;
+                    reasonQuoted = tokens[i].quoted;
+                  } else {
+                    rawReason = value.slice('--comment='.length);
+                  }
+                  if (!reasonQuoted && rawReason.startsWith('-')) {
+                    return { error: `Invalid \`--comment\` value. Wrap the reason in quotes. ${usage}` };
+                  }
+                  reason = rawReason.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').trim();
+                  if (!reason) {
+                    return { error: `A non-empty \`--comment\` reason is required. ${usage}` };
+                  }
+                } else if (value === '--commit' || value.startsWith('--commit=')) {
+                  if (commit !== null) {
+                    return { error: `Duplicate \`--commit\` option. ${usage}` };
+                  }
+                  let rawCommit;
+                  if (value === '--commit') {
+                    if (i + 1 >= tokens.length) {
+                      return { error: `Missing value for \`--commit\`. ${usage}` };
+                    }
+                    i += 1;
+                    rawCommit = tokens[i].value;
+                  } else {
+                    rawCommit = value.slice('--commit='.length);
+                  }
+                  const normalized = rawCommit.trim().toLowerCase();
+                  if (!/^[0-9a-f]{40}$/.test(normalized)) {
+                    return { error: `\`--commit\` requires a full 40-character commit SHA. ${usage}` };
+                  }
+                  commit = normalized;
+                } else {
+                  return { error: `Invalid arguments. ${usage}` };
+                }
               }
 
-              const reason = rawReason.trim();
-              if (!reason) {
+              if (reason === null) {
                 return { error: `A non-empty \`--comment\` reason is required. ${usage}` };
               }
-              return { reason };
+              return { reason, commit };
             }
 
             function formatGraphqlError(error) {
@@ -172,6 +221,11 @@ jobs:
                 }
               }
               return error?.message || String(error);
+            }
+
+            if (process.env.GITHUB_RUN_ATTEMPT !== '1') {
+              fail('Re-running this workflow is not allowed. Post a new command to request another review bypass.');
+              return;
             }
 
             if (!process.env.AGENT_TOKEN) {
@@ -230,6 +284,7 @@ jobs:
                     id
                     state
                     isDraft
+                    authorAssociation
                     baseRefName
                     headRefOid
                     isMergeQueueEnabled
@@ -273,6 +328,23 @@ jobs:
               return;
             }
 
+            const isExternal = pullRequest.authorAssociation !== 'MEMBER';
+            if (isExternal && !command.commit) {
+              fail(
+                `The author of PR #${pullNumber} is not a member of the NVIDIA GitHub organization. ` +
+                `Pass the reviewed commit with \`--commit FULL_SHA\`. ${usage}`
+              );
+              return;
+            }
+            if (command.commit && pullRequest.headRefOid.toLowerCase() !== command.commit) {
+              fail(
+                `The commit given by \`--commit\` does not match the current head of PR #${pullNumber}. ` +
+                'Review the latest commit and post a new command with its SHA.'
+              );
+              return;
+            }
+            const expectedHeadOid = command.commit || pullRequest.headRefOid;
+
             const enqueueMutation = `
               mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
                 enqueuePullRequest(
@@ -292,7 +364,7 @@ jobs:
             try {
               const enqueueResult = await github.graphql(enqueueMutation, {
                 pullRequestId: pullRequest.id,
-                expectedHeadOid: pullRequest.headRefOid,
+                expectedHeadOid,
               });
               const entry = enqueueResult.enqueuePullRequest?.mergeQueueEntry;
               if (!entry) {
@@ -301,9 +373,9 @@ jobs:
               }
               console.log(
                 `Enqueued PR #${pullNumber} (base=${pullRequest.baseRefName}, ` +
-                `head=${pullRequest.headRefOid}, position=${entry.position}, ` +
+                `head=${expectedHeadOid}, position=${entry.position}, ` +
                 `state=${entry.state}) by @${actor} (${teamOrg}/${teamSlug}). ` +
-                `Reason: ${command.reason}`
+                `Comment: ${context.payload.comment?.html_url || 'N/A'}`
               );
             } catch (error) {
               fail(`Could not add PR #${pullNumber} to the merge queue: ${formatGraphqlError(error)}`);

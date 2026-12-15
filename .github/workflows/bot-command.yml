@@ -75,8 +75,8 @@ jobs:
             "`reuse-pipeline [--ok-to-test-commit FULL_SHA]`\n\n" +
             "Reuse a previous pipeline to validate current commit. This action will also kill all currently running builds associated with the pull request. IMPORTANT NOTE: This is dangerous since lack of user care and validation can cause top of tree to break. `--ok-to-test-commit FULL_SHA` is required for pull requests from outside the NVIDIA GitHub organization.\n\n" +
             "### skip-code-owner-review\n\n" +
-            "`skip-code-owner-review --comment COMMENT`\n\n" +
-            "Add the pull request to the merge queue without CODEOWNERS approval. `--comment \"Reason for skipping code owner review\"` is required. You must be an active member of `NVIDIA/trt-llm-codeowner-bypass`. All other review and CI checks still apply.\n\n" +
+            "`skip-code-owner-review --comment COMMENT [--commit FULL_SHA]`\n\n" +
+            "Add the pull request to the merge queue without CODEOWNERS approval. `--comment \"Reason for skipping code owner review\"` is required. `--commit FULL_SHA` is optional for pull requests authored by NVIDIA GitHub organization members and required otherwise. You must be an active member of `NVIDIA/trt-llm-codeowner-bypass`. All other review and CI checks still apply.\n\n" +
             "</details>";
 
             await github.rest.issues.createComment({
