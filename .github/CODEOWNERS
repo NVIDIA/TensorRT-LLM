@@ -438,6 +438,7 @@
 # Domain-local overrides and co-ownership rules also live in the module sections.
 # Later sections can override these entries; keep intentional precedence explicit.
 # New files use directory rules unless another matching rule overrides them.
+# Serving YAML schema generator, generated schemas, and regression tests.
 /scripts/generate_trtllm_serve_schemas.py @Mgluhovskoi
 /tensorrt_llm/schemas/trtllm-serve-*.schema.json @Mgluhovskoi
 /tests/unittest/llmapi/test_trtllm_serve_config_schemas.py @Mgluhovskoi
