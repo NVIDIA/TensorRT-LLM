@@ -115,6 +115,7 @@ def test_sigkill_one_worker_contains_real_multi_gpu_group() -> None:
         client._ext_worker_thread = None
         client._monitor_worker_liveness = True
         client._worker_failure = None
+        client.completed_responses = {}
         client._shutdown_started = False
         client._request_to_send = None
         client.shutdown_event = threading.Event()

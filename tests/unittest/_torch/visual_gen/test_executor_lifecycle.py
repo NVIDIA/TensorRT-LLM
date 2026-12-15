@@ -280,6 +280,7 @@ def _run_worker_containment_coordinator(
         client._ext_worker_thread = None
         client._monitor_worker_liveness = True
         client._worker_failure = None
+        client.completed_responses = {}
         client._shutdown_started = False
         client._request_to_send = None
         client.shutdown_event = threading.Event()
@@ -1165,6 +1166,7 @@ def test_worker_death_during_request_send_is_contained() -> None:
     client._ext_worker_thread = None
     client._monitor_worker_liveness = True
     client._worker_failure = None
+    client.completed_responses = {}
     client._shutdown_started = False
     client.shutdown_event = threading.Event()
     client.response_event = MagicMock()
@@ -1242,6 +1244,7 @@ def test_worker_failure_reaps_dead_and_contained_processes() -> None:
         client._ext_worker_thread = None
         client._monitor_worker_liveness = True
         client._worker_failure = None
+        client.completed_responses = {}
         client._shutdown_started = False
         client._request_to_send = None
         client.shutdown_event = threading.Event()
@@ -1283,6 +1286,7 @@ def test_worker_failure_shutdown_does_not_wait_for_thread_timeout() -> None:
     client._ext_worker_thread = None
     client._monitor_worker_liveness = True
     client._worker_failure = None
+    client.completed_responses = {}
     client._shutdown_lock = threading.Lock()
     client._shutdown_started = False
     client._shutdown_complete = threading.Event()
