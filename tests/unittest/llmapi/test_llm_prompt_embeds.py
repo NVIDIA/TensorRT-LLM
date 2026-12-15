@@ -9,12 +9,11 @@ output of the equivalent token prompt exactly, whichever positions carry them.
 import asyncio
 import gc
 import json
-import math
 import os
 import uuid
 import weakref
 from types import SimpleNamespace
-from typing import Any, Iterator, List, Optional
+from typing import Iterator, List, Optional
 
 import pytest
 import torch
@@ -98,31 +97,6 @@ def _placeholder_request(prompt_ids: List[int], mask: List[bool], table: torch.T
         "prompt_embeds": table[torch.tensor([t for t, m in zip(prompt_ids, mask) if m])],
         "prompt_embeds_mask": mask,
     }
-
-
-# Embedding and token prompts can take different bf16 kernel paths, which
-# moves logprobs slightly and can flip an exact tie between greedy candidates.
-LOGPROB_ATOL = 0.25
-# One-model speculative decoding returns the sampled token's logprob only.
-GREEDY_WITH_LOGPROBS = dict(temperature=0.0, logprobs=0, logprobs_simple_format=True)
-
-
-def _assert_same_greedy_path(reference: Any, candidate: Any) -> None:
-    """Assert two greedy outputs agree token by token, except across a near-tie.
-
-    ``logprobs`` hold the sampled tokens' logprobs. Up to the first differing
-    token they match; there both picks are near-ties: neither token holds much
-    more than half of the probability.
-    """
-    near_tie = math.log(0.5) + LOGPROB_ATOL
-    steps = zip(reference.token_ids, candidate.token_ids, reference.logprobs, candidate.logprobs)
-    for step, (ref_tok, cand_tok, ref_lp, cand_lp) in enumerate(steps):
-        if ref_tok != cand_tok:
-            assert max(ref_lp, cand_lp) <= near_tie, (step, ref_tok, ref_lp, cand_tok, cand_lp)
-            assert abs(ref_lp - cand_lp) <= LOGPROB_ATOL, (step, ref_lp, cand_lp)
-            return
-        assert abs(ref_lp - cand_lp) <= LOGPROB_ATOL, (step, ref_tok, ref_lp, cand_lp)
-    assert len(candidate.token_ids) == len(reference.token_ids)
 
 
 def _max_paused_requests(llm: LLM) -> int:
@@ -423,13 +397,39 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
             assert cached == expected_cached, run
             assert (cached[0] > 0) == (run == 1), cached
             torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
-        # The drafts the rows produce leave the greedy output on the token-id path.
-        greedy = SamplingParams(max_tokens=24, **GREEDY_WITH_LOGPROBS)
-        salt = uuid.uuid4().hex
-        expected = llm.generate(ids, greedy, cache_salt=salt)
-        actual = llm.generate(embeds, greedy, cache_salt=salt + "embeds")
-        for want, got in zip(expected, actual):
-            _assert_same_greedy_path(want.outputs[0], got.outputs[0])
+        # The drafts the rows produce leave the greedy output and the accepted
+        # draft count on the token-id path, also when streaming; n=2 children
+        # share the parent's rows.
+        monkeypatch.setenv("TLLM_ALLOW_N_GREEDY_DECODING", "1")
+
+        def greedy(request: object, n: int = 1, streaming: bool = False) -> list:
+            params = SamplingParams(max_tokens=24, n=n, temperature=0.0, return_perf_metrics=True)
+            result = llm.generate_async(
+                request, params, streaming=streaming, cache_salt=uuid.uuid4().hex
+            )
+            for _ in result:
+                pass
+            assert len(result.outputs) == n
+            return result.outputs
+
+        for want_request, got_request in zip(ids, embeds):
+            for streaming in (False, True):
+                (want,) = greedy(want_request)
+                (got,) = greedy(got_request, streaming=streaming)
+                assert len(want.token_ids) > 0
+                assert len(got.token_ids) == len(want.token_ids), streaming
+                for step, pair in enumerate(zip(want.token_ids, got.token_ids, strict=True)):
+                    assert pair[0] == pair[1], (streaming, step, pair)
+                accepted = [
+                    o.request_perf_metrics.speculative_decoding.total_accepted_draft_tokens
+                    for o in (want, got)
+                ]
+                assert accepted[0] > 0 and accepted[1] == accepted[0], (streaming, accepted)
+        want = greedy(ids[0], n=2)
+        got = greedy(embeds[0], n=2)
+        for w, g in zip(want, got, strict=True):
+            assert len(w.token_ids) > 0
+            assert list(g.token_ids) == list(w.token_ids)
 
 
 @pytest.mark.gpu2
