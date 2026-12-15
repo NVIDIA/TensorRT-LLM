@@ -243,17 +243,15 @@ class _StoringWorker(UnifiedDraftCacheWorkerMixin, DFlashWorker):
 
 
 @pytest.mark.parametrize("cp_size", [1, 8])
-def test_a_helix_context_store_fits_a_prompt_past_the_window(cp_size: int) -> None:
-    """A table entry is one ledger block (``cp_size`` pages of 64), so a prompt past the drafter's window fits the
-    allocation the context store checks; a store refused as overflowing leaves the slot at length 0, and the first
-    generation step then writes into the window-released leading page (-1)."""
+def test_a_helix_ctx_alloc_counts_a_ledger_block_in_global_positions(cp_size: int) -> None:
+    """A table entry is one ledger block (``cp_size`` pages of 64), so the allocation the context store checks covers
+    a prompt past the drafter's window."""
     page_size, prompt = 64, 1500
     blocks = -(-prompt // (page_size * cp_size))
     worker = object.__new__(_StoringWorker)
     worker._ctx_kv_manager = SimpleNamespace(has_standalone_draft_cache=True)
     worker._helix_mapping = SimpleNamespace(cp_size=cp_size, cp_rank=3) if cp_size > 1 else None
     worker._ctx_page_size = page_size
-    worker._ctx_block_tables = torch.zeros((1, blocks), dtype=torch.int32)
     worker._ctx_block_counts = torch.tensor([blocks])
     assert worker._ctx_alloc_tokens(None, 1) == [blocks * page_size * cp_size]
     assert worker._ctx_alloc_tokens(None, 1)[0] >= prompt
