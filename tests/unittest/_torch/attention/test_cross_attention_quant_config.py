@@ -23,6 +23,7 @@ it (#19861). These tests pin the handoff for both construction orders.
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.attention.cross_attention import CrossAttention
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -70,6 +71,12 @@ def test_backend_receives_fp8_kv_cache_mode(backend, backend_cls_name):
     module = _cross_attention(_FP8_KV, backend=backend)
     # Backend selection falls back to TRTLLM when FlashInfer is missing; make
     # sure the case under test is the one that ran.
+    if backend == "FLASHINFER":
+        from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttention
+
+        assert isinstance(module.attn, FlashInferAttention)
+    else:
+        assert isinstance(module.attn, TrtllmAttention)
     assert type(module.attn).__name__ == backend_cls_name
     assert module.attn.quant_config is not None
     assert module.attn.quant_config.layer_quant_mode.has_fp8_kv_cache()
@@ -80,17 +87,20 @@ def test_trtllm_op_quant_mode_carries_fp8_kv_cache_bit():
     # ``quant_mode`` is the integer the C++ op gets; it decides the bytes per
     # cache element, so it must agree with the pool the model config produces.
     module = _cross_attention(_FP8_KV)
+    assert isinstance(module.attn, TrtllmAttention)
     assert QuantMode(module.attn.quant_mode).has_fp8_kv_cache()
 
 
 def test_deferred_weight_creation_updates_backend():
     module = _cross_attention(_FP8_KV, skip_create_weights_in_init=True)
     module.create_weights()
+    assert isinstance(module.attn, TrtllmAttention)
     assert module.attn.has_fp8_kv_cache
     assert QuantMode(module.attn.quant_mode).has_fp8_kv_cache()
 
 
 def test_unquantized_cache_leaves_backend_unquantized():
     module = _cross_attention(QuantConfig())
+    assert isinstance(module.attn, TrtllmAttention)
     assert not module.attn.has_fp8_kv_cache
     assert not QuantMode(module.attn.quant_mode).has_fp8_kv_cache()

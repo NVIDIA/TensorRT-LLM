@@ -43,6 +43,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     AttentionLayerGroup,
     KVCachePageTable,
     LocalLayer,
+    MambaLayerGroup,
     MapperKind,
     PhysicalPool,
     PhysicalPoolGroup,
@@ -457,3 +458,47 @@ def test_mixed_mapper_kinds_are_rejected(self_mapper_kind, peer_mapper_kind):
         reg.get_pool_mapping(peer_ri)
     with pytest.raises(ValueError, match="incompatible mapper kinds"):
         reg.get_kv_map(peer_ri, (0, 0), (0, 0))
+
+
+def test_state_group_unmatched_role_on_shared_layer_raises() -> None:
+    """Unmatched transferable STATE views raise on shared layers and skip disjoint PP stages."""
+    conv = _pool_view(
+        0,
+        [(0, "conv_state")],
+        pool_role=frozenset({"conv_state"}),
+        mapper_kind=MapperKind.SECTIONED,
+    )
+    ssm = _pool_view(
+        1,
+        [(0, "ssm_state")],
+        pool_role=frozenset({"ssm_state"}),
+        mapper_kind=MapperKind.INDEXED,
+    )
+    self_lg = MambaLayerGroup(
+        pool_group_idx=0,
+        local_layers=[LocalLayer(local_layer_id=0, global_layer_id=10)],
+        pool_views=[conv, ssm],
+    )
+    peer_lg_shared = MambaLayerGroup(
+        pool_group_idx=0,
+        local_layers=[LocalLayer(local_layer_id=0, global_layer_id=10)],
+        pool_views=[ssm],
+    )
+    peer_lg_disjoint = MambaLayerGroup(
+        pool_group_idx=0,
+        local_layers=[LocalLayer(local_layer_id=0, global_layer_id=20)],
+        pool_views=[ssm],
+    )
+    pools = {0: [(128, 4, 0x1000), (128, 4, 0x2000)]}
+    reg = _registrar(_page_table([self_lg], pool_specs=pools))
+
+    shared_peer = _rank_info(
+        name="peer", rank=1, page_table=_page_table([peer_lg_shared], pool_specs=pools)
+    )
+    with pytest.raises(ValueError, match="has no peer view with the same roles"):
+        reg.get_pool_mapping(shared_peer)
+
+    disjoint_peer = _rank_info(
+        name="peer", rank=2, page_table=_page_table([peer_lg_disjoint], pool_specs=pools)
+    )
+    assert reg.get_pool_mapping(disjoint_peer) == {}

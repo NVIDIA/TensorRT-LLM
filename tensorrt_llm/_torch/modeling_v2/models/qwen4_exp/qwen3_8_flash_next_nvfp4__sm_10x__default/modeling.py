@@ -84,9 +84,8 @@ the step up to the nearest bucket and replays it without calling the body. The s
 therefore calls `begin_step` before the body on every step: the asserts, the cache-manager
 bind, the target choice and the prefill target's host bookkeeping all live there. The
 prefill forward is row-wise over the `T` rows it is handed, with four breaks
-(`catalog/graph/eager_on_graph`) that read the step: the vision splice, the PLE block, and
-each layer's attention core and Gated-DeltaNet recurrence. Each writes rows `[:n]` of a fixed
-output and zeroes rows `[n:]`.
+(`catalog/graph/eager_on_graph`) that zero the padded input and run the PLE block, each
+layer's attention core and Gated-DeltaNet recurrence over the live tokens.
 
 **Host offload.** By default the PLE n-gram table lives in host memory the device addresses
 (`weights._host_resident_empty`), one copy per rank; `TRTLLM_MODELING_V2_PLE_HOST_OFFLOAD=0`
@@ -150,6 +149,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch import cute_dsl_utils
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
@@ -360,6 +360,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp4_block_scale_mo
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp4_moe_renorm_cute_dsl import (
     fp4_moe_renorm_cute_dsl,
+    prepare_cute_dsl_moe_runners,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp8_block_scale_moe_runner import (
     fp8_block_scale_moe_runner,
@@ -421,6 +422,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_decode_rows_ga
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_post import (
     gdn_prefill_conv_post,
 )
+from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalEncoderSpec
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.fla.flashinfer_cached_replay import (
@@ -439,6 +441,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import ple_host_table as _ple_host
+from .._vision import QwenMultimodalModel, QwenTokenEmbedding
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
@@ -1043,16 +1046,16 @@ class _DraftBound(NamedTuple):
 class Qwen4ExpDefaultModelingV2(DecoderModel):
     def __init__(self, model_config: ModelConfig, composite_config: PretrainedConfig):
         """`composite_config` is passed in because the text sub-config adopted as
-        `model_config.pretrained_config` carries neither the vision half nor the media
-        token ids."""
+        `model_config.pretrained_config` carries no media token ids. The vision tower is
+        the vision-language model's, not the core's."""
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
         # One rank holds the whole model (tp1), which takes forms of its own (module docstring).
         self.one_rank = mapping.world_size == 1
-        assert archs.served(torch.cuda.get_device_capability()), (
-            f"target serves {archs.served_names()}, running on "
-            f"sm_{''.join(map(str, torch.cuda.get_device_capability()))}"
+        capability = torch.cuda.get_device_capability()
+        assert archs.served(capability), (
+            f"target serves {archs.served_names()}, running on sm_{''.join(map(str, capability))}"
         )
         assert getattr(cfg, "model_type", None) == "qwen4_exp_text", (
             f"the core must be built on the normalized text config; got model_type "
@@ -1199,10 +1202,13 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             f"CuteDSL expert pipeline is certified at max_draft_len up to {_CUTEDSL_MAX_DRAFT_LEN}"
         )
         # Without the CuTe DSL MoE every launch runs on trtllm-gen.
-        cute_dsl_moe = archs.fast_path("cute_dsl_moe", torch.cuda.get_device_capability())
+        cute_dsl_moe = archs.fast_path("cute_dsl_moe", capability)
+        self.cutedsl_rubin_layout = (
+            self.trunk_moe_backend == "CUTEDSL" and capability == archs.SM_107
+        )
         assert self.trunk_moe_backend != "CUTEDSL" or cute_dsl_moe, (
             "moe_config.backend=CUTEDSL: the CuTe DSL MoE does not run on "
-            f"sm_{''.join(map(str, torch.cuda.get_device_capability()))}; "
+            f"sm_{''.join(map(str, capability))}; "
             "use moe_config.backend=TRTLLM"
         )
         # At one rank the CuteDSL-layout copy of the experts for prefill-sized launches
@@ -1210,7 +1216,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         prefill_copy = _moe_prefill_copy(
             self.one_rank, self.trunk_moe_backend, model_config.max_num_tokens
         )
-        self.moe_prefill_copy = cute_dsl_moe and prefill_copy
+        # Keep the second expert copy on SM103 only. On Rubin, the explicit
+        # CUTEDSL backend uses a single copy in the Rubin layout.
+        self.moe_prefill_copy = capability == archs.SM_103 and prefill_copy
         # Cached native NVFP4 operands or the one-rank FP8 conversion, built once because
         # the shell's post-load walk reaches `post_load_weights` again.
         self._mtp_moe_nvfp4 = None
@@ -1239,10 +1247,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # device-address view that owns none of those pages.
         self._ple_table_host = None
 
-        # ---- the vision half (the weight table declares the tower) ---------
-        vcfg = getattr(composite_config, "vision_config", None)
-        assert vcfg is not None, "the composite config carries no vision_config"
-        self.vision_config = vcfg
+        # ---- the media placeholder ids --------------------------------------
         self.image_token_id = int(composite_config.image_token_id)
         self.video_token_id = int(composite_config.video_token_id)
 
@@ -1293,9 +1298,11 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
 
         # Every weight but the n-gram table; meta-init intercepts torch.empty.
         self.w = _weights.MODEL_WEIGHTS.declare(d)
+        self.embed_tokens = QwenTokenEmbedding(self.w)
 
         # Derived once after load (`post_load_weights`).
         self._moe_scalars: list | None = None
+        self._cute_dsl_moe_runners = None
         self._gdn_gating: dict | None = None
         self._cos_sin: torch.Tensor | None = None
         self._hc_first: dict | None = None
@@ -1436,6 +1443,10 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self._build_dense_copies(device)
         # The CPU-only load checks build the targets over host weights; they launch nothing.
         if device.type == "cuda":
+            if self.moe_prefill_copy or self.cutedsl_rubin_layout:
+                self._cute_dsl_moe_runners = prepare_cute_dsl_moe_runners(
+                    self.num_experts, self.topk, rubin=self.cutedsl_rubin_layout
+                )
             # Every first-half variant `_hc_mixer` launches up to `_HC_TC_FIRST_MAX_ROWS` rows,
             # compiled here so that no serving step (or graph capture) meets a compile.
             hc_tc_first_precompile(self.stream, self.hc_lowrank, self.hc_count, device)
@@ -1919,18 +1930,15 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         attn_metadata: AttentionMetadata,
         input_ids: torch.IntTensor | None,
         position_ids: torch.IntTensor | None,
-        inputs_embeds: torch.FloatTensor | None = None,
         lora_params: dict | None = None,
         spec_metadata=None,
-        vision: tuple | None = None,
     ) -> None:
         """Check what holds for every step, bind the cache manager, choose the target and
         let the prefill target prepare the step.
 
         The shell calls it before `forward`, on every step: a breakable prefill CUDA graph
         captures `forward` and replays it without calling it, so whatever a step reads from
-        the host is read here. `vision` is `(rows, mm_token_indices)` when the step carries
-        media."""
+        the host is read here."""
         assert self._prefill is not None and self._decode is not None, (
             "load_weights must run before forward"
         )
@@ -1939,10 +1947,6 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         assert lora_params is None, "LoRA is not implemented by this target"
         # The PLE layer hashes token ids, so they are required on every step.
         assert input_ids is not None, "this target's PLE layer hashes token ids"
-        assert inputs_embeds is None, (
-            "this target computes its token embedding itself; an engine-supplied "
-            "inputs_embeds is not implemented"
-        )
         # `spec_metadata` is present exactly when drafting. One-model MTP-Eagle captures no
         # trunk layer, so the trunk owes no capture hook.
         assert (spec_metadata is not None) == self.mtp_enabled, (
@@ -1954,9 +1958,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self._bind_cache_manager(attn_metadata, position_ids)
         target = self._select_target(attn_metadata)
         if target is self._prefill:
-            target.prepare(attn_metadata, input_ids, position_ids, vision, spec_metadata)
-        else:
-            assert vision is None, "a generation-only step carries vision rows"
+            target.prepare(attn_metadata, input_ids, position_ids, spec_metadata)
         self._step_begun = True
 
     def forward(
@@ -1978,7 +1980,11 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         )
         self._step_begun = False
         return self._select_target(attn_metadata).forward(
-            attn_metadata, input_ids=input_ids, position_ids=position_ids, **kwargs
+            attn_metadata,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
         )
 
     def split_spec_output(self, output) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3005,6 +3011,7 @@ def _routed_experts(core, x, L: _LayerWeights, fp4=None, router_mm=cublas_mm) ->
             core.num_experts,
             core.topk,
             memset_stream=core._moe_memset_stream,
+            runners=core._cute_dsl_moe_runners,
         )
     sf_cols = x.shape[1] // _SF_VEC
     parts = []
@@ -3044,7 +3051,29 @@ def _cute_dsl_routed(core, L, logits, xq, xsf, routed_out) -> torch.Tensor:
     Renormalize routing, the sort into per-expert row tiles, FC1 gathering its rows from the
     unpermuted NVFP4 activation `xq` / `xsf` (linear scales) with SwiGLU and the requantize to
     the layer's one FC2 input scale fused, FC2, and the routing-weighted unpermute in a fixed
-    slot order, which writes every row of `routed_out` `[T, hidden]` and returns it."""
+    slot order on SM103. On SM107 the Rubin runner fuses the weighted sum into
+    FC2. Both write `routed_out` `[T, hidden]`."""
+    if core.cutedsl_rubin_layout:
+        memset_stream = (
+            None if torch.cuda.is_current_stream_capturing() else core._moe_memset_stream
+        )
+        return fp4_moe_renorm_cute_dsl(
+            logits,
+            xq,
+            xsf,
+            L.fc1_w,
+            L.fc1_s,
+            L.alpha1,
+            L.fc2_w,
+            L.fc2_s,
+            L.alpha2,
+            L.global_sf,
+            core.num_experts,
+            core.topk,
+            memset_stream=memset_stream,
+            runners=core._cute_dsl_moe_runners,
+            out=routed_out,
+        )
     # fp32 weights: the dtype the unpermute scales by.
     topk_ids, topk_w = renorm_moe_routing_op(logits, topk=core.topk, output_dtype=torch.float32)
     # The sort pads each expert's (token, expert) pairs to whole tiles and emits the tile
@@ -3805,8 +3834,7 @@ class _PrefillStep(NamedTuple):
     breaks. `num_tokens` is the batch's row count `n` and `physical_tokens` the `T` the
     forward runs over (`n`, or the prefill CUDA graph bucket it was padded to), and
     `dp_pad_rows` the rows the MoE blocks pad them with under attention DP (zero otherwise,
-    and on every step a prefill CUDA graph runs). A new one replaces it every step, so no
-    break reads a previous step's."""
+    and on every step a prefill CUDA graph runs). Each step with context tokens replaces it."""
 
     num_tokens: int
     physical_tokens: int
@@ -3816,7 +3844,6 @@ class _PrefillStep(NamedTuple):
     gdn: tuple
     ple: tuple
     qsa: tuple
-    vision: tuple | None
     # A verify step: the generation rows' side-cache writes are staged for the rollback.
     stage: bool = False
     # Over an NVFP4 pool, `_nvfp4_context_plan`'s row-tile plan or None.
@@ -4291,14 +4318,8 @@ class PrefillTarget:
         hc_out[num_tokens:].zero_()
         normed_out[num_tokens:].zero_()
 
-    def _splice(self, h) -> None:
-        """Break: write the step's vision rows over their placeholder rows of the token
-        embedding `h` `[T, hidden]` in place, and zero rows `[n:]`."""
-        step = self._step
-        if step.vision is not None:
-            rows, mm_token_indices = step.vision
-            h.index_copy_(0, mm_token_indices, rows)
-        h[step.num_tokens :].zero_()
+    def _zero_padding(self, hc: torch.Tensor) -> None:
+        hc[self._step.num_tokens :].zero_()
 
     # -------------------------------------------------------------- forward ---
 
@@ -4307,7 +4328,6 @@ class PrefillTarget:
         attn_metadata: AttentionMetadata,
         input_ids: torch.IntTensor,
         position_ids: torch.IntTensor,
-        vision: tuple | None,
         spec_metadata=None,
     ) -> None:
         """Everything this step reads from the host, kept for the forward's breaks as one
@@ -4463,7 +4483,6 @@ class PrefillTarget:
             gdn=gdn_state,
             ple=ple_state,
             qsa=qsa,
-            vision=vision,
             stage=is_verify,
             fp8_pages=fp8_pages,
             nvfp4_context=nvfp4_context,
@@ -4473,8 +4492,9 @@ class PrefillTarget:
     def forward(
         self,
         attn_metadata: AttentionMetadata,
-        input_ids: torch.IntTensor,
+        input_ids: torch.IntTensor | None,
         position_ids: torch.IntTensor,
+        inputs_embeds: torch.FloatTensor | None = None,
         **kwargs,
     ):
         """The step `prepare` built, over the `T` activation rows the engine handed in: the
@@ -4483,13 +4503,14 @@ class PrefillTarget:
         **This is the body a breakable prefill CUDA graph captures**, once per bucket, and
         replays for every step it pads to that bucket without running this Python. So nothing
         here reads the step: every op is row-wise and sized by `T` alone, and what depends on
-        the step's batch runs in one of the four breaks (`_splice`, `_ple_block`,
-        `_attention_core`, `_gdn_core`), each writing rows `[:n]` of a fixed output allocated
-        here and zeroing rows `[n:]`. The tensor-parallel sums run on all `T` rows, which
+        the step's batch runs in one of the four breaks (`_zero_padding`, `_ple_block`,
+        `_attention_core`, `_gdn_core`). They keep the live activations in `[:n]` and zero
+        the padding in `[n:]`. The tensor-parallel sums run on all `T` rows, which
         every rank holds alike; under attention DP the MoE round trip pads them by the step's
         `dp_pad_rows`, zero whenever a graph captures this body."""
         core = self.core
-        num_tokens = input_ids.shape[0]
+        h = core.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        num_tokens = h.shape[0]
         assert num_tokens == self._step.physical_tokens, (
             f"the forward got {num_tokens} activation rows and prepare saw "
             f"{self._step.physical_tokens}"
@@ -4497,9 +4518,6 @@ class PrefillTarget:
         pos3 = _copy_positions(position_ids)
         pos = pos3[0]
 
-        # The token embedding (replicated) with this step's vision rows spliced in.
-        h = nn.functional.embedding(input_ids, core.w["embed"])
-        eager_on_graph(h, inner=self._splice)
         dt = h.dtype
         dev = h.device
 
@@ -4516,6 +4534,7 @@ class PrefillTarget:
         # The embedding repeated across the hc_count residual streams.
         hc_count = core.hc_count
         hc = torch.cat([h] * hc_count, -1)
+        eager_on_graph(hc, inner=self._zero_padding)
         layers, S = self._layers, self._stack
         pad_rows = self._step.dp_pad_rows
         # A host decision on `T` alone (each captured bucket takes one branch): at one rank, from
@@ -5990,6 +6009,7 @@ class DecodeTarget:
         attn_metadata: AttentionMetadata,
         input_ids: torch.IntTensor | None = None,
         position_ids: torch.IntTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
         **kwargs,
     ):
         core = self.core
@@ -6003,7 +6023,7 @@ class DecodeTarget:
         # captured verify step).
         coords = torch.transpose(torch.reshape(position_ids, [_QSA_POSITION_AXES, -1]), 0, 1)
 
-        h = nn.functional.embedding(input_ids, core.w["embed"])
+        h = core.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         num_tokens = h.shape[0]
         dt = h.dtype
         dev = h.device
@@ -6974,7 +6994,8 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             )
         # The CuteDSL expert pipeline runs every expert at once (one rank only), where it is built.
         requested = str(model_config.moe_backend_requested).upper()
-        cute_dsl = one_rank and archs.fast_path("cute_dsl_moe", torch.cuda.get_device_capability())
+        capability = torch.cuda.get_device_capability()
+        cute_dsl = one_rank and archs.fast_path("cute_dsl_moe", capability)
         moe_backends = [
             name for name, runs in _TRUNK_MOE_BACKENDS.items() if cute_dsl or runs != "CUTEDSL"
         ]
@@ -6983,6 +7004,12 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 f"moe_config.backend={model_config.moe_backend_requested!r}; at {layout} the "
                 f"target runs the trunk's routed experts on {', '.join(moe_backends)}"
             )
+        if (
+            requested == "CUTEDSL"
+            and capability == archs.SM_107
+            and not cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE
+        ):
+            raise NoTarget("moe_config.backend=CUTEDSL on SM107 requires CuTe DSL Rubin helpers")
         state_dtype = effective_mamba_ssm_cache_dtype(
             model_config, llm_args.kv_cache_config.mamba_ssm_cache_dtype
         )
@@ -7015,18 +7042,6 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 f"{MOE_COMM_METHOD_ENV}={comm_method} at {layout}: the target runs the "
                 "attention-DP MoE round trip as ALLGATHER (the default)"
             )
-        if getattr(llm_args.multimodal_config, "vision_gpu_normalize", False):
-            raise NoTarget(
-                "multimodal_config.vision_gpu_normalize: the input processor then ships uint8 "
-                "pixels, and the vision tower runs at the bf16 activation dtype"
-            )
-        mm_config = llm_args.multimodal_config
-        if mm_config is not None and mm_config.encoder_attention_backend:
-            raise NoTarget(
-                "multimodal_config.encoder_attention_backend="
-                f"{mm_config.encoder_attention_backend}; the target's vision tower runs its own "
-                "attention and does not apply it"
-            )
         if spec is None:
             return
         if not is_gdn_replay_enabled():
@@ -7044,10 +7059,7 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config
         assert cfg is not None
-        # Adopt the engine-normalized text tower (`Qwen4ExpTextConfig`) as the model's config:
-        # everything that sizes the pools reads `model_engine.model.model_config.
-        # pretrained_config`. The swap is in place because the engine keeps its own reference
-        # to this `ModelConfig`.
+        # Adopt the text config on the decoder's copy. The composite publishes it for pool sizing.
         text = getattr(cfg, "text_config", None)
         assert text is not None, (
             "this target is the language tower of the composite Qwen4-Exp export; "
@@ -7106,29 +7118,15 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         # init).
         self._mm_token_ids_value = (self.model.image_token_id, self.model.video_token_id)
         self._mm_token_ids_cache: torch.Tensor | None = None
-        # Replicated on every rank; built once the weights are real (`post_load_weights`).
-        self.vision_tower: _vision.VisionTower | None = None
 
     @property
     def multimodal_token_ids(self) -> torch.Tensor:
-        """Placeholder ids whose rows vision embeddings replace. This checkpoint's
+        """Placeholder IDs for vision embeddings. This checkpoint's
         placeholders are in vocabulary, so the executor's out-of-vocabulary fallback would
         select nothing."""
         if self._mm_token_ids_cache is None:
             self._mm_token_ids_cache = torch.tensor(self._mm_token_ids_value, dtype=torch.int32)
         return self._mm_token_ids_cache
-
-    @property
-    def multimodal_data_device_paths(self) -> list[str]:
-        """Tensors under `multimodal_data` the executor moves to the device. Absent, it moves
-        everything, putting the `(t, h, w)` grids the tower reads on the host there too."""
-        return list(_vision.DEVICE_PATHS)
-
-    def validate_request(self, request) -> None:
-        """Admission check, run by the executor on every new request: a media request the
-        vision tower would assert on fails here as its own error (`vision.validate_request`);
-        a text request returns at once."""
-        _vision.validate_request(self.vision_tower, request)
 
     def forward(
         self,
@@ -7139,24 +7137,28 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         return_context_logits: bool = False,
         spec_metadata=None,
         lora_params: dict | None = None,
+        raw_input_ids: torch.IntTensor | None = None,
         **kwargs,
     ):
-        """One engine step: the core's `begin_step`, then the base forward with every
-        argument it was handed (`resource_manager` stays in `**kwargs`).
+        """Prepare the step and run the trunk. Media steps receive fused inputs and the
+        original token IDs for PLE and MTP. The draft worker receives the resource manager.
 
         With a spec worker the shell owns the logits gather (one-model modes gather the rows
         the sampler verifies, `spec_metadata.gather_ids`) and hands the worker the trunk's
         ungathered stream rows, which the MTP module reads; `position_ids` goes in the
         engine's layout."""
+        if raw_input_ids is None:
+            raw_input_ids = input_ids
         self.model.begin_step(
             attn_metadata,
-            input_ids,
+            raw_input_ids,
             position_ids,
-            inputs_embeds=inputs_embeds,
             lora_params=lora_params,
             spec_metadata=spec_metadata,
-            vision=_vision.multimodal_embeds(self.vision_tower, kwargs),
         )
+        if attn_metadata.num_contexts == 0:
+            # Decode runs PLE in the body. Prefill reads IDs from the step prepared above.
+            input_ids = raw_input_ids
         if self.spec_worker is None:
             assert spec_metadata is None, (
                 "spec_metadata arrived without a spec worker; this engine was built without a "
@@ -7185,7 +7187,6 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 inputs_embeds=inputs_embeds,
                 lora_params=lora_params,
                 spec_metadata=spec_metadata,
-                **kwargs,
             )
         )
         if isinstance(self.logits_processor, _WideningLogitsProcessor):
@@ -7210,10 +7211,10 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         # request, so it takes the batch's own.
         if attn_metadata.padded_num_tokens is not None:
             n = attn_metadata.num_tokens
-            input_ids, hc = input_ids[:n], hc[:n]
+            raw_input_ids, hc = raw_input_ids[:n], hc[:n]
             position_ids = position_ids[..., :n]
         return self.spec_worker(
-            input_ids=input_ids,
+            input_ids=raw_input_ids,
             position_ids=position_ids,
             hidden_states=hc,
             logits=logits,
@@ -7229,8 +7230,6 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
     def post_load_weights(self):
         super().post_load_weights()
         self.model.post_load_weights()
-        self.vision_tower = _vision.VisionTower(self.model.w, self.model.vision_config)
-        self.vision_tower.warm_up()
         if self.one_rank:
             self._build_heads(self.lm_head.weight.data)
 
@@ -7270,3 +7269,12 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 f"{_FP8_GEMV_HEAD_ROWS} on nvfp4_gemv over lm_head {tuple(nv.data.shape)}",
                 flush=True,
             )
+
+
+class Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2(QwenMultimodalModel):
+    llm_class = ModelingV2Qwen38FlashNextNvfp4Sm10xDefault
+    # Replicated on every rank, at the activation dtype.
+    mm_encoder_specs = {
+        "vision": MultimodalEncoderSpec(_vision.VisionTower, "model.visual.", ("image", "video"))
+    }
+    supports_multimodal_breakable_cuda_graph = True

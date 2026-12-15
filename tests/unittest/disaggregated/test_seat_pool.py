@@ -287,6 +287,7 @@ def test_extract_disagg_cfg_gives_the_pooled_router_the_ctx_kv_timeout():
     )
     assert config.gen_router_config.args["kv_transfer_timeout_ms"] == 30000
     router = create_router(config.gen_router_config, ["s"])
+    assert isinstance(router, PooledLoadBalancingRouter)
     assert router._pool.kv_transfer_timeout_s == 30.0
     plain = extract_disagg_cfg(generation_servers={"router": {"type": "load_balancing"}})
     assert "kv_transfer_timeout_ms" not in plain.gen_router_config.args
@@ -522,6 +523,7 @@ async def test_seat_wait_bound_comes_from_the_context_servers():
     )
     ctx_config = RouterConfig(type="round_robin", server_role=ServerRole.CONTEXT)
     ctx, gen = build_disagg_routers(ctx_config, gen_config, ["c0", "c1"], ["s0"])
+    assert isinstance(gen, PooledLoadBalancingRouter)
     assert gen._context_router is ctx
     ctx._server_info.update(
         {"c0": {"kv_transfer_timeout_ms": 600000}, "c1": {"kv_transfer_timeout_ms": 300000}}

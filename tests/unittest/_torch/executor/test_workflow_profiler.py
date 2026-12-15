@@ -1146,7 +1146,9 @@ def test_executor_owner_scope_preserves_body_exception(
     select_regions(monkeypatch, "workflow")
     error = KeyboardInterrupt("owner body")
     fail = Mock(side_effect=error)
-    owner = SimpleNamespace(dist=SimpleNamespace(rank=0), active_requests=[])
+    owner = SimpleNamespace(
+        dist=SimpleNamespace(rank=0), active_requests=[], _ended_sequence_groups=dict
+    )
     if dependency == "sampler":
         owner.sampler = SimpleNamespace(update_requests=fail)
     elif dependency == "perf_manager":
@@ -1203,7 +1205,7 @@ def test_overlap_sampling_uses_forward_replay_label(
     from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
 
     replay = EncoderReplay(request_id=1, cache_identity=7, global_end=9, start=0)
-    batch = _batch(batch_no=1)
+    batch = _batch()
     batch.context_requests_chunking = [_request(context_chunk_size=3, py_ced_replay=replay)]
     owner = _loop_executor(monkeypatch, None, [batch], [])
     del owner._step_scope, owner._build_step_scope_label  # Use the real profiling hooks.

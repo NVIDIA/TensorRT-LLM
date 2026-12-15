@@ -52,7 +52,7 @@ from pydantic import (AliasChoices, BaseModel, ConfigDict, Field,
                       model_serializer, model_validator)
 from typing_extensions import Annotated, Required, TypeAlias, TypedDict
 
-from tensorrt_llm.executor.request import LoRARequest
+from tensorrt_llm.executor.request import LoRARequest, validate_profile_prefix
 from tensorrt_llm.inputs.media_io import MediaModality
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.kv_hints import KvHintsEnvelope
@@ -105,13 +105,8 @@ def ensure_request_chat_template_allowed(request: Any,
 
 def _logit_bias_to_embedding_bias(
         logit_bias: Optional[Dict[str, float]],
-        vocab_size: Optional[int],
-        materialize: bool = True) -> Optional[EmbeddingBias]:
-    """Convert OpenAI logit_bias dict to sparse embedding_bias for sampling.
-
-    With ``materialize=False`` the dict is only validated and None is returned,
-    for a generator that takes ``logit_bias`` as data.
-    """
+        vocab_size: Optional[int]) -> Optional[EmbeddingBias]:
+    """Convert OpenAI logit_bias dict to sparse embedding_bias for sampling."""
     if logit_bias is None:
         return None
     if vocab_size is None:
@@ -123,8 +118,7 @@ def _logit_bias_to_embedding_bias(
     elif vocab_size <= 0:
         raise ValueError("vocab_size must be positive when logit_bias is used")
 
-    embedding_bias_dict: Optional[Dict[int,
-                                       float]] = {} if materialize else None
+    embedding_bias_dict: Dict[int, float] = {}
 
     # Apply biases for specified token IDs
     for token_str, bias in logit_bias.items():
@@ -153,12 +147,9 @@ def _logit_bias_to_embedding_bias(
             raise ValueError(
                 f"logit_bias value for token ID {token_id} must be in "
                 f"[{_LOGIT_BIAS_MIN:g}, {_LOGIT_BIAS_MAX:g}]")
-        if embedding_bias_dict is not None:
-            embedding_bias_dict[
-                token_id] = bias_value  # if several keys resolve to same token_id, last one wins
+        embedding_bias_dict[
+            token_id] = bias_value  # if several keys resolve to same token_id, last one wins
 
-    if embedding_bias_dict is None:
-        return None
     return tuple(
         sorted(embedding_bias_dict.items(),
                key=lambda idx_and_val: idx_and_val[0]))
@@ -919,12 +910,13 @@ class CompletionRequest(OpenAIBaseModel):
 
     # doc: end-completion-extra-params
 
-    def to_sampling_params(self,
-                           vocab_size: Optional[int] = None,
-                           gather_generation_logits: bool = False,
-                           backend: Optional[str] = None,
-                           materialize_logit_bias: bool = True,
-                           external_engine: bool = False) -> SamplingParams:
+    def to_sampling_params(
+            self,
+            vocab_size: Optional[int] = None,
+            gather_generation_logits: bool = False,
+            backend: Optional[str] = None,
+            external_engine: bool = False,
+            sampled_token_logprobs_only: bool = False) -> SamplingParams:
         sampling_logprobs = None
         if self.logprobs:
             if backend == "pytorch" or gather_generation_logits:
@@ -933,6 +925,13 @@ class CompletionRequest(OpenAIBaseModel):
                 raise ValueError(
                     "`logprobs` must be 1 or `gather_generation_logits` must be `True` to use `logprobs` > 1"
                 )
+        # Speculative decoding scores only the sampled token: `logprobs=1` then returns that logprob as a flat
+        # float per token, without a top-1 alternative.
+        simple_logprobs = (sampled_token_logprobs_only
+                           and sampling_logprobs == 1
+                           and not self.use_beam_search)
+        if simple_logprobs:
+            sampling_logprobs = 0
 
         # As in the OpenAI API, an echoed prompt reports its logprobs too, on
         # PyTorch, where context logits are available on demand.
@@ -968,6 +967,7 @@ class CompletionRequest(OpenAIBaseModel):
             logprobs=sampling_logprobs,
             prompt_logprobs=(sampling_logprobs
                              if echo_prompt_logprobs else None),
+            logprobs_simple_format=simple_logprobs,
             max_tokens=self.max_tokens,
             n=self.n,
             presence_penalty=self.presence_penalty,
@@ -1002,7 +1002,7 @@ class CompletionRequest(OpenAIBaseModel):
 
             # logits_bias
             embedding_bias=_logit_bias_to_embedding_bias(
-                self.logit_bias, vocab_size, materialize_logit_bias),
+                self.logit_bias, vocab_size),
 
             # completion-extra-params
             add_special_tokens=self.add_special_tokens,
@@ -1509,7 +1509,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "Per-request override for the server's `--media_io_kwargs`. "
             "Shape: `{modality: {kwarg: value}}` with modality in "
             "{\"image\", \"video\", \"audio\"}; unknown modality keys are "
-            "rejected. The keys `format` and `device` are unsupported. "
+            "rejected. The keys `format` and `device` are unsupported, and "
+            "`video.enable_fast_seek` can only be set by the server. "
             "Per modality, request kwargs are shallow-merged "
             "onto the server defaults (request wins per key). For "
             "`video`, overriding only one of `fps`/`num_frames` drops "
@@ -1560,7 +1561,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             gather_generation_logits: bool = False,
             reasoning_parser: Optional[str] = None,
             backend: Optional[str] = None,
-            materialize_logit_bias: bool = True) -> SamplingParams:
+            sampled_token_logprobs_only: bool = False) -> SamplingParams:
         validate_tools_for(reasoning_parser, self.tools)
         sampling_logprobs = None
         if self.logprobs:
@@ -1571,10 +1572,18 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 raise ValueError(
                     "`gather_generation_logits` must be `True` to use `top_logprobs`"
                 )
+        # Speculative decoding scores only the sampled token, which is all a request without `top_logprobs` shows.
+        simple_logprobs = (sampled_token_logprobs_only
+                           and sampling_logprobs is not None
+                           and not self.top_logprobs
+                           and not self.use_beam_search)
+        if simple_logprobs:
+            sampling_logprobs = 0
 
         sampling_params = SamplingParams(
             frequency_penalty=self.frequency_penalty,
             logprobs=sampling_logprobs,
+            logprobs_simple_format=simple_logprobs,
             max_tokens=self.max_completion_tokens,
             n=self.n,
             presence_penalty=self.presence_penalty,
@@ -1610,7 +1619,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
             # logits_bias
             embedding_bias=_logit_bias_to_embedding_bias(
-                self.logit_bias, vocab_size, materialize_logit_bias),
+                self.logit_bias, vocab_size),
 
             # chat-completion-extra-params
             add_special_tokens=self.add_special_tokens,
@@ -2924,18 +2933,24 @@ class VideoJobList(OpenAIBaseModel):
 UCompletionRequest = Union[CompletionRequest, ChatCompletionRequest]
 UCompletionResponse = Union[CompletionResponse, ChatCompletionResponse]
 
-ProfileActivity = Literal["CPU", "GPU", "CUDA_PROFILER"]
+ProfileActivity = Literal["CPU", "GPU", "CUDA", "MEM", "CUDA_PROFILER"]
 
 
 class StartProfileRequest(OpenAIBaseModel):
     """Request body for the POST /start_profile endpoint."""
     output_dir: Optional[str] = Field(
         default=None,
+        min_length=1,
+        max_length=4096,
         description="Directory where chrome traces are written. Defaults "
         "to the TLLM_TORCH_PROFILER_DIR environment variable, "
-        "then a temporary directory.")
+        "then one temporary directory for all ranks. Without runtime-control "
+        "request signing, an explicit path requires TLLM_TORCH_PROFILER_DIR, "
+        "must be written under it or its real path, and must resolve within it. "
+        "Relative paths are resolved from that directory.")
     num_steps: Optional[PositiveInt] = Field(
         default=None,
+        strict=True,
         description="Number of iterations to profile. Must be >= 1 if "
         "provided; if omitted, profiling runs until /stop_profile is "
         "called. ``num_steps == 0`` is rejected because the profile "
@@ -2944,10 +2959,40 @@ class StartProfileRequest(OpenAIBaseModel):
         "as stale, and the window would run forever.")
     start_step: NonNegativeInt = Field(
         default=0,
+        strict=True,
         description="Skip this many iterations before profiling begins. "
         "Must be >= 0.")
     activities: List[ProfileActivity] = Field(
         default_factory=lambda: ["CPU", "GPU"],
-        description="Which activities to trace. Supported values: "
-        "'CPU', 'GPU', 'CUDA_PROFILER'. Unknown values are rejected at "
-        "schema validation time.")
+        min_length=1,
+        description="Activities to trace. MEM enables memory profiling and "
+        "defaults to CPU and GPU when no torch activity is selected. "
+        "CUDA_PROFILER by itself captures only CUDA profiler markers.")
+    with_stack: bool = Field(default=False,
+                             strict=True,
+                             description="Record source stack traces.")
+    record_shapes: bool = Field(default=True,
+                                strict=True,
+                                description="Record operator input shapes.")
+    profile_memory: bool = Field(default=False,
+                                 strict=True,
+                                 description="Track tensor memory allocations.")
+    profile_prefix: Optional[str] = Field(
+        default=None,
+        description="Prefix for each trace filename. Must be non-empty and "
+        "contain no path separators, '..', or NUL bytes. The trace "
+        "basename must fit within 240 UTF-8 bytes.")
+
+    @field_validator("profile_prefix")
+    @classmethod
+    def _validate_profile_prefix(cls, value: str | None) -> str | None:
+        return validate_profile_prefix(value)
+
+    @field_validator("activities", mode="before")
+    @classmethod
+    def _normalize_profile_activities(cls, value: object) -> object:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("activities must be a non-empty list or tuple.")
+        return [
+            name.upper() if isinstance(name, str) else name for name in value
+        ]

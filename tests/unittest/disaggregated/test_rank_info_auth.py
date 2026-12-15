@@ -104,6 +104,7 @@ def test_rank_info_server_accepts_once_with_valid_tag():
     server._handle_rank_info_request(b"client", request)
     server._messenger.send.assert_called_once_with([b"client", b"rank-info"])
 
+    assert isinstance(server._messenger, Mock)
     server._messenger.reset_mock()
     server._handle_rank_info_request(b"client", request)
     server._messenger.send.assert_called_once_with([b"client", MessageType.AUTHENTICATION_ERROR])
@@ -142,7 +143,10 @@ def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     messenger.receive.return_value = [msgpack.packb({"protocol_version": 3})]
 
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
-        with pytest.raises(PeerIncompatibleError, match="local=4, peer=3"):
+        with pytest.raises(
+            PeerIncompatibleError,
+            match=f"local={NATIVE_TRANSFER_PROTOCOL_VERSION}, peer=3",
+        ):
             receiver._get_sender_info(Mock())
 
     assert _ENDPOINT in receiver._incompatible_peers
@@ -221,6 +225,7 @@ def test_full_cache_preserves_live_challenges():
     with patch(f"{_TRANSFER_MODULE}._RANK_INFO_CHALLENGE_CACHE_SIZE", 1):
         server._handle_rank_info_request(b"client", [MessageType.REQUEST_INSTANCE_INFO])
         pending = server._rank_info_auth_challenges[b"client"]
+        assert isinstance(server._messenger, Mock)
         server._messenger.reset_mock()
         server._handle_rank_info_request(b"other", [MessageType.REQUEST_INSTANCE_INFO])
         server._messenger.send.assert_called_once_with([b"other", MessageType.AUTHENTICATION_ERROR])
