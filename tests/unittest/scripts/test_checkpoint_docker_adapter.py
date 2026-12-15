@@ -334,9 +334,9 @@ class ExternalHost:
                 req["containerd_socket"] == deployment.CONTAINERD_SOCKET and req["image"] == IMAGE
             )
             assert req["timeout_seconds"] > 0 and req["interpose"] is True
-            assert req["deadline_monotonic"] == deadline
             cid = req["container"]
             op = req["operation"]
+            assert req["deadline_monotonic"] == deadline - (0 if op == "inspect" else 2)
             self.objects[HELPER]["state"] = {
                 "Status": "exited",
                 "Running": False,
@@ -393,7 +393,13 @@ class ExternalHost:
         raise AssertionError(cmd)
 
     def call(
-        self, action: str, attempt: str | None = None, *, template: str = TEMPLATE, **fields: object
+        self,
+        action: str,
+        attempt: str | None = None,
+        *,
+        template: str = TEMPLATE,
+        budget: float = 200,
+        **fields: object,
     ) -> dict:
         attempt = attempt or (
             template if action in ("bind_source", "retire_preflight", "capture") else ATTEMPT
@@ -405,7 +411,7 @@ class ExternalHost:
                 "action": action,
                 "attempt": attempt,
                 "template": template,
-                "deadline_monotonic": time.monotonic() + 200,
+                "deadline_monotonic": time.monotonic() + budget,
                 "input": fields,
             },
         )["result"]
@@ -462,7 +468,9 @@ def use_docker_cli(
             if attached is not None:
                 assert argv[-1] == HELPER
                 return attached(argv, request)
-            deadline = request["deadline_monotonic"]
+            deadline = request["deadline_monotonic"] + (
+                0 if request["operation"] == "inspect" else 2
+            )
         return subprocess.CompletedProcess(cmd, 0, host.run(argv, deadline, input))
 
     patch.setattr(adapter, "_run", RUN_DOCKER)
@@ -498,7 +506,9 @@ def lookup_eio(patch: pytest.MonkeyPatch, entry: Path, *, after: int = 0) -> Ite
 
 
 @contextmanager
-def expire_on_sync(monkeypatch: pytest.MonkeyPatch, entry: Path) -> Iterator[None]:
+def expire_on_sync(
+    monkeypatch: pytest.MonkeyPatch, entry: Path, *, elapsed: float = 300
+) -> Iterator[None]:
     now = time.monotonic()
     sync = coordinator._sync_dir
 
@@ -506,7 +516,7 @@ def expire_on_sync(monkeypatch: pytest.MonkeyPatch, entry: Path) -> Iterator[Non
         nonlocal now
         sync(path)
         if path == entry.parent and entry.exists():
-            now += 300
+            now += elapsed
 
     with monkeypatch.context() as patch:
         patch.setattr(coordinator, "time", SimpleNamespace(monotonic=lambda: now))
@@ -1106,7 +1116,7 @@ def test_lost_attached_reply_is_not_unsent(
     captured = host.capture()
 
     def lose_reply(argv: list[str], req: dict) -> subprocess.CompletedProcess:
-        host.run(argv, req["deadline_monotonic"], json.dumps(req).encode())
+        host.run(argv, req["deadline_monotonic"] + 2, json.dumps(req).encode())
         raise OSError(errno.EIO, "lost attached reply")
 
     with monkeypatch.context() as patch:
@@ -1120,7 +1130,9 @@ def test_lost_attached_reply_is_not_unsent(
     assert (state / "broker-pending.json").is_file()
 
 
-@pytest.mark.parametrize("stage", ["helper-create", "helper-start", "target-create"])
+@pytest.mark.parametrize(
+    "stage", ["helper-create", "helper-start", "reply-window", "target-create"]
+)
 def test_known_unsent_after_link_fsync(
     host: ExternalHost, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
@@ -1132,20 +1144,22 @@ def test_known_unsent_after_link_fsync(
     marker = {
         "helper-create": "helper-pending",
         "helper-start": "helper-" + token,
+        "reply-window": "helper-" + token,
         "target-create": "create-intent",
     }[stage]
     host.calls.clear()
     with monkeypatch.context() as patch:
         patch.setattr(adapter, "secrets", SimpleNamespace(token_hex=lambda n: token))
         use_docker_cli(host, patch)
-        with expire_on_sync(patch, journal / marker), pytest.raises(TimeoutError):
+        elapsed = 199 if stage == "reply-window" else 300
+        with expire_on_sync(patch, journal / marker, elapsed=elapsed), pytest.raises(TimeoutError):
             if captured is None:
                 host.call("bind_source", source=SOURCE)
             else:
                 host.restore(captured)
     assert (journal / marker).is_file()
     assert not any(cmd[:2] == ["start", "--attach"] for cmd in host.calls)
-    if stage == "helper-start":
+    if stage in ("helper-start", "reply-window"):
         assert json.loads((journal / marker).read_bytes()) == {"helper": HELPER}
         assert (state / "broker-pending.json").is_file()
         assert host.objects[HELPER]["state"]["Status"] == "created"
@@ -1178,6 +1192,7 @@ def test_known_unsent_after_link_fsync(
         ("restore", "committed", "cleanup"),
         ("restore", "not_started", "missing-outcome"),
         ("restore", "committed", "late"),
+        ("restore", "committed", "reply-window"),
         ("restore", "not_started", "lost"),
         ("restore", "not_started", "cli-exit"),
         ("restore", "committed", "container-exit"),
@@ -1217,11 +1232,12 @@ def test_attached_fail_only_releases_proven_broker_outcome(
             )
             if fault == "lost":
                 raise subprocess.TimeoutExpired(argv, 1)
-            if fault == "late":
+            if fault in ("late", "reply-window"):
+                delay = 3 if fault == "late" else 1
                 patch.setattr(
                     coordinator,
                     "time",
-                    SimpleNamespace(monotonic=lambda: request["deadline_monotonic"] + 1),
+                    SimpleNamespace(monotonic=lambda: request["deadline_monotonic"] + delay),
                 )
             if fault == "generation":
                 host.objects[HELPER]["labels"][adapter._HELPER_TOKEN] = "9" * 32
@@ -1261,7 +1277,7 @@ def test_attached_fail_only_releases_proven_broker_outcome(
         for name in ("artifact.json", "restored.json", "published.json", "discarded.json")
     )
     assert host.objects[cid]["state"]["Running"]
-    if fault or outcome == "unknown":
+    if fault not in ("", "reply-window") or outcome == "unknown":
         assert pending.is_file()
         with pytest.raises(ValueError):
             host.call("discard", owner)
@@ -1271,6 +1287,74 @@ def test_attached_fail_only_releases_proven_broker_outcome(
         assert not pending.exists() and HELPER not in host.objects
         assert host.call("discard", owner) == {"contained": True}
         assert not host.objects[cid]["state"]["Running"]
+
+
+@pytest.mark.parametrize(
+    ("report", "stop", "fault"),
+    [
+        ("pass", "before-retire", ""),
+        ("not_started", "inspect", ""),
+        ("committed", "before-retire", ""),
+        ("pass", "remove", ""),
+        ("pass", "inspect", "oom"),
+        ("committed", "inspect", "exit"),
+        ("not_started", "inspect", "wrong-token"),
+    ],
+)
+def test_reconcile_helper_result_after_cleanup_timeout(
+    host: ExternalHost, monkeypatch: pytest.MonkeyPatch, report: str, stop: str, fault: str
+) -> None:
+    """Recover an on-time report only for the same operation and a verified helper exit."""
+    captured = host.capture()
+    state = host.cfg.root / "warp-state"
+    pending = state / "broker-pending.json"
+    journal = state / ATTEMPT
+
+    with monkeypatch.context() as patch:
+        run = host.run
+
+        def interrupt(argv: list[str], deadline: float, data: bytes = b"") -> bytes:
+            """Stop cleanup before or after the broker fence is removed."""
+            cmd = argv[2:]
+            if (
+                stop == "inspect" and cmd[:2] == ["container", "inspect"] and cmd[-1] == HELPER
+            ) or (stop == "remove" and cmd == ["rm", HELPER]):
+                raise TimeoutError("cleanup expired")
+            return run(argv, deadline, data)
+
+        def finish(argv: list[str], request: dict) -> subprocess.CompletedProcess:
+            """Deliver a valid report through the real Docker response parser."""
+            reply = run(argv, request["deadline_monotonic"] + 2, json.dumps(request).encode())
+            if stop == "before-retire":
+                # Expire the next budget check after the attached CLI has returned its report.
+                patch.setattr(adapter, "_remaining", Mock(side_effect=[1, TimeoutError()]))
+            if report == "pass":
+                return subprocess.CompletedProcess(argv, 0, reply)
+            host.objects[HELPER]["state"]["ExitCode"] = 1
+            failure = {**json.loads(reply), "status": "FAIL", "broker_outcome": report}
+            return subprocess.CompletedProcess(argv, 1, json.dumps(failure).encode())
+
+        patch.setattr(host, "run", interrupt)
+        use_docker_cli(host, patch, finish)
+        with pytest.raises(TimeoutError):
+            host.restore(captured)
+    assert pending.exists() == (stop != "remove")
+    assert not (journal / "restored.json").exists()
+    if fault == "oom":
+        host.objects[HELPER]["state"]["OOMKilled"] = True
+    elif fault == "exit":
+        host.objects[HELPER]["state"]["ExitCode"] = 137
+    elif fault == "wrong-token":
+        path = next(journal.glob("helper-exit-*"))
+        path.write_text(json.dumps({**json.loads(path.read_bytes()), "token": "0" * 32}))
+    if fault:
+        with pytest.raises(ValueError, match="PageBroker transaction unconfirmed"):
+            host.call("discard")
+        assert pending.is_file() and host.objects[TARGET]["state"]["Running"]
+    else:
+        assert host.call("discard") == {"contained": True}
+        assert not pending.exists() and not host.objects[TARGET]["state"]["Running"]
+    assert HELPER not in host.objects and not (journal / "published.json").exists()
 
 
 @pytest.mark.parametrize("legacy_fence", [False, True])
@@ -1474,17 +1558,51 @@ def test_lost_target_start_reply_fences_unknown_generation(
     assert host.call("discard") == {"contained": True}
 
 
-def test_created_helper_retired_when_start_budget_is_exhausted(
+def test_helper_preserves_fractional_execution_budget(
     host: ExternalHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Keep the integer timeout from shortening the host driver's absolute deadline."""
+    host.call("bind_source", source=SOURCE)
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    def check_budget(argv: list[str], request: dict) -> subprocess.CompletedProcess:
+        """Check the exact wire values consumed by the Go deadline binder."""
+        assert request["deadline_monotonic"] == now + 1.75
+        assert request["timeout_seconds"] == 2
+        reply = host.run(argv, now + 3.75, json.dumps(request).encode())
+        return subprocess.CompletedProcess(argv, 0, reply)
+
+    use_docker_cli(host, monkeypatch, check_budget)
+    host.call(
+        "capture", budget=3.75, source=SOURCE, identity=IDENTITY, status_headers=status_headers()
+    )
+
+
+@pytest.mark.parametrize("stage", ["inspect", "before-create", "after-create"])
+def test_helper_refuses_insufficient_budget(
+    host: ExternalHost, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """Keep the reply window available even if creating the helper takes too long."""
+    if stage != "inspect":
+        host.call("bind_source", source=SOURCE)
+        host.calls.clear()
     remaining = adapter._remaining
+    budget = 0.25 if stage == "inspect" else 2.75
     monkeypatch.setattr(
         adapter,
         "_remaining",
-        lambda deadline: 0.25 if HELPER in host.objects else remaining(deadline),
+        lambda deadline: (
+            budget if stage == "before-create" or HELPER in host.objects else remaining(deadline)
+        ),
     )
     with pytest.raises(ValueError, match="Insufficient Snapshot budget"):
-        host.call("bind_source", source=SOURCE)
+        if stage == "inspect":
+            host.call("bind_source", source=SOURCE)
+        else:
+            host.call("capture", source=SOURCE, identity=IDENTITY, status_headers=status_headers())
+    assert any(cmd[0] == "create" for cmd in host.calls) == (stage != "before-create")
+    assert not any(cmd[0] == "start" for cmd in host.calls)
     assert HELPER not in host.objects and host.objects[SOURCE]["state"]["Running"]
     assert not (host.cfg.root / "warp-state" / TEMPLATE / "helper-pending").exists()
 

@@ -23,6 +23,8 @@ import sys
 import time
 from pathlib import Path
 
+ENTRYPOINT_PROBE_SECONDS = 0.25
+
 
 def verify_listener(proc: Path, port: int, restored_pid: int | None) -> None:
     """Require an unambiguous private IPv4 listener, owned by the restored tree if specified."""
@@ -71,8 +73,7 @@ def verify_listener(proc: Path, port: int, restored_pid: int | None) -> None:
 
 def verify_restore_entrypoint(budget: float) -> None:
     """Check that the actual workload accepts the inert restore command; reap the probe."""
-    observation = 0.25
-    if budget <= observation:
+    if budget <= ENTRYPOINT_PROBE_SECONDS:
         raise TimeoutError("Insufficient time to probe the restore entrypoint")
     try:
         subprocess.run(
@@ -80,7 +81,7 @@ def verify_restore_entrypoint(budget: float) -> None:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=observation,
+            timeout=ENTRYPOINT_PROBE_SECONDS,
             check=False,
         )
     except subprocess.TimeoutExpired:

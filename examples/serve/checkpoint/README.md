@@ -185,7 +185,7 @@ client-selected PID, arbitrary runtime socket, or a captured credential as proof
 | `restore` | `source, identity, artifact_digest` | Recheck the stored bytes against the digest. Create a distinct, single-use inert target with fresh control paths. Check host/image/device compatibility, run restore, and independently bind the private control channel and current controller authority to the observed destination. Keep all public ingress closed. Return `source, target, identity, artifact_digest, control_port, isolated: true, authority_established: true, host_result_id: attempt, snapshot`. |
 | `publish` | `target`; bundled: `status_headers` | Verify identity, engine activation and `/ready` on this destination. Record publication before making the target available to consumers. Return `target, published: true`. |
 | `resolve` (bundled) | `target` | Read an existing publication; check the target identity and current readiness. Return `target, published: true, control_container, control_port`. This action cannot publish a target. |
-| `discard` | None | Contain or clean up only the resources owned by this attempt, including late host work. Return `contained: true` only after confirming containment. It does not mean resume the source or remove a published template. |
+| `discard` | None | Contain only verified resources of this attempt. Refuse cleanup if the helper is live or the broker outcome is unknown. Return `contained: true` only after confirming containment. Do not resume the source or remove a published template. |
 
 `identity` binds the source engine session, template, profile and cohort. The
 adapter must enforce that binding, not echo it without checking. Keep destination
@@ -218,14 +218,22 @@ The bundled coordinator records its claim before the inspection helper starts.
 A separate prepare claim distinguishes that inspection from engine mutation. A rejected source
 preflight does not stop the worker. Retiring a bundled preflight permanently retires its
 template so a delayed bind cannot act on a retry. Use a new source and template for a
-new capture. If a custom adapter's prepare was never sent, do not discard the source.
-For a custom adapter, a pre-dispatch claim can be retired without touching the source.
-Once prepare may have been sent, a lost reply keeps the source fenced. Only a
-confirmed engine prepare permits destructive containment. A manifest alone is not usable. Restore
-also requires the coordinator's record of an on-time capture commit. On failure the bundled
-coordinator keeps the attempt fenced for operator reconciliation. A custom adapter can
-confirm containment synchronously. Neither opens ingress on timeout. If publication might have occurred, do not blindly discard or
-retry. Use the recorded attempt and target to reconcile the host's durable outcome.
+new capture.
+
+- **Bundled adapter:** After prepare dispatch, `reconcile` can stop a verified,
+  owned source even if prepare failed or its reply was lost. If the coordinator
+  proves it never sent prepare, reconciliation retires only the preflight.
+- **Custom adapter:** Only a confirmed prepare permits destructive containment.
+  A `custom_prepare` claim without a matching `prepare-not-sent.json` leaves the
+  outcome unconfirmed. This includes a failed engine response or a lost reply.
+  The coordinator does not stop the source. It can still hold the GPU.
+  The state directory stays blocked, even for restores of committed templates.
+  Leave the directory and source to the host owner. Start a new deployment
+  with a fresh state directory, source, template and a free GPU.
+
+Restore requires the manifest and the coordinator's record of an on-time capture
+commit. Neither adapter opens ingress on timeout. If publication might have
+occurred, use the recorded attempt and target to reconcile the host's outcome.
 After Ctrl-C, the coordinator does not report an unconfirmed target as published. An unresolved
 deployment record blocks new operations, including ones for other templates.
 Do not retry the operation or clear the record. Once the original CLI has exited,
@@ -247,12 +255,25 @@ A committed receipt, ambiguous legacy publication or unverified target identity
 blocks destructive cleanup. For a custom adapter, reconcile uses matching coordinator records
 to confirm an acknowledged publication; it cannot resolve a live route or safely
 discard a target after a potentially successful publish.
+
+If the bundled adapter committed `warp-state/<attempt>/published.json` but the
+coordinator lacks `publication-acknowledged.json`, it cannot use or discard the
+target. This blocks every template with no manual release. Keep both journals,
+leave the deployment and target to the host owner, and start a clean deployment.
+
 If the helper is still live, PageBroker transaction cleanup is uncertain, ownership
 is unknown, or a publish cannot be verified, keep the deployment isolated.
-A stopped target alone is not proof that the broker finished. A matching helper
-failure report can establish that the executor never started or that it already
-committed the broker transaction. This is evidence for cleanup only, not success
-of capture or restore. A missing report, an OOM kill, or an executor error without
+A stopped target alone is not proof that the broker finished.
+
+The bundled adapter reserves two seconds of the capture or restore budget for
+the helper reply. It requires at least one more second for the helper to run.
+Capture also needs 0.25 seconds for the source entrypoint probe. Allow extra
+time for setup, the Snapshot operation and cleanup.
+Before cleanup, it records a validated success or a matching failure that proves
+the executor never started or already committed the broker transaction.
+If cleanup times out, `reconcile` checks this record against the pending
+operation, helper identity and actual exit. This authorizes cleanup only,
+never publication. A missing report, an OOM kill, or an executor error without
 confirmed cleanup does not establish either fact. If broker cleanup is
 unknown, leave a live target isolated. This blocks the entire deployment,
 including operations on other templates. S4 has no manual release for an

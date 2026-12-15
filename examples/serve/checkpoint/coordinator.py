@@ -18,10 +18,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from docker_control_probe import ENTRYPOINT_PROBE_SECONDS
 from engine_client import EngineClient, generate_tokens, validate_probe
 
 SNAPSHOT_REVISION = "4b1300a82c6676df020c201fa884cc602251e12e"
 DEFAULT_DEPLOYMENT = Path("/var/lib/trtllm-warp/deployment.json")
+BUNDLED_HELPER_REPLY_SECONDS = 2
 
 
 def _remaining(deadline: float) -> float:
@@ -336,6 +338,8 @@ def capture(
 
     def on_send() -> None:
         nonlocal dispatched
+        if host.bundled and _remaining(deadline) < BUNDLED_HELPER_REPLY_SECONDS + 1:
+            raise TimeoutError("Insufficient Snapshot budget; prepare not sent")
         dispatched = True
 
     try:
@@ -598,6 +602,10 @@ def _transaction(
 ) -> Iterator[Callable[[str, str], None]]:
     """Serialize CLI operations before preflight; retain unconfirmed work across CLI exits."""
     directory, _ = _start(state, template, budget)
+    if bundled and command in ("capture", "restore"):
+        probe = ENTRYPOINT_PROBE_SECONDS if command == "capture" else 0
+        if budget <= probe + BUNDLED_HELPER_REPLY_SECONDS + 1:
+            raise ValueError("Insufficient Snapshot budget for the bundled helper")
     _private_dir(root)
     fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     pending = root / "pending-operation.json"

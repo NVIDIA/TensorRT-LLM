@@ -502,11 +502,24 @@ def test_custom_capture_process_death(coordinator: ModuleType, tmp_path: Path, s
         host.call.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["bundled", "custom", "custom-claim-sync-error"])
+@pytest.mark.parametrize("command,budget", [("capture", 3.1), ("restore", 3.0)])
+def test_short_initial_budget_does_not_claim_deployment(
+    coordinator: ModuleType, tmp_path: Path, command: str, budget: float
+) -> None:
+    """Reject an impossible bundled budget without consuming a source or restore attempt."""
+    txn = partial(coordinator._transaction, tmp_path, tmp_path, TEMPLATE, command, bundled=True)
+    with pytest.raises(ValueError, match="Insufficient Snapshot budget"), txn(budget):
+        pytest.fail("started an operation with insufficient budget")
+    assert not (tmp_path / "pending-operation.json").exists()
+    with txn(BUDGET):
+        pass
+
+
+@pytest.mark.parametrize("case", ["bundled", "bundled-short", "custom", "custom-claim-sync-error"])
 def test_cli_capture_claim_when_prepare_was_never_sent(
     coordinator, peers, tmp_path, monkeypatch, case
 ) -> None:
-    bundled = case == "bundled"
+    bundled = case.startswith("bundled")
     probe = tmp_path / "probe.json"
     probe.write_text(json.dumps(PROBE))
     argv = [
@@ -538,6 +551,10 @@ def test_cli_capture_claim_when_prepare_was_never_sent(
 
     def prepare(*args, before_dispatch, on_send):
         before_dispatch()
+        if case == "bundled-short":
+            monkeypatch.setattr(coordinator, "_remaining", lambda deadline: 2.75)
+            on_send()
+            pytest.fail("prepared a source without enough budget for the bundled helper")
         raise TimeoutError("prepare not sent")
 
     peers.engine.return_value.prepare.side_effect = prepare

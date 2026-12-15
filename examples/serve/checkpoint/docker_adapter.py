@@ -32,7 +32,15 @@ from pathlib import Path
 
 import deployment
 import yaml
-from coordinator import _check_driver, _entry_exists, _private_dir, _remaining, _save, _sync_dir
+from coordinator import (
+    BUNDLED_HELPER_REPLY_SECONDS,
+    _check_driver,
+    _entry_exists,
+    _private_dir,
+    _remaining,
+    _save,
+    _sync_dir,
+)
 from engine_client import _FLAGS, _READY, _check_result, _docker_exchange
 
 PORT = 8000
@@ -107,6 +115,9 @@ def _run(args: list[str], deadline: float, data: bytes = b"") -> bytes:
         raise _NotDispatched("Cannot allocate private Docker configuration") from exc
     with private_config as config:
         try:
+            # Journal sync and CLI setup can exhaust the helper's shorter execution budget.
+            if attached and data and _remaining(_json(data)["deadline_monotonic"]) < 1:
+                raise TimeoutError("Insufficient Snapshot budget")
             timeout = _remaining(deadline)
         except TimeoutError as exc:
             raise _DispatchTimeout("Checkpoint deadline expired before Docker dispatch") from exc
@@ -435,6 +446,26 @@ class Adapter:
             "Snapshot helper exit unconfirmed; reconcile outstanding helper",
         )
         broker = self.broker_record(intent, helper)
+        exit_code = state.get("ExitCode")
+        clean_exit = (
+            not created
+            and type(exit_code) is int
+            and exit_code in (0, 1)
+            and state.get("OOMKilled") is False
+        )
+        receipt = "helper-exit-" + token
+        if (
+            confirmed_exit is None
+            and not never_started
+            and clean_exit
+            and intent["op"] in ("capture", "restore")
+            and _entry_exists(self.broker_pending, regular=True)
+            and _entry_exists(self.journal / receipt, regular=True)
+        ):
+            # Only a matching exit can corroborate a report saved before interrupted cleanup.
+            saved = self.read(receipt)
+            if type(saved.get("exit_code")) is int and saved == {**broker, "exit_code": exit_code}:
+                confirmed_exit = exit_code
         clear_broker = confirmed_exit is not None
         if never_started and _entry_exists(self.broker_pending):
             # Only the missing durable start gate or the live caller's unsent receipt
@@ -447,10 +478,8 @@ class Adapter:
             clear_broker = True
         if confirmed_exit is not None:
             _require(
-                not created
-                and type(state["ExitCode"]) is int
-                and state["ExitCode"] == confirmed_exit
-                and state["OOMKilled"] is False
+                clean_exit
+                and exit_code == confirmed_exit
                 and self.read("helper-" + token) == {"helper": helper}
                 and _json(self.broker_pending.read_bytes()) == broker,
                 "Snapshot helper did not confirm the pending PageBroker operation",
@@ -508,7 +537,9 @@ class Adapter:
     def driver(self, op: str, obj: dict) -> dict:
         # The intent fences late daemon work even if this adapter is killed mid-RPC.
         token = secrets.token_hex(16)
-        _require(_remaining(self.deadline) >= 1, "Insufficient Snapshot budget")
+        mutating = op in ("capture", "restore")
+        margin = BUNDLED_HELPER_REPLY_SECONDS if mutating else 0
+        _require(_remaining(self.deadline) >= margin + 1, "Insufficient Snapshot budget")
         intent = {
             "attempt": self.attempt,
             "template": self.template,
@@ -525,11 +556,10 @@ class Adapter:
             .decode()
         )
         _require(_matches(_ID, helper), "No immutable helper ID")
-        seconds = int(_remaining(self.deadline))
-        if seconds < 1:
+        remaining = _remaining(self.deadline) - margin
+        if remaining < 1:
             self.retire_helper(helper, intent, never_started=True)
             raise ValueError("Insufficient Snapshot budget")
-        mutating = op in ("capture", "restore")
         broker_op = self.broker_record(intent, helper)
         if mutating:
             _save(self.broker_pending, broker_op, deadline=self.deadline)
@@ -545,8 +575,9 @@ class Adapter:
                 "image": obj["image"],
                 "interpose": True,
                 "containerd_socket": self.config.containerd_socket,
-                "timeout_seconds": seconds,
-                "deadline_monotonic": self.deadline,
+                # The absolute deadline caps the rounded helper timeout.
+                "timeout_seconds": math.ceil(remaining) if mutating else int(remaining),
+                "deadline_monotonic": self.deadline - margin,
             }
             raw = self.dispatch_docker(
                 "helper-start-unsent-" + token,
@@ -590,6 +621,12 @@ class Adapter:
                 confirmed_exit = 1
             raise
         finally:
+            if confirmed_exit is not None:
+                # This record can authorize cleanup, never publication or a later deadline.
+                _save(
+                    self.journal / ("helper-exit-" + token),
+                    {**broker_op, "exit_code": confirmed_exit},
+                )
             # A timeout is not an exit. Never remove a running helper or claim containment.
             _remaining(self.deadline)
             state = self.retire_helper(
