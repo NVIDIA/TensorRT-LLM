@@ -1,13 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Video-generation route handlers for the OpenAI-compatible server.
+"""VisualGen video-generation endpoints: ``VideoServing`` and its module helpers.
 
-Extracted from ``openai_server.py`` as a small mixin to keep that file
-under the project's per-file line budget. ``OpenAIServer`` consumes this
-mixin via subclassing; the handlers reach back into the server via
-``self`` (e.g. ``self.generator``, ``self.media_storage_path``,
-``self.create_error_response``, ``self.video_gen_tasks``), so behavior
-is strictly unchanged from the inlined version.
+Mounted by ``tensorrt_llm.serve.api.visual_gen.api_router`` on
+``app.state.visual_gen_serving_videos``.
 """
 
 from __future__ import annotations

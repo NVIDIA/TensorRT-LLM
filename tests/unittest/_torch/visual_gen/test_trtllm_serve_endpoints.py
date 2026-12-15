@@ -2143,9 +2143,6 @@ class TestImageEdit:
         gen = self._generator()
         monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
         executor = _StallingResultExecutor()
-        client: httpx.AsyncClient | None = None
-        images = None
-        request_task: asyncio.Task[httpx.Response] | None = None
         try:
             assert await asyncio.to_thread(executor._ready.wait, 5)
             warnings: list[str] = []
@@ -2166,48 +2163,49 @@ class TestImageEdit:
                 return VisualGenResult(inner.request_id, executor)
 
             monkeypatch.setattr(gen, "generate_async", _submit)
-            server, client = _create_async_server(gen, model_name="Qwen/Qwen-Image-Layered")
-            images = server.app.state.visual_gen_serving_images
-            request_task = asyncio.create_task(
-                client.post(
-                    "/v1/images/edits",
-                    json={
-                        "prompt": "split layers",
-                        "image": _b64_white_png_1x1(),
-                        "response_format": "b64_json",
-                    },
-                )
-            )
-            assert await asyncio.to_thread(executor.waiting.wait, 5)
-            assert await asyncio.to_thread(executor.stalled.wait, 5)
-            (gen_task,) = tuple(images._image_edit_tasks)
+            with _build_visual_gen_server(gen, model_name="Qwen/Qwen-Image-Layered") as server:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=server.app), base_url="http://testserver"
+                ) as client:
+                    images = server.app.state.visual_gen_serving_images
+                    request_task: asyncio.Task[httpx.Response] | None = None
+                    try:
+                        request_task = asyncio.create_task(
+                            client.post(
+                                "/v1/images/edits",
+                                json={
+                                    "prompt": "split layers",
+                                    "image": _b64_white_png_1x1(),
+                                    "response_format": "b64_json",
+                                },
+                            )
+                        )
+                        assert await asyncio.to_thread(executor.waiting.wait, 5)
+                        assert await asyncio.to_thread(executor.stalled.wait, 5)
+                        (gen_task,) = tuple(images._image_edit_tasks)
 
-            await asyncio.wait_for(images._shutdown_image_edit_tasks(), 5)
-            await asyncio.wait_for(
-                asyncio.gather(gen_task, return_exceptions=True),
-                5,
-            )
+                        await asyncio.wait_for(images._shutdown_image_edit_tasks(), 5)
+                        await asyncio.wait_for(
+                            asyncio.gather(gen_task, return_exceptions=True),
+                            5,
+                        )
 
-            assert any("still pending at shutdown" in message for message in warnings), warnings
-            assert gen_task.cancelled()
-            assert not images._image_edit_tasks
+                        assert any(
+                            "still pending at shutdown" in message for message in warnings
+                        ), warnings
+                        assert gen_task.cancelled()
+                        assert not images._image_edit_tasks
+                    finally:
+                        executor.release_stall.set()
+                        if request_task is not None:
+                            if not request_task.done():
+                                request_task.cancel()
+                            await asyncio.gather(request_task, return_exceptions=True)
+                        if images._image_edit_submissions or images._image_edit_tasks:
+                            await asyncio.wait_for(images._shutdown_image_edit_tasks(), 5)
         finally:
             executor.release_stall.set()
-            try:
-                if request_task is not None:
-                    if not request_task.done():
-                        request_task.cancel()
-                    await asyncio.gather(request_task, return_exceptions=True)
-                if images is not None and (
-                    images._image_edit_submissions or images._image_edit_tasks
-                ):
-                    await asyncio.wait_for(images._shutdown_image_edit_tasks(), 5)
-            finally:
-                try:
-                    executor.shutdown()
-                finally:
-                    if client is not None:
-                        await client.aclose()
+            executor.shutdown()
 
 
 # =========================================================================
@@ -4533,9 +4531,11 @@ def _build_visual_gen_server(generator: MockVisualGen, model_name: str = "test-m
         yield server
     finally:
         media_executor = getattr(server, "_media_load_executor", None)
-        if media_executor is not None:
-            media_executor.shutdown(wait=True)
-        BaseMediaIO._executor = previous_executor
+        try:
+            if media_executor is not None:
+                media_executor.shutdown(wait=True)
+        finally:
+            BaseMediaIO._executor = previous_executor
 
 
 def _sync_video_json(prompt: str) -> dict:
