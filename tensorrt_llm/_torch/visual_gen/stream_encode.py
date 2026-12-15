@@ -126,13 +126,16 @@ class StreamingMp4Encoder:
             return self._staged_bytes == 0 or self._staged_bytes + nbytes <= _STAGING_BUDGET_BYTES
 
         # Before the audio is set ffmpeg cannot start, so nothing would drain the staging.
-        if self._audio_set.is_set() and not admitted():
-            if frames.is_cuda:
+        if self._audio_set.is_set():
+            stalled = not admitted()
+            if stalled and frames.is_cuda:
                 # Once the decode queued so far has run, the wait below is the encoder's alone.
                 torch.cuda.current_stream(frames.device).synchronize()
             wait_start = time.perf_counter()
+            # Also raises a writer failure or a discard when the chunk fits.
             self._wait(admitted)
-            self.backpressure_seconds += time.perf_counter() - wait_start
+            if stalled:
+                self.backpressure_seconds += time.perf_counter() - wait_start
         host = torch.empty(frames.shape, dtype=torch.uint8, pin_memory=frames.is_cuda)
         host.copy_(frames, non_blocking=frames.is_cuda)
         ready = torch.cuda.Event() if frames.is_cuda else None
@@ -174,11 +177,16 @@ class StreamingMp4Encoder:
             finally:
                 self._process_lock.release()
         if not writer_alive and self._process is not None:
-            # No writer is left to reap the process.
+            # No writer is left to reap the process or close its input.
             try:
                 self._process.wait(timeout=_STALL_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
                 logger.warning("The killed ffmpeg process did not exit.")
+            if self._process.stdin is not None and not self._process.stdin.closed:
+                try:
+                    self._process.stdin.close()
+                except OSError:
+                    pass
         if writer_alive:
             # A writer blocked on a CUDA event cannot see the abort; it exits once the event fires.
             self._thread.join(timeout=_STALL_TIMEOUT_SECONDS)
@@ -297,6 +305,10 @@ class StreamingMp4Encoder:
                         stdout=subprocess.DEVNULL,
                         stderr=stderr,
                     )
+                    if self._aborted.is_set():
+                        # A discard that gave up on the lock during the spawn; the cleanup
+                        # below kills and reaps the child.
+                        return
                 spawned = time.monotonic()
                 while (item := self._chunks.get()) is not None:
                     host, ready = item

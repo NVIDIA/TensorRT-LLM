@@ -371,20 +371,49 @@ def test_writer_failure_of_any_kind_stops_the_encoder_and_is_reported(monkeypatc
 def test_discard_kills_and_reaps_a_child_its_writer_left(tmp_path) -> None:
     encoder = StreamingMp4Encoder(1, 24.0, 24000, scratch_root=str(tmp_path))
     encoder._process = stream_encode.subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"]
+        [sys.executable, "-c", "import time; time.sleep(30)"], stdin=stream_encode.subprocess.PIPE
     )
     encoder.discard()
     assert encoder._process.returncode is not None
+    assert encoder._process.stdin.closed
     assert not os.path.exists(encoder.directory)
 
 
-def test_discard_does_not_wait_on_a_spawn_that_never_returns(monkeypatch) -> None:
+@pytest.mark.parametrize("state", ["writer_failed", "discarded"])
+def test_push_reports_a_failed_or_discarded_encode_when_the_chunk_fits(state: str) -> None:
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    try:
+        encoder.set_audio(None)
+        if state == "writer_failed":
+            encoder._error = TypeError("writer failure 51d0")
+            expected = "writer failure 51d0"
+        else:
+            encoder._aborted.set()
+            expected = "discarded"
+        with pytest.raises(RuntimeError, match=expected):
+            encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        assert encoder._chunks.empty() and encoder._staged_bytes == 0
+    finally:
+        encoder.discard()
+
+
+@pytest.mark.parametrize("spawn_ends", ["failed", "child"])
+def test_discard_does_not_wait_on_a_spawn_that_never_returns(monkeypatch, spawn_ends: str) -> None:
     spawning, release = threading.Event(), threading.Event()
+    popen = stream_encode.subprocess.Popen
+    children = []
 
     def stuck_spawn(*args, **kwargs):
         spawning.set()
         release.wait(30)
-        raise OSError("spawn released by the test")
+        if spawn_ends == "failed":
+            raise OSError("spawn released by the test")
+        # A child that would never exit on its own.
+        child = popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"], **{**kwargs, "stderr": None}
+        )
+        children.append(child)
+        return child
 
     monkeypatch.setattr(stream_encode.subprocess, "Popen", stuck_spawn)
     monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.2)
@@ -397,6 +426,12 @@ def test_discard_does_not_wait_on_a_spawn_that_never_returns(monkeypatch) -> Non
         encoder.discard()
         assert time.perf_counter() - discard_start < 5
         assert not os.path.exists(encoder.directory)
+        # The spawn returns after the discard gave up on it: the writer still stops its child.
+        release.set()
+        encoder._thread.join(10)
+        assert not encoder._thread.is_alive()
+        for child in children:
+            assert child.poll() is not None and child.stdin.closed
     finally:
         release.set()
         encoder.discard()

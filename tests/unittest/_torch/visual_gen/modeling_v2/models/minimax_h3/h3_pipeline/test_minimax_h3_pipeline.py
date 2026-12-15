@@ -2224,7 +2224,9 @@ def test_h3_forward_hands_audio_and_frames_to_the_stream_encoder(
         frame_sink(frames)
         return None
 
-    encoder = SimpleNamespace(set_audio=set_audio, push=push, finish=finish)
+    encoder = SimpleNamespace(
+        set_audio=set_audio, push=push, finish=finish, backpressure_seconds=0.0
+    )
 
     def stream_encoder(num_frames, enabled):
         assert num_frames == len(frames) and enabled
