@@ -1049,7 +1049,7 @@ def setup_disagg_cluster(
 
             async def _tick():
                 nonlocal last_tick
-                last_worker_count = 0
+                last_worker_count = None
                 last_status_log = start
 
                 while True:
@@ -1073,7 +1073,8 @@ def setup_disagg_cluster(
                         print(
                             f"[startup] {elapsed}s elapsed, "
                             f"{status} (timeout={server_start_timeout}s, "
-                            f"workers registered: {last_worker_count}/"
+                            "workers registered: "
+                            f"{'?' if last_worker_count is None else last_worker_count}/"
                             f"{num_ctx_instances + num_gen_instances})",
                             flush=True,
                         )
@@ -1099,15 +1100,19 @@ def setup_disagg_cluster(
                             async with session.get(
                                     f"http://localhost:{server_port}/cluster_info"
                             ) as info_resp:
-                                if info_resp.status == 200:
-                                    workers = (await info_resp.json()).get(
-                                        "current_workers", {})
+                                # A fleet's public /cluster_info reports
+                                # readiness only, without the workers.
+                                info = (await info_resp.json()
+                                        if info_resp.status == 200 else {})
+                                if "current_workers" in info:
+                                    workers = info["current_workers"]
                                     count = (len(
                                         workers.get("context_servers", [])) +
                                              len(
                                                  workers.get(
                                                      "generation_servers", [])))
-                                    if count > last_worker_count:
+                                    if (last_worker_count is None
+                                            or count > last_worker_count):
                                         last_worker_count = count
                     except (aiohttp.ClientError, asyncio.TimeoutError):
                         pass
@@ -3193,7 +3198,7 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         "return_perf_metrics": True
     }
     for role in ("context_servers", "generation_servers"):
-        config[role] = model_kwargs(attention_dp=attention_dp) | {
+        worker_config = model_kwargs(attention_dp=attention_dp) | {
             "num_instances": 1,
             "speculative_config": {
                 "decoding_type": "DSpark",
@@ -3209,9 +3214,13 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         # free host memory and the two together would pin all of it; that
         # page-population stalls for over an hour. A fixed small host tier
         # keeps the V2 suspend/resume path available without oversubscribing.
-        config[role]["kv_cache_config"]["host_cache_size"] = 2 * (1 << 30)
-    config["context_servers"].update(cuda_graph_config=None,
-                                     disable_overlap_scheduler=True)
+        kv_cache_config = worker_config["kv_cache_config"]
+        assert isinstance(kv_cache_config, dict)
+        kv_cache_config["host_cache_size"] = 2 * (1 << 30)
+        if role == "context_servers":
+            worker_config.update(cuda_graph_config=None,
+                                 disable_overlap_scheduler=True)
+        config[role] = worker_config
     config_path = tmp_path / "disagg.yaml"
     config_path.write_text(yaml.safe_dump(config))
     metrics_dir, transfer_dir = str(tmp_path / "metrics"), str(tmp_path /

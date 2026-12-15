@@ -32,6 +32,27 @@ def get_all_rank_num_tokens(
     mapping: Mapping,
     dist: Distributed | None,
 ) -> list[int] | None:
+    return get_all_rank_num_tokens_and_contexts(
+        attn_metadata,
+        None,
+        enable_attention_dp=enable_attention_dp,
+        mapping=mapping,
+        dist=dist,
+    )[0]
+
+
+def get_all_rank_num_tokens_and_contexts(
+    attn_metadata: AttentionMetadata,
+    num_contexts: int | None,
+    *,
+    enable_attention_dp: bool,
+    mapping: Mapping,
+    dist: Distributed | None,
+) -> tuple[list[int] | None, list[int] | None]:
+    """:func:`get_all_rank_num_tokens`, and with ``num_contexts`` (this rank's context requests)
+    every rank's context requests, one more column of the same exchange; under attention TP the
+    ranks run one batch, so this rank's count is every rank's."""
+    extra = [] if num_contexts is None else [int(num_contexts)]
     if enable_attention_dp:
         assert dist is not None, "attention DP requires a distributed communicator"
         counts = attn_metadata.get_adp_token_counts()
@@ -42,11 +63,13 @@ def get_all_rank_num_tokens(
             # mapping where tp_size = original tp * cp) can index
             # with its tp_rank.
             counts = [math.ceil(count / mapping.cp_size) for count in counts]
-            gathered = dist.tp_cp_allgather_int64(counts)
+            gathered = dist.tp_cp_allgather_int64(counts + extra)
         else:
-            gathered = dist.tp_allgather_int64(counts)
-        return attn_metadata.set_adp_token_counts(gathered.T.tolist())
-    return None
+            gathered = dist.tp_allgather_int64(counts + extra)
+        columns = gathered.T.tolist()
+        contexts = columns.pop() if extra else None
+        return attn_metadata.set_adp_token_counts(columns), contexts
+    return None, extra or None
 
 
 def get_all_rank_ctx_requests(

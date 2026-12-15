@@ -246,6 +246,7 @@ _ERROR_CODE_POLICY: dict[int, _ErrorCodePolicy] = {
         HTTPStatus.INTERNAL_SERVER_ERROR,
         PublicErrorCategory.INTERNAL,
         "Disaggregated peer configuration is incompatible.",
+        allow_field=True,
     ),
     pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND: _ErrorCodePolicy(
         HTTPStatus.SERVICE_UNAVAILABLE,
@@ -303,6 +304,8 @@ except (ImportError, ModuleNotFoundError):
 class EngineClientError(RuntimeError):
     """Base error for all trtllm.engine.v1 client errors."""
 
+    http_status: HTTPStatus = HTTPStatus.INTERNAL_SERVER_ERROR
+
 
 class EngineStartupError(EngineClientError):
     """Startup handshake, readiness, or tokenizer fingerprint check failed."""
@@ -318,6 +321,8 @@ class EngineProtocolError(EngineClientError):
 
 class EngineUnsupportedError(NotImplementedError):
     """An endpoint or feature is not supported on the trtllm.engine.v1 client path (HTTP 501)."""
+
+    http_status: HTTPStatus = HTTPStatus.NOT_IMPLEMENTED
 
 
 class EngineRequestError(EngineClientError, _BaseRequestError):
@@ -413,6 +418,8 @@ class EngineValidationError(EngineRequestError, ValueError):
 
 class EngineUnavailableError(EngineClientError):
     """The remote engine is unavailable (disconnected, draining, overloaded, or dead)."""
+
+    http_status: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE
 
 
 # Alias for callers expecting EngineRejectionError as the submission/row rejection error type.

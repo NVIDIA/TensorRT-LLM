@@ -126,13 +126,14 @@ def run_window_allreduce_layers(tensor_parallel_size: int) -> dict[str, object] 
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 def test_first_window_request_in_eager_layer_keeps_buffer_reuse(
     mpi_pool_executor: MPIPoolExecutor,
+    mpi_pool_size: int,
 ) -> None:
     """The layer call that makes the first window request releases its window temporaries.
 
     The next layer, and every layer of the next forward, then reuse that call's window buffer,
     as they do when every layer call is scoped.
     """
-    tensor_parallel_size = mpi_pool_executor.num_workers
+    tensor_parallel_size = mpi_pool_size
     results = list(
         mpi_pool_executor.map(
             run_window_allreduce_layers,
