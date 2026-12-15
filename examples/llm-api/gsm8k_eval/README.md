@@ -227,7 +227,7 @@ inputs are missing. Set `TRTLLM_RUN_NVFP4_SERVING_GSM8K100=0` to skip it explici
 
 The test renders the recipe and runs the same evaluator with 100 questions and the recipe's `max_batch_size`
 as concurrency. The 45-minute timeout includes a cleanup reserve. Its criterion is at least
-95 correct answers, defined in `tests/integration/defs/accuracy/gsm8k_first100/criterion.json`
+95 correct answers, defined in `test_nvfp4_serving_gsm8k.py`
 and bound to the protocol manifest. On the same server load, the optimized QA case also
 checks DFlash acceptance against its entry in `tests/integration/defs/accuracy/references/acceptance_length.yaml`.
 It reads the speculative counters from each of the 100 scored replies and computes
