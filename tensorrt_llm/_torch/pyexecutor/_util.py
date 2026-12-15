@@ -5010,18 +5010,21 @@ class KvCacheCreator:
 
     def can_reuse_kv_cache_manager_after_estimation(
             self, resources: Dict, final_max_seq_len: int) -> bool:
-        """Return whether the estimation-phase KVCacheManagerV2 can be expanded in place.
+        """Return whether the estimation-phase KVCacheManagerV2 may attempt expansion.
 
         When True, profiling can keep the existing VMM-backed KVCacheManagerV2
-        alive and resize its pools to the final capacity instead of tearing down
-        and constructing a second manager.
+        alive for an in-place expansion attempt instead of immediately tearing
+        down and constructing a second manager. Expansion can still be declined
+        when the GPU allocation granularity changes or rejected by a tier
+        resize; the caller then tears down and rebuilds the final managers.
 
         Args:
             resources: Mapping from ``ResourceManagerType`` to estimation-phase managers.
             final_max_seq_len: Final serving maximum sequence length.
 
         Returns:
-            ``True`` when the estimation manager can safely be expanded in place.
+            ``True`` when the estimation manager is compatible with an in-place
+            attempt; ``False`` when profiling must release it before rebuilding.
         """
         if self._skip_est or not self._is_kv_cache_manager_v2:
             return False
@@ -5090,8 +5093,8 @@ class KvCacheCreator:
             final_max_seq_len: Final serving maximum sequence length.
 
         Returns:
-            ``True`` if expanded in place, or ``False`` if in-place resize was
-            rejected on any rank and the caller should fall back to rebuilding.
+            ``True`` if expanded in place, or ``False`` if expansion was declined
+            or a tier resize was rejected on any rank; the caller rebuilds.
         """
         kv_cache_manager = resources[ResourceManagerType.KV_CACHE_MANAGER]
         assert isinstance(kv_cache_manager, KVCacheManagerV2)

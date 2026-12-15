@@ -125,6 +125,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     SsmLayerConfig,
     SwaScratchReuseConfig,
     TokenIdExt,
+    _introspection,
     _KVCache,
     exact_div,
     gen_multimodal_cache_key_tokens,
@@ -1376,16 +1377,8 @@ def _derive_request_windows_from_layer_types(
 
 
 def _gpu_alloc_granularity(quota: int) -> int:
-    """GPU pool allocation granularity for a given quota.
-
-    Mirrors ``CacheLevelManager::cacheTierGranularity`` (storageManager.cpp):
-    2 MiB physical chunks, doubled up to 32 MiB as the quota grows past
-    multiples of 1 GiB.
-    """
-    page = 2 << 20
-    ratio = quota // (page * 512)
-    exponent = 0 if ratio == 0 else min(4, int(math.log2(ratio)))
-    return page << exponent
+    """Return the native GPU pool allocation unit for ``quota`` bytes."""
+    return _introspection.tier_allocation_granularity(CacheTier.GPU_MEM, quota)
 
 
 def _get_static_cache_size_layer_components(
@@ -5549,7 +5542,7 @@ class KVCacheManagerV2(BaseResourceManager):
         cold_page_codec_provider: Optional[object] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
     ) -> bool:
-        """Return whether this estimation-phase manager can transition to serving in place.
+        """Return whether this estimation-phase manager may attempt in-place expansion.
 
         In-place expansion reuses the VMM-backed pools already constructed during
         profiling via ``impl.resize()``, avoiding a second ``KVCacheManagerV2``
@@ -5567,8 +5560,9 @@ class KVCacheManagerV2(BaseResourceManager):
             remote_donor: Optional remote memory donor attached to the final manager.
 
         Returns:
-            ``True`` if this manager can safely expand in place via
-            :meth:`expand_from_estimation`; ``False`` to fall back to rebuild.
+            ``True`` if this manager is compatible with an in-place attempt via
+            :meth:`expand_from_estimation`, which can still decline expansion;
+            ``False`` to fall back to rebuild.
         """
         if type(self) is not KVCacheManagerV2:
             return False
@@ -5628,22 +5622,27 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Collective across ``self.mapping`` when ``world_size > 1``. Flushes
         deferred closes, releases any temporary guard page, verifies all
-        non-reserved profiling KV caches are closed across every rank, resets
-        reuse state, and resizes the existing GPU (and optional host) VMM pools
-        to the final capacity without rebuilding the native manager, preserving
-        every pool's virtual base address. On GPU or host resize rejection (for
-        example when the requested quota is below the tier's ``min_slots`` floor
-        where construction clamps upward), rolls back the resized tier(s),
-        leaves ``is_estimating_kv_cache`` True, and returns ``False`` on every
-        rank so the caller can fall back to rebuilding the manager.
+        non-reserved profiling KV caches are closed across every rank. Accepted
+        attempts reset reuse state, scrub profiling caches, and resize the
+        existing GPU (and optional host) VMM pools to the final capacity without
+        rebuilding the native manager, preserving every pool's virtual base
+        address. Because ``StorageManager`` fixes the GPU allocator's physical
+        chunk granularity at construction from the estimation quota, returns
+        ``False`` on every rank before resetting reuse state or scrubbing
+        profiling caches whenever the final GPU quota requires a different
+        allocation granularity so the caller falls back to rebuilding. On GPU or
+        host resize rejection (for example when the requested quota is below the
+        tier's ``min_slots`` floor where construction clamps upward), rolls back
+        the resized tier(s), leaves ``is_estimating_kv_cache`` True, and returns
+        ``False`` on every rank so the caller can rebuild the manager.
 
         Args:
             kv_cache_config: Final serving KV cache configuration.
             max_seq_len: Target maximum sequence length for serving.
 
         Returns:
-            ``True`` if expanded in place, or ``False`` if any rank's tier
-            resize was rejected and the caller should fall back to rebuild.
+            ``True`` if expanded in place, or ``False`` if any rank needs a
+            rebuild or its tier resize was rejected.
         """
         if not self.is_estimating_kv_cache:
             raise RuntimeError("expand_from_estimation requires an estimation-phase manager")
@@ -5662,12 +5661,27 @@ class KVCacheManagerV2(BaseResourceManager):
             "Expanding the KV cache in place",
         )
 
+        gpu_quota = self._resolve_gpu_quota_from_config(kv_cache_config)
+        initial_gpu_quota = self.kv_cache_manager_py_config.cache_tiers[0].quota
+        initial_granularity = _gpu_alloc_granularity(initial_gpu_quota)
+        final_granularity = _gpu_alloc_granularity(gpu_quota)
+        can_resize_gpu = initial_granularity == final_granularity
+        if self.mapping.world_size > 1:
+            can_resize_gpu = bool(
+                Distributed.get(self.mapping).allreduce(int(can_resize_gpu), op=ReduceOp.MIN)
+            )
+        if not can_resize_gpu:
+            logger.info(
+                "KVCacheManagerV2: final GPU quota requires a different allocation granularity "
+                "on at least one rank; rebuilding instead of expanding the estimation pools."
+            )
+            return False
+
         # Discard any blocks cached during profiling and scrub any NaNs/Infs
         # written to the small estimation pages before expanding the pool.
         self.reset_reuse_state()
         self.check_invalid_values_in_kv_cache(fill_with_zero=True)
 
-        gpu_quota = self._resolve_gpu_quota_from_config(kv_cache_config)
         logger.info(
             f"KVCacheManagerV2: expanding in place from estimation to a device quota of "
             f"{gpu_quota / (1 << 30):.2f}GiB"
@@ -12146,7 +12160,7 @@ class KVCacheManagerV2(BaseResourceManager):
             math.ceil((retained // tokens_per_block) / resume_util) * tokens_per_block * layer_size
             for layer_size, retained, _ in entries
         ]
-        granularity = _gpu_alloc_granularity(sum(layer_bytes))
+        granularity = _gpu_alloc_granularity(int(sum(layer_bytes)))
         quota = sum(math.ceil(bytes_ / granularity) * granularity for bytes_ in layer_bytes)
         return quota if quota > 0 else None
 

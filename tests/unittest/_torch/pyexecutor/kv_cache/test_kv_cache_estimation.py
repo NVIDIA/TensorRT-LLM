@@ -3406,7 +3406,9 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         HostCacheTierConfig,
     )
 
-    def _make_v2_stub(*, with_host_tier: bool = True) -> KVCacheManagerV2:
+    def _make_v2_stub(
+        *, with_host_tier: bool = True, initial_gpu_quota: int = 64 << 20
+    ) -> KVCacheManagerV2:
         mgr = object.__new__(KVCacheManagerV2)
         mgr.mapping = Mapping()
         mgr.is_estimating_kv_cache = True
@@ -3438,7 +3440,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         mgr.conversation_manager = None
         mgr._sharing = None
 
-        quotas = {GPU_LEVEL: 64 << 20}
+        quotas = {GPU_LEVEL: initial_gpu_quota}
         tiers: list[object] = [GpuCacheTierConfig(quota=quotas[GPU_LEVEL])]
         if with_host_tier:
             quotas[CACHE_LEVEL1] = 64 << 20
@@ -3529,7 +3531,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
 
     # 2b. Integrated GPU auto host tier sizing does not double-charge gpu_quota
     #     and credits back the resident host allocation before sizing.
-    igpu_mgr = _make_v2_stub(with_host_tier=True)
+    igpu_mgr = _make_v2_stub(with_host_tier=True, initial_gpu_quota=16 << 30)
     igpu_cfg = KvCacheConfig(
         use_kv_cache_manager_v2=True,
         max_gpu_total_bytes=60 << 30,
