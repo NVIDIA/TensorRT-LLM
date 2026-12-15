@@ -260,16 +260,23 @@ def _tiny_profile_registry() -> PostTransformProfileRegistry:
 
 
 @pytest.mark.parametrize(
-    "collective,peer_error",
-    [(False, None), (True, None), (True, "RuntimeError: construction failed")],
-    ids=["ordinary", "collective", "peer-failed"],
+    "collective,failure",
+    [
+        (False, None),
+        (True, None),
+        (True, "peer-construction"),
+        (True, "peer-identity"),
+        (True, "local-identity"),
+    ],
+    ids=["ordinary", "collective", "peer-construction", "peer-identity", "local-identity"],
 )
 def test_gms_load_agreement(
-    monkeypatch: pytest.MonkeyPatch, collective: bool, peer_error: str | None
+    monkeypatch: pytest.MonkeyPatch, collective: bool, failure: str | None
 ) -> None:
     events = []
     loader = _make_loader(monkeypatch, events=events)
     config = loader._load_and_validate_config.return_value
+    reports = []
 
     def resolve_target(*_args: object) -> SimpleNamespace:
         loader._needs_load_agreement = collective
@@ -277,7 +284,12 @@ def test_gms_load_agreement(
 
     def gather(report: str | None) -> list[str | None]:
         events.append("agree")
-        return [report, peer_error]
+        reports.append(report)
+        if failure == "peer-construction" and len(reports) == 1:
+            return [report, "RuntimeError: construction failed"]
+        if failure == "peer-identity" and len(reports) == 2:
+            return [report, "ValueError: identity mismatch"]
+        return [report, None]
 
     loader._load_and_validate_config.side_effect = resolve_target
     monkeypatch.setattr(Distributed, "get", lambda _: SimpleNamespace(allgather=gather))
@@ -286,15 +298,34 @@ def test_gms_load_agreement(
         model.finalize_collective_load = lambda: events.append("finalize")
     _install_gms_backend(monkeypatch, _build_gms_backend(is_rw=False, events=events))
     checkpoint = MagicMock(checkpoint_format="HF")
+    read = ["setup_aliases", "materialize", "cache_derived_state"]
 
-    if peer_error:
-        with pytest.raises(RuntimeError, match="Rank 1 failed to load the model: " + peer_error):
+    if failure == "peer-construction":
+        with pytest.raises(
+            RuntimeError, match="Rank 1 failed to load the model: RuntimeError: construction failed"
+        ):
             loader.load("/ckpt", checkpoint)
         gms_loading.load_gms_weights.assert_not_called()
         assert events == ["agree"]
+    elif failure == "peer-identity":
+        with pytest.raises(
+            RuntimeError, match="Rank 1 failed to load the model: ValueError: identity mismatch"
+        ):
+            loader.load("/ckpt", checkpoint)
+        assert events == ["agree", *read, "agree"]
+        assert reports == [None, None]
+    elif failure == "local-identity":
+        monkeypatch.setattr(
+            gms_loading,
+            "check_gms_source_identity",
+            MagicMock(side_effect=ValueError("identity mismatch")),
+        )
+        with pytest.raises(ValueError, match="identity mismatch"):
+            loader.load("/ckpt", checkpoint)
+        assert events == ["agree", "setup_aliases", "agree"]
+        assert reports == [None, "ValueError: identity mismatch"]
     else:
         loader.load("/ckpt", checkpoint)
-        read = ["setup_aliases", "materialize", "cache_derived_state"]
         assert events == (["agree", *read, "agree", "finalize"] if collective else read)
 
 

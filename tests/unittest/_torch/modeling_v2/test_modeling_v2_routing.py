@@ -3095,6 +3095,53 @@ def test_inferred_mtp_cutoff_checks_actual_draft_collectives(
         _validate_mtp_schedule(config, args, 128)
 
 
+@pytest.mark.parametrize(
+    "adp,lm_tp,cap,experts,composite,unsafe",
+    [
+        (True, True, 2, 0, False, True),  # only the draft head gathers
+        (True, True, 1, 0, False, False),  # cutoff unreachable
+        (True, False, 2, 0, False, False),  # replicated dense draft
+        (False, False, 2, 0, False, False),  # shared TP batch
+        (True, True, 2, 0, True, True),  # only the outer VLM declares an architecture
+        (True, False, 2, 128, False, True),  # draft expert exchange
+    ],
+)
+def test_qwen35_inferred_mtp_cutoff_checks_draft_collectives(
+    adp, lm_tp, cap, experts, composite, unsafe
+):
+    from tensorrt_llm._torch.pyexecutor.model_loader import _validate_mtp_schedule
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+
+    text = PretrainedConfig(
+        architectures=["Qwen3_5MoeForCausalLM" if experts else "Qwen3_5ForCausalLM"],
+        mtp_num_hidden_layers=1,
+        num_experts=experts,
+    )
+    cfg = text
+    if composite:
+        text.architectures = None
+        cfg = PretrainedConfig(architectures=["Qwen3_5ForConditionalGeneration"], text_config=text)
+    spec = MTPDecodingConfig(max_concurrency=1, use_rejection_sampling=False)
+    update_spec_config_from_model_config(spec, cfg)
+    assert spec.draft_len_schedule == {1: 1}
+    config = _model_config(
+        cfg,
+        spec_config=spec,
+        world_size=4,
+        tp_size=4,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        enable_attention_dp=adp,
+        enable_lm_head_tp_in_adp=lm_tp,
+    )
+    args = _llm_args("off", max_batch_size=cap)
+    if unsafe:
+        with pytest.raises(ValueError, match="draft collectives"):
+            _validate_mtp_schedule(config, args, 128)
+    else:
+        _validate_mtp_schedule(config, args, 128)
+
+
 def test_glm5_next_mtp_cutoff_with_draft_expert_exchange():
     from tensorrt_llm._torch.pyexecutor.model_loader import _validate_mtp_schedule
 

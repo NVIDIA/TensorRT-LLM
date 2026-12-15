@@ -33,7 +33,6 @@ def test_mtp_routes_and_finalize_across_chunks(monkeypatch, disable):
         moe_max_num_tokens=3,
         moe_disable_finalize_fusion=disable,
     )
-    monkeypatch.setattr(mtp, "allreduce_group_args", lambda *args: {})
     monkeypatch.setattr(mtp, "allreduce", lambda x, *args, **kw: x)
     monkeypatch.setattr(mtp, "attention_step_args", lambda md: {})
     monkeypatch.setattr(mtp, "thop_attention", lambda output, **kw: output.zero_())
@@ -68,6 +67,8 @@ def test_mtp_routes_and_finalize_across_chunks(monkeypatch, disable):
         calls.clear()
         config.moe_max_num_tokens = cap
         layer = mtp.UltraMtpLayer(config, layer_idx=0)
+        # Standalone layer with a local all-reduce stub, outside the shell's load walk.
+        layer.ar_args = {}
         for weight in layer.parameters():
             weight.zero_()
         # A single pass-through channel exposes dropped or reordered rows.

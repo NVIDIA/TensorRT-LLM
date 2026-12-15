@@ -3,6 +3,7 @@
 """The embedded BF16 attention and latent-MoE next-token predictor."""
 
 from collections.abc import Callable, Mapping
+from typing import Any
 
 import torch
 from torch import nn
@@ -10,7 +11,7 @@ from torch import nn
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
-from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
+from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (
@@ -18,14 +19,13 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.speculative.interface import SpecMetadata
-from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
+from tensorrt_llm.functional import AllReduceFusionOp
 
 from ..adp_moe_config import moe_token_cap
 from ..attention import ATTENTION_CONSTANTS, attention_step_args
 from ..checkpoint import rms_norm_epsilon
 from ..ops.moe.bf16_moe_relu2 import bf16_moe_relu2
 
-_ALLREDUCE = int(AllReduceStrategy.AUTO)
 _SUM = int(AllReduceFusionOp.NONE)
 
 
@@ -50,6 +50,8 @@ class SharedHead(nn.Module):
 class UltraMtpLayer(nn.Module):
     """Run one prediction step; the runtime repeats this layer for a linear draft."""
 
+    ar_args: dict[str, Any]
+
     def __init__(
         self, model_config: ModelConfig, layer_idx: int, aux_stream_dict: dict | None = None
     ) -> None:
@@ -72,7 +74,6 @@ class UltraMtpLayer(nn.Module):
         self.num_local_experts = cfg.n_routed_experts // self.ep_size
         self.top_k = cfg.num_experts_per_tok
         self.routed_scale = float(cfg.routed_scaling_factor)
-        self.mapping = mapping
         latent, intermediate = cfg.moe_latent_size, cfg.moe_intermediate_size
 
         shapes = {
@@ -107,10 +108,9 @@ class UltraMtpLayer(nn.Module):
         self.shared_head = SharedHead()
 
     def post_load_weights(self) -> None:
-        self.ar_args = allreduce_group_args(self.mapping, _ALLREDUCE)
         self.kv_scale = torch.ones(1, device=self.w["qkv"].device, dtype=torch.float32)
 
-    # Rebuild process-local communication and KV state on a read-only GMS load.
+    # The shell binds communication separately, after collective load agreement.
     cache_derived_state = post_load_weights
 
     def load_checkpoint(self, weights: Mapping) -> set[str]:

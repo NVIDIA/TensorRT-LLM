@@ -68,7 +68,8 @@ from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
 from .config_utils import (is_glm5_next, is_hybrid_linear, is_minimax_m3,
-                           is_mla, normalize_kda_state_cache_dtype,
+                           is_mla, is_qwen3_hybrid,
+                           normalize_kda_state_cache_dtype,
                            resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
 from .runtime_hooks import RuntimeHooks
@@ -466,6 +467,13 @@ def _draft_uses_adp_collectives(config: ModelConfig) -> bool:
         if "-" in pattern or "mlp" in blocks:
             return True
         has_moe = "E" in pattern or "moe" in blocks
+    elif architectures and (is_qwen3_hybrid(cfg) or architectures[0]
+                            in ("Qwen3_5ForConditionalGeneration",
+                                "Qwen3_5MoeForConditionalGeneration")):
+        # Qwen3NextMTPHead gathers rows for a TP draft head even on dense
+        # Qwen3.5. The draft layer uses the same MLP choice as the trunk.
+        text_config = getattr(cfg, "text_config", None) or cfg
+        has_moe = (getattr(text_config, "num_experts", 0) or 0) > 0
     elif is_glm5_next(cfg):
         # Every Glm5NextMTP block dispatches routed experts across ADP ranks.
         has_moe = True

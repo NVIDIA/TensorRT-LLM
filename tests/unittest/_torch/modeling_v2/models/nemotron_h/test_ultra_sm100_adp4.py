@@ -812,7 +812,12 @@ def _small_ultra_config(layout: str) -> SimpleNamespace:
 
 
 @pytest.mark.parametrize("read_only", [False, True], ids=["full", "gms-reader"])
-def test_tep4_load_binds_targets_and_mtp_once(monkeypatch, read_only):
+@pytest.mark.parametrize("draft_count", [0, 2], ids=["target-only", "with-drafts"])
+def test_tep4_load_binds_targets_and_mtp_once(
+    monkeypatch: pytest.MonkeyPatch, read_only: bool, draft_count: int
+) -> None:
+    from unittest.mock import Mock
+
     from tensorrt_llm._torch.models.checkpoints import model_hooks
 
     package = f"{_FAMILY}.nemotron3_ultra_nvfp4__sm_100__tep4"
@@ -826,17 +831,17 @@ def test_tep4_load_binds_targets_and_mtp_once(monkeypatch, read_only):
     torch.nn.Module.__init__(shell)
     shell.spec_config = shell.spec_worker = None
     shell.model = module.NemotronUltraTep4ModelingV2(config)
-    draft = mtp.UltraMtpLayer(config, layer_idx=1)
-    shell.draft_model = torch.nn.ModuleList([draft])
-    groups = []
-
-    def group_args(mapping, strategy):
-        groups.append(mapping)
-        return {}
-
-    for mod in (module, mtp):
-        monkeypatch.setattr(mod, "allreduce_group_args", group_args)
-    monkeypatch.setattr(torch.cuda, "Stream", object)
+    drafts = torch.nn.ModuleList(
+        mtp.UltraMtpLayer(config, layer_idx=i + 1) for i in range(draft_count)
+    )
+    shell.draft_model = None
+    if drafts:
+        shell.draft_model = torch.nn.Module()
+        shell.draft_model.mtp_layers = drafts
+    group_args = Mock(return_value={"workspace": object()})
+    stream = Mock()
+    monkeypatch.setattr(module, "allreduce_group_args", group_args)
+    monkeypatch.setattr(torch.cuda, "Stream", stream)
     monkeypatch.setattr(
         module, "bind_cache_manager", lambda md, *args: SimpleNamespace(cm=md.kv_cache_manager)
     )
@@ -845,12 +850,30 @@ def test_tep4_load_binds_targets_and_mtp_once(monkeypatch, read_only):
 
     walk = model_hooks.walk_cache_state if read_only else model_hooks.walk_full_post_load
     walk(shell)
-    assert groups == [config.mapping, config.mapping]
-    assert shell.model.kv_unit_scale.item() == draft.kv_scale.item() == 1.0
+    stream.assert_called_once_with()
+    group_args.assert_not_called()
+    shell.finalize_collective_load()
+    group_args.assert_called_once_with(config.mapping, int(module.AllReduceStrategy.AUTO))
+    assert shell.model.ar_args is group_args.return_value
+    assert shell.model.kv_unit_scale.item() == 1.0
+    for draft in drafts:
+        assert draft.ar_args is shell.model.ar_args
+        assert draft.kv_scale.item() == 1.0
     md = SimpleNamespace(num_contexts=1, kv_cache_manager=object())
     assert shell.model(md) == "prefill"
     md.num_contexts = 0
     assert shell.model(md) == "decode"
+
+    # Local weight refreshes rebind views and scales without reentering IPC.
+    shell.model.kv_unit_scale.zero_()
+    for draft in drafts:
+        draft.kv_scale.zero_()
+    walk(shell)
+    group_args.assert_called_once()
+    assert shell.model.kv_unit_scale.item() == 1.0
+    for draft in drafts:
+        assert draft.ar_args is group_args.return_value
+        assert draft.kv_scale.item() == 1.0
 
 
 @pytest.mark.parametrize("layout,compact", [("dep4", True), ("dep4", False), ("tep4", False)])

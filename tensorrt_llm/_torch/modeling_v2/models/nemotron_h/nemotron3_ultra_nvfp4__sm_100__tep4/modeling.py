@@ -272,6 +272,8 @@ def _layer_views(core) -> list:
 
 
 class NemotronUltraTep4ModelingV2(DecoderModel):
+    ar_args: dict[str, Any]
+
     def __init__(self, model_config: ModelConfig):
         super().__init__(model_config)
         self.dims = _weights.MODEL_WEIGHTS.dims(self)
@@ -298,9 +300,6 @@ class NemotronUltraTep4ModelingV2(DecoderModel):
 
     def post_load_weights(self) -> None:
         """Bind the targets to materialized weights during the loader's module walk."""
-        # The communicator side of every all-reduce, built once outside any capture: the
-        # IPC workspace AUTO reads (the same tensor the engine's own AllReduce modules hold).
-        self.ar_args = allreduce_group_args(self.model_config.mapping, int(_ALLREDUCE_STRATEGY))
         # Both kv scales of the fp8 pool: unit, as the checkpoint declares them.
         self.kv_unit_scale = torch.ones(1, dtype=torch.float32, device=self.w["l0_norm"].device)
         # The shared expert runs on this stream beside the routed experts.
@@ -756,3 +755,13 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Tep4(
 
     def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
+
+    def finalize_collective_load(self) -> None:
+        """Open the shared IPC workspace only after all ranks report a successful load."""
+        # A cold AUTO workspace exchanges TP handles. A GMS peer can still fail
+        # identity validation while this rank is running its local cache hooks.
+        args = allreduce_group_args(self.model.model_config.mapping, int(_ALLREDUCE_STRATEGY))
+        self.model.ar_args = args
+        if self.draft_model is not None:
+            for layer in self.draft_model.mtp_layers:
+                layer.ar_args = args
