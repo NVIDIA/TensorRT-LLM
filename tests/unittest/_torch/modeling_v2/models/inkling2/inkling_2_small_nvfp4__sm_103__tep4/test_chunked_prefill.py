@@ -9,24 +9,21 @@ token's logits, nor those of the decode steps after the prompt.
 Steps of different sizes round differently, which the random model amplifies, so a chunked
 prefill gives the whole prompt's logits only nearly. The test compares the logits of the tokens
 after the first chunk and of the decode steps by two statistics that a few such tokens barely
-move (`logit_statistics`). A prefill that loses its convolution windows or its KV pages between
-chunks is the negative control.
+move (`logit_statistics`), and those of the decode steps alone, since only they read the state
+the last chunk leaves. A prefill that loses its convolution windows or its KV pages between
+chunks, or after the last one, is the negative control.
 """
 
 import _inkling2_small_model as small
 import pytest
 import torch
 
-from tensorrt_llm._utils import get_sm_version
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() != 103,
-    reason="the target's kernels are certified on sm_103 only",
-)
+pytestmark = small.REQUIRES_SM103
 
 #: Nine 32-token blocks and one token: well past the 64-token window and the tau floor (32).
 PROMPT_LEN = 289
-DECODE_STEPS = 16
+#: Enough decode steps for the statistics of the decode steps alone to be steady.
+DECODE_STEPS = 64
 #: Chunks smaller and larger than the window, and one-token first and last chunks.
 CHUNKINGS = {
     "1+288": [1, 288],
@@ -36,13 +33,9 @@ CHUNKINGS = {
     "200+89": [200, 89],
     "288+1": [288, 1],
 }
-VOCAB = small.SMALL_TEXT["unpadded_vocab_size"]
+VOCAB = small.VOCAB
 
-
-@pytest.fixture(scope="module")
-def model():
-    with small.SmallModel(seed=0) as m:
-        yield m
+model = small.model_fixture()
 
 
 @pytest.fixture(scope="module")
@@ -53,12 +46,14 @@ def inputs():
     return prompt, tokens
 
 
-def _run(model, inputs, chunks, between_chunks=None):
+def _run(model, inputs, chunks, between_chunks=None, after_prefill=None):
     """The prompt's logits `[P, vocab]` and the decode steps' `[steps, vocab]`."""
     prompt, tokens = inputs
     request = model.new_request(prompt, max_new_tokens=DECODE_STEPS + 1)
     try:
         prefill = model.prefill(request, chunks, between_chunks)
+        if after_prefill is not None:
+            after_prefill(request)
         decode = torch.cat([model.decode([request], [t]) for t in tokens])
     finally:
         model.release(request)
@@ -95,6 +90,7 @@ def test_where_chunks_fall_does_not_change_the_logits(chunked, whole, name):
     small.assert_logits_agree(
         _after_first_chunk(chunked[name], first), _after_first_chunk(whole, first)
     )
+    small.assert_logits_agree(chunked[name][1], whole[1])
 
 
 def _lose_windows(model, request):
@@ -111,18 +107,37 @@ def _lose_pages(model, request):
         buffers[torch.tensor([p for p in pages if p >= 0], device=buffers.device)] = 0
 
 
-@pytest.mark.parametrize("lose", [_lose_windows, _lose_pages], ids=["windows", "pages"])
-@pytest.mark.parametrize("name", ["32x9+1", "128+128+33", "200+89"])
+@pytest.mark.parametrize(
+    ("lose", "name"),
+    [(_lose_windows, "32x9+1"), (_lose_pages, "200+89")],
+    ids=["windows", "pages"],
+)
 def test_the_comparison_sees_a_prefill_that_loses_its_state(
     model, inputs, whole, chunked, name, lose
 ):
-    """Negative control: zeroing the request's convolution windows, or its KV pages, after each
-    chunk leaves the first chunk's logits as they were and breaks both bounds."""
+    """Negative control: zeroing the request's convolution windows after each of many short chunks,
+    or its KV pages after a chunk longer than the window, leaves the first chunk's logits as they
+    were and breaks both bounds."""
     first = CHUNKINGS[name][0]
     lossy = _run(model, inputs, CHUNKINGS[name], lambda request: lose(model, request))
     assert torch.equal(lossy[0][:first], chunked[name][0][:first])
     mean, agreement = small.logit_statistics(
         _after_first_chunk(lossy, first), _after_first_chunk(whole, first)
     )
+    assert mean > small.MAX_MEAN_DIFFERENCE, f"mean logit difference {mean:.3f}"
+    assert agreement < small.MIN_AGREEMENT, f"most likely tokens agree for {agreement:.1%}"
+
+
+@pytest.mark.parametrize("lose", [_lose_windows, _lose_pages], ids=["windows", "pages"])
+def test_the_comparison_sees_decode_steps_that_lose_the_last_chunks_state(
+    model, inputs, whole, chunked, lose
+):
+    """Negative control: zeroing the request's convolution windows, or its KV pages, after the
+    last chunk leaves the prompt's logits as they were and breaks both bounds on the decode
+    steps."""
+    name = "128+128+33"
+    lossy = _run(model, inputs, CHUNKINGS[name], after_prefill=lambda request: lose(model, request))
+    assert torch.equal(lossy[0], chunked[name][0])
+    mean, agreement = small.logit_statistics(lossy[1], whole[1])
     assert mean > small.MAX_MEAN_DIFFERENCE, f"mean logit difference {mean:.3f}"
     assert agreement < small.MIN_AGREEMENT, f"most likely tokens agree for {agreement:.1%}"

@@ -18,6 +18,9 @@ gives the tokens.
 
 `assert_logits_agree` compares the logits of the same tokens computed through steps of other
 sizes, which round differently, by statistics that rounding barely moves (`logit_statistics`).
+
+The GPU test modules share the sm_103 gate (`REQUIRES_SM103`), the vocabulary size (`VOCAB`) and a
+module-scoped model (`model_fixture`).
 """
 
 from __future__ import annotations
@@ -26,8 +29,9 @@ import itertools
 import json
 import os
 import tempfile
-from typing import Callable, Optional, Sequence
+from typing import Callable, Iterator, Optional, Sequence
 
+import pytest
 import torch
 from _inkling2_checkpoint import BF16, SMALL_TEXT, random_checkpoint, small_quant_config
 
@@ -43,6 +47,7 @@ from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_1
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.executor import SamplingConfig
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -59,6 +64,13 @@ MAX_NUM_TOKENS = 2048
 #: between chunks give at least 3.6 and at most 0.48 (`test_chunked_prefill.py`).
 MAX_MEAN_DIFFERENCE = 2.0
 MIN_AGREEMENT = 0.75
+#: The unpadded vocabulary: the logits' columns the tests compare.
+VOCAB = SMALL_TEXT["unpadded_vocab_size"]
+#: The target's kernels are certified on sm_103 only.
+REQUIRES_SM103 = pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 103,
+    reason="the target's kernels are certified on sm_103 only",
+)
 
 
 def logit_statistics(actual: torch.Tensor, expected: torch.Tensor) -> tuple[float, float]:
@@ -188,8 +200,10 @@ class SmallModel:
                 batch.context_requests_chunking = [request]
             request.context_chunk_size = n
             if begin == 0:
-                assert self.manager.prepare_context(request), "the manager refused the request"
-            assert self.manager.resize_context(request, n), "no KV cache capacity for the chunk"
+                admitted = self.manager.prepare_context(request)
+                assert admitted, "the manager refused the request"
+            resized = self.manager.resize_context(request, n)
+            assert resized, "no KV cache capacity for the chunk"
             self.manager.prepare_resources(batch)
             logits.append(self._forward([request], [prompt[begin : begin + n]], [begin], True))
             request.move_to_next_context_chunk()
@@ -207,7 +221,8 @@ class SmallModel:
         for request, token in zip(requests, tokens):
             past.append(request.max_beam_num_tokens)
             request.add_new_token(token, 0)
-            assert self.manager.try_allocate_generation(request), "no KV cache capacity"
+            allocated = self.manager.try_allocate_generation(request)
+            assert allocated, "no KV cache capacity"
         batch = ScheduledRequests()
         batch.generation_requests = list(requests)
         self.manager.prepare_resources(batch)
@@ -215,7 +230,8 @@ class SmallModel:
         self.manager.update_resources(batch)
         for request, consumed in zip(requests, past):
             kv_cache = self.manager.kv_cache_map[request.py_request_id]
-            assert kv_cache.resize(None, consumed + 1), "the manager did not record the token"
+            recorded = kv_cache.resize(None, consumed + 1)
+            assert recorded, "the manager did not record the token"
         return logits
 
     def _forward(self, requests, tokens, past, is_context: bool) -> torch.Tensor:
@@ -242,3 +258,14 @@ class SmallModel:
             md, input_ids=ids, position_ids=positions, return_context_logits=is_context
         )
         return logits.float()
+
+
+def model_fixture(seed: int = 0):
+    """A module-scoped fixture with one `SmallModel`, for a test module to assign to `model`."""
+
+    @pytest.fixture(scope="module")
+    def model() -> Iterator[SmallModel]:
+        with SmallModel(seed=seed) as m:
+            yield m
+
+    return model
