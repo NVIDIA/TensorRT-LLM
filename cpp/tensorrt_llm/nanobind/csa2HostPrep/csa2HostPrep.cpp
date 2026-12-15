@@ -836,6 +836,9 @@ nb::object batchLastPages(HostTable host, I32Array hostPoolOf, I32Array pools, I
     {
         return nb::none();
     }
+    // Snapshot the indices used for pointer arithmetic before releasing the GIL.
+    std::vector<std::pair<size_t, size_t>> poolIds;
+    poolIds.reserve(poolCount);
     for (size_t i = 0; i < poolCount; ++i)
     {
         int32_t const pool = pools(i);
@@ -849,20 +852,29 @@ nb::object batchLastPages(HostTable host, I32Array hostPoolOf, I32Array pools, I
         {
             return nb::none();
         }
+        poolIds.emplace_back(pool, hostPool);
     }
+    std::vector<size_t> specToPool;
+    specToPool.reserve(specs);
     for (size_t i = 0; i < specs; ++i)
     {
-        if (inverse(i) < 0 || static_cast<size_t>(inverse(i)) >= poolCount)
+        int64_t const pool = inverse(i);
+        if (pool < 0 || static_cast<size_t>(pool) >= poolCount)
         {
             return nb::none();
         }
+        specToPool.push_back(static_cast<size_t>(pool));
     }
+    std::vector<size_t> rowIds;
+    rowIds.reserve(count);
     for (size_t i = 0; i < count; ++i)
     {
-        if (rows(i) < 0 || static_cast<size_t>(rows(i)) >= host.shape(1))
+        int32_t const row = rows(i);
+        if (row < 0 || static_cast<size_t>(row) >= host.shape(1))
         {
             return nb::none();
         }
+        rowIds.push_back(static_cast<size_t>(row));
     }
 
     auto last = makeI64Matrix(specs, count);
@@ -878,8 +890,7 @@ nb::object batchLastPages(HostTable host, I32Array hostPoolOf, I32Array pools, I
         nb::gil_scoped_release release;
         for (size_t p = 0; p < poolCount; ++p)
         {
-            size_t const pool = pools(p);
-            size_t const hostPool = hostPoolOf(pool);
+            auto const& [pool, hostPool] = poolIds[p];
             for (size_t row = 0; row < count; ++row)
             {
                 size_t scratchLast = 0;
@@ -892,7 +903,7 @@ nb::object batchLastPages(HostTable host, I32Array hostPoolOf, I32Array pools, I
                         scratchLast = static_cast<size_t>(std::max<int64_t>(0, std::min(end, width)));
                     }
                 }
-                int32_t const* const page = table + hostPool * poolStride + rows(row) * rowStride;
+                int32_t const* const page = table + hostPool * poolStride + rowIds[row] * rowStride;
                 size_t column = limit;
                 if (column > scratchLast && page[column - 1] == bad)
                 {
@@ -913,7 +924,7 @@ nb::object batchLastPages(HostTable host, I32Array hostPoolOf, I32Array pools, I
         }
         for (size_t spec = 0; spec < specs; ++spec)
         {
-            std::copy_n(unique.get() + inverse(spec) * count, count, last.data() + spec * count);
+            std::copy_n(unique.get() + specToPool[spec] * count, count, last.data() + spec * count);
         }
     }
     return last.cast();

@@ -328,6 +328,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     _csa2_defer_decode_outputs: bool = False
     _csa2_deferred_decode_outputs: bool = False
     _csa2_pending_owner_tables: tuple | None = None
+    _csa2_main_domain_matrix: np.ndarray | None = None
     _csa2_pending_prepare: tuple | None = None
     _csa2_model_driven: bool = False
     _csa2_graph_reserved: bool = False
@@ -790,7 +791,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         # SWA-only plans and a single request with one owner are cheap to build directly.
         counts_by_owner = self._csa2_main_domain_counts
         if requests and counts_by_owner and (requests > 1 or len(counts_by_owner) > 1):
-            native = host_prep.shared_tables(lengths, tuple(counts_by_owner.values()), window)
+            matrix = self._csa2_main_domain_matrix
+            counts = tuple(counts_by_owner.values()) if matrix is None else matrix
+            native = host_prep.shared_tables(lengths, counts, window)
             if native is not None:
                 packed_rows, swa_rows, main_rows = native
                 for owner, packed_row, main_total in zip(
@@ -2571,6 +2574,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self.csa2_kv_sources = {}
         self._csa2_source_geometry = {}
         self._csa2_main_domain_counts = {}
+        self._csa2_main_domain_matrix = None
         self._csa2_shared_tables = {}
         self._csa2_swa_page_tables = {}
         self._csa2_compression = {}
@@ -2715,6 +2719,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             )
             self._check_owner_pages(owners, source_starts, ends, allocated_until, page_count)
         table_live = manager.batch_table_live()
+        self._csa2_main_domain_matrix = None
         numeric_counts = False
         if context_requests:
             # Shared prefill staging only uses the leading context rows. Include
@@ -2730,6 +2735,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 ratios = ratios[:, None]
                 np.multiply(last_pages, block // ratios, out=last_pages)
                 np.minimum(last_pages, manager.max_seq_len // ratios, out=last_pages)
+                self._csa2_main_domain_matrix = last_pages
                 self._csa2_main_domain_counts.update(zip(owners, last_pages))
             else:
                 last_pages = last_pages.tolist()

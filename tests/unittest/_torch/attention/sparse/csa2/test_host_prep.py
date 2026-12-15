@@ -387,6 +387,8 @@ def test_ctx_shared_tables_bitwise_in_mixed_batch(
     ) -> tuple[np.ndarray, int, list[int]]:
         assert ctx_lengths.tolist() == [5, 9]
         assert counts.tolist() == expected_counts
+        if owner_count == 16:
+            assert np.shares_memory(counts, meta._csa2_main_domain_counts[owners[-1]])
         result = native.shared_tables(ctx_lengths, counts, window)
         assert result is not None
         dispatched.append(True)
@@ -490,6 +492,13 @@ def test_ctx_batch_last_pages_bitwise(monkeypatch: pytest.MonkeyPatch, width: in
         assert host_prep.batch_last_pages(*args) is None
         manager._batch_rows = strided_rows
         np.testing.assert_array_equal(manager.batch_last_pages(specs, 3, width), expected)
+        host[1, 1, 0, -1] = 11
+        np.testing.assert_array_equal(
+            manager.batch_pages_allocated(
+                [specs[1]], [1, 1, 1], [-1, -columns - 1, columns - 1], width
+            ),
+            [[False, False, True]],
+        )
     if width == 257:
         np.testing.assert_array_equal(actual, [[130, 0, 0], [0, 256, 10], [130, 0, 0]])
     assert (

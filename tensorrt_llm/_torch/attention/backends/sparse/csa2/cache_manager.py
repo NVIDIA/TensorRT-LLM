@@ -1794,12 +1794,13 @@ class CSA2CacheManager(KVCacheManagerV2):
             self._scratch_pools[pools, None],
             self._batch_rows[rows][None],
             0,
-            np.minimum(columns, limit - 1)[None],
+            np.clip(columns, 0, limit - 1)[None],
         ]
         allocated = (pages != BAD_PAGE_INDEX) & (columns[None] < limit)
         if self._batch_scratch is not None:
             ranges = self._batch_scratch[pools[:, None], rows[None]]
             allocated |= (columns[None] >= ranges[..., 0]) & (columns[None] < ranges[..., 1])
+        allocated &= columns >= 0
         return allocated[inverse.reshape(-1)]
 
     def batch_last_pages(self, specs, count: int, width: int) -> np.ndarray:

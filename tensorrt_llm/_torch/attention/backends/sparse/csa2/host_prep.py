@@ -48,14 +48,18 @@ def available() -> bool:
 
 
 def shared_tables(
-    lengths: tuple[int, ...], counts: Sequence[tuple[int, ...] | np.ndarray], window: int
+    lengths: tuple[int, ...],
+    counts: Sequence[tuple[int, ...] | np.ndarray] | np.ndarray,
+    window: int,
 ) -> tuple[np.ndarray, int, list[int]] | None:
     """Pack context staging offsets and row totals, or return None on fallback.
 
     Lengths follow context request order. Counts are owner-major rows in the same request
-    order. Both inputs are converted to contiguous CPU int64 arrays. The returned int64 matrix
-    has shape ``[owners + 1, 3 * requests + 2]``. Row zero is the SWA-only plan, followed by
-    the supplied owner order. Each row holds first-query indices, SWA offsets, and main offsets.
+    order. Inputs use NumPy's ``asarray(..., dtype=np.int64)`` conversion. The binding requires
+    contiguous arrays of shapes ``[requests]`` and ``[owners, requests]``, including when there
+    are zero owners. The returned int64 matrix has shape ``[owners + 1, 3 * requests + 2]``.
+    Row zero is the SWA-only plan, followed by the supplied owners in order. Each row holds
+    first-query indices, SWA offsets, and main offsets.
     The scalar is the SWA row total and the list holds main row totals in matrix row order.
     """
     module = _resolve_module() if _available is None else _module
