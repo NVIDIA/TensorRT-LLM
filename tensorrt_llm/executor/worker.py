@@ -46,7 +46,7 @@ from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
-                    RequestError, WorkerCommIpcAddrs,
+                    RequestError, RequestRejected, WorkerCommIpcAddrs,
                     _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
 from .zmq_wire.transport import StrictProtoWireError, get_zmq_wire_mode
@@ -936,8 +936,13 @@ def worker_main(
                             try:
                                 worker.submit(req)
                             except RequestError as e:
-                                logger.error(f"submit request failed: {e}")
-                                logger.error(traceback.format_exc())
+                                if isinstance(e, RequestRejected):
+                                    # A client error; the server logs it.
+                                    logger.debug(
+                                        f"Request {req.id} rejected: {e}")
+                                else:
+                                    logger.error(f"submit request failed: {e}")
+                                    logger.error(traceback.format_exc())
                                 worker._await_response_helper.temp_error_responses.put(
                                     ErrorResponse(req.id, e, req.id))
                         else:

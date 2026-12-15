@@ -63,7 +63,8 @@ from .logprobs import (LogProbsResult, compute_prompt_logprobs,
 from .request import GenerationRequest, LoRARequest, PostprocParams
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
-                    RequestError, ResponseWrapper, bucket_responses_by_frontend,
+                    RequestError, RequestRejected, ResponseWrapper,
+                    bucket_responses_by_frontend,
                     context_length_exceeded_message, frontend_lane_index,
                     get_metrics_dict, is_llm_response)
 
@@ -462,7 +463,7 @@ class BaseWorker(GenerationExecutor):
         spec_config = getattr(self.llm_args, "speculative_config", None)
         if spec_config is not None and spec_config.spec_dec_mode.use_one_engine(
         ):
-            raise RequestError(
+            raise RequestRejected(
                 "logprobs are not supported with one-model speculative decoding and disaggregated "
                 "schedule_style generation_first: the first token's logprob is not handed to the "
                 "generation worker. Use schedule_style context_first, or drop logprobs."
@@ -476,9 +477,9 @@ class BaseWorker(GenerationExecutor):
         request_type = (request.disaggregated_params.request_type
                         if request.disaggregated_params is not None else None)
         if prompt_embeds.embeds is None and request_type != "generation_only":
-            raise RequestError("prompt_embeds carries no rows.")
+            raise RequestRejected("prompt_embeds carries no rows.")
         if self.llm_args is None:
-            raise RequestError("prompt_embeds requires the PyTorch backend.")
+            raise RequestRejected("prompt_embeds requires the PyTorch backend.")
         unsupported = []
         if self.llm_args.speculative_config is not None:
             unsupported.append("speculative decoding")
@@ -488,14 +489,14 @@ class BaseWorker(GenerationExecutor):
         if parallel_config.cp_size > 1:
             unsupported.append("context parallelism")
         if unsupported:
-            raise RequestError("prompt_embeds is not supported with " +
-                               ", ".join(unsupported) + ".")
+            raise RequestRejected("prompt_embeds is not supported with " +
+                                  ", ".join(unsupported) + ".")
         from .._torch.models.modeling_utils import \
             prompt_embeds_unsupported_reason
         model = self.engine.model_engine.model
         reason = prompt_embeds_unsupported_reason(model)
         if reason is not None:
-            raise RequestError(
+            raise RequestRejected(
                 f"prompt_embeds is not supported by {type(model).__name__}: "
                 f"{reason}.")
         config = model.config
@@ -503,7 +504,7 @@ class BaseWorker(GenerationExecutor):
             config = config.text_config
         hidden_size = config.hidden_size
         if prompt_embeds.hidden_size != hidden_size:
-            raise RequestError(
+            raise RequestRejected(
                 f"prompt_embeds hidden size ({prompt_embeds.hidden_size}) "
                 f"does not match the model hidden size ({hidden_size}).")
         # The dtype the weights load in: bfloat16 when the checkpoint names none.
@@ -519,12 +520,12 @@ class BaseWorker(GenerationExecutor):
                 and prompt_embeds.dtype != model_dtype
                 and max(abs(v) for v in value_range(prompt_embeds.embeds))
                 > torch.finfo(model_dtype).max):
-            raise RequestError(
+            raise RequestRejected(
                 f"prompt_embeds holds values outside the "
                 f"{str(model_dtype).removeprefix('torch.')} range of this "
                 "model.")
         if int(prompt_embeds.positions[-1]) >= request.prompt_len:
-            raise RequestError(
+            raise RequestRejected(
                 "prompt_embeds positions exceed the prompt length.")
         if (request_type in ("context_only", "generation_only")
                 and request.disaggregated_params.schedule_style
@@ -534,14 +535,14 @@ class BaseWorker(GenerationExecutor):
                 ]) > 1):
             # Child candidates share the parent's id and only it receives KV;
             # the handoff carries no per-beam first-token log probs.
-            raise RequestError(
+            raise RequestRejected(
                 "prompt_embeds with disaggregated schedule_style "
                 "generation_first supports only n=1 and best_of=1.")
         if (request_type in ("context_only", "generation_only")
                 and not self._cache_manager_keys_rows()):
             # The V1 transceiver looks up transferred blocks without the
             # request salt that carries the embedding identity.
-            raise RequestError(
+            raise RequestRejected(
                 "prompt_embeds with disaggregated serving requires "
                 "kv_cache_config.use_kv_cache_manager_v2=True.")
 
@@ -564,7 +565,7 @@ class BaseWorker(GenerationExecutor):
                          result_wait_queue=None) -> int:
         assert request.id is not None
         if request.prompt_adapter_request is not None:
-            raise RequestError(
+            raise RequestRejected(
                 "Prompt adapters are not supported by the PyTorch executor.")
         self._check_prompt_embeds(request)
         self._check_generation_first_logprobs(request)
@@ -694,7 +695,7 @@ class BaseWorker(GenerationExecutor):
                         and request.sampling_params.return_generation_logits):
                     # The auxiliary transfer carries the first token's logprobs
                     # but not its vocabulary-sized logits.
-                    raise RequestError(
+                    raise RequestRejected(
                         "return_generation_logits is not supported with "
                         "disaggregated schedule_style generation_first.")
                 request_type = request.disaggregated_params.get_request_type()
@@ -814,6 +815,8 @@ class BaseWorker(GenerationExecutor):
             # The input envelope now owns the restored media tensors.
             request.multimodal_params = None
             return req_id
+        except RequestError:
+            raise
         except Exception as e:
             raise RequestError(str(e)) from e
 

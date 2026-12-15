@@ -24,7 +24,7 @@ from ..llmapi.utils import logger_debug
 from ..logger import logger
 from .request import GenerationRequest
 from .rpc import RPCServer
-from .utils import ErrorResponse, RequestError
+from .utils import ErrorResponse, RequestError, RequestRejected
 
 
 class RpcWorkerMixin:
@@ -233,9 +233,16 @@ class RpcWorkerMixin:
                     raise
                 # The proxy sends submit without waiting for a reply, so the
                 # rejection reaches the client on the response stream instead.
-                logger.error(f"Failed to submit request {request.id}: {e}")
+                if isinstance(e, RequestRejected):
+                    # A client error: its type tells the server so. A fresh
+                    # one, as e's traceback would keep the request alive.
+                    logger.debug(f"Failed to submit request {request.id}: {e}")
+                    error = RequestRejected(str(e))
+                else:
+                    logger.error(f"Failed to submit request {request.id}: {e}")
+                    error = str(e)
                 self._await_response_helper.temp_error_responses.put(
-                    ErrorResponse(request.id, str(e), request.id)
+                    ErrorResponse(request.id, error, request.id)
                 )
                 return None
             logger_debug(f"[worker] Submitted request {request.id}", color="green")

@@ -25,7 +25,7 @@ import pytest
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.rpc_worker_mixin import RpcWorkerMixin
-from tensorrt_llm.executor.utils import ErrorResponse, RequestError
+from tensorrt_llm.executor.utils import ErrorResponse, RequestError, RequestRejected
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
 from tensorrt_llm.sampling_params import SamplingParams
@@ -436,7 +436,7 @@ def _transport_worker(transport: str) -> GenerationExecutorWorker:
 
 
 @pytest.mark.parametrize("transport", ["ipc", "ipc-stats-rpc", "rpc"])
-@pytest.mark.parametrize("error_type", [RequestError, RuntimeError])
+@pytest.mark.parametrize("error_type", [RequestError, RequestRejected, RuntimeError])
 def test_submit_rejection_preserves_transport_error_route(
     transport: str, error_type: type[Exception]
 ) -> None:
@@ -455,7 +455,16 @@ def test_submit_rejection_preserves_transport_error_route(
     if transport == "rpc":
         errors = worker._await_response_helper.temp_error_responses
         if stream_rejection:
-            assert errors.get_nowait() == ErrorResponse(17, str(error), 17)
+            sent = errors.get_nowait()
+            assert (sent.client_id, sent.request_id) == (17, 17)
+            if error_type is RequestRejected:
+                # It keeps its type, so the server logs a client error, but
+                # carries no traceback that would keep the request alive.
+                assert type(sent.error_msg) is RequestRejected
+                assert str(sent.error_msg) == "request rejected"
+                assert sent.error_msg.__traceback__ is None
+            else:
+                assert sent.error_msg == "request rejected"
         assert errors.empty()
         assert worker._response_queue.empty()
     else:

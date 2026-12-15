@@ -36,8 +36,10 @@ from test_common.serve.middleware import middleware_snapshot
 from test_common.serve.routes import _records_conflict, compare, effective_routes, snapshot_routes
 
 import tensorrt_llm._utils
+from tensorrt_llm.executor.utils import RequestRejected
 from tensorrt_llm.inputs.media_io import BaseMediaIO
 from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.serve import openai_server
 from tensorrt_llm.usage import usage_lib
 
 # threadleak is off: the scripted-generation tests create TestClients and run
@@ -389,13 +391,24 @@ def test_postprocess_worker_path_answers_through_postprocess_result(serve_env):
     assert any('"content"' in line for line in lines[:-1])
 
 
-def test_raise_on_call_returns_400_and_records_the_call(serve_env):
+@pytest.mark.parametrize("error_type", [RuntimeError, RequestRejected])
+def test_raise_on_call_returns_400_and_records_the_call(serve_env, monkeypatch, error_type):
     server = serve_env.build_openai_server(AggConfig())
-    server.generator.script(ScriptedOutput(raise_on_call=RuntimeError("scripted failure")))
+    server.generator.script(ScriptedOutput(raise_on_call=error_type("scripted failure")))
+    logged = []
+    for level in ("error", "warning"):
+        monkeypatch.setattr(
+            openai_server.logger, level, lambda msg, level=level: logged.append((level, msg))
+        )
     client = serve_env.client(server.app)
     response = client.post("/v1/chat/completions", json=_CHAT_BODY)
     assert response.status_code == 400
     assert response.json()["message"] == "scripted failure"
+    if error_type is RequestRejected:
+        # A rejected request is a client error: one warning line, no traceback.
+        assert logged == [("warning", "Request rejected: scripted failure")]
+    else:
+        assert ("error", "Traceback") in [(level, msg[:9]) for level, msg in logged]
     call = server.generator.generate_calls[0]
     assert call.result is None  # recorded before the scripted exception fired
     assert isinstance(call.sampling_params, SamplingParams)

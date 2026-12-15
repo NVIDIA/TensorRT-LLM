@@ -144,6 +144,10 @@ class RequestError(RuntimeError):
     ''' The error raised when the request is failed. '''
 
 
+class RequestRejected(RequestError):
+    """The error raised when a request is invalid for this engine; a client error."""
+
+
 # Machine-readable error code the OpenAI-compatible server attaches to
 # over-length-prompt rejections (mirrors OpenAI's "context_length_exceeded").
 CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
