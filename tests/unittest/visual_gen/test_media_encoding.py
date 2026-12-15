@@ -384,6 +384,7 @@ class _FakeStdin(BytesIO):
     def write(self, data: memoryview) -> int:
         time.sleep(self.seconds_per_write)
         owner = data.obj
+        assert isinstance(owner, np.ndarray)
         while isinstance(owner.base, np.ndarray):
             owner = owner.base
         self.owners.append(owner.base)

@@ -282,14 +282,15 @@ def _make_reserve_creator(
     )
     # Match ModelLoader: the model receives the effective, normalized config
     # from TorchLlmArgs rather than retaining the caller's input object.
-    model.model_config.multimodal_config = llm_args.multimodal_config
+    model.model_config = model.model_config.copy_with(
+        multimodal_config=llm_args.multimodal_config, disable_mm_encoder=disable_mm_encoder
+    )
     if isinstance(model, MultimodalModelMixin):
         cache_bytes = mm_encoder_output_budget_bytes or 0
         if model.encoder_cache_active:
-            cache_bytes = max(
-                cache_bytes,
-                model.model_config.multimodal_config.encoder_cache_max_bytes,
-            )
+            multimodal_config = model.model_config.multimodal_config
+            assert multimodal_config is not None
+            cache_bytes = max(cache_bytes, multimodal_config.encoder_cache_max_bytes)
         model._initialize_multimodal_encoder_cache(cache_bytes)
     item_scheduling = mm_encoder_output_budget_bytes is not None
     model_engine = _ModelEngine(

@@ -3054,7 +3054,7 @@ class OpenAIServer:
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except ValueError as e:
-            return self.create_error_response(str(e))
+            return self._create_error_response_for_exception(e)
         except Exception as e:
             logger.error(traceback.format_exc())
             return self._create_error_response_for_exception(e)
@@ -3622,6 +3622,9 @@ class OpenAIServer:
                 yield output
             yield "data: [DONE]\n\n"
 
+        promises: list[RequestOutput] = []
+        disconnect_tasks: list[asyncio.Task[None]] = []
+        http_response: Response | None = None
         input_started = _start_input_processing()
         try:
             if isinstance(request.prompt, list) and not request.prompt:
@@ -3653,7 +3656,6 @@ class OpenAIServer:
                 stream_response_id = f"cmpl-{uuid.uuid4().hex}"
                 stream_created = int(time.time())
 
-            promises: List[RequestOutput] = []
             postproc_params_collection: List[Optional[PostprocParams]] = []
             # Pass the model vocabulary size so ``logit_bias`` can be
             # expanded into an embedding bias tensor in the sampler.
@@ -3724,13 +3726,14 @@ class OpenAIServer:
                     trace_headers=trace_headers,
                     kv_hints=request.kv_hints,
                     **self._priority_kwargs(request))
-                asyncio.create_task(
-                    self.await_disconnected(raw_request, promise))
+                promises.append(promise)
+                disconnect_tasks.append(
+                    asyncio.create_task(
+                        self.await_disconnected(raw_request, promise)))
                 if not self.postproc_worker_enabled:
                     postproc_args.tokenizer = self.tokenizer
                     postproc_args.num_prompt_tokens = len(
                         promise.prompt_token_ids)
-                promises.append(promise)
                 postproc_params_collection.append(
                     None if self.postproc_worker_enabled else postproc_params)
 
@@ -3746,7 +3749,7 @@ class OpenAIServer:
                 ]
                 response_generator = merge_generators(generators) if len(
                     promises) > 1 else generators[0]
-                return StreamingResponse(
+                http_response = StreamingResponse(
                     content=generator_wrapper(response_generator),
                     media_type="text/event-stream")
             else:
@@ -3756,7 +3759,8 @@ class OpenAIServer:
                 ])
                 response = merge_completion_responses(rsps) if len(
                     rsps) > 1 else rsps[0]
-                return JSONResponse(content=response.model_dump())
+                http_response = JSONResponse(content=response.model_dump())
+            return http_response
         except CppExecutorError:
             logger.error(traceback.format_exc())
             # If internal executor error is raised, shutdown the server
@@ -3766,6 +3770,16 @@ class OpenAIServer:
             logger.error(traceback.format_exc())
             return self._create_error_response_for_exception(e)
         finally:
+            # A later prompt can fail or be cancelled while earlier requests
+            # are running. Keep them alive only once the response is ready.
+            if http_response is None:
+                for task in disconnect_tasks:
+                    task.cancel()
+                for promise in promises:
+                    try:
+                        promise.abort()
+                    except Exception as exc:
+                        logger.warning("Failed to abort completion: %s", exc)
             _record_input_processing("total", input_started)
 
     async def chat_harmony(self, request: ChatCompletionRequest,
@@ -3929,7 +3943,7 @@ class OpenAIServer:
                 return JSONResponse(response.model_dump())
 
         except ValueError as e:
-            return self.create_error_response(str(e))
+            return self._create_error_response_for_exception(e)
         except Exception as e:
             logger.error("Error in harmony chat completion: %s", e)
             logger.debug("Error details: %s", traceback.format_exc())

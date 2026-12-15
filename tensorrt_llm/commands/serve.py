@@ -73,7 +73,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     validate_config_bool, validate_internal_request_auth_key)
 from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           BaseCudaGraphConfig,
-                                          CacheTransceiverConfig,
+                                          CacheTransceiverConfig, KvCacheConfig,
                                           KvCacheConnectorConfig, SleepConfig,
                                           TorchLlmArgs, build_cli_config)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
@@ -565,6 +565,17 @@ def _bool_setting(value: object) -> bool:
         return pydantic.TypeAdapter(bool).validate_python(value)
     except pydantic.ValidationError:
         return False
+
+
+def _kv_events_enabled(cache: KvCacheConfig | dict | None) -> bool:
+    """Nested --set overrides can turn a validated config back into a dict."""
+    if cache is None:
+        return False
+    events = (cache.get("kv_events_config")
+              if isinstance(cache, dict) else cache.kv_events_config)
+    if isinstance(events, dict):
+        return _bool_setting(events.get("enable_kv_cache_events"))
+    return events is not None and events.enable_kv_cache_events
 
 
 def _dense_dwdp_setting(dwdp_config: object) -> bool:
@@ -1782,8 +1793,10 @@ def serve(
                 f"{env_name} must be a finite number greater than 0")
         return value
 
-    _parse_engine_timeout_env("TLLM_ENGINE_READY_TIMEOUT")
-    _parse_engine_timeout_env("TLLM_ENGINE_CONTROL_TIMEOUT")
+    engine_timeouts = {
+        name: _parse_engine_timeout_env(name)
+        for name in ("TLLM_ENGINE_READY_TIMEOUT", "TLLM_ENGINE_CONTROL_TIMEOUT")
+    }
     if engine_endpoint is not None:
         conflicting = {
             "--grpc (--grpc-protocol smg)": grpc
@@ -2028,7 +2041,8 @@ def serve(
                                  param_hint="--media_io_kwargs") from error
 
     def _serve_llm():
-        # Remote engine paths never build an LLM, so they are not an LLM startup.
+        # Remote frontends construct an LLM client but start no local
+        # inference engine to count in startup telemetry.
         if engine_endpoint is None:
             try:
                 from tensorrt_llm.usage.usage_lib import _mark_llm_startup
@@ -2058,27 +2072,14 @@ def serve(
                 raise click.UsageError(
                     f"{prefix} in the process environment and does not allow "
                     "env_overrides to change it.")
-            for timeout_env in (
-                    "TLLM_ENGINE_READY_TIMEOUT",
-                    "TLLM_ENGINE_CONTROL_TIMEOUT",
-            ):
+            for timeout_env, timeout in engine_timeouts.items():
                 if timeout_env not in env_overrides:
                     continue
-                raw_proc = os.getenv(timeout_env)
-                override_raw = env_overrides[timeout_env]
-                override_str = ("" if override_raw is None else
-                                str(override_raw).strip())
-                same_timeout = False
-                if raw_proc is not None:
-                    proc_str = raw_proc.strip()
-                    if override_str == proc_str:
-                        same_timeout = True
-                    else:
-                        try:
-                            same_timeout = (
-                                float(override_str) == float(proc_str))
-                        except ValueError:
-                            same_timeout = False
+                override = str(env_overrides[timeout_env]).strip()
+                try:
+                    same_timeout = float(override) == timeout
+                except ValueError:
+                    same_timeout = False
                 if not same_timeout:
                     raise click.UsageError(
                         f"{timeout_env} must be set in the process environment "
@@ -2202,6 +2203,13 @@ def serve(
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support cache_transceiver_config"
                 )
+            if llm_args.get("kv_connector_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support kv_connector_config")
+            if _kv_events_enabled(llm_args.get("kv_cache_config")):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support "
+                    "kv_cache_config.kv_events_config.enable_kv_cache_events")
             if (internal_disagg_auth_key is not None
                     or llm_args.get("internal_request_auth_key") is not None):
                 raise click.UsageError(
@@ -2375,7 +2383,7 @@ def serve(
                 with _provision_kv_cache_pool(
                         llm_args,
                         owns_engine=not grpc_multi_frontend.is_attached_frontend
-                ) as llm_args:
+                        and engine_endpoint is None) as llm_args:
                     launch_grpc_server(
                         host=host,
                         port=port,
@@ -2389,10 +2397,6 @@ def serve(
                         subagent_affinity_auth_key=internal_disagg_auth_key)
         else:
             if engine_endpoint is not None:
-                if disagg_cluster_config is not None or server_role is not None:
-                    raise click.UsageError(
-                        "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
-                        "do not set disagg_cluster or --server_role")
                 try:
                     import tensorrt_llm.llmapi.engine_client.grpc_proxy  # noqa: F401
                 except ImportError as error:
@@ -2401,7 +2405,7 @@ def serve(
                         "Restore its runtime with `python -m pip install "
                         "\"grpcio>=1.73.1,<2\" "
                         "\"grpcio-health-checking>=1.73.1,<1.82\" "
-                        "\"protobuf>=6.30.2,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
+                        "\"protobuf>=6.33.6,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
                     ) from error
             # Default: launch OpenAI HTTP server
             launch_server(
