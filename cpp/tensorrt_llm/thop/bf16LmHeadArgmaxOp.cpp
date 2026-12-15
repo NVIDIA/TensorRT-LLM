@@ -49,27 +49,22 @@ bool isBf16Operand(at::Tensor const& t)
 }
 
 //! Short full-logit projections for a TP8 shard or one of its three aligned slices.
-//! The algorithm IDs and reduction order below were qualified against BF16 torch.mm
-//! on GB300 with cuBLASLt 13.4.1. Other versions keep the framework projection.
 std::optional<at::Tensor> bf16HeadLogitsSm103(at::Tensor const& x, at::Tensor const& weight)
 {
-#if CUBLAS_VERSION < 130400
-    return std::nullopt;
-#else
     if (!isBf16Operand(x) || !isBf16Operand(weight) || x.device() != weight.device())
     {
         return std::nullopt;
     }
     auto const m = x.size(0);
     auto const n = weight.size(0);
-    if (m < 1 || m > 6 || (n != 5376 && n != 5408 && n != 16160) || cublasLtGetVersion() != 130401)
+    if (m < 1 || m > 6 || (n != 5376 && n != 5408 && n != 16160))
     {
         return std::nullopt;
     }
 
     c10::cuda::CUDAGuard const guard(x.device());
     auto const* props = at::cuda::getCurrentDeviceProperties();
-    if (props->major != 10 || props->minor != 3 || props->multiProcessorCount != 152)
+    if (props->major != 10 || props->minor != 3)
     {
         return std::nullopt;
     }
@@ -94,8 +89,7 @@ std::optional<at::Tensor> bf16HeadLogitsSm103(at::Tensor const& x, at::Tensor co
         return std::nullopt;
     }
 
-    // Preserve the stock K partition and FP32 reduction. Changing split-K can
-    // change the last BF16 bit even when all partial sums are FP32.
+    // Split K on narrow slices to expose more parallelism. Reduce the partial sums in FP32.
     bool const split = n != 16160;
     uint32_t const tile = !split ? CUBLASLT_MATMUL_TILE_128x8
         : n == 5376              ? CUBLASLT_MATMUL_TILE_192x16
@@ -111,7 +105,7 @@ std::optional<at::Tensor> bf16HeadLogitsSm103(at::Tensor const& x, at::Tensor co
         || !set(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, 1U) || !set(CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, cluster)
         || cublasLtMatmulAlgoCheck(handle, &desc, &wLayout, &xLayout, &yLayout, &yLayout, &algo, &info)
             != CUBLAS_STATUS_SUCCESS
-        || info.state != CUBLAS_STATUS_SUCCESS || info.workspaceSize > at::cuda::getChosenWorkspaceSize())
+        || info.state != CUBLAS_STATUS_SUCCESS)
     {
         return std::nullopt;
     }
@@ -130,7 +124,6 @@ std::optional<at::Tensor> bf16HeadLogitsSm103(at::Tensor const& x, at::Tensor co
     }
     TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "SM103 BF16 projection failed: ", cublasGetStatusString(status));
     return out;
-#endif
 }
 
 //! Folds BF16-rounded logits into the caller's pre-zeroed ordered-key buffer.

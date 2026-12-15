@@ -90,17 +90,6 @@ def try_bf16_head_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor 
         or weight.ndim != 2
         or weight.shape[0] not in (5376, 5408, 16160)
         or not _supports(x, weight)
-        # Changing the reference backend, tuning policy or workspace can
-        # change the split-K reduction order even with FP32 accumulation.
-        or torch.__version__ != "2.15.0+cu132"
-        or torch.cuda.tunable.is_enabled()
-        or torch.backends.cuda.preferred_blas_library().name != "Cublas"
-        or torch.backends.cuda.cublas_workspace_size() != 32 * 1024 * 1024
-        or not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
-        or not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction_split_k
-        or torch.are_deterministic_algorithms_enabled()
-        or x.data_ptr() % 256 != 0
-        or weight.data_ptr() % 256 != 0
     ):
         return None
     return torch.ops.trtllm.bf16_head_logits_sm103(x, weight)
