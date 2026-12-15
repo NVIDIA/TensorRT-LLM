@@ -4545,6 +4545,7 @@ def test_sm103_post_collapse_norm_cluster_and_postmoe_fold(
         (32, "plane", True, True, False, "cluster"),
         (32, "plane", True, False, True, "cluster"),
         (128, "masked", False, True, False, "tma"),
+        (128, "two_round", False, False, False, "tma"),
         (128, "masked", False, True, True, "cute"),
         (128, "shared_add", False, False, False, "tma"),
     ],
@@ -4566,6 +4567,8 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     _require_sm103_mhc()
     from tensorrt_llm._torch.modules.mhc import mhc_lowm
 
+    if m == 128 and torch.cuda.get_device_properties().multi_processor_count < m:
+        backend = "cute"
     hidden = V41_REAL_HIDDEN_SIZE
     x, res, post, comb, pre, weight = _split_inputs(m)
     plane = torch.randn(m, 6, hidden, dtype=torch.bfloat16, device=x.device) * 0.25
@@ -4581,11 +4584,17 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
         scores[1, 0], plane[1, 0, 0], x[1, 0] = 2.0**-30, -(2.0**-126), -0.0
         post[1].fill_(1)
         comb[1].fill_(1)
+    if fold == "two_round":
+        # BF16 rounds the routed sum to one before the shared operand cancels it.
+        plane[2, :, 0].zero_()
+        plane[2, 0, 0], plane[2, 1, 0], x[2, 0] = 1.0, 2.0**-8, -1.0
+        post[2].fill_(1)
+        comb[2].zero_()
     folded = (
         mhc_lowm.MoeSharedAdd(x, plane[:, 0].contiguous())
         if fold == "shared_add"
         else mhc_lowm.MoeCombinePlane(
-            x, plane, indices, int(indices is not None), scores, single_round=not out_sq
+            x, plane, indices, int(indices is not None), scores, single_round=fold != "two_round"
         )
     )
     res_input = res.clone()
@@ -4607,12 +4616,17 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     @triton.jit
     def write_residual(src, dst, size: tl.constexpr):
         tl.extra.cuda.gdc_launch_dependents()
-        offset = tl.program_id(0) * 4096 + tl.arange(0, 4096)
+        # Widen the overlap window. CUDA can also serialize the two launches.
+        start = tl.extra.cuda.globaltimer()
+        now = start
+        while now - start < 100_000:
+            now = tl.extra.cuda.globaltimer()
+        offset = tl.program_id(0) * 32768 + tl.arange(0, 32768)
         tl.store(dst + offset, tl.load(src + offset, offset < size), offset < size)
 
     def produce() -> None:
         if after_wait:
-            grid = (triton.cdiv(res.numel(), 4096),)
+            grid = (triton.cdiv(res.numel(), 32768),)
             # pyrefly: ignore [unexpected-keyword]
             write_residual[grid](res, res_input, res.numel(), launch_pdl=True)
 
@@ -4640,11 +4654,20 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     assert res[0, 0, 0].view(torch.int16).item() == 8
     if fold == "masked":
         res[1, :, 0].fill_(-0.0)
-    if not after_wait:
+    if res_sq is not None:
+        res_sq.fill_(float("nan"))
+    if after_wait:
+        res_input.fill_(float("nan"))
+    else:
         res_input.copy_(res)
     graph.replay()
     torch.cuda.synchronize()
     actual_sq = res_sq.clone() if res_sq is not None else None
+    if actual_sq is not None:
+        sq_ref = actual[0].float().flatten(1).square().sum(-1)
+        torch.testing.assert_close(actual_sq, sq_ref, rtol=1e-5, atol=1e-4)
+    if fold == "two_round":
+        assert (actual[0][2, :, 0] == 0).all()
 
     with monkeypatch.context() as mp:
         if m == 32:

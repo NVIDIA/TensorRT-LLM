@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for SM103 2-CTA CuTe-DSL FusedRouterV4 (accuracy, CUDA Graph PDL replay, fallback)."""
 
+from typing import Any
+
 import pytest
 import torch
 from _torch.moe.models.deepseek_v41.routing.dsv4_router_test_utils import (
@@ -392,6 +394,8 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
     Both V4 launches use stream ordering for their 512-column 2-CTA TMEM allocation. The
     following ``dsv4_route`` still uses PDL. Replay mutates the inputs to verify captured launches.
     """
+    from cutlass.cutlass_dsl.cutlass import KernelLauncher
+
     from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import shared_activation_buffers
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
@@ -422,7 +426,17 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
     x_fp8, x_sf8 = shared_activation_buffers(num_tokens, HIDDEN_SIZE, x.device)
     deferred = frq.DeferredRouterGemm(x, weight)
 
-    # Compile the V4 and downstream routing specializations outside capture.
+    # Observe the actual two-CTA launch during compilation, even if another test warmed V4.
+    launch = KernelLauncher.launch
+    v4_pdl: list[bool] = []
+
+    def spy_launch(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("cluster") == (2, 1, 1):
+            v4_pdl.append(bool(kwargs.get("use_pdl", False)))
+        return launch(self, *args, **kwargs)
+
+    monkeypatch.setattr(frq, "_V4_COMPILED_CACHE", {})
+    monkeypatch.setattr(KernelLauncher, "launch", spy_launch)
     dsv4_route_nvfp4_quant(
         deferred,
         bias,
@@ -434,6 +448,8 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
         staged=staged_a,
         mxfp8=(x_fp8, x_sf8),
     )
+    monkeypatch.setattr(KernelLauncher, "launch", launch)
+    assert v4_pdl and not any(v4_pdl)
     dsv4_route(downstream_logits, bias, TOP_K, ROUTED_SCALING_FACTOR, torch.float32, HIDDEN_SIZE)
     torch.cuda.synchronize()
 
