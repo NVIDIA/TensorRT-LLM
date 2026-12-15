@@ -8,6 +8,7 @@ import dataclasses
 import datetime
 import json
 from collections.abc import Sequence
+from typing import cast
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -288,20 +289,21 @@ def parse_disagg_load_info(load: ProtoMessage | None) -> DisaggLoadSnapshot | No
     if full_name == pb.control_pb2.LoadInfo.DESCRIPTOR.full_name:
         if not load.HasField("disagg"):
             return None
-        disagg = load.disagg
+        disagg: pb.control_pb2.DisaggLoadInfo = cast("pb.control_pb2.LoadInfo", load).disagg
     elif full_name == pb.control_pb2.DisaggLoadInfo.DESCRIPTOR.full_name:
-        disagg = load
+        disagg = cast("pb.control_pb2.DisaggLoadInfo", load)
     else:
         raise TypeError(f"Expected LoadInfo or DisaggLoadInfo proto, got {full_name}")
     return DisaggLoadSnapshot(**{name: int(getattr(disagg, name)) for name in _DISAGG_LOAD_FIELDS})
 
 
-def _coerce_handoff_key(item: ProtoMessage | tuple[str, int]) -> ProtoMessage:
+def _coerce_handoff_key(item: ProtoMessage | tuple[str, int]) -> pb.disagg_pb2.HandoffKey:
     if isinstance(item, ProtoMessage):
         expected = pb.disagg_pb2.HandoffKey.DESCRIPTOR.full_name
         if item.DESCRIPTOR.full_name != expected:
             raise TypeError(f"Expected {expected}, got {item.DESCRIPTOR.full_name}")
-        ctx_id, req_id = item.ctx_instance_id, int(item.disagg_request_id)
+        key_msg = cast("pb.disagg_pb2.HandoffKey", item)
+        ctx_id, req_id = key_msg.ctx_instance_id, int(key_msg.disagg_request_id)
     elif isinstance(item, tuple):
         if len(item) != 2:
             raise ValueError(f"Handoff key tuple must have length 2, got {len(item)}")
@@ -404,7 +406,7 @@ class ControlClient:
         ctx_instance_id: str | None = None,
         disagg_request_ids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> ProtoMessage:
+    ) -> pb.control_pb2.ReleaseHandoffsResponse:
         """Call ``ControlService.ReleaseHandoffs`` with validated ``HandoffKey`` items."""
         using_kw = ctx_instance_id is not None or disagg_request_ids is not None
         if (items is not None) == using_kw:

@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 from http import HTTPStatus
+from typing import cast
 
 import grpc
 import pytest
@@ -23,6 +25,8 @@ pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 _C, _CAP, _DP = pb.common_pb2, pb.capabilities_pb2, pb.request_pb2.DisaggParams
 _CF, _GF = _C.SCHEDULE_STYLE_CONTEXT_FIRST, _C.SCHEDULE_STYLE_GENERATION_FIRST
 _AGG, _CTX, _GEN = _C.PHASE_AGGREGATED, _C.PHASE_CONTEXT_ONLY, _C.PHASE_GENERATION_ONLY
+_ServicerCtx = grpc.aio.ServicerContext[object, object]
+_HandoffItems = Sequence[ProtoMessage | tuple[str, int]]
 
 
 def _caps(
@@ -36,7 +40,7 @@ def _caps(
     bench: bool = False,
 ) -> pb.capabilities_pb2.Capabilities:
     c = _CAP.Capabilities()
-    c.model.name, c.model.architecture, c.model.vocab_size = "m31", "M3", 100
+    c.model.name, c.model.architecture, c.model.vocab_size = "test-model", "TestModel", 100
     c.model.max_seq_len, c.model.max_num_tokens = max_seq, 16
     c.tokenizer.vocab_size, c.tokenizer.bos_token_id = 100, 1
     c.tokenizer.files_sha256 = b"\x11" * 32
@@ -99,15 +103,13 @@ def _bad(
 
 
 def test_control_release_handoffs_and_disagg_load() -> None:
-    _Ctx = grpc.aio.ServicerContext[object, object]
-
     async def _run() -> None:
         seen: list[tuple[str, int]] = []
         with_disagg = False
 
         class _Svc(grpc_stubs.ControlServiceServicer):
             async def ReleaseHandoffs(
-                self, req: pb.control_pb2.ReleaseHandoffsRequest, ctx: _Ctx
+                self, req: pb.control_pb2.ReleaseHandoffsRequest, ctx: _ServicerCtx
             ) -> ProtoMessage:
                 del ctx
                 res = []
@@ -116,7 +118,7 @@ def test_control_release_handoffs_and_disagg_load() -> None:
                     res.append(pb.control_pb2.ReleaseHandoffResult(key=it, status=(idx % 4) + 1))
                 return pb.control_pb2.ReleaseHandoffsResponse(results=res)
 
-            async def GetLoad(self, req: object, ctx: _Ctx) -> ProtoMessage:
+            async def GetLoad(self, req: object, ctx: _ServicerCtx) -> ProtoMessage:
                 del req, ctx
                 load = pb.control_pb2.LoadInfo(running_requests=3, queued_requests=1)
                 if with_disagg:
@@ -141,43 +143,39 @@ def test_control_release_handoffs_and_disagg_load() -> None:
             assert seen == [("ctx-0", 101), ("ctx-0", 102), ("c1", 0), ("c1", (1 << 64) - 1)]
 
             agg = await cli.get_load()
-            assert (
-                ctrl_m.parse_disagg_load_info(None) is None and await cli.get_disagg_load() is None
-            )
+            assert ctrl_m.parse_disagg_load_info(None) is None
+            assert await cli.get_disagg_load() is None
             assert ctrl_m.parse_disagg_load_info(agg) is None
             assert "disaggLoadStats" not in ctrl_m.load_info_proto_to_iteration_stat(agg)
 
             with_disagg = True
             d_load = await cli.get_load()
+            assert isinstance(d_load, pb.control_pb2.LoadInfo)
             exp = ctrl_m.DisaggLoadSnapshot(
                 accepted_context_only=10, active_handoffs=2, released_handoffs=4
             )
-            assert (
-                await cli.get_disagg_load() == exp
-                and ctrl_m.parse_disagg_load_info(d_load.disagg) == exp
-            )
+            assert await cli.get_disagg_load() == exp
+            assert ctrl_m.parse_disagg_load_info(d_load.disagg) == exp
             dstat = ctrl_m.load_info_proto_to_iteration_stat(d_load)["disaggLoadStats"]
             assert isinstance(dstat, dict) and dstat["active_handoffs"] == 2
             with pytest.raises(TypeError):
                 ctrl_m.parse_disagg_load_info(pb.control_pb2.GetLoadRequest())
 
-            rel: Callable[..., Awaitable[object]] = cli.release_handoffs
             bad_items: list[object] = [[], [("", 1)], [("c", -1)], [("c", True)], [("c", 1 << 64)]]
             bad_items.extend(([("c",)], "c", [pb.control_pb2.GetLoadRequest()]))
             for item in bad_items:
                 with pytest.raises((ValueError, TypeError)):
-                    await rel(item)
-            bad_kws: list[dict[str, object]] = [
-                {},
-                {"ctx_instance_id": "c"},
-                {"disagg_request_ids": [1]},
-            ]
-            bad_kws.append({"ctx_instance_id": " ", "disagg_request_ids": [1]})
-            for kw in bad_kws:
+                    await cli.release_handoffs(cast("_HandoffItems", item))
+            bad_calls: tuple[Callable[[], Awaitable[object]], ...] = (
+                lambda: cli.release_handoffs(),
+                lambda: cli.release_handoffs(ctx_instance_id="c"),
+                lambda: cli.release_handoffs(disagg_request_ids=[1]),
+                lambda: cli.release_handoffs(ctx_instance_id=" ", disagg_request_ids=[1]),
+                lambda: cli.release_handoffs([("c", 1)], ctx_instance_id="c"),
+            )
+            for call in bad_calls:
                 with pytest.raises((ValueError, TypeError)):
-                    await rel(**kw)
-            with pytest.raises(ValueError):
-                await rel([("c", 1)], ctx_instance_id="c")
+                    await call()
         finally:
             await ch.close()
             await srv.stop(grace=0)
@@ -241,16 +239,16 @@ def test_capability_properties_and_disagg_request_validation() -> None:
     cap_m.CapabilityCache(_caps((_GEN,), bench=True)).validate_request(_req(_GEN, _DP()))
 
 
-def test_r12_role_reconnect_and_pd_peer_validation() -> None:
+def test_role_reconnect_and_pd_peer_validation() -> None:
     p = _caps((_CTX,), keys=("k2", "k1"))
     d = _caps((_GEN,), keys=("k1", "k2"), max_seq=256, max_ho=8192)
     cap_m.CapabilityCache(p).validate_server_role("context")
     cap_m.validate_server_role(d, "GENERATION")
     cap_m.validate_server_role(_CAP.Capabilities(), "aggregated")
 
-    def _peer_err(fn: Callable[..., None], *args: object) -> None:
+    def _peer_err(call: Callable[[], None]) -> None:
         with pytest.raises(err_m.EngineRequestError) as exc:
-            fn(*args)
+            call()
         assert exc.value.code == _C.ERROR_CODE_PEER_INCOMPATIBLE
         assert exc.value.http_status == HTTPStatus.INTERNAL_SERVER_ERROR
 
@@ -258,7 +256,7 @@ def test_r12_role_reconnect_and_pd_peer_validation() -> None:
         cap_m.validate_server_role(p, "bogus")
     assert e_arg.value.code == _C.ERROR_CODE_INVALID_ARGUMENT
     for bc, role in ((p, "generation"), (_caps(tb=""), "context"), (p, "aggregated")):
-        _peer_err(cap_m.validate_server_role, bc, role)
+        _peer_err(partial(cap_m.validate_server_role, bc, role))
 
     re_p = _caps(keys=("k2", "k3"), max_ho=8192)
     cap_m.validate_reconnect_compatibility(p, re_p, expected_role="context")
@@ -287,9 +285,9 @@ def test_r12_role_reconnect_and_pd_peer_validation() -> None:
     common += [("disagg.integrity.key_ids", ["k9"]), ("disagg.digest_versions", [2])]
     common += [("disagg.uses_engine_state", False), ("disagg.max_handoff_bytes", 1024)]
     for path, val in [*common, ("tokenizer.files_sha256", b""), ("disagg.phases", [_GEN])]:
-        _peer_err(cap_m.validate_reconnect_compatibility, p, _mut(p, path, val))
+        _peer_err(partial(cap_m.validate_reconnect_compatibility, p, _mut(p, path, val)))
     for path, val in [*common, ("disagg.phases", [_CTX]), ("disagg.integrity.key_ids", ["k1"])]:
-        _peer_err(cap_m.validate_pd_peer_pair, p, _mut(d, path, val))
+        _peer_err(partial(cap_m.validate_pd_peer_pair, p, _mut(d, path, val)))
 
 
 def test_frame_decoder_preserves_signed_handoff_bytes_and_mac() -> None:

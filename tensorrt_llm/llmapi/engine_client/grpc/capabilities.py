@@ -615,7 +615,8 @@ class CapabilityCache:
                     f"max_request_bytes={max_request_bytes}"
                 )
 
-        req_phase = self._validate_phase_and_disagg(req)
+        req_msg = cast("pb.request_pb2.Request", req)
+        req_phase = self._validate_phase_and_disagg(req_msg)
         if req.HasField("lora"):
             raise EngineValidationError(
                 "lora is not supported by this engine",
@@ -671,8 +672,8 @@ class CapabilityCache:
                 else 1
             )
             prompt_len = len(req.prompt_tokens)
-            if req_phase == pb.common_pb2.PHASE_GENERATION_ONLY and req.HasField("disagg"):
-                prompt_len += int(req.disagg.prompt_tail_omitted_tokens)
+            if req_phase == pb.common_pb2.PHASE_GENERATION_ONLY and req_msg.HasField("disagg"):
+                prompt_len += int(req_msg.disagg.prompt_tail_omitted_tokens)
             max_seq_len = int(model_caps.max_seq_len)
             if max_seq_len > 0 and prompt_len >= max_seq_len:
                 raise EngineValidationError(
@@ -796,13 +797,13 @@ class CapabilityCache:
                         field="guided.json_object",
                     )
 
-        self._validate_scheduling(req, req_phase=req_phase)
+        self._validate_scheduling(req_msg, req_phase=req_phase)
         self._validate_kv(req)
 
-    def _validate_phase_and_disagg(self, req: ProtoMessage) -> int:
+    def _validate_phase_and_disagg(self, req: pb.request_pb2.Request) -> int:
         c = pb.common_pb2
         err_ph, err_da = c.ERROR_CODE_PHASE_NOT_SUPPORTED, c.ERROR_CODE_UNSUPPORTED_IN_DISAGG
-        req_phase = int(getattr(req, "phase"))
+        req_phase = int(req.phase)
         if req_phase not in _VALID_PHASES:
             _fail_validation("phase", f"phase={req_phase} is not supported", err_ph)
         if req_phase == c.PHASE_AGGREGATED:
@@ -1061,7 +1062,7 @@ class CapabilityCache:
                 )
 
     def _validate_scheduling(
-        self, req: ProtoMessage, *, req_phase: int = pb.common_pb2.PHASE_AGGREGATED
+        self, req: pb.request_pb2.Request, *, req_phase: int = pb.common_pb2.PHASE_AGGREGATED
     ) -> None:
         caps = self._caps
         sc = caps.sched if caps.HasField("sched") else None
@@ -1220,9 +1221,12 @@ def _check_shared_caps(
     err: list[str] = []
     if a.HasField("model") and b.HasField("model"):
         am, bm = a.model, b.model
-        for attr in ("name", "architecture", "vocab_size"):
-            if getattr(am, attr) and getattr(bm, attr) and getattr(am, attr) != getattr(bm, attr):
-                err.append(f"model.{attr} mismatch")
+        if am.name and bm.name and am.name != bm.name:
+            err.append("model.name mismatch")
+        if am.architecture and bm.architecture and am.architecture != bm.architecture:
+            err.append("model.architecture mismatch")
+        if am.vocab_size and bm.vocab_size and am.vocab_size != bm.vocab_size:
+            err.append("model.vocab_size mismatch")
         if bool(am.is_encoder_decoder) != bool(bm.is_encoder_decoder):
             err.append("model.is_encoder_decoder mismatch")
         if am.max_seq_len and bm.max_seq_len and int(bm.max_seq_len) < int(am.max_seq_len):

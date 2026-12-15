@@ -309,7 +309,7 @@ class DecodedRow:
     time_breakdown: DecodedTimeBreakdown | None = None
     step_metrics: ProtoMessage | None = None
     error: ProtoMessage | None = None
-    handoff: ProtoMessage | None = None
+    handoff: pb.disagg_pb2.SignedHandoff | None = None
     raw_handoff_bytes: bytes | None = None
 
     @property
@@ -504,7 +504,7 @@ class FrameDecoder:
         step_metrics: ProtoMessage | None = None
         ctx_chunks: ProtoMessage | None = None
         error_info: ProtoMessage | None = synth_error
-        handoff: ProtoMessage | None = None
+        handoff: pb.disagg_pb2.SignedHandoff | None = None
         raw_handoff_bytes: bytes | None = None
 
         raw_extra_bytes: bytes | None = (
