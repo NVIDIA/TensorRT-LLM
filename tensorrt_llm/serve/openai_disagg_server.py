@@ -15,6 +15,7 @@
 
 # yapf: disable
 import asyncio
+import functools
 import inspect
 import json
 import os
@@ -23,7 +24,7 @@ import socket
 import traceback
 import uuid
 from contextlib import aclosing, asynccontextmanager
-from typing import AsyncGenerator, Callable, Optional
+from typing import AsyncGenerator, Callable, Optional, get_type_hints
 
 import aiohttp
 import uvicorn
@@ -267,13 +268,52 @@ def _wrap_accepts_hold_headers(wrap_fn: Callable) -> bool:
 
 async def _close_streaming_response(response: StreamingResponse) -> None:
     iterator = getattr(response, "body_iterator", None)
-    aclose = getattr(iterator, "aclose", None)
-    if callable(aclose):
-        await aclose()
+    try:
+        aclose = getattr(iterator, "aclose", None)
+        if callable(aclose):
+            await aclose()
+        else:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                close()
+    except Exception:
+        logger.warning(
+            "Failed to close rejected StreamingResponse body iterator:\n"
+            f"{traceback.format_exc()}")
+
+
+def _with_route_dialect(endpoint: Callable, dialect: str) -> Callable:
+    """Ensure ``endpoint`` carries ``dialect`` without mutating a subclass method."""
+    if getattr(endpoint, "__trtllm_dialect__", None) == dialect:
+        return endpoint
+    if (inspect.iscoroutinefunction(endpoint)
+            or inspect.iscoroutinefunction(getattr(endpoint, "__call__",
+                                                   None))):
+
+        @functools.wraps(endpoint)
+        async def wrapped(*args, **kwargs):
+            return await endpoint(*args, **kwargs)
     else:
-        close = getattr(iterator, "close", None)
-        if callable(close):
-            close()
+
+        @functools.wraps(endpoint)
+        def wrapped(*args, **kwargs):
+            return endpoint(*args, **kwargs)
+
+    try:
+        sig = inspect.signature(endpoint)
+        hints = get_type_hints(endpoint, include_extras=True)
+    except (AttributeError, NameError, TypeError, ValueError):
+        hints = {}
+    if hints:
+        params = [
+            p.replace(annotation=hints.get(p.name, p.annotation))
+            for p in sig.parameters.values()
+        ]
+        wrapped.__signature__ = sig.replace(
+            parameters=params,
+            return_annotation=hints.get("return", sig.return_annotation),
+        )
+    return route_dialect(dialect)(wrapped)
 
 
 class _DisaggChatBackend:
@@ -507,8 +547,8 @@ class OpenAIDisaggServer:
         # so /health and /cluster_info hook straight to self._coordinator.
         self.app.add_api_route("/v1/completions", self._wrap_entry_point(self._service.openai_completion, CompletionRequest), methods=["POST"])
         self.app.add_api_route("/v1/chat/completions", self._wrap_entry_point(self._service.openai_chat_completion, ChatCompletionRequest), methods=["POST"])
-        self.app.add_api_route("/v1/messages", self.anthropic_messages, methods=["POST"])
-        self.app.add_api_route("/v1/messages/count_tokens", self.anthropic_count_tokens, methods=["POST"])
+        self.app.add_api_route("/v1/messages", _with_route_dialect(self.anthropic_messages, ANTHROPIC), methods=["POST"])
+        self.app.add_api_route("/v1/messages/count_tokens", _with_route_dialect(self.anthropic_count_tokens, ANTHROPIC), methods=["POST"])
         self.app.add_api_route("/v1/responses", self._wrap_entry_point(self._service.openai_responses, ResponsesRequest), methods=["POST"])
         self.app.add_api_route("/v1/models", self.get_model, methods=["GET"])
         self.app.add_api_route("/health", self.health, methods=["GET"])

@@ -527,8 +527,8 @@ def test_anthropic_messages_streaming_and_rejection_through_wrap_override(tmp_pa
         }
 
         class _TrackedErrorStream:
-            def __init__(self):
-                self.aclose = AsyncMock()
+            def __init__(self, close_error=None):
+                self.aclose = AsyncMock(side_effect=close_error)
 
             def __aiter__(self):
                 return self
@@ -553,6 +553,26 @@ def test_anthropic_messages_streaming_and_rejection_through_wrap_override(tmp_pa
             "message": "Internal server error",
         }
 
+        failing_close_stream = _TrackedErrorStream(close_error=OSError("close failed"))
+        server.override_response = lambda: StreamingResponse(failing_close_stream, status_code=403)
+        rejected_stream = client.post(
+            "/v1/messages",
+            json={
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert rejected_stream.status_code == 403
+        failing_close_stream.aclose.assert_awaited_once()
+        assert rejected_stream.json() == {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Internal server error",
+            },
+        }
+
         server.override_response = lambda: Response(content=b"\xff", status_code=200)
         bad_utf8 = client.post(
             "/v1/messages",
@@ -567,3 +587,69 @@ def test_anthropic_messages_streaming_and_rejection_through_wrap_override(tmp_pa
             "type": "api_error",
             "message": "Internal server error",
         }
+
+
+def test_anthropic_route_overrides_without_decorator_preserve_validation_envelope(
+    tmp_path, server_cls
+):
+    """Undecorated subclass overrides of Anthropic routes keep the Anthropic validation envelope."""
+    from tensorrt_llm.serve.api.anthropic.protocol import (
+        AnthropicCountTokensRequest,
+        AnthropicMessagesRequest,
+    )
+
+    class _UndecoratedAnthropicOverrideAdaptor(server_cls):
+        def __init__(self, *args, **kwargs):
+            self.called = []
+            super().__init__(*args, **kwargs)
+
+        async def anthropic_messages(
+            self, request: AnthropicMessagesRequest, raw_request: Request
+        ) -> Response:
+            self.called.append(("messages", request.model))
+            return JSONResponse({"override": "messages", "model": request.model})
+
+        async def anthropic_count_tokens(self, request: AnthropicCountTokensRequest) -> Response:
+            self.called.append(("count_tokens", request.model))
+            return JSONResponse({"input_tokens": 42})
+
+    with isolated_serve_env(tmp_path) as env:
+        server = _UndecoratedAnthropicOverrideAdaptor(_disagg_server_config(), req_timeout_secs=7)
+        client = env.client(server.app, lifespan=False)
+
+        invalid_msg = client.post("/v1/messages", json={})
+        assert invalid_msg.status_code == 400
+        invalid_msg_body = invalid_msg.json()
+        assert invalid_msg_body["type"] == "error"
+        assert invalid_msg_body["error"]["type"] == "invalid_request_error"
+        assert isinstance(invalid_msg_body["error"]["message"], str)
+
+        invalid_count = client.post("/v1/messages/count_tokens", json={})
+        assert invalid_count.status_code == 400
+        invalid_count_body = invalid_count.json()
+        assert invalid_count_body["type"] == "error"
+        assert invalid_count_body["error"]["type"] == "invalid_request_error"
+        assert isinstance(invalid_count_body["error"]["message"], str)
+        assert server.called == []
+
+        ok_msg = client.post(
+            "/v1/messages",
+            json={
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert ok_msg.status_code == 200, ok_msg.text
+        assert ok_msg.json() == {"override": "messages", "model": "m"}
+
+        ok_count = client.post(
+            "/v1/messages/count_tokens",
+            json={
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert ok_count.status_code == 200, ok_count.text
+        assert ok_count.json() == {"input_tokens": 42}
+        assert server.called == [("messages", "m"), ("count_tokens", "m")]
