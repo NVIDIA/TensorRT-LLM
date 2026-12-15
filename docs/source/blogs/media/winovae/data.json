@@ -1457,6 +1457,33 @@
       "median_sm_clock_mhz": 1882.0,
       "median_power_w": 1042.3249999999998,
       "power_limit_w": 1100.0
+    },
+    "h200_decode_attempt": {
+      "revision": "5c3a6db54e4a4b760f4e0f9ca5f99908feceec27",
+      "target": "sm_90a",
+      "gpu": "NVIDIA H200",
+      "native_median_span_ms": 7502.18,
+      "winovae_median_span_ms": null,
+      "error": "NVVM_ERROR_COMPILATION: F32x2 intrinsics are not supported on this architecture",
+      "transform_kernel": "spatial_in_4_1_0_1_",
+      "raw_log_sha256": "0e944bec1e74a762ef3a367c10306c7f9ec11bc1a4bef5fc7472d7f7252d58fa"
+    },
+    "h200_encode_attempt": {
+      "revision": "5c3a6db54e4a4b760f4e0f9ca5f99908feceec27",
+      "target": "sm_90a",
+      "gpu": "NVIDIA H200",
+      "winovae_median_span_ms": null,
+      "error": "NVVM_ERROR_COMPILATION: F32x2 intrinsics are not supported on this architecture",
+      "raw_log_sha256": "753930b22d8a4d36e9000b8a4caca7a3f35aa52266341af16caad1d85c62b9cf"
+    },
+    "h200_901_frame_decode_attempt": {
+      "revision": "5c3a6db54e4a4b760f4e0f9ca5f99908feceec27",
+      "target": "sm_90a",
+      "gpu": "NVIDIA H200",
+      "workload": "bimanual_480x832_901f",
+      "winovae_median_span_ms": null,
+      "error": "NVVM_ERROR_COMPILATION: F32x2 intrinsics are not supported on this architecture",
+      "raw_log_sha256": "93a3eb4cc46bd1efaee78b7cd777bb3c20c77b83f6cbd8eee0ed29f27de9f166"
     }
   },
   "b300_first_call_memory": {

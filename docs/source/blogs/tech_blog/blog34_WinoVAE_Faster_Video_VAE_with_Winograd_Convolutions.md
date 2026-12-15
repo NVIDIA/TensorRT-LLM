@@ -386,7 +386,7 @@ cuDNN's Winograd algorithms apply within a convolution. Folding upsampling and w
 
 At 1024 channels, spatial F4 is 1.8 to 2.4× faster than cuDNN. At 512 channels the gain falls to 1.3 to 1.7×. At 256 channels, unfused F4 is slower than cuDNN from 180 × 320 upward. For a 360 × 640 feature map it takes 858.2 µs, against 654.8 µs for cuDNN. The fused width-only F2 kernel finishes in 516.7 µs despite computing more products. Across the 256-channel sizes tested, the fused kernel beats cuDNN by 1.27 to 1.35×. That gain includes both direct filtering along height and keeping intermediates on chip.
 
-WinoVAE selects among these paths using the channel count and the temporal frames available at each decoder level. On Hopper, spatial Winograd uses separate transforms and cuBLAS batched GEMMs. The current non-Blackwell path implements the transforms in CuTe DSL, without requiring Blackwell Tensor Memory.
+WinoVAE selects among these paths using the channel count and the temporal frames available at each decoder level. The cuBLAS path runs separate input and output transforms around batched GEMMs. The H200 compiler rejected the CuTe DSL spatial input transform for the tested video workloads. [H200 reproduction](../media/winovae/measurement_notes.md#h200-reproduction)
 
 <a id="table-kernel-selection"></a>
 
@@ -417,18 +417,19 @@ On the encoder, the final step fused padding and shortcut averaging alongside bl
 
 ## Results
 
-### Encoder and decoder latency on B300 and H200
+### Standalone encoder and decoder latency
 
-The standalone benchmark times the same 189-frame, 1280 × 720 video shape for each GPU. The inputs and weights are seeded random tensors at Cosmos3 VAE dimensions. Each comparison runs both implementations on the same GPU. Times are median GPU spans from the first to last kernel under CUDA-graph replay.
+The standalone benchmark uses 189 frames at 1280 × 720 with seeded random inputs and weights at Cosmos3 VAE dimensions. Both implementations ran on the same B300. Times are median GPU spans from the first to last kernel under CUDA-graph replay.
 
 <a id="table-component-latency"></a>
 
-*Table 3. Standalone VAE latency for 189 frames at 1280 × 720. The B300 row uses the same TensorRT-LLM revision as the Sim-Bimanual test. The H200 row is from an earlier development run.*
+*Table 3. Standalone VAE latency for 189 frames at 1280 × 720 using the same TensorRT-LLM revision as the Sim-Bimanual test.*
 
 | GPU | BF16 encode | WinoVAE encode | BF16 decode | WinoVAE decode |
 | :--- | ---: | ---: | ---: | ---: |
 | B300 | 1.427 s | 0.440 s | 4.356 s | 1.235 s |
-| H200 | 2.44 s | 0.92 s | 7.65 s | 2.61 s |
+
+On B300, WinoVAE is **3.53× faster for decode** and **3.24× faster for encode**. On H200, both WinoVAE video encode and decode stopped during warmup when the compiler rejected packed FP32 instructions in the spatial input transform. The companion notes record that result and the earlier H200 timings from the CUDA transform implementation. [H200 reproduction](../media/winovae/measurement_notes.md#h200-reproduction)
 
 ### End-to-end generation latency on B300
 
