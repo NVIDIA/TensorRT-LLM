@@ -108,6 +108,50 @@ class ImageServing(VisualGenBaseServing):
         if error is not None:
             logger.error(f"Background image edit generation failed: {error!r}")
 
+    @staticmethod
+    async def _settle_cancelled_result_loop(handle: "VisualGenResult") -> None:
+        """Let the executor loop run the cancellation queued by ``aresult()``."""
+        loop = getattr(getattr(handle, "executor", None), "_event_loop", None)
+        if (not isinstance(loop, asyncio.AbstractEventLoop) or loop.is_closed()
+                or not loop.is_running()):
+            return
+
+        caller_loop = asyncio.get_running_loop()
+        if loop is caller_loop:
+            for _ in range(3):
+                await asyncio.sleep(0)
+            return
+
+        done: asyncio.Future[None] = caller_loop.create_future()
+
+        def _resolve() -> None:
+            if not done.done():
+                done.set_result(None)
+
+        def _notify_caller() -> None:
+            try:
+                caller_loop.call_soon_threadsafe(_resolve)
+            except RuntimeError:
+                pass
+
+        def _step(remaining: int) -> None:
+            if remaining <= 0:
+                _notify_caller()
+                return
+            try:
+                loop.call_soon(_step, remaining - 1)
+            except RuntimeError:
+                _notify_caller()
+
+        try:
+            # Three callback turns after the queued ``waiter.cancel()`` let both
+            # direct awaits and one-level wrappers (``asyncio.wait_for``) unwind
+            # without creating any coroutine or task on the executor loop.
+            loop.call_soon_threadsafe(_step, 3)
+        except RuntimeError:
+            return
+        await done
+
     async def _shutdown_image_edit_tasks(self) -> None:
         """Settle submissions, then boundedly observe cancelled result waits."""
         observed = set()
@@ -131,6 +175,8 @@ class ImageServing(VisualGenBaseServing):
                 logger.warning(
                     f"{len(pending)} image edit generation task(s) still pending at shutdown"
                 )
+                for task in pending:
+                    task.cancel()
 
     def _supports_image_edit(self) -> bool:
         executor = getattr(self.generator, "executor", None)
@@ -433,7 +479,11 @@ class ImageServing(VisualGenBaseServing):
 
                 async def _submit_and_wait() -> "VisualGenOutput":
                     handle = await asyncio.shield(submission)
-                    return await handle.aresult()
+                    try:
+                        return await handle.aresult()
+                    except asyncio.CancelledError:
+                        await self._settle_cancelled_result_loop(handle)
+                        raise
 
                 # Keep ownership across both awaits even if the request goes
                 # away: generation cannot be cancelled, so consume its result.

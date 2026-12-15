@@ -1953,18 +1953,6 @@ class TestImageEdit:
                 assert self.response is not None
                 return self.response
 
-            async def wait_for_waiters_done(self) -> None:
-                async def _wait_for_done() -> None:
-                    waiters = [task for ref in self.waiters if (task := ref()) is not None]
-                    if not waiters:
-                        return
-                    await asyncio.wait(waiters)
-
-                future = asyncio.run_coroutine_threadsafe(_wait_for_done(), self._event_loop)
-                done, _ = await asyncio.wait((asyncio.wrap_future(future),), timeout=5)
-                assert done, "result waiters did not finish before executor shutdown"
-                future.result()
-
             def shutdown(self) -> None:
                 self._stop.set()
                 self.thread.join(5)
@@ -4256,7 +4244,7 @@ async def test_a_cancelled_request_keeps_its_parse_worker_until_the_parse_ends(
         return await submit(self, request)
 
     def blocking_parse(request, generator):
-        started.append(threading.current_thread().name)
+        started.append(threading.current_thread())
         if len(started) == 1:
             release.wait(10)
         return parse(request, generator)
@@ -4282,7 +4270,9 @@ async def test_a_cancelled_request_keeps_its_parse_worker_until_the_parse_ends(
     finally:
         release.set()
     assert resp.status_code == 202, resp.text
-    assert started == ["trtllm_media_load_0"] * 2
+    assert len(started) == 2
+    assert started[0] is started[1]
+    assert started[0].name == "trtllm_media_load_0"
 
 
 @pytest.mark.asyncio
@@ -4657,32 +4647,33 @@ class TestVisualGenGenerateEntryPoint:
         monkeypatch.setattr(VisualGenBaseServing, "_generate", spy)
         monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
 
-        client = _create_server(
+        with _build_visual_gen_server(
             MockVisualGen(
                 image_output=_make_dummy_image_tensor(),
                 video_output=_make_dummy_video_tensor(),
             )
-        )
-        resp = client.post(
-            "/v1/images/generations",
-            json={"prompt": "image", "response_format": "b64_json", "size": "64x64"},
-        )
-        assert resp.status_code == 200, resp.text
-        assert submitted == ["image"]
-        resp = client.post(
-            "/v1/videos/sync",
-            json=_sync_video_json("sync video"),
-            headers={"content-type": "application/json"},
-        )
-        assert resp.status_code == 200, resp.text
-        assert submitted == ["image", "sync video"]
-        resp = client.post(
-            "/v1/videos",
-            json=_sync_video_json("async video"),
-            headers={"content-type": "application/json"},
-        )
-        assert resp.status_code == 202, resp.text
-        assert submitted == ["image", "sync video", "async video"]
+        ) as server:
+            client = _ThreadSettlingTestClient(server.app)
+            resp = client.post(
+                "/v1/images/generations",
+                json={"prompt": "image", "response_format": "b64_json", "size": "64x64"},
+            )
+            assert resp.status_code == 200, resp.text
+            assert submitted == ["image"]
+            resp = client.post(
+                "/v1/videos/sync",
+                json=_sync_video_json("sync video"),
+                headers={"content-type": "application/json"},
+            )
+            assert resp.status_code == 200, resp.text
+            assert submitted == ["image", "sync video"]
+            resp = client.post(
+                "/v1/videos",
+                json=_sync_video_json("async video"),
+                headers={"content-type": "application/json"},
+            )
+            assert resp.status_code == 202, resp.text
+            assert submitted == ["image", "sync video", "async video"]
 
         edit_gen = MockVisualGen(
             image_output=_make_dummy_image_tensor(4, 4),
@@ -4694,13 +4685,20 @@ class TestVisualGenGenerateEntryPoint:
                 ),
             },
         )
-        edit_client = _create_server(edit_gen, model_name="Qwen/Qwen-Image-Layered")
-        resp = edit_client.post(
-            "/v1/images/edits",
-            json={"prompt": "edit", "image": _b64_white_png_1x1(), "response_format": "b64_json"},
-        )
-        assert resp.status_code == 200, resp.text
-        assert submitted == ["image", "sync video", "async video", "edit"]
+        with _build_visual_gen_server(
+            edit_gen, model_name="Qwen/Qwen-Image-Layered"
+        ) as edit_server:
+            edit_client = _ThreadSettlingTestClient(edit_server.app)
+            resp = edit_client.post(
+                "/v1/images/edits",
+                json={
+                    "prompt": "edit",
+                    "image": _b64_white_png_1x1(),
+                    "response_format": "b64_json",
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            assert submitted == ["image", "sync video", "async video", "edit"]
 
     def test_generate_submits_off_the_event_loop(self, tmp_path, media_load_executor):
         """``_generate`` runs ``generate_async`` in a worker thread, because it
@@ -4728,6 +4726,6 @@ class TestVisualGenGenerateEntryPoint:
             handle = await serving._generate("prompt", gen.default_params)
             return threading.current_thread(), await handle.aresult()
 
-        loop_thread, output = _run_async(submit())
+        loop_thread, output = asyncio.run(submit())
         assert output.image is not None
         assert seen["thread"] is not loop_thread
