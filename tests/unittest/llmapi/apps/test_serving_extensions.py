@@ -41,6 +41,7 @@ pytestmark = pytest.mark.cpu_only
         ("nemotron4", "grammar"),
         ("nemotron4_text", "grammar"),
         ("mistral_large_4", "native"),
+        ("ergo", None),
         ("qwen3", None),
         ("qwen3_next", None),
         ("unknown", None),
@@ -1403,6 +1404,31 @@ class TestExtensionHooks:
         tool = self._namespaced_tool(namespace=namespace, name=name)
 
         assert deepseek_v41.serialize_tool(tool) == tool.model_dump()
+
+    @pytest.mark.parametrize(
+        "client_kwargs", [None, {}, {"enable_thinking": True}, {"reasoning_effort": "high"}]
+    )
+    def test_ergo_renders_a_named_tool_choice_with_the_reasoning_block_closed(
+        self, client_kwargs
+    ) -> None:
+        """The call a named `tool_choice` writes into the prompt follows a closed block."""
+        fields = {} if client_kwargs is None else {"chat_template_kwargs": client_kwargs}
+        request = _chat_request(
+            tools=[_WEATHER_TOOL],
+            tool_choice={"type": "function", "function": {"name": "get_weather"}},
+            **fields,
+        )
+        apply_model_chat_extensions(request, "ergo")
+        assert request.chat_template_kwargs == {**(client_kwargs or {}), "enable_thinking": False}
+
+    @pytest.mark.parametrize("tool_choice", [None, "auto", "none"])
+    def test_ergo_leaves_the_thinking_of_other_requests_as_sent(self, tool_choice) -> None:
+        fields = {} if tool_choice is None else {"tool_choice": tool_choice}
+        request = _chat_request(
+            tools=[_WEATHER_TOOL], chat_template_kwargs={"enable_thinking": True}, **fields
+        )
+        apply_model_chat_extensions(request, "ergo")
+        assert request.chat_template_kwargs == {"enable_thinking": True}
 
 
 @pytest.mark.parametrize(

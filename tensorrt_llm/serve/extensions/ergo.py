@@ -12,16 +12,39 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Serving extension for Ergo: where a structured-output constraint starts."""
+"""Serving extension for Ergo: how a constrained reply sits beside the reasoning block."""
 
 from typing import Any, Dict, Optional
 
+from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionNamedToolChoiceParam,
+    ChatCompletionRequest,
+)
 from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
 
 
-@register_serving_extension(reasoning_parsers=("ergo",))
+@register_serving_extension(model_types=("ergo",), reasoning_parsers=("ergo",))
 class ErgoServingExtension(ServingExtension):
-    """Place a structured-output constraint after Ergo's reasoning block."""
+    """Keep a constrained reply out of Ergo's reasoning block.
+
+    A named tool call is rendered with the block closed, and a structured-output
+    constraint starts after it.
+    """
+
+    def apply_chat_extensions(self, request: ChatCompletionRequest) -> None:
+        """Render a named `tool_choice` with the reasoning block closed.
+
+        A named call writes `<ctrl3>{"name":"X","arguments":` after the generation
+        prompt and constrains the output to the arguments, so the reply holds no
+        reasoning whatever the request asks for. With `enable_thinking=False` the
+        prompt ends with `<ctrl1><ctrl2><ctrl3>`, a call after an empty block, as
+        the model writes one. Left open, the block would hold the call:
+        `<ctrl1><ctrl3>`.
+        """
+        if isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam):
+            kwargs = dict(request.chat_template_kwargs or {})
+            kwargs["enable_thinking"] = False
+            request.chat_template_kwargs = kwargs
 
     def structured_output_format(
         self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]
