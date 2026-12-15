@@ -11803,6 +11803,25 @@ def test_step_without_drafting_keeps_the_state_slots(kind: str) -> None:
 
 
 @skip_no_cuda
+def test_step_without_drafting_commits_only_generation_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cache that verifies single tokens keeps step zero for each generation row."""
+    mgr = _build_acceptance_manager(NemotronHybridCacheManager, num_seqs=3)
+    try:
+        monkeypatch.setattr(type(mgr), "commits_every_generation_step", True)
+        worker = _acceptance_worker("mtp", torch.ones(3, dtype=torch.int32, device="cuda"))
+        target_tokens = torch.tensor([5, 6, 7], dtype=torch.int32, device="cuda")
+        worker._sample_tokens_for_batch = lambda *args: target_tokens
+        _run_acceptance(
+            worker, mgr, num_seqs=3, num_contexts=1, state_slots=[3, 2, 1], runtime_draft_len=0
+        )
+        _assert_state_slots(mgr, kept={2: (0, 0), 1: (1, 0)}, empty=[0, 3])
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
 @pytest.mark.parametrize("kind", list(_ACCEPTANCE_WORKERS))
 @pytest.mark.parametrize("manager", [None, _AttentionOnlyCache()], ids=["no_cache", "attention"])
 def test_acceptance_without_recurrent_state_goes_on_to_draft(
