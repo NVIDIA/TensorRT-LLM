@@ -557,6 +557,19 @@ one-generation speculative CUDA graphs that might read it. Those captures
 run eagerly for the rest of the process. Leave the table disabled to retain
 batch-one graph replay across refits.
 
+### DSpark Markov chain on SM103 (B300 and GB300)
+
+DeepSeek-V4.1 uses the native Markov hop for eligible batch-one greedy drafts
+on SM103. The path was tuned and validated on GB300 for a local full-vocabulary
+head, a Markov projection width of 256, 2–8 draft positions, and 4096 to 131072
+vocabulary entries. It uses the existing BF16 projection and FP32 score
+addition. Each hop also writes the embedding for the following hop. When the
+worker requests next-step inputs, the chain writes the bonus and draft tokens
+in the same order as the standard preparation path.
+
+Other architectures and shapes, vocabulary-sharded heads, attention-DP
+group-split heads, and builds that enable `FAST_MATH` use their existing paths.
+
 ### Packed FP4 MLA wave planning
 
 `TRTLLM_FP4_MLA_PACKED_WAVE_PLAN=1` enables the optional wave-simulation
