@@ -189,7 +189,14 @@ std::vector<LayerGroupLayout> planLayerGroups(KVCacheManagerConfig const& config
 
 KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink,
     std::unique_ptr<IKvCacheColdPageCodec> coldPageCodec)
-    : KvCacheManager(config, std::move(eventSink), wrapSingleCodec(std::move(coldPageCodec)))
+    : KvCacheManager(config, std::move(eventSink),
+        [&]()
+        {
+            std::vector<std::unique_ptr<IKvCacheColdPageCodec>> v;
+            if (coldPageCodec != nullptr)
+                v.push_back(std::move(coldPageCodec));
+            return v;
+        }())
 {
 }
 
@@ -1075,57 +1082,6 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
         std::nullopt, KvCache::PriorityCb{}, std::nullopt, knownNoDigest, false, std::nullopt, /*isPrefetch=*/true);
     auto close = FuncGuard([&cache]() { cache->close(); });
     return cache->prefetch(target);
-}
-
-namespace
-{
-void checkLayerGroups(StorageManager const& storage, std::vector<LayerGroupId> const& layerGroups, char const* what)
-{
-    for (LayerGroupId const layerGroup : layerGroups)
-    {
-        if (layerGroup < LayerGroupId{0} || layerGroup >= storage.numLifeCycles())
-        {
-            throw std::out_of_range(std::string(what) + ": no layer group " + std::to_string(layerGroup.value()));
-        }
-    }
-}
-} // namespace
-
-int KvCacheManager::setMatchedReuseEvictionTarget(ReuseScope reuseScope, TokenSpan inputTokens,
-    std::optional<CacheLevel> targetLevel, std::vector<LayerGroupId> const& layerGroups, bool knownNoDigest)
-{
-    KVCM2_API_GUARD();
-    auto const apiLock = lockExclusive();
-    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for a pressure target");
-    checkLayerGroups(*mStorage, layerGroups, "setMatchedReuseEvictionTarget");
-    if (targetLevel.has_value())
-    {
-        mStorage->checkPressureTarget(*targetLevel, "setMatchedReuseEvictionTarget");
-    }
-    _unlinkPagesOfFailedRemoteLevels();
-    auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
-    int changed = 0;
-    for (Block const* const block : match.blocks)
-    {
-        if (block == nullptr)
-        {
-            continue;
-        }
-        for (LayerGroupId layerGroup{0}; layerGroup < mStorage->numLifeCycles(); ++layerGroup)
-        {
-            if (!layerGroups.empty()
-                && std::find(layerGroups.begin(), layerGroups.end(), layerGroup) == layerGroups.end())
-            {
-                continue;
-            }
-            CommittedPage* const page = block->getPage(layerGroup);
-            if (page != nullptr)
-            {
-                changed += mStorage->setPressureTarget(*page, targetLevel) ? 1 : 0;
-            }
-        }
-    }
-    return changed;
 }
 
 BlockRadixTree::ReuseMatch KvCacheManager::matchReuse(

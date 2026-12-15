@@ -49,15 +49,14 @@ using MigrationRecorder
     = std::function<void(std::vector<SharedPtr<Page>> const&, std::vector<Slot> const&, CacheLevel, CacheLevel)>;
 using DropRecorder = std::function<void(std::vector<SharedPtr<Page>> const&, CacheLevel)>;
 
-//! Why a page changed level (the move counters of the storage manager).
+//! Why a page changed level (diagnostic counters in StorageManager).
 enum class MoveCause : uint8_t
 {
-    kPressure = 0,    //!< evicted along a pressure entry of its level (kPressure / kBoth, or kPagePressure)
-    kAlgorithm = 1,   //!< an algorithm's transfer along a kAlgorithm / kBoth entry
-    kReturn = 2,      //!< a request took it back along a kReturn entry (resume, reuse)
+    kPressure = 0,    //!< evicted along an evict route
+    kAlgorithm = 1,   //!< moved explicitly via transferBlocks() along a transfer route
+    kReturn = 2,      //!< restored on resume/reuse along a restore route
     kPrefetch = 3,    //!< explicit prefetch
-    kFallThrough = 4, //!< evicted past a level of its chain that did not take it (full, or no slots of its layer
-                      //!< group): one move into the first level of the chain that did, converted once
+    kFallThrough = 4, //!< skipped a full or group-skipping intermediate level along the eviction chain
 };
 inline constexpr size_t kNumMoveCauses = 5;
 
@@ -122,11 +121,9 @@ public:
     //! Apply a request claim, preserving priority when unspecified and replacing its duration.
     void claimRetention(std::optional<Priority> priority, std::optional<std::chrono::milliseconds> duration);
 
-    //! The page's own pressure target: the level it goes to when memory pressure takes it out of a level whose row
-    //! of the transition matrix has a pressure entry to that target. nullopt (the default), or no such entry from
-    //! the level the page is in: the successor of that level. Written only by StorageManager::setPressureTarget
-    //! (an algorithm, between steps); the pressure path only reads it. Kept by every move that keeps the page's
-    //! precision and by the commit of the page; cleared by a move that changes the precision.
+    //! Optional per-page eviction target override (nullopt = use the level's default eviction successor).
+    //! Written by StorageManager::setPressureTarget(); preserved across same-format moves and commit, cleared when
+    //! moving to a level with a different format.
     [[nodiscard]] std::optional<CacheLevel> pressureTarget() const noexcept
     {
         return mPressureTarget < 0 ? std::nullopt : std::optional<CacheLevel>{CacheLevel{mPressureTarget}};

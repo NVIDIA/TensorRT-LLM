@@ -301,7 +301,15 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     std::optional<std::vector<float>> const& initialPoolRatio, std::shared_ptr<EventSink> eventSink,
     float maxUtilForResume, Priority coldTierOffloadMinPriority, std::optional<BatchDesc> const& coldTypicalBatch,
     bool enableStats)
-    : StorageManager(lifeCycles, config, tokensPerBlock, wrapSingleCodec(std::move(coldPageCodec)),
+    : StorageManager(
+        lifeCycles, config, tokensPerBlock,
+        [&]()
+        {
+            std::vector<std::unique_ptr<IKvCacheColdPageCodec>> v;
+            if (coldPageCodec != nullptr)
+                v.push_back(std::move(coldPageCodec));
+            return v;
+        }(),
         std::move(swaScratchReuse), typicalBatch, constraints, initialPoolRatio, std::move(eventSink), maxUtilForResume,
         coldTierOffloadMinPriority, coldTypicalBatch, enableStats)
 {
@@ -1044,6 +1052,9 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         mHasLiveSuccessor[lv] = evictionSuccessor(lv).has_value();
     }
+    // Activate per-page/alternate eviction routing whenever level 0 declares an alternate eviction target
+    // (needed both for explicit per-page marks and automatic partial-block rerouting to recoverable tiers).
+    mPressureTargetsInUse = mTransitions.pressureTargets(kHotLevel).size() > 1;
     // A layer group that has no slots at the successor of a level takes the first alternate eviction destination of
     // that level's row that holds it: its own pressure route, without a mark on any page (pressureTarget).
     for (CacheLevel level{0}; level < numCacheLevels(); ++level)
@@ -2574,6 +2585,18 @@ void StorageManager::submitComposedTranscode(CacheLevel dstLevel, CacheLevel src
     {
         streamWaitEvents(reinterpret_cast<CudaStream>(stream), {scratch.readyEvent.handle()});
     }
+    // Always record completion on the stream even if a later submission throws after earlier GPU work was enqueued.
+    auto recordScratchDone = FuncGuard(
+        [&]() noexcept
+        {
+            try
+            {
+                scratch.readyEvent = CachedCudaEvent(reinterpret_cast<CudaStream>(stream));
+            }
+            catch (...)
+            {
+            }
+        });
     int const scratchSlot = static_cast<int>(scratch.slotId().value());
     for (size_t index = 0; index < numPages; ++index)
     {
@@ -2582,7 +2605,6 @@ void StorageManager::submitComposedTranscode(CacheLevel dstLevel, CacheLevel src
         submitMigrationBatch(kHotLevel, srcLevel, batchingLayerGroupId, &toScratch, 1, stream);
         submitMigrationBatch(dstLevel, kHotLevel, batchingLayerGroupId, &fromScratch, 1, stream);
     }
-    scratch.readyEvent = CachedCudaEvent(reinterpret_cast<CudaStream>(stream));
 }
 
 void StorageManager::submitRawCopyTransfer(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
@@ -3434,8 +3456,11 @@ CacheLevel StorageManager::returnLevel(CacheLevel level, LifeCycleId lifeCycle) 
 
 CacheLevel StorageManager::_inPlaceLockLevel(Page const& page) const
 {
-    // Only committed attention pages (and incoming disagg pages) are read in place.
-    if (page.cacheLevel == kHotLevel || (!page.isCommitted() && !static_cast<UncommittedPage const&>(page).incoming))
+    // Only full committed pages and incoming disaggregated pages can be locked at a read-in-place GPU level;
+    // partial committed pages and ordinary uncommitted pages always lock at level 0.
+    bool const canReadInPlace
+        = hasFinalContent(page) || (!page.isCommitted() && static_cast<UncommittedPage const&>(page).incoming);
+    if (page.cacheLevel == kHotLevel || !canReadInPlace)
     {
         return kHotLevel;
     }
@@ -3444,12 +3469,27 @@ CacheLevel StorageManager::_inPlaceLockLevel(Page const& page) const
 
 std::optional<CacheLevel> StorageManager::effectiveEvictionTarget(Page const& page, CacheLevel level) const
 {
-    if (auto const mark = page.pressureTarget();
-        mark.has_value() && mTransitions.pressureMay(level, *mark) && holdsLayerGroup(*mark, page.lifeCycle))
+    auto dst = page.pressureTarget();
+    if (!dst.has_value() || !mTransitions.pressureMay(level, *dst) || !holdsLayerGroup(*dst, page.lifeCycle))
     {
-        return mark;
+        dst = pressureTarget(level, page.lifeCycle);
     }
-    return pressureTarget(level, page.lifeCycle);
+    // Partial committed pages need a restore path back to level 0 so later turns can copy and append tokens.
+    // Automatically reroute them to the first recoverable alternate eviction target (e.g. host.hi) if the default
+    // target cannot restore to level 0.
+    if (level == kHotLevel && page.isCommitted() && !hasFinalContent(page) && dst.has_value()
+        && !comesBackFrom(page, *dst))
+    {
+        for (CacheLevel const alt : mTransitions.pressureTargets(level))
+        {
+            if (holdsLayerGroup(alt, page.lifeCycle) && comesBackFrom(page, alt))
+            {
+                return alt;
+            }
+        }
+        return std::nullopt;
+    }
+    return dst;
 }
 
 std::optional<CacheLevel> StorageManager::pressureTarget(CacheLevel level, LifeCycleId lifeCycle) const

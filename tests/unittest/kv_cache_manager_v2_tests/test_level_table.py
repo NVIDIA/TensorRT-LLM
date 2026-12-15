@@ -52,6 +52,8 @@ def test_tier_level_fields_default_empty_and_survive_replace() -> None:
     ]
     cfg = _config(tiers)
     replaced = dataclasses.replace(cfg, layers=cfg.layers)
+    assert isinstance(replaced.cache_tiers[0], GpuCacheTierConfig)
+    assert isinstance(replaced.cache_tiers[1], HostCacheTierConfig)
     assert list(replaced.cache_tiers[0].evict) == [1]
     assert list(replaced.cache_tiers[1].restore) == [0]
 

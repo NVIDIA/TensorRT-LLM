@@ -217,7 +217,9 @@ add_tllm_gtest(
   OWNER
   batch-manager
   SOURCES
-  kvCacheManagerV2LevelTableTest.cpp
+  kvCacheManagerV2TransitionMatrixTest.cpp
+  kvCacheManagerV2LevelEvictionTest.cpp
+  kvCacheManagerV2LevelTransferTest.cpp
   LINK_LIBRARIES
   tllm::kv_cache
   $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
