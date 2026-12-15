@@ -547,15 +547,14 @@ def test_the_client_serial_feed_leaves_the_mp4_with_the_worker(
 
     An exported value stays the operator's, also for the MP4 hand-off.
     """
-    # setenv records the variable, so teardown also removes what the call writes.
-    monkeypatch.setenv(encoding._PIPE_MODE_ENV, exported or "chunked")
-    if exported is None:
-        monkeypatch.delenv(encoding._PIPE_MODE_ENV)
-
-    encoding.select_serial_feed_unless_exported()
-
-    assert encoding._pipe_mode() == (exported or "serial")
-    assert encoding.server_encodes_every_mp4() is (exported == "serial")
+    token = encoding._video_pipe_default.set("serial")
+    try:
+        if exported is not None:
+            monkeypatch.setenv(encoding._PIPE_MODE_ENV, exported)
+        assert encoding._pipe_mode() == (exported or "serial")
+        assert encoding.server_encodes_every_mp4() is (exported == "serial")
+    finally:
+        encoding._video_pipe_default.reset(token)
 
 
 @pytest.mark.parametrize(

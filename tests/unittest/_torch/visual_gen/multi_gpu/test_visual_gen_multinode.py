@@ -267,22 +267,18 @@ class TestSingleNodeSpawnLocalRank:
 class TestExternalLaunchVideoPipe:
     """Rank 0 of an external launch runs its worker as a thread of the process that encodes.
 
-    DiffusionRemoteClient selects ``TRTLLM_VIDEO_ENCODING_PIPE=serial`` for that process and
-    keeps a value the operator exported.
+    DiffusionRemoteClient selects a serial default for its own outputs without rewriting the
+    operator's environment.
     """
 
     @pytest.mark.parametrize("exported", [False, True], ids=["unset", "exported"])
     def test_serial_feed_unless_exported(
         self, monkeypatch: pytest.MonkeyPatch, exported: bool
     ) -> None:
-        pipe_env = "TRTLLM_VIDEO_ENCODING_PIPE"
-        # setenv records the variable, so teardown also undoes what the client writes; delenv
-        # of an unset variable records nothing.
+        pipe_env = encoding._PIPE_MODE_ENV
         monkeypatch.setenv(pipe_env, "chunked")
         if not exported:
             monkeypatch.delenv(pipe_env)
-        # The client marks a value it selected; teardown restores the mark.
-        monkeypatch.setattr(encoding, "_client_selected_serial", False)
 
         args = VisualGenArgs(
             model="/tmp/model",
@@ -310,8 +306,8 @@ class TestExternalLaunchVideoPipe:
             mock_thread_cls.return_value = MagicMock()  # thread.start() is a no-op
             client = DiffusionRemoteClient(args=args)
         try:
-            assert os.environ[pipe_env] == ("chunked" if exported else "serial")
-            # Its own serial feed does not hand MP4 encoding back from the worker.
+            assert client._serial_video_feed
+            assert os.environ.get(pipe_env) == ("chunked" if exported else None)
             assert not encoding.server_encodes_every_mp4()
         finally:
             client._close_memory_report_gatherer()

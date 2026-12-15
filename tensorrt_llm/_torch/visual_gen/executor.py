@@ -38,7 +38,6 @@ from tensorrt_llm.bindings.internal import start_coordinator_watchdog
 from tensorrt_llm.executor.ipc import ZeroMqQueue
 from tensorrt_llm.llmapi.utils import configure_cpu_affinity
 from tensorrt_llm.logger import logger
-from tensorrt_llm.media.encoding import select_serial_feed_unless_exported
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 
 if TYPE_CHECKING:
@@ -1057,6 +1056,8 @@ class DiffusionRemoteClient:
 
         # --- Detect external launcher (torchrun / srun) ---
         ext = _detect_external_launch()
+        # An external launch shares rank 0's GPU between the client and its worker thread.
+        self._serial_video_feed = ext is not None
 
         try:
             # Generate shared HMAC keys for IPC authentication and bind the
@@ -1241,9 +1242,6 @@ class DiffusionRemoteClient:
                     },
                     daemon=True,
                 )
-                # The in-process worker and an MP4 encode share this process's GPU work: select
-                # the serial feed unless the operator exported a value.
-                select_serial_feed_unless_exported()
                 self._ext_worker_thread.start()
                 self._monitor_worker_liveness = True
 

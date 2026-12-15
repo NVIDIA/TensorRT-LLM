@@ -8,6 +8,7 @@ import subprocess
 from contextlib import ExitStack
 from dataclasses import fields, is_dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -309,6 +310,43 @@ def test_save_video_routes_with_rate(tmp_path):
         mock_save.assert_called_once()
         _, kwargs = mock_save.call_args
         assert kwargs["frame_rate"] == 16.0
+
+
+@pytest.mark.parametrize("batch_size", [None, 2], ids=["single", "batch"])
+def test_video_feed_default_belongs_to_the_client(tmp_path, monkeypatch, batch_size):
+    from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
+
+    response = DiffusionResponse(
+        request_id=9,
+        output=PipelineOutput(
+            video=torch.zeros(batch_size or 1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24
+        ),
+    )
+    shared_client = SimpleNamespace(_serial_video_feed=True)
+    separate_client = SimpleNamespace(_serial_video_feed=False)
+    shared = VisualGenResult(9, shared_client, batch_size)._build_resolved(response)
+    separate = VisualGenResult(9, separate_client, batch_size)._build_resolved(response)
+    if batch_size is not None:
+        assert all(output._serial_video_feed for output in shared)
+        assert not any(output._serial_video_feed for output in separate)
+        shared, separate = shared[0], separate[0]
+
+    def save(_video, path, **_kwargs):
+        feeds.append(encoding._pipe_mode())
+        return str(path)
+
+    feeds = []
+    with patch("tensorrt_llm.media.encoding.save_video", side_effect=save):
+        assert not encoding.server_encodes_every_mp4()
+        shared.save(tmp_path / "shared.mp4")
+        separate.save(tmp_path / "separate.mp4")
+        monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
+        assert encoding.server_encodes_every_mp4()
+        separate.save(tmp_path / "exported.mp4")
+        monkeypatch.setenv(encoding._PIPE_MODE_ENV, "chunked")
+        shared.save(tmp_path / "chunked.mp4")
+
+    assert feeds == ["serial", "chunked", "serial", "chunked"]
 
 
 def test_save_video_kwarg_overrides_rate(tmp_path):

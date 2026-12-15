@@ -865,10 +865,19 @@ def test_video_handler_sets_mp4_flag_before_submission(
         ("chunked", False, True),
         ("serial", False, False),
         (" Serial ", False, False),
-        ("serial", True, True),
+        (None, True, True),
+        ("serial", True, False),
         ("parallel", False, False),
     ],
-    ids=["unset", "chunked", "serial", "padded-serial", "client-selected-serial", "invalid"],
+    ids=[
+        "unset",
+        "chunked",
+        "serial",
+        "padded-serial",
+        "client-default",
+        "export-overrides-default",
+        "invalid",
+    ],
 )
 def test_an_exported_serial_feed_keeps_every_mp4_on_the_server(
     handler, exported, client_selected, expects_mp4, monkeypatch
@@ -883,9 +892,11 @@ def test_an_exported_serial_feed_keeps_every_mp4_on_the_server(
         monkeypatch.delenv(encoding._PIPE_MODE_ENV, raising=False)
     else:
         monkeypatch.setenv(encoding._PIPE_MODE_ENV, exported)
-    monkeypatch.setattr(encoding, "_client_selected_serial", client_selected)
-
-    generate, _ = _run_handler(handler, "mp4", monkeypatch, accepts_before=not expects_mp4)
+    token = encoding._video_pipe_default.set("serial" if client_selected else "chunked")
+    try:
+        generate, _ = _run_handler(handler, "mp4", monkeypatch, accepts_before=not expects_mp4)
+    finally:
+        encoding._video_pipe_default.reset(token)
 
     generate.assert_called_once()
     assert generate.call_args.args[1]._accepts_encoded_mp4 is expects_mp4

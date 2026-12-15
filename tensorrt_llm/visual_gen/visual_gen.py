@@ -162,9 +162,15 @@ class VisualGenResult:
         # Failure class travels on the result object, not on the public
         # ``VisualGenOutput`` — no new public field for an error taxonomy.
         self._error_type = getattr(response, "error_type", None)
+        serial_video_feed = getattr(self.executor, "_serial_video_feed", False)
         if self._batch_size is None:
-            return to_visual_gen_output(response)
-        return split_visual_gen_output(response, self._batch_size)
+            output = to_visual_gen_output(response)
+            output._serial_video_feed = serial_video_feed
+            return output
+        outputs = split_visual_gen_output(response, self._batch_size)
+        for output in outputs:
+            output._serial_video_feed = serial_video_feed
+        return outputs
 
     def _resolved_value(self):
         # For single prompts, surface engine-side failure as a built-in

@@ -14,7 +14,6 @@ def _video_pipe_switch_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     The MP4 encoder reads the switch on every encode. Unset, the tests run on the path the
     default selects, whatever is exported in the shell that runs them. A test that mocks the
     ffmpeg process and expects the serial path's single ``communicate()`` call sets ``serial``
-    itself. No test starts with a ``serial`` that the client selected.
+    itself.
     """
     monkeypatch.delenv(encoding._PIPE_MODE_ENV, raising=False)
-    monkeypatch.setattr(encoding, "_client_selected_serial", False)

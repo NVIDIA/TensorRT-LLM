@@ -15,6 +15,7 @@ import tempfile
 import threading
 import wave
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
 from typing import IO, Any, List, Optional, Tuple, Union
@@ -107,20 +108,9 @@ _PIPE_GROUP_BYTES = 16 * 1024 * 1024
 _PIPE_CAPACITY_BYTES = 1024 * 1024
 
 
-# Whether this process's ``serial`` came from :func:`select_serial_feed_unless_exported`.
-_client_selected_serial = False
-
-
-def select_serial_feed_unless_exported() -> None:
-    """Select the ``serial`` feed for this process unless the operator exported a pipe mode.
-
-    The VisualGen client calls it in a process that also hosts a rank's worker thread. The value
-    it sets governs this frontend's feed only and does not take MP4 encoding away from the worker.
-    """
-    global _client_selected_serial
-    if _PIPE_MODE_ENV not in os.environ:
-        os.environ[_PIPE_MODE_ENV] = "serial"
-        _client_selected_serial = True
+# VisualGenOutput.save can set a default for the current save without changing the operator's
+# environment or the feed used by other clients.
+_video_pipe_default: ContextVar[str] = ContextVar("video_pipe_default", default="chunked")
 
 
 def server_encodes_every_mp4() -> bool:
@@ -128,18 +118,17 @@ def server_encodes_every_mp4() -> bool:
 
     True for an exported ``serial``: the server encodes each MP4 itself, on the serial feed,
     as it does for models that return frames. True also for a value that is not a pipe mode,
-    which the server's encoder then reports when it saves. A ``serial`` from
-    :func:`select_serial_feed_unless_exported` answers False.
+    which the server's encoder then reports when it saves.
     """
     try:
-        mode = _pipe_mode()
+        mode = _pipe_mode(default="chunked")
     except ValueError:
         return True
-    return mode == "serial" and not _client_selected_serial
+    return mode == "serial"
 
 
-def _pipe_mode() -> str:
-    """How the frames reach ffmpeg; ``TRTLLM_VIDEO_ENCODING_PIPE`` overrides the chunked default.
+def _pipe_mode(*, default: Optional[str] = None) -> str:
+    """How the frames reach ffmpeg. ``TRTLLM_VIDEO_ENCODING_PIPE`` overrides the default.
 
     ``serial`` lays the whole clip out in host memory, then starts ffmpeg and hands the clip
     over. ``chunked`` starts ffmpeg first and feeds it one group of frames at a time. A clip
@@ -150,11 +139,11 @@ def _pipe_mode() -> str:
 
     MiniMax-H3 can encode an eligible served MP4 on its decoding rank during the VAE decode
     instead. A ``serial`` that the operator exports keeps every MP4 on this frontend path (see
-    :func:`server_encodes_every_mp4`); the ``serial`` the client selects for itself does not.
+    :func:`server_encodes_every_mp4`).
 
     Chunked mode feeds a dense, non-empty uint8 ``[T, H, W, 3]`` clip; any other clip takes
-    the serial path. The VisualGen client selects ``serial`` in a process that also hosts a
-    rank's worker thread (a server under torchrun or srun) unless the variable is exported.
+    the serial path. Saving a VisualGen output defaults to ``serial`` when its client also hosts
+    a rank's worker thread (a server under torchrun or srun).
     Exporting ``chunked`` there makes every group download wait behind that worker's GPU work
     and, with CUDA graphs enabled, can fail a request whose shape is captured during an encode.
 
@@ -168,7 +157,8 @@ def _pipe_mode() -> str:
     unless ffmpeg had not opened the path yet. It does the same when a write to ffmpeg fails
     for a reason other than ffmpeg having stopped reading.
     """
-    mode = os.environ.get(_PIPE_MODE_ENV, "chunked").strip().lower()
+    fallback = _video_pipe_default.get() if default is None else default
+    mode = os.environ.get(_PIPE_MODE_ENV, fallback).strip().lower()
     if mode not in _PIPE_MODES:
         raise ValueError(
             f"{_PIPE_MODE_ENV}={mode!r} is not a pipe mode; expected one of {_PIPE_MODES}"
