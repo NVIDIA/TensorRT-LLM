@@ -44,7 +44,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.uly
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk_rope_cute import (
     HEAD_DIM,
-    K_DIM,
     NUM_HEADS,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.qkv_qk_rope import (
@@ -62,6 +61,7 @@ from .._peer_write_fixtures import (
     bits,
     gpu_rows,
     gpu_weights,
+    h3_attention_layer,
     poison,
     prepared_exchange,
     rank_inputs,
@@ -374,32 +374,7 @@ def _logic_attention_layer_push(rank: int, world_size: int) -> None:
     vgm = VisualGenMapping(world_size=world_size, rank=rank, tp_size=1, ulysses_size=world_size)
 
     def build(runtime: H3AttentionRuntime) -> MiniMaxH3Attention:
-        config = DiffusionModelConfig(
-            pretrained_config=SimpleNamespace(
-                num_attention_heads=NUM_HEADS,
-                attention_head_dim=HEAD_DIM,
-                hidden_size=K_DIM,
-                qk_norm_eps=1e-5,
-            ),
-            quant_config=QuantConfig(),
-            mapping=Mapping(),
-            attention=AttentionConfig(backend="FA4"),
-            attention_metadata_state=create_attention_metadata_state(),
-            parallel=ParallelConfig(ulysses_size=world_size),
-        )
-        config.visual_gen_mapping = vgm
-        config.mapping = vgm.to_llm_mapping()
-        module = MiniMaxH3Attention(
-            hidden_size=K_DIM,
-            num_attention_heads=NUM_HEADS,
-            attention_head_dim=HEAD_DIM,
-            qk_norm_eps=1e-5,
-            model_config=config,
-            layer_idx=0,
-            module_name="transformer_blocks.0.attn",
-            attention_runtime=runtime,
-        )
-        return module.to(device).eval()
+        return h3_attention_layer(runtime, vgm, device)
 
     # Both layers select the exchange and the push by rule, each on its own runtime. Only a
     # prepared exchange is used, so the reference projects Q/K/V with the local fused kernel
