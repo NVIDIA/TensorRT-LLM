@@ -61,7 +61,20 @@ class CoverageTierResult:
     reason: str = ""
     must_run_reasons: dict[str, int] = field(default_factory=dict)
     detail: dict[str, object] = field(default_factory=dict)
-    coverage_dedup: dict[str, object] = field(default_factory=dict)
+    sanity_required: bool | None = None
+
+
+def _rule_kept_entries(block, prefix_to_waives: dict[str, set[str]]) -> set[str]:
+    """Entries a rule's block_filters would keep."""
+    kept: set[str] = set()
+    for t in block.tests:
+        matched: set[str] = set()
+        for prefix, waives in prefix_to_waives.items():
+            if _entry_in_filter_subtree(t, prefix):
+                matched |= waives
+        if matched and any(_entry_applies_to_waive(t, w) for w in matched):
+            kept.add(t)
+    return kept
 
 
 _R_SAFE = "safe"
@@ -203,7 +216,16 @@ def apply_coverage_tier(
     if note:
         return None, note
 
-    selector = CoverageSelector(db, repo_root, no_data_policy=no_data_policy)
+    selector = CoverageSelector(
+        db,
+        repo_root,
+        no_data_policy=no_data_policy,
+        import_sanity_files={
+            path
+            for _, rule in pairs
+            for path in rule.import_sanity_files | rule.import_coverage_files
+        },
+    )
     cov = selector.decide(residual, pr.raw_diffs or pr.diffs, selection_diffs=pr.diffs)
     if not cov.ok:
         return None, f"coverage tier declined: {cov.reason}"
@@ -226,46 +248,18 @@ def apply_coverage_tier(
             bounds.append(f"{fallback_count} {bound}")
         nd = f"; new/uncovered function(s), {', '.join(bounds)}: {shown}{more}"
 
+    sanity_files = cov.import_sanity_files | {
+        path for _, rule in pairs for path in rule.import_sanity_files
+    }
     known = db.known_by_family()
     untrusted = selector.untrusted_families()
     removed, tier2_entries, must_run_reasons = _build_narrowing(
         cov, stages, yaml_index, pairs, known, untrusted
     )
-    dedup = {}
-    dedup_summary = {}
-    n_deduplicated = 0
-    # Future native tiers must contribute their own evidence before participating.
-    if all(path.endswith(".py") for path in residual):
-        # Mixed hits must match the same declaration evidence, even when their
-        # runtime hit comes from another file. Declaration-only hits stay protected.
-        projection = (
-            cov.changed_function_tests
-            | cov.consumer_function_tests
-            | cov.declaration_function_tests
-        )
-        duplicates, dedup = deduplicate_gpu_entries(
-            projection,
-            stages,
-            yaml_index,
-            tier2_entries,
-            untrusted,
-            models=model_identities(db) if projection and tier2_entries else {},
-        )
-        for key, entries in duplicates.items():
-            removed.setdefault(key, set()).update(entries)
-        n_deduplicated = dedup["removed_cases"]
-        dedup["applied"] = True
-        # Only scalar fields may travel in the Jenkins testFilter parameter.
-        dedup_summary = {
-            "keep_ratio": dedup["keep_ratio"],
-            "applied": True,
-            "removed_cases": n_deduplicated,
-            "unknown_model_entries": dedup["unknown_model_entries"],
-            "group_count": len(dedup["groups"]),
-        }
-    dropped = _empty_stages(stages, yaml_index, removed)
-    if tier2_entries:
-        must_run_reasons[_R_IMPACTED] = sum(map(len, tier2_entries.values())) - n_deduplicated
+    if sanity_files:
+        removed = {key: value for key, value in removed.items() if key[0] != "l0_sanity_check"}
+        dropped = {s for s in dropped if stages[s].yaml_stem != "l0_sanity_check"}
+
     n_impacted = sum(len(v) for v in cov.impacted.values())
     n_removed = sum(len(v) for v in removed.values())
     narrowed = bool(removed or dropped)
@@ -288,9 +282,20 @@ def apply_coverage_tier(
         dropped=dropped,
         reason=reason,
         must_run_reasons=dict(must_run_reasons),
-        coverage_dedup=dedup,
+        sanity_required=(
+            bool(sanity_files)
+            or cov.has_runtime_changes
+            or any(rule.sanity_relevant for _, rule in pairs)
+            if any(rule.import_sanity_files or rule.import_coverage_files for _, rule in pairs)
+            else None
+        ),
         detail={
             "source": "coverage",
+            **(
+                {"import_sanity_files": sorted(sanity_files)}
+                if any(rule.import_sanity_files or rule.import_coverage_files for _, rule in pairs)
+                else {}
+            ),
             "files": len(residual),
             "impacted": n_impacted,
             "changed_functions": len(cov.changed_function_tests),
