@@ -297,9 +297,9 @@ Use `is_valid` to reject inputs that would silently produce wrong results.
   checkpoint `input_scale` of 0.25 gives a quantization multiplier of 4,
   but `fc1_alpha` uses `0.25 * weight_scale_2`.
 
-**Collective workspace.** Allocate symmetric memory in consistent EP order
-during setup, once the device and dimensions are known. The hook depends
-on the backend:
+**Collective workspace.** Allocate the symmetric workspace required for
+inference during setup, once the device and dimensions are known. Use the
+same allocation order on all EP ranks. The hook depends on the backend:
 
 - [MegaMoE CuTeDSL](mega_moe/mega_moe_cute_dsl.py) creates its symmetric memory
   provider in `create_weights()` for multi-rank EP. A single rank needs no rendezvous.
@@ -309,9 +309,14 @@ on the backend:
   Size the buffer by the global slot count, which can exceed the expert
   count under EPLB.
 
-Do not defer a collective allocation to `run_moe`: the first forward may
-skip a layer on some ranks or run under CUDA graph capture. Sharing a
+Do not defer inference workspace allocation to `run_moe`: the first forward
+may skip a layer on some ranks or run under CUDA graph capture. Sharing a
 workspace also requires a compatible group, layout and non-overlapping use.
+
+For multi-rank autotuning, MegaMoE CuTeDSL allocates a separate symmetric
+scratch buffer on demand in the [profiling pre-hook](../custom_ops/cute_dsl_megamoe_custom_op.py).
+With `DistributedTuningStrategy.MERGE`, all EP ranks enter the hook in
+lockstep only when a tuning cache miss requires profiling.
 
 ### Forward must preserve row identity and storage lifetime
 
