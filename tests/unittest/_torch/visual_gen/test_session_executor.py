@@ -1959,9 +1959,9 @@ def _instrument(ex, events, published=None):
 
         ex.response_queue.put = _put
 
-    def _finalize(*args):
+    def _finalize(*args, **kwargs):
         events.append("status")
-        return finalize(*args)
+        return finalize(*args, **kwargs)
 
     def _send(tag, payload=None):
         events.append("tag:" + tag.value)

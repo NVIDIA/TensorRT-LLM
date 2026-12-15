@@ -1123,7 +1123,9 @@ class DiffusionRemoteClient:
         ext = _detect_external_launch()
         # External rank 0 shares its process with the coordinator, so it does
         # not pass CUDA IPC handles across a worker lifetime boundary.
-        self._ce_single_flight = ext is None and args.parallel_config.ulysses_head_plan is not None
+        self._ce_single_flight = (
+            ext is None and getattr(args.parallel_config, "ulysses_head_plan", None) is not None
+        )
         # One worker request can publish several original request responses.
         self._ce_pending_response_ids: Set[int] = set()
 
