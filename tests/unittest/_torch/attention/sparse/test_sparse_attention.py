@@ -64,6 +64,11 @@ class _StubSparseParams(SparseParams):
 class _StaticPredictionAttention(TrtllmAttention):
     """Backend stub that returns predetermined sparse predictions."""
 
+    _sparse_kv_indices: torch.Tensor
+    _sparse_kv_offsets: torch.Tensor
+    _sparse_attn_indices: torch.Tensor
+    _sparse_attn_offsets: torch.Tensor | None
+
     def sparse_kv_predict(self, q, k, metadata, forward_args: AttentionForwardArgs):
         return self._sparse_kv_indices, self._sparse_kv_offsets
 
