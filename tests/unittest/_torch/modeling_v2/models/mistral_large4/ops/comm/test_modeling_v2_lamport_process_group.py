@@ -18,6 +18,7 @@ import torch.distributed as dist
 __extra_import_path__ = ["~/tests/integration"]
 
 from tensorrt_llm._torch.disaggregation.native import utils as native_utils
+from tensorrt_llm._torch.distributed import peer_buffers
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _lamport,
     _lamport_topology,
@@ -294,7 +295,8 @@ def test_cross_host_lamport_requires_shared_fabric(
     expected,
 ):
     topology = _lamport_topology
-    monkeypatch.setattr(socket, "gethostname", lambda: "tray-a")
+    monkeypatch.setattr(peer_buffers, "peer_host_info", lambda: ("tray-a", "host-a"))
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
     monkeypatch.setattr(topology.symm_mem, "get_backend", lambda device: "CUDA")
     monkeypatch.setattr(topology, "_fabric_domain", lambda device: (b"rack-a", 0))
     ok = topology.cuda.CUresult.CUDA_SUCCESS
@@ -315,8 +317,8 @@ def test_cross_host_lamport_requires_shared_fabric(
     monkeypatch.setattr(topology.cuda, "cuMemRelease", released)
 
     def all_gather(peers, local):
-        if local == "tray-a":
-            peers[:] = ["tray-a"] * 4 + ["tray-b"] * 4
+        if local == ("tray-a", "host-a"):
+            peers[:] = [local] * 4 + [("tray-b", "host-b")] * 4
         elif isinstance(local, tuple):
             peers[:] = [local] * 4 + [(remote_domain, "CUDA", b"remote", remote_error)] * 4
         else:
@@ -378,9 +380,31 @@ def test_fabric_domain_uses_bound_gpu_and_requires_completed_registration(
     lookup.assert_called_once_with("GPU-remapped")
 
 
-def test_probe_worker_lamport_placement_uses_installed_module_and_rank_ordinal(monkeypatch):
-    topology = _lamport_topology
-    probe = topology.probe_worker_lamport_placement
+def test_lamport_recognizes_one_host_across_containers(monkeypatch):
+    def gather(peers, local):
+        peers[:] = [(f"container-{rank}", "same-boot") for rank in range(len(peers))]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    monkeypatch.setattr(_lamport_topology, "_fabric_domain", Mock(side_effect=AssertionError))
+    _lamport_topology.check_lamport_topology(torch.empty(1), 8)
+    _lamport_topology._fabric_domain.assert_not_called()
+
+
+def test_peer_host_ids_use_hostnames_if_one_worker_cannot_read_boot_id(monkeypatch):
+    monkeypatch.setattr(socket, "gethostname", lambda: "tray-a")
+    monkeypatch.setattr(peer_buffers.Path, "read_text", Mock(side_effect=PermissionError))
+    here = peer_buffers.peer_host_info()
+    assert peer_buffers.peer_host_ids([here, ("tray-a", "boot-a"), ("tray-b", "boot-b")]) == [
+        "tray-a",
+        "tray-a",
+        "tray-b",
+    ]
+
+
+def test_probe_worker_placement_uses_installed_module_and_rank_ordinal(monkeypatch):
+    from cuda.bindings import driver as cuda
+
+    probe = peer_buffers.probe_worker_placement
     assert probe.__module__.startswith("tensorrt_llm.")
 
     payload = pickle.dumps(probe)
@@ -389,18 +413,19 @@ def test_probe_worker_lamport_placement_uses_installed_module_and_rank_ordinal(m
 
     _mpi_comm(monkeypatch, rank=5)
     monkeypatch.setattr(socket, "gethostname", lambda: "hgx-b300-02")
+    monkeypatch.setattr(peer_buffers.Path, "read_text", lambda path: "boot-id\n")
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda ordinal: f"NVIDIA B300 #{ordinal}")
-    ok = topology.cuda.CUresult.CUDA_SUCCESS
+    ok = cuda.CUresult.CUDA_SUCCESS
     get_device = Mock(return_value=(ok, 50))
     get_attr = Mock(return_value=(ok, 0))
-    monkeypatch.setattr(topology.cuda, "cuDeviceGet", get_device)
-    monkeypatch.setattr(topology.cuda, "cuDeviceGetAttribute", get_attr)
+    monkeypatch.setattr(cuda, "cuDeviceGet", get_device)
+    monkeypatch.setattr(cuda, "cuDeviceGetAttribute", get_attr)
 
-    assert unpickled() == ("hgx-b300-02", "NVIDIA B300 #5", False)
+    assert unpickled() == (("hgx-b300-02", "boot-id"), "NVIDIA B300 #5", False)
     get_device.assert_called_once_with(5)
     get_attr.assert_called_once_with(
-        topology.cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 50
+        cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 50
     )
 
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
@@ -462,6 +487,15 @@ def test_probe_worker_lamport_placement_uses_installed_module_and_rank_ordinal(m
             + [("hgx-b", "NVIDIA B300 SXM6 AC", True)] * 4,
             "run",
         ),
+        (
+            "_TepTarget",
+            "tep8",
+            True,
+            8,
+            [("hgx-a", "NVIDIA B300", False)] * 4 + [("tray-b", "NVIDIA GB300", False)] * 4,
+            "run",
+        ),
+        ("_TepTarget", "tep8", True, 8, [("hgx-a", "NVIDIA B300", False)] * 7, "incomplete"),
         ("_TpTarget", "tp4", True, 8, None, "bypass"),
         ("_DepTarget", "dep8", True, 8, None, "bypass"),
         ("_TepTarget", "tep8", False, 8, None, "bypass"),
@@ -477,8 +511,9 @@ def test_probe_worker_lamport_placement_uses_installed_module_and_rank_ordinal(m
     ],
 )
 def test_mistral_large4_accuracy_placement_skip_policy(
-    monkeypatch, target_name, deployment, spawn_proxy, world_size, placement, outcome
+    monkeypatch, tmp_path, target_name, deployment, spawn_proxy, world_size, placement, outcome
 ):
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
     from defs.accuracy.modeling_v2.mistral_large4 import _common as ml4_common
 
     from tensorrt_llm.executor import mpi_session, utils
@@ -491,7 +526,9 @@ def test_mistral_large4_accuracy_placement_skip_policy(
             unpickled = pickle.loads(pickle.dumps(fn))
             assert unpickled.__module__.startswith("tensorrt_llm.")
             submitted.append(unpickled)
-            return placement
+            if isinstance(placement, BaseException):
+                return placement
+            return [((host, host), gpu, fabric) for host, gpu, fabric in placement]
 
     create_session = Mock(return_value=_FakeSession())
     monkeypatch.setattr(utils, "get_spawn_proxy_process_env", lambda: spawn_proxy)
@@ -501,6 +538,9 @@ def test_mistral_large4_accuracy_placement_skip_policy(
     target = getattr(ml4_common, target_name)
     if outcome == "skip":
         with pytest.raises(pytest.skip.Exception, match="Cross-host HGX B300"):
+            target.serving(deployment)
+    elif outcome == "incomplete":
+        with pytest.raises(RuntimeError, match="Expected 8 worker placements, got 7"):
             target.serving(deployment)
     elif outcome == "error":
         with pytest.raises(RuntimeError, match="worker CUDA query failed"):
@@ -515,4 +555,4 @@ def test_mistral_large4_accuracy_placement_skip_policy(
         assert submitted == []
     else:
         create_session.assert_called_once_with(8)
-        assert submitted == [_lamport_topology.probe_worker_lamport_placement]
+        assert submitted == [peer_buffers.probe_worker_placement]

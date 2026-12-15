@@ -1,16 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The family's multi-rank launchers (`_v41_launch`): the ranks get the checkout on PYTHONPATH only when it is the
-tensorrt_llm this process imports (CI runs an unbuilt checkout beside an installed wheel; the checkout first on the
-path broke every rank's import), and every launcher's deadline plus the grace stays below the CI timeouts around it."""
+"""DeepSeek-V4.1 multi-rank launch paths, timeouts and peer memory requirements."""
 
 import re
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
-__extra_import_path__ = ["."]
+__extra_import_path__ = [".", "~/tests/integration"]
 import _v41_launch  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
@@ -132,3 +131,129 @@ def test_moe_a2a_worker_adds_modeling_v2_root_for_fp4_helpers():
     )
     done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize(
+    "world,local,gpu,fabric,skip",
+    [
+        (8, 4, "NVIDIA B300 SXM6 AC", False, True),
+        (32, 8, "NVIDIA B300 SXM6 AC", False, True),
+        (8, 8, "NVIDIA B300 SXM6 AC", False, False),
+        (8, 4, "NVIDIA GB300", True, False),
+        (32, 4, "NVIDIA GB300", True, False),
+    ],
+)
+@pytest.mark.parametrize("images", [False, True], ids=["gsm8k", "mmmu"])
+def test_accuracy_worker_placement(monkeypatch, tmp_path, world, local, gpu, fabric, skip, images):
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+    from defs.accuracy.modeling_v2.deepseek_v41 import _common
+
+    from tensorrt_llm.executor import mpi_session, utils
+
+    placement = [
+        ((f"container-{rank}", f"host-{rank // local}"), gpu, fabric) for rank in range(world)
+    ]
+    session = Mock()
+    session.submit_sync.return_value = placement
+    create_session = Mock(return_value=session)
+    monkeypatch.setattr(utils, "get_spawn_proxy_process_env", lambda: True)
+    monkeypatch.setattr(mpi_session, "get_mpi_world_size", lambda: world)
+    monkeypatch.setattr(utils, "create_mpi_comm_session", create_session)
+    engine = MagicMock()
+    monkeypatch.setattr(_common, "LLM", engine)
+
+    gate = _common._DeepseekV41Gate()
+
+    def run():
+        if images:
+            gate._mmmu(tensor_parallel_size=world)
+        else:
+            with gate._llm(tensor_parallel_size=world):
+                pass
+
+    if skip:
+        with pytest.raises(pytest.skip.Exception, match="Cross-host HGX B300"):
+            run()
+        engine.assert_not_called()
+    else:
+        monkeypatch.setattr(_common, "MMMU", MagicMock(MAX_INPUT_LEN=4096, MAX_OUTPUT_LEN=64))
+        run()
+        kwargs = engine.call_args.kwargs
+        assert kwargs["modeling_v2"] == "require"
+        if images:
+            assert kwargs["custom_tokenizer"] == "deepseek_v41"
+            assert "disable_mm_encoder" not in kwargs
+        else:
+            assert kwargs["disable_mm_encoder"] is True
+    create_session.assert_called_once_with(world)
+
+
+@pytest.mark.parametrize(
+    "world,local,visible,fabric,reason",
+    [
+        (8, 8, 8, False, None),
+        (8, 4, 8, False, "CUDA IPC"),
+        (8, 4, 4, False, "fabric"),
+        (32, 8, 8, False, "fabric"),
+        (8, 4, 4, True, None),
+        (32, 4, 4, True, None),
+    ],
+)
+def test_peer_memory_uses_worker_hosts(monkeypatch, world, local, visible, fabric, reason):
+    import torch
+    from cuda.bindings import driver as cuda
+
+    from tensorrt_llm._torch.distributed import peer_buffers
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.limits import require_peer_memory
+
+    mapping = NS(
+        enable_attention_dp=True, gpus_per_node=visible, is_multi_node=lambda: world > visible
+    )
+    config = NS(mapping=mapping, moe_backend="TRTLLM")
+    dist = Mock()
+    dist.tp_allgather.side_effect = lambda value, **kw: [
+        ((f"rank-{rank}", f"node-{rank // local}"), *value[1:]) for rank in range(world)
+    ]
+    monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(peer_buffers, "device_supports_fabric", lambda device: fabric)
+    handles = cuda.CUmemAllocationHandleType
+    allocation = NS(requestedHandleTypes=handles.CU_MEM_HANDLE_TYPE_FABRIC)
+    monkeypatch.setattr(MnnvlMemory, "get_allocation_prop", lambda dev: allocation)
+
+    if reason:
+        with pytest.raises(NoTarget, match=reason):
+            require_peer_memory(config)
+    else:
+        require_peer_memory(config)
+    if world > local and world <= visible:
+        # Modeling V1 would try the same cross-host IPC open on the attention-TP path.
+        mapping.enable_attention_dp = False
+        with pytest.raises(RuntimeError, match="gpus_per_node=8"):
+            require_peer_memory(config)
+    if fabric:
+        # On x86, the one-sided all-to-all uses POSIX FDs even on a fabric-capable GPU.
+        allocation.requestedHandleTypes = handles.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+        with pytest.raises(NoTarget, match="POSIX"):
+            require_peer_memory(config)
+        config.moe_backend = "MEGAMOE_CUTEDSL"
+        require_peer_memory(config)
+
+
+def test_peer_memory_reports_remote_probe_failure(monkeypatch):
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.limits import require_peer_memory
+
+    # A peer query failed. All ranks must surface that error before considering a fallback.
+    dist = Mock()
+    dist.tp_allgather.return_value = [
+        (("a", "host-a"), "no fabric", None),
+        (("b", "host-b"), None, "CUDA error"),
+    ]
+    monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
+    mapping = NS(enable_attention_dp=True, gpus_per_node=2, is_multi_node=lambda: False)
+    with pytest.raises(RuntimeError, match="rank 1.*CUDA error"):
+        require_peer_memory(NS(mapping=mapping))

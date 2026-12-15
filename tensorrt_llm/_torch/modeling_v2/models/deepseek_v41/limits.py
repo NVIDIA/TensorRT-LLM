@@ -143,6 +143,65 @@ def _is_megamoe(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> 
     return str(resolved or "").upper() == _MEGAMOE_BACKEND
 
 
+def require_peer_memory(model_config: ModelConfig) -> None:
+    """Check the actual TP placement collectively at construction, before creating workspaces."""
+    import torch
+    from cuda.bindings import driver as cuda
+
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm._torch.distributed.peer_buffers import (
+        device_supports_fabric,
+        peer_host_ids,
+        peer_host_info,
+    )
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    mapping = model_config.mapping
+    # A host can expose eight GPUs but run only four of the eight ranks.
+    reason = error = None
+    if not mapping.is_multi_node():
+        mismatch = (
+            f"ranks span hosts but gpus_per_node={mapping.gpus_per_node} describes a single host. "
+            "Set gpus_per_node to the number of ranks per host. CUDA IPC is host-local"
+        )
+        # The built-in attention-TP path would open the same invalid IPC handles under auto.
+        if mapping.enable_attention_dp:
+            reason = mismatch
+        else:
+            error = mismatch
+    else:
+        try:
+            device = torch.cuda.current_device()
+            if not device_supports_fabric(device):
+                reason = "the GPU does not support CUDA fabric handles"
+            elif not _is_megamoe(model_config, None):
+                handles = MnnvlMemory.get_allocation_prop(device).requestedHandleTypes
+                if (
+                    handles
+                    == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+                ):
+                    reason = "MNNVL uses host-local POSIX file descriptors"
+        except RuntimeError as exc:
+            error = str(exc)
+
+    peers = Distributed.get(mapping).tp_allgather(
+        (peer_host_info(), reason, error), small_payload=True
+    )
+    hosts = peer_host_ids([host for host, _, _ in peers])
+    if len(set(hosts)) == 1:
+        return
+    for rank, (_, _, error) in enumerate(peers):
+        if error is not None:
+            raise RuntimeError(f"Peer memory check failed on rank {rank}: {error}")
+    for rank, (_, reason, _) in enumerate(peers):
+        if reason:
+            raise NoTarget(
+                f"DeepSeek-V4.1 requires all ranks on one host or in one NVLink domain with CUDA "
+                f"fabric handles. Rank {rank}: {reason}"
+            )
+
+
 def _split_desc(model_config: ModelConfig) -> str:
     m = getattr(model_config, "mapping", None)
     if m is None:
