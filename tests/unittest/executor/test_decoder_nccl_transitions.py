@@ -178,7 +178,7 @@ def test_breakable_dispatch_tracks_actual_execution(
         is_capturing_break_graphs=False,
         is_warming_up=warming_up,
         has_graph=lambda _: True,
-        execute=lambda *args: decoder.events.append(("breakable", decoder.stream_id)),
+        execute=lambda *args, **kwargs: decoder.events.append(("breakable", decoder.stream_id)),
     )
     runner._synchronize_forward_transition(graph=warming_up)
     runner._run(
@@ -283,3 +283,101 @@ def test_policy_is_frozen_when_coordinator_is_created(decoder: SimpleNamespace) 
     sync.synchronize(graph=True)
     sync.synchronize(graph=False)
     assert decoder.events == [("sync", 1)]
+
+
+def _breakable_fallback_runner(decoder: SimpleNamespace, mismatch: str | None, vote: bool) -> Any:
+    source = Path(__file__).resolve().parents[3] / (
+        "tensorrt_llm/_torch/pyexecutor/breakable_cuda_graph_runner.py"
+    )
+    original = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "BreakableCUDAGraphRunner"
+    )
+    original.body = [
+        node
+        for node in original.body
+        if isinstance(node, ast.FunctionDef) and node.name == "execute"
+    ]
+    states = SimpleNamespace(IDLE="idle", REPLAY="replay")
+    namespace: dict[str, Any] = {
+        "BreakableCUDAGraphRunnerState": states,
+        "_find_input_mismatch": lambda *args, **kwargs: mismatch,
+        "_copy_inputs": lambda *args: None,
+        "enable_breakable_cuda_graph": contextlib.nullcontext,
+        "logger": SimpleNamespace(info_once=lambda *args, **kwargs: None),
+    }
+    module = ast.fix_missing_locations(ast.Module(body=[original], type_ignores=[]))
+    exec(
+        compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace
+    )
+    runner = namespace["BreakableCUDAGraphRunner"]()
+    runner._state = states.IDLE
+    runner.is_capturing_break_graphs = False
+    runner.is_warming_up = False
+    runner.has_graph = lambda bucket: bucket in runner._graphs
+    runner._graphs = {1: object()}
+    runner._inputs = {1: {}}
+    runner._buffer_inputs = {1: set()}
+    runner._prepare_inputs = True
+    runner._prepare_body_inputs = lambda *args: {}
+    runner._agree_replay = lambda replayable: vote and replayable
+    runner._prepare_replay = None
+    runner.num_eager_fallbacks = 0
+    runner.layer_model = SimpleNamespace(
+        forward=lambda **kwargs: decoder.events.append(("body_eager", decoder.stream_id))
+    )
+    runner.replay = lambda bucket: decoder.events.append(("body_graph", decoder.stream_id))
+    return runner
+
+
+@pytest.mark.parametrize("mismatch,vote", [("dtype", True), (None, False)])
+def test_breakable_input_mismatch_orders_and_tracks_real_eager_fallback(
+    decoder: SimpleNamespace, mismatch: str | None, vote: bool
+) -> None:
+    runner = _breakable_fallback_runner(decoder, mismatch, vote)
+    original = runner.layer_model.forward
+    decoder.runner._synchronize_forward_transition(graph=True)
+    decoder.runner.breakable_cuda_graph_runner = runner
+    decoder.runner._run(
+        None,
+        {"input_ids": SimpleNamespace(shape=(1,))},
+        lambda _: runner.layer_model.forward(),
+        lambda _: None,
+        attn_metadata=None,
+        draft_kv_cache_manager=None,
+        moe_load_balancer=None,
+        enable_spec_decode=False,
+        gather_context_logits=False,
+        position_id_offsets=None,
+    )
+    assert decoder.events == [("sync", 1), ("body_eager", 1)]
+    assert runner.num_eager_fallbacks == 1
+    assert runner.layer_model.forward is original and runner._state == "idle"
+    decoder.runner._synchronize_forward_transition(graph=True)
+    assert decoder.events[-1] == ("sync", 1)
+
+
+def test_breakable_matching_inputs_replay_without_fallback_wait(decoder: SimpleNamespace) -> None:
+    runner = _breakable_fallback_runner(decoder, None, True)
+    decoder.runner._synchronize_forward_transition(graph=True)
+    runner.execute(
+        1,
+        lambda: runner.layer_model.forward(),
+        before_eager_fallback=lambda: pytest.fail("matching inputs must replay"),
+    )
+    assert decoder.events == [("body_graph", 1)]
+    assert runner.num_eager_fallbacks == 0
+
+
+def test_breakable_failed_fallback_wait_prevents_eager_submission(decoder: SimpleNamespace) -> None:
+    runner = _breakable_fallback_runner(decoder, "dtype", True)
+    original = runner.layer_model.forward
+
+    def fail() -> None:
+        raise RuntimeError("wait")
+
+    with pytest.raises(RuntimeError, match="wait"):
+        runner.execute(1, lambda: runner.layer_model.forward(), before_eager_fallback=fail)
+    assert decoder.events == []
+    assert runner.layer_model.forward is original and runner._state == "idle"

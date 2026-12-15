@@ -962,7 +962,13 @@ class DecoderCudaGraphs:
             use_breakable_graph = can_run_breakable_graph and not breakable_runner.is_warming_up
             self._synchronize_forward_transition(graph=use_breakable_graph)
             if use_breakable_graph:
-                outputs = breakable_runner.execute(num_tokens, lambda: run_model(inputs))
+                outputs = breakable_runner.execute(
+                    num_tokens,
+                    lambda: run_model(inputs),
+                    before_eager_fallback=functools.partial(
+                        self._synchronize_forward_transition, graph=False
+                    ),
+                )
             else:
                 # real eager or BCG warmup or PCG
                 outputs = run_model(inputs)
