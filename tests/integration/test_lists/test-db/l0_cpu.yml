@@ -34,6 +34,7 @@ l0_cpu:
   - disaggregated/test_server_start_timeout.py::test_wait_for_disagg_server_ready_fails_fast_on_exited_process
   - disaggregated/test_server_start_timeout.py::test_terminate_kills_process_group
   - disaggregated/test_server_start_timeout.py::test_terminate_reaps_workers_when_session_lookup_fails
+  - disaggregated/test_server_start_timeout.py::test_list_process_sid_skips_unreadable_uids
   - disaggregated/test_server_start_timeout.py::test_stop_session_children_across_process_groups
   - disaggregated/test_server_start_timeout.py::test_shared_startup_deadline_carries_remaining_budget_across_phases
   - disaggregated/test_server_start_timeout.py::test_shared_startup_deadline_expires_at_budget_and_runs_teardown

@@ -28,6 +28,7 @@ from contextlib import suppress
 from unittest.mock import MagicMock
 
 import disagg_test_utils
+import psutil
 import pytest
 from disagg_test_utils import (
     ProcessWrapper,
@@ -184,6 +185,24 @@ def test_terminate_reaps_workers_when_session_lookup_fails(monkeypatch) -> None:
     proc.wait.assert_called_once_with(timeout=10)
     cleanup.assert_called_once_with(proc, has_session=True)
     log_file.close.assert_called_once_with()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux session cleanup")
+def test_list_process_sid_skips_unreadable_uids(monkeypatch: pytest.MonkeyPatch) -> None:
+    from defs.trt_test_alternative import list_process_sid
+
+    uid = os.getuid()
+    processes = [
+        MagicMock(pid=101, info={"uids": None}),
+        MagicMock(pid=102, info={"uids": (uid + 1,) * 3}),
+        MagicMock(pid=103, info={"uids": (uid,) * 3}),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", MagicMock(return_value=processes))
+    getsid = MagicMock(return_value=100)
+    monkeypatch.setattr(os, "getsid", getsid)
+
+    assert list_process_sid(100) == [103]
+    getsid.assert_called_once_with(103)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux session cleanup")
