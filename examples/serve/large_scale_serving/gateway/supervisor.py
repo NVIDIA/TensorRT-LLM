@@ -18,7 +18,11 @@ import asyncio
 import json
 import os
 import re
+import signal
+import threading
 import time
+import uuid
+import weakref
 
 from .fleet import SUPERVISOR_LOCK_POLL, PoolView, instance_label, pool_tag
 from .protocol import DEFAULT_POOL, LOG, PENDING_VISIBILITY_GRACE, fmt_time, in_thread
@@ -59,27 +63,85 @@ def _supervisor_lock_retired(fleet):
     return lock is not None and bool(getattr(lock, "retired", False))
 
 
-async def _communicate_or_terminate(proc):
+_TERMINATE_GRACE = 2.0
+_KILL_GRACE = 1.0
+
+
+def _process_group_alive(pgid):
+    """True if at least one process in `pgid` still exists."""
+    if pgid is None or not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return True
+
+
+def _signal_process_tree(proc, sig, pgid=None):
+    """Signal the child's entire process group when isolated, falling back to the direct PID."""
+    target_pgid = pgid
+    if target_pgid is None:
+        pid = getattr(proc, "pid", None)
+        if pid is not None and hasattr(os, "killpg"):
+            try:
+                if os.getpgid(pid) == pid:
+                    target_pgid = pid
+            except (ProcessLookupError, PermissionError, OSError):
+                target_pgid = None
+    if target_pgid is not None and hasattr(os, "killpg"):
+        try:
+            os.killpg(target_pgid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except (PermissionError, OSError):
+            pass
+    if proc.returncode is None:
+        try:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+        except ProcessLookupError:
+            pass
+
+
+async def _wait_tree_exit(proc, pgid, timeout):
+    """Wait up to `timeout` seconds for both `proc` and its isolated process group to exit."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    if proc.returncode is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=remaining)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            return False
+    while pgid is not None and _process_group_alive(pgid):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            await asyncio.sleep(min(0.02, remaining))
+        except asyncio.CancelledError:
+            return False
+    return proc.returncode is not None and (pgid is None or not _process_group_alive(pgid))
+
+
+async def _communicate_or_terminate(proc, isolated_pgid=None):
     try:
         out, _ = await proc.communicate()
     except asyncio.CancelledError:
-        if proc.returncode is None:
-            try:
-                proc.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                if proc.returncode is None:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=1.0)
-                    except (asyncio.TimeoutError, asyncio.CancelledError):
-                        pass
+        needs_cleanup = proc.returncode is None or _process_group_alive(isolated_pgid)
+        if needs_cleanup:
+            _signal_process_tree(proc, signal.SIGTERM, pgid=isolated_pgid)
+            exited = await _wait_tree_exit(proc, isolated_pgid, _TERMINATE_GRACE)
+            if not exited and (proc.returncode is None or _process_group_alive(isolated_pgid)):
+                _signal_process_tree(proc, signal.SIGKILL, pgid=isolated_pgid)
+                await _wait_tree_exit(proc, isolated_pgid, _KILL_GRACE)
         raise
     return proc.returncode, out.decode(errors="replace").strip()
 
@@ -96,6 +158,7 @@ async def run_serve_sh(fleet, *serve_args):
             *serve_args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
         )
     except OSError as exc:
         # --no-relay skips the start-up check that this path exists, so a
@@ -105,7 +168,7 @@ async def run_serve_sh(fleet, *serve_args):
         # while having already spent its retry budget.
         LOG.error("cannot run %s: %s", fleet.args.serve_sh, exc)
         return None, ""
-    return await _communicate_or_terminate(proc)
+    return await _communicate_or_terminate(proc, isolated_pgid=proc.pid)
 
 
 async def run_fleetctl(fleet, *fleetctl_args):
@@ -123,11 +186,12 @@ async def run_fleetctl(fleet, *fleetctl_args):
             *fleetctl_args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
         )
     except OSError as exc:
         LOG.error("cannot run %s: %s", fleet.args.fleetctl, exc)
         return None, ""
-    return await _communicate_or_terminate(proc)
+    return await _communicate_or_terminate(proc, isolated_pgid=proc.pid)
 
 
 SLURM_WRAPPER = ""
@@ -145,12 +209,15 @@ async def run_slurm_command(*command):
         command = (SLURM_WRAPPER,) + command
     try:
         proc = await asyncio.create_subprocess_exec(
-            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
         )
     except OSError as exc:
         LOG.error("cannot run %s: %s", command[0], exc)
         return None, ""
-    return await _communicate_or_terminate(proc)
+    return await _communicate_or_terminate(proc, isolated_pgid=proc.pid)
 
 
 async def slurm_job_status(job_id):
@@ -360,7 +427,8 @@ async def supervise_pending(fleet, now):
     """Keep a submitted successor tracked until it is actually healthy."""
     if not fleet.pending:
         return
-    job_id, submitted_at = fleet.pending
+    pending_entry = fleet.pending
+    job_id, submitted_at = pending_entry
     backend = fleet.backends.get(job_id)
     if backend is not None:
         if not backend.healthy and attempt_failed(backend):
@@ -370,17 +438,21 @@ async def supervise_pending(fleet, now):
             run_dir = trusted_run_dir(fleet, backend)
             if run_dir:
                 code, out = await run_serve_sh(fleet, "restart", run_dir)
-                if _supervisor_lock_retired(fleet):
+                if _supervisor_lock_retired(fleet) or fleet.pending != pending_entry:
                     return
             else:
                 code, out = 1, "no trusted run_dir for %s" % job_id
             if code == 0:
                 fleet.pending = (job_id, now)
             else:
+                cur_backend = fleet.backends.get(job_id)
+                if cur_backend is None or cur_backend.healthy:
+                    return
                 LOG.error("restart %s failed (rc=%d): %s", job_id, code, out)
                 cancel_code, cancel_out = await run_slurm_command("scancel", job_id)
                 if cancel_code == 0:
-                    fleet.pending = None
+                    if fleet.pending == pending_entry:
+                        fleet.pending = None
                 else:
                     LOG.error("scancel %s failed (rc=%s): %s", job_id, cancel_code, cancel_out)
         return
@@ -391,6 +463,10 @@ async def supervise_pending(fleet, now):
         return
     status = await slurm_job_status(job_id)
     if status is None:
+        return
+    if _supervisor_lock_retired(fleet):
+        return
+    if fleet.pending != pending_entry or job_id in fleet.backends:
         return
     state, reason = status
     terminal = {
@@ -434,6 +510,8 @@ async def supervise_pending(fleet, now):
     if should_cancel:
         if _supervisor_lock_retired(fleet):
             return
+        if fleet.pending != pending_entry or job_id in fleet.backends:
+            return
         LOG.warning(
             "successor %s is %s without registering (%s); cancelling and retrying",
             job_id,
@@ -442,7 +520,8 @@ async def supervise_pending(fleet, now):
         )
         code, out = await run_slurm_command("scancel", job_id)
         if code == 0:
-            fleet.pending = None
+            if fleet.pending == pending_entry:
+                fleet.pending = None
         else:
             LOG.error("scancel %s failed (rc=%s): %s", job_id, code, out)
 
@@ -471,7 +550,12 @@ async def supervisor_loop(fleet):
                 # lock file sits in the fleet directory, on the shared
                 # filesystem every serving job writes to, and an open() there
                 # can stall long enough to be felt on the request path.
-                await in_thread(lock.acquire)
+                acquired = await in_thread(lock.acquire)
+                if acquired:
+                    # Reload the relay ledger after takeover so any successor
+                    # submitted by the predecessor after this process booted is
+                    # visible before the first supervisor sweep runs.
+                    await in_thread(load_relay_jobs, fleet)
             if lock.held:
                 await supervise(fleet)
         except Exception:
@@ -642,17 +726,108 @@ def load_relay_jobs(root, now=None):
         LOG.info("relay: %d submitted successor(s) restored from %s", restored, path)
 
 
-def write_relay_jobs(path, data):
+class _RelayWriteFence:
+    """Tracks in-flight relay-ledger writes and fences renames during handover."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._fenced = False
+        self._pending = 0
+        self._tasks = set()
+        self._idle_events = weakref.WeakKeyDictionary()
+
+    def _idle_event(self):
+        loop = asyncio.get_running_loop()
+        event = self._idle_events.get(loop)
+        if event is None:
+            event = asyncio.Event()
+            if self._pending == 0:
+                event.set()
+            self._idle_events[loop] = event
+        return event
+
+    def fence(self, timeout=None):
+        self._fenced = True
+        if timeout is None:
+            with self._lock:
+                self._fenced = True
+            return True
+        acquired = self._lock.acquire(timeout=max(0.0, float(timeout)))
+        if acquired:
+            try:
+                self._fenced = True
+            finally:
+                self._lock.release()
+        return acquired
+
+    async def wait_pending(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        while self._pending > 0:
+            event = self._idle_event()
+            if self._pending == 0:
+                return True
+            if deadline is None:
+                await event.wait()
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    await asyncio.wait_for(event.wait(), remaining)
+                except asyncio.TimeoutError:
+                    return self._pending == 0
+        return True
+
+
+def _relay_write_fence(fleet):
+    root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    fence = getattr(root, "_relay_write_fence", None)
+    if fence is None:
+        fence = _RelayWriteFence()
+        root._relay_write_fence = fence
+    return fence
+
+
+async def wait_pending_relay_saves(fleet, timeout=None):
+    """Wait until every in-flight background relay-ledger write completes (or timeout)."""
+    return await _relay_write_fence(fleet).wait_pending(timeout=timeout)
+
+
+def fence_relay_commits(fleet, timeout=None):
+    """Prevent any late worker-thread relay-ledger write from replacing relay_jobs.json."""
+    return _relay_write_fence(fleet).fence(timeout=timeout)
+
+
+def write_relay_jobs(path, data, fence=None):
     """Replace the record in one rename, so a reader never sees half of it."""
-    temporary = "%s.tmp.%d" % (path, os.getpid())
-    with open(temporary, "w") as handle:
-        json.dump(data, handle, indent=1)
-    os.replace(temporary, path)
+    temporary = "%s.tmp.%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
+    try:
+        with open(temporary, "w") as handle:
+            json.dump(data, handle, indent=1)
+        if fence is None:
+            os.replace(temporary, path)
+            return True
+        with fence._lock:
+            if fence._fenced:
+                return False
+            os.replace(temporary, path)
+        return True
+    finally:
+        if os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 async def save_relay_jobs(fleet):
     """Write every pool's submitted successors, whichever pool's sweep changed them."""
     root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    if _supervisor_lock_retired(root):
+        return
+    fence = _relay_write_fence(root)
+    if fence._fenced:
+        return
     data = {
         "version": 1,
         "pools": {
@@ -660,8 +835,31 @@ async def save_relay_jobs(fleet):
             for name, state in _pool_states(root)
         },
     }
+    path = relay_jobs_path(root.args)
+    fence._pending += 1
+    fence._idle_event().clear()
+
+    def _run():
+        return write_relay_jobs(path, data, fence=fence)
+
+    _run.__name__ = "write_relay_jobs"
+    write_task = asyncio.create_task(in_thread(_run))
+    fence._tasks.add(write_task)
+
+    def _on_done(fut):
+        fence._tasks.discard(fut)
+        if not fut.cancelled():
+            exc = fut.exception()
+            if exc is not None:
+                LOG.warning("cannot record relay jobs: %s", exc)
+        fence._pending -= 1
+        if fence._pending == 0:
+            for ev in list(fence._idle_events.values()):
+                ev.set()
+
+    write_task.add_done_callback(_on_done)
     try:
-        await in_thread(write_relay_jobs, relay_jobs_path(root.args), data)
+        await asyncio.shield(write_task)
     except OSError as exc:
         # Only a handover loses by this: the running process keeps its record.
         LOG.warning("cannot record relay jobs: %s", exc)
@@ -1189,6 +1387,10 @@ async def _supervise_pool(fleet):
     # is worth releasing a little early.
     reclaim_retry = fleet.reclaim_retry
     for job_id, deadline in list(fleet.draining.items()):
+        if _supervisor_lock_retired(fleet):
+            return
+        if fleet.draining.get(job_id) != deadline:
+            continue
         if job_id == fleet.active:
             LOG.warning("%scancelled stale drain of active backend %s", tag, job_id)
             fleet.draining.pop(job_id, None)

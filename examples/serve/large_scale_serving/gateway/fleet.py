@@ -815,10 +815,14 @@ class Fleet:
         # longest-lived one. A conversation started here may be cut short, which
         # is strictly better than refusing to start it.
         if not eligible:
-            # A hand-set pause is an instruction, so it survives this fallback;
-            # ageing out is not, so it does not.
+            # A hand-set pause or active drain is an instruction, so both
+            # survive this fallback; ageing out is not, so it does not.
             healthy = [
-                j for j, b in self.backends.items() if b.healthy and j not in self.router.paused
+                j
+                for j, b in self.backends.items()
+                if b.healthy
+                and j not in self.router.paused
+                and j not in self.state_for(b.pool).draining
             ]
             if healthy:
                 best = max(healthy, key=lambda j: self.backends[j].end_time)

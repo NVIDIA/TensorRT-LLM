@@ -620,6 +620,11 @@ async def main_async(args):
     # answers wrongly. See initial_health_pass.
     await initial_health_pass(fleet)
 
+    drain_requested = asyncio.Event()
+    install_drain_signals(asyncio.get_running_loop(), drain_requested)
+    if drain_requested.is_set():
+        return 0
+
     gateway = Gateway(fleet)
     server = await asyncio.start_server(
         gateway.handle, args.host, args.port, reuse_port=args.reuse_port
@@ -663,12 +668,35 @@ async def main_async(args):
         if args.request_margin <= 0
         else "%ds before their backend ends or is reclaimed" % args.request_margin,
     )
-    # After the listener is up, so a slow or unreachable scheduler delays the
-    # answer about recovery rather than the serving of traffic.
-    await check_recovery(fleet)
+    if drain_requested.is_set():
+        return await drain(server, args.handover_drain_deadline)
 
-    drain_requested = asyncio.Event()
-    install_drain_signals(asyncio.get_running_loop(), drain_requested)
+    # After the listener is up, so a slow or unreachable scheduler delays the
+    # answer about recovery rather than the serving of traffic. Race it
+    # against drain_requested so SIGTERM during a stalled scheduler probe
+    # stops accepting connections and enters the bounded drain immediately.
+    recovery_task = asyncio.create_task(check_recovery(fleet))
+    signalled = asyncio.ensure_future(drain_requested.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {recovery_task, signalled}, return_when=asyncio.FIRST_COMPLETED
+        )
+    finally:
+        if not signalled.done():
+            signalled.cancel()
+            try:
+                await signalled
+            except asyncio.CancelledError:
+                pass
+    if drain_requested.is_set():
+        if not recovery_task.done():
+            recovery_task.cancel()
+        try:
+            await recovery_task
+        except asyncio.CancelledError:
+            pass
+        return await drain(server, args.handover_drain_deadline)
+    await recovery_task
 
     supervisor_task = asyncio.create_task(supervisor_loop(fleet))
     gateway.handover.attach_supervisor(supervisor_task)

@@ -764,6 +764,7 @@ class Handover:
                 10.0,
             )
             sup_task = self.supervisor_task
+            supervisor_stopped = True
             if sup_task is not None and not sup_task.done():
                 sup_task.cancel()
                 deadline = time.monotonic() + timeout
@@ -771,7 +772,8 @@ class Handover:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         LOG.warning(
-                            "handover: supervisor task did not stop within %.1fs; proceeding",
+                            "handover: supervisor task did not stop within %.1fs; "
+                            "holding supervisor lock until process exit",
                             timeout,
                         )
                         break
@@ -779,7 +781,8 @@ class Handover:
                         await asyncio.wait_for(asyncio.shield(sup_task), remaining)
                     except asyncio.TimeoutError:
                         LOG.warning(
-                            "handover: supervisor task did not stop within %.1fs; proceeding",
+                            "handover: supervisor task did not stop within %.1fs; "
+                            "holding supervisor lock until process exit",
                             timeout,
                         )
                         break
@@ -788,6 +791,7 @@ class Handover:
                             break
                     except Exception:
                         break
+                supervisor_stopped = sup_task.done()
             wait_pending = getattr(self.fleet.router, "wait_pending_saves", None)
             if callable(wait_pending):
                 deadline = time.monotonic() + timeout
@@ -837,14 +841,50 @@ class Handover:
                         break
                     except asyncio.CancelledError:
                         continue
-            if not fenced:
+            from .supervisor import fence_relay_commits, wait_pending_relay_saves
+
+            relay_deadline = time.monotonic() + timeout
+            while True:
+                remaining = relay_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await wait_pending_relay_saves(self.fleet, timeout=remaining)
+                    break
+                except asyncio.CancelledError:
+                    continue
+            relay_fenced = False
+            relay_fence_deadline = time.monotonic() + timeout
+            while True:
+                remaining = relay_fence_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    relay_fenced = await asyncio.wait_for(
+                        asyncio.to_thread(fence_relay_commits, self.fleet, remaining),
+                        timeout=remaining,
+                    )
+                    break
+                except asyncio.TimeoutError:
+                    relay_fenced = False
+                    break
+                except asyncio.CancelledError:
+                    continue
+            if not supervisor_stopped:
+                # A lifecycle subprocess may still be shutting down. Keep flock
+                # held until os._exit(0) ends this process so the successor
+                # cannot overlap with an in-flight command.
+                return
+            if not fenced or not relay_fenced:
                 # A worker thread may still be inside os.replace(). Keep flock
                 # held until os._exit(0) terminates the thread and releases the
                 # lock atomically, preventing any overwrite of the successor.
                 LOG.warning(
-                    "handover: router commit fence did not complete within %.1fs; "
-                    "holding supervisor lock until process exit",
+                    "handover: state commit fence did not complete within %.1fs "
+                    "(router=%s, relay=%s); holding supervisor lock until process exit",
                     timeout,
+                    fenced,
+                    relay_fenced,
                 )
                 return
             lock.release()
