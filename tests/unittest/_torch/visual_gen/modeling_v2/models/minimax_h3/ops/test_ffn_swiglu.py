@@ -429,21 +429,21 @@ def test_sm107_kernel_bit_identical_from_the_row_floor_and_stock_below(monkeypat
     assert compiles == 0
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="MiniMax-H3 GateUp+SwiGLU fallback requires an SM107 GPU",
-)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the stock path runs on a CUDA GPU")
 def test_sm107_compile_failure_takes_the_stock_path(monkeypatch):
     """A kernel that does not compile leaves each eligible call on the stock path.
 
-    The op keeps no failure state: ``GatedMLP`` asks once at load and keeps the answer.
+    The op keeps no failure state: ``GatedMLP`` asks once at load and keeps the answer. Any CUDA
+    GPU stands in for SM107 here, since the kernel is never launched.
     """
     device = torch.device("cuda", torch.cuda.current_device())
+    monkeypatch.setattr(rubin_gate_up_module, "AVAILABLE", True)
+    monkeypatch.setattr(ffn_swiglu_op_module, "_is_sm107_device", lambda device=None: True)
     attempts = []
 
     def _no_compile(dev_idx):
         attempts.append(dev_idx)
-        raise OSError("injected compile failure")
+        raise rubin_gate_up_module.COMPILE_ERRORS[-1]("injected compile failure")
 
     monkeypatch.setattr(rubin_gate_up_module, "get_compiled", _no_compile)
     gen = torch.Generator(device=device).manual_seed(20261214)
