@@ -205,6 +205,7 @@ def apply_coverage_tier(
         db,
         repo_root,
         no_data_policy=no_data_policy,
+        allow_shared_state_sanity=True,
         import_sanity_files={
             path
             for _, rule in pairs
@@ -248,7 +249,7 @@ def apply_coverage_tier(
     removed, dropped, must_run_reasons = _build_narrowing(
         cov, stages, yaml_index, rule_block_filters, known, untrusted
     )
-    if sanity_files:
+    if sanity_files or cov.shared_state_sanity:
         removed = {key: value for key, value in removed.items() if key[0] != "l0_sanity_check"}
         dropped = {s for s in dropped if stages[s].yaml_stem != "l0_sanity_check"}
 
@@ -266,6 +267,14 @@ def apply_coverage_tier(
             f"coverage: {len(residual)} core file(s), {n_impacted} impacted test(s), "
             f"{cov.n_untrusted} untrusted; nothing removable (all impacted / untrusted / not-in-DB){nd}"
         )
+    has_import_rule = any(
+        rule.import_sanity_files or rule.import_coverage_files for _, rule in pairs
+    )
+    sanity_required = None
+    if sanity_files or cov.shared_state_sanity:
+        sanity_required = True
+    elif has_import_rule:
+        sanity_required = cov.has_runtime_changes or any(rule.sanity_relevant for _, rule in pairs)
     result = CoverageTierResult(
         affected_stages=(set(stages) - dropped)
         | {stage for _, rule in pairs for stage in rule.affected_stages},
@@ -273,20 +282,11 @@ def apply_coverage_tier(
         dropped=dropped,
         reason=reason,
         must_run_reasons=dict(must_run_reasons),
-        sanity_required=(
-            bool(sanity_files)
-            or cov.has_runtime_changes
-            or any(rule.sanity_relevant for _, rule in pairs)
-            if any(rule.import_sanity_files or rule.import_coverage_files for _, rule in pairs)
-            else None
-        ),
+        sanity_required=sanity_required,
         detail={
             "source": "coverage",
-            **(
-                {"import_sanity_files": sorted(sanity_files)}
-                if any(rule.import_sanity_files or rule.import_coverage_files for _, rule in pairs)
-                else {}
-            ),
+            **({"import_sanity_files": sorted(sanity_files)} if has_import_rule else {}),
+            **({"shared_state_sanity": cov.shared_state_sanity} if cov.shared_state_sanity else {}),
             "files": len(residual),
             "impacted": n_impacted,
             "untrusted": cov.n_untrusted,
