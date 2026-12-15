@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,10 +17,13 @@ import random
 from pathlib import Path
 
 import datasets
+import pytest
 
 from tensorrt_llm.evaluate.lm_eval_tasks.gpqa.cot_zeroshot_aa.utils import (
     process_docs,
 )
+
+pytestmark = pytest.mark.cpu_only
 
 
 def test_gpqa_process_docs_does_not_reuse_cache_across_seeds(tmp_path: Path):
@@ -50,3 +53,8 @@ def test_gpqa_process_docs_does_not_reuse_cache_across_seeds(tmp_path: Path):
     random.seed(456)
     res_456_repeat = [row["choices"] for row in process_docs(ds_reloaded_2)]
     assert res_456 == res_456_repeat
+
+    # Repeated process_docs calls without re-seeding (e.g. lm_eval eval_docs) must match.
+    ds_reloaded_3 = datasets.load_from_disk(str(ds_path))
+    res_456_second_read = [row["choices"] for row in process_docs(ds_reloaded_3)]
+    assert res_456 == res_456_second_read

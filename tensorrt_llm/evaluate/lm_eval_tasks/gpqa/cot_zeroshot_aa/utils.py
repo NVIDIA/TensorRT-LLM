@@ -1,3 +1,4 @@
+import hashlib
 import random
 
 import datasets
@@ -10,7 +11,10 @@ def preprocess(text):
 
 
 def process_docs(dataset: datasets.Dataset) -> datasets.Dataset:
-    seed = random.getrandbits(64)
+    # Derive seed from global RNG state without advancing it so repeated process_docs
+    # calls within one evaluation (request building and scoring) produce identical orders.
+    state_bytes = repr(random.getstate()).encode("utf-8")
+    seed = int.from_bytes(hashlib.sha256(state_bytes).digest()[:8], "little")
 
     def _process_doc(doc, idx):
         choices = [
