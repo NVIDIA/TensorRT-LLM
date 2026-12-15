@@ -930,7 +930,7 @@ class CompletionRequest(OpenAIBaseModel):
         # Speculative decoding scores only the sampled token: `logprobs=1` then returns that logprob as a flat
         # float per token, without a top-1 alternative.
         simple_logprobs = (sampled_token_logprobs_only
-                           and sampling_logprobs == 1
+                           and sampling_logprobs in (0, 1)
                            and not self.use_beam_search)
         if simple_logprobs:
             sampling_logprobs = 0

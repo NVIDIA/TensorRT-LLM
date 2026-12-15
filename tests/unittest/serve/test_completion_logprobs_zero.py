@@ -60,6 +60,16 @@ def test_request_passes_logprobs_through_to_sampling_params(logprobs):
     assert request.to_sampling_params(backend="pytorch").logprobs == logprobs
 
 
+def test_zero_logprobs_with_sampled_token_logprobs_only_uses_simple_format():
+    # One-model speculative decoding accepts only logprobs=0 in simple format.
+    request = CompletionRequest(model="m", prompt="hi", logprobs=0)
+
+    params = request.to_sampling_params(backend="pytorch", sampled_token_logprobs_only=True)
+
+    assert params.logprobs == 0
+    assert params.logprobs_simple_format is True
+
+
 def test_zero_logprobs_kept_without_generation_logits_on_non_pytorch_backend():
     request = CompletionRequest(model="m", prompt="hi", logprobs=0)
 
