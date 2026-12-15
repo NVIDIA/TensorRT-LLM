@@ -15,6 +15,7 @@
 """CPU unit tests for remote gRPC disagg gating, SignedHandoff auth, and redaction."""
 
 import ast
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -371,11 +372,16 @@ async def test_openai_disagg_server_redacts_responses_streams_and_errors(tmp_pat
             finally:
                 closed.append(True)
 
+        async def _never_disconnect() -> dict[str, str]:
+            await asyncio.Future()
+            return {"type": "http.disconnect"}
+
         wrapper = server._wrap_entry_point(
             AsyncMock(return_value=_leaky_stream()), proto.CompletionRequest
         )
         stream_http = await wrapper(
-            proto.CompletionRequest(model="m", prompt="hi", stream=True), Request(scope)
+            proto.CompletionRequest(model="m", prompt="hi", stream=True),
+            Request(scope, receive=_never_disconnect),
         )
         assert isinstance(stream_http, StreamingResponse)
         chunks = [c async for c in stream_http.body_iterator]
