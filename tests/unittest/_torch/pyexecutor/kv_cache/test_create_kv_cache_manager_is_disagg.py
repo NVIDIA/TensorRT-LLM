@@ -30,14 +30,10 @@ from typing import Any
 import pytest
 import torch
 
-import tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy as legacy
 from tensorrt_llm._torch.pyexecutor import _util
 from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-    CppMambaHybridCacheManager,
-    MambaHybridCacheManagerV2,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaStateLayout
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, KVCacheManager
 from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_spec_from_mamba_params
@@ -68,32 +64,15 @@ def _branch_of(manager: Any) -> str:
     """The branch that built `manager`, from its call.
 
     The recurrent branch passes keyword arguments alone, with the recurrent-state geometry:
-    `state_layout` for a V2 manager, `mamba_d_state` and its siblings for a V1 one. The
+    `state_layout` describes the recurrent layers. The
     other branches pass the cache config and type positionally; the MLA branch builds a
     key-only cache.
     """
     if not manager.args:
-        if isinstance(manager, MambaHybridCacheManagerV2):
-            assert isinstance(manager.kwargs.get("state_layout"), MambaStateLayout)
-        else:
-            assert "mamba_d_state" in manager.kwargs
+        assert isinstance(manager.kwargs.get("state_layout"), MambaStateLayout)
         return "recurrent"
     assert len(manager.args) == 2
     return "mla" if manager.args[1] == CacheTypeCpp.SELFKONLY else "attention"
-
-
-def _legacy_arguments(
-    manager_cls: type,
-    config: object,
-    quant_config: object,
-    mamba_params: MambaKVCacheParams,
-    model: object,
-    *,
-    num_kv_heads: int,
-    head_dim: int,
-) -> tuple:
-    """A V1 hybrid manager's attention geometry, with no family arguments."""
-    return CacheTypeCpp.SELF, num_kv_heads, head_dim, {}
 
 
 def _build(monkeypatch: pytest.MonkeyPatch, branch: str, manager_cls: type, is_disagg: bool) -> Any:
@@ -120,12 +99,6 @@ def _build(monkeypatch: pytest.MonkeyPatch, branch: str, manager_cls: type, is_d
     monkeypatch.setattr(
         _util, "get_model_config_recurrent_state_spec", lambda config, **kwargs: declaration
     )
-    monkeypatch.setattr(_util, "is_mla", lambda config: branch == "mla")
-    monkeypatch.setattr(
-        _util, "extract_mamba_kv_cache_params", lambda *args, **kwargs: mamba_params
-    )
-    # `legacy.py` takes a V1 hybrid manager's family arguments from the family predicates.
-    monkeypatch.setattr(legacy, "legacy_recurrent_manager_arguments", _legacy_arguments)
     pretrained_config = SimpleNamespace(
         vocab_size=1024,
         hidden_size=64,
@@ -175,13 +148,7 @@ def test_an_attention_v2_manager_gets_is_disagg(
     assert manager.kwargs["is_disagg"] is True
 
 
-@pytest.mark.parametrize(
-    "branch, manager_cls",
-    [("recurrent", CppMambaHybridCacheManager)]
-    + [(branch, KVCacheManager) for branch in _ATTENTION_BRANCHES],
-)
-def test_a_v1_manager_gets_no_is_disagg(
-    monkeypatch: pytest.MonkeyPatch, branch: str, manager_cls: type
-) -> None:
-    manager = _build(monkeypatch, branch, _capturing(manager_cls), True)
+@pytest.mark.parametrize("branch", _ATTENTION_BRANCHES)
+def test_a_v1_manager_gets_no_is_disagg(monkeypatch: pytest.MonkeyPatch, branch: str) -> None:
+    manager = _build(monkeypatch, branch, _capturing(KVCacheManager), True)
     assert "is_disagg" not in manager.kwargs

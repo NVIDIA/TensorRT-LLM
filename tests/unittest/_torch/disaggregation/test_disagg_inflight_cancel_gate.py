@@ -30,10 +30,7 @@ from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coor
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.interfaces import ExecutorEffects
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-    CppMambaHybridCacheManager,
-    MambaHybridCacheManagerV2,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
@@ -541,7 +538,7 @@ def test_python_nixl_transceiver_accepts_v2_mamba_manager(monkeypatch):
     manager = object.__new__(MambaHybridCacheManagerV2)
 
     result = transceiver_module.create_kv_cache_transceiver(
-        Mapping(), Mock(), manager, Mock(), config, manager
+        Mapping(), Mock(), manager, Mock(), config
     )
 
     assert result is expected
@@ -554,35 +551,7 @@ def test_cpp_runtime_rejects_v2_mamba_manager(runtime):
     manager = object.__new__(MambaHybridCacheManagerV2)
 
     with pytest.raises(ValueError, match="requires transceiver_runtime='PYTHON'"):
-        transceiver_module.create_kv_cache_transceiver(
-            Mapping(), Mock(), manager, Mock(), config, manager
-        )
-
-
-def test_python_runtime_rejects_cpp_mamba_manager():
-    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
-    manager = object.__new__(CppMambaHybridCacheManager)
-
-    with pytest.raises(ValueError, match="cannot drive CppMambaHybridCacheManager"):
-        transceiver_module.create_kv_cache_transceiver(
-            Mapping(), Mock(), manager, Mock(), config, manager
-        )
-
-
-@pytest.mark.parametrize("runtime", [None, "CPP"])
-def test_cpp_runtime_keeps_cpp_mamba_manager(monkeypatch, runtime):
-    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=runtime)
-    manager = object.__new__(CppMambaHybridCacheManager)
-    expected = object()
-    constructor = Mock(return_value=expected)
-    monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
-
-    result = transceiver_module.create_kv_cache_transceiver(
-        Mapping(), Mock(), manager, Mock(), config, manager
-    )
-
-    assert result is expected
-    constructor.assert_called_once()
+        transceiver_module.create_kv_cache_transceiver(Mapping(), Mock(), manager, Mock(), config)
 
 
 def test_flag_unset_preserves_libfabric_selection(monkeypatch):

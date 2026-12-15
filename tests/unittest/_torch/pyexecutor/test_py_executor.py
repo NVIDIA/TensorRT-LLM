@@ -6247,22 +6247,17 @@ def test_sleep_routes_native_kv_memory_around_runtime_vmm(monkeypatch, estimatin
 
 
 @pytest.mark.parametrize("main_is_v2", [False, True])
-@pytest.mark.parametrize("hybrid", [False, True])
-def test_mixed_kv_managers_reject_kv_sleep_but_allow_weight_sleep(
-    main_is_v2: bool, hybrid: bool
-) -> None:
+def test_mixed_kv_managers_reject_kv_sleep_but_allow_weight_sleep(main_is_v2: bool) -> None:
     """Neither target/draft ordering can bypass the mixed-manager safety check."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-        CppMambaHybridCacheManager,
-    )
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
     from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 
     executor = object.__new__(PyExecutor)
     executor._is_kv_manager_v2 = main_is_v2
-    legacy_class = CppMambaHybridCacheManager if hybrid else KVCacheManager
-    classes = [KVCacheManagerV2, legacy_class] if main_is_v2 else [legacy_class, KVCacheManagerV2]
+    classes = (
+        [KVCacheManagerV2, KVCacheManager] if main_is_v2 else [KVCacheManager, KVCacheManagerV2]
+    )
     executor.resource_manager = types.SimpleNamespace(
         resource_managers={name: Mock(spec=cls) for name, cls in zip(("main", "draft"), classes)}
     )

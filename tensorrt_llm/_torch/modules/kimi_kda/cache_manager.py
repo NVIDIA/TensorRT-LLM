@@ -1447,30 +1447,6 @@ def create_kda_replay_state(
     )
 
 
-def select_kda_replay_state(
-    *,
-    spec_config: object | None,
-    manager_cls: type,
-) -> KDAReplayState | None:
-    """Apply KDA fused-verify and manager gates at the feature owner."""
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-        MambaHybridCacheManagerV2,
-        MixedMambaHybridCacheManager,
-    )
-
-    manager_supports_replay = issubclass(
-        manager_cls,
-        (MambaHybridCacheManagerV2, MixedMambaHybridCacheManager),
-    )
-    num_spec = get_kda_replay_num_spec(
-        spec_config,
-        manager_supports_replay=manager_supports_replay,
-    )
-    if num_spec is None:
-        return None
-    return KDAReplayState(num_spec)
-
-
 def get_kda_replay_num_spec(
     spec_config: object | None, *, manager_supports_replay: bool
 ) -> int | None:
@@ -2413,7 +2389,6 @@ __all__ = [
     "kda_mtp_replay_unsupported_reason",
     "resolve_kda_spec_options",
     "resolve_kimi_ssm_cache_dtype",
-    "select_kda_replay_state",
     "uses_kda_mtp_replay",
     "validate_kda_replay_sleep",
     "validate_kimi_state_cache_dtype",

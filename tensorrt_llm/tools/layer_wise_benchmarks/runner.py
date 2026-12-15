@@ -32,7 +32,6 @@ from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.trtllm_bf16 import TrtllmTrtll
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import (
-    extract_mamba_kv_cache_params,
     get_kimi_linear_layer_masks,
     get_qwen3_hybrid_layer_masks,
     is_hybrid_linear,
@@ -46,11 +45,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
     resolve_mamba_metadata_cls,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-    MambaHybridCacheManagerV2,
-    MixedMambaHybridCacheManager,
-    resolve_mamba_state_layout,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import resolve_mamba_state_layout
 from tensorrt_llm._torch.pyexecutor.model_loader import (
     ModelLoader,
     construct_checkpoint_loader,
@@ -1222,75 +1217,27 @@ class Runner:
                 full_mamba_layer_mask[i] and i in layer_indices
                 for i in range(text_config.num_hidden_layers)
             ]
-            if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-                state_layout = _resolve_benchmark_state_layout(
-                    mamba_layer_mask=mamba_layer_mask,
-                    layer_mask=layer_mask,
-                    layout_spec_config=spec_config,
-                    conv_state_layout="q_k_v",
-                )
-                kv_cache_manager = kv_cache_manager_cls(
-                    state_layout=state_layout,
-                    kv_cache_config=kv_cache_config,
-                    kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
-                    layer_mask=layer_mask,
-                    num_kv_heads=1,
-                    head_dim=text_config.kv_lora_rank + text_config.qk_rope_head_dim,
-                    tokens_per_block=tokens_per_block,
-                    max_seq_len=max_seq_len,
-                    max_batch_size=max_batch_size,
-                    mapping=mapping,
-                    dtype=kv_cache_dtype,
-                    spec_config=spec_config,
-                    conv_state_layout="q_k_v",
-                )
-            else:
-                # spec_config=None: it only feeds `num_draft_layers`, and the masks
-                # above come from `layer_indices` instead.
-                mamba_params = extract_mamba_kv_cache_params(model_config, spec_config=None)
-                kimi_extra_kwargs = {}
-                if spec_config is not None and issubclass(
-                    kv_cache_manager_cls, MixedMambaHybridCacheManager
-                ):
-                    # Multi-token verify reads per-slot replay caches when the fused
-                    # kernel is available, else the legacy per-step buffers.
-                    from tensorrt_llm._torch.modules.kimi_kda._kda_kernels import (
-                        kda_mtp_replay_num_spec,
-                    )
-
-                    kda_replay_num_spec = kda_mtp_replay_num_spec(
-                        spec_config.tokens_per_gen_step - 1
-                    )
-                    if kda_replay_num_spec is not None:
-                        kimi_extra_kwargs["kda_replay_num_spec"] = kda_replay_num_spec
-                kv_cache_manager = kv_cache_manager_cls(
-                    # mamba (KDA) cache parameters
-                    mamba_params.state_size,
-                    mamba_params.conv_kernel,
-                    mamba_params.num_heads,
-                    mamba_params.n_groups,
-                    mamba_params.head_dim,
-                    sum(mamba_layer_mask),
-                    mamba_layer_mask,
-                    mamba_params.dtype,
-                    mamba_params.mamba_ssm_cache_dtype,
-                    # kv cache parameters (MLA latent cache)
-                    kv_cache_config,
-                    tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
-                    num_layers=sum(layer_mask),
-                    layer_mask=layer_mask,
-                    num_kv_heads=1,
-                    head_dim=text_config.kv_lora_rank + text_config.qk_rope_head_dim,
-                    tokens_per_block=tokens_per_block,
-                    max_seq_len=max_seq_len,
-                    max_batch_size=max_batch_size,
-                    mapping=mapping,
-                    dtype=kv_cache_dtype,
-                    spec_config=spec_config,
-                    # KDA conv state is [Q | K | V]: the qwen3_next section layout.
-                    model_type="qwen3_next",
-                    **kimi_extra_kwargs,
-                )
+            state_layout = _resolve_benchmark_state_layout(
+                mamba_layer_mask=mamba_layer_mask,
+                layer_mask=layer_mask,
+                layout_spec_config=spec_config,
+                conv_state_layout="q_k_v",
+            )
+            kv_cache_manager = kv_cache_manager_cls(
+                state_layout=state_layout,
+                kv_cache_config=kv_cache_config,
+                kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY,
+                layer_mask=layer_mask,
+                num_kv_heads=1,
+                head_dim=text_config.kv_lora_rank + text_config.qk_rope_head_dim,
+                tokens_per_block=tokens_per_block,
+                max_seq_len=max_seq_len,
+                max_batch_size=max_batch_size,
+                mapping=mapping,
+                dtype=kv_cache_dtype,
+                spec_config=spec_config,
+                conv_state_layout="q_k_v",
+            )
         elif is_nemotron_hybrid(config):
             mamba_layer_mask = [
                 i in layer_indices and char == "M"
@@ -1300,55 +1247,26 @@ class Runner:
                 i in layer_indices and char == "*"
                 for i, char in enumerate(config.hybrid_override_pattern)
             ]
-            num_mamba_layers = sum(mamba_layer_mask)
-            num_layers = sum(layer_mask)
-            if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-                state_layout = _resolve_benchmark_state_layout(
-                    mamba_layer_mask=mamba_layer_mask,
-                    layer_mask=layer_mask,
-                    layout_spec_config=None,
-                    conv_state_layout="x_b_c",
-                )
-                kv_cache_manager = kv_cache_manager_cls(
-                    state_layout=state_layout,
-                    kv_cache_config=kv_cache_config,
-                    kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-                    layer_mask=layer_mask,
-                    num_kv_heads=config.num_key_value_heads,
-                    head_dim=config.head_dim,
-                    tokens_per_block=tokens_per_block,
-                    max_seq_len=max_seq_len,
-                    max_batch_size=max_batch_size,
-                    mapping=mapping,
-                    dtype=kv_cache_dtype,
-                    spec_config=None,
-                )
-            else:
-                kv_cache_manager = kv_cache_manager_cls(
-                    # mamba cache parameters
-                    config.ssm_state_size,
-                    config.conv_kernel,
-                    config.mamba_num_heads,
-                    config.n_groups,
-                    config.mamba_head_dim,
-                    num_mamba_layers,
-                    mamba_layer_mask,
-                    config.torch_dtype,
-                    model_config.quant_config.mamba_ssm_cache_dtype,
-                    # kv cache parameters
-                    kv_cache_config,
-                    tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-                    num_layers=num_layers,
-                    layer_mask=layer_mask,
-                    num_kv_heads=config.num_key_value_heads,
-                    head_dim=config.head_dim,
-                    tokens_per_block=tokens_per_block,
-                    max_seq_len=max_seq_len,
-                    max_batch_size=max_batch_size,
-                    mapping=mapping,
-                    dtype=kv_cache_dtype,
-                    spec_config=None,
-                )
+            state_layout = _resolve_benchmark_state_layout(
+                mamba_layer_mask=mamba_layer_mask,
+                layer_mask=layer_mask,
+                layout_spec_config=None,
+                conv_state_layout="x_b_c",
+            )
+            kv_cache_manager = kv_cache_manager_cls(
+                state_layout=state_layout,
+                kv_cache_config=kv_cache_config,
+                kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+                layer_mask=layer_mask,
+                num_kv_heads=config.num_key_value_heads,
+                head_dim=config.head_dim,
+                tokens_per_block=tokens_per_block,
+                max_seq_len=max_seq_len,
+                max_batch_size=max_batch_size,
+                mapping=mapping,
+                dtype=kv_cache_dtype,
+                spec_config=None,
+            )
         elif is_qwen3_hybrid(config):
             full_layer_mask, full_mamba_layer_mask = get_qwen3_hybrid_layer_masks(config)
             layer_mask = [
@@ -1358,55 +1276,26 @@ class Runner:
                 full_mamba_layer_mask[i] and i in layer_indices
                 for i in range(config.num_hidden_layers)
             ]
-            num_mamba_layers = sum(mamba_layer_mask)
-            num_layers = sum(layer_mask)
-            if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-                state_layout = _resolve_benchmark_state_layout(
-                    mamba_layer_mask=mamba_layer_mask,
-                    layer_mask=layer_mask,
-                    layout_spec_config=None,
-                    conv_state_layout="q_k_v",
-                )
-                kv_cache_manager = kv_cache_manager_cls(
-                    state_layout=state_layout,
-                    kv_cache_config=kv_cache_config,
-                    kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-                    layer_mask=layer_mask,
-                    num_kv_heads=config.num_key_value_heads,
-                    head_dim=config.head_dim,
-                    tokens_per_block=tokens_per_block,
-                    max_seq_len=max_seq_len,
-                    max_batch_size=max_batch_size,
-                    mapping=mapping,
-                    dtype=kv_cache_dtype,
-                    spec_config=None,
-                )
-            else:
-                kv_cache_manager = kv_cache_manager_cls(
-                    # mamba cache parameters
-                    config.linear_key_head_dim,
-                    config.linear_conv_kernel_dim,
-                    config.linear_num_value_heads,
-                    config.linear_num_key_heads,
-                    config.linear_value_head_dim,
-                    num_mamba_layers,
-                    mamba_layer_mask,
-                    config.torch_dtype,
-                    model_config.quant_config.mamba_ssm_cache_dtype,
-                    # kv cache parameters
-                    kv_cache_config,
-                    tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-                    num_layers=num_layers,
-                    layer_mask=layer_mask,
-                    num_kv_heads=config.num_key_value_heads,
-                    head_dim=config.head_dim,
-                    tokens_per_block=tokens_per_block,
-                    max_seq_len=max_seq_len,
-                    max_batch_size=max_batch_size,
-                    mapping=mapping,
-                    dtype=kv_cache_dtype,
-                    spec_config=None,
-                )
+            state_layout = _resolve_benchmark_state_layout(
+                mamba_layer_mask=mamba_layer_mask,
+                layer_mask=layer_mask,
+                layout_spec_config=None,
+                conv_state_layout="q_k_v",
+            )
+            kv_cache_manager = kv_cache_manager_cls(
+                state_layout=state_layout,
+                kv_cache_config=kv_cache_config,
+                kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+                layer_mask=layer_mask,
+                num_kv_heads=config.num_key_value_heads,
+                head_dim=config.head_dim,
+                tokens_per_block=tokens_per_block,
+                max_seq_len=max_seq_len,
+                max_batch_size=max_batch_size,
+                mapping=mapping,
+                dtype=kv_cache_dtype,
+                spec_config=None,
+            )
         else:
             raise NotImplementedError("Unsupported config")
         # is_gen regardless of --run-type: these dummies only reserve blocks. The

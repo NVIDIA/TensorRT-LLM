@@ -15,10 +15,7 @@ from unittest import mock
 
 import pytest
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-    CppMambaHybridCacheManager,
-    MixedMambaHybridCacheManager,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.speculative.sa_worker import SAWorker
 
 
@@ -61,21 +58,15 @@ def _run_forward(worker, attn_metadata, spec_metadata):
     )
 
 
-def _make_hybrid_manager(
-    manager_cls: type[MixedMambaHybridCacheManager] | type[CppMambaHybridCacheManager],
-) -> MixedMambaHybridCacheManager | CppMambaHybridCacheManager:
-    """A hybrid manager of the given class that records the promotion instead of running it."""
-    manager = object.__new__(manager_cls)
+def _make_hybrid_manager() -> MambaHybridCacheManagerV2:
+    manager = object.__new__(MambaHybridCacheManagerV2)
     manager.update_mamba_states = mock.MagicMock()
     return manager
 
 
-@pytest.mark.parametrize("manager_cls", [MixedMambaHybridCacheManager, CppMambaHybridCacheManager])
-def test_hybrid_manager_promotes_accepted_states(
-    manager_cls: type[MixedMambaHybridCacheManager] | type[CppMambaHybridCacheManager],
-) -> None:
+def test_hybrid_manager_promotes_accepted_states() -> None:
     worker = _make_worker()
-    manager = _make_hybrid_manager(manager_cls)
+    manager = _make_hybrid_manager()
     attn_metadata, spec_metadata = _make_metadata(manager, num_seqs=2, num_contexts=0)
 
     result = _run_forward(worker, attn_metadata, spec_metadata)
@@ -90,7 +81,7 @@ def test_hybrid_manager_promotes_accepted_states(
 
 def test_hybrid_manager_context_only_batch_skips_promotion():
     worker = _make_worker()
-    manager = _make_hybrid_manager(MixedMambaHybridCacheManager)
+    manager = _make_hybrid_manager()
     attn_metadata, spec_metadata = _make_metadata(manager, num_seqs=2, num_contexts=2)
 
     _run_forward(worker, attn_metadata, spec_metadata)

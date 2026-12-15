@@ -33,11 +33,7 @@ from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor import _util as util_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-    CppMambaHybridCacheManager,
-    MambaHybridCacheManagerV2,
-    MixedMambaHybridCacheManager,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, SchedulerConfig
 from tensorrt_llm.mapping import Mapping
@@ -85,18 +81,11 @@ def test_transceiver_rejects_helix_local_tp_state_at_creation() -> None:
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
     manager = Mock(spec=MambaHybridCacheManagerV2)
     with pytest.raises(ValueError, match="helix_adp_local_tp=True"):
-        transceiver_module.create_kv_cache_transceiver(
-            mapping, Mock(), manager, Mock(), config, mamba_cache_manager=manager
-        )
+        transceiver_module.create_kv_cache_transceiver(mapping, Mock(), manager, Mock(), config)
 
 
-@pytest.mark.parametrize(
-    "manager_cls", [KVCacheManager, CppMambaHybridCacheManager, MixedMambaHybridCacheManager]
-)
-def test_python_runtime_rejects_v1_manager_at_creation(
-    manager_cls: type, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager = object.__new__(manager_cls)
+def test_python_runtime_rejects_v1_manager_at_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = object.__new__(KVCacheManager)
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
     constructor = Mock()
     monkeypatch.setattr(
@@ -109,13 +98,10 @@ def test_python_runtime_rejects_v1_manager_at_creation(
     constructor.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "manager_cls", [KVCacheManager, CppMambaHybridCacheManager, MixedMambaHybridCacheManager]
-)
 def test_direct_python_transceiver_rejects_v1_before_resource_setup(
-    manager_cls: type, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = object.__new__(manager_cls)
+    manager = object.__new__(KVCacheManager)
     worker = Mock()
     monkeypatch.setattr("tensorrt_llm._torch.disaggregation.transceiver.TransferWorker", worker)
 
@@ -220,55 +206,17 @@ def test_cpp_transceiver_rejects_v2_manager(
             kv_cache_manager=manager,
             attention_type=transceiver_module.AttentionTypeCpp.DEFAULT,
             cache_transceiver_config=config,
-            mamba_cache_manager=(manager if manager_cls is MambaHybridCacheManagerV2 else None),
         )
 
     constructor.assert_not_called()
 
 
-@pytest.mark.parametrize("transceiver_runtime", ["CPP", "auto"])
-def test_cpp_transceiver_rejects_mixed_mamba_manager(transceiver_runtime: str) -> None:
-    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=transceiver_runtime)
-    mixed_manager = object.__new__(MixedMambaHybridCacheManager)
-
-    with pytest.raises(ValueError, match="MixedMambaHybridCacheManager requires the Python"):
-        transceiver_module.create_kv_cache_transceiver(
-            mapping=None,
-            dist=None,
-            kv_cache_manager=None,
-            attention_type=transceiver_module.AttentionTypeCpp.DEFAULT,
-            cache_transceiver_config=config,
-            mamba_cache_manager=mixed_manager,
-        )
-
-
-def test_python_runtime_rejects_separate_legacy_mamba_manager() -> None:
-    manager = object.__new__(KVCacheManagerV2)
-    legacy_mamba = object.__new__(MixedMambaHybridCacheManager)
-    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
-
-    with pytest.raises(ValueError, match="does not support KV cache manager V1"):
-        transceiver_module.create_kv_cache_transceiver(
-            None, None, manager, None, config, mamba_cache_manager=legacy_mamba
-        )
-
-
 @pytest.mark.parametrize(
-    ("manager_cls", "keeps_recurrent_state"),
-    [
-        (KVCacheManager, False),
-        (KVCacheManagerV2, False),
-        (CppMambaHybridCacheManager, True),
-        (MixedMambaHybridCacheManager, True),
-        (MambaHybridCacheManagerV2, True),
-    ],
+    "manager_cls", [KVCacheManager, KVCacheManagerV2, MambaHybridCacheManagerV2]
 )
-def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
-    manager_cls: type, keeps_recurrent_state: bool, monkeypatch: pytest.MonkeyPatch
+def test_resource_factory_passes_the_cache_to_the_transceiver(
+    manager_cls: type, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The creation rejects the hybrid managers it cannot serve by its ``mamba_cache_manager``
-    argument, and the C++ transceiver takes the recurrent layers of the rank from it, so the
-    executor's resource factory passes a cache that keeps recurrent state there and no other."""
     manager = object.__new__(manager_cls)
     manager.impl = Mock()
     creation = Mock(side_effect=_CreationReached)
@@ -303,4 +251,3 @@ def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
         *creation.call_args.args, **creation.call_args.kwargs
     )
     assert bound.arguments["kv_cache_manager"] is manager
-    assert bound.arguments["mamba_cache_manager"] is (manager if keeps_recurrent_state else None)

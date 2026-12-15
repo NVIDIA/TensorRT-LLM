@@ -18,9 +18,6 @@ from tensorrt_llm.mapping import Mapping
 
 from ..pyexecutor.config_utils import resolve_cache_transceiver_config
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from ..pyexecutor.kv_cache.mamba_cache_manager import (
-    BaseMambaCacheManager, CppMambaHybridCacheManager,
-    MambaHybridCacheManagerV2, MixedMambaHybridCacheManager)
 from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import KVCacheManager
 from .orchestration.cancellation import ReceiveCancellation
@@ -151,7 +148,6 @@ def create_kv_cache_transceiver(
     kv_cache_manager: KVCacheManager | KVCacheManagerV2,
     attention_type: AttentionTypeCpp,
     cache_transceiver_config: CacheTransceiverConfig,
-    mamba_cache_manager: Optional[BaseMambaCacheManager] = None
 ) -> Optional["KvCacheTransceiver"]:
     resolve_cache_transceiver_config(cache_transceiver_config)
     lifecycle_policy = getenv(_KV_LIFECYCLE_ENFORCEMENT_ENV)
@@ -170,12 +166,6 @@ def create_kv_cache_transceiver(
     if cache_transceiver_config is None or cache_transceiver_config.backend is None:
         logger.info("cache_transceiver is disabled")
         return None
-
-    if (cache_transceiver_config.transceiver_runtime != "PYTHON"
-            and isinstance(mamba_cache_manager, MixedMambaHybridCacheManager)):
-        raise ValueError(
-            "MixedMambaHybridCacheManager requires the Python transceiver "
-            "runtime in disaggregated serving.")
 
     # Runs while backend may still be "DEFAULT", which it rejects as ambiguous.
     _validate_disagg_inflight_cancel_config(cache_transceiver_config)
@@ -205,9 +195,7 @@ def create_kv_cache_transceiver(
     #
     # V2 managers use a Python core, not the C++ BaseKVCacheManager binding
     # required by CacheTransceiverCpp.
-    uses_v2_manager = (isinstance(kv_cache_manager, KVCacheManagerV2)
-                       or isinstance(mamba_cache_manager,
-                                     MambaHybridCacheManagerV2))
+    uses_v2_manager = isinstance(kv_cache_manager, KVCacheManagerV2)
     use_python_transceiver = (
         cache_transceiver_config.transceiver_runtime == "PYTHON")
 
@@ -220,14 +208,6 @@ def create_kv_cache_transceiver(
             "that supports V1.")
 
     if use_python_transceiver:
-        if isinstance(mamba_cache_manager, CppMambaHybridCacheManager):
-            raise ValueError(
-                "transceiver_runtime='PYTHON' cannot drive "
-                "CppMambaHybridCacheManager (C++ pool backed). Use "
-                "transceiver_runtime='CPP' with "
-                "kv_cache_config.use_kv_cache_manager_v2=False, or select "
-                "the V2 manager "
-                "with use_kv_cache_manager_v2=True.")
         # DEFAULT has already been resolved above, so Python must see NIXL.
         if cache_transceiver_config.backend != "NIXL":
             raise ValueError(
@@ -236,13 +216,10 @@ def create_kv_cache_transceiver(
                 "Please use transceiver_runtime='CPP' with "
                 "kv_cache_config.use_kv_cache_manager_v2=False for MPI, UCX, "
                 "or MOONCAKE backends, with a model that supports V1.")
-        if (not isinstance(kv_cache_manager, KVCacheManagerV2) or
-            (mamba_cache_manager is not None and
-             not isinstance(mamba_cache_manager, MambaHybridCacheManagerV2))):
+        if not uses_v2_manager:
             raise ValueError(
                 "KvCacheTransceiverV2 does not support KV cache manager V1. "
-                f"Selected managers: KV={type(kv_cache_manager).__name__}, "
-                f"Mamba={type(mamba_cache_manager).__name__}. "
+                f"Selected manager: {type(kv_cache_manager).__name__}. "
                 "Use a compatible KVCacheManagerV2 configuration for "
                 "transceiver_runtime='PYTHON'; enabling "
                 "use_kv_cache_manager_v2=True does not override incompatible "
@@ -252,15 +229,13 @@ def create_kv_cache_transceiver(
         from tensorrt_llm._torch.disaggregation.transceiver import \
             KvCacheTransceiverV2
         logger.info("Using KvCacheTransceiverV2")
-        # MambaHybridCacheManagerV2 contains both the KV and Mamba pools.
         return KvCacheTransceiverV2(mapping, dist, kv_cache_manager,
                                     cache_transceiver_config)
 
     # Explicit legacy runtime: transceiver_runtime is None or "CPP".
     validate_transfer_mapping(mapping)
     return BindKvCacheTransceiver(mapping, dist, kv_cache_manager,
-                                  attention_type, cache_transceiver_config,
-                                  mamba_cache_manager)
+                                  attention_type, cache_transceiver_config)
 
 
 class _CtxTransferStatusFields(NamedTuple):
@@ -674,13 +649,10 @@ class KvCacheTransceiver(ABC):
 
 class BindKvCacheTransceiver(KvCacheTransceiver):
 
-    def __init__(self,
-                 mapping: Mapping,
-                 dist: Distributed,
+    def __init__(self, mapping: Mapping, dist: Distributed,
                  kv_cache_manager: KVCacheManager,
                  attention_type: AttentionTypeCpp,
-                 cache_transceiver_config: CacheTransceiverConfig,
-                 mamba_cache_manager: Optional[BaseMambaCacheManager] = None):
+                 cache_transceiver_config: CacheTransceiverConfig):
         logger.warning_once(
             "The C++ cache transceiver "
             "(cache_transceiver_config.transceiver_runtime='CPP' or None) is "
@@ -695,21 +667,13 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             key="deprecated_cpp_cache_transceiver")
         _validate_disagg_inflight_cancel_config(cache_transceiver_config)
         world_config = mapping_to_world_config(mapping)
-        # Filter out mamba/recurrent state layers (kv_heads == 0) so that
-        # CacheState::ModelConfig::mNbKvHeadsPerLayer only contains attention
-        # layers — matching the factory path (modelConfig.getNumKvHeadsPerLayer()).
-        # This is critical: splitKVCacheDispatch uses mNbKvHeadsPerLayer.size()
-        # as the layer count for the CUDA kernel grid dimension.
+        # The C++ transfer grid counts only layers with KV heads.
         total_num_kv_heads_per_layer = [
             h for h in kv_cache_manager.total_num_kv_heads_per_layer if h > 0
         ]
         head_dim = kv_cache_manager.head_dim
         tokens_per_block = kv_cache_manager.tokens_per_block
         dtype = kv_cache_manager.dtype
-        # Get the *attention* layer count per PP rank (C++ uses this as
-        # mAttentionLayerNumPerPP).  For CppMambaHybridCacheManager the local
-        # pp_layers list includes mamba layers (kv_heads == 0); those must be
-        # excluded so the C++ buffer-size calculations stay correct.
         pp_layer_num = sum(1 for h in kv_cache_manager.num_kv_heads_per_layer
                            if h > 0)
         pp_layer_num_per_pp_rank = dist.pp_allgather(pp_layer_num)
@@ -736,22 +700,6 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             indexer_layer_num_per_pp_rank = dist.pp_allgather(
                 local_indexer_layer_num)
 
-        # Get RNN layer distribution if mamba_cache_manager is provided.
-        rnn_layer_num_per_pp_rank = []
-        if mamba_cache_manager is not None:
-            if isinstance(mamba_cache_manager, CppMambaHybridCacheManager):
-                # Unified pool path: RNN model config is in LinearAttentionMetadata,
-                # C++ reads it from BlockManager during CacheTransceiver construction.
-                rnn_layer_num_per_pp_rank = dist.pp_allgather(
-                    mamba_cache_manager.local_num_mamba_layers)
-            else:
-                # MixedMambaHybridCacheManager with PythonMambaCacheManager.
-                rnn_layer_num_per_pp_rank = dist.pp_allgather(
-                    len(mamba_cache_manager._impl.mamba_layer_offsets))
-                logger.info(
-                    f"RNN state transfer enabled: rnn_layer_num_per_pp={rnn_layer_num_per_pp_rank}"
-                )
-
         if cache_transceiver_config.kv_cache_bounce_size_mb > 0:
             logger.warning(
                 "kv_cache_bounce_size_mb (the transfer-agent bounce buffer) is only supported by "
@@ -776,12 +724,13 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                 "the Python (v2) transceiver; ignored on the C++ transceiver path"
             )
 
-        self.impl = CacheTransceiverCpp(
-            kv_cache_manager.impl, total_num_kv_heads_per_layer, head_dim,
-            tokens_per_block, world_config,
-            pp_layer_num_per_pp_rank, dtype, attention_type,
-            cache_transceiver_config._to_pybind(), rnn_layer_num_per_pp_rank,
-            indexer_layer_num_per_pp_rank)
+        self.impl = CacheTransceiverCpp(kv_cache_manager.impl,
+                                        total_num_kv_heads_per_layer, head_dim,
+                                        tokens_per_block, world_config,
+                                        pp_layer_num_per_pp_rank, dtype,
+                                        attention_type,
+                                        cache_transceiver_config._to_pybind(),
+                                        [], indexer_layer_num_per_pp_rank)
 
     def respond_and_send_async(self, req: LlmRequest) -> None:
         return self.impl.respond_and_send_async(req)

@@ -646,9 +646,8 @@ class Mamba2Mixer(nn.Module):
             retrieve_parent_token = intermediate_state_indices = None
             draft_token_num = 1
             if is_target_verify:
-                # Speculative decoding only supported with Python path
                 assert layer_cache is not None, \
-                    "Speculative decoding requires Python MambaCacheManager"
+                    "Speculative decoding requires a recurrent layer cache"
                 intermediate_conv_states = layer_cache.intermediate_conv_window
                 replay_metadata = (attn_metadata.kv_cache_manager.
                                    get_replay_state_update_metadata())

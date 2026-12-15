@@ -2192,30 +2192,6 @@ class TestInt8RecurrentStatePool:
             validate_and_set_mamba_ssm_cache_dtype(config, "int8")
         assert config.quant_config.mamba_ssm_cache_dtype == torch.float32
 
-    def test_the_legacy_python_manager_refuses_int8(self) -> None:
-        """Only the V2 hybrid manager lays out the int8 pool; the guard runs before any
-        allocation."""
-        import torch
-
-        from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-            PythonMambaCacheManager,
-        )
-
-        with pytest.raises(NotImplementedError, match="only by the V2 Mamba cache manager"):
-            PythonMambaCacheManager(
-                d_state=128,
-                d_conv=4,
-                num_heads=48,
-                n_groups=16,
-                head_dim=128,
-                num_layers=1,
-                max_batch_size=1,
-                spec_state_size=0,
-                mapping=Mapping(),
-                dtype=torch.bfloat16,
-                ssm_cache_dtype=torch.int8,
-            )
-
 
 def _v2_model_config(num_layers=24, layer_types=None, sliding_window=None):
     """Minimal model config the V2 static estimators accept."""

@@ -849,6 +849,14 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
                 "for this model.")
         return setting
 
+    # A recurrent family can declare its V2 manager without a version preference.
+    # Resolve auto before the generic V1 fallback loses that distinction.
+    if model_cls is not None and pretrained_config is not None and not requires_v2:
+        recurrent_manager = getattr(model_cls,
+                                    "get_recurrent_kv_cache_manager_cls", None)
+        if recurrent_manager is not None:
+            requires_v2 = recurrent_manager(pretrained_config) is not None
+
     preferred_version = None
     if model_cls is not None:
         get_preferred = getattr(model_cls,

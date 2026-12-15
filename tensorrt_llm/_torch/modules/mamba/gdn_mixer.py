@@ -833,7 +833,7 @@ def fused_gdn_gating(
 
 # The verify path writes each decode request's per-draft-token states into the
 # batch-scoped ``intermediate_conv_window`` / ``intermediate_ssm`` buffers at rows
-# ``[0, num_decodes)``; ``MambaCacheManager.update_mamba_states()`` reads them
+# ``[0, num_decodes)``; ``update_mamba_states()`` reads them
 # back from the same rows. The row-index vector is therefore ``arange(num_decodes)``
 # for every GDN layer of a step, so build it once per process instead of once
 # per layer: prefer the cache-manager-owned arange (allocated together with the
@@ -2008,7 +2008,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
 
             # Keep intermediate-state indexing consistent with Mamba2Mixer:
             # cache slots [0..num_decodes-1] are consumed by
-            # MambaCacheManager.update_mamba_states(), while initial states are
+            # update_mamba_states(), while initial states are
             # gathered from real slot indices.
             recurrent_state_source = ssm_states[cache_indices[:num_decodes]]
             recurrent_state_indices = kwargs["intermediate_state_indices"]

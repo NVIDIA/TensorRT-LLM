@@ -123,29 +123,6 @@ def test_v2_managers_do_not_expose_legacy_accessors(manager_cls):
         assert not hasattr(manager_cls, name)
 
 
-def test_legacy_managers_keep_compatibility_accessors():
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-        CppMambaHybridCacheManager,
-        MambaCacheManager,
-        MixedMambaHybridCacheManager,
-        PythonMambaCacheManager,
-    )
-
-    for manager_cls in (
-        PythonMambaCacheManager,
-        MambaCacheManager,
-        MixedMambaHybridCacheManager,
-        CppMambaHybridCacheManager,
-    ):
-        for name in (
-            "get_intermediate_ssm_states",
-            "get_intermediate_conv_states",
-            "get_mamba_ssm_cache_dtype",
-            "use_replay_state_update",
-        ):
-            assert hasattr(manager_cls, name)
-
-
 @pytest.mark.parametrize(
     "cls",
     [
@@ -692,14 +669,7 @@ def test_disaggregated_context_server_builds_no_replay_provider(manager_cls, sta
 
 def test_family_managers_name_their_family_mamba_metadata():
     """The Mamba2 manager names the Mamba2 replay metadata and the GDN managers the GDN metadata;
-    the shared manager, the KDA managers (whose models name their metadata) and the V1 managers,
-    which serve both families, name none."""
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-        CppMambaHybridCacheManager,
-        MambaCacheManager,
-        MixedMambaHybridCacheManager,
-    )
-
+    the shared manager and the KDA managers use the metadata that the model declares."""
     assert NemotronHybridCacheManager.mamba_metadata_cls is ReplayMamba2Metadata
     assert Qwen35HybridCacheManager.mamba_metadata_cls is GDNMambaMetadata
     assert Qwen4ExpHybridCacheManager.mamba_metadata_cls is GDNMambaMetadata
@@ -707,9 +677,6 @@ def test_family_managers_name_their_family_mamba_metadata():
         MambaHybridCacheManagerV2,
         KimiK3HybridCacheManager,
         Glm5NextCacheManager,
-        MambaCacheManager,
-        MixedMambaHybridCacheManager,
-        CppMambaHybridCacheManager,
     ):
         assert getattr(object.__new__(manager_cls), "mamba_metadata_cls", None) is None
 
@@ -718,16 +685,8 @@ def test_gdn_serving_managers_choose_the_replay_partition():
     """Every manager that serves GDN layers tells them whether a decode batch takes the
     partitioned replay; the fused target verify commits in-layer at every batch size."""
     from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-        CppMambaHybridCacheManager,
-        MixedMambaHybridCacheManager,
-    )
 
-    # The V1 Mixed manager never receives the flag, so its GDN layers keep the unfused verify.
-    assert object.__new__(MixedMambaHybridCacheManager).gdn_fused_verify is False
     for manager_cls in (
-        MixedMambaHybridCacheManager,
-        CppMambaHybridCacheManager,
         Qwen35HybridCacheManager,
         Qwen4ExpHybridCacheManager,
     ):
@@ -750,8 +709,7 @@ def test_family_metadata_classes_are_independent():
 
 
 def test_models_name_their_family_mamba_metadata():
-    """The models name their family's metadata class, so the V1 managers, which serve both
-    families, build it too; the multimodal wrappers name their language model's."""
+    """Multimodal wrappers forward the metadata class of the language model."""
     from tensorrt_llm._torch.models.modeling_minicpmv4_6 import MiniCPMV4_6Model
     from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHForCausalLM
     from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import NemotronHMultimodalModel
@@ -2426,101 +2384,6 @@ def test_constructor_validates_before_pool_and_binds_after_slot_capacity(monkeyp
         PLE_NGRAM_CONTEXT,
     ]
     assert manager.ple_layer_cache(0)[0].shape == (5, 16, 6)
-
-
-@pytest.mark.parametrize("model_type", ["nemotron_hybrid", "qwen3_next", "kimi_linear"])
-@pytest.mark.parametrize("enabled", [False, True])
-def test_legacy_constructor_resolves_model_replay(monkeypatch, model_type, enabled):
-    from tensorrt_llm._torch.modules.fla import cache_manager as gdn
-    from tensorrt_llm._torch.modules.kimi_kda import cache_manager as kda
-    from tensorrt_llm._torch.modules.mamba import cache_manager as mamba
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import legacy
-
-    spec = SimpleNamespace(tokens_per_gen_step=4)
-    selectors = [
-        Mock(return_value=SimpleNamespace(uses_replay=enabled)),
-        Mock(return_value=object() if enabled else None),
-        Mock(return_value=SimpleNamespace(num_speculative_tokens=3) if enabled else None),
-    ]
-    monkeypatch.setattr(mamba, "select_mamba2_state", selectors[0])
-    monkeypatch.setattr(gdn, "select_gdn_replay_state", selectors[1])
-    monkeypatch.setattr(kda, "select_kda_replay_state", selectors[2])
-    mamba_init, kv_init = Mock(), Mock()
-    monkeypatch.setattr(legacy.MambaCacheManager, "__init__", mamba_init)
-    monkeypatch.setattr(legacy.KVCacheManager, "__init__", kv_init)
-    legacy.MixedMambaHybridCacheManager(
-        4,
-        4,
-        2,
-        2,
-        4,
-        1,
-        [True, False],
-        torch.float32,
-        torch.float32,
-        SimpleNamespace(enable_block_reuse=False),
-        legacy.CacheTypeCpp.SELF,
-        num_layers=1,
-        layer_mask=[False, True],
-        num_kv_heads=2,
-        head_dim=4,
-        tokens_per_block=32,
-        max_seq_len=128,
-        max_batch_size=2,
-        mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
-        spec_config=spec,
-        model_type=model_type,
-        use_replay_state_update=None,
-    )
-    expected_selector = ["nemotron_hybrid", "qwen3_next", "kimi_linear"].index(model_type)
-    assert [selector.call_count for selector in selectors] == [
-        int(i == expected_selector) for i in range(3)
-    ]
-    kwargs = mamba_init.call_args.kwargs
-    assert kwargs["model_type"] == (
-        "nemotron_hybrid" if model_type == "nemotron_hybrid" else "qwen3_next"
-    )
-    assert kwargs["use_replay_state_update"] == (enabled and model_type != "kimi_linear")
-    assert kwargs["kda_replay_num_spec"] == (3 if enabled and model_type == "kimi_linear" else None)
-    kv_init.assert_called_once()
-
-
-@pytest.mark.parametrize("requested", [False, True])
-def test_legacy_replay_explicit_override_bypasses_auto_selection(monkeypatch, requested):
-    from tensorrt_llm._torch.modules.mamba import cache_manager as mamba
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import legacy
-
-    selector = Mock(side_effect=AssertionError("Explicit replay flag must bypass selection"))
-    monkeypatch.setattr(mamba, "select_mamba2_state", selector)
-    assert legacy._resolve_legacy_replay_options(
-        legacy.CppMambaHybridCacheManager,
-        "nemotron_hybrid",
-        object(),
-        torch.float32,
-        False,
-        requested,
-    ) == ("nemotron_hybrid", requested, None)
-    selector.assert_not_called()
-
-
-def test_legacy_kda_replay_retains_cpp_manager_gate(monkeypatch):
-    from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import legacy
-
-    monkeypatch.setattr(_kda_kernels, "is_kda_mtp_verify_available", lambda: True)
-    spec = SimpleNamespace(tokens_per_gen_step=4)
-    for manager_cls, expected in (
-        (legacy.MixedMambaHybridCacheManager, 3),
-        (legacy.CppMambaHybridCacheManager, None),
-    ):
-        assert legacy._resolve_legacy_replay_options(
-            manager_cls,
-            "kimi_linear",
-            spec,
-            torch.float32,
-            False,
-            False,
-        ) == ("qwen3_next", False, expected)
 
 
 _FP4_MLA_PRETRAINED_CONFIG = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)

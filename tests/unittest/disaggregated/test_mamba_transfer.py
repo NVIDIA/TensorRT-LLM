@@ -43,10 +43,6 @@ from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
     Qwen4ExpHybridCacheManager,
     Qwen4ExpPLECacheParams,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-    MambaHybridCacheManagerV2,
-    MixedMambaHybridCacheManager,
-)
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     ATTENTION_DP_DUMMY_REQUEST_ID,
     LlmRequest,
@@ -215,7 +211,6 @@ def _create_managers(
     tp,
     max_batch_size=MAX_BATCH_SIZE,
     enable_attention_dp=False,
-    use_v2=True,
     conv_state_layout="x_b_c",
     with_ple=False,
 ):
@@ -229,103 +224,68 @@ def _create_managers(
         mapping = Mapping(
             world_size=tp, rank=rank, tp_size=tp, pp_size=1, enable_attention_dp=enable_attention_dp
         )
-        if use_v2:
-            from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+        from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 
-            if with_ple:
-                v2_manager_cls = Qwen4ExpHybridCacheManager
-            elif conv_state_layout == "q_k_v":
-                v2_manager_cls = Qwen35HybridCacheManager
-            else:
-                v2_manager_cls = NemotronHybridCacheManager
-            manager_kwargs: dict[str, object] = {
-                "is_disagg": True,
-                "conv_state_layout": conv_state_layout,
-            }
-            if with_ple:
-                manager_kwargs["qwen4_exp_ple_cache_params"] = Qwen4ExpPLECacheParams(
-                    ple_layer_mask=[False, False, True, False, False],
-                    num_ple_layers=1,
-                    short_conv_channels=12,
-                    short_conv_state_len=3,
-                    ngram_context_len=2,
-                    conv_state_dtype=torch.float32,
-                )
-            mgr = v2_manager_cls(
-                mamba_params=MambaKVCacheParams(
-                    state_size=MAMBA_D_STATE,
-                    conv_kernel=MAMBA_D_CONV,
-                    num_heads=MAMBA_NUM_HEADS,
-                    n_groups=MAMBA_N_GROUPS,
-                    head_dim=MAMBA_HEAD_DIM,
-                    mamba_layer_mask=_MAMBA_MASK,
-                    target_full_attention_layer_mask=_ATTN_MASK,
-                    num_mamba_layers=NUM_MAMBA_LAYERS,
-                    num_draft_layers=0,
-                    dtype=torch.float32,
-                    mamba_ssm_cache_dtype=torch.float32,
-                ),
-                # dummy attention layer (page table scaffolding)
-                kv_cache_config=KvCacheConfig(
-                    max_tokens=256 * max_batch_size,
-                    enable_block_reuse=False,
-                    event_buffer_max_size=0,
-                ),
-                kv_cache_type=CacheTypeCpp.SELF,
-                layer_mask=_ATTN_MASK,
-                num_kv_heads=4,
-                head_dim=64,
-                tokens_per_block=8,
-                max_seq_len=256,
-                max_batch_size=max_batch_size,
-                mapping=mapping,
-                dtype=DataType.FLOAT,
-                **manager_kwargs,
-            )
+        if with_ple:
+            v2_manager_cls = Qwen4ExpHybridCacheManager
+        elif conv_state_layout == "q_k_v":
+            v2_manager_cls = Qwen35HybridCacheManager
         else:
-            if with_ple:
-                raise ValueError("PLE state requires the V2 cache manager")
-            mgr = MixedMambaHybridCacheManager(
-                mamba_d_state=MAMBA_D_STATE,
-                mamba_d_conv=MAMBA_D_CONV,
-                mamba_num_heads=MAMBA_NUM_HEADS,
-                mamba_n_groups=MAMBA_N_GROUPS,
-                mamba_head_dim=MAMBA_HEAD_DIM,
-                mamba_num_layers=NUM_MAMBA_LAYERS,
-                mamba_layer_mask=_MAMBA_MASK,
-                mamba_cache_dtype=torch.float32,
-                mamba_ssm_cache_dtype=torch.float32,
-                # dummy attention layer (page table scaffolding)
-                kv_cache_config=KvCacheConfig(
-                    max_tokens=256 * max_batch_size,
-                    enable_block_reuse=False,
-                    event_buffer_max_size=0,
-                ),
-                kv_cache_type=CacheTypeCpp.SELF,
-                num_layers=1,
-                layer_mask=_ATTN_MASK,
-                num_kv_heads=4,
-                head_dim=64,
-                tokens_per_block=8,
-                max_seq_len=256,
-                max_batch_size=max_batch_size,
-                mapping=mapping,
-                dtype=DataType.FLOAT,
+            v2_manager_cls = NemotronHybridCacheManager
+        manager_kwargs: dict[str, object] = {
+            "is_disagg": True,
+            "conv_state_layout": conv_state_layout,
+        }
+        if with_ple:
+            manager_kwargs["qwen4_exp_ple_cache_params"] = Qwen4ExpPLECacheParams(
+                ple_layer_mask=[False, False, True, False, False],
+                num_ple_layers=1,
+                short_conv_channels=12,
+                short_conv_state_len=3,
+                ngram_context_len=2,
+                conv_state_dtype=torch.float32,
             )
+        mgr = v2_manager_cls(
+            mamba_params=MambaKVCacheParams(
+                state_size=MAMBA_D_STATE,
+                conv_kernel=MAMBA_D_CONV,
+                num_heads=MAMBA_NUM_HEADS,
+                n_groups=MAMBA_N_GROUPS,
+                head_dim=MAMBA_HEAD_DIM,
+                mamba_layer_mask=_MAMBA_MASK,
+                target_full_attention_layer_mask=_ATTN_MASK,
+                num_mamba_layers=NUM_MAMBA_LAYERS,
+                num_draft_layers=0,
+                dtype=torch.float32,
+                mamba_ssm_cache_dtype=torch.float32,
+            ),
+            # dummy attention layer (page table scaffolding)
+            kv_cache_config=KvCacheConfig(
+                max_tokens=256 * max_batch_size,
+                enable_block_reuse=False,
+                event_buffer_max_size=0,
+            ),
+            kv_cache_type=CacheTypeCpp.SELF,
+            layer_mask=_ATTN_MASK,
+            num_kv_heads=4,
+            head_dim=64,
+            tokens_per_block=8,
+            max_seq_len=256,
+            max_batch_size=max_batch_size,
+            mapping=mapping,
+            dtype=DataType.FLOAT,
+            **manager_kwargs,
+        )
         managers.append(mgr)
     return managers
 
 
 def _mamba_layer_ids(manager):
-    if isinstance(manager, MambaHybridCacheManagerV2):
-        return manager.mamba_layer_offsets
-    return manager._impl.mamba_layer_offsets
+    return manager.mamba_layer_offsets
 
 
 def _mamba_state_slot(manager, request_id):
-    if isinstance(manager, MambaHybridCacheManagerV2):
-        return manager._request_id_to_state_index[request_id]
-    return manager.mamba_cache_index[request_id]
+    return manager._request_id_to_state_index[request_id]
 
 
 def _zero_mamba_states(manager):
@@ -665,7 +625,7 @@ def _write_ple_ground_truth_to_ctx(managers, request_ids):
 # Main test logic
 # ---------------------------------------------------------------------------
 def test_mamba_disagg_attention_dp_dummy_with_batch_size_one():
-    mgr = _create_managers(1, max_batch_size=1, enable_attention_dp=True, use_v2=False)[0]
+    mgr = _create_managers(1, max_batch_size=1, enable_attention_dp=True)[0]
     try:
         req = LlmRequest(
             request_id=100,
@@ -683,12 +643,7 @@ def test_mamba_disagg_attention_dp_dummy_with_batch_size_one():
 
         mgr.add_dummy_requests([ATTENTION_DP_DUMMY_REQUEST_ID], is_gen=True)
 
-        assert mgr._impl.mamba_cache_free_blocks == []
-        assert (
-            mgr._impl.mamba_cache_index[ATTENTION_DP_DUMMY_REQUEST_ID]
-            == mgr._impl._attention_dp_dummy_slot
-        )
-        assert mgr._impl.mamba_cache_index[100] != mgr._impl._attention_dp_dummy_slot
+        assert _mamba_state_slot(mgr, 100) != _mamba_state_slot(mgr, ATTENTION_DP_DUMMY_REQUEST_ID)
     finally:
         mgr.shutdown()
 
@@ -696,7 +651,6 @@ def test_mamba_disagg_attention_dp_dummy_with_batch_size_one():
 def run_mamba_transfer_test(
     ctx_tp: int,
     gen_tp: int,
-    use_v2: bool = True,
     conv_state_layout: str = "x_b_c",
     with_ple: bool = False,
     cpp_bounce: bool = False,
@@ -709,13 +663,11 @@ def run_mamba_transfer_test(
     # -- 1. Create managers, zero mamba caches --
     ctx_mgrs = _create_managers(
         ctx_tp,
-        use_v2=use_v2,
         conv_state_layout=conv_state_layout,
         with_ple=with_ple,
     )
     gen_mgrs = _create_managers(
         gen_tp,
-        use_v2=use_v2,
         conv_state_layout=conv_state_layout,
         with_ple=with_ple,
     )
@@ -927,7 +879,6 @@ def test_v2_mamba_transfer(ctx_tp, gen_tp, conv_state_layout, cpp_bounce):
     run_mamba_transfer_test(
         ctx_tp,
         gen_tp,
-        use_v2=True,
         conv_state_layout=conv_state_layout,
         cpp_bounce=cpp_bounce,
     )
@@ -937,4 +888,4 @@ def test_v2_mamba_transfer(ctx_tp, gen_tp, conv_state_layout, cpp_bounce):
 @pytest.mark.parametrize("cpp_bounce", [False, True], ids=["no_bounce", "cpp_bounce"])
 def test_v2_mamba_transfer_with_replicated_ple_state(cpp_bounce):
     """Transfer PLE state once while standard Mamba state contracts from TP2 to TP1."""
-    run_mamba_transfer_test(2, 1, use_v2=True, with_ple=True, cpp_bounce=cpp_bounce)
+    run_mamba_transfer_test(2, 1, with_ple=True, cpp_bounce=cpp_bounce)
