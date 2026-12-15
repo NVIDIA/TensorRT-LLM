@@ -23,9 +23,10 @@ Each commit is replayed with its own snapshot of
 (extracted via `git show`), so the result reflects what CBTS would have
 decided at the time the PR landed.
 
-Snapshots that predate the JSON stage config fall back to the snapshot's own
-`jenkins/scripts/cbts` package and `jenkins/L0_Test.groovy`, i.e. historical rules rather
-than today's; such results carry `_legacy_snapshot_cbts: true`.
+Snapshots that predate the JSON stage config still run through the current `cbts`
+package: their `jenkins/L0_Test.groovy` stage tables are read as text (regex, never
+executed) and converted to the JSON stage-config shape, so today's rules are tested against
+the historical diff. Such results carry `_legacy_stage_config: true`.
 
 Examples:
 --------
@@ -82,7 +83,29 @@ TEST_DB_REL = "tests/integration/test_lists/test-db"
 STAGE_CONFIG_REL = "jenkins/scripts/test_stage_configs.json"
 # Snapshots older than the JSON stage-config migration define stages in this Groovy file.
 LEGACY_GROOVY_REL = "jenkins/L0_Test.groovy"
-LEGACY_CBTS_OUTER_REL = "jenkins/scripts/cbts"
+
+# One entry of a Groovy stage map, e.g.
+#   "A10-PyTorch-1": ["a10", "l0_a10", 1, 2],
+#   "DGX_B200-PyTorch-1": ["auto:dgx-b200-flex", "l0_b200", 1, 3, 1, 1, true],
+_GROOVY_ENTRY_RE = re.compile(
+    r'"(?P<stage>[^"]+)"\s*:\s*\['
+    r'\s*"(?P<platform>[^"]+)"\s*,'
+    r'\s*"(?P<yml>[^"]+)"'
+    r"(?:\s*,\s*(?P<split_id>\d+))?"
+    r"(?:\s*,\s*(?P<total_splits>\d+))?"
+    r"(?:\s*,\s*(?P<gpu_count>\d+))?"
+    r"(?:\s*,[^\]]*)?"
+    r"\s*\]"
+)
+# `x86TestConfigs = [` opens a map; its name says which CPU architecture the entries use.
+_GROOVY_MAP_OPEN_RE = re.compile(r"\b(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\[\s*$")
+# `x86TestConfigs += buildStageConfigs("prefix", "platform", "yml", splits, gpus, ...)`.
+_GROOVY_BUILDER_RE = re.compile(
+    r'(?P<var>\w+)\s*\+=\s*buildStageConfigs\(\s*"(?P<stage>[^"]+)"\s*,'
+    r'\s*"(?P<platform>[^"]+)"\s*,\s*"(?P<yml>[^"]+)"\s*,'
+    r"\s*(?P<total_splits>\d+)\s*,\s*(?P<gpu_count>\d+)\s*,\s*\d+"
+    r"(?:\s*,\s*(?:true|false|\d+))*\s*\)"
+)
 PR_RE = re.compile(r"\(#(\d+)\)\s*$")
 
 
@@ -149,17 +172,11 @@ def _run_cbts(
     stage_config: Path,
     repo: Path,
     coverage_db: Optional[str] = None,
-    *,
-    legacy: bool = False,
 ) -> dict:
     """Invoke `cbts.command main` as a subprocess against one payload and parse its decision JSON.
 
-    By default targets the current checkout's `cbts` package (not the replayed worktree's), so a
+    Always targets the current checkout's `cbts` package (not the replayed worktree's), so a
     replay evaluates today's rules against a historical diff, not historical rules.
-
-    With `legacy=True` (snapshot predates the JSON stage config), runs the snapshot's own `cbts`
-    package from `repo` and passes `stage_config` (the snapshot's Groovy file) via the old
-    `--groovy-file` flag, since today's CLI can no longer parse Groovy.
     """
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(payload, f)
@@ -174,11 +191,10 @@ def _run_cbts(
         str(repo),
         "--test-db",
         str(test_db),
-        "--groovy-file" if legacy else "--stage-config-file",
+        "--stage-config-file",
         str(stage_config),
     ]
-    outer_dir = repo / LEGACY_CBTS_OUTER_REL if legacy else CBTS_OUTER_DIR
-    env = dict(os.environ, PYTHONPATH=str(outer_dir))
+    env = dict(os.environ, PYTHONPATH=str(CBTS_OUTER_DIR))
     if coverage_db:
         argv += ["--coverage-db", coverage_db]
     try:
@@ -191,6 +207,76 @@ def _run_cbts(
         return json.loads(res.stdout)
     except json.JSONDecodeError:
         return {"_error": "non-json stdout", "_stdout": res.stdout[:1000]}
+
+
+def _groovy_map_arch(var_name: str) -> Optional[str]:
+    v = var_name.lower()
+    if "sbsa" in v or "aarch64" in v:
+        return "sbsa"
+    if "x86" in v:
+        return "x86"
+    return None
+
+
+def groovy_to_stage_config(groovy_text: str) -> dict:
+    """Convert a pre-migration `L0_Test.groovy` into the `test_stage_configs.json` shape.
+
+    The Groovy is only scanned as text. Per-shard map entries are grouped back into one family
+    spec (`name`, `splits`) so the current `parse_stages` regenerates the same shard names.
+    """
+    source = "\n".join(
+        line for line in groovy_text.splitlines() if not line.lstrip().startswith("//")
+    )
+    families: dict[tuple, dict] = {}
+
+    def add(name: str, arch: str, platform: str, yml: str, splits: int, gpu_count: Optional[str]):
+        spec = {
+            "name": name,
+            "arch": arch,
+            "slurm": False,
+            "platform": platform,
+            "testDB": yml,
+            "splits": splits,
+        }
+        if gpu_count is not None:
+            spec["gpuCount"] = int(gpu_count)
+        families[(name, arch)] = spec
+
+    current_arch: Optional[str] = None
+    for line in source.splitlines():
+        open_match = _GROOVY_MAP_OPEN_RE.search(line.rstrip())
+        if open_match:
+            current_arch = _groovy_map_arch(open_match.group("var"))
+        m = _GROOVY_ENTRY_RE.search(line)
+        if not m:
+            continue
+        stage = m.group("stage")
+        arch = current_arch or ("sbsa" if ("GH200" in stage or "SBSA" in stage) else "x86")
+        split_id = m.group("split_id")
+        total = int(m.group("total_splits") or 1)
+        suffix = f"-{split_id}"
+        if split_id and stage.endswith(suffix):
+            family = stage[: -len(suffix)]
+        else:
+            # No shard suffix to strip: keep the exact name through the `{split}` template.
+            family = stage + "{split}" if not split_id else stage
+            total = 1
+        spec_key = (family, arch)
+        if spec_key in families:
+            continue  # later shards of a family already recorded
+        add(family, arch, m.group("platform"), m.group("yml"), total, m.group("gpu_count"))
+
+    for m in _GROOVY_BUILDER_RE.finditer(source):
+        arch = _groovy_map_arch(m.group("var")) or "x86"
+        add(
+            m.group("stage"),
+            arch,
+            m.group("platform"),
+            m.group("yml"),
+            int(m.group("total_splits")),
+            m.group("gpu_count"),
+        )
+    return {"configs": list(families.values())}
 
 
 # --- formatting -------------------------------------------------------------
@@ -243,9 +329,10 @@ def _fmt_summary(
     if dropped:
         lines.append(f"coverage dropped stages ({len(dropped)}, emptied -> not run):")
         lines.extend(f"  - {s}" for s in dropped)
-    if result.get("_legacy_snapshot_cbts"):
+    if result.get("_legacy_stage_config"):
         lines.append(
-            "note: replayed with the snapshot's own (Groovy-based) CBTS, not current rules"
+            "note: snapshot predates the JSON stage config; stages read from its Groovy, "
+            "rules are current"
         )
     lines.append("reasons:")
     for r in result.get("reasons", []):
@@ -332,17 +419,18 @@ def _cbts_for_snapshot(
             stage_config = wt / STAGE_CONFIG_REL
             legacy = not stage_config.is_file()
             if legacy:
-                stage_config = wt / LEGACY_GROOVY_REL
-                if not stage_config.is_file() or not (wt / LEGACY_CBTS_OUTER_REL / "cbts").is_dir():
+                groovy = wt / LEGACY_GROOVY_REL
+                if not groovy.is_file():
                     return {
                         "_error": f"snapshot {tip_sha[:8]} has neither {STAGE_CONFIG_REL} "
-                        f"nor a Groovy-based CBTS ({LEGACY_GROOVY_REL}, {LEGACY_CBTS_OUTER_REL}); "
-                        "cannot replay"
+                        f"nor {LEGACY_GROOVY_REL}; cannot replay"
                     }
+                stage_config = Path(td) / "legacy_stage_configs.json"
+                stage_config.write_text(json.dumps(groovy_to_stage_config(groovy.read_text())))
             shared_out = wt / "cbts_test_db"
-            result = _run_cbts(payload, test_db, stage_config, wt, coverage_db, legacy=legacy)
+            result = _run_cbts(payload, test_db, stage_config, wt, coverage_db)
             if legacy and "_error" not in result:
-                result["_legacy_snapshot_cbts"] = True
+                result["_legacy_stage_config"] = True
             if shared_out.exists():
                 for yml in shared_out.glob("*.yml"):
                     shutil.copy2(yml, pr_dir / yml.name)
