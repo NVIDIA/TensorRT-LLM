@@ -19,9 +19,10 @@ SA_PROMPTS = [
     "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, "
     "34, 35,",
 ]
-SA_SAMPLING_PARAMS = SamplingParams(
-    max_tokens=64, ignore_eos=True, temperature=0, return_perf_metrics=True
-)
+
+
+def _make_sa_sampling_params() -> SamplingParams:
+    return SamplingParams(max_tokens=64, ignore_eos=True, temperature=0, return_perf_metrics=True)
 
 
 def _sa_common_config(disable_overlap_scheduler: bool, use_cuda_graph: bool) -> dict:
@@ -38,6 +39,38 @@ def _sa_common_config(disable_overlap_scheduler: bool, use_cuda_graph: bool) -> 
     )
 
 
+def _generate_graph_and_eager(
+    llm: LLM,
+    patch: pytest.MonkeyPatch,
+    prompts: list[str],
+    make_params,
+) -> tuple[list, list]:
+    """Run CUDA-graph then eager generation on ``llm`` and verify graph replay toggled."""
+    assert isinstance(llm._executor, BaseWorker)
+    assert llm._executor.engine is not None
+    model_engine = llm._executor.engine.model_engine
+    runner = model_engine.cuda_graph_runner
+    graphs = model_engine._runner._graphs
+    orig_replay = runner.replay
+    replayed: list = []
+
+    def _record_replay(key, current_inputs, **kwargs):
+        replayed.append(key)
+        return orig_replay(key, current_inputs, **kwargs)
+
+    patch.setattr(runner, "replay", _record_replay)
+    try:
+        results_graph = llm.generate(prompts, make_params())
+        assert replayed, "Expected CUDA graph replay during the graph pass"
+        replayed.clear()
+        with graphs.no_cuda_graph():
+            results_eager = llm.generate(prompts, make_params())
+        assert not replayed, "Expected no CUDA graph replay inside no_cuda_graph()"
+        return results_graph, results_eager
+    finally:
+        patch.setattr(runner, "replay", orig_replay)
+
+
 @pytest.fixture(scope="module")
 def llama_sa_ref_outputs() -> dict[tuple[bool, bool], list[str]]:
     """Compute greedy reference outputs once for (disable_overlap, use_cuda_graph) combinations."""
@@ -50,20 +83,13 @@ def llama_sa_ref_outputs() -> dict[tuple[bool, bool], list[str]]:
         patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         for disable_overlap in (False, True):
             llm_ref = LLM(**_sa_common_config(disable_overlap, use_cuda_graph=True))
-            graphs = None
             try:
-                assert isinstance(llm_ref._executor, BaseWorker)
-                assert llm_ref._executor.engine is not None
-                graphs = llm_ref._executor.engine.model_engine._runner._graphs
-                refs[(disable_overlap, True)] = [
-                    r.outputs[0].text for r in llm_ref.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
-                ]
-                with graphs.no_cuda_graph():
-                    refs[(disable_overlap, False)] = [
-                        r.outputs[0].text for r in llm_ref.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
-                    ]
+                results_graph, results_eager = _generate_graph_and_eager(
+                    llm_ref, patch, SA_PROMPTS, _make_sa_sampling_params
+                )
+                refs[(disable_overlap, True)] = [r.outputs[0].text for r in results_graph]
+                refs[(disable_overlap, False)] = [r.outputs[0].text for r in results_eager]
             finally:
-                graphs = None
                 llm_ref.shutdown()
                 del llm_ref
                 gc.collect(2)
@@ -86,7 +112,7 @@ def _verify_sa_outputs(
 
     total_draft = 0
     total_accepted = 0
-    total_output_tokens = 0
+    has_multi_token_accept = False
     for r in results_spec:
         perf = r.outputs[0].request_perf_metrics
         assert perf is not None and perf.speculative_decoding is not None, (
@@ -94,19 +120,18 @@ def _verify_sa_outputs(
         )
         total_draft += perf.speculative_decoding.total_draft_tokens
         total_accepted += perf.speculative_decoding.total_accepted_draft_tokens
-        total_output_tokens += len(r.outputs[0].token_ids)
+        per_pos = r.per_pos_accepted
+        if per_pos is not None and len(per_pos) > 1 and per_pos[1] > 0:
+            has_multi_token_accept = True
 
     assert total_draft > 0, "SA should produce draft tokens"
     assert total_accepted > 0, (
         f"SA should accept some draft tokens. "
         f"Got {total_accepted} accepted out of {total_draft} drafted"
     )
-    # Require genuine multi-token acceptance across the repetitive prompt: each decode step emits
-    # 1 bonus token plus k accepted draft tokens, so total_accepted > total_output_tokens / 2
-    # guarantees mean acceptanceLength > 2.0 (at least one multi-token accepted step).
-    assert total_accepted > total_output_tokens // 2, (
-        f"Expected multi-token SA acceptance on repetitive pattern, got {total_accepted} accepted "
-        f"draft tokens out of {total_output_tokens} generated tokens ({total_draft} drafted)"
+    assert has_multi_token_accept, (
+        "Expected at least one multi-token SA acceptance step (per_pos_accepted[1] > 0) "
+        f"on repetitive pattern; got per_pos_accepted={[r.per_pos_accepted for r in results_spec]}"
     )
 
 
@@ -152,20 +177,23 @@ def test_llama_sa(
             **_sa_common_config(disable_overlap_scheduler, use_cuda_graph=use_cuda_graph),
             speculative_config=spec_config,
         )
-        graphs = None
         try:
             if use_cuda_graph:
-                assert isinstance(llm_spec._executor, BaseWorker)
-                assert llm_spec._executor.engine is not None
-                graphs = llm_spec._executor.engine.model_engine._runner._graphs
-                results_graph = llm_spec.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
-                with graphs.no_cuda_graph():
-                    results_eager = llm_spec.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
+                results_graph, results_eager = _generate_graph_and_eager(
+                    llm_spec, patch, SA_PROMPTS, _make_sa_sampling_params
+                )
             else:
                 results_graph = None
-                results_eager = llm_spec.generate(SA_PROMPTS, SA_SAMPLING_PARAMS)
+                results_eager = llm_spec.generate(SA_PROMPTS, _make_sa_sampling_params())
+            stats = llm_spec.get_stats(timeout=5)
+            spec_iters = [
+                stat["specDecodingStats"]
+                for stat in stats
+                if "specDecodingStats" in stat
+                and stat["specDecodingStats"].get("numDraftTokens", 0) > 0
+            ]
+            assert spec_iters, "Expected non-empty specDecodingStats from llm_spec.get_stats()"
         finally:
-            graphs = None
             llm_spec.shutdown()
             del llm_spec
             gc.collect(2)

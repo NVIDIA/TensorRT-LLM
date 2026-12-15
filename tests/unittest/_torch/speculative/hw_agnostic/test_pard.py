@@ -110,34 +110,34 @@ def test_pard_rejection():
         speculative_model=pard_model_dir,
         use_rejection_sampling=True,
     )
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-        llm_spec = LLM(
-            model=target_model_dir,
-            attn_backend="TRTLLM",
-            disable_overlap_scheduler=True,
-            cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2], enable_padding=True),
-            max_batch_size=2,
-            kv_cache_config=KvCacheConfig(enable_block_reuse=False, max_tokens=2048),
-            max_seq_len=512,
-            max_num_tokens=512,
-            speculative_config=spec_config,
-        )
-        prompts = [
-            "The capital of France is",
-            "The president of the United States is",
-        ]
-        # Non-greedy so rejection sampling actually engages (all-greedy bypasses it).
-        sampling_params = SamplingParams(
-            max_tokens=16, temperature=0.8, top_p=0.95, top_k=50, seed=1234
-        )
-        try:
-            outputs = llm_spec.generate(prompts, sampling_params)
-        finally:
-            llm_spec.shutdown()
-            del llm_spec
-            gc.collect(2)
-            torch.cuda.empty_cache()
+    # Run on the default multi-process GenerationExecutorProxy path so PARDDecodingConfig
+    # serialization across the IPC worker boundary remains exercised.
+    llm_spec = LLM(
+        model=target_model_dir,
+        attn_backend="TRTLLM",
+        disable_overlap_scheduler=True,
+        cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2], enable_padding=True),
+        max_batch_size=2,
+        kv_cache_config=KvCacheConfig(enable_block_reuse=False, max_tokens=2048),
+        max_seq_len=512,
+        max_num_tokens=512,
+        speculative_config=spec_config,
+    )
+    prompts = [
+        "The capital of France is",
+        "The president of the United States is",
+    ]
+    # Non-greedy so rejection sampling actually engages (all-greedy bypasses it).
+    sampling_params = SamplingParams(
+        max_tokens=16, temperature=0.8, top_p=0.95, top_k=50, seed=1234
+    )
+    try:
+        outputs = llm_spec.generate(prompts, sampling_params)
+    finally:
+        llm_spec.shutdown()
+        del llm_spec
+        gc.collect(2)
+        torch.cuda.empty_cache()
 
     assert len(outputs) == len(prompts)
     for out in outputs:

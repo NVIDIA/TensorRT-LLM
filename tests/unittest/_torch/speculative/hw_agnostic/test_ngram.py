@@ -30,7 +30,10 @@ PROMPTS = [
     "The capital of France is",
     "The president of the United States is",
 ]
-SAMPLING_PARAMS = SamplingParams(max_tokens=32, ignore_eos=True)
+
+
+def _make_sampling_params() -> SamplingParams:
+    return SamplingParams(max_tokens=32, ignore_eos=True)
 
 
 # NGram does not support overlap scheduling (support_overlap_scheduler() excludes it).
@@ -70,54 +73,90 @@ def test_llama_ngram(attn_backend: str) -> None:
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
-        graphs = None
         try:
             if use_cuda_graph:
                 assert isinstance(llm_spec._executor, BaseWorker)
                 assert llm_spec._executor.engine is not None
-                graphs = llm_spec._executor.engine.model_engine._runner._graphs
-                spec_graph = [
-                    r.outputs[0].text for r in llm_spec.generate(PROMPTS, SAMPLING_PARAMS)
-                ]
-                # Clear the public n-gram pool so the eager pass starts cold like a fresh engine.
-                ngram_mgr = llm_spec._executor.engine.resource_manager.get_resource_manager(
-                    ResourceManagerType.SPEC_RESOURCE_MANAGER
-                )
-                if ngram_mgr is not None and hasattr(ngram_mgr, "pool"):
-                    ngram_mgr.pool.clear()
-                with graphs.no_cuda_graph():
-                    spec_eager = [
-                        r.outputs[0].text for r in llm_spec.generate(PROMPTS, SAMPLING_PARAMS)
+                model_engine = llm_spec._executor.engine.model_engine
+                runner = model_engine.cuda_graph_runner
+                graphs = model_engine._runner._graphs
+                orig_replay = runner.replay
+                replayed: list = []
+
+                def _record_spec_replay(key, current_inputs, **kwargs):
+                    replayed.append(key)
+                    return orig_replay(key, current_inputs, **kwargs)
+
+                patch.setattr(runner, "replay", _record_spec_replay)
+                try:
+                    spec_graph = [
+                        r.outputs[0].text
+                        for r in llm_spec.generate(PROMPTS, _make_sampling_params())
                     ]
+                    assert replayed, "Expected CUDA graph replay during NGram graph pass"
+                    # Clear the public n-gram pool so the eager pass starts cold like a fresh engine.
+                    ngram_mgr = llm_spec._executor.engine.resource_manager.get_resource_manager(
+                        ResourceManagerType.SPEC_RESOURCE_MANAGER
+                    )
+                    assert isinstance(ngram_mgr, NGramPoolManager)
+                    ngram_mgr.pool.clear()
+                    replayed.clear()
+                    with graphs.no_cuda_graph():
+                        spec_eager = [
+                            r.outputs[0].text
+                            for r in llm_spec.generate(PROMPTS, _make_sampling_params())
+                        ]
+                    assert not replayed, "Expected no CUDA graph replay inside no_cuda_graph()"
+                finally:
+                    patch.setattr(runner, "replay", orig_replay)
             else:
                 spec_graph = None
                 spec_eager = [
-                    r.outputs[0].text for r in llm_spec.generate(PROMPTS, SAMPLING_PARAMS)
+                    r.outputs[0].text for r in llm_spec.generate(PROMPTS, _make_sampling_params())
                 ]
         finally:
-            graphs = None
             llm_spec.shutdown()
             del llm_spec
             gc.collect(2)
             torch.cuda.empty_cache()
 
         llm_ref = LLM(**llm_common_config)
-        graphs = None
         try:
             if use_cuda_graph:
                 assert isinstance(llm_ref._executor, BaseWorker)
                 assert llm_ref._executor.engine is not None
-                graphs = llm_ref._executor.engine.model_engine._runner._graphs
-                ref_graph = [r.outputs[0].text for r in llm_ref.generate(PROMPTS, SAMPLING_PARAMS)]
-                with graphs.no_cuda_graph():
-                    ref_eager = [
-                        r.outputs[0].text for r in llm_ref.generate(PROMPTS, SAMPLING_PARAMS)
+                model_engine = llm_ref._executor.engine.model_engine
+                runner = model_engine.cuda_graph_runner
+                graphs = model_engine._runner._graphs
+                orig_replay = runner.replay
+                replayed = []
+
+                def _record_ref_replay(key, current_inputs, **kwargs):
+                    replayed.append(key)
+                    return orig_replay(key, current_inputs, **kwargs)
+
+                patch.setattr(runner, "replay", _record_ref_replay)
+                try:
+                    ref_graph = [
+                        r.outputs[0].text
+                        for r in llm_ref.generate(PROMPTS, _make_sampling_params())
                     ]
+                    assert replayed, "Expected CUDA graph replay during reference graph pass"
+                    replayed.clear()
+                    with graphs.no_cuda_graph():
+                        ref_eager = [
+                            r.outputs[0].text
+                            for r in llm_ref.generate(PROMPTS, _make_sampling_params())
+                        ]
+                    assert not replayed, "Expected no CUDA graph replay inside no_cuda_graph()"
+                finally:
+                    patch.setattr(runner, "replay", orig_replay)
             else:
                 ref_graph = None
-                ref_eager = [r.outputs[0].text for r in llm_ref.generate(PROMPTS, SAMPLING_PARAMS)]
+                ref_eager = [
+                    r.outputs[0].text for r in llm_ref.generate(PROMPTS, _make_sampling_params())
+                ]
         finally:
-            graphs = None
             llm_ref.shutdown()
             del llm_ref
             gc.collect(2)
