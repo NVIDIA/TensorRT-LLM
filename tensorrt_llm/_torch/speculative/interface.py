@@ -483,11 +483,10 @@ def get_force_num_accepted_tokens_float() -> float:
     Read and parse the TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS environment
     variable as a (possibly fractional) float.
 
-    Used by the one-model speculative decoding path to synthesize non-integer
-    acceptance rates: the integer part is the number of draft tokens accepted
-    on every iteration, and the fractional part is the probability of
-    accepting one additional draft token. For example, "2.6" means always
-    accept 2 draft tokens and accept one more with probability 0.6.
+    On eligible rows, the integer part sets the draft count. The fraction
+    gives the probability of accepting one additional draft. For example,
+    2.6 selects two drafts plus a third with probability 0.6. Rows marked
+    as placeholders keep their natural count.
 
     Returns:
         float: The forced (possibly fractional) number of accepted draft
@@ -620,7 +619,7 @@ class SpeculativeDecodingMode(IntEnum):
     def is_parallel_draft(self):
         return self.is_pard() or self.is_dflash() or self.is_dspark()
 
-    def drafts_context_requests(self):
+    def drafts_context_requests(self) -> bool:
         """Whether a context step drafts for its requests. The parallel-draft
         workers do not: they give context requests zero placeholder drafts."""
         return not self.is_parallel_draft()
@@ -959,7 +958,7 @@ class SpecMetadata:
     # verifies drafts the drafter made. False marks placeholder drafts, such
     # as those of a request's first generation step after a context step of a
     # parallel-draft mode or after a disaggregated handoff. Shape:
-    # [max_num_requests]. None forces every generation row.
+    # [max_num_requests]. None leaves the generation rows unmasked.
     real_draft_rows: Optional[torch.Tensor] = None
     # Immediate prompt token following each context request's current chunk.
     # Shape: [max_num_requests]. Final-chunk rows contain
@@ -1852,11 +1851,9 @@ class SpecMetadata:
                                               dtype=torch.bool,
                                               device='cuda')
         if real_draft_rows:
-            rows = torch.tensor(real_draft_rows,
-                                dtype=torch.bool,
-                                pin_memory=prefer_pinned())
-            self.real_draft_rows[:len(real_draft_rows)].copy_(rows,
-                                                              non_blocking=True)
+            _upload_host_values(self.real_draft_rows,
+                                np.asarray(real_draft_rows, dtype=np.bool_),
+                                site=CopySite.SPEC_REAL_DRAFT_ROWS)
 
     def dp_num_tokens(self) -> int:
         """Return the attention-DP token count for the current batch.
@@ -2382,6 +2379,38 @@ def _fill_onehot_draft_prob_rows(draft_probs: torch.Tensor, slots: torch.Tensor,
     draft_probs[:, :draft_len, 0].index_fill_(0, slots, 1.0)
 
 
+def _real_draft_rows(
+    spec_metadata: Optional[SpecMetadata],
+    num_gens: int,
+    eligible: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Select generation rows with enough drafts and any required device state.
+
+    Without a mask, all rows qualify. An allocated mask with no generation
+    rows gives an empty slice.
+    """
+    rows = getattr(spec_metadata, "real_draft_rows", None)
+    if rows is None:
+        return eligible
+    rows = rows[:num_gens]
+    return rows if eligible is None else rows & eligible
+
+
+def _force_accept_params(
+        force: float, runtime_draft_len: int,
+        spec_metadata: Optional[SpecMetadata]
+) -> Optional[tuple[int, int, float]]:
+    """Return the base count, limit and draw probability outside eager graph warmup."""
+    if force == 0.0 or (spec_metadata is not None
+                        and spec_metadata.is_cuda_graph
+                        and not torch.cuda.is_current_stream_capturing()):
+        return None
+    limit = runtime_draft_len + 1
+    whole = int(force)
+    base = min(whole + 1, limit)
+    return base, limit, force - whole if base < limit else 0.0
+
+
 class SpecWorkerBase(nn.Module, ABC):
     """
     Base class for speculative decoding workers.
@@ -2451,11 +2480,8 @@ class SpecWorkerBase(nn.Module, ABC):
         # Static draft->target vocab offset map, cached once the draft model is
         # loaded (see set_draft_model). None when draft and target share a vocab.
         self._d2t: Optional[torch.Tensor] = None
-        # Lazily-initialized state for the fractional synthetic acceptance
-        # rate. The pool is a fixed-seed, rank-independent table of uniform
-        # [0, 1) values; the counter is a device-side int64 advanced in-place
-        # inside captured CUDA graphs (mirroring the existing flashinfer
-        # seed/offset pattern in `_sample_tokens_for_batch`).
+        # Allocate the fixed-seed pool and device counter before graph capture.
+        # Every tensor-parallel rank advances the same counter on replay.
         self._force_accept_rng_pool: Optional[torch.Tensor] = None
         self._force_accept_rng_counter: Optional[torch.Tensor] = None
         if self.force_num_accepted_tokens != 0.0 and torch.cuda.is_available():
@@ -3070,18 +3096,9 @@ class SpecWorkerBase(nn.Module, ABC):
 
     def _ensure_force_accept_rng_state(self, device: torch.device) -> None:
         """
-        Lazily build the deterministic RNG state used by
-        :meth:`_apply_force_accepted_tokens` for fractional synthetic
-        acceptance rates.
-
-        The pool is filled from a CPU generator with a fixed seed so that
-        every tensor-parallel rank produces the bit-for-bit identical pool
-        (TP ranks must agree on the per-iteration accepted-token count, or
-        downstream collectives expecting identical shapes will hang).
-
-        First-call allocation must happen during eager warmup — never inside
-        a captured CUDA graph. The CUDA-graph runner already runs warmup
-        forwards before capture, which satisfies this in practice.
+        Initialize the pool once. CUDA workers allocate it in the constructor.
+        Workers without a pool must initialize it before graph capture.
+        A fixed CPU seed gives each tensor-parallel rank identical draws.
         """
         if self._force_accept_rng_pool is not None:
             return
@@ -3095,75 +3112,42 @@ class SpecWorkerBase(nn.Module, ABC):
                                                      dtype=torch.int64,
                                                      device=device)
 
-    def _apply_force_accepted_tokens(self,
-                                     num_accepted_tokens,
-                                     num_contexts,
-                                     runtime_draft_len: int,
-                                     spec_metadata=None):
-        """
-        Apply a forced (synthetic) number of accepted draft tokens if the
-        ``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`` environment variable is
-        set. This is used for testing and debugging speculative decoding.
+    def _apply_force_accepted_tokens(
+            self,
+            num_accepted_tokens: torch.Tensor,
+            num_contexts: int,
+            runtime_draft_len: int,
+            spec_metadata: Optional[SpecMetadata] = None,
+            tree_valid: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Apply the configured synthetic acceptance count to eligible rows.
 
-        The forced value supports fractional synthetic acceptance rates: the
-        integer part is the number of draft tokens accepted on every
-        generation iteration, and the fractional part is the probability of
-        accepting one additional draft token on that iteration. For example,
-        a value of ``2.6`` means: always accept 2 draft tokens, and accept
-        one more with probability 0.6 (per generation request).
+        A row keeps its natural count after parallel prefill, a short handoff,
+        or an increase in draft width. Dynamic trees also require a valid tree.
+        The host width cannot detect a suffix match that fails on the device.
 
-        The implementation is CUDA-graph-compatible AND tensor-parallel
-        deterministic. Randomness is sourced from a fixed-seed lookup pool
-        plus a device-side counter that is advanced in place each call —
-        the same pattern as the flashinfer seed/offset state used by
-        :meth:`_sample_tokens_for_batch`. Because every rank seeds the pool
-        identically and increments the counter on the same captured ops,
-        every rank draws the same uniform values and therefore agrees on the
-        accepted-token count for every request in every iteration.
-
-        Only the generation rows that verify drafts the drafter made are
-        forced. A row that verifies placeholder drafts, such as a request's
-        first generation step after a context step of a parallel-draft mode,
-        keeps its natural count. Every row still draws from the pool, so a
-        forced row's count does not depend on which other rows are forced.
+        Fractional forcing draws for every generation row. The mask never shifts
+        another row's draw. The fixed seed and device counter keep tensor-parallel
+        ranks in sync across graph replays.
 
         Args:
             num_accepted_tokens: Tensor of shape [batch_size] with current
                 accepted counts (target token + accepted draft tokens).
             num_contexts: Number of context (prefill) requests in the batch.
             runtime_draft_len: The draft length for the current iteration.
-            spec_metadata: Optional SpecMetadata. When provided, used to
-                detect eager CUDA-graph warmup so the override is skipped
-                there — warmup batches use dummy requests whose KV cache and
-                draft buffers are not populated for an inflated accepted
-                count, which would drive downstream MTP ops out-of-bounds.
-                Its ``real_draft_rows`` selects the rows to force; without
-                them every generation row is forced.
+            spec_metadata: The row mask excludes placeholders. During eager
+                graph warmup, dummy requests have no KV or draft buffers for
+                additional tokens. Skip forcing for that batch.
+            tree_valid: Optional per-generation validity from the tree slots.
 
         Returns:
             Modified num_accepted_tokens tensor.
         """
-        if self.force_num_accepted_tokens == 0.0:
+        params = _force_accept_params(self.force_num_accepted_tokens,
+                                      runtime_draft_len, spec_metadata)
+        if params is None:
             return num_accepted_tokens
-
-        if spec_metadata is not None:
-            is_warmup = (spec_metadata.is_cuda_graph
-                         and not torch.cuda.is_current_stream_capturing())
-            if is_warmup:
-                return num_accepted_tokens
-
-        # Decompose into a deterministic integer part (always accepted) and a
-        # probabilistic fractional part. ``int(...)`` truncates toward zero,
-        # which matches floor for the supported non-negative range.
-        int_part = int(self.force_num_accepted_tokens)
-        frac_part = self.force_num_accepted_tokens - int_part
-
-        # ``num_accepted_tokens`` counts the target token + accepted draft
-        # tokens, so the maximum reachable value is ``runtime_draft_len + 1``.
-        max_total = runtime_draft_len + 1
-        base_total = min(int_part + 1, max_total)
-
-        if frac_part > 0.0 and base_total < max_total:
+        base_total, max_total, frac_part = params
+        if frac_part > 0.0:
             self._ensure_force_accept_rng_state(num_accepted_tokens.device)
 
             # ``num_gens`` is fixed at CUDA-graph capture time (graphs are
@@ -3195,8 +3179,9 @@ class SpecWorkerBase(nn.Module, ABC):
         else:
             force_total_tokens = base_total
 
-        real_rows = self._real_draft_rows(
-            spec_metadata, num_accepted_tokens.shape[0] - num_contexts)
+        real_rows = _real_draft_rows(
+            spec_metadata, num_accepted_tokens.shape[0] - num_contexts,
+            tree_valid)
         if real_rows is None:
             num_accepted_tokens[num_contexts:] = force_total_tokens
         else:
@@ -3205,31 +3190,16 @@ class SpecWorkerBase(nn.Module, ABC):
             gen.copy_(torch.where(real_rows, force_total_tokens, gen))
         return num_accepted_tokens
 
-    @staticmethod
-    def _real_draft_rows(spec_metadata,
-                         num_gens: int) -> Optional[torch.Tensor]:
-        """Whether each of the ``num_gens`` generation rows verifies drafts the
-        drafter made (``SpecMetadata.real_draft_rows``); None when the step
-        marks no rows, which forces every row."""
-        rows = getattr(spec_metadata, "real_draft_rows", None)
-        return None if rows is None else rows[:num_gens]
-
-    def _fused_force_params(self, runtime_draft_len: int, spec_metadata,
-                            device: torch.device):
-        """The decisions of :meth:`_apply_force_accepted_tokens` as the
-        ``force`` argument of ``fused_accept.fused_strict_accept``: None for
-        natural acceptance (no forcing, or eager CUDA-graph warmup)."""
-        if self.force_num_accepted_tokens == 0.0:
+    def _fused_force_params(self, runtime_draft_len: int,
+                            spec_metadata: Optional[SpecMetadata],
+                            device: torch.device) -> Optional[tuple]:
+        """Pack the forced count and RNG state for fused acceptance."""
+        params = _force_accept_params(self.force_num_accepted_tokens,
+                                      runtime_draft_len, spec_metadata)
+        if params is None:
             return None
-        if spec_metadata is not None and (
-                spec_metadata.is_cuda_graph
-                and not torch.cuda.is_current_stream_capturing()):
-            return None
-        int_part = int(self.force_num_accepted_tokens)
-        frac_part = self.force_num_accepted_tokens - int_part
-        max_total = runtime_draft_len + 1
-        base_total = min(int_part + 1, max_total)
-        if frac_part > 0.0 and base_total < max_total:
+        base_total, max_total, frac_part = params
+        if frac_part > 0.0:
             self._ensure_force_accept_rng_state(device)
             return (base_total, max_total, frac_part,
                     self._force_accept_rng_pool, self._force_accept_rng_counter,
@@ -3259,10 +3229,7 @@ class SpecWorkerBase(nn.Module, ABC):
                                          logits.device)
         if force is None and self.force_num_accepted_tokens != 0.0:
             return None
-        real_rows = None
-        if force is not None:
-            real_rows = self._real_draft_rows(spec_metadata,
-                                              batch_size - num_contexts)
+        real_rows = _real_draft_rows(spec_metadata, batch_size - num_contexts)
         from ..pyexecutor.sampler.ops.vanilla import \
             GREEDY_TEMPERATURE_THRESHOLD
         return sample_and_strict_accept(
@@ -3341,8 +3308,8 @@ class SpecWorkerBase(nn.Module, ABC):
                     num_contexts,
                     batch_size,
                     force,
-                    real_draft_rows=self._real_draft_rows(
-                        spec_metadata, batch_size - num_contexts))
+                    real_draft_rows=_real_draft_rows(spec_metadata,
+                                                     batch_size - num_contexts))
                 if watermark_plans is not None:
                     self._commit_watermark(spec_metadata,
                                            watermark_plans,
@@ -4328,7 +4295,7 @@ class SpecWorkerBase(nn.Module, ABC):
                 # Slice bounds are Python ints (static at CUDA-graph capture time).
                 # Rows it does not force keep the kernel's tokens.
                 fill = full_draft_tokens
-                real_rows = self._real_draft_rows(spec_metadata, num_gens)
+                real_rows = _real_draft_rows(spec_metadata, num_gens)
                 if real_rows is not None:
                     fill = torch.where(real_rows.unsqueeze(1), fill,
                                        gen_accepted[:, 1:runtime_draft_len + 1])

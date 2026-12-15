@@ -110,6 +110,7 @@ from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_step as moe_warmup_placement_step
 from ..speculative import spec_host
 from ..speculative.drafter import Drafter
+from ..speculative.interface import get_force_num_accepted_tokens_float
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import (get_num_extra_kv_tokens, get_static_draft_len,
@@ -14090,12 +14091,8 @@ class PyExecutor:
         _rebuild_disagg_imported_cache(self.resource_manager,
                                        cache_trans_complete_requests)
 
-        ctx_drafts_are_real = False
-        if self.enable_spec_decode:
-            # The drafts a context server sends are real only in modes whose
-            # context step drafts; the parallel-draft modes send placeholders.
-            spec_dec_mode = self.model_engine.spec_config.spec_dec_mode
-            ctx_drafts_are_real = spec_dec_mode.drafts_context_requests()
+        mark_drafts = (self.enable_spec_decode
+                       and get_force_num_accepted_tokens_float() != 0.0)
         for req in completed_receives:
             if getattr(req, "py_csa2_remote_tail_mode", None) == "destination":
                 raise RuntimeError(
@@ -14109,10 +14106,14 @@ class PyExecutor:
             req.py_decoding_iter = 1
             first_gen_tokens = req.context_phase_params.first_gen_tokens
             ctx_draft_tokens = req.context_phase_params.draft_tokens
-            # Forced acceptance reads it on the first step (see
-            # DecoderInputPreparer._mark_real_draft_rows).
-            req.py_has_real_drafts = ctx_drafts_are_real and bool(
-                ctx_draft_tokens)
+            if mark_drafts:
+                # Record the received width before padding. Parallel drafters
+                # send placeholders even when the list has the expected size.
+                req.py_real_draft_len = 0
+                if ctx_draft_tokens:
+                    mode = self.model_engine.spec_config.spec_dec_mode
+                    if mode.drafts_context_requests():
+                        req.py_real_draft_len = len(ctx_draft_tokens)
             if self.enable_spec_decode:
                 spec_cfg = getattr(getattr(self, "model_engine", None),
                                    "spec_config", None)

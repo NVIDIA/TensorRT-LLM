@@ -127,11 +127,12 @@ class DSparkArgmaxPartialKernel:
 class DSparkStrictAcceptKernel:
     """Strict acceptance of one generation request per warp.
 
-    Lane ``j <= draft_len`` takes the request's target token ``j`` (given, or decoded from its
-    row's ``DSparkArgmaxPartialKernel`` partials) into ``accepted``; the count is one plus the
-    leading draft tokens that match, or the forced count (``force`` 1), or the forced base plus
-    one pool draw below ``frac`` at ``(counter * counter_stride + request * slot_stride) & mask``,
-    capped at ``draft_len + 1`` (``force`` 2).
+    Lane ``j <= draft_len`` copies target token ``j`` into ``accepted``.
+    It can also decode that token from ``DSparkArgmaxPartialKernel`` partials.
+    The natural count is one plus the number of leading draft matches.
+    Rows outside ``real_draft_rows`` keep that count. Eligible rows use the forced
+    base in mode 1. Mode 2 adds one if the pool draw is below ``frac``.
+    The count cannot exceed ``draft_len + 1``.
     """
 
     def __init__(

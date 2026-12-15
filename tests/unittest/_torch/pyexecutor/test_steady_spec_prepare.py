@@ -578,7 +578,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
     t = draft_len + 1
     attention_dp = mode == "attention_dp_padded"
     opted_in = mode != "plain"
-    first_mask = [False, True, False] if mode == "tp" else None
+    first_mask = [False, True, False] if opted_in else None
     monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2" if first_mask else "0")
 
     class SteadyMetadata(SpecMetadata):
@@ -757,7 +757,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
                 if first_mask and (step == 0 or joining):
                     # Both arms share requests. Restore the first step's mask for each arm.
                     for request, real in zip(requests, first_mask, strict=True):
-                        request.py_has_real_drafts = real
+                        request.py_real_draft_len = draft_len if real else 0
                 if use_stores:
                     previous = _sample_stores(sampler, stored, requests)
                 wait_patch = (
@@ -804,7 +804,10 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
                 if first_mask:
                     expected = first_mask if step == 0 or joining else [True] * len(requests)
                     assert spec_metadata.real_draft_rows is not None
-                    assert spec_metadata.real_draft_rows.tolist() == expected, (arm, step)
+                    assert spec_metadata.real_draft_rows[: len(requests)].tolist() == expected, (
+                        arm,
+                        step,
+                    )
                 assert steady.called == (arm == "steady" and step in steady_steps), (arm, step)
                 if steady.called:
                     copied.append(copy.called)

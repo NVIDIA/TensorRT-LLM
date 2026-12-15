@@ -16,7 +16,7 @@
 
 import contextlib
 import types
-from typing import Optional
+from typing import Optional, Sequence
 
 import pytest
 import torch
@@ -216,7 +216,9 @@ def test_ragged_strict_acceptance_stops_at_each_request_window(force_accept):
     [(SpeculativeDecodingMode.DFLASH, 1), (SpeculativeDecodingMode.MTP, 3)],
     ids=["parallel-draft", "draft-on-prefill"],
 )
-def test_forced_acceptance_follows_draft_availability(mode, first_count):
+def test_forced_acceptance_follows_draft_availability(
+    mode: SpeculativeDecodingMode, first_count: int
+) -> None:
     """Follow a request from prefill through a step that produces no drafts."""
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
         DecoderInputPreparer,
@@ -225,11 +227,17 @@ def test_forced_acceptance_follows_draft_availability(mode, first_count):
 
     worker = _make_worker(2.0)
     request = types.SimpleNamespace()
-    steady = types.SimpleNamespace(py_has_real_drafts=True)
+    steady = types.SimpleNamespace(py_real_draft_len=3)
     arriving = types.SimpleNamespace()
     config = types.SimpleNamespace(spec_dec_mode=mode)
 
-    def prepare(draft_len, *, context=(), extend=(), generation=()):
+    def prepare(
+        draft_len: int,
+        *,
+        context: Sequence[types.SimpleNamespace] = (),
+        extend: Sequence[types.SimpleNamespace] = (),
+        generation: Sequence[types.SimpleNamespace] = (),
+    ) -> torch.Tensor:
         host = types.SimpleNamespace(
             lists=HostLists(extend_requests=list(extend), generation_requests=list(generation))
         )
@@ -254,15 +262,16 @@ def test_forced_acceptance_follows_draft_availability(mode, first_count):
     target = torch.tensor([1, 1, 1, 0, 0, 0, 1, 0, 1, 1])
     logits = torch.nn.functional.one_hot(target, num_classes=2).float()
 
-    def counts():
+    def counts() -> list[int]:
         spec.real_draft_rows = prepare(3, extend=[request, steady], generation=[arriving])
         return worker.sample_and_accept_draft_tokens(logits, attn, spec)[1].tolist()
 
     assert counts() == [first_count, 3, 2]
     assert counts() == [3, 3, 3]
-    prepare(0, extend=[request, steady, arriving])
-    assert counts() == [1, 4, 2]
-    assert counts() == [3, 3, 3]
+    for width in (0, 1):
+        prepare(width, extend=[request, steady, arriving])
+        assert counts() == [1, 4, 2]
+        assert counts() == [3, 3, 3]
 
 
 @pytest.mark.parametrize(

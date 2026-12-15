@@ -109,8 +109,9 @@ def test_next_new_tokens_matches_eager_path():
         assert got.dtype == want.dtype and torch.equal(got, want)
 
 
-def test_accept_prepare_keeps_bonus_after_64_requests() -> None:
-    gens, hops, eos = 65, 5, 2
+@pytest.mark.parametrize("gens", [65, 1025])
+def test_accept_prepare_keeps_bonus_after_64_requests(gens: int) -> None:
+    hops, eos = 5, 2
     rows = gens * (hops + 1)
     target = torch.arange(4, rows + 4, dtype=torch.int32, device="cuda").view(gens, hops + 1)
     draft = target[:, :hops].contiguous()
@@ -122,7 +123,16 @@ def test_accept_prepare_keeps_bonus_after_64_requests() -> None:
     ctx_len = torch.zeros(gens + 1, dtype=torch.int64, device="cuda")
     valid_len = torch.zeros_like(ctx_len)
     initialized = torch.zeros(gens + 1, dtype=torch.bool, device="cuda")
-    accepted, counts, bonus, main_rows, *_ = dspark_accept_prepare(
+    expected = torch.full((gens,), hops + 1, device="cuda")
+    expected[-1] = 2
+    real = None
+    if gens == 1025:
+        # The two-launch fallback must also preserve the natural counts of masked rows.
+        draft[:-1].zero_()
+        real = slots == gens - 2
+        expected[:-1] = 1
+        expected[-2] = 3
+    accepted, counts, bonus, main_rows, start, valid, *_ = dspark_accept_prepare(
         target.flatten(),
         draft,
         positions,
@@ -135,11 +145,16 @@ def test_accept_prepare_keeps_bonus_after_64_requests() -> None:
         scratch_slot=gens,
         window=128,
         position_cap=None,
+        force_base=3 if real is not None else None,
+        real_draft_rows=real,
     )
     assert torch.equal(accepted, target)
-    assert counts.tolist() == [hops + 1] * (gens - 1) + [2]
-    want_rows = positions[hops :: hops + 1].clone()
-    want_rows[-1] -= hops - 1
+    assert torch.equal(counts, expected)
+    want_rows = positions[:: hops + 1] + expected - 1
+    assert torch.equal(start, want_rows + 1)
+    assert torch.equal(ctx_len[:gens], start)
+    assert torch.equal(valid, expected)
+    assert torch.equal(valid_len[:gens], expected)
     assert torch.equal(main_rows, want_rows)
     assert torch.equal(bonus, target.flatten()[want_rows].long())
     assert not torch.any(bonus == eos)

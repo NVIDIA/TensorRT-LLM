@@ -2052,23 +2052,22 @@ class DecoderInputPreparer:
         spec_config: DecodingBaseConfig,
         runtime_draft_len: int,
     ) -> None:
-        """Mark the generation rows that verify drafts the drafter made, for forced acceptance.
+        """Force a row only when its previous draft width covers this step.
 
-        A request's ``py_has_real_drafts`` says whether its next verify reads drafts the drafter
-        made. A step drafts for every generation row when its draft length is nonzero, and for
-        its context rows only in modes whose context step drafts (the parallel-draft workers give
-        context requests zero placeholders). The disaggregated handoff sets the flag from the
-        context server's drafts. The rows follow the batch order: extend, then generation.
+        Extend rows precede generation rows. A wider step must not force padding.
+        Parallel drafters supply placeholders for context rows.
         """
-        drafts = runtime_draft_len > 0
         rows = host.lists.real_draft_rows
         for requests in (host.lists.extend_requests, host.lists.generation_requests):
             for request in requests:
-                rows.append(getattr(request, "py_has_real_drafts", False))
-                request.py_has_real_drafts = drafts
-        drafts = drafts and spec_config.spec_dec_mode.drafts_context_requests()
+                previous = getattr(request, "py_real_draft_len", 0)
+                rows.append(0 < runtime_draft_len <= previous)
+                request.py_real_draft_len = runtime_draft_len
+        context_len = (
+            runtime_draft_len if spec_config.spec_dec_mode.drafts_context_requests() else 0
+        )
         for request in scheduled_requests.context_requests:
-            request.py_has_real_drafts = drafts
+            request.py_real_draft_len = context_len
 
     def _prepare_helix_state(
         self, host: HostInputs, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None

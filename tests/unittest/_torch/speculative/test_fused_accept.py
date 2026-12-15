@@ -67,13 +67,14 @@ def test_fused_accept_matches_unfused(force, num_contexts, num_gens, monkeypatch
         logits = logits[: num_contexts + num_gens * (k + 1)]
         # The unfused worker first runs without a mask so we can check the real row's draw.
         monkeypatch.setattr(interface, "MAX_DRAFT_LEN", 0)
+        spec.real_draft_rows = None
         acc_r, n_r = ref_w.sample_and_accept_draft_tokens(logits, attn, spec)
         monkeypatch.setattr(interface, "MAX_DRAFT_LEN", k)
-        if mixed and step == 1:
+        if mixed and step > 0:
             spec.real_draft_rows = torch.tensor([False, False, True], device="cuda")
             n_r[num_contexts] = 1
             n_r[num_contexts + 1] = 2
-            if force % 1:
+            if step == 1 and force % 1:
                 # Warmup must preserve all natural counts and leave the next draw unchanged.
                 spec.is_cuda_graph = True
                 _, warmup = fused_w.sample_and_accept_draft_tokens(logits, attn, spec)

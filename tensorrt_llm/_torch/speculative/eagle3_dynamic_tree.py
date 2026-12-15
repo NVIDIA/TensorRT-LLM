@@ -25,6 +25,7 @@ from tensorrt_llm._utils import get_sm_version, is_sm_100f, nvtx_range
 
 from ..attention.backends import AttentionMetadata
 from .eagle3 import Eagle3OneModelWorker
+from .interface import _real_draft_rows
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import EagleDecodingConfig
@@ -809,6 +810,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
         accepted_tokens[:num_contexts, 0].copy_(target_tokens[:num_contexts])
 
         # Generation requests: tree verification
+        tree_valid = None
         if num_gens > 0:
             spec_tree_manager = self.spec_tree_manager
 
@@ -859,6 +861,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             num_contexts,
             self.max_draft_len,
             spec_metadata=spec_metadata,
+            tree_valid=tree_valid,
         )
 
         return accepted_tokens, num_accepted_tokens
@@ -904,6 +907,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             )
             accepted_tokens[:num_contexts, 0].copy_(sampled_ctx)
 
+        tree_valid = None
         if num_gens > 0:
             spec_tree_manager = self.spec_tree_manager
 
@@ -972,7 +976,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
                     accept_token.dtype
                 )
                 # Rows the override does not force keep their accepted path.
-                real_rows = self._real_draft_rows(spec_metadata, num_gens)
+                real_rows = _real_draft_rows(spec_metadata, num_gens, tree_valid)
                 if real_rows is not None:
                     fill = torch.where(
                         real_rows.unsqueeze(1), fill, accept_token[:, 1 : n_fill + 1]
@@ -996,6 +1000,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             num_contexts,
             self.max_draft_len,
             spec_metadata=spec_metadata,
+            tree_valid=tree_valid,
         )
 
         return accepted_tokens, num_accepted_tokens

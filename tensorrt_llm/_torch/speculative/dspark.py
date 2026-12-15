@@ -47,6 +47,8 @@ from .interface import (
     _FORCE_ACCEPT_RNG_SLOT_STRIDE,
     SpecMetadata,
     SpecWorkerBase,
+    _force_accept_params,
+    _real_draft_rows,
 )
 from .vocab_parallel import markov_sampled_chain, tp_pair_exchange
 
@@ -1585,26 +1587,18 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         else:
             target_tokens = self._sample_tokens_for_batch(logits, spec_metadata, 0, num_gens)
             target_tokens = target_tokens.reshape(-1).contiguous()
-        # TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, as _apply_force_accepted_tokens.
+        params = _force_accept_params(self.force_num_accepted_tokens, K, spec_metadata)
         force_base, force_frac = None, 0.0
-        if self.force_num_accepted_tokens != 0.0 and not (
-            spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
-        ):
-            int_part = int(self.force_num_accepted_tokens)
-            frac_part = self.force_num_accepted_tokens - int_part
-            force_base = min(int_part + 1, K + 1)
-            if frac_part > 0.0 and force_base < K + 1:
+        if params is not None:
+            force_base, _, force_frac = params
+            if force_frac > 0.0:
                 self._ensure_force_accept_rng_state(device)
-                # Advance before acceptance so CUDA Graph replay also advances the RNG when the
-                # Markov chain supplies the next inputs directly.
+                # Advance before acceptance, including graph replays with direct Markov inputs.
                 self._force_accept_rng_counter += 1
-                force_frac = frac_part
         force = dict(
             force_base=force_base,
             force_frac=force_frac,
-            real_draft_rows=(
-                self._real_draft_rows(spec_metadata, num_gens) if force_base is not None else None
-            ),
+            real_draft_rows=_real_draft_rows(spec_metadata, num_gens),
             rng_pool=self._force_accept_rng_pool,
             rng_counter=self._force_accept_rng_counter,
             rng=(

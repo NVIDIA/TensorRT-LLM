@@ -357,7 +357,16 @@ def _sample_accept(tp):
         )
         return fused_strict_accept(tokens, draft, nc, b, force)
 
-    def fused(logits, temps, draft, nc, b, seed, force, real_rows=None):
+    def fused(
+        logits: torch.Tensor,
+        temps: torch.Tensor,
+        draft: torch.Tensor,
+        nc: int,
+        b: int,
+        seed: torch.Tensor,
+        force: tuple | None,
+        real_rows: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         return sample_and_strict_accept(
             ex,
             logits,
