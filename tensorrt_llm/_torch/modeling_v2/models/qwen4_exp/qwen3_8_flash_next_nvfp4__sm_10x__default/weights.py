@@ -91,13 +91,16 @@ native NVFP4 operands retain their checkpoint precision.
 `load(model, weights)` fills every declared parameter once and asserts coverage both
 ways: every parameter written, and every checkpoint key consumed (a key read through a
 cut is consumed) or predicted by `expected_unconsumed` -- the experts outside this
-rank's windows, and the MTP module when there is no speculation.
+rank's windows, the MTP module when there is no speculation, and the vision tower, whose
+weights are a second table (`VISION_WEIGHTS`) that the tower module declares and loads.
 """
 
+import hashlib
+import json
 import mmap
 import os
 from dataclasses import dataclass
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Callable
 
 import torch
@@ -824,11 +827,27 @@ def _mtp_routing_space(d) -> tuple[int, int]:
 
 
 _EPLB_PERM_CACHE = None
-_EPLB544_CACHE = None
+_UNSET = object()
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(_freeze_value(v) for v in value)
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    return value
+
+
+def _freeze_eplb544(data: dict) -> MappingProxyType:
+    """Return a deeply immutable EPLB544 placement view carrying a canonical content digest."""
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    frozen = {k: _freeze_value(v) for k, v in data.items()}
+    frozen["digest"] = hashlib.sha256(canonical).hexdigest()
+    return MappingProxyType(frozen)
 
 
 def _eplb544_for(d):
-    e = _eplb544()
+    e = d.eplb544 if hasattr(d, "eplb544") else _eplb544()
     if (
         e is not None
         and getattr(d, "moe_ep_size", None) == int(e["num_ranks"])
@@ -844,33 +863,48 @@ def _eplb544_for(d):
     return None
 
 
-def _eplb544():
+def _eplb544() -> MappingProxyType | None:
     """Load optional static offline EPLB544 placement (`TRTLLM_QWEN4_EXP_EPLB544_JSON`).
 
-    Placement guarantees vs. `catalog/moe/eplb.py` (`moe_config.load_balancer`, declined at
-    `modeling.py` because dynamic runtime weight migration is incompatible with captured
-    static-slot A2A dispatch/route CUDA graphs):
-    - `EPLB544_JSON` defines an immutable load-time mapping from 512 logical experts onto 544
-      physical slots (32 redundant hot-expert replicas distributed across EP ranks, fixed for the
-      lifetime of the engine so CUDA-graph dispatch/route kernels never repack weights).
-    - `weights.py` (`_experts`) owns physical weight materialization into `[0, physical_experts)`
-      slots per rank; `modeling.py` owns logical-to-physical ID remapping at runtime
-      (`_eplb544_map_ids` for stock dispatch / CuTeDSL execution, and per-layer `lut_buf` inside
-      `dep_a2a_dispatch_fused` for fused 2-kernel A2A dispatch).
+    Always reads from disk into a fresh immutable placement so a later model load in the same
+    process picks up any replacement file at the same pathname; callers bind the returned object
+    once per model load and reuse it for weight sources, scales and routing tables.
     """
-    global _EPLB544_CACHE
     path = os.environ.get("TRTLLM_QWEN4_EXP_EPLB544_JSON", "").strip()
-    if _EPLB544_CACHE is not None and _EPLB544_CACHE[0] == path:
-        return _EPLB544_CACHE[1]
     if not path:
-        _EPLB544_CACHE = ("", None)
         return None
-    import json as _j544
-
     with open(path) as _f544:
-        data = _j544.load(_f544)
-    _EPLB544_CACHE = (path, data)
-    return data
+        data = json.load(_f544)
+    return _freeze_eplb544(data)
+
+
+def _has_live_rank_group(mapping) -> bool:
+    """Whether this process belongs to a live multi-rank TP/EP group matching `mapping`."""
+    tp_size = getattr(mapping, "tp_size", 1)
+    if tp_size <= 1:
+        return False
+    from tensorrt_llm._utils import mpi_disabled, mpi_world_size
+
+    need = getattr(mapping, "world_size", tp_size)
+    if not mpi_disabled():
+        return mpi_world_size() >= need
+    return torch.distributed.is_initialized() and torch.distributed.get_world_size() >= need
+
+
+def verify_eplb544_rank_agreement(mapping, eplb544: MappingProxyType | None) -> None:
+    """Verify every rank in the TP/EP group resolved the exact same EPLB544 placement before
+    packing any weights or building routing tables."""
+    if not _has_live_rank_group(mapping):
+        return
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    local_digest = None if eplb544 is None else eplb544["digest"]
+    digests = Distributed.get(mapping).tp_allgather(local_digest)
+    if len(set(digests)) > 1:
+        raise RuntimeError(
+            "TRTLLM_QWEN4_EXP_EPLB544_JSON placement mismatch across ranks before weight packing: "
+            f"{digests}"
+        )
 
 
 def _eplb_perm() -> list[list[int]] | None:
@@ -1403,7 +1437,344 @@ class Qwen4ExpDefaultWeights:
             src=lambda d, i: [(f"{_ngram_prefix(d.ple_layer)}.weight_scale", None)],
             layers=None,
         ),
-        # --- the vision tower: all bf16, replicated, one-to-one, no transform ---
+        # --- the MTP draft module, at layer index num_hidden_layers, only when live ---
+        #
+        # Structurally one more decoder layer of this architecture with a two-branch
+        # front end; every shape equals a trunk full-attention layer's (cut the same way)
+        # except the front end and, for FP8 exports, the experts' 128x128 block scales.
+        # Native NVFP4 experts use the trunk's layout. The module's prefix is not the trunk's.
+        W(
+            "mtp_pre_e_norm",
+            shape=lambda d: (d.hidden,),
+            src=f"{_MTP}.pre_fc_norm_embedding.weight",
+            layers=_mtp_only,
+        ),
+        # `[hc_count * hidden]`: the module's input is the trunk's four-stream residual.
+        W(
+            "mtp_pre_h_norm",
+            shape=lambda d: (d.stream,),
+            src=f"{_MTP}.pre_fc_norm_hidden.weight",
+            layers=_mtp_only,
+        ),
+        W(
+            "mtp_fc_e",
+            shape=lambda d: (d.hidden, d.hidden),
+            src=f"{_MTP}.fc_embedding.weight",
+            layers=_mtp_only,
+        ),
+        W(
+            "mtp_fc_h",
+            shape=lambda d: (d.hidden, d.hidden),
+            src=f"{_MTP}.fc_hidden.weight",
+            layers=_mtp_only,
+        ),
+        *(
+            w
+            for tag, module in _HC_MODULES
+            for w in _hyper_connection(
+                f"mtp_{tag}",
+                lambda name, m=module: f"{_MTP_LAYER}.{m}.{name}.weight",
+                _mtp_only,
+            )
+        ),
+        *_attn_in_separate("mtp_", f"{_MTP_LAYER}.self_attn", _mtp_only),
+        *_attn_out_and_norms("mtp_", f"{_MTP_LAYER}.self_attn", _mtp_only),
+        *_index_branch("mtp_", f"{_MTP_LAYER}.self_attn.indexer", _mtp_only),
+        W(
+            "mtp_router",
+            shape=lambda d: (d.num_experts, d.hidden),
+            src=f"{_MTP_LAYER}.mlp.gate.weight",
+            layers=_mtp_only,
+        ),
+        # This rank's expert window: row-major FP8 with fp32 128x128 scales, or native
+        # packed NVFP4 with e4m3 block scales and the trtllm-gen relayout.
+        W(
+            "mtp_fc1_w",
+            shape=lambda d: (
+                d.mtp_local_experts,
+                2 * d.moe_inter,
+                d.hidden // (2 if d.mtp_nvfp4 else 1),
+            ),
+            dtype=lambda dims: u8 if dims.mtp_nvfp4 else f8,
+            src=_experts(_mtp_mlp, "up_proj.weight", "gate_proj.weight", window=_mtp_window),
+            transform=_mtp_fc1_w,
+            layers=_mtp_only,
+        ),
+        W(
+            "mtp_fc1_s",
+            shape=lambda d: (
+                d.mtp_local_experts,
+                (2 * d.moe_inter) // (1 if d.mtp_nvfp4 else FP8_BLOCK),
+                d.hidden // (SF_VEC if d.mtp_nvfp4 else FP8_BLOCK),
+            ),
+            dtype=lambda dims: u8 if dims.mtp_nvfp4 else f32,
+            src=_mtp_scale_sources("up_proj", "gate_proj"),
+            transform=_mtp_fc1_s,
+            layers=_mtp_only,
+        ),
+        # FP8 FC2 is already row-major; native NVFP4 FC2 uses the trtllm-gen shuffle.
+        W(
+            "mtp_fc2_w",
+            shape=lambda d: (
+                d.mtp_local_experts,
+                d.hidden,
+                d.moe_inter // (2 if d.mtp_nvfp4 else 1),
+            ),
+            dtype=lambda dims: u8 if dims.mtp_nvfp4 else f8,
+            src=_experts(_mtp_mlp, "down_proj.weight", window=_mtp_window),
+            transform=_mtp_fc2_w,
+            layers=_mtp_only,
+        ),
+        W(
+            "mtp_fc2_s",
+            shape=lambda d: (
+                d.mtp_local_experts,
+                d.hidden // (1 if d.mtp_nvfp4 else FP8_BLOCK),
+                d.moe_inter // (SF_VEC if d.mtp_nvfp4 else FP8_BLOCK),
+            ),
+            dtype=lambda dims: u8 if dims.mtp_nvfp4 else f32,
+            src=_mtp_scale_sources("down_proj"),
+            transform=_mtp_fc2_s,
+            layers=_mtp_only,
+        ),
+        *(
+            W(
+                f"mtp_{name}",
+                shape=lambda dims: (dims.num_experts,),
+                dtype=f32,
+                src=_experts(_mtp_mlp, suffix, window=_routing_space),
+                layers=_mtp_nvfp4_only,
+            )
+            for name, suffix in _EXPERT_SCALARS
+        ),
+        *_shared_expert("mtp_", _mtp_mlp, _mtp_only),
+        # The module's own stack-final mixer, which is its `shared_head`.
+        *_mixer("mtp_fhc", f"{_MTP}.hyper_connection_mixer", _mtp_only),
+    )
+
+    def dims(self, core) -> SimpleNamespace:
+        """This rank's dimension bundle, from the core's normalized text config, the
+        engine's `Mapping` and the core's engine choices."""
+        quant_config = (
+            moe_experts_quant_config(core.model_config, f"{_MTP_LAYER}.mlp.experts")
+            or core.model_config.quant_config
+        )
+        eplb544 = getattr(core, "_eplb544", _UNSET)
+        d = rank_dims(
+            core.model_config.pretrained_config,
+            core.model_config.mapping,
+            mtp_enabled=getattr(core.model_config, "spec_config", None) is not None,
+            trunk_moe_backend=core.trunk_moe_backend,
+            cutedsl_rubin_layout=core.cutedsl_rubin_layout,
+            moe_prefill_copy=core.moe_prefill_copy,
+            dtype=core.model_config.torch_dtype,
+            mtp_nvfp4=quant_config.quant_algo == QuantAlgo.NVFP4,
+            eplb544=eplb544,
+        )
+        if eplb544 is _UNSET:
+            core._eplb544 = d.eplb544
+        return d
+
+    def expected_unconsumed(self, d: SimpleNamespace, keys) -> set:
+        """The checkpoint keys this rank predicts it leaves unread: the tensors of every
+        routed expert outside its window (its per-tensor scalars are read on every rank;
+        under the intermediate split the window is every expert, each read at this rank's
+        slice), and, with MTP live, the draft experts outside its draft window; with MTP off, the
+        whole `mtp.` subtree. The `model.visual.` subtree is always left: the vision tower
+        loads it with its own table (`VISION_WEIGHTS`), or nothing does with
+        `disable_mm_encoder`. The windows are enumerated from `d`, not read off the
+        checkpoint, so a key that belongs to a real weight can never land here."""
+        out = {k for k in keys if k.startswith(f"{_VISUAL}.")}
+        start, count = _trunk_window(d)
+        _e544_u = _eplb544_for(d)
+        perms = _e544_u["slot_to_logical"] if _e544_u is not None else _eplb_perm()
+        for i in range(d.num_layers):
+            owned = (
+                set(perms[i][start : start + count])
+                if (perms is not None and i < len(perms))
+                else None
+            )
+            for e in range(d.num_experts):
+                in_win = (e in owned) if owned is not None else (start <= e < start + count)
+                if not in_win:
+                    out.update(f"{_trunk_mlp(i)}.experts.{e}.{t}" for t in _NVFP4_EXPERT_TENSORS)
+        if not d.mtp_enabled:
+            return out | {k for k in keys if k.startswith(f"{_MTP}.")}
+        start, count = _mtp_window(d)
+        for e in range(d.num_experts):
+            if not start <= e < start + count:
+                tensors = _NVFP4_EXPERT_TENSORS if d.mtp_nvfp4 else _MTP_EXPERT_TENSORS
+                out.update(f"{_mtp_mlp(None)}.experts.{e}.{t}" for t in tensors)
+        return out
+
+    def declare(self, d: SimpleNamespace) -> nn.ParameterDict:
+        """Allocate every weight the table declares, at this rank's share.
+
+        Meta-init intercepts `torch.empty` here -- real CUDA storage arrives
+        when the engine materializes the registry.
+        """
+        w = nn.ParameterDict()
+        for entry in self.WEIGHTS:
+            dtype = entry.dtype(d) if callable(entry.dtype) else entry.dtype or d.dtype
+            for key, _, _ in self._targets(entry, d):
+                w[key] = nn.Parameter(
+                    torch.empty(*entry.shape(d), dtype=dtype), requires_grad=False
+                )
+        return w
+
+    def _targets(self, entry: W, d: SimpleNamespace) -> list[tuple[str, int | None, str]]:
+        """`[(param key, layer index | None, checkpoint layer prefix), ...]`.
+
+        One place decides which parameters an entry declares, so `declare` and
+        `manifest` cannot disagree about whether a weight exists.
+        """
+        layers = entry.layer_indices(d)
+        if layers is None:
+            return [(entry.name, None, "")]
+        return [(f"l{i}_{entry.name}", i, f"{_LM}.layers.{i}") for i in layers]
+
+    def manifest(self, d: SimpleNamespace) -> dict[str, list[tuple]]:
+        """param key -> [(checkpoint key, index into the param | None, cut | None,
+        transform | None)]."""
+        rows: dict[str, list[tuple]] = {}
+        for entry in self.WEIGHTS:
+            for key, i, prefix in self._targets(entry, d):
+                rows[key] = [
+                    (ckpt, index, cut, entry.transform)
+                    for ckpt, index, cut in entry.sources(d, i, prefix)
+                ]
+        return rows
+
+    def read(self, weights, ckpt_key, cut, transform, d, device=None) -> torch.Tensor:
+        """One manifest source -> the tensor its destination receives.
+
+        Each key of the source is read through its cut -- only this rank's rows or
+        columns leave the checkpoint -- moved to `device`, and handed to `transform`.
+        The one path `load` takes, so the shard test drives it directly.
+        """
+        multi = isinstance(ckpt_key, tuple)
+        keys = ckpt_key if multi else (ckpt_key,)
+        cuts = (cut if cut is not None else (None,) * len(keys)) if multi else (cut,)
+        assert len(cuts) == len(keys), (ckpt_key, cut)
+        for key in keys:
+            assert key in weights, f"checkpoint key missing: {key}"
+        src_all = tuple(_read(weights[key], c) for key, c in zip(keys, cuts))
+        if device is not None:
+            src_all = tuple(t.to(device, non_blocking=True) for t in src_all)
+        if transform is not None:
+            return transform(src_all if multi else src_all[0], d)
+        assert len(src_all) == 1, "a multi-key row needs a transform"
+        return src_all[0]
+
+    def fill(self, weights, d, consumed: set, param, ckpt_key, index, cut, transform) -> None:
+        """Copy one manifest source into `param` (or its row `index`) and record the
+        checkpoint keys it read in `consumed`."""
+        dst = param.data if index is None else param.data[index]
+        # Materialize where the destination lives: the expert relayouts are row
+        # gathers and the scale swizzle is a kernel, both on the device.
+        src = self.read(weights, ckpt_key, cut, transform, d, dst.device)
+        assert dst.shape == src.shape, (ckpt_key, tuple(dst.shape), tuple(src.shape))
+        assert src.dtype == dst.dtype, (ckpt_key, src.dtype, dst.dtype)
+        dst.copy_(src, non_blocking=True)
+        consumed.update(ckpt_key if isinstance(ckpt_key, tuple) else (ckpt_key,))
+
+    def load(self, model, weights) -> None:
+        """Fill every declared parameter. The n-gram table is declared here first, each
+        source is read through its cut, multi-key rows feed their transform several
+        tensors at once, and coverage is asserted in both directions. Unscaled BF16
+        n-gram tables use a unit scale; FP8 tables load their checkpoint scale."""
+        core = model.model
+        d = self.dims(core)
+        verify_eplb544_rank_agreement(core.model_config.mapping, d.eplb544)
+        # The one load-time declaration, before the manifest is built: the table's
+        # height comes from the shards, and the manifest addresses it by row range.
+        rows_per_shard = _declare_ngram_table(core, d, weights)
+        try:
+            self._fill_declared(model, d, weights, rows_per_shard)
+        except BaseException:
+            _close_ngram_table(core)
+            raise
+
+    def _fill_declared(self, model, d: SimpleNamespace, weights, rows_per_shard: int) -> None:
+        core = model.model
+        manifest = self.manifest(d)
+        manifest["ple_table"] = ngram_table_sources(d, rows_per_shard)
+        if core.w["ple_table"].dtype == torch.bfloat16:
+            core.w["ple_tscale"].fill_(1)
+            manifest["ple_tscale"] = []
+        in_proj_width = sum(d.in_proj_split)
+        for i in _gdn_layers(d):
+            in_proj_param = core.w[f"l{i}_in_proj_w"]
+            if in_proj_param.shape[0] > in_proj_width and not in_proj_param.is_meta:
+                in_proj_param.data[in_proj_width:].zero_()
+        consumed: set = set()
+
+        def fill(param: nn.Parameter, ckpt_key, index, cut, transform) -> None:
+            self.fill(weights, d, consumed, param, ckpt_key, index, cut, transform)
+
+        assert set(manifest.keys()) == set(core.w.keys()), (
+            "manifest/parameter drift",
+            set(manifest.keys()) ^ set(core.w.keys()),
+        )
+        for param_key, sources in manifest.items():
+            if param_key == "ple_table" and core._ple_table_host is not None:
+                consumed |= _fill_ngram_table(core, d, weights, rows_per_shard)
+                continue
+            for ckpt_key, index, cut, transform in sources:
+                fill(core.w[param_key], ckpt_key, index, cut, transform)
+            if (
+                param_key.startswith("l")
+                and param_key.endswith("_router")
+                and param_key[1:-7].isdigit()
+            ):
+                _perms_r = None if _eplb544_for(d) is not None else _eplb_perm()
+                if _perms_r is not None:
+                    _li = int(param_key[1:-7])
+                    if _li < len(_perms_r):
+                        _idx = torch.tensor(
+                            _perms_r[_li], dtype=torch.long, device=core.w[param_key].device
+                        )
+                        core.w[param_key].data.copy_(core.w[param_key].data.index_select(0, _idx))
+            if param_key.endswith(_RELEASE_AFTER):
+                torch.cuda.empty_cache()
+
+        # The shell owns lm_head (untied, bf16 on this checkpoint); read the rows it built
+        # (`lm_head_share`) and nothing else.
+        cut, pad = lm_head_share(model.lm_head.weight.shape[0], d.vocab, d.tp_rank)
+        assert tuple(model.lm_head.weight.shape[1:]) == (d.hidden,), (
+            f"the shell built lm_head {tuple(model.lm_head.weight.shape)}; this checkpoint's "
+            f"is a dense [{d.vocab}, {d.hidden}] weight"
+        )
+        fill(model.lm_head.weight, "lm_head.weight", None, cut, pad)
+        # Parameter-side coverage, the other direction: name every registered parameter
+        # outside the target's own ParameterDict instead of assuming lm_head is the only
+        # one.
+        shell = {n for n, _ in model.named_parameters() if not n.startswith("model.w.")}
+        assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
+
+        torch.cuda.synchronize()
+        leftover = set(weights.keys()) - consumed
+        expected = self.expected_unconsumed(d, weights.keys())
+        assert leftover == expected, (
+            "checkpoint coverage: leftover keys are not exactly this rank's off-window "
+            f"experts{'' if d.mtp_enabled else ', the MTP module'} and the vision tower; unexpected "
+            f"{sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
+        )
+
+
+MODEL_WEIGHTS = Qwen4ExpDefaultWeights()
+
+
+class Qwen4ExpVisionWeights(Qwen4ExpDefaultWeights):
+    """The vision tower's weights: all bf16, replicated, one-to-one, no transform.
+
+    The same `declare`, `manifest`, `read` and `fill` passes over a table of its own, which
+    the tower module (`vision.VisionTower`) declares and loads, so the language model's table
+    holds no vision weight and `disable_mm_encoder` allocates none. Its dimension bundle is
+    `vision_dims`.
+    """
+
+    WEIGHTS: tuple[W, ...] = (
         W(
             "vis_patch_w",
             shape=lambda d: (d.v_hidden, d.v_channels, d.v_tpatch, d.v_patch, d.v_patch),
@@ -1531,321 +1902,29 @@ class Qwen4ExpDefaultWeights:
             src=_visual("merger.linear_fc2.bias"),
             layers=None,
         ),
-        # --- the MTP draft module, at layer index num_hidden_layers, only when live ---
-        #
-        # Structurally one more decoder layer of this architecture with a two-branch
-        # front end; every shape equals a trunk full-attention layer's (cut the same way)
-        # except the front end and, for FP8 exports, the experts' 128x128 block scales.
-        # Native NVFP4 experts use the trunk's layout. The module's prefix is not the trunk's.
-        W(
-            "mtp_pre_e_norm",
-            shape=lambda d: (d.hidden,),
-            src=f"{_MTP}.pre_fc_norm_embedding.weight",
-            layers=_mtp_only,
-        ),
-        # `[hc_count * hidden]`: the module's input is the trunk's four-stream residual.
-        W(
-            "mtp_pre_h_norm",
-            shape=lambda d: (d.stream,),
-            src=f"{_MTP}.pre_fc_norm_hidden.weight",
-            layers=_mtp_only,
-        ),
-        W(
-            "mtp_fc_e",
-            shape=lambda d: (d.hidden, d.hidden),
-            src=f"{_MTP}.fc_embedding.weight",
-            layers=_mtp_only,
-        ),
-        W(
-            "mtp_fc_h",
-            shape=lambda d: (d.hidden, d.hidden),
-            src=f"{_MTP}.fc_hidden.weight",
-            layers=_mtp_only,
-        ),
-        *(
-            w
-            for tag, module in _HC_MODULES
-            for w in _hyper_connection(
-                f"mtp_{tag}",
-                lambda name, m=module: f"{_MTP_LAYER}.{m}.{name}.weight",
-                _mtp_only,
-            )
-        ),
-        *_attn_in_separate("mtp_", f"{_MTP_LAYER}.self_attn", _mtp_only),
-        *_attn_out_and_norms("mtp_", f"{_MTP_LAYER}.self_attn", _mtp_only),
-        *_index_branch("mtp_", f"{_MTP_LAYER}.self_attn.indexer", _mtp_only),
-        W(
-            "mtp_router",
-            shape=lambda d: (d.num_experts, d.hidden),
-            src=f"{_MTP_LAYER}.mlp.gate.weight",
-            layers=_mtp_only,
-        ),
-        # This rank's expert window: row-major FP8 with fp32 128x128 scales, or native
-        # packed NVFP4 with e4m3 block scales and the trtllm-gen relayout.
-        W(
-            "mtp_fc1_w",
-            shape=lambda d: (
-                d.mtp_local_experts,
-                2 * d.moe_inter,
-                d.hidden // (2 if d.mtp_nvfp4 else 1),
-            ),
-            dtype=lambda dims: u8 if dims.mtp_nvfp4 else f8,
-            src=_experts(_mtp_mlp, "up_proj.weight", "gate_proj.weight", window=_mtp_window),
-            transform=_mtp_fc1_w,
-            layers=_mtp_only,
-        ),
-        W(
-            "mtp_fc1_s",
-            shape=lambda d: (
-                d.mtp_local_experts,
-                (2 * d.moe_inter) // (1 if d.mtp_nvfp4 else FP8_BLOCK),
-                d.hidden // (SF_VEC if d.mtp_nvfp4 else FP8_BLOCK),
-            ),
-            dtype=lambda dims: u8 if dims.mtp_nvfp4 else f32,
-            src=_mtp_scale_sources("up_proj", "gate_proj"),
-            transform=_mtp_fc1_s,
-            layers=_mtp_only,
-        ),
-        # FP8 FC2 is already row-major; native NVFP4 FC2 uses the trtllm-gen shuffle.
-        W(
-            "mtp_fc2_w",
-            shape=lambda d: (
-                d.mtp_local_experts,
-                d.hidden,
-                d.moe_inter // (2 if d.mtp_nvfp4 else 1),
-            ),
-            dtype=lambda dims: u8 if dims.mtp_nvfp4 else f8,
-            src=_experts(_mtp_mlp, "down_proj.weight", window=_mtp_window),
-            transform=_mtp_fc2_w,
-            layers=_mtp_only,
-        ),
-        W(
-            "mtp_fc2_s",
-            shape=lambda d: (
-                d.mtp_local_experts,
-                d.hidden // (1 if d.mtp_nvfp4 else FP8_BLOCK),
-                d.moe_inter // (SF_VEC if d.mtp_nvfp4 else FP8_BLOCK),
-            ),
-            dtype=lambda dims: u8 if dims.mtp_nvfp4 else f32,
-            src=_mtp_scale_sources("down_proj"),
-            transform=_mtp_fc2_s,
-            layers=_mtp_only,
-        ),
-        *(
-            W(
-                f"mtp_{name}",
-                shape=lambda dims: (dims.num_experts,),
-                dtype=f32,
-                src=_experts(_mtp_mlp, suffix, window=_mtp_routing_space),
-                layers=_mtp_nvfp4_only,
-            )
-            for name, suffix in _EXPERT_SCALARS
-        ),
-        *_shared_expert("mtp_", _mtp_mlp, _mtp_only),
-        # The module's own stack-final mixer, which is its `shared_head`.
-        *_mixer("mtp_fhc", f"{_MTP}.hyper_connection_mixer", _mtp_only),
     )
 
-    def dims(self, core) -> SimpleNamespace:
-        """This rank's dimension bundle, from the core's normalized text config, the
-        composite's vision config (the core holds it as `vision_config` before it
-        declares anything), the engine's `Mapping` and the core's engine choices."""
-        quant_config = (
-            moe_experts_quant_config(core.model_config, f"{_MTP_LAYER}.mlp.experts")
-            or core.model_config.quant_config
-        )
-        return rank_dims(
-            core.model_config.pretrained_config,
-            core.vision_config,
-            core.model_config.mapping,
-            mtp_enabled=getattr(core.model_config, "spec_config", None) is not None,
-            trunk_moe_backend=core.trunk_moe_backend,
-            cutedsl_rubin_layout=core.cutedsl_rubin_layout,
-            moe_prefill_copy=core.moe_prefill_copy,
-            dtype=core.model_config.torch_dtype,
-            mtp_nvfp4=quant_config.quant_algo == QuantAlgo.NVFP4,
-        )
-
-    def expected_unconsumed(self, d: SimpleNamespace, keys) -> set:
-        """The checkpoint keys this rank predicts it leaves unread: the tensors of every
-        routed expert outside its window (its per-tensor scalars are read on every rank;
-        under the intermediate split the window is every expert, each read at this rank's
-        slice), and, with MTP live, the draft experts outside its draft window; with MTP off, the
-        whole `mtp.` subtree. The windows are enumerated from `d`, not read off the
-        checkpoint, so a key that belongs to a real weight can never land here."""
-        out = set()
-        start, count = _trunk_window(d)
-        _e544_u = _eplb544_for(d)
-        perms = _e544_u["slot_to_logical"] if _e544_u is not None else _eplb_perm()
-        for i in range(d.num_layers):
-            owned = (
-                set(perms[i][start : start + count])
-                if (perms is not None and i < len(perms))
-                else None
-            )
-            for e in range(d.num_experts):
-                in_win = (e in owned) if owned is not None else (start <= e < start + count)
-                if not in_win:
-                    out.update(f"{_trunk_mlp(i)}.experts.{e}.{t}" for t in _NVFP4_EXPERT_TENSORS)
-        if not d.mtp_enabled:
-            return out | {k for k in keys if k.startswith(f"{_MTP}.")}
-        start, count = _mtp_window(d)
-        for e in range(d.num_experts):
-            if not start <= e < start + count:
-                tensors = _NVFP4_EXPERT_TENSORS if d.mtp_nvfp4 else _MTP_EXPERT_TENSORS
-                out.update(f"{_mtp_mlp(None)}.experts.{e}.{t}" for t in tensors)
-        return out
-
-    def declare(self, d: SimpleNamespace) -> nn.ParameterDict:
-        """Allocate every weight the table declares, at this rank's share.
-
-        Meta-init intercepts `torch.empty` here -- real CUDA storage arrives
-        when the engine materializes the registry.
-        """
-        w = nn.ParameterDict()
-        for entry in self.WEIGHTS:
-            dtype = entry.dtype(d) if callable(entry.dtype) else entry.dtype or d.dtype
-            for key, _, _ in self._targets(entry, d):
-                w[key] = nn.Parameter(
-                    torch.empty(*entry.shape(d), dtype=dtype), requires_grad=False
-                )
-        return w
-
-    def _targets(self, entry: W, d: SimpleNamespace) -> list[tuple[str, int | None, str]]:
-        """`[(param key, layer index | None, checkpoint layer prefix), ...]`.
-
-        One place decides which parameters an entry declares, so `declare` and
-        `manifest` cannot disagree about whether a weight exists.
-        """
-        layers = entry.layer_indices(d)
-        if layers is None:
-            return [(entry.name, None, "")]
-        return [(f"l{i}_{entry.name}", i, f"{_LM}.layers.{i}") for i in layers]
-
-    def manifest(self, d: SimpleNamespace) -> dict[str, list[tuple]]:
-        """param key -> [(checkpoint key, index into the param | None, cut | None,
-        transform | None)]."""
-        rows: dict[str, list[tuple]] = {}
-        for entry in self.WEIGHTS:
-            for key, i, prefix in self._targets(entry, d):
-                rows[key] = [
-                    (ckpt, index, cut, entry.transform)
-                    for ckpt, index, cut in entry.sources(d, i, prefix)
-                ]
-        return rows
-
-    def read(self, weights, ckpt_key, cut, transform, d, device=None) -> torch.Tensor:
-        """One manifest source -> the tensor its destination receives.
-
-        Each key of the source is read through its cut -- only this rank's rows or
-        columns leave the checkpoint -- moved to `device`, and handed to `transform`.
-        The one path `load` takes, so the shard test drives it directly.
-        """
-        multi = isinstance(ckpt_key, tuple)
-        keys = ckpt_key if multi else (ckpt_key,)
-        cuts = (cut if cut is not None else (None,) * len(keys)) if multi else (cut,)
-        assert len(cuts) == len(keys), (ckpt_key, cut)
-        for key in keys:
-            assert key in weights, f"checkpoint key missing: {key}"
-        src_all = tuple(_read(weights[key], c) for key, c in zip(keys, cuts))
-        if device is not None:
-            src_all = tuple(t.to(device, non_blocking=True) for t in src_all)
-        if transform is not None:
-            return transform(src_all if multi else src_all[0], d)
-        assert len(src_all) == 1, "a multi-key row needs a transform"
-        return src_all[0]
-
-    def load(self, model, weights) -> None:
-        """Fill every declared parameter. The n-gram table is declared here first, each
-        source is read through its cut, multi-key rows feed their transform several
-        tensors at once, and coverage is asserted in both directions. Unscaled BF16
-        n-gram tables use a unit scale; FP8 tables load their checkpoint scale."""
-        core = model.model
-        d = self.dims(core)
-        # The one load-time declaration, before the manifest is built: the table's
-        # height comes from the shards, and the manifest addresses it by row range.
-        rows_per_shard = _declare_ngram_table(core, d, weights)
-        try:
-            self._fill_declared(model, d, weights, rows_per_shard)
-        except BaseException:
-            _close_ngram_table(core)
-            raise
-
-    def _fill_declared(self, model, d: SimpleNamespace, weights, rows_per_shard: int) -> None:
-        core = model.model
+    def load(self, tower, weights) -> None:
+        """Fill every parameter of `tower.w` and assert coverage both ways: every
+        parameter written, and every `model.visual.` checkpoint key read."""
+        d = tower.dims
         manifest = self.manifest(d)
-        manifest["ple_table"] = ngram_table_sources(d, rows_per_shard)
-        if core.w["ple_table"].dtype == torch.bfloat16:
-            core.w["ple_tscale"].fill_(1)
-            manifest["ple_tscale"] = []
-        in_proj_width = sum(d.in_proj_split)
-        for i in _gdn_layers(d):
-            in_proj_param = core.w[f"l{i}_in_proj_w"]
-            if in_proj_param.shape[0] > in_proj_width and not in_proj_param.is_meta:
-                in_proj_param.data[in_proj_width:].zero_()
-        consumed: set = set()
-
-        def fill(param: nn.Parameter, ckpt_key, index, cut, transform) -> None:
-            dst = param.data if index is None else param.data[index]
-            # Materialize where the destination lives: the expert relayouts are row
-            # gathers and the scale swizzle is a kernel, both on the device.
-            src = self.read(weights, ckpt_key, cut, transform, d, dst.device)
-            assert dst.shape == src.shape, (ckpt_key, tuple(dst.shape), tuple(src.shape))
-            assert src.dtype == dst.dtype, (ckpt_key, src.dtype, dst.dtype)
-            dst.copy_(src, non_blocking=True)
-            consumed.update(ckpt_key if isinstance(ckpt_key, tuple) else (ckpt_key,))
-
-        assert set(manifest.keys()) == set(core.w.keys()), (
+        assert set(manifest.keys()) == set(tower.w.keys()), (
             "manifest/parameter drift",
-            set(manifest.keys()) ^ set(core.w.keys()),
+            set(manifest.keys()) ^ set(tower.w.keys()),
         )
+        consumed: set = set()
         for param_key, sources in manifest.items():
-            if param_key == "ple_table" and core._ple_table_host is not None:
-                consumed |= _fill_ngram_table(core, d, weights, rows_per_shard)
-                continue
-            for ckpt_key, index, cut, transform in sources:
-                fill(core.w[param_key], ckpt_key, index, cut, transform)
-            if (
-                param_key.startswith("l")
-                and param_key.endswith("_router")
-                and param_key[1:-7].isdigit()
-            ):
-                _perms_r = None if _eplb544_for(d) is not None else _eplb_perm()
-                if _perms_r is not None:
-                    _li = int(param_key[1:-7])
-                    if _li < len(_perms_r):
-                        _idx = torch.tensor(
-                            _perms_r[_li], dtype=torch.long, device=core.w[param_key].device
-                        )
-                        core.w[param_key].data.copy_(core.w[param_key].data.index_select(0, _idx))
-            if param_key.endswith(_RELEASE_AFTER):
-                torch.cuda.empty_cache()
-
-        # The shell owns lm_head (untied, bf16 on this checkpoint); read the rows it built
-        # (`lm_head_share`) and nothing else.
-        cut, pad = lm_head_share(model.lm_head.weight.shape[0], d.vocab, d.tp_rank)
-        assert tuple(model.lm_head.weight.shape[1:]) == (d.hidden,), (
-            f"the shell built lm_head {tuple(model.lm_head.weight.shape)}; this checkpoint's "
-            f"is a dense [{d.vocab}, {d.hidden}] weight"
-        )
-        fill(model.lm_head.weight, "lm_head.weight", None, cut, pad)
-        # Parameter-side coverage, the other direction: name every registered parameter
-        # outside the target's own ParameterDict instead of assuming lm_head is the only
-        # one.
-        shell = {n for n, _ in model.named_parameters() if not n.startswith("model.w.")}
-        assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
-
-        torch.cuda.synchronize()
-        leftover = set(weights.keys()) - consumed
-        expected = self.expected_unconsumed(d, weights.keys())
-        assert leftover == expected, (
-            "checkpoint coverage: leftover keys are not exactly this rank's off-window "
-            f"experts{'' if d.mtp_enabled else ' and the MTP module'}; unexpected "
-            f"{sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
+            for source in sources:
+                self.fill(weights, d, consumed, tower.w[param_key], *source)
+        visual = {k for k in weights.keys() if k.startswith(f"{_VISUAL}.")}
+        assert consumed == visual, (
+            "vision checkpoint coverage: unexpected "
+            f"{sorted(visual - consumed)[:8]}, missed {sorted(consumed - visual)[:8]}"
         )
 
 
-MODEL_WEIGHTS = Qwen4ExpDefaultWeights()
+VISION_WEIGHTS = Qwen4ExpVisionWeights()
 
 
 def _heads(total: int, ranks: int, rank: int) -> tuple[int, int]:
@@ -1859,7 +1938,6 @@ def _heads(total: int, ranks: int, rank: int) -> tuple[int, int]:
 
 def rank_dims(
     cfg,
-    vcfg,
     mapping,
     *,
     mtp_enabled: bool,
@@ -1868,12 +1946,12 @@ def rank_dims(
     dtype: torch.dtype,
     mtp_nvfp4: bool = False,
     cutedsl_rubin_layout: bool = False,
+    eplb544: Any = _UNSET,
 ) -> SimpleNamespace:
     """Every width the table declares at rank `mapping.rank`, and the shares behind them.
 
     Args:
         cfg: the engine-normalized text config (`Qwen4ExpTextConfig`).
-        vcfg: the composite's vision config.
         mapping: this rank's `Mapping`.
         mtp_enabled: whether the engine has a `speculative_config` (the MTP module is live).
         trunk_moe_backend: the routed backend the trunk runs, which picks the expert layout.
@@ -1911,15 +1989,17 @@ def rank_dims(
         mapping.moe_ep_size,
         mapping.tp_size,
     )
-    _e544_d = _eplb544()
+    _e544_raw = _eplb544() if eplb544 is _UNSET else eplb544
     if (
-        _e544_d is not None
-        and mapping.moe_ep_size == int(_e544_d["num_ranks"])
-        and num_experts == int(_e544_d["logical_experts"])
+        _e544_raw is not None
+        and mapping.moe_ep_size == int(_e544_raw["num_ranks"])
+        and num_experts == int(_e544_raw["logical_experts"])
     ):
+        _e544_d = _e544_raw
         local_experts = int(_e544_d["slots_per_rank"])
         physical_experts = int(_e544_d["physical_experts"])
     else:
+        _e544_d = None
         local_experts = num_experts // mapping.moe_ep_size
         physical_experts = num_experts
     mtp_local_experts = num_experts // mapping.tp_size
@@ -1933,7 +2013,6 @@ def rank_dims(
     expert_inter = -(-expert_inter_share // EXPERT_INTER_ALIGN) * EXPERT_INTER_ALIGN
 
     ngram_heads = cfg.heads_per_ngram * (cfg.ngram_size - 1)
-    v_hidden = vcfg.hidden_size
     return SimpleNamespace(
         num_layers=cfg.num_hidden_layers,
         is_attn=[t == "full_attention" for t in cfg.layer_types],
@@ -1977,6 +2056,7 @@ def rank_dims(
         ),
         num_experts=num_experts,
         physical_experts=physical_experts,
+        eplb544=_e544_d,
         expert_split="ep" if mapping.moe_tp_size == 1 else "tp",
         local_experts=local_experts,
         expert_offset=local_experts * mapping.moe_ep_rank,
@@ -2001,7 +2081,23 @@ def rank_dims(
         ple_head_dim=cfg.ple_embed_dim // ngram_heads,
         ple_shards=cfg.split_ngram_parts,
         ple_table_dtype=PLE_TABLE_DTYPE,
-        # --- the vision tower ---
+        # --- engine choices ---
+        mtp_enabled=mtp_enabled,
+        trunk_moe_backend=trunk_moe_backend,
+        cutedsl_rubin_layout=cutedsl_rubin_layout,
+        moe_prefill_copy=moe_prefill_copy,
+        dtype=dtype,
+    )
+
+
+def vision_dims(vcfg, dtype: torch.dtype) -> SimpleNamespace:
+    """The vision table's dimension bundle, from the composite's vision config. The tower
+    is replicated, so every rank declares it whole. `hidden` is the merger's output width,
+    the hidden size of the language model."""
+    v_hidden = vcfg.hidden_size
+    return SimpleNamespace(
+        hidden=vcfg.out_hidden_size,
+        dtype=dtype,
         v_depth=vcfg.depth,
         v_hidden=v_hidden,
         v_inter=vcfg.intermediate_size,
@@ -2010,12 +2106,6 @@ def rank_dims(
         v_patch=vcfg.patch_size,
         v_pos_rows=vcfg.num_position_embeddings,
         v_merge_dim=v_hidden * vcfg.spatial_merge_size * vcfg.spatial_merge_size,
-        # --- engine choices ---
-        mtp_enabled=mtp_enabled,
-        trunk_moe_backend=trunk_moe_backend,
-        cutedsl_rubin_layout=cutedsl_rubin_layout,
-        moe_prefill_copy=moe_prefill_copy,
-        dtype=dtype,
     )
 
 

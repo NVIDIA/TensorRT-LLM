@@ -298,6 +298,7 @@ def test_phase_consensus_admits_busy_categories_including_idle_ranks() -> None:
         for executor, (context_ids, generation_ids) in zip(executors, local_ids):
             executor._select_remote_tail_phase(states, context_ids, generation_ids)
             assert executor._remote_tail_phase is RemoteTailPhase.MIXED
+            assert isinstance(executor.scheduler, Mock)
             executor.scheduler.set_remote_tail_phase.assert_called_with(
                 RemoteTailPhase.MIXED, context_ids, generation_ids
             )

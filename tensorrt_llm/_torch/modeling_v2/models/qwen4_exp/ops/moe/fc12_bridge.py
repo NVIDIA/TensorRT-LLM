@@ -44,7 +44,56 @@ _FC12_PDL_ENV = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_PDL", "").strip(
 
 
 def fc12_max_m() -> int:
-    return _FC12_MAX_M
+    raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_MAX_M", "").strip()
+    return int(raw) if raw else _FC12_MAX_M
+
+
+def select_fc12_mma_n(m: int) -> int:
+    """MMA N tile for gathered row count `m` (shared by preload sizing and execution)."""
+    raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_N", "").strip()
+    if raw:
+        return int(raw)
+    if _FC12_N_ENV:
+        return int(_FC12_N_ENV)
+    return 128 if int(m) <= 1280 else 256
+
+
+def resolve_fc12_in_place(max_g_served: int | None) -> bool:
+    """Whether FC12 should repack trunk FC1 weights in-place for this deployment."""
+    gate_max = fc12_max_m()
+    dual_copy = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY", "0") == "1"
+    in_place_env = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_INPLACE", "1") != "0"
+    return bool(
+        in_place_env and not dual_copy and max_g_served is not None and max_g_served < gate_max
+    )
+
+
+def fc12_padded_rows(m: int, local_experts: int, topk: int, tile: int = 128) -> int:
+    """Padded permuted-row capacity (`max_num_tiles * tile`) for gathered row count `m`."""
+    from .moe_route_front__decode import max_num_tiles
+
+    return max_num_tiles(int(m), int(topk), int(local_experts), int(tile)) * int(tile)
+
+
+def fc12_runner_workspace_caps(
+    rows_list,
+    local_experts: int,
+    topk: int,
+    tile: int = 128,
+    state_tiles: dict[int, int] | None = None,
+) -> dict[int, int]:
+    """Map each execution `mma_n` needed by `rows_list` to its required workspace row capacity."""
+    caps: dict[int, int] = {}
+    for g in rows_list:
+        g_int = int(g)
+        if g_int <= 0:
+            continue
+        mma_n = select_fc12_mma_n(g_int)
+        need = fc12_padded_rows(g_int, local_experts, topk, tile)
+        if state_tiles is not None and g_int in state_tiles:
+            need = max(need, int(state_tiles[g_int]) * int(tile))
+        caps[mma_n] = max(caps.get(mma_n, 16384), need)
+    return caps
 
 
 def _up64_gate64_to_gate16_up16_perm(n2: int, device) -> torch.Tensor:
@@ -148,10 +197,16 @@ def get_trunk_layers(core):
     return layers
 
 
-def preload_core_fc12(core, max_g_served: int | None = None, max_m_hint: int = 16384) -> bool:
-    """Eagerly repack all trunk MoE layers + pre-size runner workspace BEFORE CUDA graph capture.
-    Returns True if FC12 is ready for this core; raises on any real error (never silently swallows).
-    """
+def preload_core_fc12(
+    core,
+    max_g_served: int | None = None,
+    max_m_hint: int = 16384,
+    *,
+    in_place: bool | None = None,
+    runner_max_m: dict[int, int] | None = None,
+) -> bool:
+    """Eagerly repack all trunk MoE layers + pre-size every needed runner workspace BEFORE CUDA
+    graph capture. Returns True if FC12 is ready for this core; raises on any real error."""
     if os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12", "0") != "1":
         return False
     assert not torch.cuda.is_current_stream_capturing(), (
@@ -161,26 +216,29 @@ def preload_core_fc12(core, max_g_served: int | None = None, max_m_hint: int = 1
     assert layers is not None and len(layers) > 0, (
         "preload_core_fc12: cannot find trunk layers on core"
     )
-    gate_max = fc12_max_m()
-    # Use zero-VRAM in-place repack ONLY when we know no served decode bucket >= gate_max AND
-    # caller has not explicitly requested dual-copy mode (mixed small+large buckets or eager v34 oracle).
-    dual_copy = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY", "0") == "1"
-    in_place_env = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_INPLACE", "1") != "0"
-    in_place = (
-        in_place_env and not dual_copy and max_g_served is not None and max_g_served < gate_max
-    )
-    # Pre-allocate runner workspace BEFORE mutating any layer weight in-place so an allocation
-    # failure or invalid MMA N setting never leaves half-repacked weights behind.
+    use_in_place = resolve_fc12_in_place(max_g_served) if in_place is None else bool(in_place)
+    # Pre-allocate and compile every required runner workspace BEFORE mutating any layer weight
+    # in-place so an allocation/compilation failure never leaves half-repacked weights behind.
     L0 = layers[0]
     dev = L0.fc1_w.device
     inter = L0.fc1_w.shape[1] // 2
-    mma_n = int(_FC12_N_ENV) if _FC12_N_ENV else 128
-    runner = _get_runner(core, dev, mma_n=mma_n, tile=128)
-    runner.ensure_workspace(max(max_m_hint, 16384), inter, core.hidden, dev, num_layers=len(layers))
+    if runner_max_m:
+        caps = {int(n): max(int(cap), 16384) for n, cap in runner_max_m.items()}
+    else:
+        mma_n = select_fc12_mma_n(max_g_served or 0)
+        caps = {mma_n: max(int(max_m_hint), 16384)}
+    for mma_n, cap in sorted(caps.items()):
+        runner = _get_runner(core, dev, mma_n=mma_n, tile=128)
+        runner.ensure_workspace(cap, inter, core.hidden, dev, num_layers=len(layers))
+        if hasattr(runner, "ensure_compiled"):
+            runner.ensure_compiled(core, L0, inter, dev)
+    core._fc12_in_place = use_in_place
+    core._fc12_weights_mutated = False
     for L in layers:
         if getattr(L, "fc1_w", None) is not None and getattr(L, "fc1_s", None) is not None:
-            _repack_layer_fc1(core, L, core.hidden, in_place=in_place)
-    core._fc12_in_place = in_place
+            if use_in_place:
+                core._fc12_weights_mutated = True
+            _repack_layer_fc1(core, L, core.hidden, in_place=use_in_place)
     core._fc12_preloaded = True
     return True
 
@@ -238,6 +296,80 @@ class _Sm103ContigFc12Runner:
         )
         self._out_y = torch.empty((cap, hidden), dtype=torch.bfloat16, device=dev)
         self._dummy_wts = torch.ones((1, self.topk), dtype=torch.float32, device=dev)
+
+    def ensure_compiled(self, core, L, inter: int, dev) -> None:
+        """Eagerly JIT-compile the runner before CUDA graph capture using allocated workspace
+        pointers (does not launch the kernel)."""
+        if self._compiled is not None:
+            return
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "fc12_bridge: cute.compile must run eagerly before CUDA graph capture"
+        )
+        assert self._fc1_c is not None and self._out_y is not None and self._ctrs_slab is not None
+        num_tiles = max(1, self._ws_cap // self.tile_size)
+        ctrs = self._ctrs_slab[0]
+        st = cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+        args = (
+            make_ptr(
+                cutlass.Float4E2M1FN,
+                self._fc1_c.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=32,
+            ),
+            make_ptr(
+                cutlass.Float4E2M1FN, L.fc1_w.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
+            ),
+            make_ptr(
+                cutlass.Float4E2M1FN,
+                self._fc1_c.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=32,
+            ),
+            make_ptr(
+                cutlass.Float8E4M3FN,
+                self._fc1_sfc.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float8E4M3FN, L.fc1_s.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                cutlass.Float8E4M3FN,
+                self._fc1_sfc.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(cutlass.Float32, L.global_sf.data_ptr(), cute.AddressSpace.gmem),
+            make_ptr(cutlass.Int32, ctrs.data_ptr(), cute.AddressSpace.gmem),
+            make_ptr(cutlass.Int32, ctrs.data_ptr(), cute.AddressSpace.gmem),
+            make_ptr(cutlass.Int32, ctrs.data_ptr(), cute.AddressSpace.gmem),
+            make_ptr(cutlass.Int32, ctrs.data_ptr(), cute.AddressSpace.gmem),
+            make_ptr(cutlass.Float32, L.alpha1.data_ptr(), cute.AddressSpace.gmem),
+            make_ptr(cutlass.Float32, L.alpha2.data_ptr(), cute.AddressSpace.gmem),
+            make_ptr(cutlass.Int32, ctrs.data_ptr(), cute.AddressSpace.gmem),
+            make_ptr(cutlass.Int32, ctrs.data_ptr() + num_tiles * 4, cute.AddressSpace.gmem),
+            make_ptr(cutlass.Int32, ctrs.data_ptr() + (num_tiles + 1) * 4, cute.AddressSpace.gmem),
+            make_ptr(
+                cutlass.Float4E2M1FN, L.fc2_w.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
+            ),
+            make_ptr(
+                cutlass.BFloat16, self._out_y.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                cutlass.Float8E4M3FN, L.fc2_s.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(cutlass.Float32, self._dummy_wts.data_ptr(), cute.AddressSpace.gmem),
+            cutlass.Int64(self.tile_size),
+            cutlass.Int64(core.hidden),
+            cutlass.Int64(2 * inter),
+            cutlass.Int64(L.fc1_w.shape[0]),
+            cutlass.Int64(self._ws_cap),
+            cutlass.Int64(num_tiles),
+            cutlass.Int64(self._ws_cap),
+            st,
+        )
+        self._compiled = cute.compile(self._build(), *args)
 
     def _build(self):
         gemm = self.gemm
@@ -485,6 +617,6 @@ def run_dep_fused_fc12(
     core, L, xq, xsf, t2e, t2lim, p2e_use, live, tile: int = 128, layer_idx: int | None = None
 ):
     m = int(xq.shape[0])
-    mma_n = int(_FC12_N_ENV) if _FC12_N_ENV else (128 if m <= 1280 else 256)
+    mma_n = select_fc12_mma_n(m)
     runner = _get_runner(core, xq.device, mma_n=mma_n, tile=tile)
     return runner.forward(core, L, xq, xsf, t2e, t2lim, p2e_use, live, layer_idx=layer_idx)

@@ -793,3 +793,34 @@ def test_draft_shared_expert_overlap_preserves_serial_output(draft_experts, rows
             expected = serial().clone()
             graph.replay()
             torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+@_cuda
+@needs_cute_dsl_moe
+def test_cutedsl_fc2_selects_k2_kernel_on_sm103_and_matches_reference() -> None:
+    """On SM103 `_cutedsl_routed` calls `M.cute_dsl_nvfp4_grouped_gemm`, which selects the
+    `cd_fc2_k2` kernel behind the OpWrapper and stays within `REFERENCE_TOLERANCE` of the
+    independent float64 reference."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("K2 FC2 kernel specialization is SM103-only")
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import cd_fc2_k2
+
+    case = "weighted"
+    layer = _layer("CUTEDSL", True)
+    x, ids, weights = _problem(case)
+
+    tuner = AutoTuner.get()
+    with tuner.capture() as cap:
+        out = _cutedsl_routed(layer, x, ids, weights)
+    k2_runners = [
+        runner
+        for cfg in cap
+        for runner, _tactic in cfg
+        if getattr(runner, "kernel_class", None)
+        is cd_fc2_k2.Sm100BlockScaledContiguousGroupedGemmKernel
+    ]
+    assert k2_runners, "SM103 CuteDSL FC2 op did not select cd_fc2_k2 kernel"
+
+    err = _token_error(out.double(), _reference("CUTEDSL", case, True))
+    assert err.max() <= REFERENCE_TOLERANCE, (err.mean().item(), err.max().item())

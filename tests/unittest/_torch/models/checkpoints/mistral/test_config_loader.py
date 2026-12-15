@@ -129,6 +129,7 @@ def test_mistral_dspark_uses_native_checkpoint_once(tmp_path, explicit_path, tra
         resolved = TorchLlmArgs(
             model=str(tmp_path), skip_tokenizer_init=True, speculative_config=public_fields
         ).speculative_config
+    assert isinstance(resolved, DSparkDecodingConfig)
     assert resolved.target_layer_ids == [1, 18, 36, 54, 71]
     assert resolved.block_size == 3
     assert resolved.mask_token_id == 204800
@@ -237,6 +238,7 @@ def test_hf_dspark_preserves_weight_and_runtime_ownership(tmp_path, embedded):
         ),
     )
     spec = args.speculative_config
+    assert isinstance(spec, DSparkDecodingConfig)
     assert spec._draft_model_config is None
     assert spec.needs_separate_draft_weights
     assert spec.draft_is_embedded_in_target == embedded

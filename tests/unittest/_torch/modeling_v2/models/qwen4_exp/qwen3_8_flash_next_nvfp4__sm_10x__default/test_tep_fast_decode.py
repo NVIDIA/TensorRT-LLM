@@ -979,3 +979,107 @@ def test_gqa_rows32_honors_explicit_splitk_max_rows(
         monkeypatch.setenv(M.TEP_GQA_ROWS32_ENV, rows32_env)
     core = SimpleNamespace(tep_gqa_e4m3=True, tep_splitk_cap=splitk_cap)
     assert M._tep_gqa_rows32(core) is expected
+
+
+@pytest.mark.cpu_only
+def test_tpsum_lamport_single_rank_oom_exits_all_ranks_before_collectives(monkeypatch):
+    """If one rank OOMs allocating `gathered` during `_tep_tpsum_build`, the collective readiness
+    vote happens BEFORE any rank invokes `op(x)` or `dist.all_gather`, so all ranks take the same
+    fallback exit without deadlocking."""
+    import contextlib
+    import threading
+
+    import torch.distributed as dist
+
+    from tensorrt_llm._torch.distributed import initialization as dist_init
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    world = 4
+    barrier = threading.Barrier(world)
+    shared_slots: list = [None] * world
+    vote_calls = []
+    op_calls = []
+    allgather_calls = []
+
+    class _FakeDistComm:
+        def __init__(self, rank: int):
+            self._rank = rank
+
+        def tp_allgather(self, val):
+            vote_calls.append((self._rank, val))
+            shared_slots[self._rank] = val
+            barrier.wait()
+            snap = list(shared_slots)
+            barrier.wait()
+            return snap
+
+    tl = threading.local()
+
+    class _FakeOp:
+        workspace_bytes = 1024
+
+        def __call__(self, x):
+            op_calls.append(tl.rank)
+            return x
+
+    orig_empty_like = torch.empty_like
+    orig_randn = torch.randn
+    orig_generator = torch.Generator
+
+    def _oom_on_rank2(tensor, *a, **kw):
+        if getattr(tl, "rank", None) == 2:
+            raise RuntimeError("CUDA out of memory")
+        return orig_empty_like(tensor, *a, **kw)
+
+    monkeypatch.setenv(M.TEP_TPSUM_LAMPORT_ENV, "1")
+    monkeypatch.setattr(M, "_TEP_TPSUM_CHECK_ROWS", (4,))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d=None: (10, 3))
+    monkeypatch.setattr(
+        Distributed, "get", staticmethod(lambda mapping: _FakeDistComm(mapping.tp_rank))
+    )
+    monkeypatch.setattr(dist_init, "ensure_cutedsl_torch_distributed", lambda w: None)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: world)
+    monkeypatch.setattr(dist, "get_rank", lambda: tl.rank)
+    monkeypatch.setattr(dist, "all_gather", lambda out, x: allgather_calls.append(tl.rank))
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: contextlib.nullcontext())
+    monkeypatch.setattr(torch, "Generator", lambda device=None: orig_generator(device="cpu"))
+    monkeypatch.setattr(
+        torch, "randn", lambda *a, device=None, **kw: orig_randn(*a, device="cpu", **kw)
+    )
+    monkeypatch.setattr(M, "tep_tp_sum_build", lambda *a, **kw: _FakeOp())
+    monkeypatch.setattr(M, "get_env_enable_pdl", lambda: False)
+    monkeypatch.setattr(torch, "empty_like", _oom_on_rank2)
+
+    results = [object()] * world
+    errors = []
+
+    def _worker(r: int):
+        tl.rank = r
+        try:
+            core = SimpleNamespace(
+                tep_fast=True,
+                one_rank=False,
+                attn_tp_size=world,
+                hidden=M._TEP_FINAR.HIDDEN,
+                mapping=SimpleNamespace(
+                    tp_size=world, tp_rank=r, rank=r, is_multi_node=lambda: False
+                ),
+            )
+            results[r] = M._tep_tpsum_build(core, SimpleNamespace(type="cuda"))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append((r, exc))
+
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive(), "rank deadlocked during _tep_tpsum_build"
+
+    assert errors == []
+    assert results == [None] * world
+    assert len(vote_calls) == world
+    assert any(r == 2 and "CUDA out of memory" in v for r, v in vote_calls)
+    assert op_calls == []
+    assert allgather_calls == []

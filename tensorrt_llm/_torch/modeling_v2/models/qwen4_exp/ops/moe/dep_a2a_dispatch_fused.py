@@ -1833,7 +1833,7 @@ def _a2a_disp_poll_kernel(
                 srcs.append(s_rk)
                 probes.append(_ldv_v4(a, valid))
             poller = _get_poller(MAX_REM)
-            flat = poller(*addrs, *rems, *[x for pr in probes for x in pr])
+            flat = poller(*addrs, *rems, *[x for pr in probes for x in pr], timeout_cycles)
             for j in cutlass.range_constexpr(MAX_REM):
                 if rems[j] == 1:
                     w0 = flat[4 * j + 0]

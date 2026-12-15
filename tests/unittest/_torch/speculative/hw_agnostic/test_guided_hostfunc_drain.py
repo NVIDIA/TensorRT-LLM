@@ -50,6 +50,8 @@ from tensorrt_llm._torch.pyexecutor.guided_decoder import (
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
+pytestmark = pytest.mark.cpu_only
+
 
 class _Worker(SpecWorkerBase):
     """Bare carrier for the method under test.

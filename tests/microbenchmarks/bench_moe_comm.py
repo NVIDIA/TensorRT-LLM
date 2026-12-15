@@ -70,6 +70,7 @@ import tensorrt_llm as tllm
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import MoE
 from tensorrt_llm._torch.moe.fused_moe.communication import Communication, CommunicationFactory
+from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
 from tensorrt_llm._torch.moe.fused_moe.cutlass import cutlass_leaves_in_resolution_order
 from tensorrt_llm._torch.moe.fused_moe.routing import DefaultMoeRoutingMethod
 from tensorrt_llm._torch.nccl_window_graph import (
@@ -517,6 +518,7 @@ def _time_dispatch_and_combine(
         if payload_in_workspace:
             # A view of the fixed combine input region, as the MoE scheduler passes it, so combine
             # skips its staging copy. The region's address is fixed, so graph replay stays valid.
+            assert isinstance(backend, NVLinkOneSided)
             static_moe_out = backend.get_combine_payload_tensor_in_workspace(
                 max_tokens, hidden_size, torch.bfloat16
             )

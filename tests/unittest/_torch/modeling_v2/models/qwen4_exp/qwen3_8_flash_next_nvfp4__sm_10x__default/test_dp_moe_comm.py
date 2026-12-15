@@ -314,3 +314,326 @@ def test_shell_step_is_one_region(comm):
     # `_step(attn_metadata, input_ids, position_ids, inputs_embeds, return_context_logits,
     # spec_metadata, lora_params)`: the speculative metadata reaches the step.
     assert args[0] == "md" and args[5] == "sm"
+
+
+def test_dep_a2a_dispatch_fused_poller_timeout_and_dep16_48row_no_zc(monkeypatch):
+    """Every `poller(...)` call in `dep_a2a_dispatch_fused.py` forwards `timeout_cycles`
+    (matching the 3/7/15-peer `_poll_all_*` arity), and with zero-copy disabled the 48-row DEP16
+    bucket installs in `fused_disp_bufs` and takes `fused_disp.run_fused` during graph capture."""
+    import ast
+    from pathlib import Path
+
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        dep_a2a_dispatch_fused as disp_mod,
+    )
+
+    src = Path(disp_mod.__file__).read_text()
+    tree = ast.parse(src)
+    poller_calls = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "poller"
+    ]
+    assert len(poller_calls) == 3, f"expected 3 poller() call sites, found {len(poller_calls)}"
+    for call in poller_calls:
+        assert len(call.args) == 4, (call.lineno, len(call.args))
+        last = call.args[-1]
+        assert isinstance(last, ast.Name) and last.id == "timeout_cycles", (
+            f"poller() at line {call.lineno} missing timeout_cycles"
+        )
+
+    # Verify DEP16 48-row bucket routes through fused_disp (not ordinary dispatch) with ZC off.
+    fused_calls = []
+    ordinary_calls = []
+
+    class _FakeFusedDisp:
+        def run_fused(self, logits, x, gscale, padded, rxq, rxsf, rids, rwts, **kw):
+            fused_calls.append((padded, kw.get("zc_par")))
+            return rxq, rxsf, rids, rwts
+
+    class _FakeComm:
+        def dispatch(self, *a, **kw):
+            ordinary_calls.append(a)
+            raise AssertionError("should not fall back to ordinary dispatch")
+
+    class _FakeFold:
+        def run(self, *a, **kw):
+            return torch.zeros((48, 8), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(disp_mod, "_DISP2K_ZC", False)
+    monkeypatch.setattr(M, "_COMM_2K", True)
+    monkeypatch.setattr(M, "_DISP2K_INLINE_PASS1", False)
+    monkeypatch.setattr(M, "_FUSED_ROUTER_SHARED", False)
+    monkeypatch.setattr(M, "_dp_a2a_fold_forms", lambda *a, **kw: frozenset({"fin"}))
+    monkeypatch.setattr(
+        M, "_dp_a2a_router", lambda core, x, L: torch.zeros((x.shape[0], 512), dtype=torch.bfloat16)
+    )
+    monkeypatch.setattr(
+        M,
+        "_dp_a2a_routed_front",
+        lambda core, a2a, L, padded, gx, gsf, gid, gw, out, **kw: "unfin",
+    )
+
+    a2a = SimpleNamespace(
+        comm=_FakeComm(),
+        fold=_FakeFold(),
+        fused_disp=_FakeFusedDisp(),
+        fused_disp_bufs={
+            48: (
+                torch.zeros((768, 4), dtype=torch.uint8),
+                torch.zeros((768, 1), dtype=torch.uint8),
+                torch.zeros((768, 10), dtype=torch.int32),
+                torch.zeros((768, 10), dtype=torch.bfloat16),
+            )
+        },
+        rs_gug_w=None,
+    )
+    core = SimpleNamespace(
+        dp_size=16,
+        dp_rank=0,
+        num_experts=512,
+        eps=1e-6,
+        _eplb544_luts=None,
+        _decode=SimpleNamespace(_layers=[]),
+    )
+    L = SimpleNamespace(router=torch.zeros((512, 8)), moe_gscale=torch.ones(1))
+    x = torch.zeros((48, 8), dtype=torch.bfloat16)
+    out = M._dp_a2a_routed(core, a2a, L, x, 0, None, None)
+    assert out.shape == (48, 8)
+    assert fused_calls == [(48, 0)]
+    assert ordinary_calls == []
+
+
+def test_fc12_in_place_preload_failure_aborts_every_rank(monkeypatch):
+    """When `in_place` is agreed before the first write and one rank fails mid-repack after
+    overwriting layer 0, every rank raises instead of falling back with corrupted primary weights.
+    When `in_place` is False (dual copy), failure falls back cleanly on every rank."""
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import fc12_bridge as fb
+
+    class _FakeRunner:
+        def __init__(self):
+            self._compiled = object()
+            self._ws_cap = 0
+
+        def ensure_workspace(self, cap, inter, hidden, dev, num_layers=64):
+            self._ws_cap = max(self._ws_cap, cap)
+
+    def _run_two_ranks(in_place_flag: bool, fail_on_layer1: bool):
+        outcomes = []
+        # Pre-compute per-rank preload outcomes in lock step to emulate tp_allgather.
+        rank_results = []
+        for rank in (0, 1):
+            layers = [
+                SimpleNamespace(
+                    fc1_w=torch.full((2, 128, 8), 10 + i, dtype=torch.uint8),
+                    fc1_s=torch.full((2, 128, 1), 20 + i, dtype=torch.uint8),
+                )
+                for i in range(2)
+            ]
+            core = SimpleNamespace(
+                hidden=128,
+                local_experts=2,
+                topk=10,
+                dp_size=4,
+                dp_rank=rank,
+                max_verify_rows=4,
+                num_experts=8,
+                mapping=SimpleNamespace(rank=rank, tp_rank=rank, tp_size=2),
+                model_config=SimpleNamespace(cuda_graph_batch_sizes=[4]),
+                _decode=SimpleNamespace(_layers=layers),
+            )
+            monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12", "1")
+            monkeypatch.setenv(
+                "TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_INPLACE", "1" if in_place_flag else "0"
+            )
+            monkeypatch.setenv(
+                "TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY", "0" if in_place_flag else "1"
+            )
+            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+            monkeypatch.setattr(fb, "_get_runner", lambda *a, **kw: _FakeRunner())
+
+            call_idx = [0]
+
+            def _fake_repack(c, layer, hidden, in_place, _rank=rank, _ci=call_idx):
+                idx = _ci[0]
+                _ci[0] += 1
+                if in_place:
+                    layer.fc1_w.fill_(99)
+                if fail_on_layer1 and _rank == 1 and idx == 1:
+                    raise RuntimeError("OOM on layer 1")
+                return layer.fc1_w, layer.fc1_s
+
+            monkeypatch.setattr(fb, "_repack_layer_fc1", _fake_repack)
+            err = ""
+            try:
+                ok = fb.preload_core_fc12(
+                    core,
+                    max_g_served=256,
+                    in_place=in_place_flag,
+                    runner_max_m={128: 16384},
+                )
+                if not ok:
+                    err = "preload returned False"
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+            rank_results.append((core, err, bool(getattr(core, "_fc12_weights_mutated", False))))
+
+        # Both ranks now evaluate the same collective result `(perrs, any_mutated)`.
+        perrs = [e for _, e, _ in rank_results if e]
+        any_mutated = any(m for _, _, m in rank_results)
+        for core, _, _ in rank_results:
+            if perrs and in_place_flag and any_mutated:
+                outcomes.append("raise")
+            elif perrs:
+                outcomes.append("fallback")
+            else:
+                outcomes.append("ready")
+        return outcomes, rank_results
+
+    # In-place with rank 1 failing on layer 1 after layer 0 was overwritten -> BOTH ranks abort.
+    outcomes_ip, res_ip = _run_two_ranks(in_place_flag=True, fail_on_layer1=True)
+    assert outcomes_ip == ["raise", "raise"]
+    assert res_ip[0][2] is True and res_ip[1][2] is True
+
+    # Dual-copy with rank 1 failing on layer 1 -> original weights intact, BOTH ranks fall back.
+    outcomes_dc, res_dc = _run_two_ranks(in_place_flag=False, fail_on_layer1=True)
+    assert outcomes_dc == ["fallback", "fallback"]
+    assert res_dc[0][2] is False and res_dc[1][2] is False
+    assert int(res_dc[1][0]._decode._layers[0].fc1_w[0, 0, 0]) == 10
+    assert Distributed is not None
+
+
+def test_fc12_preload_sizes_dep16_n256_and_dep8_moe_sort_fallback_for_capture(monkeypatch):
+    """Preload sizes every execution `(mma_n, tile)` runner across both routed buckets and
+    fallback `moe_sort` graph buckets so capture never hits the workspace-cap assertion:
+    - DEP16 MTP-3 batch 24 (`g=1536`, `MAX_M=2048`): `mma_n=256` runner sized to 19,328 rows.
+    - DEP8 MTP-3 batches [16, 31] (`g=992` fallback `moe_sort`): `mma_n=128` sized to 18,048 rows."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import fc12_bridge as fb
+
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_N", raising=False)
+    monkeypatch.setattr(fb, "_FC12_N_ENV", "")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12", "1")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    # 1. DEP16: MTP-3 (4 rows/req), batch 24 -> g = 1536, local_experts = 32, topk = 10 -> 151 tiles = 19,328 rows.
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_MAX_M", "2048")
+    assert fb.select_fc12_mma_n(1536) == 256
+    assert fb.fc12_padded_rows(1536, local_experts=32, topk=10, tile=128) == 19328
+    caps_dep16 = fb.fc12_runner_workspace_caps(
+        [128, 512, 1024, 1536], local_experts=32, topk=10, tile=128
+    )
+    assert caps_dep16 == {128: 16384, 256: 19328}
+
+    # 2. DEP8: MTP-3 (4 rows/req), batches [16, 31] -> g=512 (routed) and g=992 (fallback moe_sort
+    #    since (992*10)%256 != 0), local_experts = 64, topk = 10 -> 141 tiles = 18,048 rows.
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_MAX_M", "1024")
+    assert (992 * 10) % 256 != 0
+    assert fb.select_fc12_mma_n(992) == 128
+    assert fb.fc12_padded_rows(992, local_experts=64, topk=10, tile=128) == 18048
+    caps_dep8 = fb.fc12_runner_workspace_caps([512, 992], local_experts=64, topk=10, tile=128)
+    assert caps_dep8 == {128: 18048}
+
+    # Verify preload_core_fc12 sizes and compiles both runners and allows capture at full max_m.
+    recorded: dict[int, SimpleNamespace] = {}
+
+    def _fake_get_runner(core, dev, mma_n=128, tile=128):
+        r = recorded.get(mma_n)
+        if r is None:
+            r = SimpleNamespace(
+                _ws_cap=0,
+                compiled=False,
+                ensure_workspace=lambda cap, inter, h, d, num_layers=64, _m=mma_n: setattr(
+                    recorded[_m], "_ws_cap", max(recorded[_m]._ws_cap, cap)
+                ),
+                ensure_compiled=lambda c, l0, inter, d, _m=mma_n: setattr(
+                    recorded[_m], "compiled", True
+                ),
+            )
+            recorded[mma_n] = r
+        return r
+
+    monkeypatch.setattr(fb, "_get_runner", _fake_get_runner)
+    monkeypatch.setattr(
+        fb, "_repack_layer_fc1", lambda c, layer, h, in_place: (layer.fc1_w, layer.fc1_s)
+    )
+    L0 = SimpleNamespace(
+        fc1_w=torch.zeros((32, 128, 8), dtype=torch.uint8),
+        fc1_s=torch.zeros((32, 128, 1), dtype=torch.uint8),
+    )
+    core = SimpleNamespace(hidden=2560, _decode=SimpleNamespace(_layers=[L0]))
+    assert fb.preload_core_fc12(core, max_g_served=1536, in_place=True, runner_max_m=caps_dep16)
+    assert recorded[128]._ws_cap == 16384 and recorded[128].compiled
+    assert recorded[256]._ws_cap == 19328 and recorded[256].compiled
+    # Capture check: 19,328 <= ws_cap(256) and 18,048 <= ws_cap(128) after DEP8 preload.
+    assert 19328 <= recorded[256]._ws_cap
+    recorded.clear()
+    assert fb.preload_core_fc12(core, max_g_served=992, in_place=True, runner_max_m=caps_dep8)
+    assert recorded[128]._ws_cap == 18048 and recorded[128].compiled
+    assert 18048 <= recorded[128]._ws_cap
+
+
+def test_cute_dsl_nvfp4_grouped_gemm_op_selects_k2_on_sm103_and_falls_back(monkeypatch):
+    """`cute_dsl_nvfp4_grouped_gemm` encapsulates the SM103 K2 kernel and tactic selection behind
+    the OpWrapper contract, falling back to the stock op on non-SM103 GPUs."""
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        cute_dsl_nvfp4_grouped_gemm as fc2_mod,
+    )
+
+    k2_calls = []
+    stock_calls = []
+
+    class _FakeK2:
+        def get_tuning_config(self):
+            return "cfg"
+
+        def __call__(self, inputs, tactic=None):
+            k2_calls.append(tactic)
+            return "k2_out"
+
+    monkeypatch.setattr(fc2_mod, "_k2_runner", lambda *a, **kw: _FakeK2())
+    monkeypatch.setattr(
+        AutoTuner,
+        "get",
+        classmethod(
+            lambda cls: SimpleNamespace(
+                choose_one=lambda name, runners, cfg, inp: (runners[0], ((128, 128), (1, 2)))
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "cute_dsl_nvfp4_grouped_gemm_blackwell",
+        lambda **kw: stock_calls.append(kw) or "stock_out",
+    )
+
+    t = torch.zeros(1)
+    common = dict(
+        input=t,
+        weight=t,
+        input_scale=t,
+        weight_scale=t,
+        alpha=t,
+        tile_idx_to_group_idx=t,
+        num_non_exiting_tiles=t,
+        num_experts=512,
+        top_k=10,
+        num_local_experts=512,
+        local_expert_offset=0,
+        tile_size=128,
+        output_dtype=torch.bfloat16,
+        scaling_vector_size=16,
+    )
+
+    # SM103 auto-tuned and explicit-tactic calls both route through K2.
+    monkeypatch.setattr(fc2_mod, "_use_k2", lambda _dev: True)
+    assert fc2_mod.cute_dsl_nvfp4_grouped_gemm(**common) == "k2_out"
+    assert fc2_mod.cute_dsl_nvfp4_grouped_gemm(**common, tactic=((128, 256), (1, 1))) == "k2_out"
+    assert k2_calls == [((128, 128), (1, 2)), ((128, 256), (1, 1))]
+    assert stock_calls == []
+
+    # Non-SM103 falls back to stock op.
+    monkeypatch.setattr(fc2_mod, "_use_k2", lambda _dev: False)
+    assert fc2_mod.cute_dsl_nvfp4_grouped_gemm(**common) == "stock_out"
+    assert len(stock_calls) == 1
