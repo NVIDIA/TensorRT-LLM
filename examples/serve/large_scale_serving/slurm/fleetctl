@@ -634,11 +634,22 @@ def cmd_roll(args):
 PROBE_PATH = "/v1/models"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def answers(url, timeout=10):
-    """True when the deployment answers the gateway's OpenAI readiness probe."""
+    """True when the deployment answers the gateway's OpenAI readiness probe without redirects."""
     try:
-        with urllib.request.urlopen(url.rstrip("/") + PROBE_PATH, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(url.rstrip("/") + PROBE_PATH, timeout=timeout) as resp:
             return resp.status == 200
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return False
     except (urllib.error.URLError, OSError):
         return False
 

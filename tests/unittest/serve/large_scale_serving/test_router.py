@@ -3358,7 +3358,27 @@ class ReviewHardeningTests(PoolFixture):
                 self.send_response(code)
                 self.end_headers()
 
-        for handler, expected in ((_HealthOnly, False), (_ModelsReady, True)):
+        redirect_hits = []
+
+        class _ModelsRedirect(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    self.send_response(302)
+                    self.send_header("Location", "/ready")
+                    self.end_headers()
+                    return
+                redirect_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        for handler, expected in (
+            (_HealthOnly, False),
+            (_ModelsRedirect, False),
+            (_ModelsReady, True),
+        ):
             srv = http.server.HTTPServer(("127.0.0.1", 0), handler)
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
@@ -3369,6 +3389,7 @@ class ReviewHardeningTests(PoolFixture):
                 srv.shutdown()
                 srv.server_close()
                 t.join(timeout=2)
+        self.assertEqual([], redirect_hits)
 
     def test_fleetctl_roll_reports_scancel_failures_and_exits_nonzero(self):
         import subprocess
