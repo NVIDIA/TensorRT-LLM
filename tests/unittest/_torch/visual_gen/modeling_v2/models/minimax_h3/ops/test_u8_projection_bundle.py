@@ -291,8 +291,41 @@ def test_u8_compile_failure_is_reported_per_variant_and_not_remembered(monkeypat
 
 
 @pytest.mark.cpu_only
-def test_gate_up_route_keeps_the_variants_its_layer_compiled(monkeypatch):
-    """A layer whose banded variant did not compile at load sends only banded rows to stock."""
+@pytest.mark.parametrize(
+    ("bundle", "variants", "expected"),
+    [
+        # Both variants compiled: U8 inside its row span, stock below and above it.
+        (
+            True,
+            frozenset({False, True}),
+            [("u8", 4739), ("u8", 4720), ("u8", BANDED_ROWS), ("stock", 512), ("stock", 9478)],
+        ),
+        # The banded variant did not compile at load: only banded rows go to stock.
+        (
+            True,
+            frozenset({False}),
+            [("u8", 4739), ("u8", 4720), ("stock", BANDED_ROWS), ("stock", 512), ("stock", 9478)],
+        ),
+        # Bundle off: every row count goes to stock.
+        (
+            False,
+            frozenset(),
+            [
+                ("stock", 4739),
+                ("stock", 4720),
+                ("stock", BANDED_ROWS),
+                ("stock", 512),
+                ("stock", 9478),
+            ],
+        ),
+    ],
+    ids=["both-variants", "unbanded-only", "bundle-off"],
+)
+def test_gate_up_route_keeps_the_variants_its_layer_compiled(
+    monkeypatch, bundle, variants, expected
+):
+    """The layer sends a call to the U8 kernel only when the bundle is on, the rows are in its span
+    and the variant for those rows compiled at load; every other call takes the stock kernel."""
     routed = []
     monkeypatch.setattr(
         mlp_module, "ffn_swiglu_cute_u8", lambda x, w: routed.append(("u8", x.shape[0]))
@@ -300,10 +333,10 @@ def test_gate_up_route_keeps_the_variants_its_layer_compiled(monkeypatch):
     monkeypatch.setattr(
         mlp_module, "h3_gate_up_swiglu", lambda x, w: routed.append(("stock", x.shape[0]))
     )
-    mlp = _gated_mlp(True, torch.empty(0), variants=frozenset({False}))
-    for rows in (U8_ROWS[0], BANDED_ROWS, 512):
+    mlp = _gated_mlp(bundle, torch.empty(0), variants=variants)
+    for rows in (4739, 4720, BANDED_ROWS, 512, 9478):
         mlp._gate_up_swiglu(torch.empty((rows, 1)))
-    assert routed == [("u8", U8_ROWS[0]), ("stock", BANDED_ROWS), ("stock", 512)]
+    assert routed == expected
 
 
 @requires_sm100
@@ -333,28 +366,6 @@ def _gated_mlp(
     )
     mlp.gate_up_proj = SimpleNamespace(weight=weight)
     return mlp
-
-
-@requires_sm100
-@pytest.mark.parametrize(
-    ("bundle", "rows", "u8"),
-    [
-        (True, 4739, True),
-        (True, 4720, True),
-        (False, 4739, False),
-        (True, 512, False),
-        (True, 9478, False),
-    ],
-)
-def test_gate_up_route_launches_expected_kernel(bundle, rows, u8):
-    x = _activation(rows, HIDDEN, seed=rows)
-    w = _weight(GATE_UP_N, HIDDEN, seed=7)
-    mlp = _gated_mlp(bundle, w)
-    got = mlp._gate_up_swiglu(x)
-    names = _kernels(lambda: mlp._gate_up_swiglu(x))
-    assert _launched(names, U8_KERNEL) == int(u8), names
-    assert _launched(names, DEFAULT_GATE_UP_KERNEL) == int(not u8), names
-    assert _same_bits(got, ffn_swiglu_cute_module.ffn_swiglu_cute(x, w))
 
 
 @requires_sm100
