@@ -1200,7 +1200,7 @@ def test_language_model_extra_forward_kwargs_replace_the_defaults():
 @pytest.mark.cpu_only
 def test_forward_passes_speculative_decoding_and_lora_arguments_to_the_language_model():
     model = DummyMultimodalModel(make_embedding(), torch.tensor([99]))
-    model.llm = MagicMock()
+    llm = model.llm = MagicMock()
     spec_metadata, resource_manager, lora_params = object(), object(), {"adapter": 1}
     input_ids = torch.tensor([1, 2, 3])
 
@@ -1213,7 +1213,7 @@ def test_forward_passes_speculative_decoding_and_lora_arguments_to_the_language_
         lora_params=lora_params,
     )
 
-    kwargs = model.llm.forward.call_args.kwargs
+    kwargs = llm.forward.call_args.kwargs
     assert kwargs["spec_metadata"] is spec_metadata
     assert kwargs["resource_manager"] is resource_manager
     assert kwargs["lora_params"] is lora_params
