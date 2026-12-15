@@ -41,7 +41,6 @@ full:B300/accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accura
 full:B300/accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2::test_gsm8k[no_spec] SKIP (https://nvbugs/7244933)
 full:B300/accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2::test_mmmu SKIP (https://nvbugs/7244933)
 full:B300/accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_glm5_next.py::TestModelingV2Glm53FlashNvfp4Sm10xTp4::test_gsm8k_identity_vs_mtp3_and_acceptance[tp4] SKIP (https://nvbugs/7243350)
-full:B300/accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_glm5_next.py::TestModelingV2Glm53FlashNvfp4Sm10xTp4::test_gsm8k_identity_vs_mtp3_and_acceptance[tp4_ep4] SKIP (https://nvbugs/7243354)
 full:B300/accuracy/test_disaggregated_multinode.py::test_nemotron_shortcut_tp4_handoff[nvfp4] SKIP (https://nvbugs/7244297)
 full:B300/accuracy/test_disaggregated_multinode.py::test_nemotron_shortcut_tp4_prefix_mtp_handoff[bf16] SKIP (https://nvbugs/7244297)
 full:B300/accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_auto_dtype[mtp_nextn=0-overlap_scheduler=False] SKIP (https://nvbugs/7063452)
