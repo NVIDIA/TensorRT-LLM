@@ -966,6 +966,7 @@ class Qwen435bA3bFp8Core(DecoderModel):
         vcfg = getattr(composite_config, "vision_config", None)
         assert vcfg is not None, "the composite config carries no vision_config"
         self.vision_config = vcfg
+        self.disable_mm_encoder = bool(getattr(model_config, "disable_mm_encoder", False))
         self.image_token_id = int(composite_config.image_token_id)
         self.video_token_id = int(composite_config.video_token_id)
 
@@ -6603,8 +6604,13 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
 
     def validate_request(self, request) -> None:
         """Reject at admission a media request the vision tower or rotary table would reject."""
-        max_positions = getattr(getattr(self, "model", None), "max_positions", None)
-        _vision.validate_request(self.vision_tower, request, max_positions=max_positions)
+        model = getattr(self, "model", None)
+        _vision.validate_request(
+            self.vision_tower,
+            request,
+            max_positions=getattr(model, "max_positions", None),
+            disable_mm_encoder=bool(getattr(model, "disable_mm_encoder", False)),
+        )
 
     def forward(
         self,
@@ -6695,10 +6701,15 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
     def post_load_weights(self):
         super().post_load_weights()
         self.model.post_load_weights()
-        self.vision_tower = _vision.VisionTower(self.model.w, self.model.vision_config)
+        self.vision_tower = (
+            None
+            if self.model.disable_mm_encoder
+            else _vision.VisionTower(self.model.w, self.model.vision_config)
+        )
         # The CPU-only load checks build the shell over host weights; they launch nothing.
         if self.lm_head.weight.is_cuda:
-            self.vision_tower.warm_up()
+            if self.vision_tower is not None:
+                self.vision_tower.warm_up()
             self._load_eager_gemm_kernels()
 
     def _load_eager_gemm_kernels(self) -> None:

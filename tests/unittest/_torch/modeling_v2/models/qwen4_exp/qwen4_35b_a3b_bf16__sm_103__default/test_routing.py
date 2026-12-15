@@ -2,10 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4-35B-A3B BF16 routing on CPU, covering core deployments and checkpoint/quantization guards."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_bf16__sm_103__default import (
+    vision as _bf16_vision,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_bf16__sm_103__default import (
     weights as _bf16_weights,
 )
@@ -28,6 +33,7 @@ from _qwen4_35b_a3b_checkpoint import (  # noqa: E402,F401 — path above; fixtu
     claimed,
     declined,
     loaded,
+    mapping,
     mtp_options,
     on_sm103,
     resolve,
@@ -158,3 +164,30 @@ def test_checkpoint_shape_lora_and_quantization_boundaries(tmp_path, ckpt):
         assert torch.equal(_bf16_weights._orient_expert_stack(trtllm, rows, cols, name), hf)
         with pytest.raises(ValueError, match=name):
             _bf16_weights._orient_expert_stack(torch.zeros(2, rows, rows), rows, cols, name)
+
+    pcfg = model_config.pretrained_config
+    d_vis = _bf16_weights.rank_dims(
+        pcfg, pcfg.vision_config, mapping("tp1"), mtp_enabled=False, dtype=torch.bfloat16
+    )
+    d_txt = _bf16_weights.rank_dims(
+        pcfg,
+        pcfg.vision_config,
+        mapping("tp1"),
+        mtp_enabled=False,
+        dtype=torch.bfloat16,
+        vision_enabled=False,
+    )
+    assert any("vis_" in k for k in _bf16_weights.MODEL_WEIGHTS.manifest(d_vis))
+    assert not any("vis_" in k for k in _bf16_weights.MODEL_WEIGHTS.manifest(d_txt))
+    assert _bf16_weights.MODEL_WEIGHTS.expected_unconsumed(
+        d_txt, {"model.visual.pos_embed.weight", "mtp.fc_hidden.weight", "lm_head.weight"}
+    ) == {"model.visual.pos_embed.weight", "mtp.fc_hidden.weight"}
+    _bf16_vision.validate_request(
+        None, SimpleNamespace(py_multimodal_data=None), disable_mm_encoder=True
+    )
+    with pytest.raises(ValueError, match="disable_mm_encoder"):
+        _bf16_vision.validate_request(
+            None,
+            SimpleNamespace(py_multimodal_data={"video": {"pixel_values_videos": 1}}),
+            disable_mm_encoder=True,
+        )

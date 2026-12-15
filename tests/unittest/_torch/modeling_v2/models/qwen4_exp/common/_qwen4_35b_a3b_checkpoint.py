@@ -187,6 +187,8 @@ def loaded(path: Path, mode, member: str | Mapping = "tp1", options=None, **over
         sparse_attention_config=llm_args.sparse_attention_config,
         max_seq_len=llm_args.max_seq_len,
         max_batch_size=llm_args.max_batch_size,
+        mm_encoder_only=llm_args.mm_encoder_only,
+        disable_mm_encoder=llm_args.disable_mm_encoder,
         attn_backend=llm_args.attn_backend,
         moe_backend=llm_args.moe_config.backend,
     )
@@ -269,6 +271,7 @@ SHARED_CLAIMED_CASES = (
         {},
         dict(
             MTP3_OPTIONS,
+            disable_mm_encoder=True,
             cache_transceiver_config=dict(backend="NIXL", transceiver_runtime="PYTHON"),
         ),
     ),
@@ -383,6 +386,14 @@ SHARED_DECLINED_CASES = (
         {},
         dict(tensor_parallel_size=2, multimodal_config=dict(encoder_data_parallel_size=2)),
         "encoder_data_parallel_size",
+    ),
+    (
+        "mm-encoder-only",
+        "tp1",
+        None,
+        {},
+        dict(mm_encoder_only=True),
+        "mm_encoder_only",
     ),
     ("beam-search", "tp1", None, {}, dict(max_beam_width=2), "beam search"),
     (

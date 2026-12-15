@@ -485,13 +485,15 @@ class Qwen435bA3bFp8Weights(_table.WeightTable):
             core.vision_config,
             core.model_config.mapping,
             mtp_enabled=core.model_config.spec_config is not None,
+            vision_enabled=not getattr(core, "disable_mm_encoder", False),
             dtype=core.model_config.torch_dtype,
             moe_tpb=core.moe_tpb,
         )
 
     def expected_unconsumed(self, d: SimpleNamespace, keys) -> set:
         """Keys this rank leaves unread: off-window experts (none with the block-major copy,
-        which reads a block of every expert), and `mtp.*` without MTP."""
+        which reads a block of every expert), `model.visual.*` with `disable_mm_encoder`, and
+        `mtp.*` without MTP."""
         start, count = _table.window(d)
         off_window = (
             [] if d.moe_tpb else [e for e in range(d.num_experts) if not start <= e < start + count]
@@ -502,6 +504,8 @@ class Qwen435bA3bFp8Weights(_table.WeightTable):
             for e in off_window
             for t in _EXPERT_TENSORS
         }
+        if not d.vision_enabled:
+            out.update(k for k in keys if k.startswith(f"{_table.VISUAL}."))
         if not d.mtp_enabled:
             return out | {k for k in keys if k.startswith(f"{_table.MTP}.")}
         out.update(
@@ -589,7 +593,14 @@ def _heads(total: int, ranks: int, rank: int) -> tuple[int, int]:
 
 
 def rank_dims(
-    cfg, vcfg, mapping, *, mtp_enabled: bool, dtype: torch.dtype, moe_tpb: bool
+    cfg,
+    vcfg,
+    mapping,
+    *,
+    mtp_enabled: bool,
+    dtype: torch.dtype,
+    moe_tpb: bool,
+    vision_enabled: bool = True,
 ) -> SimpleNamespace:
     """Every width the table declares at rank `mapping.rank`, and the shares behind them.
 
@@ -689,6 +700,7 @@ def rank_dims(
         v_patch=vcfg.patch_size,
         v_pos_rows=vcfg.num_position_embeddings,
         v_merge_dim=v_hidden * vcfg.spatial_merge_size * vcfg.spatial_merge_size,
+        vision_enabled=vision_enabled,
         mtp_enabled=mtp_enabled,
         dtype=dtype,
     )

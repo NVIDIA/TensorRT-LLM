@@ -736,6 +736,8 @@ class WeightTable:
 
     def _targets(self, entry: W, d: SimpleNamespace) -> list[tuple[str, int | None, str]]:
         """`[(param key, layer index | None, checkpoint layer prefix), ...]` of one entry."""
+        if not getattr(d, "vision_enabled", True) and entry.name.startswith("vis_"):
+            return []
         layers = entry.layer_indices(d)
         if layers is None:
             return [(entry.name, None, "")]
@@ -844,10 +846,19 @@ class WeightTable:
         leftover = set(weights.keys()) - consumed
         expected = self.expected_unconsumed(d, weights.keys())
         if leftover != expected:
+            skipped = [
+                part
+                for enabled, part in (
+                    (getattr(d, "vision_enabled", True), "the vision tower"),
+                    (d.mtp_enabled, "the MTP module"),
+                )
+                if not enabled
+            ]
+            extra = f" and {', '.join(skipped)}" if skipped else ""
             raise ValueError(
                 "checkpoint coverage: leftover keys are not exactly this rank's off-window "
-                f"experts{'' if d.mtp_enabled else ' and the MTP module'}; unexpected "
-                f"{sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
+                f"experts{extra}; unexpected {sorted(leftover - expected)[:8]}, missed "
+                f"{sorted(expected - leftover)[:8]}"
             )
 
 

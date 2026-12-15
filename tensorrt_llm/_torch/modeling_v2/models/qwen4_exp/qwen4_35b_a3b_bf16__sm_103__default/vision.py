@@ -442,7 +442,8 @@ def multimodal_embeds(tower: VisionTower | None, kwargs: dict):
         if runtime is not None and int(runtime.num_mm_tokens_in_chunk) == 0:
             # Every placeholder row of this request lies in another chunk.
             continue
-        assert tower is not None, "post_load_weights builds the vision tower before any step"
+        if tower is None:
+            raise ValueError("Visual inputs are not supported when disable_mm_encoder=True")
         items = _items_in_prompt_order(params, data)
         merge_unit = tower.merge * tower.merge
         total = sum(t * h * w for _, _, (t, h, w) in items) // merge_unit
@@ -586,14 +587,29 @@ def _chunk_rows(tower: VisionTower, data: dict, items: list, start: int, count: 
     return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
 
 
-def validate_request(tower, request, max_positions: int | None = None) -> None:
+def validate_request(
+    tower,
+    request,
+    max_positions: int | None = None,
+    *,
+    disable_mm_encoder: bool = False,
+) -> None:
     """Admission check the executor runs on every new request, from its host-side payload only.
 
     It refuses what the forward would assert on: an assert inside the step ends the executor.
-    It also refuses precomputed image embeddings, which the tower cannot splice."""
+    It also refuses precomputed image embeddings, which the tower cannot splice, and any media
+    when the server runs with `disable_mm_encoder=True`."""
     data = request.py_multimodal_data
     if not data:
         return
+    if disable_mm_encoder and (
+        data.get("multimodal_embedding") is not None
+        or any(data.get(modality) is not None for modality in MEDIA_KEYS)
+    ):
+        raise ValueError(
+            "Visual inputs are not supported when disable_mm_encoder=True; "
+            "start the server without disable_mm_encoder to run the vision tower"
+        )
     if data.get("multimodal_embedding") is not None:
         raise ValueError(
             "this ModelCore does not splice precomputed image embeddings "

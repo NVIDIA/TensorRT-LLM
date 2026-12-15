@@ -8,6 +8,12 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_fp8__sm_103__default import (
+    vision as _fp8_vision,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_fp8__sm_103__default import (
+    weights as _fp8_weights,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_fp8__sm_103__default.modeling import (  # noqa: E501
     _INFORWARD_MIN_MAIN,
     ModelingV2Qwen435bA3bFp8Sm103Default,
@@ -141,6 +147,39 @@ def test_checkpoint_shape_lora_and_quantization_boundaries(tmp_path, ckpt):
     model_config.quant_config.quant_algo = QuantAlgo.NVFP4
     with pytest.raises(NoTarget, match="the block-FP8 checkpoint"):
         TARGET.check_deployment(model_config, llm_args, "tp1", (10, 3))
+
+    pcfg = model_config.pretrained_config
+    d_vis = _fp8_weights.rank_dims(
+        pcfg,
+        pcfg.vision_config,
+        mapping("tp1"),
+        mtp_enabled=True,
+        dtype=torch.bfloat16,
+        moe_tpb=False,
+    )
+    d_txt = _fp8_weights.rank_dims(
+        pcfg,
+        pcfg.vision_config,
+        mapping("tp1"),
+        mtp_enabled=True,
+        dtype=torch.bfloat16,
+        moe_tpb=False,
+        vision_enabled=False,
+    )
+    assert any("vis_" in k for k in _fp8_weights.MODEL_WEIGHTS.manifest(d_vis))
+    assert not any("vis_" in k for k in _fp8_weights.MODEL_WEIGHTS.manifest(d_txt))
+    assert _fp8_weights.MODEL_WEIGHTS.expected_unconsumed(
+        d_txt, {"model.visual.pos_embed.weight", "lm_head.weight"}
+    ) == {"model.visual.pos_embed.weight"}
+    _fp8_vision.validate_request(
+        None, SimpleNamespace(py_multimodal_data=None), disable_mm_encoder=True
+    )
+    with pytest.raises(ValueError, match="disable_mm_encoder"):
+        _fp8_vision.validate_request(
+            None,
+            SimpleNamespace(py_multimodal_data={"image": {"pixel_values": 1}}),
+            disable_mm_encoder=True,
+        )
 
 
 def test_block_major_decode_moe_condition():

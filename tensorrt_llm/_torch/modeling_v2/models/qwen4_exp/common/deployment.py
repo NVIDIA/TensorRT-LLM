@@ -393,7 +393,20 @@ def check_deployment(
             f"kv_cache_config.max_attention_window={windows}; the ModelCore implements no "
             "sliding window: every attention layer's window is max_seq_len"
         )
-    if getattr(llm_args.multimodal_config, "vision_gpu_normalize", False):
+    if getattr(model_config, "mm_encoder_only", False) or getattr(
+        llm_args, "mm_encoder_only", False
+    ):
+        raise NoTarget(
+            "mm_encoder_only=True: the ModelCore serves language generation, not a standalone "
+            "multimodal encoder worker"
+        )
+    disable_mm_encoder = bool(
+        getattr(model_config, "disable_mm_encoder", False)
+        or getattr(llm_args, "disable_mm_encoder", False)
+    )
+    if not disable_mm_encoder and getattr(
+        llm_args.multimodal_config, "vision_gpu_normalize", False
+    ):
         raise NoTarget(
             "multimodal_config.vision_gpu_normalize: the input processor then ships uint8 "
             "pixels, and the vision tower runs at the bf16 activation dtype"
