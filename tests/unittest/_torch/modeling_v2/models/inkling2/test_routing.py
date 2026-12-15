@@ -15,6 +15,7 @@ from tensorrt_llm._torch.model_config import ModelConfig, _mirror_text_subconfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.inkling2 import routing
+from tensorrt_llm.llmapi import llm_utils
 from tensorrt_llm.llmapi.llm_args import (
     BaseSparseAttentionConfig,
     CacheTransceiverConfig,
@@ -124,6 +125,68 @@ def test_resolves_the_gated_deployment_to_the_target(
     assert target is not None and target.__name__ == _TARGET
 
 
+@pytest.mark.parametrize("kv_cache_manager", [True, "auto"])
+def test_admits_a_deployment_that_leaves_the_required_settings_unset(
+    kv_cache_manager: Any,
+) -> None:
+    """Only the parallelism set: the target's model defaults set `max_seq_len` and turn block
+    reuse off, and `auto` resolves to the KV cache manager V2 the target requires."""
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=kv_cache_manager),
+    )
+    assert routing.route(_model_config(), args, _SM103).__name__ == _TARGET
+
+
+@pytest.mark.parametrize("kv_cache_manager", [True, "auto"])
+def test_the_model_defaults_complete_a_deployment_that_leaves_them_unset(
+    monkeypatch: pytest.MonkeyPatch, kv_cache_manager: Any
+) -> None:
+    """The loader's sequence for an architecture only modeling_v2 serves: resolve the target
+    without the feature checks, apply its model defaults, resolve `auto`, then resolve again."""
+    monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: _SM103)
+    pretrained = _pretrained()
+    pretrained.architectures = ["Inkling2ForConditionalGeneration"]
+    model_config = _model_config(pretrained)
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=kv_cache_manager),
+    )
+    with _router_index.without_feature_checks():
+        target = _router_index.modeling_v2_resolve(model_config, args)
+    assert target is not None and target.__name__ == _TARGET
+    applied = llm_utils.apply_model_defaults_to_llm_args(args, target.get_model_defaults(args))
+    assert applied == {
+        "kv_cache_config": {"enable_block_reuse": False},
+        "max_seq_len": routing.MAX_SEQ_LEN,
+    }
+    assert llm_utils._resolve_kv_cache_manager_v2_auto(args, target, pretrained) is True
+    assert args.kv_cache_config.use_kv_cache_manager_v2 is True
+    assert _router_index.modeling_v2_resolve(model_config, args) is target
+
+
+def test_the_model_defaults_keep_what_the_deployment_sets() -> None:
+    target = _route()
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        max_seq_len=4096,
+        kv_cache_config=KvCacheConfig(enable_block_reuse=True),
+    )
+    assert llm_utils.apply_model_defaults_to_llm_args(args, target.get_model_defaults(args)) == {}
+    assert args.max_seq_len == 4096 and args.kv_cache_config.enable_block_reuse
+    message = _refusal(kv_cache_config=args.kv_cache_config)
+    assert _lacks(message, "no KV cache block reuse"), message
+
+
+def test_the_target_requires_the_kv_cache_manager_v2() -> None:
+    target = _route()
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model", kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False)
+    )
+    with pytest.raises(ValueError, match="requires KV cache manager v2"):
+        llm_utils._resolve_kv_cache_manager_v2_auto(args, target, _pretrained())
+
+
 def test_admits_chunked_prefill() -> None:
     assert _route(enable_chunked_prefill=True, max_num_tokens=512).__name__ == _TARGET
 
@@ -136,9 +199,8 @@ def test_admits_decode_cuda_graphs_and_the_overlap_scheduler() -> None:
 @pytest.mark.parametrize(
     "kwargs, condition",
     [
-        (dict(max_seq_len=None), "an explicit max_seq_len"),
-        (dict(max_seq_len=0), "an explicit max_seq_len"),
-        (dict(max_seq_len=routing.MAX_SEQ_LEN + 1), "an explicit max_seq_len"),
+        (dict(max_seq_len=0), "a max_seq_len of at most"),
+        (dict(max_seq_len=routing.MAX_SEQ_LEN + 1), "a max_seq_len of at most"),
         (dict(capability=(10, 0)), "an sm_103 GPU"),
         (
             dict(model_config=_model_config(world_size=2, tp_size=2, moe_ep_size=2)),
@@ -179,14 +241,6 @@ def test_admits_decode_cuda_graphs_and_the_overlap_scheduler() -> None:
             "KV cache manager V2",
         ),
         (
-            dict(
-                kv_cache_config=KvCacheConfig(
-                    enable_block_reuse=False, use_kv_cache_manager_v2="auto"
-                )
-            ),
-            "KV cache manager V2",
-        ),
-        (
             dict(kv_cache_config=KvCacheConfig(enable_block_reuse=False, pool_ratio=[1.0])),
             "a kv_cache_config.pool_ratio with one entry per attention window (2)",
         ),
@@ -222,7 +276,6 @@ def test_admits_decode_cuda_graphs_and_the_overlap_scheduler() -> None:
         ),
     ],
     ids=[
-        "max_seq_len_unset",
         "max_seq_len_zero",
         "max_seq_len_too_long",
         "sm_100",
@@ -234,7 +287,6 @@ def test_admits_decode_cuda_graphs_and_the_overlap_scheduler() -> None:
         "fp8_kv_cache",
         "explicit_bfloat16_kv_cache",
         "kv_cache_manager_v1",
-        "kv_cache_manager_auto",
         "pool_ratio_arity",
         "disaggregated_serving",
         "kv_cache_connector",
