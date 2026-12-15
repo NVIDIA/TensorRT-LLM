@@ -1399,24 +1399,49 @@ def load_pretrained_config(model_name_or_path: str,
             model_config = transformers.AutoConfig.from_pretrained(
                 model_name_or_path, trust_remote_code=trust_remote_code)
         except Exception as exc:
-            # Retried only on failure, so a transformers that parses the
-            # checkpoint itself never reaches this. Broad by necessity: the
-            # vocabulary mismatch surfaces as a strict-dataclass validation
-            # error from the built-in config, or as an AssertionError raised
-            # by a checkpoint's own remote code.
-            renamed = nemotron_h_legacy_layer_types(config_dict)
-            if renamed is None:
-                raise
-            from transformers.models.auto.configuration_auto import \
-                CONFIG_MAPPING
-            model_config = CONFIG_MAPPING[model_type].from_dict(
-                renamed, **kwargs)
-            cause = (str(exc).splitlines() or [""])[0]
-            logger.warning(
-                f"{model_name_or_path} uses the transformers>=5.13 Nemotron-H "
-                f"layer vocabulary; rebuilt it with the legacy names after "
-                f"{type(exc).__name__}: {cause} -- hybrid_override_pattern="
-                f"{getattr(model_config, 'hybrid_override_pattern', None)!r}")
+            if (isinstance(exc, TypeError)
+                    and "unexpected keyword argument 'use_cache'" in str(exc)
+                    and "use_cache" in config_dict):
+                stripped = {
+                    k: v
+                    for k, v in config_dict.items()
+                    if k != "use_cache"
+                }
+                auto_map = config_dict.get("auto_map")
+                if isinstance(auto_map, dict) and "AutoConfig" in auto_map:
+                    from transformers.dynamic_module_utils import \
+                        get_class_from_dynamic_module
+                    config_cls = get_class_from_dynamic_module(
+                        auto_map["AutoConfig"], model_name_or_path)
+                    model_config = config_cls.from_dict(stripped, **kwargs)
+                else:
+                    from transformers.models.auto.configuration_auto import \
+                        CONFIG_MAPPING
+                    if model_type in CONFIG_MAPPING:
+                        model_config = CONFIG_MAPPING[model_type].from_dict(
+                            stripped, **kwargs)
+                    else:
+                        raise
+            else:
+                # Retried only on failure, so a transformers that parses the
+                # checkpoint itself never reaches this. Broad by necessity: the
+                # vocabulary mismatch surfaces as a strict-dataclass validation
+                # error from the built-in config, or as an AssertionError raised
+                # by a checkpoint's own remote code.
+                renamed = nemotron_h_legacy_layer_types(config_dict)
+                if renamed is None:
+                    raise
+                from transformers.models.auto.configuration_auto import \
+                    CONFIG_MAPPING
+                model_config = CONFIG_MAPPING[model_type].from_dict(
+                    renamed, **kwargs)
+                cause = (str(exc).splitlines() or [""])[0]
+                logger.warning(
+                    f"{model_name_or_path} uses the transformers>=5.13 Nemotron-H "
+                    f"layer vocabulary; rebuilt it with the legacy names after "
+                    f"{type(exc).__name__}: {cause} -- hybrid_override_pattern="
+                    f"{getattr(model_config, 'hybrid_override_pattern', None)!r}"
+                )
 
     # Transformers 5.x sets rope_scaling to {"rope_type": "default"} instead
     # of None for models with standard RoPE (no scaling).  Clear it so that
