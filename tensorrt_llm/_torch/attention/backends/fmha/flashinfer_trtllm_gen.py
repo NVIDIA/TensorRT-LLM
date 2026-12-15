@@ -48,7 +48,7 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import (
     IS_FLASHINFER_AVAILABLE,
     get_env_enable_pdl,
-    queue_flashinfer_module_build,
+    queue_flashinfer_module_builds,
 )
 
 if IS_FLASHINFER_AVAILABLE:
@@ -1658,17 +1658,8 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
 
 
 def queue_trtllm_gen_fmha_module_build() -> None:
-    """In a KernelBuilder rehearsal, queue the build of FlashInfer's trtllm-gen FMHA module on the
-    rank's worker processes (``queue_flashinfer_module_build``).
-
-    The worker only builds it: loading it also installs FlashInfer's cubin loader, which the
-    process that runs the kernels does on their first call.
-    """
-    if not IS_FLASHINFER_AVAILABLE:
-        return
-    from flashinfer.jit import gen_trtllm_gen_fmha_module
-
-    queue_flashinfer_module_build("trtllm_gen_fmha", gen_trtllm_gen_fmha_module)
+    """In a KernelBuilder rehearsal, queue the build of FlashInfer's trtllm-gen FMHA module."""
+    queue_flashinfer_module_builds(("trtllm_gen_fmha",))
 
 
 def _rehearsing(params: FmhaParams) -> bool:

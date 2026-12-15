@@ -348,24 +348,17 @@ def test_a_flashinfer_module_build_goes_to_a_worker_process_in_a_rehearsal_only(
     assert task == kernel_builder.BuildTask(
         "tensorrt_llm._torch.flashinfer_utils:build_flashinfer_module", (_gen_spec,)
     )
-    # Not thread-safe, so a worker process takes it; the ranks that share FlashInfer's JIT
-    # directory split the modules.
-    assert not config.thread_safe
+    # The ranks that share FlashInfer's JIT directory split the modules.
     assert config.strategy is kernel_builder.BuildStrategy.SHARED
 
 
 @pytest.mark.parametrize(
-    "aot, compiled, jit_off, built",
-    [
-        (False, False, False, True),
-        (True, False, False, False),
-        (False, True, False, False),
-        (False, False, True, False),
-    ],
-    ids=["missing", "aot", "compiled", "jit_off"],
+    "compiled, jit_off, built",
+    [(False, False, True), (True, False, False), (False, True, False)],
+    ids=["missing", "compiled", "jit_off"],
 )
 def test_a_worker_builds_a_flashinfer_module_only_where_its_first_use_would(
-    monkeypatch: pytest.MonkeyPatch, aot: bool, compiled: bool, jit_off: bool, built: bool
+    monkeypatch: pytest.MonkeyPatch, compiled: bool, jit_off: bool, built: bool
 ) -> None:
     from tensorrt_llm._torch.flashinfer_utils import build_flashinfer_module
 
@@ -375,7 +368,6 @@ def test_a_worker_builds_a_flashinfer_module_only_where_its_first_use_would(
         monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
     locked_builds = []
     spec = SimpleNamespace(
-        is_aot=aot,
         is_compiled=compiled,
         build=lambda need_lock: locked_builds.append(need_lock),
     )

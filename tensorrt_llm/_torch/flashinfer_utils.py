@@ -47,14 +47,8 @@ def _jit_dir_scope() -> str:
 
 def queue_flashinfer_module_build(name: str, gen_spec: Callable[[],
                                                                 Any]) -> None:
-    """In a KernelBuilder rehearsal, queue the build of the FlashInfer JIT
-    module that ``gen_spec()`` describes on the rank's worker processes, once
-    per ``name``; outside a rehearsal, nothing.
-
-    ``gen_spec`` is a module-level function, which the worker imports. With
-    shared JIT builds, the ranks that build into the same FlashInfer JIT
-    directory on this host split the modules (``BuildStrategy.SHARED``).
-    """
+    """In a KernelBuilder rehearsal, queue the build of the JIT module that
+    the module-level function ``gen_spec`` describes, once for each ``name``."""
     if not IS_FLASHINFER_AVAILABLE:
         return
     from .kernel_builder import (BuildConfig, BuildStrategy, BuildTask,
@@ -63,7 +57,6 @@ def queue_flashinfer_module_build(name: str, gen_spec: Callable[[],
     builder = KernelBuilder.get()
     if not builder.rehearsing():
         return
-    # Not thread-safe: in a rehearsal the build goes to a worker process.
     config = BuildConfig(strategy=BuildStrategy.SHARED,
                          share_scope=_jit_dir_scope,
                          use_build_pool_in_rehearsal=True)
@@ -72,12 +65,8 @@ def queue_flashinfer_module_build(name: str, gen_spec: Callable[[],
 
 
 def build_flashinfer_module(gen_spec: Callable[[], Any]) -> bool:
-    """In a worker process: build the FlashInfer JIT module ``gen_spec()``
-    describes, without loading it, under the lock FlashInfer's own
-    ``build_and_load`` takes, so that the first call that needs the module
-    finds it built, or waits on that lock, and loads it. False when there is
-    nothing to build: an AOT or built module, or FlashInfer's JIT turned off.
-    """
+    """Build the JIT module of ``gen_spec()`` under FlashInfer's lock, without
+    loading it. Return False if the module needs no build."""
     if os.environ.get("FLASHINFER_DISABLE_JIT"):
         return False
     spec = gen_spec()
@@ -87,10 +76,8 @@ def build_flashinfer_module(gen_spec: Callable[[], Any]) -> bool:
     return True
 
 
-# The FlashInfer JIT modules a model can have built while its checkpoint loads
-# (``DecoderModelForCausalLM.flashinfer_modules_to_prebuild``): for each name, the FlashInfer
-# module and the function in it that describes the JIT module. FlashInfer's own call sites
-# build and load the same description on first use.
+# For each JIT module that ``flashinfer_modules_to_prebuild`` can name, the
+# Python module and the function in it that describes the JIT module.
 PREBUILDABLE_FLASHINFER_MODULES: Dict[str, Tuple[str, str]] = {
     "sampling": ("flashinfer.jit.sampling", "gen_sampling_module"),
     "trtllm_gen_fmha": ("flashinfer.jit", "gen_trtllm_gen_fmha_module"),
@@ -101,12 +88,8 @@ PREBUILDABLE_FLASHINFER_MODULES: Dict[str, Tuple[str, str]] = {
 
 
 def queue_flashinfer_module_builds(names: Iterable[str]) -> None:
-    """In a KernelBuilder rehearsal, queue the builds of the FlashInfer JIT
-    modules ``names`` (keys of ``PREBUILDABLE_FLASHINFER_MODULES``) on the
-    rank's worker processes (``queue_flashinfer_module_build``); outside a
-    rehearsal, nothing. An unknown name, and a module whose description this
-    FlashInfer does not have where expected, are left to their first use, which
-    builds the module."""
+    """In a KernelBuilder rehearsal, queue the builds of the modules ``names``.
+    Log a warning for each name that has no module description, and skip it."""
     if not IS_FLASHINFER_AVAILABLE:
         return
     for name in dict.fromkeys(names):
