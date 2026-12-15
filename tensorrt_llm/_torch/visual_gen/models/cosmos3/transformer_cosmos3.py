@@ -33,6 +33,7 @@ from tensorrt_llm._torch.utils import relu2
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.utils import get_quant_algorithm
 from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, ForwardPlan
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.cosmos3.checkpoint_keys import (
@@ -75,15 +76,25 @@ def uses_static_fp8(model_config: DiffusionModelConfig) -> bool:
     )
 
 
+def _cosmos3_cute_dsl_backend(quant_attention_config: Optional[Any]) -> str:
+    """The generation attention runs DeCo-Attention unquantized on VANILLA."""
+    if get_quant_algorithm(quant_attention_config) == "deco_attention":
+        return "VANILLA"
+    return "CUTEDSL"
+
+
 def _resolve_cosmos3_cross_attention_backend(
     backend: str,
     visual_gen_mapping: Optional[Any],
+    quant_attention_config: Optional[Any] = None,
 ) -> str:
     """Select a backend that preserves padded cross-attention semantics."""
     if backend == "TRTLLM":
         return "VANILLA"
-    if backend != "CUTEDSL" or visual_gen_mapping is None:
+    if backend != "CUTEDSL":
         return backend
+    if visual_gen_mapping is None:
+        return _cosmos3_cute_dsl_backend(quant_attention_config)
 
     attn2d_size = visual_gen_mapping.attn2d_row_size * visual_gen_mapping.attn2d_col_size
     if attn2d_size > 1:
@@ -98,7 +109,7 @@ def _resolve_cosmos3_cross_attention_backend(
             "because request prompt lengths may differ. Use attention backend "
             "VANILLA or FA4."
         )
-    return backend
+    return _cosmos3_cute_dsl_backend(quant_attention_config)
 
 
 def _noop_offload_context(_tower_name: str) -> ContextManager:
@@ -802,7 +813,9 @@ class Cosmos3CrossAttention(Attention):
             original_backend
             if is_sim
             else _resolve_cosmos3_cross_attention_backend(
-                original_backend, model_config.visual_gen_mapping
+                original_backend,
+                model_config.visual_gen_mapping,
+                model_config.attention.quant_attention_config,
             )
         )
         if resolved_backend != original_backend:

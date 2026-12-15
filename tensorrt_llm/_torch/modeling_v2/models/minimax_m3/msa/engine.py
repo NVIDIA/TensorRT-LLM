@@ -114,7 +114,6 @@ def create_msa_attention(
                 kv_cache_dtype="auto",
                 skip_correction_threshold=0.0,
                 gqa_decode=None,
-                cache_context_plan=False,
                 **kwargs,
             )
     return create_attention(backend_name, layer_idx, num_heads, head_dim, num_kv_heads, **kwargs)
@@ -152,7 +151,6 @@ def use_family_backend(module) -> bool:
         kv_cache_dtype=stock.kv_cache_dtype,
         skip_correction_threshold=0.0,
         gqa_decode=None,
-        cache_context_plan=bool(getattr(stock, "cache_context_plan", False)),
     )
     backend.update_quant_config(stock.quant_config)
     arm_target_paths()
