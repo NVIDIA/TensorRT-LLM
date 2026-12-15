@@ -21,6 +21,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.autotuner import AutoTuner, NvMMHConfig
 from tensorrt_llm._torch.compilation.backend import Backend
+from tensorrt_llm._torch.custom_ops import flashinfer_custom_ops
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.distributed.communicator import init_pp_comm
 from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
@@ -406,6 +407,9 @@ def _configure_deep_gemm_pdl() -> None:
 def init_process_setup(mapping: Mapping, dist: Distributed | None) -> None:
     """Configure the process-wide state a model executor needs before loading."""
     _configure_deep_gemm_pdl()
+    # The FlashInfer RMSNorm ops keep a per-device route, including the
+    # TRTLLM_ENABLE_PDL setting; resolve it under this engine's environment.
+    flashinfer_custom_ops.reset_rmsnorm_routing()
     if mapping.has_pp():
         init_pp_comm(mapping)
     if dist is not None:

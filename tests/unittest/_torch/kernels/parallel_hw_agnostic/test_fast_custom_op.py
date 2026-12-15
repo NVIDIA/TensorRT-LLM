@@ -27,7 +27,10 @@ import torch.fx
 from torch._dynamo.backends.common import aot_autograd
 from torch._higher_order_ops.auto_functionalize import auto_functionalized, auto_functionalized_v2
 from torch._library.simple_registry import singleton as simple_registry
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.overrides import TorchFunctionMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import tensorrt_llm  # noqa: F401
 
@@ -41,7 +44,11 @@ from tensorrt_llm._torch.compilation.recover_pass import recover_pass
 from tensorrt_llm._torch.compilation.remove_copy_pass import remove_copy_for_mutates_args
 from tensorrt_llm._torch.compilation.utils import inplace_info
 from tensorrt_llm._torch.custom_ops import fast_custom_op as fast_custom_op_module
-from tensorrt_llm._torch.custom_ops.fast_custom_op import FastCustomOp, fast_custom_op
+from tensorrt_llm._torch.custom_ops.fast_custom_op import (
+    EagerBypassFastCustomOp,
+    FastCustomOp,
+    fast_custom_op,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -176,6 +183,170 @@ def test_validate_mode_imports_the_custom_ops() -> None:
         check=True,
         timeout=600,
     )
+
+
+def _register_counted_add_one(body_calls: list, **kwargs: object) -> FastCustomOp:
+    @fast_custom_op(_qualname("counted_add_one"), device_types=None, **kwargs)
+    def add_one(x: torch.Tensor) -> torch.Tensor:
+        body_calls.append(torch.is_grad_enabled())
+        return x + 1
+
+    @add_one.register_fake
+    def _(x: torch.Tensor) -> torch.Tensor:
+        return torch.empty_like(x)
+
+    return add_one
+
+
+def _count_dispatcher_calls(monkeypatch: pytest.MonkeyPatch, op: FastCustomOp) -> list:
+    """Record every call the handle makes to the op's ``default`` overload."""
+    calls = []
+    overload = op._op
+
+    def spy(*args: object, **kwargs: object) -> object:
+        calls.append(args)
+        return overload(*args, **kwargs)
+
+    monkeypatch.setattr(op, "_op", spy)
+    return calls
+
+
+def test_eager_bypass_is_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    body_calls = []
+    op = _register_counted_add_one(body_calls)
+    assert type(op) is FastCustomOp
+    dispatched = _count_dispatcher_calls(monkeypatch, op)
+    torch.testing.assert_close(op(torch.zeros(3)), torch.ones(3))
+    assert len(dispatched) == 1 and len(body_calls) == 1
+
+
+@pytest.mark.parametrize("as_kwarg", [False, True], ids=["positional", "keyword"])
+def test_eager_bypass_runs_the_body_directly(
+    monkeypatch: pytest.MonkeyPatch, as_kwarg: bool
+) -> None:
+    body_calls = []
+    op = _register_counted_add_one(body_calls, eager_bypass=True)
+    assert isinstance(op, EagerBypassFastCustomOp)
+    dispatched = _count_dispatcher_calls(monkeypatch, op)
+    x = torch.zeros(3)
+    out = op(x=x) if as_kwarg else op(x)
+    torch.testing.assert_close(out, torch.ones(3))
+    assert not dispatched and len(body_calls) == 1
+    # nn.Parameter does not override __torch_function__, so it stays on the bypass.
+    op(torch.nn.Parameter(torch.zeros(3), requires_grad=False))
+    assert not dispatched and len(body_calls) == 2
+
+
+def test_eager_bypass_dispatches_under_a_dispatch_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    body_calls = []
+    op = _register_counted_add_one(body_calls, eager_bypass=True)
+    dispatched = _count_dispatcher_calls(monkeypatch, op)
+    seen = []
+
+    class RecordingMode(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            seen.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with RecordingMode():
+        torch.testing.assert_close(op(torch.zeros(3)), torch.ones(3))
+    assert len(dispatched) == 1
+    assert _default_overload(op) in seen
+
+
+def test_eager_bypass_dispatches_under_fake_tensor_mode() -> None:
+    body_calls = []
+    op = _register_counted_add_one(body_calls, eager_bypass=True)
+    with FakeTensorMode():
+        out = op(torch.empty(3))
+    assert isinstance(out, FakeTensor)
+    assert not body_calls
+
+
+def test_eager_bypass_dispatches_under_a_torch_function_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body_calls = []
+    op = _register_counted_add_one(body_calls, eager_bypass=True)
+    dispatched = _count_dispatcher_calls(monkeypatch, op)
+    seen = []
+
+    class RecordingMode(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            seen.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with RecordingMode():
+        torch.testing.assert_close(op(torch.zeros(3)), torch.ones(3))
+    assert len(dispatched) == 1
+    assert _default_overload(op) in seen
+
+
+def _default_overload(op: FastCustomOp) -> torch._ops.OpOverload:
+    return getattr(getattr(torch.ops, op.namespace), op.op_name).default
+
+
+class _FunctionSubclass(torch.Tensor):
+    """A tensor subclass that keeps the inherited ``__torch_function__``."""
+
+
+@pytest.mark.parametrize("as_kwarg", [False, True], ids=["positional", "keyword"])
+def test_eager_bypass_dispatches_for_torch_function_subclasses(
+    monkeypatch: pytest.MonkeyPatch, as_kwarg: bool
+) -> None:
+    body_calls = []
+    op = _register_counted_add_one(body_calls, eager_bypass=True)
+    dispatched = _count_dispatcher_calls(monkeypatch, op)
+    x = torch.zeros(3).as_subclass(_FunctionSubclass)
+    out = op(x=x) if as_kwarg else op(x)
+    torch.testing.assert_close(out.as_subclass(torch.Tensor), torch.ones(3))
+    assert len(dispatched) == 1
+
+
+def test_eager_bypass_is_traced_as_the_op_by_torch_compile() -> None:
+    body_calls = []
+    op = _register_counted_add_one(body_calls, eager_bypass=True)
+    targets = []
+
+    def capture(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable:
+        targets.extend(n.target for n in gm.graph.nodes if n.op == "call_function")
+        return gm.forward
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(lambda x: op(x) * 2, backend=capture, fullgraph=True)
+        torch.testing.assert_close(compiled(torch.zeros(3)), torch.full((3,), 2.0))
+    finally:
+        torch._dynamo.reset()
+    assert targets.count(_default_overload(op)) == 1
+
+
+def test_eager_bypass_is_traced_as_the_op_by_make_fx() -> None:
+    body_calls = []
+    op = _register_counted_add_one(body_calls, eager_bypass=True)
+    gm = make_fx(lambda x: op(x) * 2)(torch.zeros(3))
+    targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+    assert targets.count(_default_overload(op)) == 1
+
+
+def test_eager_bypass_keeps_disable_grad() -> None:
+    op = _register_mm_out(disable_grad=True, eager_bypass=True)
+    assert isinstance(op, EagerBypassFastCustomOp)
+    a = torch.randn(2, 3, requires_grad=True)
+    b = torch.randn(3, 4)
+    out = torch.empty(2, 4)
+    with torch.enable_grad():
+        op(a, b, out)
+    torch.testing.assert_close(out, (a @ b).detach())
+    assert not out.requires_grad
+
+
+def test_eager_bypass_is_off_in_validate_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TLLM_VALIDATE_CUSTOM_OPS", "1")
+    body_calls = []
+    op = _register_counted_add_one(body_calls, eager_bypass=True)
+    assert isinstance(op, torch.library.CustomOpDef)
+    torch.testing.assert_close(op(torch.zeros(3)), torch.ones(3))
 
 
 # Fast ops whose modules import on any machine. Listed so that an import guard turning off

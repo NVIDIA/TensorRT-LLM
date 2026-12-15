@@ -47,6 +47,32 @@ allocated. ``trtllm::fused_moe`` and ``trtllm::fp4_block_scale_moe_runner``
 are the exceptions: they write an optional output buffer they cannot declare,
 because torch.compile cannot functionalize a mutating op that returns a tensor
 list, so callers pass that buffer only outside compiled graphs.
+
+Eager bypass
+------------
+
+A call through the C++ dispatcher still costs microseconds of host time that
+torch.compile needs and eager execution does not. An op registered with
+``eager_bypass=True`` runs its Python body directly when the call is eager:
+no Dynamo tracing (``torch.compiler.is_compiling()``), no dispatch mode on the
+stack (FakeTensorMode, make_fx, FunctionalTensorMode, user modes), no torch
+function mode, and no argument with a ``__torch_function__`` override (tensor
+subclasses such as FakeTensor or DTensor; ``nn.Parameter`` does not count).
+Otherwise the call goes through the dispatcher as for any other fast op, so
+traced graphs record the op's ``default`` overload either way.
+
+A bypassed call skips everything the dispatcher would have done between the
+caller and the body, so opt an op in only when its body:
+
+* handles every device the caller passes (the dispatcher would reject devices
+  the op is not registered for),
+* does not need autograd: inputs that require grad are not rejected, and
+  ``disable_grad`` still applies, and
+* matches the registered op for the arguments callers pass, since eager callers
+  run the body and compiled graphs run the op.
+
+The bypass is off by default. ``TLLM_VALIDATE_CUSTOM_OPS=1`` registers the op
+through ``custom_op`` and turns the bypass off with the rest of the fast path.
 """
 
 from __future__ import annotations
@@ -65,6 +91,13 @@ _FAST_OPS: dict[str, FastCustomOp] = {}
 
 # Dispatch keys that ``custom_op`` spells as device types.
 _DEVICE_TYPE_FOR_DISPATCH_KEY = {"CUDA": "cuda", "CPU": "cpu", "Meta": "meta"}
+
+# The checks of an eager-bypass call, bound once to keep attribute lookups off
+# the per-call path.
+_is_compiling = torch.compiler.is_compiling
+_dispatch_mode_stack_len = torch._C._len_torch_dispatch_stack
+_torch_function_mode_enabled = torch._C._is_torch_function_mode_enabled
+_has_torch_function = torch._C._has_torch_function
 
 
 def _validate_custom_ops() -> bool:
@@ -117,6 +150,7 @@ def fast_custom_op(
     device_types: str | tuple[str, ...] | None = "CUDA",
     tags: tuple[torch.Tag, ...] = (),
     disable_grad: bool = False,
+    eager_bypass: bool = False,
 ) -> Callable[[Callable], FastCustomOp | torch.library.CustomOpDef]:
     """Register a Python function as a fast custom torch op.
 
@@ -132,6 +166,10 @@ def fast_custom_op(
         ``pt2_compliant_tag``, which ``custom_op`` always adds.
       disable_grad: run the body with grad mode off when the caller has it on,
         as ``custom_op`` does for every op.
+      eager_bypass: have eager calls of the returned handle run the body
+        directly instead of going through the dispatcher; see "Eager bypass"
+        in the module docstring for when this is safe. Calls of
+        ``torch.ops.<namespace>.<op_name>`` always go through the dispatcher.
 
     With ``TLLM_VALIDATE_CUSTOM_OPS=1`` set when the decorator runs, this
     returns a ``torch.library.custom_op`` instead.
@@ -171,7 +209,10 @@ def fast_custom_op(
         kernel = _run_without_grad(fn) if disable_grad else fn
         for key in dispatch_keys:
             lib.impl(op_name, kernel, key)
-        op = FastCustomOp(qualname=qualname, lib=lib, python_fn=fn)
+        if eager_bypass:
+            op = EagerBypassFastCustomOp(qualname=qualname, lib=lib, python_fn=fn, kernel=kernel)
+        else:
+            op = FastCustomOp(qualname=qualname, lib=lib, python_fn=fn)
         _FAST_OPS[qualname] = op
         return op
 
@@ -212,3 +253,31 @@ class FastCustomOp:
     def python_impl(self) -> Callable:
         """The original un-wrapped Python function (for tests/introspection)."""
         return self._python_fn
+
+
+class EagerBypassFastCustomOp(FastCustomOp):
+    """Handle returned by :func:`fast_custom_op` with ``eager_bypass=True``.
+
+    An eager call runs the registered kernel function (the body, wrapped to
+    disable grad when ``disable_grad`` is set) directly. A call made while
+    Dynamo traces, under a dispatch or torch function mode, or with an argument
+    that overrides ``__torch_function__`` goes to the ``default`` overload as
+    :class:`FastCustomOp` does.
+    """
+
+    __slots__ = ("_kernel",)
+
+    def __init__(self, qualname: str, lib: Library, python_fn: Callable, kernel: Callable):
+        super().__init__(qualname=qualname, lib=lib, python_fn=python_fn)
+        self._kernel = kernel
+
+    def __call__(self, *args, **kwargs):
+        if (
+            _is_compiling()
+            or _dispatch_mode_stack_len()
+            or _torch_function_mode_enabled()
+            or _has_torch_function(args)
+            or (kwargs and _has_torch_function(tuple(kwargs.values())))
+        ):
+            return self._op(*args, **kwargs)
+        return self._kernel(*args, **kwargs)

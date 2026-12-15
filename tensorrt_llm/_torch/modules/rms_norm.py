@@ -23,6 +23,7 @@ from torch import nn
 from tensorrt_llm.logger import logger
 
 from ..._utils import get_sm_version
+from .. import custom_ops
 from ..cuda_tile_utils import IS_CUDA_TILE_AVAILABLE
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from ..kernels.fused_ops.add_rmsnorm_fp8_quant import (
@@ -217,26 +218,21 @@ class RMSNorm(nn.Module):
                 )
         elif IS_FLASHINFER_AVAILABLE and hidden_states.dtype in (
                 torch.float16, torch.bfloat16):
-            from ..custom_ops import (flashinfer_fused_add_rmsnorm,
-                                      flashinfer_gemma_fused_add_rmsnorm,
-                                      flashinfer_gemma_rmsnorm,
-                                      flashinfer_rmsnorm)
             if residual is not None:
                 if not self.use_gemma:
-                    flashinfer_fused_add_rmsnorm(hidden_states, residual,
-                                                 self.weight,
-                                                 self.variance_epsilon)
+                    custom_ops.flashinfer_fused_add_rmsnorm(
+                        hidden_states, residual, self.weight,
+                        self.variance_epsilon)
                 else:
-                    flashinfer_gemma_fused_add_rmsnorm(hidden_states, residual,
-                                                       self.weight,
-                                                       self.variance_epsilon)
+                    custom_ops.flashinfer_gemma_fused_add_rmsnorm(
+                        hidden_states, residual, self.weight,
+                        self.variance_epsilon)
             else:
                 if not self.use_gemma:
-                    hidden_states = flashinfer_rmsnorm(hidden_states,
-                                                       self.weight,
-                                                       self.variance_epsilon)
+                    hidden_states = custom_ops.flashinfer_rmsnorm(
+                        hidden_states, self.weight, self.variance_epsilon)
                 else:
-                    hidden_states = flashinfer_gemma_rmsnorm(
+                    hidden_states = custom_ops.flashinfer_gemma_rmsnorm(
                         hidden_states, self.weight, self.variance_epsilon)
         else:
             input_dtype = hidden_states.dtype

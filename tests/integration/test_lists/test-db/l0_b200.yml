@@ -201,6 +201,7 @@ l0_b200:
   - unittest/_torch/modeling/test_kimi_k3_moe_front.py
   # ------------- modules (non-MoE) ---------------
   - unittest/_torch/modules/test_fused_add_rms_norm_quant.py
+  - unittest/_torch/modules/test_rms_norm_flashinfer.py
   - unittest/_torch/modules/test_fused_activation_quant.py
   - unittest/_torch/kernels/fused_ops/test_rmsnorm_fp4_quant.py
   - unittest/_torch/kernels/fused_ops/test_gelu_tanh_mul_fp4_quant.py
