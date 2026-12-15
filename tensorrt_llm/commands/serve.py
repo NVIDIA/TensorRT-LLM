@@ -77,7 +77,8 @@ from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           BaseCudaGraphConfig,
                                           CacheTransceiverConfig, KvCacheConfig,
                                           KvCacheConnectorConfig, SleepConfig,
-                                          TorchLlmArgs, build_cli_config)
+                                          TorchLlmArgs, build_cli_config,
+                                          resolve_beam_scale_path)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
 from tensorrt_llm.llmapi.reasoning_parser import (
     DEEPSEEK_R1_ONLY_MODEL_TYPES, MODEL_TYPE_TO_REASONING_PARSER,
@@ -1973,6 +1974,12 @@ def serve(
                 pass
         nonlocal server_role, allow_request_chat_template
         llm_args_extra_dict = dict(raw_llm_args_extra_dict)
+        set_top_level_fields = {
+            override.path[0]
+            for override in parsed_config_overrides if len(override.path) == 1
+        }
+        if "beam_kv_cache_scale_file" not in set_top_level_fields:
+            resolve_beam_scale_path(llm_args_extra_dict, extra_llm_api_options)
         extra_allow_request_chat_template = _pop_bool_config_option(
             llm_args_extra_dict, "allow_request_chat_template")
         allow_request_chat_template = (allow_request_chat_template
@@ -2025,10 +2032,6 @@ def serve(
             agent_types=agent_types,
             explicit_cli_keys=explicit_cli_keys)
 
-        set_top_level_fields = {
-            override.path[0]
-            for override in parsed_config_overrides if len(override.path) == 1
-        }
         merge_explicit_cli_keys = explicit_cli_keys - set_top_level_fields
         llm_args = update_llm_args_with_extra_dict(
             llm_args,

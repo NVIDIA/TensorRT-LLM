@@ -52,6 +52,60 @@ def test_eagle3_one_model_still_gets_a_separate_draft_kv_cache():
     assert should_use_separate_draft_kv_cache(config) is True
 
 
+@pytest.mark.parametrize("dummy", [False, True], ids=["real", "dummy"])
+def test_aggregated_dflash_cleanup_releases_only_finished_slot(dummy: bool) -> None:
+    from collections import deque
+    from functools import partial
+    from unittest.mock import Mock, call
+
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import (
+        DummyRequestFactory,
+    )
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    worker = object.__new__(DFlashWorker)
+    worker._ctx_has_position_cap = True
+    worker._private_tail_requests = {42, 43}
+    worker._req_ctx_pos = {42: 64, 43: 96}
+    worker._req_to_slot = {42: 3, 43: 4}
+    worker._free_slots = deque()
+    model = SimpleNamespace(spec_worker=worker, release_request_state=Mock())
+    request = SimpleNamespace(
+        py_request_id=42, is_context_only_request=False, py_request_resources_released=False
+    )
+    resources = Mock()
+    if dummy:
+        runner = SimpleNamespace(
+            _model=model,
+            _get_spec_worker=lambda: worker,
+            _config=SimpleNamespace(spec_config=None),
+            _get_runtime_tokens_per_gen_step=Mock(),
+        )
+        factory = DummyRequestFactory(**DecoderRunner._dummy_requests_kwargs(runner))
+        cleanup = partial(factory._free_requests, [request], resources)
+    else:
+        executor = SimpleNamespace(
+            model_engine=SimpleNamespace(model=model),
+            draft_model_engine=None,
+            enable_attention_dp=False,
+            sampler=Mock(),
+            resource_manager=resources,
+            _prefetched_request_ids=set(),
+            disagg=Mock(),
+        )
+        cleanup = partial(PyExecutor._free_request_resources, executor, request)
+
+    for _ in range(2):
+        cleanup()
+        assert list(worker._free_slots) == [3]
+        assert worker._req_to_slot == {43: 4}
+        assert worker._req_ctx_pos == {43: 96}
+        assert worker._private_tail_requests == {43}
+    assert model.release_request_state.call_args_list == [call(42)] * (2 if dummy else 1)
+
+
 @pytest.mark.parametrize(
     ("bound_to_pool", "reuse_addressable", "reads_rebased_view", "cur", "first_pos", "expected"),
     [
@@ -113,14 +167,19 @@ def test_slot_from_zero_cannot_store_a_chunk_past_the_trail_on_a_windowed_pool(
 
 
 @pytest.mark.parametrize(
-    "first_pos, capacity, warning",
-    [(8192, 1 << 17, "skipping its context store"), (0, 3, "drafts nothing")],
-    ids=["past_trail", "overflow"],
+    ("capped_unified", "first_pos", "slen"),
+    [
+        pytest.param(False, 8192, 4, id="unaddressable-window"),
+        pytest.param(True, 0, 8192, id="oversized-prompt"),
+        pytest.param(True, 2047, 1, id="unverified-reused-prefix"),
+    ],
 )
-def test_skipped_context_store_releases_managed_slot(
-    monkeypatch: pytest.MonkeyPatch, first_pos: int, capacity: int, warning: str
+def test_skipped_prefill_does_not_publish_draft_history(
+    monkeypatch: pytest.MonkeyPatch,
+    capped_unified: bool,
+    first_pos: int,
+    slen: int,
 ) -> None:
-    """A skipped chunk releases just that request's slot and managed binding."""
     import collections
 
     import torch
@@ -134,9 +193,13 @@ def test_skipped_context_store_releases_managed_slot(
     worker._managed_cache_bindings = {7: object(), 9: object()}
     worker._ctx_block_counts = torch.tensor([300])
     worker._ctx_page_size = 64
-    worker._max_ctx = capacity
-    worker._ctx_reuse_addressable = False
-    worker._ctx_reads_rebased_view = False
+    worker._max_ctx = 4096 if capped_unified else 1 << 17
+    worker._ctx_unified_cache = capped_unified
+    worker._ctx_has_position_cap = capped_unified
+    worker._ctx_buf_inited = True
+    worker._private_tail_requests = set()
+    worker._ctx_reuse_addressable = capped_unified
+    worker._ctx_reads_rebased_view = capped_unified
     worker._ctx_pool_windowed = True
     worker._ctx_pool_trail = 64
     worker._req_ctx_pos = {}
@@ -150,7 +213,6 @@ def test_skipped_context_store_releases_managed_slot(
     warnings = []
     monkeypatch.setattr(dflash.logger, "warning", warnings.append)
 
-    slen = 4
     draft_model = SimpleNamespace(
         fc=object(), hidden_norm=object(), project_target_hidden=lambda hs: hs
     )
@@ -170,10 +232,15 @@ def test_skipped_context_store_releases_managed_slot(
         slen,
     )
 
+    assert worker._ctx_len_host[2] == 0 and worker._ctx_len.tolist()[2] == 0
+    if capped_unified:
+        assert worker._private_tail_requests == {7}
+        assert worker._req_ctx_pos[7] == first_pos + slen
+        return
+
     assert 7 not in worker._req_to_slot and 7 not in worker._req_ctx_pos
     assert set(worker._managed_cache_bindings) == {9}
     assert list(worker._free_slots) == [2]
-    assert worker._ctx_len_host[2] == 0 and worker._ctx_len.tolist()[2] == 0
     assert len(warnings) == 1
     assert warning in warnings[0]
 
