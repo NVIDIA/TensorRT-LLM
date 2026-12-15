@@ -4516,6 +4516,15 @@ class KvCacheCreator:
                 draft_budget = draft_cap
                 target_budget = total_budget - draft_budget
 
+        if budget_attr == "max_gpu_total_bytes" and (target_budget <= 0
+                                                     or draft_budget <= 0):
+            raise ResourceError(
+                f"KV cache GPU budget ({total_budget / GB:.2f} GiB) cannot be "
+                f"split into positive target ({target_budget / GB:.2f} GiB) "
+                f"and draft ({draft_budget / GB:.2f} GiB) shares. Increase "
+                "free_gpu_memory_fraction or max_gpu_total_bytes, or adjust "
+                "TLLM_DRAFT_KV_GPU_BUDGET_GIB / max_batch_size.")
+
         logger.info(
             f"Splitting KV cache {budget_attr}: total={total_budget / GB:.2f} GiB, "
             f"target={target_budget / GB:.2f} GiB ({target_kv}), "
@@ -4927,10 +4936,18 @@ class KvCacheCreator:
                                and self._needs_gpu_kv_cache_budget_split(
                                    original_max_seq_len, self_kv_cache_config))
             if needs_gpu_split:
-                self_kv_cache_config, draft_kv_cache_config = (
-                    self._split_kv_cache_budget_for_draft(
-                        "max_gpu_total_bytes", self_kv_cache_config,
-                        draft_kv_cache_config))
+                split_error: Optional[Exception] = None
+                try:
+                    self_kv_cache_config, draft_kv_cache_config = (
+                        self._split_kv_cache_budget_for_draft(
+                            "max_gpu_total_bytes", self_kv_cache_config,
+                            draft_kv_cache_config))
+                except (ResourceError, ValueError) as error:
+                    split_error = error
+                if _any_rank_failed(split_error is not None, self._mapping):
+                    raise split_error or ResourceError(
+                        "Splitting the KV cache GPU budget between target and "
+                        "draft failed on another rank; see that rank's error.")
             for budget_attr in self._OFFLOAD_TIER_BUDGET_ATTRS:
                 self_kv_cache_config, draft_kv_cache_config = (
                     self._split_kv_cache_budget_for_draft(

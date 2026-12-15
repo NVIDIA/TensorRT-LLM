@@ -865,3 +865,139 @@ def test_helix_sizing_exhaustion_coordinated_across_ranks(
     assert isinstance(outcomes[1][1], ValueError)
     assert "safety margin" in str(outcomes[0][1]) and "another rank" not in str(outcomes[0][1])
     assert "another rank" in str(outcomes[1][1])
+
+
+@pytest.mark.parametrize(
+    ("total_budget", "rank1_intercept", "rank1_draft_floor", "draft_cap_env"),
+    [
+        pytest.param(1 * GiB, 2 * GiB, None, None, id="fixed_cost_exceeds_budget"),
+        pytest.param(68 * MiB, 0, 68 * MiB, None, id="exact_draft_floor_leaves_zero_target"),
+        pytest.param(1 * GiB, 0, None, "5e-10", id="tiny_draft_cap_rounds_to_zero"),
+    ],
+)
+def test_build_managers_gpu_draft_split_failure_coordinated_across_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+    total_budget: int,
+    rank1_intercept: int,
+    rank1_draft_floor: int | None,
+    draft_cap_env: str | None,
+) -> None:
+    """If only the last PP rank exhausts the target/draft GPU budget split, all ranks fail together."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tensorrt_llm._errors import ResourceError
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.pyexecutor._util import CacheCost
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    if draft_cap_env is not None:
+        monkeypatch.setenv("TLLM_DRAFT_KV_GPU_BUDGET_GIB", draft_cap_env)
+    else:
+        monkeypatch.delenv("TLLM_DRAFT_KV_GPU_BUDGET_GIB", raising=False)
+
+    rank_dists: dict[int, _RankDist] = {}
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: rank_dists[mapping.rank]))
+
+    creators = []
+    for rank in range(2):
+        mapping = Mapping(world_size=2, rank=rank, pp_size=2)
+        creator = _make_creator_for_sizing(
+            kv_cache_config=KvCacheConfig(
+                free_gpu_memory_fraction=0.9,
+                max_gpu_total_bytes=total_budget,
+                use_kv_cache_manager_v2=True,
+            ),
+            margin=None,
+            mapping=mapping,
+            draft_config=_make_simple_model_config(),
+            speculative_config=DSparkDecodingConfig(max_draft_len=4),
+        )
+        # Only rank 1 (last PP rank) exhausts the split (fixed cost > budget, exact draft
+        # floor leaving zero target bytes, or a tiny env cap rounding the draft share to 0).
+        if rank == 1:
+            target_cost = CacheCost(slope=100, intercept=rank1_intercept, bytes_per_request=900)
+            draft_cost = CacheCost(
+                slope=20,
+                intercept=rank1_intercept,
+                bytes_per_request=100,
+                quota_per_request=rank1_draft_floor,
+            )
+            creator._get_target_and_draft_cache_costs = Mock(return_value=(target_cost, draft_cost))
+        else:
+            creator._get_target_and_draft_cache_costs = Mock(return_value=None)
+
+        def _create_manager(
+            *_args: object,
+            kv_cache_config_override: object = None,
+            _mapping: object = mapping,
+            _default_cfg: object = creator._kv_cache_config,
+            **_kwargs: object,
+        ) -> object:
+            cfg = kv_cache_config_override if kv_cache_config_override is not None else _default_cfg
+            # Mirror KVCacheManagerV2's pre-collective quota check (kv_cache_manager_v2.py:3445).
+            if (cfg.max_gpu_total_bytes or 0) <= 0 and cfg.max_tokens is None:
+                raise AssertionError("Quota not set")
+            _util._any_rank_failed(False, _mapping)
+            return SimpleNamespace(shutdown=lambda: None)
+
+        creator._create_kv_cache_manager = Mock(side_effect=_create_manager)
+        creator._create_one_model_draft_kv_cache_manager = Mock(side_effect=_create_manager)
+        creators.append(creator)
+
+    def _worker(rank: int, dist: _RankDist) -> None:
+        rank_dists[rank] = dist
+        creators[rank].build_managers({}, estimating_kv_cache=False)
+
+    outcomes = _run_two_ranks(_worker)
+    assert isinstance(outcomes[0][1], ResourceError)
+    assert isinstance(outcomes[1][1], ResourceError)
+    assert "another rank" in str(outcomes[0][1])
+    assert "another rank" not in str(outcomes[1][1])
+
+
+def test_draft_split_preserves_offload_zero_share_and_capped_gpu_feasibility(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: object,
+) -> None:
+    """Offload tiers keep zero target shares and TLLM_DRAFT_KV_GPU_BUDGET_GIB can make GPU splits feasible."""
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.pyexecutor._util import CacheCost
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, KvCacheConfig
+
+    creator = _make_creator_for_sizing(
+        kv_cache_config=KvCacheConfig(
+            max_gpu_total_bytes=1 * GiB,
+            host_cache_size=1 * GiB,
+            disk_cache_size=2 * GiB,
+            disk_cache_path=str(tmp_path),
+            use_kv_cache_manager_v2=True,
+        ),
+        margin=0,
+        draft_config=_make_simple_model_config(),
+        speculative_config=DSparkDecodingConfig(max_draft_len=4),
+    )
+    # Zero target slope (windowed target) + full-attention draft: host and disk go entirely to draft.
+    creator._get_target_and_draft_cache_costs = Mock(
+        return_value=(CacheCost(slope=0, intercept=100), CacheCost(slope=20, intercept=0))
+    )
+    host_target, host_draft = creator._split_kv_cache_budget_for_draft("host_cache_size")
+    assert host_target.host_cache_size == 0
+    assert host_draft.host_cache_size == 1 * GiB
+    disk_target, disk_draft = creator._split_kv_cache_budget_for_draft("disk_cache_size")
+    assert disk_target.disk_cache_size == 0
+    assert disk_draft.disk_cache_size == 2 * GiB
+
+    # Zero target weight with TLLM_DRAFT_KV_GPU_BUDGET_GIB=0.25 leaves 768 MiB target / 256 MiB draft.
+    monkeypatch.setenv("TLLM_DRAFT_KV_GPU_BUDGET_GIB", "0.25")
+    creator._get_target_and_draft_cache_costs = Mock(
+        return_value=(
+            CacheCost(slope=80, bytes_per_request=0),
+            CacheCost(slope=20, bytes_per_request=256 * MiB),
+        )
+    )
+    gpu_target, gpu_draft = creator._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
+    assert gpu_draft.max_gpu_total_bytes == 256 * MiB
+    assert gpu_target.max_gpu_total_bytes == 768 * MiB

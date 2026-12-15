@@ -145,7 +145,7 @@ def _make_creator(
             disk_cache_size=disk_cache_size,
             disk_cache_path=disk_cache_path,
         ),
-        mapping=Mock(cp_config={}),
+        mapping=Mock(cp_config={}, world_size=1),
         max_num_tokens=0,
         max_seq_len=1024,
         manager_cls=KVCacheManager,
