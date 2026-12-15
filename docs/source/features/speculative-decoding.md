@@ -479,6 +479,16 @@ speculative_config:
     threshold: 4
 ```
 
+One-model speculative decoding covers MTP, EAGLE 3, PARD, DFlash and the other one-engine modes. In these modes, admission rejects a request that applies a penalty, a `logit_bias` or bad words unless the speculative config sets `enable_penalty: true`. A penalty applies when it is not neutral: `repetition_penalty` other than 1.0, or `presence_penalty` or `frequency_penalty` other than 0.0. The flag allocates the per-slot occurrence workspace up front, so you cannot turn it on per request. Set it for a deployment whose clients send any of these. See [Sampling](sampling.md) for what is supported and how it affects acceptance.
+
+```yaml
+# MTP with repetition / presence / frequency penalties
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+  enable_penalty: true
+```
+
 ```{note}
 The field name `speculative_model_dir` can also be used as an alias for `speculative_config.speculative_model`. For example:
 
