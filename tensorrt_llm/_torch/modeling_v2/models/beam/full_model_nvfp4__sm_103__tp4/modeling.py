@@ -246,7 +246,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
 
     The KV cache is BF16, or FP8 when the configuration's ``kv_cache_quant_algo`` is FP8
     (``kv_cache_config.dtype="fp8"``): then the target's and the drafter's caches both hold E4M3
-    codes, each layer with its own FP32 scale from the scale table ``load_checkpoint`` takes.
+    codes, each layer with its own FP32 scale from the scale table ``load_beam_checkpoint`` takes.
     """
 
     # A non-speculative prefill requesting context logits projects every packed token.
@@ -358,7 +358,10 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
     def vocab_size_padded(self) -> int:
         return self.model.vocab_size
 
-    def load_checkpoint(self, checkpoint_dir: str, kv_cache_scales: Optional[dict] = None) -> dict:
+    # The generic load_checkpoint hook bypasses the registered loader and its scale table.
+    def load_beam_checkpoint(
+        self, checkpoint_dir: str, kv_cache_scales: Optional[dict] = None
+    ) -> dict:
         """Fill every parameter from ``checkpoint_dir`` (collective; see the component's load).
 
         ``kv_cache_scales`` is the FP8 KV cache's scale table (``weights.read_kv_cache_scales``):
