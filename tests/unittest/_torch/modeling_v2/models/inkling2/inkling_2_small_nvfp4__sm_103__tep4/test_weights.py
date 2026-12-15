@@ -13,7 +13,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from _inkling2_checkpoint import BF16, F8, F32, U8, checkpoint_layout
+from _inkling2_checkpoint import (
+    BF16,
+    F8,
+    F32,
+    SMALL_TEXT,
+    U8,
+    checkpoint_layout,
+    small_quant_config,
+)
 
 from tensorrt_llm._torch.modeling_v2.models.inkling2.config import InklingDims
 from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
@@ -181,41 +189,7 @@ def test_nvfp4_fc1_weight_and_scale_rows_move_together():
 
 def _small_dims() -> InklingDims:
     """Six layers (layer 5 global; NVFP4 experts in 0-3, MXFP8 in 4-5), small enough to load."""
-    text = SimpleNamespace(
-        num_hidden_layers=6,
-        local_layer_ids=[0, 1, 2, 3, 4],
-        hidden_size=256,
-        vocab_size=1000,
-        unpadded_vocab_size=990,
-        num_attention_heads=8,
-        num_key_value_heads=4,
-        head_dim=128,
-        d_rel=16,
-        rel_extent=64,
-        sliding_window_size=64,
-        sconv_kernel_size=4,
-        n_layers_per_attn_res_block=6,
-        n_routed_experts=8,
-        num_experts_per_tok=2,
-        intermediate_size=128,
-        route_scale=8.0,
-        mlp_gate_softcap=4.0,
-        mlp_up_softcap=25.0,
-        final_logit_softcapping=30.0,
-        qk_l2_clip_threshold=22.627416997969522,
-        rel_l2_clip_threshold=8.0,
-        log_scaling_alpha=0.1,
-        log_scaling_n_floor=8192,
-        rms_norm_eps=1e-6,
-    )
-    groups = [
-        {
-            "compute_dtype": fmt,
-            "tensors": [f"model.llm.layers.{i}.mlp.experts.w13_weight" for i in layers],
-        }
-        for fmt, layers in (("nvfp4", range(4)), ("mxfp8", (4, 5)))
-    ]
-    return InklingDims.from_config(text, {"model": {"parameter_groups": groups}})
+    return InklingDims.from_config(SimpleNamespace(**SMALL_TEXT), small_quant_config())
 
 
 class _RecordingCheckpoint:
