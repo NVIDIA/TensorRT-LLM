@@ -266,6 +266,7 @@ class TestSplitGpuBudgetForDraft:
         mode,
     ) -> None:
         class DraftModelConfig:
+            mapping: Mock
             quant_config = None
             sparse_attention_config = None
             pretrained_config = SimpleNamespace(
@@ -372,6 +373,8 @@ class TestSplitGpuBudgetForDraft:
 
         class DraftModelConfig:
             """A one-layer full-attention draft head without window metadata."""
+
+            mapping: Mock
 
             quant_config = None
             sparse_attention_config = None
@@ -582,9 +585,6 @@ class TestSplitGpuBudgetForDraft:
         c._model_engine.model.model_config.pretrained_config.num_hidden_layers = 40
         # The drafter declares no KV pool dtype (a bare Mock attribute is not a torch.dtype).
         c._model_engine.model.draft_model.draft_kv_dtype = None
-        c._fallback_if_unsupported_kv_cache_manager_v2 = Mock(
-            side_effect=lambda manager_cls, *_: manager_cls
-        )
 
         target_manager = Mock()
 
@@ -771,7 +771,6 @@ def test_helix_attention_dp_draft_cost_uses_the_drafter_shard(mocker):
         speculative_config=DSparkDecodingConfig(max_draft_len=7),
         is_disagg=True,
     )
-    c._draft_model_engine = None
     c._is_encoder_decoder = Mock(return_value=False)
     c._should_create_separate_draft_kv_cache = Mock(return_value=True)
     c._get_num_draft_layers = Mock(return_value=5)
@@ -1653,6 +1652,7 @@ class TestExternalDrafterKvDtype:
 
     def _creator(self, mocker, fixture_request: pytest.FixtureRequest, draft_quant_config):
         class DraftModelConfig:
+            mapping: Mock
             quant_config = draft_quant_config
             sparse_attention_config = None
             pretrained_config = SimpleNamespace(
@@ -2008,14 +2008,29 @@ class TestInt8RecurrentStatePool:
     """Target-declared recurrent storage reaches validation and memory budgeting."""
 
     @staticmethod
-    def _geometry():
-        """A target-declared geometry of Qwen3.8-27B's size (260 rows of 128 bytes per head).
+    def _encoded_target(dtype=None, shape=(260, 128), encoding="test"):
+        """A target declaring Qwen3.8-27B's packed storage (260x128 bytes per head).
         Built here: shared code and its tests do not import a target."""
         import torch
 
-        from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
+        from tensorrt_llm._torch.models.modeling_utils import resolve_recurrent_state_spec
+        from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
 
-        return SSMStatePoolGeometry(layout="test", dtype=torch.int8, shape=(260, 128))
+        target_dtype = torch.int8 if dtype is None else dtype
+
+        @staticmethod
+        def get_recurrent_state_spec(pretrained_config, *, quant_config=None):
+            spec = resolve_recurrent_state_spec(pretrained_config, quant_config=quant_config)
+            if spec is None:
+                return None
+            return spec.with_plane_storage(
+                MambaRole.SSM_STATE,
+                per_shard_shape=shape,
+                dtype=target_dtype,
+                encoding=encoding,
+            )
+
+        return type("Target", (), {"get_recurrent_state_spec": get_recurrent_state_spec})
 
     @staticmethod
     def _tp1() -> SimpleNamespace:
@@ -2029,7 +2044,7 @@ class TestInt8RecurrentStatePool:
 
         from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 
-        def params(ssm_dtype, geometry=None):
+        def params(ssm_dtype, storage_shape=None, encoding=None):
             return MambaKVCacheParams(
                 state_size=128,
                 conv_kernel=4,
@@ -2042,11 +2057,12 @@ class TestInt8RecurrentStatePool:
                 num_draft_layers=0,
                 dtype=torch.bfloat16,
                 mamba_ssm_cache_dtype=ssm_dtype,
-                ssm_state_pool_geometry=geometry,
+                ssm_state_encoding=encoding,
+                ssm_state_storage_shape=storage_shape,
             )
 
         conv_bytes = (48 * 128 + 2 * 16 * 128) * (4 - 1) * 2
-        int8 = params(torch.int8, self._geometry()).get_states_bytes_per_layer(self._tp1())
+        int8 = params(torch.int8, (260, 128), "test").get_states_bytes_per_layer(self._tp1())
         assert int8 == conv_bytes + 48 * 260 * 128
         # Twice the bytes of an int8 state plus 4 bytes per row: the bf16 pool's size plus
         # the scales.
@@ -2060,15 +2076,24 @@ class TestInt8RecurrentStatePool:
             assert params(dtype).get_states_bytes_per_layer(self._tp1()) == (
                 conv_bytes + 48 * 128 * 128 * dtype.itemsize
             )
-        with pytest.raises(ValueError, match="geometry dtype"):
-            params(torch.float32, self._geometry()).get_states_bytes_per_layer(self._tp1())
 
     @staticmethod
     def _model_config(target):
         import torch
 
         return SimpleNamespace(
-            pretrained_config=SimpleNamespace(model_type="qwen3_5_text"),
+            pretrained_config=SimpleNamespace(
+                architectures=["Qwen3_5ForCausalLM"],
+                model_type="qwen3_5_text",
+                num_hidden_layers=2,
+                layer_types=["linear_attention", "full_attention"],
+                linear_num_key_heads=16,
+                linear_num_value_heads=48,
+                linear_key_head_dim=128,
+                linear_value_head_dim=128,
+                linear_conv_kernel_dim=4,
+                torch_dtype=torch.bfloat16,
+            ),
             torch_dtype=torch.bfloat16,
             modeling_v2_target=target,
             quant_config=SimpleNamespace(),
@@ -2080,8 +2105,9 @@ class TestInt8RecurrentStatePool:
         )
 
         config = self._model_config(target=None)
-        with pytest.raises(ValueError, match="selected target to declare"):
+        with pytest.raises(ValueError, match="declare an encoded recurrent-state plane"):
             validate_and_set_mamba_ssm_cache_dtype(config, "int8")
+        assert getattr(config.quant_config, "mamba_ssm_cache_dtype", None) is None
         # Other dtypes are unaffected.
         validate_and_set_mamba_ssm_cache_dtype(config, "bfloat16")
 
@@ -2092,7 +2118,11 @@ class TestInt8RecurrentStatePool:
             type(
                 "DecliningTarget",
                 (),
-                {"get_ssm_state_pool_geometry": classmethod(lambda cls, cfg, dtype: None)},
+                {
+                    "get_recurrent_state_spec": staticmethod(
+                        lambda pretrained_config, *, quant_config=None: None
+                    )
+                },
             ),
         ],
     )
@@ -2101,26 +2131,28 @@ class TestInt8RecurrentStatePool:
             validate_and_set_mamba_ssm_cache_dtype,
         )
 
-        with pytest.raises(ValueError, match="selected target to declare"):
+        with pytest.raises(ValueError, match="declare an encoded recurrent-state plane"):
             validate_and_set_mamba_ssm_cache_dtype(self._model_config(target), "int8")
 
-    def test_int8_is_accepted_when_the_selected_target_declares_geometry(self) -> None:
+    def test_int8_is_accepted_when_the_selected_target_declares_encoding(self) -> None:
         import torch
 
+        from tensorrt_llm._torch.models.modeling_utils import get_model_config_recurrent_state_spec
+        from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
         from tensorrt_llm._torch.pyexecutor.model_loader import (
             validate_and_set_mamba_ssm_cache_dtype,
         )
 
-        geometry = self._geometry()
-        target = type(
-            "Target",
-            (),
-            {"get_ssm_state_pool_geometry": classmethod(lambda cls, cfg, dtype: geometry)},
-        )
-        config = self._model_config(target=target)
+        config = self._model_config(target=self._encoded_target())
         validate_and_set_mamba_ssm_cache_dtype(config, "int8")
         assert config.quant_config.mamba_ssm_cache_dtype == torch.int8
-        assert config.ssm_state_pool_geometry == geometry
+        spec = get_model_config_recurrent_state_spec(config)
+        assert spec is not None
+        ssm_plane = spec.planes_for_role(MambaRole.SSM_STATE)[0]
+        assert ssm_plane.dtype == torch.int8
+        assert ssm_plane.shape == (48, 260, 128)
+        assert ssm_plane.logical_shape == (48, 128, 128)
+        assert ssm_plane.encoding == "test"
 
     def test_loader_accepts_a_frozen_model_config(self) -> None:
         """`ModelConfig.from_pretrained` returns a frozen config, and the layer-wise
@@ -2137,27 +2169,23 @@ class TestInt8RecurrentStatePool:
         )
         config._frozen = True
         validate_and_set_mamba_ssm_cache_dtype(config, "auto")
-        assert config.ssm_state_pool_geometry is None
+        assert config.quant_config.mamba_ssm_cache_dtype == torch.bfloat16
         validate_and_set_mamba_ssm_cache_dtype(config, "float32")
         assert config.quant_config.mamba_ssm_cache_dtype == torch.float32
 
-    def test_loader_rejects_a_geometry_with_the_wrong_storage_dtype(self) -> None:
-        from dataclasses import replace
-
+    def test_loader_rejects_a_declaration_with_the_wrong_storage_dtype(self) -> None:
         import torch
 
         from tensorrt_llm._torch.pyexecutor.model_loader import (
             validate_and_set_mamba_ssm_cache_dtype,
         )
 
-        geometry = replace(self._geometry(), dtype=torch.float32)
-        target = type(
-            "Target",
-            (),
-            {"get_ssm_state_pool_geometry": classmethod(lambda cls, cfg, dtype: geometry)},
-        )
-        with pytest.raises(ValueError, match="geometry dtype"):
-            validate_and_set_mamba_ssm_cache_dtype(self._model_config(target), "int8")
+        target = self._encoded_target(dtype=torch.float32)
+        config = self._model_config(target)
+        config.quant_config.mamba_ssm_cache_dtype = torch.float32
+        with pytest.raises(ValueError, match="plane dtype"):
+            validate_and_set_mamba_ssm_cache_dtype(config, "int8")
+        assert config.quant_config.mamba_ssm_cache_dtype == torch.float32
 
     def test_the_legacy_python_manager_refuses_int8(self) -> None:
         """Only the V2 hybrid manager lays out the int8 pool; the guard runs before any
@@ -2394,6 +2422,35 @@ class TestCacheQuotaPerRequest:
         1 / float32(0.95) (1025 -> 1079 blocks, 67.4375 MiB) and rounds the
         pool up to the 2 MiB allocation granularity: it insists on 68 MiB."""
         assert self._call(_v2_model_config(num_layers=1)) == 68 * (1 << 20)
+
+    @pytest.mark.parametrize(
+        "num_key_value_heads",
+        [3, [2, 4]],
+        ids=["scalar-kv-heads", "per-layer-kv-heads"],
+    )
+    def test_head_count_representation_preserves_quota_floor(
+        self, num_key_value_heads: int | list[int]
+    ) -> None:
+        mapping = Mapping(world_size=2, tp_size=2)
+        model_config = ModelConfig(
+            mapping=mapping,
+            pretrained_config=PretrainedConfig(
+                num_hidden_layers=2,
+                hidden_size=512,
+                num_attention_heads=8,
+                num_key_value_heads=num_key_value_heads,
+                head_dim=64,
+            ),
+        )
+        assert KVCacheManagerV2.get_cache_quota_per_request(
+            model_config,
+            mapping,
+            num_layers=2,
+            tokens_per_block=self.TPB,
+            kv_cache_config=KvCacheConfig(enable_block_reuse=False, avg_seq_len=8192),
+            max_seq_len=self.MSL,
+            is_draft=True,
+        ) == 52 * (1 << 20)
 
     def test_declines_without_runtime_constraints(self):
         """No avg_seq_len (or an explicit pool_ratio) means the runtime builds
@@ -3003,3 +3060,58 @@ class TestGraphCaptureConcurrencyWarning:
         # follows runs the check.
         check = self._build(mocker, tmp_path, draft=True, estimating=True)
         check.assert_not_called()
+
+
+def test_standalone_draft_mirror_window_counts_the_slot_trail(monkeypatch):
+    """The funded window matches the manager's retention: reuse backoff, then the slot trail."""
+    import tensorrt_llm._torch.pyexecutor._util as util_mod
+    import tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 as kvcm
+
+    creator = object.__new__(KvCacheCreator)
+    creator._max_seq_len = 65536
+    creator._speculative_config = object()
+    windows = [4096, 2048]
+    creator._get_draft_max_attention_window = lambda max_seq_len, config: list(windows)
+    monkeypatch.setattr(util_mod, "draft_prompt_lookahead", lambda config: 7)
+
+    def _trail(config, *, is_draft, tokens_per_block):
+        assert is_draft is True and tokens_per_block == 64
+        return 64
+
+    monkeypatch.setattr(kvcm, "_draft_slot_trail_tokens", _trail)
+    config = SimpleNamespace(enable_block_reuse=True)
+    expected = max(
+        kvcm._extend_swa_windows_for_reuse(
+            kvcm._extend_swa_windows_for_reuse(windows, 7, 65536),
+            64,
+            65536,
+        )
+    )
+    assert creator._standalone_draft_mirror_window(config, 64) == expected
+    # A window the trail pushes to max_seq_len is a full-context layer.
+    creator._max_seq_len = 4096 + 64 + 7
+    assert creator._standalone_draft_mirror_window(config, 64) is None
+
+
+def test_standalone_draft_per_token_cost_keeps_the_quota_floor():
+    """The standalone drafter's slope is costed without windows and with the per-request
+    estimates, so the allocator's one-request quota floor still bounds the draft share; the
+    per-request spend estimate is dropped, as the pool is funded from the slope alone."""
+    creator = object.__new__(KvCacheCreator)
+    calls = []
+
+    def _cost(manager_cls, model_config, kv_cache_config, **kwargs):
+        calls.append((kv_cache_config, kwargs))
+        return CacheCost(slope=10, bytes_per_request=5, quota_per_request=77)
+
+    creator._per_manager_cache_cost = _cost
+    config = KvCacheConfig(enable_block_reuse=False, max_attention_window=[4096])
+    cost = creator._standalone_draft_per_token_cost(
+        KVCacheManagerV2, object(), config, mapping=None, tokens_per_block=32
+    )
+    assert cost == CacheCost(slope=10, quota_per_request=77)
+    ((costed_config, kwargs),) = calls
+    assert costed_config.max_attention_window is None
+    assert kwargs == dict(
+        mapping=None, tokens_per_block=32, is_draft=True, include_request_cost=True
+    )

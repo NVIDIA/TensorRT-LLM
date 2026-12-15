@@ -50,7 +50,7 @@ def test_trusted_sparse_mla_matches_exported_launch_abi(
     compiled = Mock()
 
     wrapper = object.__new__(mla_decode.BatchSparseMLADecodePagedTSWrapper)
-    wrapper._state = dict(
+    wrapper.state = dict(
         device=query.device,
         num_qo_heads=heads,
         packed_query=False,

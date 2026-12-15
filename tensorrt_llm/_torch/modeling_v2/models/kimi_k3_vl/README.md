@@ -107,7 +107,7 @@ Kimi K3 SM107 constants: kimi_k3_nvfp4__sm_107__<layout> (<n>): <field>=<value>,
 - **Multi-node disaggregated perf.** QA runs 8k1k disaggregated deployments under
   `tests/scripts/perf/disaggregated/vr200_kimi-k3-nvfp4-dspark_8k1k_*.yaml` (context servers on
   `tp1`, generation on `dep16`, `helix8_moetp2ep4`, `helix8_moeep8`, or `helix16_moetp16ep1`),
-  listed in `tests/integration/test_lists/qa/llm_perf_multinode.yml`. These perf deployments set
+  listed in `tests/integration/test_lists/qa/perf/llm_perf_multinode.yml`. These perf deployments set
   `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`, so their output is not an accuracy signal.
   GSM8K accuracy of the DEP16 deployment is covered by
   `vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_ctx16_dwdp16_gen1_dep16_eplb0_dspark5_ccb-NIXL.yaml`

@@ -55,8 +55,9 @@ from tensorrt_llm.llmapi.llm_args import (BaseLlmArgs, BlockReuseConfig,
                                           EagleDecodingConfig,
                                           EncodeCudaGraphConfig,
                                           ExecutorMemoryType, KvCacheConfig,
-                                          MambaStateConfig, MoeConfig,
-                                          MoeLoadBalancerConfig,
+                                          MambaStateConfig,
+                                          MoeAdaptiveLoadBalancerConfig,
+                                          MoeConfig, MoeLoadBalancerConfig,
                                           MoePerLayerDynamicLoadBalancerConfig,
                                           MTPDecodingConfig, MultimodalConfig,
                                           MultimodalEncoderCudaGraphConfig,
@@ -391,6 +392,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         values = self._per_layer_dynamic()
         values["auxiliary_sms"] = auxiliary_sms
         config = MoeConfig(load_balancer=values)
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.auxiliary_sms == auxiliary_sms
 
     def test_per_layer_dynamic_rejects_more_than_fused_copy_sm_limit(
@@ -406,6 +409,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         values = self._per_layer_dynamic()
         values["helper_slot_mode"] = mode
         config = MoeConfig(load_balancer=values)
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.helper_slot_mode == mode
 
     def test_per_layer_dynamic_rejects_unknown_helper_slot_mode(self) -> None:
@@ -425,6 +430,8 @@ class TestMoeConfigPerLayerDynamicEplb:
 
     def test_planner_defaults_to_halo_q(self) -> None:
         config = MoeConfig(load_balancer=self._per_layer_dynamic())
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.planner == "halo_q"
 
     def test_accepts_halo_r_planner(self) -> None:
@@ -432,6 +439,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         values["planner"] = "halo_r"
         values["helper_slot_mode"] = "shared_banks"
         config = MoeConfig(load_balancer=values)
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.planner == "halo_r"
         assert config.backend == "MEGAMOE_CUTEDSL"
 
@@ -528,6 +537,8 @@ class TestMoeConfigPerLayerDynamicEplb:
         direct = MoePerLayerDynamicLoadBalancerConfig(**values)
         config = MoeConfig(load_balancer=values)
         assert direct.auxiliary_sms == default
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.auxiliary_sms == default
         # Either planner's default leaves the field unset.
         assert "auxiliary_sms" not in direct.model_fields_set
@@ -551,6 +562,8 @@ class TestMoeConfigPerLayerDynamicEplb:
 
         config = MoeConfig(load_balancer=str(config_path))
 
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.planner == "halo_r"
         assert config.load_balancer.auxiliary_sms == 16
 
@@ -765,6 +778,8 @@ class TestMoeConfigPerLayerDynamicEplb:
             "KEEP": "value",
             "CUDA_SCALE_LAUNCH_QUEUES": "4x",
         }
+        assert isinstance(config.load_balancer,
+                          MoePerLayerDynamicLoadBalancerConfig)
         assert config.load_balancer.mode == "per_layer_dynamic"
         monkeypatch.setattr(torch.cuda, "is_initialized", (lambda: True))
         assert configure_moe_launch_queues(config, overrides) == overrides
@@ -1015,6 +1030,151 @@ class TestMoeConfigTactic:
         kwargs = checkpoint_loader.load_config.call_args.kwargs
         assert kwargs["moe_tactic"] == "grouped_gemm.nvfp4"
         assert kwargs["moe_backend"] == "AUTO"
+
+
+@pytest.mark.cpu_only
+class TestMoeConfigAdaptiveEplb:
+
+    def test_adaptive_mode_parses_to_its_config(self) -> None:
+        config = MoeConfig(backend="MEGAMOE_CUTEDSL",
+                           load_balancer={
+                               "mode": "adaptive",
+                               "num_slots": 512
+                           })
+        assert isinstance(config.load_balancer, MoeAdaptiveLoadBalancerConfig)
+        assert config.load_balancer.num_slots == 512
+
+    @pytest.mark.parametrize("backend", ["AUTO", "MEGAMOE_CUTEDSL"])
+    def test_auto_resolves_to_the_backend_that_balances(self,
+                                                        backend: str) -> None:
+        """AUTO becomes MEGAMOE_CUTEDSL, as under per-layer dynamic EPLB.
+
+        The architecture's AUTO choice (TRTLLM-Gen for DeepSeek-V4 on SM100,
+        CUTLASS otherwise) has no implementation that supports adaptive EPLB,
+        so keeping AUTO would leave the balancer without a layer. A layer
+        MegaMoE CuteDSL cannot serve still runs as plain EP.
+        """
+        config = MoeConfig(backend=backend,
+                           load_balancer={
+                               "mode": "adaptive",
+                               "num_slots": 512
+                           })
+        assert config.backend == "MEGAMOE_CUTEDSL"
+
+    def test_a_tactic_keeps_auto(self) -> None:
+        config = MoeConfig(tactic="cutedsl.mega_moe",
+                           load_balancer={
+                               "mode": "adaptive",
+                               "num_slots": 512
+                           })
+        assert config.backend == "AUTO"
+
+    @pytest.mark.parametrize("backend",
+                             ["CUTLASS", "TRTLLM", "MEGAMOE_DEEPGEMM"])
+    def test_refuses_a_backend_that_cannot_balance(self, backend: str) -> None:
+        """The error says which backend balances, why, and what to set.
+
+        Before, every layer ran outside the balancer and it only logged.
+        """
+        with pytest.raises(ValidationError) as error:
+            MoeConfig(backend=backend,
+                      load_balancer={
+                          "mode": "adaptive",
+                          "num_slots": 512
+                      })
+        text = str(error.value)
+        assert f"moe_config.backend='{backend}' cannot run adaptive EPLB" in text
+        assert "runs only on the MEGAMOE_CUTEDSL MoE backend" in text
+        assert "Set moe_config.backend to 'MEGAMOE_CUTEDSL' or 'AUTO'" in text
+
+    def test_unquoted_yaml_off_switches(self) -> None:
+        """``yaml.safe_load`` reads unquoted ``off`` as False; the switches take it."""
+        config = MoeConfig(**yaml.safe_load("backend: MEGAMOE_CUTEDSL\n"
+                                            "load_balancer:\n"
+                                            "  mode: adaptive\n"
+                                            "  num_slots: 512\n"
+                                            "  balance: off\n"
+                                            "  time_model: off\n"))
+        assert isinstance(config.load_balancer, MoeAdaptiveLoadBalancerConfig)
+        assert config.load_balancer.balance == "off"
+        assert config.load_balancer.time_model == "off"
+        on = MoeAdaptiveLoadBalancerConfig(num_slots=512, balance=True)
+        assert on.balance == "on"
+        with pytest.raises(ValidationError):
+            MoeAdaptiveLoadBalancerConfig(num_slots=512, time_model=True)
+
+    def test_tactic_must_match_an_implementation_that_balances(self) -> None:
+        adaptive = {"mode": "adaptive", "num_slots": 512}
+        MoeConfig(tactic="cutedsl.mega_moe", load_balancer=adaptive)
+        with pytest.raises(ValidationError,
+                           match="none of which supports adaptive EPLB"):
+            MoeConfig(tactic="cutlass", load_balancer=adaptive)
+
+    @pytest.mark.parametrize(
+        "num_slots, num_experts, message",
+        [
+            pytest.param(12, 6, "multiple of `ep_size`", id="experts-ep"),
+            pytest.param(8, 12, "at least `num_experts`", id="few-slots"),
+            pytest.param(10, 8, "divisible by `ep_size`", id="slots-ep"),
+            pytest.param(8, 8, "at least 16", id="no-spare-slot"),
+            pytest.param(12, 8, "at least 16", id="one-spare-slot"),
+        ],
+    )
+    def test_validates_expert_capacity_after_setup(self, num_slots: int,
+                                                   num_experts: int,
+                                                   message: str) -> None:
+        config = MoeAdaptiveLoadBalancerConfig(num_slots=num_slots)
+        with pytest.raises(ValueError, match=message):
+            config.setup(ep_rank=0, ep_size=4)
+            config.validate_expert_capacity(num_experts)
+
+    def test_expert_capacity_requires_setup(self) -> None:
+        config = MoeAdaptiveLoadBalancerConfig(num_slots=16)
+        with pytest.raises(ValueError, match=r"Call setup\(\)"):
+            config.validate_expert_capacity(num_experts=8)
+        with pytest.raises(ValueError, match=r"Call setup\(\)"):
+            config.least_slots(8)
+        config.setup(ep_rank=0, ep_size=4)
+        config.validate_expert_capacity(num_experts=8)
+
+    def test_balance_off_takes_the_home_slots_alone(self) -> None:
+        """``balance: off`` installs no replica, so it needs no spare slot."""
+        config = MoeAdaptiveLoadBalancerConfig(num_slots=8, balance="off")
+        config.setup(ep_rank=0, ep_size=4)
+        config.validate_expert_capacity(num_experts=8)
+        with pytest.raises(ValueError, match="at least `num_experts`"):
+            config.validate_expert_capacity(num_experts=12)
+
+    @pytest.mark.parametrize(
+        "ep_size, least",
+        [(32, 448), (64, 512), (128, 640), (96, 576)],
+    )
+    def test_least_slots_leave_every_rank_a_free_slot(self, ep_size: int,
+                                                      least: int) -> None:
+        """The least slot count gives every rank two spare slots.
+
+        384 experts: one spare slot per rank (512 slots at EP128) leaves a planned layout no free
+        slot to install into.
+        """
+        from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import (
+            ExpertGeometry, active_slots)
+        config = MoeAdaptiveLoadBalancerConfig(num_slots=least)
+        config.setup(ep_rank=0, ep_size=ep_size)
+        assert config.least_slots(384) == least
+        config.validate_expert_capacity(384)
+        geometry = ExpertGeometry(384, least, ep_size)
+        assert active_slots(geometry) == least - ep_size
+        with pytest.raises(ValueError, match=f"at least {least}"):
+            short = MoeAdaptiveLoadBalancerConfig(num_slots=least - ep_size)
+            short.setup(ep_rank=0, ep_size=ep_size)
+            short.validate_expert_capacity(384)
+
+    def test_experts_not_divisible_by_ep_are_refused(self) -> None:
+        ep_size = 72  # 384 experts do not divide over 72 ranks; any other non-divisor hits the same check
+        config = MoeAdaptiveLoadBalancerConfig(num_slots=ep_size * 8)
+        config.setup(ep_rank=0, ep_size=ep_size)
+        with pytest.raises(ValueError, match="multiple of `ep_size`"):
+            config.validate_expert_capacity(384)
 
 
 @pytest.mark.cpu_only
@@ -1459,6 +1619,7 @@ def test_dspark_block_size_resolved_from_checkpoint(tmp_path):
         speculative_config=spec_cfg,
     )
 
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.block_size == 5
 
 
@@ -1544,6 +1705,7 @@ def test_dspark_target_layer_ids_resolved_from_checkpoint(tmp_path):
     )
 
     # Order is preserved (projection columns are order-dependent).
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.target_layer_ids == [3, 1, 2]
 
 
@@ -1574,6 +1736,7 @@ def test_dspark_nested_language_config(tmp_path: Path, spelling: str) -> None:
                                                 speculative_model=tmp_path),
     )
     spec = args.speculative_config
+    assert isinstance(spec, DSparkDecodingConfig)
     assert spec.target_layer_ids == [0, 20, 39]
     assert spec.mask_token_id == 0
     assert spec.block_size == 5
@@ -1598,6 +1761,7 @@ def test_dspark_language_scope_precedes_legacy_fallback(tmp_path: Path) -> None:
         speculative_config=DSparkDecodingConfig(max_draft_len=5,
                                                 speculative_model=tmp_path),
     )
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.target_layer_ids == [0, 20, 39]
     assert args.speculative_config.mask_token_id == 0
     assert args.speculative_config.markov_rank == 256
@@ -1618,6 +1782,7 @@ def test_dspark_target_layer_ids_matching_override_accepted(tmp_path):
         speculative_config=spec_cfg,
     )
 
+    assert isinstance(args.speculative_config, DSparkDecodingConfig)
     assert args.speculative_config.target_layer_ids == [1, 2, 3]
 
 
@@ -2977,6 +3142,7 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
     assert config.remote_cache_config.donor is None
     # The default transport is NIXL with its defaults.
     nixl = remote(directory=str(tmp_path), donor={"size": 1 << 30}).transport
+    assert isinstance(nixl, llm_args_mod.RemoteNixlTransportConfig)
     assert (nixl.kind, nixl.transfer_timeout_s,
             nixl.ucx_devices) == ("nixl", 30.0, None)
     assert KvCacheConfig().remote_cache_config is None
@@ -3098,22 +3264,26 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
                    }),
     ):
         assert remote(**good.model_dump()) == good
-    assert remote(directory=str(tmp_path),
-                  donor={
-                      "size": 1 << 30
-                  },
-                  transport={
-                      "kind": "fabric",
-                      "donor_reserve_size": 8 << 30
-                  }).transport.donor_reserve_size == 8 << 30
-    assert remote(directory=str(tmp_path),
+    fabric = remote(directory=str(tmp_path),
+                    donor={
+                        "size": 1 << 30
+                    },
+                    transport={
+                        "kind": "fabric",
+                        "donor_reserve_size": 8 << 30
+                    }).transport
+    assert isinstance(fabric, llm_args_mod.RemoteFabricTransportConfig)
+    assert fabric.donor_reserve_size == 8 << 30
+    nixl = remote(directory=str(tmp_path),
                   donor={
                       "size": 1 << 30
                   },
                   transport={
                       "kind": "nixl",
                       "ucx_devices": "rdma_vf_rail{GPU}:1, mlx5_1"
-                  }).transport.ucx_devices
+                  }).transport
+    assert isinstance(nixl, llm_args_mod.RemoteNixlTransportConfig)
+    assert nixl.ucx_devices
     with pytest.raises(ValidationError):
         KvCacheConfig(remote_cache_config={
             "directory": str(tmp_path),
@@ -3548,6 +3718,35 @@ class TestMultimodalConfig:
 
         assert args.multimodal_config.encoder_cache_max_bytes == 0
         assert multimodal_config.encoder_cache_max_bytes == 1024**2
+
+    @pytest.mark.parametrize("mm_encoder_only", [False, True],
+                             ids=["prefill_worker", "encoder_worker"])
+    def test_mm_disaggregation_env_disables_mm_encoder_off_encoder_worker(
+            self, monkeypatch, mm_encoder_only):
+        monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+        args = TorchLlmArgs(model=llama_model_path,
+                            checkpoint_format="HF",
+                            mm_encoder_only=mm_encoder_only)
+
+        cache_bytes = args.multimodal_config.encoder_cache_max_bytes
+        assert args.disable_mm_encoder is not mm_encoder_only
+        assert (cache_bytes == 0) is not mm_encoder_only
+
+    def test_multimodal_encoder_role_is_known_at_validation(self, monkeypatch):
+        """MultimodalEncoder keeps its encoder under TLLM_MULTIMODAL_DISAGGREGATED=1."""
+        monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+
+        class Built(Exception):
+            pass
+
+        def build_model(encoder):
+            raise Built(encoder.args)
+
+        monkeypatch.setattr(MultimodalEncoder, "_build_model", build_model)
+        with pytest.raises(Built) as built:
+            MultimodalEncoder(model=llama_model_path)
+        args = built.value.args[0]
+        assert args.mm_encoder_only and not args.disable_mm_encoder
 
     @pytest.mark.parametrize(
         ("value", "expected"),
@@ -4999,6 +5198,7 @@ class TestTorchLlmArgs:
 
         with pytest.raises(ValueError):
             args = TorchLlmArgs(model=llama_model_path)
+            # pyrefly: ignore [missing-attribute]
             args.invalid_arg = 1
 
     @pytest.mark.cpu_only
@@ -5162,6 +5362,39 @@ class TestStrictBaseModelArbitraryArgs:
         pybind_config = CacheTransceiverConfig(
             backend="NIXL", kv_cache_bounce_size_mb=384)._to_pybind()
         assert not any("bounce" in attr for attr in dir(pybind_config))
+
+        # NIXL agent tuning fields default to backend-aware delay (None -> 2000 us on UCX,
+        # 0 us on LIBFABRIC), unset worker count, and opt-in NUMA affinity (False).
+        assert config.nixl_progress_thread_delay_us is None
+        assert config.nixl_num_workers is None
+        assert config.enable_nixl_numa_affinity is False
+
+        custom = CacheTransceiverConfig(
+            nixl_progress_thread_delay_us=0,
+            nixl_num_workers=2,
+            enable_nixl_numa_affinity=True,
+        )
+        assert custom.nixl_progress_thread_delay_us == 0
+        assert custom.nixl_num_workers == 2
+        assert custom.enable_nixl_numa_affinity is True
+
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_progress_thread_delay_us=-1)
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_progress_thread_delay_us=2_147_483_648)
+        assert CacheTransceiverConfig(
+            nixl_progress_thread_delay_us=2_147_483_647
+        ).nixl_progress_thread_delay_us == 2_147_483_647
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_num_workers=0)
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_num_workers=-2)
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_num_workers=257)
+        with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_num_workers=4_294_967_296)
+
+        assert not any("nixl_" in attr for attr in dir(pybind_config))
 
         # Arbitrary arguments should be rejected
         with pytest.raises(ValidationError) as exc_info:
@@ -6189,6 +6422,8 @@ def test_kv_cache_compression_config_dispatches_by_algorithm():
             "scale_checkpoint_path": "/tmp/nvfp4-kv-scales",
         },
     ).kv_cache_compression_config
+    assert isinstance(cold_config_with_scales,
+                      ColdPageQuantizationCompressionConfig)
     assert cold_config_with_scales.scale_checkpoint_path == "/tmp/nvfp4-kv-scales"
 
     for options, expected in [
@@ -6206,6 +6441,7 @@ def test_kv_cache_compression_config_dispatches_by_algorithm():
                 **options
             },
         ).kv_cache_compression_config
+        assert isinstance(config, ColdPageQuantizationCompressionConfig)
         assert (config.skip_rope_quantization,
                 config.nvfp4_residual_dim) == expected
         assert ColdPageQuantizationCompressionConfig.model_validate_json(

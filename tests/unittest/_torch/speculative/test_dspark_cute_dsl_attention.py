@@ -3,11 +3,15 @@
 
 """GPU correctness tests for the DSpark CuteDSL attention op."""
 
+from collections.abc import Callable
+from functools import lru_cache
 from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from _torch.helpers import triton_num_compiled
 
 from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as attention_op
@@ -18,8 +22,13 @@ from tensorrt_llm._torch.cute_dsl_utils import (
 )
 from tensorrt_llm._torch.models import modeling_dspark as dspark
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.bindings.BuildInfo import is_cuda_architecture_built
 
 _ROPE_DIM = 64
+_IS_SM103 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
+_H8_SWITCH = "TRTLLM_ENABLE_DSPARK_SM103_H8"
+_H8_OP = "try_dspark_attention_h8_sm103"
+_compile_h8_fallback = lru_cache(maxsize=1)(attention_op._compile_dspark_attention)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -101,18 +110,20 @@ def _with_row_padding(x: torch.Tensor, padding: int = 128) -> torch.Tensor:
 
 
 def _reference(
-    q,
-    draft_block,
-    kv_pages,
-    block_tables,
-    positions,
-    valid_lengths,
-    capacities,
-    attn_sink,
-    inverse_rope_freqs,
-    softmax_scale,
-):
-    """Gather absolute context positions and compute sink attention in FP32."""
+    q: torch.Tensor,
+    draft_block: torch.Tensor,
+    kv_pages: torch.Tensor,
+    block_tables: torch.Tensor,
+    positions: torch.Tensor,
+    valid_lengths: torch.Tensor,
+    capacities: torch.Tensor,
+    attn_sink: torch.Tensor,
+    inverse_rope_freqs: torch.Tensor,
+    softmax_scale: float,
+    *,
+    accum_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Gather absolute context positions and compute sink attention independently."""
     tables = block_tables.cpu()
     outputs = []
     for row, (end, length, capacity) in enumerate(
@@ -126,10 +137,11 @@ def _reference(
             kv = torch.cat((context, draft_block[row, : q.shape[1]]))
         else:
             kv = draft_block[row, : q.shape[1]]
-        scores = torch.einsum("shd,td->sht", q[row].float(), kv.float()) * softmax_scale
-        sink = attn_sink[None, :, None].expand(q.shape[1], -1, 1)
+        kv = kv.to(accum_dtype)
+        scores = torch.einsum("shd,td->sht", q[row].to(accum_dtype), kv) * softmax_scale
+        sink = attn_sink.to(accum_dtype)[None, :, None].expand(q.shape[1], -1, 1)
         probs = torch.cat((scores, sink), dim=-1).softmax(-1)[..., :-1]
-        outputs.append(torch.einsum("sht,td->shd", probs, kv.float()).to(q.dtype))
+        outputs.append(torch.einsum("sht,td->shd", probs, kv).to(q.dtype))
     return dspark._rope_last_dims_batched(
         torch.stack(outputs),
         _ROPE_DIM,
@@ -146,6 +158,7 @@ def _reference(
         ("block_size", "draft block size must be 1 to 8"),
         ("valid_len_dtype", "valid_len must use INT64"),
         ("freqs_shape", "inverse_rope_freqs shape must be"),
+        ("q_alignment", "q and kv_cache must be 16-byte aligned"),
     ],
 )
 def test_fused_dsv4_dspark_attention_support_gate_logs_rejection(monkeypatch, invalid_case, reason):
@@ -167,6 +180,8 @@ def test_fused_dsv4_dspark_attention_support_gate_logs_rejection(monkeypatch, in
         inputs[0] = q.repeat(1, 2, 1, 1)[:, :9].contiguous()
     elif invalid_case == "valid_len_dtype":
         inputs[2] = inputs[2].to(torch.int32)
+    elif invalid_case == "q_alignment":
+        inputs[0] = q.new_empty(q.numel() + 1)[1:].view_as(q)
     else:
         inputs[4] = freqs[:, :, :-1].contiguous()
 
@@ -193,6 +208,7 @@ def test_fused_dsv4_dspark_attention_support_gate_logs_rejection(monkeypatch, in
         ("page_stride", "positive 16-byte-aligned page stride"),
         ("draft_shape", "draft KV must have shape"),
         ("draft_layout", "must be contiguous"),
+        ("draft_alignment", "must have 16-byte-aligned base addresses"),
         ("table_dtype", "contiguous INT32 rows"),
         ("table_layout", "contiguous INT32 rows"),
         ("positions", "positions must be a contiguous INT64"),
@@ -220,6 +236,9 @@ def test_fused_dsv4_dspark_attention_rejects_invalid_inputs_before_launch(
         inputs["draft_block"] = inputs["draft_block"][:, :7].contiguous()
     elif invalid_case == "draft_layout":
         inputs["draft_block"] = F.pad(inputs["draft_block"], (0, 128))[..., :512]
+    elif invalid_case == "draft_alignment":
+        draft = inputs["draft_block"]
+        inputs["draft_block"] = draft.new_empty(draft.numel() + 1)[1:].view_as(draft)
     elif invalid_case == "table_dtype":
         inputs["block_tables"] = inputs["block_tables"].long()
     elif invalid_case == "table_layout":
@@ -235,7 +254,7 @@ def test_fused_dsv4_dspark_attention_rejects_invalid_inputs_before_launch(
         pytest.fail("invalid inputs reached compilation or a kernel launch")
 
     monkeypatch.setattr(attention_op, "_get_dspark_arch_str", lambda: "sm_100")
-    key = (6, 128, 32, attention_op._get_dspark_arch_str())
+    key = (6, 128, 32, attention_op._get_dspark_arch_str(), False)
     monkeypatch.setattr(attention_op, "_dspark_attention_kernel_cache", {key: unexpected_launch})
     monkeypatch.setattr(attention_op, "_compile_dspark_attention", unexpected_launch)
     with pytest.raises(ValueError, match=reason):
@@ -252,6 +271,179 @@ def _write_reference(cache, main_kv, inputs):
             page = int(inputs["block_tables"][row, token // cache.shape[1]])
             cache[page, token % cache.shape[1]] = main_kv[row, 0]
     return cache
+
+
+@triton.jit
+def _copy_queries_with_early_pdl(
+    src: tl.tensor, dst: tl.tensor, delay_ns: tl.constexpr, BLOCK: tl.constexpr
+) -> None:
+    tl.extra.cuda.gdc_launch_dependents()
+    start = tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
+    )
+    now = start
+    while now - start < delay_ns:
+        now = tl.inline_asm_elementwise(
+            "mov.u64 $0, %globaltimer;", "=l", [], dtype=tl.int64, is_pure=False, pack=1
+        )
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(dst + offsets, tl.load(src + offsets))
+
+
+def _require_h8_native() -> Callable[..., torch.Tensor | None]:
+    if not is_cuda_architecture_built(103):
+        pytest.skip("TensorRT-LLM was built without SM103")
+    return torch.ops.trtllm.try_dspark_attention_h8_sm103
+
+
+@pytest.mark.skipif(not _IS_SM103, reason="Native DSpark H8 requires SM103")
+@pytest.mark.parametrize(
+    ("batch", "block", "page_size", "pdl"), [(4, 5, 32, False), (8, 8, 128, True)]
+)
+def test_dspark_h8_rule2_cuda_graph(
+    batch: int, block: int, page_size: int, pdl: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    native = _require_h8_native()
+    monkeypatch.delenv(_H8_SWITCH, raising=False)
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1" if pdl else "0")
+    inputs = _make_inputs(
+        heads=8,
+        block=block,
+        page_size=page_size,
+        positions=[390, 257, 0, 130] * (batch // 4),
+        valid_lengths=[128, 128, 0, 3] * (batch // 4),
+        capacities=[512, 240, 0, 512] * (batch // 4),
+    )
+    # The column containing position 256 is inside the window but beyond capacity.
+    inputs["block_tables"][1, 256 // page_size] = -1
+    # Zero logits and no history give each draft row weight 1/(block + 1).
+    # These BF16 products round to equal magnitudes before the rotary subtraction.
+    pair = (1.5078125, -1.515625) if block == 5 else (1.15625, -1.1640625)
+    inputs["attn_sink"][0] = 0
+    inputs["draft_block"][2].zero_()
+    inputs["draft_block"][2, 0, 448:450] = torch.tensor(pair, device="cuda", dtype=torch.bfloat16)
+    inputs["inverse_rope_freqs"][2, :, 0].fill_(2**-0.5)
+    checked = Mock(wraps=native)
+
+    def forward(q: torch.Tensor) -> torch.Tensor:
+        return attention_op.fused_dsv4_dspark_attention(**(inputs | {"q": q}), pdl=True)
+
+    def checked_native(*args: torch.Tensor | float | bool) -> torch.Tensor:
+        assert args[-1] is pdl
+        out = checked(*args)
+        assert out is not None
+        return out
+
+    monkeypatch.setattr(torch.ops.trtllm, _H8_OP, checked_native)
+    assert native(*((inputs | {"q": inputs["q"].half()}).values()), pdl) is None
+    queries = inputs["q"]
+    assert forward(queries).dtype == torch.bfloat16
+    assert checked.call_count == 1
+    new_queries = torch.randn_like(queries)
+
+    def update_queries() -> None:
+        if pdl:
+            _copy_queries_with_early_pdl[(queries.numel() // 4096,)](
+                new_queries,
+                queries,
+                200_000,
+                BLOCK=4096,
+                # pyrefly: ignore [unexpected-keyword]
+                launch_pdl=True,
+            )
+        else:
+            queries.copy_(new_queries)
+
+    update_queries()
+    graph = torch.cuda.CUDAGraph(keep_graph=pdl)
+    with torch.cuda.graph(graph):
+        update_queries()
+        captured = forward(queries)
+        chained = forward(captured)
+    assert checked.call_count == 3
+    if pdl:
+        from cuda.bindings import driver as cu
+
+        if hasattr(cu, "CUgraphEdgeData"):
+            handle = cu.CUgraph(init_value=graph.raw_cuda_graph())
+            err, _, _, _, count = cu.cuGraphGetEdges(handle, 0)
+            assert err == cu.CUresult.CUDA_SUCCESS
+            err, _, _, edges, _ = cu.cuGraphGetEdges(handle, count)
+            assert err == cu.CUresult.CUDA_SUCCESS
+            # CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+            assert sum(edge.type == 1 for edge in edges) == 2
+
+    for start in (127, 257):
+        inputs["positions"][0] = start
+        inputs["valid_lengths"][0] = min(start, 128)
+        new_queries.normal_()
+        new_queries[2].zero_()
+        queries.zero_()
+        graph.replay()
+        assert checked.call_count == 3
+        assert captured[2, :, 0, 448].abs().amax().item() < 5e-8
+        for out, q in ((captured, new_queries), (chained, captured)):
+            expected = _reference(**(inputs | {"q": q}), accum_dtype=torch.float64)
+            assert torch.isfinite(out).all()
+            torch.testing.assert_close(out, expected, rtol=5e-2, atol=3e-2)
+            cosine = F.cosine_similarity(out.double(), expected.double(), dim=-1).amin().item()
+            assert cosine >= 0.999998, f"Minimum Rule-2 cosine was {cosine:.9f}"
+
+
+@pytest.mark.skipif(not _IS_SM103, reason="Tests the SM103 H8 dispatch and fallback")
+@pytest.mark.parametrize("mode", ["enabled", "disabled", "missing", "declined", "fault"])
+def test_dspark_h8_warmup_preserves_graph_fallback(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    native = None if mode == "missing" else Mock(return_value=None)
+    if mode == "enabled":
+        native = Mock(wraps=_require_h8_native())
+    monkeypatch.setenv(_H8_SWITCH, "0" if mode == "disabled" else str(True))
+    monkeypatch.setattr(torch.ops.trtllm, _H8_OP, native, raising=False)
+    monkeypatch.setattr(attention_op, "_dspark_attention_kernel_cache", {})
+    monkeypatch.setattr(attention_op, "_compile_dspark_attention", _compile_h8_fallback)
+    if mode == "fault":
+        monkeypatch.setattr(
+            torch.cuda, "synchronize", Mock(side_effect=RuntimeError("native CUDA fault"))
+        )
+        with pytest.raises(RuntimeError, match="native CUDA fault"):
+            attention_op.warmup_fused_dsv4_dspark_attention(5, 1e-6, 8)
+        return
+    attention_op.warmup_fused_dsv4_dspark_attention(5, 1e-6, 8)
+    if native is not None:
+        assert native.call_count == int(mode in ("enabled", "declined"))
+
+    for batch in (5, 7) if mode == "enabled" else (4, 5):
+        inputs = _make_inputs(heads=8, batch=batch, block=5, page_size=128)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = attention_op.fused_dsv4_dspark_attention(**inputs)
+        graph.replay()
+        torch.testing.assert_close(captured, _reference(**inputs), rtol=5e-2, atol=3e-2)
+    if native is not None:
+        assert native.call_count == {"enabled": 1, "disabled": 0, "declined": 2}[mode]
+
+
+@pytest.mark.parametrize("sms", [(100, 103), (103, 100)])
+def test_dspark_h8_checks_query_device_and_switch(
+    sms: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    native = Mock()
+    monkeypatch.setattr(torch.ops.trtllm, _H8_OP, native, raising=False)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device: divmod(sms[device.index], 10)
+    )
+    sm103 = torch.device("cuda", sms.index(103))
+    sm100 = torch.device("cuda", sms.index(100))
+    monkeypatch.setenv(_H8_SWITCH, str(True))
+    assert attention_op._get_dspark_h8_op(sm103, 8, 4) is native
+    assert attention_op._get_dspark_h8_op(sm100, 8, 4) is None
+    monkeypatch.setenv(_H8_SWITCH, "typo")
+    with pytest.raises(ValueError, match=_H8_SWITCH):
+        attention_op._get_dspark_h8_op(sm103, 8, 8)
+    assert attention_op._get_dspark_h8_op(sm103, 8, 5) is None
+    monkeypatch.setattr(torch.ops.trtllm, _H8_OP, None)
+    assert attention_op._get_dspark_h8_op(sm103, 8, 8) is None
 
 
 @pytest.mark.parametrize(
@@ -287,7 +479,12 @@ def test_fused_dsv4_dspark_attention_matches_reference(heads, block, page_size):
         pytest.param(128, 256, 1, True, id="managed_page_write_256"),
     ],
 )
-def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_repeats, page_write):
+def test_fused_dsv4_dspark_attention_cuda_graph_replay(
+    heads, page_size, batch_repeats, page_write, monkeypatch
+):
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    cache = {}
+    monkeypatch.setattr(attention_op, "_dspark_attention_kernel_cache", cache)
     inputs = _make_inputs(
         3,
         heads=heads,
@@ -318,9 +515,14 @@ def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_r
         draft = preparation_op.cute_dsl_dspark_rmsnorm_rope_draft_block(
             block_x, weight, block_freqs, 1e-6
         )
-        return attention_op.fused_dsv4_dspark_attention(**(inputs | {"draft_block": draft})), draft
+        output = attention_op.fused_dsv4_dspark_attention(
+            **(inputs | {"draft_block": draft}), pdl=page_write
+        )
+        return output, draft
 
     forward()
+    arch = attention_op._get_dspark_arch_str()
+    assert set(cache) == {(6, heads, page_size, arch, page_write and get_sm_version() != 107)}
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured, draft = forward()
@@ -428,7 +630,7 @@ def test_compile_without_real_specimens_and_cached_wrapper_avoids_views(monkeypa
     monkeypatch.setattr(
         attention_op,
         "_dspark_attention_kernel_cache",
-        {(5, 128, 32, arch_str): compiled},
+        {(5, 128, 32, arch_str, False): compiled},
     )
     inputs = _make_inputs(41, block=5, positions=[257, 9])
 
@@ -1002,8 +1204,11 @@ def test_warmup_uses_configured_head_count(monkeypatch, num_heads):
     )
     calls = []
 
-    def attention(q, draft, cache, tables, positions, lengths, capacities, sink, freqs, scale):
+    def attention(
+        q, draft, cache, tables, positions, lengths, capacities, sink, freqs, scale, *, pdl=False
+    ):
         assert q.shape == (1, 5, num_heads, 512)
+        assert not pdl
         assert sink.shape == (num_heads,)
         calls.append(num_heads)
 
@@ -1491,3 +1696,124 @@ def test_managed_dspark_attention_matches_reference(heads, page_size, fused, mon
     assert fused_attention.called == fused
     torch.testing.assert_close(actual, expected, rtol=8e-2, atol=1e-2)
     torch.testing.assert_close(inputs["kv_pages"], expected_cache, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(get_sm_version() not in (100, 103), reason="MXFP8 projections on SM100/103")
+@pytest.mark.parametrize("requests,block", ((25, 5), (320, 3)))
+def test_mxfp8_projections_match_bf16(monkeypatch, requests, block):
+    """The MXFP8 draft attention stays within MXFP8 activation rounding of the BF16 path on the
+    exact dequantization of the same FP8 weights, and its CUDA graph replays the eager bits."""
+    import types
+
+    import tensorrt_llm._torch.attention.backends.sparse.csa2.projection as projection
+    from tensorrt_llm._torch.models.modeling_dspark import (
+        _prepare_dspark_attention_rope,
+        dspark_attention_forward_batched,
+        dspark_mxfp8_projections,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(requests)
+    shapes = {
+        "wq_a": (_TP_Q_RANK, _TP_HIDDEN, 0.02),
+        "wkv": (_TP_HEAD_DIM, _TP_HIDDEN, 0.02),
+        "wq_b": (_TP_HEADS * _TP_HEAD_DIM, _TP_Q_RANK, 0.03),
+        "wo_a": (_TP_GROUPS * _TP_O_RANK, _TP_HEADS * _TP_HEAD_DIM // _TP_GROUPS, 0.02),
+        "wo_b": (_TP_HIDDEN, _TP_GROUPS * _TP_O_RANK, 0.02),
+    }
+    # The stage's CSA2 module holds MXFP8 Linears; wo_a comes as the checkpoint's 32x32 pair.
+    attn = types.SimpleNamespace(_fp8_alpha=torch.ones(1, device="cuda", dtype=torch.float32))
+    weights = {}
+    wo_a = None
+    for name, (n, k, std) in shapes.items():
+        q, scales, weights[name] = _fp8_rows(n, k, std, gen)
+        if name == "wo_a":
+            wo_a = (q, scales[::32].contiguous().view(torch.float8_e8m0fnu))
+        else:
+            linear = types.SimpleNamespace(
+                weight=q, weight_scale=torch.ops.trtllm.block_scale_interleave(scales)
+            )
+            setattr(attn, "o_b_proj" if name == "wo_b" else name, linear)
+    assert wo_a is not None
+    rows = requests * block
+    old_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        mxfp8 = dspark_mxfp8_projections(attn, wo_a, 32, _TP_GROUPS, _TP_O_RANK, _ROPE_DIM, rows)
+    finally:
+        torch.set_default_dtype(old_dtype)
+    assert mxfp8 is not None and mxfp8.unit_rotation.dtype == torch.float32
+    weights.update(
+        q_norm_w=(1 + 0.1 * torch.randn(_TP_Q_RANK, generator=gen, device="cuda")).bfloat16(),
+        kv_norm_w=(1 + 0.1 * torch.randn(_TP_HEAD_DIM, generator=gen, device="cuda")).bfloat16(),
+        attn_sink=torch.randn(_TP_HEADS, generator=gen, device="cuda"),
+    )
+    x = torch.randn(requests, block, _TP_HIDDEN, generator=gen, device="cuda").bfloat16()
+    main_x = torch.randn(requests, 1, _TP_HIDDEN, generator=gen, device="cuda").bfloat16()
+    window = (
+        torch.randn(requests + 1, _TP_WINDOW, _TP_HEAD_DIM, generator=gen, device="cuda") / 2
+    ).bfloat16()
+    slots = torch.randperm(requests, generator=gen, device="cuda")
+    start_pos = 3000 + torch.randint(0, 900, (requests,), generator=gen, device="cuda")
+    valid_len = torch.randint(1, _TP_WINDOW + 1, (requests,), generator=gen, device="cuda")
+    freqs = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 4000, device="cuda")
+    rope = _prepare_dspark_attention_rope(start_pos, block, freqs)
+    kwargs = dict(
+        persist=True,
+        rope_metadata=rope,
+        freqs_cis=freqs,
+        q_b_norm_enabled=False,
+        n_heads=_TP_HEADS,
+        head_dim=_TP_HEAD_DIM,
+        rope_head_dim=_ROPE_DIM,
+        n_groups=_TP_GROUPS,
+        o_lora_rank=_TP_O_RANK,
+        window_size=_TP_WINDOW,
+        eps=_TP_EPS,
+        softmax_scale=_TP_HEAD_DIM**-0.5,
+        **weights,
+    )
+
+    grouped = []
+    grouped_output = projection.grouped_output_mxfp8
+
+    def counted(*args, **kw):
+        grouped.append(grouped_output(*args, **kw))
+        return grouped[-1]
+
+    monkeypatch.setattr(projection, "grouped_output_mxfp8", counted)
+
+    def run(window_in, mxfp8_in):
+        return dspark_attention_forward_batched(
+            x, main_x, start_pos, window_in, slots, valid_len, mxfp8=mxfp8_in, **kwargs
+        )
+
+    bf16_window, mxfp8_window = window.clone(), window.clone()
+    expected = run(bf16_window, None)
+    actual = run(mxfp8_window, mxfp8)
+    assert len(grouped) == 1 and grouped[0] is not None
+
+    def rel(a, b):
+        return ((a.float() - b.float()).norm() / b.float().norm()).item()
+
+    out_err = rel(actual, expected)
+    frames = (slots.long(), (start_pos % _TP_WINDOW).long())
+    window_err = rel(mxfp8_window[frames], bf16_window[frames])
+    # One MXFP8 rounding of an activation costs about 2-3 % rel L2; the output takes four.
+    assert out_err < 8e-2 and window_err < 5e-2
+    # A dropped token can hide in the aggregate across hundreds of requests.
+    row_err = (actual.float() - expected.float()).norm(dim=-1) / expected.float().norm(dim=-1)
+    assert row_err.max().item() < 0.2
+
+    graph_window = window.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = run(graph_window, mxfp8)
+    for _ in range(2):
+        x.normal_(generator=gen)
+        main_x.normal_(generator=gen)
+        graph_window.copy_(window)
+        graph.replay()
+        eager_window = window.clone()
+        eager = run(eager_window, mxfp8)
+        torch.cuda.synchronize()
+        assert torch.equal(replayed, eager) and torch.equal(graph_window, eager_window)

@@ -5647,8 +5647,8 @@ class K3DSparkWorker(SpecWorkerBase):
     Holds the drafter's per-request context state (slots, _ctx_len, the draft page table) and
     sequences one step (:meth:`_forward_impl`). The runtime contract is #21996's
     SpecWorkerBase / DFlashSpecMetadata.prepare() (_ctx_buf_inited, _req_to_slot,
-    _req_ctx_pos, _free_slots, _write_ctx_len, _graph_dummy_id_floor,
-    _assign_slot, _dummy_slot, _batch_to_slot_buffer).
+    _req_ctx_pos, _free_slots, _write_ctx_len, _reseed_warmup_generation_slots,
+    _graph_dummy_id_floor, _assign_slot, _dummy_slot, _batch_to_slot_buffer).
     """
 
     def __init__(
@@ -6652,6 +6652,37 @@ class K3DSparkWorker(SpecWorkerBase):
         so ``bases`` is left untouched.
         """
         updates[slot] = min(position, self._max_ctx) if self._ctx_unified_cache else 0
+
+    def _reseed_warmup_generation_slots(self, spec_metadata: DFlashSpecMetadata) -> None:
+        """Seed the slot of every generation row from this batch's positions (main's
+        ``DFlashSpecMetadata.prepare()`` calls this for a CUDA-graph warmup batch on the unified
+        cache).
+
+        The warmup's dummy requests reuse ids across graph batches, so a slot keeps the previous
+        batch's length -- which the replay after each capture advances for good -- while this
+        batch may give the same id far fewer pages. Seeded as a newly assigned slot is
+        (``_seed_generation_slot``), the slot covers only this batch's positions in its eager
+        forwards, its capture and the replay after it.
+        """
+        request_ids = spec_metadata.request_ids or []
+        num_contexts = max(0, len(request_ids) - spec_metadata.num_generations)
+        if num_contexts == len(request_ids):
+            return
+        seq_lens = spec_metadata.seq_lens
+        positions = spec_metadata.host_position_ids
+        if seq_lens is None or positions is None:
+            raise RuntimeError(
+                "DFlash: no host positions to seed the generation slots of a CUDA-graph warmup batch"
+            )
+        first_token = sum(int(seq_len) for seq_len in seq_lens[:num_contexts])
+        updates: dict[int, int] = {}
+        bases: dict[int, int] = {}
+        for row, rid in enumerate(request_ids[num_contexts:], start=num_contexts):
+            slot = self._req_to_slot.get(rid)
+            if slot is not None and rid != ATTENTION_DP_DUMMY_REQUEST_ID:
+                self._seed_generation_slot(slot, int(positions[first_token]), updates, bases)
+            first_token += int(seq_lens[row])
+        self._write_ctx_len(updates, bases)
 
     def _write_ctx_len(
         self, updates: dict[int, int], base_updates: Optional[dict[int, int]] = None

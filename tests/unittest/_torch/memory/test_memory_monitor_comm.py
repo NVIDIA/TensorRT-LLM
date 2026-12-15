@@ -107,6 +107,14 @@ def test_symm_mem_counts_registered_shared_buffers_once(monkeypatch):
             )
             m.setattr(megamoe, "_MEGAMOE_SYMM_PROVIDER_CACHE", {})
             m.setattr(megamoe, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {})
+            consensus_groups = []
+            m.setattr(
+                megamoe,
+                "_verify_megamoe_barrier_protocol_consensus",
+                lambda dist_mod, world_size, barrier_protocol, *, device=None, group=None: (
+                    consensus_groups.append(group)
+                ),
+            )
             pg = SimpleNamespace(group_name="ep_test")
             exec1 = providers.begin_executor()
             try:
@@ -123,6 +131,7 @@ def test_symm_mem_counts_registered_shared_buffers_once(monkeypatch):
                 )
                 p1 = megamoe.get_megamoe_symm_provider(**kw)
                 s1 = megamoe.get_megamoe_profiling_scratch(**kw)
+                assert consensus_groups and all(g is pg for g in consensus_groups)
                 symm_p = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
                 assert symm_p.collect()[0].size_bytes == 6 * MB
             finally:

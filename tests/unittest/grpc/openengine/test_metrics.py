@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -16,6 +17,7 @@ from urllib.request import urlopen
 
 import grpc
 import pytest
+from starlette.routing import Match
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
@@ -106,7 +108,7 @@ def _result_metrics(tokens: int, prompt_tokens: int = 0) -> dict:
 
 async def _serving() -> None:
     import grpc
-    from conftest import FakeServicerContext
+    from servicer_context import FakeServicerContext
     from test_servicer import _FakeLlm, _FakeResultHandle
 
     from tensorrt_llm.grpc.openengine.bindings import generation_pb2, openengine_pb2_grpc
@@ -188,7 +190,7 @@ async def _serving() -> None:
             assert _sample(text, "trtllm_openengine_rpc_outcomes_total") == 0
             assert reads and all(tid != threading.get_ident() for tid in reads)
             gate.set()
-            while await stream.read() is not grpc.aio.EOF:
+            while await stream.read() is not grpc.aio.EOF:  # pyrefly: ignore [missing-attribute]
                 pass
             text = await _scrape(metrics.port)
             assert _sample(text, "trtllm_request_success_total") == 2
@@ -267,6 +269,7 @@ async def _serving() -> None:
             )
             == 1
         )
+        assert isinstance(responses, AsyncGenerator)
         await responses.aclose()
         assert (
             _sample(
@@ -621,10 +624,16 @@ def _http_enablement() -> None:
             server = OpenAIServer(generator, "test-model", None, None, None)
             try:
                 enabled = requested or output_dir is not None
-                assert (
-                    any(route.path == "/prometheus/metrics" for route in server.app.routes)
-                    == enabled
-                )
+                # Match a request instead of reading .path off app.routes: FastAPI
+                # 0.139 keeps included routers there as objects without a path.
+                scope = {
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/prometheus/metrics",
+                    "path_params": {},
+                }
+                exposed = any(route.matches(scope)[0] == Match.FULL for route in server.app.routes)
+                assert exposed == enabled
                 assert server._expose_perf_metrics is requested
                 assert server._collect_perf_metrics is enabled
                 assert args.return_perf_metrics is enabled

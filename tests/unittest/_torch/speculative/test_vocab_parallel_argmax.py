@@ -159,6 +159,7 @@ def _greedy_md(**overrides):
         sharded_target_logits=True,
         is_cuda_graph=False,
         is_ragged_verify=False,
+        request_logprob_divisors=None,
     )
     md.update(overrides)
     return SimpleNamespace(**md)

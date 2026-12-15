@@ -402,9 +402,12 @@ def _run_shared_moe(
                     lambda *_: shared_expert_streams.append(torch.cuda.current_stream())
                 )
 
-                def run_piece(*args):
+                piece_kwargs = []
+
+                def run_piece(*args, **kwargs):
                     shared_expert_streams.append(torch.cuda.current_stream())
-                    return full_tp_shared_expert_forward(*args)
+                    piece_kwargs.append(kwargs)
+                    return full_tp_shared_expert_forward(*args, **kwargs)
 
                 env.setattr(modeling_deepseekv4, "full_tp_shared_expert_forward", run_piece)
                 if attention_dp:
@@ -412,6 +415,10 @@ def _run_shared_moe(
                     moe.eager_overlap_min_tokens = counts[rank] + 1
                 actual = moe(x, all_rank_num_tokens=all_rank_num_tokens, **routed_input)
                 torch.cuda.synchronize()
+                if not attention_dp and moe._full_tp_shared(x) is not None:
+                    assert piece_kwargs == [{"use_sm103_fast_fc1": False}]
+                else:
+                    assert all(kw == {"use_sm103_fast_fc1": False} for kw in piece_kwargs)
                 assert shared_expert_streams == [torch.cuda.current_stream()], (
                     "the serial forward forked"
                 )
@@ -507,7 +514,7 @@ def _run_shared_moe(
     indirect=["parallel_moe_executor"],
 )
 def test_deepseek_v41_shared_moe(
-    parallel_moe_executor: MPIPoolExecutor | None,
+    parallel_moe_executor: tuple[MPIPoolExecutor, int] | None,
     ep_size: int,
     attention_dp: bool,
     moe_backend: str,
@@ -518,8 +525,8 @@ def test_deepseek_v41_shared_moe(
     if parallel_moe_executor is None:
         _run_shared_moe(ep_size, attention_dp, moe_backend, comm_method, num_tokens, nvfp4_input)
         return
-    world_size = parallel_moe_executor.num_workers
-    results = parallel_moe_executor.map(
+    executor, world_size = parallel_moe_executor
+    results = executor.map(
         _run_shared_moe,
         repeat(ep_size, world_size),
         repeat(attention_dp, world_size),
