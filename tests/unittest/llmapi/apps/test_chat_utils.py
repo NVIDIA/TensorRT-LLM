@@ -37,13 +37,23 @@ class TestParseAssistantMessages:
     """Test suite for assistant role messages."""
 
     @pytest.mark.parametrize("content", [None, "Hello, how can I help you?"])
+    @pytest.mark.parametrize(
+        "tool_calls_field",
+        [
+            pytest.param({}, id="no_key"),
+            pytest.param({"tool_calls": None}, id="null"),
+            # A plain reply as the OpenAI SDK sends it back in the next turn.
+            pytest.param({"tool_calls": []}, id="empty_list"),
+        ],
+    )
     def test_assistant_message_no_tool_calls(
         self,
         mock_mm_data_tracker,
         content,
+        tool_calls_field,
     ):
-        """Test parsing an assistant message with simple string content."""
-        message = {"role": "assistant", "content": content}
+        """An assistant reply with no tool call (no key, null or []) has no tool_calls key."""
+        message = {"role": "assistant", "content": content, **tool_calls_field}
 
         result = parse_chat_message_content(message, mock_mm_data_tracker)
 
