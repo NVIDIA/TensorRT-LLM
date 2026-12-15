@@ -2063,6 +2063,36 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
 
         args = MxE4m3MxE2m1BlockScaleMoEInputs(*inputs)
 
+        # Preserve measured tactics. Graph replay removes eager submission
+        # costs, so keep the original runner for small or sharded batches.
+        if (tactic == [-1, -1] and not self.do_finalize and output is None
+                and self.num_experts == 128 and self.top_k == 3
+                and self.intermediate_size == 640
+                and self.valid_intermediate_size == 576
+                and self.valid_hidden_size in (None, 5120)
+                and self.act_type == ActType_TrtllmGen.SwiGlu
+                and args.gemm1_bias is None and args.gemm2_bias is None
+                and args.gemm1_alpha is None and args.gemm1_beta is None
+                and args.topk_ids is not None and args.topk_weights is not None
+                and args.hidden_states.is_cuda and args.hidden_states.ndim == 2
+                and 0 < args.hidden_states.shape[0] <= 40
+                and not AutoTuner.get().is_tuning_mode
+                and (routing_tables is None or 8 in routing_tiles)
+                and ((self.local_num_experts == 128
+                      and args.hidden_states.shape[0] >= 8)
+                     or not torch.cuda.is_current_stream_capturing())):
+            native = getattr(torch.ops.trtllm, "try_dsv4_draft_moe_sm103", None)
+            if native is not None:
+                table = (None if routing_tables is None else
+                         routing_tables[routing_tiles.index(8)])
+                result = native(args.hidden_states, args.hidden_states_scale,
+                                args.gemm1_weights, args.gemm1_weights_scale,
+                                args.gemm2_weights, args.gemm2_weights_scale,
+                                args.gemm1_clamp_limit, args.topk_ids,
+                                args.topk_weights, self.local_expert_offset,
+                                self.local_num_experts, table)
+                if result:
+                    return result
         kernel_runner = self.get_runner()
 
         def layout(num_experts, local_expert_offset, routing=True):
