@@ -150,20 +150,22 @@ def test_metadata_cancellations_are_not_successes(
         gates._check_aiperf_request_counts(tmp_path, workload)
 
 
-def test_invalid_require_all_records(minimax_workload) -> None:
-    with pytest.raises(ValueError, match="require_all_records must be boolean"):
-        replace(minimax_workload, require_all_records="false")
-
-
-def test_partial_export_requires_opt_in(gates: SimpleNamespace, tmp_path: Path) -> None:
-    workload = gates._StressConfig.from_yaml(_CONFIG_DIR / "glm_53_flash_1p1d_dep4.yaml").stress
+@pytest.mark.parametrize("path", sorted(_CONFIG_DIR.glob("*.yaml")), ids=lambda path: path.stem)
+def test_complete_export_required_without_minima(
+    gates: SimpleNamespace, path: Path, tmp_path: Path
+) -> None:
     workload = replace(
-        workload, request_count=10, min_cancelled_requests=0, min_successful_requests=9
+        gates._StressConfig.from_yaml(path).stress,
+        request_count=10,
+        min_cancelled_requests=None,
+        min_successful_requests=0,
     )
-    (tmp_path / "profile_export.jsonl").write_text('{"metrics": {}}\n' * 9 + "{}\n")
-    gates._check_aiperf_request_counts(tmp_path, workload)
+    export = tmp_path / "profile_export.jsonl"
+    export.write_text('{"metrics": {}}\n' * 9 + "{}\n")
     with pytest.raises(AssertionError, match="9 requests; expected exactly 10"):
-        gates._check_aiperf_request_counts(tmp_path, replace(workload, require_all_records=True))
+        gates._check_aiperf_request_counts(tmp_path, workload)
+    export.write_text('{"metrics": {}}\n' * 10)
+    gates._check_aiperf_request_counts(tmp_path, workload)
 
 
 @pytest.mark.parametrize(

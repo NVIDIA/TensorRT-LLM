@@ -77,11 +77,8 @@ class _Workload:
     max_error_rate: float
     min_cancelled_requests: int | None = None
     min_successful_requests: int = 0
-    require_all_records: bool = False
 
     def __post_init__(self) -> None:
-        if type(self.require_all_records) is not bool:
-            raise ValueError("Stress require_all_records must be boolean")
         if self.request_count <= 0 or self.concurrency <= 0:
             raise ValueError("Stress request_count and concurrency must be positive")
         if not 0 <= self.max_error_rate <= 1:
@@ -250,11 +247,9 @@ def _worker_env(config: _StressConfig) -> dict[str, str]:
 
 
 def _check_aiperf_request_counts(artifacts: Path, workload: _Workload) -> None:
-    """Check export completeness and cancellation and successful-generation coverage."""
+    """Require a complete export and enforce cancellation and success minima."""
     min_cancelled_requests = workload.min_cancelled_requests or 0
     min_successful_requests = workload.min_successful_requests
-    if not (workload.require_all_records or min_cancelled_requests or min_successful_requests):
-        return
     total = 0
     cancelled = 0
     successful = 0
@@ -277,10 +272,9 @@ def _check_aiperf_request_counts(artifacts: Path, workload: _Workload) -> None:
                 cancelled += 1
             elif not error:
                 successful += 1
-    if workload.require_all_records:
-        assert total == workload.request_count, (
-            f"aiperf recorded {total} requests; expected exactly {workload.request_count}."
-        )
+    assert total == workload.request_count, (
+        f"aiperf recorded {total} requests; expected exactly {workload.request_count}."
+    )
     assert cancelled >= min_cancelled_requests, (
         f"aiperf recorded {cancelled} cancelled requests; "
         f"at least {min_cancelled_requests} were required."
