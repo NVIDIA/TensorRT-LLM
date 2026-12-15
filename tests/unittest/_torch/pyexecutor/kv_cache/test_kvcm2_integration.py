@@ -47,6 +47,7 @@ from tensorrt_llm._torch.kimi_k3_cache_policy import KIMI_K3_FP8_KV_LAYERS_ENV
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
 from tensorrt_llm._torch.modules.kimi_kda.recurrent_region import RECURRENT_STATE_REGION
 from tensorrt_llm._torch.pyexecutor._util import _get_num_storage_pool_groups
+from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import DummyRequestFactory
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -1131,20 +1132,23 @@ def _build_k3_fp4_mla_manager(
     if not mla_regions:
         monkeypatch.setattr(Fp4MlaCacheLayout, "declare_regions", lambda self: ())
     return KimiK3HybridCacheManager(
-        mamba_d_state=8,
-        mamba_d_conv=4,
-        mamba_num_heads=4,
-        mamba_n_groups=1,
-        mamba_head_dim=8,
-        mamba_num_layers=2,
-        mamba_layer_mask=[True, False, True, False],
-        mamba_cache_dtype=torch.float16,
-        mamba_ssm_cache_dtype=torch.float16,
+        mamba_params=MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=1,
+            head_dim=8,
+            num_mamba_layers=2,
+            num_draft_layers=0,
+            mamba_layer_mask=[True, False, True, False],
+            target_full_attention_layer_mask=[False, True, False, True],
+            dtype=torch.float16,
+            mamba_ssm_cache_dtype=torch.float16,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=2048, dtype="nvfp4", enable_block_reuse=False, enable_partial_reuse=False
         ),
         kv_cache_type=CacheType.SELFKONLY,
-        num_layers=2,
         num_kv_heads=1,
         head_dim=96,
         tokens_per_block=FP4_MLA_TOKENS_PER_BLOCK,
