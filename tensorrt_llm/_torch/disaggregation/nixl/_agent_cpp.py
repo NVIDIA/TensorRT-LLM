@@ -152,6 +152,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         num_workers: int | str | None = None,
         enable_numa_affinity: bool = False,
         numa_node: int | None = None,
+        enable_fabric_d2d_transfer: bool = False,
         **kwargs,
     ):
         """Initialize a C++ NIXL transfer agent via nanobind bindings.
@@ -230,23 +231,27 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
 
         # Agent-level tuning knobs ride their own BaseAgentConfig fields rather than
         # backend_params (which is forwarded verbatim to the NIXL backend plugin).
-        config = BaseAgentConfig(
-            name,
-            use_prog_thread,
-            multi_thread=False,
-            use_listen_thread=False,
-            enable_telemetry=enable_telemetry,
-            backend_params=backend_params,
-            rank=rank,
-            world_size=world_size,
-            agent_buffer_size_mb=agent_buffer_size_mb,
-            bounce_params=agent_bounce_params or {},
-            progress_thread_delay_us=progress_thread_delay_us,
-            num_workers=resolved_num_workers,
-            enable_numa_affinity=enable_numa_affinity,
-            numa_node=numa_node,
-        )
+        # Omit enable_fabric_d2d_transfer when False so pre-existing C++ bindings without that
+        # keyword continue to start standard NIXL without raising TypeError.
+        config_kwargs: dict[str, object] = {
+            "multi_thread": False,
+            "use_listen_thread": False,
+            "enable_telemetry": enable_telemetry,
+            "backend_params": backend_params,
+            "rank": rank,
+            "world_size": world_size,
+            "agent_buffer_size_mb": agent_buffer_size_mb,
+            "bounce_params": agent_bounce_params or {},
+            "progress_thread_delay_us": progress_thread_delay_us,
+            "num_workers": resolved_num_workers,
+            "enable_numa_affinity": enable_numa_affinity,
+            "numa_node": numa_node,
+        }
+        if enable_fabric_d2d_transfer:
+            config_kwargs["enable_fabric_d2d_transfer"] = True
+        config = BaseAgentConfig(name, use_prog_thread, **config_kwargs)
         self._cpp_agent = CppNixlTransferAgent(config)
+        self._fabric_d2d_quiesced_after_shutdown = True
         self.name = name
         logger.info(
             f"BindingsNixlTransferAgent init: agent={name} "
@@ -258,6 +263,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             f"num_workers={resolved_num_workers or 'default'} "
             f"enable_numa_affinity={enable_numa_affinity} "
             f"numa_node={self.numa_node} "
+            f"enable_fabric_d2d_transfer={enable_fabric_d2d_transfer} "
             f"UCX_TLS={os.environ.get('UCX_TLS', '<unset>')} "
             f"UCX_LOG_LEVEL={os.environ.get('UCX_LOG_LEVEL', '<unset>')}"
         )
@@ -266,9 +272,19 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         cpp_agent = getattr(self, "_cpp_agent", None)
         if cpp_agent is None:
             return
+        # Mark non-quiesced before clearing _cpp_agent so concurrent readers during
+        # shutdown never observe the initial True default while DMA may still be active.
+        self._fabric_d2d_quiesced_after_shutdown = False
         # Null out first so a re-entrant call after a raise is a no-op; errors propagate.
         self._cpp_agent = None
-        cpp_agent.shutdown()
+        try:
+            cpp_agent.shutdown()
+        finally:
+            quiesced = bool(getattr(cpp_agent, "fabric_d2d_quiesced", True))
+            self._fabric_d2d_quiesced_after_shutdown = quiesced
+            if not quiesced:
+                # Retain the C++ transport owner until a retry proves DMA quiescence.
+                self._unquiesced_cpp_agent = cpp_agent
 
     def __enter__(self):
         return self
@@ -328,6 +344,51 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         return self._cpp_agent.bounce_reject_counts
 
     @property
+    def fabric_d2d_enabled(self) -> bool:
+        """Whether the opt-in PostXfer Fabric D2D fast path is active on this agent."""
+        return bool(getattr(self._cpp_agent, "fabric_d2d_enabled", False))
+
+    @property
+    def fabric_d2d_quiesced(self) -> bool:
+        """Whether the PostXfer Fabric D2D copy stream is proven quiescent."""
+        cpp_agent = getattr(self, "_cpp_agent", None)
+        if cpp_agent is None:
+            unquiesced = getattr(self, "_unquiesced_cpp_agent", None)
+            if unquiesced is not None:
+                quiesced = bool(getattr(unquiesced, "fabric_d2d_quiesced", True))
+                if quiesced:
+                    self._fabric_d2d_quiesced_after_shutdown = True
+                    self._unquiesced_cpp_agent = None
+                return quiesced
+            return getattr(self, "_fabric_d2d_quiesced_after_shutdown", True)
+        return bool(getattr(cpp_agent, "fabric_d2d_quiesced", True))
+
+    def peer_supports_fabric_d2d(self, name: str) -> bool:
+        """Whether remote peer `name` has published fabric regions ready for D2D writes."""
+        supports = getattr(self._cpp_agent, "peer_supports_fabric_d2d", None)
+        return False if supports is None else bool(supports(name))
+
+    def peer_fabric_d2d_failed(self, name: str) -> bool:
+        """Whether asynchronous fabric import for remote peer `name` failed."""
+        failed = getattr(self._cpp_agent, "peer_fabric_d2d_failed", None)
+        return False if failed is None else bool(failed(name))
+
+    @property
+    def fabric_d2d_submit_count(self) -> int:
+        """Number of transfer requests executed via the PostXfer Fabric D2D path."""
+        return int(getattr(self._cpp_agent, "fabric_d2d_submit_count", 0))
+
+    @property
+    def fabric_d2d_fallback_count(self) -> int:
+        """Number of eligible VRAM writes that fell back to standard NIXL while fabric D2D was on."""
+        return int(getattr(self._cpp_agent, "fabric_d2d_fallback_count", 0))
+
+    @property
+    def fabric_d2d_bytes(self) -> int:
+        """Total bytes transferred via the PostXfer Fabric D2D path."""
+        return int(getattr(self._cpp_agent, "fabric_d2d_bytes", 0))
+
+    @property
     def progress_thread_delay_us(self) -> int:
         """Configured NIXL progress thread event-wait delay in microseconds."""
         return self._cpp_agent.progress_thread_delay_us
@@ -373,7 +434,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         return self._cpp_agent.get_notified_sync_messages()
 
     @nvtx_range("BindingsNixlTransferAgent.submit_transfer_requests")
-    def submit_transfer_requests(self, request: TransferRequest) -> TransferStatus:
+    def submit_transfer_requests(self, request: TransferRequest) -> BindingsNixlTransferStatus:
         """Submit transfer requests and return status.
 
         request should be a C++ TransferRequest (from tensorrt_llm_transfer_agent_binding).

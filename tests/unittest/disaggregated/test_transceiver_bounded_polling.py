@@ -959,6 +959,7 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         nixl_progress_thread_delay_us=2000,
         nixl_num_workers=None,
         enable_nixl_numa_affinity=True,
+        enable_fabric_d2d_transfer=False,
         enable_pipelined_transfer=False,
     )
     fields.update(overrides)
@@ -1157,6 +1158,201 @@ def test_transceiver_routes_bounce_capacity_to_agent_buffer(
     )
     assert worker_config.agent_buffer_size_mb == bounce_size_mb
     assert worker_config.agent_bounce_params == params
+
+
+@pytest.mark.parametrize(
+    ("recovery_available", "requested", "expected_enabled", "expect_warning"),
+    [
+        (True, True, True, False),
+        (False, True, False, True),
+        (True, False, False, False),
+    ],
+)
+def test_transceiver_gates_fabric_d2d_on_agent_recovery(
+    monkeypatch,
+    recovery_available: bool,
+    requested: bool,
+    expected_enabled: bool,
+    expect_warning: bool,
+) -> None:
+    from tensorrt_llm._torch.disaggregation import transceiver as transceiver_mod
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        transceiver_mod,
+        "agent_recovery_supported",
+        lambda *_args, **_kwargs: recovery_available,
+    )
+    monkeypatch.setattr(
+        transceiver_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(str(msg))
+    )
+    worker_config = _construct_worker_config(
+        monkeypatch,
+        _make_cache_config(enable_fabric_d2d_transfer=requested),
+    )
+    assert worker_config.enable_fabric_d2d_transfer is expected_enabled
+    if expect_warning:
+        assert any("enable_fabric_d2d_transfer" in msg for msg in warnings), warnings
+    else:
+        assert not any("enable_fabric_d2d_transfer" in msg for msg in warnings), warnings
+
+
+def test_fabric_d2d_receiver_deregister_and_sender_peer_cleanup() -> None:
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        MessageType,
+        Receiver,
+        Sender,
+        _TransferNotSubmittedError,
+    )
+
+    # Receiver built via __new__ with no _agent attribute must shut down cleanly (matches fail-stop tests).
+    bare_receiver = object.__new__(Receiver)
+    bare_receiver._sessions = {}
+    bare_receiver._sessions_lock = threading.Lock()
+    bare_receiver._shutdown = False
+    bare_receiver._dealers = {}
+    bare_receiver._messenger = Mock()
+    bare_receiver.shutdown()
+
+    # Receiver.shutdown with cleared _sender_ep_instance_map and a fabric-off replacement agent
+    # must still deregister from every retained dealer when _fabric_d2d_enabled is sticky True.
+    receiver = object.__new__(Receiver)
+    receiver._agent = SimpleNamespace(fabric_d2d_enabled=False)
+    receiver._fabric_d2d_enabled = True
+    receiver._registrar = SimpleNamespace(
+        self_rank_info=SimpleNamespace(instance_name="gen_inst", instance_rank=1)
+    )
+    receiver._sender_ep_instance_map = {}
+    sent_messages: list[tuple[str, list[bytes]]] = []
+
+    def _make_dealer(ep: str):
+        d = Mock()
+        d.try_send.side_effect = lambda msg: (sent_messages.append((ep, msg)), True)[1]
+        return d
+
+    receiver._dealers = {
+        "tcp://ctx:5001": _make_dealer("tcp://ctx:5001"),
+        "tcp://ctx:5002": _make_dealer("tcp://ctx:5002"),
+    }
+    receiver._get_or_connect_dealer = lambda ep: receiver._dealers[ep]
+    receiver._sessions = {}
+    receiver._sessions_lock = threading.Lock()
+    receiver._shutdown = False
+    receiver._messenger = Mock()
+    receiver.shutdown()
+    assert sent_messages == [
+        ("tcp://ctx:5001", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"]),
+        ("tcp://ctx:5002", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"]),
+    ]
+
+    # Sender._deregister_peer_rank prunes all peer tables immediately (even when _agent_failed
+    # or after a ZMQ DEALER reconnect with a new routing id) and defers invalidate_remote_agent
+    # until in-flight peer leases drain.
+    sender = object.__new__(Sender)
+    sender._shutdown_requested = False
+    sender._agent_failed = False
+    sender._fabric_d2d_enabled = True
+    sender._agent = Mock(fabric_d2d_enabled=True)
+    sender._loaded_remote_agents_lock = threading.Lock()
+    sender._loaded_remote_agents = {"gen_inst1", "gen_inst2"}
+    sender._remote_agent_descriptors = {"gen_inst1": b"d1", "gen_inst2": b"d2"}
+    sender._deferred_remote_agents = {"gen_inst2": (b"d2", 0.0)}
+    sender._peer_load_failures = {"gen_inst1": 1, "gen_inst2": 1}
+    sender._peer_rebuild_descriptors = {"gen_inst1": b"d1", "gen_inst2": b"d2"}
+    sender._peer_transfer_counts = {}
+    sender._deregistering_peers = set()
+    req1 = (SimpleNamespace(remote_name="gen_inst1"),)
+
+    # Active lease on gen_inst1 defers invalidation and fences new leases, even from a new send_id.
+    with sender._peer_transfers(req1):
+        sender._deferred_remote_agents["gen_inst1"] = (b"d1", 0.0)
+        sender._deregister_peer_rank(
+            b"reconnected_id1", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst1"]
+        )
+        assert "gen_inst1" not in sender._remote_agent_descriptors
+        assert "gen_inst1" not in sender._deferred_remote_agents
+        assert "gen_inst1" not in sender._peer_load_failures
+        assert "gen_inst1" not in sender._peer_rebuild_descriptors
+        assert "gen_inst1" in sender._deregistering_peers
+        sender._agent.invalidate_remote_agent.assert_not_called()
+        with pytest.raises(_TransferNotSubmittedError, match="deregistering"):
+            with sender._peer_transfers(req1):
+                pass
+    # Exiting the outer lease automatically invalidates the departed peer without manual cleanup.
+    sender._agent.invalidate_remote_agent.assert_called_once_with("gen_inst1")
+    assert "gen_inst1" not in sender._loaded_remote_agents
+    assert "gen_inst1" not in sender._deregistering_peers
+    assert "gen_inst1" not in sender._peer_transfer_counts
+
+    # Even while _agent_failed is True, deregistration prunes descriptors so recovery won't replay.
+    sender._agent_failed = True
+    sender._deregister_peer_rank(
+        b"reconnected_id2", [MessageType.DEREGISTER_RANK_INFO, b"gen_inst2"]
+    )
+    assert "gen_inst2" not in sender._remote_agent_descriptors
+    assert "gen_inst2" not in sender._deferred_remote_agents
+    assert "gen_inst2" not in sender._loaded_remote_agents
+    assert sender._agent.invalidate_remote_agent.call_count == 1
+
+
+def test_fabric_d2d_receiver_shutdown_delivers_deregister_over_real_zmq() -> None:
+    """Exercise bounded linger delivery on a real local ZMQMessenger DEALER->ROUTER pair."""
+    from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
+    from tensorrt_llm._torch.disaggregation.native.transfer import MessageType, Receiver
+
+    router = ZMQMessenger(mode="ROUTER")
+    ready_ev = threading.Event()
+    dereg_ev = threading.Event()
+    received: list[list[bytes]] = []
+
+    def on_msg(frames: list[bytes]) -> None:
+        payload = frames[1:]
+        received.append(payload)
+        if payload and payload[0] == MessageType.REGISTER_RANK_INFO:
+            ready_ev.set()
+        elif payload and payload[0] == MessageType.DEREGISTER_RANK_INFO:
+            dereg_ev.set()
+
+    router.start_listener(on_msg)
+    dealer = None
+    try:
+        dealer = ZMQMessenger(mode="DEALER", endpoint=router.endpoint)
+        dealer.send([MessageType.REGISTER_RANK_INFO, b"probe"])
+        assert ready_ev.wait(timeout=5.0), "ROUTER did not receive readiness frame"
+
+        stop_lingers: list[Optional[int]] = []
+        orig_stop = dealer.stop
+
+        def _recording_stop(linger_ms: Optional[int] = None) -> None:
+            stop_lingers.append(linger_ms)
+            orig_stop(linger_ms=linger_ms)
+
+        dealer.stop = _recording_stop  # type: ignore[method-assign]
+
+        receiver = object.__new__(Receiver)
+        receiver._agent = SimpleNamespace(fabric_d2d_enabled=True)
+        receiver._fabric_d2d_enabled = True
+        receiver._registrar = SimpleNamespace(
+            self_rank_info=SimpleNamespace(instance_name="zmq_gen", instance_rank=0)
+        )
+        receiver._sender_ep_instance_map = {}
+        receiver._dealers = {router.endpoint: dealer}
+        receiver._get_or_connect_dealer = lambda ep: receiver._dealers[ep]
+        receiver._sessions = {}
+        receiver._sessions_lock = threading.Lock()
+        receiver._shutdown = False
+        receiver._messenger = Mock()
+        receiver.shutdown()
+
+        assert len(stop_lingers) == 1
+        assert stop_lingers[0] is not None and 0 < stop_lingers[0] <= 500
+        assert dereg_ev.wait(timeout=5.0), f"DEREGISTER_RANK_INFO not delivered: {received}"
+        dereg_payloads = [p for p in received if p[0] == MessageType.DEREGISTER_RANK_INFO]
+        assert dereg_payloads == [[MessageType.DEREGISTER_RANK_INFO, b"zmq_gen0"]]
+    finally:
+        if dealer is not None:
+            dealer.stop()
+        router.stop()
 
 
 @pytest.mark.parametrize(

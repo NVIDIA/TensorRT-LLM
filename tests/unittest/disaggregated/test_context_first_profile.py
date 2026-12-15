@@ -174,6 +174,7 @@ def test_context_first_profile_rejects_unqualified_environment(
         (2, "transceiver_runtime", "CPP"),
         (2, "kv_transfer_timeout_ms", None),
         (2, "kv_cache_bounce_size_mb", 256),
+        (2, "enable_fabric_d2d_transfer", True),
         (2, "enable_pipelined_transfer", True),
     ],
 )

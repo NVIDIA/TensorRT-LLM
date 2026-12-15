@@ -733,6 +733,10 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                 "kv_cache_bounce_size_mb (the transfer-agent bounce buffer) is only supported by "
                 "the Python (v2) transceiver; ignored on the C++ transceiver path"
             )
+        if cache_transceiver_config.enable_fabric_d2d_transfer:
+            logger.warning(
+                "enable_fabric_d2d_transfer is only supported by the Python (v2) transceiver; "
+                "ignored on the C++ transceiver path")
         explicit_fields = getattr(cache_transceiver_config, "model_fields_set",
                                   ())
         ignored_nixl_fields = sorted(field for field in (
