@@ -1958,6 +1958,12 @@ def test_oom_kv_borrow_and_monitor_interaction(armed, monkeypatch):
     kv_mgr._sharing = object()
     assert not kv_mgr.can_borrow_gpu_memory_for_oom()
     kv_mgr._sharing = None
+    kv_mgr._sparse_kv_offload = object()
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr._sparse_kv_offload = None
+    kv_mgr.max_beam_width = 4
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.max_beam_width = 1
     kv_mgr.kv_connector_manager = types.SimpleNamespace(capacity_only=False)
     assert not kv_mgr.can_borrow_gpu_memory_for_oom()
     kv_mgr.kv_connector_manager = types.SimpleNamespace(capacity_only=True)
@@ -2014,3 +2020,62 @@ def test_oom_kv_borrow_and_monitor_interaction(armed, monkeypatch):
     assert oom_kv_borrow.get_active_kv_borrower() is None
     assert impl_a.quota < 2 * GIB
     assert impl_b.quota == 2 * GIB
+
+    # 6. Post-shrink helper failure in OomKvCacheBorrower.borrow() still returns freed_bytes
+    #    so the allocation retry proceeds instead of aborting after a committed shrink.
+    impl_c = _FakeImpl(quota=2 * GIB, min_quota=512 * MB)
+    kv_c = _make_fake_kv_mgr(impl_c)
+
+    def _failing_on_freed(_bytes: int) -> None:
+        raise RuntimeError("cap raise failed")
+
+    borrower_c = oom_kv_borrow.OomKvCacheBorrower(
+        kv_c,
+        device=0,
+        on_memory_freed=_failing_on_freed,
+    )
+    attempts_c = [0]
+
+    def _alloc_c() -> str:
+        attempts_c[0] += 1
+        if attempts_c[0] == 1:
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+        return "ok-after-callback-error"
+
+    with oom_kv_borrow.use_kv_cache_borrower(borrower_c):
+        assert (
+            oom_kv_borrow.alloc_with_oom_kv_borrow(
+                _alloc_c, 1 << 30, site="Buffers.get_buffer:exec_c", device=0
+            )
+            == "ok-after-callback-error"
+        )
+    assert attempts_c[0] == 2
+    assert impl_c.quota < 2 * GIB
+    assert borrower_c.borrow_events == 1
+
+    # 7. Buffers internal OOM retries (unreserved eviction & shared-pool fallback) keep the
+    #    first fault-time snapshot instead of marking the same-size record ambiguous.
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    mod._recent_failures.clear()
+    bufs = mbu.Buffers()
+    bufs.buffers["evict_me"] = [
+        mbu.BufferBlock(buffer=torch.empty((64,), dtype=torch.uint8), is_reserved=False)
+    ]
+    monkeypatch.setattr(mbu, "_current_cuda_device_index", lambda: -1)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    raw_calls = [0]
+
+    def _always_oom_empty(shape, *, device=None, dtype=torch.uint8):
+        raw_calls[0] += 1
+        mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 16 * MB)
+        raise torch.OutOfMemoryError(_TORCH_OOM)
+
+    monkeypatch.setattr(torch, "empty", _always_oom_empty)
+    with pytest.raises(torch.OutOfMemoryError):
+        bufs.get_buffer([1 << 30], torch.uint8, "target_buf", False)
+    assert raw_calls[0] == 2
+    rec = mod._recent_failures.get((0, 1 << 30))
+    assert rec is not None
+    assert not rec.ambiguous
+    assert rec.snapshot_summary == "stub-snapshot"

@@ -352,6 +352,7 @@ class Buffers:
         allocated_pool_id = active_capture_pool
         shared_pool = get_shared_pool()
         if isinstance(shared_pool, torch.cuda.MemPool):
+<<<<<<< HEAD
             # Inside use_mem_pool(shared_pool), PyTorch routes the allocation to
             # shared_pool.id regardless of any ambient capture pool, so tag the
             # block with shared_pool's id to keep clear_for_pool() accurate.
@@ -398,6 +399,25 @@ class Buffers:
                     break
             if pending:
                 self._release_blocks(lambda block: block.pool_id in pending)
+=======
+            try:
+                with torch.cuda.memory.use_mem_pool(shared_pool):
+                    return torch.empty((required_memory_size, ),
+                                       device='cuda',
+                                       dtype=torch.uint8)
+            except torch.OutOfMemoryError as ex:
+                logger.debug(
+                    f"Shared memory pool OOM allocating {required_memory_size} bytes: {ex}; "
+                    "falling back to default pool")
+                from .memory.monitor import triggers as monitor_triggers
+                with monitor_triggers.oom_retry_guard():
+                    return torch.empty((required_memory_size, ),
+                                       device='cuda',
+                                       dtype=torch.uint8)
+        return torch.empty((required_memory_size, ),
+                           device='cuda',
+                           dtype=torch.uint8)
+>>>>>>> 9f6219b69f (Exclude beam/sparse offload from OOM borrow, guard Buffers retries, isolate post-shrink errors, and attach borrower before worker start)
 
     def get_buffer(self, tensor_shape: list[int], dtype: torch.dtype,
                    buffer_name: str, reserve_buffer: bool):
@@ -519,8 +539,11 @@ class Buffers:
                                 f"Evicted {released_bytes} bytes of unreserved buffers after OOM; "
                                 f"retrying allocation of {required_memory_size} bytes for {buffer_name!r}"
                             )
-                            return self._allocate_raw(required_memory_size,
-                                                      active_capture_pool)
+                            from .memory.monitor import \
+                                triggers as monitor_triggers
+                            with monitor_triggers.oom_retry_guard():
+                                return self._allocate_raw(
+                                    required_memory_size, active_capture_pool)
 
                     new_buffer_tensor, allocated_pool_id = alloc_with_oom_kv_borrow(
                         _alloc_with_unreserved_eviction,

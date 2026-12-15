@@ -6562,11 +6562,14 @@ class KVCacheManagerV2(BaseResourceManager):
         Managers whose GPU pool backing is externally registered (disaggregated
         transceiver, KV connector, or cross-process KV sharing), in estimation
         mode, subclasses that have not explicitly opted in via
-        ``supports_oom_gpu_borrow = True``, or members of a lockstep parallel
-        group (TP/PP/CP without attention DP) are excluded: unmapping tail VMM
-        chunks could invalidate registered RDMA/NIXL regions or subclass-owned
-        storage, and rank-local quota reduction in a lockstep group would cause
-        admission decisions and model collectives to diverge.
+        ``supports_oom_gpu_borrow = True``, sparse KV offload configurations,
+        beam-search configurations (``max_beam_width > 1``, whose captured
+        beam shared-prefix graphs bake ``num_pages - 1`` as a clamp constant),
+        or members of a lockstep parallel group (TP/PP/CP without attention DP)
+        are excluded: unmapping tail VMM chunks could invalidate registered
+        RDMA/NIXL regions, sparse host-history budgets, captured beam graphs,
+        or subclass-owned storage, and rank-local quota reduction in a lockstep
+        group would cause admission decisions and model collectives to diverge.
         """
         from ...memory.oom_kv_borrow import is_oom_kv_borrow_enabled
 
@@ -6581,6 +6584,10 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.kv_connector_manager is not None and not self.kv_connector_manager.capacity_only:
             return False
         if self._sharing is not None:
+            return False
+        if self._sparse_kv_offload is not None:
+            return False
+        if int(self.max_beam_width) > 1:
             return False
         # Require independent per-rank scheduling (matches V2Scheduler._ranks_schedule_independently):
         # rank-local OOM borrowing on a lockstep TP/PP/CP peer would shrink only this rank's

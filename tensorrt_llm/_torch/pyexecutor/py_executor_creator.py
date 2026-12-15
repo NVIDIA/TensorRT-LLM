@@ -2123,6 +2123,21 @@ def _create_py_executor(
                 py_executor, PyExecutor):
             py_executor.register_torch_mem_fraction(torch_mem_fraction)
 
+    # Attach the per-executor OOM borrower after startup/warmup and before
+    # _start_worker() launches the serving worker thread so the worker sees the
+    # borrower without a cross-thread publication race.
+    kv_mgr = getattr(py_executor, "kv_cache_manager", None)
+    if (isinstance(py_executor, PyExecutor)
+            and isinstance(kv_mgr, KVCacheManagerV2)
+            and kv_mgr.can_borrow_gpu_memory_for_oom()):
+        py_executor._last_kv_pool_generation = kv_mgr.pool_generation
+        py_executor._oom_kv_borrower = OomKvCacheBorrower(
+            kv_mgr,
+            device=torch.cuda.current_device()
+            if torch.cuda.is_available() else None,
+            on_memory_freed=py_executor.raise_torch_mem_fraction_by_bytes,
+        )
+
     if mapping.rank == 0:
         logger.info(f"LLM Args:\n{llm_args}")
 
@@ -2151,6 +2166,7 @@ def _create_py_executor(
         if getattr(py_executor, "_openengine_node_server", None) is not None:
             py_executor._openengine_node_server.close()
         if isinstance(py_executor, PyExecutor):
+            py_executor._oom_kv_borrower = None
             py_executor._release_torch_mem_fraction()
         raise
 
@@ -2397,21 +2413,6 @@ def create_py_executor(
             device=torch.cuda.current_device(),
             owner=monitor_token,
             world_size=llm_args.parallel_config.world_size)
-    # Attach a per-executor OOM borrower only once startup/warmup is complete,
-    # matching the OOM reporter lifecycle. PyExecutor binds it to its own
-    # serving forward scope via use_kv_cache_borrower so coexisting executors
-    # never borrow from each other's KV cache.
-    kv_mgr = getattr(py_executor, "kv_cache_manager", None)
-    if (isinstance(py_executor, PyExecutor)
-            and isinstance(kv_mgr, KVCacheManagerV2)
-            and kv_mgr.can_borrow_gpu_memory_for_oom()):
-        py_executor._last_kv_pool_generation = kv_mgr.pool_generation
-        py_executor._oom_kv_borrower = OomKvCacheBorrower(
-            kv_mgr,
-            device=torch.cuda.current_device()
-            if torch.cuda.is_available() else None,
-            on_memory_freed=py_executor.raise_torch_mem_fraction_by_bytes,
-        )
     # Classify the pools startup created now, in every mode, rather than
     # inside the first report: that may be an OOM report on the executor
     # thread, or a report request answered next to the serving loop.
