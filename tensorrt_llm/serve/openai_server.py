@@ -4643,12 +4643,14 @@ class OpenAIServer(_VideoRoutesMixin):
             asyncio.create_task(self.await_disconnected(raw_request, promise))
 
             if request.stream:
+                assert streaming_processor is not None
+                stream_processor = streaming_processor
 
                 def _redacted_stream_failed_events(
                         cause: str,
                         detail: str,
-                        events_sent: Optional[int] = None) -> List[str]:
-                    return streaming_processor.get_stream_failed_events(
+                        events_sent: int | None = None) -> list[str]:
+                    return stream_processor.get_stream_failed_events(
                         cause, redact_opaque_state_text(detail), events_sent)
 
                 return ClosingStreamingResponse(

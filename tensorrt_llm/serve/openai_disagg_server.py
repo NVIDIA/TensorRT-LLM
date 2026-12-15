@@ -21,8 +21,9 @@ import signal
 import socket
 import traceback
 import uuid
+from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
-from typing import AsyncGenerator, Callable, Optional
+from typing import Callable, Optional
 
 import aiohttp
 import uvicorn
@@ -417,6 +418,7 @@ class OpenAIDisaggServer:
                                                 "invalid_request_error", 400)
             self._val_err_n += 1
             if self._val_err_n == 1 or self._val_err_n % 1000 == 0:
+                brief: list[dict[str, object]] | str
                 try:
                     errs = exc.errors()
                     # Compact: [{loc, type, msg}] -- drops the (large) echoed input.
@@ -665,6 +667,9 @@ class OpenAIDisaggServer:
             return StreamingResponse(
                 content=response_or_generator,
                 media_type="text/event-stream")
+        if isinstance(response_or_generator, AsyncGenerator):
+            raise TypeError(
+                "Unexpected async generator for non-streaming response")
         # by_alias: e.g. text.format.schema goes out under its wire name.
         content = response_or_generator.model_dump(by_alias=True)
         if isinstance(content, dict):

@@ -69,12 +69,13 @@ from .tool_parser.tool_parser_factory import ToolParserFactory
 
 
 def _response_disaggregated_params(
-    tllm_disagg_params: Optional[LlmDisaggregatedParams],
-) -> Optional[DisaggregatedParams]:
+    tllm_disagg_params: LlmDisaggregatedParams | None,
+) -> DisaggregatedParams | None:
     """Convert response handoff params, keeping opaque state only for context_only."""
+    if tllm_disagg_params is None:
+        return None
     disaggregated_params = to_disaggregated_params(tllm_disagg_params)
-    if (disaggregated_params is not None
-            and not is_context_only_disagg_params(disaggregated_params)):
+    if not is_context_only_disagg_params(disaggregated_params):
         disaggregated_params.encoded_opaque_state = None
     return disaggregated_params
 

@@ -20,7 +20,7 @@ import json
 import re
 import warnings
 from collections.abc import Mapping, Sequence
-from typing import Any, Optional, TypeVar
+from typing import TypeVar, overload
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.conversation_id import (
@@ -39,7 +39,7 @@ from tensorrt_llm.serve.openai_protocol import (
 
 INTERNAL_DISAGG_AUTH_HEADER = "x-trtllm-disagg-auth"
 SUBAGENT_AFFINITY_AUTH_HEADER = "x-trtllm-subagent-affinity-auth"
-SIGNED_HANDOFF_OPAQUE_MAGIC: bytes = b"\x00TRTLLM_SH1\x00"
+SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"
 _SIGNED_HANDOFF_B64_PREFIX = base64.b64encode(SIGNED_HANDOFF_OPAQUE_MAGIC).decode("ascii")
 _SIGNED_HANDOFF_B64_PREFIX_LEN = len(_SIGNED_HANDOFF_B64_PREFIX)
 _BASE64_DATA_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
@@ -68,7 +68,7 @@ _ResponseT = TypeVar(
 )
 
 
-def is_signed_handoff_opaque_state(encoded_opaque_state: str | None) -> bool:
+def is_signed_handoff_opaque_state(encoded_opaque_state: object) -> bool:
     """Return whether ``encoded_opaque_state`` begins with ``SIGNED_HANDOFF_OPAQUE_MAGIC``."""
     if not isinstance(encoded_opaque_state, str) or not encoded_opaque_state.isascii():
         return False
@@ -125,6 +125,14 @@ def redact_opaque_state_text(text: str) -> str:
         text = _QUOTED_LITERAL_RE.sub(_redact_quoted_magic, text)
         text = _RAW_MAGIC_RE.sub(_REDACTED_OPAQUE_STATE, text)
     return text
+
+
+@overload
+def redact_opaque_state_chunk(chunk: bytes) -> bytes: ...
+
+
+@overload
+def redact_opaque_state_chunk(chunk: str) -> str: ...
 
 
 def redact_opaque_state_chunk(chunk: str | bytes) -> str | bytes:
@@ -235,7 +243,7 @@ def request_requires_internal_disagg_auth(request: UCompletionRequest) -> bool:
     )
 
 
-def _canonical_ctx_info_endpoint(endpoint: Any) -> Any:
+def _canonical_ctx_info_endpoint(endpoint: object) -> object:
     if isinstance(endpoint, list):
         return endpoint[0] if endpoint else None
     return endpoint
@@ -261,7 +269,7 @@ def _sign_request(internal_disagg_auth_key: str, request: UCompletionRequest) ->
 
 
 def build_internal_disagg_auth_headers(
-    internal_disagg_auth_key: Optional[str],
+    internal_disagg_auth_key: str | None,
     request: UCompletionRequest,
 ) -> dict[str, str]:
     if not request_requires_internal_disagg_auth(request):
@@ -275,9 +283,9 @@ def build_internal_disagg_auth_headers(
 
 
 def validate_internal_disagg_request(
-    internal_disagg_auth_key: Optional[str],
+    internal_disagg_auth_key: str | None,
     request: UCompletionRequest,
-    headers: Optional[Mapping[str, str]],
+    headers: Mapping[str, str] | None,
 ) -> None:
     if not request_requires_internal_disagg_auth(request):
         return
