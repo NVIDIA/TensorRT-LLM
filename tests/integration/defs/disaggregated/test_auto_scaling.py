@@ -90,7 +90,9 @@ async def test_service_discovery(model_name, disagg_server_config,
         await wait_for_disagg_server_ready(
             disagg_port,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc])
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -140,11 +142,17 @@ async def test_minimal_instances(model_name, disagg_server_config,
                                           disagg_port)
         await wait_for_disagg_server_status(
             disagg_port,
-            1,
-            1,
+            min_ctx_workers=1,
+            min_gen_workers=1,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc])
-        verify_cluster_info(False, 1, 1, port=disagg_port)
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc],
+            check_routed_workers=True)
+        verify_cluster_info(False,
+                            1,
+                            1,
+                            port=disagg_port,
+                            check_routed_workers=True,
+                            minimal_instances=(2, 2))
         # with only 1 ctx and 1 gen worker, the request should fail
         with pytest.raises(Exception):
             response = request_completion(model_name,
@@ -168,7 +176,9 @@ async def test_minimal_instances(model_name, disagg_server_config,
             processes=[
                 ctx_worker1, ctx_worker2, gen_worker1, gen_worker2,
                 disagg_server, etcd_proc
-            ])
+            ],
+            min_ctx_workers=2,
+            min_gen_workers=2)
         verify_cluster_info(True, 2, 2, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -212,7 +222,9 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
         await wait_for_disagg_server_ready(
             disagg_port,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc])
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -220,8 +232,18 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
         print(response)
         # kill gen1, the request should fail
         terminate(gen_worker1)
-        await asyncio.sleep(CHECK_STATUS_INTERVAL)
-        verify_cluster_info(False, 1, 0, port=disagg_port)
+        await disagg_test_utils.wait_for_disagg_server_cluster_state(
+            disagg_port,
+            ready=False,
+            ctx_workers=1,
+            gen_workers=0,
+            timeout=min(30.0, _remaining_startup_timeout(startup_deadline)),
+            processes=[ctx_worker1, disagg_server, etcd_proc])
+        verify_cluster_info(False,
+                            1,
+                            0,
+                            port=disagg_port,
+                            check_routed_workers=True)
         with pytest.raises(Exception):
             request_completion(model_name,
                                "Hello, my name is",
@@ -252,8 +274,18 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
 
         # kill ctx1, the request should fail
         terminate(ctx_worker1)
-        await asyncio.sleep(CHECK_STATUS_INTERVAL)
-        verify_cluster_info(False, 0, 1, port=disagg_port)
+        await disagg_test_utils.wait_for_disagg_server_cluster_state(
+            disagg_port,
+            ready=False,
+            ctx_workers=0,
+            gen_workers=1,
+            timeout=min(30.0, _remaining_startup_timeout(startup_deadline)),
+            processes=[gen_worker2, disagg_server, etcd_proc])
+        verify_cluster_info(False,
+                            0,
+                            1,
+                            port=disagg_port,
+                            check_routed_workers=True)
         with pytest.raises(Exception):
             request_completion(model_name, test_prompt, port=disagg_port)
 
@@ -344,7 +376,9 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
         await wait_for_disagg_server_ready(
             disagg_port,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc])
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -372,7 +406,9 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
         await wait_for_disagg_server_ready(
             disagg_port,
             timeout=_remaining_startup_timeout(startup_deadline),
-            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc])
+            processes=[ctx_worker1, gen_worker1, disagg_server, etcd_proc],
+            min_ctx_workers=1,
+            min_gen_workers=1)
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
