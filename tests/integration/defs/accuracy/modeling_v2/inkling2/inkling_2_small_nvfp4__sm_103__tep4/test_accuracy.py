@@ -98,9 +98,8 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
                 modeling_v2="require",
                 max_seq_len=32768,
                 max_batch_size=64,
-                kv_cache_config=KvCacheConfig(
-                    enable_block_reuse=False, free_gpu_memory_fraction=0.6
-                ),
+                # Block reuse stays off: the target's model defaults turn it off.
+                kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.6),
                 env_overrides=rank_env,
                 **deployment,
             ) as llm,

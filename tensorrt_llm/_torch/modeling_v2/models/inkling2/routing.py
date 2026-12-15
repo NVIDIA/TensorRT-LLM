@@ -144,10 +144,15 @@ def route(
         "a BF16 KV cache (kv_cache_config.dtype auto on a checkpoint without KV quantization)": (
             engine_kv_cache_quant_algo(model_config, llm_args) is None
         ),
-        "KV cache manager V2 (use_kv_cache_manager_v2 true, not auto)": (
-            kv_cache_config.use_kv_cache_manager_v2 is True
+        # `auto` resolves to V2: the target requires it (`requires_kv_cache_manager_v2`).
+        "KV cache manager V2 (use_kv_cache_manager_v2 true or auto)": (
+            kv_cache_config.use_kv_cache_manager_v2 is not False
         ),
-        "no KV cache block reuse (the convolution windows are not cached)": not kv_cache_config.enable_block_reuse,
+        # Read only where the arguments set it: the target's model defaults turn it off.
+        "no KV cache block reuse (the convolution windows are not cached)": not (
+            "enable_block_reuse" in kv_cache_config.model_fields_set
+            and kv_cache_config.enable_block_reuse
+        ),
         "no SWA scratch reuse (the page tables do not map scratch slots)": not kv_cache_config.enable_swa_scratch_reuse,
         windows_fact: released_windows,
         # Otherwise the manager keeps the whole context on every layer instead of the windows.
@@ -178,9 +183,9 @@ def route(
         "no routed experts in the output (enable_return_routed_experts off)": (
             not llm_args.enable_return_routed_experts
         ),
-        f"an explicit max_seq_len of at most {MAX_SEQ_LEN}": 0
-        < (llm_args.max_seq_len or 0)
-        <= MAX_SEQ_LEN,
+        # Unset, the target's model defaults set it to MAX_SEQ_LEN.
+        f"a max_seq_len of at most {MAX_SEQ_LEN}, if set": llm_args.max_seq_len is None
+        or 0 < llm_args.max_seq_len <= MAX_SEQ_LEN,
     }
     unmet = [fact for fact, holds in facts.items() if not holds]
     if not unmet:

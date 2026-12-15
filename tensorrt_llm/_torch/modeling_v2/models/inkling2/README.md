@@ -44,12 +44,14 @@ The released checkpoint on one GB300 tray: attention TP4 (12 query and 2 KV head
 EP4 (96 experts per rank), BF16 KV cache. Decode steps run under CUDA graphs and the overlap
 scheduler when those are on, and prefill may be chunked; steps that compute prompt tokens run
 eagerly. KV cache block reuse, beam search and speculative decoding are not supported, and
-`max_seq_len` must be explicit, at most 262144. Routing admits any `SM103` GPU, B300 too, though only
-GB300 was validated, and refuses any other deployment, saying which condition failed.
+`max_seq_len` is at most 262144. The target's model defaults turn block reuse off and set
+`max_seq_len` to 262144 where the deployment leaves them unset. Routing admits any `SM103` GPU, B300
+too, though only GB300 was validated, and refuses any other deployment, saying which condition
+failed.
 
 ```python
 from tensorrt_llm import LLM, SamplingParams
-from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
+from tensorrt_llm.llmapi import CudaGraphConfig
 
 
 def main():
@@ -60,7 +62,6 @@ def main():
         max_seq_len=32768,
         max_num_tokens=8192,
         max_batch_size=64,
-        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
         cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2, 4, 8, 16, 32, 64], enable_padding=True),
         enable_chunked_prefill=True,
     )

@@ -64,6 +64,7 @@ from ..ops.residual.inkling2_residual_mix import (
     normalize_block,
     rmsnorm_to_bf16,
 )
+from ..routing import MAX_SEQ_LEN
 from . import weights as _weights
 from .cache import Inkling2KVCacheManager
 
@@ -382,6 +383,19 @@ class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
 
     #: The engine builds the KV cache manager with the short-convolution windows.
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=Inkling2KVCacheManager)
+
+    @classmethod
+    def get_model_defaults(cls, llm_args) -> dict:
+        # The settings routing requires, for a deployment that leaves them unset:
+        # - no block reuse: a reused prefix would come without its convolution windows;
+        # - a `max_seq_len` of `MAX_SEQ_LEN`; unset, the engine would take the config's
+        #   1,048,576-token context.
+        return {"kv_cache_config": {"enable_block_reuse": False}, "max_seq_len": MAX_SEQ_LEN}
+
+    @classmethod
+    def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
+        """The convolution windows live in a `KVCacheManagerV2` subclass."""
+        return True
 
     def register_cuda_graph_pre_replay_hooks(self, runner) -> None:
         """Stage every replayed decode step's slots and page tables (`stage_step`): a replay runs

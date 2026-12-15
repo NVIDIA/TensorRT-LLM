@@ -30,8 +30,8 @@ The examples below serve the model by its Hub id. Replace it with a local checkp
 ## Feature Support Notes
 
 * **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), text input only, with a BF16 KV cache, on the default KV cache manager (v2). Decode steps run under CUDA graphs; steps that compute prompt tokens run eagerly.
-* **TensorRT LLM builds the model only for that deployment.** It needs these settings, which differ from the defaults: `kv_cache_config.enable_block_reuse: false` and an explicit `max_seq_len` of at most 262,144. It also refuses these changes to the defaults:
-  * in `kv_cache_config`: `use_kv_cache_manager_v2` other than `true` (`auto` included), a `dtype` other than `auto` (`bfloat16` included; the KV cache is BF16 already), `enable_swa_scratch_reuse: true`, a `max_attention_window` other than the model's windows, and a `pool_ratio` without one entry per window (two);
+* **TensorRT LLM builds the model only for that deployment.** Unless the configuration sets them, the model turns KV cache block reuse off and sets `max_seq_len` to 262,144, so the deployment needs no setting beyond its parallelism. It refuses `kv_cache_config.enable_block_reuse: true`, a `max_seq_len` above 262,144, and these changes to the defaults:
+  * in `kv_cache_config`: `use_kv_cache_manager_v2: false`, a `dtype` other than `auto` (`bfloat16` included; the KV cache is BF16 already), `enable_swa_scratch_reuse: true`, a `max_attention_window` other than the model's windows, and a `pool_ratio` without one entry per window (two);
   * an attention backend other than `TRTLLM`, beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), sparse attention (`sparse_attention_config`), speculative decoding, disaggregated serving, and pipeline, context or attention-data parallelism.
 
   Any other deployment fails at startup; see [Troubleshooting Tips](#troubleshooting-tips) for how to read the reason.
@@ -70,7 +70,7 @@ If you want to use latest main branch, you can choose to build from source to in
 
 ### Configuration
 
-Create a YAML configuration file with the validated settings:
+The model needs no configuration file: `trtllm-serve thinkingmachines/Inkling-2-Small --tp_size 4 --ep_size 4` serves it with the defaults, which run decode steps under CUDA graphs and the overlap scheduler. Create a YAML configuration file with the settings we validated, which also size the server and chunk long prompts:
 
 ```shell
 EXTRA_LLM_API_FILE=/path/to/inkling2.yaml
@@ -85,8 +85,6 @@ cuda_graph_config:
   batch_sizes: [1, 2, 4, 8, 16, 32, 64]
   enable_padding: true
 enable_chunked_prefill: true
-kv_cache_config:
-  enable_block_reuse: false
 EOF
 ```
 
@@ -126,7 +124,7 @@ Both must be 4. Each GPU runs 12 query and 2 KV heads of every attention layer a
 
 #### `max_seq_len` / `max_num_tokens`
 
-`max_seq_len` must be set explicitly, at most 262,144; it bounds the prompt plus the generated tokens, including reasoning. `max_num_tokens` bounds the tokens of one forward step. With `enable_chunked_prefill: true` a longer prompt is computed in chunks of at most that many tokens; without it, `max_num_tokens` must cover the longest prompt, and a longer one is rejected with `The prompt length (...) should not exceed max_num_tokens (...)`.
+`max_seq_len` bounds the prompt plus the generated tokens, including reasoning: at most 262,144, which is also the default. `max_num_tokens` bounds the tokens of one forward step. With `enable_chunked_prefill: true` a longer prompt is computed in chunks of at most that many tokens; without it, `max_num_tokens` must cover the longest prompt, and a longer one is rejected with `The prompt length (...) should not exceed max_num_tokens (...)`.
 
 #### `cuda_graph_config` / `enable_chunked_prefill`
 
@@ -134,7 +132,7 @@ Both must be 4. Each GPU runs 12 query and 2 KV heads of every attention layer a
 
 #### `kv_cache_config`
 
-`enable_block_reuse: false` is required: besides the KV cache, each request carries the windows of its short convolutions, which block reuse does not restore. Lower `free_gpu_memory_fraction` (default 0.9) if other processes share the GPUs.
+Block reuse stays off, the model's default: besides the KV cache, each request carries the windows of its short convolutions, which block reuse does not restore. Lower `free_gpu_memory_fraction` (default 0.9) if other processes share the GPUs.
 
 ### LLM API
 
@@ -142,7 +140,7 @@ The same deployment through the Python LLM API:
 
 ```python
 from tensorrt_llm import LLM, SamplingParams
-from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
+from tensorrt_llm.llmapi import CudaGraphConfig
 
 
 def main():
@@ -153,7 +151,6 @@ def main():
         max_seq_len=32768,
         max_num_tokens=8192,
         max_batch_size=64,
-        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
         cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2, 4, 8, 16, 32, 64], enable_padding=True),
         enable_chunked_prefill=True,
     )
@@ -305,7 +302,6 @@ The InferenceX protocol sends each problem through the chat template at the defa
   ```
 
   With `modeling_v2: require` in the YAML file, the error reads `modeling_v2='require', but no target fits 'Inkling2ForConditionalGeneration': ...`, with the same conditions.
-* **The unmet condition is `KV cache manager V2 (use_kv_cache_manager_v2 true, not auto)`:** the YAML file sets `kv_cache_config.use_kv_cache_manager_v2` to `auto` or `false`. Remove it, or set it to `true`.
 * **A request fails with `The prompt length (...) should not exceed max_num_tokens (...)`:** set `enable_chunked_prefill: true`, or raise `max_num_tokens`.
 * **`content` is empty and `finish_reason` is `length`:** the reasoning used up `max_tokens`. Raise `max_tokens` or lower the reasoning effort.
 * **Reasoning effort has no effect:** pass it as `chat_template_kwargs.reasoning_effort`. The request-level `reasoning_effort` field is accepted but does not reach this model's chat template.
