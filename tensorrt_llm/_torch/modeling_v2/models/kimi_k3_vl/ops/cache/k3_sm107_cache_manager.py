@@ -137,7 +137,7 @@ class KimiK3Sm107CacheManager(KimiK3HybridCacheManager):
     _branch_snapshot_counters_logged_at = float("-inf")
 
     @override
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, **pool_args) -> None:
         self._kda_midchunk_snapshots: dict[int, _KDAMidchunkSnapshot] = {}
         # Requests whose snapshot plan the model fetched this step.
         self._kda_midchunk_handed_out: set[int] = set()
@@ -146,7 +146,7 @@ class KimiK3Sm107CacheManager(KimiK3HybridCacheManager):
         # Pinned snapshots read by in-flight state-index upload kernels, with the event after
         # which each is free (_upload_state_indices_and_dummy_mask).
         self._state_upload_snapshots: list = []
-        super().__init__(*args, **kwargs)
+        super().__init__(**pool_args)
         self._kda_midchunk_snapshot_alignment = self._get_kda_midchunk_snapshot_alignment()
         self._low_priority_snapshot_prompt_len = self._get_low_priority_snapshot_prompt_len()
 

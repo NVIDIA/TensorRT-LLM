@@ -26,22 +26,13 @@ from ..utils import (Fp4QuantizedTensor, get_model_extra_attrs,
 from .backends import (AttentionForwardArgs, AttentionMetadata,
                        FlashInferAttentionMetadata, TrtllmAttentionMetadata)
 from .backends.fmha.gqa_decode import GqaDecodeSetup, KvAppendPlan
+from .backends.fmha.registry import FmhaCls
 from .backends.interface import (AttentionMask, CustomAttentionMask,
                                  PositionalEmbeddingParams,
                                  PredefinedAttentionMask)
 from .backends.sparse.hooks import get_sparse_attention_hooks
 from .backends.utils import create_attention, get_attention_backend
 from .rotary_embedding import MRotaryEmbedding, RotaryEmbedding
-
-
-def _inherit_process_group_attrs(mapping: Mapping, source: Mapping) -> Mapping:
-    """Preserve out-of-band process group routing on derived TP mappings."""
-    tp_group_pg = getattr(source, "_tp_group_pg", None)
-    if tp_group_pg is not None:
-        mapping._tp_group_pg = tp_group_pg
-    if getattr(source, "_use_torch_distributed_allreduce", False):
-        mapping._use_torch_distributed_allreduce = True
-    return mapping
 
 
 def extract_extra_attrs(layer_idx: str, attn_type: str):
@@ -572,9 +563,10 @@ class Attention(nn.Module):
         mapping_with_cp: Optional[Mapping] = None,
         head_dim: Optional[int] = None,
         use_gqa_decode_fmha: bool = False,
-        cache_context_plan: bool = False,
         context_fmha_head_dim_per_stage_kv: int = 0,
         context_last_rows_only: bool = False,
+        register_to_config: bool = True,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ):
         """
         Initialize the Attention module.
@@ -598,9 +590,12 @@ class Attention(nn.Module):
             mapping_with_cp (Optional[Mapping]): Override mapping with CP configuration.
             use_gqa_decode_fmha (bool): With the TRTLLM backend, serve generation calls with the GQA decode FMHA
                 library (backends/fmha/gqa_decode.py), offering it the output gate and the prologue's FP8 KV append.
-            cache_context_plan (bool): Let the TRTLLM backend plan a context-only forward once for all layers.
             context_fmha_head_dim_per_stage_kv (int): See TrtllmAttention; 0 keeps the default context kernel.
             context_last_rows_only (bool): See TrtllmAttention; the layer reads only each context request's last row.
+            register_to_config (bool): Register the layer in ``config.extra_attrs["attn_layers"]``, which the custom-op
+                path (torch.compile, breakable CUDA graph) uses to find it with the decoder's metadata. Encoder towers
+                that run with their own metadata pass False.
+            fmha_libs: Ordered FMHA names or classes for the TRTLLM backend. None uses the default candidates.
         """
         super().__init__()
         self.layer_idx = layer_idx
@@ -608,7 +603,7 @@ class Attention(nn.Module):
 
         self.register_to_config = False
         # We only register TRTLLM attention layers to config.
-        if config is not None:
+        if config is not None and register_to_config:
             if "attn_layers" not in config.extra_attrs:
                 config.extra_attrs["attn_layers"] = {}
             suffix = 0
@@ -694,7 +689,6 @@ class Attention(nn.Module):
             gpus_per_node=self.mapping.gpus_per_node,
             enable_attention_dp=self.mapping.enable_attention_dp,
         )
-        mapping = _inherit_process_group_attrs(mapping, self.mapping)
         self.tp_size = tp_size
         self.cp_size = cp_size
         self.tp_rank = mapping.tp_rank
@@ -780,7 +774,6 @@ class Attention(nn.Module):
             gpus_per_node=self.mapping.gpus_per_node,
             enable_attention_dp=self.mapping.enable_attention_dp,
         )
-        mapping_o = _inherit_process_group_attrs(mapping_o, self.mapping)
         self.mapping_o = mapping_o
 
         self.o_proj = Linear(
@@ -840,6 +833,8 @@ class Attention(nn.Module):
             logger.info_once(f"Using sparse attention: {algo} {cfg_dump}",
                              key="sparse_attention_config")
 
+        self._lora_enabled = register_to_config and getattr(
+            config, "lora_config", None) is not None
         if self.sparse_attn_hooks is not None:
             self.sparse_attn_hooks.initialize(self)
 
@@ -892,14 +887,11 @@ class Attention(nn.Module):
             attention_chunk_size=self.attention_chunk_size,
             sparse_params=sparse_params,
             gqa_decode=gqa_decode,
-            cache_context_plan=cache_context_plan,
             context_fmha_head_dim_per_stage_kv=
             context_fmha_head_dim_per_stage_kv,
             context_last_rows_only=context_last_rows_only,
+            fmha_libs=fmha_libs,
         )
-        self.cache_context_plan = cache_context_plan
-        # (_use_quantize_output(), FP4 KV cache) once the weights are loaded, with cache_context_plan.
-        self._output_quant_flags: Optional[Tuple[bool, bool]] = None
 
         self.support_fused_qkv = self.attn.support_fused_qkv()
 
@@ -978,6 +970,10 @@ class Attention(nn.Module):
         return q, k, v
 
     def _use_quantize_output(self):
+        if (not self.has_quant_scale or self.attn_output_gate
+                or self.is_marlin_enabled):
+            return False
+
         # If o_proj can't consume, then no need to quantize the output to nvfp4
         if hasattr(self.attn, 'has_nvfp4'
                    ) and self.attn.has_nvfp4 and not self.o_proj.has_nvfp4:
@@ -1003,17 +999,12 @@ class Attention(nn.Module):
             self.o_proj,
             'pre_quant_scale') and self.o_proj.pre_quant_scale is not None
 
-        return self.has_quant_scale and not self.attn_output_gate and not has_awq_pre_quant_scale and not self.is_marlin_enabled
+        return not has_awq_pre_quant_scale
 
     def _get_output_quant_flags(self) -> Tuple[bool, bool]:
-        """(_use_quantize_output(), FP4 KV cache); both depend only on the loaded quant config and o_proj."""
-        flags = self._output_quant_flags
-        if flags is None:
-            flags = (self._use_quantize_output(), self.quant_config is not None
-                     and self.quant_config.layer_quant_mode.has_fp4_kv_cache())
-            if self.cache_context_plan:
-                self._output_quant_flags = flags
-        return flags
+        """(_use_quantize_output(), FP4 KV cache)."""
+        return (self._use_quantize_output(), self.quant_config is not None
+                and self.quant_config.layer_quant_mode.has_fp4_kv_cache())
 
     def create_output(self, q: torch.Tensor, attn_metadata: AttentionMetadata,
                       mask_type: str):
@@ -1064,6 +1055,15 @@ class Attention(nn.Module):
         """Run the attention backend; with output_gate, the returned output has the gate applied (by the backend or
         here), and kv_append is the KV-append plan of a GQA decode layer (see preprocess_qkv)."""
         num_tokens = attn_metadata.num_tokens
+
+        num_rows = q.shape[0]
+        if (mrope_rotary_cos_sin is not None and num_rows > num_tokens
+                and mrope_rotary_cos_sin.numel() % num_rows == 0):
+            # A padded prefill graph packs a cos/sin row for every row of q. Keep the live rows,
+            # as for q, k and v: locality-domain attention reads the row width from them.
+            row_width = mrope_rotary_cos_sin.numel() // num_rows
+            mrope_rotary_cos_sin = mrope_rotary_cos_sin.reshape(
+                -1)[:num_tokens * row_width].view(1, -1)
 
         q = q[:num_tokens, :]
         if k is not None:

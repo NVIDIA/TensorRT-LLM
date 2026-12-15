@@ -57,19 +57,14 @@ failed_prs: []
   bf16, and decode runs the generic rather than the bf16-state kernel. Inspect
   the resolution chain with
   `grep -n "mamba_ssm_cache_dtype\|mamba_ssm_dtype" tensorrt_llm/_torch/pyexecutor/config_utils.py tensorrt_llm/_torch/pyexecutor/model_loader.py`,
-  and assert the `"auto"` outcome with
-  `pytest tests/unittest/_torch/modeling/test_modeling_qwen3_5_vl_moe.py -k resolves_mamba_ssm_cache_dtype`.
-- **Prevention/guard:** PR #16065 updated
-  `test_qwen35_moe_vl_resolves_mamba_ssm_cache_dtype`
-  (`tests/unittest/_torch/modeling/test_modeling_qwen3_5_vl_moe.py`) to assert
-  bf16 under `"auto"` and added an explicit-`"float32"` opt-in assertion, and
-  flipped the same assertion in
-  `tests/unittest/_torch/modeling/test_qwen_image_bench_modeling.py`; both
-  carry a comment naming the perf consequence. Gap: nothing logs at runtime when
-  a checkpoint's declared SSM dtype differs from the cache dtype — review asked
-  for such a warning and the merged diff has none — so the same silent fp32
-  promotion arriving through another config field would again surface only as a
-  tripped perf bar.
+  and check both cache-storage policies with
+  `pytest tests/unittest/_torch/modeling/test_modeling_qwen3_5_vl.py::test_qwen35_dense_vl_resolves_mamba_ssm_cache_dtype`.
+- **Prevention/guard:** The test creates a BF16 model config whose checkpoint
+  declares `mamba_ssm_dtype=float32`. It asserts that `"auto"` keeps the
+  resolved cache and allocated-state parameters in BF16 and that an explicit
+  `"float32"` request selects FP32. PR #16065 fixed this regression.
+  The runtime has no warning when checkpoint and cache dtypes differ, so a
+  benchmark may still be the first signal of a new promotion path.
 - **Generalizes to:** `pattern-fast-path-silent-fallback` — widening a dtype by
   one notch makes a dtype-specialized kernel ineligible; the run stays correct,
   just slower. Carries to: compute-dtype vs storage-dtype conflation for any

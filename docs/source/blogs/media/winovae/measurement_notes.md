@@ -3,7 +3,7 @@
 
 # WinoVAE measurement notes
 
-These notes accompany the [WinoVAE article](../../tech_blog/blog34_WinoVAE_Faster_Video_VAE_with_Winograd_Convolutions.md). The standalone benchmarks, the trained-weight accuracy tests, and Sim-Bimanual generation run measure different workloads.
+These notes accompany the [WinoVAE article](../../tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.md). The standalone benchmarks, the trained-weight accuracy tests, and the Sim-Bimanual generation run measure different workloads.
 
 ## Sim-Bimanual generation
 

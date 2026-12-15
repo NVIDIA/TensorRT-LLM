@@ -15,7 +15,7 @@
 
 """Process-local backing for an idle diffusion pipeline's GPU allocations."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from threading import Condition, Lock, get_ident
 from typing import Literal, TypeAlias
@@ -106,7 +106,7 @@ class PipelineSleepManager:
             if self._generation_thread == get_ident():
                 raise RuntimeError("Cannot sleep or wake from inside an active generation call")
 
-    def sleep(self) -> None:
+    def sleep(self, *, on_drained: Callable[[], None] | None = None) -> None:
         """Stop admission, wait for generation, then back up and release GPU memory."""
         self._reject_generation_callback()
         with self._transition_lock:
@@ -115,11 +115,14 @@ class PipelineSleepManager:
                     return
                 self.ensure_awake()
                 self._state = "sleeping"
+                self._condition.notify_all()
             try:
                 with self._condition:
                     self._condition.wait_for(lambda: self._generation_thread is None)
                 with torch.cuda.device(self._device):
                     torch.cuda.synchronize(self._device)
+                    if on_drained is not None:
+                        on_drained()
                     self._released_blobs = virtual_memory.release_with_tag(self._tag)
                     if self._released_blobs == 0:
                         raise RuntimeError("No sleep-managed GPU allocations were captured")

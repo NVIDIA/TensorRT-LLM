@@ -75,7 +75,7 @@ Set `TRTLLM_NIXL_KVCACHE_BACKEND=LIBFABRIC` to select the NIXL LIBFABRIC backend
 **hwloc**
 - The source build requires the `pkg-config` command to discover hwloc. Ubuntu container base setup installs the `pkg-config` package; standalone builds must provide it as well.
 - NIXL's LIBFABRIC build requires development files for hwloc 2.3 or later.
-- NGC PyTorch 26.09 builds reuse HPC-X hwloc 2.7.1 under `/usr/local/mpi`, with `/usr/local/mpi/lib/pkgconfig` prepended to `PKG_CONFIG_PATH`. Non-NGC SBSA Ubuntu 24.04 builds reuse system hwloc 2.10.0. Neither configuration rebuilds hwloc when these development files are present.
+- NGC PyTorch 26.11 builds reuse HPC-X hwloc 2.7.1 under `/usr/local/mpi`, with `/usr/local/mpi/lib/pkgconfig` prepended to `PKG_CONFIG_PATH`. Non-NGC SBSA Ubuntu 24.04 builds reuse system hwloc 2.10.0. Neither configuration rebuilds hwloc when these development files are present.
 - If `pkg-config` cannot find a suitable version, the installer builds and retains hwloc 2.12.2 under `/opt/nvidia/nixl-deps/hwloc`, exposing it to the NIXL build through `PKG_CONFIG_PATH`. This applies to Rocky 8's older hwloc 2.2.0. The fallback does not change the system hwloc installation or global runtime library search configuration. Running the NIXL LIBFABRIC backend requires a compatible hwloc runtime supplied separately.
 - Custom installations must provide compatible development and runtime libraries and expose `hwloc.pc` through `PKG_CONFIG_PATH`.
 
@@ -583,7 +583,7 @@ disagg_cluster:
   # cert_cert: /path/to/client-cert.pem
   # record_auth_key: <shared secret>
 ```
-- `cluster_uri`: the http address of disagg-server like `http://<your-disagg-server-host>:<your-disagg-server-port>` or a pre-configured Etcd server address like `etcd://<your-etcd-host>:2379`.
+- `cluster_uri`: the http address of disagg-server like `http://<your-disagg-server-host>:<your-disagg-server-port>` or a pre-configured Etcd server address like `etcd://<your-etcd-host>:2379`. The loopback HTTP registry caps storage at 4,096 live records (existing workers can still renew at capacity), UTF-8 keys at `1 KiB + len(cluster_name)`, and values at 4 KiB; requests exceeding a limit fail with a logged warning (or HTTP 413 for oversized bodies). Because any local user can write to the loopback HTTP registry, use `etcd://` with TLS and `record_auth_key` on shared nodes.
 - `cluster_name` : optional namespace to isolate multiple disagg-clusters in Etcd.
 - `minimal_instances`: the equivalence of `num_instances` in the auto-scaling concept, disagg-server will reject requests when 
 the active context/generation servers is below the corresponding threshold.

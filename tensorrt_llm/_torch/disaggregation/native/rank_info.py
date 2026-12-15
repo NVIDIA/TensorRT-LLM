@@ -27,10 +27,12 @@ from tensorrt_llm._utils import get_size_in_bytes
 
 # Native transfer wire-protocol version. Bumped whenever the control-plane
 # frames change so a mismatched peer is rejected at registration instead of
-# failing or hanging per request. Value 3 on main: the request and KV-result
-# frames carry a per-writer report token, and main's frame set already differs
-# from release branches, so the two must not be treated as compatible.
-NATIVE_TRANSFER_PROTOCOL_VERSION = 3
+# failing or hanging per request. Version 5 requires every sender rank to reply
+# to REGISTER_RANK_INFO with a single status frame: ACK, ERROR, or RETRYABLE_ERROR.
+# Version 6 adds the optional prompt_embeds_digest key to REQUEST_DATA, the
+# report-token frame to every AUX_AGENT_RESULT, and the optional first-token
+# logprobs frame to an auxiliary SUCCESS.
+NATIVE_TRANSFER_PROTOCOL_VERSION = 6
 # A peer whose RankInfo carries no version field predates the versioned frames.
 _LEGACY_PROTOCOL_VERSION = 1
 
@@ -88,6 +90,12 @@ class RankInfo:
     # compares global KV heads; their views reshard like the target's at any
     # attention TP.
     draft_layers_reshard_across_tp: bool = False
+    # Storage-scale exponent of a CSA2 cache's swa_fp8 SWA rows (TRTLLM_CSA2_SWA_FP8_AMAX), which
+    # both peers must share; None for caches without them.
+    swa_fp8_scale_exponent: Optional[int] = None
+    # FABRIC handles of the physical chunks backing this rank's KV pools, for peers that write
+    # them with copy engines (native/fabric_writer.py). Serialized only when set.
+    fabric_export: Optional[bytes] = None
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -106,9 +114,14 @@ class RankInfo:
         if not self.draft_layers_reshard_across_tp:
             # Only a hosting manager's peers need the field.
             data.pop("draft_layers_reshard_across_tp")
+        if self.swa_fp8_scale_exponent is None:
+            # Preserve the wire shape for peers without CSA2 swa_fp8 rows.
+            data.pop("swa_fp8_scale_exponent")
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
         data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None
+        if self.fabric_export is None:
+            data.pop("fabric_export", None)
         return msgpack.packb(data)
 
     @classmethod
@@ -140,6 +153,13 @@ class RankInfo:
         get_draft_view = getattr(kvm, "get_draft_kv_cache_view", None)
         shares_draft_layers = get_draft_view is not None and get_draft_view() is kvm
         draft_layer_ids = kvm.draft_layer_ids if shares_draft_layers else ()
+        ignored_roles = frozenset(getattr(kvm, "get_disagg_ignored_roles", lambda: ())())
+        if ignored_roles:
+            draft_layer_ids = tuple(
+                layer
+                for layer in draft_layer_ids
+                if not ignored_roles.issuperset(kvm.get_layer_buffer_roles(layer))
+            )
         draft_kv_dtype = None
         if draft_layer_ids:
             dtype = kvm.get_layer_dtype(draft_layer_ids[0])
@@ -173,8 +193,9 @@ class RankInfo:
             bounded_replay_on_generation=getattr(kvm, "bounded_replay_on_generation", False),
             num_draft_layers=len(draft_layer_ids),
             draft_kv_dtype=draft_kv_dtype,
-            draft_layers_reshard_across_tp=shares_draft_layers
+            draft_layers_reshard_across_tp=bool(draft_layer_ids)
             and getattr(kvm, "hosts_unified_draft_layers", False),
+            swa_fp8_scale_exponent=getattr(kvm, "swa_fp8_scale_exponent", None),
         )
 
     @classmethod

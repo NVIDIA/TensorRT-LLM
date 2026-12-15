@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 Lightricks Ltd.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: LicenseRef-LTX-2
+# SPDX-License-Identifier: Apache-2.0
 """LTX-2.3 transformer using LTX-2 attention, MLP, preprocessing, and fused AdaLN ops.
 
 Each stream has nine AdaLN slots: self-attention [0:3], FFN [3:6], and text

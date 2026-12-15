@@ -16,12 +16,20 @@
 
 # Model PATH of local dir synced from internal LLM models repo
 MODEL_PATH_DICT = {
+    "kimi_k3_nvfp4_dep8": "Kimi-K3-NVFP4",
+    "glm_5.3_flash_nvfp4_mtp_bf16_kv": "GLM-5.3-Flash-NVFP4",
+    "qwen3.8_flash_next_nvfp4_mtp_tep4": "Qwen3.8-Flash-Next-NVFP4",
+    "qwen3.8_flash_next_fp8_mtp_tep4": "Qwen3.8-Flash-Next-FP8",
+    "minimax_m3.1_flash_nvfp4": "MiniMax-M3.1-Flash",
+    "minimax_m3.1_flash_nvfp4_dspark": "MiniMax-M3.1-Flash",
+    "muse_spark_open_nvfp4_agentx": "Muse-Spark-Open-816B-A42B-NVFP4",
     "muse_spark_open_nvfp4": "Muse-Spark-Open-816B-A42B-NVFP4",
     "llama_v3.1_8b_instruct": "llama-3.1-model/Llama-3.1-8B-Instruct",
     "llama_v3.1_8b_instruct_fp8": "llama-3.1-model/Llama-3.1-8B-Instruct-FP8",
     "llama_v3.1_8b_instruct_fp4": "modelopt-hf-model-hub/Llama-3.1-8B-Instruct-fp4",
     "gemma_4_26b_a4b_nvfp4": "gemma/nvidia-Gemma-4-26B-A4B-NVFP4",
     "gemma_4_31b_it_nvfp4": "gemma/nvidia-Gemma-4-31B-IT-NVFP4",
+    "mistral_large_4_nvfp4": "Mistral-Large-4-1T-A52B-NVFP4",
     "deepseek_r1_0528_fp8": "DeepSeek-R1/DeepSeek-R1-0528/",
     "deepseek_r1_0528_fp4": "DeepSeek-R1/DeepSeek-R1-0528-FP4/",
     "deepseek_r1_0528_fp4_v2": "DeepSeek-R1/DeepSeek-R1-0528-FP4-v2/",
@@ -121,6 +129,10 @@ MODEL_PATH_DICT = {
     # is the separate Inferact-Kimi-K3-DSpark checkpoint, given per config as
     # `speculative_model`.
     "kimi_k3_nvfp4": "Kimi-K3-NVFP4",
+    # Kimi K3.1 Pro (KDA linear attention + DSA sparse MLA MoE, MXFP4 routed experts).
+    # Its DFlash2 drafter is the separate Kimi-K3.1-Dflash2-Preview checkpoint, given per
+    # config as `speculative_model`.
+    "kimi_k3.1_pro_mxfp4": "Kimi-K3.1-Pro",
     # Keys below are sanity-side aliases; some point to the same weights as
     # entries above but are kept under sanity's historical naming.
     "deepseek_v32_fp4": "DeepSeek-V3.2-Exp-FP4-v2",
@@ -131,15 +143,14 @@ MODEL_PATH_DICT = {
     "qwen3_32b_fp8": "Qwen3/Qwen3-32B-FP8",
     "glm_5_nvfp4": "GLM-5-NVFP4",
     # Nemotron-Ultra-V3 (550B-A55B) mixed NVFP4 weights + FP8 KV + fp16 Mamba
-    # cache. Synced locally under llm_models_root() (llm-models repo) -- distinct
-    # from the HF-download `nemotron_3_ultra_550b_nvfp4` entry in HF_MODEL_PATH.
+    # cache. Distinct from the public HF checkpoint synced below.
     "nemotron_ultra_v3_fp4": "Nemotron-Ultra-V3-rl3-050826-mixed_nvfp4-fp8_amax_1024x65k",
+    # Public HF submodule synced locally by the llm-models repo.
+    "nemotron_3_ultra_550b_nvfp4": "NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
 }
 
 # Models loaded directly by HuggingFace repo id (downloaded at runtime, not synced locally).
-HF_MODEL_PATH = {
-    "nemotron_3_ultra_550b_nvfp4": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4",
-}
+HF_MODEL_PATH = {}
 
 LORA_MODEL_PATH = {
     "llama_v3.1_8b_instruct_fp8": "lora/llama-3-chinese-8b-instruct-v2-lora/",

@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for ``LoadFormat.GMS`` loading, driven through ``ModelLoader.load``."""
+"""Unit tests for disk and GMS loading, driven through ``ModelLoader.load``."""
 
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -12,14 +13,18 @@ import pytest
 import torch
 from torch import nn
 
+from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm._torch import memory as memory_mod
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.models.checkpoints import memory_init, model_hooks
 from tensorrt_llm._torch.models.checkpoints.gms import model_loading as gms_loading
+from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
+from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
 from tensorrt_llm._torch.models.checkpoints.mx import model_loading as mx_loading
 from tensorrt_llm._torch.models.checkpoints.mx.checkpoint_loader import MXCheckpointLoader
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassUnquantizedImpl
+from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import _broadcast_ep_unique_id
 from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_mod
 from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
 from tensorrt_llm._torch.weight_sharing import (
@@ -32,7 +37,7 @@ from tensorrt_llm._torch.weight_sharing import (
     PostTransformRuntimeConstraints,
     PostTransformTransferScope,
 )
-from tensorrt_llm.llmapi.llm_args import LoadFormat
+from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, LoadFormat
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -102,9 +107,11 @@ def _pool_scope(events):
     events.append("pool_exit")
 
 
-def _make_loader(monkeypatch, *, events, spec_config=None):
+def _make_loader(
+    monkeypatch, *, events, spec_config=None, load_format: LoadFormat = LoadFormat.GMS
+):
     llm_args = SimpleNamespace(
-        load_format=LoadFormat.GMS,
+        load_format=load_format,
         lm_head_output_dtype="auto",
         gms_config=SimpleNamespace(socket_path="/tmp/gms.sock", mode="auto", tag="weights"),
     )
@@ -251,6 +258,84 @@ def _tiny_profile_registry() -> PostTransformProfileRegistry:
     )
 
 
+@pytest.mark.parametrize(
+    "load_format, is_rw, expected_releases",
+    [
+        pytest.param(LoadFormat.AUTO, None, 2, id="auto"),
+        pytest.param(LoadFormat.GMS, True, 2, id="gms-rw"),
+        pytest.param(LoadFormat.GMS, False, 1, id="gms-ro"),
+    ],
+)
+def test_load_releases_checkpoint_cache_without_changing_gms(
+    monkeypatch: pytest.MonkeyPatch,
+    load_format: LoadFormat,
+    is_rw: bool | None,
+    expected_releases: int,
+) -> None:
+    events = []
+    loader = _make_loader(monkeypatch, events=events, load_format=load_format)
+    empty_cache = MagicMock()
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    releases_at_post_load = []
+    releases_at_pool_commit = []
+    weights = {"weight": object()}
+
+    def populate_model(
+        _model: _TinyModel, loaded_weights: dict[str, object], _mapper: object
+    ) -> None:
+        assert loaded_weights["weight"] is weights["weight"]
+        empty_cache.assert_not_called()
+        events.append("weights_populated")
+
+    def record_cache_state(_model: _TinyModel) -> None:
+        if load_format == LoadFormat.AUTO:
+            assert "weight_session_closed" in events
+        releases_at_post_load.append(empty_cache.call_count)
+
+    monkeypatch.setattr(_TinyModel, "load_weights", populate_model)
+    monkeypatch.setattr(_TinyModel, "post_load_weights", record_cache_state)
+    monkeypatch.setattr(_TinyModel, "cache_derived_state", record_cache_state)
+    if load_format == LoadFormat.AUTO:
+        weight_loader = HfWeightLoader(checkpoint_io_policy="rank_striped_read_ahead")
+        checkpoint_loader = HfCheckpointLoader(
+            weight_loader=weight_loader, weight_mapper=MagicMock()
+        )
+
+        @contextmanager
+        def open_weight_session(
+            checkpoint_dir: str, **_kwargs: object
+        ) -> Iterator[dict[str, object]]:
+            assert checkpoint_dir == "/ckpt"
+            empty_cache.assert_not_called()
+            yield weights
+            assert "weights_populated" in events
+            empty_cache.assert_not_called()
+            events.append("weight_session_closed")
+
+        monkeypatch.setattr(weight_loader, "open_weight_session", open_weight_session)
+        monkeypatch.setattr(
+            checkpoint_loader,
+            "load_weights",
+            MagicMock(side_effect=AssertionError("AUTO must use the rank-striped weight session")),
+        )
+    else:
+        checkpoint_loader = MagicMock(name="checkpoint_loader")
+        checkpoint_loader.checkpoint_format = "HF"
+        checkpoint_loader.load_weights.return_value = weights
+        backend = _build_gms_backend(is_rw=is_rw, events=events)
+        backend.finalize_write.side_effect = lambda _model: releases_at_pool_commit.append(
+            empty_cache.call_count
+        )
+        _install_gms_backend(monkeypatch, backend)
+
+    loader.load("/ckpt", checkpoint_loader)
+
+    early_releases = int(load_format != LoadFormat.GMS)
+    assert releases_at_post_load == [early_releases]
+    assert releases_at_pool_commit == ([1] if is_rw else [])
+    assert empty_cache.call_count == expected_releases
+
+
 def test_gms_artifact_identity_failure_remains_fatal(monkeypatch):
     loader = _make_loader(monkeypatch, events=[])
     artifact_error = ValueError(
@@ -374,6 +459,7 @@ def test_gms_checkpoint_policy_records_only_writer_disk_load(
         None, "HF", load_format=LoadFormat.GMS, checkpoint_io_policy="auto"
     )
     weight_loader = checkpoint_loader.weight_loader
+    assert isinstance(weight_loader, HfWeightLoader)
     expected = {
         "requested": "auto",
         "selected": "native",
@@ -810,3 +896,151 @@ def test_gms_rejects_localized_weights_before_model_init(monkeypatch):
 
     memory_init.AutoModelForCausalLM.from_config.assert_not_called()
     checkpoint_loader.load_weights.assert_not_called()
+
+
+def test_gms_rejects_megamoe_ugpu_layout_before_model_init(monkeypatch):
+    events = []
+    loader = _make_loader(monkeypatch, events=events)
+    monkeypatch.setenv("MEGAMOE_UGPU_LAYOUT", "n_split")
+    checkpoint_loader = MagicMock(name="checkpoint_loader")
+    checkpoint_loader.checkpoint_format = "HF"
+
+    with pytest.raises(ValueError, match="LoadFormat.GMS is incompatible with MEGAMOE_UGPU_LAYOUT"):
+        loader.load("/ckpt", checkpoint_loader)
+
+    memory_init.AutoModelForCausalLM.from_config.assert_not_called()
+    checkpoint_loader.load_weights.assert_not_called()
+
+
+@pytest.mark.parametrize("layout", ["expert_half", "n_split"])
+def test_sleep_rejects_megamoe_ugpu_layout_before_model_init(monkeypatch, layout):
+    events = []
+    loader = _make_loader(monkeypatch, events=events)
+    loader.llm_args.load_format = LoadFormat.AUTO
+    loader.model_weights_memory_tag = ExecutorMemoryType.MODEL_WEIGHTS_MAIN
+    monkeypatch.setenv("MEGAMOE_UGPU_LAYOUT", layout)
+    checkpoint_loader = MagicMock(name="checkpoint_loader")
+    checkpoint_loader.checkpoint_format = "HF"
+
+    with pytest.raises(ValueError, match="MEGAMOE_UGPU_LAYOUT is incompatible with sleep_config"):
+        loader.load("/ckpt", checkpoint_loader)
+
+    memory_init.AutoModelForCausalLM.from_config.assert_not_called()
+    checkpoint_loader.load_weights.assert_not_called()
+
+
+def test_release_localized_moe_weights_visits_every_module():
+    released = []
+
+    class Localized(nn.Module):
+        def release_ugpu_localized_weights(self):
+            released.append(self)
+
+    first, second = Localized(), Localized()
+    model = nn.Sequential(first, nn.Linear(2, 2), nn.Sequential(second))
+    model_loader_mod.release_localized_moe_weights(model)
+    assert released == [first, second]
+
+
+class _LocalizedSpy(nn.Module):
+    """Stands in for a MegaMoE backend whose expert bank was moved into driver mappings."""
+
+    def __init__(self, released, error=None):
+        super().__init__()
+        self._released = released
+        self._error = error
+
+    def release_ugpu_localized_weights(self):
+        self._released.append(self)
+        if self._error is not None:
+            raise self._error
+
+
+def test_release_localized_moe_weights_continues_after_a_failure():
+    released = []
+    failing = _LocalizedSpy(released, RuntimeError("unmap failed"))
+    later = _LocalizedSpy(released)
+    with pytest.raises(RuntimeError, match="unmap failed"):
+        model_loader_mod.release_localized_moe_weights(nn.Sequential(failing, later))
+    assert released == [failing, later]
+
+
+def test_load_releases_localized_weights_when_a_step_after_construction_fails(monkeypatch):
+    loader = _make_loader(monkeypatch, events=[])
+    released = []
+    localized = _LocalizedSpy(released)
+    model = nn.Sequential(localized)
+
+    def timed_load(checkpoint_dir, checkpoint_loader):
+        loader._model_in_load = model
+        return model, None
+
+    def interrupted(_dirs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(loader, "_timed_load", timed_load)
+    monkeypatch.setattr(model_loader_mod, "_release_checkpoint_page_cache", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        loader.load("/ckpt", MagicMock(name="checkpoint_loader"))
+    assert released == [localized]
+    assert loader._model_in_load is None
+
+
+def test_load_keeps_the_load_error_when_the_release_also_fails(monkeypatch):
+    loader = _make_loader(monkeypatch, events=[])
+    released = []
+    localized = _LocalizedSpy(released, RuntimeError("unmap failed"))
+
+    def timed_load(checkpoint_dir, checkpoint_loader):
+        loader._model_in_load = nn.Sequential(localized)
+        raise ValueError("manifest step failed")
+
+    monkeypatch.setattr(loader, "_timed_load", timed_load)
+    with pytest.raises(ValueError, match="manifest step failed"):
+        loader.load("/ckpt", MagicMock(name="checkpoint_loader"))
+    assert released == [localized]
+    assert loader._model_in_load is None
+
+
+@pytest.mark.parametrize("distributed_failure", [True, False])
+def test_model_construction_retries_only_non_distributed_errors(
+    monkeypatch: pytest.MonkeyPatch, distributed_failure: bool
+) -> None:
+    """A distributed failure must not restart collectives through regular init."""
+    loader = _make_loader(monkeypatch, events=[])
+    failure = (
+        RuntimeInitError("NCCL bootstrap failed")
+        if distributed_failure
+        else RuntimeError("meta init failed")
+    )
+    regular_init = ValueError("regular init reached")
+    construct = memory_init.AutoModelForCausalLM.from_config
+    construct.side_effect = [failure, regular_init]
+    expected = failure if distributed_failure else regular_init
+    with pytest.raises(type(expected)) as raised:
+        loader.load("/ckpt", MagicMock())
+    assert raised.value is expected
+    assert construct.call_count == (1 if distributed_failure else 2)
+
+
+def test_unique_id_failure_does_not_retry_model_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Root bootstrap errors must not restart collectives after peers have failed."""
+    loader = _make_loader(monkeypatch, events=[])
+    failure = TypeError("unique ID creation failed")
+    core = SimpleNamespace(get_unique_id=MagicMock(side_effect=failure))
+    monkeypatch.setitem(sys.modules, "nccl", SimpleNamespace(core=core))
+    monkeypatch.setitem(sys.modules, "nccl.core", core)
+    ep_mpi_comm = MagicMock()
+    ep_mpi_comm.bcast.return_value = None
+    construct = memory_init.AutoModelForCausalLM.from_config
+    construct.side_effect = lambda config: _broadcast_ep_unique_id(
+        SimpleNamespace(moe_ep_rank=0), ep_mpi_comm
+    )
+    with pytest.raises(RuntimeInitError) as raised:
+        loader.load("/ckpt", MagicMock())
+    assert raised.value.__cause__ is failure
+    construct.assert_called_once()
+    core.get_unique_id.assert_called_once()
+    ep_mpi_comm.bcast.assert_called_once_with(None, root=0)

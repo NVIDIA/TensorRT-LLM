@@ -16,6 +16,7 @@ from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
 from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import (
     _MEGAMOE_PRIME_LADDER,
+    _MEGAMOE_PRIMED_LADDERS,
     MegaMoECuteDsl,
     MegaMoeCuteDslUnavailable,
     _as_fp8_sf,
@@ -54,6 +55,9 @@ class DirectStage:
 
 
 class RubinMegaMoE(MegaMoECuteDsl):
+    # Launches and sizes its kernels itself, without the localized weight layout.
+    _supports_ugpu_localization = False
+
     def __init__(self, **kwargs):
         self._direct_stage_enabled = True
         self._wide_buckets = (128, 192)
@@ -90,10 +94,7 @@ class RubinMegaMoE(MegaMoECuteDsl):
         self._profiling_scratch_provider_ref = None
         self._launch_buffers.clear()
         for max_T in self._maxt_buckets:
-            (
-                shared_workspace_bytes,
-                supports_direct_inputs,
-            ) = query_rubin_kernel_properties(
+            properties = query_rubin_kernel_properties(
                 world_size=self.ep_size,
                 num_topk=top_k,
                 num_experts_per_rank=self.compute_slot_count,
@@ -118,8 +119,11 @@ class RubinMegaMoE(MegaMoECuteDsl):
                 in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
                 combine_format=self.combine_format,
             )
-            if supports_direct_inputs:
+            shared_workspace_bytes = properties.shared_workspace_bytes
+            if properties.supports_direct_inputs:
                 self._genphase_direct_input_buckets.add(max_T)
+            if properties.masks_invalid_routes:
+                self._padding_drop_buckets.add(max_T)
             provider = get_megamoe_symm_provider(
                 process_group=self._ep_pg,
                 world_size=self.ep_size,
@@ -297,8 +301,8 @@ class RubinMegaMoE(MegaMoECuteDsl):
         try:
             if stage is None:
                 return super()._run_moe(**kwargs)
-            launch_max_T = self._select_launch_max_tokens(self._active_launch_max_tokens)
-            self._active_launch_max_tokens = None
+            # The stage carries this launch's rows; what quantize_input staged is spent with it.
+            launch_max_T, _ = self._take_launch_preparation()
             if stage.launch_max_T != launch_max_T or stage.num_tokens != kwargs["num_tokens"]:
                 raise RuntimeError(
                     "GLM MegaMoE direct stage does not match the lockstep launch bucket"
@@ -309,6 +313,9 @@ class RubinMegaMoE(MegaMoECuteDsl):
                 and _MEGAMOE_PRIME_LADDER
                 and AutoTuner.get().is_tuning_mode
             ):
+                # The ladder launches the fused kernel too (MoERunContext.before_launch).
+                if kwargs.get("before_launch") is not None:
+                    kwargs["before_launch"]()
                 self._prime_ladder(
                     live_T=launch_max_T,
                     weight_view=kwargs["weight_view"],
@@ -316,6 +323,7 @@ class RubinMegaMoE(MegaMoECuteDsl):
                     hidden=kwargs["hidden"],
                     device=kwargs["device"],
                     output_dtype=kwargs["output_dtype"],
+                    primed_ladders=_MEGAMOE_PRIMED_LADDERS,
                 )
             bufs = self._acquire_buffers(
                 top_k=kwargs["top_k"],
@@ -341,6 +349,7 @@ class RubinMegaMoE(MegaMoECuteDsl):
                 output_dtype=kwargs["output_dtype"],
                 launch_max_T=launch_max_T,
                 staged_inputs=True,
+                before_launch=kwargs.get("before_launch"),
             )
         finally:
             self._launch_defer = False
@@ -395,6 +404,10 @@ class RubinMegaMoE(MegaMoECuteDsl):
             weights.fc1_norm_const,
             output,
         ]
+        # This backend takes MoERunContext.before_launch (the EPLB statistic-allreduce wait): the
+        # generation kernel waits for the other ranks inside the kernel, as the generic one does.
+        if kw.get("before_launch") is not None:
+            kw["before_launch"]()
         shared.set_active_megamoe_cute_weight_cache(self._cute_weight_cache)
         provider = self._symm_providers.get(bucket) if kw.get("staged_inputs") else None
         shared.set_active_megamoe_cute_buffer_cache(

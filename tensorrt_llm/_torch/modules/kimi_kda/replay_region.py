@@ -147,6 +147,17 @@ class KDAReplayRegion:
     def request_indices(self, request_ids: Sequence[int]) -> list[int]:
         return [self._request_indices[rid] for rid in request_ids]
 
+    def restore_indices(self, caches: Mapping[int, _KVCache]) -> None:
+        """Refresh active slots after backing restoration without replacing graph buffers."""
+        if self.group_id is not None:
+            for request_id in self._request_indices:
+                cache = caches.get(request_id)
+                if cache is not None and cache.is_active:
+                    self._request_indices[request_id] = int(
+                        cache.get_ssm_block_base_index(self.group_id)
+                    )
+        self._last_index_key = None
+
     def prepare(
         self,
         requests: Sequence[LlmRequest],
@@ -244,6 +255,17 @@ class KDAReplayRegion:
         bytes_per_slot = KDAReplayState.estimate_bytes_per_slot(model_config, mapping, **kwargs)
         if not bytes_per_slot:
             return 0
+        return bytes_per_slot * KDAReplayRegion.estimate_slot_count(
+            mapping, max_batch_size, max_util_for_resume, **kwargs
+        )
+
+    @staticmethod
+    def estimate_slot_count(
+        mapping: ParallelMapping, max_batch_size: int, max_util_for_resume: float, **kwargs
+    ) -> int:
+        """Fixed request slots including graph padding, admission and resume headroom."""
+        from .cache_manager import KDAReplayState
+
         reserved = _get_num_cuda_graph_padding_dummy_slots(
             kwargs.get("spec_config"), max_batch_size
         ) + int(mapping.enable_attention_dp)
@@ -256,7 +278,7 @@ class KDAReplayRegion:
             has_guard_page=_read_guard_page_setting()[1] is not None,
             gen_preemption_headroom=kwargs.get("gen_preemption_headroom", 0),
         )
-        return KDAReplayState.replay_slot_count(capacity, max_util_for_resume) * bytes_per_slot
+        return KDAReplayState.replay_slot_count(capacity, max_util_for_resume)
 
 
 __all__ = ["KDAReplayRegion", "REPLAY_STATE_REGION", "ReplayLayout"]

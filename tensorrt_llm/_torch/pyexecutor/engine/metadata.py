@@ -15,6 +15,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionRuntimeFeatures,
 )
 from tensorrt_llm._torch.attention.backends.sparse.hooks import has_sparse_mla_hooks
+from tensorrt_llm._torch.memory.monitor.claims import claim_attention_metadata
 from tensorrt_llm._torch.model_config import ModelConfig, _get_kv_cache_layer_specs
 from tensorrt_llm.mapping import Mapping
 
@@ -60,9 +61,12 @@ def build_attention_metadata(
     draft_kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None = None,
     enable_context_mla_with_cached_kv: bool | None = None,
     max_num_heads_per_kv: int | None = None,
+    max_total_draft_tokens: int | None = None,
     enable_ragged_verification: bool = False,
 ) -> AttentionMetadata:
     """Construct attention metadata and resolve model-derived inputs."""
+    if draft_kv_cache_manager is kv_cache_manager:
+        draft_kv_cache_manager = None
     pretrained_config = model_config.pretrained_config
     sparse_attention_config = model_config.sparse_attention_config
     sparse_mla = has_sparse_mla_hooks(getattr(sparse_attention_config, "algorithm", None))
@@ -92,15 +96,30 @@ def build_attention_metadata(
         else None
     )
     metadata_kwargs = {}
+    if max_total_draft_tokens is not None:
+        from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+
+        if issubclass(attention_backend.Metadata, TrtllmAttentionMetadata):
+            metadata_kwargs["max_total_draft_tokens"] = max_total_draft_tokens
     if enable_ragged_verification:
         from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
             DSAtrtllmAttentionMetadata,
         )
+        from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
-        if not issubclass(attention_backend.Metadata, DSAtrtllmAttentionMetadata):
-            raise ValueError("Ragged verification requires the DSA target metadata backend")
+        # Metadata that implements the ragged rows: the dense TRTLLM metadata itself and
+        # the DSA metadata. Other subclasses lay out their own rows. Whether the target is
+        # validated is the model's own declaration, which the model loader checks.
+        metadata_type = attention_backend.Metadata
+        if metadata_type is not TrtllmAttentionMetadata and not issubclass(
+            metadata_type, DSAtrtllmAttentionMetadata
+        ):
+            raise ValueError(
+                "Ragged verification requires the dense TRTLLM or the DSA target metadata "
+                f"backend; got {metadata_type.__name__}"
+            )
         metadata_kwargs["enable_ragged_verification"] = True
-    return attention_backend.Metadata(
+    metadata = attention_backend.Metadata(
         max_num_requests=max_batch_size,
         max_num_tokens=max_num_tokens,
         max_num_sequences=max_batch_size * max_beam_width,
@@ -115,3 +134,5 @@ def build_attention_metadata(
         sparse_metadata_params=sparse_metadata_params,
         **metadata_kwargs,
     )
+    claim_attention_metadata(metadata)
+    return metadata

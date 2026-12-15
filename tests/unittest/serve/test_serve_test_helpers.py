@@ -15,13 +15,17 @@
 """Self-tests of the serve test seam: the helpers other serve tests build on."""
 
 import asyncio
+import functools
 import json
 import os
+import subprocess
+import threading
 from pathlib import Path
 
 import pytest
 from fastapi import APIRouter, FastAPI
 from prometheus_client import REGISTRY
+from test_common.serve import cpu_tests
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
 from test_common.serve.cpu_tests import select_entries
 from test_common.serve.fakes import (
@@ -32,7 +36,7 @@ from test_common.serve.fakes import (
     UserProbeMiddleware,
 )
 from test_common.serve.middleware import middleware_snapshot
-from test_common.serve.routes import _records_conflict, compare, effective_routes
+from test_common.serve.routes import _records_conflict, compare, effective_routes, snapshot_routes
 
 import tensorrt_llm._utils
 from tensorrt_llm.inputs.media_io import BaseMediaIO
@@ -48,7 +52,6 @@ pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _MISSING = object()
-
 
 # ---------------------------------------------------------------------------
 # effective_routes
@@ -158,7 +161,7 @@ def test_conflict_rule(record_a, record_b, conflict):
 
 
 def test_middleware_snapshot_format():
-    from tensorrt_llm.serve.responses_utils import ServerArrivalTimeMiddleware
+    from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
 
     app = FastAPI()
     app.add_middleware(ServerArrivalTimeMiddleware, adjusted_clock=None)
@@ -206,7 +209,49 @@ def test_isolated_serve_env_restores_global_state(tmp_path):
 
 def test_isolated_serve_env_rejects_use_without_with(tmp_path):
     with pytest.raises(AttributeError):
+        # pyrefly: ignore [missing-attribute]
         isolated_serve_env(tmp_path).build_openai_server(AggConfig())
+
+
+def test_isolated_serve_env_joins_worker_pools(tmp_path: Path) -> None:
+    """Environment exit retires test-owned threads before the leak guard runs."""
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig())
+        workers = [
+            pool.submit(threading.current_thread).result(timeout=1)
+            for pool in (
+                server._input_proc_executor,
+                server._media_load_executor,
+                server._metrics_stats_executor,
+            )
+        ]
+        assert all(worker.is_alive() for worker in workers)
+    assert all(not worker.is_alive() for worker in workers)
+
+
+def test_checkpoint_factory_has_read_only_native_boundary(tmp_path: Path) -> None:
+    """Build real lifecycle routes without pretending to implement native mutations."""
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(checkpoint=True))
+        status = server.checkpoint_lifecycle.get_lifecycle_status()
+        assert status.profile.ranks == [0]
+        assert status.readiness.admission_open
+        routes = [
+            record
+            for record in snapshot_routes(server.app)
+            if record.split()[1] == "/ready" or record.split()[1].startswith("/checkpoint/")
+        ]
+        assert routes == [
+            "GET /ready _MsgspecRoute",
+            "GET /checkpoint/status _MsgspecRoute",
+            "POST /checkpoint/prepare_capture _MsgspecRoute",
+            "POST /checkpoint/validate_runtime _MsgspecRoute",
+            "POST /checkpoint/activate _MsgspecRoute",
+            "POST /checkpoint/abort_operation _MsgspecRoute",
+        ]
+        assert isinstance(server.generator, FakeLLM)
+        with pytest.raises(NotImplementedError, match="only supports.*checkpoint profile"):
+            server.generator._collective_rpc("checkpoint_step", non_block=True)
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +307,53 @@ def test_cpu_tests_selection_keeps_node_ids(tmp_path):
         assert "unittest/serve/test_agents_md.py" in targets
         assert not any(target.startswith("unittest/serve/api/visual_gen/") for target in targets)
         assert not notes, notes
+
+
+@pytest.mark.parametrize(
+    "outcomes, expected",
+    [((0, None, 5), 124), ((7, None, 0), 7), ((0, 0, 0), 0)],
+    ids=["timeout-continues", "first-failure", "success"],
+)
+def test_serve_cpu_runner_bounds_each_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    outcomes: tuple[int | None, ...],
+    expected: int,
+) -> None:
+    targets = [f"unittest/serve/test_{index}.py" for index in range(3)]
+    serve_directory = tmp_path / "tests" / "unittest" / "serve"
+    serve_directory.mkdir(parents=True)
+    for target in targets:
+        (tmp_path / "tests" / target).write_text(
+            "import pytest\npytestmark = pytest.mark.cpu_only\n"
+        )
+    cpu_list = tmp_path / "l0_cpu.yml"
+    cpu_list.write_text("tests:\n" + "".join(f"  - {target}\n" for target in targets))
+    monkeypatch.setattr(cpu_tests, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(cpu_tests, "select_entries", functools.partial(select_entries, cpu_list))
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+    calls = []
+
+    def run_entry(
+        command: list[str], *, cwd: Path, env: dict[str, str], timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        index = len(calls)
+        calls.append(command)
+        assert command[-2:] == [targets[index], "-q"]
+        assert cwd == tmp_path / "tests"
+        assert env["LLM_MODELS_ROOT"] == str(tmp_path)
+        assert env["PYTHONPATH"].split(os.pathsep)[0] == str(tmp_path / "tests" / "unittest")
+        assert timeout == 3600
+        returncode = outcomes[index]
+        if returncode is None:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, returncode)
+
+    monkeypatch.setattr(cpu_tests.subprocess, "run", run_entry)
+    assert cpu_tests.main(["-q"]) == expected
+    assert len(calls) == len(targets)
+    assert ("timed out after 3600 seconds" in capfd.readouterr().err) == (None in outcomes)
 
 
 # ---------------------------------------------------------------------------
