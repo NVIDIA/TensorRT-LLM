@@ -1471,6 +1471,8 @@ class OpenAIServer:
             set_prometheus_multiproc_dir()
             self.metrics_collector = MetricsCollector.from_args(
                 self.generator.args, self.model)
+            self.metrics_collector.observe_mm_preprocessor_cache(
+                getattr(self.generator, "_mm_preprocessor_cache", None))
             # One config-info series per server, not per frontend process.
             if self._launcher_forwarder is None:
                 self.metrics_collector.log_config_from_args(

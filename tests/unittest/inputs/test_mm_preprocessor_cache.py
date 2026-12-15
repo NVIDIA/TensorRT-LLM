@@ -4,6 +4,7 @@
 
 import itertools
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from io import BytesIO
@@ -119,6 +120,70 @@ def test_cache_evicts_least_recently_used_by_owned_bytes() -> None:
     assert [part["a"].tolist() for part in parts] == [[[0, 1]], [[2, 3]], [[4, 5]]]
     assert torch.cat([part["b"] for part in parts]).tolist() == [0, 1, 2]
     assert split_batched_mm_fields(fields, 2) is None
+
+
+def test_cache_reports_each_lookup_and_store_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    size = MMPreprocessorCache._ENTRY_OVERHEAD + 1000
+    cache = MMPreprocessorCache(2 * size)
+
+    def fetch(names: str) -> None:
+        def compute(indices: list[int]) -> dict[str, torch.Tensor]:
+            return {"pixels": torch.zeros(len(indices), 1000, dtype=torch.uint8)}
+
+        cache.memo(None, "image", list(names))(
+            [None] * len(names), compute, split_batched_mm_fields
+        )
+
+    fetch("a")
+    reports, in_order = [], []
+
+    def observe(hits: int, misses: int, evictions: int, held: tuple[int, int] | None) -> None:
+        if held is not None:
+            # No later store can change the cache before this report is made.
+            time.sleep(0.001)
+            evicted = sum(report[2] for report in reports) + evictions
+            now = (cache._bytes, len(cache._entries)), cache._evictions
+            in_order.append((held, evicted) == now)
+        reports.append((hits, misses, evictions, held))
+
+    # An observer first gets what the cache holds. A lookup then reports its
+    # hits and misses, a store its evictions and what the cache holds after it.
+    cache.set_observer(observe)
+    assert reports == [(0, 0, 0, (size, 1))]
+    fetch("abb")
+    fetch("c")
+    assert reports[1:] == [
+        (1, 1, 0, None),
+        (0, 0, 0, (2 * size, 2)),
+        (0, 1, 0, None),
+        (0, 0, 1, (2 * size, 2)),
+    ]
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(fetch, ["ad", "be", "cf", "a"] * 8))
+    hits, misses, evictions = (sum(report[index] for report in reports) for index in range(3))
+    stats = cache.stats()
+    # The lookup before the observer was set is not reported.
+    assert (hits, misses, evictions) == (
+        stats["hits"],
+        stats["lookups"] - stats["hits"] - 1,
+        stats["evictions"],
+    )
+    held = [report[3] for report in reports if report[3] is not None]
+    assert all(in_order) and held[-1] == (stats["bytes"], stats["entries"]) == (2 * size, 2)
+    # A failing observer does not fail the request.
+    cache.set_observer(Mock(side_effect=RuntimeError("metrics")))
+    fetch("z")
+    # A frontend with lookups logs its hit rate once per period.
+    lines = []
+    monkeypatch.setattr("tensorrt_llm.inputs.mm_preprocessor_cache.logger.info", lines.append)
+    cache = MMPreprocessorCache(2 * size)
+    fetch("a")
+    monkeypatch.setattr("tensorrt_llm.inputs.mm_preprocessor_cache._STATS_LOG_PERIOD_S", 0.0)
+    fetch("ab")
+    monkeypatch.setattr("tensorrt_llm.inputs.mm_preprocessor_cache._STATS_LOG_PERIOD_S", 30.0)
+    fetch("ab")
+    assert len(lines) == 1 and "1 of 3 items found (33.3%)" in lines[0]
+    assert f"holding 1 items, {size} of {2 * size} bytes; 0 evicted" in lines[0]
 
 
 def _png(seed: int) -> bytes:

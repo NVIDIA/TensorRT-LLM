@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -26,6 +27,12 @@ ItemMemo = Callable[
     ],
     "ItemFields | None",
 ]
+# observer(hits, misses, evictions, held): what one lookup or store counted,
+# and after a store the bytes and the items that the cache holds. See
+# `MMPreprocessorCache.set_observer`.
+CacheObserver = Callable[[int, int, int, "tuple[int, int] | None"], None]
+# A lookup logs the hit rate of its frontend at most this often.
+_STATS_LOG_PERIOD_S = 30.0
 
 
 def _canonical_encoding(settings: object) -> bytes | None:
@@ -79,6 +86,45 @@ class MMPreprocessorCache:
         self._hits = 0
         self._evictions = 0
         self._uncached: Counter[str] = Counter()
+        self._observer: CacheObserver | None = None
+        # Time, lookups and hits at the last statistics line.
+        self._logged = (time.monotonic(), 0, 0)
+
+    def set_observer(self, observer: CacheObserver) -> None:
+        """Report every later lookup and store to `observer`.
+
+        `observer(hits, misses, evictions, held)` receives the items that a
+        lookup found and did not find and the entries that a store evicted.
+        `held` is the bytes and the items that the cache holds after a
+        store, and None for a lookup. A store reports inside the lock, so
+        that what the cache holds arrives in the order of the changes: the
+        observer must be quick and must not call the cache. The first
+        report is what the cache holds now. A server sets an observer to
+        export the cache's metrics.
+        """
+        with self._lock:
+            self._observer = observer
+            failure = self._notify(observer, 0, 0, 0, (self._bytes, len(self._entries)))
+        self._warn(failure)
+
+    @staticmethod
+    def _notify(observer: CacheObserver, *report: Any) -> Exception | None:
+        """Call the observer and return its failure, which `_warn` logs."""
+        try:
+            observer(*report)
+        except Exception as error:
+            return error
+        return None
+
+    @staticmethod
+    def _warn(failure: Exception | None) -> None:
+        # Metrics never fail the request that the cache served. Logged
+        # outside the lock.
+        if failure is not None:
+            logger.warning_once(
+                f"Multimodal preprocessor cache metrics failed: {failure!r}",
+                key="mm_preprocessor_cache_observer",
+            )
 
     def memo(self, cache_salt: str | None, modality: str, digests: Sequence[str]) -> ItemMemo:
         """Return the item-step memo of one request for the items of a modality.
@@ -155,14 +201,38 @@ class MMPreprocessorCache:
 
     def _lookup(self, keys: Sequence[bytes]) -> dict[bytes, ItemFields]:
         found: dict[bytes, ItemFields] = {}
+        distinct = dict.fromkeys(keys)
+        now = time.monotonic()
+        period = None
         with self._lock:
-            for key in dict.fromkeys(keys):
+            for key in distinct:
                 self._lookups += 1
                 entry = self._entries.get(key)
                 if entry is not None:
                     self._hits += 1
                     self._entries.move_to_end(key)
                     found[key] = entry[0]
+            observer = self._observer
+            since, lookups, hits = self._logged
+            if now - since >= _STATS_LOG_PERIOD_S:
+                self._logged = (now, self._lookups, self._hits)
+                period = (
+                    self._hits - hits,
+                    self._lookups - lookups,
+                    len(self._entries),
+                    self._bytes,
+                    self._evictions,
+                )
+        if observer is not None:
+            self._warn(self._notify(observer, len(found), len(distinct) - len(found), 0, None))
+        if period is not None:
+            hits, lookups, items, held, evictions = period
+            logger.info(
+                f"[mm_preprocessor_cache] {hits} of {lookups} items found "
+                f"({hits / max(lookups, 1):.1%}) in {now - since:.0f} s; holding "
+                f"{items} items, {held} of {self.max_bytes} bytes; "
+                f"{evictions} evicted in total"
+            )
         return found
 
     def _store(self, items: Sequence[tuple[bytes, ItemFields]]) -> dict[bytes, ItemFields]:
@@ -189,7 +259,9 @@ class MMPreprocessorCache:
                 for name, tensor in fields.items()
             }
             entries.append((key, owned, size))
+        failure = None
         with self._lock:
+            before = (self._evictions, self._bytes, len(self._entries))
             for key, owned, size in entries:
                 # Another request may have stored the same result meanwhile.
                 if key in self._entries:
@@ -200,6 +272,12 @@ class MMPreprocessorCache:
                 _, (_, evicted) = self._entries.popitem(last=False)
                 self._bytes -= evicted
                 self._evictions += 1
+            after = (self._evictions, self._bytes, len(self._entries))
+            if self._observer is not None and after != before:
+                # Inside the lock: a report made after it could arrive behind
+                # the report of a later store and leave an older value.
+                failure = self._notify(self._observer, 0, 0, after[0] - before[0], after[1:])
+        self._warn(failure)
         return dict(items)
 
     def count_uncached(self, reason: str) -> None:

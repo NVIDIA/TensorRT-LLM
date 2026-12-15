@@ -31,6 +31,7 @@ from .perf import (FINISH_REASON_LABEL, KV_MOVEMENT_WINDOW_FIELDS,
 if TYPE_CHECKING:
     from prometheus_client import CollectorRegistry, Counter
 
+    from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache
     from tensorrt_llm.llmapi.llm_args import BaseLlmArgs
 
 # Upper bound on distinct ``token_position`` label values for the per-position
@@ -847,6 +848,32 @@ class PrometheusExposure:
              ),
             buckets=_PROCESSING_TIME_BUCKETS,
             labelnames=[*self.labels, "stage", "modality"])
+        # Each frontend process has a multimodal preprocessor cache of its
+        # own: the gauges are summed over the live processes, so the
+        # launcher marks a frontend that exits as dead. The series exist
+        # once `observe_mm_preprocessor_cache` attached a cache.
+        self._mm_preprocessor_cache_metrics = [
+            metric(
+                name=f"{self.metric_prefix}multimodal_preprocessor_cache_{name}",
+                documentation=documentation,
+                labelnames=self.labels.keys())
+            for metric, name, documentation in (
+                (Counter, "hits_total",
+                 "Media items found in the multimodal preprocessor cache."),
+                (Counter, "misses_total",
+                 "Media items looked up in the multimodal preprocessor cache "
+                 "and not found."),
+                (Counter, "evictions_total",
+                 "Media items evicted from the multimodal preprocessor cache "
+                 "to stay within its capacity."),
+                (partial(Gauge, multiprocess_mode="livesum"), "bytes",
+                 "Bytes held by the multimodal preprocessor cache."),
+                (partial(Gauge, multiprocess_mode="livesum"), "items",
+                 "Media items held by the multimodal preprocessor cache."),
+                (partial(Gauge, multiprocess_mode="livesum"), "max_bytes",
+                 "Capacity of the multimodal preprocessor cache in bytes."),
+            )
+        ]
         self.histogram_multimodal_encoder_gpu_time = Histogram(
             name=self.metric_prefix + "multimodal_encoder_gpu_time_seconds",
             documentation=
@@ -1442,6 +1469,34 @@ class PrometheusExposure:
         else:
             self.histogram_input_processing.labels(
                 **self.labels, stage=stage).observe(duration_seconds)
+
+    def observe_mm_preprocessor_cache(
+            self, cache: "Optional[MMPreprocessorCache]") -> None:
+        """Export the multimodal preprocessor cache of this process, if any.
+
+        The series start at zero with the capacity set. The cache then
+        reports each lookup and store, so a scrape reads these values and
+        never the cache.
+        """
+        if cache is None:
+            return
+        *counters, held_bytes, held_items, capacity = [
+            metric.labels(**self.labels)
+            for metric in self._mm_preprocessor_cache_metrics
+        ]
+        capacity.set(cache.max_bytes)
+
+        def observe(hits: int, misses: int, evictions: int,
+                    held: Optional[tuple[int, int]]) -> None:
+            for counter, count in zip(counters, (hits, misses, evictions)):
+                if count:
+                    counter.inc(count)
+            if held is not None:
+                # After a store, in the order of the stores.
+                held_bytes.set(held[0])
+                held_items.set(held[1])
+
+        cache.set_observer(observe)
 
     def _expose_iteration_stats(self, iteration_stats: dict) -> None:
         """Log iteration-level statistics from TRTLLM engine.

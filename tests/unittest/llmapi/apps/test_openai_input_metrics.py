@@ -9,9 +9,12 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from fastapi import Request
+from prometheus_client import REGISTRY
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.fakes import FakeLLM
 
 from tensorrt_llm.bindings.executor import RequestPerfMetrics
+from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.metrics.perf_utils import _input_processing_observer, _time_input_processing
 from tensorrt_llm.sampling_params import SamplingParams
@@ -106,6 +109,17 @@ def test_mm_encoder_prometheus_route_is_optional(enabled, serve_env):
 
     response = serve_env.client(server.app).get("/prometheus/metrics")
     assert response.status_code == (200 if enabled else 404)
+
+
+def test_server_exports_the_mm_preprocessor_cache_of_its_llm(serve_env, monkeypatch):
+    monkeypatch.setattr(FakeLLM, "_mm_preprocessor_cache", MMPreprocessorCache(1 << 20))
+    server = serve_env.build_openai_server(AggConfig(return_perf_metrics=True))
+    assert (
+        REGISTRY.get_sample_value(
+            "trtllm_multimodal_preprocessor_cache_max_bytes", server.metrics_collector.labels
+        )
+        == 1 << 20
+    )
 
 
 @pytest.mark.asyncio

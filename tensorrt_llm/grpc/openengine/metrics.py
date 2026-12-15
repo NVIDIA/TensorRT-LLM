@@ -199,6 +199,7 @@ class OpenEngineMetrics:
         self.collector = MetricsCollector.from_args(
             llm.args, model, registry=registry, gauge_multiprocess_mode="livemostrecent"
         )
+        self.collector.observe_mm_preprocessor_cache(getattr(llm, "_mm_preprocessor_cache", None))
         self._outcomes = Counter(
             "trtllm_openengine_rpc_outcomes_total",
             "Inference RPC outcomes, independent of output-candidate completion metrics.",
