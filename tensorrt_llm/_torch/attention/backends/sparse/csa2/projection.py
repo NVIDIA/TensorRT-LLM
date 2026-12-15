@@ -17,6 +17,7 @@ import triton.language as tl
 from tensorrt_llm import _jit_share as jit_share
 from tensorrt_llm._torch.autotuner import (
     AutoTuner,
+    BuildStrategy,
     DistributedTuningStrategy,
     OptimizationProfile,
     TunableRunner,
@@ -1607,7 +1608,8 @@ class GroupedOutputMXFP8Runner(TunableRunner):
     # ranks may take different output paths) and merge winners via agree_mxfp8_tactics().
     tuning_config = TuningConfig(
         cold_l2_flush_bytes=_COLD_L2_FLUSH_BYTES,
-        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT_SHARED,
+        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
+        build_strategy=BuildStrategy.SHARED,
     )
     kernel_cache: ClassVar[dict] = _COMPILED
     primes_cached_tactics: ClassVar[bool] = True

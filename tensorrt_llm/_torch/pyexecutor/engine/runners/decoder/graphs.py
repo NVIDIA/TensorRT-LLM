@@ -1120,16 +1120,18 @@ class DecoderCudaGraphs:
                 )
                 # Context-only workers only use the separate prefill capture.
                 if not context_only:
+                    from tensorrt_llm._torch.kernel_builder import KernelBuilder
                     from tensorrt_llm._torch.modules.linear import (
                         cuda_graph_gemm_tuning,
                         flashinfer_mxfp8_autotune,
                         flashinfer_mxfp8_decode_graph_capture,
                     )
+                    from tensorrt_llm._torch.pyexecutor.model_loader import (
+                        rehearses_on_dummy_weights,
+                    )
 
                     # The automatic MiniMax-M3 MXFP8 selection is decode-graph-only.
-                    # Tune every generation graph shape during the warmup-only pass: its
-                    # outputs are discarded, so the PARALLEL ops' profiles of every shape are
-                    # timed together at its end (AutoTuner.tuning_pass).
+                    # Tune every generation graph shape during the warmup-only pass.
                     # Keep piecewise context/prefill capture on the native backend.
                     flashinfer_methods = self._flashinfer_mxfp8_autotune_methods()
                     tunes_mxfp8 = is_warmup_only and bool(flashinfer_methods)
@@ -1142,8 +1144,12 @@ class DecoderCudaGraphs:
                         cuda_graph_gemm_tuning(
                             tune=is_warmup_only, world_size=self.mapping.world_size
                         ),
+                        # For a model that rehearses, the autotuner times the PARALLEL ops'
+                        # profiles of all shapes together at the end of the pass.
                         AutoTuner.get().tuning_pass("decode-graph warmup")
                         if is_warmup_only
+                        and KernelBuilder.get().rehearse
+                        and rehearses_on_dummy_weights(self.model)
                         else contextlib.nullcontext(),
                     ):
                         self._capture_generation_cuda_graphs(

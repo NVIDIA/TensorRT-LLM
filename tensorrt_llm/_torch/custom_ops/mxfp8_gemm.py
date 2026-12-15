@@ -23,6 +23,7 @@ from tensorrt_llm.logger import logger
 
 from ..autotuner import (
     AutoTuner,
+    BuildStrategy,
     DistributedTuningStrategy,
     OptimizationProfile,
     TunableRunner,
@@ -311,15 +312,14 @@ class Sm107MXFP8GemmRunner(TunableRunner):
 class MXFP8GemmUnifiedRunner(TunableRunner):
     """Compare explicit FlashInfer, CUTLASS, Swap-AB, Dense/Split-K CuTe DSL and SM107 tactics."""
 
-    # Graph warmup visits each capture shape; cache and profiling use that exact M. The warmup-only
-    # pass leaves every shape's profile to its end, where the ranks of the tuning group time one
-    # plan of them all (AutoTuner.tuning_pass), the items of a kernel on one rank (build_key).
-    # FlashInfer's CuTe DSL kernels compile once when the ranks share JIT builds
-    # (share_library_kernel_caches); a swap-AB, dense or Split-K CuTe DSL kernel stays in
-    # mxfp8_swapab's cache, compiled by every rank that runs it.
+    # Graph warmup visits each capture shape; cache and profiling use that exact M. The ranks of
+    # the tuning group time a share of the tactics each, and compile each FlashInfer CuTe DSL kernel
+    # once when they share JIT builds (share_library_kernel_caches). The swap-AB CuTe DSL tiles
+    # stay in mxfp8_swapab's cache: every rank that runs one compiles it.
     tuning_config = TuningConfig(
         cold_l2_flush_bytes=_COLD_L2_FLUSH_BYTES,
-        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL_SHARED,
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
+        build_strategy=BuildStrategy.SHARED,
     )
     # Its tactics compile on their first run: loaded winners are primed before graph capture.
     primes_cached_tactics: ClassVar[bool] = True
@@ -378,25 +378,20 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
             for tactic in runner.get_valid_tactics(inputs, profile)
         ]
 
-    def build_key(self, inputs: list[torch.Tensor], profile: OptimizationProfile, tactic, **kwargs):
-        """The kernel a tactic compiles, the same for every shape: a swap-AB tile (its cache keys
-        it by tiler and cluster), a dense or Split-K CuTe DSL config (its cache keys it by the
-        config) or a FlashInfer CuTe DSL config. None for the CUTLASS backends, which ship
-        compiled."""
-        if not isinstance(tactic, tuple):
-            return super().build_key(inputs, profile, tactic, **kwargs)
-        backend, sub_tactic = tactic
-        if backend in ("flashinfer_cutlass", "trtllm_cutlass"):
-            return None
-        if backend == "cutedsl_swap_ab":
-            return ("mxfp8_swapab", _SWAPAB_TILES[sub_tactic], self.output_dtype)
-        if backend == "cutedsl_dense":
-            return ("mxfp8_cutedsl", _CUTEDSL_DENSE_CONFIGS[sub_tactic], self.output_dtype)
-        if backend == "cutedsl_splitk":
-            return ("mxfp8_cutedsl", _CUTEDSL_SPLITK_CONFIGS[sub_tactic], self.output_dtype)
-        if backend == "flashinfer_cute_dsl":
-            return ("flashinfer.mm_mxfp8.cute_dsl", repr(sub_tactic), self.output_dtype)
-        return super().build_key(inputs, profile, tactic, **kwargs)
+    def build_key(self, profile: OptimizationProfile, tactic):
+        """Return the kernel that a CuTe DSL tactic compiles, which is the same for all shapes: its
+        tile or its config. Other tactics use the default key."""
+        if isinstance(tactic, tuple):
+            backend, sub_tactic = tactic
+            if backend == "cutedsl_swap_ab":
+                return ("mxfp8_swapab", _SWAPAB_TILES[sub_tactic], self.output_dtype)
+            if backend == "cutedsl_dense":
+                return ("mxfp8_cutedsl", _CUTEDSL_DENSE_CONFIGS[sub_tactic], self.output_dtype)
+            if backend == "cutedsl_splitk":
+                return ("mxfp8_cutedsl", _CUTEDSL_SPLITK_CONFIGS[sub_tactic], self.output_dtype)
+            if backend == "flashinfer_cute_dsl":
+                return ("flashinfer.mm_mxfp8.cute_dsl", repr(sub_tactic), self.output_dtype)
+        return super().build_key(profile, tactic)
 
     def forward(self, inputs: list[torch.Tensor], tactic=-1) -> torch.Tensor:
         if tactic == -1:

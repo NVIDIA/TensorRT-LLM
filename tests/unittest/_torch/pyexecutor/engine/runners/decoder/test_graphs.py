@@ -21,6 +21,7 @@ from tensorrt_llm._torch.attention.backends.fp4_mla.graph_resolvers import (
     kv_regime_variant,
     packed_split_variant,
 )
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
     DecoderCudaGraphs,
@@ -33,6 +34,12 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.mapping import Mapping
+
+
+@pytest.fixture(autouse=True)
+def _rehearsal_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn the rehearsal off: the stand-in models have no model config to read."""
+    monkeypatch.setattr(KernelBuilder, "_instance", KernelBuilder(rehearse=False))
 
 
 @pytest.mark.cpu_only
@@ -834,7 +841,6 @@ def lora_graph_warmup(
         cache_pp_recv=lambda: events.append("cache_pp_recv"),
         cache_pp_send=lambda: events.append("cache_pp_send"),
         clean_pp_flag=lambda: events.append("clean_pp_flag"),
-        tuning_pass=lambda name: contextlib.nullcontext(),
     )
     module = "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs"
     monkeypatch.delenv("TLLM_AUTOTUNER_CACHE_PATH", raising=False)
@@ -920,7 +926,6 @@ def test_lora_graph_warmup_failed_handoff_is_not_retried(
         cache_pp_recv=receive,
         cache_pp_send=send,
         clean_pp_flag=lambda: events.append("clean_pp_flag"),
-        tuning_pass=lambda name: contextlib.nullcontext(),
     )
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs.AutoTuner.get",
@@ -1003,7 +1008,6 @@ class TestWarmupCleanup(unittest.TestCase):
             cache_pp_recv=lambda: events.append(("lora", "cache_pp_recv")),
             cache_pp_send=lambda: events.append(("lora", "cache_pp_send")),
             clean_pp_flag=lambda: events.append(("lora", "clean_pp_flag")),
-            tuning_pass=lambda name: contextlib.nullcontext(),
         )
         lora_cleanup_events = [
             ("lora", "cache_pp_recv"),
@@ -1429,10 +1433,6 @@ def _rank_of_two_passes(
         patch.object(graphs, "_capture_prefill_cuda_graphs"),
         patch.object(graphs, "_warm_inforward_split"),
         patch.object(torch.cuda, "synchronize"),
-        patch(
-            "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs.AutoTuner.get",
-            return_value=SimpleNamespace(tuning_pass=lambda name: contextlib.nullcontext()),
-        ),
     ):
         graphs.warmup_and_capture(ResourceManager({}), warm_up_before_capture=False)
     return forwards, [value for (value,), _ in peer_dist.allgather.call_args_list]
@@ -1678,10 +1678,6 @@ def test_only_a_warmup_only_pass_tuning_mxfp8_agrees_per_shape(
     monkeypatch.setattr(graphs, "_flashinfer_mxfp8_autotune_methods", lambda: methods)
     monkeypatch.setattr(linear, "flashinfer_mxfp8_autotune", contextlib.nullcontext)
     monkeypatch.setattr(graphs, "_capture_prefill_cuda_graphs", lambda resource_manager: None)
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs.AutoTuner.get",
-        lambda: SimpleNamespace(tuning_pass=lambda name: contextlib.nullcontext()),
-    )
     agreements: list[object] = []
     monkeypatch.setattr(
         graphs,

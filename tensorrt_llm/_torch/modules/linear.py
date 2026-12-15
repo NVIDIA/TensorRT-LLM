@@ -26,7 +26,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     BufferKind, FlashInferMXFP8GemmRunner, FP8BlockScaleGemmRunner,
     MXFP8QuantizeRunner, fp8_block_scale_gemm_autotuned,
     fp8_block_scale_swiglu_prefers_bf16, mxfp8_quantize_gemm_autotuned,
-    prebuild_flashinfer_mxfp8_gemm, small_m_applies_on_tuning_group)
+    small_m_applies_on_tuning_group)
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._utils import is_device_integrated, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
@@ -47,6 +47,8 @@ from ...models.modeling_utils import QuantConfig
 from ..autotuner import AutoTuner
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
+from ..flashinfer_utils import queue_flashinfer_module_builds
+from ..kernel_builder import KernelBuilder
 from ..kernels.fused_ops.fp8_static_quant import fp8_static_quant
 from ..locality_domain.layout import (make_bf16_linear_output_layout,
                                       make_nvfp4_linear_output_layout)
@@ -4179,15 +4181,6 @@ class MXFP8LinearMethod(LinearMethodBase):
                 and not _MXFP8_NATIVE_DISPATCH_ACTIVE.get()
                 and not _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.get())
 
-    def _tunes_flashinfer_gemm(self) -> bool:
-        """Whether the warmup tunes FlashInfer's GEMM for this call (the native
-        and CuTe DSL dispatch scopes leave it out of the "auto" backend)."""
-        if not self.needs_flashinfer_autotune or is_torch_compiling():
-            return False
-        return self.backend == "flashinfer" or not (
-            _MXFP8_NATIVE_DISPATCH_ACTIVE.get()
-            or _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.get())
-
     def _gemm_quantized(self, module: Linear, act_e4m3: torch.Tensor,
                         act_sf: torch.Tensor) -> torch.Tensor:
         """``act @ weight.T`` (no bias) of already-quantized MXFP8 activations
@@ -4261,12 +4254,18 @@ class MXFP8LinearMethod(LinearMethodBase):
                 # Dynamic MXFP8 activation quantization (swizzled SF layout),
                 # then the CUTLASS block-scaled e4m3xe4m3 GEMM.
                 act_e4m3, act_sf = mxfp8_quantize_activation(input)
-                if self._tunes_flashinfer_gemm():
-                    # In the autotuner's build state, build that GEMM now.
-                    prebuild_flashinfer_mxfp8_gemm(act_e4m3, act_sf,
-                                                   module.weight,
-                                                   module.weight_scale,
-                                                   module.dtype)
+                if (not is_torch_compiling()
+                        and KernelBuilder.get().rehearsing()
+                        and get_sm_version() // 10 in (10, 11)):
+                    # Queue the builds of the modules that the FlashInfer MXFP8 tuning loads, if
+                    # it tunes this call. "mxfp8_gemm_cutlass" is FlashInfer's module for SM10x
+                    # and SM11x. A dispatch scope removes FlashInfer from "auto".
+                    if self.needs_flashinfer_autotune and (
+                            self.backend == "flashinfer"
+                            or not (_MXFP8_NATIVE_DISPATCH_ACTIVE.get()
+                                    or _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.get())):
+                        queue_flashinfer_module_builds(
+                            ("trtllm_utils", "mxfp8_gemm_cutlass"))
                 output = self._gemm_quantized(module, act_e4m3, act_sf)
             if bias is not None:
                 output = output + bias

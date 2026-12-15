@@ -12,6 +12,7 @@ import triton.language as tl
 from tensorrt_llm import _jit_share as jit_share
 from tensorrt_llm._torch.autotuner import (
     AutoTuner,
+    BuildStrategy,
     DistributedTuningStrategy,
     OptimizationProfile,
     TunableRunner,
@@ -646,7 +647,8 @@ class FP8QueryGemmRunner(TunableRunner):
     # on host collectives inside choose_one; agree_mxfp8_tactics() merges winners after warmup.
     tuning_config = TuningConfig(
         cold_l2_flush_bytes=_COLD_L2_FLUSH_BYTES,
-        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT_SHARED,
+        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
+        build_strategy=BuildStrategy.SHARED,
         inputs_pre_hook=_zero_positions_pre_hook,
     )
     kernel_cache: ClassVar[dict] = _COMPILED

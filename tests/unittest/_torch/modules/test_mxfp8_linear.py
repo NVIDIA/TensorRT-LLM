@@ -40,6 +40,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     _get_mxfp8_large_m_tuning_buckets,
     _map_to_mxfp8_large_m_bucket,
 )
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.modules.linear import (
     _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS,
     Linear,
@@ -1148,9 +1149,8 @@ def test_mxfp8_decode_graph_backend_tuning_matches_native(monkeypatch, batch_siz
     reason="MXFP8xMXFP8 GEMM op not compiled or not SM100 family",
 )
 def test_mxfp8_decode_graph_pass_times_every_row_count_once_across_ranks(monkeypatch):
-    """In a decode-graph warmup pass the GEMM calls of every row count are timed at the pass's
-    end: the two ranks of a group time each (rows, tactic) once between them, a swap-AB tile's on
-    one rank (its kernel is the same at every row count), and the capture finds every winner."""
+    """At the end of a decode-graph warmup pass, the two ranks time each (rows, tactic) once, and a
+    swap-AB tile on one rank. The capture then finds every winner."""
     from flashinfer.autotuner import AutoTuner as FlashInferAutoTuner
 
     if not IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE:
@@ -1227,9 +1227,6 @@ def test_mxfp8_decode_graph_pass_times_every_row_count_once_across_ranks(monkeyp
     assert swap_ab, profiled
     for tactic in swap_ab:
         assert len({rank for rank, _, timed in profiled if timed == tactic}) == 1, tactic
-    runner = MXFP8GemmUnifiedRunner(torch.bfloat16)
-    assert runner.build_key([], None, ("trtllm_cutlass", 0)) is None
-    assert runner.build_key([], None, ("flashinfer_cutlass", 0)) is None
 
     # The capture finds the winners the last rank merged, and compiled.
     monkeypatch.setattr(
@@ -1585,82 +1582,37 @@ def test_mxfp8_loaded_tactic_primes_before_graph_capture(
 
 
 @pytest.mark.cpu_only
-def test_flashinfer_mxfp8_builds_are_queued_in_the_build_state_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import tensorrt_llm._torch.flashinfer_utils as flashinfer_utils
-    from tensorrt_llm._torch.autotuner import build_kernels
-
-    def gen_trtllm_utils_module():
-        raise AssertionError("only a worker process describes the module")
-
+def test_mxfp8_linear_queues_the_flashinfer_builds_only_while_rehearsing(monkeypatch) -> None:
+    """In a rehearsal on SM10x, an auto linear that FlashInfer tunes queues the builds of the
+    modules that the tuning loads. Outside a rehearsal, in a native scope or on SM12x, it queues
+    none."""
+    monkeypatch.delenv("TRTLLM_MXFP8_GEMM_BACKEND", raising=False)
+    sm_version = [103]
+    monkeypatch.setattr(linear_module, "get_sm_version", lambda: sm_version[0])
+    monkeypatch.setattr(linear_module, "_mxfp8_cutlass_op_available", lambda: True)
     monkeypatch.setitem(
-        sys.modules,
-        "flashinfer.jit.tllm_utils",
-        SimpleNamespace(gen_trtllm_utils_module=gen_trtllm_utils_module),
+        sys.modules, "flashinfer", SimpleNamespace(mm_mxfp8=Mock(), autotune=Mock())
     )
+    _mock_mxfp8_ops(monkeypatch)
+    monkeypatch.setattr(linear_module, "is_torch_compiling", lambda: False)
     queued = []
-    monkeypatch.setattr(
-        flashinfer_utils,
-        "queue_flashinfer_module_build",
-        lambda name, gen_spec: queued.append((name, gen_spec)),
-    )
-    # A tuner's profiling cache records the device, which a CPU-only run has none of.
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args, **kwargs: "cpu")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (0, 0))
-    tuner = AutoTuner()
-    monkeypatch.setattr(AutoTuner, "_instance", tuner)
-    chosen = []
-    monkeypatch.setattr(
-        tuner,
-        "choose_one",
-        lambda op, runners, config, inputs, **kwargs: chosen.append((runners, config))
-        or (runners[0], -1),
-    )
-    act = torch.zeros(4, 128, dtype=torch.float8_e4m3fn)
-    act_sf = torch.zeros(16, dtype=torch.uint8)
-    weight = torch.zeros(64, 128, dtype=torch.float8_e4m3fn)
-    weight_sf = torch.zeros(256, dtype=torch.uint8)
-    prebuild = custom_ops_module.prebuild_flashinfer_mxfp8_gemm
+    monkeypatch.setattr(linear_module, "queue_flashinfer_module_builds", queued.append)
+    builder = KernelBuilder(enabled=True, rehearse=True)
+    monkeypatch.setattr(KernelBuilder, "_instance", builder)
+    method = MXFP8LinearMethod()
+    assert method.enable_flashinfer_auto()
+    module = _auto_linear_module()
+    activation = torch.randn((2, 4), dtype=torch.bfloat16)
 
-    prebuild(act, act_sf, weight, weight_sf, torch.bfloat16)
-    assert queued == [] and chosen == []
-    with build_kernels():
-        prebuild(act, act_sf, weight, weight_sf, torch.bfloat16)
-    # The warmup tunes the GEMM through FlashInfer, whose tuning loads the delay kernel of
-    # FlashInfer's trtllm_utils module.
-    assert queued == [("trtllm_utils", gen_trtllm_utils_module)]
-    # The build state queues the GEMM's own builds, which its runner declares.
-    [([runner], config)] = chosen
-    assert type(runner) is custom_ops_module.FlashInferMXFP8GemmRunner
-    assert config.use_build_pool_in_rehearsal
-
-
-@pytest.mark.cpu_only
-def test_flashinfer_mxfp8_runner_builds_one_cutlass_module_for_every_shape(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    loaded = []
-    monkeypatch.setitem(
-        sys.modules,
-        "flashinfer.gemm.gemm_base",
-        SimpleNamespace(get_cutlass_mxfp8_gemm_module=loaded.append),
-    )
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
-    runner = custom_ops_module.FlashInferMXFP8GemmRunner(torch.bfloat16)
-    # Its builds read no input: a worker process gets meta tensors.
-    assert runner.builds_from_shapes
-    inputs = [torch.empty(4, 128, device="meta")]
-    runner.build(inputs, tactic=runner.CUTE_DSL)
-    assert loaded == []
-    runner.build(inputs, tactic=runner.CUTLASS)
-    assert loaded == [10]
-    # One module per tactic serves every shape, so the builds of every profile are one.
-    for tactic in (runner.CUTLASS, runner.CUTE_DSL):
-        assert runner.build_key(inputs, Mock(), tactic) == runner.build_key(inputs, Mock(), tactic)
-    assert runner.build_key(inputs, Mock(), runner.CUTLASS) != runner.build_key(
-        inputs, Mock(), runner.CUTE_DSL
-    )
+    method.apply(module, activation, bias=None)
+    with builder.rehearsal():
+        with mxfp8_native_dispatch():
+            method.apply(module, activation, bias=None)
+        assert queued == []
+        method.apply(module, activation, bias=None)
+        sm_version[0] = 120
+        method.apply(module, activation, bias=None)
+    assert queued == [("trtllm_utils", "mxfp8_gemm_cutlass")]
 
 
 @pytest.mark.cpu_only
