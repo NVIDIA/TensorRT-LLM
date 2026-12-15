@@ -1,40 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CUDA tests of the DFlash draft block's non-causal windowed attention over a paged pool.
-
-``modeling_dflash.dflash_window_gather`` / ``dflash_windowed_block_attention`` serve a drafter
-whose layers attend non-causally within a two-sided window (the DFlash 2 Beam drafter: a
-4096-token window, eight-row blocks, 10 query / 2 KV heads of 128 per TP4 rank) on the TRTLLM
-draft-attention backend, whose TRTLLM-Gen kernels have no such mask. Query ``j`` of a block
-sits at slot-local position ``ctx + j`` and must see exactly the request's keys within
-``window - 1`` positions on either side: its committed context and the current block, nothing
-at or past ``ctx + block_size``, nothing of another request.
-
-What is checked, against independent integer and FP32 references (never the helper's own
-mask):
-
-* every query's effective key-index set equals the integer rule at contexts on both sides of
-  the window, including the 4095/4096/4097 boundary and short contexts;
-* boundary sentinels with one-hot values: a key at distance ``window - 1`` contributes, one at
-  distance ``window`` contributes nothing, so a missing or extra key changes the output by a
-  whole one-hot column rather than by an average's rounding;
-* stale and foreign pages: high-scoring poisoned keys past the block and in other requests'
-  pages contribute nothing; a rewound block (smaller context after a rejection) excludes the
-  tail it no longer owns;
-* the attention output against explicit FP32 masked softmax (reported, BF16 tolerance).
-
-Needs one CUDA device; no model files.
-"""
+"""Check the TRTLLM-Gen window and future-block merge against independent references."""
 
 from __future__ import annotations
+
+from functools import lru_cache
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.models.modeling_dflash import (
-    dflash_window_gather,
-    dflash_windowed_block_attention,
-)
+from tensorrt_llm._torch.models.modeling_dflash import dflash_trtllm_windowed_block_attention
+from tensorrt_llm._torch.speculative.dflash_attention import get_dflash_trtllm_gen_ops
 
 WINDOW = 4096
 BLOCK = 8
@@ -45,10 +21,56 @@ SCALE = D**-0.5
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 
 
-def _oracle(ctx: int, j: int) -> set:
-    """Key positions query ``j`` of a block at context ``ctx`` must see (integer rule)."""
-    q = ctx + j
-    return {k for k in range(0, ctx + BLOCK) if abs(q - k) <= WINDOW - 1}
+@lru_cache(maxsize=1)
+def _buffers(device):
+    """Size for the largest test batch and reuse across graph capture and replay."""
+    ops = get_dflash_trtllm_gen_ops()
+    size = ops.get_workspace_size(
+        dtype=torch.bfloat16,
+        num_tokens=4 * BLOCK,
+        num_gen_tokens=4 * BLOCK,
+        num_heads=HQ,
+        num_kv_heads=HKV,
+        head_size=D,
+        max_num_requests=4,
+        rotary_embedding_dim=0,
+        fp8_context_fmha=False,
+    )
+    sm = torch.cuda.get_device_properties(device).multi_processor_count
+    counters = ops.get_multi_ctas_kv_counter_size(HQ, 4, sm)
+    return (
+        torch.empty(size, dtype=torch.uint8, device=device),
+        torch.zeros(counters, dtype=torch.uint8, device=device),
+    )
+
+
+def read_window(q, pool, tables, num_ctx, kv_scale=None):
+    """Read the prefilled pool, providing just the current block for the merge."""
+    if torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3)):
+        pytest.skip("TRTLLM-Gen requires SM100 or SM103")
+    pos = num_ctx.long()[:, None] + torch.arange(BLOCK, device=q.device)
+    pages = tables.gather(1, pos // PAGE).long()
+    slots = pos % PAGE
+    raw = pool.view(torch.uint8) if pool.dtype == torch.float8_e4m3fn else pool
+    k = raw[pages, 0, :, slots].view(pool.dtype)
+    v = raw[pages, 1, :, slots].view(pool.dtype)
+    out = torch.empty_like(q)
+    dflash_trtllm_windowed_block_attention(
+        get_dflash_trtllm_gen_ops(),
+        q,
+        k,
+        v,
+        pool,
+        tables,
+        num_ctx.int() + BLOCK,
+        tables.shape[1] * PAGE,
+        False,
+        (WINDOW - 1, WINDOW - 1),
+        *_buffers(q.device),
+        out.view(-1, HQ, D),
+        kv_scale=kv_scale,
+    )
+    return out
 
 
 def _pool(ctx_lens, *, poison: float = 0.0):
@@ -72,51 +94,6 @@ def _write(pool, tables, row, position, k=None, v=None):
         pool[page, 0, :, position % PAGE] = k
     if v is not None:
         pool[page, 1, :, position % PAGE] = v
-
-
-@pytest.mark.parametrize(
-    "ctx_lens",
-    [
-        (1, 5, 52, 513),
-        (4087, 4088, 4089, 4095),
-        (4096, 4097, 4100, 5000),
-        (0, 4095, 4096, 4097),
-    ],
-    ids=["short", "below-window", "past-window", "boundary"],
-)
-def test_key_index_sets_equal_integer_rule(ctx_lens):
-    """Every query's gathered, unmasked key positions are exactly the integer rule's set."""
-    _, tables = _pool(ctx_lens)
-    num_ctx = torch.tensor(ctx_lens, dtype=torch.int32, device="cuda")
-    gather = dflash_window_gather(tables, num_ctx, BLOCK, WINDOW, PAGE)
-    assert gather.positions.shape == (len(ctx_lens), WINDOW + BLOCK - 1)
-    assert gather.mask.shape == (len(ctx_lens), 1, BLOCK, WINDOW + BLOCK - 1)
-    positions = gather.positions.cpu()
-    mask = gather.mask[:, 0].cpu()
-    valid = gather.valid.cpu()
-    for row, ctx in enumerate(ctx_lens):
-        for j in range(BLOCK):
-            seen = set(positions[row][mask[row, j]].tolist())
-            assert seen == _oracle(ctx, j), (ctx, j)
-        # Valid keys are the request's own: committed context and the current block.
-        assert set(positions[row][valid[row]].tolist()) == set(range(0, ctx + BLOCK)) & set(
-            positions[row].tolist()
-        )
-
-
-def test_invalid_positions_address_the_blocks_own_page():
-    """A position outside the request's keys is redirected to its block's first slot."""
-    ctx_lens = (3, 4200)
-    _, tables = _pool(ctx_lens)
-    num_ctx = torch.tensor(ctx_lens, dtype=torch.int32, device="cuda")
-    gather = dflash_window_gather(tables, num_ctx, BLOCK, WINDOW, PAGE)
-    for row, ctx in enumerate(ctx_lens):
-        own_page = int(tables[row, ctx // PAGE])
-        invalid = ~gather.valid[row]
-        assert bool((gather.pages[row][invalid] == own_page).all())
-        assert bool((gather.offsets[row][invalid] == ctx % PAGE).all())
-        owned = set(tables[row].tolist())
-        assert set(gather.pages[row].tolist()) <= owned
 
 
 def _one_hot(column: int) -> torch.Tensor:
@@ -160,8 +137,7 @@ def test_window_boundary_sentinels(ctx):
     """
     q, pool, tables = _boundary_inputs(ctx)
     num_ctx = torch.tensor([ctx], dtype=torch.int32, device="cuda")
-    gather = dflash_window_gather(tables, num_ctx, BLOCK, WINDOW, PAGE)
-    out = dflash_windowed_block_attention(q, pool, gather, SCALE).float()[0]
+    out = read_window(q, pool, tables, num_ctx).float()[0]
     for j in range(BLOCK):
         visible = [m for m in range(BLOCK + 1) if ctx - WINDOW + m >= 0 and m >= j + 1]
         expected = torch.zeros(BLOCK + 1, device="cuda")
@@ -183,8 +159,7 @@ def test_stale_tail_and_foreign_pages_contribute_nothing(stale):
         pool[page, 0, :, :, 0] = 2.0
         pool[page, 1] = _one_hot(10).unsqueeze(1).expand(HKV, PAGE, D)
     num_ctx = torch.tensor([ctx, ctx], dtype=torch.int32, device="cuda")
-    gather = dflash_window_gather(tables, num_ctx, BLOCK, WINDOW, PAGE)
-    out = dflash_windowed_block_attention(_sentinel_query(2), pool, gather, SCALE).float()
+    out = read_window(_sentinel_query(2), pool, tables, num_ctx).float()
     assert float(out[0, :, :, 9].abs().max()) < 1e-3, "a key past the block leaked"
     assert float(out[0, :, :, 10].abs().max()) < 1e-3, "another request's page leaked"
     for j in range(BLOCK):
@@ -196,38 +171,31 @@ def test_stale_tail_and_foreign_pages_contribute_nothing(stale):
 def _rewound_block(num_ctx: int):
     """A block appended at 4092..4099, then a rejection that committed context 4095, plus a
     far stale row at 4103..4107 (key scoring 80, value e_9); the next block is gathered at
-    context ``num_ctx``. Returns the block's output and gather."""
+    context ``num_ctx``."""
     pool, tables = _pool([4100])
     _place_sentinels(pool, tables, 0, 4095)
     key = _one_hot(0)
     for position in range(4103, 4108):
         _write(pool, tables, 0, position, k=2 * key, v=_one_hot(9))
-    gather = dflash_window_gather(
-        tables, torch.tensor([num_ctx], dtype=torch.int32, device="cuda"), BLOCK, WINDOW, PAGE
-    )
-    out = dflash_windowed_block_attention(_sentinel_query(1), pool, gather, SCALE).float()
-    return out, gather
+    lengths = torch.tensor([num_ctx], dtype=torch.int32, device="cuda")
+    return read_window(_sentinel_query(1), pool, tables, lengths).float()
 
 
-def _check_rewound(out, gather, committed: int) -> None:
-    """The block after the rejection reads no stale value and its keys end at its own rows."""
+def _check_rewound(out) -> None:
     assert float(out[0, :, :, 9].abs().max()) < 1e-3, "a stale row past the block was read"
-    assert int(gather.positions[0][gather.valid[0]].max()) == committed + BLOCK - 1, (
-        "the gathered keys do not end at the block's own last row"
-    )
 
 
 def test_rewound_block_excludes_the_tail_it_no_longer_owns():
     """The next block at the committed context 4095 must neither see the superseded rows past
     4102 nor miss a key."""
-    _check_rewound(*_rewound_block(4095), committed=4095)
+    _check_rewound(_rewound_block(4095))
 
 
 def test_unrewound_draft_context_is_detected():
     """Fault control: a drafter that keeps the superseded block as committed context (context
     4100 where the rejection committed 4095) gathers the stale rows; the same check fails."""
     with pytest.raises(AssertionError, match="stale row"):
-        _check_rewound(*_rewound_block(4100), committed=4095)
+        _check_rewound(_rewound_block(4100))
 
 
 def _fp32_reference(q, pool, tables, ctx_lens):
@@ -247,16 +215,25 @@ def _fp32_reference(q, pool, tables, ctx_lens):
     return out
 
 
-def test_matches_fp32_masked_softmax():
-    """Random data at four requests (the TP4 geometry): BF16 SDPA vs explicit FP32."""
+@pytest.mark.parametrize(
+    "ctx_lens",
+    [
+        (1, 5, 52, 513),
+        (52, 513, 4095, 4097),
+        (4087, 4088, 4089, 4095),
+        (4096, 4097, 4100, 5000),
+        (0, 4095, 4096, 4097),
+    ],
+    ids=["short", "mixed", "below-window", "past-window", "boundary"],
+)
+def test_matches_fp32_masked_softmax(ctx_lens):
+    """Compare every row with the integer window rule, including empty contexts."""
     torch.manual_seed(0)
-    ctx_lens = (52, 513, 4095, 4097)
     pool, tables = _pool(ctx_lens)
     pool.normal_()
     q = torch.randn(len(ctx_lens), BLOCK, HQ, D, dtype=torch.bfloat16, device="cuda")
     num_ctx = torch.tensor(ctx_lens, dtype=torch.int32, device="cuda")
-    gather = dflash_window_gather(tables, num_ctx, BLOCK, WINDOW, PAGE)
-    out = dflash_windowed_block_attention(q, pool, gather, SCALE).float()
+    out = read_window(q, pool, tables, num_ctx).float()
     ref = _fp32_reference(q, pool, tables, ctx_lens)
     rel = float((out - ref).abs().max() / ref.abs().max())
     assert rel < 1e-2, rel
