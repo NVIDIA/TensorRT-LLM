@@ -191,6 +191,8 @@ class TokenShardedMLP(TokenShardedAdapter):
     An explicit shared input bypasses the adapter's gather. A plain MLP retains the same
     down-projection dispatch on the shared up-projection result or gathered activation;
     a GatedMLP runs its activation/down-projection tail and the NCCL reduce-scatter.
+    Deferred down-projection bias uses ``forward_without_bias`` and the NCCL reduce-scatter
+    so the caller can add the bias once.
     """
 
     @classmethod
@@ -212,6 +214,9 @@ class TokenShardedMLP(TokenShardedAdapter):
         # copy-engine ops) is skipped for exactly the calls the wrapped forward routes to
         # its LoRA path.
         lora_active = self._lora_active(args, kwargs)
+        defer_down_bias = isinstance(self, MLP) and kwargs.get(
+            "defer_down_bias", args[1] if len(args) > 1 else False
+        )
         if isinstance(x, SharedTokenShardedInput):
             value = x.for_consumer(self, tp, lora_active)
             if isinstance(self, MLP) and x.outputs:
@@ -235,9 +240,10 @@ class TokenShardedMLP(TokenShardedAdapter):
             gathered = tp.gather_input(consumer, x, prequantize=not lora_active)
             partial = super().forward(gathered, *args, **kwargs)
             return tp.local_view(tp.reduce_scatter(partial))
-        if tp.uses_ce_reduce_scatter(self.down_proj, x_act, lora_active):
+        if not defer_down_bias and tp.uses_ce_reduce_scatter(self.down_proj, x_act, lora_active):
             return tp.local_view(tp.ce_gemm_reduce_scatter(self.down_proj, x_act))
-        return tp.local_view(tp.reduce_scatter(self.down_proj(x_act)))
+        down_proj = self.down_proj.forward_without_bias if defer_down_bias else self.down_proj
+        return tp.local_view(tp.reduce_scatter(down_proj(x_act)))
 
     def _lora_active(self, args: tuple, kwargs: dict) -> bool:
         """Whether the wrapped ``forward`` takes its LoRA path for this call.

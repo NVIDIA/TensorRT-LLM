@@ -1604,6 +1604,65 @@ def test_shared_input_mlp_preserves_reduce_scatter_routing(gather_mode, fused_re
     assert len(calls["multi"]) == (gather_mode == "copy_engine")
 
 
+@pytest.mark.parametrize("gather_mode", ["nccl", "copy_engine"])
+@pytest.mark.parametrize("reduce_scatter_mode", ["nccl", "copy_engine"])
+@pytest.mark.parametrize("input_kind", ["local", "shared_activation", "shared_output"])
+def test_mlp_adapter_defers_down_bias(gather_mode, reduce_scatter_mode, input_kind, monkeypatch):
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_shared_input import (
+        SharedTokenShardedInput,
+    )
+
+    cls = type("TokenShardedTestMLP", (TokenShardedMLP, MLP), {})
+    mlp = cls.__new__(cls)
+    nn.Module.__init__(mlp)
+    mlp.up_proj = nn.Linear(2, 2, bias=False)
+    mlp.down_proj = nn.Linear(2, 2, bias=True)
+    with torch.no_grad():
+        mlp.up_proj.weight.copy_(torch.eye(2))
+        mlp.down_proj.weight.copy_(2 * torch.eye(2))
+        mlp.down_proj.bias.fill_(3)
+    mlp.activation = torch.relu
+    mlp._use_fp8_gelu_fusion = mlp._use_fused_gelu = mlp._use_fused_relu2_quant = False
+    monkeypatch.setattr(mlp, "_unquantized_gelu_fusion_eligible", lambda x: False)
+    monkeypatch.setattr(token_sharded_modules, "fp8_block_scale_prequant_ok", lambda p: True)
+    monkeypatch.setattr(
+        mlp.down_proj,
+        "forward_without_bias",
+        lambda act: torch.nn.functional.linear(act, mlp.down_proj.weight),
+        raising=False,
+    )
+    local = torch.tensor([[-2.0, 1.0]])
+    gathered = torch.cat([local, local])
+    fused = []
+    tp = SimpleNamespace(
+        plan=object(),
+        effective_reduce_scatter_mode=reduce_scatter_mode,
+        gather_input=lambda consumer, x, **kwargs: gathered,
+        uses_ce_gather=lambda consumer, x, lora: gather_mode == "copy_engine" and not lora,
+        ce_gather_gemm=lambda consumer, x: mlp.up_proj(gathered),
+        uses_ce_reduce_scatter=lambda *args: reduce_scatter_mode == "copy_engine",
+        ce_gemm_reduce_scatter=lambda consumer, act: fused.append(act) or consumer(act)[:1],
+        reduce_scatter=lambda partial: partial[:1],
+        local_view=lambda partial: partial,
+    )
+    mlp._token_sharded_tp = tp
+    x = local
+    if input_kind != "local":
+        outputs = (mlp.up_proj(gathered),) if input_kind == "shared_output" else ()
+        x = SharedTokenShardedInput(tp, tp.plan, (mlp,), None if outputs else gathered, outputs)
+    expected = mlp.down_proj(torch.relu(mlp.up_proj(gathered)))[:1]
+    assert torch.equal(mlp(x), expected)
+    assert len(fused) == (reduce_scatter_mode == "copy_engine")
+    fused.clear()
+    for args, kwargs in (((), {"defer_down_bias": True}), ((None, True), {})):
+        actual = mlp(x, *args, **kwargs)
+        assert torch.equal(actual + mlp.down_proj.bias, expected)
+    assert not fused
+    if input_kind == "local":
+        with pytest.raises(ValueError, match="defer_down_bias is not supported with LoRA"):
+            mlp(x, {}, True)
+
+
 def test_model_config_defaults_keep_nccl_and_unaligned_rows(monkeypatch):
     monkeypatch.setattr(token_sharded_tp.dist, "get_world_size", lambda group: 2)
     monkeypatch.setattr(token_sharded_tp.dist, "get_rank", lambda group: 0)
