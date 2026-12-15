@@ -287,6 +287,25 @@ def test_swa_lazy_sync_reduces_resizes_and_preserves_invariants() -> None:
     assert not mgr.try_allocate_generation(_make_req(2, 30, 30, draft_len=3))
     assert 2 not in mgr._logical_cap and kv_refuse.capacity == 32
 
+    # Recovery path when stale-history flush succeeds but retry growth still fails:
+    # native history and next-sync boundary advance, logical/cpp capacity stay unchanged,
+    # and a subsequent retry once memory frees succeeds cleanly.
+    kv_flush_refuse = _FakeKvCache(capacity=64, history_length=32, fail_above=64)
+    mgr.kv_cache_map[3] = kv_flush_refuse
+    mgr._logical_cap[3] = 63
+    mgr._cpp_cap[3] = 64
+    mgr._deferred_hist_len[3] = 62
+    mgr._next_swa_sync_hist[3] = mgr._next_swa_stale_history(32)
+    retry_req = _make_req(3, 32, 62, draft_len=3)
+    assert not mgr.try_allocate_generation(retry_req)
+    assert kv_flush_refuse.history_length == 62 and kv_flush_refuse.capacity == 64
+    assert mgr._logical_cap[3] == 63 and mgr._cpp_cap[3] == 64
+    assert 3 not in mgr._deferred_hist_len
+    assert mgr._next_swa_sync_hist[3] == mgr._next_swa_stale_history(62)
+    kv_flush_refuse.fail_above = None
+    assert mgr.try_allocate_generation(retry_req)
+    assert kv_flush_refuse.capacity == 96 and mgr._cpp_cap[3] == 96 and mgr._logical_cap[3] == 67
+
     mgr.suspend_request(req)
     assert kv.suspended and kv.capacity == prev_logical + 6 and kv.history_length == cur_tokens - 1
     assert 1 not in mgr._logical_cap and 1 not in mgr._deferred_hist_len
@@ -689,30 +708,45 @@ def test_early_donor_rank_gate_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda cfg, dev, **kw: (started_calls.append({"dev": dev, **kw}), _FakeDonor())[1],
     )
     remote_cfg = RemoteCacheConfig(directory="d", donor=RemoteDonorConfig(size=1 << 30, min_rank=2))
+    shared_kv_cfg = KvCacheConfig(
+        remote_cache_config=remote_cfg,
+        host_cache_bind_to_gpu_numa_node=True,
+        host_cache_size=32 << 20,
+    )
 
     creator_r1 = object.__new__(KvCacheCreator)
-    creator_r1._kv_cache_config = KvCacheConfig(
-        remote_cache_config=remote_cfg,
-        host_cache_bind_to_gpu_numa_node=False,
-        host_cache_size=0,
-    )
+    creator_r1._kv_cache_config = shared_kv_cfg
     creator_r1._mapping = Mapping(world_size=4, rank=1, tp_size=4, pp_size=1)
     creator_r1._remote_donor = None
     creator_r1._start_remote_donation()
     assert creator_r1._remote_donor is None and not started_calls
 
     creator_r2 = object.__new__(KvCacheCreator)
-    creator_r2._kv_cache_config = KvCacheConfig(
-        remote_cache_config=remote_cfg,
-        host_cache_bind_to_gpu_numa_node=True,
-        host_cache_size=32 << 20,
-    )
+    creator_r2._kv_cache_config = shared_kv_cfg
     creator_r2._mapping = Mapping(world_size=4, rank=2, tp_size=4, pp_size=1)
     creator_r2._remote_donor = None
     creator_r2._start_remote_donation()
     assert isinstance(creator_r2._remote_donor, _FakeDonor)
     assert creator_r2._remote_donor.wait_calls == 1
     assert started_calls == [{"dev": 0, "prefer_gpu_numa_node": False}]
+
+    # Also verify KVCacheManagerV2._add_remote_level enforces min_rank when no early donor ran.
+    monkeypatch.setattr(remote_donor_mod, "resolve_rendezvous_directory", lambda d: d)
+    monkeypatch.setattr(remote_donor_mod, "ensure_rendezvous_directory", lambda _d: None)
+    started_calls.clear()
+    for rank, expect_started in ((1, False), (2, True)):
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.is_draft = False
+        mgr.mapping = Mapping(world_size=4, rank=rank, tp_size=4, pp_size=1)
+        mgr._remote_donor = None
+        mgr._donation_prefers_gpu_node = False
+        tiers: list[object] = []
+        mgr._add_remote_level(remote_cfg, tiers)
+        if expect_started:
+            assert isinstance(mgr._remote_donor, _FakeDonor)
+            assert started_calls == [{"dev": 0, "prefer_gpu_numa_node": False}]
+        else:
+            assert mgr._remote_donor is None and not started_calls
 
 
 @pytest.mark.cpu_only
@@ -860,6 +894,7 @@ def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> 
             vocab_size=1024,
             spec_config=MTPDecodingConfig(num_nextn_predict_layers=3),
         )
+        upload_bufs: list[torch.Tensor] = []
         try:
             assert mgr._can_defer_decode_resize() is lazy_sync
             kv = mgr.impl.create_kv_cache(id=1)
@@ -887,6 +922,7 @@ def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> 
                         if blk not in written_blocks[layer_idx]:
                             val = (blk * (29 + layer_idx * 14) + 7) & 0xFF
                             payload = torch.full((key_bytes[layer_idx],), val, dtype=torch.uint8)
+                            upload_bufs.append(payload)
                             (err,) = drv.cuMemcpyHtoDAsync(
                                 base_addrs[layer_idx] + int(indices[blk]) * strides[layer_idx],
                                 payload.data_ptr(),
@@ -894,6 +930,7 @@ def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> 
                                 mgr._stream.cuda_stream,
                             )
                             assert err == drv.CUresult.CUDA_SUCCESS
+                            mgr._stream.synchronize()
                             written_blocks[layer_idx].add(blk)
                 cur_tokens += 1 + accepted
                 req.max_beam_num_tokens, req.py_num_accepted_draft_tokens = cur_tokens, accepted
@@ -950,6 +987,8 @@ def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> 
                     layer_live_bytes[layer_idx].append(bytes(readback.tolist()))
             return final_hist, layer_live_bytes[0], layer_live_bytes[1]
         finally:
+            mgr._stream.synchronize()
+            upload_bufs.clear()
             mgr._remove_kv_cache(1)
             mgr.shutdown()
 
@@ -1156,6 +1195,7 @@ def test_gpu_cpp_fast_paths_commit_evict_restore_bitwise() -> None:
         reused.close()
         opened.remove(reused)
     finally:
+        stream.synchronize()
         for c in list(opened):
             c.close()
         mgr.shutdown()
