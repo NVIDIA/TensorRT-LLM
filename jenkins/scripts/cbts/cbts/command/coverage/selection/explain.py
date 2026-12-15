@@ -136,6 +136,8 @@ def _run(args: _Args) -> int:
     for f in python_files:
         cf = canon(f)
         changed_files.add(cf)
+        if f in res.zero_touch_files:
+            continue
         lines = iter_diff_post_line_numbers(diffs.get(f, ""))
         src = _src_at(repo, args.sha, f)
         qns, ok = qualnames_for_lines(src, lines) if (lines and src) else (set(), False)
@@ -174,6 +176,8 @@ def _run(args: _Args) -> int:
         print(f"  {cf} :: {q}")
     for cf in sorted(impact_files):
         print(f"  {cf} :: <file-level>")
+    for path in sorted(res.zero_touch_files):
+        print(f"  {path} :: no test-attributed rows, no local runtime cases")
     if no_data:
         file_bounded = set(no_data) - caller_bounded
         print(

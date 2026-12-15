@@ -295,6 +295,7 @@ def apply_coverage_tier(
             "outcome": "narrowed" if narrowed else "nothing_removable",
             "no_data_policy": no_data_policy,
             "no_diff_files": len(cov.no_diff_files),
+            **({"zero_touch_files": sorted(cov.zero_touch_files)} if cov.zero_touch_files else {}),
             **({"no_data_funcs": list(cov.no_data_funcs)} if cov.no_data_funcs else {}),
             **(
                 {"caller_bounded_funcs": list(cov.caller_bounded_funcs)}

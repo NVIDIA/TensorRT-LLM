@@ -55,7 +55,6 @@ of:
 |---|---|
 | Non-Python file | `path` is not a `.py`; the selector requires Python source to map changed lines to qualnames |
 | Shared pytest state | changed symbols reach non-function/unknown-scope fixtures, session/collection hooks, cached helpers, unresolved decorators, or explicit persistent-state mutations; local and imported dependencies are followed |
-| Runtime file without attributed coverage | `file_has_touch_rows(cf)` is false — absent, uninstrumented, or recorded only under the empty test context. Runtime impact remains unknown and declines; an opted-in pure import obligation can use sanity instead. |
 | **Import-executed change without validated sanity** | a changed line lands on a class body, signature / decorator, or unsupported module statement; the conservative exceptions are below |
 | No usable patch | the forge API omitted the diff (binary / rename / oversized), so the changed scope is unknown |
 | Unparsable source | the AST walk failed, so lines cannot be mapped to qualnames |
@@ -63,6 +62,14 @@ of:
 
 Python paths in `examples/`, `scripts/`, and other repository directories use the same
 coverage and impact checks as `tensorrt_llm/`, including `conftest.py` and test helpers.
+
+With a usable DB, a file with no test-attributed rows contributes no local runtime cases.
+The decision lists these files in `zero_touch_files`. This assumes missing coverage means
+no matching case, even when collection missed an execution. The gates above still apply.
+Independent import targets, package sanity and tests selected by other files or rules are
+retained. A missing function in a file with attributed rows still uses the configured
+no-data policy.
+
 AST checks distinguish ordinary helper/function-fixture body edits from changes that reach
 shared fixtures, session/collection hooks, or cached/stateful helpers. Only the latter decline,
 because execution rows omit cached consumers (COLLECTION.md §5.4). Fixture scope is resolved
@@ -94,7 +101,7 @@ Statically unsupported pure import edits use PackageSanityCheck without needing 
 Supported edits remain residual until coverage validates their bound. If import impact cannot
 be bounded, the selector retries that file's runtime qualnames independently and requests
 package sanity for the import portion. Mixed runtime edits retain direct symbol coverage,
-whole-file no-data fallback, zero-touch-file decline and shared-pytest-state protections.
+whole-file fallback for partially covered files and shared-pytest-state protections.
 All explicit rule contributions and added/modified tests remain additive. Without a usable
 coverage DB, supported residual edits retain the normal full-run fallback.
 
@@ -125,6 +132,7 @@ for each residual file:
        │    ├ external reference / import-time consumer → decline
        │    └ local consumers → rows / local caller bound / no-data fallback
        ├ other import-executed change          → decline
+       ├ no attributed rows in file → no local runtime cases
        ├ has DB rows     → tests_touching_func(cf, q)       precise (includes closures, §4.1)
        └ no DB rows      → no_data_policy fallback (file by default)
 ```
