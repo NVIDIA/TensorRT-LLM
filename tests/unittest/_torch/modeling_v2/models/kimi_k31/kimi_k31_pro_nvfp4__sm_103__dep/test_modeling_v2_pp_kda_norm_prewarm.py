@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
+
 import pytest
 import torch
 
@@ -9,16 +12,205 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103_
 
 
 @pytest.mark.cpu_only
-def test_ep10_prefill_prewarm_uses_serving_layouts(monkeypatch: pytest.MonkeyPatch) -> None:
-    from unittest.mock import Mock
+@pytest.mark.parametrize(
+    ("max_num_tokens", "ep", "rank", "pdl", "has_table"),
+    [
+        (8192, 4, 7, True, True),
+        (10240, 4, 7, False, True),
+        (12288, 10, 13, True, True),
+        (32768, 4, 7, True, True),
+        (32768, 4, 3, True, False),
+        (65536, 4, 7, True, True),
+    ],
+)
+def test_pp4_context_prewarms_shared_situ_and_attn_res(
+    monkeypatch: pytest.MonkeyPatch,
+    max_num_tokens: int,
+    ep: int,
+    rank: int,
+    pdl: bool,
+    has_table: bool,
+) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.activation import (
+        situ_and_mul,
+        situ_and_mul_mxfp8,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep import (
+        modeling,
+    )
+    from tensorrt_llm.mapping import Mapping
 
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import gather_k_cache_paged
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", str(int(pdl)))
+    monkeypatch.setenv("TRTLLM_K31_NV_PREWARM_ALL", "1" if ep == 10 else "0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    mapping = Mapping(
+        world_size=4 * ep,
+        rank=rank,
+        tp_size=ep,
+        pp_size=4,
+        moe_ep_size=ep,
+        enable_attention_dp=True,
+    )
+    config = SimpleNamespace(
+        mapping=mapping,
+        max_num_tokens=max_num_tokens,
+        moe_load_balancer=None,
+        use_cuda_graph=False,
+        sparse_attention_config=SimpleNamespace(indexer_k_dtype="fp8"),
+    )
+    meta = torch.device("meta")
+    table = torch.empty(2 * 65536, device=meta) if has_table else None
+    monkeypatch.setattr(torch, "device", lambda *_: meta)
+    shared = Mock(spec=modeling.K31Nvfp4Mxfp8SituMLP, _situ_table=table, _mxfp8_lowm=True)
+    kda = Mock(
+        spec=modeling.K31Nvfp4DepKDALinearAttention,
+        _pp_retained_conv=modeling.pp_prefill.uses_pp4_attention(config),
+        _pp_packed_gnq=False,
+    )
+    model = SimpleNamespace(
+        _hidden_size=7168,
+        _pp_layer_indices=list(mapping.pp_layers(93)),
+        _attn_res_block_size=12,
+        _pp_prefill_mix=False,
+        _pp_shared_mx=False,
+        modules=lambda: (shared, kda),
+    )
+
+    attn_res, post_add, retained, context = Mock(), Mock(), Mock(), Mock()
+    monkeypatch.setattr(jit_prewarm, "prewarm_pp_attn_res", attn_res)
+    monkeypatch.setattr(jit_prewarm, "prewarm_pp_persistent_post_add", post_add)
+    monkeypatch.setattr(jit_prewarm, "prewarm_pp_retained_conv", retained)
+    monkeypatch.setattr(jit_prewarm, "prewarm_pp_indexer_topk", Mock())
+    monkeypatch.setattr(modeling.pp_runtime, "prewarm_pp_context_kernels", context)
+    bf16, kernel = Mock(), MagicMock()
+    monkeypatch.setattr(situ_and_mul, "situ_and_mul", bf16)
+    monkeypatch.setattr(situ_and_mul_mxfp8, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(situ_and_mul_mxfp8, "_situ_and_mul_mxfp8_kernel", kernel)
+    prewarm = Mock(wraps=jit_prewarm.prewarm_pp_shared_situ)
+    monkeypatch.setattr(jit_prewarm, "prewarm_pp_shared_situ", prewarm)
+
+    target = SimpleNamespace(model_config=config, model=model, spec_worker=None)
+    modeling.ModelingV2KimiK31ProNvfp4Sm103Dep.post_load_weights(target)
+
+    prewarm.assert_called_once_with(table, warm_bf16=not mapping.is_first_pp_rank())
+    assert bf16.called == (not mapping.is_first_pp_rank())
+    attn_res.assert_called_once_with(model._pp_layer_indices, 12, warm_coefficients=True)
+    post_add.assert_called_once_with(model._pp_layer_indices, 12)
+    assert retained.called == (jit_prewarm.prewarm_enabled() and kda._pp_retained_conv)
+    assert context.call_args.kwargs["pp4_prefill_max_rows"] == max_num_tokens
+
+    # Triton specializes on row alignment, the table pointer type and the compile-time flags.
+    variants = set()
+    for call in kernel.__getitem__.return_value.call_args_list:
+        args = call.kwargs
+        assert args["x_ptr"].shape == (args["rows"], 2 * 6144)
+        assert args["x_ptr"].dtype == torch.bfloat16
+        assert args["table"] is None or args["table"] is table
+        assert args["LAUNCH_WITH_PDL"] == (pdl and not args["SHARED_VERIFY"])
+        assert args["SHARED_CAPS"] == args["SHARED_VERIFY"]
+        if args["rows"] == 1:
+            continue
+        variants.add(
+            (
+                args["rows"] % 16 == 0,
+                args["table"] is not None,
+                args["BLOCK_SIZE"],
+                args["FILL_PADDING"],
+                args["FLAT_TILES"],
+            )
+        )
+    for aligned in (False, True):
+        assert (aligned, False, 1024, False, 0) in variants
+        assert (aligned, False, 2048, False, 0) in variants
+        assert (aligned, False, 2048, True, 0) in variants
+        assert ((aligned, True, 1024, False, 0) in variants) == has_table
+        assert ((aligned, True, 1024, False, 6) in variants) == (
+            has_table and max_num_tokens >= 65536
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("max_num_tokens", [8192, 10240, 32768])
+def test_pp4_large_context_prewarms_shorter_steps(
+    monkeypatch: pytest.MonkeyPatch, max_num_tokens: int
+) -> None:
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.custom_ops import cute_dsl_kimi_k3_custom_ops
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm import (
+        reset_recurrent_state_rows,
+        rms_norm_gated,
+        rubin_kda_prefill_ops,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.gemm import (
+        ctx_cublas_mxfp8,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dep_mla_ctx_q_fp8
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec import strict_accept
+
+    meta = torch.device("meta")
+    monkeypatch.setattr(torch, "device", lambda *_: meta)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    stream = Mock()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: stream)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 3))
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=152)
+    )
+    monkeypatch.setattr(
+        reset_recurrent_state_rows, "_reset_recurrent_state_rows_kernel", MagicMock()
+    )
+    monkeypatch.setattr(dep_mla_ctx_q_fp8, "dep_mla_ctx_q_fp8", Mock())
+    monkeypatch.setattr(dep_mla_ctx_q_fp8, "dep_mla_ctx_q_fp8_and_pad_pe", Mock())
+    monkeypatch.setattr(strict_accept, "strict_accept", Mock())
+    monkeypatch.setattr(cute_dsl_kimi_k3_custom_ops, "_compile_prefill", Mock())
+    monkeypatch.setattr(rubin_kda_prefill_ops, "_compile_prefill", Mock())
+    monkeypatch.setattr(jit_prewarm, "prewarm_packed_conv", Mock())
+    monkeypatch.setattr(jit_prewarm, "prewarm_mxfp8", Mock())
+    monkeypatch.setattr(jit_prewarm, "prewarm_flashinfer_ctx", Mock())
+    monkeypatch.setattr(jit_prewarm, "prewarm_gvr_prefill", Mock())
+
+    norm, bmm, project = MagicMock(), Mock(), Mock()
+    monkeypatch.setattr(rms_norm_gated, "_pdl_device_policy", lambda _: (True, 152))
+    monkeypatch.setattr(rms_norm_gated, "_rms_norm_gated_fwd_multirow_kernel", norm)
+    monkeypatch.setattr(torch, "bmm", bmm)
+    monkeypatch.setattr(ctx_cublas_mxfp8, "ctx_cublas_min_rows", lambda: 2048)
+    monkeypatch.setattr(ctx_cublas_mxfp8, "nv_mxfp8_project", project)
+    pp_runtime.prewarm_pp_context_kernels(pp4_prefill_max_rows=max_num_tokens)
+
+    stream.synchronize.assert_called_once()
+    launches = norm.__getitem__.return_value.call_args_list
+    assert {
+        (call.kwargs["LARGE_CONTEXT"], call.kwargs["LAUNCH_WITH_PDL"])
+        for call in launches
+        if call.args[2].dtype == torch.bfloat16
+    } == {(False, True), (False, False), (True, False)}
+    assert any(call.args[0].shape == (96, 5873, 512) for call in bmm.call_args_list)
+    assert {2048, 2049, 2561} <= {
+        call.args[0].shape[0]
+        for call in project.call_args_list
+        if call.args[1].shape == (49152, 7168)
+    }
+
+
+@pytest.mark.cpu_only
+def test_ep10_prefill_prewarm_uses_serving_layouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import (
+        gather_k_cache_paged,
+        indexer_topk_prefill,
+    )
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm import kda_prefill_conv
 
     conv, gather = Mock(), Mock()
     monkeypatch.setattr(kda_prefill_conv, "kda_retained_prefill_conv", conv)
     monkeypatch.setattr(gather_k_cache_paged, "k31_gather_k_cache_paged", gather)
-    jit_prewarm.prewarm_pp_ep10_prefill(torch.device("meta"))
+    jit_prewarm.prewarm_pp_retained_conv(torch.device("meta"))
 
     conv.assert_called_once()
     packed, weight, state, starts, slots, init, rows = conv.call_args.args
@@ -28,6 +220,16 @@ def test_ep10_prefill_prewarm_uses_serving_layouts(monkeypatch: pytest.MonkeyPat
     assert packed.dtype == weight.dtype == state.dtype == torch.bfloat16
     assert starts.dtype == slots.dtype == torch.int32 and init.dtype == torch.bool
     assert (starts.numel(), slots.numel(), init.numel()) == (2, 1, 1)
+
+    indexer = Mock(use_fp4=False, index_topk=2048)
+    indexer.weights_proj.weight.device = torch.device("cuda")
+    monkeypatch.setattr(indexer_topk_prefill, "indexer_topk_prefill", Mock())
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda shape, *, dtype, device: torch.empty(shape, dtype=dtype, device="meta"),
+    )
+    jit_prewarm.prewarm_pp_indexer_topk([indexer])
     gather.assert_called_once()
     page, key, scale, start, count, dim = gather.call_args.args
     assert page.shape == (1, 64, 1, 132) and page.dtype == torch.uint8

@@ -267,11 +267,10 @@ def prewarm_pp_kda_reset(
         )
 
 
-def prewarm_pp_ep10_prefill(device: torch.device) -> None:
-    """Load both retained convolution programs and the FP8 indexer page gather."""
+def prewarm_pp_retained_conv(device: torch.device) -> None:
+    """Load both retained convolution programs for wide PP4 context chunks."""
     import torch
 
-    from ....ops.attention.gather_k_cache_paged import k31_gather_k_cache_paged
     from ....ops.ssm.kda_prefill_conv import kda_retained_prefill_conv
 
     # The boundary and interior programs are selected only for full-width context chunks.
@@ -283,12 +282,6 @@ def prewarm_pp_ep10_prefill(device: torch.device) -> None:
     slots = torch.zeros(1, dtype=torch.int32, device=device)
     has_init = torch.zeros(1, dtype=torch.bool, device=device)
     kda_retained_prefill_conv(packed, weight, state, starts, slots, has_init, rows)
-
-    # Token count and layer stride are dynamic. One key in a 64-token page fixes the layout.
-    page = torch.zeros((1, 64, 1, 132), dtype=torch.uint8, device=device)
-    key = torch.zeros(1, dtype=torch.int64, device=device)
-    scale = torch.full_like(key, 64 * 128)
-    k31_gather_k_cache_paged(page, key, scale, 0, 1, 128)
 
 
 def prewarm_pp_kda_gnq(device: torch.device, packed_gnq: bool) -> None:
@@ -314,8 +307,12 @@ def prewarm_pp_kda_output_norm(device: torch.device, max_rows: int) -> None:
     from ....kernels.ssm.rms_norm_gated import rms_norm_gated_token_major
 
     heads, head_dim = 96, 128
-    # Four-row CTAs at one token fit in one wave. Sixteen-row CTAs at 32 tokens fill the GPU.
-    variants = ((1, False), (32, True)) if max_rows >= 4096 else ((1, False),)
+    # Seven tokens need 168 four-row CTAs. This grid disables PDL on 152 SMs.
+    variants = [(1, False)]
+    if max_rows >= 7:
+        variants.append((7, False))
+    if max_rows >= 4096:
+        variants.append((32, True))
     weight = torch.ones(head_dim, dtype=torch.bfloat16, device=device)
     for tokens, large_context in variants:
         core = weight.new_zeros((tokens * heads, head_dim))
@@ -474,9 +471,10 @@ def prewarm_pp_single_row_mla(attn: K31MLA) -> None:
 
 
 def prewarm_pp_indexer_topk(indexers: Iterable[DepIndexer]) -> None:
-    """Load the native prefill Top-K function used by one-key DSA windows."""
+    """Load the FP8 indexer page gather and the native Top-K function for one-key DSA windows."""
     import torch
 
+    from ....ops.attention.gather_k_cache_paged import k31_gather_k_cache_paged
     from ....ops.attention.indexer_topk_prefill import INDEX_TOPK, indexer_topk_prefill
 
     for indexer in indexers:
@@ -486,6 +484,12 @@ def prewarm_pp_indexer_topk(indexers: Iterable[DepIndexer]) -> None:
                 break
     else:
         return
+    # Token count and layer stride are dynamic. One key in a 64-token page fixes the layout.
+    page = torch.zeros((1, 64, 1, 132), dtype=torch.uint8, device=device)
+    key = torch.zeros(1, dtype=torch.int64, device=device)
+    scale = torch.full_like(key, 64 * 128)
+    k31_gather_k_cache_paged(page, key, scale, 0, 1, 128)
+
     logits = torch.zeros((1, 512), dtype=torch.float32, device=device)[:, :1]
     starts = torch.zeros(1, dtype=torch.int32, device=device)
     ends = torch.ones_like(starts)
@@ -509,24 +513,38 @@ def prewarm_pp_mla_query() -> None:
         write_prefill_mla_query(nope, weight, pe, query[:rows], positions[:rows, :, 512:])
 
 
-def prewarm_pp_shared_situ(table: torch.Tensor, *, warm_bf16: bool) -> None:
-    """Load the shared experts' context SiTU kernels on their finalized table's device."""
+def prewarm_pp_shared_situ(table: torch.Tensor | None, *, warm_bf16: bool) -> None:
+    """Load the shared experts' SiTU kernels, including direct evaluation without cuBLASLt."""
     import torch
 
     from ....kernels.activation.situ_and_mul import situ_and_mul
     from ....kernels.activation.situ_and_mul_mxfp8 import situ_and_mul_mxfp8
 
-    # Triton specializes on rows equal to one, alignment and the optional lookup table.
-    gate_up = table.new_zeros((144, 2 * 6144), dtype=torch.bfloat16)
-    for rows in (1, 16, 17):
+    device = table.device if table is not None else torch.device("cuda")
+    gate_up = torch.zeros((144, 2 * 6144), dtype=torch.bfloat16, device=device)
+    # Triton specializes on one row, 16-row alignment and the optional lookup table.
+    situ_and_mul_mxfp8(gate_up[:1], 4.0, 25.0)
+    if table is not None:
+        for rows in (16, 17):
+            situ_and_mul_mxfp8(gate_up[:rows], 4.0, 25.0, table=table)
+    # Only the 120–192 row kernel specializes on scale padding. It always disables PDL.
+    for rows in (64, 65, 128, 129):
+        situ_and_mul_mxfp8(gate_up[:rows], 4.0, 25.0, zero_padding=False)
+    for rows in (129, 144):
         situ_and_mul_mxfp8(gate_up[:rows], 4.0, 25.0)
-        situ_and_mul_mxfp8(gate_up[:rows], 4.0, 25.0, table=table)
-    # Shared verification uses a separate block size. Its scale-padding flag
-    # depends on the final 128-row tile as well as the requested store mode.
-    for rows, pad in ((128, False), (129, False), (129, True), (144, True)):
-        situ_and_mul_mxfp8(gate_up[:rows], 4.0, 25.0, zero_padding=pad)
     if warm_bf16:
         situ_and_mul(gate_up[:1], 4.0, 25.0)
+
+
+def prewarm_pp_flat_situ(table: torch.Tensor) -> None:
+    """Load both row alignments of the flat lookup grid with a small input."""
+    import torch
+
+    from ....kernels.activation.situ_and_mul_mxfp8 import situ_and_mul_mxfp8
+
+    gate_up = table.new_zeros((17, 2 * 6144), dtype=torch.bfloat16)
+    for rows in (16, 17):
+        situ_and_mul_mxfp8(gate_up[:rows], 4.0, 25.0, table=table, flat_grid=True)
 
 
 def prewarm_dep_markov(max_batch_size: Optional[int]) -> None:

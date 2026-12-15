@@ -4211,7 +4211,7 @@ def prewarm_pp_context_kernels(
             torch.bmm(_o1, _bmm_w2, out=_o2)
             del _a1, _o1, _o2
         warm_pp4_rows = (
-            0 < pp4_prefill_max_rows <= 10240
+            pp4_prefill_max_rows > 0
             and torch.cuda.get_device_capability(device) == (10, 3)
             and torch.cuda.get_device_properties(device).multi_processor_count == 152
         )

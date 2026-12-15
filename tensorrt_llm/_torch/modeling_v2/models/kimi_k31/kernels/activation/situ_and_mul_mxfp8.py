@@ -26,6 +26,9 @@ from tensorrt_llm._utils import get_sm_version
 #: Values per UE8M0 scale group.
 SF_VEC = 32
 
+#: A lookup grid with more than 65535 rows exceeds the CUDA grid.y limit.
+SITU_FLAT_GRID_MIN_ROWS = 65536
+
 
 @triton.jit
 def _mx_magnitude(yb):
@@ -265,6 +268,7 @@ def situ_and_mul_mxfp8(
     use_pdl: Optional[bool] = None,
     d_pad: Optional[int] = None,
     table: Optional[torch.Tensor] = None,
+    flat_grid: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused ``mxfp8_quantize(situ_and_mul(x, beta, linear_beta), True, 32)`` in one kernel.
 
@@ -278,6 +282,7 @@ def situ_and_mul_mxfp8(
         d_pad: Optional padded output column count (multiple of 128, ``>= d_real``). Columns
             ``[d_real, d_pad)`` are zero-filled in registers without an extra copy.
         table: FP32 factors from ``prepare_bf16_situ_table`` for this device and both caps.
+        flat_grid: Use the flat lookup-table grid even for short inputs.
 
     Returns:
         ``(codes [rows, d_out] E4M3, scales [pad128(rows) * (d_out / 32)] R128c4 uint8)``.
@@ -316,7 +321,9 @@ def situ_and_mul_mxfp8(
     pdl = get_env_enable_pdl() if use_pdl is None else use_pdl
     launch_with_pdl = not shared_verify and pdl and get_sm_version() >= 90
     tiles = triton.cdiv(d_out, block)
-    flat_tiles = tiles if (table is not None and rows >= 65536) else 0
+    flat_tiles = (
+        tiles if table is not None and (rows >= SITU_FLAT_GRID_MIN_ROWS or flat_grid) else 0
+    )
     if flat_tiles:
         grid = (tiles * rows,)
     else:
@@ -345,4 +352,4 @@ def situ_and_mul_mxfp8(
     return codes, scales
 
 
-__all__ = ["SF_VEC", "prepare_bf16_situ_table", "situ_and_mul_mxfp8"]
+__all__ = ["SF_VEC", "SITU_FLAT_GRID_MIN_ROWS", "prepare_bf16_situ_table", "situ_and_mul_mxfp8"]

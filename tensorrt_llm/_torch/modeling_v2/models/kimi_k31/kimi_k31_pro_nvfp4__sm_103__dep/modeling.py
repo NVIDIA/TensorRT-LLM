@@ -317,6 +317,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
+from ..kernels.activation.situ_and_mul_mxfp8 import SITU_FLAT_GRID_MIN_ROWS
 from ..kernels.host_embedding import HostEmbedding
 from ..ops.attention.dep_mla_ctx_q_fp8 import dep_mla_ctx_q_fp8, dep_mla_ctx_q_fp8_and_pad_pe
 from ..ops.attention.dep_paged_topk import DepGenerationTopK, dep_paged_topk, fused_remap_enabled
@@ -9730,20 +9731,21 @@ class ModelingV2KimiK31ProNvfp4Sm103Dep(PreTrainedModel):
                         self.spec_worker.spec_config.max_draft_len,
                         getattr(self.spec_worker, "force_num_accepted_tokens", None),
                     )
-                warm_upper_rows = (
-                    self.model_config.max_num_tokens == 8192
-                    and pp_prefill.resolved_moe_ep_size(mapping) in FROZEN_PP4_MOE_EP_SIZES
-                )
+                # Short context steps can select the verify kernels at any larger token limit.
+                max_rows = self.model_config.max_num_tokens
                 jit_prewarm.prewarm_pp_attn_res(
                     self.model._pp_layer_indices,
                     self.model._attn_res_block_size,
-                    warm_coefficients=warm_upper_rows,
+                    warm_coefficients=max_rows is None or max_rows >= 120,
                 )
-                if warm_upper_rows and mapping.tp_size == 10 and jit_prewarm.prewarm_enabled():
-                    jit_prewarm.prewarm_pp_ep10_prefill(
+                if jit_prewarm.prewarm_enabled() and any(
+                    isinstance(module, K31Nvfp4DepKDALinearAttention) and module._pp_retained_conv
+                    for module in self.model.modules()
+                ):
+                    jit_prewarm.prewarm_pp_retained_conv(
                         torch.device("cuda", torch.cuda.current_device())
                     )
-                if warm_upper_rows:
+                if max_rows is None or max_rows >= 198:
                     jit_prewarm.prewarm_pp_persistent_post_add(
                         self.model._pp_layer_indices, self.model._attn_res_block_size
                     )
@@ -9755,16 +9757,17 @@ class ModelingV2KimiK31ProNvfp4Sm103Dep(PreTrainedModel):
                 jit_prewarm.prewarm_pp_indexer_topk(
                     module for module in self.model.modules() if isinstance(module, DepIndexer)
                 )
-                if self.model_config.max_num_tokens in (8192, 10240):
-                    for module in self.model.modules():
-                        if (
-                            isinstance(module, K31Nvfp4Mxfp8SituMLP)
-                            and module._situ_table is not None
+                for module in self.model.modules():
+                    if isinstance(module, K31Nvfp4Mxfp8SituMLP) and module._mxfp8_lowm:
+                        table = module._situ_table
+                        jit_prewarm.prewarm_pp_shared_situ(
+                            table, warm_bf16=not mapping.is_first_pp_rank()
+                        )
+                        if table is not None and (
+                            max_rows is None or max_rows >= SITU_FLAT_GRID_MIN_ROWS
                         ):
-                            jit_prewarm.prewarm_pp_shared_situ(
-                                module._situ_table, warm_bf16=not mapping.is_first_pp_rank()
-                            )
-                            break
+                            jit_prewarm.prewarm_pp_flat_situ(table)
+                        break
             if any(
                 isinstance(module, K31MLA)
                 and module._fuse_pp4_prefill_query
