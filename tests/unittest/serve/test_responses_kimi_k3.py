@@ -870,6 +870,52 @@ class TestExtensionHooksDirectly:
 
         assert prepared == [*messages[:3], _tool("b", ""), _tool("c", "C")]
 
+    def test_delayed_earlier_result_in_same_turn_does_not_insert_empty_placeholder(self) -> None:
+        messages = [
+            _assistant_calls("a", "b", "c"),
+            _tool("b", "B"),
+            USER,
+            _tool("a", "A"),
+            _tool("c", "C"),
+        ]
+
+        prepared = self.extension.prepare_responses_history(messages)
+
+        assert prepared == messages
+
+    def test_delayed_earlier_result_still_fills_genuinely_missing_call(self) -> None:
+        messages = [
+            _assistant_calls("a", "b", "c", "d"),
+            _tool("c", "C"),
+            USER,
+            _tool("a", "A"),
+            _tool("d", "D"),
+        ]
+
+        prepared = self.extension.prepare_responses_history(messages)
+
+        assert prepared == [
+            messages[0],
+            _tool("b", ""),
+            _tool("c", "C"),
+            USER,
+            _tool("a", "A"),
+            _tool("d", "D"),
+        ]
+
+    def test_cross_run_duplicate_result_does_not_overflow_call_indices(self) -> None:
+        messages = [
+            _assistant_calls("a", "b", "c"),
+            _tool("a", "A1"),
+            USER,
+            _tool("a", "A2"),
+            _tool("c", "C"),
+        ]
+
+        prepared = self.extension.prepare_responses_history(messages)
+
+        assert prepared == messages
+
     def test_the_note_follows_its_run_so_the_run_still_binds_by_id(self) -> None:
         messages = [
             USER,

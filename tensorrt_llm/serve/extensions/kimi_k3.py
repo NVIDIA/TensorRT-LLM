@@ -25,6 +25,7 @@ binds tool results to their calls.
 
 import os
 import re
+from collections import Counter
 from itertools import groupby
 from typing import Any, Dict, List, Optional, Union
 
@@ -179,27 +180,51 @@ def _settle_orphan_tool_results(
 
     K3 sorts each run by the position of the call matched by ID, but numbers
     results by counting tool messages since the last assistant turn. Fill gaps
-    before a matched result with empty results for the missing calls. Leave
-    trailing calls open and keep unmatched outputs as user notes after their
-    run, where they cannot trigger the renderer's positional fallback.
+    before a matched result with empty results for calls absent from the whole
+    assistant turn. Leave trailing calls open and keep unmatched outputs as
+    user notes after their run, where they cannot trigger the renderer's
+    positional fallback.
     """
+    runs = [
+        (role, list(run))
+        for role, run in groupby(messages, key=lambda message: message.get("role"))
+    ]
     settled: list[ChatCompletionMessageParam] = []
     call_ids: list[str] = []
     positions: dict[str, int] = {}
+    turn_positions: set[int] = set()
+    remaining_counts: Counter[int] = Counter()
+    emitted_positions: set[int] = set()
     result_count = 0
     orphans = 0
-    for role, run in groupby(messages, key=lambda message: message.get("role")):
+    for run_idx, (role, run) in enumerate(runs):
         if role != "tool":
             settled.extend(run)
             if role == "assistant":
                 result_count = 0
                 positions = {}
                 call_ids = []
+                emitted_positions = set()
                 for call in settled[-1].get("tool_calls") or []:
                     call_id = call.get("id") if isinstance(call, dict) else None
                     if call_id is not None:
                         positions.setdefault(str(call_id), len(call_ids))
                     call_ids.append(str(call_id) if call_id is not None else "")
+                remaining_counts = Counter()
+                for next_role, next_run in runs[run_idx + 1 :]:
+                    if next_role == "assistant":
+                        break
+                    if next_role != "tool":
+                        continue
+                    seen_in_run: set[int] = set()
+                    for message in next_run:
+                        call_id = message.get("tool_call_id")
+                        position = positions.get(str(call_id)) if call_id is not None else None
+                        if position is not None:
+                            seen_in_run.add(position)
+                    for position in seen_in_run:
+                        remaining_counts[position] += 1
+                turn_positions = set(remaining_counts)
             continue
 
         matched: dict[int, ChatCompletionMessageParam] = {}
@@ -212,9 +237,28 @@ def _settle_orphan_tool_results(
             else:
                 matched[position] = message
 
-        # Inspect the whole run before filling gaps. An earlier call's result
-        # may already be present later in the run.
-        missing = set(range(result_count, max(matched, default=-1))) - matched.keys()
+        for position in matched:
+            remaining_counts[position] -= 1
+            if remaining_counts[position] <= 0:
+                del remaining_counts[position]
+
+        # Inspect the whole assistant turn before filling gaps: an earlier call's
+        # result may already have been emitted or arrive in a later run.
+        max_pos = max(matched, default=-1)
+        unseen_before = [
+            position
+            for position in range(max_pos)
+            if position not in emitted_positions and position not in turn_positions
+        ]
+        later_before = sum(
+            count for position, count in remaining_counts.items() if position < max_pos
+        )
+        pos_budget = max_pos - (result_count + len(matched) - 1 + later_before)
+        total_budget = len(call_ids) - (
+            result_count + len(matched) + sum(remaining_counts.values())
+        )
+        fill_count = max(0, min(len(unseen_before), pos_budget, total_budget))
+        missing = unseen_before[:fill_count]
         if missing:
             for position in missing:
                 matched[position] = {
@@ -225,6 +269,7 @@ def _settle_orphan_tool_results(
             settled.extend(matched[position] for position in sorted(matched))
         else:
             settled.extend(matched.values())
+        emitted_positions.update(matched)
         result_count += len(matched)
         settled.extend(notes)
         orphans += len(notes)
