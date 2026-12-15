@@ -203,8 +203,10 @@ def prepare_dummy_topk_and_hook(
         base_tuning_config: Base tuning config to add hook to
         top_k: Number of top experts to select
         num_experts: Total number of experts
-        local_num_experts: Number of experts owned by this rank (for the
-            balanced dummy-topk stride; ignored by the random distribution)
+        local_num_experts: Number of experts owned by this rank; defines the
+            local-shard expert count and `auto`-mode load threshold when
+            `use_dp=True` (unused for pure-EP `use_dp=False` dummy routing,
+            which spans all `num_experts`).
         hidden_states_index: Index of hidden_states in input_tensors list (default: 2)
         local_expert_offset: First global expert id owned by this rank;
             used to translate local-shard indices back to global ids
@@ -476,8 +478,7 @@ def prepare_dummy_topk_and_hook(
         # Recreate routing logits for every profiled bucket (ConstraintSpec
         # already resized inputs[0] to current_num_tokens with unseeded values).
         else:
-            if (current_num_tokens == hidden_states.shape[0]
-                    and routing_logits_for_tuner is not None):
+            if current_num_tokens == hidden_states.shape[0]:
                 inputs[0] = routing_logits_for_tuner
             else:
                 inputs[0] = make_dummy_routing_logits(

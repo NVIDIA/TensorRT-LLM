@@ -1,0 +1,89 @@
+model: MiniMax-M3-NVFP4
+hostname: localhost
+backend: pytorch
+context_servers:
+  num_instances: 1
+  tensor_parallel_size: 2
+  pipeline_parallel_size: 1
+  moe_expert_parallel_size: 2
+  enable_attention_dp: false
+  max_num_tokens: 32768
+  max_seq_len: 8232
+  max_batch_size: 32
+  enable_chunked_prefill: true
+  cuda_graph_config: null
+  torch_compile_config: null
+  trust_remote_code: true
+  speculative_config:
+    decoding_type: Eagle3
+    max_draft_len: 3
+    speculative_model: MiniMax-M3-EAGLE3-GQA
+  sparse_attention_config:
+    algorithm: minimax_m3
+    implementation: msa
+    indexer_kv_dtype: fp8
+  # A backend, not a tactic: the built-in MiniMax-M3 model serves this
+  # deployment on the SM100 family and the tactic names do not select it.
+  moe_config:
+    backend: CUTLASS
+  scheduler_config:
+    capacity_scheduler_policy: MAX_UTILIZATION
+  kv_cache_config:
+    dtype: fp8
+    tokens_per_block: 128
+    use_kv_cache_manager_v2: true
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.7
+  print_iter_log: true
+  cache_transceiver_config:
+    backend: NIXL
+    transceiver_runtime: PYTHON
+    kv_transfer_timeout_ms: 600000
+generation_servers:
+  num_instances: 1
+  tensor_parallel_size: 4
+  pipeline_parallel_size: 1
+  moe_expert_parallel_size: 1
+  enable_attention_dp: false
+  enable_lm_head_tp_in_adp: false
+  # Decode only: (1 + max_draft_len) verify tokens per request.
+  max_num_tokens: 512
+  max_seq_len: 10240
+  max_batch_size: 128
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes:
+    - 1
+    - 2
+    - 4
+    - 8
+    - 16
+    - 32
+    - 64
+    - 128
+  trust_remote_code: true
+  speculative_config:
+    decoding_type: Eagle3
+    max_draft_len: 3
+    speculative_model: MiniMax-M3-EAGLE3-GQA
+  sparse_attention_config:
+    algorithm: minimax_m3
+    implementation: msa
+    indexer_kv_dtype: fp8
+  # A backend, not a tactic: the built-in MiniMax-M3 model serves this
+  # deployment on the SM100 family and the tactic names do not select it.
+  moe_config:
+    backend: CUTLASS
+  scheduler_config:
+    capacity_scheduler_policy: MAX_UTILIZATION
+  kv_cache_config:
+    dtype: fp8
+    tokens_per_block: 128
+    use_kv_cache_manager_v2: true
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.7
+  print_iter_log: true
+  cache_transceiver_config:
+    backend: NIXL
+    transceiver_runtime: PYTHON
+    kv_transfer_timeout_ms: 600000
