@@ -412,9 +412,10 @@ class PreprocessedInputs:
     once, directly or after serialization and restoration while the producing
     process is alive. You can build token-only inputs by hand.
 
-    ``prompt_embeds`` holds the snapshot of a request's ``prompt_embeds`` rows,
-    placed on ``prompt_token_ids`` by ``LLM.preprocess()``; ``generate_async``
-    snapshots its rows again at submission.
+    ``prompt_embeds`` (prototype) holds the snapshot of a request's
+    ``prompt_embeds`` rows, placed on ``prompt_token_ids`` by
+    ``LLM.preprocess()``; set it only from there and treat it as opaque.
+    ``generate_async`` snapshots its rows again at submission.
     """
 
     prompt_token_ids: List[int]
@@ -476,21 +477,25 @@ def _read_config_eos_token_id(
 
 
 def _place_prompt_embeds(
-        prompt_embeds: PromptEmbeds, inputs: TokensPrompt,
-        prompt_token_ids: List[int],
+        prompt_embeds: PromptEmbeds, original_ids: List[int],
+        expanded_ids: List[int],
         multimodal_params: Optional[MultimodalParams]) -> PromptEmbeds:
-    """Move the rows onto ``prompt_token_ids`` after multimodal placeholder expansion."""
+    """Move the positions from ``original_ids`` onto ``expanded_ids``.
+
+    ``expanded_ids`` follow multimodal placeholder expansion; positions on
+    multimodal rows are refused.
+    """
     if multimodal_params is None:
         return prompt_embeds
     multimodal_input = multimodal_params.multimodal_input
     spans = ((multimodal_item_spans(multimodal_input),
               multimodal_run_spans(multimodal_input))
              if multimodal_input is not None else ([], []))
-    return remap_prompt_embeds(prompt_embeds, inputs["prompt_token_ids"],
-                               prompt_token_ids, *spans)
+    return remap_prompt_embeds(prompt_embeds, original_ids, expanded_ids,
+                               *spans)
 
 
-def _resnapshot_prompt_embeds(snapshot: Any,
+def _resnapshot_prompt_embeds(snapshot: object,
                               prompt_token_ids: List[int]) -> PromptEmbeds:
     """Snapshot again the rows a ``PreprocessedInputs`` carries, at its positions.
 
@@ -498,9 +503,11 @@ def _resnapshot_prompt_embeds(snapshot: Any,
     cache reuse, so the rows are copied and hashed again here.
     """
     if not isinstance(snapshot, PromptEmbeds) or snapshot.embeds is None:
+        got = ("a PromptEmbeds without rows (an identity-only copy)" if
+               isinstance(snapshot, PromptEmbeds) else type(snapshot).__name__)
         raise TypeError(
             "PreprocessedInputs.prompt_embeds must be the PromptEmbeds "
-            f"LLM.preprocess() returned, got {type(snapshot).__name__}.")
+            f"LLM.preprocess() returned, got {got}.")
     positions = snapshot.positions
     if (positions.dtype != torch.int64 or positions.dim() != 1
             or positions.numel() == 0 or int(positions[0]) < 0
@@ -508,10 +515,22 @@ def _resnapshot_prompt_embeds(snapshot: Any,
                 (positions[1:] <= positions[:-1]).any())):
         raise ValueError("PreprocessedInputs.prompt_embeds positions do not "
                          "fit its prompt_token_ids.")
-    mask = torch.zeros(len(prompt_token_ids), dtype=torch.bool)
+    mask = torch.zeros(len(prompt_token_ids), dtype=torch.bool, device="cpu")
     mask[positions] = True
     _, rebuilt = build_prompt_embeds(prompt_token_ids, snapshot.embeds, mask)
     return rebuilt
+
+
+def _check_prompt_embeds_execution_mode(llm: "BaseLLM") -> None:
+    """Refuse prompt_embeds on an LLM that does not generate from a decoder-only model."""
+    if llm.args.backend != "pytorch":
+        raise ValueError(
+            f"prompt_embeds is not supported with the {llm.args.backend} "
+            "backend.")
+    if (llm._is_encoder_decoder_model() or llm.args.mm_encoder_only
+            or llm._encode_only):
+        raise ValueError(
+            "prompt_embeds requires a decoder-only generation model.")
 
 
 class BaseLLM:
@@ -1187,7 +1206,7 @@ class BaseLLM:
         Asynchronous generation accepts single prompt only.
 
         Args:
-            inputs (Union[tensorrt_llm.inputs.data.GenerationInputs, tensorrt_llm.llmapi.llm.PreprocessedInputs]): The prompt text, token ids or prompt embeddings, or a `PreprocessedInputs` returned by `preprocess`. If the latter, preprocessing will be skipped by this method.
+            inputs (Union[tensorrt_llm.inputs.data.GenerationInputs, tensorrt_llm.llmapi.llm.PreprocessedInputs]): The prompt text, token ids or prompt embeddings, or a `PreprocessedInputs` returned by `preprocess`. If the latter, tokenization and multimodal processing are skipped; prompt_embeds rows it carries are copied and hashed again.
             sampling_params (tensorrt_llm.sampling_params.SamplingParams, optional): The sampling params for the generation. Defaults to None.
                 A default one will be used if not provided.
             lora_request (tensorrt_llm.executor.request.LoRARequest, optional): LoRA request to use for generation, if any. Defaults to None.
@@ -1244,13 +1263,12 @@ class BaseLLM:
                 prompt_token_ids = inputs.prompt_token_ids
                 prompt = None
                 if inputs.prompt_embeds is not None:
+                    _check_prompt_embeds_execution_mode(self)
                     prompt_embeds = _resnapshot_prompt_embeds(
                         inputs.prompt_embeds, prompt_token_ids)
-                    # The ids are already expanded: this only refuses
-                    # positions on multimodal rows.
                     prompt_embeds = _place_prompt_embeds(
-                        prompt_embeds, {"prompt_token_ids": prompt_token_ids},
-                        prompt_token_ids, multimodal_params)
+                        prompt_embeds, prompt_token_ids, prompt_token_ids,
+                        multimodal_params)
                 if multimodal_params is not None:
                     self._validate_prepared_media(multimodal_params)
                 preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids
@@ -1272,8 +1290,8 @@ class BaseLLM:
                  )
                 if prompt_embeds is not None:
                     prompt_embeds = _place_prompt_embeds(
-                        prompt_embeds, inputs, prompt_token_ids,
-                        multimodal_params)
+                        prompt_embeds, inputs["prompt_token_ids"],
+                        prompt_token_ids, multimodal_params)
             if is_gen_only and disaggregated_params.prompt_embeds is not None:
                 # The context result carries the identity; resent rows must match
                 # it, and the worker gets only the identity.
@@ -1408,14 +1426,7 @@ class BaseLLM:
             raise ValueError(
                 f"prompt_embeds cannot be combined with {extra_keys}; pass "
                 "finalized prompt_token_ids (with prompt_embeds_mask) instead.")
-        if self.args.backend != "pytorch":
-            raise ValueError(
-                f"prompt_embeds is not supported with the {self.args.backend} "
-                "backend.")
-        if (self._is_encoder_decoder_model() or self.args.mm_encoder_only
-                or self._encode_only):
-            raise ValueError(
-                "prompt_embeds requires a decoder-only generation model.")
+        _check_prompt_embeds_execution_mode(self)
         prompt_token_ids = inputs.get("prompt_token_ids")
         if prompt_token_ids is not None:
             prompt_token_ids = self._normalize_token_ids(
@@ -1686,7 +1697,7 @@ class BaseLLM:
         sampling_params: Optional[SamplingParams] = None,
         disaggregated_params: Optional[DisaggregatedParams] = None,
     ) -> PreprocessedInputs:
-        """Preprocess raw prompts into token IDs and multimodal params.
+        """Preprocess raw prompts into token IDs, multimodal params and placed prompt_embeds rows.
 
         Args:
             inputs (tensorrt_llm.inputs.data.GenerationInputs): The prompt text, token ids or prompt embeddings; it must be single prompt.
@@ -1718,7 +1729,8 @@ class BaseLLM:
                  disaggregated_params,
              )
             if prompt_embeds is not None:
-                prompt_embeds = _place_prompt_embeds(prompt_embeds, inputs,
+                prompt_embeds = _place_prompt_embeds(prompt_embeds,
+                                                     inputs["prompt_token_ids"],
                                                      prompt_token_ids,
                                                      multimodal_params)
         except BaseException:

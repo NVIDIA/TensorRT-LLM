@@ -225,12 +225,19 @@ def test_remap_through_placeholder_expansion() -> None:
 
 
 def test_positions_stay_on_cpu_under_default_device() -> None:
+    from tensorrt_llm.llmapi.llm import PreprocessedInputs
+
     original, expanded = [1, 50, 51, 52, 2, 3], [1, 50, 51, 51, 51, 52, 2, 3]
     rows = _rows(2)
     with torch.device("meta"):
         _, pe = build_prompt_embeds(original, rows, [True, False, False, False, False, True])
         moved = remap_prompt_embeds(pe, original, expanded, [(2, 5)])
+        # generate_async snapshots a prepared request's rows again.
+        submitted = _submitted_prompt_embeds(
+            _preprocessing_llm(original), PreprocessedInputs(original, prompt_embeds=pe)
+        )
     assert pe.positions.device.type == moved.positions.device.type == "cpu"
+    assert submitted.positions.device.type == "cpu"
 
 
 # Video notation: 50/52 = vision start/end, 53 = video placeholder rows,
@@ -429,6 +436,8 @@ def _preprocessing_llm(ids: list, multimodal_params: Any = None) -> Any:
     from tensorrt_llm.sampling_params import SamplingParams
 
     llm = MagicMock(_encode_only=False)
+    llm.args.backend, llm.args.mm_encoder_only = "pytorch", False
+    llm._is_encoder_decoder_model.return_value = False
     llm._executor.is_shutdown.return_value = False
     llm._prepare_sampling_params.return_value = SamplingParams(max_tokens=4)
     llm._split_prompt_embeds.side_effect = _split_prompt_embeds
@@ -520,6 +529,7 @@ def test_generate_async_takes_the_identity_from_the_rows(change: str) -> None:
         "negative",
         "unordered",
         "int32",
+        "mm_encoder_only",
     ],
 )
 def test_generate_async_refuses_a_prompt_embeds_that_does_not_fit(defect: str) -> None:
@@ -546,6 +556,9 @@ def test_generate_async_refuses_a_prompt_embeds_that_does_not_fit(defect: str) -
         match = "non-finite"
     elif defect == "past_the_prompt":
         ids = IDS[:2]
+    elif defect == "mm_encoder_only":
+        llm.args.mm_encoder_only = True
+        match = "decoder-only generation model"
     elif defect == "empty":
         snapshot = dataclasses.replace(snapshot, positions=snapshot.positions[:0])
     else:

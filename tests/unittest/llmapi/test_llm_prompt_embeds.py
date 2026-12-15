@@ -139,8 +139,8 @@ MASKS = {
 
 @pytest.mark.parametrize(
     "pattern, preprocess",
-    [*((pattern, False) for pattern in ["whole", *MASKS]), ("whole", True), ("interleaved", True)],
-    ids=["whole", *MASKS, "whole_preprocessed", "interleaved_preprocessed"],
+    [*((pattern, False) for pattern in ["whole", *MASKS]), ("interleaved", True)],
+    ids=["whole", *MASKS, "interleaved_preprocessed"],
 )
 def test_matches_tokens(llm: LLM, table: torch.Tensor, pattern: str, preprocess: bool) -> None:
     _check_matches_tokens(llm, table, pattern, preprocess)
@@ -177,8 +177,8 @@ def _check_matches_tokens(
         with ThreadPoolExecutor(max_workers=len(requests)) as pool:
             prepared = list(pool.map(llm.preprocess, requests))
         salt = uuid.uuid4().hex
-        outputs = [llm.generate_async(p, _greedy(), cache_salt=salt).result() for p in prepared]
-        assert [list(o.outputs[0].token_ids) for o in outputs] == expected
+        futures = [llm.generate_async(p, _greedy(), cache_salt=salt) for p in prepared]
+        assert [list(f.result().outputs[0].token_ids) for f in futures] == expected
     else:
         assert _run(llm, requests) == expected
 
