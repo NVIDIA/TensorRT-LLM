@@ -944,12 +944,18 @@ class BaseWorker(GenerationExecutor):
             external_tensor_clients.add(client_id)
 
         mm_handle_ids: set[int] = set()
+        use_verified_handles = (request.multimodal_params is not None
+                                and getattr(request.multimodal_params,
+                                            "_require_verified_handles", False))
         if (request.multimodal_params is not None
                 and request.disaggregated_params is not None):
-            from .zmq_wire.tensor_handles import \
-                _collect_external_tensor_handles
+            from .zmq_wire.tensor_handles import (
+                _collect_external_tensor_handles, iter_verified_tensor_handles)
+            collect_handles = (iter_verified_tensor_handles
+                               if use_verified_handles else
+                               _collect_external_tensor_handles)
             mm_handle_ids.update(
-                id(h) for h in _collect_external_tensor_handles(
+                id(h) for h in collect_handles(
                     request.multimodal_params.multimodal_data))
 
         enqueued = False
@@ -963,10 +969,14 @@ class BaseWorker(GenerationExecutor):
                 if request.disaggregated_params is not None:
                     from .zmq_wire.tensor_handles import (
                         _collect_external_tensor_handles,
+                        iter_verified_tensor_handles,
                         release_external_tensor_handle)
+                    collect_handles = (iter_verified_tensor_handles
+                                       if use_verified_handles else
+                                       _collect_external_tensor_handles)
 
                     dp = request.disaggregated_params
-                    for h in _collect_external_tensor_handles(
+                    for h in collect_handles(
                             getattr(dp, "multimodal_embedding_handles", None),
                             getattr(dp, "mrope_position_ids_handle", None),
                             getattr(dp, "mrope_position_deltas_handle", None),

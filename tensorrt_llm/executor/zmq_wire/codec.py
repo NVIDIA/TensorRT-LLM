@@ -1486,6 +1486,7 @@ def _decode_model_input(
     tensor_ref: Callable[[ProtoMessage], object],
     decode_handle: Callable[[pb.common_pb2.ExternalTensorHandle], object],
     embeddings: Sequence[object] = (),
+    referenced_embeddings: Optional[set[int]] = None,
 ) -> object:
     kind = msg.WhichOneof("value")
     if kind == "tensor":
@@ -1495,16 +1496,18 @@ def _decode_model_input(
     if kind == "embedding_index":
         if msg.embedding_index >= len(embeddings):
             raise ValueError("Multimodal embedding index is out of range")
+        if referenced_embeddings is not None:
+            referenced_embeddings.add(msg.embedding_index)
         return embeddings[msg.embedding_index]
     if kind == "sequence":
         values = [
-            _decode_model_input(v, tensor_ref, decode_handle, embeddings)
+            _decode_model_input(v, tensor_ref, decode_handle, embeddings, referenced_embeddings)
             for v in msg.sequence.values
         ]
         return tuple(values) if msg.sequence.is_tuple else values
     if kind == "mapping":
         return _decode_model_input_mapping(
-            msg.mapping.entries, tensor_ref, decode_handle, embeddings
+            msg.mapping.entries, tensor_ref, decode_handle, embeddings, referenced_embeddings
         )
     if kind in ("i64_list", "f64_list"):
         return list(getattr(msg, kind).values)
@@ -1520,12 +1523,15 @@ def _decode_model_input_mapping(
     tensor_ref: Callable[[ProtoMessage], object],
     decode_handle: Callable[[pb.common_pb2.ExternalTensorHandle], object],
     embeddings: Sequence[object] = (),
+    referenced_embeddings: Optional[set[int]] = None,
 ) -> dict[str, object]:
     out = {}
     for entry in entries:
         if entry.path in out:
             raise ValueError(f"Duplicate multimodal model_input path {entry.path!r}")
-        out[entry.path] = _decode_model_input(entry, tensor_ref, decode_handle, embeddings)
+        out[entry.path] = _decode_model_input(
+            entry, tensor_ref, decode_handle, embeddings, referenced_embeddings
+        )
     return out
 
 
@@ -1939,7 +1945,8 @@ def _encode_multimodal(
         positions = getattr(mm_input, "multimodal_positions", ()) or ()
         lengths = getattr(mm_input, "multimodal_lengths", ()) or ()
         uuids = getattr(mm_input, "multimodal_uuids", None)
-        msg.has_null_uuids = uuids is not None and all(uuid is None for uuid in uuids)
+        if not legacy_multimodal:
+            msg.has_null_uuids = uuids is not None and all(uuid is None for uuid in uuids)
         offsets = getattr(mm_input, "multimodal_item_run_cu_offsets", None)
         run_pos = getattr(mm_input, "multimodal_run_positions", None) or ()
         run_len = getattr(mm_input, "multimodal_run_lengths", None) or ()
@@ -2484,6 +2491,21 @@ def _decode_multimodal(
     decode_handle: Callable[[pb.common_pb2.ExternalTensorHandle], object],
 ) -> Optional[dict[str, object]]:
     if msg.mode == pb.request_pb2.MULTIMODAL_MODE_NONE:
+        if (
+            msg.media
+            or msg.HasField("io_options")
+            or msg.HasField("processor_options")
+            or msg.items
+            or msg.model_inputs
+            or msg.embeddings
+            or msg.HasField("item_metadata")
+            or msg.has_null_uuids
+            or msg.embedding_items
+            or msg.HasField("embedding_structure")
+            or msg.HasField("runtime")
+            or msg.HasField("input_ids_start_offset")
+        ):
+            raise ValueError("MULTIMODAL_MODE_NONE cannot carry multimodal payload fields")
         return None
     mode_name = {
         pb.request_pb2.MULTIMODAL_MODE_MEDIA: "media",
@@ -2574,11 +2596,19 @@ def _decode_multimodal(
                 embeddings.append(decode_handle(emb.handle))
             else:
                 raise ValueError("Multimodal embedding item has no tensor or handle")
-        res["embeddings"] = (
-            _decode_model_input(msg.embedding_structure, tensor_ref, decode_handle, embeddings)
-            if msg.HasField("embedding_structure")
-            else embeddings
-        )
+        if msg.HasField("embedding_structure"):
+            referenced_embeddings: set[int] = set()
+            res["embeddings"] = _decode_model_input(
+                msg.embedding_structure,
+                tensor_ref,
+                decode_handle,
+                embeddings,
+                referenced_embeddings,
+            )
+            if len(referenced_embeddings) != len(embeddings):
+                raise ValueError("Unreferenced multimodal embedding_items in embedding_structure")
+        else:
+            res["embeddings"] = embeddings
         if (
             not msg.items
             and msg.embedding_items

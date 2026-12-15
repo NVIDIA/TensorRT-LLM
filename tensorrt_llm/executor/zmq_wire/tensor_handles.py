@@ -483,6 +483,26 @@ def _collect_external_tensor_handles(*roots: object) -> Iterator[object]:
             stack.extend(value)
 
 
+def iter_verified_tensor_handles(*roots: object) -> Iterator[VerifiedTensorHandle]:
+    """Yield every VerifiedTensorHandle without short-circuiting on handle-shaped POD dicts."""
+    stack = list(roots)
+    seen: set[int] = set()
+    while stack:
+        value = stack.pop()
+        if isinstance(value, VerifiedTensorHandle):
+            if id(value) not in seen:
+                seen.add(id(value))
+                yield value
+        elif isinstance(value, Mapping):
+            if id(value) not in seen:
+                seen.add(id(value))
+                stack.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            if id(value) not in seen:
+                seen.add(id(value))
+                stack.extend(value)
+
+
 def request_tensor_handles(request: object) -> Iterator[object]:
     mm = getattr(request, "multimodal_params", None)
     dp = getattr(request, "disaggregated_params", None)

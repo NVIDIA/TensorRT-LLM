@@ -9,6 +9,7 @@ import os
 import socket
 import time
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -31,7 +32,7 @@ from tensorrt_llm.executor.zmq_wire import (
     pack_raw_frame,
     unpack_raw_frame,
 )
-from tensorrt_llm.executor.zmq_wire.codec import decode_request_proto
+from tensorrt_llm.executor.zmq_wire.codec import decode_request_proto, multimodal_requires_v1_3
 from tensorrt_llm.executor.zmq_wire.tensor_handles import (
     decode_external_tensor_handle,
     encode_external_tensor_handle,
@@ -226,9 +227,35 @@ def _nixl_handle() -> dict:
     )
 
 
+def _blob_handle() -> dict:
+    return dict(
+        transport="shm_or_blob",
+        dtype="torch.float16",
+        shape=[2, 3],
+        strides=[3, 1],
+        byte_size=12,
+        expires_at_unix_ms=2**48,
+        blob_id=42,
+        digest=b"\xab" * 32,
+    )
+
+
 @pytest.mark.parametrize("kind", ["cuda", "nixl"])
 def test_disagg_request_round_trip(kind: str) -> None:
-    handle = _cuda_handle() if kind == "cuda" else _nixl_handle()
+    def _distinct_handle(tag: int) -> dict:
+        if kind == "cuda":
+            h = _cuda_handle()
+            h["storage_handle"] = base64.b64encode(bytes([tag]) + bytes(range(1, 66))).decode(
+                "ascii"
+            )
+            return h
+        h = _nixl_handle()
+        h["lease_id"] = f"lease-{tag}"
+        return h
+
+    embed_handle = _distinct_handle(10)
+    ids_handle = _distinct_handle(11)
+    deltas_handle = _distinct_handle(12)
     layout = MultimodalInputLayout(
         prompt_token_ids=[10, 20, 30, 40, 50, 60],
         multimodal_lengths=[3],
@@ -240,26 +267,55 @@ def test_disagg_request_round_trip(kind: str) -> None:
         special_token_offsets=[],
         item_types=[-1],
     )
-    handle["metadata"] = {"image_grid_thw": [[1, 2, 2]], "token": 2**53 + 1}
+    embed_handle["metadata"] = {"image_grid_thw": [[1, 2, 2]], "token": 2**53 + 1}
     dp = DisaggregatedParams(
         request_type="context_and_generation",
-        multimodal_embedding_handles=[handle],
+        multimodal_embedding_handles=[embed_handle],
         multimodal_hashes=[[-(2**31), 2**31 - 1, 0, -1, 1, 2, 3, 4]],
-        mrope_position_ids_handle=handle,
-        mrope_position_deltas_handle=handle,
+        mrope_position_ids_handle=ids_handle,
+        mrope_position_deltas_handle=deltas_handle,
         multimodal_input_layout=layout,
         multimodal_positions=[1],
         multimodal_lengths=[3],
     )
-    rebuilt, wire = _round_trip(_request(dp=dp))
+    msg = encode_generation_requests([_request(dp=dp)], strict=True)
+    (wire,) = msg.submit_batch.requests
     assert wire.mm.disagg_embedding_handles[0].WhichOneof("transport") == (
         "cuda_ipc" if kind == "cuda" else "nixl"
     )
-    assert rebuilt.multimodal_params is None
-    assert rebuilt.disaggregated_params == dp
+    decoded = decode_request_proto(wire)
+    assert decoded.disagg["multimodal_embedding_handles"] == [embed_handle]
+    assert decoded.disagg["mrope_position_ids_handle"] == ids_handle
+    assert decoded.disagg["mrope_position_deltas_handle"] == deltas_handle
     if kind == "cuda":
         descriptor = wire.mm.disagg_embedding_handles[0].cuda_ipc
-        assert descriptor.storage_handle == b"\x03c" + bytes(range(64))
+        assert descriptor.storage_handle == bytes([10]) + bytes(range(1, 66))
+        mm = MultimodalParams(
+            multimodal_data={
+                "multimodal_embedding": [embed_handle],
+                "mrope_config": {
+                    "mrope_position_ids": ids_handle,
+                    "mrope_position_deltas": deltas_handle,
+                },
+            }
+        )
+        rebuilt, admitted_wire = _round_trip(_request(mm=mm, dp=dp))
+        assert admitted_wire.mm.disagg_embedding_handles[0].WhichOneof("transport") == "cuda_ipc"
+        assert rebuilt.multimodal_params.embeddings == [embed_handle]
+        assert rebuilt.disaggregated_params == dp
+        assert (
+            rebuilt.multimodal_params.embeddings[0]
+            is rebuilt.disaggregated_params.multimodal_embedding_handles[0]
+        )
+        mrope_cfg = rebuilt.multimodal_params.multimodal_data["mrope_config"]
+        assert (
+            mrope_cfg["mrope_position_ids"]
+            is rebuilt.disaggregated_params.mrope_position_ids_handle
+        )
+        assert (
+            mrope_cfg["mrope_position_deltas"]
+            is rebuilt.disaggregated_params.mrope_position_deltas_handle
+        )
 
 
 def _publishing_worker(queue: _Queue, clients: set[int]) -> SimpleNamespace:
@@ -445,19 +501,35 @@ def test_legacy_peer_rejects_new_multimodal_fields_before_send(minor: int) -> No
 
 
 def test_generation_only_request_preserves_mrope_handles_alongside_handoff() -> None:
-    handle = _cuda_handle()
+    ids_handle = _cuda_handle()
+    deltas_handle = _cuda_handle()
+    deltas_handle["storage_handle"] = base64.b64encode(b"\x04d" + bytes(range(64))).decode("ascii")
+    mm = MultimodalParams(
+        multimodal_data={
+            "mrope_config": {
+                "mrope_position_ids": ids_handle,
+                "mrope_position_deltas": deltas_handle,
+            }
+        }
+    )
     dp = DisaggregatedParams(
         request_type="generation_only",
         disagg_request_id=2**40,
         ctx_info_endpoint="context.example:1234",
         opaque_state=b"kv-handoff",
         first_gen_tokens=[99],
-        mrope_position_ids_handle=handle,
-        mrope_position_deltas_handle=handle,
+        mrope_position_ids_handle=ids_handle,
+        mrope_position_deltas_handle=deltas_handle,
     )
-    rebuilt, wire = _round_trip(_request(dp=dp))
+    rebuilt, wire = _round_trip(_request(mm=mm, dp=dp))
     assert wire.disagg.HasField("handoff")
     assert rebuilt.disaggregated_params == dp
+    mrope_cfg = rebuilt.multimodal_params.multimodal_data["mrope_config"]
+    assert mrope_cfg["mrope_position_ids"] is rebuilt.disaggregated_params.mrope_position_ids_handle
+    assert (
+        mrope_cfg["mrope_position_deltas"]
+        is rebuilt.disaggregated_params.mrope_position_deltas_handle
+    )
 
 
 def test_preprocessed_shared_storage_stays_external_until_worker_admission() -> None:
@@ -1305,3 +1377,321 @@ def test_shared_tensor_dtype_mapping_supports_fp8() -> None:
         assert str_to_torch_dtype("torch.float8_e4m3fn") == torch.float8_e4m3fn
     if hasattr(torch, "float8_e5m2"):
         assert str_to_torch_dtype("torch.float8_e5m2") == torch.float8_e5m2
+
+
+def test_worker_admission_rejects_disagg_only_embedding_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released = _record_releases(monkeypatch)
+    handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    dp = DisaggregatedParams(
+        request_type="context_and_generation", multimodal_embedding_handles=[handle]
+    )
+    queue = _Queue()
+    assert proxy_send_request(queue, _request(dp=dp, request_id=701), mode="strict") is True
+    (raw,) = queue.sent
+    (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(err, ErrorResponse)
+    assert "must also be attached to MultimodalParams.embeddings" in err.error_msg
+    assert len(released) == 1
+    assert released[0]["storage_handle"] == handle["storage_handle"]
+
+    # Same handle attached only to a non-embedding model_input key must still be rejected
+    # and released once (deduplicated by request_export_index).
+    released.clear()
+    wrong_place_handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    mm_wrong = MultimodalParams(multimodal_data={"image": {"pixel_values": wrong_place_handle}})
+    dp_wrong = DisaggregatedParams(
+        request_type="context_only", multimodal_embedding_handles=[wrong_place_handle]
+    )
+    queue_wrong = _Queue()
+    assert proxy_send_request(
+        queue_wrong, _request(mm=mm_wrong, dp=dp_wrong, request_id=702), mode="strict"
+    )
+    (raw_wrong,) = queue_wrong.sent
+    (err_wrong,) = worker_decode_raw_frame(raw_wrong, queue_wrong.hmac_key)
+    assert isinstance(err_wrong, ErrorResponse)
+    assert "must also be attached to MultimodalParams.embeddings" in err_wrong.error_msg
+    assert len(released) == 1
+    assert released[0]["storage_handle"] == wrong_place_handle["storage_handle"]
+
+    # Distinct handles where embedding handle is not in MultimodalParams.embeddings release both.
+    released.clear()
+    embed_handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    pixel_handle = SharedTensorContainer.from_tensor(torch.zeros(2)).dump_to_dict()
+    mm = MultimodalParams(multimodal_data={"image": {"pixel_values": pixel_handle}})
+    dp2 = DisaggregatedParams(
+        request_type="context_and_generation", multimodal_embedding_handles=[embed_handle]
+    )
+    queue2 = _Queue()
+    assert proxy_send_request(queue2, _request(mm=mm, dp=dp2, request_id=705), mode="strict")
+    (raw2,) = queue2.sent
+    (err2,) = worker_decode_raw_frame(raw2, queue2.hmac_key)
+    assert isinstance(err2, ErrorResponse)
+    assert "must also be attached to MultimodalParams.embeddings" in err2.error_msg
+    assert {h["storage_handle"] for h in released} == {
+        embed_handle["storage_handle"],
+        pixel_handle["storage_handle"],
+    }
+
+    # Disagg-only mRoPE handles not attached to mrope_config are also rejected and released.
+    released.clear()
+    ids_handle = SharedTensorContainer.from_tensor(torch.ones(3)).dump_to_dict()
+    deltas_handle = SharedTensorContainer.from_tensor(torch.zeros(3)).dump_to_dict()
+    dp_mrope = DisaggregatedParams(
+        request_type="generation_only",
+        mrope_position_ids_handle=ids_handle,
+        mrope_position_deltas_handle=deltas_handle,
+    )
+    queue_mrope = _Queue()
+    assert proxy_send_request(queue_mrope, _request(dp=dp_mrope, request_id=706), mode="strict")
+    (raw_mrope,) = queue_mrope.sent
+    (err_mrope,) = worker_decode_raw_frame(raw_mrope, queue_mrope.hmac_key)
+    assert isinstance(err_mrope, ErrorResponse)
+    assert "mrope_position_ids_handle" in err_mrope.error_msg
+    assert {h["storage_handle"] for h in released} == {
+        ids_handle["storage_handle"],
+        deltas_handle["storage_handle"],
+    }
+
+
+@pytest.mark.parametrize("transport", ["nixl", "shm_or_blob"])
+@pytest.mark.parametrize("location", ["model_inputs", "embeddings", "pod_disguised_mapping"])
+def test_worker_admission_rejects_nixl_and_blob_model_inputs(
+    transport: str, location: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    released = _record_releases(monkeypatch)
+    unsupported = _nixl_handle() if transport == "nixl" else _blob_handle()
+    cpu_handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    if location == "pod_disguised_mapping":
+        # A peer sending dotted paths that unflatten into a handle-shaped POD dict wrapping a
+        # nested unsupported VerifiedTensorHandle must not hide it from worker admission.
+        base_req = _request(
+            mm=MultimodalParams(multimodal_data={"image": {"pixel_values": cpu_handle}}),
+            request_id=703,
+        )
+        msg = encode_generation_requests([base_req], strict=True)
+        wire = msg.submit_batch.requests[0]
+        wire.mm.model_inputs.add(path="image.wrapped.method_key").i64_value = 3
+        wire.mm.model_inputs.add(path="image.wrapped.producer_pid").i64_value = 123
+        wire.mm.model_inputs.add(path="image.wrapped.payload").external_tensor.CopyFrom(
+            encode_external_tensor_handle(unsupported)
+        )
+        decoded = decode_request_proto(wire)
+        assert decoded.mm is not None
+        queue = _Queue()
+        raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+        (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+        assert isinstance(err, ErrorResponse)
+        assert f"Unsupported external tensor transport {transport!r}" in err.error_msg
+        assert any(h.get("storage_handle") == cpu_handle["storage_handle"] for h in released)
+        return
+
+    if location == "model_inputs":
+        mm = MultimodalParams(
+            multimodal_data={"image": {"pixel_values": [cpu_handle, unsupported]}}
+        )
+    else:
+        mm = MultimodalParams(multimodal_data={"multimodal_embedding": [cpu_handle, unsupported]})
+    req = _request(mm=mm, request_id=703)
+    msg = encode_generation_requests([req], strict=True)
+    decoded = decode_request_proto(msg.submit_batch.requests[0])
+    assert decoded.mm is not None
+
+    queue = _Queue()
+    assert proxy_send_request(queue, req, mode="strict") is True
+    (raw,) = queue.sent
+    (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(err, ErrorResponse)
+    assert f"Unsupported external tensor transport {transport!r}" in err.error_msg
+    assert any(h.get("storage_handle") == cpu_handle["storage_handle"] for h in released)
+
+
+def test_v1_2_peer_omits_has_null_uuids_for_explicit_none_uuids() -> None:
+    mm_input = MultimodalInput.from_components([[1] * 8], [1], [3], mm_uuids=[None])
+    mm = MultimodalParams(
+        multimodal_input=mm_input,
+        multimodal_data={"image": {"pixel_values": torch.ones((2, 3), dtype=torch.float32)}},
+    )
+    req = _request(mm=mm, request_id=704)
+
+    queue_v2 = _Queue()
+    assert proxy_send_request(queue_v2, req, mode="strict", peer_protocol_minor=2) is True
+    (raw_v2,) = queue_v2.sent
+    _, _, payload_v2 = unpack_raw_frame(raw_v2, queue_v2.hmac_key)
+    wire_v2 = pb.session_pb2.ClientMessage.FromString(payload_v2).submit_batch.requests[0]
+    assert not wire_v2.mm.has_null_uuids
+    assert not multimodal_requires_v1_3(wire_v2.mm)
+    (rebuilt_v2,) = worker_decode_raw_frame(raw_v2, queue_v2.hmac_key)
+    assert isinstance(rebuilt_v2, GenerationRequest)
+    assert rebuilt_v2.multimodal_params.multimodal_input.multimodal_uuids is None
+
+    queue_v3 = _Queue()
+    assert proxy_send_request(queue_v3, req, mode="strict", peer_protocol_minor=3) is True
+    (raw_v3,) = queue_v3.sent
+    _, _, payload_v3 = unpack_raw_frame(raw_v3, queue_v3.hmac_key)
+    wire_v3 = pb.session_pb2.ClientMessage.FromString(payload_v3).submit_batch.requests[0]
+    assert wire_v3.mm.has_null_uuids
+    (rebuilt_v3,) = worker_decode_raw_frame(raw_v3, queue_v3.hmac_key)
+    assert isinstance(rebuilt_v3, GenerationRequest)
+    assert rebuilt_v3.multimodal_params.multimodal_input.multimodal_uuids == [None]
+
+
+def test_enqueue_failure_releases_verified_embedding_handle_once_inside_pod_dict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.base_worker import BaseWorker
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(dict(handle))),
+    )
+    cuda_handle = _cuda_handle()
+    descriptor = encode_external_tensor_handle(cuda_handle)
+    descriptor.request_export_index = 0
+
+    msg = encode_generation_requests(
+        [_request(dp=DisaggregatedParams(request_type="context_only"), request_id=707)],
+        strict=True,
+    )
+    wire = msg.submit_batch.requests[0]
+    wire.mm.mode = pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS
+    wire.mm.embedding_items.add().handle.CopyFrom(descriptor)
+    entries = wire.mm.embedding_structure.mapping.entries
+    entries.add(path="method_key").i64_value = 3
+    entries.add(path="producer_pid").i64_value = 123
+    entries.add(path="payload").embedding_index = 0
+    wire.mm.disagg_embedding_handles.append(descriptor)
+
+    queue = _Queue()
+    raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+    (rebuilt,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(rebuilt, GenerationRequest)
+
+    class _FakeWorker:
+        rank = 0
+        proxy_holds_results = True
+        postproc_queues = None
+        enable_postprocess_parallel = False
+
+        def __init__(self) -> None:
+            self._results: dict = {}
+            self._wire_request_origins: dict = {}
+            self._wire_external_tensor_result_clients: set = set()
+
+        def start(self) -> None:
+            return None
+
+        def _get_logprob_params(self, _req: GenerationRequest) -> None:
+            return None
+
+        def _enqueue_request(self, _req: GenerationRequest) -> int:
+            raise RuntimeError("enqueue boom")
+
+        def _handle_background_error(self) -> None:
+            return None
+
+    fake_worker = _FakeWorker()
+    with pytest.raises(RuntimeError, match="enqueue boom"):
+        BaseWorker.submit(cast(BaseWorker, fake_worker), rebuilt)
+    assert len(released) == 1
+    assert released[0]["storage_handle"] == cuda_handle["storage_handle"]
+
+
+@pytest.mark.parametrize("transport", ["nixl", "shm_or_blob", "cuda"])
+def test_worker_rejects_item_metadata_path_collision_with_external_handle(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: str,
+) -> None:
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(dict(handle))),
+    )
+    if transport == "nixl":
+        descriptor = encode_external_tensor_handle(_nixl_handle())
+    elif transport == "shm_or_blob":
+        descriptor = encode_external_tensor_handle(_blob_handle())
+    else:
+        descriptor = encode_external_tensor_handle(_cuda_handle())
+    descriptor.request_export_index = 0
+
+    msg = encode_generation_requests([_request(request_id=708)], strict=True)
+    wire = msg.submit_batch.requests[0]
+    wire.mm.mode = pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
+    wire.mm.model_inputs.add(
+        path=f"{MULTIMODAL_ENCODER_ITEM_METADATA_KEY}.payload"
+    ).external_tensor.CopyFrom(descriptor)
+    wire.mm.item_metadata.SetInParent()
+    wire.mm.item_metadata.item_refs.add(modality="image", index=0)
+
+    queue = _Queue()
+    raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+    (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(err, ErrorResponse)
+    assert MULTIMODAL_ENCODER_ITEM_METADATA_KEY in err.error_msg
+    assert len(released) == (1 if transport == "cuda" else 0)
+
+
+def test_worker_rejects_unreferenced_embedding_items_and_releases_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(dict(handle))),
+    )
+    used_handle = _cuda_handle()
+    unused_handle = _cuda_handle()
+    unused_handle["storage_handle"] = base64.b64encode(b"S" * 64).decode("ascii")
+    used_desc = encode_external_tensor_handle(used_handle)
+    used_desc.request_export_index = 0
+    unused_desc = encode_external_tensor_handle(unused_handle)
+    unused_desc.request_export_index = 1
+
+    msg = encode_generation_requests([_request(request_id=709)], strict=True)
+    wire = msg.submit_batch.requests[0]
+    wire.mm.mode = pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS
+    wire.mm.embedding_items.add().handle.CopyFrom(used_desc)
+    wire.mm.embedding_items.add().handle.CopyFrom(unused_desc)
+    wire.mm.embedding_structure.sequence.values.add().embedding_index = 0
+
+    queue = _Queue()
+    raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+    (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(err, ErrorResponse)
+    assert "Unreferenced multimodal embedding_items" in err.error_msg
+    assert len(released) == 2
+
+
+@pytest.mark.parametrize("transport", ["nixl", "cuda"])
+def test_worker_rejects_mode_none_with_external_tensor_payload_and_releases_once(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: str,
+) -> None:
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(dict(handle))),
+    )
+    descriptor = encode_external_tensor_handle(
+        _nixl_handle() if transport == "nixl" else _cuda_handle()
+    )
+    descriptor.request_export_index = 0
+
+    msg = encode_generation_requests([_request(request_id=710)], strict=True)
+    wire = msg.submit_batch.requests[0]
+    wire.mm.mode = pb.request_pb2.MULTIMODAL_MODE_NONE
+    wire.mm.model_inputs.add(path="image.pixel_values").external_tensor.CopyFrom(descriptor)
+
+    queue = _Queue()
+    raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+    (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(err, ErrorResponse)
+    assert "MULTIMODAL_MODE_NONE" in err.error_msg
+    assert len(released) == (1 if transport == "cuda" else 0)

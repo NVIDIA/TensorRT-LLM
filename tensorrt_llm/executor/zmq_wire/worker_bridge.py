@@ -36,7 +36,10 @@ import time
 import types
 import uuid
 from pathlib import Path
-from typing import Callable, Literal, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Literal, Mapping, Optional, Sequence
+
+if TYPE_CHECKING:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
@@ -59,7 +62,7 @@ from .codec import (
     unsupported_result_tensor_reason,
 )
 from .disagg_codec import DisaggNotSupportedError, unsupported_result_reason
-from .tensor_handles import release_external_tensor_handle
+from .tensor_handles import iter_verified_tensor_handles, release_external_tensor_handle
 from .transport import (
     ChannelTag,
     FrameFormatError,
@@ -929,11 +932,14 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                         tuple(p["item_lengths"]) if p.get("item_lengths") is not None else None
                     ),
                 )
-            nested_mm[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
-                item_refs=im_dict.get("item_refs") or (),
-                encoder_token_lengths=im_dict.get("encoder_token_lengths"),
-                output_embedding_lengths=im_dict.get("output_embedding_lengths"),
-                input_partitions=partitions_map,
+            set_path(
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+                MultimodalItemMetadata(
+                    item_refs=im_dict.get("item_refs") or (),
+                    encoder_token_lengths=im_dict.get("encoder_token_lengths"),
+                    output_embedding_lengths=im_dict.get("output_embedding_lengths"),
+                    input_partitions=partitions_map,
+                ),
             )
 
         mm_input_obj = None
@@ -988,6 +994,48 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
         )
         mm_params._require_verified_handles = True
 
+    if mm_params is not None:
+        for handle in iter_verified_tensor_handles(mm_params.multimodal_data):
+            if "method_key" not in handle:
+                raise StrictProtoWireError(
+                    f"Unsupported external tensor transport {handle.get('transport')!r} "
+                    "in multimodal model inputs on rank-0 worker"
+                )
+
+    if disagg_params is not None:
+        if disagg_params.multimodal_embedding_handles:
+            mm_embedding_handle_ids = (
+                {id(h) for h in iter_verified_tensor_handles(mm_params.embeddings)}
+                if mm_params is not None
+                else set()
+            )
+            if any(
+                id(h) not in mm_embedding_handle_ids
+                for h in disagg_params.multimodal_embedding_handles
+            ):
+                raise StrictProtoWireError(
+                    "DisaggregatedParams.multimodal_embedding_handles must also be attached "
+                    "to MultimodalParams.embeddings on rank-0 worker admission"
+                )
+        mrope_cfg = (
+            mm_params.multimodal_data.get("mrope_config")
+            if mm_params is not None and isinstance(mm_params.multimodal_data, Mapping)
+            else None
+        )
+        for dp_field, cfg_key in (
+            ("mrope_position_ids_handle", "mrope_position_ids"),
+            ("mrope_position_deltas_handle", "mrope_position_deltas"),
+        ):
+            dp_handle = getattr(disagg_params, dp_field, None)
+            if dp_handle is not None and (
+                not isinstance(mrope_cfg, Mapping) or mrope_cfg.get(cfg_key) is not dp_handle
+            ):
+                raise StrictProtoWireError(
+                    f"DisaggregatedParams.{dp_field} must also be attached to "
+                    f"MultimodalParams.multimodal_data['mrope_config'][{cfg_key!r}] "
+                    "on rank-0 worker admission"
+                )
+
     omitted = dreq.prompt_tail_omitted_tokens
     req_kwargs: dict[str, object] = {
         "prompt_token_ids": dreq.prompt_tokens,
@@ -1036,7 +1084,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     return gen_req
 
 
-def _reconstruct_disaggregated_params(dreq: DecodedRequest) -> object:
+def _reconstruct_disaggregated_params(dreq: DecodedRequest) -> Optional[DisaggregatedParams]:
     """Rebuild DisaggregatedParams from the decoded Request.phase / Request.disagg fields."""
     if dreq.disagg is None:
         return None
