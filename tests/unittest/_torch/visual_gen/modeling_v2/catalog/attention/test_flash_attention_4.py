@@ -9,7 +9,7 @@ import os
 import sys
 import threading
 import types
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -178,7 +178,7 @@ def test_tail_split_assembles_both_calls(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_tail_split_matches_reference(rows: int, valid_keys: int | None) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     capability = torch.cuda.get_device_capability(device)
-    if fa4._fa4_2cta_forward_enabled() or capability not in ((10, 0), (10, 3)):
+    if fa4._fa4_2cta_forward_enabled() or capability not in fa4._FA4_ONE_CTA_MODEL_CAPABILITIES:
         pytest.skip("the tail split applies to FA4's one-CTA forward on SM100 and SM103")
     # A quarter of the SMs as heads and four full blocks per head: the tail call splits its keys.
     heads = torch.cuda.get_device_properties(device).multi_processor_count // 4
@@ -323,9 +323,8 @@ def test_last_head_apart_declines_where_the_bits_would_differ(b200, monkeypatch)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
     # The 2-CTA forward owns other query rows per CTA.
     monkeypatch.setattr(fa4, "_fa4_2cta_forward_enabled", lambda: True)
-    assert op.last_head_apart_decline(split, split) == (
-        "FA4's key split is known for its one-CTA forward only"
-    )
+    assert op.last_head_apart_decline(split, split) == fa4._TWO_CTA_DECLINE
+    assert "FA_DISABLE_2CTA=0" in fa4._TWO_CTA_DECLINE
     # FA4 has no kernel for a tensor that is not on a GPU: nothing to decline.
     cpu = torch.zeros(1, 2048, 7, 8, dtype=torch.bfloat16)
     assert op.last_head_apart_decline(cpu, cpu) is None
@@ -382,7 +381,7 @@ def test_last_head_apart_declines_where_it_would_add_a_round(b200, seq, heads, d
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("capability", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
+@pytest.mark.parametrize("capability", fa4._FA4_ONE_CTA_MODEL_CAPABILITIES, ids=["sm100", "sm103"])
 @pytest.mark.parametrize(
     "shape", [(1, 0, 7), (1, 1030, 0), (0, 1030, 7)], ids=["rows", "heads", "batch"]
 )
@@ -408,9 +407,7 @@ def test_last_head_apart_declines_with_the_2cta_forward(
     q = _FakeCudaTensor(1, 11 * 256, 14)
     assert op.last_head_apart_decline(q, q) is None
     monkeypatch.setattr(fa4, "_fa4_2cta_forward_enabled", lambda: True)
-    assert (
-        op.last_head_apart_decline(q, q) == "FA4's key split is known for its one-CTA forward only"
-    )
+    assert op.last_head_apart_decline(q, q) == fa4._TWO_CTA_DECLINE
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
@@ -420,7 +417,7 @@ def test_last_head_apart_matches_the_single_call_on_fa4(heads: int) -> None:
     call over all heads, for the heads a rank attends when 8, 4 or 2 ranks share 56."""
     device = torch.device("cuda", torch.cuda.current_device())
     capability = torch.cuda.get_device_capability(device)
-    if fa4._fa4_2cta_forward_enabled() or capability not in ((10, 0), (10, 3)):
+    if fa4._fa4_2cta_forward_enabled() or capability not in fa4._FA4_ONE_CTA_MODEL_CAPABILITIES:
         pytest.skip(
             "the last head apart keeps the bits with FA4's one-CTA forward on SM100 and SM103"
         )
@@ -487,7 +484,7 @@ def _fake_fa4_utils(monkeypatch, disabled, cuda12_veto=False, hooks=True, versio
     return utils
 
 
-def _policy(monkeypatch, operator, fa4_loaded=True):
+def _policy(monkeypatch, operator, fa4_loaded=True) -> None:
     if operator is None:
         monkeypatch.delenv("FA_DISABLE_2CTA", raising=False)
     else:
@@ -495,7 +492,7 @@ def _policy(monkeypatch, operator, fa4_loaded=True):
     monkeypatch.setattr(fa4, "_flash_attn_fwd", object() if fa4_loaded else None)
 
 
-def _policy_seen(two_cta):
+def _policy_seen(two_cta: bool) -> bool:
     with fa4._fa4_forward_policy(two_cta):
         return fa4._fa4_2cta_forward_enabled()
 
@@ -701,6 +698,100 @@ def test_two_cta_scope_on_installed_fa4_reaches_its_forward_and_no_other_caller(
     assert seen == [True]
     assert fa_utils._fa_disable_2cta_enabled is True
     assert fa_utils._get_disable_2cta_default(is_fwd=True) is True
+
+
+@pytest.mark.cpu_only
+def test_installed_fa4_getter_is_wrapped_when_the_catalog_is_imported():
+    """Whether FA4's getter is wrapped is decided at import, not by the first two_cta call."""
+    if fa4._flash_attn_fwd is None:
+        pytest.skip(f"FA4 did not load: {fa4._flash_attn_fwd_import_error}")
+    fa_utils = importlib.import_module("flash_attn.cute.utils")
+    assert fa4._fa4_hook_state == [True]
+    assert fa_utils._get_disable_2cta_default.__qualname__.startswith("_install_fa4_2cta_hook")
+
+
+@pytest.mark.cpu_only
+def test_fa4_policy_is_one_cta_when_fa4_did_not_load(monkeypatch, tmp_path):
+    """A catalog whose FA4 import failed answers one-CTA and does not import FA4 again."""
+    (tmp_path / "utils.py").write_text("raise AttributeError('a broken FA4 install')\n")
+    cute = types.ModuleType("flash_attn.cute")
+    cute.__path__ = [str(tmp_path)]
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", cute)
+    monkeypatch.delitem(sys.modules, "flash_attn.cute.utils", raising=False)
+    monkeypatch.setattr(fa4, "_flash_attn_fwd", None)
+    assert fa4._fa4_2cta_forward_enabled() is False
+
+
+@pytest.mark.cpu_only
+def test_unwrapped_fa4_warning_names_the_setting_fa4_read(monkeypatch):
+    """An FA4 the hook does not wrap: the warning says two_cta has no effect and FA4's own
+    import-time setting stays, also for FA_DISABLE_2CTA=0 and without package metadata."""
+    _fake_fa4_utils(monkeypatch, disabled=False, version=None)
+    _policy(monkeypatch, operator="0")
+    with patch.object(fa4.logger, "warning") as warned:
+        assert fa4._two_cta_lift_available() is False
+    ((message,), _) = warned.call_args
+    assert "(no package metadata)" in message
+    assert "two_cta=True has no effect" in message and "FA_DISABLE_2CTA" in message
+    assert "stays off" not in message
+
+
+def _fa4_with_utils_source(monkeypatch, tmp_path, source, version):
+    """A loaded FA4 forward whose private ``flash_attn.cute.utils`` runs ``source`` when imported."""
+    (tmp_path / "utils.py").write_text(source)
+    cute = types.ModuleType("flash_attn.cute")
+    cute.__path__ = [str(tmp_path)]
+    monkeypatch.setitem(sys.modules, "flash_attn", types.ModuleType("flash_attn"))
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", cute)
+    monkeypatch.delitem(sys.modules, "flash_attn.cute.utils", raising=False)
+    monkeypatch.setattr(fa4.importlib.metadata, "version", lambda name: version)
+    monkeypatch.setattr(fa4, "_fa4_hook_state", [])
+    _policy(monkeypatch, operator=None)
+
+
+@pytest.mark.cpu_only
+def test_unlisted_fa4_hook_does_not_import_fa4_private_utils(monkeypatch, tmp_path):
+    """An FA4 outside the hook's list keeps its forward; its private module is never imported."""
+    _fa4_with_utils_source(
+        monkeypatch, tmp_path, "raise RuntimeError('private utils imported')\n", "4.0.0b20"
+    )
+    with patch.object(fa4.logger, "warning") as warned:
+        assert fa4._install_fa4_2cta_hook() is False
+    ((message,), _) = warned.call_args
+    assert "4.0.0b20 is not one of" in message and "two_cta=True has no effect" in message
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "source, missing",
+    [
+        ("raise ImportError('no private utils')\n", "no private utils"),
+        ("_fa_disable_2cta_enabled = True\n", "_get_disable_2cta_default is missing"),
+    ],
+    ids=["utils-import-fails", "getter-missing"],
+)
+def test_listed_fa4_whose_getter_cannot_be_wrapped_keeps_its_forward(
+    monkeypatch, tmp_path, source, missing
+):
+    """A listed FA4 whose getter is not there: no error, a warning that names the getter, not the version."""
+    _fa4_with_utils_source(monkeypatch, tmp_path, source, "4.0.0b19")
+    with patch.object(fa4.logger, "warning") as warned:
+        assert fa4._install_fa4_2cta_hook() is False
+        assert fa4._two_cta_lift_available() is False
+    ((message,), _) = warned.call_args
+    assert "could not be wrapped" in message and missing in message
+    assert "is not one of" not in message
+
+
+@pytest.mark.cpu_only
+def test_loaded_fa4_whose_policy_cannot_be_read_keeps_one_call(monkeypatch, tmp_path):
+    """FA4 loaded, its private module unreadable: one-CTA is not confirmed, so the one-CTA rules decline."""
+    _fa4_with_utils_source(
+        monkeypatch, tmp_path, "raise ImportError('no private utils')\n", "4.0.0b20"
+    )
+    assert fa4._fa4_2cta_forward_enabled() is True
+    assert "may use its 2-CTA kernels" in fa4._TWO_CTA_DECLINE
 
 
 def _gpus(monkeypatch, capabilities, current=0):

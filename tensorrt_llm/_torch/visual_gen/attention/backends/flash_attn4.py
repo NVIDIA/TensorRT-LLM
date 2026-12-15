@@ -97,7 +97,8 @@ def _install_flash_attn_tile_scheduler_compatibility() -> None:
 _flash_attn_fwd_import_error = None
 try:
     _install_cutlass_dsl_compatibility()
-    # 2CTA regresses long sequences.
+    # The one-CTA default of this backend, on every GPU: FA4's 2-CTA forward regressed long
+    # sequences here. MiniMax-H3 lifts it per call on SM 107 only, where its shapes run faster.
     with fa4_import_with_2cta_off():
         from flash_attn.cute.interface import _flash_attn_fwd
 
