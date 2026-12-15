@@ -27,7 +27,9 @@
 #include <optional>
 #include <torch/library.h>
 
-namespace tensorrt_llm::torch_ext
+TRTLLM_NAMESPACE_BEGIN
+
+namespace torch_ext
 {
 namespace
 {
@@ -150,7 +152,9 @@ void bf16HeadSm103(at::Tensor const& x, at::Tensor const& weight, int64_t validV
 }
 
 } // namespace
-} // namespace tensorrt_llm::torch_ext
+} // namespace torch_ext
+
+TRTLLM_NAMESPACE_END
 
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {

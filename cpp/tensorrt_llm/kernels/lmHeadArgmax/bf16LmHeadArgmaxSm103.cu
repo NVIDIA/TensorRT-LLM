@@ -21,7 +21,9 @@
 #include <cstdint>
 #include <cuda.h>
 
-namespace tensorrt_llm::kernels::lm_head_argmax
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::lm_head_argmax
 {
 #if !defined(PLACEHOLDER_KERNELS)
 namespace
@@ -374,4 +376,6 @@ cudaError_t launchBf16HeadSm103(__nv_bfloat16 const* x, __nv_bfloat16 const* wei
 #endif
 }
 
-} // namespace tensorrt_llm::kernels::lm_head_argmax
+} // namespace kernels::lm_head_argmax
+
+TRTLLM_NAMESPACE_END

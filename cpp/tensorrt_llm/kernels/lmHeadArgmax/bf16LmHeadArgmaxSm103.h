@@ -17,10 +17,14 @@
 
 #pragma once
 
+#include "tensorrt_llm/common/config.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace tensorrt_llm::kernels::lm_head_argmax
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::lm_head_argmax
 {
 
 constexpr int kSm103HeadHidden = 5120;
@@ -34,4 +38,6 @@ bool prepareBf16HeadSm103();
 cudaError_t launchBf16HeadSm103(__nv_bfloat16 const* x, __nv_bfloat16 const* weight, unsigned long long* keys, int rows,
     int weightRows, int validVocab, int vocabOffset, int smCount, bool pdl, cudaStream_t stream);
 
-} // namespace tensorrt_llm::kernels::lm_head_argmax
+} // namespace kernels::lm_head_argmax
+
+TRTLLM_NAMESPACE_END

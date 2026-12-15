@@ -38,8 +38,9 @@ def test_sm103_bf16_lm_head_falls_back(rows, vocab):
 def test_sm103_bf16_lm_head_argmax_graph(rows):
     rng = torch.Generator(device="cuda").manual_seed(91)
     x = torch.randn((rows, _HIDDEN), dtype=torch.bfloat16, device="cuda", generator=rng)
-    # Force persistent CTAs to refill their stages across vocabulary tiles.
-    vocab = (4 if rows == 12 else 2) * _TP8_VOCAB
+    # With two CTAs per SM, CTA 0 visits the last tile on its third iteration.
+    sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
+    vocab = (4 * sm_count + 1) * 128 if rows in (6, 12) else 2 * _TP8_VOCAB
     weight = torch.randn((vocab, _HIDDEN), device="cuda", dtype=torch.bfloat16, generator=rng)
     valid = vocab - 3
     offset = 2 * _TP8_VOCAB
@@ -103,8 +104,10 @@ def test_sm103_bf16_lm_head_short_logits(monkeypatch):
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling import (
         ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2,
     )
-    from tensorrt_llm._torch.modules import bf16_argmax_head
+    from tensorrt_llm._torch.modules import bf16_argmax_head, low_m_gemm
 
+    # The low-M dispatcher takes precedence when enabled at module import.
+    monkeypatch.setattr(low_m_gemm, "LOW_M_GEMM_ACTIVE", False)
     head = LMHead(_TP8_VOCAB, _HIDDEN, dtype=torch.bfloat16).cuda()
     head.weight.normal_(std=_HIDDEN**-0.5)
     _loaded_model(ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2, head)
@@ -126,9 +129,13 @@ def test_sm103_bf16_lm_head_short_logits(monkeypatch):
 
         weight = head.weight[start:end]
 
-        # The installed cuBLASLt library can support different tiles for each width.
-        def has_kernel(inputs):
-            return torch.ops.trtllm.bf16_head_logits_sm103(inputs, weight) is not None
+        def expect_native(rows):
+            if rows == 6 and len(weight) == _TP8_VOCAB:
+                # This shape must run natively on the SM103 CI image.
+                return True
+            if rows > 6:
+                return False
+            return torch.ops.trtllm.bf16_head_logits_sm103(x[:rows], weight) is not None
 
         def check_logits(actual, inputs):
             assert actual.dtype == torch.bfloat16
@@ -139,13 +146,13 @@ def test_sm103_bf16_lm_head_short_logits(monkeypatch):
             calls.clear()
             actual = project(x[:rows])
             check_logits(actual, x[:rows])
-            assert calls == [(rows, end - start, rows <= 6 and has_kernel(x[:rows]))]
+            assert calls == [(rows, end - start, expect_native(rows))]
 
         graph = torch.cuda.CUDAGraph()
         calls.clear()
         with torch.cuda.graph(graph):
             logits = project(x[:6])
-        assert calls == [(6, end - start, has_kernel(x[:6]))]
+        assert calls == [(6, end - start, expect_native(6))]
         x.normal_()
         graph.replay()
         check_logits(logits, x[:6])

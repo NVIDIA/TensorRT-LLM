@@ -431,6 +431,90 @@ def test_group_sharded_verify_matches_replicated_head(mpi_pool_executor, group_s
         assert result is True
 
 
+@torch.inference_mode()
+def _run_sm103_dep4(world: int):
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.modules.bf16_argmax_head import configure_bf16_head
+    from tensorrt_llm._torch.speculative import group_sharded_sampling as grouped
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    mapping = Mapping(
+        world_size=world,
+        rank=rank,
+        gpus_per_node=world,
+        tp_size=world,
+        enable_attention_dp=True,
+        enable_lm_head_tp_in_adp=True,
+    )
+    shard = 8192
+    head = LMHead(world * shard, 5120, dtype=torch.bfloat16, mapping=mapping).cuda()
+    head.weight.zero_()
+    # Shard 1 wins the tie despite its larger local index. Shard 3 wins the next
+    # replay with a lower score, so stale keys would select the previous token.
+    for r in range(world):
+        head.weight[shard + 17 + r, r] = 2
+        head.weight[3 * shard + r, r] = 2
+        head.weight[3 * shard + r, world + r] = 1
+    configure_bf16_head(head)
+    worker = DSv4DSparkWorker(
+        types.SimpleNamespace(
+            max_draft_len=3,
+            spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+            use_rejection_sampling=False,
+            enable_penalty=False,
+            acceptance_rate_window_size=None,
+            acceptance_rate_threshold=None,
+        ),
+        mapping,
+    )
+    worker.prepare_vocab_sharded_sampling(head)
+    group = worker.group_verify
+    assert group is not None
+    native = grouped.try_bf16_head_keys
+    calls = []
+
+    def record(inputs, *args, **kwargs):
+        keys = native(inputs, *args, **kwargs)
+        calls.append((len(inputs), keys is not None))
+        return keys
+
+    results = []
+    with patch.object(grouped, "try_bf16_head_keys", record):
+        for rows in (3, 4):
+            x = head.weight.new_zeros((rows, 5120))
+            x[:, rank] = 1
+            group.sample(group.logits(x))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                tokens = group.sample(group.logits(x))
+            graph.replay()
+            tied = tokens.clone()
+            x.zero_()
+            x[:, world + rank] = 1
+            graph.replay()
+            results.append((tied, tokens.clone()))
+
+    # Finish all collective rounds before checking any rank's observations.
+    torch.cuda.synchronize()
+    assert calls == [(12, True)] * 2 + [(16, False)] * 2
+    for tied, changed in results:
+        assert (tied == shard + 17 + rank).all()
+        assert (changed == 3 * shard + rank).all()
+    return True
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < GPUS_PER_NODE or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires four SM103 GPUs",
+)
+@pytest.mark.parametrize("mpi_pool_executor", [GPUS_PER_NODE], indirect=True)
+def test_sm103_dep4_greedy_replay(mpi_pool_executor):
+    world = mpi_pool_executor.num_workers
+    assert list(mpi_pool_executor.map(_run_sm103_dep4, [world] * world)) == [True] * world
+
+
 if __name__ == "__main__":
     world = tensorrt_llm.mpi_world_size()
     assert _run(world, min(GPUS_PER_NODE, world))
