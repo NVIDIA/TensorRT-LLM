@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from contextlib import nullcontext
+from functools import partial
+from math import isfinite
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -30,12 +33,9 @@ def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> 
     expected = torch.empty_like(out)
     monkeypatch.setattr(qb_tmem_a_sm103, "_COMPILED", {})
 
-    def reference() -> None:
-        assert q._run_fp8_query_gemm(
-            *args, expected, None, tile=q._fp8_query_tile(m, 32768), cluster=(2, 1)
-        )
-
-    reference()
+    tile = q._fp8_query_tile(m, 32768)
+    reference = partial(q._run_fp8_query_gemm, *args, expected, None, tile=tile, cluster=(2, 1))
+    assert reference()
     op, cache = q.CSA2_FP8_QUERY_AUTOTUNED_OP, tuner.profiling_cache
     shapes = tuple(t.shape for t in args)
 
@@ -43,8 +43,6 @@ def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> 
         return cache.get_cache_key(op, runner, shapes, runner.tuning_config)
 
     legacy_runner = q.FP8QueryGemmRunner(False, args[5].dtype)
-    compiled = None
-    compiled_key = (args[0].get_device(), args[5].dtype)
     if m != 1536:
         tmem_runner = q._TmemAQueryGemmRunner(False, args[5].dtype)
         cache[key(tmem_runner)] = (1, q._TMEM_A_TACTIC_INDEX, 0.1)
@@ -55,12 +53,13 @@ def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> 
         cold_graph.replay()
         assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
         cache[key(legacy_runner)] = (0, 6, 0.2)
-        assert q.fp8_query_gemm(*args, out, tune=False)
+        with patch.object(q, "_run_fp8_query_gemm", return_value=True) as launch:
+            assert q.fp8_query_gemm(*args, out, tune=False)
+        assert launch.call_args.kwargs["pdl_prefetch_b"] == 4
         assert not qb_tmem_a_sm103._COMPILED
         cache.drop_entry(key(legacy_runner))
         warm_args = _problem(16384, 64, 1280, seed=16384)
         assert qb_tmem_a_sm103.run_qb_tmem_a_sm103(warm_args, out[:16384])
-        compiled = qb_tmem_a_sm103._COMPILED[compiled_key]
     elif m == 16512:
         monkeypatch.setattr(
             qb_tmem_a_sm103, "run_qb_tmem_a_sm103", Mock(side_effect=AssertionError("odd M tiles"))
@@ -78,26 +77,25 @@ def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> 
             assert amax_runner(list(args), tactic=tactic, quant_q=out, amax=amax)
         assert launch.call_args.kwargs["cluster"] == (2, 1)
 
+    compiled = next(iter(qb_tmem_a_sm103._COMPILED.values()), None)
     graph = torch.cuda.CUDAGraph()
     torch.bitwise_not(expected.view(torch.uint8), out=out.view(torch.uint8))
     for context in (nullcontext(), torch.cuda.graph(graph)):
-        with patch.object(q, "_run_fp8_query_gemm", wraps=q._run_fp8_query_gemm) as legacy:
-            with context:
-                assert q.fp8_query_gemm(*args, out, tune=False)
-            if m == 16639:
-                assert qb_tmem_a_sm103._COMPILED[compiled_key] is compiled
-                legacy.assert_not_called()
-            else:
-                legacy.assert_called_once()
-                cluster = (2, 2) if m == 1536 else (2, 1)
-                assert legacy.call_args.kwargs["cluster"] == cluster
-                assert legacy.call_args.kwargs["b_evict_first"] == (m == 1536)
+        with patch.object(q, "_run_fp8_query_gemm", wraps=q._run_fp8_query_gemm) as legacy, context:
+            assert q.fp8_query_gemm(*args, out, tune=False)
+        if m == 16639:
+            assert next(iter(qb_tmem_a_sm103._COMPILED.values())) is compiled
+            legacy.assert_not_called()
+        else:
+            legacy.assert_called_once()
+            assert legacy.call_args.kwargs["cluster"] == ((2, 2) if m == 1536 else (2, 1))
+            assert legacy.call_args.kwargs["b_evict_first"] == (m == 1536)
         assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
     alpha, positions = args[4:6]
     alpha.fill_(0.75)
     positions.copy_((positions + 1) % 64)
     graph.replay()
-    reference()
+    assert reference()
     assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
 
 
@@ -125,18 +123,13 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     key = cache.get_cache_key(op, runner, tuple(x.shape for x in inputs), runner.tuning_config)
     tactic = ("cublaslt", 0)
     assert tactic in runner.get_valid_tactics(inputs, None)
-    for i in (1, 3):
-        bad = inputs.copy()
-        bad[i] = bad[i].new_empty((bad[i].numel() + 1,))[1:].view_as(bad[i])
-        assert tactic not in runner.get_valid_tactics(bad, None)
     cache.add_independent_op(op, strategy=runner.tuning_config.distributed_tuning_strategy)
     cache[key] = (0, tactic, 0.1)
     path = tmp_path / "qb-tactics.json"
     cache.save_cache(path, rank=0)
-
-    rank_1_cache = AutoTuner().profiling_cache
-    rank_1_cache.load_cache(path, rank=1)
-    assert key not in rank_1_cache.get_specific_custom_op(op)
+    cache.clear()
+    cache.load_cache(path, rank=1)
+    assert key not in cache.get_specific_custom_op(op)
     cache.load_cache(path, rank=0)
 
     attention = Mock(_fuse_q_norm_quant=True, _lowm_projects=Mock(return_value=False))
@@ -164,7 +157,13 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         assert run.call_args.kwargs["tactic"] == 0
         expected = project(native)
         fallback = CSA2QbMXFP8GemmRunner(torch.bfloat16, tuning_backends)
+        run.side_effect = AssertionError("cuBLASLt ran with ineligible inputs")
         assert torch.equal(fallback(small_inputs, tactic=tactic), fallback(small_inputs, tactic=-1))
+        with patch.object(fallback.runners[native[0]], "forward", return_value=expected):
+            for i in (1, 3):
+                bad = inputs.copy()
+                bad[i] = bad[i].new_empty((bad[i].numel() + 1,))[1:].view_as(bad[i])
+                assert fallback(bad, tactic=tactic) is expected
         run.assert_called_once()
         with pytest.raises(ValueError, match="Invalid MXFP8 allowed backends"):
             project(())
@@ -174,14 +173,19 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     expected = project(native)
     assert torch.equal(captured.view(torch.int16), expected.view(torch.int16))
 
-    profile_kernel = tuner._profile_single_kernel
+    timings: dict[tuple, float] = {}
+
+    def profile(**kwargs: Any) -> float:
+        elapsed = timings[kwargs["tactic"]] = AutoTuner._profile_single_kernel(tuner, **kwargs)
+        return elapsed
+
     with (
         patch.object(tuner, "_is_distributed", return_value=True),
         patch.object(tuner, "_hit_on_all_ranks", side_effect=AssertionError("Q-B collective")),
-        patch.object(tuner, "_profile_single_kernel", wraps=profile_kernel) as profile,
+        patch.object(tuner, "_profile_single_kernel", side_effect=profile),
         autotune(),
     ):
         for tensors in (small_inputs, inputs):
             projection.mxfp8_query_gemm(*tensors, allowed_backends=tuning_backends, query_b=True)
-    assert any(call.kwargs["tactic"] == tactic for call in profile.call_args_list)
+    assert tactic in timings and isfinite(timings[tactic])
     assert len(cache.get_specific_custom_op(op)) == 3
