@@ -401,21 +401,29 @@ def test_modelopt_nvfp4_linear_attention(quant_algo: QuantAlgo, tp_size: int) ->
         .view(torch.float8_e4m3fn)
         .view(-1, 2)
     )
-    qkv_rows = 2 * _Q_ROWS + _V_ROWS
+    proj_rows = (
+        {"q": _Q_ROWS, "k": _Q_ROWS, "v": _V_ROWS, "z": _V_ROWS}
+        if quant_algo == QuantAlgo.MIXED_PRECISION
+        else {"qkv": 2 * _Q_ROWS + _V_ROWS, "z": _V_ROWS}
+    )
     weights = {}
     prefix = "model.language_model.layers.0.linear_attn"
-    for proj, rows in (("qkv", slice(None, qkv_rows)), ("z", slice(qkv_rows, None))):
+    start = 0
+    for proj, size in proj_rows.items():
+        rows = slice(start, start + size)
+        start += size
         name = f"{prefix}.in_proj_{proj}"
         weights[f"{name}.weight"] = packed[rows]
         weights[f"{name}.weight_scale"] = scales[rows]
-        weights[f"{name}.weight_scale_2"] = torch.tensor(0.125)
-        weights[f"{name}.input_scale"] = torch.tensor(0.25)
+        shape = (1,) if proj == "q" else ()
+        weights[f"{name}.weight_scale_2"] = torch.full(shape, 0.125)
+        weights[f"{name}.input_scale"] = torch.full(shape, 0.25)
 
     fused = f"{_ATTN_PREFIX}.in_proj_qkvz"
     if quant_algo == QuantAlgo.MIXED_PRECISION:
         mapper._config.quant_config_dict = {
             f"{prefix}.in_proj_{proj}": QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
-            for proj in ("qkv", "z")
+            for proj in proj_rows
         }
         _normalize_qwen35_quant_config_dict(mapper.config)
         assert mapper.config.quant_config_dict[fused].quant_algo == QuantAlgo.NVFP4

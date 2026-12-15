@@ -469,6 +469,9 @@ def test_qwen35_dense_vl_normalizes_native_nvfp4_mlp_paths(sm_version: int) -> N
         ),
         # Mixed FP8 schemes cannot share one fused Linear: no fused entry.
         (QuantAlgo.FP8, QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN, None),
+        (QuantAlgo.NVFP4, QuantAlgo.NVFP4, QuantAlgo.NVFP4),
+        # Mixed NVFP4/FP8 schemes cannot share one fused Linear: no fused entry.
+        (QuantAlgo.NVFP4, QuantAlgo.FP8, None),
     ],
 )
 def test_qwen35_fuses_fp8_linear_attn_in_proj_entries(

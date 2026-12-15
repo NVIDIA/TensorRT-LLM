@@ -72,7 +72,10 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
        requantized onto one shared scale and kept FP8
        (_requantize_linear_attn_fp8_qkvz), falling back to bf16 dequant
        (_dequantize_linear_attn_fp8_per_tensor) when the fused module has no
-       FP8 quant entry.
+       FP8 quant entry.  For NVFP4 in_proj projections, block weight_scale
+       tensors are packed alongside the rows while input_scale and
+       weight_scale_2 must match across the split projections and are kept
+       once under the fused key.
 
     3. MoE expert tensors (handled in handle_special_instance_module):
        Qwen3.5 BF16 checkpoints store fused gate_up_proj/down_proj per expert

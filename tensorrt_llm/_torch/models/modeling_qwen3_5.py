@@ -579,9 +579,10 @@ def _normalize_qwen35_quant_config_dict(
     Split linear-attn in_proj projections (in_proj_qkv/in_proj_z or fully
     split q/k/v/z) are fused into a single ``in_proj_qkvz`` Linear at runtime.
     When all of them share one FP8 or NVFP4 scheme, a single entry is synthesized under
-    the fused module name. Per-tensor FP8 weights are requantized onto a shared
-    scale (_requantize_linear_attn_fp8_qkvz). Per-channel FP8 and per-block NVFP4
-    scales are packed with the rows. NVFP4 requires shared scalar scales.
+    the fused module name; other sets get no fused entry (per-tensor FP8 ones load as
+    bf16, NVFP4 ones are not supported). Per-tensor FP8 weights are requantized onto a
+    shared scale (_requantize_linear_attn_fp8_qkvz). Per-channel FP8 and per-block
+    NVFP4 scales are packed with the rows, and NVFP4 requires shared scalar scales.
 
     The ``lm_head`` entry is kept when ``keep_lm_head_quant`` (see
     _lm_head_nvfp4_enabled) -- promoted to NVFP4 on SM100/103 for 16-element
