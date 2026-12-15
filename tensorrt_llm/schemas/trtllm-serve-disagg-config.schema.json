@@ -3252,6 +3252,19 @@
           "title": "Generation Config",
           "type": "string"
         },
+        "generation_host_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GenerationHostConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional host optimizations for high concurrency generation.",
+          "status": "prototype"
+        },
         "gms_config": {
           "$ref": "#/$defs/GmsConfig",
           "description": "GPU Memory Service (GMS) weight sharing config.",
@@ -5945,6 +5958,40 @@
         }
       },
       "title": "GenPreemptionConfig",
+      "type": "object"
+    },
+    "GenerationHostConfig": {
+      "additionalProperties": false,
+      "description": "Host scheduling and response transport for streaming generation.",
+      "properties": {
+        "packed_postproc": {
+          "default": false,
+          "description": "Forward packed streaming responses from attention DP peers to IPC postprocessing workers. Use native metadata scans when available.",
+          "title": "Packed Postproc",
+          "type": "boolean"
+        },
+        "rank0_io_gate_ms": {
+          "default": 0,
+          "description": "Maximum time in milliseconds that rank zero defers worker I/O during a forward or sampling launch. Zero disables the gate. The gate takes precedence over the GPU wait intake policy.",
+          "maximum": 30,
+          "minimum": 0,
+          "title": "Rank0 Io Gate Ms",
+          "type": "integer"
+        },
+        "stage_responses": {
+          "default": false,
+          "description": "In the overlap loop, publish responses at the next GPU wait without delaying request parsing. This can add one iteration.",
+          "title": "Stage Responses",
+          "type": "boolean"
+        },
+        "stagger_stream_interval": {
+          "default": false,
+          "description": "Spread periodic stream responses across decoding iterations by request ID. Keep first content and final responses immediate.",
+          "title": "Stagger Stream Interval",
+          "type": "boolean"
+        }
+      },
+      "title": "GenerationHostConfig",
       "type": "object"
     },
     "GmsConfig": {
@@ -12883,6 +12930,19 @@
       "status": "prototype",
       "title": "Generation Config",
       "type": "string"
+    },
+    "generation_host_config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GenerationHostConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional host optimizations for high concurrency generation.",
+      "status": "prototype"
     },
     "generation_servers": {
       "anyOf": [

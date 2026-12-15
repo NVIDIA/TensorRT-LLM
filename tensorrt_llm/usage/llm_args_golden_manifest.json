@@ -602,6 +602,26 @@
       "path": "generation_config"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "generation_host_config.packed_postproc"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "generation_host_config.rank0_io_gate_ms"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "generation_host_config.stage_responses"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "generation_host_config.stagger_stream_interval"
+    },
+    {
       "allowed_values": [
         "auto",
         "rw",

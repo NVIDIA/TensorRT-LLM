@@ -195,7 +195,7 @@ if constraints_file.exists():
 if on_windows:
     package_data = [
         'libs/th_common.dll', 'libs/tensorrt_llm.dll', 'bindings.*.pyd',
-        "include/**/*", 'libs/libth_visual_gen_*.dll'
+        '_postproc.*.pyd', "include/**/*", 'libs/libth_visual_gen_*.dll'
     ]
 else:
     package_data = [
@@ -217,6 +217,7 @@ else:
         'libs/nvshmem/nvshmem_bootstrap_uid.so.3',
         'libs/nvshmem/nvshmem_transport_ibgda.so.103',
         'bindings.*.so',
+        '_postproc.*.so',
         'deep_ep/LICENSE',
         'deep_ep/*.py',
         'deep_ep_cpp_tllm.*.so',

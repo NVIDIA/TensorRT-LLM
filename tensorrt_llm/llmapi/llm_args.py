@@ -9465,6 +9465,31 @@ _TORCH_LLMARGS_REMOVED_ARG_CHECKS: Dict[str, Callable[[Any], None]] = {
 TORCH_LLMARGS_REMOVED_ARGS = frozenset(_TORCH_LLMARGS_REMOVED_ARG_CHECKS)
 
 
+class GenerationHostConfig(StrictBaseModel):
+    """Host scheduling and response transport for streaming generation."""
+
+    stagger_stream_interval: bool = Field(
+        default=False,
+        description="Spread periodic stream responses across decoding iterations "
+        "by request ID. Keep first content and final responses immediate.")
+    stage_responses: bool = Field(
+        default=False,
+        description="In the overlap loop, publish responses at the next GPU "
+        "wait without delaying request parsing. This can add one iteration.")
+    rank0_io_gate_ms: int = Field(
+        default=0,
+        ge=0,
+        le=30,
+        description="Maximum time in milliseconds that rank zero defers worker "
+        "I/O during a forward or sampling launch. Zero disables the gate. "
+        "The gate takes precedence over the GPU wait intake policy.")
+    packed_postproc: bool = Field(
+        default=False,
+        description="Forward packed streaming responses from attention DP peers "
+        "to IPC postprocessing workers. Use native metadata scans when available."
+    )
+
+
 class TorchLlmArgs(BaseLlmArgs):
     # PyTorch backend specific configurations
     generation_config: Literal["auto", "trtllm"] = Field(
@@ -9831,6 +9856,12 @@ class TorchLlmArgs(BaseLlmArgs):
         description="Print the iteration log: every iteration, or every "
         "iter_perf_stats_interval iterations while enable_iter_perf_stats is true.",
         status="beta")
+
+    generation_host_config: Optional[GenerationHostConfig] = Field(
+        default=None,
+        description=
+        "Optional host optimizations for high concurrency generation.",
+        status="prototype")
 
     enable_client_io_during_gpu_wait: bool = Field(
         default=False,
