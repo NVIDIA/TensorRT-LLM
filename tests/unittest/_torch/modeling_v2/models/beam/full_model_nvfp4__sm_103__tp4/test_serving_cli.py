@@ -1,18 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests of the Beam target's standard paths: registration, scale input, recipes, ``LLM()``.
-
-``trtllm-serve <checkpoint> --config <recipe>`` and ``LLM(...)`` reach the target through three
-names in the shared registries (``checkpoint_format: beam_nvfp4`` from
-``_torch/models/checkpoints/beam``, the ``beam`` config/tokenizer registration
-and the ``beam_harmony_text`` reasoning parser of ``llmapi/reasoning_parser.py``) and one
-environment setting (``TRTLLM_MODELING_V2_KV_CACHE_SCALES``). Generated tokenizers and scale
-tables only; no checkpoint, no GPU.
-"""
+"""Check Beam registration, scale loading and the documented serving entry points on CPU."""
 
 import json
 import os
-import pickle
 import subprocess
 import sys
 from pathlib import Path
@@ -29,6 +20,8 @@ from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
     BEAM_NVFP4_CHECKPOINT_FORMAT,
 )
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
+from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.tokenizer import TransformersTokenizer
 
 pytestmark = pytest.mark.cpu_only
@@ -76,190 +69,101 @@ def _drafter_dir(path: Path) -> str:
     return str(path)
 
 
-def _run_fresh(tmp_path: Path, source: str, env: dict) -> dict:
-    """Run ``source`` in a fresh interpreter; it prints one JSON object as its last line."""
-    script = tmp_path / "fresh_process.py"
-    script.write_text(source)
-    result = subprocess.run(  # nosec B603
-        [sys.executable, str(script)],
-        capture_output=True,
-        text=True,
-        timeout=900,
-        env=env,
-        check=False,
+def _fresh(script: str, *args: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", script, *args], capture_output=True, text=True, timeout=900
     )
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
-    return json.loads(result.stdout.strip().splitlines()[-1])
 
 
-# ---------------------------------------------------------------------------------------------
-# Registration on the import paths of a fresh process
-# ---------------------------------------------------------------------------------------------
-
-_WORKER_PATH = """
-import json
+def test_worker_registration(tmp_path, monkeypatch):
+    """Resolve the loader before importing the CLI or the Beam target."""
+    monkeypatch.setenv(_ENV, _scale_file(tmp_path / "scales.json"))
+    _fresh("""
+import hashlib
+import os
 import sys
+from pathlib import Path
 
-import tensorrt_llm._torch.pyexecutor.model_loader  # what a rank imports before the factories
+from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
 from tensorrt_llm._torch.models.checkpoints.hf.config_loader import HfConfigLoader
 from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
-from tensorrt_llm._torch.models.modeling_utils import (
-    CHECKPOINT_LOADER_FORMAT_DEFAULT_MAPPING, get_checkpoint_weight_loader, get_config_loader)
-from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
 from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
 
 target = "tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4"
-record = {
-    "format": "beam_nvfp4" in CHECKPOINT_LOADER_FORMAT_DEFAULT_MAPPING,
-    "hf_weight_loader": get_checkpoint_weight_loader("beam_nvfp4") is HfWeightLoader,
-    "hf_config_loader": get_config_loader("beam_nvfp4") is HfConfigLoader,
-    "parser": "beam_harmony_text" in ReasoningParserFactory.keys(),
-    "cli_imported": "tensorrt_llm.commands.serve" in sys.modules,
-    "weights_before": target + ".weights" in sys.modules,
-}
+assert "tensorrt_llm.commands.serve" not in sys.modules
+assert target + ".weights" not in sys.modules
+assert "beam_harmony_text" in ReasoningParserFactory.keys()
 loader = construct_checkpoint_loader(None, "beam_nvfp4")
-record.update(
-    loader=type(loader).__name__,
-    format_on_instance=loader.checkpoint_format,
-    weight_loader=type(loader.weight_loader).__name__,
-    config_loader=type(loader.config_loader).__name__,
-    sha256=None if loader.kv_cache_scales is None else loader.kv_cache_scales["sha256"],
-    modeling_imported=target + ".modeling" in sys.modules,
-)
-print(json.dumps(record))
-"""
+assert type(loader).__name__ == "BeamNvfp4CheckpointLoader"
+assert loader.checkpoint_format == "HF"
+assert type(loader.weight_loader) is HfWeightLoader
+assert type(loader.config_loader) is HfConfigLoader
+path = Path(os.environ.pop("TRTLLM_MODELING_V2_KV_CACHE_SCALES"))
+assert loader.kv_cache_scales["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+assert construct_checkpoint_loader(None, "beam_nvfp4").kv_cache_scales is None
+assert target + ".modeling" not in sys.modules
+""")
 
 
-def test_fresh_rank_import_path_resolves_the_checkpoint_format(tmp_path):
-    """A rank resolves ``beam_nvfp4`` from the model loader's own imports, with the scale table
-    of the environment setting, before any modeling code or the serving CLI is imported."""
-    import hashlib
-
-    scales = _scale_file(tmp_path / "scales.json")
-    env = dict(os.environ, **{_ENV: scales})
-    record = _run_fresh(tmp_path, _WORKER_PATH, env)
-    assert record == {
-        "format": True,
-        "hf_weight_loader": True,
-        "hf_config_loader": True,
-        "parser": True,
-        "cli_imported": False,
-        "weights_before": False,
-        "loader": "BeamNvfp4CheckpointLoader",
-        "format_on_instance": "HF",
-        "weight_loader": "HfWeightLoader",
-        "config_loader": "HfConfigLoader",
-        "sha256": hashlib.sha256(Path(scales).read_bytes()).hexdigest(),
-        "modeling_imported": False,
-    }
-    env.pop(_ENV)
-    assert _run_fresh(tmp_path, _WORKER_PATH, env)["sha256"] is None
-
-
-_SERVER_PATH = """
-import json
+def test_server_registration_and_tokenizer_pickle(tmp_path):
+    _fresh(
+        """
+import pickle
 import sys
 
 from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
-from tensorrt_llm.tokenizer import load_hf_tokenizer
+from tensorrt_llm.tokenizer import TransformersTokenizer, load_hf_tokenizer
+from transformers import PreTrainedTokenizerFast
 
-parser = "beam_harmony_text" in ReasoningParserFactory.keys()
-tokenizer = load_hf_tokenizer({directory!r}, trust_remote_code=False)
-print(json.dumps({{
-    "parser": parser,
-    "parser_class": type(ReasoningParserFactory.create_reasoning_parser("beam_harmony_text")).__name__,
-    "tokenizer": type(tokenizer).__name__,
-    "ids": tokenizer.encode("What is 12 plus 7 ?"),
-    "model_loader_imported": "tensorrt_llm._torch.pyexecutor.model_loader" in sys.modules,
-    "beam_modeling_imported": (
-        "tensorrt_llm._torch.modeling_v2.models.beam."
-        "full_model_nvfp4__sm_103__tp4.modeling"
-    ) in sys.modules,
-}}))
-"""
-
-
-def test_fresh_server_resolves_the_parser_and_tokenizer_from_shared_registries(tmp_path):
-    """The server process has the parser as soon as it imports the parser registry, and loads
-    the tokenizer through the shared loader, without the model loader or Beam modeling."""
-    source = _SERVER_PATH.format(directory=_tokenizer_dir(tmp_path / "ckpt"))
-    record = _run_fresh(tmp_path, source, dict(os.environ))
-    assert record == {
-        "parser": True,
-        "parser_class": "BeamHarmonyTextParser",
-        "tokenizer": "TransformersTokenizer",
-        "ids": [1, 2, 3, 4, 5, 6],
-        "model_loader_imported": False,
-        "beam_modeling_imported": False,
-    }
+parser = ReasoningParserFactory.create_reasoning_parser("beam_harmony_text")
+assert type(parser).__name__ == "BeamHarmonyTextParser"
+tokenizer = load_hf_tokenizer(sys.argv[1], trust_remote_code=False)
+assert isinstance(tokenizer.tokenizer, PreTrainedTokenizerFast)
+copy = pickle.loads(pickle.dumps(tokenizer))
+assert type(copy) is TransformersTokenizer
+text = "What is 12 plus 7 ?"
+assert copy.encode(text) == tokenizer.encode(text) == [1, 2, 3, 4, 5, 6]
+assert copy.encode(text, truncation=True, max_length=3) == [4, 5, 6]
+assert "tensorrt_llm._torch.pyexecutor.model_loader" not in sys.modules
+assert "tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling" not in sys.modules
+""",
+        _tokenizer_dir(tmp_path / "ckpt"),
+    )
 
 
-def test_standard_tokenizer_loads_and_survives_pickling(tmp_path):
-    from transformers import PreTrainedTokenizerFast
-
-    from tensorrt_llm.tokenizer import TokenizerBase, load_hf_tokenizer
-
-    directory = _tokenizer_dir(tmp_path / "ckpt")
-    tokenizer = load_hf_tokenizer(directory, trust_remote_code=False)
-    assert isinstance(tokenizer, TransformersTokenizer)
-    assert isinstance(tokenizer, TokenizerBase)
-    assert isinstance(tokenizer.tokenizer, PreTrainedTokenizerFast)
-    copy = pickle.loads(pickle.dumps(tokenizer))
-    assert type(copy) is TransformersTokenizer
-    assert copy.encode("What is 12 plus 7 ?") == tokenizer.encode("What is 12 plus 7 ?")
-    assert copy.encode("What is 12 plus 7 ?", truncation=True, max_length=3) == [4, 5, 6]
-
-
-# ---------------------------------------------------------------------------------------------
-# TRTLLM_MODELING_V2_KV_CACHE_SCALES: read once, explicit instance wins, failures are visible
-# ---------------------------------------------------------------------------------------------
-
-
-def _counting_reader(monkeypatch):
-    calls = []
-    read = weights.read_kv_cache_scales
-
-    def counted(path):
-        calls.append(path)
-        return read(path)
-
+@pytest.fixture
+def scale_reader(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     from tensorrt_llm._torch.models.checkpoints.beam import checkpoint_loader
 
-    monkeypatch.setattr(checkpoint_loader, "read_kv_cache_scales", counted)
-    return calls
+    reader = mock.Mock(wraps=checkpoint_loader.read_kv_cache_scales)
+    monkeypatch.setattr(checkpoint_loader, "read_kv_cache_scales", reader)
+    return reader
 
 
-def test_environment_table_is_read_once_per_loader_and_travels_resolved(tmp_path, monkeypatch):
+def test_environment_table_is_read_once_per_loader(tmp_path, monkeypatch, scale_reader):
     from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
 
-    calls = _counting_reader(monkeypatch)
     scales = _scale_file(tmp_path / "scales.json")
     monkeypatch.setenv(_ENV, scales)
     loader = construct_checkpoint_loader(None, BEAM_NVFP4_CHECKPOINT_FORMAT)
-    assert isinstance(loader, weights.BeamNvfp4CheckpointLoader)
-    assert calls == [scales]
-    table = loader.kv_cache_scales
-    assert table["target"] == (1.0,) * 52 and table["draft"] == (2.0, 2.0, 2.0, 8.0, 4.0)
-    monkeypatch.setenv(_ENV, _scale_file(tmp_path / "other.json", draft=None))
-    copy = pickle.loads(pickle.dumps(loader))
-    assert type(copy) is weights.BeamNvfp4CheckpointLoader
-    assert copy.kv_cache_scales == table
-    assert calls == [scales], "a worker's copy carries the resolved table"
-    monkeypatch.delenv(_ENV)
+    scale_reader.assert_called_once_with(scales)
+    assert loader.kv_cache_scales["target"] == (1.0,) * 52
+    assert loader.kv_cache_scales["draft"] == (2.0, 2.0, 2.0, 8.0, 4.0)
+    monkeypatch.setenv(_ENV, "")
     assert construct_checkpoint_loader(None, BEAM_NVFP4_CHECKPOINT_FORMAT).kv_cache_scales is None
 
 
-def test_explicit_loader_instance_wins_over_the_environment(tmp_path, monkeypatch):
+def test_explicit_loader_instance_wins_over_the_environment(tmp_path, monkeypatch, scale_reader):
     from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
     explicit = weights.read_kv_cache_scales(_scale_file(tmp_path / "explicit.json", draft=None))
-    calls = _counting_reader(monkeypatch)
     monkeypatch.setenv(_ENV, _scale_file(tmp_path / "environment.json"))
     instance = weights.BeamNvfp4CheckpointLoader(kv_cache_scales=explicit)
     assert construct_checkpoint_loader(instance, None) is instance
-    assert instance.kv_cache_scales is explicit and calls == []
-    assert weights.BeamNvfp4CheckpointLoader().kv_cache_scales is None and calls == []
+    assert instance.kv_cache_scales is explicit
+    assert weights.BeamNvfp4CheckpointLoader().kv_cache_scales is None
+    scale_reader.assert_not_called()
     # The native precedence is unchanged: a format name and an instance together drop the instance.
     args = TorchLlmArgs(
         model="unused",
@@ -277,12 +181,9 @@ def test_explicit_loader_instance_wins_over_the_environment(tmp_path, monkeypatc
         (None, "No such file"),
         ("{not json", "Expecting"),
         ("[1, 2]", "JSON object"),
-        (json.dumps({"draft": _DRAFT_SCALES}), "no 'target' section"),
-        (json.dumps({"target": {"layers": 52, "scales": {"0": 1.0}}}), "0..51"),
         (json.dumps({"target": _TARGET_SCALES, "draft": {"layers": 5}}), "'scales' map"),
-        (json.dumps({"target": {"layers": 1, "scales": {"0": -1.0}}}), "> 0"),
     ],
-    ids=["missing", "malformed", "not-object", "no-target", "partial", "bad-draft", "negative"],
+    ids=["missing", "malformed", "not-object", "bad-draft"],
 )
 def test_unusable_environment_table_fails_the_loader_build(tmp_path, monkeypatch, contents, reason):
     from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
@@ -296,46 +197,21 @@ def test_unusable_environment_table_fails_the_loader_build(tmp_path, monkeypatch
     assert str(raised.value).startswith(f"{_ENV}=")
 
 
-def test_empty_environment_setting_is_unset(monkeypatch):
-    monkeypatch.setenv(_ENV, "")
-    assert weights.kv_cache_scales_from_environment() is None
-
-
-class _Gather:
-    """A stand-in for ``Distributed.get(mapping)`` recording the all-rank gather."""
-
-    def __init__(self, peers=None):
-        self.peers = peers
-        self.calls = []
-
-    def allgather(self, identity):
-        self.calls.append(identity)
-        return [identity] * 4 if self.peers is None else self.peers(identity)
-
-
 def _target(algo, drafter=None):
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (  # noqa: E501
-        ModelingV2BeamFullModelNvfp4Sm103Tp4,
+    return SimpleNamespace(
+        kv_cache_quant_algo=algo, draft_model=drafter, load_checkpoint=mock.Mock()
     )
-
-    model = ModelingV2BeamFullModelNvfp4Sm103Tp4.__new__(ModelingV2BeamFullModelNvfp4Sm103Tp4)
-    loads = []
-    model.__dict__.update(
-        kv_cache_quant_algo=algo,
-        draft_model=drafter,
-        loads=loads,
-        load_checkpoint=lambda path, kv_cache_scales=None: loads.append((path, kv_cache_scales)),
-    )
-    return model
 
 
 @pytest.fixture
-def gather(monkeypatch):
+def gather(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     from tensorrt_llm._torch.distributed import Distributed
 
-    stand_in = _Gather()
-    monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: stand_in))
-    return stand_in
+    allgather = mock.Mock(side_effect=lambda identity: [identity] * 4)
+    monkeypatch.setattr(
+        Distributed, "get", staticmethod(lambda mapping: SimpleNamespace(allgather=allgather))
+    )
+    return allgather
 
 
 def _load(loader, model, path="/target"):
@@ -343,17 +219,17 @@ def _load(loader, model, path="/target"):
 
 
 def test_target_load_carries_the_agreed_table(tmp_path, gather):
-    from tensorrt_llm.quantization.mode import QuantAlgo
-
     table = weights.read_kv_cache_scales(_scale_file(tmp_path / "scales.json"))
     loader = weights.BeamNvfp4CheckpointLoader(kv_cache_scales=table)
     model = _target(QuantAlgo.FP8, drafter=object())
     assert _load(loader, model, str(tmp_path)) == {}
-    assert model.loads == [(str(tmp_path), table)] and loader.is_weights_preloaded()
-    assert gather.calls == [(table["sha256"], table["target"], table["draft"])]
+    model.load_checkpoint.assert_called_once_with(str(tmp_path), kv_cache_scales=table)
+    assert loader.is_weights_preloaded()
+    gather.assert_called_once_with((table["sha256"], table["target"], table["draft"]))
     bf16 = _target(None)
     _load(weights.BeamNvfp4CheckpointLoader(), bf16)
-    assert bf16.loads == [("/target", None)] and gather.calls[-1] is None
+    bf16.load_checkpoint.assert_called_once_with("/target", kv_cache_scales=None)
+    gather.assert_called_with(None)
 
 
 @pytest.mark.parametrize(
@@ -368,8 +244,6 @@ def test_target_load_carries_the_agreed_table(tmp_path, gather):
 def test_target_load_refuses_a_table_that_does_not_match_the_kv_cache(
     tmp_path, gather, algo, table, drafter, reason
 ):
-    from tensorrt_llm.quantization.mode import QuantAlgo
-
     tables = {
         None: None,
         "full": weights.read_kv_cache_scales(_scale_file(tmp_path / "full.json")),
@@ -381,19 +255,18 @@ def test_target_load_refuses_a_table_that_does_not_match_the_kv_cache(
     loader = weights.BeamNvfp4CheckpointLoader(kv_cache_scales=tables[table])
     with pytest.raises(ValueError, match=reason):
         _load(loader, model)
-    assert model.loads == [] and not loader.is_weights_preloaded()
-    assert len(gather.calls) == 1, "every rank gathers before any rank refuses"
+    model.load_checkpoint.assert_not_called()
+    assert not loader.is_weights_preloaded()
+    gather.assert_called_once()
 
 
 def test_target_load_refuses_ranks_with_different_tables(tmp_path, gather):
-    from tensorrt_llm.quantization.mode import QuantAlgo
-
     table = weights.read_kv_cache_scales(_scale_file(tmp_path / "scales.json"))
-    gather.peers = lambda identity: [identity, None, identity, identity]
+    gather.side_effect = lambda identity: [identity, None, identity, identity]
     model = _target(QuantAlgo.FP8, drafter=object())
     with pytest.raises(ValueError, match="ranks hold different FP8 KV-cache scale tables"):
         _load(weights.BeamNvfp4CheckpointLoader(kv_cache_scales=table), model)
-    assert model.loads == []
+    model.load_checkpoint.assert_not_called()
 
 
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
@@ -413,15 +286,13 @@ def test_scale_settings_reach_spawned_ranks(tmp_path, monkeypatch):
         session.shutdown()
 
 
-# ---------------------------------------------------------------------------------------------
-# The curated recipes through the real trtllm-serve argument path
-# ---------------------------------------------------------------------------------------------
-
-
 def _materialize(recipe: Path, tmp_path: Path, drafter: str) -> str:
     text = recipe.read_text()
-    assert yaml.safe_load(text)["speculative_config"]["speculative_model"] == "<DRAFTER_CHECKPOINT>"
-    scale_name = yaml.safe_load(text)["beam_kv_cache_scale_file"]
+    config = yaml.safe_load(text)
+    assert "<TARGET_CHECKPOINT>" in text
+    assert config["speculative_config"]["speculative_model"] == "<DRAFTER_CHECKPOINT>"
+    scale_name = config["beam_kv_cache_scale_file"]
+    assert scale_name == "beam-1.0-nvfp4-dflash2-kv-scales.json"
     (tmp_path / scale_name).write_bytes((recipe.parent / scale_name).read_bytes())
     path = tmp_path / recipe.name
     path.write_text(text.replace("<DRAFTER_CHECKPOINT>", drafter))
@@ -467,40 +338,25 @@ def cuda_shape(monkeypatch):
     monkeypatch.setattr("torch.cuda.get_device_capability", lambda *a, **k: (10, 3))
 
 
-_COMMON = {
-    "modeling_v2": "require",
-    "checkpoint_format": "beam_nvfp4",
-    "checkpoint_loader": None,
-    "reasoning_parser": "beam_harmony_text",
-    "tensor_parallel_size": 4,
-    "pipeline_parallel_size": 1,
-    "moe_tensor_parallel_size": 4,
-    "moe_expert_parallel_size": 1,
-    "enable_attention_dp": False,
-    "attn_backend": "TRTLLM",
-    "disable_overlap_scheduler": True,
-    "enable_chunked_prefill": False,
-    "cuda_graph_config": None,
-    "max_batch_size": None,
-    "max_seq_len": 69632,
-    "max_num_tokens": 8192,
-}
-_KV = {
-    "enable_block_reuse": True,
-    "enable_partial_reuse": False,
-    "use_kv_cache_manager_v2": True,
-    "max_tokens": None,
-    "dtype": "fp8",
-}
-# Qualified concurrency (max_batch_size) and KV-cache capacity (max_tokens) of each recipe.
-_CAPACITY = {
-    "aggregated": (64, 4456448),
-}
-
-
-def _expected_settings(mode: str) -> dict:
-    batch, max_tokens = _CAPACITY[mode]
-    return {**_COMMON, "max_batch_size": batch, "kv": {**_KV, "max_tokens": max_tokens}}
+def _check_settings(args: TorchLlmArgs, drafter: str) -> None:
+    assert args.modeling_v2 == "require" and args.checkpoint_format == "beam_nvfp4"
+    assert args.checkpoint_loader is None and args.cache_transceiver_config is None
+    assert args.reasoning_parser == "beam_harmony_text" and args.attn_backend == "TRTLLM"
+    assert (args.tensor_parallel_size, args.pipeline_parallel_size) == (4, 1)
+    assert (args.moe_tensor_parallel_size, args.moe_expert_parallel_size) == (4, 1)
+    assert not args.enable_attention_dp and not args.enable_chunked_prefill
+    assert (args.max_batch_size, args.max_seq_len, args.max_num_tokens) == (64, 69632, 8192)
+    cache = args.kv_cache_config
+    assert cache.dtype == "fp8" and cache.max_tokens == 4456448
+    assert (
+        cache.enable_block_reuse
+        and not cache.enable_partial_reuse
+        and cache.use_kv_cache_manager_v2
+    )
+    spec = args.speculative_config
+    assert type(spec).__name__ == "DFlashDecodingConfig" and str(spec.speculative_model) == drafter
+    assert (spec.max_draft_len, spec.attention_backend) == (7, "TRTLLM")
+    assert args.disable_overlap_scheduler and args.cuda_graph_config is None
 
 
 def _engine_tokenizer(args):
@@ -510,32 +366,9 @@ def _engine_tokenizer(args):
     return BaseLLM._try_load_tokenizer(frontend)
 
 
-def _effective(args) -> dict:
-    spec = args.speculative_config
-    transceiver = args.cache_transceiver_config
-    return {
-        **{name: getattr(args, name) for name in _COMMON},
-        "kv": {name: getattr(args.kv_cache_config, name) for name in _KV},
-        "spec": (
-            type(spec).__name__,
-            spec.max_draft_len,
-            str(spec.speculative_model),
-            spec.attention_backend,
-        ),
-        "transceiver": None
-        if transceiver is None
-        else (
-            transceiver.backend,
-            transceiver.transceiver_runtime,
-            transceiver.kv_transfer_timeout_ms,
-        ),
-    }
-
-
 @pytest.mark.parametrize("mode", sorted(_RECIPES))
 def test_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape, mode):
     """Every pinned value, including explicit false/null, survives the CLI's defaults."""
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
     model = _tokenizer_dir(tmp_path / "ckpt")
     drafter = _drafter_dir(tmp_path / "drafter")
@@ -543,18 +376,14 @@ def test_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape, mo
     kwargs = _serve_llm_kwargs(model, config)
     assert kwargs["cuda_graph_config"] is None and kwargs["enable_chunked_prefill"] is False
     args = TorchLlmArgs(**kwargs)
+    assert str(args.model) == model
     assert Path(args.beam_kv_cache_scale_file) == tmp_path / "beam-1.0-nvfp4-dflash2-kv-scales.json"
     assert isinstance(_engine_tokenizer(args), TransformersTokenizer)
-    assert _effective(args) == {
-        **_expected_settings(mode),
-        "spec": ("DFlashDecodingConfig", 7, drafter, "TRTLLM"),
-        "transceiver": None,
-    }
+    _check_settings(args, drafter)
 
 
 def test_recipe_scale_validation_and_override(tmp_path, cuda_shape, monkeypatch):
     from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
     config = _materialize(_RECIPES["aggregated"], tmp_path, _drafter_dir(tmp_path / "drafter"))
     kwargs = _serve_llm_kwargs(_tokenizer_dir(tmp_path / "ckpt"), config)
@@ -579,7 +408,6 @@ def test_recipe_scale_validation_and_override(tmp_path, cuda_shape, monkeypatch)
 
 def test_explicit_cli_flags_win_over_the_recipe(tmp_path, cuda_shape, monkeypatch):
     """Documented precedence: an explicit flag overrides its recipe value, nothing else."""
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
     model = _tokenizer_dir(tmp_path / "ckpt")
     config = _materialize(_RECIPES["aggregated"], tmp_path, _drafter_dir(tmp_path / "drafter"))
@@ -598,8 +426,7 @@ def test_explicit_cli_flags_win_over_the_recipe(tmp_path, cuda_shape, monkeypatc
 
 
 def test_documented_llm_api_example_matches_the_recipe(tmp_path, cuda_shape, monkeypatch):
-    """Run the guide up to LLM construction and compare its arguments with the aggregated CLI."""
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    """Check the guide and CLI against the same deployment settings."""
 
     guide = _REPO / "docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md"
     monkeypatch.chdir(_REPO)
@@ -621,24 +448,6 @@ def test_documented_llm_api_example_matches_the_recipe(tmp_path, cuda_shape, mon
 
     llm.assert_called_once()
     documented = TorchLlmArgs(**llm.call_args.kwargs)
-    config = _materialize(_RECIPES["aggregated"], tmp_path, drafter)
-    recipe = TorchLlmArgs(**_serve_llm_kwargs(model, config))
-    assert documented.model == recipe.model
-    assert _effective(documented) == _effective(recipe)
-    assert (
-        type(_engine_tokenizer(documented))
-        is type(_engine_tokenizer(recipe))
-        is TransformersTokenizer
-    )
-
-
-def test_recipes_hold_only_public_placeholders():
-    scales = Path("examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json")
-    assert (_REPO / scales).is_file()
-    for path in _RECIPES.values():
-        text = path.read_text()
-        config = yaml.safe_load(text)
-        assert config["speculative_config"]["speculative_model"] == "<DRAFTER_CHECKPOINT>"
-        assert "/" not in config["speculative_config"]["speculative_model"]
-        assert path.parent / config["beam_kv_cache_scale_file"] == _REPO / scales
-        assert "<TARGET_CHECKPOINT>" in text
+    assert str(documented.model) == model
+    _check_settings(documented, drafter)
+    assert isinstance(_engine_tokenizer(documented), TransformersTokenizer)

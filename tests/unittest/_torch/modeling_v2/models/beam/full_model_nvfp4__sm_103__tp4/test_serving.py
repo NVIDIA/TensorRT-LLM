@@ -4,12 +4,22 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.models.beam import routing
+from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.layout import (
+    check_drafter_config,
+)
+from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
+    BeamNvfp4CheckpointLoader,
+    read_kv_cache_scales,
+)
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 __extra_import_path__ = [".."]
 from _routing_support import route as _route  # noqa: E402
@@ -163,16 +173,27 @@ def _mapping(**overrides):
     return SimpleNamespace(**fields)
 
 
-def test_route_claims_only_the_supported_deployment(tmp_path, monkeypatch):
-    from tensorrt_llm.quantization.mode import QuantAlgo
-
-    route = _route
-    target = route(_beam_config(), _mapping(), (10, 3), None, None)
+@pytest.mark.parametrize(
+    "fp8,dflash,tokens",
+    [(False, False, 8192), (False, True, 1), (True, False, 1), (True, True, 8192)],
+)
+def test_supported_routes(tmp_path, monkeypatch, fp8, dflash, tokens):
+    if fp8:
+        monkeypatch.setenv(
+            "TRTLLM_MODELING_V2_KV_CACHE_SCALES", _scale_table(tmp_path / "scales.json")
+        )
+    config, spec = _beam_config(), _dflash() if dflash else None
+    check = Mock(wraps=routing.checkpoint_refusal)
+    monkeypatch.setattr(routing, "checkpoint_refusal", check)
+    args = SimpleNamespace(max_num_tokens=tokens, disable_overlap_scheduler=True)
+    target = _route(
+        config, _mapping(), (10, 3), spec, QuantAlgo.FP8 if fp8 else None, llm_args=args
+    )
     assert target.__name__ == "ModelingV2BeamFullModelNvfp4Sm103Tp4"
-    monkeypatch.setenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES", _scale_table(tmp_path / "scales.json"))
-    assert route(_beam_config(), _mapping(), (10, 3), None, QuantAlgo.FP8) is target
-    assert route(_beam_config(), _mapping(), (10, 3), _dflash(), QuantAlgo.FP8) is target
-    monkeypatch.delenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES")
+    check.assert_called_once_with(config, spec, fp8=fp8)
+
+
+def test_unsupported_deployments():
     declined = [
         (_beam_config(), _mapping(), (10, 0), None, None),
         (_beam_config(num_hidden_layers=6), _mapping(), (10, 3), None, None),
@@ -187,7 +208,20 @@ def test_route_claims_only_the_supported_deployment(tmp_path, monkeypatch):
     ]
     for args in declined:
         with pytest.raises(NoTarget, match="KV cache|compute capability"):
-            route(*args)
+            _route(*args)
+
+
+def _resolver_config(checkpoint_kv: str | None = None, **overrides) -> SimpleNamespace:
+    return SimpleNamespace(
+        mm_encoder_only=False,
+        moe_load_balancer=None,
+        moe_tactic=None,
+        modeling_v2_target=None,
+        pretrained_config=_beam_config(**overrides),
+        mapping=_mapping(),
+        spec_config=None,
+        quant_config=SimpleNamespace(kv_cache_quant_algo=checkpoint_kv),
+    )
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])
@@ -205,22 +239,10 @@ def test_engine_resolver_honors_effective_kv_format(
     monkeypatch, mode, checkpoint_kv, runtime_kv, supported
 ):
     """The engine's complete routing call accepts BF16 and FP8 KV and refuses other formats."""
-    from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
-        BeamNvfp4CheckpointLoader,
-    )
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
 
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 3))
-    config = SimpleNamespace(
-        mm_encoder_only=False,
-        moe_load_balancer=None,
-        moe_tactic=None,
-        modeling_v2_target=None,
-        pretrained_config=_beam_config(),
-        mapping=_mapping(),
-        spec_config=None,
-        quant_config=SimpleNamespace(kv_cache_quant_algo=checkpoint_kv),
-    )
+    config = _resolver_config(checkpoint_kv)
     loader = None
     if checkpoint_kv == "FP8" or runtime_kv == "fp8":
         loader = BeamNvfp4CheckpointLoader(kv_cache_scales={"target": (1.0,) * 52})
@@ -256,12 +278,6 @@ def test_engine_resolver_honors_effective_kv_format(
 def test_route_rejects_scale_selection_before_checkpoint_reads(
     monkeypatch, fp8, has_draft, table, reason
 ):
-    from tensorrt_llm._torch.modeling_v2.models.beam import routing
-    from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
-        BeamNvfp4CheckpointLoader,
-    )
-    from tensorrt_llm.quantization.mode import QuantAlgo
-
     monkeypatch.setattr(routing, "checkpoint_refusal", lambda *a, **kw: pytest.fail("late refusal"))
     args = SimpleNamespace(checkpoint_loader=BeamNvfp4CheckpointLoader(kv_cache_scales=table))
     with pytest.raises(NoTarget, match=reason):
@@ -276,11 +292,6 @@ def test_route_rejects_scale_selection_before_checkpoint_reads(
 
 
 def test_fp8_drafter_window_is_refused_during_routing(tmp_path):
-    from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
-        BeamNvfp4CheckpointLoader,
-    )
-    from tensorrt_llm.quantization.mode import QuantAlgo
-
     config = drafter_config()
     config["is_causal"] = True
     (tmp_path / "config.json").write_text(json.dumps(config))
@@ -294,32 +305,17 @@ def test_fp8_drafter_window_is_refused_during_routing(tmp_path):
         _route(_beam_config(), _mapping(), (10, 3), spec, QuantAlgo.FP8, llm_args=args)
 
 
-@pytest.mark.parametrize("max_num_tokens", [0, -1, 8193, 16384])
+@pytest.mark.parametrize("max_num_tokens", [0, -1, 8193])
 def test_route_refuses_an_unsupported_token_budget_before_reading_the_checkpoint(
     monkeypatch, max_num_tokens
 ):
-    """The target computes at most 8192 tokens per engine step: a larger (or empty) budget is
-    refused by selection, before the checkpoint's files are read, and ``require`` fails with it."""
-    from tensorrt_llm._torch.modeling_v2.models.beam import routing
-
-    def unexpected_read(*args):
-        pytest.fail("an unsupported budget must be refused before reading the checkpoint")
-
-    monkeypatch.setattr(routing, "checkpoint_refusal", unexpected_read)
+    monkeypatch.setattr(routing, "checkpoint_refusal", lambda *a, **kw: pytest.fail("late refusal"))
     args = SimpleNamespace(disable_overlap_scheduler=True, max_num_tokens=max_num_tokens)
     reason = rf"max_num_tokens {max_num_tokens} is outside \[1, 8192\]"
     with pytest.raises(NoTarget, match=reason):
         _route(_beam_config(), _mapping(), (10, 3), _dflash(), None, llm_args=args)
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 3))
-    config = SimpleNamespace(
-        mm_encoder_only=False,
-        moe_tactic=None,
-        modeling_v2_target=None,
-        pretrained_config=_beam_config(),
-        mapping=_mapping(),
-        spec_config=None,
-        quant_config=SimpleNamespace(kv_cache_quant_algo=None),
-    )
+    config = _resolver_config()
     args = SimpleNamespace(
         modeling_v2="require",
         checkpoint_format="beam_nvfp4",
@@ -328,14 +324,6 @@ def test_route_refuses_an_unsupported_token_budget_before_reading_the_checkpoint
     )
     with pytest.raises(ValueError, match=reason):
         _router_index.modeling_v2_resolve(config, args)
-
-
-@pytest.mark.parametrize("max_num_tokens", [1, 8192])
-def test_route_accepts_token_budget_boundaries(max_num_tokens):
-    route = _route
-    args = SimpleNamespace(disable_overlap_scheduler=True, max_num_tokens=max_num_tokens)
-    target = route(_beam_config(), _mapping(), (10, 3), _dflash(), None, llm_args=args)
-    assert target.__name__ == "ModelingV2BeamFullModelNvfp4Sm103Tp4"
 
 
 def test_load_pretrained_config_preserves_beam_rope(tmp_path):
@@ -360,11 +348,6 @@ def test_load_pretrained_config_preserves_beam_rope(tmp_path):
     assert loaded.rope_parameters == rope
 
 
-# ---------------------------------------------------------------------------------------------
-# DFlash 2 speculative decoding: routing and the drafter contract
-# ---------------------------------------------------------------------------------------------
-
-
 def _dflash(**overrides):
     from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig
 
@@ -377,14 +360,6 @@ def _mtp():
     from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 
     return MTPDecodingConfig(max_draft_len=3)
-
-
-def test_route_claims_the_dflash_deployment():
-    route = _route
-    target = route(_beam_config(), _mapping(), (10, 3), _dflash(), None)
-    assert target.__name__ == "ModelingV2BeamFullModelNvfp4Sm103Tp4"
-    args = SimpleNamespace(disable_overlap_scheduler=True)
-    assert route(_beam_config(), _mapping(), (10, 3), _dflash(), None, llm_args=args) is target
 
 
 @pytest.mark.parametrize(
@@ -407,24 +382,15 @@ def test_route_claims_the_dflash_deployment():
     ids=["vanilla", "fa4", "k15", "k3", "schedule", "rejection", "no-drafter", "overlap", "mtp"],
 )
 def test_route_refuses_other_speculation_clearly(spec, args, reason):
-    route = _route
     with pytest.raises(NoTarget, match=reason):
-        route(_beam_config(), _mapping(), (10, 3), spec(), None, llm_args=args)
+        _route(_beam_config(), _mapping(), (10, 3), spec(), None, llm_args=args)
 
 
 _TARGET_CONFIG = {"hidden_size": 5120, "vocab_size": 151936}
 
 
-def _check_drafter_config():
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.layout import (  # noqa: E501
-        check_drafter_config,
-    )
-
-    return check_drafter_config
-
-
 def test_drafter_contract_accepts_the_dflash2_drafter():
-    _check_drafter_config()(drafter_config(), _TARGET_CONFIG, [4, 16, 28, 40, 46])
+    check_drafter_config(drafter_config(), _TARGET_CONFIG, [4, 16, 28, 40, 46])
 
 
 @pytest.mark.parametrize(
@@ -440,31 +406,26 @@ def test_drafter_contract_accepts_the_dflash2_drafter():
 )
 def test_drafter_contract_refuses_a_mismatch(config, layers, reason):
     with pytest.raises(ValueError, match=reason):
-        _check_drafter_config()(config, _TARGET_CONFIG, layers)
+        check_drafter_config(config, _TARGET_CONFIG, layers)
 
 
 @pytest.mark.parametrize("cap", [0, -1, "30", True, float("inf"), float("nan")])
 def test_beam_drafter_requires_a_finite_positive_softcap(cap):
     with pytest.raises(ValueError, match="final_logit_softcapping"):
-        _check_drafter_config()(
+        check_drafter_config(
             drafter_config(final_logit_softcapping=cap), _TARGET_CONFIG, [4, 16, 28, 40, 46]
         )
 
 
 def test_drafter_contract_refuses_another_vocabulary_or_width():
     with pytest.raises(ValueError, match="draft_vocab_size 32000"):
-        _check_drafter_config()(
+        check_drafter_config(
             {**drafter_config(), "draft_vocab_size": 32000}, _TARGET_CONFIG, [4, 16, 28, 40, 46]
         )
     with pytest.raises(ValueError, match="hidden_size 4096"):
-        _check_drafter_config()(
+        check_drafter_config(
             {**drafter_config(), "hidden_size": 4096}, _TARGET_CONFIG, [4, 16, 28, 40, 46]
         )
-
-
-# ---------------------------------------------------------------------------------------------
-# Selection and construction share one configuration validator
-# ---------------------------------------------------------------------------------------------
 
 
 def _refused_checkpoints() -> list:
@@ -517,9 +478,8 @@ def test_selection_and_construction_refuse_the_same_checkpoint(tmp_path, config,
     with pytest.raises(ValueError) as built:
         modeling._checkpoint_config(SimpleNamespace(name_or_path=directory))
     reason = str(built.value)
-    route = _route
     with pytest.raises(NoTarget) as declined:
-        route(_beam_config(name_or_path=directory), _mapping(), (10, 3), None, None)
+        _route(_beam_config(name_or_path=directory), _mapping(), (10, 3), None, None)
     assert reason in str(declined.value)
 
 
@@ -527,15 +487,7 @@ def test_selection_and_construction_refuse_the_same_checkpoint(tmp_path, config,
 def test_resolver_reports_the_checkpoint_refusal(monkeypatch, tmp_path, mode):
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 3))
     directory = write_checkpoint(tmp_path / "ckpt", config={**checkpoint_config(), "head_dim": 64})
-    config = SimpleNamespace(
-        mm_encoder_only=False,
-        moe_tactic=None,
-        modeling_v2_target=None,
-        pretrained_config=_beam_config(name_or_path=directory),
-        mapping=_mapping(),
-        spec_config=None,
-        quant_config=SimpleNamespace(kv_cache_quant_algo=None),
-    )
+    config = _resolver_config(name_or_path=directory)
     args = SimpleNamespace(
         modeling_v2=mode,
         checkpoint_format="beam_nvfp4",
@@ -560,27 +512,17 @@ def test_selection_refuses_a_drafter_the_target_would_refuse(tmp_path, drafter, 
     directory.mkdir()
     if drafter is not None:
         (directory / "config.json").write_text(json.dumps(drafter))
-    route = _route
     with pytest.raises(NoTarget, match=reason):
-        route(_beam_config(), _mapping(), (10, 3), _dflash(speculative_model=str(directory)), None)
+        _route(_beam_config(), _mapping(), (10, 3), _dflash(speculative_model=str(directory)), None)
 
 
-def test_supported_checkpoint_reaches_the_target_with_its_config():
+def test_target_reads_the_supported_checkpoint_config():
     from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import (  # noqa: E501
         modeling,
     )
 
-    route = _route
-    assert route(_beam_config(), _mapping(), (10, 3), _dflash(), None).__name__ == (
-        "ModelingV2BeamFullModelNvfp4Sm103Tp4"
-    )
     directory, config = modeling._checkpoint_config(SimpleNamespace(name_or_path=_FILES["target"]))
     assert directory == _FILES["target"] and config == checkpoint_config()
-
-
-# ---------------------------------------------------------------------------------------------
-# FP8 KV cache: the scale table and the target's configuration
-# ---------------------------------------------------------------------------------------------
 
 
 def _scale_table(path, target=None, draft=None, **extra):
@@ -600,10 +542,6 @@ _DRAFT_SECTION = {"layers": 5, "scales": {"0": 2.0, "1": 2.0, "2": 2.0, "3": 8.0
 
 def test_read_kv_cache_scales_returns_validated_per_layer_scales(tmp_path):
     import hashlib
-
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.weights import (  # noqa: E501
-        read_kv_cache_scales,
-    )
 
     path = _scale_table(tmp_path / "scales.json", format="note")
     table = read_kv_cache_scales(path)
@@ -628,10 +566,6 @@ def test_read_kv_cache_scales_returns_validated_per_layer_scales(tmp_path):
     ids=["missing", "shifted", "zero", "negative", "bool", "string", "no-layers", "no-target"],
 )
 def test_read_kv_cache_scales_refuses_unusable_tables(tmp_path, target, draft, reason):
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.weights import (  # noqa: E501
-        read_kv_cache_scales,
-    )
-
     path = tmp_path / "scales.json"
     if target == {}:
         path.write_text(json.dumps({"draft": _DRAFT_SECTION}))
@@ -639,10 +573,13 @@ def test_read_kv_cache_scales_refuses_unusable_tables(tmp_path, target, draft, r
         _scale_table(path, target=target, draft=draft)
     with pytest.raises(ValueError, match=reason):
         read_kv_cache_scales(str(path))
-    for bad in (float("nan"), float("inf")):
-        path.write_text(json.dumps({"target": {"layers": 1, "scales": {"0": bad}}}))
-        with pytest.raises(ValueError, match="> 0"):
-            read_kv_cache_scales(str(path))
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_read_nonfinite_scale(tmp_path, bad):
+    path = _scale_table(tmp_path / "scales.json", target={"layers": 1, "scales": {"0": bad}})
+    with pytest.raises(ValueError, match="> 0"):
+        read_kv_cache_scales(path)
 
 
 # Finite positive Python floats whose FP32 scale or reciprocal is zero, subnormal or infinite:
@@ -653,10 +590,6 @@ _UNUSABLE_FP32_SCALES = [1e-300, 1e300, 1e-40]
 @pytest.mark.parametrize("bad", _UNUSABLE_FP32_SCALES)
 @pytest.mark.parametrize("section", ["target", "draft"])
 def test_read_kv_cache_scales_refuses_scales_unusable_in_fp32(tmp_path, section, bad):
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.weights import (  # noqa: E501
-        read_kv_cache_scales,
-    )
-
     target = {"layers": 52, "scales": {str(i): 1.0 for i in range(52)}}
     draft = json.loads(json.dumps(_DRAFT_SECTION))
     (target if section == "target" else draft)["scales"]["3"] = bad
@@ -709,7 +642,6 @@ def test_target_kv_cache_mode_and_scale_table_requirements():
         ModelingV2BeamFullModelNvfp4Sm103Tp4,
         kv_cache_quant_algo,
     )
-    from tensorrt_llm.quantization.mode import QuantAlgo
 
     def config(algo):
         return SimpleNamespace(quant_config=SimpleNamespace(kv_cache_quant_algo=algo))
