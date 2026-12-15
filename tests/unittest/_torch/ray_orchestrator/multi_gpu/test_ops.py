@@ -196,6 +196,19 @@ class PgOpTest(_DistributedRayWorkerBase):
         )
         return True
 
+    def run_window_preallocate(self) -> tuple[bool, int]:
+        assert self.mapping is not None
+        tensor = torch.empty((16, 128), dtype=torch.bfloat16, device="cuda")
+        prealloc_op = attrgetter(
+            "ops.trtllm.preallocate_nccl_window_buffer.bytes")(torch)
+        ok = bool(prealloc_op(
+            tensor,
+            self.mapping.tp_group,
+            1,
+            tensor.nbytes,
+        ))
+        return ok, self.gpu
+
     def run_compiled_collective(
         self,
         op_name: str,
@@ -420,6 +433,21 @@ class TestPgOps:
                                                      expected_result_list)
             ])
             assert all(r is True for r in results)
+
+    def test_nccl_window_preallocate_pg(self, pg_workers: list[Any]) -> None:
+        from tensorrt_llm.executor.ray.gpu_worker import RayWorkerWrapper
+
+        results = ray.get(
+            [worker.run_window_preallocate.remote() for worker in pg_workers])
+        assigned_devs = [
+            RayWorkerWrapper.physical_to_local_id(gpu) for _, gpu in results
+        ]
+        all_p2p = all(
+            torch.cuda.can_device_access_peer(dev_a, dev_b)
+            for dev_a in assigned_devs for dev_b in assigned_devs
+            if dev_a != dev_b)
+        expected = all_p2p and torch.cuda.nccl.version() >= (2, 28, 0)
+        assert [ok for ok, _ in results] == [expected] * len(pg_workers)
 
     def test_allreduce_pg_op(self, pg_workers: list[Any]) -> None:
         torch.manual_seed(42)

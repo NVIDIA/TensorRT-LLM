@@ -214,7 +214,6 @@ std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group)
     *nativeMemory = tensorrt_llm::common::recordNativeAllocationMeasured(
         tensorrt_llm::common::nativeMemoryLabels::kNcclCommunicators, freeBefore);
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 28, 0)
-    if (common::nccl_util::isNcclWindowSupported())
     {
         std::vector<int> const ranks(group.begin(), group.end());
         if (useMPI())
@@ -223,7 +222,9 @@ std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group)
         }
         else
         {
-            common::nccl_util::registerHostCommunicator(*ncclComm, hostPg, ranks);
+            auto const& localWorldRanks = pg_utils::get_local_world_ranks();
+            common::nccl_util::registerHostCommunicator(
+                *ncclComm, hostPg, ranks, std::vector<int>(localWorldRanks.begin(), localWorldRanks.end()));
         }
     }
 #endif

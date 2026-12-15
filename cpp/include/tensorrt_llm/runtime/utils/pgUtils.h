@@ -23,6 +23,7 @@
 #include <numeric>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <torch/torch.h>
+#include <unordered_set>
 #include <vector>
 
 #include "tensorrt_llm/common/assert.h"
@@ -83,8 +84,10 @@ c10::intrusive_ptr<c10d::ProcessGroup> get_world_pg();
 
 c10::intrusive_ptr<c10d::ProcessGroup> get_local_pg();
 
+std::unordered_set<int> const& get_local_world_ranks();
+
 void init_pg(c10::intrusive_ptr<c10d::ProcessGroup> const& process_group_world,
-    c10::intrusive_ptr<c10d::ProcessGroup> const& process_group_local);
+    c10::intrusive_ptr<c10d::ProcessGroup> const& process_group_local, std::vector<int> local_world_ranks);
 
 void shutdown_pg();
 
