@@ -13,6 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Enqueue a PR without CODEOWNERS approval via `/bot skip-code-owner-review --comment "reason"`.
+#
+# With GitHub Merge Queue enabled, standard ruleset bypass actors cannot bypass
+# a ruleset on enqueue unless they are exempt
+# (see https://github.com/orgs/community/discussions/208718).
+# Adding people directly to the ruleset exempt list removes the confirmation step
+# and increases the risk of mistakes. Instead, this workflow checks membership in
+# NVIDIA/trt-llm-codeowner-bypass and uses trtllm-agent to enqueue the PR.
+# Because trtllm-agent is exempt only from the CODEOWNERS ruleset, all other
+# review and CI checks still apply.
+
 name: Skip Code Owner Review
 
 on:
