@@ -99,10 +99,11 @@ def _target_cells() -> Dict[str, Tuple[Any, ...]]:
     from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 
     # Ergo under attention DP gathers every rank's rows for the routed
-    # experts: bf16 at hidden 8192, `sizes=None` once each rank has padded to
-    # the group's largest row count. The group is every rank: 4 or 8 in one
-    # node, 8 over two GB300 trays, 16 over four. A run certifies the group
-    # size it is launched at.
+    # experts: bf16 at hidden 8192, `sizes=None` when the ranks hold equal
+    # row counts and the counts themselves when they differ. A ragged cell
+    # gives the first rank `first_rank_rows` and every other rank `rows`. The
+    # group is every rank: 4 or 8 in one node, 8 over two GB300 trays, 16
+    # over four. A run certifies the group size it is launched at.
     ergo = dict(trailing=(8192,), dtype=torch.bfloat16, sizes=None)
     return {
         "ergo/ergo_mxfp4__sm_103__default": (
@@ -117,6 +118,11 @@ def _target_cells() -> Dict[str, Tuple[Any, ...]]:
             Cell(
                 why="ergo attention DP, a max_num_tokens prefill chunk per rank: 16384 rows",
                 spec=dict(rows=16384, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, one rank in an 8192-row prefill while the others "
+                "decode 64 rows each",
+                spec=dict(rows=64, first_rank_rows=8192, trailing=(8192,), dtype=torch.bfloat16),
             ),
         ),
     }
@@ -401,11 +407,14 @@ def check_certified_cells() -> None:
         spec = cell.spec
         rows, trailing, dtype = spec["rows"], spec["trailing"], spec["dtype"]
         seed = 9000 + 13 * i
-        x = _payload(RANK, rows, seed, dtype, trailing)
+        # A ragged cell: the first rank holds `first_rank_rows`, every other rank `rows`.
+        ragged = "first_rank_rows" in spec
+        per_rank = [spec["first_rank_rows"] if ragged else rows] + [rows] * (WORLD - 1)
+        x = _payload(RANK, per_rank[RANK], seed, dtype, trailing)
         with validating(entry.allgather):
-            out = allgather(x, spec["sizes"], GROUP)
-        assert out.shape == (rows * WORLD, *trailing), (cell.why, out.shape)
-        _assert_bitwise(out, _gather_ref([rows] * WORLD, seed, dtype, trailing), cell.why)
+            out = allgather(x, per_rank if ragged else spec["sizes"], GROUP)
+        assert out.shape == (sum(per_rank), *trailing), (cell.why, out.shape)
+        _assert_bitwise(out, _gather_ref(per_rank, seed, dtype, trailing), cell.why)
         dist.barrier()
 
 

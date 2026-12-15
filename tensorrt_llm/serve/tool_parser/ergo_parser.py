@@ -25,6 +25,9 @@ from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .base_tool_parser import BaseToolParser
 from .core_types import StreamingParseResult, StructureInfo, _GetInfoFunc
 
+#: A JSON number, or the start of one, at the end of the text.
+_NUMBER_TAIL = re.compile(r"-?\d[\d.eE+-]*\Z")
+
 
 def _reject_constant(name: str) -> NoReturn:
     """`json.loads` accepts NaN and the infinities, which JSON does not have."""
@@ -84,9 +87,9 @@ class ErgoToolParser(BaseToolParser):
         self._call_pattern = re.compile(
             rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token)}", re.DOTALL
         )
-        # The end of the stream that the base pass has not been given: the
-        # text after the call it is reading, then a tail that may still grow
-        # into `eot_token`.
+        # The end of the stream that the base pass has not been given: a
+        # number that may still grow, the text after the call it is reading,
+        # then a tail that may still grow into `eot_token`.
         self._held = ""
 
     @property
@@ -195,7 +198,7 @@ class ErgoToolParser(BaseToolParser):
         """Release the content and give the base pass one call at a time.
 
         A part of `<ctrl4>` at the end of the increment waits here for the
-        rest of it.
+        rest of it, and so does a number at the end of an open payload.
 
         The base pass reports the name of a call before its payload is whole.
         When the whole payload then is not a call, the call ends there. The
@@ -207,6 +210,13 @@ class ErgoToolParser(BaseToolParser):
         held = self._ends_with_partial_token(text, self.eot_token)
         text, self._held = text[: len(text) - held], text[len(text) - held :]
         content, text = self._take_for_base_pass(text)
+        if text.startswith(self.bot_token) and not text.endswith(self.eot_token):
+            # The base pass reports a number as soon as its text parses and sends only what
+            # is appended after that, so `0.000` goes out as `0` and `0.00001` then adds
+            # `e-05`. A number at the end of an open payload waits for the text that ends it.
+            number = _NUMBER_TAIL.search(text)
+            if number is not None:
+                text, self._held = text[: number.start()], number.group() + self._held
         result = super().parse_streaming_increment(text, tools)
         if content:
             result.normal_text = content + result.normal_text

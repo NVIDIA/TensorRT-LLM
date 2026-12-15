@@ -113,10 +113,12 @@ def _target_cells() -> Dict[str, Tuple[Any, ...]]:
 
     # Ergo under attention DP: every rank ran its own experts over the
     # gathered rows, and the reduce-scatter sums the contributions and hands
-    # each rank its own rows back. bf16 at hidden 8192, `sizes=None`: the
-    # input is the rank count times a slice. The group is every rank: 4 or 8
-    # in one node, 8 over two GB300 trays, 16 over four. A run certifies the
-    # group size it is launched at.
+    # each rank its own rows back. bf16 at hidden 8192. `sizes=None` when the
+    # ranks hold equal row counts: the input is the rank count times a slice.
+    # The counts themselves when they differ: a ragged cell gives the first
+    # rank `first_rank_rows` and every other rank `rows_per_rank`. The group
+    # is every rank: 4 or 8 in one node, 8 over two GB300 trays, 16 over four.
+    # A run certifies the group size it is launched at.
     ergo = dict(trailing=(8192,), dtype=torch.bfloat16, sizes=None)
     return {
         "ergo/ergo_mxfp4__sm_103__default": (
@@ -131,6 +133,16 @@ def _target_cells() -> Dict[str, Tuple[Any, ...]]:
             Cell(
                 why="ergo attention DP, a max_num_tokens prefill chunk per rank: 16384 rows",
                 spec=dict(rows_per_rank=16384, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, one rank in an 8192-row prefill while the others "
+                "decode 64 rows each",
+                spec=dict(
+                    rows_per_rank=64,
+                    first_rank_rows=8192,
+                    trailing=(8192,),
+                    dtype=torch.bfloat16,
+                ),
             ),
         ),
     }
@@ -480,11 +492,13 @@ def check_certified_cells() -> None:
         spec = cell.spec
         rows, trailing, dtype = spec["rows_per_rank"], spec["trailing"], spec["dtype"]
         seed = 9000 + 13 * i
-        sizes = [rows] * WORLD
+        # A ragged cell: the first rank gets `first_rank_rows` back, every other rank `rows`.
+        ragged = "first_rank_rows" in spec
+        sizes = [spec["first_rank_rows"] if ragged else rows] + [rows] * (WORLD - 1)
         x = _input(RANK, sizes, seed, dtype, trailing)
         with validating(entry.reducescatter):
-            out = reducescatter(x, spec["sizes"], GROUP)
-        assert out.shape == (rows, *trailing), (cell.why, out.shape)
+            out = reducescatter(x, sizes if ragged else spec["sizes"], GROUP)
+        assert out.shape == (sizes[RANK], *trailing), (cell.why, out.shape)
         _assert_bitwise(out, _ref(sizes, RANK, seed, dtype, trailing), cell.why)
         dist.barrier()
 

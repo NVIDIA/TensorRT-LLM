@@ -28,6 +28,7 @@ turn imports the registry module. Nothing here may import ``openai_server``.
 from . import (
     beam,
     deepseek_v41,
+    ergo,
     gpt_oss,
     kimi_k3,
     kimi_k31,
@@ -43,6 +44,7 @@ from . import (
 __all__ = [
     "beam",
     "deepseek_v41",
+    "ergo",
     "gpt_oss",
     "kimi_k3",
     "kimi_k31",

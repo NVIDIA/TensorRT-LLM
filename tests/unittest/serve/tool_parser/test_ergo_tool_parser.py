@@ -350,6 +350,28 @@ def test_a_turn_through_the_reasoning_parser_and_then_this_parser(
     assert calls == [WEATHER_CALL, SEARCH_CALL]
 
 
+@pytest.mark.parametrize(
+    "pieces",
+    [["0", ".", "000", "01"], ["1", "5"], ["-", "2", ".5e", "-3"], ["12", ".", "5"], ["0.00001"]],
+)
+def test_a_number_split_over_increments_reaches_the_client_whole(tools, pieces) -> None:
+    """The base pass sends `0` for `0.000` and then only `e-05` for `0.00001`: the number waits."""
+    increments = [BOT + '{"name":"get_time","arguments":{"offset":'] + pieces + ["}}" + EOT]
+    content, calls = _streamed(increments, tools)
+    assert content == ""
+    assert calls == [("get_time", {"offset": json.loads("".join(pieces))})]
+
+
+def test_a_stream_cut_off_inside_a_number_keeps_the_arguments_before_it(tools) -> None:
+    """The unfinished number is not sent: the client keeps the arguments streamed so far."""
+    _, content, calls = _stream(
+        [BOT + '{"name":"get_weather","arguments":{"city":"Paris","n":1', "2"], tools
+    )
+    assert content == ""
+    assert [name for name, _ in calls] == ["get_weather"]
+    assert "12" not in (calls[0][1] or "")
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_a_reasoning_marker_in_an_argument_stays_in_the_call(tools, streaming) -> None:
     """The reasoning parser leaves a `<ctrl1>` between `<ctrl3>` and `<ctrl4>` in the call."""

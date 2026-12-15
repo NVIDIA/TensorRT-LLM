@@ -135,6 +135,40 @@ class TestStructuredOutputDispatch:
                 assert resp_params is not None and resp_params.structural_tag is not None
                 assert '"begin":"<think>"' in resp_params.structural_tag
 
+    @pytest.mark.parametrize("thinking", [False, True, None])
+    def test_ergo_constraint_starts_where_the_content_starts(self, thinking):
+        """Ergo's prompt opens the reasoning block, or closes it when thinking is off."""
+        import xgrammar
+
+        from tensorrt_llm.serve.openai_protocol import (
+            ResponseFormat,
+            _response_format_to_guided_decoding_params,
+        )
+
+        kwargs = None if thinking is None else {"enable_thinking": thinking}
+        params = _response_format_to_guided_decoding_params(
+            ResponseFormat(type="regex", regex="answer"),
+            reasoning_parser="ergo",
+            chat_template_kwargs=kwargs,
+        )
+        assert params is not None
+        if thinking is False:
+            # The prompt ends with `<ctrl1><ctrl2>`: the constraint holds from the first token.
+            assert params.regex == "answer" and params.structural_tag is None
+            return
+        assert params.structural_tag is not None
+        tokenizer = xgrammar.TokenizerInfo(
+            [bytes([i]) for i in range(256)] + [b"<EOS>"], stop_token_ids=[256]
+        )
+        grammar = xgrammar.GrammarCompiler(tokenizer).compile_structural_tag(params.structural_tag)
+        matcher = xgrammar.GrammarMatcher(grammar)
+        # The prompt ends with `<ctrl1>`, so the output closes the block without opening it.
+        assert matcher.accept_string("thought<ctrl2>answer") and matcher.accept_token(256)
+        matcher.reset()
+        assert not matcher.accept_string("thought<ctrl2>other")
+        matcher.reset()
+        assert not matcher.accept_string("answer") or not matcher.accept_token(256)
+
     def test_registered_parser_returns_bound_hook(self, scratch_extension) -> None:
         hook = structured_output_format_for(scratch_extension.parser_key)
         content = {"type": "json_schema", "json_schema": {"type": "object"}}

@@ -257,6 +257,8 @@ def route(
     # and sums, and has no LoRA, routed-expert capture or per-layer KV connector hooks.
     moe = llm_args.moe_config
 
+    cold_window = getattr(llm_args.kv_cache_compression_config, "mixed_precision_high_window", None)
+
     # Each requirement of the ModelCore, as what this deployment has and what it would need.
     unmet = [
         f"{found} ({needed})"
@@ -360,6 +362,12 @@ def route(
                 "kv_connector_config",
                 "the per-layer hooks of a KV cache connector are not implemented",
                 llm_args.kv_connector_config is None,
+            ),
+            (
+                f"kv_cache_compression_config.mixed_precision_first_n/last_n={cold_window}",
+                "unset: the attention does not copy each step's K/V into the history pages "
+                "(mixed_precision_kv_staging)",
+                cold_window is None,
             ),
             (
                 f"{mapping.world_size} ranks on {nodes} node(s) with "

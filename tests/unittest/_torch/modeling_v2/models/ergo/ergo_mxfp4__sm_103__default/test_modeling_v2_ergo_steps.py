@@ -7,7 +7,7 @@ it computes a plausible wrong answer instead of failing:
 
 * `_rows_per_generation`: the query rows of a generation request, which the attention op is
   told;
-* `_dp_pad_rows`: the rows a rank pads its block with before the attention-DP round trip;
+* `_dp_sizes`: the row count of every rank that the attention-DP round trip is told;
 * `_moe_feed_forward`: the split of a step's rows into expert calls of at most
   `_MOE_MAX_ROWS` rows, and how the calls are joined again;
 * `_build_dspark`: the drafter's config is completed before the engine builds the drafter.
@@ -124,47 +124,48 @@ def test_several_rows_a_request_without_speculative_decoding_are_refused():
         modeling._rows_per_generation(_step(contexts=(12,), generations=(9, 9)), None)
 
 
-# --- padding of a rank's block under attention DP
+# --- the row counts of the ranks under attention DP
 
 
 def _counts(counts) -> SimpleNamespace:
-    """The metadata field `_dp_pad_rows` reads: the token count of every rank."""
+    """The metadata field `_dp_sizes` reads: the token count of every rank."""
     return SimpleNamespace(all_rank_num_tokens=counts)
 
 
 @pytest.mark.parametrize(
-    "layout, counts, pads",
+    "layout, counts, uniform",
     [
-        (_DEP4, [6, 6, 6, 6], [0, 0, 0, 0]),
-        (_DEP4, [5, 9, 0, 7], [4, 0, 9, 2]),
-        (_DEP4, [0, 0, 0, 0], [0, 0, 0, 0]),
-        (_DEP8, [3, 1, 4, 1, 5, 9, 2, 6], [6, 8, 5, 8, 4, 0, 7, 3]),
-        (_DEP16, [20] + [0] * 15, [0] + [20] * 15),
+        (_DEP4, [6, 6, 6, 6], True),
+        (_DEP4, [5, 9, 0, 7], False),
+        (_DEP4, [0, 0, 0, 0], True),
+        (_DEP8, [3, 1, 4, 1, 5, 9, 2, 6], False),
+        (_DEP16, [20] + [0] * 15, False),
     ],
     ids=["equal", "uneven", "no-tokens", "eight-ranks", "one-busy-rank-of-sixteen"],
 )
-def test_attention_dp_pads_every_rank_to_the_largest_count(layout, counts, pads):
-    """Every rank's block is then as long as the longest, so the collectives are uniform."""
-    for rank, (count, pad) in enumerate(zip(counts, pads)):
-        assert _core(layout, rank)._dp_pad_rows(_counts(counts), count) == pad, rank
+def test_attention_dp_names_the_counts_only_when_they_differ(layout, counts, uniform):
+    """Equal counts take the collectives' uniform form, as every captured decode step does."""
+    for rank, count in enumerate(counts):
+        sizes = _core(layout, rank)._dp_sizes(_counts(counts), count)
+        assert sizes == (None if uniform else counts), rank
 
 
 @pytest.mark.parametrize("layout", [_TEP4, _TEP8], ids=["tep4", "tep8"])
-def test_attention_tp_pads_nothing(layout):
+def test_attention_tp_has_no_counts(layout):
     """Every rank holds every token, and the metadata carries no per-rank counts."""
-    assert _core(layout, 1)._dp_pad_rows(_counts(None), 37) == 0
+    assert _core(layout, 1)._dp_sizes(_counts(None), 37) is None
 
 
 @pytest.mark.parametrize("counts", [[4, 4, 4], [4, 4, 4, 4, 4]], ids=["three", "five"])
 def test_counts_for_another_number_of_ranks_are_refused(counts):
     with pytest.raises(AssertionError, match="entries for 4 ranks"):
-        _core(_DEP4, 2)._dp_pad_rows(_counts(counts), 4)
+        _core(_DEP4, 2)._dp_sizes(_counts(counts), 4)
 
 
 def test_a_count_that_is_not_this_ranks_rows_is_refused():
     """The collectives would gather a split the ranks do not agree on."""
     with pytest.raises(AssertionError, match="all_rank_num_tokens says 7"):
-        _core(_DEP4, 2)._dp_pad_rows(_counts([4, 4, 7, 4]), 4)
+        _core(_DEP4, 2)._dp_sizes(_counts([4, 4, 7, 4]), 4)
 
 
 # --- the split of a step's rows into expert calls
@@ -231,17 +232,21 @@ class _MoeStandIns:
 
     def _allgather(self, x, sizes, group, process_group):
         """Every rank's block in rank order: this rank's is `x`, the others carry their rank."""
-        blocks = [x if rank == self.rank else _rows(x.shape[0], rank) for rank in group]
+        counts = [x.shape[0]] * len(group) if sizes is None else sizes
+        assert counts[self.rank] == x.shape[0]
+        blocks = [x if rank == self.rank else _rows(counts[rank], rank) for rank in group]
         self.gathered = torch.cat(blocks)
         return self.gathered
 
     def _reducescatter(self, x, sizes, group, process_group):
         """This rank's block of the summed rows."""
-        block = x.shape[0] // len(group)
-        return x[self.rank * block : (self.rank + 1) * block]
+        counts = [x.shape[0] // len(group)] * len(group) if sizes is None else sizes
+        assert sum(counts) == x.shape[0]
+        start = sum(counts[: self.rank])
+        return x[start : start + counts[self.rank]]
 
 
-def _moe_feed_forward(core, tokens: int, pad_rows: int):
+def _moe_feed_forward(core, tokens: int, dp_sizes: list[int] | None):
     """Run the first MoE layer's feed-forward on `tokens` rows of this rank.
 
     Returns the input rows and the routed and shared rows the residual join is given.
@@ -250,7 +255,7 @@ def _moe_feed_forward(core, tokens: int, pad_rows: int):
     target = core._prefill
     x = _rows(tokens, core.rank)
     routed, shared = target._moe_feed_forward(
-        target._layers[1], x, torch.zeros(tokens, 3), target._next_norm[1], tokens, pad_rows, False
+        target._layers[1], x, torch.zeros(tokens, 3), target._next_norm[1], tokens, dp_sizes, False
     )
     return x, routed, shared
 
@@ -273,7 +278,7 @@ def test_attention_tp_runs_every_row_through_the_experts_once(monkeypatch, token
     every row, each once: whether the step is one call or several.
     """
     stand_ins = _MoeStandIns(monkeypatch, rank=1)
-    x, routed, shared = _moe_feed_forward(_core(_TEP4, 1), tokens, 0)
+    x, routed, shared = _moe_feed_forward(_core(_TEP4, 1), tokens, None)
     assert [call.shape[0] for call in stand_ins.calls] == calls
     assert torch.equal(torch.cat(stand_ins.calls), x)
     assert torch.equal(routed, _rows(tokens, 1, _ROUTED))
@@ -281,32 +286,32 @@ def test_attention_tp_runs_every_row_through_the_experts_once(monkeypatch, token
 
 
 @pytest.mark.parametrize(
-    "layout, tokens, longest, calls",
+    "layout, tokens, others, calls",
     [
-        (_DEP4, 3, 5, [20]),
+        (_DEP4, 3, 5, [18]),
         (_DEP4, _BOUND // 4, _BOUND // 4, [_BOUND]),
         (_DEP4, _BOUND // 4 + 1, _BOUND // 4 + 1, [_BOUND, 4]),
-        (_DEP4, _BOUND // 4 - 96, _BOUND // 4 + 1, [_BOUND, 4]),
+        (_DEP4, _BOUND // 4 - 2, _BOUND // 4 + 1, [_BOUND, 1]),
         (_DEP16, _BOUND // 16 + 1, _BOUND // 16 + 1, [_BOUND, 16]),
     ],
-    ids=["few-padded", "at", "above", "above-padded", "sixteen-ranks-above"],
+    ids=["few-uneven", "at", "above", "above-uneven", "sixteen-ranks-above"],
 )
 def test_attention_dp_runs_every_gathered_row_through_the_experts_once(
-    monkeypatch, layout, tokens, longest, calls
+    monkeypatch, layout, tokens, others, calls
 ):
-    """The experts run over every rank's block, each padded to the `longest` of the group.
+    """The experts run over every rank's block: this rank's `tokens` rows and `others` rows
+    of each other rank, with no padding between them.
 
     The calls take the gathered rows in order, at most the bound a call. The join gets this
-    rank's own rows without the padding, and the shared expert's output, which stays local.
+    rank's own rows, and the shared expert's output, which stays local.
     """
     rank = 2
     stand_ins = _MoeStandIns(monkeypatch, rank)
     core = _core(layout, rank)
-    counts = [longest] * layout["world_size"]
+    counts = [others] * layout["world_size"]
     counts[rank] = tokens
-    pad_rows = core._dp_pad_rows(_counts(counts), tokens)
-    x, routed, shared = _moe_feed_forward(core, tokens, pad_rows)
-    assert stand_ins.gathered.shape[0] == layout["world_size"] * longest
+    x, routed, shared = _moe_feed_forward(core, tokens, core._dp_sizes(_counts(counts), tokens))
+    assert stand_ins.gathered.shape[0] == sum(counts)
     assert [call.shape[0] for call in stand_ins.calls] == calls
     assert torch.equal(torch.cat(stand_ins.calls), stand_ins.gathered)
     assert torch.equal(routed, _rows(tokens, rank, _ROUTED))

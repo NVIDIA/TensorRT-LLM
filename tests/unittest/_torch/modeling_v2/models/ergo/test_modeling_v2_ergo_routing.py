@@ -17,6 +17,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, modeling_v2_resolve
 from tensorrt_llm.llmapi.llm_args import (
+    ColdPageQuantizationCompressionConfig,
     DSparkDecodingConfig,
     KvCacheConfig,
     MoeConfig,
@@ -447,6 +448,14 @@ def test_attention_windows_that_keep_too_few_keys_do_not_match(windows, max_seq_
         (dict(lora_config=object()), "lora_config"),
         (dict(enable_return_routed_experts=True), "enable_return_routed_experts"),
         (dict(kv_connector_config=object()), "kv_connector_config"),
+        (
+            dict(
+                kv_cache_compression_config=ColdPageQuantizationCompressionConfig(
+                    quant="turboquant", mixed_precision_last_n=256
+                )
+            ),
+            r"mixed_precision_first_n/last_n=\(0, 256\)",
+        ),
     ],
     ids=[
         "attention-backend",
@@ -456,6 +465,7 @@ def test_attention_windows_that_keep_too_few_keys_do_not_match(windows, max_seq_
         "lora",
         "routed-experts",
         "kv-connector",
+        "mixed-precision-kv",
     ],
 )
 def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, missed):

@@ -338,7 +338,11 @@ class _TargetEmbedding(nn.Module):
         return self._weights[0]["embed"]
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return nn.functional.embedding(input_ids, self.weight).to(self._dtype)
+        # DSpark allows a mask token id of `vocab_size`, which the engine looks up before it
+        # puts the trained mask row in its place: an id outside the table gives a zero row.
+        inside = (input_ids >= 0) & (input_ids < self.weight.shape[0])
+        rows = nn.functional.embedding(input_ids * inside, self.weight)
+        return rows.masked_fill(~inside.unsqueeze(-1), 0).to(self._dtype)
 
 
 class ErgoMxfp4DefaultModelingV2(DecoderModel):
@@ -435,16 +439,16 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
         """
         return self._decode if attn_metadata.num_contexts == 0 else self._prefill
 
-    def _dp_pad_rows(self, md, num_tokens: int) -> int:
-        """Rows this rank pads its block with before the MoE round trip: up to the largest
-        per-rank token count in the group, so both collectives run in their uniform form.
-        Zero without attention DP.
+    def _dp_sizes(self, md, num_tokens: int) -> list[int] | None:
+        """Every rank's row count for the MoE round trip under attention DP, or None when the
+        ranks hold equal counts and both collectives run in their uniform form. None without
+        attention DP.
 
         Under decode CUDA graphs the engine pads every rank to the captured batch size, so
-        the counts are equal and the padding is zero rows.
+        the counts are equal and a capture never holds a vector of counts.
         """
         if not self.attention_dp:
-            return 0
+            return None
         counts = [int(n) for n in md.all_rank_num_tokens]
         assert len(counts) == len(self.dp_group), (
             f"all_rank_num_tokens has {len(counts)} entries for {len(self.dp_group)} ranks"
@@ -453,7 +457,7 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
             f"rank {self.rank} holds {num_tokens} rows but all_rank_num_tokens says "
             f"{counts[self.rank]} ({counts}); the collectives would gather the wrong split"
         )
-        return max(counts) - num_tokens
+        return None if len(set(counts)) == 1 else counts
 
     def forward(
         self,
@@ -630,7 +634,7 @@ class _Target:
         h = h.float()
         num_tokens = h.shape[0]
         attn_out = torch.empty([num_tokens, d.q_width], dtype=dtype, device=h.device)
-        pad_rows = core._dp_pad_rows(attn_metadata, num_tokens)
+        dp_sizes = core._dp_sizes(attn_metadata, num_tokens)
         gen_rows = _rows_per_generation(attn_metadata, spec_metadata)
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
@@ -691,8 +695,10 @@ class _Target:
                 h, x = ergo_gated_residual(
                     f, h, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm, eps, dtype
                 )
+                # No later layer rebinds these: `up` alone is 32768 wide a token.
+                del up, f
             else:
-                h, x = self._moe_feed_forward(L, x, h, next_norm, num_tokens, pad_rows, captured)
+                h, x = self._moe_feed_forward(L, x, h, next_norm, num_tokens, dp_sizes, captured)
             # The drafter conditions on the residual stream after this layer, before any norm.
             if spec_metadata is not None and spec_metadata.is_layer_capture(i):
                 spec_metadata.maybe_capture_hidden_states(i, h)
@@ -707,12 +713,12 @@ class _Target:
         h: torch.Tensor,
         next_norm: torch.Tensor,
         num_tokens: int,
-        pad_rows: int,
+        dp_sizes: list[int] | None,
         captured: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
-        the next stream and the next sublayer's input. `captured` is whether the step runs
-        for a CUDA graph."""
+        the next stream and the next sublayer's input. `dp_sizes` is `_dp_sizes` of the step.
+        `captured` is whether the step runs for a CUDA graph."""
         core = self.core
         cfg = core.model_config.pretrained_config
         d = core.dims
@@ -723,11 +729,9 @@ class _Target:
         up = ergo_relu2(ergo_mm(x, L.shared_up, _SMALL_GEMM_ROWS, captured, pdl))
         shared = ergo_mm(up, L.shared_down, _SMALL_GEMM_ROWS, captured, pdl)
         # The rows the routed experts run over: this rank's, or under attention DP every
-        # rank's, gathered so that the routing is the same on every rank. A padding row is
-        # zero on every rank and its routes sum to zero.
+        # rank's, gathered so that the routing is the same on every rank.
         if core.attention_dp:
-            x_route = x if not pad_rows else nn.functional.pad(x, [0, 0, 0, pad_rows])
-            x_route = allgather(x_route, None, core.dp_group, core.dp_process_group)
+            x_route = allgather(x, dp_sizes, core.dp_group, core.dp_process_group)
         else:
             x_route = x
         route_rows = x_route.shape[0]
@@ -767,9 +771,7 @@ class _Target:
             # that holds the token. Each route falls in one rank's expert window: the
             # reduce-scatter sums each contribution once and hands every rank its own rows.
             routed = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
-            routed = reducescatter(routed, None, core.dp_group, core.dp_process_group)
-            if pad_rows:
-                routed = routed[:num_tokens]
+            routed = reducescatter(routed, dp_sizes, core.dp_group, core.dp_process_group)
         else:
             # Every rank holds every token, its own experts and its own units of the shared
             # expert: the sum over ranks completes each token's routes and the shared
