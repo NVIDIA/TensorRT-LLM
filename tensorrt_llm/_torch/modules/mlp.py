@@ -268,11 +268,6 @@ class MLP(nn.Module):
             x_act = self._act_from_up(self.up_proj(x))
         return down_proj(x_act)
 
-    def _down_from_up(self, x_up: torch.Tensor) -> torch.Tensor:
-        """``down_proj`` on the activation of the up projection's output
-        (:meth:`_act_from_up`)."""
-        return self.down_proj(self._act_from_up(x_up))
-
     def _act_from_up(
             self,
             x_up: torch.Tensor) -> Union[torch.Tensor, Fp4QuantizedTensor]:
