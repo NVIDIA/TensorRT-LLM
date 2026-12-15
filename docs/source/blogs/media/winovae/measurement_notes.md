@@ -7,7 +7,7 @@ These notes accompany the [WinoVAE article](../../tech_blog/blog38_WinoVAE_Faste
 
 ## Sim-Bimanual generation
 
-The benchmark used the released [Cosmos3-Nano-Sim-Bimanual checkpoint](https://huggingface.co/nvidia/Cosmos3-Nano-Sim-Bimanual/tree/4c7a39edfaca8f5572286690d78a093238745c26) with TensorRT-LLM [5c3a6db54e](https://github.com/NVIDIA/TensorRT-LLM/commit/5c3a6db54e4a4b760f4e0f9ca5f99908feceec27). It used the [forward-dynamics example configuration](https://github.com/NVIDIA/TensorRT-LLM/blob/5c3a6db54e4a4b760f4e0f9ca5f99908feceec27/examples/visual_gen/models/cosmos3/README.md#L293-L313) with the AgiBot 900-row action trajectory, first frame at 832 × 480, 30 fps, seed 42, and an attention window of 64 latent frames with eight sink frames. The checkpoint specifies four denoising steps and two latent frames per steady-state chunk. The benchmark used cuDNN attention and CUDA graphs for the transformer, with guardrails disabled in both runs.
+The benchmark used the released [Cosmos3-Nano-Sim-Bimanual checkpoint](https://huggingface.co/nvidia/Cosmos3-Nano-Sim-Bimanual/tree/4c7a39edfaca8f5572286690d78a093238745c26) with TensorRT LLM [5c3a6db54e](https://github.com/NVIDIA/TensorRT-LLM/commit/5c3a6db54e4a4b760f4e0f9ca5f99908feceec27). It used the [forward-dynamics example configuration](https://github.com/NVIDIA/TensorRT-LLM/blob/5c3a6db54e4a4b760f4e0f9ca5f99908feceec27/examples/visual_gen/models/cosmos3/README.md#L293-L313) with the AgiBot 900-row action trajectory, first frame at 832 × 480, 30 fps, seed 42, and an attention window of 64 latent frames with eight sink frames. The checkpoint specifies four denoising steps and two latent frames per steady-state chunk. The benchmark used cuDNN attention and CUDA graphs for the transformer, with guardrails disabled in both runs.
 
 For BF16 Wan VAE the benchmark adapted the stock encoder and decoder to the same streaming loop as WinoVAE. It kept the stock causal cache for each layer and applied the latent affine separately. The WinoVAE path used the released pipeline, which combines the affine with the decoder input convolution. Both produced tensors of dimensions `[1, 901, 480, 832, 3]` using identical chunk boundaries, postprocessing, and host handoff. The stock adapter and stock whole-clip decoder matched bit-for-bit on a five-latent-frame parity check at the workload resolution.
 
@@ -23,7 +23,7 @@ Each fused kernel contributes to one category. Convolution includes named direct
 
 ## Standalone VAE timings
 
-The new B300 run uses TensorRT-LLM [5c3a6db54e](https://github.com/NVIDIA/TensorRT-LLM/commit/5c3a6db54e4a4b760f4e0f9ca5f99908feceec27), seeded BF16 inputs and random weights at Cosmos3 VAE dimensions. Each decode call processes one latent frame per chunk. WinoVAE uses `encoder_chunk_frames=24` and `frame_buffer_chunks=4`. Latency is the median CUPTI span from the first GPU kernel’s start to the last kernel’s completion over ten graph replays, after two warmups, with 128 MiB of L2 flush before each replay. The data records each backend order separately.
+The new B300 run uses TensorRT LLM [5c3a6db54e](https://github.com/NVIDIA/TensorRT-LLM/commit/5c3a6db54e4a4b760f4e0f9ca5f99908feceec27), seeded BF16 inputs and random weights at Cosmos3 VAE dimensions. Each decode call processes one latent frame per chunk. WinoVAE uses `encoder_chunk_frames=24` and `frame_buffer_chunks=4`. Latency is the median CUPTI span from the first GPU kernel’s start to the last kernel’s completion over ten graph replays, after two warmups, with 128 MiB of L2 flush before each replay. The data records each backend order separately.
 
 ```bash
 python tests/microbenchmarks/bench_wan_vae.py \
@@ -50,7 +50,7 @@ The separate 1614.71 ms point used revision `c79e84335cff` on Tue 27 Oct 2026. I
 
 ## Trained-checkpoint accuracy
 
-The trained-weight test ran on one B300 with the same TensorRT-LLM revision and released Sim-Bimanual VAE weights as the generation experiment. It uses 121 frames per excerpt and disables TF32 for the FP32 reference. Decoding processes one latent frame per chunk. Both BF16 decoders receive the same latents, encoded in FP32 and rounded to BF16 once. FP32 Wan VAE receives those same rounded values converted back to FP32. Encoding compares the BF16-produced latents directly with the FP32 encoder's latents.
+The trained-weight test ran on one B300 with the same TensorRT LLM revision and released Sim-Bimanual VAE weights as the generation experiment. It uses 121 frames per excerpt and disables TF32 for the FP32 reference. Decoding processes one latent frame per chunk. Both BF16 decoders receive the same latents, encoded in FP32 and rounded to BF16 once. FP32 Wan VAE receives those same rounded values converted back to FP32. Encoding compares the BF16-produced latents directly with the FP32 encoder's latents.
 
 | Input excerpt | Start | Input dimensions | Test dimensions |
 | :--- | ---: | :--- | :--- |

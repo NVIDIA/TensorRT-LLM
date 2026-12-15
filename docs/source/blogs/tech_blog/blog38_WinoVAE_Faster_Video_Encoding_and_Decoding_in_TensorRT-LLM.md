@@ -1,13 +1,13 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# WinoVAE: Faster Video Encoding and Decoding in TensorRT-LLM
+# WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM
 
-By NVIDIA TensorRT-LLM team
+By NVIDIA TensorRT LLM team
 
 ## Abstract
 
-In a 901-frame Cosmos3-Nano-Sim-Bimanual generation run on one NVIDIA B300, the Wan variational autoencoder (VAE) decoder accounted for nearly half of the measured GPU activity. WinoVAE accelerates the Wan 2.2 TI2V-5B VAE used by Cosmos3 in TensorRT-LLM VisualGen by fusing memory passes and applying Winograd filtering to suitable layers. It also folds nearest-neighbor upsampling followed by a 3 × 3 convolution into phase-specific 2 × 2 filters. FP16 intermediates and optimized interpolation points control rounding error. With the released four-step checkpoint, WinoVAE reduced median end-to-end generation time from **20.49 to 14.09 seconds (31.2%)** on the same GPU.
+In a 901-frame Cosmos3-Nano-Sim-Bimanual generation run on one NVIDIA B300, the Wan variational autoencoder (VAE) decoder accounted for nearly half of the measured GPU activity. WinoVAE accelerates the Wan 2.2 TI2V-5B VAE used by Cosmos3 in TensorRT LLM VisualGen by fusing memory passes and applying Winograd filtering to suitable layers. It also folds nearest-neighbor upsampling followed by a 3 × 3 convolution into phase-specific 2 × 2 filters. FP16 intermediates and optimized interpolation points control rounding error. With the released four-step checkpoint, WinoVAE reduced median end-to-end generation time from **20.49 to 14.09 seconds (31.2%)** on the same GPU.
 
 ## Contents
 
@@ -23,7 +23,7 @@ In a 901-frame Cosmos3-Nano-Sim-Bimanual generation run on one NVIDIA B300, the 
 
 ### Decoding cost in Cosmos3 video generation
 
-The transformer produces compressed video tensors called latents. The VAE decoder turns them into pixels. Cosmos3-Nano-Sim-Bimanual generates video in chunks using a fixed four-step denoising schedule. Fewer steps reduce transformer work per chunk, while the VAE still decodes every output frame. Earlier TensorRT-LLM work identified this shift as a consequence of few-step generation. [Scaling video generation across an NVL72 rack](blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.md#limitations-and-future-work)
+The transformer produces compressed video tensors called latents. The VAE decoder turns them into pixels. Cosmos3-Nano-Sim-Bimanual generates video in chunks using a fixed four-step denoising schedule. Fewer steps reduce transformer work per chunk, while the VAE still decodes every output frame. Earlier TensorRT LLM work identified this shift as a consequence of few-step generation. [Scaling video generation across an NVL72 rack](blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.md#limitations-and-future-work)
 
 For the released checkpoint on one B300, the BF16 Wan VAE decoder and its output handoff accounted for **9.65 of 20.35 seconds of recorded GPU activity** on an 832 × 480, 901-frame generation run. The bottom panel zooms in on the decoder itself.
 
@@ -47,7 +47,7 @@ Convolutions account for 40.8% of decoder GPU activity. RMSNorm alone accounts f
 
 ### Wan VAE decoder architecture
 
-The baseline, **BF16 Wan VAE**, is TensorRT-LLM's PyTorch implementation of the Wan 2.2 TI2V-5B VAE used in Cosmos3. We run both VAE implementations without `torch.compile`. The standalone benchmark replays CUDA graphs for both.
+The baseline, **BF16 Wan VAE**, is TensorRT LLM's PyTorch implementation of the Wan 2.2 TI2V-5B VAE used in Cosmos3. We run both VAE implementations without `torch.compile`. The standalone benchmark replays CUDA graphs for both.
 
 The decoder expands the latent representation through upsampling blocks. Spatial dimensions grow while channel counts decrease, so successive convolutions have different compute and memory costs. Residual blocks add a computed update to their input. Normalization and activation surround the convolutions with additional tensor reads and writes.
 
@@ -425,7 +425,7 @@ The standalone benchmark uses 189 frames at 1280 × 720 with seeded random input
 
 <a id="table-component-latency"></a>
 
-*Table 3. Standalone VAE latency for 189 frames at 1280 × 720 using the same TensorRT-LLM revision as the Sim-Bimanual test.*
+*Table 3. Standalone VAE latency for 189 frames at 1280 × 720 using the same TensorRT LLM revision as the Sim-Bimanual test.*
 
 | GPU | BF16 encode | WinoVAE encode | BF16 decode | WinoVAE decode |
 | :--- | ---: | ---: | ---: | ---: |
@@ -495,7 +495,7 @@ On the matched 189-frame 720p workload in Table 3, peak allocation on the first 
 
 ## Benchmark and measurement notes
 
-Run the standalone benchmark from the TensorRT-LLM repository root on an NVIDIA Blackwell GPU with a CUDA-enabled build. It generates random weights and inputs and compares the BF16 Wan VAE and WinoVAE without downloading a checkpoint.
+Run the standalone benchmark from the TensorRT LLM repository root on an NVIDIA Blackwell GPU with a CUDA-enabled build. It generates random weights and inputs and compares the BF16 Wan VAE and WinoVAE without downloading a checkpoint.
 
 ```bash
 python tests/microbenchmarks/bench_wan_vae.py \
