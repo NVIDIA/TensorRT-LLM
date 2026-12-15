@@ -448,16 +448,27 @@ artifacts stay warm across launches. Set
 creating the LLM instance to disable this behavior.
 
 Workspaces outside these slots, such as FlashInfer's default
-`~/.cache/flashinfer`, are not reused. The first launch, and each additional
-slot that concurrent jobs claim, downloads and compiles FlashInfer artifacts
-again. On a host without network access, pre-populate an explicit
-`FLASHINFER_CUBIN_DIR` and set `FLASHINFER_NO_DOWNLOAD=1` as described below,
-or set `TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0` to keep using the shared
-workspace.
+`~/.cache/flashinfer`, are not reused. By default, each new slot downloads
+and compiles FlashInfer artifacts again. On a host without network access,
+pre-populate an explicit `FLASHINFER_CUBIN_DIR`. Set `FLASHINFER_NO_DOWNLOAD=1`
+as described below. Alternatively, set `TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`
+to keep using the shared workspace.
 
-Downloaded TRTLLM-Gen FMHA kernel cubins are the exception: FlashInfer only
-loads them and never compiles them, so ranks with persistent slots share them
-through a `cubins` directory next to the slots. A rank looks a kernel cubin up
+Set `TRTLLM_FLASHINFER_CCACHE=1` before importing TensorRT-LLM to reuse
+FlashInfer NVCC object files across slots. This option is off by default.
+It requires `ccache` on `PATH` (tested with version 4.9.1). An explicit
+`FLASHINFER_NVCC_LAUNCHER` takes precedence. Each slot keeps its own sources,
+headers and build files. On a cache hit, the slot still links its own shared
+library. Concurrent builds can both miss an empty cache.
+
+TensorRT-LLM uses `~/.cache/tensorrt_llm/flashinfer_ccache` or
+`$TRTLLM_CACHE_DIR/flashinfer_ccache` for these objects. Only trusted users
+should have write access to this directory. The launcher sets the cache
+directory for FlashInfer only. Other builds keep their own `CCACHE_DIR`.
+
+FlashInfer loads TRTLLM-Gen FMHA kernel cubins without compilation.
+Ranks with persistent slots share downloaded cubins through a separate
+`cubins` directory next to the slots. A rank looks a kernel cubin up
 in its own slot, then in the shared directory, and downloads it only when
 neither has it, publishing the download to the shared directory with an atomic
 rename. Every cubin read from the shared directory is checked against its

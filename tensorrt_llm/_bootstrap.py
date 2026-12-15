@@ -39,6 +39,8 @@ import contextlib
 import functools
 import os
 import platform
+import shlex
+import shutil
 import sys
 import threading
 import time
@@ -101,6 +103,49 @@ def _setup_unified_cache() -> None:
 
     if os.environ.get(_TRTLLM_DG_CACHE_ENV):
         os.environ.setdefault(_TRTLLM_DG_DUMP_CUBIN_ENV, "1")
+
+
+def _setup_flashinfer_ccache() -> None:
+    """Let FlashInfer reuse NVCC objects across private workspace slots."""
+    if (
+        os.environ.get("TRTLLM_FLASHINFER_CCACHE") != "1"
+        or "FLASHINFER_NVCC_LAUNCHER" in os.environ
+        or "CCACHE_DISABLE" in os.environ
+        or shutil.which("ccache") is None
+    ):
+        return
+
+    root = os.environ.get(_UNIFIED_CACHE_ROOT_ENV) or "~/.cache/tensorrt_llm"
+    root = os.path.realpath(os.path.expanduser(root))
+    # FlashInfer inserts the launcher into a Ninja variable before the shell reads it.
+    if any(char in root for char in "$\r\n"):
+        return
+    cache_dir = Path(root) / "flashinfer_ccache"
+    try:
+        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as error:
+        warnings.warn(
+            f"Cannot create FlashInfer ccache directory {cache_dir}: {error}", stacklevel=2
+        )
+        return
+    if not os.access(cache_dir, os.W_OK | os.X_OK):
+        return
+
+    # Use relative paths for generated sources. Each slot still links its own library.
+    os.environ["FLASHINFER_NVCC_LAUNCHER"] = shlex.join(
+        [
+            "ccache",
+            "depend_mode=true",
+            "hash_dir=false",
+            f"base_dir={root}/flashinfer",
+            f"cache_dir={cache_dir}",
+        ]
+    )
+    # ccache 4.9 needs the short form of NVCC's --generate-dependencies-with-compile
+    # to use the dependency file instead of running a separate preprocessor.
+    flags = os.environ.get("FLASHINFER_EXTRA_CUDAFLAGS", "")
+    if "-MD" not in flags.split():
+        os.environ["FLASHINFER_EXTRA_CUDAFLAGS"] = f"{flags} -MD".strip()
 
 
 def _setup_jit_share() -> None:
@@ -304,6 +349,7 @@ def _prepare_environment() -> None:
     _keep_inductor_compile_pool_alive()
     _setup_jit_share()
     _setup_unified_cache()
+    _setup_flashinfer_ccache()
     _add_trt_llm_dll_directory()
     _preload_python_lib()
     _setup_vendored_triton_kernels()

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import shlex
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,6 +44,55 @@ def test_unified_cache_configures_trtllm_kernel_caches(
     assert os.environ[_bootstrap._TRTLLM_DG_CACHE_ENV] == str(cache_root / "trtllm_deep_gemm")
     assert os.environ[_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV] == "1"
     assert os.environ["TRTLLM_GEN_JIT_CACHE_DIR"] == str(cache_root / "trtllm_gen")
+
+
+def test_flashinfer_ccache_configures_nvcc_for_private_slot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = tmp_path.resolve() / "cache root"
+    env = {
+        "TRTLLM_FLASHINFER_CCACHE": "1",
+        "TRTLLM_CACHE_DIR": str(root),
+        "FLASHINFER_WORKSPACE_BASE": str(root / "flashinfer" / "rank-1"),
+        "FLASHINFER_EXTRA_CUDAFLAGS": "-lineinfo",
+        "CCACHE_DIR": "/other/builds",
+    }
+    monkeypatch.setattr(os, "environ", env)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/ccache")
+
+    _bootstrap._setup_flashinfer_ccache()
+
+    launcher = shlex.split(env["FLASHINFER_NVCC_LAUNCHER"])
+    assert launcher[0] == "ccache"
+    assert f"cache_dir={root}/flashinfer_ccache" in launcher
+    assert f"base_dir={root}/flashinfer" in launcher
+    assert {"depend_mode=true", "hash_dir=false"}.issubset(launcher)
+    assert env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo -MD"
+    assert env["CCACHE_DIR"] == "/other/builds"
+    assert env["FLASHINFER_WORKSPACE_BASE"] == str(root / "flashinfer" / "rank-1")
+
+
+@pytest.mark.parametrize(
+    "settings,ccache",
+    [
+        pytest.param({}, "/usr/bin/ccache", id="default-off"),
+        pytest.param({"TRTLLM_FLASHINFER_CCACHE": "1"}, None, id="missing-ccache"),
+        pytest.param(
+            {"TRTLLM_FLASHINFER_CCACHE": "1", "FLASHINFER_NVCC_LAUNCHER": "sccache"},
+            "/usr/bin/ccache",
+            id="explicit-launcher",
+        ),
+    ],
+)
+def test_flashinfer_ccache_preserves_native_build(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, str], ccache: str | None
+) -> None:
+    monkeypatch.setattr(os, "environ", settings.copy())
+    monkeypatch.setattr(shutil, "which", lambda name: ccache)
+
+    _bootstrap._setup_flashinfer_ccache()
+
+    assert os.environ == settings
 
 
 def test_explicit_trtllm_deep_gemm_cache_enables_cubin_dump(
@@ -119,6 +170,7 @@ def test_ray_deep_gemm_cache_configuration(
 def test_prepare_environment_configures_cache_first(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
     monkeypatch.setattr(_bootstrap, "_setup_unified_cache", lambda: calls.append("cache"))
+    monkeypatch.setattr(_bootstrap, "_setup_flashinfer_ccache", lambda: calls.append("ccache"))
     monkeypatch.setattr(_bootstrap, "_add_trt_llm_dll_directory", lambda: calls.append("dll"))
     monkeypatch.setattr(_bootstrap, "_preload_python_lib", lambda: calls.append("python"))
     monkeypatch.setattr(
@@ -127,7 +179,7 @@ def test_prepare_environment_configures_cache_first(monkeypatch: pytest.MonkeyPa
 
     _bootstrap._prepare_environment()
 
-    assert calls == ["cache", "dll", "python", "triton"]
+    assert calls == ["cache", "ccache", "dll", "python", "triton"]
 
 
 def test_prepare_environment_keeps_inductor_compile_pool_alive(
