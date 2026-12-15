@@ -64,6 +64,11 @@ class _StubSparseParams(SparseParams):
 class _StaticPredictionAttention(TrtllmAttention):
     """Backend stub that returns predetermined sparse predictions."""
 
+    _sparse_kv_indices: torch.Tensor
+    _sparse_kv_offsets: torch.Tensor
+    _sparse_attn_indices: torch.Tensor
+    _sparse_attn_offsets: torch.Tensor | None
+
     def sparse_kv_predict(self, q, k, metadata, forward_args: AttentionForwardArgs):
         return self._sparse_kv_indices, self._sparse_kv_offsets
 
@@ -169,11 +174,32 @@ def test_prepare_sparse_runtime_params_without_predictions(sparse_params) -> Non
     attention = TrtllmAttention.__new__(TrtllmAttention)
     attention.sparse_params = sparse_params
 
+    forward_args = AttentionForwardArgs()
     runtime_params = prepare_sparse_runtime_params(
-        attention, torch.empty(0), None, None, None, AttentionForwardArgs()
+        attention, torch.empty(0), None, None, None, forward_args
     )
 
+    assert runtime_params is forward_args.sparse_runtime_params
     assert runtime_params == SparseRuntimeParams()
+
+    caller_kv_lens = torch.tensor([3], dtype=torch.int32)
+    populated = SparseRuntimeParams(
+        sparse_kv_indices=torch.tensor([1], dtype=torch.int32),
+        sparse_attn_indices_block_size=1,
+        sparse_attn_kv_lens=caller_kv_lens,
+    )
+    cleared = prepare_sparse_runtime_params(
+        attention,
+        torch.empty(0),
+        None,
+        None,
+        None,
+        AttentionForwardArgs(sparse_runtime_params=populated),
+    )
+    assert cleared is not populated
+    assert cleared.sparse_kv_indices is None
+    assert cleared.sparse_attn_indices_block_size == 0
+    assert cleared.sparse_attn_kv_lens is caller_kv_lens
 
 
 def test_prepare_sparse_runtime_params_runs_index_hooks_once() -> None:

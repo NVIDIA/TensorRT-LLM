@@ -222,7 +222,6 @@ def test_edge_resize_keeps_a_factor_on_each_side():
     processor = object.__new__(Cosmos3EdgeImageProcessor)
     processor.merge_size = 2
     processor.patch_size = 16
-    processor.size = {"shortest_edge": 1024, "longest_edge": 65536}
     captured = {}
 
     def capture_resize(image, size, resample):

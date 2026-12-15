@@ -188,13 +188,13 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         return {
             local: [BufferConfig(role=Role.INDEX_KEY, size=size, coalescing_group=3)]
             for local in range(self.num_local_layers)
-            if not self._is_local_mamba_layer(local)
+            if not self.is_local_recurrent_layer(local)
         }
 
     def get_layer_bytes_per_token(self, local_layer_idx: int, data_role: Role) -> int:
         index_bytes = (
             0
-            if self._is_local_mamba_layer(local_layer_idx)
+            if self.is_local_recurrent_layer(local_layer_idx)
             else self.index_key_dim * torch.bfloat16.itemsize
         )
         if data_role == Role.INDEX_KEY:

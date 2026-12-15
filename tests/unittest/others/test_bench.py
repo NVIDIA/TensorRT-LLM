@@ -528,6 +528,7 @@ def test_get_device_memory_falls_back_when_nvml_memory_not_supported(monkeypatch
 
 def test_get_device_memory_shuts_down_nvml_on_other_errors(monkeypatch):
     calls, bench_logger = _patch_nvml(monkeypatch, _raise_nvml(pynvml.NVML_ERROR_UNKNOWN))
+    # pyrefly: ignore [missing-attribute]
     with pytest.raises(pynvml.NVMLError_Unknown):
         tuning_utils.get_device_memory()
     bench_logger.warning.assert_not_called()

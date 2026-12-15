@@ -359,7 +359,7 @@ class _AllOffWalk:
         self.problems = []
         self.decided = 0
 
-    def report(self, node: ast.AST, what: str) -> None:
+    def report(self, node: ast.stmt, what: str) -> None:
         self.problems.append(f"{self.rel}:{node.lineno}: {what}")
 
     # -- reads of a hook ------------------------------------------------------------------

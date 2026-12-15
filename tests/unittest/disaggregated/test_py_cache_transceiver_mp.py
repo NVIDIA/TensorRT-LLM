@@ -842,6 +842,7 @@ def _run_workflow(
         # Only rank 0 has the merged data for verification
         if rank == 0:
             req_len = request_lengths[req_idx]
+            assert isinstance(ctx_merged, torch.Tensor) and isinstance(gen_merged, torch.Tensor)
             if ctx_merged.equal(gen_merged):
                 verification_results.append((ctx_request_id, req_len, True, None))
             else:
