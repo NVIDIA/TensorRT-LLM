@@ -168,15 +168,7 @@ def dflash_attention_mask_args(
         config, layer_idx: int, *, is_dflash2: bool, uses_lilicorr: bool,
         sliding_layers_causal: bool) -> tuple[bool, tuple[int, int]]:
     """Resolve the configured draft block mask without constructing a model."""
-    layer_types = getattr(config, "layer_types", None)
-    is_sliding_layer = False
-    if layer_types:
-        layer_type = layer_types[layer_idx % len(layer_types)]
-        is_sliding_layer = _is_sliding_attention_layer(layer_type)
-
     sliding_window = get_layer_attention_window(config, layer_idx)
-    is_sliding_layer = is_sliding_layer or sliding_window is not None
-
     # LiLiCorr uses non-causal block attention with symmetric sliding windows.
     # DFlash 2 honors explicit is_causal metadata when present; otherwise,
     # causality follows the layer-type default.
@@ -185,10 +177,12 @@ def dflash_attention_mask_args(
         causal = False
     elif explicit_causal is not None:
         causal = bool(explicit_causal)
-    elif not is_sliding_layer:
-        return False, (-1, -1)
     else:
-        causal = sliding_layers_causal or sliding_window is not None
+        # Laguna can mark a layer causal by type even without a finite window.
+        types = getattr(config, "layer_types", None)
+        causal = sliding_window is not None or (
+            sliding_layers_causal and bool(types)
+            and _is_sliding_attention_layer(types[layer_idx % len(types)]))
 
     if sliding_window is None:
         # Legacy drafters without an explicit window preserve their prior
@@ -197,9 +191,8 @@ def dflash_attention_mask_args(
     # FlashAttention's bounds are inclusive: W tokens are current + W-1 left.
     # A non-causal sliding layer windows both sides, matching the HF flash
     # path these drafters are trained under (see dspark_layer_window_size).
-    if not causal:
-        return False, (sliding_window - 1, sliding_window - 1)
-    return True, (sliding_window - 1, 0)
+    bound = sliding_window - 1
+    return causal, (bound, 0 if causal else bound)
 
 
 def dflash_fp8_window_refusal(layers) -> Optional[str]:
@@ -212,30 +205,7 @@ def dflash_fp8_window_refusal(layers) -> Optional[str]:
     return None
 
 
-def dflash_checkpoint_fp8_window_refusal(config) -> Optional[str]:
-    """Preflight a Beam DFlash2 drafter with the same mask rules as its worker."""
-    from tensorrt_llm.llmapi.llm_args import is_lilicorr_checkpoint
-
-    options = config.dflash_config
-    arches = getattr(config, "architectures", None) or []
-    layers = getattr(config, "num_hidden_layers", None)
-    if type(layers) is not int or layers < 1:
-        return "FP8 draft KV needs a positive num_hidden_layers"
-    swa_windows = dflash_swa_windows(config, options)
-    windows = []
-    for i, swa in enumerate(swa_windows):
-        causal, window = dflash_attention_mask_args(
-            config,
-            i,
-            is_dflash2=True,
-            uses_lilicorr=is_lilicorr_checkpoint(arches, options),
-            sliding_layers_causal=any("Laguna" in arch for arch in arches),
-        )
-        windows.append((causal, window if swa == (-1, -1) else swa))
-    return dflash_fp8_window_refusal(windows)
-
-
-def dflash_swa_windows(config, options):
+def dflash_swa_windows(config: object, options: dict) -> list[tuple[int, int]]:
     """Resolve the optional symmetric window overlay once per draft layer."""
     use_swa = bool(options.get("use_swa", False))
     size = int(options.get("swa_window_size") or 0)
