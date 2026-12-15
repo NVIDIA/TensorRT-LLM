@@ -170,6 +170,28 @@ Set `TLLM_HANG_DIAGNOSTICS=1` to enable additional PyExecutor diagnostics. It
 is disabled by default and remains silent unless initialization or execution
 hangs, then dumps worker stacks and the latest available executor state.
 
+### Multi-GPU Initialization Failure Teardown
+
+When a multi-GPU `LLM`, `AsyncLLM`, or `MultimodalEncoder` creates its own
+`MpiPoolSession` on the IPC executor proxy (`GenerationExecutorProxy`, default
+`orchestrator_type=None`, for example under `mpirun -n 1`), a worker failure
+during initialization runs `MpiSession.shutdown_abort()` (default 60 s grace
+period) before marking the pool dead (`TLLM_RANK_CRASH_HARD_KILL_GRACE` does not
+change or disable the IPC parent's 60 s `shutdown_abort()` grace period):
+
+- If all peer ranks exit within the grace period, `LLM(...)` raises the
+  initialization exception normally to the caller.
+- If any peer remains blocked past the grace period, `MpiPoolSession.abort()`
+  sends `SIGKILL` through positively verified Linux pidfd handles to local
+  workers on the same host and PID namespace, and then calls `MPI_Abort(1)` on
+  the parent communicator. Because `MPI_Abort(1)` terminates the caller
+  process, a `try`/`except` block around `LLM(...)` will not catch the
+  exception when peers stay wedged past the grace period.
+- Externally supplied sessions (`_mpi_session=...`) are borrowed and are not
+  aborted by the proxy. The RPC orchestrator (`orchestrator_type="rpc"`,
+  `GenerationExecutorRpcProxy`) uses a separate setup and teardown path and is
+  not covered by this initialization abort path.
+
 ## DeepGEMM Barrier Timeout
 
 The DeepGEMM MegaMoE kernels synchronize expert-parallel ranks with in-kernel

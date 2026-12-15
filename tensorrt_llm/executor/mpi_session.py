@@ -746,7 +746,7 @@ class MpiPoolSession(MpiSession):
                     f"MpiPoolSession.abort: sent SIGKILL to {killed} live worker(s)"
                 )
         except Exception as exc:  # noqa: BLE001 - never suppress MPI_Abort
-            logger.debug(
+            logger.warning(
                 f"MpiPoolSession.abort: local worker termination failed "
                 f"(continuing to MPI_Abort): {exc!r}")
         finally:

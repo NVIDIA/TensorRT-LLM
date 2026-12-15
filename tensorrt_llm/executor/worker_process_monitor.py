@@ -213,7 +213,7 @@ class WorkerProcessMonitor:
                 try:
                     send_via_pidfd(pidfd, signal.SIGKILL)
                     killed += 1
-                except (ProcessLookupError, PermissionError, OSError):
+                except OSError:
                     pass
         return killed
 

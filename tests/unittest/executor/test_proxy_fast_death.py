@@ -24,6 +24,7 @@ from unittest.mock import Mock
 from unittest.mock import Mock as _Mock
 
 import pytest
+from test_common._session_utils import require_pidfd_signal_support as _require_pidfd_signal_support
 
 from tensorrt_llm._startup_errors import (
     StartupErrorInfo,
@@ -1526,6 +1527,7 @@ def test_pool_session_shutdown_abort_reaps_local_worker_through_real_shutdown(
     monkeypatch, _fake_mpi_pool_factory, block_stage: str
 ) -> None:
     """MpiPoolSession.shutdown_abort must SIGKILL a verified local worker in both teardown phases."""
+    _require_pidfd_signal_support()
     import signal
     import subprocess
     import sys
@@ -1595,6 +1597,7 @@ def test_pool_session_abort_reaps_late_worker_identities(
     monkeypatch, _fake_mpi_pool_factory
 ) -> None:
     """Identity futures completing after worker_main submission must still be reaped on abort."""
+    _require_pidfd_signal_support()
     import signal
     import subprocess
     import sys
@@ -1763,9 +1766,9 @@ def test_pool_session_abort_skips_unverified_and_non_local_identities(
             raising=False,
         )
         with monkeypatch.context() as signal_ctx:
+            signal_ctx.setattr(os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
             if skip_reason == "no_pidfd":
                 signal_ctx.setattr(os, "pidfd_open", None, raising=False)
-                signal_ctx.setattr(os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
             with pytest.raises(RuntimeError, match="early rank 0 failure"):
                 GenerationExecutor.create(
                     model_world_size=1,
@@ -1785,9 +1788,9 @@ def test_pool_session_abort_skips_unverified_and_non_local_identities(
             proc.wait(timeout=5)
 
 
-@pytest.mark.parametrize("owns_session", [True, False])
+@pytest.mark.parametrize("mode", ["owned_graceful", "owned_blocked_abort", "borrowed"])
 def test_failed_worker_submit_cleans_up_owned_session_without_touching_borrowed(
-    monkeypatch, _fake_mpi_pool_factory, owns_session: bool
+    monkeypatch, _fake_mpi_pool_factory, mode: str
 ) -> None:
     """Synchronous submit failure must tear down owned sessions without touching borrowed ones."""
     import os
@@ -1798,7 +1801,12 @@ def test_failed_worker_submit_cleans_up_owned_session_without_touching_borrowed(
     from tensorrt_llm.executor.worker_process_monitor import capture_worker_process_identity
     from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 
+    owns_session = mode != "borrowed"
+    block_abort = mode == "owned_blocked_abort"
+    if block_abort:
+        _require_pidfd_signal_support()
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    abort_done = _threading.Event()
     session = None
     try:
         identity = capture_worker_process_identity(rank=0, pid=proc.pid)
@@ -1824,10 +1832,20 @@ def test_failed_worker_submit_cleans_up_owned_session_without_touching_borrowed(
 
         pools = _fake_mpi_pool_factory(
             identities=[identity],
+            block_disconnect=abort_done if block_abort else None,
             submit_error=RuntimeError("worker submit exploded"),
         )
         session = MpiPoolSession(n_workers=1)
         pool = pools[0]
+        if block_abort:
+            session.comm = _Mock()
+            session.comm.Abort.side_effect = lambda code: abort_done.set()
+            orig_shutdown_abort = session.shutdown_abort
+            monkeypatch.setattr(
+                session,
+                "shutdown_abort",
+                lambda grace=60, reason=None: orig_shutdown_abort(grace=0.05, reason=reason),
+            )
 
         with pytest.raises(RuntimeError, match="worker submit exploded"):
             GenerationExecutor.create(
@@ -1838,6 +1856,9 @@ def test_failed_worker_submit_cleans_up_owned_session_without_touching_borrowed(
                 is_llm_executor=True,
             )
 
+        if block_abort:
+            assert len(opened_fds) >= 1
+            session.comm.Abort.assert_called_once_with(1)
         assert set(opened_fds) == set(closed_fds)
         if owns_session:
             assert pool.shutdown_called is True
@@ -1847,6 +1868,7 @@ def test_failed_worker_submit_cleans_up_owned_session_without_touching_borrowed(
             assert session.mpi_pool is pool
             assert not getattr(session, "_pool_dead", False)
     finally:
+        abort_done.set()
         if session is not None:
             session.mpi_pool = None
         if proc.poll() is None:
@@ -1858,12 +1880,38 @@ def test_init_detects_dead_manager_fast_with_pending_identity_futures(
     monkeypatch, _fake_mpi_pool_factory
 ) -> None:
     """Dead MPI manager thread must fail init fast and tear down the owned session."""
+    import concurrent.futures
+
     from tensorrt_llm.executor import mpi_session as mpi_session_module
     from tensorrt_llm.executor.mpi_session import MpiPoolSession
     from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 
+    class _TrackingFuture(_Future):
+        def __init__(self) -> None:
+            super().__init__()
+            self.wait_calls: list[str] = []
+
+        def result(self, timeout=None):
+            self.wait_calls.append("result")
+            raise AssertionError("Unexpected result() wait on pending identity future")
+
+        def exception(self, timeout=None):
+            self.wait_calls.append("exception")
+            raise AssertionError("Unexpected exception() wait on pending identity future")
+
     monkeypatch.setattr(mpi_session_module, "_identity_barrier_timeout", lambda: 5.0)
-    pending_identity = _Future()
+    pending_identity = _TrackingFuture()
+    orig_wait = concurrent.futures.wait
+
+    def _guarded_wait(fs, *args, **kwargs):
+        futures_list = list(fs)
+        if pending_identity in futures_list:
+            pending_identity.wait_calls.append("wait")
+            raise AssertionError("Unexpected batch wait on pending identity future")
+        return orig_wait(futures_list, *args, **kwargs)
+
+    monkeypatch.setattr(concurrent.futures, "wait", _guarded_wait)
+    monkeypatch.setattr(mpi_session_module, "futures_wait", _guarded_wait)
     pools = _fake_mpi_pool_factory(
         identities=[pending_identity],
         manager_alive=lambda: False,
@@ -1880,6 +1928,7 @@ def test_init_detects_dead_manager_fast_with_pending_identity_futures(
                 is_llm_executor=True,
             )
         assert not pending_identity.done()
+        assert pending_identity.wait_calls == []
         assert pool.shutdown_called is True
         assert session.mpi_pool is None
     finally:
@@ -1890,6 +1939,7 @@ def test_failed_identity_future_does_not_mark_live_engine_dead(
     monkeypatch, _fake_mpi_pool_factory
 ) -> None:
     """Failed early capture must not mark engine dead and abort must reuse proxy pidfds."""
+    _require_pidfd_signal_support()
     import errno
     import os
     import signal
