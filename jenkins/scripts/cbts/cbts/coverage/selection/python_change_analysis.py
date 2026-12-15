@@ -64,6 +64,17 @@ class PythonExecutionImpact:
     import_qualnames: set[str] = field(default_factory=set)
     runtime_qualnames: set[str] = field(default_factory=set)
     limitation: str = ""
+    changed_default: bool = False
+
+
+def _parameter_defaults(args: ast.arguments) -> dict[str, ast.expr | None]:
+    """Align positional defaults from the right. None denotes a required parameter."""
+    positional = [*args.posonlyargs, *args.args]
+    defaults = [None] * (len(positional) - len(args.defaults)) + args.defaults
+    return {
+        arg.arg: default
+        for arg, default in zip(positional + args.kwonlyargs, defaults + args.kw_defaults)
+    }
 
 
 def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecutionImpact:
@@ -138,7 +149,17 @@ def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecu
         new_scope, new = declarations[1][name]
         if signature(old) == signature(new):
             continue
-        if [ast.dump(n) for n in old.body] == [ast.dump(n) for n in new.body]:
+        old_defaults = _parameter_defaults(old.args)
+        new_defaults = _parameter_defaults(new.args)
+        if any(
+            not _same_ast(old_defaults[key], new_defaults[key])
+            for key in old_defaults.keys() & new_defaults.keys()
+        ):
+            # The expression runs at definition time, but calls that omit the
+            # argument observe its new value even when the body is unchanged.
+            result.runtime_qualnames.add(name)
+            result.changed_default = True
+        elif [ast.dump(n) for n in old.body] == [ast.dump(n) for n in new.body]:
             result.runtime_qualnames.discard(name)
         for side, scope in enumerate((old_scope, new_scope)):
             target = (
