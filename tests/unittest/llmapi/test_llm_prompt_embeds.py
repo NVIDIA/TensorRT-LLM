@@ -308,6 +308,8 @@ def test_rejects_bad_requests(llm: LLM, table: torch.Tensor) -> None:
         )
     with pytest.raises(ValueError, match="cannot be combined"):
         llm.generate({"prompt": PROMPTS[0], "prompt_embeds": rows}, _greedy())
+    with pytest.raises(ValueError, match="prompt_embeds_mask requires prompt_embeds"):
+        llm.preprocess({"prompt_token_ids": ids, "prompt_embeds_mask": [True] * len(ids)})
     encoder = SimpleNamespace(max_seq_len=4096, max_num_tokens=4096, max_batch_size=8)
     encoder.batch_forward = lambda *args, **kwargs: pytest.fail("encode() ran the model")
     encode_only = SimpleNamespace(_encode_only=True, _encoder_executor=encoder)
