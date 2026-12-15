@@ -295,6 +295,7 @@
 /cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/convertReqIndexToGlobal* @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/csa2Indexer @NVIDIA/trt-llm-torch-attention-devs
+/cpp/tensorrt_llm/kernels/csa2Sm103Kernels @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/csa2SparseContext @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/csa2SparseDecode @NVIDIA/trt-llm-torch-attention-devs
 /cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention @NVIDIA/trt-llm-torch-attention-devs

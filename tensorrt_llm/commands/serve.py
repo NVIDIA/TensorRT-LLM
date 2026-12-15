@@ -73,7 +73,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     validate_config_bool, validate_internal_request_auth_key)
 from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           BaseCudaGraphConfig,
-                                          CacheTransceiverConfig,
+                                          CacheTransceiverConfig, KvCacheConfig,
                                           KvCacheConnectorConfig, SleepConfig,
                                           TorchLlmArgs, build_cli_config)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
@@ -566,6 +566,17 @@ def _bool_setting(value: object) -> bool:
         return pydantic.TypeAdapter(bool).validate_python(value)
     except pydantic.ValidationError:
         return False
+
+
+def _kv_events_enabled(cache: KvCacheConfig | dict | None) -> bool:
+    """Nested --set overrides can turn a validated config back into a dict."""
+    if cache is None:
+        return False
+    events = (cache.get("kv_events_config")
+              if isinstance(cache, dict) else cache.kv_events_config)
+    if isinstance(events, dict):
+        return _bool_setting(events.get("enable_kv_cache_events"))
+    return events is not None and events.enable_kv_cache_events
 
 
 def _dense_dwdp_setting(dwdp_config: object) -> bool:
@@ -1553,7 +1564,21 @@ def launch_visual_gen_server(
     "the corresponding loader. The keys format and device are unsupported. "
     "Example: '{\"video\": {\"extract_audio\": true, "
     "\"num_frames\": 16}}' to enable audio extraction from "
-    "video files.",
+    "video files. Video key enable_fast_seek (default false): jump to the "
+    "keyframe before each sampled frame instead of decoding every frame. "
+    "Faster when a long video is sampled sparsely. Enable only for trusted "
+    "inputs: a crafted file can make each jump decode most of the file "
+    "again. A seek does not see a parameter-set change in a sample that is "
+    "not a keyframe, so such a stream can return other pixels than an "
+    "in-order decode. Requests cannot set it. A server keys the KV cache "
+    "and encoder outputs it computes from frames decoded through fast seek "
+    "apart from those of an in-order decode. A generation-first "
+    "disaggregated deployment stores context KV under the generation "
+    "server's key, so its context and generation servers must decode "
+    "videos alike: the same enable_fast_seek and "
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS and one OpenCV build. To change the "
+    "setting, restart the context servers first and the generation "
+    "servers last.",
     status="prototype")
 @stability_option("--video_pruning_rate",
                   type=float,
@@ -2190,6 +2215,13 @@ def serve(
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support cache_transceiver_config"
                 )
+            if llm_args.get("kv_connector_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support kv_connector_config")
+            if _kv_events_enabled(llm_args.get("kv_cache_config")):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support "
+                    "kv_cache_config.kv_events_config.enable_kv_cache_events")
             if (internal_disagg_auth_key is not None
                     or llm_args.get("internal_request_auth_key") is not None):
                 raise click.UsageError(
@@ -2363,7 +2395,7 @@ def serve(
                 with _provision_kv_cache_pool(
                         llm_args,
                         owns_engine=not grpc_multi_frontend.is_attached_frontend
-                ) as llm_args:
+                        and engine_endpoint is None) as llm_args:
                     launch_grpc_server(
                         host=host,
                         port=port,

@@ -701,14 +701,6 @@ class BlockHashMixin:
         tools = responses_utils._get_chat_completion_function_tools(prepared.tools)
         tool_dicts = [extension.serialize_tool(tool) for tool in tools]
         tokenizer = self._get_tokenizer(request.model)
-        # As on the worker, developer messages render as system for a chat
-        # template that has no developer role.
-        messages = responses_utils._render_developer_as_system(
-            conversation,
-            tokenizer,
-            None,
-            tool_dicts,
-        )
         template_source = responses_utils.rendered_hf_chat_template_source(
             tokenizer=tokenizer,
             processor=None,
@@ -729,7 +721,7 @@ class BlockHashMixin:
         )
         chat_request = ChatCompletionRequest.model_construct(
             model=request.model,
-            messages=messages,
+            messages=conversation,
             tools=tools,
             chat_template_kwargs=chat_template_kwargs,
             injected_chat_template_kwargs=list(injected_kwargs),
