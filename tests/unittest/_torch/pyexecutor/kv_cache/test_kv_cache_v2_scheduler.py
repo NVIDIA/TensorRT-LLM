@@ -14,7 +14,7 @@
 # limitations under the License.
 """Tier 1 mock unit tests for KVCacheV2Scheduler.
 
-All KVCacheManagerV2, LlmRequest, and PeftCacheManager objects are mocked.
+Managers are mocked. Native-prefix tests use real nanobind requests.
 No GPU required.
 """
 
@@ -697,11 +697,44 @@ def make_scheduler(
         )
 
 
+def _make_native_prefix_request(
+    request_id: int,
+    draft_count: int,
+    state: LlmRequestState = LlmRequestState.GENERATION_IN_PROGRESS,
+) -> LlmRequest:
+    request = LlmRequest(
+        request_id=request_id,
+        max_new_tokens=10,
+        input_tokens=[1, 2],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        draft_tokens=[2] * draft_count,
+    )
+    request.state = state
+    return request
+
+
+def _observe_native_prefix(scheduler, enabled: bool):
+    native = scheduler._schedule_generation_prefix
+    assert (native is not None) == enabled
+    results = []
+    if native is not None:
+
+        def observe(*args):
+            result = native(*args)
+            results.append(result)
+            return result
+
+        scheduler._schedule_generation_prefix = observe
+    return results
+
+
 @pytest.mark.parametrize(
     ("count", "request_limit", "token_limit", "draft_refusal", "expected", "native_result"),
     [
         (0, 3, None, None, [], None),
         (4, 2, None, None, [0, 1], None),
+        (4, 3, None, None, [0, 1, 2], (2, 5, None)),
         (4, 4, 1, None, [0], None),
         (4, 4, 5, None, [0, 1], (1, 2, None)),
         (4, 4, None, 0, [], None),
@@ -731,29 +764,8 @@ def test_native_generation_prefix_scheduler_parity(
             max_num_tokens=token_limit,
             draft_kv_cache_manager=draft,
         )
-        assert (scheduler._schedule_generation_prefix is not None) == enabled
-        results = []
-        if enabled:
-            native = scheduler._schedule_generation_prefix
-
-            def observe(*args):
-                result = native(*args)
-                results.append(result)
-                return result
-
-            scheduler._schedule_generation_prefix = observe
-        requests = []
-        for rid in range(count):
-            request = LlmRequest(
-                request_id=rid,
-                max_new_tokens=10,
-                input_tokens=[1, 2],
-                sampling_config=SamplingConfig(1),
-                is_streaming=False,
-                draft_tokens=[2] * rid,
-            )
-            request.state = LlmRequestState.GENERATION_IN_PROGRESS
-            requests.append(request)
+        results = _observe_native_prefix(scheduler, enabled)
+        requests = [_make_native_prefix_request(rid, rid) for rid in range(count)]
         output = scheduler.schedule_request(requests, set())
         assert results == ([native_result] if enabled and native_result is not None else [])
         calls = (
@@ -778,6 +790,88 @@ def test_native_generation_prefix_scheduler_parity(
     else:
         # The first refusal and each retry after evicting a tail request roll back.
         assert baseline[2][-1] == [draft_refusal] * (count - draft_refusal)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
+def test_generation_prefix_resumes_at_context(monkeypatch, enabled: bool) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+    target = make_kv_cache_manager()
+    target.max_beam_width = 1
+    scheduler = make_scheduler(target, max_batch_size=4, max_num_tokens=8)
+    results = _observe_native_prefix(scheduler, enabled)
+    requests = [_make_native_prefix_request(rid, 1) for rid in range(4)]
+    requests[2] = _make_native_prefix_request(2, 0, LlmRequestState.CONTEXT_INIT)
+
+    output = scheduler.schedule_request(requests, set())
+
+    assert results == ([(1, 2, None)] if enabled else [])
+    assert ids(output.generation_requests) == [0, 1, 3]
+    assert ids(output.context_requests) == [2]
+    allocation_methods = {"try_allocate_generation", "prepare_context", "resize_context"}
+    order = [
+        (method, args[0].py_request_id)
+        for method, args, _ in target.mock_calls
+        if method in allocation_methods
+    ]
+    assert order == [
+        ("try_allocate_generation", 0),
+        ("try_allocate_generation", 1),
+        ("try_allocate_generation", 3),
+        ("prepare_context", 2),
+        ("resize_context", 2),
+    ]
+    target.resize_context.assert_called_once_with(requests[2], 2)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
+def test_generation_prefix_retries_draft_refusal_after_rollback(monkeypatch, enabled: bool) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+    room = False
+
+    def flush():
+        nonlocal room
+        assert not room
+        room = True
+        return True
+
+    target = make_kv_cache_manager(enable_joint_kv_cache_reuse=True)
+    target.max_beam_width = 1
+    target.flush_deferred_closes.side_effect = flush
+    draft = make_kv_cache_manager(
+        try_allocate_generation_fn=lambda request: request.py_request_id != 3 or room
+    )
+    calls = Mock()
+    calls.attach_mock(target.try_allocate_generation, "target")
+    calls.attach_mock(draft.try_allocate_generation, "draft")
+    calls.attach_mock(target.revert_allocate_generation, "rollback")
+    calls.attach_mock(target.flush_deferred_closes, "flush")
+    scheduler = make_scheduler(
+        target, max_batch_size=6, max_num_tokens=10, draft_kv_cache_manager=draft
+    )
+    results = _observe_native_prefix(scheduler, enabled)
+    requests = [_make_native_prefix_request(rid, 1) for rid in range(6)]
+
+    output = scheduler.schedule_request(requests, set())
+
+    assert results == ([(2, 4, 2)] if enabled else [])
+    assert ids(output.generation_requests) == [0, 1, 2, 3, 4]
+    assert not output.paused_requests
+    assert calls.mock_calls == [
+        call.target(requests[0]),
+        call.draft(requests[0]),
+        call.target(requests[1]),
+        call.draft(requests[1]),
+        call.target(requests[2]),
+        call.draft(requests[2]),
+        call.target(requests[3]),
+        call.draft(requests[3]),
+        call.rollback(requests[3]),
+        call.flush(),
+        call.target(requests[3]),
+        call.draft(requests[3]),
+        call.target(requests[4]),
+        call.draft(requests[4]),
+    ]
 
 
 def make_encoder_scheduler(kv_cache_manager, cross_kv_cache_manager=None, **kwargs):

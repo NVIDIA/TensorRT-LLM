@@ -105,6 +105,37 @@ def test_decode_page_changes_matches_numpy(monkeypatch, block: int) -> None:
     assert isinstance(result, np.ndarray) and result.size == 0
 
 
+def test_decode_page_changes_independent_boundaries() -> None:
+    _require_native()
+    block, window = 256, 128
+    lengths = np.full(4, 6, dtype=np.int64)
+    versions = np.zeros(4, dtype=np.uint64)
+    # Query-end crossing, SWA-only crossing, capacity-only crossing, and no crossing.
+    previous = (
+        np.array([250, 378, 30, 48], dtype=np.int64),
+        np.array([300, 500, 256, 256], dtype=np.int64),
+        lengths,
+        versions,
+    )
+    current = (
+        np.array([251, 379, 31, 49], dtype=np.int64),
+        np.array([300, 500, 257, 256], dtype=np.int64),
+        lengths,
+        versions,
+    )
+    metadata = object.__new__(CSA2TrtllmMetadata)
+    metadata.kv_cache_manager = SimpleNamespace(
+        tokens_per_block=block, layout=SimpleNamespace(window_size=window)
+    )
+    metadata._csa2_steady_snapshot = (None, None, None, *previous)
+    rows = slice(None)
+    expected = metadata._steady_pages_moved((None, None, None, *current), rows)
+    np.testing.assert_array_equal(expected, [True, True, True, False])
+    actual = host_prep.decode_page_changes(current, previous, rows, block, window, 1024)
+    assert isinstance(actual, np.ndarray)
+    assert actual.tobytes() == expected.tobytes()
+
+
 def _ref_page_check(
     starts,
     lengths,
