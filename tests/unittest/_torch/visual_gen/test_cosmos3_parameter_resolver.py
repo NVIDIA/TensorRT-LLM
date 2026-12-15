@@ -984,6 +984,28 @@ class TestRequest:
         )
         assert (r.num_frames, r.action_chunk_size, r.generated_frames) == expected
 
+    @pytest.mark.parametrize(
+        "length, expected",
+        [
+            ({}, (901, 900)),  # the rows sent
+            ({"action_chunk_size": 60}, (61, 60)),
+            ({"num_frames": 21}, (21, 20)),
+            ({"num_frames": 21, "action_chunk_size": 60}, (21, 20)),
+        ],
+    )
+    def test_sim_action_length_follows_the_same_rule(self, tmp_path, length, expected):
+        """A rollout checkpoint's forward-dynamics request takes its length as the other
+        checkpoints' do: ``num_frames``, else ``action_chunk_size``, else the rows sent."""
+        r = _sim_resolver(tmp_path).request(
+            RequestParameters(
+                action_mode="forward_dynamics",
+                domain_name="agibotworld",
+                trajectory_rows=900,
+                **length,
+            )
+        )
+        assert (r.num_frames, r.action_chunk_size) == expected
+
     def test_video_has_no_generated_length(self):
         assert _resolver().request(RequestParameters(num_frames=11)).generated_frames is None
 

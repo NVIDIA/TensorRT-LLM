@@ -557,9 +557,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             update={
                 "description": (
                     "Action rows the request uses: a longer trajectory is cut to it, a "
-                    "shorter one is padded by repeating its last row. Omitted: the "
-                    "embodiment preset's size, not the trajectory's length, so set it to "
-                    "the rows sent."
+                    "shorter one is padded by repeating its last row. With num_frames set "
+                    "it must be num_frames - 1 or num_frames; any other value is replaced "
+                    "by num_frames - 1 with a warning. Omitted: num_frames - 1 if "
+                    "num_frames is set, else the rows sent."
                 ),
             }
         )
@@ -764,6 +765,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             action_fps=action_fps,
             transfer_config=transfer_config,
             sigma_grid=sigma_grid,
+            action=action,
         )
         if isinstance(prompt, str):
             prompt = [prompt]

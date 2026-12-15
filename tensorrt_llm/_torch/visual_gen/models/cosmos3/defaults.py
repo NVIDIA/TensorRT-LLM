@@ -894,7 +894,9 @@ COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
             "(16 for most robots, 60 for av/camera_pose). Every length from 2 frames is "
             "returned as requested: the video VAE produces one frame plus a multiple of "
             "its temporal compression, so a request of another length is generated at "
-            "the next such length and cut back to the frames and rows requested."
+            "the next such length and cut back to the frames and rows requested. An "
+            "inverse_dynamics reference clip of another length is extended to that "
+            "length by repeating its last frame."
         ),
         validator=_validate_action_chunk_size,
     ),

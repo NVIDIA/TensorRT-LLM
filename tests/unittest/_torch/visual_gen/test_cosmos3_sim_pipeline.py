@@ -1454,6 +1454,7 @@ def test_request_runs_through_the_sim_entry_point(monkeypatch):
     fields = by_name["resolution"][1]
     assert set(fields) == resolved_by_family
     assert fields["image"] == "first frame" and fields["action_mode"] == "forward_dynamics"
+    assert fields["action"] == "rows"
     assert fields["use_duration_template"] is False
     assert fields["use_resolution_template"] is None
     assert by_name["tokens"] == (("request", ["a prompt"]), {})
