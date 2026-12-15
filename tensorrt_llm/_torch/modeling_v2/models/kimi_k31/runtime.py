@@ -17,10 +17,11 @@ import functools
 import math
 import os
 from collections import OrderedDict
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, ClassVar, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from tensorrt_llm._torch.distributed.communicator import Distributed, MPIDist
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_dsa_cache_manager import (
     KimiK3DSAHybridCacheManager,
 )
@@ -349,8 +350,153 @@ class _PromptDeltaCache:
 class K31DeltaRequestBroadcaster(RequestBroadcaster):
     """``RequestBroadcaster`` subclass with lockstep prefix-delta prompt compression for Kimi K3.1."""
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    _pp_prompt_policy: ClassVar[Callable[[Distributed], tuple] | None] = None
+
+    def __init__(
+        self,
+        dist: Distributed,
+        hang_detector,
+        sync_clock: bool = False,
+        prompts_to_owners: bool = False,
+    ) -> None:
+        self._k31_pp_prompts_to_owners = False
+        self._k31_pp_comms = None
+        self._k31_pp_recv_comm = None
+        self._k31_pp_send_comm = None
+        self._k31_pp_send_q = None
+        self._k31_pp_pending_sends = []
+        pp_size = getattr(dist, "pp_size", 1)
+        if isinstance(pp_size, int) and pp_size > 1:
+            local_delta = dist.world_size > 1 and _delta_cache_enabled()
+            base_comm = None
+            dup = None
+            dup_err = None
+            try:
+                from tensorrt_llm._utils import mpi_comm
+
+                base_comm = mpi_comm()
+                dup = getattr(base_comm, "Dup", None)
+            except Exception as exc:
+                dup_err = exc
+            is_inter = getattr(base_comm, "Is_inter", None)
+            get_size = getattr(base_comm, "Get_size", None)
+            get_rank = getattr(base_comm, "Get_rank", None)
+            parent_ok = (
+                isinstance(getattr(dist, "tp_size", 1), int)
+                and dist.tp_size > 1
+                and getattr(dist, "cp_size", 1) == 1
+                and (not isinstance(dist, Distributed) or isinstance(dist, MPIDist))
+                and not (callable(is_inter) and bool(is_inter()))
+                and not (callable(get_size) and int(get_size()) != dist.world_size)
+            )
+            gather = getattr(base_comm, "allgather", None)
+            if not callable(gather):
+                gather = getattr(dist, "allgather", None)
+            enable_pp_owners = False
+            prefix_enabled = False
+            want_dup = False
+            prefix_router = None
+            delta = False
+            if parent_ok:
+                policy = type(self)._pp_prompt_policy
+                relay = prefix = False
+                runtime_mode: tuple = (False, ("", False))
+                if policy is not None:
+                    res = policy(dist)
+                    if len(res) == 4:
+                        relay, prefix, prefix_router, runtime_mode = res
+                    else:
+                        relay, prefix, prefix_router = res
+                        runtime_mode = (True, ("", False))
+                splice = _is_prompt_splice_available()
+                local_dup_ok = callable(dup)
+                rank_order_ok = (not callable(get_rank)) or int(get_rank()) == dist.rank
+                protocol = (policy is not None, runtime_mode, bool(sync_clock), rank_order_ok)
+                wire = (
+                    bool(prompts_to_owners),
+                    bool(relay and not prompts_to_owners and splice),
+                    bool(prefix and relay and not prompts_to_owners and splice),
+                )
+                local_vote = (protocol, wire, bool(local_delta and splice), local_dup_ok)
+                if callable(gather):
+                    votes = gather(local_vote)
+                    expected_protocol = (protocol[0], runtime_mode, bool(sync_clock), True)
+                    if any(group != expected_protocol for group, _, _, _ in votes):
+                        raise RuntimeError(
+                            "Kimi PP workers disagree on installed pipeline hooks, "
+                            "overlap/prefix-router mode, request clock, or MPI rank order"
+                        )
+                    agree = all(peer == wire for _, peer, _, _ in votes)
+                    enable_pp_owners = agree and wire[1]
+                    prefix_enabled = agree and wire[2]
+                    want_dup = enable_pp_owners and all(bool(d_ok) for _, _, _, d_ok in votes)
+                    delta = all(bool(capable) for _, _, capable, _ in votes)
+                else:
+                    if not rank_order_ok:
+                        raise RuntimeError(
+                            "Kimi PP workers disagree on installed pipeline hooks, "
+                            "overlap/prefix-router mode, request clock, or MPI rank order"
+                        )
+                    enable_pp_owners = wire[1]
+                    prefix_enabled = wire[2]
+                    want_dup = enable_pp_owners and local_dup_ok
+                    delta = local_delta and splice
+            prompts_to_owners = bool(prompts_to_owners or enable_pp_owners)
+            if prefix_router is not None:
+                prefix_router._k31_pp_prefix_owner_prompts = prefix_enabled
+            super().__init__(
+                dist, hang_detector, sync_clock=sync_clock, prompts_to_owners=prompts_to_owners
+            )
+            self._k31_pp_prompts_to_owners = enable_pp_owners
+            if enable_pp_owners and want_dup and callable(dup):
+                comm_even = None
+                comm_odd = None
+                try:
+                    comm_even = dup()
+                except Exception as exc:
+                    dup_err = exc
+                even_ok = comm_even is not None
+                if callable(gather):
+                    even_ok = all(bool(v) for v in gather(even_ok))
+                odd_ok = False
+                if even_ok:
+                    try:
+                        comm_odd = dup()
+                    except Exception as exc:
+                        dup_err = exc
+                    odd_ok = comm_odd is not None
+                    if callable(gather):
+                        odd_ok = all(bool(v) for v in gather(odd_ok))
+                if even_ok and odd_ok:
+                    self._k31_pp_comms = (comm_even, comm_odd)
+                    pp_rank = int(dist.pp_rank)
+                    self._k31_pp_recv_comm = comm_even if (pp_rank % 2 == 1) else comm_odd
+                    self._k31_pp_send_comm = comm_even if (pp_rank % 2 == 0) else comm_odd
+                else:
+                    if even_ok and comm_even is not None:
+                        free_fn = getattr(comm_even, "Free", None)
+                        if callable(free_fn):
+                            try:
+                                free_fn()
+                            except Exception:
+                                pass
+                    if dup_err is not None:
+                        logger.warning(
+                            "Kimi K3.1 PP4 non-blocking prompt relay fallback to sync send: %s",
+                            dup_err,
+                        )
+            if enable_pp_owners and prefix_enabled and dist.rank == 0:
+                logger.info("Kimi PP context routes owner prompts after Stage-0 prefix probes")
+            self._prompt_delta_cache: Optional[_PromptDeltaCache] = (
+                _PromptDeltaCache()
+                if not self.prompts_to_owners and delta and _is_prompt_splice_available()
+                else None
+            )
+            return
+
+        super().__init__(
+            dist, hang_detector, sync_clock=sync_clock, prompts_to_owners=prompts_to_owners
+        )
         delta = (
             not self.prompts_to_owners
             and self.dist.world_size > 1
@@ -362,9 +508,7 @@ class K31DeltaRequestBroadcaster(RequestBroadcaster):
             gather = getattr(self.dist, "allgather", None)
             if callable(gather):
                 delta = all(gather(delta))
-        self._prompt_delta_cache: Optional[_PromptDeltaCache] = (
-            _PromptDeltaCache() if delta else None
-        )
+        self._prompt_delta_cache = _PromptDeltaCache() if delta else None
 
     def _root_payloads(self, new_requests: list["RequestQueueItem"]) -> list:
         payloads = super()._root_payloads(new_requests)
@@ -821,4 +965,5 @@ K31_SM103_PERF_RUNTIME_HOOKS = dataclasses.replace(
     request_broadcaster_cls=K31DeltaRequestBroadcaster,
     conversation_adp_router_cls=K31ConversationPrefixADPRouter,
     executor_events=K31ExecutorEvents(),
+    context_onehot_index_fill=True,
 )

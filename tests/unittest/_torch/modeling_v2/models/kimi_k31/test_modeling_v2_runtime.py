@@ -39,6 +39,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.rubin_kda_dsa_cache
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
     K31_RUNTIME_HOOKS,
+    K31_SM103_PERF_RUNTIME_HOOKS,
     K31ConversationPrefixADPRouter,
     K31CountFirstAdmission,
     K31DeltaRequestBroadcaster,
@@ -357,3 +358,8 @@ def test_conversation_prefix_score_respects_load_capacity_and_home_wait():
     assert pos[1] in (1, 2)
     assert pos[2] in (1, 2)
     assert 3 not in pos.values()
+
+
+def test_sm103_perf_runtime_hooks_enable_sync_free_onehot_index_fill():
+    assert K31_SM103_PERF_RUNTIME_HOOKS.context_onehot_index_fill is True
+    assert K31_RUNTIME_HOOKS.context_onehot_index_fill is False

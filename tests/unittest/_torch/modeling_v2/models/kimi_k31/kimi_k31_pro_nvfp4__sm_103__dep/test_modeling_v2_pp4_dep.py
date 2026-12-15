@@ -1237,6 +1237,8 @@ def test_pp_pool_init_and_resize_exceptions_converge_across_stages():
 
 @pytest.mark.cpu_only
 def test_pp_request_broadcaster_hook_does_not_corrupt_non_adp_executors(monkeypatch):
+    from unittest.mock import Mock
+
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
         K31ConversationPrefixADPRouter,
         K31DeltaRequestBroadcaster,
@@ -1257,9 +1259,17 @@ def test_pp_request_broadcaster_hook_does_not_corrupt_non_adp_executors(monkeypa
         has_pp=True,
         mapping=SimpleNamespace(enable_attention_dp=True),
     )
+    comm = Mock()
+    comm.Is_inter.return_value = False
+    comm.Get_rank.return_value = 0
+    comm.Get_size.side_effect = lambda: cached_adp_dist.world_size
+    comm.allgather.side_effect = lambda proposal: [proposal] * cached_adp_dist.world_size
+    monkeypatch.setattr("tensorrt_llm._utils.mpi_comm", lambda: comm)
 
     # Plain RequestBroadcaster (non-Kimi executor) must NEVER enable owner-only placeholders.
     plain_rb = RequestBroadcaster(cached_adp_dist, None, sync_clock=False, prompts_to_owners=False)
+    comm.allgather.assert_not_called()
+    comm.Dup.assert_not_called()
     assert plain_rb.prompts_to_owners is False
     assert getattr(plain_rb, "_k31_pp_prompts_to_owners", False) is False
 
@@ -1318,6 +1328,205 @@ def test_pp_request_broadcaster_hook_does_not_corrupt_non_adp_executors(monkeypa
         pp_runtime._CURRENT_PY_EXECUTOR.reset(tok)
     assert generic_kv_rb._k31_pp_prompts_to_owners is False
     assert generic_kv_rb.prompts_to_owners is False
+
+    monkeypatch.setenv("TRTLLM_K31_PP_PREFIX_OWNER_PROMPTS", "0")
+    tok = pp_runtime._CURRENT_PY_EXECUTOR.set(adp_exec)
+    try:
+        opt_out_rb = K31DeltaRequestBroadcaster(
+            cached_adp_dist, None, sync_clock=False, prompts_to_owners=False
+        )
+    finally:
+        pp_runtime._CURRENT_PY_EXECUTOR.reset(tok)
+    assert opt_out_rb._k31_pp_prompts_to_owners is False
+    assert opt_out_rb.prompts_to_owners is False
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("case", "expected_delta"),
+    [
+        ("same", False),
+        ("prefix", True),
+        ("relay", True),
+        ("explicit", True),
+        ("delta", False),
+        ("no_hook", True),
+        ("larger_parent", False),
+        ("intercomm", False),
+        ("context_parallel", False),
+        ("torch_dist", False),
+        ("hook_mismatch", None),
+        ("overlap_mismatch", None),
+        ("prefix_router_mismatch", None),
+        ("clock_mismatch", None),
+        ("rank_mismatch", None),
+    ],
+)
+def test_pp_prompt_transport_agrees_before_comm_dup(monkeypatch, case, expected_delta):
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.distributed.communicator import MPIDist, TorchDist
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31DeltaRequestBroadcaster
+
+    monkeypatch.setenv("TRTLLM_BROADCAST_PROMPT_DELTA_CACHE", "1")
+    policy = (
+        None
+        if case == "no_hook"
+        else staticmethod(
+            lambda dist: (True, False, None, (True, ("K31ConversationPrefixADPRouter", True)))
+        )
+    )
+    monkeypatch.setattr(K31DeltaRequestBroadcaster, "_pp_prompt_policy", policy)
+    dist = Mock(
+        spec=TorchDist if case == "torch_dist" else MPIDist,
+        pp_size=4,
+        tp_size=2,
+        cp_size=2 if case == "context_parallel" else 1,
+        pp_rank=0,
+        world_size=8,
+        rank=0,
+    )
+    comm = Mock()
+    comm.Is_inter.return_value = case == "intercomm"
+    comm.Get_size.return_value = 16 if case == "larger_parent" else 8
+    comm.Get_rank.return_value = 0
+    monkeypatch.setattr("tensorrt_llm._utils.mpi_comm", lambda: comm)
+
+    def vote(local):
+        if not isinstance(local, tuple):
+            return [local] * 8
+        protocol, wire, delta, dup_ok = local
+        hook, runtime_mode, clock, rank_order = protocol
+        overlap_enabled, router_mode = runtime_mode
+        explicit, relay, prefix = wire
+        if case == "prefix":
+            prefix = True
+        elif case in ("relay", "delta"):
+            relay = False
+            delta = case != "delta"
+        elif case == "explicit":
+            explicit = True
+        elif case == "hook_mismatch":
+            hook = False
+        elif case == "overlap_mismatch":
+            overlap_enabled = not overlap_enabled
+        elif case == "prefix_router_mismatch":
+            router_mode = (router_mode[0], not router_mode[1])
+        elif case == "clock_mismatch":
+            clock = True
+        elif case == "rank_mismatch":
+            rank_order = False
+        return [local] * 7 + [
+            (
+                (hook, (overlap_enabled, router_mode), clock, rank_order),
+                (explicit, relay, prefix),
+                delta,
+                dup_ok,
+            )
+        ]
+
+    comm.allgather.side_effect = vote
+    if expected_delta is None:
+        with pytest.raises(RuntimeError, match="Kimi PP workers disagree"):
+            K31DeltaRequestBroadcaster(dist, None)
+        comm.Dup.assert_not_called()
+        return
+    rb = K31DeltaRequestBroadcaster(dist, None)
+    assert (rb._prompt_delta_cache is not None) == expected_delta
+    assert rb.prompts_to_owners == (case == "same")
+    assert rb._k31_pp_prompts_to_owners == rb.prompts_to_owners
+    assert comm.Dup.call_count == (2 if case == "same" else 0)
+    if case in ("larger_parent", "intercomm", "context_parallel", "torch_dist"):
+        assert comm.allgather.call_count == 0
+    else:
+        assert comm.allgather.call_count == (3 if case == "same" else 1)
+
+
+@pytest.mark.cpu_only
+def test_pp_owner_prompt_probes_follow_original_length_hint() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+        K31ConversationPrefixADPRouter,
+    )
+
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+    wire = []
+    prompt = np.arange(2048, dtype=np.int32)
+
+    def item(rid, length, ids):
+        req = SimpleNamespace(
+            py_conversation_params=None, get_input_token_ids_array=lambda: ids, cache_salt=None
+        )
+        return SimpleNamespace(id=rid, num_input_tokens=length, request=req)
+
+    def probe(tokens, lora, *, cache_salt):
+        np.testing.assert_array_equal(tokens, prompt[:-1])
+        return len(tokens)
+
+    routers = []
+    for rank in (0, 1):
+        dist = SimpleNamespace(
+            rank=rank,
+            pp_size=4,
+            is_first_pp_rank=True,
+            is_last_pp_rank=False,
+            next_pp_rank=rank + 2,
+            tp_allgather=lambda matches: [matches, matches],
+            isend_object=lambda *args: None,
+        )
+        if rank == 0:
+            dist.tp_cp_broadcast = lambda values, root: wire.append(values) or values
+        else:
+            dist.tp_cp_broadcast = lambda values, root: wire.pop(0)
+        router = K31ConversationPrefixADPRouter(
+            dist,
+            kv_cache_manager=SimpleNamespace(probe_prefix_match_length=probe),
+            prefix_aware_new_conv=True,
+        )
+        routers.append(router)
+
+    for include_known_length in (True, False):
+        original = [item(1, None, prompt)]
+        stripped = [item(1, len(prompt), prompt[:1])]
+        expected = []
+        if include_known_length:
+            original.append(item(2, len(prompt), prompt))
+            stripped.append(item(2, len(prompt), prompt[:1]))
+            expected = [{2: len(prompt) - 1}] * 2
+        for router, requests in zip(routers, (original, stripped)):
+            router.gather_prefix_matches(requests)
+            assert router._all_ranks_prefix_matches == expected
+        assert not wire
+
+
+@pytest.mark.cpu_only
+def test_pp_generic_kv_cache_aware_adp_router_probes_without_needs_prefix_matches() -> None:
+    from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import KVCacheAwareADPRouter
+
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+    prompt = np.arange(16, dtype=np.int32)
+    sent = []
+    dist = SimpleNamespace(
+        rank=0,
+        pp_size=4,
+        is_first_pp_rank=True,
+        is_last_pp_rank=False,
+        next_pp_rank=2,
+        tp_allgather=lambda matches: [matches, matches],
+        isend_object=lambda obj, dst, tag: sent.append((obj, dst, tag)),
+    )
+    router = KVCacheAwareADPRouter.__new__(KVCacheAwareADPRouter)
+    router.dist = dist
+    router.kv_cache_manager = SimpleNamespace(
+        probe_prefix_match_length=lambda tokens, lora, *, cache_salt: len(tokens)
+    )
+    router._all_ranks_prefix_matches = []
+    assert not hasattr(router, "needs_prefix_matches")
+    assert router.reads_prompt_tokens is True
+    req = SimpleNamespace(get_input_token_ids_array=lambda: prompt, cache_salt=None)
+    item = SimpleNamespace(id=7, num_input_tokens=len(prompt), request=req)
+    router.gather_prefix_matches([item])
+    assert router._all_ranks_prefix_matches == [{7: len(prompt) - 1}] * 2
+    assert len(sent) == 1 and sent[0][0] == [{7: len(prompt) - 1}] * 2
 
 
 @pytest.mark.cpu_only
@@ -3634,7 +3843,7 @@ def test_pp_broadcaster_dup_consensus_and_shutdown_cleanup():
         def _ag_partial(local_val):
             ag_calls_partial[0] += 1
             if ag_calls_partial[0] == 1:
-                return [local_val, (True, True)]
+                return [local_val, local_val]
             return [local_val, False]
 
         dist_partial = SimpleNamespace(
@@ -3676,7 +3885,7 @@ def test_pp_broadcaster_dup_consensus_and_shutdown_cleanup():
             mapping=SimpleNamespace(enable_attention_dp=True),
             allgather=lambda local_val: [
                 local_val,
-                (True, True) if isinstance(local_val, tuple) else True,
+                local_val if isinstance(local_val, tuple) else True,
             ],
         )
         tok = pp_runtime._CURRENT_PY_EXECUTOR.set(adp_exec)

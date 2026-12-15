@@ -1806,7 +1806,6 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
     if not getattr(RequestBroadcaster, "_k31_pp_async_header_patched", False):
         from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
             K31DeltaRequestBroadcaster,
-            _is_prompt_splice_available,
         )
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
         from tensorrt_llm._torch.pyexecutor.request_utils import (
@@ -1851,130 +1850,49 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 PyExecutor._release_execution_resources = _k31_release_execution_resources
             PyExecutor._k31_current_exec_init_patched = True
 
-        orig_rb_init = RequestBroadcaster.__init__
         orig_broadcast_header = RequestBroadcaster._broadcast_header
         orig_broadcast_requests = RequestBroadcaster._broadcast_requests
         orig_deliver_prompts = RequestBroadcaster.deliver_prompts
 
-        def _k31_rb_init(self, dist, hang_detector, sync_clock=False, prompts_to_owners=False):
-            # Under PP>1 + attention-DP (with MPI), PyExecutor disables `prompts_to_owners`
-            # because `world_size != tp_size`, forcing rank 0 to pickle and serialize every
-            # 100K-token prompt to all 36 ranks (20+ MB per step, causing 150-300 ms host stalls).
-            # Enable PP-aware `prompts_to_owners` ONLY for Kimi K3.1 attention-DP executors
-            # (never for non-Kimi or non-attention-DP executors sharing the same MPI worker pool,
-            # whose `Distributed.get` may cache an earlier caller's mapping).
+        def _k31_pp_prompt_policy(dist):
+            from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+                K31ConversationPrefixADPRouter,
+            )
+
+            overlap_enabled = bool(_PP_RUNTIME_CFG["pipeline_overlap"])
             exe = _CURRENT_PY_EXECUTOR.get()
-            if exe is not None:
-                from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
-                    K31ConversationPrefixADPRouter,
+            router = getattr(exe, "adp_router", None) if exe is not None else None
+            needs_prefix = bool(
+                getattr(
+                    router,
+                    "needs_prefix_matches",
+                    getattr(router, "reads_prompt_tokens", False),
                 )
-
-                router = getattr(exe, "adp_router", None)
-                # Generic KVCacheAwareADPRouter sorts unscheduled requests locally by the
-                # first 64 prompt tokens, so peers with 1-token placeholders would disagree
-                # on owner assignment. K31ConversationPrefixADPRouter routes strictly from
-                # allgathered rank states + synchronized prefix match lengths.
-                router_ok = not getattr(router, "reads_prompt_tokens", False) or (
-                    isinstance(router, K31ConversationPrefixADPRouter)
-                    and bool(getattr(type(router), "_k31_pp_prefix_sync_patched", False))
-                )
-                adp_ok = (
-                    bool(getattr(exe, "enable_attention_dp", False))
-                    and not getattr(exe, "_disable_mpi", False)
-                    and router_ok
-                )
-            else:
+            )
+            router_mode = (type(router).__name__ if router is not None else "", needs_prefix)
+            runtime_mode = (overlap_enabled, router_mode)
+            if not overlap_enabled or not _has_real_pp(dist):
+                return False, False, None, runtime_mode
+            if exe is None:
                 adp_ok = bool(getattr(getattr(dist, "mapping", None), "enable_attention_dp", False))
-            pp_owners_eligible = (
-                _PP_RUNTIME_CFG["pipeline_overlap"]
-                and isinstance(self, K31DeltaRequestBroadcaster)
-                and adp_ok
-                and not prompts_to_owners
-                and _has_real_pp(dist)
-                and isinstance(getattr(dist, "tp_size", 1), int)
-                and dist.tp_size > 1
-                and getattr(dist, "cp_size", 1) == 1
+                return adp_ok, False, None, runtime_mode
+            prefix_router = router if isinstance(router, K31ConversationPrefixADPRouter) else None
+            reads_prompts = bool(getattr(router, "reads_prompt_tokens", False))
+            prefix = (
+                prefix_router is not None
+                and reads_prompts
+                and bool(getattr(type(prefix_router), "_k31_pp_prefix_sync_patched", False))
+                and os.environ.get("TRTLLM_DISAGG_ROLE", "") in ("", "context")
+                and os.environ.get("TRTLLM_K31_PP_PREFIX_OWNER_PROMPTS", "1") != "0"
             )
-            allgather = getattr(dist, "allgather", None)
-            dup = None
-            dup_err = None
-            enable_pp_owners = False
-            want_dup = False
-            if pp_owners_eligible:
-                local_splice_ok = _is_prompt_splice_available()
-                try:
-                    from tensorrt_llm._utils import mpi_comm
+            relay = (
+                bool(getattr(exe, "enable_attention_dp", False))
+                and not getattr(exe, "_disable_mpi", False)
+                and (not reads_prompts or prefix)
+            )
+            return relay, prefix, prefix_router, runtime_mode
 
-                    base_comm = mpi_comm()
-                    dup = getattr(base_comm, "Dup", None)
-                except Exception as exc:
-                    dup = None
-                    dup_err = exc
-                local_dup_ok = callable(dup)
-                if callable(allgather):
-                    votes = allgather((local_splice_ok, local_dup_ok))
-                    enable_pp_owners = all(bool(v[0]) for v in votes)
-                    want_dup = enable_pp_owners and all(bool(v[1]) for v in votes)
-                else:
-                    enable_pp_owners = local_splice_ok
-                    want_dup = enable_pp_owners and local_dup_ok
-            orig_rb_init(
-                self,
-                dist,
-                hang_detector,
-                sync_clock=sync_clock,
-                prompts_to_owners=(prompts_to_owners or enable_pp_owners),
-            )
-            self._k31_pp_prompts_to_owners = enable_pp_owners
-            self._k31_pp_comms = None
-            self._k31_pp_recv_comm = None
-            self._k31_pp_send_comm = None
-            self._k31_pp_send_q = None
-            self._k31_pp_pending_sends = []
-            if enable_pp_owners and want_dup:
-                comm_even = None
-                comm_odd = None
-                # Duplicate two disjoint communicators (even hops 0->1, 2->3 and
-                # odd hops 1->2, 3->4) so upstream Isend/isend and downstream
-                # Recv/recv never collide on pkl5.Intracomm's lock, while keeping
-                # ALL MPI calls on the main executor thread.
-                try:
-                    comm_even = dup()
-                except Exception as exc:
-                    dup_err = exc
-                even_ok = comm_even is not None
-                if callable(allgather):
-                    even_ok = all(bool(v) for v in allgather(even_ok))
-                odd_ok = False
-                if even_ok:
-                    try:
-                        comm_odd = dup()
-                    except Exception as exc:
-                        dup_err = exc
-                    odd_ok = comm_odd is not None
-                    if callable(allgather):
-                        odd_ok = all(bool(v) for v in allgather(odd_ok))
-                if even_ok and odd_ok:
-                    self._k31_pp_comms = (comm_even, comm_odd)
-                    pp_rank = int(dist.pp_rank)
-                    recv_comm = comm_even if (pp_rank % 2 == 1) else comm_odd
-                    send_comm = comm_even if (pp_rank % 2 == 0) else comm_odd
-                    self._k31_pp_recv_comm = recv_comm
-                    self._k31_pp_send_comm = send_comm
-                else:
-                    if even_ok and comm_even is not None:
-                        # Every rank succeeded on `comm_even`, so collective `Free()` is safe.
-                        free_fn = getattr(comm_even, "Free", None)
-                        if callable(free_fn):
-                            try:
-                                free_fn()
-                            except Exception:
-                                pass
-                    if dup_err is not None:
-                        logger.warning(
-                            "Kimi K3.1 PP4 non-blocking prompt relay fallback to sync send: %s",
-                            dup_err,
-                        )
+        K31DeltaRequestBroadcaster._pp_prompt_policy = staticmethod(_k31_pp_prompt_policy)
 
         def _k31_pp_close_comms(self) -> None:
             pending = getattr(self, "_k31_pp_pending_sends", None)
@@ -2133,7 +2051,6 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 self._k31_hdr_idx += 1
             return header
 
-        RequestBroadcaster.__init__ = _k31_rb_init
         RequestBroadcaster._broadcast_requests = _k31_broadcast_requests
         RequestBroadcaster.deliver_prompts = _k31_deliver_prompts
         RequestBroadcaster._broadcast_header = _k31_broadcast_header
@@ -2254,6 +2171,13 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 # prompts to 1-token placeholders on DP ranks 1..tp-1 so returning turns
                 # never broadcast 20+ MB per step. Broadcast ONLY the prompts to probe
                 # within Stage 0 so every DP rank probes its real local radix tree.
+                needs_prefix = bool(
+                    getattr(
+                        self,
+                        "needs_prefix_matches",
+                        getattr(self, "reads_prompt_tokens", False),
+                    )
+                )
                 if filter_unknown_conv:
                     candidates = (
                         [
@@ -2261,12 +2185,12 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                             for item in new_requests
                             if self._conversation_id(item) not in self._conv_to_rank
                         ]
-                        if self.needs_prefix_matches
+                        if needs_prefix
                         else []
                     )
                     min_tokens = 2048
                 else:
-                    candidates = list(new_requests) if self.needs_prefix_matches else []
+                    candidates = list(new_requests) if needs_prefix else []
                     min_tokens = 2
                 to_probe = [
                     item
@@ -2275,32 +2199,35 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     and int(getattr(item, "num_input_tokens", 0) or 0) >= min_tokens
                     and not _prompt_trimmed_prefix(item.request)
                 ]
-                if not to_probe:
+                if not filter_unknown_conv:
+                    if not to_probe:
+                        self._all_ranks_prefix_matches = []
+                    else:
+                        # Generic KVCacheAwareADPRouter receives full prompts on every rank
+                        # (owner-only placeholders are disabled for it), so probe locally without
+                        # re-broadcasting the prompt token arrays within Stage 0.
+                        local_matches = []
+                        for item in to_probe:
+                            arr = _get_input_token_ids_fast(item.request)
+                            if arr is None or len(arr) <= 1:
+                                local_matches.extend([item.id, 0])
+                                continue
+                            req = item.request
+                            lora_cfg = getattr(req, "lora_config", None)
+                            lora_task_id = lora_cfg.task_id if lora_cfg is not None else None
+                            cache_salt = getattr(req, "cache_salt", None)
+                            match_len = self.kv_cache_manager.probe_prefix_match_length(
+                                arr[:-1],
+                                lora_task_id,
+                                cache_salt=cache_salt,
+                            )
+                            local_matches.extend([item.id, match_len])
+                        all_data = dist.tp_allgather(local_matches)
+                        self._all_ranks_prefix_matches = [
+                            {rd[i]: rd[i + 1] for i in range(0, len(rd), 2)} for rd in all_data
+                        ]
+                elif not candidates:
                     self._all_ranks_prefix_matches = []
-                elif not filter_unknown_conv:
-                    # Generic KVCacheAwareADPRouter receives full prompts on every rank
-                    # (owner-only placeholders are disabled for it), so probe locally without
-                    # re-broadcasting the prompt token arrays within Stage 0.
-                    local_matches = []
-                    for item in to_probe:
-                        arr = _get_input_token_ids_fast(item.request)
-                        if arr is None or len(arr) <= 1:
-                            local_matches.extend([item.id, 0])
-                            continue
-                        req = item.request
-                        lora_cfg = getattr(req, "lora_config", None)
-                        lora_task_id = lora_cfg.task_id if lora_cfg is not None else None
-                        cache_salt = getattr(req, "cache_salt", None)
-                        match_len = self.kv_cache_manager.probe_prefix_match_length(
-                            arr[:-1],
-                            lora_task_id,
-                            cache_salt=cache_salt,
-                        )
-                        local_matches.extend([item.id, match_len])
-                    all_data = dist.tp_allgather(local_matches)
-                    self._all_ranks_prefix_matches = [
-                        {rd[i]: rd[i + 1] for i in range(0, len(rd), 2)} for rd in all_data
-                    ]
                 else:
                     if dist.rank == 0:
                         probe_payload = [
@@ -2313,27 +2240,31 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     else:
                         probe_payload = None
                     probe_payload = dist.tp_cp_broadcast(probe_payload, root=0)
-                    tok_map = dict(probe_payload)
-                    local_matches: list[int] = []
-                    for item in to_probe:
-                        arr = tok_map.get(item.id)
-                        if arr is None or len(arr) <= 1:
-                            local_matches.extend([item.id, 0])
-                            continue
-                        req = item.request
-                        lora_cfg = getattr(req, "lora_config", None)
-                        lora_task_id = lora_cfg.task_id if lora_cfg is not None else None
-                        cache_salt = getattr(req, "cache_salt", None)
-                        match_len = self.kv_cache_manager.probe_prefix_match_length(
-                            arr[:-1],
-                            lora_task_id,
-                            cache_salt=cache_salt,
-                        )
-                        local_matches.extend([item.id, match_len])
-                    all_data = dist.tp_allgather(local_matches)
-                    self._all_ranks_prefix_matches = [
-                        {rd[i]: rd[i + 1] for i in range(0, len(rd), 2)} for rd in all_data
-                    ]
+                    if probe_payload:
+                        tok_map = dict(probe_payload)
+                        to_probe = [item for item in candidates if item.id in tok_map]
+                        local_matches: list[int] = []
+                        for item in to_probe:
+                            arr = tok_map.get(item.id)
+                            if arr is None or len(arr) <= 1:
+                                local_matches.extend([item.id, 0])
+                                continue
+                            req = item.request
+                            lora_cfg = getattr(req, "lora_config", None)
+                            lora_task_id = lora_cfg.task_id if lora_cfg is not None else None
+                            cache_salt = getattr(req, "cache_salt", None)
+                            match_len = self.kv_cache_manager.probe_prefix_match_length(
+                                arr[:-1],
+                                lora_task_id,
+                                cache_salt=cache_salt,
+                            )
+                            local_matches.extend([item.id, match_len])
+                        all_data = dist.tp_allgather(local_matches)
+                        self._all_ranks_prefix_matches = [
+                            {rd[i]: rd[i + 1] for i in range(0, len(rd), 2)} for rd in all_data
+                        ]
+                    else:
+                        self._all_ranks_prefix_matches = []
                 matches = self._all_ranks_prefix_matches
             else:
                 matches = dist.recv_object(dist.prev_pp_rank, tag)
