@@ -3010,8 +3010,13 @@ def test_moe_snapshot_rank_state_roundtrip_and_legacy_frame():
             moe = restored.iter_stats.moe_load_balancer_stats
             assert moe.as_dict() == counters
             assert type(moe.predicted_gain_ms) is float and type(moe.decision_window) is int
+            without_release = RankState.deserialize(encoded[:-1])
+            assert without_release == state
+            assert without_release.num_pending_request_id_releases == 0
+            stats_end = 5 + len(payload.serialize(include_load))
+            truncated_stats_frame = encoded[: stats_end - 1] + encoded[stats_end:]
             with pytest.raises(ValueError):
-                RankState.deserialize(encoded[:-1])
+                RankState.deserialize(truncated_stats_frame)
         payload.moe_load_balancer_stats = None
         assert payload.serialize() == legacy
 
