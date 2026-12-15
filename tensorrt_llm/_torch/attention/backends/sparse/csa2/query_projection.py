@@ -660,17 +660,24 @@ class FP8QueryGemmRunner(TunableRunner):
     primes_cached_tactics: ClassVar[bool] = True
 
     def __init__(
-        self, with_amax: bool, positions_dtype: torch.dtype, *, high_tactic: bool = False
+        self,
+        with_amax: bool,
+        positions_dtype: torch.dtype,
+        *,
+        high_tactic: bool = False,
+        tmem_a: bool = False,
     ) -> None:
         self.with_amax = with_amax
         self.positions_dtype = positions_dtype
         self.high_tactic = high_tactic and not with_amax
+        self.tmem_a = tmem_a and not with_amax
 
     def unique_id(self) -> tuple[bool, torch.dtype]:
         return (self.with_amax, self.positions_dtype)
 
     def tactic_space_key(self) -> tuple[str, ...] | None:
-        # Older builds cannot interpret the High tactic index.
+        if self.tmem_a:
+            return ("sm103_tmem_a_qb",)
         return ("sm103_high_qb",) if self.high_tactic else None
 
     def get_valid_tactics(
@@ -690,7 +697,7 @@ class FP8QueryGemmRunner(TunableRunner):
             if idx == _HIGH_QUERY_TACTIC_INDEX and not self.high_tactic:
                 continue
             valid.append(idx)
-        return valid
+        return valid + [_TMEM_A_TACTIC_INDEX] if self.tmem_a else valid
 
     def forward(
         self,
@@ -713,7 +720,7 @@ class FP8QueryGemmRunner(TunableRunner):
         if tactic == _TMEM_A_TACTIC_INDEX:
             from .qb_tmem_a_sm103 import run_qb_tmem_a_sm103
 
-            if run_qb_tmem_a_sm103(inputs, quant_q):
+            if self.tmem_a and amax is None and run_qb_tmem_a_sm103(inputs, quant_q):
                 return True
             tactic = -1
         if tactic == _HIGH_QUERY_TACTIC_INDEX and (not self.high_tactic or amax is not None):
@@ -744,15 +751,6 @@ class FP8QueryGemmRunner(TunableRunner):
             output_padded_rows=output_padded_rows,
             cache=self.kernel_cache,
         )
-
-
-class _TmemAQueryGemmRunner(FP8QueryGemmRunner):
-    """Give TMEM-A its own cache entry while preserving cached legacy winners."""
-
-    def get_valid_tactics(
-        self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
-    ) -> list[int]:
-        return [_TMEM_A_TACTIC_INDEX]
 
 
 def fp8_query_gemm(
@@ -827,12 +825,8 @@ def fp8_query_gemm(
         and (n, k) == (QB_OUT_FEATURES, QB_IN_FEATURES)
         and torch.cuda.get_device_capability(activation.device) == (10, 3)
     )
-    runner = FP8QueryGemmRunner(
-        amax is not None, positions.dtype, high_tactic=sm103_qb and 1024 <= m <= 2048
-    )
-    runners: list[TunableRunner] = [runner]
     # Every multicast cluster needs two live M tiles.
-    if (
+    tmem_a = (
         sm103_qb
         and m >= 16384
         and triton.cdiv(m, 128) % 2 == 0
@@ -840,8 +834,10 @@ def fp8_query_gemm(
             t.data_ptr() % 16 == 0
             for t in (activation, activation_scale, weight, weight_scale, quant_q, cos_sin)
         )
-    ):
-        runners.append(_TmemAQueryGemmRunner(False, positions.dtype))
+    )
+    runner = FP8QueryGemmRunner(
+        amax is not None, positions.dtype, high_tactic=sm103_qb and 1024 <= m <= 2048, tmem_a=tmem_a
+    )
     if tune is None:
         from tensorrt_llm._torch.modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
 
@@ -850,19 +846,23 @@ def fp8_query_gemm(
     tuner = AutoTuner.get()
     if tune:
         with autotune(tune_mode=True, skip_dynamic_tuning_buckets=True, quiet=True):
-            selected, tactic = tuner.choose_one(
-                CSA2_FP8_QUERY_AUTOTUNED_OP, runners, runner.tuning_config, inputs
+            _, tactic = tuner.choose_one(
+                CSA2_FP8_QUERY_AUTOTUNED_OP, [runner], runner.tuning_config, inputs
             )
     else:
-        _, index, tactic, _ = tuner.profiling_cache.search_cache(
+        cached_runners: list[TunableRunner] = (
+            [runner, FP8QueryGemmRunner(False, positions.dtype)] if tmem_a else [runner]
+        )
+        hit, _, tactic, _ = tuner.profiling_cache.search_cache(
             CSA2_FP8_QUERY_AUTOTUNED_OP,
-            runners,
+            cached_runners,
             tuple(t.shape for t in inputs),
             runner.tuning_config,
             apply_map_to_tuning_buckets=False,
         )
-        selected = runners[index]
-    return selected(
+        if not hit:
+            tactic = -1
+    return runner(
         inputs,
         tactic=tactic,
         quant_q=quant_q,

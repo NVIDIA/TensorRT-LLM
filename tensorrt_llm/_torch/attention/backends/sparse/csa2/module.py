@@ -347,6 +347,7 @@ class DeepseekV41Attention(nn.Module):
             tensor_parallel_mode=TensorParallelMode.COLUMN,
             quant_config=quant_config,
         )
+        self._qb_default_backends = self.wq_b.mxfp8_allowed_backends
         self.wkv = Linear(
             hidden_size,
             head_dim,
@@ -1007,7 +1008,7 @@ class DeepseekV41Attention(nn.Module):
                 from .projection import mxfp8_query_gemm, projection_backends
 
                 backends = self.wq_b.mxfp8_allowed_backends
-                if backends == MXFP8_DEFAULT_BACKENDS:
+                if backends is self._qb_default_backends:
                     backends = (*backends, "cublaslt")
                 q = mxfp8_query_gemm(
                     quantized,
@@ -1015,6 +1016,7 @@ class DeepseekV41Attention(nn.Module):
                     self.wq_b.weight,
                     self.wq_b.weight_scale,
                     query_b=True,
+                    tune=tune,
                     allowed_backends=projection_backends(latent.shape[0], backends),
                 )
             else:

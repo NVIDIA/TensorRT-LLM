@@ -18,6 +18,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CtaGroup, OperandSource
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm import _jit_share as jit_share
 from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
 from tensorrt_llm._torch.modules.mxfp8_swapab import cached_max_active_clusters
 
@@ -36,7 +37,6 @@ _C_STAGES = 2
 _A_TMEM_COL = 256
 _SFA_COL = 480
 _SFB_COL = 488
-_COMPILED: dict = {}
 
 
 @dsl_user_op
@@ -691,6 +691,7 @@ class _QbTmemAKernel:
 _QbTmemAKernel.kernel.set_name_prefix(
     _QbTmemAKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )
+_COMPILED = jit_share.SharedKernelCache(f"{__name__}|{jit_share.source_digest(_QbTmemAKernel)}")
 
 
 def run_qb_tmem_a_sm103(
@@ -706,13 +707,12 @@ def run_qb_tmem_a_sm103(
     clusters = cached_max_active_clusters(device, _CLUSTER_M)
     if clusters is None:
         return False
-    base_work, rem_work = divmod(m_tiles // _CLUSTER_M * _N_TILES, clusters)
-    grid = (clusters * _CLUSTER_M, base_work, rem_work)
+    grid = (clusters * _CLUSTER_M, *divmod(m_tiles // _CLUSTER_M * _N_TILES, clusters))
     tensors = (activation, weight, activation_scale, weight_scale, quant_q, positions, cos_sin)
-    key = (device, positions.dtype)
+    key = (device, positions.dtype, blackwell_utils.TRTLLM_ENABLE_PDL)
+    if key not in _COMPILED.keys() and torch.cuda.is_current_stream_capturing():
+        return False
     if key not in _COMPILED:
-        if torch.cuda.is_current_stream_capturing():
-            return False
         fp8, scale = cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU
         position = cutlass.Int32 if positions.dtype == torch.int32 else cutlass.Int64
         dtypes = (fp8, fp8, scale, scale, fp8, position, cutlass.Float32)

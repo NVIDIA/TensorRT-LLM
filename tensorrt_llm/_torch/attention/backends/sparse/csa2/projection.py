@@ -591,23 +591,19 @@ def mxfp8_query_gemm(
     *,
     allowed_backends: tuple[str, ...] | None = None,
     query_b: bool = False,
+    tune: bool | None = None,
 ) -> torch.Tensor:
-    """Consume fused activation quantization using the existing GEMM tactic cache."""
-    from tensorrt_llm._torch.custom_ops.mxfp8_gemm import MXFP8_DEFAULT_BACKENDS
+    """Consume fused activation quantization, with optional Q-B tuning control."""
+    from tensorrt_llm._torch.custom_ops import mxfp8_gemm
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import _choose_mxfp8_tactic
 
-    backends = MXFP8_DEFAULT_BACKENDS if allowed_backends is None else allowed_backends
+    backends = mxfp8_gemm.MXFP8_DEFAULT_BACKENDS if allowed_backends is None else allowed_backends
     if query_b:
-        from tensorrt_llm._torch.custom_ops.mxfp8_gemm import (
-            CSA2_QB_MXFP8_AUTOTUNED_OP,
-            CSA2QbMXFP8GemmRunner,
-        )
-        from tensorrt_llm._torch.custom_ops.torch_custom_ops import _choose_mxfp8_tactic
-        from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_autotune_active
-
-        runner = CSA2QbMXFP8GemmRunner(torch.bfloat16, backends)
+        runner = mxfp8_gemm.CSA2QbMXFP8GemmRunner(torch.bfloat16, backends)
         inputs = [activation, scales, weight, weight_scale]
-        tune = AutoTuner.get().is_tuning_mode or flashinfer_mxfp8_autotune_active()
-        tactic = _choose_mxfp8_tactic(CSA2_QB_MXFP8_AUTOTUNED_OP, runner, inputs, tune)
+        if tune is None and AutoTuner.get().is_tuning_mode:
+            tune = True
+        tactic = _choose_mxfp8_tactic(mxfp8_gemm.CSA2_QB_MXFP8_AUTOTUNED_OP, runner, inputs, tune)
         return runner(inputs, tactic=tactic)
     return mxfp8_gemm_autotuned(
         activation,

@@ -24,7 +24,7 @@ pytestmark = pytest.mark.skipif(
 def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import qb_tmem_a_sm103
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection as q
-    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.autotuner import AutoTuner, _majority_entries
 
     tuner = AutoTuner()
     monkeypatch.setattr(AutoTuner, "_instance", tuner)
@@ -37,27 +37,27 @@ def test_sm103_qb_bitwise_and_graph(monkeypatch: pytest.MonkeyPatch, m: int) -> 
     reference = partial(q._run_fp8_query_gemm, *args, expected, None, tile=tile, cluster=(2, 1))
     assert reference()
     op, cache = q.CSA2_FP8_QUERY_AUTOTUNED_OP, tuner.profiling_cache
-    shapes = tuple(t.shape for t in args)
 
     def key(runner: q.FP8QueryGemmRunner) -> tuple:
-        return cache.get_cache_key(op, runner, shapes, runner.tuning_config)
+        return cache.get_cache_key(op, runner, tuple(t.shape for t in args), runner.tuning_config)
 
     legacy_runner = q.FP8QueryGemmRunner(False, args[5].dtype)
-    if m != 1536:
-        tmem_runner = q._TmemAQueryGemmRunner(False, args[5].dtype)
-        cache[key(tmem_runner)] = (1, q._TMEM_A_TACTIC_INDEX, 0.1)
     if m == 16639:
+        cache[key(legacy_runner)] = (0, 6, 0.2)
+        with patch.object(q, "_run_fp8_query_gemm", return_value=True) as launch:
+            assert q.fp8_query_gemm(*args, out, tune=False)
+        assert launch.call_args.kwargs["pdl_prefetch_b"] == 4
+        runner = q.FP8QueryGemmRunner(False, args[5].dtype, tmem_a=True)
+        winner = (0, q._TMEM_A_TACTIC_INDEX, 0.1)
+        assert {6, winner[1]} <= set(runner.get_valid_tactics(list(args), None))
+        ranks = [{key(runner): (0, 6, 0.2)}, {key(runner): winner}, {key(runner): winner}]
+        cache[key(runner)] = _majority_entries(ranks)[key(runner)]
         cold_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(cold_graph):
             assert q.fp8_query_gemm(*args, out, tune=False)
         cold_graph.replay()
         assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
-        cache[key(legacy_runner)] = (0, 6, 0.2)
-        with patch.object(q, "_run_fp8_query_gemm", return_value=True) as launch:
-            assert q.fp8_query_gemm(*args, out, tune=False)
-        assert launch.call_args.kwargs["pdl_prefetch_b"] == 4
         assert not qb_tmem_a_sm103._COMPILED
-        cache.drop_entry(key(legacy_runner))
         warm_args = _problem(16384, 64, 1280, seed=16384)
         assert qb_tmem_a_sm103.run_qb_tmem_a_sm103(warm_args, out[:16384])
     elif m == 16512:
@@ -133,6 +133,7 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     cache.load_cache(path, rank=0)
 
     attention = Mock(_fuse_q_norm_quant=True, _lowm_projects=Mock(return_value=False))
+    attention._qb_default_backends = MXFP8_DEFAULT_BACKENDS
     attention._small_m.return_value = False
     attention.wq_b.weight, attention.wq_b.weight_scale = inputs[2:]
     latent = torch.empty_like(inputs[0], dtype=torch.bfloat16)
@@ -155,7 +156,12 @@ def test_sm103_cublaslt_qb_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         with torch.cuda.graph(graph):
             captured = project()
         assert run.call_args.kwargs["tactic"] == 0
-        expected = project(native)
+        with autotune(), patch.object(tuner, "_profile_single_kernel") as profile_attempt:
+            expected = project(native)
+        profile_attempt.assert_not_called()
+        with patch.object(projection, "mxfp8_query_gemm", return_value=expected) as gemm:
+            assert project(tuple(list(MXFP8_DEFAULT_BACKENDS))) is expected
+        assert "cublaslt" not in gemm.call_args.kwargs["allowed_backends"]
         fallback = CSA2QbMXFP8GemmRunner(torch.bfloat16, tuning_backends)
         run.side_effect = AssertionError("cuBLASLt ran with ineligible inputs")
         assert torch.equal(fallback(small_inputs, tactic=tactic), fallback(small_inputs, tactic=-1))
