@@ -150,9 +150,13 @@ def _compact_stop_history_kernel(
         history = base + tl.load(row + 2)
         width = tl.load(row + 4)
         scratch = history + window * width
-        tl.static_assert(MODE == 0 or MODE == 1 or MODE == 2)
-        shift = tl.load(accepted + request) if MODE == 0 and ACCEPTED_TENSOR else accepted
-        parent = tl.load(predecessors + request * predecessor_stride + beam) if MODE == 2 else beam
+        if MODE == 0:
+            if ACCEPTED_TENSOR:
+                shift = tl.load(accepted + request)
+            else:
+                shift = accepted
+        if MODE == 2:
+            parent = tl.load(predecessors + request * predecessor_stride + beam)
         for start in range(tl.cdiv(window, BLOCK)):
             position = start * BLOCK + tl.arange(0, BLOCK)
             valid = position < window

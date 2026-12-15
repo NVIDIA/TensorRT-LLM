@@ -1,7 +1,7 @@
 # Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/ssd_chunk_scan.py
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 #
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -362,8 +362,6 @@ def _chunk_scan_fwd_kernel(
     prev_states_dstate = stride_states_dstate
 
     chunk_size_limit = min(chunk_size, seqlen - c_idx * chunk_size)
-    seq_idx_m = 0
-    seq_idx_prev = 0
     if HAS_SEQ_IDX:
         seq_idx_ptr += (pid_b * stride_seq_idx_batch +
                         c_idx * chunk_size * stride_seq_idx_seqlen)
@@ -405,7 +403,6 @@ def _chunk_scan_fwd_kernel(
                       other=0.0).to(tl.float32)
 
     # - handle chunk state limit
-    dA_cs_m_boundary = 0.0
     if HAS_INITSTATES:
 
         # have to split this if otherwise compilation will have problems

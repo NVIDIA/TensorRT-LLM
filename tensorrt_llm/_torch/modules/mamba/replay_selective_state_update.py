@@ -1389,7 +1389,6 @@ def _persistent_main_impl(
             tl.store(state_scales_ptrs, decode_scale, mask=m_mask)
             state_q = state * encode_scale[:, None]
             if USE_RS_ROUNDING and (state_ptrs.dtype.element_ty == tl.float8e4nv):
-                # pyrefly: ignore [unbound-name]
                 _state_q_fp8sr = _stochastic_round_fp8x4_e4m3(state_q, rand)
                 if USE_TMA_STORE:
                     state_tma_descriptor.store([offs_y, 0], _state_q_fp8sr)
@@ -1404,10 +1403,8 @@ def _persistent_main_impl(
                         "fp8 SR is handled by the prior branch.",
                     )
                     if state_ptrs.dtype.element_ty == tl.int8:
-                        # pyrefly: ignore [unbound-name]
                         state_q = _stochastic_round_int8_packed(state_q, rand, offs_n[None, :])
                     else:
-                        # pyrefly: ignore [unbound-name]
                         state_q = _stochastic_round_int16_packed(state_q, rand, offs_n[None, :])
                 elif state_ptrs.dtype.element_ty != tl.float8e4nv:
                     tl.static_assert(
@@ -1427,7 +1424,7 @@ def _persistent_main_impl(
                 state_ptrs.dtype.element_ty == tl.float16,
                 "Non-quantized SR only supports fp16 state.",
             )
-            _state_sr = _stochastic_round_fp16x2(state, rand)  # pyrefly: ignore [unbound-name]
+            _state_sr = _stochastic_round_fp16x2(state, rand)
             if USE_TMA_STORE:
                 state_tma_descriptor.store([offs_y, 0], _state_sr)
             else:
@@ -1491,7 +1488,7 @@ def _persistent_main_impl(
     output_tile = init_out + cb_out
 
     if HAS_D:
-        output_tile = output_tile + step_x * D[None, :]  # pyrefly: ignore [unbound-name]
+        output_tile = output_tile + step_x * D[None, :]
 
     if HAS_Z:
         z_tile = tl.load(
@@ -1728,14 +1725,14 @@ def _persistent_rectangle_impl(
         tl.dot(C_tile.to(tl.bfloat16), tl.trans(state).to(tl.bfloat16)) * decay_vec_full[:, None]
     )
     if QUANT_MAX > 0.0:
-        state_out = state_out * decode_scale[None, :]  # pyrefly: ignore [unbound-name]
+        state_out = state_out * decode_scale[None, :]
 
     token_out = tl.dot(CB_scaled.to(tl.bfloat16), x_window_for_dot.to(tl.bfloat16))
 
     output_tile = state_out + token_out
 
     if HAS_D:
-        output_tile = output_tile + step_x * D[None, :]  # pyrefly: ignore [unbound-name]
+        output_tile = output_tile + step_x * D[None, :]
 
     if HAS_Z:
         z_tile = tl.load(

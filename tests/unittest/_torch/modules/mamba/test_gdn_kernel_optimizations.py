@@ -1201,6 +1201,20 @@ def test_conv1d_rejects_width_five_before_launch():
         causal_conv1d_update(x, state, weight)
 
 
+@pytest.mark.cpu_only
+def test_conv1d_update_requires_snapshot_rows_for_indexed_states() -> None:
+    from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import causal_conv1d_update
+
+    with pytest.raises(ValueError, match="requires intermediate_state_indices"):
+        causal_conv1d_update(
+            torch.ones(1, 1),
+            torch.zeros(2, 1, 1),
+            torch.ones(1, 2),
+            conv_state_indices=torch.tensor([1], dtype=torch.int32),
+            intermediate_conv_window=torch.empty(1, 1, 1, 1),
+        )
+
+
 @skip_no_cuda
 def test_conv1d_update_remaps_intermediate_rows_without_cache_indices():
     from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import causal_conv1d_update

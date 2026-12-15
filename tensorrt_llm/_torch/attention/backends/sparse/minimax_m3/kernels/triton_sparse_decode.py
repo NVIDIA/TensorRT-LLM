@@ -272,7 +272,7 @@ def _gqa_sparse_decode_kernel(
                     + page * stride_k_blk
                     + pid_kh * stride_k_h
                     + off_n[:, None] * stride_k_pos
-                    + off_dp[None, :] * stride_k_d,  # pyrefly: ignore [unbound-name]
+                    + off_dp[None, :] * stride_k_d,
                     mask=pos_mask[:, None],
                     other=0,
                 ),
@@ -281,7 +281,7 @@ def _gqa_sparse_decode_kernel(
                     + page * stride_ksc_blk
                     + pid_kh * stride_ksc_h
                     + off_n[:, None] * SCALE_COLS
-                    + off_s[None, :],  # pyrefly: ignore [unbound-name]
+                    + off_s[None, :],
                     mask=pos_mask[:, None],
                     other=0,
                 ),
@@ -322,7 +322,7 @@ def _gqa_sparse_decode_kernel(
                     + page * stride_v_blk
                     + pid_kh * stride_v_h
                     + off_n[:, None] * stride_v_pos
-                    + off_dp[None, :] * stride_v_d,  # pyrefly: ignore [unbound-name]
+                    + off_dp[None, :] * stride_v_d,
                     mask=pos_mask[:, None],
                     other=0,
                 ),
@@ -331,7 +331,7 @@ def _gqa_sparse_decode_kernel(
                     + page * stride_vsc_blk
                     + pid_kh * stride_vsc_h
                     + (off_n[:, None] // 4) * (4 * SCALE_COLS)
-                    + 4 * off_s[None, :]  # pyrefly: ignore [unbound-name]
+                    + 4 * off_s[None, :]
                     + (off_n[:, None] % 4),
                     mask=pos_mask[:, None],
                     other=0,
@@ -355,23 +355,22 @@ def _gqa_sparse_decode_kernel(
                 v = (v * kv_scale).to(q.dtype)
         acc_o += tl.dot(p.to(v.dtype), v)
         if USE_LINEAR_SOFTMAX:
-            l_i = l_i * alpha + l_ij  # pyrefly: ignore [unbound-name]
+            l_i = l_i * alpha + l_ij
         else:
-            lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)  # pyrefly: ignore [unbound-name]
+            lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
         m_i = m_ij
 
     # An empty chunk of an active row must store zero, or the merge hits 0 * NaN.
     if USE_LINEAR_SOFTMAX:
-        scale = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)  # pyrefly: ignore [unbound-name]
+        scale = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
         lse_out = tl.where(l_i > 0.0, m_i + tl.log2(l_i), float("-inf"))
     else:
-        # pyrefly: ignore [unbound-name]
         scale = tl.where(lse_i > float("-inf"), tl.exp2(m_i - lse_i), 0.0)
         lse_out = lse_i
     if KV_NVFP4:
         # Applying V's scale per partial is exact: the merge is a weighted
         # average whose weights sum to one, so a constant survives it.
-        scale = scale * v_global_scale  # pyrefly: ignore [unbound-name]
+        scale = scale * v_global_scale
     acc_o = acc_o * scale[:, None]
     o_base = o_ptr + pid_c * stride_o_c + pid_b * stride_o_b + pid_h * stride_o_h
     tl.store(
@@ -546,15 +545,15 @@ def _gqa_sparse_decode_pair_kernel(
     kv_scale = tl.load(kv_scale_ptr) if USE_SCALE else 1.0
 
     idx_ptr_0 = t_ptr + pid_kh * stride_th + pid_b * stride_tn + chunk_start * stride_tk
-    sentinel = 2147483647
     if QUERY_GROUP_SIZE == 2:
         idx_ptr_1 = idx_ptr_0 + stride_tn
         idx_0 = chunk_start
         idx_1 = chunk_start
         count_0 = chunk_end_0 - chunk_start
-        count_1 = chunk_end_1 - chunk_start  # pyrefly: ignore [unbound-name]
+        count_1 = chunk_end_1 - chunk_start
         chunk_capacity: tl.constexpr = (MAX_TOPK + NUM_TOPK_CHUNKS - 1) // NUM_TOPK_CHUNKS
         chunk_offsets = tl.arange(0, chunk_capacity)
+        sentinel = 2147483647
         blocks_0 = tl.load(
             idx_ptr_0 + chunk_offsets * stride_tk,
             mask=chunk_offsets < count_0,
@@ -574,16 +573,15 @@ def _gqa_sparse_decode_pair_kernel(
 
     for _ in tl.range(0, num_candidates):
         if QUERY_GROUP_SIZE == 2:
-            if chunk_equal:  # pyrefly: ignore [unbound-name]
+            if chunk_equal:
                 has_block = True
                 blk = tl.load(idx_ptr_0)
                 idx_ptr_0 += stride_tk
                 query_active = h_mask
             else:
-                valid_0 = idx_0 < chunk_end_0  # pyrefly: ignore [unbound-name]
-                valid_1 = idx_1 < chunk_end_1  # pyrefly: ignore [unbound-name]
+                valid_0 = idx_0 < chunk_end_0
+                valid_1 = idx_1 < chunk_end_1
                 blk_0 = tl.load(idx_ptr_0, mask=valid_0, other=sentinel)
-                # pyrefly: ignore [unbound-name]
                 blk_1 = tl.load(idx_ptr_1, mask=valid_1, other=sentinel)
                 use_0 = valid_0 & (blk_0 <= blk_1)
                 use_1 = valid_1 & (blk_1 <= blk_0)
@@ -615,7 +613,7 @@ def _gqa_sparse_decode_pair_kernel(
                         + page * stride_k_blk
                         + pid_kh * stride_k_h
                         + off_n[:, None] * stride_k_pos
-                        + off_dp[None, :] * stride_k_d,  # pyrefly: ignore [unbound-name]
+                        + off_dp[None, :] * stride_k_d,
                         mask=pos_mask[:, None],
                         other=0,
                     ),
@@ -624,7 +622,7 @@ def _gqa_sparse_decode_pair_kernel(
                         + page * stride_ksc_blk
                         + pid_kh * stride_ksc_h
                         + off_n[:, None] * SCALE_COLS
-                        + off_s[None, :],  # pyrefly: ignore [unbound-name]
+                        + off_s[None, :],
                         mask=pos_mask[:, None],
                         other=0,
                     ),
@@ -663,7 +661,7 @@ def _gqa_sparse_decode_pair_kernel(
                         + page * stride_v_blk
                         + pid_kh * stride_v_h
                         + off_n[:, None] * stride_v_pos
-                        + off_dp[None, :] * stride_v_d,  # pyrefly: ignore [unbound-name]
+                        + off_dp[None, :] * stride_v_d,
                         mask=pos_mask[:, None],
                         other=0,
                     ),
@@ -672,7 +670,7 @@ def _gqa_sparse_decode_pair_kernel(
                         + page * stride_vsc_blk
                         + pid_kh * stride_vsc_h
                         + (off_n[:, None] // 4) * (4 * SCALE_COLS)
-                        + 4 * off_s[None, :]  # pyrefly: ignore [unbound-name]
+                        + 4 * off_s[None, :]
                         + (off_n[:, None] % 4),
                         mask=pos_mask[:, None],
                         other=0,
@@ -696,26 +694,23 @@ def _gqa_sparse_decode_pair_kernel(
                     v = (v * kv_scale).to(q.dtype)
             acc_o += tl.dot(p.to(v.dtype), v)
             if USE_LINEAR_SOFTMAX:
-                # pyrefly: ignore [unbound-name]
                 l_i = tl.where(query_active, l_i * alpha + l_ij, l_i)
             else:
-                # pyrefly: ignore [unbound-name]
                 lse_ij = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
                 lse_i = tl.where(query_active, lse_ij, lse_i)
             m_i = m_ij
 
     # An empty chunk of an active row must store zero, or the merge hits 0 * NaN.
     if USE_LINEAR_SOFTMAX:
-        scale = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)  # pyrefly: ignore [unbound-name]
+        scale = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
         lse_out = tl.where(l_i > 0.0, m_i + tl.log2(l_i), float("-inf"))
     else:
-        # pyrefly: ignore [unbound-name]
         scale = tl.where(lse_i > float("-inf"), tl.exp2(m_i - lse_i), 0.0)
         lse_out = lse_i
     if KV_NVFP4:
         # Applying V's scale per partial is exact: the merge is a weighted
         # average whose weights sum to one, so a constant survives it.
-        scale = scale * v_global_scale  # pyrefly: ignore [unbound-name]
+        scale = scale * v_global_scale
     acc_o = acc_o * scale[:, None]
     tl.store(
         o_ptr
@@ -1065,7 +1060,7 @@ def minimax_m3_sparse_attn_decode(
     kv_nvfp4 = any(arg is not None for arg in nvfp4_args)
     scale_cols = head_dim // NVFP4_SF_VEC_SIZE
     capability = torch.cuda.get_device_capability(q.device) if kv_nvfp4 else None
-    if capability is not None:
+    if kv_nvfp4:
         if capability not in _SM100F_CAPABILITIES:
             raise NotImplementedError(
                 "MiniMax-M3 NVFP4 sparse decode requires SM100/SM103/SM107; "
@@ -1110,7 +1105,7 @@ def minimax_m3_sparse_attn_decode(
             decode_query_len=decode_query_len,
             capability=capability,
         )
-        if capability is not None
+        if kv_nvfp4
         else 1
     )
     if num_topk_chunks is None:
@@ -1126,7 +1121,7 @@ def minimax_m3_sparse_attn_decode(
                     decode_query_len=decode_query_len,
                     capability=capability,
                 )
-                if capability is not None
+                if kv_nvfp4
                 else None
             )
         num_topk_chunks = (
@@ -1168,7 +1163,7 @@ def minimax_m3_sparse_attn_decode(
 
     use_pdl = _pdl_enabled()
     pdl_launch = {"launch_pdl": True} if use_pdl else {}
-    use_linear_softmax = capability is not None and _sm100f_nvfp4_use_linear_softmax(
+    use_linear_softmax = kv_nvfp4 and _sm100f_nvfp4_use_linear_softmax(
         total_q=total_q,
         num_kv_heads=num_kv_heads,
         gqa_group_size=gqa_group_size,
@@ -1188,7 +1183,7 @@ def minimax_m3_sparse_attn_decode(
                 decode_query_len=decode_query_len,
                 capability=capability,
             )
-            if capability is not None
+            if kv_nvfp4
             else {}
         )
 
@@ -1277,7 +1272,7 @@ def minimax_m3_sparse_attn_decode(
                 decode_query_len=decode_query_len,
                 capability=capability,
             )
-            if capability is not None
+            if kv_nvfp4
             else {}
         )
         _merge_topk_attn_out_kernel[(total_q, num_heads)](

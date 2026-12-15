@@ -16,11 +16,22 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from tensorrt_llm import _utils
 from tensorrt_llm._torch.utils import is_torch_compiling, torch_compiling
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_alltoall_helix_fake_preserves_each_group_shape() -> None:
+    first = torch.empty(2, 3, device="meta")
+    second = torch.empty(4, device="meta", dtype=torch.int32)
+    outputs = torch.ops.trtllm.alltoall_helix([first, first, second, second], [0, 1], 2)
+    assert [(t.shape, t.dtype) for t in outputs] == [
+        ((2, 2, 3), first.dtype),
+        ((2, 4), second.dtype),
+    ]
 
 
 @pytest.mark.parametrize(

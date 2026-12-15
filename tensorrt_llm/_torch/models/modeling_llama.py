@@ -70,6 +70,7 @@ DISAGG = os.getenv('TLLM_MULTIMODAL_DISAGGREGATED', '0') == '1'
 
 try:
     # Available in transformers<5
+    # pyrefly: ignore [missing-module-attribute]
     from transformers.modeling_utils import load_sharded_checkpoint
 except ImportError:
     # Removed in transformers>=5; provide a minimal shim

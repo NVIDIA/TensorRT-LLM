@@ -105,9 +105,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
     # [BK, BV]
     b_h1 = tl.zeros([64, BV], dtype=tl.float32)
-    b_h2 = b_h1
-    b_h3 = b_h1
-    b_h4 = b_h1
+    if K > 64:
+        b_h2 = tl.zeros([64, BV], dtype=tl.float32)
+    if K > 128:
+        b_h3 = tl.zeros([64, BV], dtype=tl.float32)
+    if K > 192:
+        b_h4 = tl.zeros([64, BV], dtype=tl.float32)
 
     # calculate offset
     h += (boh * H + i_h) * K * V

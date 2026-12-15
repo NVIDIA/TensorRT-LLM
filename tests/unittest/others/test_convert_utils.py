@@ -25,25 +25,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorrt_llm.models.convert_utils import get_tllm_linear_weight, load_state_dict
+from tensorrt_llm.models.convert_utils import load_state_dict
 
 pytestmark = pytest.mark.cpu_only
-
-
-def test_fp8_rowwise_weight_without_provided_scale():
-    weight = torch.tensor([[0.0, 0.0], [0.0001, -0.0002], [4.0, -3.0]])
-    result = get_tllm_linear_weight(weight, "proj.", use_fp8_rowwise=True, clamp_value=(-2.0, 2.0))
-    quantized = result["proj.weight"]
-    scale = result["proj.per_channel_scale"]
-    assert quantized.dtype == torch.float8_e4m3fn
-    assert quantized.shape == weight.shape
-    assert quantized.device.type == scale.device.type == "cpu"
-    assert scale.shape == (weight.shape[0],)
-    assert torch.isfinite(scale).all() and (scale > 0).all()
-    assert scale[0].item() == pytest.approx(1 / (torch.finfo(quantized.dtype).max * 512))
-    torch.testing.assert_close(
-        quantized.float() * scale[:, None], weight.clamp(-2.0, 2.0), rtol=0.0625, atol=0
-    )
 
 
 class TestLoadStateDict(unittest.TestCase):

@@ -127,6 +127,9 @@ def _response_format_to_guided_decoding_params(
         json_schema = response_format.json_schema
         if isinstance(json_schema, dict) and "schema" in json_schema:
             json_schema = json_schema["schema"]
+            if json_schema is None:
+                raise ValueError(
+                    "response_format.json_schema.schema cannot be null")
         guided_decoding_params = GuidedDecodingParams(json=json_schema)
     elif response_format.type == "json_object":
         guided_decoding_params = GuidedDecodingParams(json_object=True)

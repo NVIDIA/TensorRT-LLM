@@ -867,7 +867,8 @@ preset = "off"
 project-includes = ["tensorrt_llm"]
 # Shared by Pyrefly project checks and the changed-file/report filters.
 project-excludes = [
-    "tensorrt_llm/_torch/custom_ops/**",
+    "tensorrt_llm/_torch/custom_ops/cute_dsl_custom_ops.py",
+    "tensorrt_llm/_torch/custom_ops/cute_dsl_*_mtp_*.py",
     "tensorrt_llm/_torch/kernels/**",
     "tensorrt_llm/_torch/visual_gen/kernels/**",
     "tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/**",
@@ -950,6 +951,7 @@ ignore-missing-imports = [
     "netifaces",
     "timm.layers",
     "timm.models.regnet",
+    "transformers.models.exaone4_5.configuration_exaone4_5",
     "viztracer",
 ]
 
@@ -998,10 +1000,18 @@ enable-fallback-search-path = true
 
 # Diagnostics for dynamically loaded modules and unresolved names.
 [tool.pyrefly-exclusions]
-modules = ["grpc", "transformers"]
+modules = ["grpc"]
 symbols = [
     "etcd3.*",
-    "PreTrainedConfig",
+    # CuTe exports these symbols at runtime.
+    "cutlass._mlir.dialects.llvm.StructType",
+    "cutlass.cute.math.rsqrt",
+    # Transformers generates config constructors and exports these tokenizer aliases lazily.
+    "transformers.configuration_utils.PreTrainedConfig.__init__",
+    "transformers.GemmaTokenizerFast",
+    "transformers.Qwen2TokenizerFast",
+    "transformers.T5TokenizerFast",
+    "transformers.models.gpt2.tokenization_gpt2.bytes_to_unicode",
     "CSA2TrtllmMetadata",
     "MoEImplBase",
     "BaseResourceManager",
