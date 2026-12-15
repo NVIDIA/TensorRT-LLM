@@ -397,7 +397,12 @@ class GenerationExecutor(ABC):
                       output_dir: Optional[str] = None,
                       num_steps: Optional[int] = None,
                       start_step: int = 0,
-                      activities: Optional[List[str]] = None) -> None:
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
         """Start runtime profiling in the backend engine.
 
         Default implementation logs a warning. Subclasses that back a
@@ -704,6 +709,8 @@ class GenerationExecutor(ABC):
                 hf_model_dir=hf_model_dir,
                 tokenizer_dir=resolved_tok_dir,
                 verify_tokenizer_files=verify_tokenizer_files,
+                generation_eos_token_ids=args.get("generation_eos_token_ids",
+                                                  ()),
                 want_iteration_stats=bool(
                     getattr(llm_args, "enable_iter_perf_stats", False)),
                 postproc_worker_config=postproc_worker_config,
