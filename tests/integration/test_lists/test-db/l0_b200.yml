@@ -274,6 +274,12 @@ l0_b200:
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_gen_nvfp4_situ_selects_padded_quant_method
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_gen_nvfp4_situ_fc31_scale_c_drops_dequant_scale
   - unittest/_torch/moe/test_moe_impl.py::test_cutedsl_nvfp4_pre_quant_scale_matches_cutlass
+  # FP8 block-scale loaders and CUTLASS padding are not cpu_only, so only a GPU stage runs them.
+  - unittest/_torch/moe/test_moe_impl.py::test_fp8_block_scales_method_loads_padded_non_gated_experts
+  - unittest/_torch/moe/test_moe_impl.py::test_fp8_block_scales_method_keeps_aligned_gated_layout
+  - unittest/_torch/moe/test_moe_impl.py::test_fp8_block_scales_method_rejects_unaligned_moe_tp_shard
+  - unittest/_torch/moe/test_moe_impl.py::test_fp8_block_scales_method_rejects_short_scale_grid
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_pads_fp8_block_scales_intermediate_on_single_moe_tp_rank
   # MXFP8 fused FC12 leaf on SM100: A/B against the MXFP8 reference module and the
   # gate/up interleave across partial refits (the op test runs via moe/kernels/parallel,
   # post-merge on B200 and pre-merge on B300).

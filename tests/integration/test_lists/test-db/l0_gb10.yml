@@ -41,3 +41,5 @@ l0_gb10:
   # - unittest/_torch/modeling -k "modeling_mllama"
   - unittest/_torch/modeling/test_modeling_out_of_tree.py
   - unittest/_torch/modules/mamba/test_flashinfer_chunk_gdn.py
+  - unittest/_torch/moe/impls/test_trtllm_triton_grouped_gemm.py
+  - unittest/_torch/moe/impls/test_trtllm_triton_fp8_act_grouped_gemm.py

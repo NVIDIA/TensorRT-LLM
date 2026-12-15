@@ -18,7 +18,7 @@ from tensorrt_llm._utils import get_sm_version, is_sm_120f
 
 skip_unsupported = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_120f(),
-    reason="Requires CUDA SM120 for the Triton FP8 block-scale MoE path",
+    reason="Requires CUDA SM120 or SM121 for the Triton FP8 block-scale MoE path",
 )
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 
@@ -82,7 +82,10 @@ def _run_moe_bf16_reference(
                 # from above, the linear half symmetrically.
                 g = g.clamp(max=swiglu_limit)
                 u = u.clamp(-swiglu_limit, swiglu_limit)
-            if act_int in (int(ActivationType.Swiglu), int(ActivationType.Silu)):
+            if act_int == int(ActivationType.Relu2):
+                # Non-gated: the whole projection is the up half.
+                ic2 = F.relu(gate_up).square()
+            elif act_int in (int(ActivationType.Swiglu), int(ActivationType.Silu)):
                 ic2 = F.silu(g) * u
             else:
                 ic2 = F.gelu(g) * u
@@ -137,6 +140,26 @@ SHAPES = [
 # available for manual experiments but out of the correctness parametrization.
 CORRECTNESS_SHAPES = [s for s in SHAPES if s.name != "laguna_bench"]
 
+# Nemotron-H Lightning expert dimensions; 1856 is not a multiple of the 128-row scale block.
+LIGHTNING_HIDDEN = 2688
+LIGHTNING_INTER = 1856
+LIGHTNING_PADDED_INTER = 1920
+LIGHTNING_CORR = MoeShape(
+    "lightning_corr",
+    num_tokens=32,
+    hidden=LIGHTNING_HIDDEN,
+    intermediate=LIGHTNING_INTER,
+    num_experts=16,
+    top_k=6,
+)
+
+# Non-gated (Relu2) experts: one aligned size and two that end in a partial scale block.
+RELU2_SHAPES = [
+    MoeShape("tiny_aligned", num_tokens=64, hidden=256, intermediate=512, num_experts=8, top_k=2),
+    MoeShape("tiny_unaligned", num_tokens=64, hidden=256, intermediate=192, num_experts=8, top_k=2),
+    LIGHTNING_CORR,
+]
+
 
 def _make_inputs(
     shape: MoeShape,
@@ -160,9 +183,11 @@ def _make_inputs(
     token_selected_experts = topk_ids.to(torch.int64)
     token_final_scales = torch.softmax(topk_vals.float(), dim=-1)
 
+    # Non-gated (Relu2) experts carry only the up projection.
+    gate_up_size = inter if activation_type == int(ActivationType.Relu2) else 2 * inter
     w3_w1_bf16 = (
         torch.randn(
-            (num_experts, 2 * inter, hidden), dtype=torch.bfloat16, device=device, generator=g
+            (num_experts, gate_up_size, hidden), dtype=torch.bfloat16, device=device, generator=g
         )
         * 0.05
     )

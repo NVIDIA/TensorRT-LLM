@@ -6,10 +6,15 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn.functional as F
 from _torch.helpers import calc_diff
 from _torch.moe.impls._triton_fp8_test_utils import (
     ACTIVATIONS,
     CORRECTNESS_SHAPES,
+    LIGHTNING_CORR,
+    LIGHTNING_INTER,
+    LIGHTNING_PADDED_INTER,
+    RELU2_SHAPES,
     MoeShape,
     _make_inputs,
     _run_moe_bf16_reference,
@@ -104,3 +109,49 @@ def test_moe_align_block_size_matches_reference(num_experts: int) -> None:
         torch.testing.assert_close(sorted_ids[start : start + count].sort().values, expected_tokens)
         # Padding slots hold the one-past-the-end token index.
         assert (sorted_ids[start + count : end] == flat_ids.numel()).all()
+
+
+@skip_unsupported
+@pytest.mark.parametrize("shape", RELU2_SHAPES, ids=lambda s: s.name)
+def test_fp8_relu2_matches_bf16_reference(shape: MoeShape) -> None:
+    inputs = _make_inputs(shape, activation_type=int(ActivationType.Relu2))
+
+    out_fp8 = run_triton_fp8_block_scale_moe(**inputs)
+    out_ref = _run_moe_bf16_reference(**inputs)
+
+    assert out_fp8.shape == out_ref.shape == (shape.num_tokens, shape.hidden)
+    assert out_fp8.dtype == torch.bfloat16
+
+    diff = calc_diff(out_fp8, out_ref).item()
+    assert diff < 1e-2, f"shape={shape.name} cosine-diff={diff:.4e} exceeds 1e-2"
+
+
+@skip_unsupported
+def test_fp8_relu2_padded_weights_match_unpadded_reference() -> None:
+    """Lightning experts as the loader leaves them: 1856 rows padded to 1920 with a zero tail."""
+    inputs = _make_inputs(LIGHTNING_CORR, activation_type=int(ActivationType.Relu2))
+    pad = LIGHTNING_PADDED_INTER - LIGHTNING_INTER
+    # The 15-block scale grids already cover 1920 rows, so only the FP8 weights grow.
+    padded_inputs = dict(
+        inputs,
+        w3_w1=F.pad(inputs["w3_w1"].view(torch.uint8), (0, 0, 0, pad)).view(torch.float8_e4m3fn),
+        w2=F.pad(inputs["w2"].view(torch.uint8), (0, pad)).view(torch.float8_e4m3fn),
+    )
+
+    out_fp8 = run_triton_fp8_block_scale_moe(**padded_inputs)
+    out_ref = _run_moe_bf16_reference(**inputs)
+
+    assert padded_inputs["w3_w1"].shape[1] == padded_inputs["w2"].shape[2] == LIGHTNING_PADDED_INTER
+    assert out_fp8.shape == out_ref.shape == (LIGHTNING_CORR.num_tokens, LIGHTNING_CORR.hidden)
+
+    diff = calc_diff(out_fp8, out_ref).item()
+    assert diff < 1e-2, f"padded lightning_corr cosine-diff={diff:.4e} exceeds 1e-2"
+
+
+@skip_unsupported
+def test_non_gated_experts_reject_gated_activation() -> None:
+    inputs = _make_inputs(RELU2_SHAPES[0], activation_type=int(ActivationType.Relu2))
+    inputs["activation_type"] = int(ActivationType.Swiglu)
+
+    with pytest.raises(ValueError, match="Unsupported non-gated activation_type"):
+        run_triton_fp8_block_scale_moe(**inputs)
