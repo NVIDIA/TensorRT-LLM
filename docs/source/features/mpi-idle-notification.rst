@@ -200,9 +200,11 @@ participating MPI rank through the launcher's normal environment mechanism:
     matches too): that device
     is judged by the same rules, and a refusal of either device refuses the
     connection. That first lookup carries no destination port,
-    since the follower's socket has none yet; before it dials, the leader
-    looks up the route again with the port the follower's listener took, so a
-    rule that selects by port applies too. A kernel before Linux
+    since the follower's socket has none yet, so a refusal there is not final
+    (the leader logs it, and the follower still opens its listener): before it
+    dials, the leader looks up the route again with the port the follower's
+    listener took, so a rule that selects by port applies too, and that lookup
+    decides. A kernel before Linux
     4.17 cannot look up a route by protocol and port; NIQL then answers as
     for a UDP socket connected to the follower, and the first such answer is
     logged. A plain connection after a pinned one fails at setup binds no source
