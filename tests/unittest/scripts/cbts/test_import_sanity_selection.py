@@ -11,7 +11,12 @@ import pytest
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
 from cbts.blocks import Block, Stage, YAMLIndex
 from cbts.command.main import Selector, _Args, _run
-from cbts.coverage.selection.python_change_analysis import analyze_execution_phases
+from cbts.coverage.selection.python_change_analysis import (
+    analyze_execution_phases,
+    analyze_python_changes,
+    import_executed_qualnames,
+    qualnames_for_lines,
+)
 from cbts.coverage.selection.selector import CoverageSelector
 from cbts.coverage.tier import apply_coverage_tier
 from cbts.rules.base import PRInputs
@@ -257,6 +262,59 @@ def test_body_only_does_not_request_package_sanity(setup_case: Case, tmp_path: P
     source.write_text("def caller(): return 2\n")
     pr = PRInputs([path], {path: _diff("def caller(): return 1\n", source.read_text())})
     assert ImportSanityRule(tmp_path).apply(pr) is None
+
+
+def test_local_class_body_keeps_factory_hits(setup_case: Case, tmp_path: Path) -> None:
+    path, source, index, stages = setup_case
+    before = (
+        "class Outer:\n    class Inner: pass\n"
+        "def caller():\n    class Local:\n        value = 1\n"
+        "        def method(self): return self.value\n    return Local\n"
+    )
+    after = before.replace("value = 1", "value = opaque_registration()")
+    source.write_text(after)
+    pr = PRInputs([path], {path: _diff(before, after)})
+    assert import_executed_qualnames(after) == {"<module>", "Outer", "Outer.Inner"}
+    assert qualnames_for_lines(after, {5}) == ({"caller"}, True)
+    assert qualnames_for_lines(after, {6}) == ({"caller.<locals>.Local.method"}, True)
+    assert not analyze_python_changes(after, {5}, {}, pre_source=before).limitation
+    assert ImportSanityRule(tmp_path).apply(pr) is None
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, _DB())
+    assert tier is not None, note
+    assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
+
+
+@pytest.mark.parametrize("reason", ["impacted", "untrusted", "unaffected"])
+def test_bounded_import_preserves_dynamic_package_sanity(
+    setup_case: Case, tmp_path: Path, reason: str
+) -> None:
+    path, source, index, stages = setup_case
+    before = "VALUE = 1\ndef caller():\n    return VALUE\n"
+    source.write_text(before.replace("VALUE = 1", "VALUE = 2"))
+    pr = PRInputs([path], {path: _diff(before, source.read_text())})
+    # Jenkins generates this stage dynamically, outside the parsed stage map.
+    family = "A100X-PackageSanityCheck-PY312-UB2404"
+    entry = index.blocks[0].tests[0]
+    test = f"{family}/{entry}"
+
+    class SanityDB(_DB):
+        def known_by_family(self) -> dict[str, set[str]]:
+            return {**super().known_by_family(), family: {entry}}
+
+        def tests_touching_func(self, path: str, name: str) -> set[str]:
+            return {test} if name == "caller" and reason == "impacted" else set()
+
+        def untrusted_tests(self, *_args: object) -> set[str]:
+            return {test} if reason == "untrusted" else set()
+
+    selector = Selector(stages)
+    selector.run(pr, [ImportSanityRule(tmp_path)])
+    tier, note = apply_coverage_tier(
+        pr, selector.pairs, selector.handled, stages, index, tmp_path, SanityDB()
+    )
+    assert tier is not None, note
+    assert tier.sanity_required == (reason != "unaffected")
+    assert ("l0_sanity_check", 0) not in tier.removed
 
 
 def test_removed_definition_retains_old_runtime_rows(setup_case: Case, tmp_path: Path) -> None:
