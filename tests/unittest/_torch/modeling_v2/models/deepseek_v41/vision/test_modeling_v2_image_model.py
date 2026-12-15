@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check image masks, tower inputs, decoder arguments and request admission on CPU."""
 
+import re
+from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -18,8 +22,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.vision.image_model impo
     refuse_image_request,
     refuse_image_step,
 )
+from tensorrt_llm._torch.models.deepseek_v41_processor import image_item_record
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -114,8 +119,107 @@ def test_tower_encodes_request_after_request_image_after_image():
     assert calls == [(2, 2, 1, 1, 4), (4, 4, 2, 2, 8), (2, 4, 1, 2, 5)]
     assert spans[:, 0].tolist() == [1.0] * 4 + [2.0] * 8 + [3.0] * 5
     first.multimodal_data["image"]["num_tokens"].pop()
-    with pytest.raises(ValueError, match="metadata lengths disagree"):
+    with pytest.raises(ValueError, match="image 1: num_tokens length is 1, expected 2"):
         tower.build_batched_input([first])
+
+
+@pytest.mark.parametrize(
+    "count, fields, record, message",
+    [
+        (0, {}, {}, None),  # text
+        (1, {}, {}, None),
+        (1, {"pixel_values": [torch.empty(4, 3, 2, 2)]}, {}, None),
+        (2, {}, {}, None),
+        (1, {"num_tokens": [4, 4]}, {}, "image 1: num_tokens length is 2, expected 1"),
+        (2, {"positions": [0]}, {}, "image 1: positions length is 1, expected 2"),
+        (1, {"token_types": {}}, {}, "image 0: token_types is dict, expected a list or tuple"),
+        (
+            1,
+            {"pixel_values": [torch.empty(3, 12)]},
+            {},
+            "image 0: pixel_values has shape (3, 12), expected 4 patches for image_grid_hw 2x2",
+        ),
+        (
+            1,
+            {"pixel_values": [torch.empty(4, 3)]},
+            {},
+            "image 0: pixel_values has 3 values per patch, expected 12",
+        ),
+        (1, {"llm_grid_hw": [(2, 1)]}, {}, "image 0: llm_grid_hw is (2, 1), expected (1, 1)"),
+        # The merged area and span agree, but the line breaks fall on the wrong axis.
+        (
+            1,
+            {
+                "image_grid_hw": [(2, 4)],
+                "llm_grid_hw": [(2, 1)],
+                "num_tokens": [6],
+                "pixel_values": [torch.empty(8, 12)],
+            },
+            {},
+            "image 0: llm_grid_hw is (2, 1), expected (1, 2)",
+        ),
+        (1, {"num_tokens": [5]}, {}, "image 0: num_tokens is 5, expected 4"),
+        (
+            1,
+            {},
+            {"output_embedding_lengths": [5]},
+            "image 0: output_embedding_lengths is 5, expected 4",
+        ),
+        (
+            1,
+            {},
+            {"item_refs": [("image", 0), ("image", 1)]},
+            "image 1: item_refs is ('image', 1), expected None",
+        ),
+        (
+            1,
+            {},
+            {"item_refs": [("video", 0)]},
+            "image 0: item_refs is ('video', 0), expected ('image', 0)",
+        ),
+        (
+            2,
+            {},
+            {"item_refs": [("image", 1), ("image", 0)]},
+            "image 0: item_refs is ('image', 1), expected ('image', 0)",
+        ),
+        (2, {}, {"input_partitions": {}}, "images 0 to 1: input_partitions is {}, expected"),
+        (
+            2,
+            {},
+            {"encoder_token_lengths": [4, 1]},
+            "image 1: encoder_token_lengths is 1, expected 4",
+        ),
+        (
+            2,
+            {},
+            {"encoder_token_lengths": None},
+            "image 0: encoder_token_lengths is None, expected 4",
+        ),
+    ],
+)
+def test_tower_checks_image_payload_at_admission(
+    count: int, fields: dict[str, Any], record: dict[str, Any], message: str | None
+) -> None:
+    tower = DeepseekV41ImageTower.__new__(DeepseekV41ImageTower)
+    torch.nn.Module.__init__(tower)
+    weights = {"vision.patch_embed.proj.weight": torch.empty(0, 12)}
+    tower.encoder = SimpleNamespace(ratio=2, w=weights)
+    data = None
+    if count:
+        image = {
+            "pixel_values": [torch.empty(4, 12)] * count,
+            "image_grid_hw": [(2, 2)] * count,
+            "llm_grid_hw": [(1, 1)] * count,
+            "token_types": [torch.zeros(1)] * count,
+            "num_tokens": [4] * count,
+            "positions": list(range(count)),
+        }
+        metadata = replace(image_item_record(image), **record)
+        image.update(fields)
+        data = {"image": image, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: metadata}
+    with pytest.raises(ValueError, match=re.escape(message)) if message else nullcontext():
+        tower.validate_request(_request(data))
 
 
 class _TextTarget(_TinyLlm):

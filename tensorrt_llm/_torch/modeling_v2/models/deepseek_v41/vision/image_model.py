@@ -16,8 +16,10 @@ Generation steps need no mask. With `disable_mm_encoder`, the text target refuse
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
-from typing import Any, Optional
+from itertools import zip_longest
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 from torch import nn
@@ -28,14 +30,18 @@ from tensorrt_llm._torch.modeling_v2.multimodal import (
     MultimodalEncoderSpec,
     MultimodalModelForCausalLM,
 )
+from tensorrt_llm._torch.models.deepseek_v41_processor import image_item_record
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MultimodalParams, get_multimodal_item_metadata
 
 from ..image_input import (  # noqa: F401 (re-exported to the targets)
     refuse_image_request,
     refuse_image_step,
 )
 from .encoder import DeepseekV41ImageEncoder
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 
 _Image = tuple[torch.Tensor, tuple[int, int], tuple[int, int], int]
 
@@ -58,10 +64,22 @@ def image_rows_mask(
 def _images(data: dict[str, Any]) -> list[_Image]:
     """`(patches, patch grid, LLM grid, span length)` of each image in one request's payload."""
     image = data["image"]
-    fields = [image[key] for key in ("pixel_values", "image_grid_hw", "llm_grid_hw", "num_tokens")]
-    if len({len(field) for field in fields}) != 1:
-        raise ValueError("DeepSeek-V4.1 image metadata lengths disagree")
-    return list(zip(*fields))
+    # Item selection slices every list, including the fields the encoder does not read.
+    for name, values in image.items():
+        if not isinstance(values, (list, tuple)):
+            raise ValueError(
+                f"DeepSeek-V4.1 image 0: {name} is {type(values).__name__}, expected a list or tuple"
+            )
+    count = len(image["pixel_values"])
+    for name, values in image.items():
+        if len(values) != count:
+            raise ValueError(
+                f"DeepSeek-V4.1 image {min(count, len(values))}: {name} length is {len(values)}, "
+                f"expected {count} to match pixel_values"
+            )
+    return list(
+        zip(*(image[key] for key in ("pixel_values", "image_grid_hw", "llm_grid_hw", "num_tokens")))
+    )
 
 
 class DeepseekV41ImageTower(nn.Module):
@@ -81,6 +99,54 @@ class DeepseekV41ImageTower(nn.Module):
 
     def load_weights(self, weights: Mapping[str, torch.Tensor]) -> None:
         self.encoder.load(weights, torch.device("cuda", torch.cuda.current_device()))
+
+    def validate_request(self, request: LlmRequest) -> None:
+        """Check the patch geometry, placeholder span and item record before scheduling the request."""
+        data = request.py_multimodal_data or {}
+        if data.get("image") is None:
+            return
+        images, ratio = _images(data), self.encoder.ratio
+        patch_values = self.encoder.w["vision.patch_embed.proj.weight"].shape[1]
+        for i, (pixels, (height, width), grid, length) in enumerate(images):
+            prefix = f"DeepSeek-V4.1 image {i}"
+            if height <= 0 or width <= 0:
+                raise ValueError(
+                    f"{prefix}: image_grid_hw is {height}x{width}, expected positive dimensions"
+                )
+            if pixels.ndim < 2 or pixels.shape[0] != height * width:
+                raise ValueError(
+                    f"{prefix}: pixel_values has shape {tuple(pixels.shape)}, "
+                    f"expected {height * width} patches for image_grid_hw {height}x{width}"
+                )
+            values = math.prod(pixels.shape[1:])
+            if values != patch_values:
+                raise ValueError(
+                    f"{prefix}: pixel_values has {values} values per patch, expected {patch_values}"
+                )
+            merged = (math.ceil(height / ratio), math.ceil(width / ratio))
+            if tuple(grid) != merged:
+                raise ValueError(f"{prefix}: llm_grid_hw is {grid}, expected {merged}")
+            span = merged[0] * (merged[1] + 1) + 2
+            if length != span:
+                raise ValueError(f"{prefix}: num_tokens is {length}, expected {span}")
+
+        record = get_multimodal_item_metadata(data)
+        if record is None or record.output_embedding_lengths is None:
+            return  # The shared admission check requires the record and output lengths.
+        expected = image_item_record(data["image"])
+        for name in ("item_refs", "encoder_token_lengths", "output_embedding_lengths"):
+            actual, required = getattr(record, name), getattr(expected, name)
+            if actual != required:
+                for i, (got, want) in enumerate(zip_longest(actual or (), required)):
+                    if got != want:
+                        raise ValueError(
+                            f"DeepSeek-V4.1 image {i}: {name} is {got}, expected {want}"
+                        )
+        if record.input_partitions != expected.input_partitions:
+            raise ValueError(
+                f"DeepSeek-V4.1 images 0 to {len(images) - 1}: input_partitions is "
+                f"{record.input_partitions}, expected {expected.input_partitions}"
+            )
 
     def build_batched_input(self, params: Sequence[MultimodalParams]) -> dict[str, Any]:
         """The images of `params`, request after request, image after image (stock's order)."""
