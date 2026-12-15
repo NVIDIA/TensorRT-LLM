@@ -38,7 +38,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     ResourceManagerType,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager
+from tensorrt_llm._torch.speculative import get_draft_kv_for_metadata
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.bindings.internal import batch_manager as batch_manager_bindings
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor, InputProcessor
@@ -1011,7 +1011,7 @@ class EncoderDecoderCudaGraphs(DecoderCudaGraphs):
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_kv_for_metadata(
             self._config.spec_config, resource_manager
         )
         attn_metadata = self._metadata.setup_attention(kv_cache_manager, draft_kv_cache_manager)

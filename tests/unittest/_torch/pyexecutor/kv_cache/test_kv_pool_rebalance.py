@@ -183,6 +183,7 @@ def _make_executor(
 def _make_request(req_id: int) -> MagicMock:
     req = MagicMock()
     req.py_request_id = req_id
+    req.is_child = False
     return req
 
 

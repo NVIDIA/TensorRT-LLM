@@ -931,6 +931,7 @@ def _load_config_and_create_checkpoint_loader(
     checkpoint_loader = construct_checkpoint_loader(
         llm_args.checkpoint_loader,
         llm_args.checkpoint_format,
+        beam_kv_cache_scale_file=llm_args.beam_kv_cache_scale_file,
         mx_config=llm_args.mx_config,
         checkpoint_io_policy=llm_args.checkpoint_io_policy,
         load_format=llm_args.load_format,
