@@ -630,10 +630,7 @@ class UlyssesPeerWrite:
                     return f"no peer access to the GPU of rank {rank}"
         except (RuntimeError, AttributeError, AssertionError) as exc:
             return f"cannot query peer access: {type(exc).__name__}: {exc}"
-        error = _peer_atomics_error([uuid for _, uuid in peers])
-        if error and len(peers) < self.size:
-            error = f"{error} (among ranks {[rank for rank, _ in peers]} on this host)"
-        return error
+        return _peer_atomics_error([uuid for _, uuid in peers], [rank for rank, _ in peers])
 
     # --- eligibility ------------------------------------------------------------------------
 

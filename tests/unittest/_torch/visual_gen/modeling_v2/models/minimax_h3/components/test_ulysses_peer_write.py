@@ -20,6 +20,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import yaml
+from cuda.bindings import runtime as cudart
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm.ulysses_peer_write import (
     ulysses_peer_write_output,
@@ -48,6 +49,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.ulysses_qk
 from tensorrt_llm._torch.visual_gen.parallel import _ulysses_peer_write_kernels as kernels
 from tensorrt_llm._torch.visual_gen.parallel import symm_mem_pool
 from tensorrt_llm._torch.visual_gen.parallel import ulysses_peer_write as peer_write_module
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
 from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPeerWrite
 from tensorrt_llm.logger import logger
 
@@ -1060,7 +1062,9 @@ def test_prepare_declines_by_rule() -> None:
             patch.object(torch.cuda, "device_count", return_value=size),
             patch.object(torch.cuda, "get_device_properties", properties),
             patch.object(torch.cuda, "can_device_access_peer", return_value=facts["peer_access"]),
-            patch.object(peer_write_module, "_peer_atomics_error", lambda uuids: facts["atomics"]),
+            patch.object(
+                peer_write_module, "_peer_atomics_error", lambda uuids, ranks: facts["atomics"]
+            ),
             patch.object(
                 peer_write_module, "_fabric_domain", lambda device, uuid: ("cluster/0", "")
             ),
@@ -1231,6 +1235,23 @@ def test_fabric_import_reason_declines_on_every_rank(
     assert calls.count(("release", "own")) == 1
     assert calls.count(("release", "imported")) == len(imported) - len(imports)
     assert blocks[0]() is None
+
+
+def test_peer_atomics_message_names_the_group_rank(monkeypatch) -> None:
+    """On a group that spans hosts, this host's members keep their group ranks in the message."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda i: SimpleNamespace(uuid=f"GPU-{i}")
+    )
+    # Only the GPU at local index 2 lacks native atomics.
+    monkeypatch.setattr(
+        cudart, "cudaDeviceGetP2PAttribute", lambda attr, src, dst: (0, int(dst != 2))
+    )
+    local = [f"GPU-{i}" for i in range(4)]
+    assert _peer_atomics_error(local) == "native peer atomics unavailable to rank 2"
+    assert _peer_atomics_error(local, [4, 5, 6, 7]) == "native peer atomics unavailable to rank 6"
+    assert _peer_atomics_error(local[:2], [4, 5]) == ""
 
 
 def test_ce_output_keeps_the_store_kernel_for_a_group_on_several_hosts(monkeypatch) -> None:
