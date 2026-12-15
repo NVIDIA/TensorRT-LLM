@@ -1513,9 +1513,9 @@ def _l0_model_express_blocks() -> list[tuple[tuple[str, ...], int, list[str]]]:
     return blocks
 
 
-# The GPU wildcards of the home `l0_model_express.yml` blocks, by GPU count: the H100
-# stages run the rows of two and four GPUs, and the 8xH200 stage the rows of eight.
-# Every row is listed once in its home block; any other block repeats home rows.
+# The GPU wildcards of the home `l0_model_express.yml` blocks, by GPU count. The H100
+# stages run the rows of two and four GPUs, and the 8xH200 stage runs the rows of
+# eight. Each row appears once in the home blocks, and any other block repeats home rows.
 _L0_MODEL_EXPRESS_HOME_GPUS = {2: ("*h100*",), 4: ("*h100*",), 8: ("*h200*",)}
 
 
@@ -1596,10 +1596,11 @@ def _moe_ep_row_partitions(profile: PostTransformProfile) -> list[tuple[int, int
 
 
 # Donor/receiver rows of each qualified profile, as `(case-ID stem, repository
-# cache stem, model path override variable)`. The rows are `<case-ID stem>-tp1`
-# and `<case-ID stem>-tp2`, plus `<case-ID stem>-tp<N>-ep<M>` for each MoE EP
-# size above 1 that a MoE profile admits. A family can have several profiles, so
-# a profile ID does not name its rows.
+# cache stem, model path override variable)`. The rows are `<case-ID stem>-tp<N>`
+# for each TP size N that the profile admits. A MoE profile also has
+# `<case-ID stem>-tp<N>-ep<M>` for each MoE EP size M above 1 that it admits at
+# TP N. A family can have several profiles, so a profile ID does not name its
+# rows.
 _MX_E2E_ROWS = {
     "llama-for-causal-lm-target-v1": ("llama-bf16", "llama", "TRTLLM_MX_LLAMA_MODEL"),
     "qwen2-for-causal-lm-bf16-target-v1": ("qwen2-bf16", "qwen2", "TRTLLM_MX_QWEN2_MODEL"),
@@ -1653,8 +1654,8 @@ def test_mx_e2e_rows_outside_home_blocks_repeat_home_rows() -> None:
     """A row outside the home blocks repeats a home row on GPUs that it fits and its profile admits.
 
     Each such row must be a known donor/receiver case in a block with the GPU
-    count of its two TP groups, appear in the home block with that count, and
-    belong to a profile that admits the block's SM version, so that it runs on
+    count of its two TP groups. It must also appear in the home block with that
+    count. Its profile must admit the block's SM version, so that the row runs on
     that stage instead of skipping.
     """
     cases = _mx_e2e_cases()
@@ -3527,17 +3528,7 @@ def _moe_profile_quant_config(quant_algorithm: str) -> QuantConfig:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("sm", [80, 89, 90, 100, 103, 107, 120, 121])
-@pytest.mark.parametrize(
-    "mapping_kwargs",
-    [
-        pytest.param({}, id="tp1"),
-        pytest.param({"world_size": 2, "tp_size": 2}, id="moe-tp2"),
-        pytest.param({"world_size": 2, "tp_size": 2, "moe_ep_size": 2}, id="moe-ep2"),
-    ],
-)
-def test_moe_profile_backend_literals_realize_one_implementation(
-    mapping_kwargs: dict[str, int], sm: int
-) -> None:
+def test_moe_profile_backend_literals_realize_one_implementation(sm: int) -> None:
     """Each pinned MoE backend literal resolves to exactly one implementation.
 
     MoE profiles pin the configured literal and the model quantization, not the
@@ -3547,7 +3538,7 @@ def test_moe_profile_backend_literals_realize_one_implementation(
     architecture realizes a different expert layout. A family that gains a
     second implementation for that format needs a realized-implementation
     dimension first. A profile that pins its SM versions is checked on those
-    SMs only.
+    SMs only. The test checks each profile at every partition that it admits.
     """
     moe_profiles = [
         profile
@@ -3557,7 +3548,6 @@ def test_moe_profile_backend_literals_realize_one_implementation(
     assert {profile.profile_id for profile in moe_profiles} == set(_MOE_PROFILE_CANARY_CONFIGS), (
         "add the new MoE profile's canary config to `_MOE_PROFILE_CANARY_CONFIGS`"
     )
-    mapping = mapping_mod.Mapping(**mapping_kwargs)
     # Every optional dependency is present, so a candidate that only a missing
     # wheel keeps out of the running still counts.
     environment = MoEEnvironment(sm=sm, available_deps=tuple(dep.value for dep in MoEDep))
@@ -3567,24 +3557,31 @@ def test_moe_profile_backend_literals_realize_one_implementation(
             continue
         (quant_algorithm,) = constraints.quant_algorithms
         expected_implementation = _PINNED_MOE_IMPLEMENTATIONS[quant_algorithm]
-        # Each MoE profile must admit every partition parametrized here, or it goes unchecked.
-        assert mapping.tp_size in constraints.tp_sizes, (
-            f"{profile.profile_id} does not admit TP={mapping.tp_size}; "
-            "parametrize this test with the partitions it admits"
-        )
-        for moe_backend in constraints.moe_backends:
-            model_config = ModelConfig(
-                pretrained_config=_MOE_PROFILE_CANARY_CONFIGS[profile.profile_id](),
-                quant_config=_moe_profile_quant_config(quant_algorithm),
-                mapping=mapping,
-                moe_backend=moe_backend,
+        # The admitted partitions as `(TP size, MoE EP size)`: the pure MoE-TP
+        # partition of each admitted TP size, and the MoE EP partitions.
+        partitions = [
+            (tp_size, 1)
+            for tp_size in sorted(constraints.tp_sizes)
+            if tp_size in constraints.moe_tp_sizes
+        ] + _moe_ep_row_partitions(profile)
+        for tp_size, moe_ep_size in partitions:
+            mapping = mapping_mod.Mapping(
+                world_size=tp_size, tp_size=tp_size, moe_ep_size=moe_ep_size
             )
-            with override_moe_environment(environment):
-                report = resolve_moe_impl(model_config)
+            partition = f"{profile.profile_id} at TP {tp_size} and MoE EP {moe_ep_size}"
+            for moe_backend in constraints.moe_backends:
+                model_config = ModelConfig(
+                    pretrained_config=_MOE_PROFILE_CANARY_CONFIGS[profile.profile_id](),
+                    quant_config=_moe_profile_quant_config(quant_algorithm),
+                    mapping=mapping,
+                    moe_backend=moe_backend,
+                )
+                with override_moe_environment(environment):
+                    report = resolve_moe_impl(model_config)
 
-            assert report.eligible == (expected_implementation,), profile.profile_id
-            assert report.winner == expected_implementation
-            assert not report.degraded
+                assert report.eligible == (expected_implementation,), partition
+                assert report.winner == expected_implementation, partition
+                assert not report.degraded, partition
 
 
 @pytest.mark.cpu_only
@@ -3619,10 +3616,10 @@ def test_moe_profiles_pin_partition_and_one_backend_per_abi() -> None:
     backend), the MoE TP and EP sizes, and `moe_cluster_size=1`, and supports
     neither EPLB nor DWDP; each transform-layout ABI belongs to one root and MoE
     backend. Above TP 2, independent MoE TP and EP sets also admit mixed
-    partitions, such as MoE TP 2 x MoE EP 2 at TP 4; each admitted partition then
-    needs its own donor/receiver row, which
-    `test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry` checks
-    through `_moe_ep_row_partitions`. Dense profiles leave every
+    partitions, such as MoE TP 2 x MoE EP 2 at TP 4. Each admitted partition
+    needs its own donor/receiver row, and
+    `test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry` checks those
+    rows through `_moe_ep_row_partitions`. Dense profiles leave every
     MoE-only dimension unconstrained. A profile counts as MoE here when it pins
     `moe_backends`; `assert_post_transform_lifecycle_equivalent` requires those
     pins for every profile whose model holds routed experts, so a MoE profile

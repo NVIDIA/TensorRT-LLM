@@ -134,8 +134,8 @@ def _tiny_moe_hf_config_dict() -> dict:
     The routed experts keep every per-rank GEMM dimension at least 128 in every
     admitted partition, MoE TP 4 included, which the CUTLASS leaf needs. The
     linear-attention and vision head counts divide by 4, so every TP 4 rank
-    holds whole heads, while the two KV heads stay fewer than TP 4 ranks, so
-    TP 4 replicates each of them on two ranks, as for the real checkpoints.
+    holds whole heads. As in the real checkpoints, the two KV heads are fewer
+    than the TP 4 ranks, so two ranks hold each KV head.
     """
     config = _tiny_hf_config_dict()
     config["architectures"] = ["Qwen3_5MoeForConditionalGeneration"]
@@ -516,10 +516,11 @@ def test_qwen3_5_moe_vl_profile_qualifies_rank_lifecycle(
 ) -> None:
     """Each simulated rank's staged receiver matches its producer that ran the real load."""
     checkpoint_dir = _write_tiny_moe_checkpoint_config(tmp_path / "ckpt")
+    state_dict = _tiny_moe_hf_state_dict()
     case, factory_parameters = _lifecycle_case(
         checkpoint_dir,
         monkeypatch,
-        _tiny_moe_hf_state_dict(),
+        state_dict,
         tp_size=tp_size,
         rank=rank,
         moe_ep_size=moe_ep_size,
@@ -563,9 +564,26 @@ def test_qwen3_5_moe_vl_profile_qualifies_rank_lifecycle(
     )
     # The gated full attention has four query heads, each with its gate, and two
     # KV heads, all 256 wide. With more ranks than KV heads, each rank holds one.
-    full_attention = producer.llm.model.layers[1].self_attn
-    local_kv_heads = max(1, 2 // tp_size)
-    assert full_attention.qkv_proj.weight.shape[0] == (4 * 2 // tp_size + 2 * local_kv_heads) * 256
+    # `qkv_proj` stacks the rank's query and gate rows, its K rows, and its V rows.
+    query_rows = 4 * 2 * 256 // tp_size
+    kv_rows = max(1, 2 // tp_size) * 256
+    # The rank's first KV head is rank * 2 // TP size. At TP 4, ranks 0 and 1 hold
+    # KV head 0, and ranks 2 and 3 hold KV head 1.
+    first_kv_row = rank * 2 // tp_size * 256
+    hf_attention = "model.language_model.layers.1.self_attn."
+    expected_qkv_rows = {
+        "q_proj": state_dict[hf_attention + "q_proj.weight"][
+            rank * query_rows : (rank + 1) * query_rows
+        ],
+        "k_proj": state_dict[hf_attention + "k_proj.weight"][first_kv_row : first_kv_row + kv_rows],
+        "v_proj": state_dict[hf_attention + "v_proj.weight"][first_kv_row : first_kv_row + kv_rows],
+    }
+    qkv_weight = producer.llm.model.layers[1].self_attn.qkv_proj.weight.cpu()
+    assert qkv_weight.shape[0] == query_rows + 2 * kv_rows
+    for (projection, expected_rows), rows in zip(
+        expected_qkv_rows.items(), qkv_weight.split([query_rows, kv_rows, kv_rows])
+    ):
+        assert torch.equal(rows, expected_rows), projection
 
 
 @_requires_cutlass_bf16_moe
