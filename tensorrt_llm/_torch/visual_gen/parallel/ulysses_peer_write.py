@@ -161,17 +161,17 @@ Lifecycle and allocation
 the exchange (2, 4 or 8 ranks that are all ranks of the default group, SM100, SM103 or SM107
 on every rank, on one node with peer access and native peer atomics between its GPUs or on
 several nodes of one multi-node NVLink domain, symmetric memory; the symmetric-memory probe
-allocates one small block per rank and frees it again). The first exchange of a shape
-that does not fit reserves the pool collectively (every rank reaches it at the same call,
-because the shape is the same on every rank), with headroom so that a slightly longer prompt
-does not reallocate. So the pool grows at the first exchange of every sequence that is longer
-than all before it by more than that headroom. The driver allocates the block and cannot hand
-out the memory that PyTorch's allocator keeps cached: when the ranks agree that the driver
-refused, every rank frees its cached blocks and the group reserves once more. A reservation
-that fails raises on every rank at that call, before any store, and leaves the exchange
-unavailable on every rank: ``decline_reason`` then names the failure. ``release`` frees the
-buffers collectively and returns the exchange to the state before ``prepare``, which may be
-called again.
+allocates one small block per rank and frees it again). The first exchange reserves the pool
+collectively with headroom for longer prompts. Single-host pools can grow beyond that headroom.
+A cross-host pool keeps its initial reservation, and a call too large for it uses all-to-all
+without a fresh rendezvous. Every rank sees the same shape and pool capacity.
+
+The driver cannot allocate memory that PyTorch's allocator keeps cached. When the ranks agree
+that the driver refused, every rank frees its cached blocks and the group reserves once more.
+An agreed reservation failure raises on every rank before any store and leaves the exchange
+unavailable: ``decline_reason`` then names the failure. A rank-local rendezvous error may instead
+require a worker restart (see ``SymmMemPool``). ``release`` frees the buffers collectively and returns
+the exchange to the state before ``prepare``, which may be called again.
 
 CUDA graphs are not supported, and the exchange does not check for capture itself: the pool
 refuses to reserve under capture. Prepare an exchange only for a model that runs without CUDA
@@ -216,11 +216,12 @@ from .symm_mem_pool import (
 __all__ = ["MULTI_NODE_ENV", "UlyssesPeerWrite"]
 
 # Ranks on several hosts exchange through a multi-node NVLink fabric only when every rank opts in:
-# no test yet covers the barrier's signals across hosts. Opting in also accepts a startup failure
-# that the all-to-all fallback cannot absorb: a driver error on one rank while the probe's
-# rendezvous exports or maps a block leaves the other ranks waiting until the store's timeout
-# (symm_mem_pool, "Allocation failures"). Restart the workers without the opt-in after one.
+# A driver error on one rank during the probe or first reservation can leave peers waiting for
+# the rendezvous timeout (symm_mem_pool, "Allocation failures"). Restart the workers without the
+# opt-in after one. A reserved cross-host pool never grows during serving.
 MULTI_NODE_ENV = "TRTLLM_ULYSSES_PEER_WRITE_MULTI_NODE"
+
+_CROSS_HOST_POOL_CAPACITY = "the call exceeds the initial cross-host peer-write pool capacity"
 
 _QKV_CHANNEL = 0
 _OUTPUT_CHANNEL = 1
@@ -556,6 +557,10 @@ class UlyssesPeerWrite:
             return "the exchange exceeds the 32-bit offsets of the peer-write kernels"
         if torch.is_grad_enabled():
             return "autograd is enabled"
+        if self.spans_hosts:
+            capacity = self._quarter_elements()
+            if capacity and rows * heads * dim > capacity:
+                return _CROSS_HOST_POOL_CAPACITY
         return None
 
     def push_decline_reason(self, batch: int, rows: int, heads: int, dim: int) -> str | None:
@@ -1187,21 +1192,23 @@ class UlyssesPeerWrite:
         self._launches[key] = launch
 
     def _reserve(self, rows: int, heads: int, dim: int) -> None:
-        """Collectively grow the pool when one plane of this shape does not fit a quarter slot.
+        """Reserve the pool or grow a single-host pool to fit one plane in a quarter slot.
 
         Every rank holds the same pool state and sees the same shape, so every rank takes the
         same branch. Peer views dangle once the pool frees the old allocation: drop them first.
 
         Raises:
-            RuntimeError: When the pool cannot be reserved. The pool agrees on a failed
-                allocation before any rank raises and is then unreserved on every rank, so
-                every rank leaves the exchange here: it is unavailable until ``release`` and
-                ``prepare``.
+            RuntimeError: When a call cannot fit a reserved cross-host pool or reservation fails.
+                After an agreed allocation failure, the exchange stays unavailable until
+                ``release`` and ``prepare``. A rank-local rendezvous failure may need a worker restart.
         """
         pool = self._pool
         assert pool is not None
-        if rows * heads * dim <= self._quarter_elements():
+        capacity = self._quarter_elements()
+        if rows * heads * dim <= capacity:
             return
+        if self.spans_hosts and capacity:
+            raise RuntimeError(_CROSS_HOST_POOL_CAPACITY)
         self._drop_views()
         plane_nbytes = self._capacity_rows(rows) * heads * dim * BF16_BYTES
         quarter_nbytes = -(-plane_nbytes // _QUARTER_ALIGN) * _QUARTER_ALIGN
@@ -1213,10 +1220,15 @@ class UlyssesPeerWrite:
             self.unavailable_reason = (
                 "the receive buffers of the peer-write exchange could not be reserved"
             )
+            if isinstance(exc, SymmMemAllocationError):
+                recovery = (
+                    "All ranks agreed on the failure; later calls use the all-to-all exchange."
+                )
+            else:
+                recovery = "If ranks could not agree on the failure, restart the worker group."
             raise RuntimeError(
                 "Ulysses peer write could not reserve its symmetric receive buffers "
-                f"({4 * quarter_nbytes / 2**30:.2f} GiB per rank): {exc}. This attention call "
-                "fails on every rank; later calls of the group use the all-to-all exchange."
+                f"({4 * quarter_nbytes / 2**30:.2f} GiB per rank): {exc}. {recovery}"
             ) from exc
         self.reallocations += 1
         if rows * heads * dim > self._quarter_elements():

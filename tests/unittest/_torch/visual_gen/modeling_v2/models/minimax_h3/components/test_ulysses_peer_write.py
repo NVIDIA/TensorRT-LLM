@@ -350,6 +350,28 @@ def test_peer_write_exchange_host_logic(size: int, monkeypatch) -> None:
         assert lone.exchange_qkv(q, k, v).shape == (3, 1, 2 * 3, q.shape[2] // 2, 16)
 
 
+def test_cross_host_pool_declines_growth_without_dropping_its_reservation(monkeypatch) -> None:
+    size, heads, dim = 2, 14, 128
+    _, exchanges = build_cpu_exchanges(monkeypatch)(size)
+    for exchange in exchanges:
+        exchange.spans_hosts = True
+    generator = torch.Generator().manual_seed(29)
+    short = _cpu_inputs(size, 3, heads, dim, generator)
+    long = _cpu_inputs(size, 150, heads, dim, generator)
+    reason = "the call exceeds the initial cross-host peer-write pool capacity"
+    with torch.inference_mode():
+        assert all(e.push_decline_reason(1, 3, heads, dim) is None for e in exchanges)
+        _exchange_and_compare(exchanges, short)
+        for exchange, qkv in zip(exchanges, long, strict=True):
+            assert exchange.decline_reason(*qkv) == reason
+            assert exchange.push_decline_reason(1, 150, heads, dim) == reason
+            with pytest.raises(RuntimeError, match=reason):
+                exchange.exchange_qkv(*qkv)
+            assert exchange.available and exchange.reallocations == 1
+        _exchange_and_compare(exchanges, short)
+    assert all(e.reallocations == 1 for e in exchanges)
+
+
 def test_reservation_the_driver_refused_is_retried_once_by_every_rank(monkeypatch) -> None:
     """The driver allocates the receive buffers and cannot use what PyTorch's allocator keeps
     cached. When the ranks agree that ``symm_mem.empty`` failed, every rank frees its cached

@@ -91,6 +91,19 @@ def test_peer_write_across_hosts_matches_the_all_to_all_exchange(monkeypatch) ->
             del warm
             assert exchange._pool.reserved, exchange.facts()
             completed, reallocations = exchange.completed, exchange.reallocations
+            # A larger request uses the all-to-all exchange without replacing the live pool.
+            oversized = rank_inputs(rank, 260, heads, dim, 0)
+            with torch.inference_mode():
+                assert exchange.decline_reason(*oversized) is not None
+                expected = stock.forward(*oversized)
+                actual = candidate.forward(*oversized)
+                assert torch.equal(
+                    actual.contiguous().view(torch.int16),
+                    expected.contiguous().view(torch.int16),
+                )
+            assert exchange.completed == completed, exchange.facts()
+            assert exchange.reallocations == reallocations, exchange.facts()
+            del actual, expected, oversized
             for rows, padding in cases:
                 q, k, v = rank_inputs(rank, rows, heads, dim, padding)
                 with torch.inference_mode():
