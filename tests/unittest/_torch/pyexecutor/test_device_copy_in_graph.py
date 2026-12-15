@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
 from tensorrt_llm._torch.pyexecutor.device_copy import (
@@ -514,6 +515,8 @@ def _replay_runner(
     key = KeyType(batch_size=16, draft_len=0)
     metadata = object()
     runner = object.__new__(CUDAGraphRunner)
+    runner.memory_pool = None
+    runner.forward_scratch_buffers = Buffers()
     runner.graph_metadata = {key: {"attn_metadata": metadata, "spec_metadata": None}}
     runner.shared_static_tensors = {"input_ids": a, "position_ids": b.view(1, 16)}
     runner.config = SimpleNamespace(use_mrope=False, stage_decode_inputs=False)
@@ -533,9 +536,12 @@ def _replay_runner(
     return runner, key, inputs
 
 
-def test_retry_after_failed_graph_submission_uploads_identical_slots() -> None:
-    copier, graph, (a, b, c), out = _graph_case()
+@pytest.mark.parametrize("early", [False, True], ids=["prologue_copy", "early_copy"])
+def test_retry_after_failed_graph_submission_uploads_identical_slots(early: bool) -> None:
+    copier, graph, (a, b, c), out = _graph_case(early)
     runner, key, inputs = _replay_runner(copier, graph, a, b, out)
+    # An eager copy of the graph inputs would flush the pending slot upload before replay.
+    inputs.update(runner.shared_static_tensors)
     slots = DeviceCopyBuffer(c, site=_Site.H2D)
     values = _host(list(range(16)))
 
@@ -548,9 +554,15 @@ def test_retry_after_failed_graph_submission_uploads_identical_slots() -> None:
         runner.graphs[key] = SimpleNamespace(replay=fail_submission)
         with pytest.raises(RuntimeError, match="graph submission failed"):
             runner.replay(key, inputs)
-        device_copy.discard()
-
         runner.graphs[key] = graph
+        device_copy.discard()
+        assert not slots.can_reuse
+
+        # Replay directly so the runner cannot clear a stale window before the graph reads it.
+        c.fill_(-1)
+        graph.replay()
+        assert c.eq(-1).all()
+
         device_copy.begin()
         slots.update(values)
         runner.replay(key, inputs)

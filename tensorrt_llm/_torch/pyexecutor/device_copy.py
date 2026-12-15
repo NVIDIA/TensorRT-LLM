@@ -743,6 +743,7 @@ class _Pack:
 
     def discard(self) -> None:
         """Close the pack without issuing it (its step failed); the unissued copies' on_drop callbacks run."""
+        self.quiesce_graph_window()
         drops = self.graph_drops + self.drops
         self.graph_drops.clear()
         self.graph_staged.clear()
@@ -1160,11 +1161,14 @@ class DeviceCopyBuffer:
     @property
     def can_reuse(self) -> bool:
         """Whether an owner with unchanged inputs can reuse a default-layout upload."""
-        if self._last_host_values is None or self._copy_key is not None or _capturing(self._tensor):
+        if (
+            self._site is None
+            or self._last_host_values is None
+            or self._copy_key is not None
+            or _capturing(self._tensor)
+        ):
             return False
         if CHECK_MODE:
-            if self._site is None:
-                return False
             src = self._last_host_values
             dst = self._tensor.view(-1)[: src.numel()]
             _check_unchanged_copy(self._site, dst, src, _active.get())

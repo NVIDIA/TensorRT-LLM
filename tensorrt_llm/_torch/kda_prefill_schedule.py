@@ -15,6 +15,7 @@ class KdaPrefillSchedule:
     """Keep both int32 rows 16-byte aligned at stable addresses across graph replays."""
 
     def __init__(self, max_batch_size: int) -> None:
+        self._max_batch_size = max_batch_size
         width = (max_batch_size + 4) // 4 * 4
         self._table = torch.zeros((2, width), dtype=torch.int32, device="cuda")
         self._host = torch.zeros((2, width), dtype=torch.int32, device="cpu")
@@ -26,6 +27,10 @@ class KdaPrefillSchedule:
     def prepare(self, lengths: Sequence[int]) -> tuple[torch.Tensor, torch.Tensor]:
         """Return longest-first sequence order and cumulative chunk counts in batch order."""
         n = len(lengths)
+        if n > self._max_batch_size:
+            raise ValueError(
+                f"KDA prefill batch size {n} exceeds max_batch_size={self._max_batch_size}"
+            )
         if n:
             rows = self._host.numpy()
             rows[0, :n] = sorted(range(n), key=lambda i: (-lengths[i], i))

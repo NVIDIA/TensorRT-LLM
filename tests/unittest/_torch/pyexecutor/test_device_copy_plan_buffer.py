@@ -326,6 +326,7 @@ def test_a_buffer_needs_an_upload_site_or_none() -> None:
     record_only = DeviceCopyBuffer(torch.zeros(4, dtype=torch.int32), site=None)
     record_only.record(_host([1, 2]))
     assert record_only.matches(_host([1, 2]))
+    assert not record_only.can_reuse
     with pytest.raises(ValueError, match="record-only"):
         record_only.update(_host([1, 2]))
 
