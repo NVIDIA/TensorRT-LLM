@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import ast
 import importlib.metadata
 import importlib.util
+import inspect
 import os
 import sys
 import threading
@@ -688,38 +690,39 @@ def test_two_cta_scope_on_installed_fa4_reaches_its_forward_and_no_other_caller(
 
 
 def _gpus(monkeypatch, capabilities, current=0):
-    """A host whose GPU ``i`` has ``capabilities[i]``; a capability query after ``frozen`` fails."""
-    frozen = []
+    """A host whose GPU ``i`` has ``capabilities[i]``; returns the devices each capability query named."""
+    queried = []
 
     def capability(device=None):
-        assert not frozen, "the adapter read the GPU after build()"
         index = torch.device(device).index if device is not None else None
-        return capabilities[current if index is None else index]
+        index = current if index is None else index
+        queried.append(index)
+        return capabilities[index]
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
     monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
-    return frozen
+    return queried
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "device, expected",
-    [("cuda:1", True), ("cuda:0", False), ("cuda", False), (None, False), ("cpu", False)],
-)
-def test_h3_fa4_resolves_2cta_once_at_build(monkeypatch, device, expected):
-    """GPU 0 is SM100 (current), GPU 1 SM107: the config's device decides at build(), every call reuses it."""
-    frozen = _gpus(monkeypatch, {0: (10, 0), 1: (10, 7)})
-    monkeypatch.setattr(fa4.flash_attention_4, "two_cta_forward_available", lambda: True)
-    config = None if device is None else types.SimpleNamespace(device=device)
-    adapter = h3_fa4.H3FA4Attention.build(
-        config, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
-    )
-    frozen.append(True)
+class _FakeDeviceTensor:
+    """A BF16 CUDA tensor on one GPU, for the adapter's per-device request."""
+
+    is_cuda = True
+    dtype = torch.bfloat16
+
+    def __init__(self, index: int) -> None:
+        self.device = torch.device("cuda", index)
+
+    def to(self, dtype: torch.dtype) -> "_FakeDeviceTensor":
+        return self
+
+
+def _calls_ask_for(monkeypatch, adapter, q, expected):
+    """All three FA4 entry points of ``adapter`` pass ``two_cta=expected`` for input ``q``."""
     op = Mock()
     monkeypatch.setattr(fa4, "flash_attention_4", op)
     between = Mock()
-    q = torch.zeros(1, 2, 2, 64, dtype=torch.bfloat16)
     op.return_value = (q, None)
     adapter.forward(q, q, q)
     adapter.forward_last_head_apart(q, q, q, between=between)
@@ -734,9 +737,64 @@ def test_h3_fa4_resolves_2cta_once_at_build(monkeypatch, device, expected):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "device, index, expected",
+    [
+        ("cuda:1", 1, True),
+        ("cuda:0", 0, False),
+        ("cuda", 1, True),
+        (None, 1, True),
+        ("cpu", None, False),
+    ],
+)
+def test_h3_fa4_resolves_2cta_for_its_configured_device_at_build(
+    monkeypatch, device, index, expected
+):
+    """GPU 0 is SM100, GPU 1 SM107 and current: calls on the configured device never query the GPU."""
+    queried = _gpus(monkeypatch, {0: (10, 0), 1: (10, 7)}, current=1)
+    monkeypatch.setattr(fa4.flash_attention_4, "two_cta_forward_available", lambda: True)
+    config = None if device is None else types.SimpleNamespace(device=device)
+    adapter = h3_fa4.H3FA4Attention.build(
+        config, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
+    )
+    at_build = list(queried)
+    q = (
+        torch.zeros(1, 2, 2, 64, dtype=torch.bfloat16)
+        if index is None
+        else _FakeDeviceTensor(index)
+    )
+    for _ in range(2):
+        _calls_ask_for(monkeypatch, adapter, q, expected)
+    assert queried == at_build
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("built", [True, False], ids=["build", "direct"])
+def test_h3_fa4_asks_for_2cta_on_the_device_of_each_input(monkeypatch, built):
+    """One adapter fed SM100, SM107 and CPU inputs: each input's device decides, resolved once each."""
+    queried = _gpus(monkeypatch, {0: (10, 0), 1: (10, 7)})
+    monkeypatch.setattr(fa4.flash_attention_4, "two_cta_forward_available", lambda: True)
+    if built:
+        adapter = h3_fa4.H3FA4Attention.build(
+            None, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
+        )
+    else:
+        adapter = h3_fa4.H3FA4Attention(num_heads=2, head_dim=64)
+    cpu = torch.zeros(1, 2, 2, 64, dtype=torch.bfloat16)
+    for _ in range(2):
+        for q, expected in (
+            (_FakeDeviceTensor(0), False),
+            (_FakeDeviceTensor(1), True),
+            (cpu, False),
+        ):
+            _calls_ask_for(monkeypatch, adapter, q, expected)
+    assert sorted(queried) == [0, 1]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("available", [True, False])
-def test_h3_fa4_says_at_load_whether_fa4_honors_2cta(monkeypatch, available):
-    """On SM107 the adapter still asks for 2-CTA, and warns once when the installed FA4 cannot do it."""
+def test_h3_fa4_says_at_load_whether_fa4_can_lift_2cta(monkeypatch, available):
+    """On SM107 the adapter still asks for 2-CTA, and warns once when the installed FA4 cannot lift it."""
     _gpus(monkeypatch, {0: (10, 7)})
     monkeypatch.setattr(fa4.flash_attention_4, "two_cta_forward_available", lambda: available)
     log = Mock()
@@ -744,7 +802,7 @@ def test_h3_fa4_says_at_load_whether_fa4_honors_2cta(monkeypatch, available):
     adapter = h3_fa4.H3FA4Attention.build(
         None, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
     )
-    assert adapter._two_cta is True
+    assert adapter._two_cta(_FakeDeviceTensor(0)) is True
     said, silent = (
         (log.info_once, log.warning_once) if available else (log.warning_once, log.info_once)
     )
@@ -769,30 +827,54 @@ def test_two_cta_forward_available(monkeypatch, operator, fa4_loaded, hooks, exp
     assert fa4.flash_attention_4.two_cta_forward_available() is expected
 
 
-class _KeysLaunched:
-    """FA4's forward compile cache, recording the key of every kernel it hands out."""
+class _KeysLooked:
+    """FA4's forward compile cache, recording every key a call looks up, cache hits included."""
 
     def __init__(self, cache) -> None:
         self._cache = cache
-        self.launched: list = []
+        self.keys: list = []
 
     def __contains__(self, key) -> bool:
+        self.keys.append(key)
         return key in self._cache
 
     def __getitem__(self, key):
-        self.launched.append(key)
+        self.keys.append(key)
         return self._cache[key]
 
+    def get(self, key, default=None):
+        self.keys.append(key)
+        return self._cache.get(key, default)
+
     def __setitem__(self, key, value) -> None:
+        self.keys.append(key)
         self._cache[key] = value
 
     def __getattr__(self, name):
         return getattr(self._cache, name)
 
 
+def _two_cta_key_index(interface) -> int | None:
+    """Where ``use_2cta_instrs`` sits in ``_flash_attn_fwd``'s compile key, read from the installed source."""
+    found = set()
+    for function in ast.walk(ast.parse(inspect.getsource(interface))):
+        if not (isinstance(function, ast.FunctionDef) and function.name == "_flash_attn_fwd"):
+            continue
+        for node in ast.walk(function):
+            if (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "compile_key" for t in node.targets)
+                and isinstance(node.value, ast.Tuple)
+            ):
+                names = [e.id if isinstance(e, ast.Name) else None for e in node.value.elts]
+                if "use_2cta_instrs" in names:
+                    found.add(names.index("use_2cta_instrs"))
+    return found.pop() if len(found) == 1 else None
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
 @pytest.mark.parametrize("padded", [False, True], ids=["full", "seqused_k"])
-def test_two_cta_forward_runs_its_own_kernel_and_matches(monkeypatch, padded):
+def test_two_cta_forward_runs_a_2cta_kernel_and_matches(monkeypatch, padded):
     """The path H3 takes on SM107, run on B200: FA4 enables 2-CTA there for the same reason."""
     device = torch.device("cuda", torch.cuda.current_device())
     if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 7)):
@@ -801,7 +883,9 @@ def test_two_cta_forward_runs_its_own_kernel_and_matches(monkeypatch, padded):
     assert op.two_cta_forward_available(), "the installed FA4 cannot lift its 2-CTA forward"
     if importlib.import_module("flash_attn.cute.utils")._fa_disable_2cta_cuda12:
         pytest.skip("FA4 keeps its 2-CTA forward off on CUDA 12")
-    cache = _KeysLaunched(fa4._flash_attn_fwd.compile_cache)
+    index = _two_cta_key_index(importlib.import_module("flash_attn.cute.interface"))
+    assert index is not None, "the installed FA4's forward compile key shows no use_2cta_instrs"
+    cache = _KeysLooked(fa4._flash_attn_fwd.compile_cache)
     monkeypatch.setattr(fa4._flash_attn_fwd, "compile_cache", cache)
     generator = torch.Generator(device=device).manual_seed(53)
     q, k, v = (
@@ -811,16 +895,15 @@ def test_two_cta_forward_runs_its_own_kernel_and_matches(monkeypatch, padded):
     lengths = torch.tensor([2000], dtype=torch.int32, device=device) if padded else None
     kwargs = dict(softmax_scale=0.088, seqused_k=lengths)
     reference, reference_lse = op.reference(q, k, v, **kwargs)
-    launched = {}
     for two_cta in (False, True):
-        cache.launched.clear()
+        cache.keys.clear()
         out, lse = op(q, k, v, two_cta=two_cta, **kwargs)
         torch.cuda.synchronize(device)
-        launched[two_cta] = set(cache.launched)
+        keys = set(cache.keys)
+        assert keys, "the call looked up no FA4 forward kernel"
+        assert {key[index] for key in keys} == {two_cta}, sorted(map(repr, keys))
         torch.testing.assert_close(out, reference, rtol=1e-2, atol=5e-3)
         torch.testing.assert_close(lse, reference_lse, rtol=1e-3, atol=1e-3)
-    assert launched[False] and launched[True]
-    assert launched[False].isdisjoint(launched[True]), "two_cta=True ran the default kernel"
 
 
 @pytest.mark.cpu_only
