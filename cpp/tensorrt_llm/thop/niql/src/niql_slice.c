@@ -281,12 +281,20 @@ timer_child(void) {
     t->st.size = size;
 }
 
+/* Only a process that uses the timers registers the fork handler. The handler is the timers' fork
+ * isolation, so it is a precondition (rc8.34.2, #21362's CodeRabbit item): if it cannot be
+ * registered (POSIX allows only ENOMEM), the key is deleted and no thread gets timers, so every arm
+ * returns -ENOMEM with nothing armed. */
 static void
 key_init(void) {
-    g_key_ok = pthread_key_create(&g_key, tstate_free) == 0;
-    if (g_key_ok) {
-        (void)pthread_atfork(NULL, NULL, timer_child); /* only a process that uses the timers */
+    if (pthread_key_create(&g_key, tstate_free) != 0) {
+        return;
     }
+    if (pthread_atfork(NULL, NULL, timer_child) != 0) {
+        (void)pthread_key_delete(g_key);
+        return;
+    }
+    g_key_ok = 1;
 }
 
 static tstate *

@@ -459,7 +459,8 @@ card_vectors(const char *root, const char *dev, uint64_t *bm) {
  * IPv4 address of its port's netdev (IPoIB: niqlr_sys_port_netdev's, that port's and no child or
  * representor, or the bond it is in), from its function's whole netdev list as the rules read it.
  * Two such netdevs holding addresses are ambiguous: none is taken (logged), and so is a list too
- * long to hold (more than NIQLR_CARD_NETDEVS). *err (NULL: not asked): 0, -ENOENT no address,
+ * long to hold (more than NIQLR_CARD_NETDEVS), or a netdev whose addresses could not be read
+ * (rc8.34.2: it may hold one; rc8.34.1 skipped it). *err (NULL: not asked): 0, -ENOENT no address,
  * -ENOTUNIQ ambiguous. rc8.34's re-review (entries 103 and 107): a port netdev whose bond, or whose
  * address's VRF, could not be read keeps its own address, as rc8.33 read it, for the team's TCP,
  * which binds by address; *unsure (NULL: not asked) is then 1, so the pair's pin refuses it
@@ -528,8 +529,22 @@ card_address(const char *root,
             use = up;
             ar = niqlr_sys_netdev_ipv4(root, use, ip, sizeof ip, vrf, sizeof vrf);
         }
-        if (ar < 0) {
+        if (ar == -ENOENT) {
             continue;
+        }
+        if (ar < 0) { /* rc8.34.2: whether it holds an address is unknown */
+            niql__log(NIQL_LOG_INFO,
+                      "niql_pair: %s port %d: %s's addresses could not be read (%s): no address "
+                      "taken",
+                      c->device,
+                      c->port,
+                      use,
+                      niqlr_errno_name(ar));
+            out->ipv4[0] = out->netdev[0] = out->vrf[0] = 0;
+            if (err) {
+                *err = -ENOTUNIQ;
+            }
+            return;
         }
         doubt |= ar == 1; /* its VRF unknown (entry 107) */
         if (!out->ipv4[0]) {

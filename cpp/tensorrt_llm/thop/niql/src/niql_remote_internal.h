@@ -235,18 +235,19 @@ niqlr_sys_pinned_cpu(void);
  * (family 4 or 6), when every one of them is in a VRF: 0 with the first holder by name and its VRF
  * (two holders in different VRFs: the first by name's); -ENOENT when none holds addr, or one in no
  * VRF does (the main local table has the address); else -errno, unknown: the holders could not be
- * listed (getifaddrs), or a holder's VRF could not be read (its master link, its sysfs directory,
- * or the kernel's answer for a kind); -ENOTSUP off Linux. The holders are the host's (with a
- * sys_root, <root>/niql-ifaddrs when it exists), an IPv4 label naming its netdev ("dev:label"); the
- * master links are read under root. A holder's VRF is the holder itself when it is a VRF device,
- * else its master when that is one: a netdev whose IFLA_INFO_KIND is "vrf" (rtnetlink). rc8.34:
- * rc8.33 took any master link (a bond's, a bridge's) of the first holder that had one; after
- * rc8.34's review it tells an unreadable master from none, resolves labels and addresses on
- * the VRF device, and takes the kind from the kernel. rc8.34's re-review (entry 48): an unknown
- * answer also names, in ifname and master, the first holder by name whose VRF was read, or whose
- * master link was read with a kind the kernel could not give (both "" when none was): where a bind
- * may try once the main table proves not to have the address. -ENOENT leaves both "", and a
- * capacity of 0 is -EINVAL. */
+ * listed (getifaddrs), a holder's VRF could not be read (its master link, its sysfs directory,
+ * or the kernel's answer for a kind), or -E2BIG when more than 64 netdevs hold addr and every one
+ * kept is in a VRF (rc8.34.2: one past them may be in none); -ENOTSUP off Linux. The holders are
+ * the host's (with a sys_root, <root>/niql-ifaddrs when it exists), an IPv4 label naming its netdev
+ * ("dev:label"); the master links are read under root. A holder's VRF is the holder itself when it
+ * is a VRF device, else its master when that is one: a netdev whose IFLA_INFO_KIND is "vrf"
+ * (rtnetlink). rc8.34: rc8.33 took any master link (a bond's, a bridge's) of the first holder that
+ * had one; after rc8.34's review it tells an unreadable master from none, resolves labels and
+ * addresses on the VRF device, and takes the kind from the kernel. rc8.34's re-review (entry 48):
+ * an unknown answer also names, in ifname and master, the first holder by name whose VRF was read,
+ * or whose master link was read with a kind the kernel could not give (both "" when none was):
+ * where a bind may try once the main table proves not to have the address. -ENOENT leaves both "",
+ * and a capacity of 0 is -EINVAL. */
 NIQL_HIDDEN int
 niqlr_sys_addr_master(const char *root,
                       int family,
@@ -343,11 +344,14 @@ niqlr_sys_netdev_index(const char *root, const char *netdev);
 NIQL_HIDDEN int
 niqlr_sys_netdev_by_index(const char *root, long ifx, char *name, size_t cap);
 /* The first IPv4 address (text; cap >= INET_ADDRSTRLEN) that netdev holds, read as the
- * storage rule reads interfaces (with a sys_root, <root>/niql-ifaddrs when it exists), and the
- * netdev's L3 master (its VRF; "" none), read as the topology reads a GID's (rc8.34's re-review,
- * entry 103). 0; 1 (entry 107) where its VRF could not be read (its master link, or its kind for
- * want of memory): the address given, master "" unknown; -ENOENT when netdev holds no IPv4 address,
- * -EINVAL, -ENOSPC or -ENOMEM; -ENOTSUP off Linux. */
+ * storage rule reads interfaces (with a sys_root, <root>/niql-ifaddrs when it exists) but with no
+ * cap on how many it searches (rc8.34.2), and the netdev's L3 master (its VRF; "" none), read as
+ * the topology reads a GID's (rc8.34's re-review, entry 103). 0; 1 (entry 107) where its VRF could
+ * not be read (its master link, or its kind for want of memory): the address given, master ""
+ * unknown; -ENOENT when a whole search found no IPv4 address on netdev; -errno when the addresses
+ * could not be read (getifaddrs' or the stand-in file's), or -E2BIG when the stand-in file is
+ * longer than its read and netdev is not in it (rc8.34.2: none is unknown then); -EINVAL, -ENOSPC
+ * or -ENOMEM; -ENOTSUP off Linux. */
 NIQL_HIDDEN int
 niqlr_sys_netdev_ipv4(const char *root,
                       const char *netdev,
@@ -453,7 +457,8 @@ _Static_assert(sizeof(niqlr_tl_addr) == 32, "niqlr_tl_addr travels in setup blob
 typedef struct niqlr_tcp_thub niqlr_tcp_thub; /* the writer's links and its progress thread */
 typedef struct niqlr_tcp_tlink niqlr_tcp_tlink; /* a reader's link */
 /* The IPv4 address of tcp_if, the engine's choice (network order), read as niqlr_sys_netdev_ipv4
- * reads it. 0, or -errno: -ENODEV (no tcp_if), -ENOENT (no IPv4 address), -ENOTSUP off Linux. */
+ * reads it. 0, or -errno: -ENODEV (no tcp_if), -ENOENT (no IPv4 address), the lookup's when its
+ * addresses could not be read (rc8.34.2), -ENOTSUP off Linux. */
 NIQL_HIDDEN int
 niqlr_tcp_team_addr(const char *sys_root, const char *tcp_if, uint32_t *ip);
 /* The pair rule's card for a member pinned to cpu (-1 unknown): niql_endpoint_describe's card (the
