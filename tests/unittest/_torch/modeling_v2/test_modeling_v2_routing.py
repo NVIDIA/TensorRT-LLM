@@ -1297,7 +1297,8 @@ def test_a_refusal_at_construction_falls_back_unless_required(monkeypatch, mode)
 
     monkeypatch.setattr(modeling_auto, "get_registered_model_class", lambda arch: _BuiltIn)
     monkeypatch.setitem(_RESOLVED_MODES, _RefusingTarget, ModelingV2Mode(mode))
-    config = replace(_model_config(_gpt_oss_config()), modeling_v2_target=_RefusingTarget)
+    monkeypatch.delenv("TLLM_MULTIMODAL_DISAGGREGATED", raising=False)
+    config = replace(_model_config(_qwen4_exp_config()), modeling_v2_target=_RefusingTarget)
     config.extra_attrs["nvfp4_gemm_allowed_backends"] = ["cutlass"]
     if mode == "require":
         with pytest.raises(NoTarget, match="not the one the target is written for"):
@@ -1306,6 +1307,8 @@ def test_a_refusal_at_construction_falls_back_unless_required(monkeypatch, mode)
     model = AutoModelForCausalLM.from_config(config)
     assert isinstance(model, _BuiltIn)
     assert model.config.modeling_v2_target is None
+    # The built-in model gets the user's settings and runs its encoder.
+    assert not model.config.disable_mm_encoder
     # The loader's settings reach the built-in model.
     assert model.config.extra_attrs["nvfp4_gemm_allowed_backends"] == ["cutlass"]
 
@@ -1650,6 +1653,7 @@ def _m3_resolve_config(sparse, kv_checkpoint, tp=4, layout=None):
     pretrained = PretrainedConfig(
         architectures=["MiniMaxM3SparseForConditionalGeneration"],
         text_config=_m3_text_config(**(layout or {})),
+        vision_config={},
     )
     return ModelConfig(
         pretrained_config=pretrained,
@@ -1695,6 +1699,8 @@ def test_minimax_m3_pr_runtime_resolves_to_the_target(monkeypatch, mode, tp):
     config = _m3_resolve_config(_m3_sparse(), None, tp)
     target = modeling_v2_resolve(config, _m3_llm_args(mode, "nvfp4"))
     assert target.__name__ == f"ModelingV2MiniMaxM3Nvfp4Sm103Tp{tp}"
+    # The text-only target, not its route, turns the encoder off once built.
+    assert not config.disable_mm_encoder
 
 
 @pytest.mark.usefixtures("_minimax_m3_sm")
@@ -1984,11 +1990,16 @@ def test_qwen4_exp_piecewise_prefill_cuda_graph_falls_back():
 
 @pytest.mark.usefixtures("_qwen4_exp_sm")
 def test_qwen4_exp_encoder_attention_backend_falls_back():
-    """The target's own vision tower would ignore it; the built-in model applies it."""
+    """The target declares fixed vision attention and the built-in model applies the override."""
     config = _model_config(_qwen4_exp_config())
     selected = MultimodalConfig(encoder_attention_backend={"vision": "TRTLLM"})
-    _declined(config, dict(multimodal_config=selected), match="encoder_attention_backend")
-    _claimed(config, dict(multimodal_config=MultimodalConfig(encoder_attention_backend={})))
+    _declined(
+        config.copy_with(multimodal_config=selected),
+        dict(multimodal_config=selected),
+        match="vision encoder's attention backend cannot be changed",
+    )
+    default = MultimodalConfig(encoder_attention_backend={})
+    _claimed(config.copy_with(multimodal_config=default), dict(multimodal_config=default))
 
 
 @pytest.mark.usefixtures("_qwen4_exp_sm")

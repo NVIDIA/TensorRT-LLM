@@ -449,7 +449,8 @@ def _run_mixed_adp_preparation(rank: int, rendezvous: str) -> None:
             assert steady.called == (rank == 0 and index == 0)
             graph.replay()
             outputs.append(_clone(output))
-        _assert_identical(*outputs, "mixed attention-DP replay")
+        observed, expected = outputs
+        _assert_identical(observed, expected, "mixed attention-DP replay")
         assert len(exchanges) == 4 and exchanges[-2] == exchanges[-1]
     finally:
         for request in active:

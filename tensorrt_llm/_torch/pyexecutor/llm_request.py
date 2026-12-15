@@ -884,6 +884,9 @@ def release_undelivered_response(response: Any) -> None:
 
 class LlmResult:
     """LlmResult wraps `bindings.executor.Result` but detour some features to Python implementation"""
+    if TYPE_CHECKING:
+        generation_logits: torch.Tensor | None
+
     py_result_properties = frozenset(
         ('context_logits', 'context_prompt_logprob_rows',
          'context_prompt_last_logprobs', 'generation_logits', 'log_probs',
@@ -998,9 +1001,27 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
 
-    # Read-only property exposed by the native base class.
     if TYPE_CHECKING:
+        py_first_gen_tokens: list[int]
+        py_helix_prompt_tail: list[int]
+        py_kv_reuse_poisoned: bool
+        py_mrope_delta_cache_slot: int | None
+        py_mrope_position_delta: torch.Tensor | None
+        py_verify_len: int | None
 
+        # Exposed by the native base class.
+        def _register_child_request(
+            self, child: tensorrt_llm.bindings.internal.batch_manager.LlmRequest
+        ) -> None:
+            ...
+
+        @property
+        def _native_child_requests(
+            self
+        ) -> list[tensorrt_llm.bindings.internal.batch_manager.LlmRequest]:
+            ...
+
+        # Read-only property exposed by the native base class.
         @property
         def kv_cache_retention_config(
                 self) -> "tllm_executor.KvCacheRetentionConfig | None":
@@ -1129,6 +1150,9 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
         self.py_kv_transfer_timed_out = False
+        # Set when the request's logits held NaN or +inf; it is failing and
+        # must not hand off or save its KV.
+        self.py_nonfinite_logits = False
         # Transfer evidence for accounting, never permission to release KV.
         # A peer cancellation counts as an error only without a matching client abort.
         self.py_kv_transfer_committed_cause: Optional[Literal[
@@ -1934,18 +1958,31 @@ def get_mm_items_for_chunk(request: LlmRequest, chunk_start: int,
     return item_indices
 
 
-def get_mm_pending_items(request: LlmRequest) -> List[int]:
-    """Return items the remaining prefill uses whose outputs are not ready.
+def get_mm_pending_items(
+        request: LlmRequest,
+        context_chunk_unit_size: Optional[int] = None) -> List[int]:
+    """Return unready items during local prefill and an empty list otherwise.
 
-    Items wholly inside a confirmed reusable KV prefix or behind completed
-    prefill progress are not pending. Estimated reuse cannot skip encoder work.
+    The search starts at the confirmed prefill position, including reused KV
+    tokens. Estimated reuse cannot skip encoder work.
+
+    Args:
+        request: The request whose encoder items are checked.
+        context_chunk_unit_size: With None, search the remaining prompt.
+            Otherwise use the current chunk size, falling back to one unit
+            when that size is zero after a chunk completes.
     """
     state = request.py_mm_encoder_state
-    if state is None:
+    if state is None or not request.is_context_init_state:
         return []
+    begin = get_mm_context_chunk_start(request)
+    if context_chunk_unit_size is None:
+        end = request.prompt_len
+    else:
+        # A completed chunk resets its size before the next scheduling pass.
+        end = begin + (request.context_chunk_size or context_chunk_unit_size)
     return [
-        item_idx for item_idx in get_mm_items_for_chunk(
-            request, get_mm_context_chunk_start(request), request.prompt_len)
+        item_idx for item_idx in get_mm_items_for_chunk(request, begin, end)
         if not state.item_ready[item_idx]
     ]
 
@@ -1984,13 +2021,9 @@ def release_consumed_mm_items(
 
 
 def is_multimodal_encoder_ready(request: LlmRequest) -> bool:
-    """Return whether this request needs no further MM encoder work.
+    """Return whether all items needed for the current local prefill are ready.
 
-    Readiness is purely a function of the request's encoder item state: a
-    request without one (text-only, precomputed embedding, or a model
-    outside item scheduling) needs no encoder work; otherwise the request
-    is ready once every item its remaining prefill uses has an output
-    (finer-grained progress lives on `MultimodalEncoderRequestState.progress`).
+    Requests outside local prefill or without encoder item state report ready.
     """
     return not get_mm_pending_items(request)
 
@@ -2284,6 +2317,30 @@ def get_draft_token_length(request: LlmRequest) -> int:
     if request.py_draft_tokens is not None:
         return len(request.py_draft_tokens)
     return 0
+
+
+def get_effective_draft_token_length(request: LlmRequest,
+                                     actual_draft_len: Optional[int] = None
+                                     ) -> int:
+    """Get the pre-padding draft token count for a request, clamped to its buffer.
+
+    Drafter-fed flows may pad ``py_draft_tokens`` to the static max for CUDA
+    graphs and record the real proposal count in
+    ``py_draft_tokens_effective_len``. Clamping to ``actual_draft_len`` guards
+    against a stale count when the draft buffer was cleared.
+
+    Args:
+        request: The LlmRequest to inspect.
+        actual_draft_len: Optional precomputed ``get_draft_token_length(request)``.
+
+    Returns:
+        The effective draft token count for this step.
+    """
+    draft_len = (get_draft_token_length(request)
+                 if actual_draft_len is None else actual_draft_len)
+    effective_len = request.py_draft_tokens_effective_len
+    return (min(effective_len, draft_len)
+            if effective_len is not None else draft_len)
 
 
 def get_request_tokens_per_gen_step(request: LlmRequest,

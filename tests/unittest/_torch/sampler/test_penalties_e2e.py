@@ -226,6 +226,7 @@ def _assert_completion_penalty_logprobs(
         zip(completion.token_ids, completion.generation_logits, completion.logprobs, strict=True)
     ):
         location = f"{case.name}/step_{step}"
+        assert isinstance(actual_logprobs, dict)
         assert token_id in actual_logprobs, location
         expected_logprobs = _reference_processed_logprobs(
             raw_logits,

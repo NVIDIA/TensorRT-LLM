@@ -536,6 +536,17 @@ use the checkpoint's MXFP8 attention and capture projections. Set `bf16` to
 disable these attention-DP MXFP8 projections. The sharded attention-TP fast
 path uses the attention modules' native FP8 weights separately.
 
+### DSpark draft attention on GB300
+
+The native BF16 operator on GB300 (SM103) accepts eligible eight-head calls
+at per-rank batch sizes 1–4 and 8 or larger. DeepSeek-V4.1 attention TP also
+limits its fused caller to `batch × draft tokens <= 64`. To use CuTe DSL, set
+`TRTLLM_ENABLE_DSPARK_SM103_H8=0` before engine creation. The default enables
+the native kernel, as do `1` and `true`. CuTe-eligible calls use CuTe DSL if
+the native operator is unavailable or declines the call. The engine requires
+a build that supports its GPU. CUDA Graph replay keeps the path selected at
+capture time.
+
 ### DSpark stage-0 token table
 
 Set `TRTLLM_DSPARK_STAGE0_TABLE=1` to enable the optional DeepSeek-V4.1 stage-0
@@ -557,6 +568,19 @@ one-generation speculative CUDA graphs that might read it. Those captures
 run eagerly for the rest of the process. Leave the table disabled to retain
 batch-one graph replay across refits.
 
+### DSpark Markov chain on SM103 (B300 and GB300)
+
+DeepSeek-V4.1 uses the native Markov hop for eligible batch-one greedy drafts
+on SM103. The path was tuned and validated on GB300 for a local full-vocabulary
+head, a Markov projection width of 256, 2–8 draft positions, and 4096 to 131072
+vocabulary entries. It uses the existing BF16 projection and FP32 score
+addition. Each hop also writes the embedding for the following hop. When the
+worker requests next-step inputs, the chain writes the bonus and draft tokens
+in the same order as the standard preparation path.
+
+Other architectures and shapes, vocabulary-sharded heads, attention-DP
+group-split heads, and builds that enable `FAST_MATH` use their existing paths.
+
 ### Packed FP4 MLA wave planning
 
 `TRTLLM_FP4_MLA_PACKED_WAVE_PLAN=1` enables the optional wave-simulation
@@ -577,3 +601,24 @@ parallelism, and MTP-Eagle does not pick them on the spec-decode fast paths.
 are numerically equivalent to the full layer's but not bitwise identical for
 MoE draft layers, whose kernels may round differently at another row count, so
 an occasional draft token can differ.
+
+### Native host loop acceleration (opt-in)
+
+The one-model speculative sampler and `PyExecutor._accumulate_spec_dec_stats`
+include optional C++20 nanobind host loops (`tensorrt_llm.bindings.internal.spec_host`)
+preserving bitwise identical behavior for standard integer or unset `py_end_id`. All
+paths default to **OFF**. Switches accept
+`1`/`true`/`yes`/`on` to enable and `0`/`false`/`no`/`off` to disable; empty values
+are treated as unset (inheriting `TLLM_SPEC_HOST_ACCEL`), and unrecognized values log
+a one-time warning and are ignored:
+
+* `TLLM_SPEC_HOST_ACCEL`: Master opt-in switch (default `0`).
+* `TLLM_SPEC_HOST_FUSED_UPDATE`: Per-loop override for `SpecSampler.update_requests`
+  (`fused_update`). Declines and falls back to Python on non-CPU/non-`int32`/non-contiguous
+  host snapshots, ragged `verify_lens` steps, target-logprob steps, or non-plain request subclasses
+  (`__setattr__`/`__getattr__`/`__slots__`/MRO descriptors).
+* `TLLM_SPEC_HOST_SCAN_SAMPLE`: Per-loop override for `SpecSampler.sample_async`
+  (`scan_sample2`).
+* `TLLM_SPEC_HOST_ACCUMULATE_STATS`: Per-loop override for
+  `PyExecutor._accumulate_spec_dec_stats` (a no-op on requests with no verified
+  draft tokens, including non-speculative models).

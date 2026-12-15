@@ -184,9 +184,9 @@ class _FakeSocket:
         self.closed = True
 
 
-def _fake_sockets(monkeypatch: pytest.MonkeyPatch, **errors) -> list:
+def _fake_sockets(monkeypatch: pytest.MonkeyPatch, **errors) -> list[_FakeSocket]:
     """Make socket.socket() hand out recording fakes; returns the fakes created."""
-    created = []
+    created: list[_FakeSocket] = []
 
     def factory(family, type_):
         fake = _FakeSocket(family, type_, **errors)
@@ -220,9 +220,10 @@ def test_bind_listener_sets_reuse_options(
 
     assert created == [sock]
     assert (sock.family, sock.type) == (socket.AF_INET6, socket.SOCK_STREAM)
-    assert sock.options == expected_options
-    assert sock.bound == [(_HOST, _PORT)]
-    assert not sock.closed
+    fake = created[0]
+    assert fake.options == expected_options
+    assert fake.bound == [(_HOST, _PORT)]
+    assert not fake.closed
 
 
 def test_bind_listener_closes_and_reports_a_bind_failure(monkeypatch: pytest.MonkeyPatch) -> None:
