@@ -6860,9 +6860,8 @@ def runWheelRelease(pipeline, Map sanityCheckConfigs, String versionOverride, bo
     def expectedVersion = (versionOverride ?: "").trim()
     def kitmakerWheelUrls = []
 
-    for (entry in sanityCheckConfigs) {
-        def key = entry.key
-        def values = entry.value
+    for (key in sanityCheckConfigs.keySet().toList()) {
+        def values = sanityCheckConfigs[key]
         def cpu_arch = values[1]
         def isDlfw = values[2]
         def needRepack = isDlfw && !expectedVersion.contains('+')

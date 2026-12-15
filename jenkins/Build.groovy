@@ -876,8 +876,7 @@ def applyLatestBolt(pipeline, artifact, is_linux_x86_64, artifacts=null, String 
         } finally {
             sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}'")
         }
-        def coldStartAllowed = BOLT_PUBLISH_VARIANT && !boltRef && rc == 3
-        if ((rc in [3, 4] && !boltRef && !requiresBoltedWheel) || coldStartAllowed) {
+        if (rc in [3, 4] && !boltRef && (!requiresBoltedWheel || BOLT_PUBLISH_VARIANT)) {
             def reason = rc == 3 ? "no promoted bundle" : "profile store unreadable"
             echo "[bolt-consume] ${reason} for ${branches.join(', ')}/${triple}; keeping ${artifact} unoptimized"
         } else {
