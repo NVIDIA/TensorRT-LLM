@@ -54,6 +54,7 @@ of:
 | Gate | Condition |
 |---|---|
 | Non-Python file | `path` is not a `.py`; the selector requires Python source to map changed lines to qualnames |
+| Outside collection | a residual file has no test-attributed rows and does not match the collector's include patterns |
 | Pytest dependency analysis failed | a dependency could not be read or parsed, or a standalone caller cannot schedule sanity for shared state |
 | **Import-executed change without validated sanity** | a changed line lands on a class body, signature / decorator, or unsupported module statement; the conservative exceptions are below |
 | No usable patch | the forge API omitted the diff (binary / rename / oversized), so the changed scope is unknown |
@@ -63,9 +64,12 @@ of:
 Python paths in `examples/`, `scripts/`, and other repository directories use the same
 coverage and impact checks as `tensorrt_llm/`, including `conftest.py` and test helpers.
 
-With a usable DB, a file with no test-attributed rows contributes no local runtime cases.
-The decision lists these files in `zero_touch_files`. This assumes missing coverage means
-no matching case, even when collection missed an execution. The gates above still apply.
+With a usable DB, a file with no test-attributed rows contributes no local runtime cases
+only if its repository-relative path matches the collection scope in
+[`coveragerc.template`](../collection/coveragerc.template). The decision lists these files
+in `zero_touch_files`. A missing row outside that scope cannot distinguish a used helper
+from an unused one, so the selector declines with `outside_collection`. The template
+describes the current collection policy and may differ from that of an older DB.
 Independent import targets, package sanity and tests selected by other files or rules are
 retained. A missing function in a file with attributed rows still uses the configured
 no-data policy.
@@ -102,10 +106,15 @@ first use `analyze_python_changes`, target validation, repository reference chec
 consumer/caller bounds and the configured coverage no-data policy. Successful bounds retain
 their impacted tests without requesting package sanity solely for those imports.
 
+Changing the default of an existing parameter keeps the function's runtime tests and
+package sanity. This includes adding or removing a default on an existing parameter.
+New parameters still follow the signature-addition analysis.
+
 Statically unsupported pure import edits use PackageSanityCheck without needing a touch DB.
 Supported edits remain residual until coverage validates their bound. If import impact cannot
-be bounded, the selector retries that file's runtime qualnames independently and requests
-package sanity for the import portion. Mixed runtime edits retain direct symbol coverage,
+be bounded, the selector keeps the tests identified so far, retries that file's runtime
+qualnames independently and requests package sanity for the import portion.
+Mixed runtime edits retain direct symbol coverage,
 whole-file fallback for partially covered files and any shared-state sanity requirement.
 All explicit rule contributions and added/modified tests remain additive. Without a usable
 coverage DB, supported residual edits retain the normal full-run fallback.
@@ -130,6 +139,7 @@ original decline behavior remains.
 
 ```
 for each residual file:
+  ├ no attributed rows and outside collection → decline
   ├ no usable diff / unparsable → decline
   ├ diff has no lines           → contributes nothing (comment / blank only)
   └ for each changed qualname:

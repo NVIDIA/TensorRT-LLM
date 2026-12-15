@@ -214,6 +214,7 @@ def _coverage_decline_category(reason: str) -> str:
         ("no residual", "no_residual"),
         ("non-core-Python residual file", "non_core_python"),
         ("non-Python residual file", "non_python"),
+        ("outside coverage collection", "outside_collection"),
         ("shared test infrastructure change", "shared_test_infrastructure"),
         ("no usable diff", "no_usable_diff"),
         ("import-executed change", "import_executed"),

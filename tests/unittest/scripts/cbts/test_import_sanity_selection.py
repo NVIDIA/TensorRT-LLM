@@ -34,7 +34,10 @@ def _diff(before: str, after: str) -> str:
         ("import old\n", "import new\n", {"<module>"}, set()),
         ("VALUE = 1\nOTHER = 2\n", "OTHER = 2\n", {"<module>"}, set()),
         ("class C:\n    value = 1\n", "class C:\n    value = 2\n", {"C"}, set()),
-        ("def f(x=1): return x\n", "def f(x=2): return x\n", {"<module>"}, set()),
+        ("def f(x=1): return x\n", "def f(x=2): return x\n", {"<module>"}, {"f"}),
+        ("def f(x=1, /): return x\n", "def f(x, /): return x\n", {"<module>"}, {"f"}),
+        ("def f(*, x): return x\n", "def f(*, x=None): return x\n", {"<module>"}, {"f"}),
+        ("def f(x=1): return x\n", "def f(y=0, x=1): return x\n", {"<module>"}, set()),
         ("def f():\n    return 1\n", "def f():\n    return 2\n", set(), {"f"}),
         ("def f(): return 1\n", "def f(): return 2\n", set(), {"f"}),
         ("def f(): return 1\n", "async def f(): return 1\n", {"<module>"}, set()),
@@ -117,6 +120,37 @@ def test_import_only_is_handled_without_coverage(setup_case: Case, tmp_path: Pat
     assert not result.block_filters
     assert result.sanity_required
     assert not result.perfsanity_required
+
+
+@pytest.mark.parametrize(
+    ("before", "qualname"),
+    [
+        (
+            "class Attention:\n    def __init__(self, *, flag=False):\n        pass\n",
+            "Attention.__init__",
+        ),
+        ("def caller(flag=False): return flag\n", "caller"),
+    ],
+)
+def test_changed_default_keeps_sanity_and_runtime_hits(
+    setup_case: Case, tmp_path: Path, before: str, qualname: str
+) -> None:
+    path, source, index, stages = setup_case
+    source.write_text(before.replace("False", "True"))
+    pr = PRInputs([path], {path: _diff(before, source.read_text())})
+    selector = Selector(stages)
+    assert selector.run(pr, [ImportSanityRule(tmp_path)]).scope is None
+
+    class DefaultDB(_DB):
+        def tests_touching_func(self, _path: str, name: str) -> set[str]:
+            return {"A10-PyTorch-1/test_x.py::test_caller"} if name == qualname else set()
+
+    tier, note = apply_coverage_tier(
+        pr, selector.pairs, selector.handled, stages, index, tmp_path, DefaultDB()
+    )
+    assert tier is not None, note
+    assert tier.sanity_required
+    assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
 
 
 @pytest.mark.parametrize("function_rows", [False, True])

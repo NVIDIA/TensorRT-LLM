@@ -49,8 +49,11 @@ bound retains the affected tests and does not request package sanity by itself.
 Unsupported pure import files are claimed with `importsanityonly`, without requiring a touch
 DB. Unsupported mixed files retain runtime coverage. If a statically supported import cannot
 be bounded during reference/coverage resolution, only its import obligation falls back to
-sanity; runtime qualnames are independently checked, including old bodies of deleted functions.
-Files without test-attributed coverage contribute no local runtime cases. Tier 2 retains
+sanity. The runtime retry keeps previously identified tests and checks runtime qualnames,
+including old bodies of deleted functions. Changing an existing parameter's default keeps
+the function's runtime tests alongside sanity even if the body is unchanged.
+Files without test-attributed rows contribute no local cases only inside collection scope.
+Outside that scope the missing rows trigger fallback. Tier 2 retains
 direct coverage and requests the same full sanity suite for shared pytest state, even
 without an import edit. Standalone callers must opt in to scheduling each sanity fallback.
 
