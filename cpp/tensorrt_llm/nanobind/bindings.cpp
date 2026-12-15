@@ -26,13 +26,23 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/unique_ptr.h>
 
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <torch/extension.h>
 #include <vector>
 
+#include "engineWire.h"
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
+#include "tensorrt_llm/common/cudaArchitectures.h"
+#include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/quantization.h"
+#if defined(TORCH_CUDA)
+#include "tensorrt_llm/common/profiler.h"
+#endif
 #include "tensorrt_llm/common/tllmDataType.h"
-#include "tensorrt_llm/kernels/moe/communication/moeAlltoAllCftSupport.h"
+#include "tensorrt_llm/kernels/gptKernels.h"
+#include "tensorrt_llm/kernels/mlaKernels.h"
 #include "tensorrt_llm/nanobind/batch_manager/algorithms.h"
 #include "tensorrt_llm/nanobind/batch_manager/bindings.h"
 #include "tensorrt_llm/nanobind/batch_manager/cacheTransceiver.h"
@@ -41,10 +51,12 @@
 #include "tensorrt_llm/nanobind/batch_manager/kvCacheManagerV2.h"
 #include "tensorrt_llm/nanobind/batch_manager/kvCacheManagerV2Utils.h"
 #include "tensorrt_llm/nanobind/common/tllmExceptions.h"
+#include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
 #include "tensorrt_llm/nanobind/executor/bindings.h"
 #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
 #include "tensorrt_llm/nanobind/process_group/bindings.h"
 #include "tensorrt_llm/nanobind/runtime/bindings.h"
+#include "tensorrt_llm/nanobind/specHost/specHost.h"
 #include "tensorrt_llm/nanobind/suffixAutomaton/bindings.h"
 #include "tensorrt_llm/nanobind/testing/kvCacheManagerTestUtilBinding.h"
 #include "tensorrt_llm/nanobind/thop/bindings.h"
@@ -62,6 +74,7 @@ namespace nb = nanobind;
 namespace tb = tensorrt_llm::batch_manager;
 namespace tpb = tensorrt_llm::nanobind::batch_manager;
 namespace tc = tensorrt_llm::common;
+namespace tk = tensorrt_llm::kernels;
 namespace tr = tensorrt_llm::runtime;
 namespace tle = tensorrt_llm::executor;
 using SizeType32 = tr::SizeType32;
@@ -73,8 +86,35 @@ using OptVec = std::optional<std::vector<T>>;
 #error "TRTLLM_NB_MODULE must be defined"
 #endif
 
+//! Initialize runtime bindings and report profiler selection diagnostics without requiring a CUDA device.
 NB_MODULE(TRTLLM_NB_MODULE, m)
 {
+#if defined(TORCH_CUDA)
+    // Native Logger rank filtering may query CUDA before any device is available.
+    auto const diagnostic = tc::initializeProfilerRegions();
+    if (diagnostic)
+    {
+        std::fprintf(stderr, "TensorRT-LLM profiler warning: %s\n", diagnostic->c_str());
+    }
+    if (char const* selection = std::getenv("TLLM_PROFILE_CUSTOM_REGIONS"); !diagnostic && selection != nullptr
+        && std::string_view{selection}.find_first_not_of(" \t\r\n") != std::string_view::npos)
+    {
+        //! Explain an explicitly selected but unavailable native probe without constructing Logger.
+        auto warnUnavailable = [](tc::ProfilerRegion region, bool available, char const* name, char const* option)
+        {
+            if (!available && tc::customRegionEnabled(region))
+            {
+                std::fprintf(stderr,
+                    "TensorRT-LLM profiler warning: TLLM_PROFILE_CUSTOM_REGIONS selects %s, "
+                    "but this build omits its probes (%s=OFF)\n",
+                    name, option);
+            }
+        };
+        warnUnavailable(tc::ProfilerRegion::kNanobind, TRTLLM_ENABLE_NANOBIND_PROFILING != 0, "nanobind",
+            "ENABLE_NANOBIND_PROFILING");
+        warnUnavailable(tc::ProfilerRegion::kNccl, TRTLLM_ENABLE_NCCL_PROFILING != 0, "nccl", "ENABLE_NCCL_PROFILING");
+    }
+#endif
     m.doc() = "TensorRT LLM Python bindings for C++ runtime";
     nb::set_leak_warnings(false);
 
@@ -167,7 +207,28 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto buildInfo = m.def_submodule("BuildInfo");
     buildInfo.attr("ENABLE_MULTI_DEVICE") = nb::int_(ENABLE_MULTI_DEVICE);
-    buildInfo.attr("CFT_COUNTED_WRITES") = nb::bool_(static_cast<bool>(TLLM_CFT_HAS_CUDA_13_4_SUPPORT));
+    buildInfo.attr("ENABLE_NCCL_PROFILING") = nb::bool_(TRTLLM_ENABLE_NCCL_PROFILING);
+    buildInfo.attr("ENABLE_NANOBIND_PROFILING") = nb::bool_(TRTLLM_ENABLE_NANOBIND_PROFILING != 0);
+
+    auto const toTuple = [](std::vector<int> const& architectures)
+    {
+        nb::list list;
+        for (int const sm : architectures)
+        {
+            list.append(sm);
+        }
+        return nb::tuple(list);
+    };
+    buildInfo.attr("CUDA_ARCHITECTURES") = toTuple(tensorrt_llm::common::getBuiltCudaArchitectures());
+    buildInfo.attr("SUPPORTED_CUDA_ARCHITECTURES") = toTuple(tensorrt_llm::common::getSupportedCudaArchitectures());
+    buildInfo.def("is_cuda_architecture_built", &tensorrt_llm::common::isCudaArchitectureBuilt, nb::arg("sm_version"),
+        "Whether a GPU of SM version `sm_version` (e.g. 90) is one this build was configured for.");
+    buildInfo.def("is_cuda_architecture_supported", &tensorrt_llm::common::isCudaArchitectureSupported,
+        nb::arg("sm_version"),
+        "Whether a GPU of SM version `sm_version` (e.g. 90) is one TensorRT-LLM provides optimized kernels for.");
+    buildInfo.def("check_cuda_architecture_supported", &tensorrt_llm::common::checkCudaArchitectureSupported,
+        nb::arg("device"),
+        "Raises if the GPU `device` is not one of the CUDA architectures this build was configured for.");
 
     nb::class_<tb::PeftCacheManagerConfig>(m, "PeftCacheManagerConfig")
         .def(nb::init<SizeType32, SizeType32, SizeType32, SizeType32, SizeType32, SizeType32, SizeType32, SizeType32,
@@ -203,6 +264,55 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
         .value("INT64", tensorrt_llm::DataType::kINT64)
         .value("NVFP4", tensorrt_llm::DataType::kFP4)
         .export_values();
+
+    nb::enum_<tk::AttentionMaskType>(m, "AttentionMaskType", nb::is_arithmetic())
+        .value("PADDING", tk::AttentionMaskType::PADDING)
+        .value("CAUSAL", tk::AttentionMaskType::CAUSAL)
+        .value("SLIDING_WINDOW_CAUSAL", tk::AttentionMaskType::SLIDING_WINDOW_CAUSAL)
+        .value("BIDIRECTIONAL", tk::AttentionMaskType::BIDIRECTIONAL)
+        .value("BIDIRECTIONALGLM", tk::AttentionMaskType::BIDIRECTIONALGLM)
+        .value("BLOCKSPARSE", tk::AttentionMaskType::BLOCKSPARSE)
+        .value("CUSTOM_MASK", tk::AttentionMaskType::CUSTOM_MASK);
+
+    nb::enum_<tk::PositionEmbeddingType>(m, "PositionEmbeddingType", nb::is_arithmetic())
+        .value("LEARNED_ABSOLUTE", tk::PositionEmbeddingType::kLEARNED_ABSOLUTE)
+        .value("ROPE_GPTJ", tk::PositionEmbeddingType::kROPE_GPTJ)
+        .value("ROPE_GPT_NEOX", tk::PositionEmbeddingType::kROPE_GPT_NEOX)
+        .value("LONG_ROPE", tk::PositionEmbeddingType::kLONG_ROPE)
+        .value("ALIBI", tk::PositionEmbeddingType::kALIBI)
+        .value("ALIBI_WITH_SCALE", tk::PositionEmbeddingType::kALIBI_WITH_SCALE)
+        .value("RELATIVE", tk::PositionEmbeddingType::kRELATIVE)
+        .value("CHATGLM", tk::PositionEmbeddingType::kCHATGLM)
+        .value("YARN", tk::PositionEmbeddingType::kYARN)
+        .value("ROPE_M", tk::PositionEmbeddingType::kROPE_M)
+        .value("DEFERRED", tk::PositionEmbeddingType::kDEFERRED);
+
+    nb::enum_<tk::RotaryScalingType>(m, "RotaryScalingType", nb::is_arithmetic())
+        .value("NONE", tk::RotaryScalingType::kNONE)
+        .value("LINEAR", tk::RotaryScalingType::kLINEAR)
+        .value("DYNAMIC", tk::RotaryScalingType::kDYNAMIC)
+        .value("LONG", tk::RotaryScalingType::kLONG)
+        .value("LLAMA3", tk::RotaryScalingType::kLLAMA3)
+        .value("YARN", tk::RotaryScalingType::kYARN)
+        .value("MROPE", tk::RotaryScalingType::kMROPE);
+
+    nb::class_<tk::BlockSparseParams>(m, "BlockSparseParams")
+        .def(nb::init<>())
+        .def_rw("block_size", &tk::BlockSparseParams::block_size)
+        .def_rw("homo_head_pattern", &tk::BlockSparseParams::homo_head_pattern)
+        .def_rw("num_local_blocks", &tk::BlockSparseParams::num_local_blocks)
+        .def_rw("vertical_stride", &tk::BlockSparseParams::vertical_stride);
+
+    nb::class_<tk::MlaMetaParams>(m, "MlaMetaParams")
+        .def(nb::init<>())
+        .def_rw("q_lora_rank", &tk::MlaMetaParams::q_lora_rank)
+        .def_rw("kv_lora_rank", &tk::MlaMetaParams::kv_lora_rank)
+        .def_rw("qk_nope_head_dim", &tk::MlaMetaParams::qk_nope_head_dim)
+        .def_rw("qk_rope_head_dim", &tk::MlaMetaParams::qk_rope_head_dim)
+        .def_rw("v_head_dim", &tk::MlaMetaParams::v_head_dim)
+        .def_rw("predicted_tokens_per_seq", &tk::MlaMetaParams::predicted_tokens_per_seq)
+        .def_rw("num_layers", &tk::MlaMetaParams::num_layers)
+        .def_rw("rope_append", &tk::MlaMetaParams::rope_append);
 
     nb::enum_<tr::ModelConfig::ModelVariant>(m, "GptModelVariant")
         .value("GPT", tr::ModelConfig::ModelVariant::kGpt)
@@ -268,6 +378,7 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
             nb::arg("mamba_in_proj_size") = 0, nb::arg("mamba_inner_size") = 0, nb::arg("moe_latent_size") = 0);
 
     nb::class_<tc::QuantMode>(m, "QuantMode")
+        .def(nb::init<tc::QuantMode::BaseType>(), nb::arg("value"))
         .def_static("none", &tc::QuantMode::none)
         .def_static("int4_weights", &tc::QuantMode::int4Weights)
         .def_static("int8_weights", &tc::QuantMode::int8Weights)
@@ -316,6 +427,9 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
         .def(nb::self -= nb::self)
         .def(nb::self == nb::self)
         .def(nb::self != nb::self);
+
+    // Python's QuantMode is an IntFlag, so let its value cross as one.
+    nb::implicitly_convertible<tc::QuantMode::BaseType, tc::QuantMode>();
 
     nb::class_<tr::ModelConfig>(m, "ModelConfig")
         .def(nb::init<SizeType32, SizeType32, SizeType32, SizeType32, SizeType32, SizeType32, tensorrt_llm::DataType>(),
@@ -456,6 +570,16 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto mSuffixAutomaton = mInternal.def_submodule("suffix_automaton", "Suffix automaton internal bindings");
     tensorrt_llm::nanobind::suffix_automaton::initBindings(mSuffixAutomaton);
+
+    auto mSpecHost = mInternal.def_submodule("spec_host", "Speculative sampler and PyExecutor host loop bindings");
+    tensorrt_llm::nanobind::spec_host::initBindings(mSpecHost);
+
+    auto mEngineWire = mInternal.def_submodule("engine_wire", "Native codec of the trtllm.engine.v1 wire");
+    tensorrt_llm::nanobind::engine_wire::initBindings(mEngineWire);
+
+    auto mCsa2HostPrep
+        = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");
+    tensorrt_llm::nanobind::csa2_host_prep::initBindings(mCsa2HostPrep);
 
     // NVLS allocators
     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")

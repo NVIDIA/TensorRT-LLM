@@ -24,19 +24,20 @@ import torch
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
-from tensorrt_llm._torch.pyexecutor.model_engine import PyTorchModelEngine
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import BaseResourceManager
 from tensorrt_llm._torch.pyexecutor.sampler import SampleStateTensors
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm._utils import mpi_rank
-from tensorrt_llm.executor.executor import GenerationExecutor
-from tensorrt_llm.executor.postproc_worker import PostprocWorkerConfig
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
+from tensorrt_llm.executor.mpi_session import MpiSession
+from tensorrt_llm.executor.utils import PostprocWorkerConfig
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi import CudaGraphConfig, Eagle3DecodingConfig, KvCacheConfig, RequestOutput
-from tensorrt_llm.llmapi.mpi_session import MpiSession
+from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
 from ..conftest import llm_models_root
@@ -126,8 +127,16 @@ class _CudaGraphExecutionProbe:
         current_inputs: dict[str, Any],
         *,
         position_id_offsets: torch.Tensor | None = None,
+        static_inputs_staged: int = 0,
+        pre_replay_staged: bool = False,
     ) -> torch.Tensor | None:
-        output = self._replay(key, current_inputs, position_id_offsets=position_id_offsets)
+        output = self._replay(
+            key,
+            current_inputs,
+            position_id_offsets=position_id_offsets,
+            static_inputs_staged=static_inputs_staged,
+            pre_replay_staged=pre_replay_staged,
+        )
         if self._pending_execution is not None and self._pending_execution.key == key:
             self._pending_execution.replayed = True
             self._pending_execution = None
@@ -142,8 +151,11 @@ def _get_worker_cuda_graph_runner(
     worker: GenerationExecutorWorker,
 ) -> CUDAGraphRunner:
     assert isinstance(worker.engine, PyExecutor)
+    assert isinstance(worker.engine.kv_cache_manager, KVCacheManagerV2)
+    if worker.engine.draft_kv_cache_manager is not None:
+        assert isinstance(worker.engine.draft_kv_cache_manager, KVCacheManagerV2)
     model_engine = worker.engine.model_engine
-    assert isinstance(model_engine, PyTorchModelEngine)
+    assert isinstance(model_engine, ModelEngine)
     return model_engine.cuda_graph_runner
 
 
@@ -348,7 +360,7 @@ def _generate_changed_final_token_cold_and_reused(
 
 
 @pytest.mark.threadleak(enabled=False)
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("use_kv_cache_manager_v2", [True], ids=["v2"])
 def test_final_token_reuse_cuda_graph(
     use_kv_cache_manager_v2: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -365,7 +377,7 @@ def test_final_token_reuse_cuda_graph(
 
 
 @pytest.mark.threadleak(enabled=False)
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("use_kv_cache_manager_v2", [True], ids=["v2"])
 def test_changed_final_token_reuse_cuda_graph(
     use_kv_cache_manager_v2: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -385,7 +397,7 @@ def test_changed_final_token_reuse_cuda_graph(
 
 @pytest.mark.threadleak(enabled=False)
 @pytest.mark.skip_less_device(2)
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("use_kv_cache_manager_v2", [True], ids=["v2"])
 def test_final_token_reuse_cuda_graph_tp2(
     use_kv_cache_manager_v2: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -423,7 +435,7 @@ def test_final_token_reuse_cuda_graph_tp2(
 
 
 @pytest.mark.threadleak(enabled=False)
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("use_kv_cache_manager_v2", [True], ids=["v2"])
 def test_context_logits_after_final_token_reuse(
     use_kv_cache_manager_v2: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -448,7 +460,7 @@ def test_context_logits_after_final_token_reuse(
 
 
 @pytest.mark.threadleak(enabled=False)
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("use_kv_cache_manager_v2", [True], ids=["v2"])
 def test_guided_decoding_after_final_token_reuse(
     use_kv_cache_manager_v2: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -472,7 +484,7 @@ def test_guided_decoding_after_final_token_reuse(
 
 
 @pytest.mark.threadleak(enabled=False)
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("use_kv_cache_manager_v2", [True], ids=["v2"])
 def test_zero_runtime_draft_speculation_after_final_token_reuse(
     use_kv_cache_manager_v2: bool,
     monkeypatch: pytest.MonkeyPatch,

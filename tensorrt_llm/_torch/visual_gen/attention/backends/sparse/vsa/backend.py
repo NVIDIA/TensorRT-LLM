@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import BaseQuantAttentionConfig
 
 from ......attention.backends.fmha.prims_ts_block_sparse import PrimsTSBlockSparseFmha
 from ......attention.backends.interface import PredefinedAttentionMask
@@ -100,7 +100,7 @@ class VSATrtllmAttention(TrtllmAttention):
         dtype: Optional[torch.dtype] = None,
         max_batch_size: int = 16,
         max_seq_len: int = 4096,
-        quant_attention_config: Optional[QuantAttentionConfig] = None,
+        quant_attention_config: Optional[BaseQuantAttentionConfig] = None,
         attention_metadata_state: Optional[dict] = None,
     ) -> None:
         num_kv_heads = num_kv_heads or num_heads
@@ -143,8 +143,6 @@ class VSATrtllmAttention(TrtllmAttention):
             isinstance(fmha, PrimsTSBlockSparseFmha) for fmha in self._fmha_manager.fmha_libs
         )
         unsupported_reason = _get_unsupported_primts_reason(q, k, v, metadata)
-        if self.quant_attention_config is not None:
-            unsupported_reason = "VSA PrimTS does not support quant_attention_config"
         if not use_primts:
             logger.warning_once(
                 "TRTLLM VSA cannot use PrimTS block-sparse attention because the "

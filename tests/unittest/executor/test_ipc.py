@@ -18,6 +18,7 @@ import time
 import weakref
 from collections import UserDict
 from collections.abc import Iterator
+from queue import Empty
 from threading import Thread
 from typing import Literal
 
@@ -355,6 +356,95 @@ class TestIpcBasics:
             assert time.monotonic() - start_time < 1.0
         finally:
             server.close()
+
+    @pytest.mark.parametrize(
+        ("recv_timeout", "timeout_ms"), [(None, -1), (0, 0), (0.0001, 1), (0.0011, 2)]
+    )
+    def test_recv_timeout_socket_option(self, recv_timeout: float | None, timeout_ms: int) -> None:
+        """Keep blocking/zero semantics and round positive fractional milliseconds up."""
+        receiver = ZeroMqQueue(is_server=True, recv_timeout=recv_timeout)
+        try:
+            assert receiver.socket is not None
+            assert receiver.socket.getsockopt(zmq.RCVTIMEO) == timeout_ms
+            if recv_timeout is not None:
+                with pytest.raises(Empty):
+                    receiver.get()
+        finally:
+            receiver.close()
+
+    def test_recv_timeout_rejects_negative_values(self) -> None:
+        """A negative timeout must not select ZeroMQ's infinite-wait convention."""
+        with pytest.raises(ValueError, match="recv_timeout must be non-negative"):
+            ZeroMqQueue(is_server=True, recv_timeout=-0.0001)
+
+    @staticmethod
+    def _orphaned_sender(linger_ms: int | None = None) -> ZeroMqQueue:
+        """Build a PUSH queue whose only message is queued for a peer that has exited.
+
+        The receiver that provides the address is closed before the sender
+        connects, so no connection ever accepts the message.
+
+        Args:
+            linger_ms: LINGER to set on the sender before returning it, or None to
+                keep zmq's default.
+
+        Returns:
+            The sender, still open, with one undeliverable message queued.
+        """
+        receiver = ZeroMqQueue(
+            socket_type=zmq.PULL, is_server=True, is_async=False, name="test_exited_receiver"
+        )
+        address = receiver.address
+        receiver.socket.setsockopt(zmq.LINGER, 0)
+        receiver.close()
+        sender = ZeroMqQueue(
+            address=address,
+            socket_type=zmq.PUSH,
+            is_server=False,
+            is_async=False,
+            name="test_orphaned_sender",
+        )
+        sender.put({"message": "undeliverable"})
+        if linger_ms is not None:
+            sender.socket.setsockopt(zmq.LINGER, linger_ms)
+        return sender
+
+    @staticmethod
+    def _close_within(queue: ZeroMqQueue, timeout: float) -> float:
+        """Close a queue on a watchdog thread, so a blocking close() fails the test.
+
+        Args:
+            queue: The queue to close.
+            timeout: Seconds to wait for close() to return.
+
+        Returns:
+            The seconds close() took.
+        """
+        errors = []
+
+        def close() -> None:
+            try:
+                queue.close()
+            except Exception as error:  # Re-raised on the test thread below.
+                errors.append(error)
+
+        start_time = time.monotonic()
+        closer = Thread(target=close, daemon=True)
+        closer.start()
+        closer.join(timeout=timeout)
+        elapsed = time.monotonic() - start_time
+        assert not closer.is_alive(), f"close() still blocked after {timeout}s"
+        if errors:
+            raise errors[0]
+        return elapsed
+
+    def test_close_does_not_wait_forever_for_an_exited_peer(self):
+        """close() returns while a queued message waits for a peer that is gone."""
+        self._close_within(self._orphaned_sender(), timeout=10)
+
+    def test_close_keeps_an_explicit_linger(self):
+        """A LINGER chosen by the caller is not replaced by the close default."""
+        assert self._close_within(self._orphaned_sender(linger_ms=0), timeout=10) < 0.5
 
 
 class TestIpcAsyncBasics:

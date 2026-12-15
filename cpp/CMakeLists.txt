@@ -49,6 +49,12 @@ option(BUILD_DEEP_EP "Build the Deep EP module" ON)
 option(BUILD_NCCL_EXTENSIONS "Build the nccl-extensions Python wheel" ON)
 option(BUILD_DEEP_GEMM "Build the DeepGEMM module" ON)
 option(BUILD_FLASH_MLA "Build the FlashMLA module" ON)
+set(TRTLLM_MODELING_V2_TARGETS
+    "all"
+    CACHE
+      STRING
+      "modeling_v2 native targets to build: all, none, or a list of <family>/<target> globs"
+)
 option(BUILD_MICRO_BENCHMARKS "Build C++ micro benchmarks" OFF)
 option(NVTX_DISABLE "Disable all NVTX features" ON)
 option(WARNING_IS_ERROR "Treat all warnings as errors" OFF)
@@ -60,6 +66,19 @@ option(ENABLE_MULTI_DEVICE
        "Enable building with multi device support (requires NCCL, MPI,...)" ON)
 option(ENABLE_UCX "Enable building with UCX (Uniform Communication X) support"
        ON)
+option(ENABLE_NANOBIND_PROFILING
+       "Emit PyTorch profiler regions around TensorRT-LLM nanobind calls" OFF)
+option(ENABLE_NCCL_PROFILING
+       "Emit PyTorch profiler regions around NcclCommunicatorOp send/recv calls"
+       OFF)
+if(ENABLE_NANOBIND_PROFILING AND NOT BUILD_PYT)
+  message(FATAL_ERROR "ENABLE_NANOBIND_PROFILING requires BUILD_PYT=ON")
+endif()
+if(ENABLE_NCCL_PROFILING AND (NOT BUILD_PYT OR NOT ENABLE_MULTI_DEVICE))
+  message(
+    FATAL_ERROR
+      "ENABLE_NCCL_PROFILING requires BUILD_PYT=ON and ENABLE_MULTI_DEVICE=ON")
+endif()
 option(NVRTC_DYNAMIC_LINKING "Link against the dynamic NVRTC libraries" OFF)
 option(CUBLAS_DYNAMIC_LINKING
        "Link against the dynamic cublas/cublasLt libraries" ON)
@@ -280,6 +299,8 @@ FetchContent_MakeAvailable(nanobind)
 include_directories(${CMAKE_BINARY_DIR}/_deps/nanobind-src/include)
 
 FetchContent_MakeAvailable(cutlass cxxopts flashmla json msa xgrammar)
+# The MiniMax-M3.1 MSA index scorer and sparse prefill (Python packages).
+FetchContent_MakeAvailable(msa_vllm)
 
 # cppzmq (header-only) is the bounce v2 control-plane dependency AND the UCX
 # bootstrap dependency. Make it available whenever NIXL (-> bounce) or UCX is
@@ -657,13 +678,38 @@ if(ENABLE_UCX)
     if(DEFINED ENV{GITHUB_MIRROR} AND NOT "$ENV{GITHUB_MIRROR}" STREQUAL "")
       if(EXISTS "${ucxx_source_dir}/fetch_rapids.cmake")
         file(READ "${ucxx_source_dir}/fetch_rapids.cmake" FILE_CONTENTS)
+        # use GITHUB_MIRROR to download RAPIDS.cmake
         string(
           REPLACE "https://raw.githubusercontent.com/rapidsai/rapids-cmake"
                   "$ENV{GITHUB_MIRROR}/rapidsai/rapids-cmake/raw/refs/heads"
                   FILE_CONTENTS "${FILE_CONTENTS}")
+        # RAPIDS.cmake downloads the rapids-cmake archive from github.com unless
+        # rapids-cmake-url is set.
+        if(NOT FILE_CONTENTS MATCHES "rapids-cmake-url"
+           AND FILE_CONTENTS MATCHES
+               "rapids-cmake/raw/refs/heads/([^/]+)/RAPIDS\\.cmake")
+          string(
+            PREPEND
+            FILE_CONTENTS
+            "set(rapids-cmake-url \"$ENV{GITHUB_MIRROR}/rapidsai/rapids-cmake/archive/refs/heads/${CMAKE_MATCH_1}.zip\")\n"
+          )
+        endif()
         file(WRITE "${ucxx_source_dir}/fetch_rapids.cmake" "${FILE_CONTENTS}")
         message(WARNING "Replace UCXX fetch_rapids.cmake with internal mirror")
       endif()
+      # rapids-cmake downloads CPM.cmake from github.com unless the file exists.
+      # Version and MD5 follow rapids-cmake's cpm/detail/download.cmake. If an
+      # upgraded rapids-cmake uses another CPM version, it ignores this file and
+      # downloads its own, no side effect.
+      #
+      # Update the version and MD5 when the ucxx git_tag in
+      # 3rdparty/fetch_content.json changes.
+      set(ucxx_cpm_file "${CMAKE_BINARY_DIR}/ucxx/build/cmake/CPM_0.40.0.cmake")
+      file(
+        DOWNLOAD
+        "$ENV{GITHUB_MIRROR}/cpm-cmake/CPM.cmake/releases/download/v0.40.0/CPM.cmake"
+        "${ucxx_cpm_file}"
+        EXPECTED_MD5 6c9866a0aa0f804a36fe8c3866fb8a2c)
     endif()
     # installing ucxx via add_subdirectory results in strange cudart linking
     # error, thus using their installation script to isolate the installation

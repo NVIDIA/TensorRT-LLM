@@ -22,10 +22,11 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.67.1,<2")')
+pytest.importorskip("grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.73.1,<2")')
+pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
 
 import torch  # noqa: E402
-from conftest import AbortError, FakeServicerContext  # noqa: E402
+from servicer_context import AbortError, FakeServicerContext  # noqa: E402
 from utils.llm_data import llm_models_root  # noqa: E402
 
 from tensorrt_llm import LLM  # noqa: E402
@@ -48,7 +49,7 @@ MODEL_NAME = "Qwen3/Qwen3-0.6B"
 GUIDED_BACKEND = "xgrammar"
 
 # The engine is module-scoped, so the executor proxy's `proxy_dispatch_result_thread`
-# -- started lazily on the first dispatched request (executor/proxy.py) -- outlives
+# -- started lazily on the first dispatched request (llmapi/engine_client/proxy.py) -- outlives
 # whichever test happens to submit first and is torn down with the fixture, not with
 # that test. pytest-threadleak snapshots per test, so it blames the first one to
 # drive Generate. The thread is the engine's to own rather than the test's, so exempt
@@ -288,7 +289,11 @@ def test_prompt_logprobs_match_their_advertised_support(llm, model_info):
             response=generation_pb2.ResponseOptions(
                 return_prompt_logprobs=True,
                 prompt_candidates=generation_pb2.CandidateTokenSelection(top_n=1),
-            )
+            ),
+            # Earlier probes cache this prompt. A reused prefix is not rescored,
+            # so prompt logprobs over it are rejected; a fresh salt scores the
+            # whole prompt and probes the advertised capability itself.
+            kv=generation_pb2.KvOptions(cache_salt="prompt-logprobs-probe"),
         ),
     )
     assert caps.supported == accepted, (

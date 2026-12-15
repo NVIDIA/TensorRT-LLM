@@ -774,7 +774,9 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
                            "fp8_block_scales"),
         scheduler_kind=MoESchedulerKind.EXTERNAL_COMM,
         capabilities=MoEStaticCapability(
-            supports_eplb=True, supports_apply_router_weight_on_input=True),
+            supports_graph_padding_trim=True,
+            supports_eplb=True,
+            supports_apply_router_weight_on_input=True),
         input_requirement=MoEInputRequirement(
             routing_scales_dtype=torch.float32,
             requires_run_moe_workspace=True,
@@ -998,7 +1000,6 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
         For DeepGemm with has_deepseek_fp8_block_scales:
         - Quantization is deferred to run_moe (after permutation)
         - WAR: FP8 block scales doesn't support permutation of quantized inputs
-        - Similar to CuteDslFusedMoE (see fused_moe_cute_dsl.py:242-253)
         """
         x_sf = None
         if self.has_deepseek_fp8_block_scales:
@@ -1032,8 +1033,6 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
 
         Returns:
             final_hidden_states tensor.
-
-        Note: Similar to CuteDslFusedMoE.run_moe_fp8_block_scales (fused_moe_cute_dsl.py:360-434)
         """
         x = ctx.x
         token_selected_experts = ctx.token_selected_experts

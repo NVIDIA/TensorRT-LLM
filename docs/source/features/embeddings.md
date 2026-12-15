@@ -103,6 +103,7 @@ latency/throughput budget.
 | Condition | HTTP status |
 |---|---|
 | Input longer than `--max_seq_len` | 400 |
+| An input item yields zero tokens, such as an empty token-ID list or whitespace-only text that tokenizes to nothing with `add_special_tokens=false` | 400 |
 | Request queue full (`--max_queue_size` reached) | 429 |
 | Invalid request body | 400 |
 
@@ -219,6 +220,13 @@ Encoder CUDA graphs require the `TRTLLM` attention backend; with other backends 
 batch runs eagerly. Multi-item scoring batches also run eagerly. For encoder-decoder
 models, see `encoder_cuda_graph_config` in
 [Use encoder-decoder models with the PyTorch backend](../models/encoder-decoder.md).
+
+The same `cuda_graph_config=EncodeCudaGraphConfig(...)` also enables encoder CUDA
+graphs for encoder-only models served without `encode_only=True`, such as through
+`llm.generate()`. These models ignore `prefill_cuda_graph_backend`, and
+`extra_model_inputs` applies only to `llm.encode()`. Models whose output is a nested
+tensor, such as `Qwen2ForProcessRewardModel`, cannot be captured; they run eagerly with
+a warning.
 
 ### Extra model inputs
 

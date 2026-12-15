@@ -554,17 +554,31 @@ _FP8_E4M3_MAX = 448.0  # FP8 e4m3 max magnitude
 _FP4_E2M1_MAX = 6.0  # FP4 e2m1 max magnitude
 
 
-def _quantize_fp8_v(
-    v_bshd: torch.Tensor, per_head_channel: bool
+def _quantize_fp8(
+    x_bshd: torch.Tensor,
+    dequant_scale: torch.Tensor | None = None,
+    per_head_channel: bool = False,
 ) -> Tuple[torch.Tensor, float | torch.Tensor, torch.Tensor | None]:
-    """Quantize V to FP8 with either one tensor scale or an (H, D) scale tensor."""
+    """Quantize to E4M3 with a static, dynamic, or per-head/channel scale."""
     if per_head_channel:
-        v_qscale = _FP8_E4M3_MAX / v_bshd.float().abs().amax(dim=(0, 1)).clamp(min=1e-3)
-        v_quantized = (v_bshd * v_qscale).to(torch.float8_e4m3fn)
-        return v_quantized, 1.0, v_qscale.reciprocal().contiguous()
+        if dequant_scale is not None:
+            raise ValueError("Per-head/channel FP8 quantization cannot use a per-tensor scale.")
+        qscale = _FP8_E4M3_MAX / x_bshd.float().abs().amax(dim=(0, 1)).clamp(min=1e-3)
+        quantized = (x_bshd * qscale).to(torch.float8_e4m3fn)
+        return quantized, 1.0, qscale.reciprocal().contiguous()
 
-    v_quantized, v_dequant_scale = torch.ops.trtllm.quantize_e4m3_per_tensor(v_bshd.contiguous())
-    return v_quantized, v_dequant_scale.float(), None
+    if dequant_scale is not None:
+        if dequant_scale.numel() != 1 or dequant_scale.dtype != torch.float32:
+            raise ValueError("Static FP8 scale must be one float32 value.")
+        if dequant_scale.device != x_bshd.device:
+            raise ValueError("Static FP8 scale must be on the input device.")
+        quantized, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
+            x_bshd.contiguous(), dequant_scale
+        )
+        return quantized, dequant_scale, None
+
+    quantized, dequant_scale = torch.ops.trtllm.quantize_e4m3_per_tensor(x_bshd.contiguous())
+    return quantized, dequant_scale.float(), None
 
 
 def _quantize_blockscaled_one(
@@ -686,13 +700,20 @@ class CuTeDSLAttention(AttentionBackend):
         q: torch.Tensor,
         k: torch.Tensor,
         alpha: float = 0.7,
-    ):
+        with_lse: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Smooth-Smooth technique:
         Performs SmoothQuant-like handling for Qk, leveraging the additional fact that
         K - K_mean doesn't affect attention result.
         """
         k = k.unflatten(2, (-1, 1))  # (B, S, H_K, 1, D)
         q = q.unflatten(2, (k.shape[2], -1))  # (B, S, H_K, H_R, D)
+        k_mean = k.mean(dim=(0, 1, 3), keepdim=True)
+        lse_correction = None
+        if with_lse:
+            # Centering K removes a query-dependent constant from this block's
+            # logits. Restore it before LSE-weighted merges across K/V shards.
+            lse_correction = (q.float() * k_mean.float()).sum(dim=-1).flatten(2, 3) * self.scale
         q_max = (
             q.abs().amax(dim=(0, 1, 3), keepdim=True).float().clamp_min(1e-4)
         )  # (1, 1, H_K, 1, D)
@@ -702,9 +723,9 @@ class CuTeDSLAttention(AttentionBackend):
         s = (q_max.pow(alpha) / k_max.pow(1 - alpha)).clamp(1e-4, 1e4)
         q = q * s.reciprocal().bfloat16()
         # Per-channel shift commutes with the per-channel smooth scale `s`.
-        k = k - k.mean(dim=(0, 1, 3), keepdim=True)
+        k = k - k_mean
         k = k * s.bfloat16()
-        return q.flatten(2, 3), k.flatten(2, 3)
+        return q.flatten(2, 3), k.flatten(2, 3), lse_correction
 
     def _prepare_inputs(
         self,
@@ -712,7 +733,8 @@ class CuTeDSLAttention(AttentionBackend):
         k: torch.Tensor,
         v: torch.Tensor,
         attention_mask: PredefinedAttentionMask,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool, torch.dtype]:
+        with_lse: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool, torch.dtype, torch.Tensor | None]:
         """Cast inputs to CuTeDSL-compatible dtype and resolve causal flag."""
         if _cute_dsl_import_error is not None:
             raise ImportError(
@@ -721,19 +743,24 @@ class CuTeDSLAttention(AttentionBackend):
 
         is_causal = attention_mask == PredefinedAttentionMask.CAUSAL
 
-        # Perform QK-smoothing if Bmm1 is to be quantized.
+        # Static FP8 scales assume Q/K have not been smoothed.
         qac = self.quant_attention_config
-        smooth_qk = qac is not None and qac.qk_dtype not in ["bf16", "fp16"]
+        smooth_qk = qac is not None and qac.qk_dtype in ("mxfp8", "nvfp4")
 
-        # Published kernel supports float16 and bfloat16 only.
-        origin_dtype = q.dtype
-        if q.dtype not in (torch.float16, torch.bfloat16):
+        # Q/K may arrive prequantized independently of V.
+        if q.dtype == torch.float8_e4m3fn or k.dtype == torch.float8_e4m3fn:
+            if qac is None or qac.qk_dtype != "fp8":
+                raise ValueError("Prequantized E4M3 Q/K require an FP8 Q/K attention recipe.")
+        origin_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+
+        if q.dtype not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn):
             q = q.to(torch.bfloat16)
             k = k.to(torch.bfloat16)
             v = v.to(torch.bfloat16)
+        lse_correction = None
         if smooth_qk:
-            q, k = self._smooth_qk(q, k)
-        return q, k, v, is_causal, origin_dtype
+            q, k, lse_correction = self._smooth_qk(q, k, with_lse=with_lse)
+        return q, k, v, is_causal, origin_dtype, lse_correction
 
     # cute_dsl_fmha_fwd is already @torch.compiler.disable'd, so torch.compile may still fuse
     # preceding linear/norm with the V quantization below.
@@ -747,12 +774,13 @@ class CuTeDSLAttention(AttentionBackend):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         batch_size, seq_len_q, num_heads, _ = q.shape
         value_head_dim = v.shape[-1]
+        output_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
         out = torch.empty(
             batch_size,
             seq_len_q,
             num_heads,
             value_head_dim,
-            dtype=q.dtype,
+            dtype=output_dtype,
             device=q.device,
         )
         lse = torch.empty(
@@ -763,7 +791,7 @@ class CuTeDSLAttention(AttentionBackend):
             device=q.device,
         )
 
-        # V is tensor-scaled by default. MXFP8/NVFP4 with v_block_size=1 use an (H, D) scale.
+        # V is tensor-scaled by default. MXFP8/NVFP4 with v_scale_granularity per_channel use an (H, D) scale.
         v_dequant_scale = 1.0
         sm_scale = self.scale
         qac = self.quant_attention_config
@@ -771,15 +799,39 @@ class CuTeDSLAttention(AttentionBackend):
         qk_sf_vec = 0
         scale_v_channels = None
         if qac is not None:
-            if qac.qk_dtype in ("mxfp8", "nvfp4"):
+            static_v_scale = kwargs.get("static_v_scale")
+            if qac.qk_dtype == "fp8":
+                static_q_scale = kwargs.get("static_q_scale")
+                static_k_scale = kwargs.get("static_k_scale")
+                if q.dtype == torch.float8_e4m3fn:
+                    if static_q_scale is None:
+                        raise ValueError("Prequantized E4M3 Q requires a Q dequant scale.")
+                    q_dequant_scale = static_q_scale
+                else:
+                    q, q_dequant_scale, _ = _quantize_fp8(q, static_q_scale)
+                if k.dtype == torch.float8_e4m3fn:
+                    if static_k_scale is None:
+                        raise ValueError("Prequantized E4M3 K requires a K dequant scale.")
+                    k_dequant_scale = static_k_scale
+                else:
+                    k, k_dequant_scale, _ = _quantize_fp8(k, static_k_scale)
+                sm_scale = sm_scale * q_dequant_scale * k_dequant_scale
+            elif qac.qk_dtype in ("mxfp8", "nvfp4"):
                 qk_sf_vec = 32 if qac.qk_dtype == "mxfp8" else 16
                 q, q_sf, gs_q = _quantize_blockscaled_one(q, qk_sf_vec)
                 k, k_sf, gs_k = _quantize_blockscaled_one(k, qk_sf_vec)
                 sm_scale = sm_scale * gs_q * gs_k
                 qk_cutlass_dtype = cutlass.Float4E2M1FN if qk_sf_vec == 16 else cutlass.Float8E4M3FN
-            v, v_dequant_scale, scale_v_channels = _quantize_fp8_v(
-                v, per_head_channel=qk_sf_vec != 0 and qac.v_block_size == 1
-            )
+            if v.dtype == torch.float8_e4m3fn:
+                if static_v_scale is None:
+                    raise ValueError("Prequantized E4M3 V requires a V dequant scale.")
+                v_dequant_scale = static_v_scale
+            else:
+                v, v_dequant_scale, scale_v_channels = _quantize_fp8(
+                    v,
+                    dequant_scale=static_v_scale,
+                    per_head_channel=qk_sf_vec != 0 and qac.v_scale_granularity == "per_channel",
+                )
 
         # Skip softmax.
         skip_softmax_threshold_scale = self.skip_softmax_threshold_scale
@@ -836,7 +888,10 @@ class CuTeDSLAttention(AttentionBackend):
         Returns:
             Output tensor [batch_size, seq_len, num_heads, head_dim]
         """
-        output, _ = self.forward_with_lse(q, k, v, attention_mask=attention_mask, **kwargs)
+        q, k, v, is_causal, origin_dtype, _ = self._prepare_inputs(q, k, v, attention_mask)
+        output, _ = self._fwd(q, k, v, is_causal, **kwargs)
+        if output.dtype != origin_dtype:
+            output = output.to(origin_dtype)
         return output
 
     def forward_with_lse(
@@ -852,15 +907,21 @@ class CuTeDSLAttention(AttentionBackend):
 
         Returns:
             output: [batch_size, seq_len, num_heads, head_dim]
-            lse:    [batch_size, num_heads, seq_len] - log-sum-exp per query position,
+            lse:    [batch_size, num_heads, seq_len] - natural-log LSE per query position,
                     always in float32. Used for numerically stable combination of
                     partial attention results in Attention2D parallelism.
         """
-        q, k, v, is_causal, origin_dtype = self._prepare_inputs(q, k, v, attention_mask)
+        q, k, v, is_causal, origin_dtype, lse_correction = self._prepare_inputs(
+            q, k, v, attention_mask, with_lse=True
+        )
         output, lse = self._fwd(q, k, v, is_causal, **kwargs)
         if output.dtype != origin_dtype:
             output = output.to(origin_dtype)
-        return output, lse.transpose(1, 2)
+        # The kernel reports log2 LSE; parallel softmax merges require natural-log LSE.
+        lse = lse.transpose(1, 2) * math.log(2.0)
+        if lse_correction is not None:
+            lse = lse + lse_correction.transpose(1, 2)
+        return output, lse
 
     @classmethod
     def support_lse(cls) -> bool:
