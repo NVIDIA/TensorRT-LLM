@@ -1392,6 +1392,60 @@ def test_local_handle_in_multimodal_embedding_materializes_by_value() -> None:
             )
 
 
+def test_local_handle_runtime_error_distinguishes_encode_vs_send_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tensorrt_llm.llmapi.engine_client.zmq_wire as proxy_wire
+
+    # Unexpected RuntimeError during encode reclaims the local token so it does not leak.
+    encode_tensor = torch.full((2, 2), 23.0)
+    encode_handle = SharedTensorContainer.from_tensor(encode_tensor, local=True).dump_to_dict()
+    encode_mm = MultimodalParams(multimodal_data={"multimodal_embedding": [encode_handle]})
+
+    def _boom_encode(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("unexpected encode boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(proxy_wire, "encode_generation_requests", _boom_encode)
+        with pytest.raises(RuntimeError, match="unexpected encode boom"):
+            proxy_send_request(_Queue(), _request(encode_mm, request_id=622), mode="strict")
+    with pytest.raises(RuntimeError, match="missing from same-process registry"):
+        SharedTensorContainer.from_dict(encode_handle).get_local_view()
+
+    # Synchronous transport failure after encode preserves the rolled-back local token.
+    send_tensor = torch.full((2, 2), 25.0)
+    send_handle = SharedTensorContainer.from_tensor(send_tensor, local=True).dump_to_dict()
+    send_mm = MultimodalParams(multimodal_data={"multimodal_embedding": [send_handle]})
+
+    class _SyncFailQueue(_Queue):
+        def send_raw(self, _data: bytes) -> None:
+            raise RuntimeError("sync send boom")
+
+    with pytest.raises(RuntimeError, match="sync send boom"):
+        proxy_send_request(_SyncFailQueue(), _request(send_mm, request_id=623), mode="strict")
+    assert SharedTensorContainer.from_dict(send_handle).get_local_view() is send_tensor
+
+    # Strict declined send (sent == 0) also preserves the rolled-back local token.
+    declined_tensor = torch.full((2, 2), 27.0)
+    declined_handle = SharedTensorContainer.from_tensor(declined_tensor, local=True).dump_to_dict()
+    declined_mm = MultimodalParams(multimodal_data={"multimodal_embedding": [declined_handle]})
+
+    class _DecliningSender:
+        def send(self, _frame: object, **_kwargs: object) -> bool:
+            return False
+
+    assert (
+        proxy_send_request(
+            _Queue(),
+            _request(declined_mm, request_id=624),
+            mode="strict",
+            request_sender=_DecliningSender(),
+        )
+        is False
+    )
+    assert SharedTensorContainer.from_dict(declined_handle).get_local_view() is declined_tensor
+
+
 def test_cuda_release_dict_succeeds_when_gpu_uuid_not_visible(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -705,6 +705,7 @@ def proxy_send_request(
     with _PROXY_SEQ_LOCK:
         consumed_seq = _PROXY_CONSUMED_SEQ.get(state_key, 0)
     release_restored_on_abort: Callable[[], None] | None = None
+    send_started = False
     try:
         if isinstance(request, GenerationRequest):
             if peer_protocol_minor is not None and peer_protocol_minor < 2:
@@ -840,6 +841,7 @@ def proxy_send_request(
                 # mixed batch can use pickle even for this protobuf submission.
                 assert original_request is not None
                 original_request._wire_generated_only = True
+                send_started = True
                 sent = send_raw_proto(
                     request_queue,
                     ChannelTag.CLIENT_MESSAGE,
@@ -863,7 +865,7 @@ def proxy_send_request(
                     _cleanup_on_unsent(release_restored=strict)
             if sent == 0:
                 if strict:
-                    _release_exports()
+                    _release_exports(include_local=False)
                 return _dropped_or_fallback()
             return True
         if isinstance(request, CancellingRequest):
@@ -955,7 +957,7 @@ def proxy_send_request(
     except BaseException:
         if release_restored_on_abort is not None:
             release_restored_on_abort()
-        _release_exports()
+        _release_exports(include_local=not send_started)
         raise
 
 
