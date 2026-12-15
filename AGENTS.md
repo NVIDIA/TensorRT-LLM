@@ -46,6 +46,12 @@ Python and C++ codebase with a PyTorch execution path.
 - Put a change's rationale and history (why it was made, what it replaces, ticket/PR references) in the PR
   description, not in code comments. Code comments should explain the code as it stands for a future reader,
   not narrate how it got there.
+- Write technical content in agreement with ASD-STE100, Simplified Technical English (STE). This rule
+  applies to the documentation, specifications, code comments, docstrings, commit messages, and PR
+  descriptions that you write or change. Use one word for one meaning. Use the active voice. Give one
+  instruction in each sentence. Write a maximum of 20 words in each sentence of a procedure. Write a
+  maximum of 25 words in each sentence of a description. This rule does not apply to code,
+  identifiers, commands, quoted text, generated text, PR titles, or text that you do not change.
 - Set `LLM_MODELS_ROOT` env var when running tests that need model weights
 - **Minimize the runtime and hardware of every new test**: smallest model, inputs, and parameter
   matrix; fewest and cheapest GPUs (none if possible); pre-merge CI only if it must block merges.

@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The FP8 target's vision path: the tower's two entries over their certified cells, the
-tower against HuggingFace on the checkpoint's weights, request admission and the multimodal splice.
+tower against HuggingFace on the checkpoint's weights, request admission, the multimodal splice
+and the rotary tables the tower keeps across calls.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import math
 import zlib
 from types import SimpleNamespace
 from typing import List, Sequence, Tuple
@@ -44,7 +46,13 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
 )
 
-__extra_import_path__ = ["../../.."]
+__extra_import_path__ = ["../../..", ".."]
+from _multimodal import (  # noqa: E402
+    check_declarations,
+    check_grouped_tower,
+    decoder_prompt_embeddings,
+    requires_blackwell,
+)
 from _validating import (  # noqa: E402,F401 — path above; fixture by name
     ULP,
     assert_within_ulp,
@@ -53,7 +61,7 @@ from _validating import (  # noqa: E402,F401 — path above; fixture by name
 
 CHECKPOINT = "Qwen3.8-Flash-Next-FP8"
 
-Shell = M.ModelingV2Qwen38FlashNextFp8Sm10xDefault
+Shell = M.Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2
 
 _VISION = dict(
     deepstack_visual_indexes=[], depth=27, dtype="bfloat16", hidden_act="gelu_pytorch_tanh",
@@ -66,30 +74,24 @@ HIDDEN_OUT = 2560
 _needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 
 
-def _dims(vcfg) -> SimpleNamespace:
-    """The vision widths of `weights.rank_dims` (the tower is replicated: every rank's)."""
-    return SimpleNamespace(
-        hidden=HIDDEN_OUT, dtype=torch.bfloat16, v_depth=vcfg.depth, v_hidden=vcfg.hidden_size,
-        v_inter=vcfg.intermediate_size, v_channels=vcfg.in_channels,
-        v_tpatch=vcfg.temporal_patch_size, v_patch=vcfg.patch_size,
-        v_pos_rows=vcfg.num_position_embeddings,
-        v_merge_dim=vcfg.hidden_size * vcfg.spatial_merge_size**2,
-    )  # fmt: skip
+@pytest.mark.cpu_only
+def test_the_class_declares_what_the_shared_base_needs() -> None:
+    check_declarations(
+        Shell,
+        M.ModelingV2Qwen38FlashNextFp8Sm10xDefault,
+        M.Qwen4ExpDefaultModelingV2,
+        V.VisionTower,
+    )
 
 
-def _vision_entries():
-    return [entry for entry in W.MODEL_WEIGHTS.WEIGHTS if entry.name.startswith("vis_")]
+@requires_blackwell
+def test_qwen4_exp_grouped_tower_matches_independent_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    check_grouped_tower(V, monkeypatch)
 
 
 def _tower_over_the_weight_table() -> V.VisionTower:
-    """The tower over the table's `vis_*` weights on meta; `embed` only supplies the dtype."""
-    vcfg = Qwen4ExpVisionConfig(**_VISION)
-    d = _dims(vcfg)
-    w = {"embed": torch.empty(8, HIDDEN_OUT, dtype=torch.bfloat16, device="meta")}
-    for entry in _vision_entries():
-        for key, _, _ in W.MODEL_WEIGHTS._targets(entry, d):
-            w[key] = torch.empty(*entry.shape(d), dtype=entry.dtype or d.dtype, device="meta")
-    return V.VisionTower(w, vcfg)
+    with torch.device("meta"):
+        return V.VisionTower(Qwen4ExpVisionConfig(**_VISION), torch.bfloat16)
 
 
 MERGE = 2
@@ -129,16 +131,18 @@ HIDDEN = 3
 IMAGE, VIDEO = 1, 2
 
 
-class _Tower:
-    """Stub `VisionTower`: a merged row carries its first patch's pixel value (`_media`)."""
+class _Tower(torch.nn.Module):
+    """Stub `VisionTower`: each embedding carries its first patch's pixel value (`_media`)."""
 
     merge = MERGE
+    build_batched_input = staticmethod(V.VisionTower.build_batched_input)
 
     def __init__(self):
+        super().__init__()
         self.calls = 0
         self.patches = 0
 
-    def __call__(self, pixel_values, grid_thw):
+    def forward(self, pixel_values, grid_thw):
         self.calls += 1
         self.patches += pixel_values.shape[0]
         assert sum(t * h * w for t, h, w in grid_thw.tolist()) == pixel_values.shape[0]
@@ -166,34 +170,25 @@ def _params(image=None, video=None, order=None, runtime=None, mrope=True):
         data["image"] = _media(IMAGE, image)
     if video is not None:
         data["video"] = _media(VIDEO, video)
-    if order is not None:
-        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(item_refs=order)
+    _item_metadata(data, order)
     return MultimodalParams(multimodal_data=data, multimodal_runtime=runtime)
+
+
+def _item_metadata(data, order=None):
+    grids = {m: data[m][f"{m}_grid_thw"] for m in ("image", "video") if m in data}
+    refs = order or [(m, i) for m, grid in grids.items() for i in range(len(grid))]
+    if refs:
+        lengths = [int(grids[m][i].prod()) for m, i in refs]
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+            refs, lengths, [n // MERGE**2 for n in lengths]
+        )
 
 
 # Two videos of 4 and 8 rows, two images of 4 and 1.
 VIDEOS = [(2, 2, 4), (2, 4, 4)]
 IMAGES = [(1, 4, 4), (1, 2, 2)]
 MIXED_ORDER = [("video", 0), ("image", 0), ("video", 1), ("image", 1)]
-MIXED_ROWS = [200.0] * 4 + [100.0] * 4 + [201.0] * 8 + [101.0]
-
-
-class _StepBegun(Exception):
-    """Raised by the stub core's `begin_step`, so the shell's forward stops there."""
-
-
-def _forward_to_begin_step(tower, kwargs):
-    """The `vision` argument the shell's forward hands `begin_step` for a step with `kwargs`."""
-    seen = {}
-
-    def begin_step(attn_metadata, input_ids, position_ids, **step):
-        seen.update(step)
-        raise _StepBegun
-
-    shell = SimpleNamespace(model=SimpleNamespace(begin_step=begin_step), vision_tower=tower)
-    with pytest.raises(_StepBegun):
-        Shell.forward(shell, None, torch.zeros(1, dtype=torch.int32), None, **kwargs)
-    return seen["vision"]
+MIXED_EMBEDS = [200.0] * 4 + [100.0] * 4 + [201.0] * 8 + [101.0]
 
 
 TEXT_TOKENS = 5
@@ -231,8 +226,17 @@ def _request(image=None, video=None, order=None, **overrides):
         data["image"] = _request_media("image", image)
     if video is not None:
         data["video"] = _request_media("video", video)
-    if order is not None:
-        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(item_refs=order)
+    if order is not None or len({"image", "video"} & data.keys()) == 1:
+        grids = {"image": image, "video": video}
+        refs = (
+            order
+            if order is not None
+            else [(m, i) for m, grid in grids.items() for i in range(len(grid or []))]
+        )
+        lengths = [math.prod(grids[m][i]) // MERGE**2 if m in grids else 1 for m, i in refs]
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+            refs, output_embedding_lengths=lengths
+        )
     fields = {"py_multimodal_data": data, "prompt_len": prompt_len}
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -398,14 +402,14 @@ def _load_models(checkpoint):
     vision = json.loads((checkpoint / "config.json").read_text())["vision_config"]
     assert vision["deepstack_visual_indexes"] == [], "the reference has no deepstack mergers"
     vcfg = Qwen4ExpVisionConfig(**{k: v for k, v in vision.items() if k != "model_type"})
-    d = _dims(vcfg)
+    d = W.vision_dims(vcfg, torch.bfloat16)
     index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
 
     # Each `vis_*` parameter is one whole checkpoint tensor: the tower is replicated and bf16.
     sources = {}
-    for entry in _vision_entries():
+    for entry in W.VISION_WEIGHTS.WEIGHTS:
         assert entry.transform is None and entry.cut is None, entry.name
-        for key, i, prefix in W.MODEL_WEIGHTS._targets(entry, d):
+        for key, i, prefix in W.VISION_WEIGHTS._targets(entry, d):
             [(ckpt_key, at, cut)] = entry.sources(d, i, prefix)
             assert at is None and cut is None, (key, ckpt_key)
             sources[key] = (ckpt_key, entry.shape(d), entry.dtype or d.dtype)
@@ -421,13 +425,10 @@ def _load_models(checkpoint):
             for key in f.keys():
                 if key in visual:
                     tensors[key] = f.get_tensor(key)
-    w = {}
-    for key, (ckpt_key, shape, dtype) in sources.items():
-        tensor = tensors[ckpt_key]
-        assert tuple(tensor.shape) == tuple(shape) and tensor.dtype == dtype, key
-        w[key] = tensor.cuda()
-    w["embed"] = torch.empty(1, d.hidden, dtype=torch.bfloat16, device="cuda")
-    tower = V.VisionTower(w, vcfg)
+    with torch.device("cuda"):
+        tower = V.VisionTower(vcfg, torch.bfloat16)
+    tower.load_weights(tensors)
+    tower.post_load_weights()
 
     fields = (
         "depth hidden_size hidden_act intermediate_size num_heads in_channels patch_size "
@@ -475,7 +476,7 @@ def _load_media(checkpoint):
 
 
 def _reference_outputs(models, media):
-    """Per media item `(ref, envelope)`: the fp32 HF reference `[rows, 2560]`, and the worst
+    """Per media item `(ref, envelope)`: the fp32 HF reference `[num_embeddings, 2560]`, and the worst
     of each statistic (`_stats`) the bf16 HF forward reaches against it over `_HF_BACKENDS`."""
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
@@ -523,7 +524,7 @@ def _hf_pair(cap=None):
     def run(tower, media, references, monkeypatch):
         (px0, grid0), (px1, grid1) = media["image0"], media["image1"]
         if cap is not None:
-            assert V._frame_calls([(1, 28, 42), (1, 14, 20)], cap) == [[(1, 28, 42)], [(1, 14, 20)]]
+            assert V.frame_calls([(1, 28, 42), (1, 14, 20)], cap) == [[(1, 28, 42)], [(1, 14, 20)]]
             monkeypatch.setattr(V, "VISION_CALL_MAX_PATCHES", cap)
         with torch.inference_mode():
             out = tower(torch.cat([px0, px1]), torch.cat([grid0, grid1]))
@@ -537,7 +538,7 @@ def _hf_pair(cap=None):
 def _hf_video_in_two_calls(tower, media, references, monkeypatch):
     """The per-call ceiling lowered to one 384-patch frame: the video runs as two calls."""
     px, grid = media["video"]
-    assert V._frame_calls([(2, 16, 24)], 384) == [[(1, 16, 24)], [(1, 16, 24)]]
+    assert V.frame_calls([(2, 16, 24)], 384) == [[(1, 16, 24)], [(1, 16, 24)]]
     monkeypatch.setattr(V, "VISION_CALL_MAX_PATCHES", 384)
     with torch.inference_mode():
         out = tower(px, grid)
@@ -558,10 +559,10 @@ def _counted_runs(tower, monkeypatch) -> list:
 
 
 def _spliced_in_chunks(tower, data, bounds):
-    """The rows `multimodal_embeds` splices for each `(start, end)` chunk of one request whose
-    `multimodal_data` is `data`, the one dict the executor hands all of a request's chunks."""
+    """The active embeddings from each chunk of one request."""
     total = bounds[-1][1]
     chunks = []
+    _item_metadata(data)
     for start, end in bounds:
         runtime = SimpleNamespace(
             num_cached_mm_tokens=start,
@@ -569,9 +570,7 @@ def _spliced_in_chunks(tower, data, bounds):
             total_embeds_in_request=total,
         )
         params = MultimodalParams(multimodal_data=data, multimodal_runtime=runtime)
-        kwargs = {"multimodal_params": [params], "mm_token_indices": torch.arange(end - start)}
-        chunks.append(V.multimodal_embeds(tower, kwargs)[0])
-    assert V._TOWER_ROWS_KEY not in data, "the chunk with the last row drops the kept rows"
+        chunks.append(decoder_prompt_embeddings(Shell, tower, params, end - start, HIDDEN_OUT))
     return torch.cat(chunks)
 
 
@@ -595,8 +594,7 @@ def _hf_image_in_chunks(tower, media, references, monkeypatch):
 
 def _hf_video_in_chunks(tower, media, references, monkeypatch):
     """The video spliced over three chunked-prefill chunks whose boundaries cut its two 96-row
-    frames: each frame runs once, in the first chunk holding its rows, and together the chunks
-    are the one-pass rows bitwise."""
+    frames. The first chunk encodes the request and every chunk takes its own slice."""
     px, grid = media["video"]
     total = int(grid.prod(-1).sum()) // tower.merge**2
     data = {
@@ -607,8 +605,7 @@ def _hf_video_in_chunks(tower, media, references, monkeypatch):
         whole = tower(px, grid)
         runs = _counted_runs(tower, monkeypatch)
         out = _spliced_in_chunks(tower, data, ((0, 50), (50, 150), (150, total)))
-    frame = px.shape[0] // 2
-    assert runs == [frame, frame], runs
+    assert runs == [px.shape[0]], runs
     assert torch.equal(out, whole), _mismatch(out, whole)
     _check("video in three chunks", out, *references["video"])
 
@@ -783,9 +780,6 @@ _REFUSED = [
     ("pixel_width", _req(_pixels(48, 1), video=VIDEOS), "48 patch rows of"),
     ("pixel_dtype", _req(_pixels(48, dtype=torch.uint8), video=VIDEOS),
      "torch.uint8; the vision tower runs at torch.bfloat16"),
-    ("precomputed_embedding",
-     _req(lambda d: d.update(multimodal_embedding=[torch.zeros(4, 8)]), image=_TILE),
-     "precomputed image embeddings"),
     ("no_grid", _req(lambda d: d["video"].pop("video_grid_thw"), video=VIDEOS),
      "this target reads 'pixel_values_videos'"),
     ("positions_short", _req(_positions(3, 1, 40), video=VIDEOS), "one position per prompt token"),
@@ -796,7 +790,7 @@ _REFUSED = [
     ("short_manifest", _req(**dict(_MIXED, order=MIXED_ORDER[:3])),
      r"lists image items \[0\]; the payload carries 2"),
     ("unknown_item", _req(**dict(_MIXED, order=MIXED_ORDER + [("audio", 0)])),
-     "is not an item of this request"),
+     "request has no audio payload"),
     ("placeholder_count", _req(_cumsum, **_MIXED), "holds 13 image/video placeholder tokens.*17"),
 ]  # fmt: skip
 _ADMISSIONS = (
@@ -813,15 +807,15 @@ _ADMISSIONS = (
 def test_admission_serves_what_the_tower_serves(build, refusal, reads_tower):
     """`validate_request` admits text without reading the tower and the media it serves, and
     refuses what the tower or the splice would assert on, naming the item and the bound."""
-    shell = SimpleNamespace(vision_tower=_assembled_tower() if reads_tower else None)
+    tower = _assembled_tower() if reads_tower else None
     if refusal is None:
-        Shell.validate_request(shell, build())
+        V.VisionTower.validate_request(tower, build())
     else:
         with pytest.raises(ValueError, match=refusal):
-            Shell.validate_request(shell, build())
+            V.VisionTower.validate_request(tower, build())
 
 
-def _chunk(cached, in_chunk, total=len(MIXED_ROWS)):
+def _chunk(cached, in_chunk, total=len(MIXED_EMBEDS)):
     return SimpleNamespace(
         num_cached_mm_tokens=cached,
         num_mm_tokens_in_chunk=in_chunk,
@@ -829,18 +823,23 @@ def _chunk(cached, in_chunk, total=len(MIXED_ROWS)):
     )
 
 
-#: `(id, _params kwargs, placeholder rows, rows that land there (None: no media), tower calls,
-#: patch rows the tower runs)`. The mixed chunk takes prompt-order rows 3..9: the second frame of
-#: video 0, image 0 and the first frame of video 1 (40 of the request's 68 patch rows); the video
-#: chunk rows 5..7, inside video 1's first frame.
+#: `(id, _params kwargs, placeholder count, expected embeddings (None for text), tower calls,
+#: patch count). The mixed and video chunks each encode the request once and take their active embeddings.
 _SPLICES = [
     ("text", dict(), 0, None, 0, 0),
     ("image", dict(image=IMAGES), 5, [100.0] * 4 + [101.0], 1, 20),
     ("video", dict(video=VIDEOS), 12, [200.0] * 4 + [201.0] * 8, 1, 48),
-    ("mixed", _MIXED, len(MIXED_ROWS), MIXED_ROWS, 1, 68),
-    ("chunk", dict(_MIXED, runtime=_chunk(3, 6)), 6, MIXED_ROWS[3:9], 1, 40),
-    ("video_chunk", dict(video=VIDEOS, runtime=_chunk(5, 2, 12)), 2, [201.0] * 2, 1, 16),
-    ("chunk_without_placeholders", dict(_MIXED, runtime=_chunk(len(MIXED_ROWS), 0)), 0, None, 0, 0),
+    ("mixed", _MIXED, len(MIXED_EMBEDS), MIXED_EMBEDS, 1, 68),
+    ("chunk", dict(_MIXED, runtime=_chunk(3, 6)), 6, MIXED_EMBEDS[3:9], 1, 68),
+    ("video_chunk", dict(video=VIDEOS, runtime=_chunk(5, 2, 12)), 2, [201.0] * 2, 1, 48),
+    (
+        "chunk_without_placeholders",
+        dict(_MIXED, runtime=_chunk(len(MIXED_EMBEDS), 0)),
+        0,
+        None,
+        0,
+        0,
+    ),
 ]
 
 
@@ -848,48 +847,104 @@ _SPLICES = [
 @pytest.mark.parametrize(
     "params,num_rows,want,calls,patches", [s[1:] for s in _SPLICES], ids=[s[0] for s in _SPLICES]
 )
-def test_the_splice_puts_each_items_rows_on_its_placeholders(
+def test_decoder_gets_fused_embeddings_and_draft_gets_original_ids(
     params, num_rows, want, calls, patches
 ):
-    """The tower's rows reach `begin_step` with the placeholder indices, and the splice writes them
-    over the placeholders in prompt order and zeroes the padding rows after the step. A chunk runs
-    the tower on only the frames that hold its rows."""
     tower = _Tower()
-    indices = torch.arange(1, 1 + num_rows, dtype=torch.int64)
-    kwargs = {
-        "multimodal_params": [_params(**params)],
-        "mm_token_indices": indices,
-        "resource_manager": object(),
-    }
-    vision = _forward_to_begin_step(tower, kwargs)
+    embeds = decoder_prompt_embeddings(Shell, tower, _params(**params), num_rows, HIDDEN)
     assert (tower.calls, tower.patches) == (calls, patches)
-    total = num_rows + 2
-    h = torch.full((total + 3, HIDDEN), -1.0)
-    M.PrefillTarget._splice(
-        SimpleNamespace(_step=SimpleNamespace(vision=vision, num_tokens=total)), h
-    )
-    assert torch.count_nonzero(h[total:]) == 0, "padding rows must be zeroed"
     if want is None:
-        assert vision is None and torch.all(h[:total] == -1.0)
-        return
-    assert vision[1] is indices
-    assert h[1 : 1 + num_rows, 0].tolist() == want
-    assert torch.all(h[0] == -1.0) and torch.all(h[total - 1] == -1.0)
+        assert embeds is None
+    else:
+        assert embeds[:, 0].tolist() == want
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("chunk", range(1, len(MIXED_ROWS) + 1))
+def test_sequence_parallel_prefill_zeroes_padding_relative_to_the_local_shard():
+    target = SimpleNamespace(_step=SimpleNamespace(num_tokens=5))
+    for start, expected in [(0, [1, 1, 1, 1]), (4, [1, 0, 0, 0]), (8, [0, 0, 0, 0])]:
+        hidden = torch.ones(4, 2)
+        M.PrefillTarget._zero_padding(target, hidden, start)
+        assert hidden.tolist() == [[value, value] for value in expected]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("chunk", range(1, len(MIXED_EMBEDS) + 1))
 def test_a_chunked_request_runs_each_frame_once(chunk):
     """Over all of one request's chunks the tower runs each frame once (the one-pass 68 patch
-    rows) and the chunks splice the one-pass rows; the last chunk drops the kept rows."""
+    rows) and the chunks splice the one-pass embeddings."""
     tower = _Tower()
     params = _params(**_MIXED)
     spliced = []
-    for start in range(0, len(MIXED_ROWS), chunk):
-        count = min(chunk, len(MIXED_ROWS) - start)
+    for start in range(0, len(MIXED_EMBEDS), chunk):
+        count = min(chunk, len(MIXED_EMBEDS) - start)
         params.multimodal_runtime = _chunk(start, count)
-        kwargs = {"multimodal_params": [params], "mm_token_indices": torch.arange(count)}
-        spliced += V.multimodal_embeds(tower, kwargs)[0][:, 0].tolist()
-    assert spliced == MIXED_ROWS
+        spliced += decoder_prompt_embeddings(Shell, tower, params, count, HIDDEN)[:, 0].tolist()
+    assert spliced == MIXED_EMBEDS
     assert tower.patches == 68, (tower.calls, tower.patches)
-    assert V._TOWER_ROWS_KEY not in params.multimodal_data
+
+
+@pytest.fixture
+def kept_tables():
+    """`_cached_rope_tables`, empty when the test starts and when it ends."""
+    tables = V._cached_rope_tables
+    tables.cache_clear()
+    yield tables
+    tables.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_a_kept_table_is_the_angle_table_and_every_call_shares_it(kept_tables):
+    grid = ((3, 8, 8), (1, 16, 24))
+    cos, sin = kept_tables(grid, MERGE, THETA, HEAD_DIM, "cpu", None)
+    again = kept_tables(grid, MERGE, THETA, HEAD_DIM, "cpu", None)
+    assert again[0] is cos and again[1] is sin
+    want_cos, want_sin = _angle_table(torch.tensor(grid), MERGE, THETA, HEAD_DIM, "cpu")
+    assert torch.equal(cos, want_cos) and torch.equal(sin, want_sin)
+
+
+def _random_tower() -> V.VisionTower:
+    """The tower over random `vis_*` weights at the checkpoint's shapes, one block deep."""
+    vcfg = Qwen4ExpVisionConfig(**dict(_VISION, depth=1))
+    with torch.device("cuda"):
+        tower = V.VisionTower(vcfg, torch.bfloat16)
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    for param in tower.w.values():
+        param.data.copy_(torch.randn(param.shape, generator=gen, device="cuda") * 0.02)
+    tower._w = V._vision_views(tower.w, tower.depth)
+    return tower
+
+
+@_needs_gpu
+def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(kept_tables, monkeypatch):
+    """The second call of a grid reads the first call's tables and returns its rows bit for bit;
+    a call on another stream keeps tables of its own and returns the same rows; every kept table
+    stays as built."""
+    tower = _random_tower()
+    grid = [(1, 62, 90), (2, 8, 12)]
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    pixels = torch.randn(_num_tokens(grid), tower.pixel_width, generator=gen, device="cuda")
+    pixels = pixels.to(tower.dtype)
+    grid_thw = torch.tensor(grid, dtype=torch.int64)
+    outs = [tower(pixels, grid_thw), tower(pixels, grid_thw)]
+    # MV2-EXCEPTION(unit-test): one build per grid and stream is the feature under test.
+    info = kept_tables.cache_info()
+    assert (info.hits, info.misses, info.currsize) == (1, 1, 1)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        outs.append(tower(pixels, grid_thw))
+    torch.cuda.current_stream().wait_stream(side)
+    assert kept_tables.cache_info().currsize == 2
+
+    # Every call builds its tables afresh.
+    monkeypatch.setattr(V, "_cached_rope_tables", lambda *key: V._rope_tables(*key[:-1]))
+    fresh = tower(pixels, grid_thw)
+    for out in outs:
+        assert torch.equal(out, fresh), _mismatch(out, fresh)
+    key = (tuple(grid), tower.merge, V.VISION_ROPE_THETA, tower.head_dim, pixels.device)
+    for stream in (torch.cuda.current_stream(), side):
+        kept, built = kept_tables(*key, stream), V._rope_tables(*key)
+        assert torch.equal(kept[0], built[0]) and torch.equal(kept[1], built[1])
+    info = kept_tables.cache_info()
+    assert (info.hits, info.misses, info.currsize) == (3, 2, 2)
