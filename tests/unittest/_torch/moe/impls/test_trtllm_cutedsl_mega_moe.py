@@ -318,7 +318,7 @@ def test_helper_slots_widen_only_seven_kernel_planes() -> None:
 
 
 @pytest.mark.parametrize("helper_slots", [0, 2])
-@needs_cuda
+@pytest.mark.cpu_only
 def test_create_weights_supports_meta_init(helper_slots: int) -> None:
     """The model loader builds MoE layers under MetaInitMode.
 
@@ -631,8 +631,8 @@ def _kernel_common(capacity: int, **options: object) -> dict:
     )
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize("sm_version, capacity", [(107, 256), (100, 8192)])
+@pytest.mark.cpu_only
 def test_dedup_never_reaches_a_kernel_without_the_option(
     op: types.ModuleType, sm_version: int, capacity: int
 ) -> None:
@@ -642,8 +642,8 @@ def test_dedup_never_reaches_a_kernel_without_the_option(
         op._construct_megamoe_kernel(sm_version=sm_version, common=common, combine_format="bf16")
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize("capacity", [256, 8192], ids=["genphase", "generic"])
+@pytest.mark.cpu_only
 def test_an_adaptive_route_never_reaches_a_kernel_without_it(
     op: types.ModuleType, capacity: int
 ) -> None:
@@ -759,7 +759,6 @@ def test_default_turns_dedup_on_only_in_the_measured_ranges(op: types.ModuleType
     }
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "index, value",
     [
@@ -773,6 +772,7 @@ def test_default_turns_dedup_on_only_in_the_measured_ranges(op: types.ModuleType
         (17, 2),  # helper experts
     ],
 )
+@pytest.mark.cpu_only
 def test_default_keeps_dedup_off_outside_the_measured_problem(
     op: types.ModuleType, index: int, value: object
 ) -> None:
@@ -1238,11 +1238,16 @@ def test_routes_replaced_after_the_fused_route_quant_are_staged_without_the_acti
         return ids, weights_out[:rows], x_out[:rows], sf_out[:rows], None
 
     staged_routes, stage_activation = [], []
+
+    def stage_routes(ids, weights, ids_out, weights_out, live_row_word):
+        assert live_row_word is (word if drops else None)
+        staged_routes.append(ids.clone())
+
     monkeypatch.setattr(mm, "dsv4_route_nvfp4_quant", route_quant, raising=False)
     monkeypatch.setattr(
         torch.ops.trtllm,
         "megamoe_stage_routes",
-        lambda ids, *args: staged_routes.append(ids.clone()),
+        stage_routes,
         raising=False,
     )
     del backend._stage_inputs  # the real staging, down to the route op
@@ -1885,57 +1890,6 @@ class _UgpuGenericMetadata(_UgpuKernelMetadata):
         return 384, 1024
 
 
-@pytest.fixture
-def ugpu_op(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
-    """Load host definitions without importing TRT-LLM or any CUDA package."""
-    tree = ast.parse(_OP.read_text())
-    selected = (ast.Assign, ast.AnnAssign, ast.FunctionDef, ast.ClassDef)
-    nodes = [ast.parse("from __future__ import annotations").body[0]]
-    for node in tree.body:
-        if isinstance(node, selected):
-            nodes.append(node)
-        elif (
-            isinstance(node, ast.If)
-            and isinstance(node.test, ast.Name)
-            and node.test.id == "IS_MEGAMOE_OP_AVAILABLE"
-        ):
-            for child in node.body:
-                # The torch op registration needs real torch; the host definitions do not.
-                if isinstance(child, ast.Assign) and ast.unparse(child.value).startswith(
-                    "torch.library."
-                ):
-                    continue
-                if isinstance(child, selected):
-                    if isinstance(child, ast.FunctionDef) and child.name in (
-                        "cute_dsl_megamoe_nvfp4_blackwell",
-                        "_",
-                    ):
-                        child.decorator_list = []
-                    nodes.append(child)
-    module = types.ModuleType("_megamoe_kernel_port_cpu")
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    module.__dict__.update(
-        dataclasses=dataclasses,
-        functools=functools,
-        inspect=inspect,
-        weakref=weakref,
-        Protocol=Protocol,
-        torch=SimpleNamespace(bfloat16="torch.bfloat16"),
-        cutlass=SimpleNamespace(BFloat16="torch.bfloat16", Int32="int32", Int64="int64"),
-        TunableRunner=object,
-        logger=SimpleNamespace(debug=lambda *args: None),
-        get_sm_version=lambda: 107,
-        ceil_div=lambda a, b: (a + b - 1) // b,
-        pad_up=lambda a, b: (a + b - 1) // b * b,
-    )
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(_OP), "exec"), module.__dict__)
-    module.IS_MEGAMOE_OP_AVAILABLE = True
-    module.RubinInferenceGenphaseMegaMoE = _UgpuGenphaseMetadata
-    module.RubinInferenceMegaMoE = _UgpuGenericMetadata
-    monkeypatch.setattr(module, "_max_active_clusters", lambda *args: 46)
-    return module
-
-
 def _ugpu_problem(**overrides: object) -> dict:
     values = dict(
         world_size=4,
@@ -1959,57 +1913,52 @@ def _ugpu_problem(**overrides: object) -> dict:
 @pytest.mark.parametrize("capacity", [64, 2048])
 @pytest.mark.cpu_only
 def test_bf16_localized_query_and_runner_share_consumer(
-    ugpu_op: types.ModuleType,
+    op: types.ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     layout: str,
     capacity: int,
     die_smid_mask: tuple | None,
 ) -> None:
-    package = "tensorrt_llm._torch.moe.kernels.cutedsl_megamoe"
-    imports = {
-        "cutlass.cute.nvgpu": {"OperandMajorMode": SimpleNamespace(K="K")},
-        "tensorrt_llm._torch.moe.kernels.megamoe_kernels": {
-            "BlackwellInferenceMegaMoE": _UgpuGenericMetadata,
-            "RubinInferenceMegaMoE": _UgpuGenericMetadata,
-            "RubinInferenceGenphaseMegaMoE": _UgpuGenphaseMetadata,
-        },
-        package + ".api": {"ImplDesc": dict, "ProblemDesc": dict},
-        package + ".quant_def": {
-            "CombineFormat": SimpleNamespace(parse=lambda value: value),
-            "QuantKind": SimpleNamespace(nvfp4=SimpleNamespace(instruction_k=lambda mode: 128)),
-        },
-    }
-    for name, values in imports.items():
-        module = types.ModuleType(name)
-        module.__dict__.update(values)
-        monkeypatch.setitem(sys.modules, name, module)
+    kernels = sys.modules["tensorrt_llm._torch.moe.kernels.megamoe_kernels"]
+    for name, metadata in (
+        ("BlackwellInferenceMegaMoE", _UgpuGenericMetadata),
+        ("RubinInferenceMegaMoE", _UgpuGenericMetadata),
+        ("RubinInferenceGenphaseMegaMoE", _UgpuGenphaseMetadata),
+    ):
+        monkeypatch.setattr(kernels, name, metadata)
+        monkeypatch.setattr(op, name, metadata, raising=False)
     calls = []
-    original = ugpu_op._construct_megamoe_kernel
+    original = op._construct_megamoe_kernel
 
     def construct(**kwargs: object) -> tuple:
         calls.append(kwargs)
         return original(**kwargs)
 
-    monkeypatch.setattr(ugpu_op, "_construct_megamoe_kernel", construct)
-    monkeypatch.setattr(ugpu_op, "_megamoe_ugpu_die_smid_mask", lambda: die_smid_mask)
+    monkeypatch.setattr(op, "_construct_megamoe_kernel", construct)
+    monkeypatch.setattr(op, "_megamoe_ugpu_die_smid_mask", lambda: die_smid_mask)
     problem = _ugpu_problem(ugpu_weight_layout=layout, max_tokens_per_rank=capacity)
     query = {
         key: value for key, value in problem.items() if key not in {"local_rank", "output_dtype"}
     }
-    properties = ugpu_op.query_megamoe_kernel_properties(**query)
+    properties = op.query_megamoe_kernel_properties(**query)
     assert (properties.shared_workspace_bytes, properties.supports_direct_inputs) == (
         (512, True) if capacity <= 1024 else (1024, False)
     )
-    runner = ugpu_op.Sm100MegaMoENvfp4Runner(**problem)
+    runner = op.Sm100MegaMoENvfp4Runner(**problem)
     # Generic (prefill) buckets keep the baseline's default tactic; only genphase pins one.
     tactic = (
-        ugpu_op._megamoe_ugpu_tactic()
+        op._megamoe_ugpu_tactic()
         if capacity <= 1024
-        else ugpu_op._default_megamoe_tactic_for_key(
-            runner._tactic_lookup_key(), num_tokens=capacity
-        )
+        else op._default_megamoe_tactic_for_key(runner._tactic_lookup_key(), num_tokens=capacity)
     )
-    assert (tactic == ugpu_op._megamoe_ugpu_tactic()) == (capacity <= 1024)
+    assert (tactic == op._megamoe_ugpu_tactic()) == (capacity <= 1024)
+    resolve = Mock(side_effect=RuntimeError("stop before launch"))
+    monkeypatch.setattr(runner, "_resolve_kernel_descriptor", resolve)
+    with pytest.raises(RuntimeError, match="stop before launch"):
+        runner.forward(
+            [SimpleNamespace(shape=(capacity,))] * 12, peer_offsets=[0] * runner.world_size
+        )
+    resolve.assert_called_once_with(tactic, allow_fallback=False)
     kernel = runner._build_kernel_once(tactic)
     assert kernel.problem["expert_count"] == 8
     assert kernel.problem["hidden_size"] == kernel.problem["intermediate_gateup_size"] == 1024
@@ -2032,14 +1981,14 @@ def test_bf16_localized_query_and_runner_share_consumer(
         call["common"].setdefault("shared_gate_up_clamp", None)
     assert calls[0] == calls[1]
     assert calls[0]["ugpu_weight_layout"] == layout
-    ordinary = ugpu_op.Sm100MegaMoENvfp4Runner(**{**problem, "ugpu_weight_layout": "none"})
+    ordinary = op.Sm100MegaMoENvfp4Runner(**{**problem, "ugpu_weight_layout": "none"})
     assert runner.unique_id() != ordinary.unique_id()
     # Default tactic tables are keyed without the layout.
     assert runner._tactic_lookup_key() == ordinary._tactic_lookup_key()
     # A device whose dies map differently keeps the rank-identical unique_id() but gets its own
     # kernel, descriptor and workspace cache entries; the default path never reads the mask.
     key, ordinary_key = runner._tactic_cache_key(tactic), ordinary._tactic_cache_key(tactic)
-    monkeypatch.setattr(ugpu_op, "_megamoe_ugpu_die_smid_mask", lambda: (3, 0, 0, 0))
-    assert ugpu_op.Sm100MegaMoENvfp4Runner(**problem).unique_id() == runner.unique_id()
+    monkeypatch.setattr(op, "_megamoe_ugpu_die_smid_mask", lambda: (3, 0, 0, 0))
+    assert op.Sm100MegaMoENvfp4Runner(**problem).unique_id() == runner.unique_id()
     assert runner._tactic_cache_key(tactic) != key
     assert ordinary._tactic_cache_key(tactic) == ordinary_key

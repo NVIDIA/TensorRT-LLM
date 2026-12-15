@@ -2002,7 +2002,7 @@
   "unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py": 19.955,
   "unittest/_torch/moe/impls/test_trtllm_cutedsl_fused_fc12.py": 19.411,
   "unittest/_torch/moe/impls/test_trtllm_cutedsl_grouped_gemm.py": 19.102,
-  "unittest/_torch/moe/impls/test_trtllm_cutedsl_mega_moe.py -k \"helper_slots_widen or create_weights_supports or initial_streaming_load or partial_load_rejected\"": 20.639,
+  "unittest/_torch/moe/impls/test_trtllm_cutedsl_mega_moe.py -k \"helper_slots_widen or initial_streaming_load or partial_load_rejected\"": 20.639,
   "unittest/_torch/moe/impls/test_trtllm_trtllm_gen_fused_moe.py": 19.349,
   "unittest/_torch/moe/kernels/parallel": 204.182,
   "unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py": 57.497,

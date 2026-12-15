@@ -149,41 +149,18 @@ def test_drain_tail_window_checkpoints_at_full_batch_length():
 def test_drain_ending_before_apply_changes_nothing():
     """A window on the last requests of a batch, which end before an update would apply, must not
     put layers back to the home layout: it is short of a decision's rows, so the replicas stay."""
-    model = dataclasses.replace(MODEL, replica_us=1.0)  # a replica costs: home wins on a tail
-
-    def drain(steps_left: float) -> tuple:
-        decider = make_decider(model)
-        lags, opened, forwards = [], 0, 1
-        for window in range(3):
-            _, schedule = close(decider, window, FULL, forwards)
-            lags.append(schedule[3] - (opened + forwards))  # its close to its apply
-            opened, forwards = schedule[2], schedule[5]
-        before = decider.layout.copy(), decider.shares.copy()
-        # The batch's last requests: a tenth of them, 3 tokens accepted per step.
-        stats = decider.stats
-        rows = np.full(E, float(TAIL))
-        rows[0] *= 4.0
-        stats[:, : L * E] = np.tile(rows * forwards, L)
-        stats[:, L * E : L * (E + 1)] = forwards
-        stats[:, L * (E + 1) : L * (E + 2)] = 2
-        totals = L * (E + 2) + rt.FIELDS.index("remaining")
-        stats[:, totals : totals + 3] = [steps_left * 3.0 * 24.0, 24.0, 72.0]
-        return decider.decide(3), before, decider, sorted(lags)[(len(lags) - 1) // 2]
-
-    lag = drain(1.0)[3]
-    assert lag > 1
-    # More steps left than an update takes to apply: the window is short of the rows of a decision, so
-    # it is no sample. It installs and refreshes nothing, and it retires the replicas only once holding
-    # them has cost more than getting them back (test_a_short_window_retires_by_the_rent_to_buy_price).
-    update, before, decider, _ = drain(4.0 * lag)
-    assert update.empty and update.reason == "no_payback"
-    assert (decider.layout == before[0]).all() and (decider.shares == before[1]).all()
-    assert (before[0] != decider.config.home_layouts).any()
-    # As many or fewer: the batch ends before the update would apply, so nothing changes.
-    for steps_left in (lag, lag / 2.0):
-        update, before, decider, _ = drain(steps_left)
-        assert update.empty and update.reason == "no_payback"
-        assert (decider.layout == before[0]).all() and (decider.shares == before[1]).all()
+    # At 60 us per replica, even three tail steps cost more than rebuilding (315 us).
+    # Only the six-step apply lag prevents retirement.
+    decider, forwards = installed_on_the_full_batch(dataclasses.replace(MODEL, replica_us=60.0))
+    for steps_left in (3, 6, 7):
+        trial = copy.deepcopy(decider)
+        update, _ = sized_window(trial, 3, TAIL, 24.0, forwards, steps_left)
+        if steps_left == 7:
+            assert sorted(update.tables) == [0, 1]
+            assert (trial.layout == decider.config.home_layouts).all()
+        else:
+            assert update.empty and update.reason == "no_payback"
+            assert (trial.layout == decider.layout).all() and (trial.shares == decider.shares).all()
 
 
 def test_a_retirement_waits_out_a_drain_that_ends_before_it_applies():
@@ -244,7 +221,9 @@ def sized_window(decider, index, per_expert, requests, forwards, steps_left=33.0
     totals = L * (E + 2) + rt.FIELDS.index("remaining")
     stats[:, totals : totals + 3] = [steps_left * 3.0 * requests, requests, 3.0 * requests]
     update = decider.decide(index)
-    moved = np.array([[10 * index + 9, len(update.moved), 0.01, 0]] * R)
+    # Apply six calls after the close, even when the scheduled window spans many forwards.
+    copied_call = decider.open_call + forwards + 5
+    moved = np.array([[copied_call, len(update.moved), 0.01, 0]] * R)
     return update, decider.schedule(index, moved)
 
 
@@ -277,30 +256,32 @@ def test_a_window_short_of_the_rows_of_a_decision_is_no_sample():
 
 
 def test_a_short_window_retires_by_the_rent_to_buy_price():
-    decider, forwards = installed_on_the_full_batch()
+    decider, forwards = installed_on_the_full_batch(dataclasses.replace(MODEL, replica_us=10.0))
     home = decider.config.home_layouts
-    # Windows of a tenth of the rows keep the replicas at first: getting them back would cost more
-    # than holding them has so far; the window that has held them for long enough retires them.
-    reasons, retired = [], None
-    for index in range(3, 12):
-        update, schedule = sized_window(decider, index, TAIL, 24.0, forwards, 1e5)
-        forwards = schedule[5]
-        reasons.append(update.reason)
-        if update.tables:
-            retired = index
-            break
-    assert (
-        retired is not None and retired > 3 and reasons[:-1] == ["no_payback"] * (len(reasons) - 1)
-    )
-    assert (decider.layout == home).all()
-    # The same windows with a batch that grows keep them however long they last: its low load is over.
-    decider, forwards = installed_on_the_full_batch()
-    for index in range(3, retired):
-        _, schedule = sized_window(decider, index, TAIL, 24.0, forwards, 1e5)
-        forwards = schedule[5]
-    layout = decider.layout.copy()
-    update, _ = sized_window(decider, retired, TAIL, 48.0, forwards, 1e5)
-    assert update.empty and (decider.layout == layout).all() and (layout != home).any()
+    installed = decider.layout.copy()
+    full_close = decider.full_close
+
+    # Drain in two steps. A second window at the same load would fill its new schedule.
+    assert (forwards + 1) * per_forward(4) < TARGET
+    update, schedule = sized_window(decider, 3, 4, 24.0, forwards, 1e5)
+    assert update.empty and update.reason == "no_payback"
+    assert (decider.layout == installed).all() and decider.full_close == full_close
+    forwards = schedule[5]
+    assert (forwards + 1) * per_forward(TAIL) < TARGET
+    assert decider.open_call + forwards - full_close >= 64
+
+    # With expert 0 split three ways, the two replicas save 151 2/3 us per full step.
+    # Rebuilding costs 5 us for the copy plus six such steps (915 us). At the tail
+    # they cost 18 1/3 us per step, so 49 steps keep them and 50 retire them.
+    for requests, steps_left, retires in [(24, 49, False), (24, 50, True), (48, 64, False)]:
+        trial = copy.deepcopy(decider)
+        update, _ = sized_window(trial, 4, TAIL, requests, forwards, steps_left)
+        assert trial.full_close == full_close
+        assert [window for window, *_ in trial.kept] == [1, 2]
+        if retires:
+            assert sorted(update.tables) == [0, 1] and (trial.layout == home).all()
+        else:
+            assert update.empty and (trial.layout == installed).all()
 
     # A full sample window spanning two calibrated buckets weights ``self.full`` by ``buckets``,
     # not by ``primary_bucket`` alone (5/8 * 0.2 + 3/8 * 1.8 == 0.8 > primary scale 0.2).
@@ -949,14 +930,12 @@ def test_an_update_that_installs_one_layer_and_retires_another_checks_both_kinds
 
 
 def test_steps_no_slower_keep_the_install_and_end_the_check():
-    d = decider()
-    window(d, 0, -1)
     for ms in (-0.5, -0.1):  # faster; or as fast as predicted within the noise, resolved to it
+        d = decider()
+        window(d, 0, -1)
         kept = window(d, 1, 0, slow(0, ms))
         assert kept.reason != "rollback" and kept.step_check[0] == "kept" and d.check is None
         assert not d.penalties and (d.layout != HOME).any()
-        d = decider()
-        window(d, 0, -1)
 
 
 def test_slower_once_then_not_keeps_the_install():

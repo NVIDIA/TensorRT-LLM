@@ -15,25 +15,28 @@ from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import MegaMoE
 
 ROWS, TOP_K = 16, 6
 
+_NEEDS_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 _DEVICES = [
     pytest.param("cpu", marks=pytest.mark.cpu_only),
-    pytest.param(
-        "cuda",
-        marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device"),
-    ),
+    pytest.param("cuda", marks=_NEEDS_CUDA),
 ]
 
 
-@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
     "id_dtype,out_dtype",
     [(torch.int32, torch.int64), (torch.int32, torch.int32), (torch.int64, torch.int64)],
 )
 @pytest.mark.parametrize("rows", [0, 1, 7, ROWS])
-@pytest.mark.parametrize("hidden", [None, 7168, 2080])
+@pytest.mark.parametrize(
+    "hidden,device",
+    [
+        pytest.param(None, "cpu", marks=pytest.mark.cpu_only),
+        pytest.param(None, "cuda", marks=_NEEDS_CUDA),
+        pytest.param(7168, "cuda", marks=_NEEDS_CUDA),
+        pytest.param(2080, "cuda", marks=_NEEDS_CUDA),
+    ],
+)
 def test_stage_routes_matches_torch_copies_and_fills(device, id_dtype, out_dtype, rows, hidden):
-    if device == "cpu" and hidden is not None:
-        pytest.skip("fused quantization requires CUDA")
     gen = torch.Generator().manual_seed(rows)
     info = torch.iinfo(torch.int32)
     ids = torch.randint(-1, 384, (rows, TOP_K), dtype=id_dtype, generator=gen)

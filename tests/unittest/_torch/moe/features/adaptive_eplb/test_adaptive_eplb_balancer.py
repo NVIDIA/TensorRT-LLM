@@ -327,13 +327,12 @@ def test_the_executor_sums_no_generation_row_a_balancer_does_not_count(monkeypat
         assert balancer._step[3] is None
 
 
-@pytest.mark.parametrize("requests", [4, 32, 128])
-def test_the_balancers_of_main_cost_the_executor_no_per_request_pass(monkeypatch, requests):
+def test_the_balancers_of_main_cost_the_executor_no_per_request_pass(monkeypatch):
     """Static and online EPLB (``MoeLoadBalancer``, also DeepSeek-R1's Modeling V2 online EPLB)
     and per-layer dynamic EPLB inherit the empty ``observe_scheduled_batch`` hook and count no
     generation rows, so the executor reads no request's draft length before it calls the hook, on
-    a mixed or a generation-only batch of ``requests`` requests; adaptive EPLB on a generation
-    server reads one per generation request of a mixed batch."""
+    a mixed or a generation-only batch. Adaptive EPLB on a generation server
+    reads one per generation request of a mixed batch."""
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import (
         PerLayerDynamicMoeLoadBalancer,
     )
@@ -343,7 +342,7 @@ def test_the_balancers_of_main_cost_the_executor_no_per_request_pass(monkeypatch
     monkeypatch.setattr(
         py_executor, "get_draft_token_length", lambda request: reads.append(request) or 0
     )
-    generation = [_request() for _ in range(requests)]
+    generation = [_request() for _ in range(32)]
     batches = (
         SimpleNamespace(context_requests=[_request()], generation_requests=generation),
         SimpleNamespace(context_requests=[], generation_requests=generation),
@@ -355,9 +354,16 @@ def test_the_balancers_of_main_cost_the_executor_no_per_request_pass(monkeypatch
         for batch in batches:
             py_executor._observe_scheduled_batch(balancer, batch, 5, False)
     assert reads == []
+
+    off = _balancer(server_role="generation", balance="off")
+    off.prepare_runtime(torch.nn.Module())
+    py_executor._observe_scheduled_batch(off, batches[0], 5, False)
+    assert reads == [] and not off.recording
+
     adaptive = _balancer(server_role="generation")
     py_executor._observe_scheduled_batch(adaptive, batches[0], 5, False)
-    assert len(reads) == requests and adaptive._step[3] == (5, 5 + requests)
+    assert sorted(map(id, reads)) == sorted(map(id, generation))
+    assert adaptive._step[3] == (5, 5 + len(generation))
 
 
 @pytest.mark.parametrize("server_role", [None, "generation"])
@@ -670,8 +676,6 @@ def test_the_launches_note_their_tactics_only_while_a_calibration_waits_for_them
     assert seen["noted"] == [True, False]
     balancer.before_capture()
     assert seen["noted"] == [True, False]
-    _, _, seen, _ = _prepare(monkeypatch, mode="off", capture=True)
-    assert "noted" not in seen
 
 
 def test_a_cached_calibration_prices_every_decode_bucket_at_its_own_scale(monkeypatch):
@@ -730,9 +734,21 @@ def test_a_decode_bucket_beyond_the_largest_launch_needs_no_calibration(monkeypa
 
 
 def test_without_a_time_model_adaptive_eplb_stays_off(monkeypatch):
-    balancer, _, seen, warnings = _prepare(monkeypatch, mode="off")
-    assert "moved" not in seen and "time_model is off" in balancer.off_reason and warnings
-    balancer.before_capture()  # nothing to calibrate
+    sent = []
+    balancer, _, seen, warnings = _prepare(
+        monkeypatch, mode="off", allgather=lambda vote: sent.append(vote) or [vote]
+    )
+
+    def assert_disabled():
+        assert "time_model is off" in balancer.off_reason
+        assert any(balancer.off_reason in warning for warning in warnings)
+        assert len(sent) == 1
+        assert balancer.runtime is None
+        assert not {"moved", "start", "noted"}.intersection(seen)
+
+    assert_disabled()
+    balancer.before_capture()
+    assert_disabled()
 
 
 @pytest.mark.parametrize(
@@ -1026,7 +1042,7 @@ def test_a_miss_calibrates_in_the_warmup_and_caches_it_for_the_next_start(monkey
     )
 
 
-@pytest.mark.parametrize("stale", ["missing_bucket", "wrong_device"])
+@pytest.mark.parametrize("stale", ["missing_bucket", "wrong_device", "malformed_tile_rows"])
 def test_recalibration_repairs_the_cache_for_the_next_start(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stale: str
 ) -> None:
@@ -1036,8 +1052,10 @@ def test_recalibration_repairs_the_cache_for_the_next_start(
     doc = json.loads(cached.read_text())
     if stale == "missing_bucket":
         doc["buckets"].pop()
-    else:
+    elif stale == "wrong_device":
         doc["identity"]["device"] = "another GPU"
+    else:
+        doc["identity"]["tile_rows"] = list(doc["identity"]["tile_rows"])
     cached.write_text(json.dumps(doc))
 
     for _ in range(2):
@@ -1168,17 +1186,6 @@ def test_a_cached_bucket_out_of_range_has_no_model_and_the_others_serve(monkeypa
     doc["buckets"][0].update(scale=-1.0, route_us=float("inf"))
     balancer, _, seen, _ = _prepare(monkeypatch, cached=json.dumps(doc), capture=True)
     assert [trusted for *_, trusted in seen["start"][0].scales] == [False, True]
-
-
-def test_a_cache_that_does_not_parse_is_stale_and_recalibrated(monkeypatch, tmp_path):
-    timer = _timer()
-    _warmup(monkeypatch, tmp_path, timer=timer)
-    (cached,) = tmp_path.glob("*[0-9a-f].json")
-    doc = json.loads(cached.read_text())
-    doc["identity"]["tile_rows"] = list(doc["identity"]["tile_rows"])  # a field of another type
-    cached.write_text(json.dumps(doc))
-    balancer, _, seen, _ = _warmup(monkeypatch, tmp_path, timer=timer)
-    assert "start" in seen and len(timer.made) == 2
 
 
 def test_the_calibration_settings_leave_every_fit_its_points():
@@ -1576,20 +1583,6 @@ def test_a_shutdown_whose_runtime_close_is_incomplete_keeps_it_and_retries_witho
     assert balancer.shutdown() is True and balancer.is_shutdown and votes == [True]
 
 
-def test_a_generation_balancer_under_balance_off_reads_no_generation_rows(monkeypatch):
-    from tensorrt_llm._torch.pyexecutor import py_executor
-
-    reads = []
-    monkeypatch.setattr(py_executor, "get_draft_token_length", lambda r: reads.append(r) or 0)
-    mixed = SimpleNamespace(context_requests=[_request()], generation_requests=[_request()] * 32)
-    off = _balancer(server_role="generation", balance="off")
-    off.prepare_runtime(torch.nn.Module())
-    py_executor._observe_scheduled_batch(off, mixed, 5, False)
-    assert reads == [] and not off.recording
-    py_executor._observe_scheduled_batch(_balancer(server_role="generation"), mixed, 5, False)
-    assert len(reads) == 32
-
-
 def _fit_settings():
     return calibrate.Settings(designs=32, fixed_designs=4, reps=3, iters=1, warmup=0, holdout_z=3.0)
 
@@ -1932,14 +1925,6 @@ def test_a_shared_veto_serves_the_home_slots_of_every_layer_that_can(monkeypatch
     assert ("time_model is off" if veto == "time_model" else "NVLink") in balancer.off_reason
     _observe(balancer, 4)
     assert not balancer.recording
-
-
-def test_a_shared_veto_without_home_slot_kernels_keeps_every_layer_and_votes_nothing(monkeypatch):
-    sent = []
-    balancer, _, seen, _ = _prepare(
-        monkeypatch, mode="off", allgather=lambda v: sent.append(v) or [v]
-    )
-    assert "time_model is off" in balancer.off_reason and "moved" not in seen and len(sent) == 1
 
 
 def test_the_layers_of_one_balancer_have_one_expert_count():

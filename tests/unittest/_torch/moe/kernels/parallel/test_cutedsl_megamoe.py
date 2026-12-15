@@ -141,6 +141,8 @@ def test_role_join_precedes_tail_reset() -> None:
     ]
     # This join is outside every warp-role branch, including idle/gather/TMA roles.
     assert len(joins) == 1
+    gathers = _calls(kernel, "self._mainloop.run_tma_gather_b1")
+    assert gathers and all(call.lineno < joins[0].lineno for call in gathers)
     resets = _calls(tail, "self.tail.reset_tail_space")
     assert resets and all(call.lineno > joins[0].lineno for call in resets)
     # The tail helper clears both workspace spans.
