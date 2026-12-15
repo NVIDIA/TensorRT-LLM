@@ -121,7 +121,7 @@ def test_the_staging_presents_both_levels():
         prefill(b, one, written)
         group = read_group(manager)
         cache = manager.kv_cache_map[1]
-        level1 = list(cache.get_in_place_page_indices(group))[:12]
+        level1 = list(cache.get_level_page_indices(1, group))[:12]
         assert [slot >= 0 for slot in level1] == [False] * 2 + [True] * 8 + [False] * 2
         staging = _staged(manager, 1, 12 * BLOCK, "both_levels")
         for layer in sorted(manager.layer_offsets):

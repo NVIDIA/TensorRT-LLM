@@ -279,7 +279,7 @@ def test_default_mixed_dsv4_sets_hot_window_blocks_and_explicit_share_wins():
     assert blocks_dsa is None and blocks_dense is None
 
 
-def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fits():
+def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fits(monkeypatch):
     from types import SimpleNamespace
 
     import numpy as np
@@ -349,6 +349,7 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
     assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) == 4 * 32
 
     # 5. Two layer groups sharing one gpu.lo pool (3+3=6 incoming vs 4 available) -> trims to 2 blocks (64 tokens).
+    import tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse as reuse_mod
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
         AttentionLayerConfig,
         BufferConfig,
@@ -367,7 +368,6 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
         ],
         layers=[
             AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=1024)]),
-            AttentionLayerConfig(layer_id=1, buffers=[BufferConfig(role="key", size=2048)]),
         ],
     )
     shared_stats = {
@@ -392,4 +392,5 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
             "restore_level": np.array([1, 1, 1], dtype=np.int8),
         },
     )
+    monkeypatch.setattr(reuse_mod, "read_in_place_layer_groups", lambda _native: frozenset({0, 1}))
     assert reuse_fit_cut(shared_mgr, shared_kc, prompt_tokens=10 * 32) == 2 * 32

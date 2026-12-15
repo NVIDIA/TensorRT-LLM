@@ -109,7 +109,7 @@ def test_without_levels_the_messages_carry_mains_keys():
         "device_id", "attention", "aux_meta", "page_table", "bounded_replay_on_generation", "protocol_version",
         "num_draft_layers",
     ]  # fmt: skip
-    assert packed["protocol_version"] == 4
+    assert packed["protocol_version"] == _rank_info().protocol_version
     assert RankInfo.from_bytes(_rank_info().to_bytes()).low_pools is None
     request = _recv([3, -1, 5])
     assert list(msgpack.unpackb(request.to_bytes(), raw=False)) == [
