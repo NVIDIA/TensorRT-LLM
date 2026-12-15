@@ -13,7 +13,7 @@ import torch
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.pyexecutor.perf_metrics_manager import PerfMetricsManager
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _row_with_mm_encoder_stats
 from tensorrt_llm._torch.tensor_lru_cache import TensorLRUCache
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig
 
@@ -55,7 +55,7 @@ class _ReuseCacheModel(MultimodalModelMixin):
 
 
 @pytest.mark.parametrize("encoder_cache_max_bytes", [64, 0])
-def test_encoder_stats_carry_the_reuse_cache_totals(encoder_cache_max_bytes):
+def test_encoder_stats_carry_the_reuse_cache_totals(encoder_cache_max_bytes: int) -> None:
     # With reuse off the cache still exists (it stages encoder outputs) and is not reported.
     cache = TensorLRUCache(64)
     cache.put("stored", torch.zeros(4, dtype=torch.float32))
@@ -177,12 +177,17 @@ def test_encoder_events_are_reused_between_downsampled_stats_records():
     assert manager._forward_event_pool == [(start, end)]
 
 
+@pytest.mark.parametrize("with_cache", [False, True])
 @pytest.mark.parametrize("attention_dp", [False, True])
-def test_encoder_samples_are_not_duplicated_by_adp_fanout(attention_dp, monkeypatch):
+def test_encoder_samples_are_not_duplicated_by_adp_fanout(
+    attention_dp: bool, with_cache: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("TLLM_METRICS_ALL_RANKS", raising=False)
     manager = MagicMock()
-    manager.take_encoder_gpu_times_ms.return_value = [2.5]
+    # A reported cache puts the field on every measured row, also without encoder calls.
+    manager.take_encoder_gpu_times_ms.return_value = [] if with_cache else [2.5]
     executor = SimpleNamespace(
+        _mm_encoder_reuse_cache=TensorLRUCache(64) if with_cache else None,
         enable_attention_dp=False,
         disable_overlap_scheduler=False,
         dist=SimpleNamespace(tp_size=2, pp_size=1),
@@ -198,18 +203,48 @@ def test_encoder_samples_are_not_duplicated_by_adp_fanout(attention_dp, monkeypa
     executor._stats_scheduler_mode = partial(PyExecutor._stats_scheduler_mode, executor)
     executor._take_mm_encoder_stats = partial(PyExecutor._take_mm_encoder_stats, executor)
 
+    expected = {"gpuTimesMS": [2.5]}
+    if with_cache:
+        cache = dict(hits=0, misses=0, evictions=0, currentBytes=0, itemCount=0, maxBytes=64)
+        expected = {"gpuTimesMS": [], "cache": cache}
     if attention_dp:
         # Rank 0 appends the fanout rows of every rank, in rank order.
-        rows = [json.dumps({"attentionDpRank": rank}) for rank in (0, 1)]
-        PyExecutor._append_stats_rows(executor, rows)
-        encoder_stats = [json.loads(row).get("multimodalEncoderStats") for row in executor.stats]
+        rank_rows = [{"attentionDpRank": rank, "requestStats": [{"id": rank}]} for rank in (0, 1)]
+        PyExecutor._append_stats_rows(executor, [json.dumps(row) for row in rank_rows])
+        # Only rank 0's row gains the field; the rest of both rows is unchanged.
+        rank_rows[0]["multimodalEncoderStats"] = expected
+        assert [json.loads(row) for row in executor.stats] == rank_rows
     else:
         PyExecutor._append_iter_stats(executor, MagicMock())
-        encoder_stats = [record[8] for record in executor.stats]
-
-    expected = {"gpuTimesMS": [2.5]}
-    assert encoder_stats == ([expected, None] if attention_dp else [expected])
+        assert [record[8] for record in executor.stats] == [expected]
     manager.take_encoder_gpu_times_ms.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        '{"attentionDpRank": 0, "requestStats": [{"id": 7}]}',
+        '{"attentionDpRank": 0, "kvCacheStats": {}}',
+        r'{"escaped": "\u00e9 {}"}',
+        '{"raw": "\u00e9}"}',
+        # Forms a fanout row never has: these are parsed.
+        "{}",
+        "{ }",
+        '{"attentionDpRank": 0}\n',
+        '{"multimodalEncoderStats": {"gpuTimesMS": [1.0]}, "attentionDpRank": 0}',
+    ],
+)
+def test_row_with_mm_encoder_stats_equals_a_parsed_update(row: str) -> None:
+    stats = {"gpuTimesMS": [], "cache": {"hits": 1}}
+    expected = json.loads(row)
+    expected["multimodalEncoderStats"] = stats
+
+    result = _row_with_mm_encoder_stats(row, stats)
+
+    # Key order and repeated keys count: objects are compared as their key-value pairs.
+    assert json.loads(result, object_pairs_hook=list) == json.loads(
+        json.dumps(expected), object_pairs_hook=list
+    )
 
 
 def _make_emitting_request(request_id):
