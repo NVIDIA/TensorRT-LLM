@@ -3861,7 +3861,19 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             torch.cuda.current_stream().wait_event(cached[2])
         return pages, table, counts, row_requests, cached[1]
 
-    def _sparse_schedule_inputs(self, owner: int, sparse_block: int):
+    def _sparse_schedule_inputs(
+        self, owner: int, sparse_block: int
+    ) -> (
+        tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            tuple[int, int, int, int, int, int, bool, bool],
+        ]
+        | None
+    ):
         """``(pages, table, counts, row_requests, blocks, serial)`` of ``owner``'s sparse
         logits schedule for this forward, or None when the paged sparse path is unavailable."""
         from tensorrt_llm.deep_gemm import get_num_sms

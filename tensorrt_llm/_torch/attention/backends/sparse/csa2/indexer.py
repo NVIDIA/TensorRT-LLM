@@ -1266,9 +1266,7 @@ class CSA2Indexer(Indexer):
                     q_data.dtype,
                     self.sparse_block,
                 )
-            from ....kernels.blackwell.paged_mqa_logits.fp4_paged_sparse_mqa_logits import (
-                try_fp4_paged_sparse_mqa_logits,
-            )
+            from .fp4_paged_sparse_mqa_logits import try_fp4_paged_sparse_mqa_logits
 
             q = q_data.contiguous()
             scales = q_scale.reshape(count, self.n_heads)

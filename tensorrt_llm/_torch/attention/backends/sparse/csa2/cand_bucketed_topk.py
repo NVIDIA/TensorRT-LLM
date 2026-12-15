@@ -5,6 +5,8 @@ import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
+from .sm103_support import sm103_indexer_supported
+
 
 def try_cand_bucketed_topk_(
     logits: torch.Tensor,
@@ -13,9 +15,10 @@ def try_cand_bucketed_topk_(
     output: torch.Tensor,
     page_rows: int,
 ) -> bool:
-    """Use the SM103 FP32 selector for short CSA2 fused decode rows."""
-    from ....backends.sparse.csa2.sm103_support import sm103_indexer_supported
-
+    """Select from FP32 ``logits`` with per-row int32 ``visible`` lengths and bool
+    ``valid_pages`` flags for pages of ``page_rows`` columns. Write int32 ``output``
+    in place on success. Return False when the caller should use CuTe.
+    """
     op = getattr(torch.ops.trtllm, "csa2_cand_bucketed_topk_sm103", None)
     if (
         op is None

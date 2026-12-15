@@ -37,11 +37,18 @@ namespace
 {
 
 using Qk = cutlass::float_e2m1_t;
-using KvAccessor = deep_gemm::sparse_mqa_detail::PagedSparseKVAccessor<kIndexPageRows, 8, Qk>;
 using namespace deep_gemm::layout::sparse_mqa_logits;
 
-constexpr int kThreads = get_num_threads(5);
-constexpr int kSmemBytes = sizeof(SharedStorage<kBlockQ, 8, 640, 2, 5, 5, Qk>);
+constexpr int kSparseBlock = 8;
+constexpr int kSplitKv = 640;
+constexpr int kNumQStages = 2;
+constexpr int kNumKvStages = 5;
+constexpr int kNumTmemStages = 5;
+constexpr int kNumMathWarpGroups = 5;
+using KvAccessor = deep_gemm::sparse_mqa_detail::PagedSparseKVAccessor<kIndexPageRows, kSparseBlock, Qk>;
+constexpr int kThreads = get_num_threads(kNumMathWarpGroups);
+constexpr int kSmemBytes
+    = sizeof(SharedStorage<kBlockQ, kSparseBlock, kSplitKv, kNumQStages, kNumKvStages, kNumTmemStages, Qk>);
 
 template <int kNumSms>
 __global__ __launch_bounds__(kThreads, 1) void fp4PagedSparseMqaLogits(SparsePagedMqaParams const __grid_constant__ a,
@@ -49,9 +56,10 @@ __global__ __launch_bounds__(kThreads, 1) void fp4PagedSparseMqaLogits(SparsePag
     CUtensorMap const __grid_constant__ weights)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1030
-    deep_gemm::sm100_sparse_mqa_logits_core_impl<8, 2, 5, 5, 5, kNumSms, kBlockQ, false, Qk, KvAccessor, true>(
-        a.logitsStride, reinterpret_cast<nv_bfloat16*>(a.logits), a.schedule, q, scales, weights,
-        KvAccessor(a.pages, a.pageStride), a.tailCursor, a.blocks);
+    deep_gemm::sm100_sparse_mqa_logits_core_impl<kSparseBlock, kNumQStages, kNumKvStages, kNumTmemStages,
+        kNumMathWarpGroups, kNumSms, kBlockQ, false, Qk, KvAccessor, true>(a.logitsStride,
+        reinterpret_cast<nv_bfloat16*>(a.logits), a.schedule, q, scales, weights, KvAccessor(a.pages, a.pageStride),
+        a.tailCursor, a.blocks);
 #else
     __trap();
 #endif
@@ -108,6 +116,19 @@ bool sparsePagedMqaSupported()
 #endif
 }
 
+int64_t sparsePagedMqaScheduleBytes(int64_t rows, int64_t blocks, int64_t numSms)
+{
+#if defined(TRTLLM_CSA2_SPARSE_MQA) && !defined(PLACEHOLDER_KERNELS)
+    constexpr int64_t kBlocksPerSplit = kSplitKv / kSparseBlock;
+    auto const splits = rows * deep_gemm::math::ceil_div(blocks, kBlocksPerSplit);
+    auto const entries = deep_gemm::math::align(splits, numSms);
+    return sizeof(MetadataHeader) + splits * (sizeof(KVSplitHeader) + kBlocksPerSplit * sizeof(KVBlockInfo))
+        + entries * sizeof(ScheduleEntry);
+#else
+    TLLM_THROW("Sparse paged MQA schedule sizing requires an sm_103a build with DeepGEMM");
+#endif
+}
+
 void runSparsePagedMqa(SparsePagedMqaParams const& params, int32_t numSms, cudaStream_t stream)
 {
 #if defined(TRTLLM_CSA2_SPARSE_MQA) && !defined(PLACEHOLDER_KERNELS)
@@ -117,6 +138,7 @@ void runSparsePagedMqa(SparsePagedMqaParams const& params, int32_t numSms, cudaS
     }
     else
     {
+        TLLM_CHECK_WITH_INFO(numSms == 152, "Unsupported SM count for sparse paged MQA: %d", numSms);
         launchSparsePagedMqa<152>(params, stream);
     }
 #else

@@ -187,13 +187,10 @@ std::optional<at::Tensor> csa2SparsePagedMqaLogitsSm103(at::Tensor const& q, at:
         "csa2_fp4_paged_sparse_mqa_logits_sm103: expected aligned BF16 weights [rows, 32]");
     TORCH_CHECK(blocks > 0 && blocks <= 2048 && blocks % 4 == 0,
         "csa2_fp4_paged_sparse_mqa_logits_sm103: expected 1..2048 sparse blocks, in multiples of four");
-    // DeepGEMM's metadata allocation for 640-token splits. The device also checks its header.
-    auto const maxSplits = rows * ((blocks + 79) / 80);
-    auto const maxEntries = ((maxSplits + numSms - 1) / numSms) * numSms;
     TORCH_CHECK(schedule.device() == q.device() && schedule.scalar_type() == at::kByte && schedule.dim() == 1
             && schedule.is_contiguous() && isAlignedPtr(schedule.data_ptr(), 16),
         "csa2_fp4_paged_sparse_mqa_logits_sm103: expected matching DeepGEMM paged schedule");
-    if (schedule.numel() != 16 + maxSplits * (16 + 80 * 8) + maxEntries * 16)
+    if (schedule.numel() != csa2::sparsePagedMqaScheduleBytes(rows, blocks, numSms))
     {
         return std::nullopt;
     }

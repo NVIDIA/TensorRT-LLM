@@ -5,6 +5,8 @@ import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
+from .sm103_support import sm103_indexer_supported
+
 
 def try_fp4_paged_sparse_mqa_logits(
     q: torch.Tensor,
@@ -15,9 +17,12 @@ def try_fp4_paged_sparse_mqa_logits(
     blocks: int,
     sparse_block: int,
 ) -> torch.Tensor | None:
-    """Score an SM103 high-row paged schedule at full CSA2 candidate width."""
-    from ....backends.sparse.csa2.sm103_support import sm103_indexer_supported
-
+    """Return BF16 scores for packed int8 FP4 ``q`` of shape [rows, 32, 64],
+    int32 ``scales`` and BF16 ``weights`` of shape [rows, 32], and packed uint8
+    ``pages`` of shape [pages, 64, 1, 68]. The DeepGEMM ``schedule`` describes
+    up to ``blocks`` candidates of ``sparse_block`` tokens per row.
+    Return None when the caller should use the stock DeepGEMM scorer.
+    """
     op = getattr(torch.ops.trtllm, "csa2_fp4_paged_sparse_mqa_logits_sm103", None)
     if (
         op is None

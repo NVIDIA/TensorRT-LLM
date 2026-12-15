@@ -512,6 +512,10 @@ The same switch also disables incremental page-table updates across batch sizes,
 packed uploads of changed rows, and the attention-DP unchanged-page check.
 The cache manager reads this switch when it creates the page tables.
 
+The Modeling V2 DeepSeek-V4.1 indexer keeps its existing scoring and selection.
+The built-in bucketed Top-K also checks the logits width during graph capture,
+where the width comes from the configured context limit divided by the ratio.
+
 ## Cache lifecycle and speculation
 
 `CSA2CacheManager` specializes `KVCacheManagerV2` and reuses allocation,

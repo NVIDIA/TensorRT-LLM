@@ -1,10 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.csa2 import decode_select
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import (
+    cand_bucketed_topk,
+    decode_select,
+    fp4_paged_sparse_mqa_logits,
+)
 from tensorrt_llm._torch.attention.backends.sparse.csa2.decode_select import fused_decode_select_
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
@@ -16,29 +26,65 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
     DISABLE_SM103_INDEXER_ENV,
     sm103_indexer_supported,
 )
-from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits import (
-    cand_bucketed_topk,
-    fp4_paged_sparse_mqa_logits,
-)
 
 
 @pytest.fixture
-def sm103(monkeypatch):
+def sm103(monkeypatch: pytest.MonkeyPatch) -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("Requires SM103")
     monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
     assert sm103_indexer_supported()
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "rows,blocks,block_size,sms,native",
+    [
+        (1024, 2048, 8, 148, True),
+        (4096, 2048, 8, 152, True),
+        (1023, 2048, 8, 152, False),
+        (4097, 2048, 8, 152, False),
+        (1024, 1024, 8, 152, False),
+        (1024, 2048, 16, 152, False),
+        (1024, 2048, 8, 100, False),
+    ],
+)
+def test_sparse_mqa_dispatch_guard(
+    monkeypatch: pytest.MonkeyPatch, rows: int, blocks: int, block_size: int, sms: int, native: bool
+) -> None:
+    q = torch.empty((rows, 32, 64), dtype=torch.int8, device="meta")
+    scales = torch.empty((rows, 32), dtype=torch.int32, device="meta")
+    weights = torch.empty((rows, 32), dtype=torch.bfloat16, device="meta")
+    pages = torch.empty((1, 64, 1, 68), dtype=torch.uint8, device="meta")
+    schedule = torch.empty(16, dtype=torch.uint8, device="meta")
+    op = Mock(return_value=q)
+    monkeypatch.setattr(
+        torch.ops.trtllm, "csa2_fp4_paged_sparse_mqa_logits_sm103", op, raising=False
+    )
+    monkeypatch.setattr(fp4_paged_sparse_mqa_logits, "sm103_indexer_supported", lambda device: True)
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setitem(
+        sys.modules, "tensorrt_llm.deep_gemm", SimpleNamespace(get_num_sms=lambda: sms)
+    )
+    result = fp4_paged_sparse_mqa_logits.try_fp4_paged_sparse_mqa_logits(
+        q, scales, pages, weights, schedule, blocks, block_size
+    )
+    assert result is (q if native else None)
+    assert op.call_count == int(native)
+
+
+@pytest.mark.parametrize("width,k", [(1024, 512), (1028, 512), (4096, 512), (4096, 2048)])
 @torch.inference_mode()
-def test_candidate_bucketed_topk_graph(sm103, monkeypatch):
+def test_candidate_bucketed_topk_graph(
+    sm103: None, monkeypatch: pytest.MonkeyPatch, width: int, k: int
+) -> None:
     device = "cuda"
     torch.manual_seed(45)
-    rows, width, k = 8, 4096, 512
+    rows = 8
     logits = torch.randn((rows, width), device=device)
     logits[1].fill_(1)  # Overflow the boundary bucket and resolve every tie by column.
     logits[2].fill_(float("-inf"))
-    valid = torch.ones((rows, width // 64), device=device, dtype=torch.bool)
+    valid = torch.ones((rows, (width + 63) // 64), device=device, dtype=torch.bool)
     valid[:, 1::7] = False
     visible = torch.tensor(
         [width, width, width, 0, 1, 64, 65, 513], device=device, dtype=torch.int32
@@ -47,23 +93,23 @@ def test_candidate_bucketed_topk_graph(sm103, monkeypatch):
     calls = []
     original = cand_bucketed_topk.try_cand_bucketed_topk_
 
-    def dispatch(*args):
+    def dispatch(*args: Any) -> bool:
         ran = original(*args)
         calls.append(ran)
         return ran
 
     monkeypatch.setattr(cand_bucketed_topk, "try_cand_bucketed_topk_", dispatch)
-    # The CuTe selector only needs flags for the visible prefix.
-    short_visible = torch.full_like(visible[:1], 64)
-    fused_decode_select_(logits[:1], valid[:1, :1], short_visible, out[:1], 64)
-    assert calls.pop() is False
-    torch.testing.assert_close(out[0, :64], torch.arange(64, device=device, dtype=torch.int32))
-    assert (out[0, 64:] == -1).all()
-    # Wide rows dispatch to the CuTe cluster selector even with a complete page mask.
-    fused_decode_select_(
-        logits[:1].repeat(1, 2), valid[:1].repeat(1, 2), short_visible, out[:1], 64
-    )
-    assert calls.pop() is False
+    if (width, k) == (4096, 512):
+        # Compile each CuTe fallback only once.
+        short_visible = torch.full_like(visible[:1], 64)
+        fused_decode_select_(logits[:1], valid[:1, :1], short_visible, out[:1], 64)
+        assert calls.pop() is False
+        torch.testing.assert_close(out[0, :64], torch.arange(64, device=device, dtype=torch.int32))
+        assert (out[0, 64:] == -1).all()
+        fused_decode_select_(
+            logits[:1].repeat(1, 2), valid[:1].repeat(1, 2), short_visible, out[:1], 64
+        )
+        assert calls.pop() is False
     fused_decode_select_(logits, valid, visible, out, 64)
     assert calls == [True]
     graph = torch.cuda.CUDAGraph()
@@ -88,7 +134,9 @@ def test_candidate_bucketed_topk_graph(sm103, monkeypatch):
 
 @pytest.mark.parametrize("enable_pdl", ["0", "1"])
 @torch.inference_mode()
-def test_fp4_paged_sparse_mqa_logits_graph(sm103, monkeypatch, enable_pdl):
+def test_fp4_paged_sparse_mqa_logits_graph(
+    sm103: None, monkeypatch: pytest.MonkeyPatch, enable_pdl: str
+) -> None:
     from tensorrt_llm.deep_gemm import get_num_sms, get_paged_sparse_mqa_logits_metadata
 
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", enable_pdl)
@@ -128,20 +176,20 @@ def test_fp4_paged_sparse_mqa_logits_graph(sm103, monkeypatch, enable_pdl):
     native_score = fp4_paged_sparse_mqa_logits.try_fp4_paged_sparse_mqa_logits
     native_mapped_topk = decode_select.sm103_sparse_topk_blocks_
 
-    def dispatch(*args):
+    def dispatch(*args: Any) -> torch.Tensor | None:
         out = native_score(*args)
         native_calls.append(out is not None)
         return out
 
     monkeypatch.setattr(fp4_paged_sparse_mqa_logits, "try_fp4_paged_sparse_mqa_logits", dispatch)
 
-    def mapped_topk(*args, **kwargs):
+    def mapped_topk(*args: Any, **kwargs: Any) -> torch.Tensor:
         mapped_calls.append(True)
         return native_mapped_topk(*args, **kwargs)
 
     monkeypatch.setattr(decode_select, "sm103_sparse_topk_blocks_", mapped_topk)
 
-    def score():
+    def score() -> tuple[torch.Tensor, torch.Tensor]:
         schedule = get_paged_sparse_mqa_logits_metadata(
             counts, table, requests, page_rows, ids, q.dtype, sparse_block
         )
@@ -153,7 +201,7 @@ def test_fp4_paged_sparse_mqa_logits_graph(sm103, monkeypatch, enable_pdl):
             logits, positions, output, counts, False, sparse_blocks=ids
         )
 
-    def check(actual, selected):
+    def check(actual: torch.Tensor, selected: torch.Tensor) -> None:
         with monkeypatch.context() as disabled:
             disabled.setenv(DISABLE_SM103_INDEXER_ENV, "1")
             expected, expected_selected = score()
