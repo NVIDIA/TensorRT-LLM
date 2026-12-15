@@ -550,7 +550,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         # Create the bank before the first shallow clone, even if eager has never
         # prepared. Each captured binding needs a unique immutable descriptor.
         if not hasattr(self, "_csa2_graph_bank"):
-            self._csa2_graph_bank = {_BANK_TABLE_LIVE: PageTableBounds(track_overlaps=True)}
+            # Tuple keys hold tensors. String keys hold bounds, descriptors and shared arenas.
+            self._csa2_graph_bank: dict = {_BANK_TABLE_LIVE: PageTableBounds(track_overlaps=True)}
         if self.is_cuda_graph:
             self._csa2_share_graph = True
             self._csa2_upload_slab = None
