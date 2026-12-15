@@ -353,6 +353,12 @@ _GUIDED_ONEOF_TO_CAP_KIND: dict[str, int] = {
 
 @dataclasses.dataclass(frozen=True)
 class EngineParallelism:
+    """Engine-reported parallelism and scheduling support.
+
+    Missing dimensions are unknown. Explicitly disabled attention DP has one
+    rank, even if the engine does not report an attention DP size.
+    """
+
     tp: int | None
     pp: int | None
     cp: int | None
@@ -361,6 +367,7 @@ class EngineParallelism:
 
     @classmethod
     def from_capabilities(cls, caps: pb.capabilities_pb2.Capabilities) -> EngineParallelism:
+        """Read topology and the independent rank-targeting flag from engine capabilities."""
         dp_targeting = bool(caps.HasField("sched") and caps.sched.dp_targeting)
         if not caps.HasField("parallel"):
             return cls(None, None, None, None, dp_targeting)
@@ -372,10 +379,12 @@ class EngineParallelism:
 
     @property
     def supports_dp_targeting(self) -> bool:
+        """Whether the engine accepts rank hints and supplies their valid range."""
         return self.dp_targeting and self.attention_dp_size is not None
 
     @property
     def omit_dp_hints(self) -> bool:
+        """Whether a rank-zero hint is redundant on a single non-targetable rank."""
         return not self.dp_targeting and self.attention_dp_size == 1
 
 
@@ -395,20 +404,24 @@ class CapabilityCache:
 
     @property
     def parallelism(self) -> EngineParallelism:
+        """Return the topology of the current capabilities snapshot."""
         return EngineParallelism.from_capabilities(self._caps)
 
     @property
     def supports_cache_salt(self) -> bool:
+        """Whether the engine supports isolating prefix reuse with a cache salt."""
         caps = self._caps
         return bool(caps.HasField("kv") and caps.kv.cache_salt)
 
     @property
     def supports_conversation_id(self) -> bool:
+        """Whether the scheduler accepts a conversation ID on the wire."""
         caps = self._caps
         return bool(caps.HasField("sched") and caps.sched.conversation_id)
 
     @property
     def guided_modes(self) -> frozenset[str]:
+        """Return guided request field names supported by the current engine."""
         kinds = set(self._caps.guided.kinds)
         return frozenset(name for name, kind in _GUIDED_ONEOF_TO_CAP_KIND.items() if kind in kinds)
 

@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     TLLM_ENGINE_CONTROL_TIMEOUT: Optional[str]
     TRTLLM_MM_EMBEDS_MAX_BYTES: Optional[str]
     TRTLLM_PROMPT_EMBEDS_MAX_BYTES: Optional[str]
+    TLLM_TORCH_PROFILER_DIR: Optional[str]
     # Launcher-internal variables.
     TRTLLM_DISAGG_CONFIG_FILE: str
     TRTLLM_DISAGG_COORDINATOR_URL: str
@@ -623,6 +624,17 @@ _DEPLOY: tuple[EnvVar, ...] = (
             "Per-request byte limit on decoded prompt_embeds payloads in completions and chat "
             "requests."
         ),
+    ),
+    EnvVar(
+        "TLLM_TORCH_PROFILER_DIR",
+        "deploy",
+        _raw("TLLM_TORCH_PROFILER_DIR"),
+        default="unset",
+        description=(
+            "Root directory confining unsigned runtime profiling output_dir paths and default "
+            "PyTorch profiler trace directory."
+        ),
+        also_read_by=("tensorrt_llm/_torch/pyexecutor/profiling.py",),
     ),
 )
 

@@ -87,7 +87,6 @@ def create_attention(
     kv_cache_dtype: str = "auto",
     skip_correction_threshold: float = 0.0,
     gqa_decode: Optional["GqaDecodeSetup"] = None,
-    cache_context_plan: bool = False,
     context_fmha_head_dim_per_stage_kv: int = 0,
     context_last_rows_only: bool = False,
     fmha_libs: list[str | type["Fmha"]] | None = None,
@@ -129,7 +128,6 @@ def create_attention(
         kv_cache_dtype=kv_cache_dtype,
         skip_correction_threshold=skip_correction_threshold,
         gqa_decode=gqa_decode,
-        cache_context_plan=cache_context_plan,
         context_fmha_head_dim_per_stage_kv=context_fmha_head_dim_per_stage_kv,
         context_last_rows_only=context_last_rows_only,
     )
