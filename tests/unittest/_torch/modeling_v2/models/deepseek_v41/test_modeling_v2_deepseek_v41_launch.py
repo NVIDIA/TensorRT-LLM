@@ -207,8 +207,9 @@ def test_peer_memory_uses_worker_hosts(monkeypatch, world, local, visible, fabri
     from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
     from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.limits import require_peer_memory
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41 import limits
 
+    monkeypatch.setattr(limits, "_no_mnnvl", lambda: False)
     mapping = NS(
         enable_attention_dp=True, gpus_per_node=visible, is_multi_node=lambda: world > visible
     )
@@ -226,34 +227,82 @@ def test_peer_memory_uses_worker_hosts(monkeypatch, world, local, visible, fabri
 
     if reason:
         with pytest.raises(NoTarget, match=reason):
-            require_peer_memory(config)
+            limits.require_peer_memory(config)
     else:
-        require_peer_memory(config)
+        limits.require_peer_memory(config)
     if world > local and world <= visible:
         # Modeling V1 would try the same cross-host IPC open on the attention-TP path.
         mapping.enable_attention_dp = False
         with pytest.raises(RuntimeError, match="gpus_per_node=8"):
-            require_peer_memory(config)
+            limits.require_peer_memory(config)
     if fabric:
         # On x86, the one-sided all-to-all uses POSIX FDs even on a fabric-capable GPU.
         allocation.requestedHandleTypes = handles.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
         with pytest.raises(NoTarget, match="POSIX"):
-            require_peer_memory(config)
+            limits.require_peer_memory(config)
         config.moe_backend = "MEGAMOE_CUTEDSL"
-        require_peer_memory(config)
+        limits.require_peer_memory(config)
 
 
 def test_peer_memory_reports_remote_probe_failure(monkeypatch):
     from tensorrt_llm._torch.distributed.communicator import Distributed
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.limits import require_peer_memory
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41 import limits
 
+    monkeypatch.setattr(limits, "_no_mnnvl", lambda: False)
     # A peer query failed. All ranks must surface that error before considering a fallback.
     dist = Mock()
     dist.tp_allgather.return_value = [
-        (("a", "host-a"), "no fabric", None),
-        (("b", "host-b"), None, "CUDA error"),
+        (("a", "host-a"), False, "no fabric", None, None),
+        (("b", "host-b"), False, None, None, "CUDA error"),
     ]
     monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
     mapping = NS(enable_attention_dp=True, gpus_per_node=2, is_multi_node=lambda: False)
     with pytest.raises(RuntimeError, match="rank 1.*CUDA error"):
-        require_peer_memory(NS(mapping=mapping))
+        limits.require_peer_memory(NS(mapping=mapping))
+
+
+@pytest.mark.parametrize("probe_error", [False, True])
+def test_peer_memory_agrees_on_mnnvl_before_single_host_return(monkeypatch, tmp_path, probe_error):
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41 import limits
+
+    mapping = NS(
+        world_size=2,
+        tp_size=2,
+        pp_size=1,
+        cp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=2,
+        enable_attention_dp=True,
+        gpus_per_node=2,
+        is_multi_node=lambda: False,
+    )
+    config = NS(
+        mapping=mapping,
+        pretrained_config=NS(_name_or_path=str(tmp_path), candidate_source_layer_id=2),
+    )
+    dist = Mock()
+    monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
+    monkeypatch.setattr(limits, "_no_mnnvl", lambda: False)
+    dist.tp_allgather.side_effect = lambda value, **kw: [value, value]
+    limits.require_peer_memory(config)
+    healthy = dist.tp_allgather.call_args.args[0]
+
+    # Direct construction must let the affected worker enter the collective.
+    probe = Mock(return_value=True, side_effect=OSError("probe failed") if probe_error else None)
+    monkeypatch.setattr(limits, "_no_mnnvl", probe)
+    limits.dep2_refused(config)
+    probe.assert_not_called()
+    dist.tp_allgather.side_effect = lambda value, **kw: [healthy, value]
+    exc, message = (RuntimeError, "probe failed") if probe_error else (NoTarget, "MNNVL")
+    with pytest.raises(exc, match=rf"[Rr]ank 1.*{message}") as failure:
+        limits.require_peer_memory(config)
+    affected = dist.tp_allgather.call_args.args[0]
+
+    # The healthy peer must see the same refusal, even when both GPUs are on one host.
+    monkeypatch.setattr(limits, "_no_mnnvl", lambda: False)
+    dist.tp_allgather.side_effect = lambda value, **kw: [value, affected]
+    with pytest.raises(exc) as other:
+        limits.require_peer_memory(config)
+    assert str(other.value) == str(failure.value)
