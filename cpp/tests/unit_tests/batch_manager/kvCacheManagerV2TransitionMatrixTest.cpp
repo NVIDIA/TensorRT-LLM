@@ -128,7 +128,7 @@ TEST(KvCacheManagerV2LevelTableTest, LowLevelNeedsACodecAndACodecNeedsALowLevel)
     EXPECT_NO_THROW({
         auto manager = std::make_shared<KvCacheManager>(
             makeLevelTableConfig({Lv::kGpuHi, Lv::kHostHi}, false), nullptr, std::make_unique<HalvingColdPageCodec>());
-        EXPECT_FALSE(manager->storage().hasVirtualLevels());
+        EXPECT_FALSE(manager->storage().usesExplicitRouting());
         EXPECT_EQ(manager->storage().cacheFormat(CacheLevel{1}), kLow); // a label only
     });
 }
@@ -173,14 +173,14 @@ TEST(KvCacheManagerV2TransitionTest, RulesMethodCellsAndTheirRefusals)
     // Forbid one pair, let an algorithm take the pressure pair too.
     auto matrix = matrixOf(four, with({{0, 3, kForbid}, {0, 2, kByBoth}}));
     EXPECT_EQ(render(matrix), (Rows{". A:enc B:enc -", "R:dec . - P:copy", "R:dec - . -", "R:dec R:copy - ."}));
-    EXPECT_EQ(matrix.pressureSuccessor(kHotLevel), CacheLevel{2});
+    EXPECT_EQ(matrix.defaultEvictionTarget(kHotLevel), CacheLevel{2});
     // Move the pressure successor (a row has one: the old one must be given another kind).
     matrix = matrixOf(four, with({{0, 2, kByAlgorithm}, {0, 3, kByPressure}}));
-    EXPECT_EQ(matrix.pressureSuccessor(kHotLevel), CacheLevel{3});
+    EXPECT_EQ(matrix.defaultEvictionTarget(kHotLevel), CacheLevel{3});
     EXPECT_EQ(render(matrix)[0], ". A:enc A:enc P:enc");
     // Take the pressure kind away: the level ends its chain.
     matrix = matrixOf(four, with({{0, 2, kByAlgorithm}}));
-    EXPECT_FALSE(matrix.pressureSuccessor(kHotLevel).has_value());
+    EXPECT_FALSE(matrix.defaultEvictionTarget(kHotLevel).has_value());
     EXPECT_EQ(render(matrix)[0], ". A:enc A:enc A:enc");
     // An algorithm may decode a LOW page (the rule "an algorithm cell never decodes" is gone), and a LOW level
     // that returns to gpu.lo needs no way back to level 0.
@@ -190,28 +190,28 @@ TEST(KvCacheManagerV2TransitionTest, RulesMethodCellsAndTheirRefusals)
     EXPECT_EQ(render(matrixOf(four, with({{3, 0, kForbid}})))[3], "- R:copy - .");
     // The views: return destinations in the order they are tried, chains.
     matrix = matrixOf(six, everyCell(six));
-    EXPECT_EQ(matrix.returnTargets(CacheLevel{5}), (std::vector<CacheLevel>{CacheLevel{1}, kHotLevel}));
-    EXPECT_EQ(matrix.returnTargets(CacheLevel{4}), (std::vector<CacheLevel>{kHotLevel}));
-    EXPECT_TRUE(matrix.returnTargets(kHotLevel).empty());
-    EXPECT_EQ(matrix.chainOf(kHotLevel), (std::vector<CacheLevel>{CacheLevel{2}, CacheLevel{4}}));
-    EXPECT_EQ(matrix.chainOf(CacheLevel{1}), (std::vector<CacheLevel>{CacheLevel{3}, CacheLevel{5}}));
-    EXPECT_TRUE(matrix.prefetchMay(CacheLevel{5}, CacheLevel{3}));  // disk.lo -> host.lo
-    EXPECT_TRUE(matrix.prefetchMay(CacheLevel{5}, CacheLevel{1}));  // a return entry
-    EXPECT_FALSE(matrix.prefetchMay(CacheLevel{3}, CacheLevel{5})); // pressure only
-    EXPECT_FALSE(matrix.prefetchMay(CacheLevel{5}, CacheLevel{2})); // no conversion
+    EXPECT_EQ(matrix.restoreTargets(CacheLevel{5}), (std::vector<CacheLevel>{CacheLevel{1}, kHotLevel}));
+    EXPECT_EQ(matrix.restoreTargets(CacheLevel{4}), (std::vector<CacheLevel>{kHotLevel}));
+    EXPECT_TRUE(matrix.restoreTargets(kHotLevel).empty());
+    EXPECT_EQ(matrix.defaultEvictionChain(kHotLevel), (std::vector<CacheLevel>{CacheLevel{2}, CacheLevel{4}}));
+    EXPECT_EQ(matrix.defaultEvictionChain(CacheLevel{1}), (std::vector<CacheLevel>{CacheLevel{3}, CacheLevel{5}}));
+    EXPECT_TRUE(matrix.canPrefetch(CacheLevel{5}, CacheLevel{3}));  // disk.lo -> host.lo
+    EXPECT_TRUE(matrix.canPrefetch(CacheLevel{5}, CacheLevel{1}));  // a return entry
+    EXPECT_FALSE(matrix.canPrefetch(CacheLevel{3}, CacheLevel{5})); // pressure only
+    EXPECT_FALSE(matrix.canPrefetch(CacheLevel{5}, CacheLevel{2})); // no conversion
     // In the matrix of first N / last N main's prefetch finds no cell from a LOW level into level 0: nothing
     // decodes a low page that nobody asked to decode.
     matrix = matrixOf(six, transferMethodCells(six));
-    EXPECT_EQ(matrix.returnTargets(CacheLevel{5}), (std::vector<CacheLevel>{CacheLevel{1}}));
-    EXPECT_FALSE(matrix.prefetchMay(CacheLevel{1}, kHotLevel));
-    EXPECT_FALSE(matrix.prefetchMay(CacheLevel{3}, kHotLevel));
-    EXPECT_TRUE(matrix.prefetchMay(CacheLevel{3}, CacheLevel{1}));
-    EXPECT_TRUE(matrix.prefetchMay(CacheLevel{2}, kHotLevel));
+    EXPECT_EQ(matrix.restoreTargets(CacheLevel{5}), (std::vector<CacheLevel>{CacheLevel{1}}));
+    EXPECT_FALSE(matrix.canPrefetch(CacheLevel{1}, kHotLevel));
+    EXPECT_FALSE(matrix.canPrefetch(CacheLevel{3}, kHotLevel));
+    EXPECT_TRUE(matrix.canPrefetch(CacheLevel{3}, CacheLevel{1}));
+    EXPECT_TRUE(matrix.canPrefetch(CacheLevel{2}, kHotLevel));
 
     auto const refuse = [&](std::vector<Lv> const& levels, Cells cells, char const* why)
     { EXPECT_THROW(matrixOf(levels, everyCellBut(levels, cells)), std::invalid_argument) << why; };
     // Cross-format non-hot edge (gpu.lo -> host.hi) is legal and bound to a composable/custom edge handler.
-    EXPECT_TRUE(matrixOf(four, everyCellBut(four, {{1, 2, kByAlgorithm}})).hasCrossFormatColdEdge());
+    EXPECT_TRUE(matrixOf(four, everyCellBut(four, {{1, 2, kByAlgorithm}})).hasCrossFormatTransition());
     refuse(four, {{3, 1, kByPressure}}, "V3: eviction only moves pages deeper");
     refuse(four, {{3, 0, kForbid}, {3, 1, kForbid}}, "V4: host.lo could never be used again");
     refuse(six, {{5, 3, kOnReturn}}, "V4: host.lo is not read in place");
@@ -231,35 +231,6 @@ TEST(KvCacheManagerV2TransitionTest, RulesMethodCellsAndTheirRefusals)
     EXPECT_NO_THROW(matrix.validateLifeCycles(holds));
     holds[CacheLevel{2}][1] = false; // no slots in host.hi, where its level-0 pages fall
     EXPECT_THROW(matrix.validateLifeCycles(holds), std::invalid_argument);
-}
-
-std::vector<BlockTransferResult> transfer(std::vector<KvCache*> const& caches,
-    std::vector<std::vector<int>> const& blocks, CacheLevel dstLevel, bool evictDestination = true)
-{
-    std::vector<std::vector<BlockOrdinal>> ordinals(blocks.size());
-    for (size_t request = 0; request < blocks.size(); ++request)
-    {
-        for (int block : blocks[request])
-        {
-            ordinals[request].emplace_back(block);
-        }
-    }
-    return KvCache::transferBlocks(caches, ordinals, dstLevel, {}, evictDestination);
-}
-
-std::vector<int> movedInts(BlockTransferResult const& r)
-{
-    std::vector<int> out;
-    for (auto const b : r.moved)
-    {
-        out.push_back(b.value());
-    }
-    return out;
-}
-
-void makeGpuLoSmall(KVCacheManagerConfig& config)
-{
-    std::get<GpuCacheTierConfig>(config.cacheTiers[1]).quota = 2UL << 20;
 }
 
 TEST(KvCacheManagerV2TransitionTest, MaxHistorySlotsAndCacheLevelConfigValidation)
@@ -287,16 +258,6 @@ TEST(KvCacheManagerV2TransitionTest, MaxHistorySlotsAndCacheLevelConfigValidatio
     EXPECT_THROW(cfg.validate(), std::invalid_argument);
     std::get<GpuCacheTierConfig>(cfg.cacheTiers[0]).evict = {1};
     EXPECT_NO_THROW(cfg.validate());
-}
-
-uint64_t movedBy(StorageManager const& storage, CacheLevel src, CacheLevel dst, MoveCause cause)
-{
-    uint64_t pages = 0;
-    for (LifeCycleId lifeCycle{0}; lifeCycle < storage.numLifeCycles(); ++lifeCycle)
-    {
-        pages += storage.movedPages(src, dst, lifeCycle, cause);
-    }
-    return pages;
 }
 
 } // namespace

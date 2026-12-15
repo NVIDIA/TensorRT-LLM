@@ -145,7 +145,7 @@ class KimiK3DSAHybridCacheManager(K31HybridCacheManager):
         self._attention_local_layers = [
             local_layer_idx
             for local_layer_idx in range(self.num_local_layers)
-            if not self._is_local_mamba_layer(local_layer_idx)
+            if not self.is_local_recurrent_layer(local_layer_idx)
             and not self._is_standalone_draft_layer(local_layer_idx)
         ]
         if not self._attention_local_layers:

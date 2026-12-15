@@ -51,6 +51,7 @@ struct TierLevelSpec
     std::vector<int> transfer;
     std::vector<int> restore;
     std::vector<int> skipGroups;
+    bool readInPlace = true;
 
     [[nodiscard]] bool hasExplicitFields() const noexcept
     {
@@ -58,7 +59,7 @@ struct TierLevelSpec
     }
 };
 
-inline constexpr int kMaxCodecIndex = 126; // ensures format id <= 127 (fits int8_t / bounded cold-layout vector)
+inline constexpr int kMaxCodecIndex = 126; // ensures format id <= 127 (fits int8_t / bounded format-layout vector)
 
 [[nodiscard]] constexpr CacheFormat formatOf(std::optional<int> codecIndex) noexcept
 {
@@ -150,8 +151,8 @@ inline void validateLevelSpecs(std::vector<TierLevelSpec> const& specs)
     TypedVec<CacheLevel, bool> flags(CacheLevel{static_cast<int>(specs.size())}, false);
     for (size_t i = 1; i < specs.size(); ++i)
     {
-        flags[CacheLevel{static_cast<int>(i)}]
-            = (specs[i].tier == CacheTier::GPU_MEM && formatOf(specs[i].codecIndex) != kNativeFormat);
+        flags[CacheLevel{static_cast<int>(i)}] = (specs[i].tier == CacheTier::GPU_MEM
+            && formatOf(specs[i].codecIndex) != kNativeFormat && specs[i].readInPlace);
     }
     return flags;
 }
@@ -198,8 +199,8 @@ public:
         }
 
         mEntries.assign(count * count, CompiledTransition{});
-        mPressureTargets = TypedVec<CacheLevel, std::vector<CacheLevel>>(mNumLevels);
-        mReturnTargets = TypedVec<CacheLevel, std::vector<CacheLevel>>(mNumLevels);
+        mEvictionTargets = TypedVec<CacheLevel, std::vector<CacheLevel>>(mNumLevels);
+        mRestoreTargets = TypedVec<CacheLevel, std::vector<CacheLevel>>(mNumLevels);
 
         if (explicitMode)
         {
@@ -241,51 +242,51 @@ public:
         return mEntries[index(src, dst)];
     }
 
-    [[nodiscard]] std::optional<CacheLevel> pressureSuccessor(CacheLevel src) const
+    [[nodiscard]] std::optional<CacheLevel> defaultEvictionTarget(CacheLevel src) const
     {
         checkLevel(src);
-        auto const& targets = mPressureTargets[src];
+        auto const& targets = mEvictionTargets[src];
         return targets.empty() ? std::nullopt : std::optional<CacheLevel>{targets.front()};
     }
 
-    [[nodiscard]] bool pressureMay(CacheLevel src, CacheLevel dst) const
+    [[nodiscard]] bool canEvict(CacheLevel src, CacheLevel dst) const
     {
         return at(src, dst).allowEvict;
     }
 
-    [[nodiscard]] std::vector<CacheLevel> const& pressureTargets(CacheLevel src) const
+    [[nodiscard]] std::vector<CacheLevel> const& evictionTargets(CacheLevel src) const
     {
         checkLevel(src);
-        return mPressureTargets[src];
+        return mEvictionTargets[src];
     }
 
-    [[nodiscard]] std::vector<CacheLevel> const& returnTargets(CacheLevel src) const
+    [[nodiscard]] std::vector<CacheLevel> const& restoreTargets(CacheLevel src) const
     {
         checkLevel(src);
-        return mReturnTargets[src];
+        return mRestoreTargets[src];
     }
 
-    [[nodiscard]] bool algorithmMay(CacheLevel src, CacheLevel dst) const
+    [[nodiscard]] bool canTransfer(CacheLevel src, CacheLevel dst) const
     {
         return at(src, dst).allowTransfer;
     }
 
-    [[nodiscard]] bool prefetchMay(CacheLevel src, CacheLevel dst) const
+    [[nodiscard]] bool canPrefetch(CacheLevel src, CacheLevel dst) const
     {
         auto const entry = at(src, dst);
         return entry.allowTransfer || entry.allowRestore;
     }
 
-    //! True when any allowed edge connects two non-hot levels holding different formats.
-    [[nodiscard]] bool hasCrossFormatColdEdge() const noexcept
+    //! True when any allowed transition connects two levels above level 0 holding different formats.
+    [[nodiscard]] bool hasCrossFormatTransition() const noexcept
     {
-        return mHasCrossFormatColdEdge;
+        return mHasCrossFormatTransition;
     }
 
-    [[nodiscard]] std::vector<CacheLevel> chainOf(CacheLevel level) const
+    [[nodiscard]] std::vector<CacheLevel> defaultEvictionChain(CacheLevel level) const
     {
         std::vector<CacheLevel> chain;
-        for (auto next = pressureSuccessor(level); next.has_value(); next = pressureSuccessor(*next))
+        for (auto next = defaultEvictionTarget(level); next.has_value(); next = defaultEvictionTarget(*next))
         {
             chain.push_back(*next);
         }
@@ -300,12 +301,12 @@ public:
         }
         for (CacheLevel level{0}; level < mNumLevels; ++level)
         {
-            auto const chain = chainOf(level);
+            auto const chain = defaultEvictionChain(level);
             if (chain.empty())
             {
                 continue;
             }
-            auto const& targets = mPressureTargets[level];
+            auto const& targets = mEvictionTargets[level];
             for (size_t lc = 0; lc < holds[level].size(); ++lc)
             {
                 if (!holds[level][lc])
@@ -329,7 +330,7 @@ public:
 private:
     void compileExplicitSpecs(std::vector<TierLevelSpec> const& specs)
     {
-        auto const registerEdges
+        auto const registerTransitions
             = [&](int s, std::vector<int> const& dsts, char const* field, bool deeperOnly, auto&& onDst)
         {
             std::set<int> seen;
@@ -357,19 +358,19 @@ private:
         for (int s = 0; s < mNumLevels.value(); ++s)
         {
             auto const& cfg = specs[static_cast<size_t>(s)];
-            registerEdges(s, cfg.evict, "evict", /*deeperOnly=*/true,
+            registerTransitions(s, cfg.evict, "evict", /*deeperOnly=*/true,
                 [&](CacheLevel src, CacheLevel dst)
                 {
                     mEntries[index(src, dst)].allowEvict = true;
-                    mPressureTargets[src].push_back(dst);
+                    mEvictionTargets[src].push_back(dst);
                 });
-            registerEdges(s, cfg.transfer, "transfer", /*deeperOnly=*/false,
+            registerTransitions(s, cfg.transfer, "transfer", /*deeperOnly=*/false,
                 [&](CacheLevel src, CacheLevel dst) { mEntries[index(src, dst)].allowTransfer = true; });
-            registerEdges(s, cfg.restore, "restore", /*deeperOnly=*/false,
+            registerTransitions(s, cfg.restore, "restore", /*deeperOnly=*/false,
                 [&](CacheLevel src, CacheLevel dst)
                 {
                     mEntries[index(src, dst)].allowRestore = true;
-                    mReturnTargets[src].push_back(dst);
+                    mRestoreTargets[src].push_back(dst);
                 });
         }
     }
@@ -381,7 +382,7 @@ private:
             if (src + 1 < mNumLevels)
             {
                 CacheLevel const next = src + 1;
-                mPressureTargets[src].push_back(next);
+                mEvictionTargets[src].push_back(next);
                 mEntries[index(src, next)].allowEvict = true;
                 if (src == kHotLevel && mFormats[next] != kNativeFormat)
                 {
@@ -403,7 +404,7 @@ private:
                     if (dst == kHotLevel)
                     {
                         mEntries[index(src, dst)].allowRestore = true;
-                        mReturnTargets[src].push_back(kHotLevel);
+                        mRestoreTargets[src].push_back(kHotLevel);
                     }
                     else
                     {
@@ -416,7 +417,7 @@ private:
 
     void validate(std::vector<TierLevelSpec> const& specs)
     {
-        mHasCrossFormatColdEdge = false;
+        mHasCrossFormatTransition = false;
         for (CacheLevel src{0}; src < mNumLevels; ++src)
         {
             for (CacheLevel dst{0}; dst < mNumLevels; ++dst)
@@ -432,7 +433,7 @@ private:
                 }
                 if (src != kHotLevel && dst != kHotLevel && mFormats[src] != mFormats[dst])
                 {
-                    mHasCrossFormatColdEdge = true;
+                    mHasCrossFormatTransition = true;
                 }
                 if (entry.allowRestore && !(dst == kHotLevel || mReadInPlace[dst]))
                 {
@@ -440,16 +441,16 @@ private:
                         + std::to_string(dst.value()) + ": restore must target level 0 or a read-in-place GPU level");
                 }
             }
-            if (src != kHotLevel && !mReadInPlace[src] && mReturnTargets[src].empty())
+            if (src != kHotLevel && !mReadInPlace[src] && mRestoreTargets[src].empty())
             {
                 throw std::invalid_argument("cache level " + std::to_string(src.value())
                     + " has no restore destination: its pages could never be read again");
             }
         }
-        if (auto first = pressureSuccessor(kHotLevel);
+        if (auto first = defaultEvictionTarget(kHotLevel);
             first.has_value() && mFormats[*first] != kNativeFormat && !mReadInPlace[*first])
         {
-            for (auto level = first; level.has_value(); level = pressureSuccessor(*level))
+            for (auto level = first; level.has_value(); level = defaultEvictionTarget(*level))
             {
                 if (!mEntries[index(*level, kHotLevel)].allowRestore)
                 {
@@ -495,13 +496,13 @@ private:
     }
 
     CacheLevel mNumLevels{0};
-    bool mHasCrossFormatColdEdge = false;
+    bool mHasCrossFormatTransition = false;
     TypedVec<CacheLevel, CacheFormat> mFormats;
     TypedVec<CacheLevel, bool> mReadInPlace;
     std::vector<CacheLevel> mReadInPlaceList;
     std::vector<CompiledTransition> mEntries; // row-major: [src][dst]
-    TypedVec<CacheLevel, std::vector<CacheLevel>> mReturnTargets;
-    TypedVec<CacheLevel, std::vector<CacheLevel>> mPressureTargets;
+    TypedVec<CacheLevel, std::vector<CacheLevel>> mRestoreTargets;
+    TypedVec<CacheLevel, std::vector<CacheLevel>> mEvictionTargets;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

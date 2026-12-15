@@ -24,7 +24,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 TOKENS_PER_BLOCK = 4
 PAGE_BYTES = 1 << 20
-LOW_PAGE_BYTES = 2 * PAGE_BYTES
+ENCODED_PAGE_BYTES = 2 * PAGE_BYTES
 LOCKED, HELD = 0, 1
 
 
@@ -111,8 +111,8 @@ def test_transfer_results_page_info_and_introspection_counters() -> None:
         detailed = _introspection.get_page_info_detailed(cache, 0)
         assert detailed["status"].tolist() == [LOCKED] * 4 and detailed["full"].all()
         assert detailed["bytes"].tolist() == [
-            LOW_PAGE_BYTES,
-            LOW_PAGE_BYTES,
+            ENCODED_PAGE_BYTES,
+            ENCODED_PAGE_BYTES,
             PAGE_BYTES,
             PAGE_BYTES,
         ]
@@ -145,10 +145,10 @@ def test_transfer_results_page_info_and_introspection_counters() -> None:
         _close(manager, cache)
 
 
-def test_fallthrough_past_full_gpu_lo() -> None:
+def test_fallthrough_past_full_encoded_gpu() -> None:
     tiers = [
         GpuCacheTierConfig(quota=8 << 20, evict=[1], transfer=[1]),
-        GpuCacheTierConfig(quota=2 * LOW_PAGE_BYTES, codec_index=0, evict=[2], restore=[0]),
+        GpuCacheTierConfig(quota=2 * ENCODED_PAGE_BYTES, codec_index=0, evict=[2], restore=[0]),
         HostCacheTierConfig(quota=64 << 20, codec_index=0, restore=[1, 0]),
     ]
     manager = _manager(tiers)
@@ -173,9 +173,9 @@ def test_fallthrough_past_full_gpu_lo() -> None:
 
 
 def test_marked_pages_go_to_alternate_eviction_target() -> None:
-    host_hi, host_lo = 1, 2
+    native_host, encoded_host = 1, 2
     tiers = [
-        GpuCacheTierConfig(quota=8 << 20, evict=[host_lo, host_hi]),
+        GpuCacheTierConfig(quota=8 << 20, evict=[encoded_host, native_host]),
         HostCacheTierConfig(quota=8 << 20, restore=[0]),
         HostCacheTierConfig(quota=16 << 20, codec_index=0, restore=[0]),
     ]
@@ -185,13 +185,13 @@ def test_marked_pages_go_to_alternate_eviction_target() -> None:
     try:
         prompt = list(range(4 * TOKENS_PER_BLOCK))
         first = _committed(manager, stream, prompt)
-        assert first.set_block_eviction_target([0, 3, 9], host_hi) == 2
-        assert first.set_block_eviction_target([0, 3], host_hi) == 0
+        assert first.set_block_eviction_target([0, 3, 9], native_host) == 2
+        assert first.set_block_eviction_target([0, 3], native_host) == 0
         assert _introspection.get_page_info_detailed(first, 0)["pressure_target"].tolist() == [
-            host_hi,
+            native_host,
             -1,
             -1,
-            host_hi,
+            native_host,
         ]
         with pytest.raises(IndexError):
             first.set_block_eviction_target([0], 9)
@@ -201,16 +201,16 @@ def test_marked_pages_go_to_alternate_eviction_target() -> None:
         second = manager.create_kv_cache(None, [])
         assert second.resume(stream.cuda_stream) and second.resize(8 * TOKENS_PER_BLOCK)
         detailed = _introspection.get_page_info_detailed(first, 0)
-        assert detailed["level"].tolist() == [host_hi, host_lo, host_lo, host_hi]
+        assert detailed["level"].tolist() == [native_host, encoded_host, encoded_host, native_host]
         assert detailed["bytes"].tolist() == [
             PAGE_BYTES,
-            LOW_PAGE_BYTES,
-            LOW_PAGE_BYTES,
+            ENCODED_PAGE_BYTES,
+            ENCODED_PAGE_BYTES,
             PAGE_BYTES,
         ]
         assert sorted(_introspection.get_level_counters(manager)["moved"]) == [
-            (0, host_hi, 0, "PRESSURE", 2),
-            (0, host_lo, 0, "PRESSURE", 2),
+            (0, native_host, 0, "PRESSURE", 2),
+            (0, encoded_host, 0, "PRESSURE", 2),
         ]
         second.close()
         second = None
@@ -225,15 +225,15 @@ def test_marked_pages_go_to_alternate_eviction_target() -> None:
         _close(manager, first, second)
 
 
-def test_partial_page_auto_routes_to_recoverable_host_hi() -> None:
+def test_partial_page_auto_routes_to_recoverable_native_host() -> None:
     """Case A: partial tail block auto-routes to recoverable host.hi without manual marking."""
-    gpu_lo, host_hi = 1, 2
+    encoded_gpu, native_host = 1, 2
     tiers = [
-        GpuCacheTierConfig(quota=4 * PAGE_BYTES, evict=[gpu_lo, host_hi]),
-        GpuCacheTierConfig(quota=8 * LOW_PAGE_BYTES, codec_index=0),
+        GpuCacheTierConfig(quota=4 * PAGE_BYTES, evict=[encoded_gpu, native_host]),
+        GpuCacheTierConfig(quota=8 * ENCODED_PAGE_BYTES, codec_index=0),
         HostCacheTierConfig(quota=8 * PAGE_BYTES, restore=[0]),
     ]
-    manager = _manager(tiers, enable_partial_match=True)
+    manager = _manager(tiers, enable_partial_reuse=True)
     stream = torch.cuda.Stream()
     first = second = reader = None
     try:
@@ -251,7 +251,7 @@ def test_partial_page_auto_routes_to_recoverable_host_hi() -> None:
         assert second.resume(stream.cuda_stream) and second.resize(4 * TOKENS_PER_BLOCK)
         # Full blocks [0, 1] went to gpu.lo; partial block [2] automatically routed to host.hi (NOT gpu.lo!).
         _, tree_info = _tree(manager, prompt, detailed=True)
-        assert tree_info["level"].tolist() == [gpu_lo, gpu_lo, host_hi]
+        assert tree_info["level"].tolist() == [encoded_gpu, encoded_gpu, native_host]
         assert tree_info["full"].tolist() == [True, True, False]
         second.close()
         second = None
@@ -261,18 +261,18 @@ def test_partial_page_auto_routes_to_recoverable_host_hi() -> None:
         reader = manager.create_kv_cache(ReuseScope(), extended)
         assert reader.num_committed_tokens == len(prompt)
         assert reader.resume(stream.cuda_stream) and reader.resize(len(extended), len(extended))
-        assert reader.get_page_info(0)["level"].tolist() == [gpu_lo, gpu_lo, 0]
+        assert reader.get_page_info(0)["level"].tolist() == [encoded_gpu, encoded_gpu, 0]
     finally:
         _close(manager, first, second, reader)
 
 
-def test_partial_page_never_quantizes_into_unrecoverable_gpu_lo() -> None:
+def test_partial_page_never_quantizes_into_unrecoverable_encoded_gpu() -> None:
     """Case B: partial committed page never quantizes into unrecoverable gpu.lo."""
     tiers = [
         GpuCacheTierConfig(quota=4 * PAGE_BYTES, evict=[1]),
-        GpuCacheTierConfig(quota=8 * LOW_PAGE_BYTES, codec_index=0),
+        GpuCacheTierConfig(quota=8 * ENCODED_PAGE_BYTES, codec_index=0),
     ]
-    manager = _manager(tiers, enable_partial_match=True)
+    manager = _manager(tiers, enable_partial_reuse=True)
     stream = torch.cuda.Stream()
     first = second = reader = None
     try:
@@ -306,13 +306,13 @@ def test_partial_page_never_quantizes_into_unrecoverable_gpu_lo() -> None:
         _close(manager, first, second, reader)
 
 
-def test_partial_page_standard_cold_page_roundtrips_via_host_lo() -> None:
+def test_partial_page_standard_cold_page_roundtrips_via_encoded_host() -> None:
     """Case C: standard cold_page evicts partial block to host.lo and restores it to level 0."""
     tiers = [
         GpuCacheTierConfig(quota=4 * PAGE_BYTES, evict=[1]),
-        HostCacheTierConfig(quota=8 * LOW_PAGE_BYTES, codec_index=0, restore=[0]),
+        HostCacheTierConfig(quota=8 * ENCODED_PAGE_BYTES, codec_index=0, restore=[0]),
     ]
-    manager = _manager(tiers, enable_partial_match=True)
+    manager = _manager(tiers, enable_partial_reuse=True)
     stream = torch.cuda.Stream()
     first = second = reader = None
     try:

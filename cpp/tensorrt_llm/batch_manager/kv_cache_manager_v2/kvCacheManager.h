@@ -32,7 +32,6 @@
 #include "kv_cache_manager_v2/utils/reentrantSharedMutex.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cuda.h>
@@ -827,7 +826,7 @@ private:
     // Current per-pool-group utilization ratios for the hot and cold representations.
     TypedVec<PoolGroupIndex, float> _currentHotRatio() const;
     //! Average ratio list of the levels below the first that have this format (they share one pool grouping).
-    TypedVec<PoolGroupIndex, float> _currentColdRatios(CacheFormat format) const;
+    TypedVec<PoolGroupIndex, float> _currentFormatRatios(CacheFormat format) const;
 
     KVCacheManagerConfig mConfig;
     LifeCycleRegistry mLifeCycles;
@@ -869,7 +868,7 @@ private:
     TypedVec<PoolGroupIndex, float> mTargetRatioListHot;
     // One list per format ID (0 = native, 1..K = compressed formats). Without a level table every level below
     // the first shares one format label and only that entry is read.
-    std::vector<TypedVec<PoolGroupIndex, float>> mTargetRatioListCold;
+    std::vector<TypedVec<PoolGroupIndex, float>> mTargetRatioListByFormat;
 
     int mNumCreatedKvCaches{0};
     int mNumSampledKvCaches{0};

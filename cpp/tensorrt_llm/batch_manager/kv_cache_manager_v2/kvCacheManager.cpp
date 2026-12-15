@@ -168,7 +168,7 @@ std::vector<LayerGroupLayout> planLayerGroups(KVCacheManagerConfig const& config
 
     std::vector<LayerGroupLayout> layouts;
     layouts.reserve(toSizeT(lifeCycles.size()));
-    // Pool groups of a native-format level below level 0, keyed identically to StorageManager::groupColdLayout.
+    // Pool groups of a native-format level below level 0, keyed identically to StorageManager::groupFormatLayout.
     std::map<std::tuple<ReusePolicy, size_t, bool>, int> nativeGroups;
     for (LifeCycleId lifeCycle{0}; lifeCycle < lifeCycles.size(); ++lifeCycle)
     {
@@ -176,7 +176,7 @@ std::vector<LayerGroupLayout> planLayerGroups(KVCacheManagerConfig const& config
         auto const* attn = std::get_if<AttnLifeCycle>(&lifeCycles[lifeCycle]);
         auto const sizes = storage.slotDescList[grouping[lifeCycle]].slotSizeList();
         size_t const pageBytes = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
-        auto const key = StorageManager::coldPoolGroupKey(lifeCycles[lifeCycle], pageBytes, readKind);
+        auto const key = StorageManager::formatPoolGroupKey(lifeCycles[lifeCycle], pageBytes, readKind);
         layouts.push_back(LayerGroupLayout{
             .readInPlace = readAtAnyInPlace[toSizeT(lifeCycle)],
             .fullHistory = !lifeCycles.isSsm(lifeCycle) && attn != nullptr && !attn->windowSize.has_value(),
@@ -232,10 +232,10 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     mSmCount = sparseCopyMultiprocessors(device);
 
     mTargetRatioListHot = _currentHotRatio();
-    mTargetRatioListCold.resize(mStorage->numFormats());
+    mTargetRatioListByFormat.resize(mStorage->numFormats());
     for (CacheFormat fmt = 0; fmt < static_cast<CacheFormat>(mStorage->numFormats()); ++fmt)
     {
-        mTargetRatioListCold[static_cast<size_t>(fmt)] = _currentColdRatios(fmt);
+        mTargetRatioListByFormat[static_cast<size_t>(fmt)] = _currentFormatRatios(fmt);
     }
     _resetIterationPeakNumBlocks();
 
@@ -1389,7 +1389,7 @@ TypedVec<PoolGroupIndex, PoolGroupDesc> KvCacheManager::poolGroupDescs() const
 
 IKvCacheColdPageCodec& KvCacheManager::coldPageCodec() noexcept
 {
-    return mStorage->primaryColdPageCodec();
+    return mStorage->coldPageCodec();
 }
 
 // ---- Query / info ---------------------------------------------------------
@@ -1979,7 +1979,7 @@ void KvCacheManager::_adjustLevel(CacheLevel level, size_t quota)
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> persistentPages;
     // The end of an eviction chain keeps its held pages; with virtual levels a non-tail level can also hold
     // unscheduled writable pages whose target has no return route.
-    if (mStorage->isEvictionChainTail(level) || mStorage->hasVirtualLevels())
+    if (mStorage->isEvictionChainTail(level) || mStorage->usesExplicitRouting())
     {
         persistentPages = _gatherPersistentPages(level);
         persistent = &persistentPages;
@@ -2027,7 +2027,7 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherPe
                     }
                     TLLM_CHECK_DEBUG_WITH_INFO(
                         pg->status() == PageStatus::HELD, "Page in suspended KvCache must be HELD");
-                    TLLM_CHECK_DEBUG_WITH_INFO(mStorage->hasVirtualLevels()
+                    TLLM_CHECK_DEBUG_WITH_INFO(mStorage->usesExplicitRouting()
                             || (pg->scheduledForEviction() == !mStorage->isEvictionChainTail(pg->cacheLevel)),
                         "Eviction scheduling invariant violated");
                     recordIfPersistent(lc, pg);
@@ -2119,7 +2119,7 @@ void KvCacheManager::tryUpdateTargetRatios()
             // beam factor no matter how wide the requests that produced them were.
             auto const lifeCycleRatio
                 = mStorage->ratioFromLength(*coldLevel, tokensPerBlock, avgReusedLength, avgReusedLength);
-            mTargetRatioListCold[static_cast<size_t>(fmt)] = mStorage->toPoolGroupRatio(*coldLevel, lifeCycleRatio);
+            mTargetRatioListByFormat[static_cast<size_t>(fmt)] = mStorage->toPoolGroupRatio(*coldLevel, lifeCycleRatio);
         }
     }
 }
@@ -2129,7 +2129,7 @@ TypedVec<PoolGroupIndex, float> KvCacheManager::_currentHotRatio() const
     return mStorage->getRatioList(kHotLevel);
 }
 
-TypedVec<PoolGroupIndex, float> KvCacheManager::_currentColdRatios(CacheFormat format) const
+TypedVec<PoolGroupIndex, float> KvCacheManager::_currentFormatRatios(CacheFormat format) const
 {
     CacheLevel numLevels = mStorage->numCacheLevels();
     TypedVec<PoolGroupIndex, float> result;
@@ -2175,17 +2175,17 @@ TypedVec<PoolGroupIndex, float> KvCacheManager::_currentColdRatios(CacheFormat f
 TypedVec<PoolGroupIndex, float> const& KvCacheManager::_getTargetRatioList(CacheLevel level) const
 {
     return (level == kHotLevel) ? mTargetRatioListHot
-                                : mTargetRatioListCold[static_cast<size_t>(mStorage->cacheFormat(level))];
+                                : mTargetRatioListByFormat[static_cast<size_t>(mStorage->cacheFormat(level))];
 }
 
 bool KvCacheManager::_needAdjustment(CacheLevel level) const
 {
     auto const& target = _getTargetRatioList(level);
-    auto current = (level == kHotLevel) ? _currentHotRatio() : _currentColdRatios(mStorage->cacheFormat(level));
+    auto current = (level == kHotLevel) ? _currentHotRatio() : _currentFormatRatios(mStorage->cacheFormat(level));
     float const tolerance = mConfig.poolRebalance.ratioTolerance;
     for (PoolGroupIndex pgIdx{0}; pgIdx < target.size() && pgIdx < current.size(); ++pgIdx)
     {
-        if (!mStorage->holdsPoolGroup(level, pgIdx))
+        if (!mStorage->supportsPoolGroup(level, pgIdx))
         {
             continue; // a skipped pool group has no slots by configuration, whatever the target says
         }
@@ -2203,7 +2203,7 @@ bool KvCacheManager::needAdjustment() const
 {
     auto const apiLock = lockShared();
     // First version: no automatic rebalance with a level table (resize() and adjust() still work per level).
-    if (mStorage->hasVirtualLevels())
+    if (mStorage->usesExplicitRouting())
         return false;
     if (mNumSampledKvCaches < mConfig.poolRebalance.minSampledKvCaches)
         return false;
