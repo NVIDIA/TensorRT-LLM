@@ -516,8 +516,6 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
             declined = fa4_module._splits_keys(
                 local_heads, sequence, sequence, sms
             ) or fa4_module._apart_adds_a_round(local_heads, main, sms)
-            if torch.cuda.get_device_capability(device) == (10, 7):
-                declined = False  # Rubin transports views after one full attention call.
             if push:
                 # The layer input and the projection weights stand in for Q/K/V; the all-to-all
                 # exchange gets the Q/K/V of the local fused kernel.

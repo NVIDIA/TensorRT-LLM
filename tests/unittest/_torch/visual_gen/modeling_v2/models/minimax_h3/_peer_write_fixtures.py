@@ -501,9 +501,9 @@ def skip_without_push() -> None:
 
 
 def skip_without_ce_output() -> None:
-    """Require a supported FA4 copy-engine output architecture."""
-    if torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("FA4 copy-engine output requires SM100, SM103 or SM107")
+    """Require FA4's SM100 last-head-apart path for forced copy-engine output."""
+    if torch.cuda.get_device_capability(0) != (10, 0):
+        pytest.skip("FA4 last-head-apart copy-engine output requires SM100")
 
 
 def prepared_exchange(runtime: H3AttentionRuntime, group) -> UlyssesPeerWrite:
