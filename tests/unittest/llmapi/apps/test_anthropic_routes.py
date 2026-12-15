@@ -934,7 +934,7 @@ def _worker_rejection(message, status):
         request_info=Mock(),
         history=(),
         status=status,
-        message=f"Bad Request: {response.body.decode()}",
+        message=f"Bad Request: {bytes(response.body).decode()}",
     )
 
 

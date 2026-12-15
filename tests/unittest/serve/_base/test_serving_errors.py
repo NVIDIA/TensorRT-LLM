@@ -103,7 +103,7 @@ def _json(response):
 
 
 @pytest.fixture
-def error_records():
+def error_records(monkeypatch):
     """Messages of the ERROR records the TRT-LLM logger emits during the test.
 
     The library logger does not propagate, so ``caplog`` would see nothing; a handler is
@@ -116,11 +116,19 @@ def error_records():
             records.append(record.getMessage())
 
     handler = Capture(level=logging.ERROR)
+    previous_level = logger.level
+    previous_py_level = logger._logger.level
+    monkeypatch.setattr(logger, "_set_from_env", False)
+    monkeypatch.setattr(logger, "_module_levels", {})
+    logger.set_level("error")
+    logger._logger.setLevel(logging.ERROR)
     logger._logger.addHandler(handler)
     try:
         yield records
     finally:
         logger._logger.removeHandler(handler)
+        logger.set_level(previous_level)
+        logger._logger.setLevel(previous_py_level)
 
 
 class _Recording(ErrorRenderers):

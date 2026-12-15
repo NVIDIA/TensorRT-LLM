@@ -276,6 +276,97 @@ def test_no_after_start_task_when_none(monkeypatch):
     create_task.assert_not_called()
 
 
+def test_serve_uvicorn_timeout_graceful_shutdown_and_before_start(monkeypatch):
+    events = []
+
+    async def before_start():
+        events.append("before_start")
+
+    async def serve(sockets=None):
+        events.append("serve")
+
+    _, configs = _fake_uvicorn(monkeypatch, serve)
+    asyncio.run(
+        serve_uvicorn(
+            FastAPI(),
+            host="h",
+            port=1,
+            log_level="info",
+            timeout_keep_alive=5,
+            timeout_graceful_shutdown=19,
+            before_start=before_start,
+        )
+    )
+    assert events == ["before_start", "serve"]
+    assert configs[0].timeout_graceful_shutdown == 19
+
+    _, default_configs = _fake_uvicorn(monkeypatch, serve)
+    asyncio.run(serve_uvicorn(FastAPI(), host="h", port=1, log_level="info", timeout_keep_alive=5))
+    assert default_configs[0].timeout_graceful_shutdown is None
+
+
+@pytest.mark.parametrize("propagate", [True, False], ids=["propagate", "suppress"])
+def test_serve_uvicorn_propagate_task_error(monkeypatch, propagate):
+    failed = asyncio.Event()
+
+    async def after_start(_server):
+        failed.set()
+        raise RuntimeError("after_start boom")
+
+    async def serve(sockets=None):
+        await asyncio.wait_for(failed.wait(), timeout=5)
+        await asyncio.sleep(0)
+
+    _fake_uvicorn(monkeypatch, serve)
+    coro = serve_uvicorn(
+        FastAPI(),
+        host="h",
+        port=1,
+        log_level="info",
+        timeout_keep_alive=5,
+        after_start=after_start,
+        propagate_task_error=propagate,
+    )
+    if propagate:
+        with pytest.raises(RuntimeError, match="after_start boom"):
+            asyncio.run(coro)
+    else:
+        asyncio.run(coro)
+
+
+def test_serve_uvicorn_cancels_pending_after_start_at_shutdown(monkeypatch):
+    started = asyncio.Event()
+    cancelled = False
+
+    async def after_start(_server):
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    async def serve(sockets=None):
+        await asyncio.wait_for(started.wait(), timeout=5)
+
+    _fake_uvicorn(monkeypatch, serve)
+
+    async def run():
+        await serve_uvicorn(
+            FastAPI(),
+            host="h",
+            port=1,
+            log_level="info",
+            timeout_keep_alive=5,
+            after_start=after_start,
+        )
+        # Check inside the running event loop so loop teardown cannot mask a missed cancel.
+        assert cancelled is True
+
+    asyncio.run(run())
+
+
 def test_app_builder_imports_only_its_allowed_dependencies():
     """``serve/_base/app_builder.py`` depends on nothing above ``serve/_base/``."""
     source = Path(app_builder.__file__).read_text()

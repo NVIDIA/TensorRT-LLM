@@ -57,11 +57,23 @@ def _anthropic_routes(app: FastAPI) -> dict:
     return found
 
 
-def test_attach_requires_every_serving_object():
+_SERVING_KEYS = (
+    "anthropic_serving_messages",
+    "anthropic_serving_count_tokens",
+    "anthropic_serving_batches",
+)
+
+
+@pytest.mark.parametrize("missing_key", _SERVING_KEYS)
+def test_attach_requires_every_serving_object(missing_key):
     # The composition root sets the three serving objects before attaching, so
     # a wiring bug fails at startup, not with an AttributeError per request.
-    with pytest.raises(RuntimeError, match="anthropic_serving_messages"):
-        attach_router(FastAPI())
+    app = FastAPI()
+    for key in _SERVING_KEYS:
+        if key != missing_key:
+            setattr(app.state, key, object())
+    with pytest.raises(RuntimeError, match=missing_key):
+        attach_router(app)
 
 
 @pytest.mark.parametrize(

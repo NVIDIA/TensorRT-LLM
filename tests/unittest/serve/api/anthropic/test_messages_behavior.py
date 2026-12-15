@@ -279,7 +279,7 @@ def _streamed_text(events: list) -> str:
 
 
 @pytest.fixture
-def error_records():
+def error_records(monkeypatch):
     """The ERROR records the TensorRT-LLM logger emits during the test."""
     records = []
 
@@ -288,11 +288,19 @@ def error_records():
             records.append(record)
 
     handler = Capture(level=logging.ERROR)
+    previous_level = trtllm_logger.level
+    previous_py_level = trtllm_logger._logger.level
+    monkeypatch.setattr(trtllm_logger, "_set_from_env", False)
+    monkeypatch.setattr(trtllm_logger, "_module_levels", {})
+    trtllm_logger.set_level("error")
+    trtllm_logger._logger.setLevel(logging.ERROR)
     trtllm_logger._logger.addHandler(handler)
     try:
         yield records
     finally:
         trtllm_logger._logger.removeHandler(handler)
+        trtllm_logger.set_level(previous_level)
+        trtllm_logger._logger.setLevel(previous_py_level)
 
 
 @pytest.fixture
@@ -414,7 +422,7 @@ def test_context_length_error_keeps_its_message(side, serve_env):
     if side == "aggregated":
         server = _aggregated_server(serve_env, generate_async=Mock(side_effect=ValueError(message)))
     else:
-        worker_body = OpenAIServer.create_error_response(message).body.decode()
+        worker_body = bytes(OpenAIServer.create_error_response(message).body).decode()
         server, _ = _disaggregated_server(
             serve_env, AsyncMock(side_effect=_upstream_error(worker_body, status=400))
         )

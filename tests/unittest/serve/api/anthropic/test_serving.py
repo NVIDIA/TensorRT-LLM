@@ -145,7 +145,7 @@ def _events(response: StreamingResponse) -> list:
 
 
 @pytest.fixture
-def error_records():
+def error_records(monkeypatch):
     """Messages of the ERROR records the TensorRT-LLM logger emits (it does not propagate to caplog)."""
     records = []
 
@@ -154,11 +154,19 @@ def error_records():
             records.append(record.getMessage())
 
     handler = Capture(level=logging.ERROR)
+    previous_level = trtllm_logger.level
+    previous_py_level = trtllm_logger._logger.level
+    monkeypatch.setattr(trtllm_logger, "_set_from_env", False)
+    monkeypatch.setattr(trtllm_logger, "_module_levels", {})
+    trtllm_logger.set_level("error")
+    trtllm_logger._logger.setLevel(logging.ERROR)
     trtllm_logger._logger.addHandler(handler)
     try:
         yield records
     finally:
         trtllm_logger._logger.removeHandler(handler)
+        trtllm_logger.set_level(previous_level)
+        trtllm_logger._logger.setLevel(previous_py_level)
 
 
 # -- create_message --------------------------------------------------------------

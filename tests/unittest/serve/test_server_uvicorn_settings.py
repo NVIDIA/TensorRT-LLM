@@ -35,6 +35,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.routing import APIRoute
 from test_common.serve.app_factory import AggConfig, DisaggConfig
+from test_common.serve.routes import effective_routes
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._base import app_builder
@@ -141,7 +142,7 @@ def test_route_class_and_kv_hint_policy_survive_the_assembly(serve_env, trust):
         ("aggregated", aggregated, _MsgspecRoute),
         ("disaggregated", disaggregated, KvHintsRoute),
     ):
-        api_routes = [route for route in app.routes if isinstance(route, APIRoute)]
+        api_routes = [route for _, route in effective_routes(app) if isinstance(route, APIRoute)]
         assert api_routes, f"the {name} app registers API routes"
         assert {type(route) for route in api_routes} == {route_class}, (
             f"every API route of the {name} app must be a {route_class.__name__}: "

@@ -15,6 +15,7 @@
 
 # yapf: disable
 import asyncio
+import inspect
 import json
 import os
 import signal
@@ -29,6 +30,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import ValidationError
 
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
@@ -65,9 +67,9 @@ from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
 from tensorrt_llm.serve.openai_disagg_service import (
     OpenAIDisaggregatedService, ResponseHooks)
 from tensorrt_llm.serve.openai_protocol import (
-    ChatCompletionRequest, CompletionRequest, ConversationParams, ErrorResponse,
-    ResponsesRequest, UCompletionRequest, UCompletionResponse,
-    ensure_request_chat_template_allowed)
+    ChatCompletionRequest, ChatCompletionResponse, CompletionRequest,
+    ConversationParams, ErrorResponse, ResponsesRequest, UCompletionRequest,
+    UCompletionResponse, ensure_request_chat_template_allowed)
 from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
@@ -234,12 +236,38 @@ def _upstream_error_message(error: aiohttp.ClientResponseError) -> str:
 def _envelope_message(response: Response) -> str:
     """The message of an error envelope, read the way the disaggregated /v1/messages did."""
     try:
-        payload = json.loads(response.body)
+        payload = json.loads(bytes(response.body))
         message = (payload.get("message") or payload.get("detail")
                    or payload.get("error") or json.dumps(payload))
-    except (json.JSONDecodeError, AttributeError, TypeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError,
+            TypeError):
         message = "Internal server error"
     return str(message)
+
+
+def _wrap_accepts_hold_headers(wrap_fn: Callable) -> bool:
+    try:
+        params = inspect.signature(wrap_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("hold_headers_until_first_chunk")
+    if param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY):
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD
+               for p in params.values())
+
+
+async def _close_streaming_response(response: StreamingResponse) -> None:
+    iterator = getattr(response, "body_iterator", None)
+    aclose = getattr(iterator, "aclose", None)
+    if callable(aclose):
+        await aclose()
+    else:
+        close = getattr(iterator, "close", None)
+        if callable(close):
+            close()
 
 
 class _DisaggChatBackend:
@@ -252,20 +280,47 @@ class _DisaggChatBackend:
 
     async def create_chat_completion(self, request: ChatCompletionRequest,
                                      ctx: RequestContext):
+        entry_point = self._server._service.openai_chat_completion
+        wrap_fn = self._server._wrap_entry_point
+        is_base_wrap = (getattr(wrap_fn, "__func__", None)
+                        is OpenAIDisaggServer._wrap_entry_point)
         try:
-            outcome = await self._server._call_entry_point(
-                self._server._service.openai_chat_completion, request,
-                ctx.http_request)
+            if is_base_wrap:
+                outcome = await self._server._call_entry_point(
+                    entry_point, request, ctx.http_request)
+            else:
+                if _wrap_accepts_hold_headers(wrap_fn):
+                    wrapped = wrap_fn(entry_point,
+                                      ChatCompletionRequest,
+                                      hold_headers_until_first_chunk=False)
+                else:
+                    wrapped = wrap_fn(entry_point, ChatCompletionRequest)
+                outcome = await wrapped(request, ctx.http_request)
         except HTTPException as e:
             raise neutral_error(e.status_code, str(e.detail)) from e
         if outcome is None:
             # Engine failure: _handle_exception has sent SIGINT.
             raise EngineFatalError()
+        if isinstance(outcome, StreamingResponse):
+            if outcome.status_code == 200:
+                return outcome.body_iterator
+            await _close_streaming_response(outcome)
+            raise neutral_error(outcome.status_code, "Internal server error")
         if isinstance(outcome, Response):
-            # The envelope _handle_exception returns for a worker error that
-            # carries a machine-readable code (context_length_exceeded).
-            raise neutral_error(outcome.status_code,
-                                        _envelope_message(outcome))
+            if outcome.status_code != 200:
+                # Worker error envelopes (context_length_exceeded) and
+                # non-200 responses from a subclass's _wrap_entry_point override.
+                raise neutral_error(outcome.status_code,
+                                    _envelope_message(outcome))
+            try:
+                return ChatCompletionResponse(
+                    **json.loads(bytes(outcome.body)))
+            except (ValidationError, UnicodeDecodeError, json.JSONDecodeError,
+                    TypeError) as e:
+                logger.error(
+                    "Invalid response from OpenAI chat pipeline:\n"
+                    f"{traceback.format_exc()}")
+                raise neutral_error(500, "Internal server error") from e
         return outcome
 
     def stream_model(self, request: ChatCompletionRequest) -> str:

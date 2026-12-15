@@ -38,7 +38,7 @@ from unittest.mock import AsyncMock, Mock
 import aiohttp
 import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from test_common.serve.app_factory import isolated_serve_env
 from test_common.serve.routes import effective_routes
 
@@ -345,3 +345,165 @@ def test_call_serves_host_port_sockets(server_cls):
     assert parameters["sockets"].default is None, _contract(
         "the sockets argument of __call__ defaulting to None"
     )
+
+
+def test_anthropic_messages_passes_through_wrap_entry_point_override(tmp_path, server_cls):
+    """Disaggregated /v1/messages invokes a subclass's _wrap_entry_point override."""
+    with isolated_serve_env(tmp_path) as env:
+        server = _build_adaptor(server_cls)
+        chat_response = _chat_response()
+        server._service.openai_chat_completion = AsyncMock(return_value=chat_response)
+        wrapped_before = len(server.wrapped)
+
+        response = env.client(server.app, lifespan=False).post(
+            "/v1/messages",
+            json={
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["content"] == [{"type": "text", "text": "hello"}]
+        assert len(server.wrapped) == wrapped_before + 1, _contract(
+            "disaggregated /v1/messages calls the subclass _wrap_entry_point override"
+        )
+        assert server.wrapped[-1] == (
+            server._service.openai_chat_completion,
+            ChatCompletionRequest,
+        )
+
+
+def test_anthropic_messages_streaming_and_rejection_through_wrap_override(tmp_path, server_cls):
+    """Streaming and early rejections from an overridden _wrap_entry_point work on /v1/messages."""
+
+    class _StreamingAndAuthAdaptor(server_cls):
+        def __init__(self, *args, **kwargs):
+            self.hold_flags = []
+            self.override_response = None
+            super().__init__(*args, **kwargs)
+
+        def _wrap_entry_point(
+            self,
+            entry_point,
+            request_type=UCompletionRequest,
+            hold_headers_until_first_chunk=True,
+        ):
+            self.hold_flags.append(hold_headers_until_first_chunk)
+            inner = super()._wrap_entry_point(
+                entry_point,
+                request_type,
+                hold_headers_until_first_chunk=hold_headers_until_first_chunk,
+            )
+
+            async def wrapper(req: request_type, raw_req: Request) -> Response:
+                if self.override_response is not None:
+                    result = self.override_response()
+                    if inspect.isawaitable(result):
+                        return await result
+                    return result
+                return await inner(req, raw_req)
+
+            return wrapper
+
+    with isolated_serve_env(tmp_path) as env:
+        server = _StreamingAndAuthAdaptor(_disagg_server_config(), req_timeout_secs=7)
+        client = env.client(server.app, lifespan=False)
+
+        async def _stream(*args, **kwargs):
+            chunk = {
+                "id": "chatcmpl-s",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "m",
+                "choices": [
+                    {"index": 0, "delta": {"role": "assistant", "content": "hello-stream"}}
+                ],
+            }
+            yield f"data: {json.dumps(chunk)}\n\n"
+            yield "data: [DONE]\n\n"
+
+        server._service.openai_chat_completion = AsyncMock(side_effect=lambda *a, **kw: _stream())
+        stream_resp = client.post(
+            "/v1/messages",
+            json={
+                "model": "m",
+                "max_tokens": 16,
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert stream_resp.status_code == 200, stream_resp.text
+        deltas = []
+        for block in stream_resp.text.strip().split("\n\n"):
+            event_name = None
+            data = None
+            for line in block.splitlines():
+                if line.startswith("event: "):
+                    event_name = line[len("event: ") :]
+                elif line.startswith("data: "):
+                    data = json.loads(line[len("data: ") :])
+            if event_name == "content_block_delta" and data["delta"]["type"] == "text_delta":
+                deltas.append(data["delta"]["text"])
+        assert "".join(deltas) == "hello-stream"
+        assert server.hold_flags[-1] is False
+
+        server.override_response = lambda: JSONResponse(
+            status_code=403, content={"detail": "forbidden"}
+        )
+        denied = client.post(
+            "/v1/messages",
+            json={
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert denied.status_code == 403
+        assert denied.json()["error"] == {
+            "type": "invalid_request_error",
+            "message": "forbidden",
+        }
+
+        class _TrackedErrorStream:
+            def __init__(self):
+                self.aclose = AsyncMock()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise AssertionError("non-200 error stream must not be iterated")
+
+        error_stream = _TrackedErrorStream()
+        server.override_response = lambda: StreamingResponse(error_stream, status_code=502)
+        bad_stream = client.post(
+            "/v1/messages",
+            json={
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert bad_stream.status_code == 502
+        error_stream.aclose.assert_awaited_once()
+        assert bad_stream.json()["error"] == {
+            "type": "api_error",
+            "message": "Internal server error",
+        }
+
+        server.override_response = lambda: Response(content=b"\xff", status_code=200)
+        bad_utf8 = client.post(
+            "/v1/messages",
+            json={
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert bad_utf8.status_code == 500
+        assert bad_utf8.json()["error"] == {
+            "type": "api_error",
+            "message": "Internal server error",
+        }

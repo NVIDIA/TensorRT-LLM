@@ -73,7 +73,7 @@ async def _collect(stream):
 
 
 @pytest.fixture
-def error_records():
+def error_records(monkeypatch):
     """Messages of the ERROR records the TRT-LLM logger emits during the test.
 
     The library logger does not propagate, so ``caplog`` would see nothing; a
@@ -86,11 +86,19 @@ def error_records():
             records.append(record.getMessage())
 
     handler = Capture(level=logging.ERROR)
+    previous_level = logger.level
+    previous_py_level = logger._logger.level
+    monkeypatch.setattr(logger, "_set_from_env", False)
+    monkeypatch.setattr(logger, "_module_levels", {})
+    logger.set_level("error")
+    logger._logger.setLevel(logging.ERROR)
     logger._logger.addHandler(handler)
     try:
         yield records
     finally:
         logger._logger.removeHandler(handler)
+        logger.set_level(previous_level)
+        logger._logger.setLevel(previous_py_level)
 
 
 def test_frames_then_done_then_metrics(error_records):
@@ -144,4 +152,78 @@ def test_a_failure_is_logged_and_raised(error_records):
 
     assert len(error_records) == 1, error_records
     assert "RuntimeError: boom" in error_records[0]
+    server._extract_metrics.assert_not_awaited()
+
+
+def test_single_result_extracts_metrics_from_first_result(error_records):
+    results = [_result(["data: only\n\n"])]
+    server = _server(postproc_worker_enabled=True)
+    raw_request = _raw_request()
+    params = PostprocParams(post_processor=None, postproc_args=None)
+
+    frames = asyncio.run(
+        _collect(chat_stream_generator(_Promise(results), params, server=server, ctx=raw_request))
+    )
+
+    assert frames == ["data: only\n\n", "data: [DONE]\n\n"]
+    server._extract_metrics.assert_awaited_once_with(results[0], raw_request)
+    assert error_records == []
+
+
+def test_consumer_aclose_is_not_logged(error_records):
+    results = [_result(["data: a\n\n"]), _result(["data: b\n\n"])]
+    server = _server(postproc_worker_enabled=True)
+    params = PostprocParams(post_processor=None, postproc_args=None)
+
+    async def run():
+        stream = chat_stream_generator(_Promise(results), params, server=server, ctx=_raw_request())
+        first = await stream.__anext__()
+        await stream.aclose()
+        return first
+
+    assert asyncio.run(run()) == "data: a\n\n"
+    assert error_records == []
+    server._extract_metrics.assert_not_awaited()
+
+
+def test_cancelled_consumer_is_not_logged(error_records):
+    server = _server(postproc_worker_enabled=True)
+    params = PostprocParams(post_processor=None, postproc_args=None)
+
+    async def run():
+        at_second = asyncio.Event()
+
+        class _BlockingPromise:
+            def __init__(self):
+                self._sent_first = False
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self._sent_first:
+                    self._sent_first = True
+                    return _result(["data: a\n\n"])
+                at_second.set()
+                await asyncio.Future()
+
+        stream = chat_stream_generator(
+            _BlockingPromise(), params, server=server, ctx=_raw_request()
+        )
+        seen = []
+
+        async def consume():
+            async for frame in stream:
+                seen.append(frame)
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(at_second.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await stream.aclose()
+        return seen
+
+    assert asyncio.run(run()) == ["data: a\n\n"]
+    assert error_records == []
     server._extract_metrics.assert_not_awaited()

@@ -36,7 +36,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi.responses import Response
 from test_common.serve.app_factory import AggConfig
-from test_common.serve.fakes import ScriptedOutput
+from test_common.serve.fakes import ScriptedOutput, _FakeGeneratorMixin
 
 from tensorrt_llm.executor import CppExecutorError
 from tensorrt_llm.logger import logger
@@ -162,6 +162,11 @@ def _build(serve_env, config=None) -> OpenAIServer:
     return server
 
 
+def _script(server: OpenAIServer, *outputs: ScriptedOutput) -> None:
+    assert isinstance(server.generator, _FakeGeneratorMixin)
+    server.generator.script(*outputs)
+
+
 # ---------------------------------------------------------------------------
 # HTTP answers that the split must keep
 # ---------------------------------------------------------------------------
@@ -182,7 +187,7 @@ def test_http_wrapper_keeps_every_answer(serve_env, engine_failure_recorder):
     assert response.content == expected.body, f"rejected request: {KEEP}"
 
     # An engine failure: HTTP 200 with body null, after SIGINT.
-    server.generator.script(ScriptedOutput(raise_on_call=CppExecutorError("dead")))
+    _script(server, ScriptedOutput(raise_on_call=CppExecutorError("dead")))
     response = client.post("/v1/chat/completions", json=_chat_body())
     assert response.status_code == 200, f"engine failure: {KEEP}"
     assert response.content == b"null", f"engine failure: {KEEP}"
@@ -226,7 +231,7 @@ def test_unencodable_response_is_still_a_400(serve_env, error_records):
 def test_health_generate_still_fails_with_500_on_engine_failure(serve_env, engine_failure_recorder):
     server = _build(serve_env)
 
-    server.generator.script(ScriptedOutput(raise_on_call=CppExecutorError("dead")))
+    _script(server, ScriptedOutput(raise_on_call=CppExecutorError("dead")))
     response = asyncio.run(server.health_generate(_raw_request()))
     assert response.status_code == 500, f"/health_generate on an engine failure: {KEEP}"
     assert engine_failure_recorder.signals == [signal.SIGINT]
@@ -243,7 +248,7 @@ def test_health_generate_still_fails_with_500_on_engine_failure(serve_env, engin
 
 
 @pytest.fixture
-def error_records():
+def error_records(monkeypatch):
     """Messages of the ERROR records the TRT-LLM logger emits during the test.
 
     The library logger does not propagate, so ``caplog`` would see nothing; a
@@ -257,11 +262,19 @@ def error_records():
             records.append(record.getMessage())
 
     handler = Capture(level=logging.ERROR)
+    previous_level = logger.level
+    previous_py_level = logger._logger.level
+    monkeypatch.setattr(logger, "_set_from_env", False)
+    monkeypatch.setattr(logger, "_module_levels", {})
+    logger.set_level("error")
+    logger._logger.setLevel(logging.ERROR)
     logger._logger.addHandler(handler)
     try:
         yield records
     finally:
         logger._logger.removeHandler(handler)
+        logger.set_level(previous_level)
+        logger._logger.setLevel(previous_py_level)
 
 
 def _request(**overrides) -> ChatCompletionRequest:
@@ -322,7 +335,7 @@ def test_named_tool_choice_on_token_ids_raises_serving_error(serve_env, error_re
 
 def test_value_error_is_a_serving_error_without_a_log(serve_env, error_records):
     server = _build(serve_env)
-    server.generator.script(ScriptedOutput(raise_on_call=ValueError("bad")))
+    _script(server, ScriptedOutput(raise_on_call=ValueError("bad")))
 
     with pytest.raises(InvalidRequestError) as raised:
         _run_core(server, _request())
@@ -334,7 +347,7 @@ def test_value_error_is_a_serving_error_without_a_log(serve_env, error_records):
 
 def test_unexpected_error_is_a_serving_error_with_one_traceback(serve_env, error_records):
     server = _build(serve_env)
-    server.generator.script(ScriptedOutput(raise_on_call=RuntimeError("boom")))
+    _script(server, ScriptedOutput(raise_on_call=RuntimeError("boom")))
 
     with pytest.raises(InvalidRequestError) as raised:
         _run_core(server, _request())
@@ -347,7 +360,7 @@ def test_unexpected_error_is_a_serving_error_with_one_traceback(serve_env, error
 
 def test_engine_failure_raises_engine_fatal_error_after_sigint(serve_env, engine_failure_recorder):
     server = _build(serve_env)
-    server.generator.script(ScriptedOutput(raise_on_call=CppExecutorError("dead")))
+    _script(server, ScriptedOutput(raise_on_call=CppExecutorError("dead")))
 
     with pytest.raises(EngineFatalError):
         _run_core(server, _request())
