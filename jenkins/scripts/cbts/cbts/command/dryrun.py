@@ -137,7 +137,13 @@ def _resolve_pr(subject: str, sha: str) -> tuple[str, str]:
 
 
 def _run_cbts(
-    payload: dict, test_db: Path, groovy: Path, repo: Path, coverage_db: Optional[str] = None
+    payload: dict,
+    test_db: Path,
+    groovy: Path,
+    repo: Path,
+    coverage_db: Optional[str] = None,
+    native_mode: str = "off",
+    coverage_db_meta_obj: Optional[dict] = None,
 ) -> dict:
     """Invoke `cbts.command main` as a subprocess against one payload and parse its decision JSON.
 
@@ -161,12 +167,25 @@ def _run_cbts(
         str(groovy),
     ]
     env = dict(os.environ, PYTHONPATH=str(CBTS_OUTER_DIR))
+    meta_tmp: Optional[str] = None
     if coverage_db:
         argv += ["--coverage-db", coverage_db]
+        if coverage_db_meta_obj is not None:
+            with tempfile.NamedTemporaryFile("w", suffix=".meta.json", delete=False) as mf:
+                json.dump(coverage_db_meta_obj, mf)
+                meta_tmp = mf.name
+            argv += ["--coverage-db-meta", meta_tmp]
+    if native_mode != "off":
+        argv += ["--native-mode", native_mode]
     try:
         res = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
     finally:
         os.unlink(path)
+        if meta_tmp is not None:
+            try:
+                os.unlink(meta_tmp)
+            except OSError:
+                pass
     if res.returncode != 0:
         return {"_error": res.stderr.strip(), "_returncode": res.returncode}
     try:
@@ -291,6 +310,10 @@ def _cbts_for_snapshot(
     diffs: dict[str, str],
     pr_dir: Path,
     coverage_db: Optional[str] = None,
+    native_mode: str = "off",
+    base_sha: str = "",
+    db_commit: Optional[str] = None,
+    check_db_drift: bool = False,
 ) -> dict:
     """Run CBTS against the tree at `tip_sha` over `files`/`diffs`.
 
@@ -302,6 +325,24 @@ def _cbts_for_snapshot(
     if not files:
         return {"_error": "no files changed"}
     payload = {"changed_files": files, "diffs": diffs}
+    meta_obj: Optional[dict] = None
+    if coverage_db and native_mode != "off":
+        eff_base = base_sha or tip_sha
+        if check_db_drift and db_commit and eff_base and db_commit != eff_base:
+            meta_obj = {
+                "commit": db_commit,
+                "base_commit": eff_base,
+                "drift": 1,
+                "patch_apply_status": "clean",
+            }
+        else:
+            anchor = db_commit or eff_base or "dryrun"
+            meta_obj = {
+                "commit": anchor,
+                "base_commit": anchor,
+                "drift": 0,
+                "patch_apply_status": "clean",
+            }
     with tempfile.TemporaryDirectory() as td:
         wt = Path(td) / "wt"
         _git(repo, "worktree", "add", "--detach", str(wt), tip_sha)
@@ -309,7 +350,15 @@ def _cbts_for_snapshot(
             test_db = wt / TEST_DB_REL
             groovy = wt / GROOVY_REL
             shared_out = wt / "cbts_test_db"
-            result = _run_cbts(payload, test_db, groovy, wt, coverage_db)
+            result = _run_cbts(
+                payload,
+                test_db,
+                groovy,
+                wt,
+                coverage_db=coverage_db,
+                native_mode=native_mode,
+                coverage_db_meta_obj=meta_obj,
+            )
             if shared_out.exists():
                 for yml in shared_out.glob("*.yml"):
                     shutil.copy2(yml, pr_dir / yml.name)
@@ -323,6 +372,9 @@ def _replay_one(
     sha: str,
     out_dir: Path,
     coverage_db: Optional[str] = None,
+    native_mode: str = "off",
+    db_commit: Optional[str] = None,
+    check_db_drift: bool = False,
 ) -> tuple[str, str, list[str], str, dict, bool]:
     subject = _git(repo, "log", "-1", "--pretty=%s", sha).stdout.strip()
     label, pr_url = _resolve_pr(subject, sha)
@@ -330,7 +382,19 @@ def _replay_one(
     tests_only = _is_tests_only(files)
     pr_dir = _prep_pr_dir(out_dir, label)
     diffs = {f: _file_diff(repo, sha, f) for f in files}
-    result = _cbts_for_snapshot(repo, sha, files, diffs, pr_dir, coverage_db)
+    base_sha = _git(repo, "rev-parse", f"{sha}^", check=False).stdout.strip()
+    result = _cbts_for_snapshot(
+        repo,
+        sha,
+        files,
+        diffs,
+        pr_dir,
+        coverage_db=coverage_db,
+        native_mode=native_mode,
+        base_sha=base_sha,
+        db_commit=db_commit,
+        check_db_drift=check_db_drift,
+    )
     (pr_dir / "summary.txt").write_text(
         _fmt_summary(pr_url, sha, subject, files, result, tests_only)
     )
@@ -342,6 +406,9 @@ def _replay_range(
     range_expr: str,
     out_dir: Path,
     coverage_db: Optional[str] = None,
+    native_mode: str = "off",
+    db_commit: Optional[str] = None,
+    check_db_drift: bool = False,
 ) -> tuple[str, str, list[str], str, dict, bool]:
     """Replay the cumulative diff of a git range as a single CBTS run.
 
@@ -360,7 +427,18 @@ def _replay_range(
     pr_url = f"range {range_expr} (base={base_disp}, tip={tip_sha[:8]})"
     pr_dir = _prep_pr_dir(out_dir, label)
     diffs = {f: _file_diff_range(repo, diff_arg, f) for f in files}
-    result = _cbts_for_snapshot(repo, tip_sha, files, diffs, pr_dir, coverage_db)
+    result = _cbts_for_snapshot(
+        repo,
+        tip_sha,
+        files,
+        diffs,
+        pr_dir,
+        coverage_db=coverage_db,
+        native_mode=native_mode,
+        base_sha=base_sha,
+        db_commit=db_commit,
+        check_db_drift=check_db_drift,
+    )
     (pr_dir / "summary.txt").write_text(
         _fmt_summary(pr_url, tip_sha, subject, files, result, tests_only)
     )
@@ -472,6 +550,17 @@ def _positive_int(ctx, param, value):
     default=None,
     help="path to cbts_touchmap.sqlite; enables the coverage tier (Tier 2) in `cbts.command main`",
 )
+@click.option(
+    "--native-mode",
+    type=click.Choice(["off", "enabled"]),
+    default="off",
+    help="forward --native-mode to `cbts.command main` (default: off)",
+)
+@click.option(
+    "--check-db-drift",
+    is_flag=True,
+    help="enforce db_commit..base_commit target-cone drift check during replay",
+)
 @click.option("--out", default="cbts_dryrun", help="output directory (default: cbts_dryrun)")
 @click.option(
     "--repo-root",
@@ -487,6 +576,8 @@ def main(
     shas_opt,
     range_expr,
     coverage_db,
+    native_mode,
+    check_db_drift,
     out,
     repo_root,
     keep_stale,
@@ -509,6 +600,8 @@ def main(
             out,
             repo_root,
             keep_stale,
+            native_mode=native_mode,
+            check_db_drift=check_db_drift,
         )
     )
 
@@ -524,6 +617,8 @@ def _run(
     out,
     repo_root,
     keep_stale,
+    native_mode: str = "off",
+    check_db_drift: bool = False,
 ) -> int:
     repo = Path(repo_root).resolve()
     if not (repo / GROOVY_REL).exists():
@@ -531,8 +626,16 @@ def _run(
         return 2
 
     # Coverage tier is opt-in: it needs a separately downloaded touch DB.
+    db_commit: Optional[str] = None
     if coverage_db:
         print(f"coverage tier ON (merged with rules) via {coverage_db}", file=sys.stderr)
+        try:
+            from cbts.coverage.selection.touch_db import TouchDB
+
+            with TouchDB.open(coverage_db) as tdb:
+                db_commit = tdb.collection_commit()
+        except Exception:  # noqa: BLE001
+            db_commit = None
     else:
         print(
             "coverage tier OFF (rules only). To include coverage-based selection, download the "
@@ -558,7 +661,15 @@ def _run(
     if range_expr:
         print(f"Replaying cumulative range: {range_expr}", file=sys.stderr)
         try:
-            row = _replay_range(repo, range_expr, out_dir, coverage_db)
+            row = _replay_range(
+                repo,
+                range_expr,
+                out_dir,
+                coverage_db,
+                native_mode=native_mode,
+                db_commit=db_commit,
+                check_db_drift=check_db_drift,
+            )
         except subprocess.CalledProcessError as e:
             print(f"git error: {e.stderr.strip()}", file=sys.stderr)
             return 1
@@ -586,7 +697,15 @@ def _run(
             )
         for sha in shas:
             try:
-                row = _replay_one(repo, sha, out_dir, coverage_db)
+                row = _replay_one(
+                    repo,
+                    sha,
+                    out_dir,
+                    coverage_db,
+                    native_mode=native_mode,
+                    db_commit=db_commit,
+                    check_db_drift=check_db_drift,
+                )
             except subprocess.CalledProcessError as e:
                 print(f"  {sha[:8]}: git error: {e.stderr.strip()}", file=sys.stderr)
                 continue

@@ -30,6 +30,7 @@ Run from the TRT-LLM repo root or pass --repo-root.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -46,6 +47,11 @@ from cbts.blocks import (
     load_durations,
     parse_stages_from_groovy,
     write_filtered_test_db,
+)
+from cbts.coverage.selection.native_file_selector import (
+    DEFAULT_NATIVE_MODE,
+    NATIVE_MODES,
+    NATIVE_NEEDS_DIFF_FOR,
 )
 from cbts.coverage.tier import (
     DEFAULT_NO_DATA_POLICY,
@@ -213,10 +219,20 @@ def _coverage_decline_category(reason: str) -> str:
         ("non-Python residual file", "non_python"),
         ("shared test infrastructure change", "shared_test_infrastructure"),
         ("zero-touch residual file", "zero_touch"),
+        ("native_zero_recorded_tests", "zero_touch"),
         ("no usable diff", "no_usable_diff"),
+        ("native_no_diff", "no_usable_diff"),
         ("import-executed change", "import_executed"),
         ("unparsable source", "unparsable_source"),
+        ("native_unparsable", "unparsable_source"),
         ("closure change", "closure_change"),
+        ("native_db_unavailable", "native_db_unavailable"),
+        ("native_untracked_or_build_file", "native_untracked"),
+        ("native_dlopen_initializer", "native_dlopen_init"),
+        ("native_include_topology_changed", "native_include_changed"),
+        ("native_preprocessor_changed", "native_include_changed"),
+        ("native_binding_or_ctor_changed", "native_binding_or_ctor"),
+        ("native_db_drift_conflict", "native_drift_conflict"),
         ("coverage tier errored", "tier_error"),
     )
     return (
@@ -458,6 +474,13 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     "file's <module> touch set, 'ignore' treats it as impacting nothing "
     f"(default: {DEFAULT_NO_DATA_POLICY}).",
 )
+@click.option(
+    "--native-mode",
+    type=click.Choice(NATIVE_MODES),
+    default=DEFAULT_NATIVE_MODE,
+    help="Whether Tier 2 audits C/C++/CUDA residual files against TouchDB file-v1 records "
+    f"(default: {DEFAULT_NATIVE_MODE}).",
+)
 def main(
     input_json,
     list_needed_diffs,
@@ -467,6 +490,7 @@ def main(
     coverage_db,
     coverage_db_meta,
     no_data_policy,
+    native_mode,
 ):
     """CBTS — Change-Based Testing Selection for TRT-LLM CI."""
     args = _Args(
@@ -478,6 +502,7 @@ def main(
         coverage_db=coverage_db,
         coverage_db_meta=coverage_db_meta,
         no_data_policy=no_data_policy,
+        native_mode=native_mode,
     )
     sys.exit(_run(args))
 
@@ -492,11 +517,86 @@ class _Args:
     coverage_db: Optional[str]
     coverage_db_meta: Optional[str]
     no_data_policy: str
+    native_mode: str = DEFAULT_NATIVE_MODE
+
+
+def _resolve_drift_files(
+    repo_root: Path, meta: dict, db_commit: Optional[str]
+) -> Optional[set[str]]:
+    """Return changed files between `db_commit` and `base_commit`, or `None` if unverifiable."""
+    explicit = meta.get("drift_changed_files")
+    if isinstance(explicit, list):
+        return {str(p) for p in explicit if p}
+    if meta.get("drift") == 0:
+        return set()
+    base_commit = meta.get("base_commit")
+    if not db_commit or not base_commit:
+        return None
+    if db_commit == base_commit:
+        return set()
+    # Two-endpoint tree diff (`git diff A B`, not `A..B`) works even without intermediate commit history.
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "diff", "--name-only", str(db_commit), str(base_commit)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return {ln.strip() for ln in proc.stdout.splitlines() if ln.strip()}
+    # On shallow CI checkouts where `db_commit` / `base_commit` are absent locally, fetch `--depth=1`
+    # trees from `origin` into an ephemeral repo; fail closed (`None`) if unavailable.
+    rem = subprocess.run(
+        ["git", "-C", str(repo_root), "config", "--get", "remote.origin.url"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    origin_url = rem.stdout.strip() if rem.returncode == 0 else ""
+    if not origin_url:
+        return None
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="cbts_drift_") as tmp_d:
+        if subprocess.run(["git", "init", tmp_d], capture_output=True, check=False).returncode != 0:
+            return None
+        try:
+            fproc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmp_d,
+                    "fetch",
+                    "--no-tags",
+                    "--depth=1",
+                    origin_url,
+                    str(db_commit),
+                    str(base_commit),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+        if fproc.returncode != 0:
+            return None
+        dproc = subprocess.run(
+            ["git", "-C", tmp_d, "diff", "--name-only", str(db_commit), str(base_commit)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if dproc.returncode != 0:
+            return None
+        return {ln.strip() for ln in dproc.stdout.splitlines() if ln.strip()}
 
 
 def _run(args: _Args) -> int:
     if args.list_needed_diffs:
         patterns: set[str] = set(COVERAGE_NEEDS_DIFF_FOR)
+        if args.native_mode != "off":
+            patterns.update(NATIVE_NEEDS_DIFF_FOR)
         for cls in RULE_CLASSES:
             patterns.update(cls.needs_diff_for)
         for p in sorted(patterns):
@@ -539,7 +639,7 @@ def _run(args: _Args) -> int:
     result = selector.run(pr, rules)
     if result.scope is None:
         result.coverage_residual_files, result.coverage_decline_reason = coverage_preflight(
-            pr, selector.pairs, selector.handled
+            pr, selector.pairs, selector.handled, native_mode=args.native_mode
         )
         result.coverage_decline_category = _coverage_decline_category(
             result.coverage_decline_reason
@@ -565,16 +665,39 @@ def _run(args: _Args) -> int:
         result.coverage_freshness = "ok" if result.coverage_db_drift is not None else "unknown"
         try:
             db = open_db(args.coverage_db)
-            tier, note = apply_coverage_tier(
-                pr,
-                selector.pairs,
-                selector.handled,
-                stages,
-                yaml_index,
-                repo_root,
-                db,
-                no_data_policy=args.no_data_policy,
+            db_rev = result.coverage_db_commit or (
+                db.collection_commit() if db is not None else None
             )
+            has_native_res = args.native_mode != "off" and any(
+                not p.endswith(".py") for p in (result.coverage_residual_files or ())
+            )
+            drift_files: set[str] = set()
+            drift_unverifiable = False
+            if has_native_res:
+                resolved_drift = _resolve_drift_files(repo_root, meta, db_rev)
+                if resolved_drift is None:
+                    drift_unverifiable = True
+                else:
+                    drift_files = resolved_drift
+            if drift_unverifiable:
+                tier = None
+                note = (
+                    "coverage tier declined: native_db_drift_conflict: "
+                    "cannot verify db_commit..base_commit drift files"
+                )
+            else:
+                tier, note = apply_coverage_tier(
+                    pr,
+                    selector.pairs,
+                    selector.handled,
+                    stages,
+                    yaml_index,
+                    repo_root,
+                    db,
+                    no_data_policy=args.no_data_policy,
+                    native_mode=args.native_mode,
+                    drift_changed_files=drift_files,
+                )
         except Exception as e:  # noqa: BLE001 — CBTS must never break CI
             note = f"coverage tier errored: {e}"
             tier = None
