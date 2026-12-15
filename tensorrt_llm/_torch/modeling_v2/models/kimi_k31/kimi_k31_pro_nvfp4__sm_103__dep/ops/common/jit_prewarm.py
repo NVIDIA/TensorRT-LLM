@@ -11,7 +11,7 @@ runtime shape class, on first use:
   requests and one or two warps. Each is launched on short inputs to initialize its device library;
 - the native MXFP8 low-M / mid-M GEMM (``kernels/gemm/mxfp8_lowm_gemm``): per projection (N, K), one kernel per
   tactic that ``select_lowm_tactic`` / ``select_preq_tactic`` picks for M = 1..256, plus the mid-M activation quant
-  per (K, scale blocks);
+  per (K, scale blocks). Skipped when ``TRTLLM_K31_MXFP8_LOWM=0``;
 - the R128c4 MXFP8 activation quant (``kernels/gemm/mxfp8_quantize_r128c4``): per K, one variant per
   ``default_config`` tile class of M x K;
 - the GVR prefill Top-K engines (``kernels/attention/gvr_topk_decode_host.warmup_prefill``, already compiled on the
@@ -750,22 +750,32 @@ def mxfp8_variants(
 def prewarm_mxfp8(
     shapes: Set[Tuple[int, int]], prequantized: Set[Tuple[int, int]], *, launch: bool = False
 ) -> Tuple[int, int]:
-    """Compile (and optionally device-load) the low-M / mid-M GEMM variants and R128c4 quant configs."""
+    """Compile (and optionally device-load) the low-M / mid-M GEMM variants and R128c4 quant configs.
+
+    Honors ``TRTLLM_K31_MXFP8_LOWM``: when ``mx.mxfp8_lowm_enabled()`` is False, skips compiling and
+    launching all low-M / mid-M GEMM variants (returning ``gemm = 0``) while still prewarming the
+    R128c4 activation-quantize configs.
+    """
     import torch
 
     from ....kernels.gemm import mxfp8_lowm_gemm as mx
     from ....kernels.gemm import mxfp8_quantize_r128c4 as q
 
+    lowm_enabled = mx.mxfp8_lowm_enabled()
     builders = {
         "low": mx._compiled_low_kernel,
         "mid": mx._compiled_mid_kernel,
         "mid_quant": mx._compiled_mid_quant,
     }
-    variants = _mxfp8_variant_rows(shapes, prequantized)
-    before = sum(_cache_size(b) for b in builders.values())
-    for kind, args in variants:
-        builders[kind](*args)
-    gemm = sum(_cache_size(b) for b in builders.values()) - before
+    if lowm_enabled:
+        variants = _mxfp8_variant_rows(shapes, prequantized)
+        before = sum(_cache_size(b) for b in builders.values())
+        for kind, args in variants:
+            builders[kind](*args)
+        gemm = sum(_cache_size(b) for b in builders.values()) - before
+    else:
+        variants = {}
+        gemm = 0
     pdl = q.get_env_enable_pdl()
     before = _cache_size(q._compiled)
     quant_variants: List[Tuple[int, Tuple[int, int, int], int]] = []

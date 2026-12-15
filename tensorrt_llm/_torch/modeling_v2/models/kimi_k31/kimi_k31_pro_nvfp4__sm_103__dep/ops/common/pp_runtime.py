@@ -54,6 +54,7 @@ _PP_RUNTIME_CFG: dict[str, int | bool] = {
 
 
 _PP_ADMISSION_SCHEDULER = ContextVar("k31_pp_admission_scheduler", default=None)
+_PP_SCHEDULING_SCHEDULER = ContextVar("k31_pp_scheduling_scheduler", default=None)
 _PP_LOOKAHEAD = ContextVar("k31_pp_lookahead", default=None)
 _PP_SRPT_REQUESTS = ContextVar("k31_pp_srpt_requests", default=None)
 _CURRENT_PY_EXECUTOR = ContextVar("k31_current_py_executor", default=None)
@@ -923,6 +924,43 @@ def _bound_pp_prefix_search(planner, scheduler=None) -> None:
     planner._owner_to_wait_for = find
 
 
+_PP_RETRY_PASS_ATTRS = (
+    "_sched_iter",
+    "_oop_gate_iter",
+    "_ctx_srpt_pass",
+    "_ctx_demote_skips",
+    "_ctx_demote_released",
+    "_transfer_held_requests",
+    "_stalled_schedules",
+)
+
+
+def _snapshot_pp_retry_pass_state(scheduler) -> dict[str, object]:
+    """Capture per-pass counters that ``schedule_request`` advances before a same-pass retry.
+
+    The retry intentionally preserves KV growth, suspensions, and prepared context pairs from the
+    first call while avoiding double-aging pass counters (``_sched_iter``, ``_oop_gate_iter``,
+    ``_ctx_srpt_pass``, ``_ctx_demote_skips``, ``_ctx_demote_released``,
+    ``_transfer_held_requests``, ``_stalled_schedules``).
+    """
+    state: dict[str, object] = {}
+    for name in _PP_RETRY_PASS_ATTRS:
+        if hasattr(scheduler, name):
+            val = getattr(scheduler, name)
+            if name == "_transfer_held_requests" and val is not None:
+                state[name] = list(val)
+            elif name == "_ctx_demote_released" and val is not None:
+                state[name] = set(val)
+            else:
+                state[name] = val
+    return state
+
+
+def _restore_pp_retry_pass_state(scheduler, snapshot: dict[str, object]) -> None:
+    for name, val in snapshot.items():
+        setattr(scheduler, name, val)
+
+
 def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
     """Schedule the forward and reserve a separate budget of next-step admissions."""
     from tensorrt_llm._torch.pyexecutor.llm_request import get_draft_token_length
@@ -990,8 +1028,7 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
                 continuations = []
             pending_claims = continuations + fresh
         else:
-            has_held_attr = hasattr(scheduler, "_transfer_held_requests")
-            saved_held = list(scheduler._transfer_held_requests) if has_held_attr else None
+            retry_snapshot = _snapshot_pp_retry_pass_state(scheduler) if continuations else None
             actual = schedule(scheduler, current, inflight)
             if (
                 continuations
@@ -1001,10 +1038,9 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
                 )
             ):
                 direct_continuations_attempted = True
-                if has_held_attr:
-                    scheduler._transfer_held_requests = saved_held
-                if hasattr(scheduler, "_stalled_schedules"):
-                    scheduler._stalled_schedules = prev_stalled
+                # Restore per-pass aging counters before the same-pass retry while intentionally
+                # keeping KV growth, suspensions, and prepared pairs from the first call.
+                _restore_pp_retry_pass_state(scheduler, retry_snapshot)
                 for req in continuations:
                     _clear_pp_continuation_pre_resize_caps(req)
                 fresh_ids = {req.request_id for req in fresh}
@@ -2905,13 +2941,14 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             out._k31_ctx_lookup_points = scheduled_requests._k31_ctx_lookup_points = lookup_points
             out._k31_ctx_chunks = scheduled_requests._k31_ctx_chunks = chunks
             scheduler = _PP_ADMISSION_SCHEDULER.get()
+            susp_scheduler = scheduler or _PP_SCHEDULING_SCHEDULER.get()
             rejected_ids = getattr(scheduler, "_k31_pp_recently_rejected_ids", None)
             if rejected_ids:
                 out._k31_pp_settled_rejected_ids = tuple(sorted(rejected_ids))
                 rejected_ids.clear()
-            suspended_ids = set(getattr(scheduler, "_k31_pp_suspended_ids", None) or ())
-            if getattr(scheduler, "_k31_pp_suspended_ids", None) is not None:
-                scheduler._k31_pp_suspended_ids = None
+            suspended_ids = set(getattr(susp_scheduler, "_k31_pp_suspended_ids", None) or ())
+            if getattr(susp_scheduler, "_k31_pp_suspended_ids", None) is not None:
+                susp_scheduler._k31_pp_suspended_ids = None
             for paused in getattr(scheduled_requests, "paused_requests", ()):
                 suspended_ids.add(int(paused.request_id))
             if suspended_ids:
@@ -2989,6 +3026,11 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 and self.dist.cp_size == 1
             )
             check = _PP_ADMISSION_SCHEDULER.set(self.scheduler if active else None)
+            sched_ctx = _PP_SCHEDULING_SCHEDULER.set(
+                self.scheduler
+                if getattr(self, "_is_kv_manager_v2", False) and self._pp_rank_schedules()
+                else None
+            )
             if active and not hasattr(self.scheduler, "_k31_pp_seq_slots"):
                 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
                 from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
@@ -3013,6 +3055,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 res = orig_pp_sched_prop(self, microbatch_id)
             finally:
                 _PP_LOOKAHEAD.reset(ahead)
+                _PP_SCHEDULING_SCHEDULER.reset(sched_ctx)
                 _PP_ADMISSION_SCHEDULER.reset(check)
             if not self.enable_attention_dp and (
                 getattr(res[0], "_k31_reused_ctx", ())

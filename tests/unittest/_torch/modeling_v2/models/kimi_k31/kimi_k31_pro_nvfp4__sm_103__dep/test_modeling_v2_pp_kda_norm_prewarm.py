@@ -71,7 +71,10 @@ def test_tvm_ffi_build_dir_rejects_symlink_and_world_writable(tmp_path) -> None:
 
 
 @pytest.mark.cpu_only
-def test_prewarm_mxfp8_launches_variants_with_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("lowm_env", ["1", "0"])
+def test_prewarm_mxfp8_launches_variants_with_isolation(
+    monkeypatch: pytest.MonkeyPatch, lowm_env: str
+) -> None:
     from contextlib import nullcontext
     from dataclasses import dataclass
     from types import SimpleNamespace
@@ -81,6 +84,8 @@ def test_prewarm_mxfp8_launches_variants_with_isolation(monkeypatch: pytest.Monk
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm import (
         mxfp8_quantize_r128c4 as q,
     )
+
+    monkeypatch.setenv("TRTLLM_K31_MXFP8_LOWM", lowm_env)
 
     @dataclass(frozen=True)
     class _FakeTactic:
@@ -160,9 +165,16 @@ def test_prewarm_mxfp8_launches_variants_with_isolation(monkeypatch: pytest.Monk
     )
 
     gemm_cnt, quant_cnt = jit_prewarm.prewarm_mxfp8({(128, 128)}, {(128, 128)}, launch=True)
-    assert gemm_cnt == 2 and quant_cnt == 1
-    assert len(gemm_launches) == 1
-    assert len(preq_launches) == 1
+    if lowm_env == "1":
+        assert gemm_cnt == 2 and quant_cnt == 1
+        assert len(low_compiled) == 2
+        assert len(gemm_launches) == 1
+        assert len(preq_launches) == 1
+    else:
+        assert gemm_cnt == 0 and quant_cnt == 1
+        assert low_compiled == [] and mid_compiled == [] and midq_compiled == []
+        assert gemm_launches == [] and preq_launches == []
+    assert len(q_compiled) == 1
     assert len(quant_launches) == 1
     stream.synchronize.assert_called_once()
 

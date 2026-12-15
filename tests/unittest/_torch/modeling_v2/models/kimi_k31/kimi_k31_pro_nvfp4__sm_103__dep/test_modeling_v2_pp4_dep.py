@@ -2969,6 +2969,266 @@ def test_pp_lone_continuation_avoids_empty_bubble_while_overlapped_uses_lookahea
                 setattr(cls, name, val)
             monkeypatch.setattr(PyExecutor, "_k31_pp_v2_schedule_sync_patched", True, raising=False)
 
+        # Case 6: Direct-continuation retry restores per-pass counters so waiting requests do not
+        # double-age across the two native schedule() calls within one executor iteration.
+        retry_resident = _make_req(89, first=True, reserved=(0, 64, ()), pos=0)
+        retry_cont = _make_req(90, first=False, reserved=None, pos=64)
+        held_marker = SimpleNamespace(request_id=999)
+        orig_demote_map = {90: 2}
+        retry_sched = SimpleNamespace(
+            max_num_tokens=128,
+            max_num_requests=8,
+            _prefix_wait_planner=None,
+            _ctx_shortest_first=False,
+            _ctx_starvation_iterations=None,
+            _sched_iter=10,
+            _oop_gate_iter=20,
+            _ctx_srpt_pass=30,
+            _ctx_demote_skips=orig_demote_map,
+            _ctx_demote_released={90},
+            _transfer_held_requests=[held_marker],
+            _stalled_schedules=4,
+            _k31_pp_votes=[],
+            _k31_pp_seq_slots=None,
+            _starved_ctx_shares=lambda starved, _b: [0] * len(starved),
+            _has_context_chunk_budget=lambda budget: budget.remaining_tokens > 0,
+            _first_chunk_waits_for_budget=lambda _r, _b: False,
+            is_request_in_schedulable_state=lambda _r: False,
+            kv_cache_manager=SimpleNamespace(
+                mapping=SimpleNamespace(pp_size=2),
+                index_mapper=None,
+            ),
+            draft_kv_cache_manager=None,
+        )
+        seen_on_calls: list[dict] = []
+
+        def _retry_inner_sched(s, reqs, inflight):
+            seen_on_calls.append(
+                {
+                    "rids": [r.request_id for r in reqs],
+                    "sched_iter": s._sched_iter,
+                    "oop_gate_iter": s._oop_gate_iter,
+                    "srpt_pass": s._ctx_srpt_pass,
+                    "demote_skips": s._ctx_demote_skips,
+                    "demote_released": set(s._ctx_demote_released),
+                    "held": list(s._transfer_held_requests),
+                    "stalled": s._stalled_schedules,
+                }
+            )
+            s._sched_iter += 1
+            s._oop_gate_iter += 1
+            s._ctx_srpt_pass += 1
+            s._ctx_demote_skips = {k: v + 1 for k, v in s._ctx_demote_skips.items()}
+            s._ctx_demote_released.intersection_update(r.py_request_id for r in reqs)
+            s._transfer_held_requests = []
+            if len(seen_on_calls) == 1:
+                s._stalled_schedules += 1
+                chosen = []
+            else:
+                s._stalled_schedules = 0
+                chosen = [r for r in reqs if r.request_id == 90]
+                for r in chosen:
+                    r.py_ctx_pre_resize_cap = r.context_current_position
+            return SchedulerOutput(
+                encoder_requests=[],
+                context_requests=chosen,
+                generation_requests=[],
+                paused_requests=[],
+                recompute_paused_requests=[],
+                failed_requests=[],
+                fitting_disagg_gen_init_requests=[],
+                num_fitting_requests=len(chosen),
+            )
+
+        proposals_retry: list = []
+        out_retry = pp_runtime._schedule_pp_context(
+            retry_sched, [retry_resident, retry_cont], set(), _retry_inner_sched, proposals_retry
+        )
+        assert [r.request_id for r in out_retry.context_requests] == [90]
+        assert len(seen_on_calls) == 2
+        # Second call observed the exact pre-first-call snapshot for every per-pass field.
+        assert seen_on_calls[1]["sched_iter"] == 10
+        assert seen_on_calls[1]["oop_gate_iter"] == 20
+        assert seen_on_calls[1]["srpt_pass"] == 30
+        assert seen_on_calls[1]["demote_skips"] is orig_demote_map
+        assert seen_on_calls[1]["demote_released"] == {90}
+        assert seen_on_calls[1]["held"] == [held_marker]
+        assert seen_on_calls[1]["stalled"] == 4
+        # Net effect after the single scheduling pass: each counter advanced exactly once.
+        assert retry_sched._sched_iter == 11
+        assert retry_sched._oop_gate_iter == 21
+        assert retry_sched._ctx_srpt_pass == 31
+        assert retry_sched._ctx_demote_skips == {90: 3}
+        assert retry_sched._ctx_demote_released == {90}
+        assert retry_sched._stalled_schedules == 0
+
+
+@pytest.mark.cpu_only
+def test_pp_aggregated_role_propagates_stage0_context_suspensions_end_to_end():
+    """Aggregated PP (TRTLLM_DISAGG_ROLE unset) propagates Stage-0 self-suspensions to followers."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+    from tensorrt_llm._torch.pyexecutor.seq_slot_manager import SeqSlotManager
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+        monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+        monkeypatch.setenv("TRTLLM_K31_PP_AGREE_REUSE", "0")
+
+        saved_attrs = [
+            (SerializableSchedulerOutput, "from_scheduler_result"),
+            (SerializableSchedulerOutput, "to_scheduler_result"),
+            (PyExecutor, "_pp_schedule_and_propagate"),
+            (PyExecutor, "_update_v2_context_resources"),
+            (SeqSlotManager, "prepare_resources"),
+            (PyExecutor, "_revert_context_chunks"),
+            (PyExecutor, "_revert_unexecuted_alloc"),
+            (PyExecutor, "_fail_scheduler_requests"),
+            (KVCacheV2Scheduler, "_try_schedule_context"),
+            (KVCacheV2Scheduler, "_advance_ctx_srpt_clock"),
+            (KVCacheV2Scheduler, "schedule_request"),
+            (KVCacheV2Scheduler, "_suspend_request"),
+            (KVCacheV2Scheduler, "_uncached_tokens"),
+            (KVCacheV2Scheduler, "_split_starved_ctx"),
+        ]
+        saved_vals = [(cls, name, getattr(cls, name)) for cls, name in saved_attrs]
+        try:
+            s0_suspended_calls: list[int] = []
+            follower_suspended_calls: list[int] = []
+            follower_free_pages = [0]
+
+            def _stub_suspend(self, req):
+                if getattr(self, "_is_stage0_stub", False):
+                    s0_suspended_calls.append(int(req.request_id))
+                else:
+                    follower_suspended_calls.append(int(req.request_id))
+                    follower_free_pages[0] += 1
+
+            def _stub_schedule_request(self, active_reqs, inflight):
+                if getattr(self, "_is_stage0_stub", False):
+                    # Stage 0 self-suspends continuation 91 (not added to paused_requests, matching
+                    # scheduler_v2.py context self-suspensions) and schedules generation 92.
+                    for r in active_reqs:
+                        if r.request_id == 91:
+                            self._suspend_request(r)
+                    gens = [r for r in active_reqs if r.request_id == 92]
+                    return SchedulerOutput(
+                        encoder_requests=[],
+                        context_requests=[],
+                        generation_requests=gens,
+                        paused_requests=[],
+                        recompute_paused_requests=[],
+                        failed_requests=[],
+                        fitting_disagg_gen_init_requests=[],
+                        num_fitting_requests=len(gens),
+                    )
+                # Follower native schedule only fits generation 92 if suspension freed a page.
+                gens = []
+                for r in active_reqs:
+                    if r.request_id == 92 and follower_free_pages[0] > 0:
+                        follower_free_pages[0] -= 1
+                        gens.append(r)
+                return SchedulerOutput(
+                    encoder_requests=[],
+                    context_requests=[],
+                    generation_requests=gens,
+                    paused_requests=[],
+                    recompute_paused_requests=[],
+                    failed_requests=[],
+                    fitting_disagg_gen_init_requests=[],
+                    num_fitting_requests=len(gens),
+                )
+
+            wire_box: list = []
+
+            def _stub_orig_pp_sched_prop(self, _microbatch_id: int):
+                if self._pp_rank_schedules():
+                    out = KVCacheV2Scheduler.schedule_request(
+                        self.scheduler, self.active_requests, set()
+                    )
+                    sb = ScheduledRequests()
+                    sb.generation_requests = list(out.generation_requests)
+                    sb.paused_requests = list(out.paused_requests)
+                    wire = SerializableSchedulerOutput.from_scheduler_result(
+                        sb, [], len(sb.generation_requests)
+                    )
+                    wire_box.append(wire)
+                    return sb, [], len(sb.generation_requests), False
+                rebuilt, fitting, num_fit = wire_box[0].to_scheduler_result(self.active_requests)
+                return rebuilt, fitting, num_fit, False
+
+            KVCacheV2Scheduler._suspend_request = _stub_suspend
+            KVCacheV2Scheduler.schedule_request = _stub_schedule_request
+            PyExecutor._pp_schedule_and_propagate = _stub_orig_pp_sched_prop
+            monkeypatch.setattr(
+                PyExecutor, "_k31_pp_v2_schedule_sync_patched", False, raising=False
+            )
+            pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+
+            cont_s0 = SimpleNamespace(
+                request_id=91,
+                py_request_id=91,
+                context_current_position=64,
+                context_chunk_size=64,
+                context_remaining_length=128,
+                is_context_init_state=True,
+                is_first_context_chunk=False,
+                is_last_context_chunk=False,
+                is_dummy_request=False,
+                py_served_prefix_end=0,
+            )
+            gen_s0 = SimpleNamespace(
+                request_id=92,
+                py_request_id=92,
+                is_context_init_state=False,
+                is_dummy_request=False,
+            )
+            s0_sched = SimpleNamespace(_is_stage0_stub=True)
+            s0_sched._suspend_request = lambda req: KVCacheV2Scheduler._suspend_request(
+                s0_sched, req
+            )
+            s0_exec = SimpleNamespace(
+                _is_kv_manager_v2=True,
+                enable_attention_dp=True,
+                dist=SimpleNamespace(has_pp=True, pp_size=2, cp_size=1, is_first_pp_rank=True),
+                scheduler=s0_sched,
+                active_requests=[cont_s0, gen_s0],
+                _wait_for_model_engine_input_copy=lambda: None,
+                _pp_rank_schedules=lambda: True,
+            )
+            # Run Stage 0 through the patched PyExecutor._pp_schedule_and_propagate without
+            # setting any ContextVar by hand.
+            PyExecutor._pp_schedule_and_propagate(s0_exec, 0)
+            assert s0_suspended_calls == [91]
+            assert wire_box[0]._k31_pp_suspended_ids == (91,)
+
+            cont_f = SimpleNamespace(**vars(cont_s0))
+            gen_f = SimpleNamespace(**vars(gen_s0))
+            f_sched = SimpleNamespace(
+                _is_stage0_stub=False,
+                _k31_pp_votes=[],
+                kv_cache_manager=SimpleNamespace(is_request_active=lambda rid: rid == 91),
+            )
+            f_sched._suspend_request = lambda req: KVCacheV2Scheduler._suspend_request(f_sched, req)
+            f_exec = SimpleNamespace(
+                _is_kv_manager_v2=True,
+                enable_attention_dp=True,
+                dist=SimpleNamespace(has_pp=True, pp_size=2, cp_size=1, is_first_pp_rank=False),
+                scheduler=f_sched,
+                active_requests=[cont_f, gen_f],
+                _wait_for_model_engine_input_copy=lambda: None,
+                _pp_rank_schedules=lambda: False,
+            )
+            PyExecutor._pp_schedule_and_propagate(f_exec, 0)
+            f_out = KVCacheV2Scheduler.schedule_request(f_sched, [cont_f, gen_f], set())
+            assert follower_suspended_calls == [91]
+            assert [r.request_id for r in f_out.generation_requests] == [92]
+            assert [r.request_id for r in f_out.paused_requests] == [91]
+        finally:
+            for cls, name, val in saved_vals:
+                setattr(cls, name, val)
+            monkeypatch.setattr(PyExecutor, "_k31_pp_v2_schedule_sync_patched", True, raising=False)
+
 
 @pytest.mark.cpu_only
 def test_pp_post_poll_ctx_first_arrival_defers_across_8slot_outage_and_recovers():
