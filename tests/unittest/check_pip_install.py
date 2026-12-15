@@ -195,7 +195,7 @@ def verify_openengine_distribution() -> None:
 def get_cpython_version():
     python_version = sys.version_info[:]
     assert python_version[0] == 3
-    assert python_version[1] in [10, 12]
+    assert python_version[1] in [12, 14]
     return "cp{}{}".format(python_version[0], python_version[1])
 
 
@@ -383,7 +383,8 @@ def install_system_libs():
         subprocess.check_call("apt-get -y install libopenmpi-dev", shell=True)
 
     subprocess.check_call("apt-get -y install libzmq3-dev", shell=True)
-    subprocess.check_call("apt-get -y install python3-pip", shell=True)
+    subprocess.check_call("apt-get -y install python3-pip python3-dev",
+                          shell=True)
     subprocess.check_call("pip3 install --ignore-installed pip || true",
                           shell=True)
     subprocess.check_call("pip3 install --ignore-installed setuptools || true",

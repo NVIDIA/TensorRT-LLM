@@ -10,6 +10,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_forward_indices import (
     forward_indices,
 )
+from tensorrt_llm._torch.models.modeling_dflash import dflash_paged_indices
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(
@@ -19,26 +20,9 @@ pytestmark = pytest.mark.skipif(
 
 
 def _stock(num_ctx, batch_idx, query_positions, block_size, pages_per_slot, page_size):
-    """The stock lines of dflash_forward's paged branch, verbatim."""
-    B = query_positions.shape[0]
-    cache_seqlens_i32 = num_ctx[:B].to(torch.int32)
-    cache_batch_idx_i32 = batch_idx.to(torch.int32)
-    seq_lens_after = cache_seqlens_i32 + block_size
-    kv_indptr = torch.arange(
-        0, (B + 1) * pages_per_slot, pages_per_slot, dtype=torch.int32, device="cuda"
-    )
-    kv_last_page_len = ((seq_lens_after - 1) % page_size) + 1
-    block_offsets = torch.arange(block_size, dtype=torch.int32, device="cuda")
-    append_positions = (cache_seqlens_i32.view(-1, 1) + block_offsets).reshape(-1).contiguous()
-    query_positions_flat_i32 = query_positions.reshape(-1).to(torch.int32)
-    return (
-        cache_seqlens_i32,
-        cache_batch_idx_i32,
-        seq_lens_after,
-        kv_indptr,
-        kv_last_page_len,
-        append_positions,
-        query_positions_flat_i32,
+    offsets = torch.arange(block_size, dtype=torch.int32, device="cuda")
+    return dflash_paged_indices(
+        num_ctx, batch_idx, query_positions, block_size, pages_per_slot, page_size, offsets
     )
 
 

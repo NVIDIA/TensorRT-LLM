@@ -10,12 +10,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
+from tensorrt_llm.visual_gen import DeCoQuantAttentionConfig
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     CacheDiTConfig,
     CompilationConfig,
     CudaGraphConfig,
-    DeCoQuantAttentionConfig,
     ParallelConfig,
     QuantAttentionConfig,
     RuntimeLoRAConfig,
@@ -398,9 +398,9 @@ class TestAttentionConfigQuantValidation:
             (
                 "CUTEDSL",
                 100,
-                dict(algorithm="deco_attention", qk_dtype="mxfp8"),
+                dict(algorithm="deco_attention", qk_dtype="fp8"),
                 None,
-                "Input should be 'nvfp4'",
+                "Input should be 'nvfp4' or 'mxfp8'",
             ),
             (
                 "CUTEDSL",
@@ -431,6 +431,41 @@ class TestAttentionConfigQuantValidation:
                 dict(algorithm="deco_attention", qk_dtype="nvfp4"),
                 VideoSparseAttentionConfig(vsa_sparsity=0.9),
                 "DeCo-Attention does not compose with sparse_attention",
+            ),
+            (
+                "CUTEDSL",
+                107,
+                dict(algorithm="deco_attention", q_channels=96, k_channels=48),
+                None,
+                "at most 128 compensation channels",
+            ),
+            (
+                "CUTEDSL",
+                107,
+                dict(algorithm="deco_attention", q_channels=80),
+                None,
+                "at most 128 compensation channels",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="deco_attention", qk_dtype="mxfp8", q_channels=48, k_channels=32),
+                None,
+                "at most 64 compensation channels",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="deco_attention", qk_dtype="mxfp8", q_channels=48),
+                None,
+                "at most 64 compensation channels",
+            ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="deco_attention", qk_dtype="mxfp8", v_dtype="nvfp4"),
+                None,
+                "does not support qk_dtype='mxfp8' with v_dtype='nvfp4'",
             ),
         ],
         ids=[
@@ -463,6 +498,11 @@ class TestAttentionConfigQuantValidation:
             "deco_v_scale",
             "deco_sage_smoothing",
             "deco_sparse_attention",
+            "deco_too_many_channels",
+            "deco_wide_term_with_unset_partner",
+            "deco_mxfp8_too_many_channels",
+            "deco_mxfp8_wide_term_with_unset_partner",
+            "deco_mxfp8_with_nvfp4_v",
         ],
     )
     def test_algorithm_config_rejections(self, backend, sm_ver, quant, sparse, match):
@@ -479,26 +519,82 @@ class TestAttentionConfigQuantValidation:
                     sparse_attention_config=sparse,
                 )
 
-    @pytest.mark.parametrize("v_dtype", ["fp8", "nvfp4"])
-    def test_supported_quant_config_deco_attention(self, v_dtype):
-        """DeCo-Attention validates on CUTEDSL with nvfp4 Q/K and fp8 or nvfp4 V, from a
-        DeCoQuantAttentionConfig and from a mapping that names the algorithm, as a YAML file
-        gives it; the backend binds the V format to the GPU. A dump without defaults keeps the
-        algorithm, so it reloads as the same config."""
+    @pytest.mark.parametrize(
+        "recipe",
+        [
+            pytest.param({}, id="defaults"),
+            pytest.param(
+                dict(
+                    v_dtype="nvfp4",
+                    q_channels=48,
+                    k_channels=16,
+                    q_sample_rate=1 / 64,
+                    k_sample_rate=1.0,
+                    min_sample_rows=64,
+                    ignore=["*.attn"],
+                ),
+                id="all_explicit",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="mxfp8",
+                    q_channels=16,
+                    k_channels=16,
+                ),
+                id="mxfp8_explicit",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="mxfp8",
+                    q_channels=32,
+                    k_channels=32,
+                ),
+                id="mxfp8_wide",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="mxfp8",
+                    q_channels=16,
+                    k_channels=16,
+                    basis="separate",
+                    qk_smoothing=True,
+                ),
+                id="mxfp8_separate_smoothing",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="nvfp4",
+                    q_channels=0,
+                    k_channels=0,
+                    qk_smoothing=True,
+                ),
+                id="nvfp4_uncompensated_smoothing",
+            ),
+        ],
+    )
+    def test_supported_quant_config_deco_attention(self, recipe: dict) -> None:
+        """Explicit DeCo options and exclusions round-trip through the YAML mapping."""
         attention = AttentionConfig(
-            backend="CUTEDSL", quant_attention_config=DeCoQuantAttentionConfig(v_dtype=v_dtype)
+            backend="CUTEDSL", quant_attention_config=DeCoQuantAttentionConfig(**recipe)
         )
         from_mapping = AttentionConfig(
-            backend="CUTEDSL",
-            quant_attention_config=dict(algorithm="deco_attention", v_dtype=v_dtype),
+            backend="CUTEDSL", quant_attention_config=dict(algorithm="deco_attention", **recipe)
         )
 
         q_config = attention.quant_attention_config
         assert type(q_config) is DeCoQuantAttentionConfig
-        assert (q_config.qk_dtype, q_config.v_dtype) == ("nvfp4", v_dtype)
+        assert (q_config.qk_dtype, q_config.v_dtype) == (
+            recipe.get("qk_dtype", "nvfp4"),
+            recipe.get("v_dtype", "fp8"),
+        )
         assert from_mapping == attention
         assert AttentionConfig(**attention.model_dump()) == attention
         assert AttentionConfig(**attention.model_dump(exclude_defaults=True)) == attention
+        assert AttentionConfig(**attention.model_dump(exclude_unset=True)) == attention
+        args = VisualGenArgs(attention_config=attention)
+        assert (
+            VisualGenArgs.model_validate_json(args.model_dump_json()).attention_config == attention
+        )
 
     @pytest.mark.parametrize("smoothing", ["smooth_k", "smooth_v"])
     @pytest.mark.parametrize("backend", ["TRTLLM", "CUTEDSL", "CUDNN", "FLASHINFER", "VANILLA"])
@@ -569,6 +665,8 @@ class TestAttentionConfigQuantValidation:
         assert (sage.q_block_size, sage.k_block_size) == (None, None)
         assert (sage.smooth_k, sage.smooth_v) == (False, False)
         assert (deco.qk_dtype, deco.v_dtype) == ("nvfp4", "fp8")
+        assert (deco.q_channels, deco.k_channels, deco.min_sample_rows) == (None, None, 1024)
+        assert (deco.q_sample_rate, deco.k_sample_rate) == (1 / 64, 1 / 64)
         assert (vc.qk_dtype, vc.v_dtype, vc.repair_budget) == ("bf16", "fp8", 0.0)
 
         for quant, match in (
@@ -579,6 +677,7 @@ class TestAttentionConfigQuantValidation:
                 r"default\.q_block_size\s+Extra inputs are not permitted",
             ),
             (dict(qk_dtype="bf16", repair_budget=0.005), r"default\.repair_budget\s+Extra inputs"),
+            (dict(qk_dtype="nvfp4", q_channels=32), r"default\.q_channels\s+Extra inputs"),
         ):
             with pytest.raises(ValidationError, match=match):
                 AttentionConfig(backend="CUTEDSL", quant_attention_config=quant)

@@ -72,7 +72,12 @@ add_th_common_family(
   pagedFp8ContextFmhaOp.cpp
   trtllmGenQKVProcessOp.cpp
   csa2SparseContextOp.cpp
-  csa2SparseDecodeOp.cpp)
+  csa2SparseDecodeOp.cpp
+  csa2IndexerOp.cpp
+  csa2Sm103Op.cpp)
+if(TARGET dspark_attention_h8_src)
+  target_sources(th_common_attention PRIVATE dsparkAttentionH8Op.cpp)
+endif()
 target_include_directories(th_common_attention
                            PRIVATE ${TRTLLM_FMHA_PARAMS_GENERATED_INCLUDE_DIR})
 # pagedFp8ContextFmhaOp.cpp includes the trtllm-gen FMHA runner headers (see
@@ -150,11 +155,13 @@ add_th_common_family(
   virtualMemoryAllocator.cpp
   fusedGemmAllreduceOp.cpp
   dwdpFabricGatherOp.cpp)
+target_compile_definitions(
+  th_common_distributed
+  PRIVATE TRTLLM_ENABLE_NCCL_PROFILING=$<BOOL:${ENABLE_NCCL_PROFILING}>)
 
 add_th_common_family(
   th_common_sequence causalConv1dOp.cpp gdnVerifyOp.cpp mambaConv1dOp.cpp
   mamba2MTPSSMCacheOp.cpp selectiveScanOp.cpp)
-
 add_th_common_family(
   th_common_visual_gen
   fusedAdaptiveLayerNormOp.cpp
@@ -184,8 +191,12 @@ add_th_common_family(
   dynamicTreeOp.cpp
   loraOp.cpp
   inplaceSliceCopyOp.cpp
+  globaltimerStampOp.cpp
   mhcOp.cpp
   compressorOp.cpp)
+if(TARGET dspark_markov_sm103_src)
+  target_sources(th_common_decoding PRIVATE dsparkMarkovChainOp.cpp)
+endif()
 
 add_library(
   th_common SHARED
@@ -197,6 +208,8 @@ add_library(
   $<TARGET_OBJECTS:th_common_visual_gen>
   $<TARGET_OBJECTS:th_common_decoding>)
 tllm_localize_cutlass_runtime_helpers(th_common)
+include(tllm_cubin_archive)
+tllm_configure_cubin_lrodata_layout(th_common)
 set_property(TARGET th_common PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_target_properties(th_common PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED
                                                            ON)

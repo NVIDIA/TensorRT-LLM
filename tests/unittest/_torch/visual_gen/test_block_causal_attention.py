@@ -24,8 +24,10 @@ resident must not be seen.
 import gc
 import weakref
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
+from weakref import WeakKeyDictionary
 
 import pytest
 import torch
@@ -57,6 +59,9 @@ WINDOW = 64
 CHUNK = 40  # not a page multiple: exercises partial pages and stale tokens
 
 
+_cache_specs: WeakKeyDictionary[BlockCausalKVCacheManager, RolloutSpec] = WeakKeyDictionary()
+
+
 def spec_for(max_pin_tokens=PROMPT_CAPACITY, causal_blocks=None, window_tokens=WINDOW, chunk=CHUNK):
     """The tests' spec: a denoising step over the whole chunk and four causal blocks of
     a quarter chunk, unless ``causal_blocks`` says otherwise."""
@@ -70,7 +75,7 @@ def spec_for(max_pin_tokens=PROMPT_CAPACITY, causal_blocks=None, window_tokens=W
 
 def make_cache(tokens_per_page, pin_tokens=PROMPT_CAPACITY, spec=None, num_layers=1, dtype=DTYPE):
     """A cache whose pool is sized for ``spec`` (default: the tests' spec with up to
-    ``pin_tokens`` pinned). The spec rides on the cache for ``open_with_prompt``."""
+    ``pin_tokens`` pinned)."""
     spec = spec or spec_for(max_pin_tokens=pin_tokens)
     cache = BlockCausalKVCacheManager(
         num_layers=num_layers,
@@ -82,7 +87,7 @@ def make_cache(tokens_per_page, pin_tokens=PROMPT_CAPACITY, spec=None, num_layer
             spec, tokens_per_page=tokens_per_page
         ),
     )
-    cache.test_spec = spec
+    _cache_specs[cache] = spec
     return cache
 
 
@@ -159,7 +164,7 @@ def rand_qkv(n, dtype=DTYPE):
 def open_with_prompt(cache, prompt_len):
     """Open the cache's spec pinning ``prompt_len`` tokens, write a random prompt at
     position 0 and commit it; returns its K and V."""
-    cache.open(cache.test_spec, pin_tokens=prompt_len)
+    cache.open(_cache_specs[cache], pin_tokens=prompt_len)
     pk, pv = rand_qkv(prompt_len)[1:]
     cache.write_range(0, 0, pk, pv)
     if prompt_len:
@@ -429,7 +434,7 @@ def test_each_block_sees_exactly_its_window(cache, backend, num_causal_blocks, c
     def keys(n):
         return torch.randn(n, NUM_KV_HEADS, HEAD_DIM, device=DEVICE, dtype=DTYPE)
 
-    cache.open(cache.test_spec, pin_tokens=prompt + sink)
+    cache.open(_cache_specs[cache], pin_tokens=prompt + sink)
     cache.write_range(0, 0, keys(prompt), indicator_values(watch, 0, prompt))
     cache.commit(prompt)
     for c in range(commits):
@@ -922,8 +927,9 @@ def test_trtllm_reads_fused_qkv_slices_without_a_copy(cache, monkeypatch, pad):
 def test_trtllm_metadata_lives_on_the_cache():
     """The TRTLLM backend keeps the metadata it builds over a cache on that cache and
     holds no reference to the cache itself. A closed cache keeps its metadata, since
-    graphs captured over it still read it; shutdown() drops it. A cache dropped without
-    shutdown() is reclaimed by the cyclic garbage collector."""
+    graphs captured over it still read it; drop_spec_metadata() drops that of one spec
+    and shutdown() all of it. A cache dropped without shutdown() is reclaimed by the cyclic
+    garbage collector."""
     attn = make_backend("trtllm")
     cache = make_cache(32)
     try:
@@ -936,6 +942,15 @@ def test_trtllm_metadata_lives_on_the_cache():
         assert len(cache.attention_metadata) == 2
         open_with_prompt(cache, 9)
         assert attn.metadata.prepare_with_kv_cache(cache, 4, CHUNK // 4) is four
+        spec = cache.spec
+        cache.close()
+        cache.drop_spec_metadata(replace(spec, window_tokens=spec.window_tokens + 1))
+        assert len(cache.attention_metadata) == 2, "another spec's metadata was dropped"
+        cache.drop_spec_metadata(spec)
+        assert cache.attention_metadata == {}
+        open_with_prompt(cache, 9)
+        rebuilt = attn.metadata.prepare_with_kv_cache(cache, 1, CHUNK)
+        assert rebuilt is not one and len(cache.attention_metadata) == 1
         cache.shutdown()
         assert cache.attention_metadata == {}
     finally:

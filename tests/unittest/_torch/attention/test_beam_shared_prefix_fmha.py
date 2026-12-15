@@ -31,6 +31,7 @@ import pytest
 import torch
 from utils.llm_data import llm_models_root
 
+from tensorrt_llm._torch.attention.backends.fmha import registry
 from tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix import (
     LIB_NAME,
     BeamSharedPrefixFmha,
@@ -340,7 +341,7 @@ def test_tail_exceeding_the_graph_is_detected_before_the_graph_is_chosen(monkeyp
 def test_plan_step_reads_beam0_prompt_pages_from_kv_manager_v2(monkeypatch):
     """The prefix page table holds beam 0's prompt pages of every request (from the V2 manager, in
     batch order), the last page's fill, ``beam_width`` queries per request and the tail length."""
-    monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{LIB_NAME}")
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", {BeamSharedPrefixFmha})
     manager = _ManagerV2({7: [40, 41, 42, 43], 9: [50, 51, 52]})
     meta = _beam_meta(manager)
     plan_step(meta)
@@ -353,7 +354,7 @@ def test_plan_step_reads_beam0_prompt_pages_from_kv_manager_v2(monkeypatch):
     assert plan.qo_indptr.tolist() == [0, 4, 8]
     assert plan.tail_len == 0  # every beam holds only the current generated token
 
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "-" + LIB_NAME)
+    registry.INITIALIZED_FMHA_LIBS.clear()
     off = _beam_meta(manager)
     plan_step(off)
     assert off.fmha_plan_caches == {}
@@ -362,7 +363,7 @@ def test_plan_step_reads_beam0_prompt_pages_from_kv_manager_v2(monkeypatch):
 @needs_flashinfer
 def test_plan_step_with_prompts_that_fill_their_last_page_exactly(monkeypatch):
     """A prompt that is a multiple of the block size has a full last page, not an empty one."""
-    monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{LIB_NAME}")
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", {BeamSharedPrefixFmha})
     manager = _ManagerV2({7: [40, 41, 42], 9: [50, 51]})
     meta = _beam_meta(manager, kv_lens=(9, 5), prompt_lens=(8, 4))
     plan_step(meta)
@@ -375,7 +376,7 @@ def test_plan_step_with_prompts_that_fill_their_last_page_exactly(monkeypatch):
 def test_plan_step_under_cuda_graphs_fixes_the_tail_and_rejects_a_longer_one(monkeypatch):
     """Under CUDA graphs the tail length is fixed at ``MAX_TAIL`` when the graph is captured, so a
     beam with more generated positions than that fails loudly instead of being truncated."""
-    monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{LIB_NAME}")
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", {BeamSharedPrefixFmha})
     manager = _ManagerV2({7: [40, 41, 42, 43], 9: [50, 51, 52]})
     monkeypatch.setenv("TLLM_BEAM_SHARED_PREFIX_MAX_TAIL", "6")
     meta = _beam_meta(manager)
@@ -449,7 +450,7 @@ def test_step_indices_gather_the_tail_through_cache_indirection():
 @needs_flashinfer
 def test_plan_step_drops_the_previous_plan_when_a_step_is_not_planned(monkeypatch):
     """A step that declines planning must not leave the last step's page table to be reused."""
-    monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{LIB_NAME}")
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", {BeamSharedPrefixFmha})
     manager = _ManagerV2({7: [40, 41, 42, 43], 9: [50, 51, 52]})
     meta = _beam_meta(manager)
     plan_step(meta)
@@ -619,7 +620,7 @@ def test_run_generation_without_a_step_plan_runs_the_regular_kernel():
 @needs_flashinfer
 def test_plan_step_rejects_an_invalid_prompt_page_index(monkeypatch):
     """Plan step rejects an invalid prompt page index."""
-    monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{LIB_NAME}")
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", {BeamSharedPrefixFmha})
     manager = _ManagerV2({7: [40, 41, -1, 43], 9: [50, 51, 52]})
     with pytest.raises(RuntimeError, match="invalid page index"):
         plan_step(_beam_meta(manager))
@@ -678,6 +679,7 @@ def _run_beam_search(
     from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 
     previous = {key: os.environ.get(key) for key in env}
+    previous_fmha_libs = registry.INITIALIZED_FMHA_LIBS
     os.environ.update(env)
     plan_step = lib.plan_step
     run_generation = lib.BeamSharedPrefixFmha.run_generation
@@ -700,6 +702,7 @@ def _run_beam_search(
 
         lib.plan_step = counting_plan_step
     try:
+        registry.INITIALIZED_FMHA_LIBS = set()
         llm = LLM(
             model=str(model_path),
             max_beam_width=beam_width,
@@ -728,6 +731,7 @@ def _run_beam_search(
             for out in outputs
         ]
     finally:
+        registry.INITIALIZED_FMHA_LIBS = previous_fmha_libs
         lib.plan_step = plan_step
         lib.BeamSharedPrefixFmha.run_generation = run_generation
         for key, value in previous.items():

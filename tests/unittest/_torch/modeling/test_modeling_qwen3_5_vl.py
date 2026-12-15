@@ -14,6 +14,7 @@ import torch
 import transformers
 from test_modeling_multimodal import MultimodalScenario, TestModelingMultimodal
 from transformers import Qwen3_5ForConditionalGeneration as HFQwen3_5ForConditionalGeneration
+from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig, Qwen3_5VisionConfig
 from utils.llm_data import llm_models_root
 from utils.util import skip_pre_hopper
 
@@ -208,6 +209,8 @@ def test_qwen35_dense_vl_config_preserves_vlm_architecture(
     config = load_pretrained_config(str(_write_qwen35_dense_vl_config(tmp_path)))
 
     assert isinstance(config, transformers.Qwen3_5Config)
+    assert isinstance(config.text_config, Qwen3_5TextConfig)
+    assert isinstance(config.vision_config, Qwen3_5VisionConfig)
     assert config.architectures == ["Qwen3_5ForConditionalGeneration"]
     assert config.text_config.architectures == ["Qwen3_5ForCausalLM"]
     # Dense: native intermediate_size is preserved (no MoE synthesis).
@@ -469,6 +472,9 @@ def test_qwen35_dense_vl_normalizes_native_nvfp4_mlp_paths(sm_version: int) -> N
         ),
         # Mixed FP8 schemes cannot share one fused Linear: no fused entry.
         (QuantAlgo.FP8, QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN, None),
+        (QuantAlgo.NVFP4, QuantAlgo.NVFP4, QuantAlgo.NVFP4),
+        # Mixed NVFP4/FP8 schemes cannot share one fused Linear: no fused entry.
+        (QuantAlgo.NVFP4, QuantAlgo.FP8, None),
     ],
 )
 def test_qwen35_fuses_fp8_linear_attn_in_proj_entries(

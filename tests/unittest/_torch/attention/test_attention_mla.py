@@ -1026,6 +1026,7 @@ def _run_test_for_backend(backend_name,
             if key.endswith("_list"):
                 print(f"{key}: [{val[0].shape}] * {len(val)}")
             else:
+                assert isinstance(val, torch.Tensor)
                 print(f"{key}: {val.shape}")
 
     rope_cos_sin = torch.tensor(
@@ -1135,10 +1136,9 @@ def _run_test_for_backend(backend_name,
                     SamplingParams()._get_sampling_config()),
                 is_streaming=False,
             )
-            req.paged_kv_block_ids = []
             beam_width = 1
             request_list.append(req)
-            if v2_kv_cache:
+            if isinstance(kv_cache_manager, KVCacheManagerV2):
                 kv_cache = kv_cache_manager._create_kv_cache(req_id, None, None)
                 success = kv_cache.resume(
                     torch.cuda.current_stream().cuda_stream)
@@ -1169,7 +1169,7 @@ def _run_test_for_backend(backend_name,
             if step > 0:
                 for req_id in range(len(context_sequence_lengths)):
                     for _ in range(generation_seq_len_q):
-                        if v2_kv_cache:
+                        if isinstance(kv_cache_manager, KVCacheManagerV2):
                             kv_cache = kv_cache_manager.kv_cache_map[req_id]
                             kv_cache.capacity += 1
                         else:
@@ -1342,12 +1342,9 @@ def _run_test_for_backend(backend_name,
                                                     device=fused_q.device)
                         fmha_scheduler_counter = torch.empty(
                             1, dtype=torch.uint32, device=fused_q.device)
-                        has_fp8_kv_cache = gen_layers[
-                            layer_idx].has_fp8_kv_cache if hasattr(
-                                gen_layers[layer_idx],
-                                'has_fp8_kv_cache') else False
-
-                        if has_fp8_kv_cache:
+                        layer = gen_layers[layer_idx]
+                        assert isinstance(layer, mla_module.TrtllmAttention)
+                        if layer.has_fp8_kv_cache:
                             mla_bmm1_scale = torch.empty(2,
                                                          dtype=torch.float32,
                                                          device=fused_q.device)
@@ -1364,7 +1361,7 @@ def _run_test_for_backend(backend_name,
                             mla_bmm2_scale = None
                             quant_q_buffer = None
 
-                        gen_layers[layer_idx].mla_rope_generation(
+                        layer.mla_rope_generation(
                             fused_q, q_pe_for_gen, latent_cache_for_gen,
                             attn_metadata, cu_q_seqlens, cu_kv_seqlens,
                             fmha_scheduler_counter, mla_bmm1_scale,

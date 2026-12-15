@@ -195,11 +195,44 @@ def _delta(now: int | None, before: int | None) -> str:
     return f"{signed_gib(now - before, 9)} GiB"
 
 
+_RUNTIME_CLAIMED_CATEGORIES = (Category.MEMORY_BUFFERS, Category.ATTENTION_WORKSPACE)
+
+
+def _runtime_claimed_growth(
+    frame: Frame,
+    baseline_runtime_claimed: dict[Category, int] | None,
+    *,
+    separately_budgeted_workspace: int = 0,
+) -> int:
+    """Positive growth since warmup in runtime-claimed buffer/workspace categories.
+
+    Deducts growth budgeted separately outside the profiled activation peak
+    (such as the FP8 context-MLA staging reserve deducted from the KV cache
+    budget) so separately reserved workspace growth does not eat into the
+    profiled forward-pass activation allowance.
+    """
+    if baseline_runtime_claimed is None:
+        return 0
+    current = {cat: 0 for cat in _RUNTIME_CLAIMED_CATEGORIES}
+    for entry in frame.entries:
+        if entry.category in current and entry.counts_toward_total and entry.size_bytes is not None:
+            current[entry.category] += entry.size_bytes
+    total_growth = sum(
+        max(0, current[cat] - baseline_runtime_claimed.get(cat, 0))
+        for cat in _RUNTIME_CLAIMED_CATEGORIES
+    )
+    if separately_budgeted_workspace > 0:
+        return max(0, total_growth - separately_budgeted_workspace)
+    return total_growth
+
+
 def render_summary(
     frame: Frame,
     totals: GroupTotals,
     *,
     baseline: dict[Group, int | None] | None = None,
+    baseline_sites: dict[str, int] | None = None,
+    baseline_runtime_claimed: dict[Category, int] | None = None,
     headline: str = "",
     advice: dict[Group, str] | None = None,
     suggestion: str = "",
@@ -213,8 +246,8 @@ def render_summary(
     group, for when the cause is already known (a startup step that failed).
     """
     if unattributed_sites:
-        # Parts sum to the row: whatever no recorded stack covers -- blocks
-        # allocated before recording began -- is listed as such.
+        # Parts sum to the row: whatever carries no recorded stack -- blocks
+        # allocated when stack recording was inactive -- is listed as such.
         row = totals.sizes.get(Group.TORCH_UNATTRIBUTED) or 0
         parts = dict(unattributed_sites)
         parts["no stack recorded"] = row - sum(parts.values())
@@ -320,8 +353,20 @@ def render_summary(
             suggestion,
             device,
             sites=unattributed_sites,
+            baseline_sites=baseline_sites,
             alarm=bool(headline),
             activation=startup_report.plan.activation if startup_report.plan else None,
+            claimed_growth=_runtime_claimed_growth(
+                frame,
+                baseline_runtime_claimed,
+                separately_budgeted_workspace=(
+                    startup_report.plan.budget.context_mla
+                    if startup_report.plan is not None and startup_report.plan.budget is not None
+                    else 0
+                ),
+            )
+            if baseline is not None
+            else 0,
         )
     )
     return out
@@ -334,8 +379,10 @@ def _conclusion(
     suggestion: str = "",
     device: DeviceReading | None = None,
     sites: dict[str, int] | None = None,
+    baseline_sites: dict[str, int] | None = None,
     alarm: bool = False,
     activation: int | None = None,
+    claimed_growth: int = 0,
 ) -> list[str]:
     known = {g: s for g, s in totals.sizes.items() if s is not None}
     grew = 0
@@ -398,10 +445,13 @@ def _conclusion(
         sites,
         activation,
         includes_other_processes=totals.process_total_is_upper_bound,
+        baseline_sites=baseline_sites,
+        claimed_growth=claimed_growth,
     )
     unexplained = grew
     if focus is Group.TORCH_UNATTRIBUTED and activation:
-        unexplained = grew - activation
+        allowance = max(0, activation - claimed_growth)
+        unexplained = grew - allowance
     if suggestion:
         lines.append(f"  Suggestion: {suggestion}.")
     elif explained and (alarm or unexplained >= _GROWTH_WORTH_NAMING):
@@ -423,34 +473,62 @@ def _growth_suggestion(
     sites: dict[str, int] | None,
     activation: int | None = None,
     includes_other_processes: bool = False,
+    baseline_sites: dict[str, int] | None = None,
+    claimed_growth: int = 0,
 ) -> str:
     """What to do about a row that grew since warmup, or ``""``.
 
     The warmup baseline is taken at rest, while a report from inside a
     forward pass also holds that step's activations, untagged. Growth in
     PyTorch memory with no owner is therefore called held memory only beyond
-    what the profiled forward pass allocated.
+    what the profiled forward pass allocated (minus any buffer/workspace growth
+    already moved into Runtime buffers by runtime claims).
     """
     if not grew:
         return ""
     amount = f"{grew / GIB:.2f} GiB"
     if focus is Group.TORCH_UNATTRIBUTED:
         to_reduce = f"; to reduce activation memory, {advice}" if advice else ""
-        if activation and grew - activation < _SHOWN:
-            return (
-                f"PyTorch memory with no known owner grew {amount} after warmup, within the "
-                f"{activation / GIB:.2f} GiB the profiled forward pass allocated, so it is most "
-                f"likely activations of the step in flight{to_reduce}"
-            )
         if activation:
-            beyond = (
-                f"{(grew - activation) / GIB:.2f} GiB more than the profiled forward pass "
-                f"allocated ({activation / GIB:.2f} GiB)"
-            )
+            allowance = max(0, activation - claimed_growth)
+            if grew - allowance < _SHOWN:
+                if claimed_growth:
+                    return (
+                        f"PyTorch memory with no known owner grew {amount} after warmup, within "
+                        f"the {allowance / GIB:.2f} GiB remaining of the {activation / GIB:.2f} GiB "
+                        f"the profiled forward pass allocated ({claimed_growth / GIB:.2f} GiB set "
+                        "aside as buffers now under Runtime buffers), so it is most likely "
+                        f"activations of the step in flight{to_reduce}"
+                    )
+                return (
+                    f"PyTorch memory with no known owner grew {amount} after warmup, within the "
+                    f"{activation / GIB:.2f} GiB the profiled forward pass allocated, so it is most "
+                    f"likely activations of the step in flight{to_reduce}"
+                )
+            if claimed_growth:
+                beyond = (
+                    f"{(grew - allowance) / GIB:.2f} GiB more than the {allowance / GIB:.2f} GiB "
+                    f"remaining of the profiled forward pass ({activation / GIB:.2f} GiB, with "
+                    f"{claimed_growth / GIB:.2f} GiB set aside as buffers now under Runtime buffers)"
+                )
+            else:
+                beyond = (
+                    f"{(grew - activation) / GIB:.2f} GiB more than the profiled forward pass "
+                    f"allocated ({activation / GIB:.2f} GiB)"
+                )
         else:
             beyond = "and no forward pass was profiled to tell activations apart"
-        if sites:
-            site, size = max(sites.items(), key=lambda kv: kv[1])
+        # Rank sites by their growth since the warmup baseline so live startup
+        # blocks that already carried stacks at baseline are not blamed for
+        # post-warmup growth.
+        base = baseline_sites or {}
+        grown_sites = (
+            {site: delta for site, size in sites.items() if (delta := size - base.get(site, 0)) > 0}
+            if sites
+            else {}
+        )
+        if grown_sites:
+            site, size = max(grown_sites.items(), key=lambda kv: kv[1])
             if 2 * size > grew:
                 where = (
                     f"most of it was allocated by {site} ({size / GIB:.2f} GiB) and is still held"

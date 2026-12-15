@@ -16,11 +16,13 @@
 
 import asyncio
 import gc
+import os
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -28,7 +30,8 @@ grpc = pytest.importorskip(  # noqa: E402
     "grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.73.1,<2")'
 )
 pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
-from grpc_health.v1 import health_pb2, health_pb2_grpc  # noqa: E402
+from grpc_health.v1 import health_pb2  # noqa: E402
+from health_client import AsyncHealthStub  # noqa: E402
 
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
     SCHEMA_RELEASE,
@@ -56,6 +59,29 @@ def test_format_bind_address_brackets_ipv6() -> None:
     assert _format_bind_address("127.0.0.1", 8000) == "127.0.0.1:8000"
     assert _format_bind_address("::1", 8000) == "[::1]:8000"
     assert _format_bind_address("[::1]", 8000) == "[::1]:8000"
+
+
+@pytest.mark.parametrize("option", ["enable_kv_cache_events", "openengine-enable-load-metrics"])
+def test_remote_openengine_rejects_local_kv_hooks_before_binding(
+    monkeypatch: pytest.MonkeyPatch, option: str
+) -> None:
+    from tensorrt_llm.llmapi import KVEventsConfig
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    llm = SimpleNamespace(
+        args=SimpleNamespace(
+            kv_cache_config=SimpleNamespace(
+                kv_events_config=KVEventsConfig(
+                    enable_kv_cache_events=option == "enable_kv_cache_events"
+                )
+            ),
+            _enable_routing_load=option == "openengine-enable-load-metrics",
+        ),
+        _executor=SimpleNamespace(is_external_grpc_engine=True, capabilities=CapabilityCache()),
+    )
+    monkeypatch.setattr(grpc.aio, "server", lambda *a, **kw: pytest.fail("gRPC server created"))
+    with pytest.raises(ValueError, match=option):
+        OpenEngineServer("127.0.0.1", 0, llm, "test-model")
 
 
 @pytest.mark.parametrize("fail_stop", [False, True])
@@ -252,7 +278,7 @@ def test_health_and_control_are_reachable_on_pod_address() -> None:
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"{pod_ip}:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 response = await health.Check(
                     health_pb2.HealthCheckRequest(service="inference"), timeout=5
                 )
@@ -286,7 +312,7 @@ def test_standard_grpc_health_check_and_watch(monkeypatch: pytest.MonkeyPatch) -
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
 
                 async def check(service: str) -> int:
                     response = await health.Check(
@@ -357,7 +383,7 @@ def test_standard_grpc_health_watch_reports_shutdown() -> None:
         stop_task = None
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 liveness = health.Watch(health_pb2.HealthCheckRequest(service="liveness"))
                 inference = health.Watch(health_pb2.HealthCheckRequest(service="inference"))
                 for stream in (liveness, inference):
@@ -411,7 +437,7 @@ def test_inference_health_timeout_does_not_start_overlapping_checks(
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 inference = health_pb2.HealthCheckRequest(service="inference")
                 stream = health.Watch(inference)
                 try:
@@ -467,7 +493,7 @@ def test_fatal_engine_failure_fails_liveness_after_temporary_unavailability(
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 inference = health_pb2.HealthCheckRequest(service="inference")
                 liveness = health_pb2.HealthCheckRequest(service="liveness")
                 stream = health.Watch(inference)
@@ -542,7 +568,7 @@ def test_inference_health_recovers_after_monitor_error(monkeypatch: pytest.Monke
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 inference = health_pb2.HealthCheckRequest(service="inference")
                 liveness = health_pb2.HealthCheckRequest(service="liveness")
                 assert (
@@ -741,6 +767,65 @@ def test_metrics_cli_rejects_incompatible_server_options(
     result = CliRunner().invoke(serve, ["nonexistent-model", *arguments])
     assert result.exit_code == 2
     assert message in result.output
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "override", "accepted"),
+    [
+        ("127.0.0.1:50051", None, True),
+        ("127.0.0.1:50051", "127.0.0.1:50051", True),
+        ("127.0.0.1:50051", "127.0.0.1:50052", False),
+        (None, "127.0.0.1:50051", False),
+    ],
+    ids=["endpoint-only", "matching-override", "conflicting-override", "override-only"],
+)
+def test_cli_dispatches_remote_engine_to_openengine(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    endpoint: str | None,
+    override: str | None,
+    accepted: bool,
+) -> None:
+    from click.testing import CliRunner
+
+    import tensorrt_llm.commands.serve as serve_mod
+    import tensorrt_llm.grpc.openengine.server as oe_server
+
+    launch_endpoints: list[str | None] = []
+    launch_server = Mock(
+        side_effect=lambda **_: launch_endpoints.append(os.getenv("TLLM_ENGINE_ENDPOINT"))
+    )
+    provision = Mock(wraps=serve_mod._provision_kv_cache_pool)
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    monkeypatch.setattr(serve_mod, "_provision_kv_cache_pool", provision)
+    monkeypatch.setattr(oe_server, "launch_server", launch_server)
+    args = [str(tmp_path), "--grpc", "--grpc-protocol", "openengine"]
+    if override is not None:
+        config = tmp_path / "openengine.yaml"
+        config.write_text(
+            f"num_serve_frontends: '1'\nenv_overrides:\n  TLLM_ENGINE_ENDPOINT: '{override}'\n",
+            encoding="utf-8",
+        )
+        args.extend(["--config", str(config)])
+        args.extend(["--set", "kv_cache_config.kv_events_config.enable_kv_cache_events='false'"])
+    result = CliRunner().invoke(
+        serve_mod.serve,
+        args,
+        env={"TLLM_ENGINE_ENDPOINT": endpoint},
+    )
+    if not accepted:
+        assert result.exit_code == 2, result.exception or result.output
+        assert "does not allow env_overrides to change it" in result.output
+        provision.assert_not_called()
+        launch_server.assert_not_called()
+        return
+    assert result.exit_code == 0, result.exception or result.output
+    assert launch_endpoints == [endpoint]
+    llm_args = launch_server.call_args.kwargs["llm_args"]
+    provision.assert_called_once()
+    assert provision.call_args.kwargs["owns_engine"] is False
+    assert llm_args["num_serve_frontends"] == 1
 
 
 @pytest.mark.parametrize(

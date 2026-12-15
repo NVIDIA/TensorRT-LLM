@@ -90,7 +90,7 @@ At high concurrency a single serving process is host-bound: one asyncio event lo
 .. note::
 
    * Pass ``--num_serve_frontends 1`` (or set ``num_serve_frontends: 1`` in the ``--config`` YAML) to run a single frontend.
-   * The default applies to the OpenAI HTTP server on the default executor path on a fixed port. With ``--port 0`` / ``--report_addr``, ``orchestrator_type`` (``rpc`` / ``ray``), ``enable_resource_governor`` or ``--enable_sleep_mode`` it falls back to one frontend and logs why; an explicit ``--num_serve_frontends`` greater than 1 fails instead. ``--grpc`` also keeps one frontend unless ``--num_serve_frontends`` is given (only ``--grpc-protocol openengine`` supports more).
+   * The default applies to the OpenAI HTTP server on the default executor path on a fixed port. With ``--port 0`` / ``--report_addr``, ``orchestrator_type`` (``rpc`` / ``ray``), ``enable_resource_governor``, ``--enable_sleep_mode`` or ``--enable_checkpoint_mode`` it falls back to one frontend and logs why; an explicit ``--num_serve_frontends`` greater than 1 fails instead. ``--grpc`` also keeps one frontend unless ``--num_serve_frontends`` is given (only ``--grpc-protocol openengine`` supports more).
    * Each request is handled entirely by the frontend that accepted its connection. Server-wide state lives in the launcher: the other frontends forward ``/metrics``, ``/kv_cache_events``, profiling and the Anthropic batches API to it, and ``/prometheus/metrics`` covers every frontend. Per-process state is not shared: the stateful Responses API store (``store`` / ``previous_response_id``) is disabled, ``/health`` checks the frontend that answered as well as shared startup readiness when affinity is enabled, and each frontend writes its own per-request perf metrics file.
    * Attached HTTP frontends accept requests only after the launcher answers ``/health`` (any HTTP status, so authentication middleware does not block startup), and exit if the launcher exits first. ``TLLM_FRONTEND_READY_TIMEOUT`` (300 seconds by default) bounds each launcher-owned wait for the attached frontends to initialize and, with frontend affinity enabled, for all their ports to listen. With affinity enabled, ``/health`` does not report 200 on any frontend until this wait completes, for static disaggregated configurations as well as disaggregated-cluster registration. It does not impose a separate deadline on an attached frontend waiting for the launcher. After startup, an attached frontend shuts down if the launcher's ``/health`` fails three consecutive checks after it has once returned 200.
    * During serving, forwarding has a 120-second timeout. A forwarding timeout returns HTTP 504 with ``x-should-retry: false``, but the request may still execute; this is not cancellation or an exactly-once guarantee. Clients that ignore the header or retry manually can repeat an operation. A late ``/kv_cache_events`` or ``/metrics`` call can consume data without delivering it to the caller.
@@ -159,6 +159,35 @@ Another example uses ``curl``:
     :language: bash
     :linenos:
 
+Precomputed Prompt Embeddings
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A server started with ``--enable_prompt_embeds`` accepts precomputed input embeddings in place of prompt tokens, on decoder models that support ``prompt_embeds`` in ``LLM.generate`` (see :doc:`Prompt Embeddings <../../features/prompt-embeds>`). A payload is the base64 encoding of ``torch.save`` applied to one ``[num_tokens, hidden_size]`` float16, bfloat16 or float32 tensor whose rows equal the output of the model's input embedding module. The server never unpickles a payload: it accepts only an uncompressed, little-endian ``torch.save`` archive of one tensor, builds the tensor from its checked fields, and limits the decoded bytes of one request to ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` (default 16 MiB, read when the server starts). The frontend process that receives a request parses its JSON body and decodes the payload, which competes with that frontend's other streams for the Python GIL: at the default 8 frontends a 16 MiB payload keeps the frontend's event loop responsive, while 64 MiB stalls it for over 100 ms about twice per request and adds about 40 ms to the p99 inter-token latency of every stream. With ``--num_serve_frontends 1``, keep the limit at 8 MiB or less. ``torch.save`` of a slice or view writes its whole underlying storage, and the request is charged for all of it; send ``embeds.contiguous().clone()``. Embedding positions are scheduled as token id 0, so they count toward repetition, presence and frequency penalties. Enable the flag only for trusted clients.
+
+The Completions API takes ``prompt_embeds`` as one payload or a list of payloads. Each payload is a whole prompt, and these prompts are served before any ``prompt`` entries of the same request; an empty ``prompt`` (``""``) counts as none. The server adds no special tokens (such as BOS) to a payload, so include their rows if the model needs them. ``echo`` and ``truncate_prompt_tokens`` are not supported with ``prompt_embeds``:
+
+.. code-block:: python
+
+    import base64, io, torch
+
+    buf = io.BytesIO()
+    torch.save(embeds, buf)  # [num_tokens, hidden_size]
+    client.completions.create(model=model, prompt=None, max_tokens=32,
+                              extra_body={"prompt_embeds": base64.b64encode(buf.getvalue()).decode()})
+
+The Chat API takes a ``prompt_embeds`` content part. The chat template renders the message as usual and the part's rows take the place where the part appears; text parts of the same message are joined with newlines, as they are without embeddings. Text after a part is tokenized as it reads mid-prompt, while text before a part is tokenized on its own, so a template that ends that text with a space (``[INST] `` in Mistral and Llama 2 templates) gives the space its own token before the part's rows, as vLLM does:
+
+.. code-block:: json
+
+    {"role": "user", "content": [
+        {"type": "text", "text": "Summarize:"},
+        {"type": "prompt_embeds", "prompt_embeds": {"data": "{embeddings_base64}"}}
+    ]}
+
+The part also accepts the payload at the top level, ``{"type": "prompt_embeds", "data": "{embeddings_base64}"}``, as vLLM's chat API sends it.
+
+Chat requests with ``prompt_embeds`` parts cannot also carry multimodal parts, ``prompt_token_ids``, ``truncate_prompt_tokens``, ``echo`` or ``mm_processor_kwargs``, and all parts of one request must share one dtype. Parts are refused on harmony (gpt-oss) models, on models whose chat renderer returns token ids, and on models that process prompts through their own input processor rather than the text tokenizer (vision-language and natively multimodal checkpoints); send those embeddings to ``/v1/completions``. The render endpoints and ``/v1/responses`` do not accept ``prompt_embeds``, and disaggregated serving refuses it on both APIs.
+
 
 More openai compatible examples can be found in the `compatibility examples <https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/serve/compatibility>`_ directory.
 
@@ -218,6 +247,8 @@ The Responses API takes an image as an ``input_image`` content part whose ``imag
    ]}
 
 Images referenced by ``file_id`` and ``input_file`` content are not supported; a request that carries them is rejected with a 400 error.
+
+The ``image_embeds`` and ``video_embeds`` parts described below are accepted in Responses input as well, unchanged.
 
 Multimodal Modality Coverage
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -309,6 +340,57 @@ model.
          {"type": "video_url", "video_url": {"url": "https://example.com/video.mp4"}}
      ]}
 
+**Video embeddings**
+
+Qwen2.5-VL, Qwen3-VL and Qwen3.5 also take precomputed video embeddings, with
+the video's grid and timing.
+
+* Using "video_embeds" with base64-encoded data (Qwen3-VL timing):
+
+  .. code-block:: json
+
+     {"role": "user", "content": [
+         {"type": "text", "text": "What happens in this video?"},
+         {"type": "video_embeds", "video_embeds": {"data": "{video_embeddings_base64}", "video_grid_thw": [4, 34, 60], "fps": 2.0, "frames_indices": [0, 1, 2, 3, 4, 5, 6, 7]}}
+     ]}
+
+* The same part for Qwen2.5-VL, which takes ``second_per_grid_ts`` instead:
+
+  .. code-block:: json
+
+     {"type": "video_embeds", "video_embeds": {"data": "{video_embeddings_base64}", "video_grid_thw": [4, 34, 60], "second_per_grid_ts": 1.0}}
+
+.. note::
+   `data` is a base64 `torch.save` float tensor of shape `[rows, width]`, and
+   `video_grid_thw` is the video's grid `[t, h, w]` from the model's video
+   processor. `width` is the text model's `hidden_size` for Qwen2.5-VL and
+   Qwen3.5; for Qwen3-VL it is `hidden_size * (1 + len(deepstack_visual_indexes))`,
+   with the deepstack levels after the main embedding, as the TRT-LLM vision
+   encoder emits them. Image embeddings use the same width. Qwen3-VL and
+   Qwen3.5 take either `video_timestamps` (one per temporal patch) or `fps`
+   with `frames_indices`, where `fps` is the source frame rate the indices
+   count in; Qwen2.5-VL takes only `second_per_grid_ts`. Other keys are
+   rejected, and a key sent as `null` counts as absent.
+
+.. note::
+   The embedding parts of one request share a byte limit,
+   ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB), checked against their
+   base64 length before anything is decoded. It applies to ``image_embeds``
+   and ``video_embeds`` alike, and counts every embeddings part the request
+   carries, resent conversation history included. Each part counts as at
+   least 64 KiB, so the default limit admits at most 4,096 embeddings parts
+   per request. Both take float16, bfloat16 or float32
+   tensors; cast float64 embeddings before sending them. Tensors holding NaN,
+   Inf or values outside +-1024 are rejected. The bound catches malformed
+   input; it does not make embeddings from untrusted clients safe. On a model
+   served in float16, rows crafted within the bound can still overflow, and
+   the NaN logits of a sampled request can then fail the sampler's device-side
+   assert, which ends every in-flight request until the server is restarted.
+   Until that is fixed, keep ``image_embeds`` and ``video_embeds`` parts from
+   untrusted clients away from a model served in float16, for example with a
+   gateway that drops them, or with ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every
+   server of the deployment, which refuses every embeddings part with a 400.
+
 **Audio**
 
 * Using "audio_url":
@@ -399,6 +481,7 @@ Metrics Endpoint
    Enabling ``enable_iter_perf_stats`` in the PyTorch backend can slightly impact performance, depending on the serving configuration. Setting ``iter_perf_stats_interval: N`` builds the statistics only every N iterations, which reduces this overhead.
 
 The ``/metrics`` endpoint provides runtime iteration statistics such as GPU memory usage and KV cache details.
+``gpuMemUsage`` reports device-wide GPU memory in use (total minus free), refreshed at most once every 2 seconds, so it can lag the row's iteration by up to 2 seconds and may miss brief memory spikes that start and end between reads.
 
 For the default PyTorch backend, iteration statistics logging is enabled by setting the ``enable_iter_perf_stats`` field in a YAML file:
 
@@ -479,6 +562,11 @@ measured iterations do not have the key. There are two kinds of such records:
 - Queue snapshot: when an iteration schedules nothing while requests are queued,
   the engine exports the queued counts. An unchanged snapshot is exported at most
   once per second.
+
+``gpuMemUsage`` in such a record repeats the value that the engine read last, at
+startup or for its latest measured iteration. The engine does not query the
+device for these records, so the value stays the same until the next measured
+iteration.
 
 The record that the engine exports at startup, before any request, also has
 ``iterLatencyMS`` ``0`` and is not marked.
@@ -592,6 +680,7 @@ Start a profile window. All fields in the JSON body are optional.
    * - ``output_dir``
      - string
      - Directory where chrome traces are written. Defaults to ``$TLLM_TORCH_PROFILER_DIR`` if set, otherwise a temporary directory. One trace file per rank is written as ``trtllm-trace-<profile_id>-rank-<N>.json``; ``<profile_id>`` is a timestamp + short uuid so successive cycles don't collide.
+       Without runtime-control request signing, an explicit path requires a nonempty ``TLLM_TORCH_PROFILER_DIR``, must be written under ``TLLM_TORCH_PROFILER_DIR`` or its real path, and must resolve within it (relative paths resolve from ``TLLM_TORCH_PROFILER_DIR``; the server forwards the configured-root spelling so each rank resolves ``TLLM_TORCH_PROFILER_DIR`` through its own mounts). Signed requests may specify any server-side path (signed relative paths resolve from the worker's current working directory).
    * - ``num_steps``
      - int
      - Number of engine iterations to capture. When set, the engine stops the window automatically and you do not need to call ``/stop_profile``. When omitted, profiling runs until ``/stop_profile`` is called.
@@ -600,24 +689,38 @@ Start a profile window. All fields in the JSON body are optional.
      - Iterations to skip after the call before profiling starts. Use to exclude warmup-like transients from the capture.
    * - ``activities``
      - list of string
-     - Subset of ``["CPU", "GPU", "CUDA_PROFILER"]`` (default ``["CPU", "GPU"]``). When ``["CUDA_PROFILER"]`` is specified, ``torch.profiler`` is not started and only ``cudaProfilerStart`` / ``cudaProfilerStop`` are called — this composes cleanly with ``nsys profile -c cudaProfilerApi``.
+     - Non-empty subset of ``["CPU", "GPU", "CUDA", "MEM", "CUDA_PROFILER"]`` (case-insensitive, default ``["CPU", "GPU"]``). ``MEM`` enables memory profiling and defaults to ``CPU`` and ``GPU`` when no torch activity is selected. When ``["CUDA_PROFILER"]`` is specified by itself, ``torch.profiler`` is not started and only ``cudaProfilerStart`` / ``cudaProfilerStop`` are called — this composes cleanly with ``nsys profile -c cudaProfilerApi``.
+   * - ``with_stack``
+     - bool (default ``false``)
+     - Record source stack traces.
+   * - ``record_shapes``
+     - bool (default ``true``)
+     - Record operator input shapes.
+   * - ``profile_memory``
+     - bool (default ``false``)
+     - Track tensor memory allocations.
+   * - ``profile_prefix``
+     - string (optional)
+     - Prefix prepended to each trace filename (``<profile_prefix>-trtllm-trace-<profile_id>-rank-<N>.json``). Must be non-empty without path separators (``/``, ``\``), ``..``, or NUL bytes, and the trace basename must fit within 240 UTF-8 bytes.
 
-Response: ``200`` with ``{"message": "Profiling started"}`` on success. ``409`` with ``{"success": false, "message": ...}`` if a profile window is already active or pending (the backend does not silently queue a second window).
+Response: ``200`` with ``{"message": "Profiling started"}`` on success. Invalid parameters or an unsigned request with an explicit ``output_dir`` outside the configured root (or without a configured root) return ``400``. ``409`` with ``{"success": false, "message": ...}`` if a profile window is already active or pending (the backend does not silently queue a second window). ``501`` when the frontend or executor explicitly rejects profiling as unsupported (for example, an external ``trtllm.engine.v1`` gRPC frontend), ``504`` if waiting for the worker acknowledgment times out, and ``500`` on other backend failures.
 
 POST /stop_profile
 ~~~~~~~~~~~~~~~~~~
 
-Stop an in-progress profile window and flush the chrome trace to disk. Takes no body. The call blocks until ``export_chrome_trace()`` has run on the backend thread, so by the time the handler returns the file is on disk. Call this only if ``/start_profile`` was invoked without ``num_steps``; otherwise the window self-terminates.
+Stop an in-progress or pending profile window. Takes no body. When stopping an active ``torch.profiler`` window, the call blocks until ``export_chrome_trace()`` finishes on the backend thread so the chrome trace is on disk when ``200`` returns (cancelling a pending window before ``start_step`` or stopping a ``CUDA_PROFILER``-only window also returns ``200`` without writing a chrome trace). Call this only if ``/start_profile`` was invoked without ``num_steps``; otherwise the window self-terminates.
+
+Response: ``200`` with ``{"message": "Profiling stopped"}`` on success. Returns ``400`` with ``{"error": ...}`` on invalid request, ``501`` when the frontend or executor explicitly rejects profiling as unsupported (for example, an external ``trtllm.engine.v1`` gRPC frontend), ``504`` with ``{"error": ...}`` if the profile window does not finish before the stop timeout (the trace may still be written), and ``500`` with ``{"error": ...}`` on backend or trace export failures.
 
 Example
 ~~~~~~~
 
 .. code-block:: bash
 
-   # Start a 30-iteration profile window into /tmp/traces.
+   # Start a 30-iteration window on a server launched with TLLM_TORCH_PROFILER_DIR=/tmp/traces.
    curl -s -X POST http://127.0.0.1:8000/start_profile \
        -H "Content-Type: application/json" \
-       -d '{"output_dir": "/tmp/traces", "num_steps": 30}'
+       -d '{"num_steps": 30}'
 
    # ... drive load via /v1/completions or /v1/chat/completions ...
 

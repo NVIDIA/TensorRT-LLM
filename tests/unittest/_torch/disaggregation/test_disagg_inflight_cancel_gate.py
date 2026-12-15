@@ -71,7 +71,7 @@ def _make_timeout_request(
 
 def _make_response_handler_stub(
     active_requests: list[SimpleNamespace], tp_allgather_result: list[bool]
-) -> PyExecutor:
+) -> tuple[PyExecutor, Mock]:
     """Executor with a real coordinator and real adapter wiring; only the
     transceiver, dist and the executor's own error/response primitives are
     mocked."""
@@ -94,10 +94,10 @@ def _make_response_handler_stub(
     executor._enqueue_responses = Mock()
     executor._terminate_request = Mock()
     executor._handle_errors = Mock()
-    executor._timeout_cleanup_order = Mock()
-    executor._timeout_cleanup_order.attach_mock(executor.dist.tp_allgather_int64, "vote")
-    executor._timeout_cleanup_order.attach_mock(executor._handle_errors, "handle")
-    return executor
+    cleanup_order = Mock()
+    cleanup_order.attach_mock(executor.dist.tp_allgather_int64, "vote")
+    cleanup_order.attach_mock(executor._handle_errors, "handle")
+    return executor, cleanup_order
 
 
 def _registry_over(active: list, canceled=()) -> SimpleNamespace:
@@ -157,7 +157,7 @@ def test_unsupported_transceiver_warns_once(monkeypatch):
 
 def test_flag_unset_generation_timeout_uses_rank_uniform_cleanup():
     request = _make_timeout_request()
-    executor = _make_response_handler_stub([request], [True, False])
+    executor, cleanup_order = _make_response_handler_stub([request], [True, False])
 
     PyExecutor._handle_responses(executor)
     executor.disagg.handle_timeouts_synced()
@@ -170,7 +170,7 @@ def test_flag_unset_generation_timeout_uses_rank_uniform_cleanup():
         requests=[request],
         charge_budget=False,
     )
-    assert executor._timeout_cleanup_order.mock_calls == [
+    assert cleanup_order.mock_calls == [
         call.vote([True]),
         call.handle(
             error_msg="Request timed out (KV transfer)",
@@ -181,7 +181,7 @@ def test_flag_unset_generation_timeout_uses_rank_uniform_cleanup():
 
 
 def test_flag_unset_generation_timeout_peer_enters_cleanup():
-    executor = _make_response_handler_stub([], [False, True])
+    executor, cleanup_order = _make_response_handler_stub([], [False, True])
 
     PyExecutor._handle_responses(executor)
     executor.disagg.handle_timeouts_synced()
@@ -193,7 +193,7 @@ def test_flag_unset_generation_timeout_peer_enters_cleanup():
         requests=[],
         charge_budget=False,
     )
-    assert executor._timeout_cleanup_order.mock_calls == [
+    assert cleanup_order.mock_calls == [
         call.vote([False]),
         call.handle(
             error_msg="Request timed out (KV transfer)",
@@ -205,7 +205,7 @@ def test_flag_unset_generation_timeout_peer_enters_cleanup():
 
 def test_flag_unset_generation_timeout_keeps_uncancellable_request_active():
     request = _make_timeout_request(in_progress=True)
-    executor = _make_response_handler_stub([request], [False, False])
+    executor, _ = _make_response_handler_stub([request], [False, False])
     executor.kv_cache_transceiver.cancel_request.return_value = False
 
     PyExecutor._handle_responses(executor)
@@ -220,7 +220,7 @@ def test_flag_unset_generation_timeout_keeps_uncancellable_request_active():
 def test_enabled_generation_timeout_waits_for_inflight_terminal_state(monkeypatch):
     request = _make_timeout_request(in_progress=True)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
-    executor = _make_response_handler_stub([request], [False, False])
+    executor, _ = _make_response_handler_stub([request], [False, False])
     monkeypatch.setattr(coordinator_module, "is_disagg_inflight_cancel_enabled", lambda: True)
 
     PyExecutor._handle_responses(executor)
@@ -234,7 +234,7 @@ def test_enabled_generation_timeout_waits_for_inflight_terminal_state(monkeypatc
 def test_enabled_generation_timeout_fails_transfer_that_completed_late(monkeypatch):
     request = _make_timeout_request(in_progress=False)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
-    executor = _make_response_handler_stub([request], [True, False])
+    executor, _ = _make_response_handler_stub([request], [True, False])
     monkeypatch.setattr(coordinator_module, "is_disagg_inflight_cancel_enabled", lambda: True)
 
     PyExecutor._handle_responses(executor)

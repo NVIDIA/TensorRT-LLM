@@ -223,7 +223,7 @@ def _create_routing_method(
     if routing_method_cls in (RenormalizeNaiveMoeRoutingMethod, Llama4RenormalizeMoeRoutingMethod):
         return routing_method_cls(top_k=top_k)
 
-    if routing_method_cls is DeepSeekV3MoeRoutingMethod:
+    if issubclass(routing_method_cls, DeepSeekV3MoeRoutingMethod):
         n_group, topk_group = resolve_deepseek_group_config(profile_model_config)
         e_score_correction_bias = torch.zeros(num_experts, dtype=bias_dtype, device="cuda")
         return routing_method_cls(

@@ -55,11 +55,16 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec, Replicated
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
-from tensorrt_llm._torch.pyexecutor.resource_manager import SpeculativeAcceptance, get_pp_layers
+from tensorrt_llm._torch.pyexecutor.resource_manager import (
+    KVCacheManager,
+    SpeculativeAcceptance,
+    get_pp_layers,
+)
 from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.logger import logger
+from tensorrt_llm.math_utils import ceil_div
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, PageIndexMode
 
 if TYPE_CHECKING:
@@ -158,11 +163,24 @@ def _qwen4_exp_ple_state_bytes_per_rank(
     pretrained_config = getattr(model_config, "pretrained_config", None)
     if pretrained_config is None or not is_qwen4_exp(pretrained_config):
         return 0
-    ple_params = extract_qwen4_exp_ple_cache_params(pretrained_config)
-    mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
-        is_draft=False,
-        use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        resolve_mamba_layer_masks,
     )
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
+
+    ple_params = extract_qwen4_exp_ple_cache_params(pretrained_config)
+    if isinstance(params, RecurrentStateSpec):
+        mamba_layer_mask, full_attention_layer_mask = resolve_mamba_layer_masks(
+            params,
+            spec_config=spec_config,
+            is_draft=False,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+        )
+    else:
+        mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
+            is_draft=False,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+        )
     combined_layer_mask = [
         is_mamba or is_attention
         for is_mamba, is_attention in zip(mamba_layer_mask, full_attention_layer_mask)
@@ -693,7 +711,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         if self._qsa_enabled and self.dtype == DataType.NVFP4:
             for layer_id in self.pp_layers:
                 local_idx = self.layer_offsets[layer_id]
-                if self._is_local_mamba_layer(local_idx):
+                if self.is_local_recurrent_layer(local_idx):
                     continue
                 data_scale = self.impl.get_page_index_scale(local_idx, Role.KEY)
                 scale_scale = self.impl.get_page_index_scale(local_idx, Role.KEY_BLOCK_SCALE)
@@ -1084,6 +1102,48 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         if self._replay_region is not None:
             self._replay_region.release(request.py_request_id)
         super().free_resources(request, pin_on_release)
+
+    @classmethod
+    @override
+    def _estimate_attention_cache_cost(
+        cls, model_config, mapping, *, max_batch_size: int, tokens_per_block: int, **kwargs
+    ) -> tuple[int | None, int, int]:
+        """Include QSA side pages in the pre-allocation attention cost estimate."""
+        base_cost = super()._estimate_attention_cache_cost(
+            model_config,
+            mapping,
+            max_batch_size=max_batch_size,
+            tokens_per_block=tokens_per_block,
+            **kwargs,
+        )
+        sparse = getattr(model_config, "sparse_attention_config", None)
+        if getattr(sparse, "algorithm", None) != "qsa" or not is_qwen4_exp(
+            model_config.pretrained_config
+        ):
+            return base_cost
+        _, _, local_attention_layers = _get_local_mamba_cache_layout(
+            model_config,
+            mapping,
+            spec_config=kwargs.get("spec_config"),
+            is_draft=kwargs.get("is_draft", False),
+            use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
+        )
+        if not local_attention_layers:
+            return base_cost
+        slope, intercept, page_bytes = base_cost
+        if slope is None:
+            slope = KVCacheManager.get_cache_size_per_token(
+                model_config, mapping, num_layers=local_attention_layers, **kwargs
+            )
+        params = sparse.to_sparse_params(pretrained_config=model_config.pretrained_config)
+        index_bytes = params.index_kv_heads * params.index_head_dim * _INDEX_K_ELEMENT_BYTES
+        # Index keys are per layer; positions are shared. Reserve one packing step per block.
+        side_bytes = (
+            local_attention_layers * index_bytes
+            + QSA_POSITION_COORDINATE_AXES * _POSITION_ELEMENT_BYTES
+            + ceil_div(_SIDE_PLANES_SIZE_STEP, tokens_per_block)
+        )
+        return slope + side_bytes, intercept, page_bytes
 
     @classmethod
     @override

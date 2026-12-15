@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Family GUMBEL_DRAFT (moved from the DEP target, which installs it as DEP_GUMBEL_DRAFT; the TP targets as
-TP_GUMBEL_DRAFT): the DSpark ancestral draft block (``DSparkWorker._sample_block_ancestrally``) drawn by
+TP_GUMBEL_DRAFT): the DSpark ancestral draft block (``DSparkWorker._sample_block_draft_tokens``) drawn by
 ``minimax_m3/ops/markov_sampling.sample_markov_block`` (Gumbel-max, one fused draw per position; the CUDA C++ ops
 of NATIVE_MARKOV_SAMPLING, bit for bit the Triton sampler they replaced), through the ancestral block override
 (``speculative/dspark.set_ancestral_block_override``).
@@ -206,18 +206,11 @@ def install(tag: str, switch: str, enabled: bool) -> bool:
     from tensorrt_llm._torch.speculative import dspark
 
     _STATE.update(tag=tag, switch=switch, enabled=bool(enabled))
-    # The DSpark worker's ancestral block registry; a runtime without it keeps the stock loop.
-    setter = getattr(dspark, "set_ancestral_block_override", None)
-    if setter is None and enabled:
-        _STATE["why"] = "the DSpark ancestral block override is not available on this runtime"
-        logger.info(f"{tag} {switch}: not installed ({_STATE['why']}); the stock ancestral loop")
-        return False
     installed = bool(enabled) and block_sampler() is not None
     if installed:
-        setter(draw_block)
-    elif setter is not None and getattr(dspark, "_ANCESTRAL_BLOCK_OVERRIDE", None) is draw_block:
-        setter(
-            None
-        )  # an earlier install in this process stops serving; another owner's override stays
+        dspark.set_ancestral_block_override(draw_block)
+    elif getattr(dspark, "_ANCESTRAL_BLOCK_OVERRIDE", None) is draw_block:
+        # An earlier install in this process stops serving; another owner's override stays.
+        dspark.set_ancestral_block_override(None)
     log_engagement()
     return installed

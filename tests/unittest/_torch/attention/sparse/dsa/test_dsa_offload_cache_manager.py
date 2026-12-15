@@ -33,7 +33,11 @@ from tensorrt_llm.llmapi.llm_args import (
     MTPDecodingConfig,
 )
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode, _introspection
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttentionLayerConfig,
+    PageIndexMode,
+    _introspection,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(),
@@ -248,6 +252,8 @@ def test_a_model_without_indexer_sharing_shares_no_selection():
     try:
         assert set(manager._selection_leaders().values()) == {None}
         for layer in manager.kv_cache_manager_py_config.layers:
+            assert isinstance(layer, AttentionLayerConfig)
+            assert layer.sparse_cache is not None
             assert layer.sparse_cache.selection_id is None
         for descriptor in manager.get_sparse_offload_descriptors().values():
             assert descriptor.selection_owner is None
