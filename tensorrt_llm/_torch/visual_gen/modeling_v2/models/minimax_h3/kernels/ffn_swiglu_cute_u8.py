@@ -25,7 +25,7 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
-from .ffn_swiglu_cute import I_DIM, K_DIM, N_DIM, ffn_swiglu_cute
+from .ffn_swiglu_cute import I_DIM, K_DIM, N_DIM, ffn_swiglu_cute, validate_gate_up_swiglu_inputs
 
 U8_MIN_ROWS = 1024
 U8_MAX_ROWS = 8192
@@ -706,11 +706,7 @@ def ffn_swiglu_cute_u8(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     The weight must be contiguous and 256-byte aligned, as loaded parameters are; any other
     weight takes the stock kernel rather than a copy per call.
     """
-    if x.ndim != 2 or weight.ndim != 2 or weight.shape[1] != x.shape[1] or weight.shape[0] % 2:
-        raise ValueError(
-            "Expected 2D x [M, K] and weight [2I, K], got "
-            f"x={tuple(x.shape)} weight={tuple(weight.shape)}."
-        )
+    validate_gate_up_swiglu_inputs(x, weight)
     if x.shape[0] == 0:
         return torch.empty((0, weight.shape[0] // 2), dtype=x.dtype, device=x.device)
     if (

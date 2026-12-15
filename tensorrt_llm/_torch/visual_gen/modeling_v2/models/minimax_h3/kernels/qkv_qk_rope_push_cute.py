@@ -46,6 +46,7 @@ from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPe
 
 from .qkv_qk_rope_cute import (
     _CUTE_DSL_AVAILABLE,
+    _EXACT_CAPABILITIES,
     AB_STAGES,
     C_STAGES,
     CLUSTER_M,
@@ -916,7 +917,7 @@ def _compile_push(group_size: int, *, exact: bool = False) -> Callable[..., None
 
 
 def _get_compiled(device: torch.device, group_size: int) -> Callable[..., None]:
-    exact = torch.cuda.get_device_capability(device) in ((10, 3), (10, 7))
+    exact = torch.cuda.get_device_capability(device) in _EXACT_CAPABILITIES
     key = (device.index, group_size, exact)
     fn = _cache.get(key)
     if fn is None:

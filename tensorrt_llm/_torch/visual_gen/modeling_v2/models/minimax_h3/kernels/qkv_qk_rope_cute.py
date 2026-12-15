@@ -970,7 +970,8 @@ _cache = {}
 
 
 # SM 103 and SM 107 run the kernel with the Triton reduction tree (exact against the unfused path).
-_SUPPORTED_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
+_EXACT_CAPABILITIES = ((10, 3), (10, 7))
+_SUPPORTED_CAPABILITIES = ((10, 0), *_EXACT_CAPABILITIES)
 
 
 def _is_supported_device(device: torch.device | None = None) -> bool:
@@ -997,7 +998,7 @@ def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _get_compiled(device: torch.device):
-    exact = torch.cuda.get_device_capability(device) in ((10, 3), (10, 7))
+    exact = torch.cuda.get_device_capability(device) in _EXACT_CAPABILITIES
     key = (device.index, exact)
     fn = _cache.get(key)
     if fn is None:

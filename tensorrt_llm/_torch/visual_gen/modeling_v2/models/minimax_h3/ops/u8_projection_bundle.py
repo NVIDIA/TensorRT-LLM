@@ -22,14 +22,14 @@ from tensorrt_llm.logger import logger
 
 from ..kernels.ffn_swiglu_cute_u8 import (
     BANDED_THRESHOLD,
+    U8_MAX_ROWS,
+    U8_MIN_ROWS,
     ffn_swiglu_cute_u8_available,
     ffn_swiglu_cute_u8_variants,
 )
 
 U8_PROJECTION_BUNDLE_ENV = "TRTLLM_H3_U8_PROJECTION_BUNDLE"
 U8_PROJECTION_ULYSSES_SIZE = 8
-U8_PROJECTION_MIN_ROWS = 1024
-U8_PROJECTION_MAX_ROWS = 8192
 
 
 def u8_projection_bundle_enabled(ulysses_size: int) -> bool:
@@ -44,7 +44,7 @@ def u8_projection_bundle_enabled(ulysses_size: int) -> bool:
 
 def u8_projection_rows_ok(rows: int) -> bool:
     """Return True for the per-rank trunk row counts the bundle covers."""
-    return U8_PROJECTION_MIN_ROWS <= int(rows) <= U8_PROJECTION_MAX_ROWS
+    return U8_MIN_ROWS <= int(rows) <= U8_MAX_ROWS
 
 
 def u8_projection_variants(ulysses_size: int) -> frozenset[bool]:
@@ -65,8 +65,8 @@ def report_u8_projection_use(variants: frozenset[bool], mlps: Iterable[nn.Module
     mlps = list(mlps)
     users = sum(bool(getattr(mlp, "u8_projection_bundle", False)) for mlp in mlps)
     spans = {
-        False: f"{U8_PROJECTION_MIN_ROWS} to {BANDED_THRESHOLD - 1}",
-        True: f"{BANDED_THRESHOLD} to {U8_PROJECTION_MAX_ROWS}",
+        False: f"{U8_MIN_ROWS} to {BANDED_THRESHOLD - 1}",
+        True: f"{BANDED_THRESHOLD} to {U8_MAX_ROWS}",
     }
     rows = " and ".join(spans[banded] for banded in sorted(variants))
     logger.info(

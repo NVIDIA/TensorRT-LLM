@@ -23,6 +23,7 @@ from ..kernels.ffn_swiglu_cute import (
     ffn_swiglu_cute,
     ffn_swiglu_cute_available,
     ffn_swiglu_cute_shape_ok,
+    validate_gate_up_swiglu_inputs,
 )
 
 SM107_LAYOUT = "row_major_contiguous_256b"
@@ -125,11 +126,7 @@ def _fallback_rubin_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> tor
 )
 def ffn_swiglu_rubin_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Opaque custom op for SM107 H3 BF16 FFN Gate+Up+SwiGLU; other rows take the stock path."""
-    if x.ndim != 2 or weight.ndim != 2 or weight.shape[1] != x.shape[1] or weight.shape[0] % 2:
-        raise ValueError(
-            "Expected 2D x [M, K] and weight [2I, K], got "
-            f"x={tuple(x.shape)} weight={tuple(weight.shape)}."
-        )
+    validate_gate_up_swiglu_inputs(x, weight)
     if x.shape[0] == 0:
         return torch.empty((0, weight.shape[0] // 2), dtype=x.dtype, device=x.device)
     if (
