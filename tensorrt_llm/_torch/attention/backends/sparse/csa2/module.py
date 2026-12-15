@@ -16,8 +16,10 @@ from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
 from tensorrt_llm._torch.custom_ops.mxfp8_gemm import MXFP8_DEFAULT_BACKENDS
 from tensorrt_llm._torch.distributed import AllReduceStrategy
 from tensorrt_llm._torch.modules.linear import (
+    _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS,
     _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE,
     _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE,
+    IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
     Linear,
     MXFP8LinearMethod,
     TensorParallelMode,
@@ -588,7 +590,9 @@ class DeepseekV41Attention(nn.Module):
     def takes_mxfp8_prefill_input(self, residual: torch.Tensor) -> bool:
         """Whether the context QKV-A projection can use the MXFP8 output of the mHC boundary."""
         return (
-            residual.shape[0] >= 8192
+            # The native quantizer can flush subnormal scales. Only replace the CuTe DSL path.
+            IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
+            and residual.shape[0] >= max(8192, _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS)
             and residual.shape[1:] == (4, 5120)
             and is_sm103_device(residual.device)
             and self._can_fuse_prefill_projection(residual[:, 0])
@@ -1280,7 +1284,6 @@ class DeepseekV41Attention(nn.Module):
             from tensorrt_llm._torch.modules.rms_norm import IS_FLASHINFER_AVAILABLE
 
             from .compressor import COMPRESS_DECODE_MAX_ROWS
-            from .sm103_support import sm103_aux_supported
 
             norm = comp.norm
             ok = (
@@ -2272,7 +2275,7 @@ class DeepseekV41Attention(nn.Module):
                 and callable(has_swa_fn)
                 and callable(get_swa_fn)
                 and has_swa_fn(self.layer.layer_idx)
-                and _sm103_norm_quant_supported()
+                and _sm103_norm_quant_supported(hidden_states.device)
                 and self.layer.layer_idx >= getattr(attn_metadata, "csa2_query_layer_start", 0)
                 and self.layer.layer_idx > getattr(attn_metadata, "_csa2_last_layer", -1)
             ):

@@ -4059,18 +4059,18 @@ def _call_pcn_sm103(
 def test_sm103_fail_closed_on_non_sm103(monkeypatch: pytest.MonkeyPatch):
     """Non-SM103 devices fail closed and never dispatch into SM103-only kernels."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as csa2_proj
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
     from tensorrt_llm._torch.modules.mhc import mhc_lowm
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (10, 0))
     mhc_lowm._sm103_mhc_supported.cache_clear()
-    csa2_proj._sm103_norm_quant_supported.cache_clear()
+    monkeypatch.setattr(sm103_support, "_SM103_DEVICE_CACHE", {})
     try:
         assert not mhc_lowm._sm103_mhc_supported()
-        assert not csa2_proj._sm103_norm_quant_supported()
+        assert not csa2_proj._sm103_norm_quant_supported(torch.device("cuda:0"))
     finally:
         mhc_lowm._sm103_mhc_supported.cache_clear()
-        csa2_proj._sm103_norm_quant_supported.cache_clear()
 
 
 @requires_cuda
@@ -4526,7 +4526,13 @@ def test_sm103_v256_quant_and_fused_qnorm_swa_exact(monkeypatch):
     x_q_8k = torch.randn(8200, 1280, device="cuda", dtype=torch.bfloat16)
     rn8k_bf16, rn8k_q8, rn8k_sf8 = csa2_proj.rms_norm_mxfp8(x_q_8k, w_q, 1e-6, normalized=True)
     with monkeypatch.context() as mp:
-        mp.setattr(csa2_proj, "_sm103_norm_quant_supported", lambda: False)
+        mp.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+        assert not csa2_proj._sm103_norm_quant_supported(x_q_8k.device)
+        mp.setattr(
+            torch.ops.trtllm,
+            "mhc_rms_norm_mxfp8_1280_sm103",
+            lambda *args: pytest.fail("SM103 RMSNorm must be disabled"),
+        )
         triton_q8, triton_sf8 = csa2_proj.mxfp8_quantize_rows(x_h)
         triton_rn_bf16, triton_rn_q8, triton_rn_sf8 = csa2_proj.rms_norm_mxfp8(
             x_q, w_q, 1e-6, normalized=True

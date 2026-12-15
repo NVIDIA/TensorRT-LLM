@@ -38,10 +38,34 @@ from tensorrt_llm._torch.modules.mxfp8_swapab import (
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
-from .sm103_support import is_sm103_device
+from .sm103_support import is_sm103_device, sm103_op_supported
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.linear import Linear
+
+
+@triton.jit
+def _zero_mhc_unscaled_groups(Q, S, rows, groups: tl.constexpr):
+    # Invert the 128-row x 4-group scale swizzle. Skip payload traffic for ordinary tiles.
+    tile = tl.program_id(0)
+    i = tl.arange(0, 512)
+    row = tile // (groups // 4) * 128 + i // 16 + (i // 4 % 4) * 32
+    zero = (tl.load(S + tile * 512 + i) == 0) & (row < rows)
+    if tl.max(zero.to(tl.int32), 0) != 0:
+        group = row * groups + tile % (groups // 4) * 4 + i % 4
+        offsets = group[:, None] * 8 + tl.arange(0, 8)[None, :]
+        words = tl.load(Q + offsets, zero[:, None], other=0)
+        tl.store(Q + offsets, words & ~0x7F7F7F7F, zero[:, None])
+
+
+def finalize_mhc_prefill_mxfp8_(values: torch.Tensor, scales: torch.Tensor) -> None:
+    """Match FlashInfer's signed zero for UE8M0 code 0 on private mHC output.
+
+    The tiled mHC epilogue multiplies by 2**127 for that code, including tiny nonzero groups.
+    """
+    _zero_mhc_unscaled_groups[(scales.numel() // 512,)](
+        values.view(torch.int32), scales.view(torch.uint8), values.shape[0], values.shape[1] // 32
+    )
 
 
 def native_mxfp8_gemm(
@@ -287,14 +311,8 @@ def _rms_norm_mxfp8_kernel(
     tl.store(S + offset, tl.where(row < M, exponent, 0).to(tl.uint8), (blocks < N // 32) & quantize)
 
 
-@cache
-def _sm103_norm_quant_supported() -> bool:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
-        return False
-    try:
-        return bool(torch.ops.trtllm.mhc_sm103_supported())
-    except (AttributeError, RuntimeError):
-        return False
+def _sm103_norm_quant_supported(device: torch.device) -> bool:
+    return is_sm103_device(device) and sm103_op_supported("mhc_sm103_supported", device)
 
 
 def fused_qnorm_mxfp8_swa_scatter(
@@ -324,7 +342,7 @@ def fused_qnorm_mxfp8_swa_scatter(
     Returns:
         ``(quantized_q, scales_q)`` MXFP8 pair when the SM103 kernel runs, else ``None``.
     """
-    if not _sm103_norm_quant_supported():
+    if not _sm103_norm_quant_supported(combined.device):
         return None
     rows, total_w = combined.shape
     if (
@@ -455,7 +473,7 @@ def rms_norm_mxfp8(
             and width == 1280
             and rows >= 1024
             and not prefetch
-            and _sm103_norm_quant_supported()
+            and _sm103_norm_quant_supported(x.device)
             and x.data_ptr() % 16 == 0
             and weight.data_ptr() % 16 == 0
             and x.stride(0) % 8 == 0
@@ -529,7 +547,7 @@ def mxfp8_quantize_rows(
             not prefetch
             and rows >= 128
             and (width >= 2048 or rows <= 4096)
-            and _sm103_norm_quant_supported()
+            and _sm103_norm_quant_supported(x.device)
             and x.data_ptr() % 32 == 0
             and (x.stride(0) * 2) % 32 == 0
         ):

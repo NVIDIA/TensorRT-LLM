@@ -360,9 +360,11 @@ computing each 32-channel scale, just like the separate operations.
 
 On SM103, a context-only V4.1 attention boundary with at least 8192 rows
 and four 5120-channel streams can pass the swizzled MXFP8 output of
-`mega_mhc` directly to QKV-A. The BF16 input remains available to the
-indexer and compressor. If the boundary cannot emit the pair, QKV-A
-quantizes its input as usual. The 1280-channel Q RMSNorm kernel uses
+`mega_mhc` to QKV-A when FlashInfer's CuTe DSL quantizer would run.
+Groups with a zero scale byte retain only their sign bits to match that
+quantizer. The BF16 input remains available to the indexer and compressor.
+QKV-A still quantizes separately when the native quantizer is selected or
+the boundary cannot emit the pair. The 1280-channel Q RMSNorm kernel uses
 256-bit loads when row starts and weights are 32-byte aligned.
 
 For O-B weights of shape `[5120, 8192]`, SM103 uses a CuTe weight eviction

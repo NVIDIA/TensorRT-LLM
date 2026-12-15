@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import textwrap
+import weakref
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -3790,29 +3791,49 @@ def test_decoder_prefill_mxfp8_boundary(
     post = torch.ones_like(pre)
     comb = torch.eye(4).expand(rows, -1, -1)
     x = torch.ones(rows, 8, dtype=torch.bfloat16)
-    pair = (torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.zeros(rows, dtype=torch.uint8))
+    refs = []
+    calls = []
     layer.self_attn.takes_mxfp8_input_for = lambda _: False
     layer.self_attn.takes_mxfp8_prefill_input = lambda _: True
+    monkeypatch.setattr(v41, "finalize_mhc_prefill_mxfp8_", lambda *pair: calls.append("finalize"))
     monkeypatch.setattr(layer, "_mhc_split", lambda *args, **kwargs: False)
 
     def boundary(*args, **kwargs):
         assert kwargs["mxfp8"] == (context_rows == rows)
         assert not kwargs["skip_bf16"]
-        return residual, pre, post, comb, x, pair if has_pair else None
+        pair = None
+        if has_pair:
+            pair = (
+                torch.empty_like(x, dtype=torch.float8_e4m3fn),
+                torch.zeros(rows, dtype=torch.uint8),
+            )
+            refs.extend(weakref.ref(tensor) for tensor in pair)
+        return residual, pre, post, comb, x, pair
+
+    forward = layer.self_attn.forward
+
+    def attention(**kwargs):
+        assert kwargs["hidden_states"] is x
+        supplied = kwargs["hidden_states_mxfp8"]
+        if has_pair:
+            assert supplied.is_sf_swizzled and supplied.fp8_tensor is refs[0]()
+            assert supplied.scaling_factor is refs[1]()
+        else:
+            assert supplied is None
+        calls.append("attention")
+        return forward(**kwargs)
+
+    def after_attention():
+        assert all(ref() is None for ref in refs)
+        calls.append("released")
 
     monkeypatch.setattr(layer.hc_attn, "fused_hc_lagged", boundary, raising=False)
-    attention = Mock(wraps=layer.self_attn.forward)
     monkeypatch.setattr(layer.self_attn, "forward", attention)
     state = HCState.deferred(residual, pre_mix=pre, x_prev=x, post_mix=post, comb_mix=comb)
     layer(
         torch.arange(rows),
         state,
         SimpleNamespace(num_ctx_tokens=context_rows, all_rank_num_tokens=[rows]),
+        after_attention_callback=after_attention,
     )
-    assert attention.call_args.kwargs["hidden_states"] is x
-    supplied = attention.call_args.kwargs["hidden_states_mxfp8"]
-    if has_pair:
-        assert supplied.is_sf_swizzled and supplied.fp8_tensor is pair[0]
-        assert supplied.scaling_factor is pair[1]
-    else:
-        assert supplied is None
+    assert calls == (["finalize"] if has_pair else []) + ["attention", "released"]

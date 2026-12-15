@@ -1878,7 +1878,10 @@ def test_sm103_context_index_rope_pack(monkeypatch: pytest.MonkeyPatch) -> None:
     q[1, 0, 64] = torch.nan
     q[2, 0, :32] = torch.finfo(torch.bfloat16).tiny
     q[3, 0, :32] = torch.finfo(torch.bfloat16).max
+    # BF16 2^-127 multiplied by 2^126 must survive FTZ as E2M1 0.5.
+    q[4, 0, :32].view(torch.int16).fill_(0x0040)
     graph.replay()
+    assert data[4, 0, :16].eq(0x11).all() and scales[4, 0, 0] == 1
     reference = pack_index_queries_split(model._rope(q.clone(), positions, 32))
     assert torch.equal(data, reference[0])
     assert torch.equal(scales.view(torch.uint8), reference[1].view(torch.uint8))
@@ -1888,7 +1891,7 @@ def test_sm103_context_index_rope_pack(monkeypatch: pytest.MonkeyPatch) -> None:
 @torch.inference_mode()
 def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare the mHC producer and the fused projection with the separate prefill quantizer."""
-    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module, projection
     from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import is_sm103_device
     from tensorrt_llm._torch.modules.mhc import mhc_cuda
     from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
@@ -1898,6 +1901,11 @@ def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
     model, _ = _native_model(hidden_size=5120, q_lora_rank=1280)
     rows, hidden = 8193, 5120
     residual = torch.randn(rows, 4, hidden, device="cuda", dtype=torch.bfloat16)
+    with monkeypatch.context() as mp:
+        mp.setattr(module, "IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE", False)
+        assert not model.takes_mxfp8_prefill_input(residual)
+    if not module.IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE:
+        pytest.skip("Requires FlashInfer CuTe DSL quantization")
     assert model.takes_mxfp8_prefill_input(residual)
     assert not model.takes_mxfp8_prefill_input(residual[:8191])
     with monkeypatch.context() as mp:
@@ -1905,7 +1913,7 @@ def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
         assert not model.takes_mxfp8_prefill_input(residual)
     x = residual[:, 0].contiguous()
     mix = torch.full((rows, 4), 0.25, device="cuda")
-    result = mhc_cuda.mhc_fused_hc(
+    args = (
         x,
         residual,
         mix,
@@ -1920,26 +1928,34 @@ def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
         1e-6,
         2.0,
         20,
-        norm_weight=torch.randn(hidden, device="cuda", dtype=torch.bfloat16),
-        norm_eps=1e-6,
-        pre_mix_ext=mix,
-        mxfp8=True,
     )
+    norm = torch.randn(hidden, device="cuda", dtype=torch.bfloat16)
+    norm[:32] = 0
+    for i, exponent in enumerate((-126, -124, -121, -120, -119, -118, -117, -116, -40), 1):
+        norm[32 * i : 32 * (i + 1)] = 2.0**exponent
+    baseline = mhc_cuda.mhc_fused_hc(*args, norm_weight=norm, norm_eps=1e-6, pre_mix_ext=mix)
+    result = mhc_cuda.mhc_fused_hc(
+        *args, norm_weight=norm, norm_eps=1e-6, pre_mix_ext=mix, mxfp8=True
+    )
+    for got, want in zip(result[:-1], baseline, strict=True):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
     normalized, pair = result[3], result[-1]
     assert pair is not None
-    ref = module.mxfp8_quantize_activation(normalized)
+    projection.finalize_mhc_prefill_mxfp8_(*pair)
+    ref = module.mxfp8_quantize_activation(baseline[3])
     assert torch.equal(pair[0].view(torch.uint8), ref[0].view(torch.uint8))
     assert torch.equal(pair[1].flatten(), ref[1].flatten())
-    expected = model._project_query_and_swa(normalized, decode_only=False)
+    expected = model._project_query_and_swa(baseline[3], decode_only=False)
     monkeypatch.setattr(module, "mxfp8_quantize_activation", lambda *_: pytest.fail("requantized"))
     supplied = MxFp8QuantizedTensor(*pair, is_sf_swizzled=True)
     actual = model._project_query_and_swa(normalized, decode_only=False, prequantized=supplied)
-    assert all(torch.equal(got, want) for got, want in zip(actual, expected))
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()
-def test_sm103_context_ob_bands() -> None:
+def test_sm103_context_ob_bands(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each O-B schedule must reuse the caller output and preserve all BF16 bits under replay."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
     from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import is_sm103_device
@@ -1952,25 +1968,50 @@ def test_sm103_context_ob_bands() -> None:
         weight=w,
         weight_scale=sf.flatten(),
         dtype=weight.dtype,
+        quant_method=SimpleNamespace(needs_native_autotune=False),
         _mxfp8_alpha=torch.ones(1, device="cuda"),
     )
+    calls = []
+    scaled_mm = torch._scaled_mm
+
+    def record_scaled_mm(a, *args, **kwargs):
+        calls.append((a.shape[0], torch.cuda.is_current_stream_capturing()))
+        return scaled_mm(a, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "_scaled_mm", record_scaled_mm)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        for rows in (1536, 2304, 3840):
+        for rows in (1536, 2049, 2304, 2559, 2560, 3840):
             x = torch.randn(rows, 8192, dtype=weight.dtype, device="cuda")
             q, s = torch.ops.trtllm.mxfp8_quantize(x, True)
             out = x.new_empty(rows, 5120)
             graph = torch.cuda.CUDAGraph()
             projection.dense_or_native_mxfp8_gemm(linear, q, s, out=out)
+            if rows == 2304:
+                # Warmup on one stream must not authorize cuBLASLt capture on another.
+                other = torch.cuda.Stream()
+                other.wait_stream(stream)
+                cold_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(cold_graph, stream=other):
+                    cold = projection.dense_or_native_mxfp8_gemm(linear, q, s)
+                with torch.cuda.stream(other):
+                    cold_graph.replay()
+                stream.wait_stream(other)
+                assert torch.equal(cold.view(torch.int16), out.view(torch.int16))
             with torch.cuda.graph(graph, stream=stream):
                 actual = projection.dense_or_native_mxfp8_gemm(linear, q, s, out=out)
             assert actual.data_ptr() == out.data_ptr()
             q.view(torch.uint8).bitwise_xor_(128)
             out.fill_(torch.nan)
             graph.replay()
-            ref = torch.ops.trtllm.mxfp8_mxfp8_gemm(q, s, w, sf, linear._mxfp8_alpha, weight.dtype)
+            with monkeypatch.context() as mp:
+                mp.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+                ref = projection.dense_or_native_mxfp8_gemm(linear, q, s)
             assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+    assert calls == [
+        (rows, capture) for rows in (2049, 2304, 2559, 2560) for capture in (False, True)
+    ]
 
 
 @skip_pre_blackwell
@@ -4706,7 +4747,7 @@ def test_sm103_context_prefill_fused_swa_publication(
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 
-    if not projection._sm103_norm_quant_supported():
+    if not projection._sm103_norm_quant_supported(torch.device("cuda")):
         pytest.skip("SM103 norm/quant kernels required")
 
     manager, requests = fused_context_cache
@@ -4764,7 +4805,7 @@ def test_sm103_context_prefill_fused_swa_publication(
     backend_published.clear()
     for idx in (0, 2):
         manager.get_swa_buffer(idx).fill_(0xA5)
-    monkeypatch.setattr(projection, "_sm103_norm_quant_supported", lambda: False)
+    monkeypatch.setattr(projection, "_sm103_norm_quant_supported", lambda device: False)
     fallback_outputs = _prefill_outputs(layers, manager, requests, hidden)
     assert entered_layers == [0, 1, 2]
     assert backend_published == [0, 1, 2]
@@ -5465,7 +5506,7 @@ def test_sm103_fused_qnorm_swa_scatter_dispatches_by_pool_encoding(
         cpp_calls.append(args[7].shape[1])
 
     with monkeypatch.context() as mp:
-        mp.setattr(projection, "_sm103_norm_quant_supported", lambda: True)
+        mp.setattr(projection, "_sm103_norm_quant_supported", lambda device: True)
         mp.setattr(
             torch.ops.trtllm, "mhc_fused_qnorm_mxfp8_swa_scatter_sm103", fake_cpp, raising=False
         )

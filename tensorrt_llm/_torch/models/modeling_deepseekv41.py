@@ -45,6 +45,7 @@ from ..attention.backends.sparse.csa2.decoder_replay import (
 from ..attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from ..attention.backends.sparse.csa2.module import DeepseekV41Attention as CSA2Attention
 from ..attention.backends.sparse.csa2.params import CSA2Mode
+from ..attention.backends.sparse.csa2.projection import finalize_mhc_prefill_mxfp8_
 from ..configs.deepseek_v41 import (
     DeepseekV41QuantLayout,
     assert_weight_layout,
@@ -1460,21 +1461,23 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             residual, attn_pre, post_mix, comb_mix, layer_input, attn_coeff_event = boundary[:6]
             if mxfp8:
                 layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[6], is_sf_swizzled=True)
+            del boundary
         elif deferred:
             # Previous layer's post update + this boundary in one fused pair; `residual`
             # becomes the materialized stream that this layer's post_mapping needs.
             mxfp8 = self.self_attn.takes_mxfp8_input_for(residual.shape[0])
             skip_bf16 = mxfp8 and self._can_skip_attn_bf16(attn_metadata, kwargs)
             # The context indexer and compressor can still read the normalized BF16 rows.
-            if (
+            prefill_mxfp8 = (
                 not mxfp8
                 and residual.shape[0] >= 8192
                 and attn_metadata.num_ctx_tokens == residual.shape[0]
                 and kwargs.get("row_split") is None
                 and kwargs.get("live_rows") is None
                 and not is_in_breakable_cuda_graph()
-            ):
-                mxfp8 = self.self_attn.takes_mxfp8_prefill_input(residual)
+                and self.self_attn.takes_mxfp8_prefill_input(residual)
+            )
+            mxfp8 = mxfp8 or prefill_mxfp8
             boundary = self.hc_attn.fused_hc_lagged(
                 hc_state.reduced_x_prev(),
                 residual,
@@ -1488,7 +1491,10 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             )
             residual, attn_pre, post_mix, comb_mix, layer_input = boundary[:5]
             if mxfp8 and boundary[5] is not None:
+                if prefill_mxfp8:
+                    finalize_mhc_prefill_mxfp8_(*boundary[5])
                 layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[5], is_sf_swizzled=True)
+            del boundary
         else:
             attn_pre, post_mix, comb_mix, layer_input = self.hc_attn.pre_mapping_lagged(
                 residual,
@@ -1526,6 +1532,8 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             ),
             **kwargs,
         )
+        # Release the entry activations before allocating the FFN workspace.
+        del layer_input_mxfp8, layer_input
         if after_attention_callback is not None:
             after_attention_callback()
         if capture_done is not None:

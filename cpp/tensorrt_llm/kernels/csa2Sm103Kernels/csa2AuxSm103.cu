@@ -409,7 +409,8 @@ __global__ void indexRopePackKernel(uint32_t const* query, int32_t const* positi
 #pragma unroll
     for (int i = 0; i < 16; ++i)
     {
-        x[i] = __fmul_rn(x[i], inv);
+        // Match the CuTe packer even under --use_fast_math. Scaling can bring a subnormal back into range.
+        asm("mul.rn.f32 %0, %1, %2;" : "=f"(x[i]) : "f"(x[i]), "f"(inv));
     }
     packed[chunk] = invalid ? make_uint2(0x77777777U, 0x77777777U) : make_uint2(packE2m1(x), packE2m1(x + 8));
     if ((lane & 1) == 0)
@@ -915,7 +916,7 @@ void runPrefixGather(PrefixGatherParams const& params, cudaStream_t stream)
         return;
     }
     TLLM_CHECK_WITH_INFO(params.pageSize > 0, "runPrefixGather: pageSize must be positive");
-    TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 auxiliary kernels require an SM103 GPU and an sm_103a build");
+    TLLM_CHECK_WITH_INFO(isAuxSupported(), "CSA2 SM103 auxiliary kernels require an SM103 GPU and an sm_103a build");
     constexpr i64 kMinWideKeys = 4096;
     bool const wide = params.totalKeys >= kMinWideKeys && reinterpret_cast<uintptr_t>(params.pages) % 32 == 0
         && reinterpret_cast<uintptr_t>(params.keysOut) % 32 == 0
