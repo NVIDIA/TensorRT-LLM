@@ -283,7 +283,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         validate_node_budget(
             self._config,
             may_encode_pages=may_encode_pages,
-            chain_bytes_per_rank=self.pinned_host_bytes,
+            chain_bytes_per_rank=self._chain_ring_bytes,
             host_tier_bytes_per_rank=host_tier_bytes or 0,
         )
 
@@ -387,9 +387,25 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._kv_cache_manager = kv_cache_manager
 
     @property
-    def pinned_host_bytes(self) -> int:
+    def _chain_ring_bytes(self) -> int:
         """The chain's ring, which a writing role pins once its layout is registered."""
         return HostChain.pinned_bytes() if self.accepts_cache_tiers_below_gpu else 0
+
+    @property
+    def pinned_host_bytes(self) -> int:
+        """Host memory pinned after the KV cache manager sizes its automatic host tier.
+
+        The chain's ring and, when pages pass through host staging, the most each
+        staging pool this role opens can pin. Only chain mode keeps a host tier, so
+        nothing is reported otherwise.
+        """
+        if not self.accepts_cache_tiers_below_gpu:
+            return 0
+        staging = 0
+        if self._budgeted_staging:
+            directions = int(self._config.role.loads) + int(self._config.role.saves)
+            staging = directions * MAX_STAGING_BUFFER_BYTES
+        return self._chain_ring_bytes + staging
 
     def _chain_manager(self, layout: KvCacheLayout) -> object:
         """The KV cache manager whose host tier the chain puts behind.

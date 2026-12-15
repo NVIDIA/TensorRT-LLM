@@ -220,8 +220,8 @@ class HostChain:
         # Whether any removal succeeded on this rank, to tell a lease that outlives every retry from a busy key.
         self._removed_any = False
 
-        # Threads start only once the ring is registered, so a failed set-up leaves nothing running.
-        hand_off = self._set_up_ring(manager)
+        # Threads are built before the ring is registered, so a failure to build one leaves nothing registered,
+        # and start only once it is, so a failed set-up leaves nothing running.
         self._threads = [
             threading.Thread(
                 target=self._drain, name=f"mooncake-store-chain-{self._rank}-{i}", daemon=True
@@ -237,6 +237,7 @@ class HostChain:
                 name=f"mooncake-store-excl-delete-{self._rank}",
                 daemon=True,
             )
+        hand_off = self._set_up_ring(manager)
         try:
             for thread in self._threads + [
                 t for t in (self._poller, self._deleter) if t is not None

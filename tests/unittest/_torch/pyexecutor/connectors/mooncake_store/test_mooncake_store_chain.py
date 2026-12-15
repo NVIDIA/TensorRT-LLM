@@ -479,6 +479,23 @@ def test_a_thread_that_fails_to_start_stops_the_others_and_unregisters_the_ring(
     assert store.unregistered == [store.registered[0][0]]
 
 
+def test_a_thread_that_cannot_be_built_leaves_the_ring_unregistered(monkeypatch, make_chain):
+    store = FakeStore()
+    impl = FakeManagerImpl()
+    real_thread = threading.Thread
+
+    def thread(*args, **kwargs):
+        if kwargs.get("name", "").startswith("mooncake-store-chain-poll"):
+            raise MemoryError
+        return real_thread(*args, **kwargs)
+
+    monkeypatch.setattr(threading, "Thread", thread)
+    with pytest.raises(MemoryError):
+        make_chain(store=store, impl=impl)
+    assert impl.ring_calls == []
+    assert store.registered == []
+
+
 def test_a_failed_start_up_that_keeps_the_ring_registered_says_so(monkeypatch, make_chain):
     store = FakeStore()
     store.unregister_buffer = lambda address: -1

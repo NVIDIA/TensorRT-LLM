@@ -72,10 +72,11 @@ def manager_with_tiers(*tiers, fingerprint=None):
 PLAIN_LAYOUT = SimpleNamespace(page_codec=None)
 
 
-def chain_worker(saves=True, manager=None, host_tier_chain=True):
+def chain_worker(saves=True, manager=None, host_tier_chain=True, loads=True, staging=False):
     worker = object.__new__(MooncakeStoreConnectorWorker)
     worker._host_tier_chain = host_tier_chain
-    worker._config = SimpleNamespace(role=SimpleNamespace(saves=saves))
+    worker._config = SimpleNamespace(role=SimpleNamespace(saves=saves, loads=loads))
+    worker._budgeted_staging = staging
     worker._kv_cache_manager = manager
     worker._addressing = None
     worker._rank = 0
@@ -216,3 +217,24 @@ def test_the_worker_reports_a_chain_that_did_not_stop():
     with pytest.raises(KvCacheConnectorShutdownIncomplete):
         worker.shutdown()
     assert worker._chain is chain
+
+
+@pytest.mark.parametrize(
+    "loads, staging, staging_pools",
+    [(True, False, 0), (True, True, 2), (False, True, 1)],
+    ids=["no_staging", "both_directions", "save_only"],
+)
+def test_pinned_host_bytes_count_the_ring_and_each_staging_pool(loads, staging, staging_pools):
+    """The automatic host tier is sized before staging is allocated, so staging is reported up front."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.chain import HostChain
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.staging import (
+        MAX_STAGING_BUFFER_BYTES,
+    )
+
+    worker = chain_worker(loads=loads, staging=staging)
+    assert worker.pinned_host_bytes == (
+        HostChain.pinned_bytes() + staging_pools * MAX_STAGING_BUFFER_BYTES
+    )
+    # The startup node budget counts staging on its own, so it is given the ring alone.
+    assert worker._chain_ring_bytes == HostChain.pinned_bytes()
+    assert chain_worker(saves=False, staging=staging).pinned_host_bytes == 0
