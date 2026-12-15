@@ -298,6 +298,11 @@ class BaseResourceManager(ABC):
         """
         return False
 
+    @property
+    def recurrent_sequence_capacity(self) -> int | None:
+        """Resident request limit of the recurrent pool, if any."""
+        return None
+
     def add_dummy_requests(self, request_ids: List[int]):
         pass
 
