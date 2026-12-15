@@ -21,7 +21,27 @@ for the overall CBTS architecture.
 | `agent_flow.py` | `AgentFlowRule` | `agentflowonly` | `agent-flow/**` (excl. docs and out-of-scope metadata) → the single `CPU-AgentFlow-UnitTest` stage; not test-db-driven |
 | `openengine.py` | `OpenEngineRule` | `openengineonly` | `tensorrt_llm/grpc/openengine/**` (excl. docs) → the `l0_cpu` block containing `unittest/grpc/openengine/` |
 | `docs.py` | `DocsRule` | `docsonly` | Outside noop paths: `docs/**` and verified Python docstring edits → `CPU-Build_Docs` plus documentation-related CPU tests; other `**/*.md` / `**/*.rst` → `CPU-Build_Docs` only |
+| `import_sanity.py` | `ImportSanityRule` | `importsanityonly` | Python import/definition edits; existing package sanity with runtime coverage retained for mixed files |
 | `out_of_scope.py` | `OutOfScopeRule` | `noop` / `testsonly` | Reviewed metadata paths, root issue-template, developer-assistant, and agent-skill (`skills/`) folders, `.gitignore` at any depth, conventional clang filenames under `cpp/`, verified static-check-only `pyproject.toml` edits, QA/dev lists, timing caches, microbenchmarks, and CBTS infrastructure |
+
+## ImportSanityRule
+
+Uses old/new AST scopes to identify import/definition edits. The original AST binding,
+consumer, local-caller and external-reference analysis takes precedence: supported edits
+remain in the coverage residual until their complete impact bound is validated. A successful
+bound retains the affected tests and does not request package sanity by itself.
+
+Unsupported pure import files are claimed with `importsanityonly`, without requiring a touch
+DB. Unsupported mixed files retain runtime coverage. If a statically supported import cannot
+be bounded during reference/coverage resolution, only its import obligation falls back to
+sanity; runtime qualnames are independently checked, including old bodies of deleted functions.
+Runtime zero-touch files, shared pytest state and other existing runtime decline gates still
+force fallback. Standalone coverage callers that do not opt into import sanity stay conservative.
+
+Sanity fallback sets `sanity_required=True`. Existing PackageSanityCheck stages run the full
+`tests/integration/test_lists/test-db/l0_sanity_check.yml`, even when another rule edits that
+list. Other rules' tests remain additive. There is no independent import inventory. Sanity is
+basic functionality coverage, not a complete functional bound for unresolved import effects.
 
 ## PythonFormattingRule
 

@@ -420,7 +420,8 @@ def test_coverage_tier_uses_raw_diff_for_comment_only_core_change(tmp_path: Path
     assert result.dropped == {"A10-PyTorch-1"}
 
 
-def test_selector_uses_local_caller_rows_for_no_data_import_consumer() -> None:
+@pytest.mark.parametrize("import_sanity", [False, True])
+def test_selector_uses_local_caller_rows_for_no_data_import_consumer(import_sanity: bool) -> None:
     path = "tensorrt_llm/example.py"
     source = (
         "VALUE = 521\n\ndef helper():\n    return VALUE\n\ndef caller():\n    return helper()\n"
@@ -431,11 +432,13 @@ def test_selector_uses_local_caller_rows_for_no_data_import_consumer() -> None:
         REPO_ROOT,
         read_source=lambda _path: source,
         external_references=lambda _path, _names: set(),
+        import_sanity_files={path} if import_sanity else set(),
     )
 
     result = selector.decide([path], {path: diff})
 
     assert result.ok
+    assert not result.import_sanity_files
     assert result.impacted == {"A10-PyTorch": {"test_caller"}}
     assert result.skippable == {"A10-PyTorch": {"test_unrelated"}}
     assert result.no_data_funcs == ["tensorrt_llm/example.py::helper"]
@@ -836,8 +839,10 @@ def _write_import_replacement_files(
     return path, diff
 
 
+@pytest.mark.parametrize("import_sanity", [False, True])
 def test_selector_ignores_old_binding_rows_and_uses_new_function_and_consumer_rows(
     tmp_path: Path,
+    import_sanity: bool,
 ) -> None:
     path, diff = _write_import_replacement_files(tmp_path)
     checked_bindings: list[set[str]] = []
@@ -850,11 +855,13 @@ def test_selector_ignores_old_binding_rows_and_uses_new_function_and_consumer_ro
         _ImportReplacementDB(),
         tmp_path,
         external_references=external_references,
+        import_sanity_files={path} if import_sanity else set(),
     )
 
     result = selector.decide([path], {path: diff})
 
     assert result.ok
+    assert not result.import_sanity_files
     assert result.impacted == {"A10-PyTorch": {"test_new", "test_consumer"}}
     assert result.skippable == {"A10-PyTorch": {"test_old", "test_unrelated"}}
     assert checked_bindings == [{"old_helper"}]
@@ -974,7 +981,8 @@ def test_selector_declines_deleted_literal_with_external_reference() -> None:
     assert "VALUE" in result.reason
 
 
-def test_selector_selects_registered_external_test_reference() -> None:
+@pytest.mark.parametrize("import_sanity", [False, True])
+def test_selector_selects_registered_external_test_reference(import_sanity: bool) -> None:
     path = "tensorrt_llm/example.py"
     source = "VALUE = 522\n"
     diff = "@@ -1 +1 @@\n-VALUE = 521\n+VALUE = 522\n"
@@ -985,6 +993,7 @@ def test_selector_selects_registered_external_test_reference() -> None:
         external_reference_paths=lambda _path, names: {
             name: {"tests/unittest/pkg/test_consumer.py"} for name in names
         },
+        import_sanity_files={path} if import_sanity else set(),
     )
 
     result = selector.decide([path], {path: diff})
@@ -992,6 +1001,7 @@ def test_selector_selects_registered_external_test_reference() -> None:
     consumer = "test_unittests.py::test_unittests_v2[unittest/pkg]"
     unrelated = "test_unittests.py::test_unittests_v2[unittest/pkg/test_unrelated.py]"
     assert result.ok
+    assert not result.import_sanity_files
     assert result.impacted == {
         "B300-PyTorch": {
             "test_unittests.py::test_unittests_v2[unittest/pkg/test_consumer.py::test_one]",
