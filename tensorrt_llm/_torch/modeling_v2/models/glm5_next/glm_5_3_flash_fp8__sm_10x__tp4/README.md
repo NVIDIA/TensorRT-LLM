@@ -66,8 +66,11 @@ What differs from a standard deployment:
 
 - `--max_num_tokens 32768`: long prompts prefill in larger chunks. The measurements below use it; the default
   token budget has not been measured on this target.
-- `--max_seq_len 131072` is the model's context length. Prompts of up to 13K tokens have been measured on this
-  target (the operations' certified cells stop there); longer ones are untested.
+- `--max_seq_len 131072` is the model's context limit. The throughput measurements below use prompts
+  up to 13K tokens. The four-GPU MTP4 prefix-reuse regression checks a 65,472-token prompt with a
+  49,152-token shared prefix, FP8 KV, and periodic 16,384-token KDA snapshots. It compares greedy
+  token IDs and log probabilities on identical prefill chunk boundaries. Other chunk layouts can
+  change rounding and the resulting token sequence.
 - Without the glm5_next family library (a build whose CUDA architectures include neither `100` nor `103`, or without multi-device
   support) the target is not selected, and `modeling_v2: require` fails at startup.
 - Keep the all-reduce strategy at its default (AUTO, or ONESHOT): the target runs the one-shot all-reduce, whose

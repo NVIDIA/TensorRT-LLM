@@ -21,6 +21,8 @@ parallelism 4 with the experts split by intermediate, an FP8 latent cache, the v
 disabled.
 """
 
+import math
+
 import pytest
 
 from tensorrt_llm import LLM, SamplingParams
@@ -119,3 +121,66 @@ class TestModelingV2Glm53FlashFp8Sm10xTp4(LlmapiAccuracyTestHarness):
             GSM8K(self.MODEL_NAME).evaluate(llm)
             assert_acceptance_length_for_llm(self.ACCEPTANCE_KEY, llm)
             self._check_one_token_prompt(llm)
+
+    @skip_not_sm10x
+    @pytest.mark.skip_less_device(4)
+    def test_mtp4_long_prefix_reuse(self) -> None:
+        """Restore a long KDA snapshot and the matching sparse pages during MTP verification."""
+        chunk = 16384
+        with LLM(
+            self.MODEL_PATH,
+            trust_remote_code=True,
+            modeling_v2="require",
+            orchestrator_type="ray",
+            tensor_parallel_size=4,
+            moe_expert_parallel_size=1,
+            disable_mm_encoder=True,
+            enable_chunked_prefill=True,
+            enable_autotuner=False,
+            max_num_tokens=chunk,
+            max_seq_len=4 * chunk,
+            max_input_len=4 * chunk,
+            max_batch_size=2,
+            kv_cache_config=KvCacheConfig(
+                dtype="fp8",
+                enable_block_reuse=True,
+                use_kv_cache_manager_v2=True,
+                free_gpu_memory_fraction=0.35,
+                mamba_state_config=dict(
+                    periodic_snapshot_interval=chunk, additional_snapshot_offsets_from_end=[0]
+                ),
+            ),
+            speculative_config=MTPDecodingConfig(max_draft_len=4, use_rejection_sampling=True),
+            cuda_graph_config=CudaGraphConfig(batch_sizes=[1, 2], enable_padding=True),
+            prefill_cuda_graph_backend="breakable",
+            prefill_capture_num_tokens=[chunk],
+        ) as llm:
+            text = "".join(f"def item_{i}(value): return value + {i}\n" for i in range(6000))
+            ids = llm.tokenizer.encode(text)
+            size = 4 * chunk - 64
+            assert len(ids) >= size
+            prompt = ids[:size]
+            params = SamplingParams(
+                max_tokens=8,
+                temperature=0,
+                ignore_eos=True,
+                detokenize=False,
+                return_perf_metrics=True,
+                logprobs=0,
+                logprobs_simple_format=True,
+            )
+
+            def generate(tokens: list[int], salt: str) -> tuple[list[int], list[float], int]:
+                result = llm.generate([tokens], params, cache_salt=[salt], use_tqdm=False)
+                out = result[0].outputs[0]
+                hits = out.request_perf_metrics.kv_cache_metrics.num_reused_blocks
+                assert len(out.token_ids) == len(out.logprobs) == 8
+                assert all(math.isfinite(score) for score in out.logprobs)
+                return list(out.token_ids), list(out.logprobs), hits
+
+            # Keep the arithmetic partition of both runs identical across the reuse boundary.
+            assert generate(prompt[: 3 * chunk], "reuse")[2] == 0
+            warm = generate(prompt, "reuse")
+            cold = generate(prompt, "cold")
+            assert warm[2] > 0 and cold[2] == 0
+            assert warm[:2] == cold[:2]
