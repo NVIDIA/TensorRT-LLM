@@ -406,6 +406,14 @@ class GenerationExecutorProxy(GenerationExecutor):
         is_llm_executor: Optional[bool] = None,
         owns_mpi_session: Optional[bool] = None,
     ) -> None:
+        """Initialize the IPC executor proxy.
+
+        Args:
+            owns_mpi_session: When ``mpi_session`` is ``None``, the proxy
+                creates and always owns the session. When a session is supplied,
+                it is borrowed by default (``None``/``False``); pass ``True`` to
+                delegate init-failure abort and teardown to this proxy.
+        """
         # Set first: __del__ -> shutdown() reads these even if __init__ raises.
         self.workers_started = False
         self._request_sender = None
@@ -1628,7 +1636,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         return True
 
     def _abort_owned_session(self, reason: BaseException) -> None:
-        """Force the worker world down, but only if this proxy created it.
+        """Force the worker world down, but only if this proxy owns the session.
 
         An externally owned (shared) session must stay alive for its owner to
         tear down.

@@ -158,7 +158,8 @@ distributed job before retrying. The budget also does not bound the subsequent
 blocking communicator initialization.
 
 ```bash
-# Opt out: let the hang detector handle it instead (slower, but no world kill).
+# Opt out of worker-side crash hard-kills (does not disable the IPC parent's
+# 60 s shutdown_abort() grace period during initialization below).
 export TLLM_RANK_CRASH_HARD_KILL_GRACE=-1
 ```
 
@@ -170,27 +171,43 @@ Set `TLLM_HANG_DIAGNOSTICS=1` to enable additional PyExecutor diagnostics. It
 is disabled by default and remains silent unless initialization or execution
 hangs, then dumps worker stacks and the latest available executor state.
 
-### Multi-GPU Initialization Failure Teardown
+### Owned IPC Pool Initialization Failure Teardown
 
-When a multi-GPU `LLM`, `AsyncLLM`, or `MultimodalEncoder` creates its own
-`MpiPoolSession` on the IPC executor proxy (`GenerationExecutorProxy`, default
-`orchestrator_type=None`, for example under `mpirun -n 1`), a worker failure
-during initialization runs `MpiSession.shutdown_abort()` (default 60 s grace
-period) before marking the pool dead (`TLLM_RANK_CRASH_HARD_KILL_GRACE` does not
-change or disable the IPC parent's 60 s `shutdown_abort()` grace period):
+When `LLM` or `MultimodalEncoder` (including through `trtllm-serve`,
+`trtllm-bench`, and `trtllm-eval`) constructs an owned, spawned IPC worker pool
+(`GenerationExecutorProxy` on the default MPI orchestrator, including multi-GPU
+pools and single-GPU separate-worker paths, for example under `mpirun -n 1`), a
+worker failure during executor-worker startup runs
+`MpiSession.shutdown_abort()` (60 s grace period) before marking the pool dead:
 
-- If all peer ranks exit within the grace period, `LLM(...)` raises the
-  initialization exception normally to the caller.
-- If any peer remains blocked past the grace period, `MpiPoolSession.abort()`
-  sends `SIGKILL` through positively verified Linux pidfd handles to local
-  workers on the same host and PID namespace, and then calls `MPI_Abort(1)` on
-  the parent communicator. Because `MPI_Abort(1)` terminates the caller
-  process, a `try`/`except` block around `LLM(...)` will not catch the
-  exception when peers stay wedged past the grace period.
-- Externally supplied sessions (`_mpi_session=...`) are borrowed and are not
-  aborted by the proxy. The RPC orchestrator (`orchestrator_type="rpc"`,
-  `GenerationExecutorRpcProxy`) uses a separate setup and teardown path and is
-  not covered by this initialization abort path.
+- **Scope:** Applies only to owned, spawned IPC worker pools during
+  executor-worker startup. It does **not** apply to `AsyncLLM` (which selects
+  the Ray orchestrator), `orchestrator_type="rpc"`
+  (`GenerationExecutorRpcProxy`), `trtllm-llmapi-launch`, caller-supplied
+  sessions (`_mpi_session=...`), or the single-GPU in-process worker.
+- **Trigger and limits:** The 60 s grace period covers the entire
+  `MpiPoolSession.shutdown()` call. For default (`wait_shutdown=False`) pools,
+  `shutdown()` returns once active tasks finish and the pool disconnects, so if
+  all peers disconnect within 60 s, `LLM(...)` raises the initialization
+  exception normally and a worker that stalls while exiting after disconnect is
+  not signaled by `abort()`. For `wait_shutdown=True` pools, the bounded 30 s
+  post-disconnect exit poll runs inside `shutdown()`, so `abort()` fires if
+  disconnect plus that exit poll exceed the 60 s grace period (for example, a
+  50 s disconnect followed by >10 s waiting for process exit triggers `abort()`,
+  whereas a fast disconnect followed by a 30 s exit stall finishes within 60 s).
+- **Result on timeout:** `MpiPoolSession.abort()` attempts best-effort
+  `SIGKILL` through positively verified Linux pidfd handles to local workers on
+  the same host and PID namespace, then calls `MPI_Abort(1)` on the parent
+  communicator. Because `MPI_Abort(1)` terminates the calling process, a
+  `try`/`except` block around `LLM(...)` will not catch the exception when a
+  worker remains blocked past the grace period; workers that cannot be verified
+  locally can remain alive.
+- **Interrupts and settings:** Interrupting the 60 s wait (for example with
+  Ctrl-C / `KeyboardInterrupt`) disarms the abort watchdog and releases pool
+  exit joins so the caller regains control without a delayed `MPI_Abort(1)` or
+  an exit-time join hang. No environment variable changes or disables the 60 s
+  `shutdown_abort()` grace period (`TLLM_RANK_CRASH_HARD_KILL_GRACE` controls
+  the worker-side crash watchdog, not the IPC parent's `shutdown_abort()`).
 
 ## DeepGEMM Barrier Timeout
 

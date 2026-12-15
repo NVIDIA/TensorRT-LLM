@@ -570,6 +570,9 @@ class GenerationExecutor(ABC):
         Args:
             use_worker: If True, creates GenerationExecutorWorker (single process).
                        If False, creates GenerationExecutorProxy (multi-process with IPC).
+            owns_mpi_session: If True, delegates init-failure abort and teardown of
+                ``mpi_session`` to ``GenerationExecutorProxy`` (ignored when
+                ``use_worker=True``).
         """
         logger.warning(f"Orchestrator is creating IPC executor")
         if use_worker:
@@ -602,6 +605,12 @@ class GenerationExecutor(ABC):
         **args,
     ) -> Union["GenerationExecutorProxy", "GenerationExecutorWorker",
                "GenerationExecutorGrpcProxy"]:
+        """Create a GenerationExecutor for the configured orchestrator.
+
+        ``owns_mpi_session=True`` delegates init-failure abort and teardown of
+        ``mpi_session`` to ``GenerationExecutorProxy`` on IPC routes; it is
+        ignored with ``use_worker=True`` and on the RPC and Ray routes.
+        """
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
 

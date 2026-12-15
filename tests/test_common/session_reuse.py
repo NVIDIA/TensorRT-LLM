@@ -336,19 +336,14 @@ class _ReusableSession:
         self._cache._release(self._real)
 
     def shutdown_abort(self, *args, **kwargs):
-        if self._released or self._dead:
-            # The pool went back to the cache at shutdown() and may already
-            # belong to the NEXT test: never kill it from a late error path.
-            return None
-        self._dead = True
-        self._cache._forget(self._real)
         # Retire via the broken-pool path instead of real.shutdown_abort() so
         # a wedged worker is SIGKILLed without invoking MPI_Abort on pytest.
-        self._cache._retire(self._real, broken=True)
-        return None
+        return self.abandon()
 
     def abandon(self):
         if self._released or self._dead:
+            # The pool went back to the cache at shutdown() and may already
+            # belong to the NEXT test: never kill it from a late error path.
             return None
         self._dead = True
         self._cache._forget(self._real)
@@ -406,7 +401,7 @@ class SessionReuseCache:
         itself, as drain() does, and SIGKILLs the recorded workers only once
         ``_RETIRE_TIMEOUT_S`` has passed without them exiting.
 
-        ``broken=True`` (failed health probe) means the workers may be wedged
+        ``broken=True`` (failed health probe, shutdown_abort, or abandon) means the workers may be wedged
         in a collective: a graceful shutdown would block forever and leak
         their GPU memory into subsequent tests, and ``shutdown_abort`` calls
         ``MPI_COMM_WORLD.Abort``, which kills the parent test process too.

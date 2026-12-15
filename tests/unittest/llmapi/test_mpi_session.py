@@ -1899,6 +1899,12 @@ def test_mpi_pool_init_failure_reaps_stuck_worker_under_mpirun(
         pytest.skip("mpirun unavailable")
     require_pidfd_signal_support()
 
+    grace_seconds = 2.0
+    bootstrap_budget = _POOL_TIMEOUT
+    teardown_budget = 30.0
+    worker_sleep_seconds = int(bootstrap_budget + grace_seconds +
+                               teardown_budget) + 60
+
     worker_helper = tmp_path / "_stuck_init_worker.py"
     worker_helper.write_text(
         "import json, os, time\n"
@@ -1916,7 +1922,7 @@ def test_mpi_pool_init_failure_reaps_stuck_worker_under_mpirun(
         "    os.replace(tmp_marker, STATE_DIR / f'identity-{rank}.json')\n"
         "    if rank == 1:\n"
         "        raise RuntimeError('injected init failure on rank 1')\n"
-        "    time.sleep(120)\n",
+        f"    time.sleep({worker_sleep_seconds})\n",
         encoding="utf-8",
     )
     driver = tmp_path / "_run_pool_init_failure.py"
@@ -1943,7 +1949,7 @@ def test_mpi_pool_init_failure_reaps_stuck_worker_under_mpirun(
         "    )\n"
         "    orig_shutdown_abort = session.shutdown_abort\n"
         "    session.shutdown_abort = lambda grace=60, reason=None: orig_shutdown_abort(\n"
-        "        grace=2.0, reason=reason\n"
+        f"        grace={grace_seconds}, reason=reason\n"
         "    )\n"
         "    try:\n"
         "        GenerationExecutor.create(\n"
@@ -2016,9 +2022,18 @@ def test_mpi_pool_init_failure_reaps_stuck_worker_under_mpirun(
         )
         root = psutil.Process(proc.pid)
         try:
+            workers_started_at: float | None = None
             while proc.poll() is None:
                 _observe_processes(root, tmp_path, identities)
-                if time.monotonic() - started >= 60:
+                now = time.monotonic()
+                if (workers_started_at is None
+                        and len(list(tmp_path.glob("identity-*.json"))) == 2):
+                    workers_started_at = now
+                effective_deadline = (workers_started_at + grace_seconds +
+                                      teardown_budget if workers_started_at
+                                      is not None else started +
+                                      bootstrap_budget)
+                if now >= effective_deadline:
                     timed_out = True
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
