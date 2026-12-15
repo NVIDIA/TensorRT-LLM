@@ -52,9 +52,16 @@ from _torch.moe.moe_test_utils import (
     supports_autotuner_capture,
 )
 from _torch.moe.quantize_utils import get_test_quant_params
+from profiler_test_utils import (
+    decode_node_metadata,
+    execution_trace_observer,
+    profiler_nodes,
+    select_regions,
+)
 from transformers.configuration_utils import PretrainedConfig
 from utils.util import check_accuracy, getSMVersion, skip_pre_blackwell
 
+from tensorrt_llm import _profiler
 from tensorrt_llm._torch.autotuner import AutoTuner, OptimizationProfile, autotune
 from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import _select_explicit_fallback_tactic
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
@@ -570,6 +577,7 @@ def rubin_fused_comm_scheduler_type() -> type:
         if isinstance(node, ast.ClassDef) and node.name == "RubinFusedCommScheduler"
     )
     namespace = {
+        "_profiler": _profiler,
         "FusedCommMoEScheduler": FusedCommMoEScheduler,
         "MoERunContext": MoERunContext,
         "get_active_route_capture": lambda: None,
@@ -579,6 +587,47 @@ def rubin_fused_comm_scheduler_type() -> type:
     }
     exec(compile(ast.Module(body=[scheduler], type_ignores=[]), str(source), "exec"), namespace)
     return namespace["RubinFusedCommScheduler"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "fallback"])
+def test_rubin_routing_profiles_local_rows_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    rubin_fused_comm_scheduler_type: type,
+    direct: bool,
+) -> None:
+    """Report the local routing shape once, excluding the unused rows of the launch bucket."""
+    select_regions(monkeypatch, "moe")
+    stage = SimpleNamespace(
+        topk_idx=torch.zeros((4, 1), dtype=torch.int32), topk_weights=torch.ones((4, 1))
+    )
+    events = []
+    moe = _dummy_allreduce_moe(
+        1,
+        False,
+        events,
+        prepare_direct_stage=lambda *args, **kwargs: stage if direct else None,
+        route_and_quantize_into=lambda *args: stage,
+        quantize_input_into=lambda x, stage: events.append("quantize_into") or (x, None),
+        set_adaptive_launch_tokens=Mock(),
+    )
+    moe.layer_idx, moe.num_experts, moe.moe_max_num_tokens = 7, 4, 4
+    scheduler = rubin_fused_comm_scheduler_type(moe)
+    path = tmp_path / "routing.json"
+    with execution_trace_observer(path) as observer:
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+            record_shapes=True,
+            execution_trace_observer=observer,
+        ):
+            x, output = _run_dummy_allreduce_scheduler(scheduler, (4, 2))
+    assert events == ["quantize_into" if direct else "quantize", "run_moe"]
+    torch.testing.assert_close(output, x[:2] + 1)
+    (node,) = profiler_nodes(path, "trtllm::moe_routing")
+    _, fields = decode_node_metadata(node)
+    assert fields["moe.num_tokens"] == 2
+    assert fields["moe.experts_per_token"] == 1
 
 
 @pytest.mark.cpu_only

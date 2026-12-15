@@ -5,6 +5,7 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
+from tensorrt_llm import _profiler
 from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as shared
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
@@ -502,11 +503,14 @@ class RubinFusedCommScheduler(FusedCommMoEScheduler):
         moe.backend.set_adaptive_launch_tokens(
             max(all_rank_num_tokens) if all_rank_num_tokens else None
         )
+        selected_experts = stage.topk_idx[:n]
+        if self._profile_moe_routing and _profiler.custom_region_active("moe"):
+            _profiler.record_moe_routing(moe.layer_idx, moe.num_experts, selected_experts)
         return moe.backend.run_moe(
             MoERunContext(
                 x=quantized,
                 x_sf=sf,
-                token_selected_experts=stage.topk_idx[:n],
+                token_selected_experts=selected_experts,
                 token_final_scales=stage.topk_weights[:n],
                 output_dtype=output_dtype or x.dtype,
             )
