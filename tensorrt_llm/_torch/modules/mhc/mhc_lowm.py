@@ -976,8 +976,8 @@ def mhc_post_collapse_norm(
         and out_sq_buf is None
         and (fold_mode == "shared_add" or fold_topk == 6)
     )
-    # Larger M, non-post-update, shared live-row folds, and other hidden widths stay on CuTe unless
-    # out_sq_buf or l2_prefetch selects SM103 v256 (within 1 BF16 ULP of CuTe).
+    # Folds outside these shapes stay on CuTe. Calls without a fold can also use SM103 v256
+    # for out_sq_buf or l2_prefetch (within 1 BF16 ULP of CuTe).
     sm103_prefer = (
         (m <= 48 and hidden == 5120 and post_update)
         or (fold_mode is not None and not fold_shared_live_rows)

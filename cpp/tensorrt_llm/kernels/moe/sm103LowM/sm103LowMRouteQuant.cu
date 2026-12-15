@@ -309,8 +309,8 @@ __device__ __forceinline__ RouteCandidate mergeHighRoutes(RouteCandidate const* 
 
 //! M-way parallel Split-K Route+Quant kernel. All global reads and writes execute after pdlWait,
 //! and pdlLaunchDependents fires after CTA synchronization.
-//! kExpertsPerLane == 12 holds keys in registers for E = 384;
-//! kExpertsPerLane == 0 handles any E in [32, 1024] divisible by 32 via shared memory.
+//! High-M uses two CTAs per token. Three warps in CTA 0 select local winners for 384 experts.
+//! Low-M uses registers for 384 experts and shared memory for other supported sizes.
 template <int kSplits, int kExpertsPerLane, bool kUsePdl, bool kHighM = false, bool kWithMx = false>
 __global__ void __launch_bounds__(kHighM ? kHighThreads : kThreads, kHighM ? 12 : 4) sm103LowMRouteQuantKernel(
     float const* __restrict__ parts, int64_t splitStride, int64_t rowStride, float const* __restrict__ bias,
@@ -510,7 +510,7 @@ __global__ void __launch_bounds__(kHighM ? kHighThreads : kThreads, kHighM ? 12 
 
     __syncthreads();
 
-    // Phase 2: warp 0 selects top-K via redux.sync.max.s32 while warps 1..7 quantize remaining groups.
+    // Warp 0 selects the top K. Only low-M uses warps 1..7 to quantize the remaining groups here.
     if (warp == 0)
     {
         int32_t myPickExpert = 0;
