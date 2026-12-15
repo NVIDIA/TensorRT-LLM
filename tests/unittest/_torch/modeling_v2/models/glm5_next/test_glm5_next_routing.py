@@ -378,9 +378,10 @@ def test_fp8_breakable_prefill_with_rejection_sampling():
     assert _qualified(modeling_v2_resolve(_fp8_config(spec), args)) == _FP8
 
 
-def test_fp8_kv_cache_dtype_override_routes_to_the_fp8_target():
-    """Deployments ask for the FP8 latent cache with kv_cache_config.dtype; the checkpoint declares none."""
-    llm_args = _fp8_llm_args("require", kv_cache_config={"dtype": "fp8"})
+@pytest.mark.parametrize("dtype", ["fp8", "auto"])
+def test_fp8_kv_cache_dtype_override_routes_to_the_fp8_target(dtype: str) -> None:
+    """With no checkpoint KV quantization, auto uses BF16 and fp8 requests E4M3."""
+    llm_args = _fp8_llm_args("require", kv_cache_config={"dtype": dtype})
     config = _fp8_config(kv_cache_quant_algo=None)
     assert _qualified(modeling_v2_resolve(config, llm_args)) == _FP8
 
@@ -495,6 +496,7 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
                 }
             ),
             r"KDA 2FP4 replay \(only FP32 KDA states\)",
+        )
         ),
     ],
     ids=[
@@ -527,8 +529,7 @@ def test_fp8_target_runs_fp32_logits():
             {},
             r"text_config shape \(78, 4096, 288, 1536, 64\) \(only",
         ),
-        (dict(kv_cache_quant_algo=None), {}, r"KV cache bf16 \(only FP8\)"),
-        (dict(kv_cache_quant_algo=QuantAlgo.NVFP4), {}, r"KV cache NVFP4 \(only FP8\)"),
+        (dict(kv_cache_quant_algo=QuantAlgo.NVFP4), {}, r"KV cache NVFP4 \(only BF16 or FP8\)"),
         (dict(world_size=4, tp_size=4, moe_ep_size=2, moe_tp_size=2), {}, "moe_tp=2 moe_ep=2"),
         (
             dict(world_size=4, tp_size=4, moe_tp_size=4, enable_attention_dp=True),
@@ -613,7 +614,6 @@ def test_fp8_target_runs_fp32_logits():
     ],
     ids=[
         "other-shape",
-        "bf16-kv",
         "nvfp4-kv",
         "hybrid-expert-parallel",
         "attention-dp",
@@ -642,7 +642,9 @@ def test_fp8_near_misses_do_not_match(config_kwargs, llm_kwargs, missed):
 def test_fp8_refusal_names_only_what_failed():
     """A deployment that misses one requirement is told that one, not every fact it has."""
     reason = _fp8_declined(
-        _fp8_config(kv_cache_quant_algo=None), _fp8_llm_args, r"KV cache bf16 \(only FP8\)"
+        _fp8_config(kv_cache_quant_algo=QuantAlgo.NVFP4),
+        _fp8_llm_args,
+        r"KV cache NVFP4 \(only BF16 or FP8\)",
     )
     for admitted in ("world_size", "moe_tp", "attention DP", "MoE backend", "vision", "draft"):
         assert admitted not in reason, f"{admitted!r} is admitted but reported: {reason}"

@@ -541,7 +541,7 @@ def _fp8_refused(
 
     The target serves GLM-5.3-Flash's block-FP8 release, text only, on sm_100 or sm_103 with tp4:
     tensor-parallel attention over the 4 ranks of one node and the routed experts split by
-    intermediate or by expert ID (:func:`fp8_model_refused`). Its sparse attention reads an FP8
+    intermediate or by expert ID (:func:`fp8_model_refused`). Its sparse attention reads a BF16 or FP8
     latent cache. Its MoE kernels
     read the routed experts in the checkpoint's layout, which only the TRTLLM backend keeps (AUTO
     resolves to it here), run every row of a step in one call, and do no load balancing or DWDP.
@@ -560,7 +560,7 @@ def _fp8_refused(
     )
     load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
     refused = {
-        f"KV cache {kv_cache} (only FP8)": kv_cache_quant_algo != QuantAlgo.FP8,
+        f"KV cache {kv_cache} (only BF16 or FP8)": kv_cache_quant_algo not in (None, QuantAlgo.FP8),
         "the vision encoder (only disable_mm_encoder)": not llm_args.disable_mm_encoder,
         f"MoE backend {moe.backend} (only AUTO or TRTLLM)": moe.backend not in ("AUTO", "TRTLLM"),
         f"a MoE load balancer ({moe.load_balancer})": moe.load_balancer is not None,

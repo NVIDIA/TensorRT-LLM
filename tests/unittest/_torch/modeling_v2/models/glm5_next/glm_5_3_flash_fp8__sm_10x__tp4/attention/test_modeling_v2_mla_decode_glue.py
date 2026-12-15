@@ -247,3 +247,16 @@ def test_mixed_row_graph_replays_new_slots_and_lengths():
             assert view.rows.request_ids.tolist() == ids
             assert view.rows.final_positions.tolist() == [p if p % 4 == 3 else -1 for p in expected]
             assert view.local_tables[:, 0].tolist() == [10 + 2 * b for b in ids]
+
+
+def test_bf16_prologue_writes_unscaled_latents() -> None:
+    args = _prologue_args(dict(n=2, t=4), seed=19)
+    args[3].fill_(1024)
+    args[10] = args[10].to(torch.bfloat16)
+    ref = list(args)
+    ref[10], ref[11] = args[10].clone(), args[11].clone()
+    mla_prologue.reference(*ref)
+    mla_prologue.is_valid(*args)
+    mla_prologue(*args)
+    assert args[10].abs().max() > 448
+    torch.testing.assert_close(args[10], ref[10], rtol=2**-7, atol=0)

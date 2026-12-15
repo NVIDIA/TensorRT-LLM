@@ -5,8 +5,8 @@ context rows, in one launch.
 
 The context-row counterpart of ``mla_prologue``. For each packed context row ``r`` of a prefill
 step: the RMSNorms of the q_a and kv_a halves of the fused input GEMM output, the LayerNorm of
-the indexer key, and the paged-cache writes of the normalized latent (``clamp(latent * scale,
-+-448)`` as E4M3, into the FP8 latent cache) and of the indexer row ``[k | gate]`` at cache
+the indexer key, and the paged-cache writes of the normalized latent (BF16 or scaled, saturated E4M3)
+and of the indexer row ``[k | gate]`` at cache
 position ``positions[r]`` of block table ``block_tables[request_ids[r]]``. It returns the
 normalized q_a rows (``q_resid``) for the q_b and indexer query projections: one launch in place
 of RMSNorm, RMSNorm, LayerNorm, cat and the indexed cache writes.
@@ -73,8 +73,11 @@ def _context_prologue_kernel(
     off = pos - page * tpb
     slot = tl.load(bt_ptr + tbl * bt_stride + page).to(tl.int64)
     latent_dst = latent_pool_ptr + slot * latent_slot_stride + off * latent_row_stride + kd
-    scaled = kv.to(tl.float32) * tl.load(scale_ptr)
-    tl.store(latent_dst, tl.clamp(scaled, -448.0, 448.0).to(latent_pool_ptr.dtype.element_ty))
+    if latent_pool_ptr.dtype.element_ty == tl.bfloat16:
+        tl.store(latent_dst, kv)
+    else:
+        scaled = kv.to(tl.float32) * tl.load(scale_ptr)
+        tl.store(latent_dst, tl.clamp(scaled, -448.0, 448.0).to(latent_pool_ptr.dtype.element_ty))
     # indexer key LayerNorm and gate -> index cache
     hd = tl.arange(0, HEAD_DIM)
     k = tl.load(idx_ptr + r * idx_stride + hd).to(tl.float32)
@@ -101,7 +104,7 @@ class MlaContextPrologue(OpWrapper):
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     # GLM-5.3-Flash: q_lora 1536, kv_lora 512, an indexer key of 128 (the indexer GEMM output
     # is [k | gate | 32 head weights], 288 wide), RMSNorm eps 1e-5, key LayerNorm eps 1e-6,
-    # 32-token blocks of an FP8 latent cache. Every rank writes every context row of a step,
+    # 32-token blocks of a latent cache. Every rank writes every context row of a step,
     # so the cells are whole steps: (cached, new) per context request, in batch order.
     CELLS: tuple[Cell, ...] = (
         Cell(why="one 13,312-token prompt", spec=dict(context=((0, 13312),))),
@@ -121,8 +124,7 @@ class MlaContextPrologue(OpWrapper):
 
     Position -1 computes the query norm and skips both cache writes.
     Rows writing the same cache position race; the target's context schedule
-    (`ContextRows`) never packs a position twice. The latent pool is the FP8 cache this target
-    serves; only its write (scale, clamp, E4M3) is compiled in.
+    (`ContextRows`) never packs a position twice. The latent pool holds BF16 values or scaled E4M3 values.
     """
 
     def __call__(
@@ -224,7 +226,9 @@ class MlaContextPrologue(OpWrapper):
         pos = positions[live].long()
         page = block_tables[request_ids[live].long(), pos // tokens_per_block].long()
         off = pos % tokens_per_block
-        quantized = (latent.float() * scale).clamp(-448, 448).to(latent_pool.dtype)
+        quantized = latent
+        if latent_pool.dtype == torch.float8_e4m3fn:
+            quantized = (latent.float() * scale).clamp(-448, 448).to(latent_pool.dtype)
         # Indexed writes into FP8 payloads go through their byte views.
         latent_pool.view(torch.uint8)[page, off] = quantized.view(torch.uint8)[live]
         index_pool[page, off, : 2 * head_dim] = packed[live].to(index_pool.dtype)
@@ -262,8 +266,9 @@ class MlaContextPrologue(OpWrapper):
         assert request_ids.shape == positions.shape and request_ids.is_contiguous()
         assert qkv.shape[0] == idx.shape[0] == positions.shape[0]
         assert block_tables.dim() == 2 and block_tables.stride(-1) == 1
-        # Only the FP8 cache's write (scale, clamp, E4M3) is compiled in.
-        assert latent_pool.dtype == torch.float8_e4m3fn, f"latent pool {latent_pool.dtype}"
+        assert latent_pool.dtype in (torch.bfloat16, torch.float8_e4m3fn), (
+            f"latent pool {latent_pool.dtype}"
+        )
         assert latent_pool.shape[-1] == kv_dim and latent_pool.stride(-1) == 1
         assert scale.dtype == torch.float32 and scale.numel() == 1
         assert index_pool.dtype == torch.bfloat16 and index_pool.stride(-1) == 1

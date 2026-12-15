@@ -5,7 +5,7 @@
 A row at cache position ``p`` attends its own prefix sparsely: the ``select_k`` (512) pools of
 ``index_kpool`` (4) consecutive positions an indexer scores highest among the row's complete
 pools, plus the positions of its incomplete trailing pool. The cache holds per position the
-RMS-normalized ``kv_a`` latent (512 wide, FP8, no rotary part) and the indexer row ``[k | gate |
+RMS-normalized ``kv_a`` latent (512 wide, BF16 or FP8, no rotary part) and the indexer row ``[k | gate |
 pool key]`` (BF16; the pool key lives in a pool's first-member row). Queries and values are
 absorbed into the latent space: head ``h`` scores latent ``c`` as ``(q_h @ w_k[h]) . c`` and maps
 its latent output ``o`` to ``o @ w_v_t[h]``, ``w_k`` / ``w_v_t`` being the head's key and value
@@ -24,7 +24,7 @@ Generation rows (``generation_partial``; decode is ``T = 1``, MTP verify ``T = 4
 input GEMMs, then ``mla_prologue`` (the norms and both cache writes in one launch), then two
 branches: the selection (``kpool_update`` of the rows' pools, the indexer query, ``kpool_score``
 and ``kpool_select``: top-k, expansion to latent rows and packing in one launch) and the query
-(``q_b``, the absorbed key product, ``saturate_fp8``). In a CUDA graph capture the second input
+(``q_b``, the absorbed key product, conversion to cache precision). In a CUDA graph capture the second input
 GEMM and the query branch run on the aux stream. Then ``sparse_mla_decode`` with this rank's
 heads, ``latent_values`` (zero for a row that selected nothing) and ``o_proj``'s row-parallel
 partial, which the caller reduces.
@@ -41,7 +41,7 @@ rows as sequence-parallel queries. The BF16 score kernel reads one table per que
 neither the number of requests nor their live lengths change the captured launches.
 
 Cache contract: ``kv_cache_manager.get_latent_state_buffer(layer)`` (``[slots, tokens_per_block,
-1, kv_lora]`` FP8) and ``get_index_state_buffer(layer)`` (``[slots, tokens_per_block, 1, 3 *
+1, kv_lora]`` BF16 or FP8) and ``get_index_state_buffer(layer)`` (``[slots, tokens_per_block, 1, 3 *
 index_head_dim]`` BF16) are slot-major views of coalesced paged storage, addressed through the
 step's GLM block tables. The sparse attention reads the latent storage as uniformly strided rows:
 cache position ``p`` of table ``t`` is row ``base_row + tables[t, p // tokens_per_block] *
@@ -282,7 +282,7 @@ class _CachePools:
     request is row ``base_row + slot(p) * rows_per_slot + p % tokens_per_block``.
     """
 
-    latent: torch.Tensor  # [slots, tokens_per_block, kv_lora] e4m3
+    latent: torch.Tensor  # [slots, tokens_per_block, kv_lora] e4m3 or bf16
     index: torch.Tensor  # [slots, tokens_per_block, 3 * index_head_dim] bf16
     kv_rows: torch.Tensor  # [N, 1, kv_lora] e4m3
     base_row: int
@@ -301,11 +301,8 @@ def _cache_pools(manager: Glm5NextCacheManager, layer_idx: int) -> _CachePools:
             "schedule and the cache layout disagree"
         )
     latent, index = latent[:, :, 0, :], index[:, :, 0, :]
-    if latent.dtype != torch.float8_e4m3fn:
-        raise ValueError(
-            "the sparse MLA attends an FP8 latent cache (kv_cache_config.dtype fp8), got "
-            f"{latent.dtype}"
-        )
+    if latent.dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+        raise ValueError(f"expected a BF16 or E4M3 latent cache, got {latent.dtype}")
     if index.dtype != torch.bfloat16:
         raise ValueError(f"the indexer cache is BF16, got {index.dtype}")
     tokens_per_block = int(manager.tokens_per_block)
@@ -412,6 +409,13 @@ def _linear_fp8(
     return _fp8_gemm(x, weight, scale)
 
 
+def _query_rows(absorbed: torch.Tensor, pools: _CachePools) -> torch.Tensor:
+    """Convert the absorbed BF16 query [heads, rows, 512] to token-major cache precision."""
+    if pools.latent.dtype == torch.bfloat16:
+        return absorbed.transpose(0, 1).contiguous()
+    return saturate_fp8(absorbed)
+
+
 class MlaLayer:
     """One sparse MLA layer's forward: the generation rows' head-parallel partial, and the
     context rows' cache writes and sequence-parallel full output.
@@ -457,7 +461,8 @@ class MlaLayer:
         self.out_width = -(-width // _SELECTION_ALIGN) * _SELECTION_ALIGN
         self.q_scale = dims.index_head_dim**-0.5
         self.w_scale = dims.index_heads**-0.5
-        self.bmm1_scale = scratch.kv_scale_value * dims.qk_nope**-0.5
+        self.softmax_scale = dims.qk_nope**-0.5
+        self.bmm1_scale = scratch.kv_scale_value * self.softmax_scale
 
     @staticmethod
     def fits_mixed_graph(step: StepSchedule, rows_per_rank: int, kpool: int) -> bool:
@@ -469,7 +474,7 @@ class MlaLayer:
         """This rank's ``o_proj`` partial (before the TP reduction) of the step's generation rows.
 
         Writes the rows' latent and indexer cache rows, refreshes their pools' keys, scores and
-        selects pools, and attends the FP8 latent cache with this rank's heads. Graph-capturable:
+        selects pools, and attends the latent cache with this rank's heads. Graph-capturable:
         shapes follow host ints only.
 
         Args:
@@ -532,18 +537,18 @@ class MlaLayer:
         def query() -> torch.Tensor:
             q = _linear_fp8(q_resid, w.local.q_b, w.local.q_b_scale, w.q_b_bf16)
             q = q.view(num_rows, self.heads_local, self.qk_nope)
-            return saturate_fp8(torch.bmm(q.transpose(0, 1), w.local.w_k))
+            return _query_rows(torch.bmm(q.transpose(0, 1), w.local.w_k), pools)
 
-        (packed, lengths, nonempty), query_fp8 = self.aux.fork_join(select, query)
+        (packed, lengths, nonempty), query_rows = self.aux.fork_join(select, query)
         latent = sparse_mla_decode(
-            query_fp8,
+            query_rows,
             pools.kv_rows,
             packed,
             lengths,
             scratch.workspace,
             scratch.counter(num_rows, self.heads_local),
-            self.bmm1_scale,
-            scratch.kv_scale,
+            self.bmm1_scale if pools.latent.dtype == torch.float8_e4m3fn else self.softmax_scale,
+            scratch.kv_scale if pools.latent.dtype == torch.float8_e4m3fn else 1.0,
         )
         # A row that selected no key (a padded request) gets zero values, so o_proj gives it zero.
         values = latent_values(latent, w.local.w_v_t, nonempty)
@@ -644,19 +649,19 @@ class MlaLayer:
         query = _fp8_gemm(q_resid, full.q_b, full.q_b_scale).view(
             num_rows, self.heads, self.qk_nope
         )
-        query_fp8 = saturate_fp8(torch.bmm(query.transpose(0, 1), full.w_k))
+        query_rows = _query_rows(torch.bmm(query.transpose(0, 1), full.w_k), pools)
         del query
         latent = sparse_mla_decode(
-            query_fp8,
+            query_rows,
             pools.kv_rows,
             packed,
             lengths,
             scratch.workspace,
             scratch.counter(num_rows, self.heads),
-            self.bmm1_scale,
-            scratch.kv_scale,
+            self.bmm1_scale if pools.latent.dtype == torch.float8_e4m3fn else self.softmax_scale,
+            scratch.kv_scale if pools.latent.dtype == torch.float8_e4m3fn else 1.0,
         )
-        del query_fp8
+        del query_rows
         values, values_scale = quantize_1x128(torch.bmm(latent.transpose(0, 1), full.w_v_t))
         del latent
         projected = fp8_blockwise_gemm(values, full.o, values_scale, full.o_scale)

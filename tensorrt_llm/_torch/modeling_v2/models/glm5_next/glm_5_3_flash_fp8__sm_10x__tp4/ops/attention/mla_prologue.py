@@ -4,8 +4,8 @@
 
 For each generation row: the RMSNorms of the q_a and kv_a halves of the fused input GEMM
 output, the LayerNorm of the indexer key, and the paged-cache writes of the normalized
-latent (``clamp(latent * scale, +-448)`` as E4M3, into the FP8 latent cache) and of the
-indexer row ``[k | gate]``. It returns the normalized q_a rows (``q_resid``) for the q_b and
+latent (BF16 or scaled, saturated E4M3) and of the indexer row ``[k | gate]``.
+It returns the normalized q_a rows (``q_resid``) for the q_b and
 indexer query projections: one launch in place of RMSNorm, RMSNorm, LayerNorm, cat and a
 cache append.
 """
@@ -68,8 +68,11 @@ def _prologue_kernel(
     off = pos - page * tpb
     slot = tl.load(bt_ptr + tbl * bt_stride + page).to(tl.int64)
     latent_dst = latent_pool_ptr + slot * latent_slot_stride + off * latent_row_stride + kd
-    scaled = kv.to(tl.float32) * tl.load(scale_ptr)
-    tl.store(latent_dst, tl.clamp(scaled, -448.0, 448.0).to(latent_pool_ptr.dtype.element_ty))
+    if latent_pool_ptr.dtype.element_ty == tl.bfloat16:
+        tl.store(latent_dst, kv)
+    else:
+        scaled = kv.to(tl.float32) * tl.load(scale_ptr)
+        tl.store(latent_dst, tl.clamp(scaled, -448.0, 448.0).to(latent_pool_ptr.dtype.element_ty))
     # indexer key LayerNorm and gate -> index cache
     hd = tl.arange(0, HEAD_DIM)
     k = tl.load(idx_ptr + r * idx_stride + hd).to(tl.float32)
@@ -88,7 +91,7 @@ def _prologue_kernel(
 class MlaPrologue(OpWrapper):
     """``q_resid`` [R, q_lora] from ``qkv`` [R, q_lora + kv_lora] and ``idx`` [R, >= 2 * head_dim]
     (indexer key | gate | ...), writing the latent and indexer rows of position ``positions``
-    (``[N, T]``, table ``block_tables[n]``) into the paged pools: the FP8 latent pool
+    (``[N, T]``, table ``block_tables[n]``) into the paged pools: the BF16 or FP8 latent pool
     ``[slots, tokens_per_block, kv_lora]`` and the BF16 indexer pool ``[slots, tokens_per_block,
     >= 2 * head_dim]``. ``scale`` is the FP32 ``[1]`` quantization scale of the latent cache."""
 
@@ -200,9 +203,10 @@ class MlaPrologue(OpWrapper):
             pos = int(positions.view(-1)[r])
             slot = int(block_tables[r // tokens, pos // tokens_per_block])
             off = pos % tokens_per_block
-            latent_pool[slot, off] = (
-                (latent[r].float() * scale).clamp(-448, 448).to(latent_pool.dtype)
-            )
+            value = latent[r]
+            if latent_pool.dtype == torch.float8_e4m3fn:
+                value = (value.float() * scale).clamp(-448, 448).to(latent_pool.dtype)
+            latent_pool[slot, off] = value
             index_pool[slot, off, : 2 * head_dim] = packed[r].to(index_pool.dtype)
         return q_resid
 
@@ -236,8 +240,9 @@ class MlaPrologue(OpWrapper):
         assert qkv.shape[0] == idx.shape[0] == positions.numel()
         assert block_tables.dim() == 2 and block_tables.stride(-1) == 1
         assert block_tables.shape[0] >= positions.shape[0]
-        # Only the FP8 cache's write (scale, clamp, E4M3) is compiled in.
-        assert latent_pool.dtype == torch.float8_e4m3fn, f"latent pool {latent_pool.dtype}"
+        assert latent_pool.dtype in (torch.bfloat16, torch.float8_e4m3fn), (
+            f"latent pool {latent_pool.dtype}"
+        )
         assert scale.dtype == torch.float32 and scale.numel() == 1
         assert latent_pool.dim() == 3 and latent_pool.shape[1:] == (tokens_per_block, kv_dim)
         assert latent_pool.stride(-1) == 1

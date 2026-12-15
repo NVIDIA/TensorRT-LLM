@@ -45,7 +45,7 @@ def _lengths(spec: dict) -> torch.Tensor:
     return ((visible // KPOOL).clamp(max=SELECT_K) * KPOOL + visible % KPOOL).to(torch.int32)
 
 
-def _args(spec: dict, seed: int):
+def _args(spec: dict, seed: int, *, dtype: torch.dtype = torch.float8_e4m3fn):
     """The op's arguments: the rows of the coalesced FP8 pool (every row outside the layer's
     subpage is NaN, except row 0, the dummy id), each row's distinct selected layer rows
     packed in front of -1 padding, E4M3 queries, zeroed buffers, and the target's scales
@@ -58,7 +58,7 @@ def _args(spec: dict, seed: int):
     storage = torch.full((SLOTS, SUBPAGES, TPB, DIM), float("nan"), device=DEVICE)
     storage[:, 1] = torch.randn(SLOTS, TPB, DIM, generator=g, device=DEVICE)
     storage[0, 0] = torch.randn(TPB, DIM, generator=g, device=DEVICE)
-    kv_rows = storage.to(torch.float8_e4m3fn).view(-1, 1, DIM)
+    kv_rows = storage.to(dtype).view(-1, 1, DIM)
     layer = BASE_ROW + torch.arange(SLOTS, device=DEVICE)[:, None] * SUBPAGES * TPB
     layer = (layer + torch.arange(TPB, device=DEVICE)).reshape(-1)
     pick = torch.rand(rows, layer.numel(), generator=g, device=DEVICE)
@@ -71,7 +71,7 @@ def _args(spec: dict, seed: int):
         packed[-empty:] = -1
         packed[-empty:, 0] = 0
         lengths[-empty:] = 1
-    query = torch.randn(rows, heads, DIM, generator=g, device=DEVICE).to(torch.float8_e4m3fn)
+    query = torch.randn(rows, heads, DIM, generator=g, device=DEVICE).to(dtype)
     sm_count = torch.cuda.get_device_properties(DEVICE).multi_processor_count
     workspace = torch.zeros(WORKSPACE_BYTES, dtype=torch.uint8, device=DEVICE)
     counter = torch.zeros(counter_bytes(rows, heads, sm_count), dtype=torch.uint8, device=DEVICE)
@@ -137,6 +137,27 @@ def test_sparse_mla_decode_matches_reference(cell, certifying):  # noqa: F811
     assert bool((err <= band).all()), f"worst error {worst:.3f} of the band"
     rel_rms = float(err.square().mean().sqrt() / ref.float().square().mean().sqrt())
     assert rel_rms < 2**-4, f"relative RMS error {rel_rms:.3e}"
+
+
+@pytest.mark.parametrize("heads", [16, 64])
+def test_bf16_sparse_mla_uses_the_packed_rows(heads: int, certifying) -> None:  # noqa: F811
+    """Exercise verification and full-head queries including a padded row."""
+    certifying(sparse_mla_decode)
+    args = _args(
+        dict(heads=heads, requests=1, tokens=4, kv=2123, empty_rows=1),
+        seed=31,
+        dtype=torch.bfloat16,
+    )
+    args = (*args[:6], SOFTMAX_SCALE, 1.0)
+    expected = sparse_mla_decode.reference(*args)
+    actual = sparse_mla_decode(*args)
+    assert actual.dtype == torch.bfloat16
+    assert torch.isfinite(actual).all()
+    err = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert err < 0.01
+    assert torch.equal(actual[-1, 0], args[1][0, 0])
+    with pytest.raises(AssertionError, match="matching BF16"):
+        sparse_mla_decode.is_valid(args[0].to(torch.float8_e4m3fn), *args[1:])
 
 
 def test_guard_refuses_a_short_workspace():

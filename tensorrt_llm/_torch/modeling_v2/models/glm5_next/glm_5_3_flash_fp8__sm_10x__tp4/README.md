@@ -42,7 +42,11 @@ moe_config:
   backend: AUTO
 ```
 
-`free_gpu_memory_fraction` can be raised for more KV-cache capacity.
+With the original block-FP8 weights, `kv_cache_config.dtype: auto` inherits the
+checkpoint's unquantized KV format and stores latent keys and values in BF16.
+Use `dtype: fp8` in the KV section to store E4M3 latents. Both modes keep the indexer
+in BF16. BF16 latents take twice the bytes per latent row. Size the cache for the
+intended context length and concurrency.
 
 ## 4. Launch
 
@@ -150,7 +154,7 @@ and capture buckets used for training.
 ## Updating the rollout policy
 
 Start with the block-FP8 checkpoint and `load_format: auto`. Set `modeling_v2: require`,
-TP4, MoE EP1 or EP4, FP8 KV and `disable_mm_encoder: true` on the generation workers. Use the
+TP4, MoE EP1 or EP4, BF16 or FP8 KV and `disable_mm_encoder: true` on the generation workers. Use the
 checkpoint's quantization configuration. A trainer can send unquantized weights even
 though the engine uses FP8. Workers that check `supports_bf16_refit` should pass these
 tensors through to the model without applying an expert-only quantizer.

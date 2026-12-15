@@ -154,3 +154,17 @@ def test_mla_padding_preserves_entire_cache():
     assert torch.isfinite(q).all()
     assert torch.equal(before[0], _bytes(latent))
     assert torch.equal(before[1], index)
+
+
+def test_bf16_context_keeps_outliers_and_skips_padding() -> None:
+    args, latent, index, scale = _args(dict(context=((31, 3),), pages=2), seed=17)
+    latent = latent.to(torch.bfloat16)
+    args[3].fill_(1024)
+    args[8][-1] = -1
+    ref = latent.clone()
+    kwargs = dict(tokens_per_block=TPB, scale=scale)
+    mla_context_prologue.reference(*args, *_pools(ref, index.clone()), **kwargs)
+    with validating(mla_context_prologue):
+        mla_context_prologue(*args, *_pools(latent, index), **kwargs)
+    assert latent.abs().max() > 448
+    torch.testing.assert_close(latent, ref, rtol=2**-7, atol=0)
