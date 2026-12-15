@@ -203,6 +203,7 @@ def _retiring_request(prompt_len=100):
         py_orig_prompt_len=prompt_len,
         cached_tokens=0,
         state=LlmRequestState.GENERATION_TO_COMPLETE,
+        state_value=LlmRequestState.GENERATION_TO_COMPLETE.value,
     )
 
 
@@ -1973,6 +1974,17 @@ class TestConversationAwareADPRouter:
     def test_interface_compliance(self):
         assert isinstance(self._router(), ADPRouter)
 
+    def test_model_router_keeps_unweighted_active_load(self) -> None:
+        class CustomRouter(ConversationAwareADPRouter):
+            pass
+
+        with patch(
+            "tensorrt_llm._torch.pyexecutor.scheduler.adp_router.get_sm_version", return_value=103
+        ):
+            router = CustomRouter(dist=_mock_dist(), new_conv_placement="least_prefill")
+        active = [Mock(is_context_init_state=False, prompt_len=32_768)]
+        assert router.create_rank_state(active, []).num_active_tokens == 0
+
     def test_first_turn_round_robin(self):
         """First request of each conversation spreads one-per-rank (RR)."""
         router = self._router(tp_size=4)
@@ -2007,6 +2019,65 @@ class TestConversationAwareADPRouter:
         ]
         for turn in turns:
             assert self._route(router, states, [turn])[turn.id] == 2
+
+    @pytest.mark.parametrize("stripped", [False, True])
+    @pytest.mark.parametrize(
+        "sms, length, cached_load",
+        [
+            ([103, 103], 32_768, 327),
+            ([100, 100], 32_768, 0),
+            ([103, 100], 32_768, 0),
+            ([103, 103], 24_576, 0),
+            ([103, 103], 24_577, 245),
+        ],
+    )
+    def test_least_prefill_counts_long_cached_prompts(
+        self, sms: list[int], length: int, cached_load: int, stripped: bool
+    ) -> None:
+        dist = _mock_dist(tp_size=2)
+        dist.tp_allgather.return_value = sms
+        cfg = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            kv_cache_routing_new_conv_placement="least_prefill",
+        )
+        with patch(
+            "tensorrt_llm._torch.pyexecutor.scheduler.adp_router.get_sm_version",
+            return_value=sms[0],
+        ):
+            router = ADPRouter.create(
+                dist=dist,
+                has_seq_slot_headroom=True,
+                kv_cache_manager=None,
+                attention_dp_config=cfg,
+            )
+        dist.tp_allgather.assert_called_once_with(sms[0])
+        active = [
+            Mock(is_context_init_state=False, prompt_len=length),
+            Mock(
+                is_context_init_state=True,
+                prompt_len=length,
+                context_current_position=length - 8,
+                context_remaining_length=8,
+            ),
+        ]
+        assert router.create_rank_state(active, []).num_active_tokens == 8 + 2 * cached_load
+
+        # Both the root and the peer account for the prefix omitted by prompt-tail transport.
+        def turn(req_id, size, rank=None):
+            item = _make_conv_request_item(
+                req_id, "A", target_dp_rank=rank, num_tokens=1 if stripped else size - 16
+            )
+            item.request.py_prompt_trimmed_prefix = 16
+            if stripped:
+                item.num_input_tokens = size - 16
+            return item
+
+        self._route(router, self._states(2), [turn(0, length - 8, 0)])
+        returning = turn(1, length)
+        states = [RankState(rank=0), RankState(rank=1, num_active_tokens=100)]
+        placed = self._route(router, states, [returning, _make_conv_request_item(2, "B")])
+        assert placed == {1: 0, 2: int(cached_load > 0)}
+        assert returning.request.py_uncached_prefill_tokens == 8
 
     def test_uncached_prefill_estimate_published_while_demotion_is_on(self):
         """Opener: the whole prompt; a later turn on its rank: its growth since the previous turn

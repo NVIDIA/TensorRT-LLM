@@ -547,6 +547,7 @@ def make_kv_cache_manager(
     mgr.kv_connector_manager = None
     mgr.dkv = None
     mgr.tokens_per_block = tokens_per_block
+    mgr.max_seq_len = 8192
     # A real policy, not an auto-created Mock attribute: the prefix-aware skip
     # is gated on ALL_REUSABLE (see _skip_pays_off_under_reuse_policy).
     mgr.block_reuse_policy = block_reuse_policy
@@ -670,7 +671,7 @@ def make_scheduler(
     cross_kv_cache_manager: Mock | None = None,
     enable_prefix_aware_scheduling: bool = True,
     enable_recompute_pause: bool = True,
-    context_scheduling_policy: ContextSchedulingPolicy = ContextSchedulingPolicy.FCFS,
+    context_scheduling_policy: ContextSchedulingPolicy | None = None,
     context_starvation_iterations: int | None = None,
     recover_lost_kv_per_rank: bool = True,
     scheduler_policy: CapacitySchedulerPolicy = CapacitySchedulerPolicy.MAX_UTILIZATION,
@@ -7207,6 +7208,108 @@ class TestLongContextDemotion:
         req.context_current_position = kv_start
         req.py_uncached_prefill_tokens = estimate
         return req
+
+    def test_sm103_default_demotes_above_threshold_for_at_most_24_passes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in self.OFF:
+            monkeypatch.delenv(name, raising=False)
+        mgr = make_kv_cache_manager()
+        mgr.max_seq_len = 32_768
+        with patch(
+            "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.get_sm_version", return_value=103
+        ):
+            scheduler = make_scheduler(mgr, ctx_chunk_config=(None, 64))
+        long = self._req(0, 24_577, estimate=24_577)
+        boundary = self._req(1, 24_576, estimate=24_576)
+        for _ in range(24):
+            assert ids(scheduler.schedule_request([long, boundary], set()).context_requests) == [1]
+        assert ids(scheduler.schedule_request([long, boundary], set()).context_requests) == [0]
+
+    def test_sm103_disaggregated_prefills_finish_with_limited_pages(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in self.OFF:
+            monkeypatch.delenv(name, raising=False)
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        mgr.max_seq_len = 32_768
+        held = {}
+
+        def resize(req, num_tokens):
+            if sum(held.values()) + num_tokens > 33_792:
+                return False
+            held[req.py_request_id] = held.get(req.py_request_id, 0) + num_tokens
+            return True
+
+        mgr.resize_context.side_effect = resize
+        with patch(
+            "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.get_sm_version", return_value=103
+        ):
+            scheduler = make_scheduler(
+                mgr,
+                max_num_tokens=512,
+                ctx_chunk_config=(None, 64),
+                enable_recompute_pause=False,
+                context_demotion_probe=True,
+            )
+        assert scheduler.ctx_demote_uncached_tokens == 0
+        # Neither prefill can finish if the newer one overtakes the older one
+        # until it ages out. Each alone fits in the pool.
+        active = [self._req(0, 32_768, estimate=32_768)]
+        for step in range(112):
+            if step == 1:
+                active.append(self._req(1, 24_576, estimate=24_576))
+            for req in active:
+                req.is_last_context_chunk = req.context_remaining_length <= 512
+            out = scheduler.schedule_request(list(active), set())
+            assert ids(out.context_requests) == [0 if step < 64 else 1]
+            req = out.context_requests[0]
+            req.context_current_position += req.context_chunk_size
+            req.context_remaining_length -= req.context_chunk_size
+            req.is_first_context_chunk = False
+            if not req.context_remaining_length:
+                active.remove(req)
+                held.pop(req.py_request_id, None)
+                mgr.kv_cache_map.pop(req.py_request_id, None)
+        assert not active
+
+    def test_sm103_default_respects_existing_policies(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in self.OFF:
+            monkeypatch.delenv(name, raising=False)
+        mgr = make_kv_cache_manager()
+        chunk = (None, 64)
+        with patch(
+            "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.get_sm_version", return_value=103
+        ) as sm:
+            assert make_scheduler(mgr, ctx_chunk_config=chunk).ctx_demote_uncached_tokens == 0
+            mgr.max_seq_len = 24_576
+            assert make_scheduler(mgr, ctx_chunk_config=chunk).ctx_demote_uncached_tokens == 0
+            mgr.max_seq_len = 32_768
+            assert make_scheduler(mgr).ctx_demote_uncached_tokens == 0
+            fcfs = make_scheduler(
+                mgr, ctx_chunk_config=chunk, context_scheduling_policy=ContextSchedulingPolicy.FCFS
+            )
+            assert fcfs.ctx_demote_uncached_tokens == 0
+            explicit = make_scheduler(
+                mgr, ctx_chunk_config=chunk, context_demote_uncached_tokens=512
+            )
+            assert explicit.ctx_demote_uncached_tokens == 512
+            assert explicit._ctx_demote_max_iters == 0
+            srpt = make_scheduler(
+                mgr,
+                ctx_chunk_config=chunk,
+                context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            )
+            assert srpt.ctx_demote_uncached_tokens == 0
+            monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "7")
+            assert make_scheduler(mgr, ctx_chunk_config=chunk)._ctx_demote_max_iters == 7
+            monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS", "0")
+            assert make_scheduler(mgr, ctx_chunk_config=chunk).ctx_demote_uncached_tokens == 0
+            monkeypatch.delenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS")
+            sm.return_value = 100
+            assert make_scheduler(mgr, ctx_chunk_config=chunk).ctx_demote_uncached_tokens == 0
 
     def test_disabled_without_env(self):
         long_req, short = self._req(0, 10_000, estimate=10_000), self._req(1, 256, estimate=256)

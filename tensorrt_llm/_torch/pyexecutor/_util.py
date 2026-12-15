@@ -6453,6 +6453,15 @@ def create_py_executor_resources(
         kv_connector_config = getattr(llm_args, "kv_connector_config", None)
         admission = (kv_connector_config.admission_query
                      if kv_connector_config is not None else None)
+        # Only the generic conversation router supplies the estimates for
+        # automatic demotion. Preserve explicitly requested FCFS ordering.
+        adp_config = getattr(llm_args, "attention_dp_config", None)
+        if (mapping.enable_attention_dp and adp_config is not None
+                and adp_config.kv_cache_routing_conversation_affinity
+                and model_hooks.conversation_adp_router_cls is None
+                and (scheduler_config is None or "context_scheduling_policy"
+                     not in scheduler_config.model_fields_set)):
+            context_scheduling_policy = None
         scheduler = KVCacheV2Scheduler(
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,

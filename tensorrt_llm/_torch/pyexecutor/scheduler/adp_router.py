@@ -49,11 +49,16 @@ from collections.abc import Hashable
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.logger import logger
 
 from ..llm_request import LlmRequestState
-from ..request_utils import can_process_attention_dp_request, get_from_waiting_queue
+from ..request_utils import (
+    SM103_LONG_CONTEXT_TOKENS,
+    can_process_attention_dp_request,
+    get_from_waiting_queue,
+)
 from .rank_state import RankIterStatsPayload, RankState
 
 if TYPE_CHECKING:
@@ -401,12 +406,19 @@ class ADPRouter(ABC):
             # cache manager (works with or without block reuse, though it is
             # most beneficial with reuse on), so it is checked before the
             # KV-cache-aware path and takes precedence when both are enabled.
+            placement = attention_dp_config.kv_cache_routing_new_conv_placement
+            # All ranks must agree on the destination before prompt delivery.
+            # Model-specific routers with their own placement logic keep their original load.
+            weight = 0.0
+            if placement == "least_prefill" and set(dist.tp_allgather(get_sm_version())) == {103}:
+                weight = 0.01
             return ConversationAwareADPRouter(
                 dist=dist,
+                kv_balance_weight=weight,
                 has_seq_slot_headroom=has_seq_slot_headroom,
                 max_sessions=attention_dp_config.kv_cache_routing_max_sessions,
                 fair_share_multiplier=attention_dp_config.kv_cache_routing_fair_share_multiplier,
-                new_conv_placement=attention_dp_config.kv_cache_routing_new_conv_placement,
+                new_conv_placement=placement,
                 home_wait_rounds=attention_dp_config.kv_cache_routing_home_wait_rounds,
                 strict_affinity=attention_dp_config.kv_cache_routing_strict_conversation_affinity,
                 strict_affinity_max_wait_iters=(
@@ -1464,6 +1476,7 @@ class ConversationAwareADPRouter(ADPRouter):
         home_wait_rounds: Optional[int] = None,
         strict_affinity: bool = False,
         strict_affinity_max_wait_iters: int = 0,
+        kv_balance_weight: float = 0.0,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self._strict_affinity = strict_affinity
@@ -1485,13 +1498,25 @@ class ConversationAwareADPRouter(ADPRouter):
         self._max_sessions = max(1, int(max_sessions))
         self._fair_share_multiplier = max(1.0, float(fair_share_multiplier))
         self._round_robin_cursor = 0
+        self._kv_balance_weight = kv_balance_weight
+
+    def _prefill_load(self, pending: int, prompt_len: int) -> int:
+        """Include a fraction of the cached prefix for long prompts, even during decode."""
+        if prompt_len <= SM103_LONG_CONTEXT_TOKENS:
+            return pending
+        return pending + int(max(0, prompt_len - pending) * self._kv_balance_weight)
 
     def create_rank_state(
         self,
         active_requests: list[LlmRequest],
         new_requests: list[RequestQueueItem],
     ) -> RankState:
-        if self._new_conv_placement == "least_prefill":
+        if self._kv_balance_weight:
+            num_active_tokens = sum(
+                self._prefill_load(_pending_prefill_tokens(req), req.prompt_len)
+                for req in active_requests
+            )
+        elif self._new_conv_placement == "least_prefill":
             num_active_tokens = sum(_pending_prefill_tokens(req) for req in active_requests)
         elif self.dist.has_cp_helix:
             num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
@@ -1820,7 +1845,11 @@ class ConversationAwareADPRouter(ADPRouter):
 
         def placement_tokens(req_item: RequestQueueItem) -> int:
             if self._new_conv_placement == "least_prefill" and req_item.request is not None:
-                return req_item.request.py_uncached_prefill_tokens
+                pending = req_item.request.py_uncached_prefill_tokens
+                assert pending is not None
+                if self._kv_balance_weight:
+                    return self._prefill_load(pending, _item_num_input_tokens(req_item))
+                return pending
             return _item_num_input_tokens(req_item)
 
         token_load: list[int] = []

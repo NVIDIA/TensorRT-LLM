@@ -19,7 +19,7 @@ import time
 from collections import Counter
 from typing import Callable, Optional
 
-from tensorrt_llm._utils import env_switch
+from tensorrt_llm._utils import env_switch, get_sm_version
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkCapConfig,
@@ -37,6 +37,7 @@ from ..llm_request import (
     get_draft_token_length,
     rewind_context_after_cache_drop,
 )
+from ..request_utils import SM103_LONG_CONTEXT_TOKENS
 from . import ctx_decoder_batch
 from .prefix_wait_planner import PrefixWaitPlanner
 from .scheduler import (
@@ -315,7 +316,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         cross_kv_cache_manager: object | None = None,  # KVCacheManagerV2 for enc-dec cross-attn
         enable_prefix_aware_scheduling: bool = True,
         enable_recompute_pause: bool = True,
-        context_scheduling_policy: ContextSchedulingPolicy = ContextSchedulingPolicy.FCFS,
+        context_scheduling_policy: Optional[ContextSchedulingPolicy] = None,
         context_starvation_iterations: Optional[int] = None,
         recover_lost_kv_per_rank: bool = True,
         max_gen_init_admissions_per_pass: Optional[int] = None,
@@ -354,7 +355,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 of the same uncached block.
             enable_recompute_pause: Allow preempting a started request to free pages.
             context_scheduling_policy: Order of context requests: FCFS, or the
-                fewest uncached prompt tokens first.
+                fewest uncached prompt tokens first. None permits the SM103 default.
             context_starvation_iterations: With shortest-uncached-first, chunked
                 context and a max_num_tokens budget, a context request pending
                 for more than this many iterations takes up to a quarter of the
@@ -641,7 +642,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             os.environ.get("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "0") == "1"
         )
 
-        # Long-prefill demotion (opt-in). Context scheduling is FCFS, so a
+        # Long-prefill demotion. Context scheduling is FCFS, so a
         # multi-hundred-k-token prefill takes the whole token budget for as many
         # iterations as it needs while the short cached turns behind it wait. A
         # request whose uncached prefill the attention-DP router estimates above
@@ -652,18 +653,35 @@ class KVCacheV2Scheduler(RequestScheduler):
         # the exact remainder releases it once no more than the threshold is
         # left. Gating at the door (not from the second chunk on) keeps long
         # requests from parking mid-prefill with their KV blocks held.
-        # The constructor arguments win; unset, the environment variables
-        # (TLLM_V2_CTX_DEMOTE_*) apply.
+        # An explicit policy keeps its ordering. Disaggregated workers cannot
+        # recompute a parked prefill when overlapping chunks exhaust the pool.
+        # Explicit thresholds keep their own aging policy.
+        default_max_iters = 0
         if context_demote_uncached_tokens is None:
-            context_demote_uncached_tokens = int(
-                os.environ.get("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS", "0")
-            )
+            threshold = os.environ.get("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS")
+            max_seq_len = getattr(kv_cache_manager, "max_seq_len", None)
+            if threshold is not None:
+                context_demote_uncached_tokens = int(threshold)
+            elif (
+                self.chunking_enabled
+                and enable_recompute_pause
+                and context_scheduling_policy is None
+                and isinstance(max_seq_len, int)
+                and max_seq_len > SM103_LONG_CONTEXT_TOKENS
+                and get_sm_version() == 103
+            ):
+                context_demote_uncached_tokens = SM103_LONG_CONTEXT_TOKENS
+                default_max_iters = 24
+            else:
+                context_demote_uncached_tokens = 0
         demote_uncached = max(0, context_demote_uncached_tokens)
         self._ctx_demote_uncached_tokens = demote_uncached if self.chunking_enabled else 0
         # A request demoted this many iterations is let through for good: it
         # runs in arrival order to the end of its prefill (0 = no bound).
         if context_demote_max_iters is None:
-            context_demote_max_iters = int(os.environ.get("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "0"))
+            context_demote_max_iters = int(
+                os.environ.get("TLLM_V2_CTX_DEMOTE_MAX_ITERS", str(default_max_iters))
+            )
         self._ctx_demote_max_iters = max(0, context_demote_max_iters)
         self._ctx_demote_skips: dict[int, int] = {}
         # Requests let through; they keep their estimate for plan_context_pass
