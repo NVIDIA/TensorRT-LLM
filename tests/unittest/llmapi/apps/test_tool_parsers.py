@@ -6582,8 +6582,13 @@ class TestForcedToolCallStreamingFinishReason:
     @pytest.mark.parametrize(
         "before_end,closing,expected_decodes",
         [
-            pytest.param(['  ', '{"notes":"', 'text with }', ' yet more text',
-                          '","nested":{"ok":true}'], '}', 3, id="object"),
+            pytest.param([
+                '  ', '{"notes":"', 'text with }', ' yet more text',
+                '","nested":{"ok":true}'
+            ],
+                         '}',
+                         3,
+                         id="object"),
             pytest.param(['["a', ']b",', '2'], ']', 2, id="array"),
             pytest.param(['"hel', 'lo'], '"', 3, id="string"),
         ],
