@@ -16,12 +16,12 @@ def _gpu_lo_cut(
     manager: "KVCacheManagerV2", kv_cache: object, reused: int, per_block: int
 ) -> Optional[int]:
     """A reused history whose pages lock in gpu.lo must fit it (leaving a tenth for other requests)."""
-    capacity = getattr(manager, "_cache_levels_capacity", None)
-    if capacity is None:
+    enc_level = getattr(manager, "_encoded_gpu_level", None)
+    if enc_level is None:
         return None
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
-    native, level1 = manager.impl, CacheLevel(capacity.level1)
+    native, level1 = manager.impl, CacheLevel(enc_level)
     pools = native.get_life_cycle_pool_group_indices(level1)
     stats = native.get_storage_statistics(level1)
     blocks = -(-reused // per_block)
@@ -42,7 +42,7 @@ def _gpu_lo_cut(
             levels = info["level"][:blocks].tolist()
             restores = info["restore_level"][:blocks].tolist()
             for block, (level, restore) in enumerate(zip(levels, restores)):
-                if level > 0 and restore == capacity.level1:
+                if level > 0 and restore == enc_level:
                     per_block_demand[block] += 1
         used = 0
         for block, need in enumerate(per_block_demand):
@@ -59,8 +59,8 @@ def reuse_fit_cut(
     manager: "KVCacheManagerV2", kv_cache: object, prompt_tokens: int
 ) -> Optional[int]:
     """When resume failed because active requests hold gpu.lo, trim incoming low-level reuse to available slots."""
-    capacity = getattr(manager, "_cache_levels_capacity", None)
-    if capacity is None:
+    enc_level = getattr(manager, "_encoded_gpu_level", None)
+    if enc_level is None:
         return None
     reused = int(kv_cache.num_committed_tokens)
     per_block = int(manager.tokens_per_block)
@@ -68,7 +68,7 @@ def reuse_fit_cut(
         return None
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
-    native, hot, level1 = manager.impl, CacheLevel(0), CacheLevel(capacity.level1)
+    native, hot, level1 = manager.impl, CacheLevel(0), CacheLevel(enc_level)
     pools0 = native.get_life_cycle_pool_group_indices(hot)
     pools1 = native.get_life_cycle_pool_group_indices(level1)
     stats0 = native.get_storage_statistics(hot)
@@ -80,8 +80,12 @@ def reuse_fit_cut(
     for layer_group in range(len(pools1)):
         if layer_group in in_place_groups:
             by_pool1.setdefault(int(pools1[layer_group]), []).append(layer_group)
-    best_cut: Optional[int] = None
+    # Compute the tightest cut across all encoded pools first, then check native recomputation headroom once
+    # across every affected group using that final global cut.
+    best_cut_block: Optional[int] = None
+    all_groups: list[int] = []
     for pool1, groups in by_pool1.items():
+        all_groups.extend(groups)
         st1 = stats1[pool1]
         avail1 = int(st1.free) + int(st1.evictable)
         if int(st1.total) <= avail1:
@@ -93,9 +97,9 @@ def reuse_fit_cut(
             levels = info["level"][:blocks].tolist()
             restores = info["restore_level"][:blocks].tolist()
             for block, (level, restore) in enumerate(zip(levels, restores)):
-                if level == capacity.level1:
+                if level == enc_level:
                     in_level1_total += 1
-                elif level > 0 and restore == capacity.level1:
+                elif level > 0 and restore == enc_level:
                     incoming_per_block[block] += 1
         if sum(incoming_per_block) == 0:
             continue
@@ -109,19 +113,23 @@ def reuse_fit_cut(
                 cut_block = block
                 break
             used += need
-        groups_by_pool0: dict[int, int] = {}
-        for layer_group in groups:
-            pool0 = int(pools0[layer_group])
-            groups_by_pool0[pool0] = groups_by_pool0.get(pool0, 0) + 1
-        for pool0, g_count in groups_by_pool0.items():
-            st0 = stats0[pool0]
-            avail0 = int(st0.free) + int(st0.evictable)
-            if avail0 < ((prompt_blocks - cut_block) + 1) * g_count:
-                return None
-        cut_tokens = cut_block * per_block
-        if best_cut is None or cut_tokens < best_cut:
-            best_cut = cut_tokens
-    return best_cut if best_cut is not None and best_cut < reused else None
+        if best_cut_block is None or cut_block < best_cut_block:
+            best_cut_block = cut_block
+    if best_cut_block is None:
+        return None
+    cut_tokens = best_cut_block * per_block
+    if cut_tokens >= reused:
+        return None
+    groups_by_pool0: dict[int, int] = {}
+    for layer_group in all_groups:
+        pool0 = int(pools0[layer_group])
+        groups_by_pool0[pool0] = groups_by_pool0.get(pool0, 0) + 1
+    for pool0, g_count in groups_by_pool0.items():
+        st0 = stats0[pool0]
+        avail0 = int(st0.free) + int(st0.evictable)
+        if avail0 < ((prompt_blocks - best_cut_block) + 1) * g_count:
+            return None
+    return cut_tokens
 
 
 def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:

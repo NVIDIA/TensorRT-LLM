@@ -6,7 +6,7 @@ A cache level is one cache tier at one precision (``gpu.hi``, ``gpu.lo``, ``host
 ``disk.lo``); every block lives in exactly one of them. Two features of main run on them, with their own entry and
 framework: the mixed-precision KV dtype (``kv_cache_config.dtype=mixed_nvfp4_<high>``; the manager moves the blocks
 that leave its first N / last N window to ``gpu.lo``) and cold-page compression
-(``kv_cache_compression_config.algorithm=quantization_for_cold_page``; ``levels.methods.cold_page.ColdPage``).
+(``kv_cache_compression_config.algorithm=quantization_for_cold_page``; ``levels.cold_page.ColdPage``).
 
 ``choose_levels`` decides once per executor whether and how a configured feature runs on the levels, from the
 configuration and what the family's KV cache manager class declares (``cache_levels_low_formats``). The result,
@@ -133,7 +133,6 @@ class LevelChoice:
 
     @property
     def mode(self) -> str:
-        """The layout's name in the start-up record (``rules.json``); nothing branches on it."""
         if self.feature == MIXED_DTYPE:
             return "first_last_n"
         if self.feature == COLD_PAGE:
@@ -177,9 +176,11 @@ def decides_before_load(llm_args: object, model_config: Optional[object]) -> boo
 
 
 def modeling_v2_manager_cls(target: Optional[object]) -> Optional[type]:
-    """The manager class a Modeling V2 target's model class names for the levels, when that class says in its own body
-    through which reader the target's attention code reads gpu.lo; None otherwise."""
+    """Resolve a Modeling V2 target's KV cache manager class when it declares a cache-levels reader."""
     manager_cls = getattr(target, MODELING_V2_MANAGER, None)
+    if manager_cls is None:
+        hooks = getattr(target, "runtime_hooks", None)
+        manager_cls = getattr(hooks, "kv_cache_manager_cls", None)
     if isinstance(manager_cls, type) and vars(manager_cls).get(MODELING_V2_READER) in (
         "staging",
         "gather",
@@ -188,9 +189,7 @@ def modeling_v2_manager_cls(target: Optional[object]) -> Optional[type]:
     return None
 
 
-def _conflicts(
-    llm_args: object, feature: str, builds_gpu_lo: bool, window: bool, manager_cls: type
-) -> List[str]:
+def _conflicts(llm_args: object, feature: str, builds_gpu_lo: bool, window: bool) -> List[str]:
     """The mechanisms of the KV cache manager the levels of this deployment conflict with."""
     kv = llm_args.kv_cache_config
     reasons = []
@@ -244,7 +243,8 @@ def choose_levels(
     named = modeling_v2_manager_cls(target)
     cls = named if named is not None else manager_cls
     reasons: List[str] = []
-    formats = tuple(cls.cache_levels_low_formats(facts))
+    formats_fn = getattr(cls, "cache_levels_low_formats", None)
+    formats = tuple(formats_fn(facts)) if callable(formats_fn) else ()
     readable = next(
         (f for f in formats if f.readable_on_gpu and f.unsupported_reason is None), None
     )
@@ -297,7 +297,7 @@ def choose_levels(
             "a low-precision GPU level cannot be read here: "
             + ("; ".join(gpu_lo_problems) or f"{cls.__name__} declares no format read in gpu.lo")
         )
-    reasons.extend(_conflicts(llm_args, feature, builds_gpu_lo, has_window, cls))
+    reasons.extend(_conflicts(llm_args, feature, builds_gpu_lo, has_window))
     return LevelChoice(
         feature=feature,
         gpu_lo=builds_gpu_lo,
@@ -510,8 +510,16 @@ def _cells(
         low_below_gpu = any(name.endswith(".lo") and not name.startswith("gpu.") for name in names)
         kind = "both" if low_below_gpu and not high_below else "algorithm"
         defined = {(GPU_HI, GPU_LO): kind}
+    elif choice.gpu_lo:
+        defined = {(GPU_HI, GPU_LO): "pressure", (GPU_HI, HOST_HI): "page_pressure"}
     else:
-        defined = dict(getattr(method, "level_transition_cells", None) or {})
+        defined = {
+            (GPU_HI, HOST_LO): "pressure",
+            (HOST_LO, GPU_HI): "return",
+            (DISK_LO, GPU_HI): "return",
+        }
+        if bool(getattr(method, "has_window", False)):
+            defined[(GPU_HI, HOST_HI)] = "page_pressure"
     cells = tuple(
         (str(src), str(dst), str(getattr(kind, "value", kind)))
         for (src, dst), kind in defined.items()
@@ -643,30 +651,15 @@ def holds_layer_group(native: object, level: int, layer_group: int) -> bool:
     return int(layer_group) not in getattr(levels[level], "skip_groups", ())
 
 
-_READ_IN_PLACE_GROUPS_CACHE: Dict[int, Tuple[object, frozenset]] = {}
-
-
 def read_in_place_layer_groups(native: object) -> frozenset:
-    """Layer groups read in place at any compressed GPU level of ``native`` (cached per manager)."""
+    """Layer groups read in place at any encoded GPU level of ``native``."""
     if first_read_in_place_level(native) is None:
         return frozenset()
-    key = id(native)
-    cfg = native.init_config
-    cached = _READ_IN_PLACE_GROUPS_CACHE.get(key)
-    if cached is not None and cached[0] is cfg:
-        return cached[1]
     from tensorrt_llm.runtime.kv_cache_manager_v2 import plan_layer_groups
 
-    groups = frozenset(g for g, info in enumerate(plan_layer_groups(cfg)) if info.read_in_place)
-    if len(_READ_IN_PLACE_GROUPS_CACHE) > 64:
-        _READ_IN_PLACE_GROUPS_CACHE.clear()
-    _READ_IN_PLACE_GROUPS_CACHE[key] = (cfg, groups)
-    return groups
-
-
-def is_read_in_place_layer_group(native: object, layer_group: int) -> bool:
-    """Whether ``layer_group`` is read in place at any compressed GPU level of ``native``."""
-    return int(layer_group) in read_in_place_layer_groups(native)
+    return frozenset(
+        g for g, info in enumerate(plan_layer_groups(native.init_config)) if info.read_in_place
+    )
 
 
 def _apply_plan_routes(
@@ -894,8 +887,11 @@ def plan_layer_group_skips(manager: object, config: object, main_tiers: Sequence
     if skipped is None:
         return
     count = len(group_layouts)
-    declared = dict(getattr(method, "level_transition_cells", None) or {})
-    unquantized = bool(unread) and str(declared.get((GPU_HI, HOST_HI), "")) == "page_pressure"
+    unquantized = (
+        bool(unread)
+        and plan.choice.feature == COLD_PAGE
+        and (plan.choice.gpu_lo or bool(getattr(method, "has_window", False)))
+    )
     returns = _unread_returns(levels, plan) if unread else ()
     written = getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
     pinned = getattr(written, SHARE_FIELD.format("host"), None) is not None

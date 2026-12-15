@@ -225,8 +225,6 @@ def test_k31_codec_provider_and_choose_before_load(monkeypatch) -> None:
     assert choice is not None and not choice.keeps_mains_code
     assert choice.low_format == "fp8rope" and choice.gpu_lo is True
 
-
-def test_decode_logits_dual_pool_single_pass_merges_and_skips_level1_columns():
     import torch
 
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import CacheLevelsBatch
@@ -235,8 +233,6 @@ def test_decode_logits_dual_pool_single_pass_merges_and_skips_level1_columns():
     batch._is_cuda_graph = False
     batch.gen_has_level1 = True
     batch._gen_decode_cache = {}
-    batch._level1_columns_ready = False
-    batch.level1_columns = None
     # Deliberately narrower table1 (width 3) vs block_table (width 4) to verify NO_PAGE padding.
     batch.block_table = torch.tensor([[-1, 7, -1], [3, -1, 5]], dtype=torch.int32)
     batch.reader = SimpleNamespace(layout=SimpleNamespace(tokens_per_block=64))
@@ -259,8 +255,6 @@ def test_decode_logits_dual_pool_single_pass_merges_and_skips_level1_columns():
         None, metadata, fail_two_pass, "HI_VIEW", hi_bt, run_dual_logits=run_dual
     )
     assert out.shape == (2, 4)
-    assert batch._level1_columns_ready is False
-    assert batch.level1_columns is None
     kc_hi, kc_lo, merged = captured["args"]
     assert kc_hi == "HI_VIEW" and kc_lo == "LO_VIEW"
     expected = torch.tensor(

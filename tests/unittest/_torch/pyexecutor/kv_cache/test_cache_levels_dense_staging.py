@@ -80,9 +80,9 @@ def _staged(manager, request_id, prompt_len, name, new=0):
 def _low_rows(manager, layer, slot):
     """The NVFP4 row records of one layer in the gpu.lo page at ``slot``: ``[kv, tokens, heads, row bytes]``."""
     staged = manager.cache_levels_reader.layout.layers[layer]
-    info = manager.get_low_level_pool_info(staged.layer_group_id)
+    pages = manager.cache_levels_reader.layout.groups[staged.layer_group_id]
     rows = staged.kv_factor * BLOCK * staged.num_kv_heads
-    page = device_bytes(info["base_address"] + slot * info["page_bytes"], info["page_bytes"])
+    page = device_bytes(int(pages.pool_base) + slot * int(pages.page_bytes), int(pages.page_bytes))
     region = page[staged.low_offset : staged.low_offset + rows * staged.low_row_bytes]
     return region.view(
         staged.kv_factor, BLOCK, staged.num_kv_heads, staged.low_row_bytes
@@ -145,8 +145,8 @@ def test_the_new_tokens_are_written_back_into_level_0_only():
         written = _Written(manager, seed=2)
         one = request(1, prompt("dense", 12))
         prefill(b, one, written)
-        info = manager.get_low_level_pool_info(read_group(manager))
-        low_pool = device_bytes(info["base_address"], info["num_slots"] * info["page_bytes"])
+        pages = manager.cache_levels_reader.layout.groups[read_group(manager)]
+        low_pool = device_bytes(int(pages.pool_base), int(pages.num_slots) * int(pages.page_bytes))
         before = low_pool.clone()
         # The next step writes one token past the prompt: block 12.
         assert manager.try_allocate_generation(one)
@@ -177,14 +177,19 @@ def test_the_new_tokens_are_written_back_into_level_0_only():
 def test_a_block_without_a_page_is_neither_read_nor_written():
     """Main's conversion kernel: a table entry of -1 is skipped, in the low pool and in the memory in front of it."""
     from tensorrt_llm._torch.attention.kernels.blackwell import mixed_precision_kv as kernels
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.rows import nvfp4_row_bytes
+    from tensorrt_llm._torch.attention.kernels.blackwell.mixed_precision_kv import (
+        get_mixed_precision_kv_row_bytes,
+    )
 
     dtype, width, heads, tokens = torch.bfloat16, 64, 2, 32
     generator = torch.Generator(device="cuda").manual_seed(5)
     pool = torch.randn((2, 2, tokens, heads, width), generator=generator, device="cuda").to(dtype)
     # Two pages of low pool with one page of other memory in front: page -1 of the low pool.
     memory = torch.full(
-        (3, 2, tokens, heads, nvfp4_row_bytes(width)), 23, dtype=torch.uint8, device="cuda"
+        (3, 2, tokens, heads, get_mixed_precision_kv_row_bytes(DataType.NVFP4, width)),
+        23,
+        dtype=torch.uint8,
+        device="cuda",
     )
     high = torch.zeros((2, 2, tokens, heads, width), dtype=dtype, device="cuda")
     tables = torch.tensor([[[-1, -1]], [[1, 0]]], dtype=torch.int32, device="cuda")

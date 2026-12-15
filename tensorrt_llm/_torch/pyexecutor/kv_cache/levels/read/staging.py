@@ -12,6 +12,7 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
     KIND_STAGING,
+    NO_PAGE,
     CacheLevelsReader,
     LayerGroupPages,
 )
@@ -23,7 +24,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.rows import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.mixed_precision_staging import MixedPrecisionKVStaging
 
 #: Page index of a block that has no page in a level.
-NO_PAGE = -1
 #: The ONE place a model family says whether its attention can take the default connection of dense attention: a class
 #: attribute of its KV cache manager class.
 STAGING_DECLARATION = "cache_levels_attention_enters_staging"
@@ -159,31 +159,6 @@ class CacheLevelsStagingSource:
         )
 
 
-class CacheLevelsKVStaging(MixedPrecisionKVStaging):
-    """Main's staging copy, fed by a :class:`CacheLevelsStagingSource`."""
-
-    def __init__(self, source: CacheLevelsStagingSource, buffers: object, **kwargs: object) -> None:
-        super().__init__(source, buffers, **kwargs)
-        self.source = source
-        self.manager = source.manager
-
-    def update(
-        self,
-        request_ids: Sequence[int],
-        cached_lengths: Sequence[int],
-        seq_lens: Sequence[int],
-        *,
-        capture_graph: bool,
-    ) -> None:
-        """Load this batch's two page tables and lengths."""
-        source = self.source
-        self.manager = source
-        try:
-            super().update(request_ids, cached_lengths, seq_lens, capture_graph=capture_graph)
-        finally:
-            self.manager = source.manager
-
-
 class CacheLevelsStagingReader(CacheLevelsReader):
     """The reader of a KV cache manager whose dense attention layers are read from two GPU cache levels."""
 
@@ -201,13 +176,13 @@ class CacheLevelsStagingReader(CacheLevelsReader):
 
     def create_staging(
         self, manager: object, buffers: object, **kwargs: object
-    ) -> CacheLevelsKVStaging:
+    ) -> MixedPrecisionKVStaging:
         """The staging copy of one attention metadata (the arguments of ``MixedPrecisionKVStaging``)."""
         if manager is not self.manager:
             raise RuntimeError(
                 "Cache levels staging: the reader belongs to another KV cache manager"
             )
-        return CacheLevelsKVStaging(self.source, buffers, **kwargs)
+        return MixedPrecisionKVStaging(self.source, buffers, **kwargs)
 
     def reads_layer(self, layer_idx: int) -> bool:
         """Whether the staging presents this model layer (it is read from both GPU levels)."""

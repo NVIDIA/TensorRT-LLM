@@ -37,15 +37,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import RECORD_B
 pytestmark = needs_sm100
 
 LATENT, INDEX_BYTES, LAYERS = 576, 132, 2  # the DSA family of cache_levels_helpers
-POOL_INFO_KEYS = {
-    "level",
-    "layer_group_id",
-    "base_address",
-    "page_bytes",
-    "num_slots",
-    "tokens_per_block",
-    "low_format",
-}
 
 
 def _mixed(family):
@@ -85,24 +76,20 @@ def test_every_block_is_in_one_of_the_two_page_tables(family):
         group = read_group(manager)
         cache = manager.kv_cache_map[1]
         blocks = len(cache.get_page_info(group)["level"])
-        lv0, lv1 = manager.get_level_page_tables([1, 999], blocks + 2, group)
+        lv0, lv1 = manager.cache_levels_reader.page_tables([1, 999], blocks + 2, group)
         assert lv0.shape == lv1.shape == (2, blocks + 2) and lv0.dtype == lv1.dtype == np.int32
         assert (lv0[1] == -1).all() and (lv1[1] == -1).all()  # a request the manager does not know
         assert (lv0[0, blocks:] == -1).all() and (lv1[0, blocks:] == -1).all()
         assert list(lv0[0, :blocks]) == list(cache.get_base_page_indices(group))[:blocks]
         assert list(lv1[0, :blocks]) == list(cache.get_level_page_indices(1, group))[:blocks]
         assert ((lv0[0, :blocks] >= 0) != (lv1[0, :blocks] >= 0)).all()
-        info = manager.get_low_level_pool_info(group)
-        assert set(info) == POOL_INFO_KEYS
-        assert (info["level"], info["layer_group_id"]) == (1, group)
-        assert (
-            info["tokens_per_block"] == b.family.block
-            and info["low_format"] == manager.low_level_format
-        )
+        pages = manager.cache_levels_reader.layout.groups[group]
+        assert int(manager.cache_levels_reader.layout.level) == 1
+        assert int(manager.tokens_per_block) == b.family.block
         pool_base, page_bytes = native.get_level_pool(1, group)
-        assert info["base_address"] == int(pool_base)
-        assert info["page_bytes"] == int(page_bytes)
-        assert info["num_slots"] > int(lv1[0].max())
+        assert int(pages.pool_base) == int(pool_base)
+        assert int(pages.page_bytes) == int(page_bytes)
+        assert int(pages.num_slots) > int(lv1[0].max())
         finish(b, one)
 
 
@@ -119,15 +106,16 @@ def test_a_gpu_lo_page_of_the_dsa_family_holds_the_records_and_the_indexer_keys_
         )
         group = read_group(manager)
         tokens = int(manager.tokens_per_block)
-        info = manager.get_low_level_pool_info(group)
+        pages = manager.cache_levels_reader.layout.groups[group]
         records_bytes = LAYERS * tokens * RECORD_BYTES
-        assert info["page_bytes"] == records_bytes + LAYERS * tokens * INDEX_BYTES
-        _, lv1 = manager.get_level_page_tables([1], 12, group)
+        assert int(pages.page_bytes) == records_bytes + LAYERS * tokens * INDEX_BYTES
+        _, lv1 = manager.cache_levels_reader.page_tables([1], 12, group)
         moved_blocks = np.flatnonzero(lv1[0] >= 0)
         assert list(moved_blocks) == list(range(2, 10))
         for index in moved_blocks:
             page = device_bytes(
-                info["base_address"] + int(lv1[0, index]) * info["page_bytes"], info["page_bytes"]
+                int(pages.pool_base) + int(lv1[0, index]) * int(pages.page_bytes),
+                int(pages.page_bytes),
             )
             for layer in range(LAYERS):
                 latent, key = written[index, layer]
@@ -142,7 +130,7 @@ def test_a_gpu_lo_page_of_the_dsa_family_holds_the_records_and_the_indexer_keys_
                 )
         # The blocks that stayed in gpu.hi hold the bytes written.
         pool = manager.get_unique_primary_pool().view(torch.uint8)
-        lv0, _ = manager.get_level_page_tables([1], 12, group)
+        lv0, _ = manager.cache_levels_reader.page_tables([1], 12, group)
         for index in (0, 1, 10, 11):
             for layer in range(LAYERS):
                 read = pool[int(lv0[0, index]), layer, 0].view(tokens, LATENT)

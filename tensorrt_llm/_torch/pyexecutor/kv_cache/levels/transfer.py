@@ -54,10 +54,19 @@ def incoming_in_place_blocks(
     rip_level = first_read_in_place_level(native)
     in_place_groups = read_in_place_layer_groups(native) if rip_level is not None else set()
     for group, runs in decode_level_list(blob).get(rank_key(manager.mapping), {}).items():
+        if len(runs) % 2 != 0:
+            raise ValueError(
+                f"Malformed KV level list for group {group}: expected even run bounds, got {len(runs)}"
+            )
         if rip_level is not None and 0 <= group < len(named) and group in in_place_groups:
-            named[group] = [
-                block
-                for start, stop in zip(runs[::2], runs[1::2])
-                for block in range(max(start, first_block), min(stop, full_blocks))
-            ]
+            prev_stop = 0
+            blocks: List[int] = []
+            for start, stop in zip(runs[::2], runs[1::2]):
+                if start < prev_stop or stop < start:
+                    raise ValueError(
+                        f"Malformed KV level list range [{start}, {stop}) for group {group}"
+                    )
+                prev_stop = stop
+                blocks.extend(range(max(start, first_block), min(stop, full_blocks)))
+            named[group] = blocks
     return named

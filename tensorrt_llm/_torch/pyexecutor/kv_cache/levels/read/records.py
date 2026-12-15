@@ -8,7 +8,6 @@ gather reads. ``dsv4_records`` (DeepSeek-V4): a 512-byte FP8 compressed row beco
 from __future__ import annotations
 
 import ctypes
-import os
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Callable, Optional, Sequence
@@ -22,7 +21,6 @@ from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, prefer_p
 from tensorrt_llm.logger import logger
 
 #: Hot key bytes converted per launch group; bounds the transient GPU memory of a call.
-CHUNK_MB_ENV = "TRTLLM_KV_CACHE_LEVELS_CODEC_CHUNK_MB"
 
 LATENT_DIM = 576
 NOPE_DIM = 512
@@ -532,7 +530,7 @@ class ColdPageCodecProvider:
 
     def __init__(self, chunk_bytes: Optional[int] = None) -> None:
         if chunk_bytes is None:
-            chunk_bytes = int(os.environ.get(CHUNK_MB_ENV, "64")) << 20
+            chunk_bytes = 64 << 20
         self.chunk_bytes = max(int(chunk_bytes), 1)
         #: One state per codec created, newest last; a reader finds its manager's page layouts here.
         self.states: list = []

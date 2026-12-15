@@ -310,6 +310,10 @@ class K31MLAAttention:
         phase_start = metadata.num_ctx_tokens if is_generation else 0
         phase_end = metadata.num_tokens if is_generation else metadata.num_ctx_tokens
         shared_topk_indices = metadata.shared_topk_indices
+        cache_levels = cache_levels_of(metadata)
+        needs_two_level_gather = cache_levels is not None and cache_levels.needs_gather(
+            is_generation
+        )
         indexer = self.indexer
         if indexer is None:
             topk_indices = shared_topk_indices[phase_start:phase_end]
@@ -321,10 +325,6 @@ class K31MLAAttention:
                 scale, layer_offset = metadata.kv_cache_manager.get_primary_pool_page_index_params(
                     self.get_local_layer_idx(metadata)
                 )
-            cache_levels = cache_levels_of(metadata)
-            needs_two_level_gather = cache_levels is not None and cache_levels.needs_gather(
-                is_generation
-            )
             if (
                 self._k31_perf
                 and is_generation
@@ -360,8 +360,7 @@ class K31MLAAttention:
             if indexer._gen_rows_paged:
                 # The decode Top-K already wrote ordered pool rows.
                 return topk_indices
-        cache_levels = cache_levels_of(metadata)
-        if cache_levels is not None and cache_levels.needs_gather(is_generation):
+        if needs_two_level_gather:
             return self._gather_cache_levels(cache_levels, metadata, topk_indices, is_generation)
         topk_indices_global, _ = transform_local_topk_and_prepare_pool_view(
             topk_indices, metadata, self.get_local_layer_idx(metadata), is_generation

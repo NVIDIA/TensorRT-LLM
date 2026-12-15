@@ -206,7 +206,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # Set per instance once a helix ledger snapshot move has been logged.
     _helix_snapshot_realignment_logged = False
 
-    # ---- Cache levels (kv_cache_config.cache_levels; levels/manager.py). Nothing here runs with the feature off. ----
+    # ---- Cache levels (kv_cache_config.cache_levels; levels/plan.py). Nothing here runs with the feature off. ----
     #
     # What a hybrid manager holds, level by level:
     #   - attention pages (full history) are what a low-precision format converts; in a low-precision GPU

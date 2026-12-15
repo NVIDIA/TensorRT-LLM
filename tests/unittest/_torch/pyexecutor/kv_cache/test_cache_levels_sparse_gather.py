@@ -87,7 +87,7 @@ def _generation_metadata(manager, request_ids, kv_len, rows_per_request):
         (num_seqs,), -(-kv_len // int(manager.tokens_per_block)), dtype=torch.int32
     )
     # As the metadata prepares it: the gpu.hi slot of every block, the read state splits it by level.
-    lv0, _ = manager.get_level_page_tables(
+    lv0, _ = manager.cache_levels_reader.page_tables(
         list(request_ids), int(num_blocks.max()), read_group(manager)
     )
     table = torch.from_numpy(lv0).clamp(min=0)
@@ -131,7 +131,7 @@ def test_selected_rows_come_from_the_level_of_their_block(layer):
             BLOCKS * int(manager.tokens_per_block),
             3,
         )
-        _, lv1 = manager.get_level_page_tables([1, 2], BLOCKS, read_group(manager))
+        _, lv1 = manager.cache_levels_reader.page_tables([1, 2], BLOCKS, read_group(manager))
         in_lo = lv1 >= 0
         assert in_lo[:, 2:10].all() and not in_lo[:, :2].any() and not in_lo[:, 10:].any()
         metadata = _generation_metadata(manager, [1, 2], kv_len, rows_per_request)

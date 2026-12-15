@@ -335,3 +335,50 @@ def test_what_gpu_lo_cannot_serve_is_refused_at_start_up_or_when_a_request_arriv
         manager.mapping = SimpleNamespace(pp_size=pp_size, cp_size=cp_size)
         with pytest.raises(ValueError, match="needs pipeline_parallel_size 1 and no context"):
             lv.describe_low_pools(manager)
+
+
+def test_malformed_level_list_runs_raise_value_error():
+    """Odd run bounds or non-monotonic ranges in a wire level list must fail fast instead of silently truncating."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.transfer import (
+        encode_level_list,
+        incoming_in_place_blocks,
+    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        AttentionLayerConfig,
+        BufferConfig,
+        CacheTier,
+        GpuCacheTierConfig,
+        KVCacheManagerConfig,
+    )
+
+    cfg = KVCacheManagerConfig(
+        tokens_per_block=32,
+        cache_tiers=[
+            GpuCacheTierConfig(quota=8 << 20, transfer=[1]),
+            GpuCacheTierConfig(quota=8 << 20, codec_index=0),
+        ],
+        layers=[AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=1024)])],
+    )
+    mgr = SimpleNamespace(
+        impl=SimpleNamespace(
+            init_config=cfg,
+            cache_tier_list=[CacheTier.GPU_MEM, CacheTier.GPU_MEM],
+            get_life_cycle_pool_group_indices=lambda lv: [0],
+        ),
+        tokens_per_block=32,
+        mapping=SimpleNamespace(enable_attention_dp=False, tp_rank=0),
+    )
+    bad_odd = SimpleNamespace(
+        py_disaggregated_params=SimpleNamespace(opaque_state=encode_level_list({0: {0: [0, 2, 4]}}))
+    )
+    with pytest.raises(ValueError, match="even run bounds"):
+        incoming_in_place_blocks(mgr, bad_odd, 0, 128)
+    bad_overlap = SimpleNamespace(
+        py_disaggregated_params=SimpleNamespace(
+            opaque_state=encode_level_list({0: {0: [0, 3, 2, 4]}})
+        )
+    )
+    with pytest.raises(ValueError, match="Malformed KV level list range"):
+        incoming_in_place_blocks(mgr, bad_overlap, 0, 128)

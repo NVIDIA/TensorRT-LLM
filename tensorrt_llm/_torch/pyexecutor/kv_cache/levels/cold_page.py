@@ -13,16 +13,9 @@ gpu.lo, leave the GPU unquantized into host.hi.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
-    DISK_LO,
-    GPU_HI,
-    GPU_LO,
-    HOST_HI,
-    HOST_LO,
-    LOW_PAGE_PER_HIGH_PAGE,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import HOST_HI, LOW_PAGE_PER_HIGH_PAGE
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
 from tensorrt_llm.logger import logger
 
@@ -50,7 +43,6 @@ class ColdPage(KVCacheCompressionManager):
     per page: when a look clears marks, the kept blocks of the other tracked requests are marked again."""
 
     provides_cold_page_codec = True
-    uses_iteration_lifecycle = True
 
     def __init__(
         self, config, codec_provider, *, pretrained_config=None, typical_request_tokens=None
@@ -73,25 +65,7 @@ class ColdPage(KVCacheCompressionManager):
             int, Tuple[range, range]
         ] = {}  # request id -> (window at the last commit point, tail)
         self._synced: Dict[int, Tuple[range, range, range, int]] = {}
-        self.marks_set = self.marks_cleared = self.marks_restored = 0
-
-    @property
-    def mixed_precision_high_window(self) -> Optional[Tuple[int, int]]:
-        # The levels keep the window: the manager builds no high-precision window layers for it.
-        return None
-
-    @property
-    def level_transition_cells(self) -> Dict[Tuple[str, str], str]:
-        if self.cold_page_v2:
-            return {(GPU_HI, GPU_LO): "pressure", (GPU_HI, HOST_HI): "page_pressure"}
-        cells = {
-            (GPU_HI, HOST_LO): "pressure",
-            (HOST_LO, GPU_HI): "return",
-            (DISK_LO, GPU_HI): "return",
-        }
-        if self.has_window:
-            cells[(GPU_HI, HOST_HI)] = "page_pressure"
-        return cells
+        self.marks_set = self.marks_cleared = 0
 
     # ---- the default shares of the host and the disk ----
 
@@ -235,13 +209,6 @@ class ColdPage(KVCacheCompressionManager):
         self._tail.pop(int(request_id), None)
         self._synced.pop(int(request_id), None)
 
-    def stats(self) -> Dict[str, Any]:
-        return {
-            "cold_page_window": [self.first_n, self.last_n],
-            "cold_page_window_marks_set": self.marks_set,
-            "cold_page_window_marks_cleared": self.marks_cleared,
-        }
-
     # ---- the rule ----
 
     def _marks(self) -> bool:
@@ -273,7 +240,7 @@ class ColdPage(KVCacheCompressionManager):
         history = max(levels.history_tokens(request_id), int(computed_tokens))
         head, tail = self._kept_blocks(history, num_blocks)
         commit = self._commit_window(history, int(kv_cache.num_committed_tokens), head, tail)
-        ver = int(getattr(kv_cache, "page_storage_version", -1))
+        ver = int(kv_cache.page_storage_version)
         sig = (head, commit, tail, ver)
         if ver >= 0 and self._synced.get(request_id) == sig:
             return
@@ -313,6 +280,4 @@ class ColdPage(KVCacheCompressionManager):
                     if block in cleared
                 ]
                 if needed:
-                    self.marks_restored += levels.set_pressure_target(
-                        other, needed, HOST_HI, self._marked_groups
-                    )
+                    levels.set_pressure_target(other, needed, HOST_HI, self._marked_groups)

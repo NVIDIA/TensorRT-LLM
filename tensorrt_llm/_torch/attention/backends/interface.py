@@ -480,7 +480,8 @@ class AttentionMetadata:
         from ...pyexecutor.kv_cache.mixed_precision_staging import \
             MixedPrecisionKVStaging
 
-        if view is None or view.manager is not manager:
+        if view is None or getattr(view.manager, "manager",
+                                   view.manager) is not manager:
             # Built once per metadata object (eager or CUDA graph copy); the
             # reserved buffer-pool block is shared, so the staging copy is
             # allocated and zeroed once per rank and the KV budget profiling

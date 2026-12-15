@@ -4953,7 +4953,7 @@ class KvCacheCreator:
         if choice is not None and choice.runs:
             # Cache levels: the codec provider of the low-precision pages (the family's format; for main's cold-page
             # page main's own object, from the user's options without the window, which the levels keep).
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.cold_page import (
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.cold_page import (
                 ColdPage, codec_options)
 
             if not self._cold_page_codec_provider_built:
@@ -5210,6 +5210,8 @@ class KvCacheCreator:
         ) or self._should_create_separate_draft_kv_cache():
             return False
         if self._llm_args.kv_cache_compression_config is not None:
+            return False
+        if self._cache_levels_runs("mixed_dtype"):
             return False
         if getattr(self._speculative_config, "enable_confidence_scheduling",
                    False):

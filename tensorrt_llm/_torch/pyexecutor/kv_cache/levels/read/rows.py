@@ -16,23 +16,18 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
     _Region,
 )
 from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
+from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
-#: Name of the low format (``kv_cache_config.cache_levels.low_format``).
-NVFP4_ROWS = "nvfp4_rows"
+#: Name of the low format (``cache levels encoded row format``).
+from ..plan import NVFP4_ROWS
+
 KEY_ROLE = "key"
 VALUE_ROLE = "value"
 #: The conversion kernel reads a pool through a view whose base it takes as 16-byte aligned.
 ROW_ALIGNMENT = 16
 #: A kernel launch takes one grid row per page.
 _MAX_PAGES_PER_LAUNCH = 4096
-
-
-def nvfp4_row_bytes(head_dim: int) -> int:
-    """Bytes of one NVFP4 row record of ``head_dim`` values (main's ``_NVFP4Codec.row_bytes``)."""
-    if head_dim % 16:
-        raise ValueError(f"NVFP4 rows need a head dimension divisible by 16, got {head_dim}")
-    return (head_dim // 16 * 9 + 7) // 8 * 8
 
 
 @dataclass(frozen=True)
@@ -203,7 +198,11 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
             roles = by_layer[layer_id]
             heads, head_dim = codec_state.geometry[layer_id]
             rows = tokens_per_block * heads
-            row_bytes = nvfp4_row_bytes(head_dim)
+            from tensorrt_llm._torch.attention.kernels.blackwell.mixed_precision_kv import (
+                get_mixed_precision_kv_row_bytes,
+            )
+
+            row_bytes = get_mixed_precision_kv_row_bytes(DataType.NVFP4, head_dim)
             data_roles = [KEY_ROLE] + ([VALUE_ROLE] if VALUE_ROLE in roles else [])
             for role in data_roles:
                 if int(roles[role].raw_bytes) != rows * head_dim * element_bytes:

@@ -320,7 +320,7 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
         mgr = SimpleNamespace(
             impl=native,
             tokens_per_block=32,
-            _cache_levels_capacity=SimpleNamespace(level1=1),
+            _encoded_gpu_level=1,
         )
         restore_levels = [1 if lv in (1, 2) else 0 for lv in page_levels]
         kv_cache = SimpleNamespace(
@@ -383,7 +383,7 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
     shared_mgr = SimpleNamespace(
         impl=shared_native,
         tokens_per_block=32,
-        _cache_levels_capacity=SimpleNamespace(level1=1),
+        _encoded_gpu_level=1,
     )
     shared_kc = SimpleNamespace(
         num_committed_tokens=3 * 32,
@@ -394,3 +394,85 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
     )
     monkeypatch.setattr(reuse_mod, "read_in_place_layer_groups", lambda _native: frozenset({0, 1}))
     assert reuse_fit_cut(shared_mgr, shared_kc, prompt_tokens=10 * 32) == 2 * 32
+
+
+def test_reuse_fit_cut_validates_global_cut_across_multiple_encoded_pools(monkeypatch):
+    """When two encoded pools share one native pool, recomputation headroom must check the global min cut."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse as reuse_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_fit_cut
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        AttentionLayerConfig,
+        BufferConfig,
+        CacheTier,
+        GpuCacheTierConfig,
+        HostCacheTierConfig,
+        KVCacheManagerConfig,
+    )
+
+    cfg = KVCacheManagerConfig(
+        tokens_per_block=32,
+        cache_tiers=[
+            GpuCacheTierConfig(quota=8 << 20, evict=[1], transfer=[1]),
+            GpuCacheTierConfig(quota=8 << 20, codec_index=0, evict=[2]),
+            HostCacheTierConfig(quota=16 << 20, codec_index=0, restore=[1]),
+        ],
+        layers=[AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=1024)])],
+    )
+    # Pool 0 of level 1 has 1 free slot (cut=1 block); pool 1 has 3 free slots (cut=3 blocks).
+    # Global min cut = 1 block -> remaining 4 prompt blocks * 2 groups = 8 native slots needed,
+    # but shared native pool 0 only has 6 free slots -> must return None!
+    stats = {
+        0: [SimpleNamespace(total=10, free=6, evictable=0)],
+        1: [
+            SimpleNamespace(total=9, free=1, evictable=0),
+            SimpleNamespace(total=9, free=3, evictable=0),
+        ],
+    }
+    native = SimpleNamespace(
+        init_config=cfg,
+        cache_tier_list=[CacheTier.GPU_MEM, CacheTier.GPU_MEM, CacheTier.HOST_MEM],
+        get_life_cycle_pool_group_indices=lambda lv: [0, 0] if int(lv) == 0 else [0, 1],
+        get_storage_statistics=lambda lv: stats[int(lv)],
+    )
+    mgr = SimpleNamespace(impl=native, tokens_per_block=32, _encoded_gpu_level=1)
+    kc = SimpleNamespace(
+        num_committed_tokens=4 * 32,
+        get_page_info=lambda g: {
+            "level": np.array([2, 2, 2, 2], dtype=np.int8),
+            "restore_level": np.array([1, 1, 1, 1], dtype=np.int8),
+        },
+    )
+    monkeypatch.setattr(reuse_mod, "read_in_place_layer_groups", lambda _n: frozenset({0, 1}))
+    assert reuse_fit_cut(mgr, kc, prompt_tokens=5 * 32) is None
+
+
+def test_choose_levels_handles_plain_v1_manager_class_without_attribute_error():
+    """Passing a plain V1 manager class lacking cache_levels_low_formats must not raise AttributeError."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import CacheLevelsFacts, choose_levels
+
+    class _PlainV1Manager:
+        pass
+
+    args = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            dtype="mixed_nvfp4_fp8",
+            use_kv_cache_manager_v2=False,
+            mixed_precision_kv=SimpleNamespace(first_n=64, last_n=64, high="fp8", low="nvfp4"),
+            cache_levels=None,
+        ),
+        kv_cache_compression_config=None,
+        max_beam_width=1,
+        enable_locality_domains=False,
+        kv_connector_config=None,
+        sparse_attention_config=None,
+        context_parallel_size=1,
+    )
+    choice = choose_levels(args, None, _PlainV1Manager, CacheLevelsFacts())
+    assert choice is not None and choice.keeps_mains_code
+    assert any("V1" in r for r in choice.reasons)

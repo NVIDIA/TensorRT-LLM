@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -100,28 +99,12 @@ def layer_group_kinds(manager: "KVCacheManagerV2") -> List[dict]:
     return kinds
 
 
-@dataclass(frozen=True)
-class CacheLevelsCapacity:
-    """Read-in-place GPU level index; built once at start-up."""
-
-    level1: int
-
-
-def gpu_capacity(manager: "KVCacheManagerV2") -> Optional[CacheLevelsCapacity]:
-    from .plan import first_read_in_place_level
-
-    level1 = first_read_in_place_level(manager.impl)
-    if level1 is None or level1 == 0:
-        return None
-    return CacheLevelsCapacity(level1=int(level1))
-
-
 def chunked_window_rule(manager: "KVCacheManagerV2") -> bool:
     """Whether only a request's window and current chunk must fit gpu.hi."""
     from .plan import read_in_place_layer_groups
 
-    choice, capacity = manager._level_plan.choice, manager._cache_levels_capacity
-    if choice.feature != MIXED_DTYPE or not choice.chunked_prefill or capacity is None:
+    choice, level1 = manager._level_plan.choice, manager._encoded_gpu_level
+    if choice.feature != MIXED_DTYPE or not choice.chunked_prefill or level1 is None:
         return False
     # Window demotion requires committed blocks (block reuse enabled).
     kv_cfg = getattr(manager, "_cache_levels_kv_cache_config", None)
@@ -150,7 +133,7 @@ def longest_request(manager: "KVCacheManagerV2", upper: int, held: int) -> int:
 
     from .plan import read_in_place_layer_groups
 
-    native, level1 = manager.impl, _level(manager._cache_levels_capacity.level1)
+    native, level1 = manager.impl, _level(manager._encoded_gpu_level)
     pools = native.get_life_cycle_pool_group_indices(level1)
     stats = native.get_storage_statistics(level1)
     in_place_groups = read_in_place_layer_groups(native)
@@ -348,7 +331,8 @@ class CacheLevelsRuntime:
         )
 
     def _move_window(self, requests: Iterable[object]) -> None:
-        group = self.reader_layer_groups[0]
+        groups = self.reader_layer_groups
+        group = groups[0]
         peer_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
         for req in requests:
             if getattr(req, "is_dummy_request", False) or not self.is_running(req):
@@ -365,8 +349,16 @@ class CacheLevelsRuntime:
             own_lv = np.asarray(info["level"])
             if peer_cache:
                 peer_cache[req_id] = (own_lv.copy(), np.array(info["slot"], copy=True))
-            levels = own_lv[self.first_block : end]
-            blocks = (self.first_block + np.flatnonzero(levels == 0)).tolist()
+            if len(groups) == 1:
+                blocks = (
+                    self.first_block + np.flatnonzero(own_lv[self.first_block : end] == 0)
+                ).tolist()
+            else:
+                in_level0 = own_lv[self.first_block : end] == 0
+                for g in groups[1:]:
+                    g_lv = np.asarray(kv_cache.get_page_info(g)["level"])
+                    in_level0 |= g_lv[self.first_block : end] == 0
+                blocks = (self.first_block + np.flatnonzero(in_level0)).tolist()
             moved, retry_needed = (
                 self.transfer(req_id, blocks, GPU_LO, owner_info=info, peer_cache=peer_cache)
                 if blocks
@@ -398,13 +390,23 @@ class CacheLevelsRuntime:
         if ended:
             self._move_window([request])
 
-    def note(self, hook: str, *args) -> None:
-        if hook == "forget_request":
-            self._covered_end.pop(int(args[0]), None)
-            self._retry.pop(int(args[0]), None)
-        call = getattr(self.method, hook, None)
-        if call is not None:
-            call(*args)
+    def forget_request(self, request_id: int) -> None:
+        req_id = int(request_id)
+        self._covered_end.pop(req_id, None)
+        self._retry.pop(req_id, None)
+        if self.method is not None and hasattr(self.method, "forget_request"):
+            self.method.forget_request(req_id)
+
+    def on_request_resumed(self, request_id: int) -> None:
+        req_id = int(request_id)
+        self._covered_end.pop(req_id, None)
+        self._retry.pop(req_id, None)
+        if self.method is not None and hasattr(self.method, "on_request_resumed"):
+            self.method.on_request_resumed(req_id)
+
+    def on_request_suspended(self, request: object) -> None:
+        if self.method is not None and hasattr(self.method, "on_request_suspended"):
+            self.method.on_request_suspended(request)
 
     def close(self) -> None:
         if self.reader is not None:

@@ -1503,7 +1503,6 @@ class CacheLevelsBatch:
 
     def _reads_level1(self, has_level1: bool) -> bool:
         # A captured graph (and its pre-capture warmup/prepare) replays the same kernels for every later batch:
-        # always read both levels there so every captured kernel warms up before capture and level1_columns stays fresh.
         return has_level1 or self._is_cuda_graph or torch.cuda.is_current_stream_capturing()
 
     def needs_gather(self, is_generation: bool) -> bool:
@@ -1862,7 +1861,9 @@ class CacheLevelsBatch:
             host.copy_(mapping)
             return host.to(device, non_blocking=True)
 
-        if not bool(in_level1.any()):
+        if not self._reads_level1(self.ctx_has_level1) or (
+            not on_device and not bool(in_level1.any())
+        ):
             self.ctx_key_mapping_fp8 = None
             self.ctx_key_mapping_scale = None
             self.ctx_keys_in_level1 = None

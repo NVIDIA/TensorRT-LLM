@@ -13,7 +13,7 @@ SPDX-License-Identifier: Apache-2.0
   - [Cold-Page Quantization](#cold-page-quantization)
     - [TurboQuant Cold Pages](#turboquant-cold-pages)
   - [TriAttention](#triattention)
-  - [Level Methods](#level-methods)
+  - [Cache Levels (prototype)](#cache-levels-prototype)
 - [Support](#support)
 - [Further Reading](#further-reading)
 
@@ -520,7 +520,7 @@ For calibration, configuration parameters, and current requirements, see the
 
 ### Cache Levels (prototype)
 
-The mixed-precision KV dtype and cold-page quantization store each block once, in one cache level of
+The mixed-precision KV dtype and cold-page quantization store each page once, in one cache level of
 KVCacheManagerV2. A cache level is one hardware tier at one precision: `gpu.hi` (where new tokens are
 written), `gpu.lo` (low-precision Pages that Attention reads in place), `host.hi`, `host.lo`, `disk.hi`
 and `disk.lo`. Both features are configured as before:
@@ -541,13 +541,16 @@ a list of one to three numbers, the same fractions in the order GPU, host, disk.
 takes the feature's default:
 
 - The mixed-precision KV dtype: `gpu.hi` keeps the first and last N tokens of the running requests and one
-  iteration's new tokens, and `gpu.lo` takes the rest of the GPU budget (at least 0.1). With chunked
+  iteration's new tokens (plus one extra iteration when overlap scheduling is active), and `gpu.lo` takes the
+  rest of the GPU budget (at least 0.1). With chunked
   prefill a request's earlier chunks move to `gpu.lo`, so only its first and last N tokens and its current
   chunk must fit `gpu.hi`; without chunked prefill a request must fit `gpu.hi` by itself. The host and the
   disk are split like the GPU.
 - `cold_page_v2`: `gpu.lo` takes 0.1 of the GPU budget.
 
-A deployment that cannot use the levels runs the feature as before, and the start-up log says why.
+When `cache_levels` fractions and `cold_page_v2` are left unset, an unsupported deployment falls back to the
+existing implementation and logs why; explicit `cache_levels` fractions or `cold_page_v2: true` fail fast with
+a validation error.
 
 ```yaml
 kv_cache_config:

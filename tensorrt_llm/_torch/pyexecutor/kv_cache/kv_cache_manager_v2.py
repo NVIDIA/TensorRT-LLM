@@ -2725,7 +2725,7 @@ class KVCacheManagerV2(BaseResourceManager):
     _level_plan: Optional[object] = None
     _cache_levels_runtime: Optional[object] = None
     _level_method: Optional[object] = None
-    _cache_levels_capacity: Optional[object] = None
+    _encoded_gpu_level: Optional[int] = None
     _cache_levels_handover: Optional[set] = None
     _cache_levels_gpu_quota: Optional[int] = None
     _cache_levels_kv_cache_config: Optional[object] = None
@@ -2843,50 +2843,6 @@ class KVCacheManagerV2(BaseResourceManager):
         if not attention_enters_staging(type(self)):
             return None
         return attach_cache_levels_staging_reader(self, codec_provider)
-
-    def get_level_page_tables(
-        self,
-        request_ids: Sequence[int],
-        max_blocks: int,
-        layer_group_id: Optional[int] = None,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Return ``(lv0_slots, lv1_slots)`` page tables of shape ``(len(request_ids), max_blocks)`` int32."""
-        reader = getattr(self, "cache_levels_reader", None)
-        if reader is not None:
-            return reader.page_tables(request_ids, max_blocks, layer_group_id)
-        group = 0 if layer_group_id is None else int(layer_group_id)
-        lv0 = np.full((len(request_ids), max_blocks), -1, dtype=np.int32)
-        lv1 = np.full_like(lv0, -1)
-        for row, req_id in enumerate(request_ids):
-            cache = self.kv_cache_map.get(req_id)
-            if cache is None:
-                continue
-            pages = cache.get_base_page_indices(group)
-            n = min(len(pages), max_blocks)
-            if n:
-                lv0[row, :n] = pages[:n]
-        return lv0, lv1
-
-    def get_low_level_pool_info(
-        self, layer_group_id: Optional[int] = None
-    ) -> Optional[Dict[str, Any]]:
-        """Return base address and layout metadata of the low-precision GPU pool for ``layer_group_id``."""
-        reader = getattr(self, "cache_levels_reader", None)
-        if reader is None:
-            return None
-        group = reader._group(layer_group_id)
-        pages = reader.layout.groups.get(group)
-        if pages is None:
-            return None
-        return {
-            "level": int(getattr(reader.layout, "level", 1)),
-            "layer_group_id": group,
-            "base_address": int(pages.pool_base),
-            "page_bytes": int(pages.page_bytes),
-            "num_slots": int(pages.num_slots),
-            "tokens_per_block": int(self.tokens_per_block),
-            "low_format": self.low_level_format,
-        }
 
     @property
     def low_level_format(self) -> Optional[str]:
@@ -3931,10 +3887,16 @@ class KVCacheManagerV2(BaseResourceManager):
         if host_tier_numa_node is not None:
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
         if self._get_external_cache_bytes(candidate):
+            tier0 = config.cache_tiers[0]
+            updated_tier0 = (
+                replace(tier0, quota=candidate.get_quota(GPU_LEVEL))
+                if isinstance(tier0, GpuCacheTierConfig)
+                else GpuCacheTierConfig(quota=candidate.get_quota(GPU_LEVEL))
+            )
             config = replace(
                 config,
                 cache_tiers=[
-                    GpuCacheTierConfig(quota=candidate.get_quota(GPU_LEVEL)),
+                    updated_tier0,
                     *config.cache_tiers[1:],
                 ],
             )
@@ -4070,12 +4032,12 @@ class KVCacheManagerV2(BaseResourceManager):
         if self._level_plan is not None:
             # Cache levels: what gpu.hi holds of one request, as above, or with the mixed dtype's chunked prefill what
             # the two GPU levels hold of it (levels.runtime.longest_request).
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import (
-                gpu_capacity,
-                longest_request,
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+                first_read_in_place_level,
             )
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import longest_request
 
-            self._cache_levels_capacity = gpu_capacity(self)
+            self._encoded_gpu_level = first_read_in_place_level(self.impl)
             max_num_tokens = longest_request(self, max_seq_len, max_num_tokens)
 
         if max_seq_len > max_num_tokens:
@@ -7853,7 +7815,7 @@ class KVCacheManagerV2(BaseResourceManager):
         pre_capacity = kv_cache.capacity
         new_capacity = pre_capacity + 1 + draft_slots
         if (
-            self._cache_levels_capacity is not None
+            self._encoded_gpu_level is not None
             and self.max_total_draft_tokens > 0
             and not req.is_dummy_request
         ):
@@ -8089,7 +8051,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         self._set_page_index_bufs(request_id, kv_cache)
         if self._cache_levels_runtime is not None:
-            self._cache_levels_runtime.note("on_request_resumed", request_id)
+            self._cache_levels_runtime.on_request_resumed(request_id)
 
     def _resume_and_restore(
         self, req_id: int, kv_cache, optional_reuse_groups=None, *, optional_reuse_endpoints=None
@@ -9104,7 +9066,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache is not None and kv_cache.is_active:
             kv_cache.suspend()
             if self._cache_levels_runtime is not None:
-                self._cache_levels_runtime.note("on_request_suspended", req)
+                self._cache_levels_runtime.on_request_suspended(req)
 
     def resume_request(self, req: LlmRequest) -> bool:
         """Resume a previously-suspended KV cache for *req*.
@@ -10647,12 +10609,10 @@ class KVCacheManagerV2(BaseResourceManager):
             ],
             "host": None,
         }
-        if self._cache_levels_capacity is not None:
+        if self._encoded_gpu_level is not None:
             pool_utilization["gpu_low"] = [
                 self._utilization(stat.total, stat.available)
-                for stat in self._get_storage_statistics(
-                    CacheLevel(self._cache_levels_capacity.level1)
-                )
+                for stat in self._get_storage_statistics(CacheLevel(self._encoded_gpu_level))
             ]
         host_levels = [
             level
@@ -10677,10 +10637,10 @@ class KVCacheManagerV2(BaseResourceManager):
         committed_stats = self.impl.get_committed_stats()
 
         allocated_bytes = self.impl.get_quota(GPU_LEVEL)
-        if self._cache_levels_capacity is not None:
+        if self._encoded_gpu_level is not None:
             # Cache levels: the low-precision GPU level is GPU memory too, so the bytes this manager holds on the device
             # are both levels.
-            allocated_bytes += self.impl.get_quota(CacheLevel(self._cache_levels_capacity.level1))
+            allocated_bytes += self.impl.get_quota(CacheLevel(self._encoded_gpu_level))
 
         kv_cache_stats.max_num_blocks = max_num_blocks
         kv_cache_stats.free_num_blocks = free_num_blocks
@@ -10980,16 +10940,7 @@ class KVCacheManagerV2(BaseResourceManager):
         event_manager = self.event_manager
         if event_manager is None:
             return []
-        events = event_manager.get_latest_events(timeout_ms)
-        if events and self._stats_levels_by_precision():
-            # Cache levels, only where a hardware holds both precisions (gpu.hi + gpu.lo: level index 1 is GPU memory):
-            # the hardware and the precision of a level beside its index, in stored, updated and created events.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.events import annotate_events
-
-            return annotate_events(
-                events, self._stats_cache_level_tier_names(), self._stats_cache_level_precisions()
-            )
-        return events
+        return event_manager.get_latest_events(timeout_ms)
 
     @property
     def streaming_kv_events_enabled(self) -> bool:
@@ -11520,6 +11471,15 @@ class KVCacheManagerV2(BaseResourceManager):
         self.index_mapper.remove_sequence(request_id)
         self._early_freed_index_requests.add(request_id)
 
+    def _forget_cache_level_request(self, request_id: int) -> None:
+        self._mixed_precision_low_prefix_len.pop(request_id, None)
+        if self._cache_levels_never_resumed:
+            self._cache_levels_never_resumed.discard(request_id)
+        if self._cache_levels_handover:
+            self._cache_levels_handover.discard(request_id)
+        if self._cache_levels_runtime is not None:
+            self._cache_levels_runtime.forget_request(request_id)
+
     def _remove_kv_cache(self, request_id: int) -> None:
         """Forget a sequence made by `_create_kv_cache`: drop it from the map,
         close it, clear its stats exclusion and free its index slot. Calling
@@ -11531,13 +11491,7 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache.discard_pending_stats()
         if self._sharing is not None:
             self._sharing._on_free(request_id, kv_cache)
-        self._mixed_precision_low_prefix_len.pop(request_id, None)
-        if self._cache_levels_never_resumed:
-            self._cache_levels_never_resumed.discard(request_id)
-        if self._cache_levels_handover:
-            self._cache_levels_handover.discard(request_id)  # its hand-over ends with its KV cache
-        if self._cache_levels_runtime is not None:
-            self._cache_levels_runtime.note("forget_request", request_id)
+        self._forget_cache_level_request(request_id)
         if self.num_locality_domains > 1:
             self._locality_domain_load[kv_cache.locality_domain_id] -= 1
         kv_cache.close()
@@ -11674,6 +11628,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Nothing of the id is left to free, so a new request with the same id takes the normal path.
         self._early_freed_index_requests.discard(request_id)
         self.kv_cache_map.pop(request_id, None)
+        self._forget_cache_level_request(request_id)
         kv_cache.discard_pending_stats()
         self._deferred_closes.append((request_id, kv_cache))
         return True

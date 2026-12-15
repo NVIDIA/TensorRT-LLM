@@ -18,6 +18,7 @@ tokens of a sequence in gpu.hi, the blocks between them in gpu.lo, read in place
 
 Each manager is built the way the executor builds it (``cache_levels_helpers.build``) on a tiny shape."""
 
+import numpy as np
 import pytest
 import torch
 from cache_levels_helpers import (
@@ -44,8 +45,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
     first_read_in_place_level,
     has_explicit_levels,
     holds_layer_group,
-    is_read_in_place_layer_group,
     native_levels,
+    read_in_place_layer_groups,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm.llmapi import KvCacheLevelsConfig
@@ -113,10 +114,11 @@ def test_nothing_configured_is_mains_manager(family):
             not in b.resource_manager.resource_managers
         )
         assert first_read_in_place_level(native) is None and manager.low_level_format is None
-        assert manager.get_low_level_pool_info() is None
+        assert getattr(manager, "cache_levels_reader", None) is None
         one = request(1, prompt(family, 3))
         prefill(b, one)
-        lv0, lv1 = manager.get_level_page_tables([1], 4)
+        lv0 = np.array([list(manager.kv_cache_map[1].get_base_page_indices(0))[:4]], dtype=np.int32)
+        lv1 = np.full_like(lv0, -1)
         assert (lv0[0, :3] >= 0).all() and (lv1 == -1).all()
         assert moved(manager) == {}
         finish(b, one)
@@ -128,8 +130,8 @@ def test_the_mixed_dtype_builds_a_low_gpu_level_read_in_place(family):
         manager, native = b.manager, b.manager.impl
         assert levels(manager) == ("gpu.hi", "gpu.lo")
         assert _kind(manager, 0, 1) == ALGORITHM and _kind(manager, 1, 0) == FORBIDDEN
-        assert first_read_in_place_level(native) == 1 and is_read_in_place_layer_group(
-            native, read_group(manager)
+        assert first_read_in_place_level(native) == 1 and (
+            read_group(manager) in read_in_place_layer_groups(native)
         )
         assert manager.low_level_format is not None
         # The default split gives gpu.lo at least 0.1, less where the layer groups never read there keep main's
@@ -230,7 +232,7 @@ def test_the_window_keeps_the_first_and_last_n_in_gpu_hi_and_moves_the_rest_to_g
         info = cache.get_page_info(group)
         blocks = len(info["level"])
         assert info["level"].tolist() == [0, 0] + [1] * 8 + [0] * (blocks - 10)
-        lv0, lv1 = manager.get_level_page_tables([1], blocks, group)
+        lv0, lv1 = manager.cache_levels_reader.page_tables([1], blocks, group)
         assert ((lv0[0] >= 0) != (lv1[0] >= 0)).all()
         assert (lv1[0, 2:10] >= 0).all() and (lv0[0, :2] >= 0).all()
         assert moved(manager) == {(0, 1, "ALGORITHM"): 8}
@@ -297,7 +299,7 @@ def test_cold_page_v2_quantizes_into_gpu_lo_and_never_back_into_gpu_hi(family):
         assert 1 in native_levels(native)[len(expected) - 1].restore  # host.lo restores to gpu.lo
         if family == "dsv4":
             groups = range(len(native.get_life_cycle_pool_group_indices(CacheLevel(0))))
-            unread = [g for g in groups if not is_read_in_place_layer_group(native, g)]
+            unread = [g for g in groups if int(g) not in read_in_place_layer_groups(native)]
             assert unread and all(holds_layer_group(native, 2, g) for g in unread)
             assert not any(holds_layer_group(native, 1, g) for g in unread)
         else:
@@ -366,9 +368,7 @@ def test_a_reused_history_read_in_gpu_lo_is_cut_to_what_gpu_lo_holds():
         get_life_cycle_pool_group_indices=lambda level: [0],
         get_storage_statistics=lambda level: [SimpleNamespace(total=20)],
     )
-    manager = SimpleNamespace(
-        impl=native, tokens_per_block=32, _cache_levels_capacity=SimpleNamespace(level1=1)
-    )
+    manager = SimpleNamespace(impl=native, tokens_per_block=32, _encoded_gpu_level=1)
 
     def cache(blocks):
         return SimpleNamespace(
@@ -416,7 +416,7 @@ def test_dsv4_groups_never_read_in_gpu_lo_keep_mains_level0_slots(feature, max_t
     with built("dsv4", kv, compression) as b:
         native = b.manager.impl
         ours = slots(b.manager)
-        unread = [g for g in range(len(ours)) if not is_read_in_place_layer_group(native, g)]
+        unread = [g for g in range(len(ours)) if int(g) not in read_in_place_layer_groups(native)]
         gpu_bytes = sum(int(native.get_quota(CacheLevel(level))) for level in (0, 1))
         assert levels(b.manager)[:2] == ("gpu.hi", "gpu.lo")
     assert unread

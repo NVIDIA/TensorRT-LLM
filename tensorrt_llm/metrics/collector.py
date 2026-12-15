@@ -289,7 +289,6 @@ class PrometheusExposure:
         # Registered on first use: only a deployment whose cache levels have two
         # precisions on one hardware reports them (see _log_level_precisions).
         self._gauge_cls = Gauge
-        self.kv_cache_level_precision = None
         self.kv_cache_level_allocated_bytes = None
         activity_labelnames = (*iteration_labelnames, "window")
         self.conversation_unique_seen = Gauge(
@@ -1023,21 +1022,16 @@ class PrometheusExposure:
         if not precisions:
             return
         tiers = iteration_stats.get("kvCacheLevelTiers", [])
-        if self.kv_cache_level_precision is None:
+        if self.kv_cache_level_allocated_bytes is None:
             level_labels = [
                 *self.labels, self.labelname_dp_rank,
                 self.labelname_cache_level, self.labelname_cache_tier,
                 "cache_precision"
             ]
-            self.kv_cache_level_precision = self._gauge_cls(
-                name=self.metric_prefix + "kv_cache_level_precision",
-                documentation=
-                "1 for each configured KV cache level; cache_precision says "
-                "whether the level stores high- or low-precision pages",
-                labelnames=level_labels)
             self.kv_cache_level_allocated_bytes = self._gauge_cls(
                 name=self.metric_prefix + "kv_cache_level_allocated_bytes",
-                documentation="Bytes given to each configured KV cache level",
+                documentation=
+                "Bytes allocated to each configured KV cache level",
                 labelnames=level_labels)
         allocated = iteration_stats.get("kvCacheAllocatedBytesByLevel") or []
         for level, precision in enumerate(precisions):
@@ -1048,7 +1042,6 @@ class PrometheusExposure:
                 "cache_precision":
                 str(precision),
             }
-            self._log_gauge(self.kv_cache_level_precision, 1, labels=labels)
             if level < len(allocated) and isinstance(
                     allocated[level], int) and allocated[level] >= 0:
                 self._log_gauge(self.kv_cache_level_allocated_bytes,

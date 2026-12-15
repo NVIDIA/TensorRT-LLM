@@ -20,6 +20,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
     choose_levels,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _dummy_llm_args(*, dtype="fp8", cold_page=False, cold_page_v2=False, window=None):
     mixed = SimpleNamespace(first_n=256, last_n=256, high="fp8", low="nvfp4")
@@ -132,3 +134,53 @@ def test_mixed_precision_allows_reuse_off():
     facts = CacheLevelsFacts(kv_cache_config=llm_args.kv_cache_config)
     choice = choose_levels(llm_args, model_cfg, _DummyMgr, facts)
     assert choice is not None and choice.runs and choice.gpu_lo, choice
+
+
+def test_modeling_v2_resolves_manager_from_runtime_hooks_without_duplicate_attribute():
+    """Modeling V2 targets declare kv_cache_manager_cls once on runtime_hooks; no duplicate class attr needed."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import modeling_v2_manager_cls
+
+    class _ReaderMgr:
+        cache_levels_modeling_v2_reader = "gather"
+
+    class _PlainMgr:
+        pass
+
+    class _SupportedTarget:
+        runtime_hooks = SimpleNamespace(kv_cache_manager_cls=_ReaderMgr)
+
+    class _UnsupportedTarget:
+        runtime_hooks = SimpleNamespace(kv_cache_manager_cls=_PlainMgr)
+
+    assert modeling_v2_manager_cls(_SupportedTarget) is _ReaderMgr
+    assert modeling_v2_manager_cls(_UnsupportedTarget) is None
+
+
+def test_modeling_v2_real_k31_targets_resolve_via_runtime_hooks_and_reject_unread_targets():
+    """Verify real K31 Modeling V2 targets resolve without duplicate attributes and unread targets raise NoTarget."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_RUNTIME_HOOKS
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+        MODELING_V2_MANAGER,
+        modeling_v2_manager_cls,
+    )
+
+    class _K31LikeTarget:
+        runtime_hooks = K31_RUNTIME_HOOKS
+
+    assert not hasattr(_K31LikeTarget, MODELING_V2_MANAGER)
+    resolved = modeling_v2_manager_cls(_K31LikeTarget)
+    assert resolved is K31_RUNTIME_HOOKS.kv_cache_manager_cls
+    args = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(dtype="mixed_nvfp4_fp8"),
+        kv_cache_compression_config=None,
+    )
+    _check_cache_levels(_K31LikeTarget, args)
+
+    class _OtherModelMgr:
+        pass
+
+    class _OtherModelTarget:
+        runtime_hooks = SimpleNamespace(kv_cache_manager_cls=_OtherModelMgr)
+
+    with pytest.raises(NoTarget):
+        _check_cache_levels(_OtherModelTarget, args)
