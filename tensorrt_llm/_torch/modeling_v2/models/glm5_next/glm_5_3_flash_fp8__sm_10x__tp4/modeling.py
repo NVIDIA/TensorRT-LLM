@@ -77,6 +77,7 @@ from .ops.moe.prefill_moe import PrefillMoeWorkspace
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
 from .refit import WeightRefit
 from .schedule import DENSE_MLP, LINEAR_ATTENTION, MixedRows, StepSchedule
+from .spec_worker import build_spec_worker
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
@@ -704,6 +705,19 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         step = StepSchedule.build(attn_metadata)
         return self.select_target(attn_metadata).mtp_forward(step, input_ids, hidden_states)
 
+    def mtp_cache_state(self, attn_metadata: AttentionMetadata) -> tuple:
+        """The addresses of the cache state the MTP layer's generation forward reads besides its
+        inputs: the KV lengths, the GLM block tables and the layer's latent and indexer pools."""
+        manager = attn_metadata.kv_cache_manager
+        layer = self.dims.mtp_layer
+        return (
+            id(manager),
+            attn_metadata.kv_lens_cuda.data_ptr(),
+            attn_metadata.mamba_metadata.glm_block_tables.data_ptr(),
+            manager.get_latent_state_buffer(layer).data_ptr(),
+            manager.get_index_state_buffer(layer).data_ptr(),
+        )
+
 
 class _VocabParallelHead:
     """The shell's vocabulary-parallel LM head on this target's GEMMs: decode-sized products on
@@ -854,11 +868,16 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
         self._refit: WeightRefit | None = None
         if self.model.dims.mtp:
             self.draft_model = DraftModel(self.model, self.lm_head)
-            self.spec_worker = get_spec_worker(
+            separate = should_use_separate_draft_kv_cache(self.spec_config)
+            self.spec_worker = build_spec_worker(
                 self.spec_config,
                 model_config,
                 mapping,
-                use_separate_draft_kv_cache=should_use_separate_draft_kv_cache(self.spec_config),
+                use_separate_draft_kv_cache=separate,
+                forward_state_key=self.model.mtp_cache_state,
+                fallback=lambda: get_spec_worker(
+                    self.spec_config, model_config, mapping, use_separate_draft_kv_cache=separate
+                ),
             )
             self.spec_worker.set_draft_model(self.draft_model)
             self.spec_worker.set_target_model(self)

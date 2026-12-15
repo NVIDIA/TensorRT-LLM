@@ -394,9 +394,11 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/glm5_next/test_glm5_next_routing.py
   - unittest/_torch/modeling_v2/models/glm5_next/test_glm5_next_generic_calls_audit.py
   # GLM-5.3-Flash targets' cpu_only checks: UNCERTIFIED_GENERIC_CALLS against the sources, text-only
-  # admission hook, layer-prefix schedules and in-place weight updates.
+  # admission hook, layer-prefix schedules, in-place weight updates and the steps whose later draft
+  # passes replay CUDA graphs.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_glm53_flash_fp8_layer_prefix.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_glm53_flash_fp8_refit.py
+  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_glm53_flash_fp8_draft_pass_graphs.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_uncertified_generic_calls.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_layer_prefix.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_uncertified_generic_calls.py

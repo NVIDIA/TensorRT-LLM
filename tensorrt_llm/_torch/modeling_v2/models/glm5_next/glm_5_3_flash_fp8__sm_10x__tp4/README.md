@@ -154,6 +154,13 @@ ascending order. Changing the bucket can change the indexer precision and GEMM o
 tactics. Check rollout log probabilities against the trainer at the batch sizes
 and capture buckets used for training.
 
+The MTP worker of a step with context rows runs after the decoder, outside these
+graphs. Its first draft pass covers every row of the step; the later passes see one
+row per request. The target's worker records the later passes as CUDA graphs the
+first time it meets a request count and replays them in later steps with that count,
+the same launches as the eager passes. `TRTLLM_GLM53_DRAFT_PASS_GRAPHS=0` keeps them
+eager.
+
 ## Updating the rollout policy
 
 Start with the block-FP8 checkpoint and `load_format: auto`. Set `modeling_v2: require`,
