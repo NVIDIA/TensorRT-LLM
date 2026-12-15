@@ -173,13 +173,13 @@ def test_drafter_block_outside_the_allocation_is_an_error():
         DFlashWorker._check_block_within_allocation(num_ctx, allocated, block_size=7)
 
 
-def _dspark_worker() -> DSparkWorker:
+def _dspark_worker(*, embedded: bool = False) -> DSparkWorker:
     worker = object.__new__(DSparkWorker)
     worker.spec_config = SimpleNamespace(
         max_draft_len=7,
         tokens_per_gen_step=8,
         spec_dec_mode=SpeculativeDecodingMode.DSPARK,
-        draft_is_embedded_in_target=False,
+        draft_is_embedded_in_target=embedded,
     )
     worker._ctx_buf_inited = False
     worker._dflash_attention_backend = "TRTLLM"
@@ -210,8 +210,7 @@ def test_dspark_unshifted_drafter_preserves_unshifted_runtime_width() -> None:
 
 @pytest.mark.parametrize("shift_label", [True, False])
 def test_draft_block_width_shift_label_only_affects_standalone_dspark(shift_label: bool) -> None:
-    config = _dspark_worker().spec_config
-    config.draft_is_embedded_in_target = True
+    config = _dspark_worker(embedded=True).spec_config
     assert get_draft_block_width(config, shift_label=shift_label) == 0
 
     config.spec_dec_mode = SpeculativeDecodingMode.DFLASH
@@ -229,7 +228,7 @@ def _init_dspark_ctx_buffers(
     )
     worker._lazy_init_ctx_buffers(
         draft_model,
-        SimpleNamespace(max_num_requests=1),
+        SimpleNamespace(max_num_requests=1, num_seq_slots=1),
         SimpleNamespace(kv_cache_manager=manager, kv_cache_block_offsets=None),
         manager,
     )

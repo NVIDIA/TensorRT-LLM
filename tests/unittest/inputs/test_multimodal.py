@@ -9,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from PIL import Image
 
 from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY, MediaModality
 from tensorrt_llm.inputs.multimodal import (
@@ -226,7 +227,6 @@ def test_mm_item_metadata_rejects_mismatched_embedding_lengths():
     input_processor = create_input_processor_with_hash(_ItemMetadataFakeProcessor([1]))
 
     with pytest.raises(ValueError, match="do not match"):
-        # pyrefly: ignore [unexpected-keyword]
         input_processor({"prompt": "unused"}, sampling_params=None)
 
 
@@ -267,7 +267,6 @@ def test_mm_item_metadata_rejects_wrong_return_type():
     input_processor = create_input_processor_with_hash(BadMetadataProcessor([2]))
 
     with pytest.raises(TypeError, match="must return a"):
-        # pyrefly: ignore [unexpected-keyword]
         input_processor({"prompt": "unused"}, sampling_params=None)
 
 
@@ -305,7 +304,7 @@ def test_item_metadata_selection_keeps_partitions_in_payload_order(indices) -> N
         input_partitions={
             "image": {"pixels": MultimodalItemPartition(item_lengths=(2, 3))},
             "audio": {
-                "features": MultimodalItemPartition(1, (1, 4)),
+                "features": MultimodalItemPartition.packed([1, 4], axis=1),
                 "shared": MultimodalItemPartition(item_axis=None),
             },
         },
@@ -558,6 +557,36 @@ class _KwargsHashFakeProcessor:
         return None
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("modality", "caller", "decoded", "kinds"),
+    [
+        ("image", torch.zeros(3, 4, 8), Image.new("RGB", (8, 4)), "float tensor and PIL image"),
+        (
+            "video",
+            VideoData([torch.zeros(3, 4, 8)], {}),
+            VideoData(np.zeros((1, 4, 8, 3), dtype=np.uint8), {}),
+            "float tensor and uint8 array",
+        ),
+        (
+            "image",
+            np.zeros((4, 8, 3), dtype=np.float32),
+            torch.zeros((3, 4, 8), dtype=torch.uint8),
+            "float array and uint8 tensor",
+        ),
+    ],
+)
+def test_reject_mixed_media_representations(modality, caller, decoded, kinds, reverse) -> None:
+    wrapped = create_input_processor_with_hash(_KwargsHashFakeProcessor())
+    items = [decoded, caller] if reverse else [caller, decoded]
+
+    with pytest.raises(
+        ValueError,
+        match=f"{modality} inputs in one request must use one representation; got {kinds}",
+    ):
+        wrapped({"prompt": "two items", "multi_modal_data": {modality: items}}, None)
+
+
 _CONTENT_HASH_SNAPSHOT = {
     "image": [
         1704823964,
@@ -624,6 +653,43 @@ _UUID_HASH_SNAPSHOT = {
 }
 
 
+def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> None:
+    class Processor(_KwargsHashFakeProcessor):
+        multimodal_hashing_supported = None
+        reject = True
+        concurrent_probe = False
+
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            if self.reject:
+                raise ValueError("prompt too long")
+            if self.concurrent_probe:
+                # A concurrent first-time probe succeeds while this fallback runs.
+                self.multimodal_hashing_supported = True
+            return [10, 101, 102, 20], {"multimodal_data": {"image": {}}}
+
+    processor = Processor()
+    wrapped = create_input_processor_with_hash(processor)
+    inputs = {"prompt": "unused", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
+    two_uuids = {**inputs, "multi_modal_uuids": {"image": ["a", "b"]}}
+    # A request both paths reject says nothing about hashing support.
+    with pytest.raises(ValueError, match="prompt too long"):
+        wrapped(inputs, None)
+    assert processor.multimodal_hashing_supported is None
+    processor.reject = False
+    _, extra = wrapped(inputs, None)
+    assert processor.multimodal_hashing_supported is True
+    assert extra["multimodal_input"].multimodal_hashes
+    # Two UUIDs for one image fail the hashing path only.
+    processor.multimodal_hashing_supported = None
+    wrapped(two_uuids, None)
+    assert processor.multimodal_hashing_supported is False
+    # A concurrent probe's success stands.
+    processor.multimodal_hashing_supported = None
+    processor.concurrent_probe = True
+    wrapped(two_uuids, None)
+    assert processor.multimodal_hashing_supported is True
+
+
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
     class Processor(_KwargsHashFakeProcessor):
         multimodal_hashing_supported = None
@@ -669,7 +735,10 @@ def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
 
 
 @pytest.mark.parametrize("hashing_enabled", [False, True])
-def test_mm_item_metadata_rejects_conflicting_prompt_order(hashing_enabled: bool) -> None:
+@pytest.mark.parametrize("hook_returns_metadata", [False, True])
+def test_mm_item_metadata_rejects_conflicting_prompt_order(
+    hashing_enabled: bool, hook_returns_metadata: bool
+) -> None:
     class Processor(_KwargsHashFakeProcessor):
         multimodal_hashing_supported = hashing_enabled
 
@@ -689,8 +758,10 @@ def test_mm_item_metadata_rejects_conflicting_prompt_order(hashing_enabled: bool
 
         def get_mm_item_metadata(
             self, prompt_token_ids: list[int], multimodal_data: dict, mm_item_order=None
-        ) -> MultimodalItemMetadata:
-            return MultimodalItemMetadata([("video", 0), ("image", 0)], [4, 4], [2, 2])
+        ) -> MultimodalItemMetadata | None:
+            if hook_returns_metadata:
+                return MultimodalItemMetadata([("video", 0), ("image", 0)], [4, 4], [2, 2])
+            return None
 
     processor = Processor()
     inputs = {
@@ -702,9 +773,14 @@ def test_mm_item_metadata_rejects_conflicting_prompt_order(hashing_enabled: bool
         "mm_item_order": [{"modality": "image", "index": 0}, {"modality": "video", "index": 0}],
     }
 
+    wrapped = create_input_processor_with_hash(processor)
     with pytest.raises(ValueError, match="item references do not match the prompt item order"):
-        create_input_processor_with_hash(processor)(inputs, None)
-
+        wrapped(inputs, None)
+    inputs["mm_item_order"].reverse()
+    _, extra = wrapped(inputs, None)
+    metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert metadata.item_refs == (("video", 0), ("image", 0))
+    assert metadata.output_embedding_lengths == (2, 2)
     assert processor.multimodal_hashing_supported is hashing_enabled
 
 

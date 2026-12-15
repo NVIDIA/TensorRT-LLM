@@ -363,6 +363,7 @@ static auto makeStrideKv(FmhaOptions const& options, bool isK, int32_t vTokenStr
       if (vTokenStrideElements > 0) {
         strideKeysVals = vTokenStrideElements;
       } else if (options.mHeadDimQk != options.mHeadDimV && options.mDtypeKv != tg::Dtype::E4m3) {
+        // Callers without an explicit stride can use the packed MLA layout.
         strideKeysVals = options.mNumHeadsKv * (options.mHeadDimQk - 64 + options.mHeadDimV);
       }
     }
@@ -947,6 +948,11 @@ static KernelParams setKernelParams(FmhaOptions_ const& options,
   params.mOutputScale = options.mOutputScale;
   params.mDsv4ScaleBufM = options.mDsv4ScaleBufM;
   params.mScaleSoftmaxLog2 = softmaxScale;
+  // Unit-scale kernels use a softmax scale of 1 in every stage, the separate reduction kernel
+  // included, whatever the caller passes.
+  if (options.mSkipsSoftmaxScale) {
+    params.mScaleSoftmaxLog2 = 1.f;
+  }
   params.mScaleSfKv = kvSfScale;
   params.mScaleSfO = oSfScale;
   params.mStartTokenIdxSfO = startTokenIdxSfO;

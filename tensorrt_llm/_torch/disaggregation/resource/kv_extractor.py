@@ -44,9 +44,8 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_physical_pool,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._utils import nvtx_range
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, DataRole
+from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, DataRole, SsmLayerConfig
 
 # Mapper kinds a V2 manager may declare via get_disagg_role_mapper_kinds().
 # A physical pool may mix kinds (V2 storage coalesces buffers purely by
@@ -351,6 +350,14 @@ def _build_pool_views_for_variant(
     return pool_views
 
 
+def _mapped_ranges_of(pool) -> Optional[Tuple[Tuple[int, int], ...]]:
+    """Mapped byte ranges of a V2 pool, or None when its whole extent is backed."""
+    ranges = getattr(pool, "mapped_ranges", None)
+    if not ranges:
+        return None
+    return tuple((int(start), int(end)) for start, end in ranges)
+
+
 def _build_page_table_v2(manager) -> KVCachePageTable:
     """Build a KVCachePageTable from a KVCacheManagerV2.
 
@@ -463,6 +470,11 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
             )
         return num_kv_heads
 
+    def _is_recurrent_layer(internal_layer_id: int) -> bool:
+        return 0 <= internal_layer_id < len(config.layers) and isinstance(
+            config.layers[internal_layer_id], SsmLayerConfig
+        )
+
     pool_groups: List[PhysicalPoolGroup] = []
     storage_pg_to_list_idx: Dict[int, int] = {}
     layer_groups_by_id: List[LayerGroup | None] = [None] * len(manager.impl.buffer_grouping)
@@ -481,6 +493,11 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                         # device address space; the pool, not its group, reports that.
                         memory_type=(
                             "VRAM" if pool.storage_medium == CacheTier.GPU_MEM else "DRAM"
+                        ),
+                        mapped_ranges=(
+                            _mapped_ranges_of(pool)
+                            if getattr(manager, "num_locality_domains", 1) > 1
+                            else None
                         ),
                     )
                     for pool in pg_desc.pools
@@ -506,14 +523,17 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                 for iid, gid in zip(all_internal_layer_ids, all_global_layer_ids)
             ]
 
-            # A life cycle is recurrent when its layers are the manager's
-            # mamba layers. Recurrent and attention layers never share a life
-            # cycle: their buffer configs differ, so V2 groups them apart.
-            is_recurrent = isinstance(manager, MambaHybridCacheManagerV2) and any(
-                manager._is_local_mamba_layer(int(layer_id)) for layer_id in all_internal_layer_ids
+            # A life cycle is recurrent when its layers carry SsmLayerConfig.
+            # Recurrent and attention layers never share a life cycle: their
+            # buffer configs differ, so V2 groups them apart. Appended
+            # high-precision layers (mixed-precision KV, FP4-MLA rings) are
+            # appended inside config.layers as AttentionLayerConfig; any id
+            # outside config.layers is also treated as non-recurrent.
+            is_recurrent = any(
+                _is_recurrent_layer(int(layer_id)) for layer_id in all_internal_layer_ids
             )
             if is_recurrent and not all(
-                manager._is_local_mamba_layer(int(layer_id)) for layer_id in all_internal_layer_ids
+                _is_recurrent_layer(int(layer_id)) for layer_id in all_internal_layer_ids
             ):
                 raise ValueError(
                     f"Layer group {layer_group_id} mixes recurrent and attention layers"

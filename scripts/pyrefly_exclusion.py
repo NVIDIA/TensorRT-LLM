@@ -31,6 +31,47 @@ except ModuleNotFoundError:
 
 NAME_PATTERN = re.compile(r"`([^`]+)`|\"([^\"]+)\"")
 SYMBOL_PATTERN = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\.\*)?")
+MODULE_OWNER_PATTERN = re.compile(
+    r"^(?:No attribute `[^`]+` in module|Could not import `[^`]+` from|Cannot find module) `([^`]+)`$"
+)
+MISSING_ATTRIBUTE_PATTERN = re.compile(
+    r"^(?:Object of (?:class|type)|Class) `([^`]+)` has no (?:class )?attribute `([^`]+)`$"
+)
+UNEXPECTED_KEYWORD_PATTERN = re.compile(
+    r"^Unexpected keyword argument `([^`]+)` in function `([^`]+)`$"
+)
+UNINFORMATIVE_MISSING_ATTRIBUTE_TYPES = frozenset(
+    {
+        "None",
+        "NoneType",
+        "types.NoneType",
+        "object",
+        "builtins.object",
+        "Tensor",
+        "torch.Tensor",
+        "torch._tensor.Tensor",
+        "Module",
+        "torch.nn.Module",
+        "torch.nn.modules.module.Module",
+        "FunctionType",
+        "types.FunctionType",
+        "ModuleType",
+        "types.ModuleType",
+    }
+)
+TRITON_LAUNCH_KWARGS = frozenset(
+    {
+        "num_warps",
+        "num_stages",
+        "num_ctas",
+        "maxnreg",
+        "enable_warp_specialization",
+        "enable_fp_fusion",
+        "launch_cooperative_grid",
+        "extern_libs",
+        "warmup",
+    }
+)
 
 
 def uninstalled_dependencies(project_root: Path) -> set[str]:
@@ -45,13 +86,19 @@ def uninstalled_dependencies(project_root: Path) -> set[str]:
             if match:
                 names.add(match[1].lower().replace("-", "_"))
     aliases = {
-        "_pytest": "pytest",
-        "yaml": "pyyaml",
-        "PIL": "pillow",
-        "sklearn": "scikit_learn",
-        "pynvml": "nvidia_ml_py",
+        "_pytest": ("pytest",),
+        "yaml": ("pyyaml",),
+        "PIL": ("pillow",),
+        "sklearn": ("scikit_learn",),
+        "pynvml": ("nvidia_ml_py",),
+        "flashinfer": ("flashinfer_python",),
+        "fla": ("fla_core", "flash_linear_attention"),
     }
-    names.update(module for module, distribution in aliases.items() if distribution in names)
+    names.update(
+        module
+        for module, distributions in aliases.items()
+        if any(distribution in names for distribution in distributions)
+    )
     missing = set()
     for name in names:
         try:
@@ -61,6 +108,23 @@ def uninstalled_dependencies(project_root: Path) -> set[str]:
         if not installed:
             missing.add(name)
     return missing
+
+
+def has_local_import(search_path: Path, module: str) -> bool:
+    """Recognize local modules/packages without treating every directory as one."""
+    candidate = search_path
+    for part in module.split("."):
+        candidate = candidate / part
+        if (
+            candidate.with_suffix(".py").is_file()
+            or candidate.with_suffix(".pyi").is_file()
+            or (candidate / "__init__.py").is_file()
+            or (candidate / "__init__.pyi").is_file()
+        ):
+            return True
+    # A namespace package is local only if the requested path exists. A test
+    # directory sharing just the dependency's root name does not supply it.
+    return candidate.is_dir()
 
 
 def is_uninstalled_dependency(error: dict, missing: set[str], project_root: Path) -> bool:
@@ -78,44 +142,46 @@ def is_uninstalled_dependency(error: dict, missing: set[str], project_root: Path
     for parent in diagnostic_path.resolve().parents:
         if not parent.is_relative_to(project_root.resolve()):
             break
-        candidate = parent / root
-        if (
-            candidate.is_dir()
-            or candidate.with_suffix(".py").exists()
-            or candidate.with_suffix(".pyi").exists()
-        ):
+        if has_local_import(parent, match[1]):
             return False
     config = tomllib.loads((project_root / "pyproject.toml").read_text())
     for section in ("pyrefly", "pyrefly-tests"):
         native = config.get("tool", {}).get(section, {})
         for entry in native.get("search-path", []):
-            candidate = project_root / entry / root
-            if (
-                candidate.is_dir()
-                or candidate.with_suffix(".py").exists()
-                or candidate.with_suffix(".pyi").exists()
-            ):
+            if has_local_import(project_root / entry, match[1]):
                 return False
     return True
 
 
-def load_exclusions(config_path: Path) -> tuple[str, ...]:
-    """Load and validate custom symbol exclusions from pyproject.toml."""
+def load_exclusions(config_path: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Load custom symbol patterns and fully qualified module names."""
     config = tomllib.loads(config_path.read_text())
     exclusions = config.get("tool", {}).get("pyrefly-exclusions")
-    if not isinstance(exclusions, dict) or set(exclusions) != {"symbols"}:
-        raise ValueError(f"{config_path}: expected [tool.pyrefly-exclusions] with a symbols array")
-    entries = exclusions["symbols"]
+    if not isinstance(exclusions, dict):
+        raise ValueError(f"{config_path}: expected a [tool.pyrefly-exclusions] table")
+    unknown_keys = exclusions.keys() - {"symbols", "modules"}
+    if unknown_keys:
+        keys = ", ".join(sorted(unknown_keys))
+        raise ValueError(f"{config_path}: unknown keys in [tool.pyrefly-exclusions]: {keys}")
+    entries = exclusions.get("symbols")
     if not isinstance(entries, list) or any(
         not isinstance(entry, str) or not entry or entry != entry.strip() for entry in entries
     ):
-        raise ValueError(f"{config_path}: symbols must contain nonempty strings")
+        raise ValueError(f"{config_path}: symbols must be an array of nonempty strings")
     if len(entries) != len(set(entries)):
         raise ValueError(f"{config_path}: duplicate entry in symbols")
     for pattern in entries:
         if SYMBOL_PATTERN.fullmatch(pattern) is None:
             raise ValueError(f"{config_path}: invalid symbol pattern: {pattern}")
-    return tuple(entries)
+    modules = exclusions.get("modules", [])
+    if not isinstance(modules, list) or any(
+        not isinstance(module, str) or not all(part.isidentifier() for part in module.split("."))
+        for module in modules
+    ):
+        raise ValueError(f"{config_path}: modules must contain dotted Python module names")
+    if len(modules) != len(set(modules)):
+        raise ValueError(f"{config_path}: duplicate entry in modules")
+    return tuple(entries), tuple(modules)
 
 
 def load_excluded_paths(config_path: Path) -> set[Path]:
@@ -263,18 +329,43 @@ def matches_symbol_reference(name: str, patterns: tuple[str, ...]) -> bool:
     return False
 
 
+def is_module_symbol(name: str, modules: tuple[str, ...]) -> bool:
+    """Match a qualified reference by its owning module, including generic types."""
+    if not any(name.startswith(f"{module}.") for module in modules):
+        return False
+    if "[" not in name:
+        return SYMBOL_PATTERN.fullmatch(name) is not None
+    try:
+        reference = ast.parse(name, mode="eval").body
+    except (SyntaxError, ValueError):
+        return False
+    while isinstance(reference, (ast.Attribute, ast.Subscript)):
+        reference = reference.value
+    return isinstance(reference, ast.Name)
+
+
 def is_excluded_symbol(
     error: dict[str, Any],
     patterns: tuple[str, ...],
     project_root: Path,
     scopes_by_path: dict[str, ImportScope | None],
+    modules: tuple[str, ...] = (),
 ) -> bool:
     description = str(error.get("concise_description") or error.get("description", ""))
+    owner = MODULE_OWNER_PATTERN.fullmatch(description)
+    if owner and (owner[1] in modules or is_module_symbol(owner[1], modules)):
+        return True
+
+    def matches_reference(name: str) -> bool:
+        return matches_symbol_reference(name, patterns) or (
+            owner is None and is_module_symbol(name, modules)
+        )
+
     line = error.get("line")
     path = str(error.get("path", ""))
     for first, second in NAME_PATTERN.findall(description):
         name = first or second
-        if matches_symbol_reference(name, patterns):
+        if matches_reference(name):
             return True
         if error.get("name") == "missing-import" and any(
             pattern.startswith(f"{name}.") for pattern in patterns
@@ -295,9 +386,93 @@ def is_excluded_symbol(
         scope = scopes_by_path[path]
         imported_name = scope.resolve(local_name, line) if scope and isinstance(line, int) else None
         resolved_name = imported_name + separator + remainder if imported_name else None
-        if resolved_name and matches_symbol_reference(resolved_name, patterns):
+        if resolved_name and matches_reference(resolved_name):
             return True
     return False
+
+
+def load_triton_launch_kwargs(source_path: Path) -> set[tuple[int, str]]:
+    """Collect (line, kwarg) pairs for Triton launch kwargs in subscript kernel calls."""
+    try:
+        tree = ast.parse(source_path.read_text())
+    except (OSError, SyntaxError, UnicodeError):
+        return set()
+    return {
+        (kw.lineno, kw.arg)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
+        for kw in node.keywords
+        if kw.arg in TRITON_LAUNCH_KWARGS
+    }
+
+
+def _union_members(receiver: ast.expr) -> list[str]:
+    if isinstance(receiver, ast.BinOp) and isinstance(receiver.op, ast.BitOr):
+        return _union_members(receiver.left) + _union_members(receiver.right)
+    return [ast.unparse(receiver)]
+
+
+def exclude_uninformative_missing_attribute(
+    error: dict[str, Any], symbols: tuple[str, ...], modules: tuple[str, ...] = ()
+) -> bool:
+    """Suppress missing-attribute when every concrete receiver type is low-signal or excluded."""
+    if error.get("name") != "missing-attribute":
+        return False
+    description = str(error.get("concise_description") or error.get("description", ""))
+    match = MISSING_ATTRIBUTE_PATTERN.fullmatch(description)
+    if match is None:
+        return False
+    receiver = match[1]
+    if "[" in receiver and "|" in receiver:
+        # A union inside a type argument does not introduce another receiver.
+        try:
+            members = _union_members(ast.parse(receiver, mode="eval").body)
+        except (SyntaxError, ValueError):
+            return False
+    else:
+        members = [part.strip() for part in receiver.split("|")]
+    matched_concrete = False
+    for member in members:
+        if member == "Unknown":
+            continue
+        if (
+            member in UNINFORMATIVE_MISSING_ATTRIBUTE_TYPES
+            or matches_symbol_reference(member, symbols)
+            or is_module_symbol(member, modules)
+        ):
+            matched_concrete = True
+            continue
+        return False
+    return matched_concrete
+
+
+def exclude_triton_launch_kwargs(
+    error: dict[str, Any],
+    project_root: Path,
+    sites_by_path: dict[str, set[tuple[int, str]]],
+) -> bool:
+    """Suppress unexpected-keyword for Triton launch kwargs in subscript kernel calls."""
+    if error.get("name") != "unexpected-keyword":
+        return False
+    description = str(error.get("concise_description") or error.get("description", ""))
+    match = UNEXPECTED_KEYWORD_PATTERN.fullmatch(description)
+    line = error.get("line")
+    path = str(error.get("path", ""))
+    if (
+        match is None
+        or match.group(1) not in TRITON_LAUNCH_KWARGS
+        or not isinstance(line, int)
+        or not path
+    ):
+        return False
+    if path not in sites_by_path:
+        source_path = relative_source_path(path, project_root)
+        sites_by_path[path] = (
+            load_triton_launch_kwargs(project_root / source_path)
+            if source_path is not None
+            else set()
+        )
+    return (line, match.group(1)) in sites_by_path[path]
 
 
 def filter_report(
@@ -316,9 +491,10 @@ def filter_report(
         result = json.loads(output)
         if not isinstance(result, dict) or not isinstance(result.get("errors"), list):
             raise ValueError("Pyrefly JSON output must contain an errors array")
-        symbols = load_exclusions(config_path)
+        symbols, modules = load_exclusions(config_path)
         excluded_paths = load_excluded_paths(config_path)
         scopes_by_path: dict[str, ImportScope | None] = {}
+        triton_sites_by_path: dict[str, set[tuple[int, str]]] = {}
         missing_dependencies = (
             uninstalled_dependencies(project_root) if ignore_uninstalled_dependencies else set()
         )
@@ -332,7 +508,9 @@ def filter_report(
             )
             if (
                 excluded_path
-                or is_excluded_symbol(error, symbols, project_root, scopes_by_path)
+                or exclude_uninformative_missing_attribute(error, symbols, modules)
+                or exclude_triton_launch_kwargs(error, project_root, triton_sites_by_path)
+                or is_excluded_symbol(error, symbols, project_root, scopes_by_path, modules)
                 or is_uninstalled_dependency(error, missing_dependencies, project_root)
             ):
                 excluded_count += 1

@@ -20,7 +20,7 @@ pytestmark = pytest.mark.cpu_only
 def worker() -> Iterator[TransferWorker]:
     worker = object.__new__(TransferWorker)
     worker._retirement_watchdog = Mock()
-    worker._sender = Mock()
+    worker._sender = Mock(_recover_agent=None, _unreleased_statuses=[])
     worker._receiver = Mock()
     worker._rank_info_server = Mock()
     worker._agent = Mock(bounce_enabled=False)
@@ -80,6 +80,7 @@ def test_transceiver_drain_refusal_preserves_sessions_and_registration(
         close=Mock(return_value=True),
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}
     transceiver._recv_sessions = {1: session}

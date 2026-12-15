@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
+import json
 import os
 import platform
 import random
@@ -32,20 +33,27 @@ from .trt_test_alternative import (check_call, check_output, print_info,
                                    print_warning)
 
 
-def get_ucx_tls() -> str:
-    """Get UCX_TLS value based on GPU architecture.
+def single_host_ucx_env() -> dict[str, str]:
+    """Return UCX_TLS and UCX_NET_DEVICES for workers whose UCX peers are local.
 
-    Pre-Hopper GPUs need cuda_ipc excluded from UCX transports.
+    UCX_TLS selects the transports for this GPU. UCX_NET_DEVICES=lo keeps UCX
+    off the other host interfaces: UCX would probe each of them for every new
+    endpoint, and some refuse connections from this host. Apply the result
+    over the inherited environment, which may already set either variable.
     """
     from .conftest import get_sm_version
 
     sm = get_sm_version()
-    # GB300 ARM clusters need these transports enabled explicitly.
     if sm == 103 and "aarch" in platform.machine().lower():
-        return "cuda_copy,cuda_ipc,sm,self,tcp"
-    if sm < 90:
-        return "^cuda_ipc,ib,gdr_copy"
-    return "^ib,gdr_copy"
+        # Some GB300 ARM clusters need an explicit list: UCX auto-selection
+        # picks a misbehaving NIC transport there.
+        transports = "cuda_copy,cuda_ipc,sm,self,tcp"
+    elif sm < 90:
+        # Pre-Hopper GPUs need cuda_ipc excluded.
+        transports = "^cuda_ipc,ib,gdr_copy"
+    else:
+        transports = "^ib,gdr_copy"
+    return {"UCX_TLS": transports, "UCX_NET_DEVICES": "lo"}
 
 
 def venv_check_call(venv, cmd, env=None, **kwargs):
@@ -226,97 +234,6 @@ def run_and_check(llm_venv, run_cmd, valid_outputs, streaming=False):
         assert any([
             similar(output, expect, threshold=0.95) for expect in valid_outputs
         ]), f"output is: {output}"
-
-
-def get_dummy_spec_decoding_heads(hf_model_dir,
-                                  save_dir,
-                                  mode='medusa',
-                                  num_heads=4,
-                                  num_layers=1):
-
-    import os
-
-    import modelopt.torch.opt as mto
-    import modelopt.torch.speculative as mtsp
-    import transformers
-    from modelopt.torch.export import export_hf_checkpoint
-
-    # Create the base model.
-    model = transformers.AutoModelForCausalLM.from_pretrained(
-        hf_model_dir, trust_remote_code=True)
-
-    if mode == "medusa":
-        config = {
-            "medusa_num_heads": num_heads,
-            "medusa_num_layers": num_layers,
-        }
-    elif mode == "eagle":
-        config = {
-            "eagle_num_layers": num_layers,
-            "use_input_layernorm_in_first_layer": True,
-            "use_last_layernorm": False,
-        }
-    else:
-        raise NotImplementedError(f"Unknown mode {mode}.")
-    mtsp.convert(model, [(mode, config)])
-
-    tokenizer = transformers.AutoTokenizer.from_pretrained(hf_model_dir)
-    tokenizer.pad_token_id = tokenizer.eos_token_id
-
-    # Create a dummy trainer.
-    trainer = transformers.Trainer(model=model, tokenizer=tokenizer)
-    trainer._move_model_to_device(model, 'cuda')
-
-    # Enable HF checkpointing so that the saved model will contain the speculative decoding module.
-    mto.enable_huggingface_checkpointing()
-    trainer.save_model(os.path.join(save_dir, 'native'))
-    tokenizer.save_pretrained(os.path.join(save_dir, 'native'))
-
-    import modelopt.torch.quantization as mtq
-    import modelopt.torch.utils.dataset_utils as dataset_utils
-
-    mto.enable_huggingface_checkpointing()
-
-    model = transformers.AutoModelForCausalLM.from_pretrained(
-        os.path.join(save_dir, 'native'))
-    tokenizer = transformers.AutoTokenizer.from_pretrained(
-        os.path.join(save_dir, 'native'))
-
-    calib_dataloader = dataset_utils.get_dataset_dataloader(
-        dataset_name="cnn_dailymail",
-        tokenizer=tokenizer,
-        batch_size=1,
-        num_samples=1,
-        device=model.device,
-        include_labels=False,
-    )
-
-    quant_cfg = getattr(mtq, "FP8_DEFAULT_CFG")
-    # Following quantizers are needed for KV cache quantization.
-    quant_cfg["quant_cfg"]["*output_quantizer"] = {
-        "num_bits": (4, 3),
-        "axis": None,
-        "enable": True,
-    }
-    quant_cfg["quant_cfg"]["*k_bmm_quantizer"] = {
-        "num_bits": (4, 3),
-        "axis": None,
-        "enable": True,
-    }
-    quant_cfg["quant_cfg"]["*v_bmm_quantizer"] = {
-        "num_bits": (4, 3),
-        "axis": None,
-        "enable": True,
-    }
-
-    calibrate_loop = dataset_utils.create_forward_loop(
-        calib_dataloader, dataloader=calib_dataloader)
-    model = mtq.quantize(model, quant_cfg, forward_loop=calibrate_loop)
-    mtq.print_quant_summary(model)
-
-    export_hf_checkpoint(model,
-                         dtype=model.config.torch_dtype,
-                         export_dir=os.path.join(save_dir, 'fp8'))
 
 
 def get_mmlu_accuracy(output):
@@ -611,3 +528,128 @@ def parse_gsm8k_output(output_text: str) -> float:
     print_warning(f"Output text: {output_text}")
 
     return 0.0
+
+
+def enforce_aiperf_error_rate(artifact_dir,
+                              max_error_rate,
+                              expected_records=None):
+    """Fail if the fraction of non-cancellation request errors exceeds max_error_rate.
+
+    aiperf exits 0 and counts HTTP 500s as completed requests, so without this
+    gate a mid-run server error storm (e.g. "Cluster is not ready" readiness
+    flapping, nvbugs/6472256) passes silently. Reads aiperf's per-record export
+    (profile_export.jsonl in artifact_dir), where each line carries an optional
+    "error" object with code/type/message. Intentional client-side cancellations
+    (HTTP 499 / RequestCancellationError) are excluded from both the numerator
+    and the denominator — stress tests cancel a fraction of requests on purpose.
+
+    Record schema validated against aiperf==0.8.0 (the pin in
+    requirements-dev.txt): each JSONL line is a MetricRecordInfo object
+    ({"metadata", "metrics", "error"}), and both cancellation construction
+    sites in aiperf's aiohttp client emit exactly error.code == 499 with
+    error.type == "RequestCancellationError". Reference gate output from the
+    35000-request DeepSeek R1 FP4 validation run (cancellation_rate=10):
+    [aiperf-gate] non-cancellation errors: 0/31561 (0.00%), cancelled: 3439.
+
+    The export must be substantive for the gate to pass: an empty or
+    unparsable export, an all-cancelled record set, or a record count far
+    below expected_records fails loudly instead of degrading into a silent
+    pass (a broken export is itself evidence of a broken run).
+    """
+    export_path = os.path.join(artifact_dir, "profile_export.jsonl")
+    # Explicit raise (not assert): asserts are stripped under python -O, which
+    # would defer the failure to open() without this diagnostic.
+    if not os.path.exists(export_path):
+        raise FileNotFoundError(
+            f"aiperf per-record export not found at {export_path}; cannot "
+            "enforce the request error-rate gate. If this aiperf "
+            "version/export level does not produce it, pass "
+            "max_error_rate=None explicitly.")
+    total = 0
+    cancelled = 0
+    decode_failures = 0
+    non_request = 0
+    # (code, type) -> [count, example message]
+    error_counts: dict[tuple, list] = {}
+    with open(export_path, "r", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                decode_failures += 1
+                continue
+            if not isinstance(record, dict) or ("metrics" not in record
+                                                and "error" not in record):
+                # Non-request records would inflate the denominator and
+                # under-report the rate. The aiperf==0.8.0 record export is
+                # request-only, but stay robust to future metadata additions.
+                non_request += 1
+                continue
+            total += 1
+            error = record.get("error")
+            # Schema-drift fallback: per-record metadata carries was_cancelled
+            # independently of the error object's code/type, so a cancelled
+            # request is excluded even if a future aiperf changes the error
+            # shape (or omits the error object for cancellations entirely).
+            metadata = record.get("metadata") or {}
+            was_cancelled = bool(metadata.get("was_cancelled"))
+            if not error:
+                if was_cancelled:
+                    cancelled += 1
+                continue
+            code = error.get("code")
+            err_type = error.get("type")
+            if code == 499 or err_type == "RequestCancellationError" or was_cancelled:
+                cancelled += 1
+                continue
+            entry = error_counts.setdefault((code, err_type),
+                                            [0, error.get("message", "")])
+            entry[0] += 1
+    # Substantiveness checks: never let a broken export read as a clean run.
+    # A single truncated trailing line is tolerated; wholesale parse failure
+    # means the record format changed and the gate can no longer be trusted.
+    if decode_failures > max(1, (total + decode_failures) // 100):
+        raise AssertionError(
+            f"{export_path}: {decode_failures} of {total + decode_failures} "
+            "lines failed to parse as JSON — the export is corrupt or the "
+            "aiperf record format changed; refusing to compute an error rate "
+            "from it.")
+    if total == 0:
+        raise AssertionError(
+            f"{export_path} contained no parseable request records — the "
+            "benchmark produced no per-request accounting, which itself "
+            "indicates a broken run.")
+    if expected_records is not None and total < expected_records * 0.9:
+        raise AssertionError(
+            f"{export_path} contained only {total} records but "
+            f"~{expected_records} were expected — per-request accounting is "
+            "incomplete; refusing to compute an error rate from it.")
+    considered = total - cancelled
+    if considered <= 0:
+        raise AssertionError(
+            f"all {total} records in {export_path} were classified as "
+            "cancelled — implausible at the configured cancellation rate and "
+            "indicates a broken run or cancellation-classification drift.")
+    errors = sum(count for count, _ in error_counts.values())
+    error_rate = errors / considered
+    print(
+        f"[aiperf-gate] non-cancellation errors: {errors}/{considered} "
+        f"({error_rate:.2%}), cancelled: {cancelled}, "
+        f"decode failures: {decode_failures}, "
+        f"non-request records: {non_request}, "
+        f"threshold: {max_error_rate:.2%}",
+        flush=True,
+    )
+    if error_rate > max_error_rate:
+        breakdown = "\n".join(
+            f"  code={code} type={err_type}: {count} (e.g. {message[:200]})"
+            for (code, err_type), (count, message) in sorted(
+                error_counts.items(), key=lambda kv: -kv[1][0]))
+        raise AssertionError(
+            f"aiperf request error rate {error_rate:.2%} exceeds threshold "
+            f"{max_error_rate:.2%} ({errors} non-cancellation errors out of "
+            f"{considered} requests; {cancelled} intentional cancellations "
+            f"excluded). Error breakdown:\n{breakdown}")

@@ -4,12 +4,6 @@
 
 import pytest
 import torch
-from conftest import make_cute_buffers as _make_cute_buffers
-from conftest import make_eviction_request as _make_eviction_request
-from conftest import make_ramp_pools as _make_ramp_pools
-from conftest import make_request as _make_request
-from conftest import make_staging_manager as _make_staging_manager
-from conftest import rect_to_score_scratch as _rect_to_score_scratch
 
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
     TriAttentionCompressionManager,
@@ -17,6 +11,13 @@ from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_kernels import (
     reduce_per_head_scores,
 )
+
+from .conftest import make_cute_buffers as _make_cute_buffers
+from .conftest import make_eviction_request as _make_eviction_request
+from .conftest import make_ramp_pools as _make_ramp_pools
+from .conftest import make_request as _make_request
+from .conftest import make_staging_manager as _make_staging_manager
+from .conftest import rect_to_score_scratch as _rect_to_score_scratch
 
 
 def _require_cute_topk_op() -> None:

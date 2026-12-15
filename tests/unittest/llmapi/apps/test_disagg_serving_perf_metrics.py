@@ -26,7 +26,7 @@ from tensorrt_llm.serve.perf_metrics import (
     STEP_METRICS_HEADER,
 )
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
 
 
@@ -186,12 +186,14 @@ async def send_request(
             stream=stream,
         )
         if stream:
+            assert isinstance(completion, openai.AsyncStream)
             output = []
             async for chunk in completion:
                 output.append(chunk.choices[0].text)
             assert len(output) > 0
             message = "".join(output)
         else:
+            assert isinstance(completion, openai.types.Completion)
             assert completion.id is not None
             message = completion.choices[0].text
         # Qwen3-0.6B (migrated from TinyLlama) answers "2" without a
@@ -222,7 +224,9 @@ def test_return_perf_metrics_and_jsonl_dump(
     payload = {
         "model": model_name,
         "prompt": "Reply with one token.",
-        "max_tokens": 1,
+        # The first token comes from the context server. The generation server
+        # runs a step, and reports step metrics, only from the second token on.
+        "max_tokens": 2,
         "temperature": 0.0,
     }
     response = requests.post(

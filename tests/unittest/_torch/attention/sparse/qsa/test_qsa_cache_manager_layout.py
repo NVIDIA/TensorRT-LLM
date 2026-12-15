@@ -79,19 +79,24 @@ def _manager(
     else:
         attention_mask = [layer in _QSA_LAYERS for layer in range(_TRUNK_LAYERS)]
         mamba_mask = [not attention for attention in attention_mask]
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
     return Qwen4ExpHybridCacheManager(
-        mamba_d_state=8,
-        mamba_d_conv=4,
-        mamba_num_heads=4,
-        mamba_n_groups=1,
-        mamba_head_dim=8,
-        mamba_num_layers=sum(mamba_mask),
-        mamba_layer_mask=mamba_mask,
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=ssm_dtype,
+        mamba_params=MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=1,
+            head_dim=8,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attention_mask,
+            num_mamba_layers=sum(mamba_mask),
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=ssm_dtype,
+        ),
         kv_cache_config=KvCacheConfig(max_tokens=4096, enable_block_reuse=False),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=sum(attention_mask),
         num_kv_heads=_KV_HEADS,
         head_dim=_HEAD_DIM,
         tokens_per_block=_TPB,

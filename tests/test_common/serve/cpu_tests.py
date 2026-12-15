@@ -20,11 +20,15 @@ Reads the CPU test-db list, keeps the entries whose files are serve CPU tests,
 and runs one pytest process per kept entry from ``tests/`` with
 ``tests/unittest`` on ``PYTHONPATH`` — one process per entry, as the CPU stage
 does — so process-global state does not leak between entries. Extra arguments go
-to every process. Exits with the first non-zero pytest exit code, or 0.
+to every process. Each command has a 3600-second bound. A timeout returns
+124 for that entry, and later entries still run. Exits with the first non-zero
+entry status, or 0. This local runner uses subprocess.run's direct-child
+timeout handling; it does not provide detached-descendant containment.
 """
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -37,6 +41,7 @@ __all__ = ["Entry", "select_entries"]
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CPU_LIST = REPO_ROOT / "tests" / "integration" / "test_lists" / "test-db" / "l0_cpu.yml"
+_ENTRY_TIMEOUT_SECONDS = 3600
 
 _MODULE_MARKERS = (
     "tensorrt_llm.serve",
@@ -103,15 +108,28 @@ def select_entries(cpu_list: Path = CPU_LIST) -> Tuple[List[Entry], List[str]]:
         entry = raw_entry.strip()
         if not entry.startswith("unittest/"):
             continue
-        target_part = entry.split("::")[0].split(" ")[0]
-        if entry != target_part and "::" not in entry:
-            # Entries with -k, -m, TIMEOUT or ISOLATION run with options this
-            # runner does not reproduce; run them through the CI stage instead.
+        args = shlex.split(entry)
+        ignored = []
+        index = 1
+        while index < len(args):
+            option = args[index]
+            if option.startswith("--ignore=") and option != "--ignore=":
+                ignored.append((tests_root / option.partition("=")[2]).resolve())
+            elif (
+                option == "--ignore"
+                and index + 1 < len(args)
+                and not args[index + 1].startswith("-")
+            ):
+                index += 1
+                ignored.append((tests_root / args[index]).resolve())
+            else:
+                break
+            index += 1
+        if index < len(args):
+            # Other options and test-list markers are not reproduced by this runner.
             notes.append(f"skipped (has options): {entry}")
             continue
-        if "::" in entry and " " in entry:
-            notes.append(f"skipped (has options): {entry}")
-            continue
+        entry = args[0]
         target = entry.split("::")[0].rstrip("/")
         path = tests_root / target
         if "::" in entry:
@@ -127,6 +145,7 @@ def select_entries(cpu_list: Path = CPU_LIST) -> Tuple[List[Entry], List[str]]:
             selected = tuple(
                 str(candidate.relative_to(tests_root))
                 for candidate in sorted(path.rglob("test_*.py"))
+                if not any(candidate.resolve().is_relative_to(skip) for skip in ignored)
                 if _is_serve_cpu_test(candidate)
             )
             if selected:
@@ -173,9 +192,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for entry in kept:
         command = [sys.executable, "-m", "pytest", "-m", "cpu_only", *entry.targets, *pytest_args]
         print(f"[{entry.entry}] {' '.join(command)}")
-        result = subprocess.run(command, cwd=REPO_ROOT / "tests", env=env)
-        if result.returncode != 0 and first_failure == 0:
-            first_failure = result.returncode
+        try:
+            result = subprocess.run(
+                command, cwd=REPO_ROOT / "tests", env=env, timeout=_ENTRY_TIMEOUT_SECONDS
+            )
+            returncode = result.returncode
+        except subprocess.TimeoutExpired:
+            returncode = 124
+            print(
+                f"[{entry.entry}] timed out after {_ENTRY_TIMEOUT_SECONDS} seconds",
+                file=sys.stderr,
+            )
+        if returncode != 0 and first_failure == 0:
+            first_failure = returncode
     return first_failure
 
 

@@ -1,0 +1,429 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import os
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import flash_attention_4 as fa4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
+@pytest.mark.parametrize("cell", fa4.flash_attention_4.CELLS, ids=lambda cell: cell.why)
+def test_flash_attention_4(cell):
+    s = cell.spec
+    generator = torch.Generator(device="cuda").manual_seed(37)
+
+    def tensor(seq, heads):
+        return torch.randn(
+            2, seq, heads, s["dim"], dtype=s["dtype"], device="cuda", generator=generator
+        )
+
+    q, k, v = tensor(s["sq"], s["hq"]), tensor(s["sk"], s["hk"]), tensor(s["sk"], s["hk"])
+    lengths = (
+        None
+        if s["lengths"] is None
+        else torch.tensor(s["lengths"], dtype=torch.int32, device="cuda")
+    )
+    kwargs = dict(softmax_scale=0.09375, causal=s["causal"], seqused_k=lengths)
+    op = fa4.flash_attention_4
+    op.is_valid(q, k, v, **kwargs)
+    out, lse = op(q, k, v, **kwargs)
+    reference, reference_lse = op.reference(q, k, v, **kwargs)
+    torch.testing.assert_close(out, reference, rtol=1e-2, atol=5e-3)
+    torch.testing.assert_close(lse, reference_lse, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.cpu_only
+def test_missing_fa4_preserves_import_error(monkeypatch):
+    cause = ImportError("missing FA4 dependency")
+    monkeypatch.setattr(fa4, "_flash_attn_fwd", None)
+    monkeypatch.setattr(fa4, "_flash_attn_fwd_import_error", cause)
+    q = torch.zeros(1, 4, 1, 64, dtype=torch.bfloat16)
+    with pytest.raises(ImportError, match="FlashAttention 4 is not available") as error:
+        fa4.flash_attention_4(q, q, q, softmax_scale=0.125)
+    assert error.value.__cause__ is cause
+
+
+@pytest.mark.cpu_only
+def test_valid_key_length_fits_kv():
+    q = torch.zeros(1, 4, 1, 64, dtype=torch.bfloat16)
+    with pytest.raises(AssertionError, match="valid key lengths"):
+        fa4.flash_attention_4.is_valid(
+            q, q, q, softmax_scale=0.125, seqused_k=torch.tensor([5], dtype=torch.int32)
+        )
+
+
+class _FakeCudaTensor:
+    """Shape-only stand-in for a CUDA tensor: the split decision reads sizes and the device."""
+
+    is_cuda = True
+    device = "cuda:0"
+
+    def __init__(self, batch: int, seq: int, heads: int, dim: int = 128) -> None:
+        self._shape = (batch, seq, heads, dim)
+
+    def size(self, dim: int) -> int:
+        return self._shape[dim]
+
+
+@pytest.fixture
+def b200(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(fa4, "_FA4_ONE_CTA", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=None: SimpleNamespace(multi_processor_count=148),
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "seq, heads, expected",
+    [
+        (1030, 37, 1024),  # 37 x 5 blocks need a second round on 148 SMs
+        (520, 74, 512),
+        (4620, 8, 4608),
+        (520, 148, 0),  # no idle SMs for FA4 to split the tail's keys over
+        (4608, 8, 0),  # no partial block
+        (1290, 37, 0),  # the partial block still fits the second round
+        (200, 7, 0),  # shorter than one block
+    ],
+)
+def test_tail_split_rows(b200: None, seq: int, heads: int, expected: int) -> None:
+    q = _FakeCudaTensor(1, seq, heads)
+    assert fa4._tail_split_rows(q, q, q, False) == expected
+
+
+@pytest.mark.cpu_only
+def test_tail_split_rows_declines(b200: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    q = _FakeCudaTensor(1, 1030, 37)
+    assert fa4._tail_split_rows(q, q, q, False) == 1024
+    assert fa4._tail_split_rows(q, q, q, True) == 0  # causal
+    assert fa4._tail_split_rows(_FakeCudaTensor(2, 1030, 37), q, q, False) == 0  # batch
+    assert fa4._tail_split_rows(q, _FakeCudaTensor(1, 1030, 1), q, False) == 0  # GQA
+    assert fa4._tail_split_rows(q, _FakeCudaTensor(1, 512, 37), q, False) == 0  # four key tiles
+    wide = _FakeCudaTensor(1, 1030, 37, dim=256)
+    assert fa4._tail_split_rows(wide, wide, wide, False) == 0  # head dimension above 128
+    narrow = _FakeCudaTensor(1, 1030, 37, dim=64)
+    assert fa4._tail_split_rows(q, q, narrow, False) == 0  # another value head dimension
+    with monkeypatch.context() as patch:
+        patch.setattr(fa4, "_FA4_ONE_CTA", False)
+        assert fa4._tail_split_rows(q, q, q, False) == 0  # FA4's 2-CTA forward
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
+    assert fa4._tail_split_rows(q, q, q, False) == 1024
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 1))
+    assert fa4._tail_split_rows(q, q, q, False) == 0
+
+
+@pytest.mark.cpu_only
+def test_tail_split_assembles_both_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def fake_fwd(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        seqused_k: torch.Tensor | None,
+        softmax_scale: float,
+        num_splits: int,
+        out: torch.Tensor | None = None,
+        **_kwargs: object,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append((q.size(1), None if seqused_k is None else seqused_k.tolist(), num_splits))
+        scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k.float()) * softmax_scale
+        result = torch.einsum("bhqk,bkhd->bqhd", scores.softmax(-1), v.float()).to(q.dtype)
+        if out is None:
+            out = result
+        else:
+            out.copy_(result)
+        return out, scores.logsumexp(-1)
+
+    monkeypatch.setattr(fa4, "_flash_attn_fwd", fake_fwd)
+    generator = torch.Generator().manual_seed(11)
+    q, k, v = (torch.randn(1, rows, 2, 8, generator=generator).bfloat16() for rows in (13, 17, 17))
+    monkeypatch.setattr(fa4, "_tail_split_rows", lambda q, k, v, causal: 0)
+    single, single_lse = fa4.flash_attention_4(q, k, v, softmax_scale=0.25)
+    monkeypatch.setattr(fa4, "_tail_split_rows", lambda q, k, v, causal: 8)
+    split, split_lse = fa4.flash_attention_4(q, k, v, softmax_scale=0.25)
+    # Query rows, key lengths, key-split count: only the tail passes lengths and requests ranges.
+    assert calls == [(13, None, 0), (8, None, 0), (5, [17], 16)]
+    torch.testing.assert_close(split, single)
+    torch.testing.assert_close(split_lse, single_lse)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
+@pytest.mark.parametrize(
+    "rows, valid_keys",
+    [
+        (1030, 1019),  # padded keys, a tail of up to 128 rows
+        (1200, None),  # no key lengths, a longer tail
+    ],
+)
+def test_tail_split_matches_reference(rows: int, valid_keys: int | None) -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    capability = torch.cuda.get_device_capability(device)
+    # The environment, not fa4._FA4_ONE_CTA: the split asserted below checks how that flag is read.
+    if os.environ.get("FA_DISABLE_2CTA") != "1" or capability not in ((10, 0), (10, 3)):
+        pytest.skip("the tail split applies to FA4's one-CTA forward on SM100 and SM103")
+    # A quarter of the SMs as heads and four full blocks per head: the tail call splits its keys.
+    heads = torch.cuda.get_device_properties(device).multi_processor_count // 4
+    generator = torch.Generator(device=device).manual_seed(41)
+    q, k, v = (
+        torch.randn(1, rows, heads, 128, dtype=torch.bfloat16, device=device, generator=generator)
+        for _ in range(3)
+    )
+    assert fa4._tail_split_rows(q, k, v, False) == 1024
+    lengths = (
+        None if valid_keys is None else torch.tensor([valid_keys], dtype=torch.int32, device=device)
+    )
+    kwargs = dict(softmax_scale=0.09375, seqused_k=lengths)
+    op = fa4.flash_attention_4
+    out, lse = op(q, k, v, **kwargs)
+    reference, reference_lse = op.reference(q, k, v, **kwargs)
+    torch.testing.assert_close(out, reference, rtol=1e-2, atol=5e-3)
+    torch.testing.assert_close(lse, reference_lse, rtol=1e-3, atol=1e-3)
+
+
+# The SM count the ``b200`` fixture reports.
+_SMS = 148
+
+
+def _exact_fwd(calls):
+    """A stand-in for FA4's forward whose result per head is exact, whatever shares the call.
+
+    ``out[s, h] = q[s, h] + sum_t (t % 5 + 1) * k[t, h] + 2 * sum_t v[t, h]`` over the valid
+    keys, in float64, then one rounding to the output dtype. With inputs that are small
+    multiples of 1/16 every sum is exact, so a head's bits depend neither on the other heads
+    of a call nor on which query rows share it.
+    """
+
+    def forward(q, k, v, *, seqused_k=None, out=None, num_splits=0, **kwargs):
+        assert kwargs["causal"] is False and kwargs["return_lse"] is True
+        keys = k.size(1) if seqused_k is None else int(seqused_k[0])
+        calls.append(
+            dict(
+                rows=q.size(1),
+                heads=q.size(2),
+                keys=None if seqused_k is None else keys,
+                num_splits=num_splits,
+                out_given=out is not None,
+                scale=kwargs["softmax_scale"],
+                q=q,
+                k=k,
+                v=v,
+            )
+        )
+        weights = (torch.arange(keys) % 5 + 1).double().view(keys, 1, 1)
+        summed = (k[0, :keys].double() * weights).sum(0) + 2 * v[0, :keys].double().sum(0)
+        result = (q.double() + summed).to(q.dtype)
+        if out is None:
+            out = result
+        else:
+            out.copy_(result)
+        return out, torch.zeros(q.size(0), q.size(2), q.size(1))
+
+    return forward
+
+
+def _exact_qkv(seq, heads, dim, seed):
+    generator = torch.Generator().manual_seed(seed)
+    return tuple(
+        (torch.randint(-128, 128, (1, seq, heads, dim), generator=generator) / 16).bfloat16()
+        for _ in range(3)
+    )
+
+
+@pytest.mark.cpu_only
+def test_last_head_apart_assembles_the_single_call(monkeypatch):
+    """The last head runs as a call of its own, on head slices of the caller's tensors, with
+    one key range per row; the query tail stays one call over all heads with explicit key
+    lengths, as in the single call; and ``between`` sees the first heads' output before the
+    last head's call is queued."""
+    calls, order = [], []
+    seq, heads, dim, main_rows = 13, 4, 8, 8
+    monkeypatch.setattr(fa4, "_flash_attn_fwd", _exact_fwd(calls))
+    monkeypatch.setattr(fa4, "_tail_split_rows", lambda q, k, v, causal: main_rows)
+    q, k, v = _exact_qkv(seq, heads, dim, seed=7)
+    single, _ = fa4.flash_attention_4(q, k, v, softmax_scale=0.25)
+    calls.clear()
+    seen = []
+
+    def between(first):
+        order.append(len(calls))
+        seen.append(first)
+
+    last, tail = fa4.flash_attention_4.last_head_apart(q, k, v, softmax_scale=0.25, between=between)
+    described = [(c["rows"], c["heads"], c["keys"], c["num_splits"], c["out_given"]) for c in calls]
+    assert described == [
+        (main_rows, heads - 1, None, 1, False),
+        (main_rows, 1, None, 1, True),
+        # The tail call of the single call: all heads, explicit key lengths and key ranges.
+        (seq - main_rows, heads, seq, 16, False),
+    ]
+    # The stand-in's result does not depend on the scale, so each call's scale is checked here.
+    assert [c["scale"] for c in calls] == [0.25] * 3
+    # between() ran after the first heads were queued and before the last head.
+    assert order == [1] and len(seen) == 1
+    first = seen[0]
+    assert first.shape == (1, main_rows, heads - 1, dim) and last.shape == (1, seq, 1, dim)
+    assert torch.equal(first, single[:, :main_rows, : heads - 1])
+    assert torch.equal(last[:, :main_rows], single[:, :main_rows, heads - 1 :])
+    assert tail.shape == (1, seq - main_rows, heads, dim)
+    assert torch.equal(tail, single[:, main_rows:])
+    # Q/K/V reach FA4 as head slices of the caller's memory: no copy.
+    for index, (lo, hi) in enumerate(((0, heads - 1), (heads - 1, heads))):
+        for name, source in (("q", q), ("k", k), ("v", v)):
+            given = calls[index][name]
+            assert given.untyped_storage().data_ptr() == source.untyped_storage().data_ptr()
+            assert given.storage_offset() == lo * dim
+            assert given.stride() == source.stride() and given.size(2) == hi - lo
+
+
+@pytest.mark.cpu_only
+def test_last_head_apart_declines_where_the_bits_would_differ(b200, monkeypatch):
+    """The last head apart keeps the bits of the single call unless FA4 splits the keys of
+    that call, and only an SM100 GPU is known to follow the rule restated here."""
+    op = fa4.flash_attention_4
+    # Seven heads of ten query blocks cover 70 of 148 SMs: FA4 takes two key ranges. One more
+    # block a head covers more than half of the SMs, and four key tiles are never split.
+    split = _FakeCudaTensor(1, 10 * 256, 7)
+    reason = fa4._last_head_apart_changes_bits(split, split)
+    assert reason.startswith("FA4 splits the keys of a call this short over idle SMs")
+    # The decline of the entry gives the bits first.
+    assert op.last_head_apart_decline(split, split) == reason
+    for seq in (10 * 256 + 8, 4 * 128):
+        kept = _FakeCudaTensor(1, seq, 7)
+        assert fa4._last_head_apart_changes_bits(kept, kept) is None
+    # Other architectures may lay a call out differently: never claim the same bits there.
+    for capability in ((10, 3), (9, 0)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+        for tensor in (split, _FakeCudaTensor(1, _SMS * 256, 7)):
+            assert op.last_head_apart_decline(tensor, tensor) == (
+                "FA4's key split is known for SM100 only"
+            )
+    # FA4 has no kernel for a tensor that is not on a GPU: nothing to decline.
+    cpu = torch.zeros(1, 2048, 7, 8, dtype=torch.bfloat16)
+    assert op.last_head_apart_decline(cpu, cpu) is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "heads, blocks, adds",
+    [
+        (7, 21, True),  # 147 blocks fit one round; apart, 126 and 21 blocks take a round each
+        (7, 22, False),  # 154 blocks take two rounds; apart, 132 and 22 blocks take one each
+        (7, 74, False),  # 518 blocks take 4 rounds; apart, 444 take exactly 3 and 74 take 1
+        (7, 148, False),  # one block per SM for every head: 6 + 1 rounds against 7
+        (7, 149, True),  # 1043 blocks take 8 rounds; apart, 894 take 7 and 149 take 2
+        (28, 6, True),  # 168 blocks take 2 rounds; apart, 162 take 2 and 6 take 1
+        (28, 16, False),  # 448 blocks take 4 rounds; apart, 432 take 3 and 16 take 1
+        (2, 74, True),  # 148 blocks fill one round; apart, 74 and 74 take a round each
+        (2, 75, False),  # 150 blocks take 2 rounds; apart, 75 and 75 take one each
+    ],
+)
+def test_apart_adds_a_round_counts_both_calls(heads: int, blocks: int, adds: bool) -> None:
+    """The rounds of the two head groups against those of the single call, on 148 SMs. A
+    partial last block of query rows counts as a block."""
+    for rows in (256 * blocks, 256 * blocks - 255):
+        assert fa4._apart_adds_a_round(heads, rows, _SMS) == adds, rows
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "seq, heads, declines",
+    [
+        # One block per SM for every head in front of the tail split: 6 + 1 rounds against 7.
+        (_SMS * 256 + 40, 7, False),
+        # 21 blocks a head in front of the tail split: 1 + 1 rounds against 1.
+        (21 * 256 + 40, 7, True),
+    ],
+    ids=["one_block_per_sm", "less_than_one_round"],
+)
+def test_last_head_apart_declines_where_it_would_add_a_round(b200, seq, heads, declines):
+    q = _FakeCudaTensor(1, seq, heads)
+    op = fa4.flash_attention_4
+    assert fa4._last_head_apart_changes_bits(q, q) is None
+    # Both lengths take the tail split, and the rounds are counted over the rows in front of
+    # it: counted over all rows, both verdicts would be the other way round.
+    assert fa4._tail_split_rows(q, q, q, False) == seq - 40
+    reason = op.last_head_apart_decline(q, q)
+    assert (reason is not None) == declines
+    if declines:
+        # A sentence part without the shapes: the caller reports it once.
+        assert reason == (
+            "at this length the last head attended apart would take one more FA4 round than "
+            "the call over all heads"
+        )
+
+
+@pytest.mark.cpu_only
+def test_last_head_apart_declines_with_the_2cta_forward(
+    b200: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rounds are counted for FA4's one-CTA forward. With the 2-CTA forward enabled a call
+    keeps the single call, also one that the one-CTA count admits."""
+    op = fa4.flash_attention_4
+    # 14 heads of 11 query blocks: 154 blocks take two rounds on 148 SMs, and so do the 143
+    # and the 11 blocks of the two head groups. No tail split, and no key split.
+    q = _FakeCudaTensor(1, 11 * 256, 14)
+    assert op.last_head_apart_decline(q, q) is None
+    monkeypatch.setattr(fa4, "_FA4_ONE_CTA", False)
+    assert op.last_head_apart_decline(q, q) == (
+        "FA4's 2-CTA forward is enabled, and the rounds of the last head attended apart are "
+        "known for the one-CTA forward only"
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
+@pytest.mark.parametrize("heads", [7, 14, 28], ids=lambda heads: f"{heads}heads")
+def test_last_head_apart_matches_the_single_call_on_fa4(heads: int) -> None:
+    """FA4 itself: the two head groups and the query tail, put together, are the bits of the
+    call over all heads, for the heads a rank attends when 8, 4 or 2 ranks share 56."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    capability = torch.cuda.get_device_capability(device)
+    if os.environ.get("FA_DISABLE_2CTA") != "1" or capability != (10, 0):
+        pytest.skip("the last head apart keeps the bits with FA4's one-CTA forward on SM100")
+    op = fa4.flash_attention_4
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    block = fa4._FA4_SM100_QUERY_ROWS_PER_CTA
+
+    def accepted(rows: int) -> bool:
+        # The shape the rule reads, without its memory.
+        shape = torch.empty(1, 1, 1, 128, dtype=torch.bfloat16, device=device)
+        shape = shape.expand(1, rows, heads, 128)
+        return op.last_head_apart_decline(shape, shape) is None
+
+    # The shortest accepted length: the last head alone leaves SMs idle there, so FA4 would
+    # split its keys if the call did not forbid it. Then one query block per SM for every
+    # head, just below the boundary (no tail split) and just above it (tail split).
+    short = next(rows for rows in range(block, sms * block, block) if accepted(rows))
+    assert fa4._splits_keys(1, short, short, sms)
+    generator = torch.Generator(device=device).manual_seed(43)
+    for seq in (short, sms * block - 16, sms * block + 8):
+        q, k, v = (
+            torch.randn(
+                1, seq, heads, 128, dtype=torch.bfloat16, device=device, generator=generator
+            )
+            for _ in range(3)
+        )
+        assert op.last_head_apart_decline(q, k) is None
+        main = fa4._tail_split_rows(q, k, v, False) or seq
+        padded = torch.tensor([seq - 3], dtype=torch.int32, device=device)
+        for lengths in (None, padded):
+            single, _ = op(q, k, v, softmax_scale=0.09375, seqused_k=lengths)
+            groups: list[torch.Tensor] = []
+            last, tail = op.last_head_apart(
+                q, k, v, softmax_scale=0.09375, between=groups.append, seqused_k=lengths
+            )
+            (first,) = groups
+            assert (tail is None) == (main == seq)
+            apart = torch.cat((first, last[:, :main]), dim=2)
+            if tail is not None:
+                apart = torch.cat((apart, tail), dim=1)
+            torch.testing.assert_close(apart, single, rtol=0, atol=0)
