@@ -314,6 +314,14 @@ message StartProfileCommand {
   uint32 start_step = 3;
   // Profiling activities (for example ["cpu", "cuda"]); empty = engine default.
   repeated string activities = 4;
+  // Capture Python stack traces in the profile; unset = engine default (false).
+  optional bool with_stack = 5;
+  // Record operator tensor shapes; unset = engine default (true).
+  optional bool record_shapes = 6;
+  // Track tensor memory allocations/deallocations; unset = engine default (false).
+  optional bool profile_memory = 7;
+  // Prefix for generated trace filenames; unset = engine default.
+  optional string profile_prefix = 8;
 }
 
 // Stop profiling.

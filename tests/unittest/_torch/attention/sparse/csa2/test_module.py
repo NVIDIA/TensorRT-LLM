@@ -150,6 +150,7 @@ def test_module_sends_whole_context_and_generation_phases(
         csa2_indices={},
         get_compression_batch=lambda layer: None,
         get_compressed_positions=lambda layer: positions,
+        global_source_gather_indices=lambda layer, local, global_hidden=None: None,
         select_global_source=lambda layer, local, global_hidden: local,
         enter_layer=lambda layer: entered.append(layer.layer_idx),
     )
@@ -305,10 +306,12 @@ def test_module_sends_whole_context_and_generation_phases(
         )
     model._rope = lambda values, position, heads: values
     model._project_index_q = lambda qr, position: (position.float().reshape(-1, 1, 1), None)
-    model._prepare_auxiliary = lambda local, global_hidden, batch, position, skip_global: (
-        torch.ones(count, 1),
-        global_hidden,
-        global_hidden[:, :128],
+    model._prepare_auxiliary = (
+        lambda local, global_hidden, batch, position, skip_global, global_source_indices=None: (
+            torch.ones(count, 1),
+            global_hidden,
+            global_hidden[:, :128],
+        )
     )
     model._project_output = lambda output, position, inverse_rope_applied, rotated_back: (
         output.flatten(1)
@@ -3255,6 +3258,217 @@ def test_compressor_module_pre_rope_latent(ratio):
         assert model.wkv_gate.weight.dtype == torch.bfloat16
 
 
+@torch.inference_mode()
+def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-row CSA2 module forward uses fused H8 MXFP8 in eager and CUDA graph replay."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode, projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
+    from tensorrt_llm._torch.metadata import KVCacheParams
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import DataType, SamplingConfig
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    if not torch.cuda.is_available() or not direct_decode.h8_sm103_enabled(
+        torch.cuda.current_device()
+    ):
+        pytest.skip("SM103 H8 sparse decode kernel required")
+    rows = 24
+    layout = CSA2Layout((0,), (), (), index_topk=512, window_size=128)
+    manager = CSA2CacheManager(
+        KvCacheConfig(
+            enable_block_reuse=False,
+            max_gpu_total_bytes=128 << 20,
+            enable_swa_scratch_reuse=True,
+            dtype="fp8_ds_mla",
+        ),
+        CacheType.SELFKONLY,
+        num_layers=1,
+        tokens_per_block=128,
+        max_seq_len=128,
+        max_batch_size=rows,
+        max_input_len=4,
+        max_num_tokens=rows,
+        mapping=Mapping(),
+        dtype=DataType.BF16,
+        vocab_size=128,
+        layout=layout,
+    )
+    reqs = [
+        LlmRequest(
+            request_id=100 + i,
+            max_new_tokens=4,
+            input_tokens=[1, 2],
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+        )
+        for i in range(rows)
+    ]
+    try:
+        for r in reqs:
+            assert manager.prepare_context(r) and manager.resize_context(r, r.context_chunk_size)
+        manager._stream.synchronize()
+        torch.manual_seed(951)
+        model, _ = _native_model(
+            grouped_block=128,
+            layout=layout,
+            attention_heads=8,
+            num_groups=1,
+            kv_cache_dtype="fp8_ds_mla",
+            max_positions=64,
+        )
+        # Share one cos/sin table as ModelEngine extra_attrs does in production.
+        model.inverse_rotary_emb.rotary_cos_sin = model.rotary_emb.rotary_cos_sin
+        metadata = CSA2TrtllmMetadata(
+            max_num_requests=rows, max_num_tokens=rows, kv_cache_manager=manager
+        )
+        metadata.request_ids = [r.py_request_id for r in reqs]
+        metadata.num_contexts = 0
+        metadata.prompt_lens = [2] * rows
+        metadata.seq_lens = torch.ones(rows, dtype=torch.int32, device="cpu")
+        metadata.kv_cache_params = KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[2] * rows
+        )
+        metadata.is_cuda_graph = True
+        metadata.prepare()
+        swa_buf = manager.get_swa_buffer(0)
+        swa_buf.copy_(torch.randint(1, 60, swa_buf.shape, device="cuda", dtype=torch.uint8))
+        swa_base = swa_buf.clone()
+        hidden = torch.randn(rows, 128, device="cuda", dtype=torch.bfloat16)
+        positions = torch.arange(rows, device="cuda", dtype=torch.int32)
+        seen_preq: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+        orig_proj = model._project_output_mxfp8
+        seen_bf16: list[torch.Tensor] = []
+
+        def rec_proj(
+            output: torch.Tensor,
+            pos: torch.Tensor,
+            prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+            out: torch.Tensor | None = None,
+        ) -> torch.Tensor | None:
+            seen_preq.append(prequantized)
+            if prequantized is None:
+                seen_bf16.append(output.clone())
+            return orig_proj(output, pos, prequantized=prequantized, out=out)
+
+        monkeypatch.setattr(model, "_project_output_mxfp8", rec_proj)
+
+        def run(fused: bool) -> torch.Tensor:
+            swa_buf.copy_(swa_base)
+            metadata.reset_routing()
+            with monkeypatch.context() as patch:
+                if not fused:
+                    patch.setattr(model, "_rope_tables_match", lambda: False)
+                return model(hidden, positions, metadata)
+
+        unfused = run(False)
+        assert seen_preq[-1] is None and len(seen_bf16) == 1
+        ef, es = projection.inverse_rope_mxfp8(
+            seen_bf16[-1].flatten(1), positions, model.inverse_rotary_emb.rotary_cos_sin, 1
+        )
+        fused = run(True)
+        preq = seen_preq[-1]
+        assert preq is not None
+        assert torch.equal(preq[0].view(torch.uint8), ef.view(torch.uint8))
+        assert torch.equal(preq[1], es)
+        torch.testing.assert_close(fused, unfused, atol=0, rtol=0)
+        # Warm CUDA graph replay with changing hidden and positions matches unfused bit-for-bit.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(True)
+        cg_preq = seen_preq[-1]
+        assert cg_preq is not None
+        for sign in (-1.0, 1.0):
+            hidden.mul_(sign)
+            positions.add_(1)
+            seen_bf16.clear()
+            graph.replay()
+            torch.cuda.synchronize()
+            got_out, got_f, got_s = captured.clone(), cg_preq[0].clone(), cg_preq[1].clone()
+            ref_out = run(False)
+            rf, rs = projection.inverse_rope_mxfp8(
+                seen_bf16[-1].flatten(1), positions, model.inverse_rotary_emb.rotary_cos_sin, 1
+            )
+            assert torch.equal(got_f.view(torch.uint8), rf.view(torch.uint8))
+            assert torch.equal(got_s, rs)
+            torch.testing.assert_close(got_out, ref_out, atol=0, rtol=0)
+        # Cold CUDA graph capture falls back cleanly when grouped_output_mxfp8 is not yet compiled.
+        empty_cache: dict = {}
+        with monkeypatch.context() as patch:
+            patch.setattr(projection, "_COMPILED", empty_cache)
+            patch.setattr(projection.GroupedOutputMXFP8Runner, "kernel_cache", empty_cache)
+            cold_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cold_graph):
+                cold_captured = run(True)
+            assert seen_preq[-1] is None
+            hidden.neg_()
+            positions.add_(1)
+            cold_graph.replay()
+            torch.cuda.synchronize()
+            cold_out = cold_captured.clone()
+        with monkeypatch.context() as patch:
+            patch.setattr(model, "_o_a_mxfp8_scale", None)
+            cold_ref = run(False)
+        torch.testing.assert_close(cold_out, cold_ref, atol=0, rtol=0)
+        assert torch.isfinite(cold_out).all() and cold_out.abs().max().item() > 0
+        # Cached uncompiled AutoTuner winner falls back to BF16 during capture even when
+        # an alternate tactic is compiled in cache.
+        from tensorrt_llm._torch.autotuner import AutoTuner
+
+        groups, rank, depth = model.o_a_proj.shape
+        quantize_out = model._o_b_quantizes_mxfp8()
+        runner = projection.GroupedOutputMXFP8Runner(quantize_out)
+        store = (
+            runner.kernel_cache
+            if isinstance(runner.kernel_cache, projection.jit_share.SharedKernelCache)
+            else projection._COMPILED
+        )
+        uncached = next(
+            i
+            for i in projection._valid_grouped_output_tactics(rows, rank, quantize_out)
+            if projection._grouped_output_lookup(
+                hidden.device.index,
+                projection._GROUPED_OUTPUT_TACTICS[i],
+                rank,
+                depth,
+                groups,
+                quantize_out,
+            )[1]
+            not in store
+        )
+        cache = AutoTuner.get().profiling_cache
+        orig_search = cache.search_cache
+
+        def _search_uncached(op_name, *args, **kwargs):
+            if op_name == projection.CSA2_GROUPED_OUTPUT_AUTOTUNED_OP:
+                return True, None, uncached, None
+            return orig_search(op_name, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(cache, "search_cache", _search_uncached)
+            uncached_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(uncached_graph):
+                uncached_captured = run(True)
+            assert seen_preq[-1] is None
+            hidden.neg_()
+            positions.add_(1)
+            uncached_graph.replay()
+            torch.cuda.synchronize()
+            uncached_out = uncached_captured.clone()
+        with monkeypatch.context() as patch:
+            patch.setattr(model, "_o_a_mxfp8_scale", None)
+            uncached_ref = run(False)
+        torch.testing.assert_close(uncached_out, uncached_ref, atol=0, rtol=0)
+        assert torch.isfinite(uncached_out).all() and uncached_out.abs().max().item() > 0
+    finally:
+        for r in reqs:
+            manager.free_resources(r)
+        manager.shutdown()
+
+
 def _parameters():
     module = nn.Module()
     module.wq_b = nn.Linear(32, 64, bias=False)
@@ -5412,3 +5626,144 @@ def test_csa2_mxfp8_splitk_opt_in_controls_all_projections():
     )
     for proj in (bf16_model.wq_a, bf16_model.wkv, bf16_model.o_b_proj):
         assert "cutedsl_splitk" not in proj.mxfp8_allowed_backends
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not getattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)(),
+    reason="SM103 CSA2 auxiliary kernels required",
+)
+@torch.inference_mode()
+def test_sm103_ratio1_replay_uses_gather_rmsnorm(monkeypatch):
+    """Ratio-1 CSA2 owner in bounded replay engages gather_rmsnorm_bf16_d512_sm103."""
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
+    torch.manual_seed(1032)
+    attn = _native_model(projection_quantization="bf16", max_positions=256)[0].eval()
+    # Non-uniform norm weight so substituting the wrong 512-wide weight fails.
+    attn.compressor.norm.weight.copy_(
+        torch.linspace(0.5, 1.8, 512, device="cuda", dtype=torch.bfloat16)
+    )
+    hidden, cap, calls = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16), {}, []
+    mgr = SimpleNamespace(write_global=lambda o, s, mkv, ik, *_: cap.update(mkv=mkv, ik=ik))
+
+    def mk(m, n):
+        ix, p = (
+            torch.arange(m - n, m, device="cuda"),
+            torch.arange(n, device="cuda", dtype=torch.int32),
+        )
+        return SimpleNamespace(
+            csa2_replay_mode="encoder",
+            csa2_global_source_indices={0: ix},
+            csa2_precomputed_kv_layers=set(),
+            csa2_main_write_slots={0: p.long()},
+            csa2_positions=torch.arange(m, device="cuda", dtype=torch.int32),
+            get_compression_batch=lambda _: None,
+            get_compressed_positions=lambda _: p,
+            global_source_gather_indices=lambda o, h, g=None: ix if g is None else None,
+            select_global_source=lambda o, h, g=None: h.index_select(0, ix),
+            kv_cache_manager=mgr,
+        )
+
+    op = "csa2_gather_rmsnorm_bf16_d512_sm103"
+    orig = getattr(torch.ops.trtllm, op)
+    monkeypatch.setattr(torch.ops.trtllm, op, lambda *a: (calls.append(1), orig(*a))[1])
+    attn.prepare_global_cache(hidden, mk(128, 112))
+    assert len(calls) == 1
+    sm_mkv, sm_ik = cap["mkv"].clone(), cap["ik"].clone()
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", lambda: False)
+        attn.prepare_global_cache(hidden, mk(128, 112))
+    assert len(calls) == 1
+    for a, b, thr, atol, rtol in (
+        (sm_mkv, cap["mkv"], 0.99999, 5e-2, 2e-2),
+        (sm_ik, cap["ik"], 0.9999, 5e-2, 2e-2),
+    ):
+        torch.testing.assert_close(a, b, atol=atol, rtol=rtol)
+        cos = torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), 0)
+        assert cos > thr
+    # <=64 selected rows preserve decode-sized fused _compress_project.
+    fused_calls = []
+    orig_fused = attn.compressor._compress_project
+    monkeypatch.setattr(
+        attn.compressor, "_compress_project", lambda *a: (fused_calls.append(1), orig_fused(*a))[1]
+    )
+    attn.prepare_global_cache(hidden[:80], mk(80, 56))
+    assert len(calls) == 1 and len(fused_calls) == 1
+    # Exact 65% threshold without floor rounding: 65/101 (64.36%) falls back, 65/100 (65.0%) runs.
+    attn.prepare_global_cache(hidden[:101], mk(101, 65))
+    assert len(calls) == 1
+    attn.prepare_global_cache(hidden[:100], mk(100, 65))
+    assert len(calls) == 2
+    # >64 rows but below 65% fraction (80/128 = 62.5%) stays on fallback and matches compressor.
+    attn.prepare_global_cache(hidden, mk(128, 80))
+    assert len(calls) == 2
+    ref_mkv, ref_ik = attn.compressor.project(hidden[-80:], None, attn.index_wk)
+    torch.testing.assert_close(cap["mkv"], ref_mkv, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(cap["ik"], ref_ik, atol=2e-2, rtol=2e-2)
+    # Full forward() path (overlap off and on) forwards global_source_indices and publishes 112 rows.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_mod
+
+    pub = {}
+
+    def _cap_backend(q, _k, _v, _md, *, forward_args=None, **_kw):
+        st = forward_args.sparse_backend_args.state
+        pub["mkv"], pub["ik"] = st.main_kv.clone(), st.index_k.clone()
+        forward_args.output.zero_()
+        return forward_args.output
+
+    m_fwd = mk(128, 112)
+    m_fwd.num_ctx_tokens = 128
+    m_fwd.csa2_swa_write_slots = {0: torch.arange(128, device="cuda")}
+    m_fwd.csa2_swa_indices = {0: torch.arange(128, device="cuda")[:, None]}
+    m_fwd.csa2_visible_lengths = {0: torch.arange(1, 129, device="cuda")}
+    m_fwd.csa2_indices = {}
+    m_fwd.enter_layer = lambda _l: None
+    m_fwd.resolve_swa_slots = lambda: None
+    m_fwd.get_query_tile_metadata = lambda q, _ew, query_start, **_kw: SimpleNamespace(
+        num_contexts=1, num_tokens=q.shape[0]
+    )
+    monkeypatch.setattr(attn.backend, "forward", _cap_backend)
+    monkeypatch.setattr(attn, "_project_output", lambda out, *_a, **_kw: out.flatten(1)[:, :128])
+    for overlap_on in (False, True):
+        monkeypatch.setattr(csa2_mod, "do_multi_stream", lambda flag=overlap_on: flag)
+        if overlap_on and attn.aux_stream is None:
+            monkeypatch.setattr(attn, "aux_stream", torch.cuda.Stream())
+            monkeypatch.setattr(attn, "_prepare_start", torch.cuda.Event())
+            monkeypatch.setattr(attn, "_prepare_done", torch.cuda.Event())
+        pub.clear()
+        before = len(calls)
+        attn.forward(hidden, m_fwd.csa2_positions, m_fwd)
+        assert len(calls) == before + 1
+        assert pub["mkv"].shape == (112, 512) and pub["ik"].shape[0] == 112
+        torch.testing.assert_close(pub["mkv"], sm_mkv, atol=5e-2, rtol=2e-2)
+        torch.testing.assert_close(pub["ik"], sm_ik, atol=5e-2, rtol=2e-2)
+    # Auxiliary-stream + CUDA Graph replay of indexed _prepare_auxiliary matches serial output.
+    m_aux = mk(128, 112)
+    gs, gi = attn._select_global_inputs(hidden, m_aux)
+    assert gs is None and gi is not None
+    _, s_mkv, s_ik = attn._prepare_auxiliary(
+        hidden, gs, None, m_aux.get_compressed_positions(0), global_source_indices=gi
+    )
+    aux_s = torch.cuda.Stream()
+    aux_s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(aux_s):
+        hidden.record_stream(aux_s)
+        gi.record_stream(aux_s)
+        _, a_mkv, a_ik = attn._prepare_auxiliary(
+            hidden, gs, None, m_aux.get_compressed_positions(0), global_source_indices=gi
+        )
+    torch.cuda.current_stream().wait_stream(aux_s)
+    assert torch.equal(a_mkv, s_mkv) and torch.equal(a_ik, s_ik)
+    cg, h_buf = torch.cuda.CUDAGraph(), hidden.clone()
+    with torch.cuda.graph(cg):
+        _, g_mkv, g_ik = attn._prepare_auxiliary(
+            h_buf, gs, None, m_aux.get_compressed_positions(0), global_source_indices=gi
+        )
+    h_buf.mul_(-1.5).add_(0.25)
+    cg.replay()
+    _, exp_mkv, exp_ik = attn._prepare_auxiliary(
+        h_buf, gs, None, m_aux.get_compressed_positions(0), global_source_indices=gi
+    )
+    assert torch.equal(g_mkv, exp_mkv) and torch.equal(g_ik, exp_ik)
