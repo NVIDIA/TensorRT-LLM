@@ -192,11 +192,24 @@ def _qwen4_exp_ple_state_bytes_per_rank(
     pretrained_config = getattr(model_config, "pretrained_config", None)
     if pretrained_config is None or not is_qwen4_exp(pretrained_config):
         return 0
-    ple_params = extract_qwen4_exp_ple_cache_params(pretrained_config)
-    mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
-        is_draft=False,
-        use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        resolve_mamba_layer_masks,
     )
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
+
+    ple_params = extract_qwen4_exp_ple_cache_params(pretrained_config)
+    if isinstance(params, RecurrentStateSpec):
+        mamba_layer_mask, full_attention_layer_mask = resolve_mamba_layer_masks(
+            params,
+            spec_config=spec_config,
+            is_draft=False,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+        )
+    else:
+        mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
+            is_draft=False,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+        )
     combined_layer_mask = [
         is_mamba or is_attention
         for is_mamba, is_attention in zip(mamba_layer_mask, full_attention_layer_mask)
@@ -824,7 +837,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         if self._qsa_enabled and self.dtype == DataType.NVFP4:
             for layer_id in self.pp_layers:
                 local_idx = self.layer_offsets[layer_id]
-                if self._is_local_mamba_layer(local_idx):
+                if self.is_local_recurrent_layer(local_idx):
                     continue
                 data_scale = self.impl.get_page_index_scale(local_idx, Role.KEY)
                 scale_scale = self.impl.get_page_index_scale(local_idx, Role.KEY_BLOCK_SCALE)
@@ -1399,11 +1412,24 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         )
         c1_tail_bytes = 0
         if qsa_hot_compact_index_enabled():
-            pretrained_config = getattr(model_config, "pretrained_config", None)
-            _, full_attn_mask = params.get_layer_masks(
-                is_draft=False,
-                use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
+            from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+                resolve_mamba_layer_masks,
             )
+            from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
+
+            pretrained_config = getattr(model_config, "pretrained_config", None)
+            if isinstance(params, RecurrentStateSpec):
+                _, full_attn_mask = resolve_mamba_layer_masks(
+                    params,
+                    spec_config=kwargs.get("spec_config"),
+                    is_draft=False,
+                    use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
+                )
+            else:
+                _, full_attn_mask = params.get_layer_masks(
+                    is_draft=False,
+                    use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
+                )
             n_tail = sum(full_attn_mask) + int(kwargs.get("use_separate_draft_kv_cache", False))
             idx_dim = int(getattr(pretrained_config, "indexer_head_dim", 128) or 128)
             c1_tail_bytes = _qsa_c1_tail_bytes_per_slot(n_tail, idx_dim)

@@ -140,6 +140,7 @@ def test_fla_mixed_batch_cores_share_prefill_layout():
 
     core = runtime._forward_impl(hidden, metadata)
 
+    assert isinstance(core, torch.Tensor)
     assert core.shape == (
         num_ctx_tokens + num_decodes,
         NUM_HEADS,
@@ -174,6 +175,7 @@ def test_fla_mixed_batch_fills_breakable_graph_output_buffer():
     )
     result = runtime._forward_impl(hidden, graph_metadata, output=buffer)
 
+    assert isinstance(result, torch.Tensor)
     assert result.data_ptr() == buffer.data_ptr()
     torch.testing.assert_close(buffer, expected, rtol=0, atol=0)
     torch.testing.assert_close(graph_cache.conv, eager_cache.conv, rtol=0, atol=0)

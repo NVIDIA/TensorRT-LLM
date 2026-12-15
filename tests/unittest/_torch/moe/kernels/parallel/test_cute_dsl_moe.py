@@ -3612,6 +3612,65 @@ def test_sm107_nvfp4_gather_act_fusion_cache_key_ignores_inplace_output_rows(
         assert shapes[11] == (shapes[7][0] * shard_n // 16,)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.skipif(
+    not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+    reason="This test requires the public Rubin CuTe DSL package",
+)
+def test_sm107_nvfp4_gather_act_fusion_n_and_k_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cute_dsl_custom_ops, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=0))
+    runner = cute_dsl_custom_ops.Sm107BlockScaledContiguousGatherGroupedGemmActFusionRunner(
+        num_experts=1, top_k=1, num_local_experts=1, local_expert_offset=0, tile_size=128
+    )
+
+    def make_inputs(n: int, k: int) -> list:
+        m, orig_m, scale_k = 128, 4, k // 16
+        return [
+            torch.empty((orig_m, k // 2), dtype=torch.uint8).view(torch.float4_e2m1fn_x2),
+            torch.empty((1, n, k // 2), dtype=torch.uint8).view(torch.float4_e2m1fn_x2),
+            torch.empty((orig_m, scale_k), dtype=torch.uint8),
+            torch.empty((1, n, scale_k), dtype=torch.uint8),
+            torch.empty((1,), dtype=torch.float32),
+            torch.zeros((1,), dtype=torch.int32),
+            torch.zeros((1,), dtype=torch.int32),
+            torch.zeros((m,), dtype=torch.int32),
+            torch.zeros((1,), dtype=torch.int32),
+            torch.ones((1,), dtype=torch.float32),
+            None,
+            None,
+        ]
+
+    # Candidate pruning: partial K excludes every A path (SFA uses 16 B cp.async.cg),
+    # while K=256 keeps both cpasync and tma.
+    assert runner.get_valid_tactics(make_inputs(n=512, k=384), OptimizationProfile()) == []
+    tactics_k256 = runner.get_valid_tactics(make_inputs(n=512, k=256), OptimizationProfile())
+    assert any(t[4] == "cpasync" for t in tactics_k256)
+    assert any(t[4] == "tma" for t in tactics_k256)
+
+    tactic = ((128, 256, 256), (128, 256, 128), (1, 1), False, "cpasync")
+    tma_tactic = ((128, 256, 256), (128, 256, 128), (1, 1), False, "tma")
+    with pytest.raises(ValueError, match="incompatible with N=384"):
+        runner.forward(make_inputs(n=384, k=256), tactic=tactic)
+    for bad_k_tactic in (tactic, tma_tactic):
+        with pytest.raises(ValueError, match="incompatible with K=384"):
+            runner.forward(make_inputs(n=512, k=384), tactic=bad_k_tactic)
+
+    # Compatible control (N=256, K=256) passes both guards before kernel lookup.
+    class _PassedValidation(Exception):
+        pass
+
+    monkeypatch.setattr(
+        cute_dsl_custom_ops,
+        "get_max_activate_clusters",
+        lambda *_: (_ for _ in ()).throw(_PassedValidation()),
+    )
+    with pytest.raises(_PassedValidation):
+        runner.forward(make_inputs(n=256, k=256), tactic=tactic)
+
+
 def _get_registered_rubin_moe_op(name: str):
     try:
         return getattr(torch.ops.trtllm, name)
@@ -6528,13 +6587,14 @@ def _run_mxfp8_fused_fc12_moe_case(
     # Raw BF16 input: the op quantizes it (inside the workspace reset on
     # SM107, with a separate mxfp8_quantize launch on SM100/SM103). A
     # poisoned scale placeholder must stay unread and unmodified by the op.
-    raw_kwargs = dict(common_kwargs, input=a, input_scale=torch.full_like(a_sf, 255))
+    input_scale = torch.full_like(a_sf, 255)
+    raw_kwargs = dict(common_kwargs, input=a, input_scale=input_scale)
     raw_output = torch.empty_like(output)
     with torch.inference_mode():
         fused_op(output=raw_output, zero_output=True, **raw_kwargs)
     torch.cuda.synchronize()
     check(raw_output, "raw BF16 input, zero_output=True")
-    assert (raw_kwargs["input_scale"] == 255).all()
+    assert (input_scale == 255).all()
     torch.testing.assert_close(raw_output.float(), output.float(), rtol=2e-2, atol=2e-2)
 
     # Raw input without zero_output, as after a dispatch with ep > top_k: the
@@ -6544,7 +6604,7 @@ def _run_mxfp8_fused_fc12_moe_case(
         fused_op(output=raw_output_prezeroed, zero_output=False, **raw_kwargs)
     torch.cuda.synchronize()
     check(raw_output_prezeroed, "raw BF16 input, zero_output=False")
-    assert (raw_kwargs["input_scale"] == 255).all()
+    assert (input_scale == 255).all()
     torch.testing.assert_close(raw_output_prezeroed.float(), output.float(), rtol=2e-2, atol=2e-2)
 
     # The Blackwell tactic carries its gather variant; the Rubin runner picks
@@ -6605,7 +6665,7 @@ def _run_mxfp8_fused_fc12_moe_case(
         assert not torch.isnan(graph_output).any(), "graph replay left rows uncleared"
         check(graph_output, "graph replay, raw BF16 input")
         torch.testing.assert_close(graph_output.float(), output.float(), rtol=2e-2, atol=2e-2)
-        assert (raw_kwargs["input_scale"] == 255).all()
+        assert (input_scale == 255).all()
 
         # 1e. One tuner key for both input dtypes: tuning with E4M3 input
         #     (a warmup whose input is too large for the fused quantization)

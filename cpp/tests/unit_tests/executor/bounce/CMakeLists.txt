@@ -73,6 +73,17 @@ add_tllm_gtest(
   tllm::executor_bounce_core
   LABELS
   "unit;executor;bounce;host")
+# Host test: which scatter destinations the registered-VRAM registry covers.
+add_tllm_gtest(
+  registeredVramTest
+  OWNER
+  executor
+  SOURCES
+  registeredVramTest.cpp
+  LINK_LIBRARIES
+  tllm::executor_registered_vram
+  LABELS
+  "unit;executor;bounce;host")
 # GPU test: execution-context pool (stream/event/scratch/hostPinned)
 # acquire/release.
 add_tllm_gtest(
@@ -139,6 +150,7 @@ if(NIXL_ROOT)
                          ${NIXL_BUILD_LIBRARY} PkgConfig::TLLM_BOUNCE_ZMQ)
 
     # Reactor tests use the production component or its instrumented variant.
+    # Each test case gets a ctest timeout, so a hung transport fails that case.
     function(add_bounce_reactor_test name src)
       cmake_parse_arguments(ARG "INSTRUMENTED" "" "" ${ARGN})
       if(ARG_INSTRUMENTED)
@@ -150,11 +162,14 @@ if(NIXL_ROOT)
         ${name}
         OWNER
         executor
+        TIMEOUT
+        300
         SOURCES
         ${src}
         LINK_LIBRARIES
         ${reactor}
         ${BOUNCE_TEST_LIBS}
+        CUDA::cuda_driver
         LABELS
         "unit;executor;bounce;integration;gpu")
       target_include_directories(${name} PRIVATE ${BOUNCE_TEST_INCS})
@@ -163,7 +178,6 @@ if(NIXL_ROOT)
     # End-to-end transport over real RDMA (gather -> RDMA write -> scatter +
     # credit recycling), byte-exact.
     add_bounce_reactor_test(bounceTransportTest bounceTransportTest.cpp)
-    target_link_libraries(bounceTransportTest PRIVATE CUDA::cuda_driver)
 
     # Boundary, failure-path, and concurrency tests.
     add_bounce_reactor_test(bounceTransportFailureTest
@@ -183,10 +197,12 @@ if(NIXL_ROOT)
         ${BOUNCE_DIR}/BuddyAllocator.cpp
         ${BOUNCE_DIR}/CreditScheduler.cpp
         ${BOUNCE_DIR}/BounceMessage.cpp
+        ${BOUNCE_DIR}/BounceToken.cpp
         ${BOUNCE_DIR}/BounceArena.cpp
         ${BOUNCE_DIR}/ExecPool.cpp
         ${BOUNCE_DIR}/GatherScatterKernel.cu
-        ${BOUNCE_DIR}/ZmqControlChannel.cpp)
+        ${BOUNCE_DIR}/ZmqControlChannel.cpp
+        ${BOUNCE_DIR}/../registeredVram.cpp)
       add_library(tllm::executor_bounce_reactor_tsan ALIAS
                   tllm_executor_bounce_reactor_tsan)
       target_link_libraries(
@@ -224,6 +240,8 @@ if(NIXL_ROOT)
       bounceAgentE2ETest
       OWNER
       executor
+      TIMEOUT
+      300
       SOURCES
       bounceAgentE2ETest.cpp
       LINK_LIBRARIES

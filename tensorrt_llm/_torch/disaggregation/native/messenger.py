@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator
 from threading import Event, Lock, Thread
 from typing import Callable, Optional
 
@@ -246,3 +248,46 @@ class ZMQMessenger(MessengerInterface):
         self, exc_type: Optional[type], exc_val: Optional[BaseException], exc_tb: Optional
     ) -> None:
         self.stop()
+
+
+def receive_ready_replies(
+    messengers: Iterable[ZMQMessenger],
+    *,
+    deadline: float,
+    blocking: Callable[[], bool] = lambda: True,
+) -> Iterator[tuple[str, list[bytes]] | None]:
+    """Read one reply per socket as the sockets become ready.
+
+    Args:
+        messengers: Messengers whose sockets the caller reads exclusively during iteration.
+        deadline: Absolute deadline in seconds on the `time.monotonic()` clock.
+        blocking: Decide before each poll whether the caller still wants to wait.
+
+    Yields:
+        The endpoint and reply frames for each ready socket. In nonblocking mode,
+        None means to resume this iterator on a later progress pass.
+
+    Raises:
+        TimeoutError: The deadline expires with replies outstanding.
+    """
+    pending = {messenger._socket: messenger for messenger in messengers}
+    poller = zmq.Poller()
+    for socket in pending:
+        poller.register(socket, zmq.POLLIN)
+
+    while pending:
+        remaining = deadline - time.monotonic()
+        wait = blocking()
+        timeout_ms = max(0, int(remaining * 1000)) if wait else 0
+        readable = [socket for socket, events in poller.poll(timeout_ms) if events & zmq.POLLIN]
+        if not readable:
+            if not wait and remaining > 0:
+                yield None
+                continue
+            endpoints = ", ".join(messenger.endpoint for messenger in pending.values())
+            raise TimeoutError(f"No reply from {endpoints}")
+
+        for socket in readable:
+            messenger = pending.pop(socket)
+            poller.unregister(socket)
+            yield messenger.endpoint, messenger.receive()

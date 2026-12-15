@@ -17,31 +17,23 @@ import argparse
 import glob
 import json
 import os
-import re
+import sys
 import time
+from collections import defaultdict
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from ci_test_runner.durations import normalize_test_spec, stage_family  # noqa: E402
 
 OPENSEARCH_INDEX = "df-swdl-trtllm-infra-ci-prod-test_info-*"
-
-# Test-list YAML entries may carry trailing turtle directives that are NOT part
-# of the test identity and never appear in an OpenSearch s_turtle_name:
-#   - "TIMEOUT (90)"  (also the rare no-space form "TIMEOUT(60)")
-#   - "ISOLATION"
-# They can be chained, e.g. "... TIMEOUT (90) ISOLATION".  pytest-native flags
-# such as -k / -m DO change what runs and MUST be preserved.  No node-id
-# parameter list contains a space, so anchoring to the end is safe.
-_TURTLE_DIRECTIVE_RE = re.compile(r"(?:\s+(?:TIMEOUT\s*\(\d+\)|ISOLATION))+\s*$")
+# Test specs per query of the per-stage-family durations; each query pages through its
+# (stage, test) buckets.
+_SPECS_PER_QUERY = 1000
 
 # Default location of the turtle test-db lists, relative to the repo root.
 # This file lives at <repo>/jenkins/scripts/, so go up three levels.
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_TEST_LIST_DIR = os.path.join(_REPO_ROOT, "tests", "integration", "test_lists", "test-db")
-
-
-def normalize_test_spec(name):
-    """Strip trailing turtle directives (TIMEOUT/ISOLATION), keep -k/-m flags."""
-    if not name:
-        return name
-    return _TURTLE_DIRECTIVE_RE.sub("", name).strip()
 
 
 def to_pytest_split_key(name):
@@ -93,17 +85,37 @@ def load_test_list_specs(test_list_dir):
     return specs, yml_files
 
 
-def query_opensearch_durations(days):
-    import sys
-
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+def _search(query):
+    """Run one OpenSearch query on the test-record index, retrying transient failures."""
     import requests
     from open_search_db import DEFAULT_RETRY_COUNT, OPEN_SEARCH_DB_BASE_URL, QUERY_TIMEOUT_SECONDS
 
-    since_ms = int((time.time() - days * 86400) * 1000)
     search_url = f"{OPEN_SEARCH_DB_BASE_URL}/opensearch/{OPENSEARCH_INDEX}/_search"
     headers = {"Content-Type": "application/json", "Accept-Charset": "UTF-8"}
+    query_str = json.dumps(query)
+    res = None
+    for attempt in range(DEFAULT_RETRY_COUNT):
+        try:
+            res = requests.get(
+                search_url, data=query_str, headers=headers, timeout=QUERY_TIMEOUT_SECONDS
+            )
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            if attempt + 1 == DEFAULT_RETRY_COUNT:
+                raise
+            continue
+        if res.status_code in (200, 201, 202):
+            return res.json()
+        print(
+            f"  Warning: OpenSearch returned {res.status_code}, attempt {attempt + 1}/{DEFAULT_RETRY_COUNT}"
+        )
+    raise RuntimeError(
+        f"OpenSearch query failed after {DEFAULT_RETRY_COUNT} attempts: "
+        f"{res.status_code} {res.text[:200]}"
+    )
 
+
+def query_opensearch_durations(days):
+    since_ms = int((time.time() - days * 86400) * 1000)
     test_durations = {}
     after_key = None
     page = 0
@@ -135,29 +147,7 @@ def query_opensearch_durations(days):
             },
         }
 
-        query_str = json.dumps(query)
-        res = None
-        for attempt in range(DEFAULT_RETRY_COUNT):
-            try:
-                res = requests.get(
-                    search_url, data=query_str, headers=headers, timeout=QUERY_TIMEOUT_SECONDS
-                )
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
-                if attempt + 1 == DEFAULT_RETRY_COUNT:
-                    raise
-                continue
-            if res.status_code in (200, 201, 202):
-                break
-            print(
-                f"  Warning: OpenSearch returned {res.status_code}, attempt {attempt + 1}/{DEFAULT_RETRY_COUNT}"
-            )
-        else:
-            raise RuntimeError(
-                f"OpenSearch query failed after {DEFAULT_RETRY_COUNT} attempts: "
-                f"{res.status_code} {res.text[:200]}"
-            )
-
-        data = res.json()
+        data = _search(query)
         buckets = data["aggregations"]["by_test"]["buckets"]
         page += 1
         print(f"  Page {page}: got {len(buckets)} buckets")
@@ -173,6 +163,92 @@ def query_opensearch_durations(days):
             break
 
     return test_durations
+
+
+def recent_means(records, recent_runs):
+    """Per stage family, each test's mean duration over its latest ``recent_runs`` runs.
+
+    Args:
+        records: ``(family, spec) -> [(ts_created_ms, seconds), ...]`` in any order.
+        recent_runs: How many of a test's newest runs in its family the mean covers.
+
+    Returns:
+        ``{family: {spec: seconds}}``, sorted by family and spec.
+    """
+    families = defaultdict(dict)
+    for (family, spec), runs in records.items():
+        latest = sorted(runs, reverse=True)[:recent_runs]
+        families[family][spec] = round(sum(seconds for _, seconds in latest) / len(latest), 3)
+    return {family: dict(sorted(tests.items())) for family, tests in sorted(families.items())}
+
+
+def query_opensearch_stage_durations(days, specs, recent_runs):
+    """Per stage family, the mean of each test's latest passing runs in the last ``days``.
+
+    A stage family is a stage name without its shard number (``stage_family``), so the shards of
+    a stage, which can run a test in any of them, share one record. A test's runs in its family
+    measure it on that family's GPUs and after the tests its shards ran before it, which the
+    average over all stages in ``.test_durations`` does not; the latest ``recent_runs`` follow a
+    change in a test's duration within a few runs.
+    """
+    since_ms = int((time.time() - days * 86400) * 1000)
+    records = defaultdict(list)
+    spec_list = sorted(specs)
+    for start in range(0, len(spec_list), _SPECS_PER_QUERY):
+        chunk = spec_list[start : start + _SPECS_PER_QUERY]
+        after_key = None
+        while True:
+            composite_agg = {
+                "size": 500,
+                "sources": [
+                    {"stage": {"terms": {"field": "s_stage_name"}}},
+                    {"test": {"terms": {"field": "s_turtle_name"}}},
+                ],
+            }
+            if after_key is not None:
+                composite_agg["after"] = after_key
+            query = {
+                "size": 0,
+                "query": {
+                    "bool": {
+                        "must": [
+                            {"term": {"s_status": "PASSED"}},
+                            {"range": {"ts_created": {"gte": since_ms}}},
+                            {"terms": {"s_turtle_name": chunk}},
+                        ]
+                    }
+                },
+                "aggs": {
+                    "by_stage_test": {
+                        "composite": composite_agg,
+                        "aggs": {
+                            "recent": {
+                                "top_hits": {
+                                    "size": recent_runs,
+                                    "sort": [{"ts_created": {"order": "desc"}}],
+                                    "_source": ["ts_created", "l_e2e_time_ms"],
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+            agg = _search(query)["aggregations"]["by_stage_test"]
+            for bucket in agg["buckets"]:
+                key = (stage_family(bucket["key"]["stage"]), bucket["key"]["test"])
+                for hit in bucket["recent"]["hits"]["hits"]:
+                    source = hit["_source"]
+                    if source.get("l_e2e_time_ms") is not None:
+                        records[key].append(
+                            (source["ts_created"], source["l_e2e_time_ms"] / 1000.0)
+                        )
+            after_key = agg.get("after_key")
+            if not after_key or not agg["buckets"]:
+                break
+        print(
+            f"  Stage durations: specs {start + len(chunk)}/{len(spec_list)}, records {len(records)}"
+        )
+    return recent_means(records, recent_runs)
 
 
 def main():
@@ -212,7 +288,23 @@ def main():
         default=False,
         help="Skip filtering OpenSearch results against the test-db lists.",
     )
+    parser.add_argument(
+        "--stage-durations-file",
+        type=str,
+        default=None,
+        help="Also write tests/integration/defs/.test_durations_by_stage content to this path: "
+        "per stage family (the stage name without its shard number), the mean duration of each "
+        "test-list spec over its latest --recent-runs passing runs in that family.",
+    )
+    parser.add_argument(
+        "--recent-runs",
+        type=int,
+        default=10,
+        help="Runs per test and stage family that --stage-durations-file averages (default: 10).",
+    )
     args = parser.parse_args()
+    if args.stage_durations_file and args.no_filter:
+        parser.error("--stage-durations-file queries the test-db specs, so it needs the filter")
 
     # Resolve output path
     if args.cluster:
@@ -262,6 +354,24 @@ def main():
     print(f"  Dropped (not in lists) : {dropped}")
     print(f"  Unique tests in output : {len(test_durations)}")
     print(f"  Output written to      : {NEW_TEST_DURATION}")
+
+    if args.stage_durations_file:
+        if not specs:
+            raise SystemExit("No test-db specs loaded; cannot query per-stage-family durations.")
+        print(f"\nQuerying per-stage-family durations (latest {args.recent_runs} runs)...")
+        try:
+            stage_durations = query_opensearch_stage_durations(args.days, specs, args.recent_runs)
+        except (OSError, RuntimeError, KeyError) as e:
+            # The shared file above is still written; stages keep the previous stage file.
+            print(f"  Warning: per-stage-family durations not written: {e}")
+            return
+        with open(args.stage_durations_file, "w") as file:
+            json.dump(stage_durations, file, indent=1)
+            file.write("\n")
+        entries = sum(len(tests) for tests in stage_durations.values())
+        print(f"  Stage families         : {len(stage_durations)}")
+        print(f"  Family test entries    : {entries}")
+        print(f"  Output written to      : {args.stage_durations_file}")
 
 
 if __name__ == "__main__":

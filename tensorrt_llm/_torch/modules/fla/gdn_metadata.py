@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
-from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata, MambaWarmupShape
 from tensorrt_llm._torch.modules.mamba.replay_metadata import (
     REPLAY_WORK_ITEM_WIDTH,
     ReplaySlotIndices,
@@ -84,6 +84,40 @@ class GDNMambaMetadata(Mamba2Metadata):
     # plans an in-forward snapshot split for the context requests, so warmup
     # captures the CUDA graphs of the split GDN prefill core.
     _warmup_inforward_split: bool = False
+
+    @classmethod
+    def extra_warmup_shapes(
+        cls, num_tokens: int, max_total_draft_tokens: int
+    ) -> list[MambaWarmupShape]:
+        """Cover the GDN prefill kernels' Triton specializations with and without decode."""
+        if num_tokens < 32:
+            return []
+
+        # Triton specializes context and generation counts on ==1, %16==0 and other.
+        tokens_per_gen = 1 + max_total_draft_tokens
+        gen_odd = 2 if (2 * tokens_per_gen) % 16 else 3
+        shapes = [
+            MambaWarmupShape(num_tokens - 4, 0),
+            MambaWarmupShape(num_tokens, 16),
+            MambaWarmupShape(num_tokens - 4, 2),
+            MambaWarmupShape(1, 0),
+        ]
+        # Cross terms can exceed a rank's budget once draft tokens are included.
+        for context_tokens, gen_requests in (
+            (num_tokens - 16, 1),
+            (num_tokens - 5, 1),
+            (num_tokens - 16, gen_odd),
+            (num_tokens - 21, 16),
+            (1, 1),
+            (1, gen_odd),
+            (1, 16),
+        ):
+            shapes.append(
+                MambaWarmupShape(
+                    context_tokens + gen_requests * tokens_per_gen, gen_requests, check_budget=True
+                )
+            )
+        return shapes
 
     @classmethod
     @contextlib.contextmanager

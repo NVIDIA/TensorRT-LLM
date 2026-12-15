@@ -109,12 +109,12 @@ def current_stream(device: torch.device) -> cuda.CUstream:
 
 
 def token_pitches(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tuple[int, ...]:
-    """Return the bytes between consecutive tokens of q, k and v: 256 H for a contiguous tensor, the row of the fused
-    projection for a view into one."""
+    """Return the bytes between consecutive tokens of q, k and v: 256 bytes per head of a contiguous tensor, the row
+    of the fused projection for a view into one."""
     # PyTorch ignores a size-one dimension's stride when checking contiguity.
-    packed = q.shape[2] * q.shape[3]
     return tuple(
-        (packed if t.is_contiguous() else t.stride(1)) * t.element_size() for t in (q, k, v)
+        (t.shape[2] * t.shape[3] if t.is_contiguous() else t.stride(1)) * t.element_size()
+        for t in (q, k, v)
     )
 
 

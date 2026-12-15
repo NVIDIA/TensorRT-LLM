@@ -656,6 +656,7 @@ def test_out_of_scope_rule_preserves_non_lint_and_ambiguous_toml_impact(
         ".claude/skills/trtllm-test-specialist/references/test_config_template.yaml",
         ".claude/new-config.yaml",
         ".claude/scripts/new-helper.py",
+        ".agents/skills/trtllm-invalid-case-cleanup/evals/evals.json",
         "skills/trtllm-serve-config-guide/SKILL.md",
         "skills/trtllm-serve-config-guide/BENCHMARK.md",
         "skills/trtllm-serve-config-guide/skill.oms.sig",
@@ -1021,7 +1022,7 @@ def test_gpu_test_entrypoint_does_not_add_cpu_stages(tmp_path: Path) -> None:
     test_db = tmp_path / "tests/integration/test_lists/test-db"
     test_db.mkdir(parents=True)
     (test_db / "l0_cpu.yml").write_text("l0_cpu:\n- tests: [unittest/other]\n")
-    (test_db / "l0_a10.yml").write_text("l0_a10:\n- tests: [test_gpu.py]\n")
+    (test_db / "l0_a100.yml").write_text("l0_a100:\n- tests: [test_gpu.py]\n")
     input_path = tmp_path / "input.json"
     input_path.write_text(
         json.dumps({"changed_files": ["tests/integration/defs/test_gpu.py"], "diffs": {}})

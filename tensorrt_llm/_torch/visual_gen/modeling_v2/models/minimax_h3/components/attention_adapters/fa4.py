@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
@@ -12,6 +14,7 @@ from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from .....catalog.attention import KeyPadding
 from .base import H3AdapterBase
+from .runtime import H3AttentionRuntime
 
 
 class H3FA4Attention(H3AdapterBase):
@@ -44,9 +47,10 @@ class H3FA4Attention(H3AdapterBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3FA4Attention:
         """Construct ``H3FA4Attention`` from a model config."""
-        del config, layer_idx, module_name
+        del config, layer_idx, module_name, runtime
         return cls(num_heads=num_heads, head_dim=head_dim)
 
     def forward(
@@ -71,3 +75,69 @@ class H3FA4Attention(H3AdapterBase):
             q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
         output, _ = flash_attention_4(q, k, v, softmax_scale=self.scale, seqused_k=lengths)
         return output.to(dtype)
+
+    def forward_last_head_apart(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        between: Callable[[torch.Tensor], None],
+        batch_size: int | None = None,
+        seq_len: int | None = None,
+        seq_len_kv: int | None = None,
+        key_padding_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """``forward`` with the last head attended apart, for a caller with work in between.
+
+        The Ulysses peer-write wrapper returns the output of the first heads to the row owners
+        while the last head attends. Takes BF16 or FP16 ``[1, S, heads, D]`` Q/K/V, which may
+        be views of a receive buffer: they are read through head slices, never copied.
+
+        Args:
+            q: Queries ``[1, S, heads, D]`` with at least two heads.
+            k: Keys, same shape.
+            v: Values, same shape.
+            between: Called once with the output of all heads but the last, right after that
+                attention was queued.
+            batch_size: Unused.
+            seq_len: Unused.
+            seq_len_kv: Unused.
+            key_padding_mask: Bool ``[1, S]``, true for a key that holds a token.
+
+        Returns:
+            ``(last, tail)`` of ``flash_attention_4.last_head_apart``: the last head's output
+            ``[1, S, 1, D]`` and, when FA4 computes the last query rows of all heads in a call
+            of their own, those rows ``[1, T, heads, D]`` (``between`` and ``last`` then cover
+            the first ``S - T`` rows).
+        """
+        del batch_size, seq_len, seq_len_kv
+        from .....catalog.attention.flash_attention_4 import flash_attention_4
+
+        lengths = (
+            key_padding_mask.sum(dim=1).to(torch.int32) if key_padding_mask is not None else None
+        )
+        return flash_attention_4.last_head_apart(
+            q, k, v, softmax_scale=self.scale, between=between, seqused_k=lengths
+        )
+
+    def last_head_apart_decline(self, q: torch.Tensor, k: torch.Tensor) -> str | None:
+        """Why a call should keep ``forward`` over ``forward_last_head_apart``, or None.
+
+        FA4 splits the keys of a short call over all heads, which the two head groups never
+        do (other bits), and at most lengths the two head groups take one more FA4 round
+        than the single call (the same bits, later); such a call keeps ``forward``. The
+        rounds are those of FA4's one-CTA forward: with the 2-CTA forward enabled every call
+        keeps ``forward``. From the shapes, the GPU model and that setting only, so ranks
+        that share them answer alike.
+
+        Args:
+            q: Queries ``[1, S, heads, D]``.
+            k: Keys, same shape.
+
+        Returns:
+            None when the last head can be attended apart, else the reason as a sentence part.
+        """
+        from .....catalog.attention.flash_attention_4 import flash_attention_4
+
+        return flash_attention_4.last_head_apart_decline(q, k)

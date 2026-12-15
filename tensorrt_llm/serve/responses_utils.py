@@ -18,7 +18,6 @@ from typing import (Any, Callable, List, Literal, Optional, OrderedDict, Tuple,
 
 import anyio
 from fastapi.responses import StreamingResponse
-from jinja2.exceptions import TemplateError
 from openai.types.responses import (ResponseCompletedEvent,
                                     ResponseContentPartAddedEvent,
                                     ResponseContentPartDoneEvent,
@@ -52,7 +51,6 @@ from openai_harmony import (Author, Conversation, DeveloperContent,
                             StreamState, SystemContent, TextContent,
                             ToolDescription, load_harmony_encoding)
 from transformers import AutoProcessor, PretrainedConfig
-from transformers.utils.chat_template_utils import render_jinja_template
 
 from tensorrt_llm._utils import \
     get_steady_clock_now_in_seconds  # noqa: F401  (re-export)
@@ -62,8 +60,7 @@ from tensorrt_llm.inputs import PromptInputs, prompt_inputs
 from tensorrt_llm.inputs.chat_template_guard import \
     unreferenced_chat_template_kwargs
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
-from tensorrt_llm.inputs.utils import (rendered_hf_chat_template_source,
-                                       resolve_hf_chat_template)
+from tensorrt_llm.inputs.utils import rendered_hf_chat_template_source
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.disagg_utils import get_usage_tokens_from_ctx
 from tensorrt_llm.llmapi.llm import RequestOutput
@@ -86,6 +83,7 @@ from tensorrt_llm.serve.openai_protocol import (
     _response_format_text_config_to_guided_decoding_params,
     to_disaggregated_params)
 from tensorrt_llm.serve.render import (RenderResources,
+                                       prefer_native_ids_for_chat,
                                        render_conversation_with_media)
 from tensorrt_llm.serve.responses_web_search import is_web_search_tool
 from tensorrt_llm.serve.serving_extensions import normalize_reasoning_effort
@@ -94,8 +92,6 @@ from tensorrt_llm.serve.tool_parser.base_tool_parser import (
 from tensorrt_llm.serve.tool_parser.core_types import ToolCallItem
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.web_search import load_web_search_config
-from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
-from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
 
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
 
@@ -902,73 +898,6 @@ def _tool_output_content(output):
     return str(output)
 
 
-def _render_developer_as_system(
-    messages: list[ChatCompletionMessageParam],
-    tokenizer: Optional[TokenizerBase],
-    processor: Optional[AutoProcessor],
-    tools: Optional[list[dict[str, Any]]],
-    chat_template: Optional[str] = None,
-) -> list[ChatCompletionMessageParam]:
-    """Render ``developer`` messages as ``system`` where the template lacks them.
-
-    A chat template that does not render a ``developer`` message (it has no
-    branch for the role, or rejects it) loses that message unless it is sent
-    as ``system``. The DeepSeek tokenizers render ``developer`` themselves.
-    """
-    if not any(message.get("role") == "developer" for message in messages):
-        return messages
-    if isinstance(tokenizer, (DeepseekV32Tokenizer, DeepseekV4Tokenizer)):
-        return messages
-    template = resolve_hf_chat_template(getattr(tokenizer, "tokenizer",
-                                                tokenizer),
-                                        processor,
-                                        chat_template=chat_template,
-                                        tools=tools)
-    if not isinstance(template, str) or _template_renders(
-            template, "developer"):
-        return messages
-    if not _template_renders(template, "system"):
-        # The probe cannot tell what the template does; leave the roles alone.
-        return messages
-    return [{
-        **message, "role": "system"
-    } if message.get("role") == "developer" else message
-            for message in messages]
-
-
-_ROLE_PROBE = "trtllm-chat-template-role-probe"
-_TEMPLATE_RENDERS_ROLE: dict[tuple[str, str], bool] = {}
-
-
-def _template_renders(template: str, role: str) -> bool:
-    """Whether ``template`` renders the content of a message with ``role``.
-
-    Decided by rendering one such message rather than by searching the source
-    for the role's name: a template may name a role only to reject it. A
-    template that raises renders nothing. Cached per template and role.
-    """
-    key = (template, role)
-    renders = _TEMPLATE_RENDERS_ROLE.get(key)
-    if renders is None:
-        conversation = [{
-            "role": role,
-            "content": _ROLE_PROBE
-        }, {
-            "role": "user",
-            "content": "hi"
-        }]
-        try:
-            rendered, _ = render_jinja_template(conversations=[conversation],
-                                                chat_template=template,
-                                                add_generation_prompt=True)
-            renders = _ROLE_PROBE in rendered[0]
-        except (TemplateError, TypeError, KeyError, IndexError, ValueError,
-                AttributeError):
-            renders = False
-        _TEMPLATE_RENDERS_ROLE[key] = renders
-    return renders
-
-
 def _response_output_item_to_chat_completion_message(
     item: Union[dict, ResponseInputOutputItem],
     tool_resolution: Optional[_ToolResolution] = None,
@@ -1572,6 +1501,7 @@ async def _render_input_tokens(
     processor: AutoProcessor,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
+    input_processor: Optional[Any] = None,
 ) -> tuple[PromptInputs, Optional[str]]:
     """Render the model input and template text for a Responses request."""
     messages = await _create_input_messages(
@@ -1596,8 +1526,6 @@ async def _render_input_tokens(
         render_resources.extension.serialize_tool(tool)
         for tool in _get_chat_completion_function_tools(request.tools)
     ]
-    messages = _render_developer_as_system(messages, tokenizer, processor,
-                                           flat_tool_dicts, chat_template)
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
         messages, model_config, multimodal_server_config)
     has_media = any(message.get("media") for message in conversation)
@@ -1641,6 +1569,11 @@ async def _render_input_tokens(
         model_type=model_type,
     )
 
+    prefer_native = prefer_native_ids_for_chat(
+        conversation,
+        input_processor,
+        disaggregated_params=getattr(request, "disaggregated_params", None),
+    )
     rendered, (mm_data, mm_embeddings) = await render_conversation_with_media(
         render_resources,
         mm_coroutines,
@@ -1652,8 +1585,9 @@ async def _render_input_tokens(
         injected_chat_template_kwargs=reasoning_injected_chat_template_keys(
             request),
         # Media is rendered to text for the model's input processor to expand,
-        # unless the renderer tokenizes it itself.
+        # unless the renderer tokenizes it itself or the processor expands IDs.
         tokenize=not has_media,
+        prefer_native_ids=has_media and prefer_native,
     )
     template_text = getattr(rendered, "template_text", None)
     if not has_media:
@@ -1712,9 +1646,9 @@ async def request_preprocess(
     reasoning_parser: Optional[str] = None,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
-    thinking_budget_processor: bool = True,
+    input_processor: Optional[Any] = None,
 ) -> tuple[PromptInputs, SamplingParams]:
-
+    """Prepare prompt inputs and sampling parameters for a Responses request."""
     model_type = (None if use_harmony else
                   resolve_top_level_model_type(model_config))
     sampling_params = request.to_sampling_params(
@@ -1770,6 +1704,7 @@ async def request_preprocess(
             processor=processor,
             multimodal_server_config=multimodal_server_config,
             chat_template=chat_template,
+            input_processor=input_processor,
         )
 
     if (not use_harmony and reasoning_parser
@@ -1791,18 +1726,21 @@ async def request_preprocess(
                     ))
 
     if ENABLE_RESPONSES_DEBUG_MSG:  # decoding is not free; skip it otherwise
-        # A multimodal prompt is submitted as text; token ids are decoded.
-        prompt_text = (input_tokens.get("prompt") if isinstance(
-            input_tokens, dict) else _decode_tokens(input_tokens, tokenizer))
+        if isinstance(input_tokens, dict):
+            prompt_text = (input_tokens.get("prompt")
+                           if "prompt" in input_tokens else _decode_tokens(
+                               input_tokens.get("prompt_token_ids", []),
+                               tokenizer))
+        else:
+            prompt_text = _decode_tokens(input_tokens, tokenizer)
         _responses_debug_log("======= Complete Inputs to model =======")
         _responses_debug_log(prompt_text)
         _responses_debug_log("========================================")
-    if thinking_budget_processor:
-        add_thinking_budget_logits_processor(
-            sampling_params,
-            reasoning_parser=reasoning_parser,
-            tokenizer=tokenizer,
-        )
+    add_thinking_budget_logits_processor(
+        sampling_params,
+        reasoning_parser=reasoning_parser,
+        tokenizer=tokenizer,
+    )
     return input_tokens, sampling_params
 
 

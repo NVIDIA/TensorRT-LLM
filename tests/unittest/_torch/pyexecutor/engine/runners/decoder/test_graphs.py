@@ -890,7 +890,7 @@ def test_lora_graph_warmup_failure_does_not_repeat_a_completed_handoff(
     lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
 ) -> None:
     graphs, resources, events = lora_graph_warmup
-    graphs._forward_warmup.side_effect = [None, RuntimeError("warmup failed")]
+    graphs._forward_warmup = Mock(side_effect=[None, RuntimeError("warmup failed")])
 
     with pytest.raises(RuntimeError, match="warmup failed"):
         graphs.run_cuda_graph_warmup(resources)
@@ -1544,6 +1544,43 @@ def test_skip_capture_warmup_rejects_the_single_pass_switch(
     monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD", "1")
     with pytest.raises(ValueError, match="cannot be set together"):
         decoder_graphs(decoder_config())
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "skip_requested", [False, True], ids=["default", "skip_capture_pass_eager_fwd"]
+)
+def test_a_load_balancer_calibrates_between_the_passes_when_the_capture_skips_its_eager_forwards(
+    skip_requested: bool,
+) -> None:
+    """A load balancer's before_capture (adaptive EPLB's time model calibration) runs once, after
+    the warmup-only pass launched every shape and before the capture pass, also when the capture
+    pass skips its eager forwards (TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1): the switch only
+    drops those forwards, and the ranks settle the skip after the calibration."""
+    runner = _capture_pass_runner()
+    graphs = decoder_graphs(decoder_config(), cuda_graph_runner=runner)
+    events: list[tuple[str, bool, bool]] = []
+    graphs._moe_load_balancer = SimpleNamespace(
+        calibrates_before_capture=True,
+        before_capture=lambda: events.append(
+            ("calibrate", runner.is_warmup_only, runner.skip_capture_warmup)
+        ),
+    )
+
+    def record_pass(_rm: object) -> None:
+        events.append(("pass", runner.is_warmup_only, runner.skip_capture_warmup))
+
+    with (
+        patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),
+        patch.object(graphs, "_warm_inforward_split"),
+    ):
+        graphs.warmup_and_capture(ResourceManager({}), warm_up_before_capture=not skip_requested)
+    assert events == [
+        ("pass", True, False),
+        ("calibrate", False, False),
+        ("pass", False, skip_requested),
+    ]
+    assert runner.skip_capture_warmup is False
 
 
 @pytest.mark.cpu_only
