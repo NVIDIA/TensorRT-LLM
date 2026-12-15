@@ -2057,6 +2057,41 @@ def test_beam_histories_follow_beam_reordering() -> None:
 
 
 @pytest.mark.cpu_only
+def test_beam_search_cba_reorders_cache_indirection() -> None:
+    """Swap parents in one request and reuse a parent in another."""
+    m = _make_cba_metadata(max_batch=3,
+                           K=2,
+                           attn_len=4,
+                           snap_len=3,
+                           seq_len=3,
+                           prompt_len=1,
+                           end_id=3,
+                           batch=2)
+    m.seq_slots = torch.tensor([2, 0])
+    m.seq_lens[1] = 2
+    m.cache_indirection[2, :, :3] = torch.tensor([[0, 1, 0], [0, 0, 1]])
+    m.cache_indirection[0, :, :2] = torch.tensor([[0, 0], [0, 1]])
+
+    # The two best tokens differ by 1.0 in every row. Only in slot 0
+    # does the better parent's lead exceed that gap.
+    m.cum_log_probs[2] = torch.tensor([-1.0, -0.5])
+    m.cum_log_probs[0] = torch.tensor([-4.0, -0.5])
+    beam_search_sampling_batch_cba(
+        logits=torch.tensor([[4., 3., 0., -10.]]).repeat(4, 1),
+        beam_width_in=2,
+        beam_width_out=2,
+        beam_search_args=m,
+        temperature=None,
+        early_stopping=0,
+        return_probs=False,
+    )
+
+    assert m.cache_indirection[2].tolist() == [[0, 0, 1, 0], [0, 1, 0, 1]]
+    assert m.cache_indirection[0, :, :3].tolist() == [[0, 1, 0], [0, 1, 1]]
+    assert (m.cache_indirection[1] == _UNWRITTEN_INT).all()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("params_as_tensors", [False, True])
 @pytest.mark.parametrize(
     "length_penalty,diversity_rate",

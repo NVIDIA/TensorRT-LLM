@@ -377,7 +377,6 @@ def _beam_step_preprocess(
     row_stride: int | None = None,
     temperature: float | None,
     return_probs: bool,
-    args: "BeamSearchMetadata",
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], int]:
     """Shared front-end of the beam-search step op.
 
@@ -410,7 +409,6 @@ def _beam_step_preprocess(
     softmax: Optional[torch.Tensor] = None
     if return_probs:
         softmax = torch.softmax(logits, dim=-1)
-    assert batch_size == args.seq_slots.size(0)
 
     return torch.log_softmax(logits, dim=-1), softmax, batch_size
 
@@ -856,8 +854,8 @@ def beam_search_sampling_batch_cba(
         row_stride=row_stride,
         temperature=temperature,
         return_probs=return_probs,
-        args=args,
     )
+    assert batch_size == slots.size(0)
     # Beams latched finished by the finish handler after the previous step
     # are harvested into the CBA below; mask their rows so the freed slots
     # refill with active candidates from the other beams. Only STOP_WORDS
@@ -1000,14 +998,9 @@ def beam_search_sampling_batch_cba(
 
     # --- Beam-slot state updates (same contract as beam_search_sampling_batch_cba).
     args.predecessor_beams[slots, :num_beams] = slot_pred
-    # Indexing with slots copies the rows, so the gather reads a snapshot that
-    # the write-back to args.cache_indirection below cannot overwrite.
-    prev_cache_indirection = args.cache_indirection[slots, :beam_width_in]
-    cache_indirection = torch.gather(
-        prev_cache_indirection,
-        dim=1,
-        index=slot_pred.long().unsqueeze(2).expand(-1, -1, prev_cache_indirection.size(2)),
-    )
+    # Advanced indexing copies all parent paths before writeback, even when
+    # beams swap slots or several children share a parent.
+    cache_indirection = args.cache_indirection[slots[:, None], slot_pred]
     index = args.seq_lens.view(-1, 1, 1).expand(-1, num_beams, 1)
     src = args.beam_idx_arange[:num_beams].view(1, num_beams, 1).expand(batch_size, num_beams, 1)
     cache_indirection.scatter_(2, index, src)
@@ -1571,7 +1564,7 @@ class BeamSearchHandler:
         else:
             group_seq_slots_cuda = seq_slots[group_req_indices].to(
                 device="cuda", dtype=torch.int64, non_blocking=True
-            )  # Should be on device for beam search, need long for index_copy_
+            )
             group_seq_lens_cuda = seq_lens[group_req_indices].to(
                 device="cuda", non_blocking=True
             )  # Should be on device for beam search
