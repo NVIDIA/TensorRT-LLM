@@ -1175,13 +1175,13 @@ def test_prepare_declines_by_rule() -> None:
         (
             {b"h3": 1},
             ("", "", ""),
-            "cannot map each other's fabric memory: rank 0: rank 3's handle: "
+            "ranks span hosts but cannot map each other's fabric memory: rank 0: rank 3's handle: "
             "cannot import the fabric handle (1)",
         ),
         (
             {},
             ("", "rank 0's handle: cannot import the fabric handle (1)", ""),
-            "cannot map each other's fabric memory: rank 2: rank 0's handle: "
+            "ranks span hosts but cannot map each other's fabric memory: rank 2: rank 0's handle: "
             "cannot import the fabric handle (1)",
         ),
     ],
