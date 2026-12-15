@@ -8,9 +8,9 @@ accelerate>=1.15.0
 build
 colored
 cuda-python>=13
-# Diffusers 0.40 is required for MiniMax H3 support.
+# Qwen-Image 2.1 requires AutoencoderKLQwenImage21 from Diffusers 0.41.
 # Recheck H3's experimental modular imports before lifting the minor-version cap.
-diffusers>=0.40.0,<0.41
+diffusers>=0.41.0,<0.42
 safetensors>=0.8.0
 ftfy
 lazy_loader~=0.5
