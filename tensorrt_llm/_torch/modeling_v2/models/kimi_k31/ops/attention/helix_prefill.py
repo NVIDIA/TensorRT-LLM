@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, List
 
 import torch
+from torch import nn
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
@@ -41,6 +42,7 @@ except ImportError:
     flash_mla_sparse_fwd = None
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
         DSAtrtllmAttentionMetadata,
     )
@@ -80,7 +82,16 @@ class HelixSparsePrefillMLA(OpWrapper):
         "so a rank with fewer heads pays for 64 (every K3.1 cell: 48 heads or fewer)."
     )
 
-    def __call__(self, q_heads, w_uk, w_uv, kv, indices, softmax_scale, out):
+    def __call__(
+        self,
+        q_heads: torch.Tensor,
+        w_uk: torch.Tensor,
+        w_uv: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        softmax_scale: float,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
         n, heads, _ = q_heads.shape
         kv_lora, nope = w_uk.shape[1], w_uk.shape[2]
         q_nope, q_pe = q_heads.split([nope, q_heads.shape[2] - nope], dim=-1)
@@ -98,7 +109,16 @@ class HelixSparsePrefillMLA(OpWrapper):
         bmm_out(latent[:, :heads].transpose(0, 1), w_uv.transpose(1, 2), out.transpose(0, 1))
         return out
 
-    def reference(self, q_heads, w_uk, w_uv, kv, indices, softmax_scale, out):
+    def reference(
+        self,
+        q_heads: torch.Tensor,
+        w_uk: torch.Tensor,
+        w_uv: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        softmax_scale: float,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
         """Per row: softmax over the selected rows of the absorbed query's scores, then the V absorption. ``out``
         is ignored (the result is returned)."""
         kv_lora, nope = w_uk.shape[1], w_uk.shape[2]
@@ -125,7 +145,9 @@ helix_sparse_prefill_mla = HelixSparsePrefillMLA()
 
 
 def _check_supported(
-    mla, attn_metadata: "DSAtrtllmAttentionMetadata", indexer_intermediates
+    mla: nn.Module,
+    attn_metadata: "DSAtrtllmAttentionMetadata",
+    indexer_intermediates: List[torch.Tensor],
 ) -> None:
     if flash_mla_sparse_fwd is None:
         raise NotImplementedError("Helix DSA prefill needs FlashMLA sparse prefill")
@@ -145,7 +167,7 @@ def _check_supported(
         raise RuntimeError("Helix DSA prefill needs the owner-only context KV slots")
 
 
-def _kv_scale_is_unity(backend) -> bool:
+def _kv_scale_is_unity(backend: "DSATrtllmAttention") -> bool:
     """The DSA backend's latent append quantizes FP8 with scale 1; the gathered history and the chunk's FP8 round
     trip assume the same. Checked once per layer (one host read, in the eager prefill)."""
     cached = getattr(backend, "_helix_prefill_unity_kv_scale", None)
@@ -162,7 +184,7 @@ def _kv_scale_is_unity(backend) -> bool:
 
 @nvtx_range("k31_helix_sparse_prefill")
 def forward_context_sparse_attn_helix(
-    mla,
+    mla: nn.Module,
     q: torch.Tensor,
     latent_cache: torch.Tensor,
     attn_metadata: "DSAtrtllmAttentionMetadata",
@@ -208,14 +230,13 @@ def forward_context_sparse_attn_helix(
     # Under Helix v_b_proj holds this rank's heads only (the weight loader slices them).
     w_uv = mla.v_b_proj
     assert w_uv.shape[0] == heads, (tuple(w_uv.shape), heads)
-    if num_tokens > 0:
-        helix_sparse_prefill_mla(
-            q_heads,
-            mla.k_b_proj_trans[first : first + heads],
-            w_uv,
-            kv,
-            indices,
-            mla.softmax_scale,
-            output.view(num_tokens, heads, mla.v_head_dim),
-        )
+    helix_sparse_prefill_mla(
+        q_heads,
+        mla.k_b_proj_trans[first : first + heads],
+        w_uv,
+        kv,
+        indices,
+        mla.softmax_scale,
+        output.view(num_tokens, heads, mla.v_head_dim),
+    )
     return output

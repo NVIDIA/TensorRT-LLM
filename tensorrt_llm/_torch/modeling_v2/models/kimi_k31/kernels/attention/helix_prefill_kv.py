@@ -22,8 +22,7 @@ def _rebase_topk_kernel(
     topk_ptr,  # int32 [n, K] request-local positions, < 0 = none
     req_idx_ptr,  # int32 [n] request of each row
     kv_indptr_ptr,  # int64 [num_requests + 1]
-    out_ptr,  # int32 [n, K] rows of the compact KV buffer (minus row_lo), -1 = none
-    row_lo,
+    out_ptr,  # int32 [n, K] rows of the compact KV buffer, -1 = none
     topk_stride,
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -36,7 +35,7 @@ def _rebase_topk_kernel(
     length = tl.load(kv_indptr_ptr + req + 1) - start
     v = tl.load(topk_ptr + t.to(tl.int64) * topk_stride + k, mask=km, other=-1).to(tl.int64)
     ok = (v >= 0) & (v < length)
-    out = tl.where(ok, v + start - row_lo, -1)
+    out = tl.where(ok, v + start, -1)
     tl.store(out_ptr + t.to(tl.int64) * K + k, out.to(tl.int32), mask=km)
 
 
@@ -44,11 +43,10 @@ def rebase_topk_to_compact_kv(
     topk_local: torch.Tensor,
     req_idx: torch.Tensor,
     kv_indptr: torch.Tensor,
-    row_lo: int = 0,
 ) -> torch.Tensor:
-    """Request-local Top-K ``[n, K]`` -> rows of the compact KV that starts at compact row ``row_lo``,
-    ``[n, 1, K]`` int32 (-1 = none). Row ``t`` belongs to request ``req_idx[t]``, whose rows are
-    ``kv_indptr[req] .. kv_indptr[req + 1]``; positions outside the request become -1."""
+    """Request-local Top-K ``[n, K]`` -> rows of the compact KV, ``[n, 1, K]`` int32 (-1 = none). Row ``t``
+    belongs to request ``req_idx[t]``, whose rows are ``kv_indptr[req] .. kv_indptr[req + 1]``; positions outside
+    the request become -1."""
     n, k = topk_local.shape
     out = torch.empty(n, 1, k, dtype=torch.int32, device=topk_local.device)
     if n == 0:
@@ -59,7 +57,6 @@ def rebase_topk_to_compact_kv(
         req_idx,
         kv_indptr,
         out,
-        row_lo,
         topk_local.stride(0),
         K=k,
         BLOCK_K=block_k,
