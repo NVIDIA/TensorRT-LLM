@@ -347,32 +347,6 @@ class CacheLevelsRuntime:
             kv_cache.set_block_eviction_target([int(b) for b in blocks], target, list(layer_groups))
         )
 
-    def set_tail_pressure_target(self, request: object, level: Optional[str], layer_groups) -> int:
-        kv_cache = self.kv_cache(request)
-        if kv_cache is None or int(kv_cache.num_committed_tokens) <= 0:
-            return 0
-        committed, groups, changed = int(kv_cache.num_committed_tokens), list(layer_groups), 0
-        if committed % self.tokens_per_block:
-            from tensorrt_llm.runtime.kv_cache_manager_v2 import ReuseScope
-
-            manager = self.manager
-            tokens = manager._augment_tokens_for_block_reuse(
-                manager._reuse_token_source(request), request, end=committed
-            )
-            scope = ReuseScope(
-                lora_id=request.lora_task_id, salt=manager._derive_reuse_salt(request.cache_salt)
-            )
-            target = None if level is None else self._level_by_name[level][0]
-            changed += int(
-                manager.impl.set_matched_reuse_eviction_target(scope, tokens, target, groups)
-            )
-        full_blocks = committed // self.tokens_per_block
-        if full_blocks:
-            changed += int(
-                kv_cache.set_block_eviction_target(list(range(full_blocks)), None, groups)
-            )
-        return changed
-
     def _move_window(self, requests: Iterable[object]) -> None:
         group = self.reader_layer_groups[0]
         peer_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}

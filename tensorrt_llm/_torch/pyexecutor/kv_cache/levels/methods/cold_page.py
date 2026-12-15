@@ -69,13 +69,11 @@ class ColdPage(KVCacheCompressionManager):
         self.first_blocks = 0
         self.keep_last = self.last_n
         self._marked_groups: List[int] = []
-        self._tail_groups: List[int] = []
         self._tail: Dict[
             int, Tuple[range, range]
         ] = {}  # request id -> (window at the last commit point, tail)
         self._synced: Dict[int, Tuple[range, range, range, int]] = {}
-        self._tail_marked: Dict[int, int] = {}
-        self.marks_set = self.marks_cleared = self.marks_restored = self.tail_marks = 0
+        self.marks_set = self.marks_cleared = self.marks_restored = 0
 
     @property
     def mixed_precision_high_window(self) -> Optional[Tuple[int, int]]:
@@ -170,17 +168,6 @@ class ColdPage(KVCacheCompressionManager):
         self.levels = levels
         names = levels.level_names
         groups = levels.layer_groups()
-        if self.cold_page_v2 and HOST_HI in names and GPU_LO in names:
-            from ..plan import native_levels
-
-            kept, low = names.index(HOST_HI), names.index(GPU_LO)
-            cfg_levels = native_levels(kv_cache_manager.impl)
-            if cfg_levels and kept in cfg_levels[0].evict[1:]:
-                self._tail_groups = [
-                    g["layer_group"]
-                    for g in groups
-                    if g["kind"] == MARKED_KIND and g["holds"][kept] and g["holds"][low]
-                ]
         if not self.has_window:
             return
         self.first_blocks = -(-self.first_n // levels.tokens_per_block)
@@ -216,13 +203,10 @@ class ColdPage(KVCacheCompressionManager):
     def update_resources(
         self, scheduled_batch, attn_metadata=None, kv_cache_dtype_byte_size=None
     ) -> None:
-        if self.levels is None:
+        if self.levels is None or not self._marks():
             return
         for request in self._running(scheduled_batch.all_requests()):
-            if self._marks():
-                self._sync(request)
-            if self._tail_groups:
-                self._mark_tail(request)
+            self._sync(request)
 
     def free_resources(self, request) -> None:
         """A request that ended keeps its marks on its pages: a later request that reuses the prompt finds them."""
@@ -230,11 +214,8 @@ class ColdPage(KVCacheCompressionManager):
             request.is_generation_complete_state
             and (request.is_finished_without_error or request.is_finished_due_to_cancellation)
         )
-        if self.levels is not None and ended and self._running([request]):
-            if self._marks():
-                self._sync(request)
-            if self._tail_groups:
-                self._mark_tail(request)
+        if self.levels is not None and ended and self._marks() and self._running([request]):
+            self._sync(request)
 
     # ---- the manager's notes ----
 
@@ -253,34 +234,18 @@ class ColdPage(KVCacheCompressionManager):
     def forget_request(self, request_id: int) -> None:
         self._tail.pop(int(request_id), None)
         self._synced.pop(int(request_id), None)
-        self._tail_marked.pop(int(request_id), None)
 
     def stats(self) -> Dict[str, Any]:
         return {
             "cold_page_window": [self.first_n, self.last_n],
             "cold_page_window_marks_set": self.marks_set,
             "cold_page_window_marks_cleared": self.marks_cleared,
-            "cold_page_v2_tail_marks": self.tail_marks,
         }
 
     # ---- the rule ----
 
     def _marks(self) -> bool:
         return self.has_window and self.levels is not None and bool(self._marked_groups)
-
-    def _mark_tail(self, request: object) -> None:
-        """cold_page_v2: host.hi as the pressure target of the reuse tree's page of the block the committed tokens end
-        inside (pressure must not quantize it), none on the pages of its full blocks. Only when the commits changed."""
-        request_id = int(request.py_request_id)
-        committed = int(self.levels.kv_cache(request).num_committed_tokens)
-        marked = self._tail_marked.get(request_id)
-        if marked == committed:
-            return
-        self._tail_marked[request_id] = committed
-        per_block = self.levels.tokens_per_block
-        if committed % per_block == 0 and (marked is None or marked % per_block == 0):
-            return
-        self.tail_marks += self.levels.set_tail_pressure_target(request, HOST_HI, self._tail_groups)
 
     def _kept_blocks(self, history_tokens: int, num_blocks: int) -> Tuple[range, range]:
         """Main's rule: the kept head and tail of a request with ``history_tokens`` tokens of history."""

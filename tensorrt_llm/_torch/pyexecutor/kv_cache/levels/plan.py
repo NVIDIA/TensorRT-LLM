@@ -594,10 +594,13 @@ def plan_levels(
 
 
 def _tier_has_explicit_fields(tier: object) -> bool:
+    if str(getattr(tier, "tier", "")).endswith("REMOTE"):
+        return False
+    transfer = getattr(tier, "transfer", ())
     return (
         getattr(tier, "codec_index", None) is not None
         or bool(getattr(tier, "evict", ()))
-        or bool(getattr(tier, "transfer", ()))
+        or (isinstance(transfer, (list, tuple)) and bool(transfer))
         or bool(getattr(tier, "restore", ()))
         or bool(getattr(tier, "skip_groups", ()))
     )
