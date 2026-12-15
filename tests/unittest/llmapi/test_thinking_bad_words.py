@@ -168,8 +168,9 @@ def _bad_words_through_openai_chat(tmp_path, reasoning_parser, speculative_confi
         generate_async,
         tokenizer=_ErgoPromptTokenizer(),
     )
-    server.generator.args.reasoning_parser = reasoning_parser
-    server.generator.args.speculative_config = speculative_config
+    # The stub's args are typed as either kind of generator args; only the LLM kind has these.
+    setattr(server.generator.args, "reasoning_parser", reasoning_parser)
+    setattr(server.generator.args, "speculative_config", speculative_config)
     server.await_disconnected = AsyncMock()
     server._create_chat_response = AsyncMock(
         return_value=ChatCompletionResponse(
