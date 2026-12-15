@@ -5414,6 +5414,35 @@ class Linear(nn.Module):
     def post_load_weights(self) -> None:
         self.transform_weights()
 
+    def prepare_fused_gemm_allreduce(self, device: torch.device) -> None:
+        """Collectively bind eligible TorchDist fusion before inference/capture."""
+        if (not self.use_fused_gemm_allreduce
+                or self._gemm_allreduce_process_group is None
+                or self.partition_plan.enabled):
+            return
+
+        fp8_block_scaled = (self.quant_config is not None
+                            and self.quant_config.quant_algo
+                            == QuantAlgo.FP8_BLOCK_SCALES)
+        runner_attribute = ('_torch_dist_fp8_blockscale_gemm_allreduce_runner'
+                            if fp8_block_scaled else
+                            '_torch_dist_gemm_allreduce_runner')
+        runner = getattr(self, runner_attribute, None)
+        if runner is None:
+            runner_type = (Fp8BlockScaleGemmAllreduceRunner
+                           if fp8_block_scaled else GemmAllreduceRunner)
+            runner = runner_type(self.dtype, self._gemm_allreduce_process_group,
+                                 device)
+            setattr(self, runner_attribute, runner)
+        try:
+            runner.prepare(self.out_features)
+        except RuntimeError as exc:
+            if "GEMM+allreduce workspace slot limit (" not in str(exc):
+                raise
+            # Slots are retained for captured graphs. Every rank agrees on
+            # exhaustion during preparation and keeps this layer unfused.
+            self.use_fused_gemm_allreduce = False
+
     def pre_reload_weights(self):
         self._output_slice_cache = None
         assert hasattr(
@@ -5455,6 +5484,8 @@ class Linear(nn.Module):
                         and self.in_features % 128 == 0)
         else:
             unquantized = self.quant_config is None or self.quant_config.quant_algo is None
+            if unquantized and self.tp_size > 8:
+                return
             fp8_block_scaled = (self.quant_config is not None
                                 and self.quant_config.quant_algo
                                 == QuantAlgo.FP8_BLOCK_SCALES)

@@ -3557,14 +3557,18 @@ class GemmAllreduceRunner:
     The C++ custom class owns the ProcessGroup, so callers need not pass a
     non-Tensor distributed object through every compiled forward.
 
-    All ranks must issue eager fused calls in matching host order, including
-    calls using different groups on the same device. Warm each capture stream
-    collectively before capture. Eager calls are ordered across device streams;
+    Call prepare() collectively during model setup to bind the width and tactic
+    before inference or capture. Prepared calls use no host collectives and may
+    use different streams on each rank. All ranks must still issue fused calls
+    in matching order with matching row counts, including calls using different
+    groups on the same device. Eager calls are ordered across device streams;
     callers must explicitly order graph replays against eager collectives and
     other collective graphs with stream dependencies.
 
-    Workspaces have immutable stream/group/width/dtype bindings, retained for
-    captured graphs. At most 16 bindings per device are retained; new bindings
+    Unprepared runners retain checked host rendezvous on every eager call and
+    require collective warmup on each capture stream. Workspaces have immutable
+    group/width/dtype/tactic bindings (also stream-bound when unprepared), retained
+    for captured graphs. At most 16 bindings per device are retained; new bindings
     fail collectively at that limit. Each retains the configured output capacity
     (128 MiB by default) plus the runner's persistent staging/barrier workspace.
     """
@@ -3577,6 +3581,10 @@ class GemmAllreduceRunner:
                  device: torch.device,
                  input_dtype: Optional[torch.dtype] = None) -> None:
         device = torch.device(device)
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
+        self.device = device
+        self._prepared_token: Optional[int] = None
         input_dtype = input_dtype or output_dtype
         instance_key = (input_dtype, output_dtype, device.index, process_group)
         if instance_key not in self.runner_dict:
@@ -3586,10 +3594,27 @@ class GemmAllreduceRunner:
                         input_dtype, output_dtype, process_group.boxed())
         self.runner = self.runner_dict[instance_key]
 
+    def prepare(self, columns: int, tactic: int = -1) -> None:
+        """Collectively prepare an immutable binding before inference or capture.
+
+        Args:
+            columns: Positive shared output width N, matching all ranks and
+                subsequent calls.
+            tactic: Launch-configuration index; negative values select
+                configuration 0. The effective configuration must match across
+                ranks and subsequent prepared calls.
+        """
+        self._prepared_token = self.runner.prepare_gemm(columns,
+                                                        self.device.index,
+                                                        tactic)
+
     def __call__(self,
                  mat1: torch.Tensor,
                  mat2: torch.Tensor,
                  tactic: int = -1) -> torch.Tensor:
+        if self._prepared_token is not None:
+            return self.runner.run_prepared(mat1, mat2, tactic,
+                                            self._prepared_token)
         return self.runner.run_gemm(mat1, mat2, tactic)
 
 
@@ -3606,6 +3631,10 @@ class Fp8BlockScaleGemmAllreduceRunner:
                  process_group: torch.distributed.ProcessGroup,
                  device: torch.device) -> None:
         device = torch.device(device)
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
+        self.device = device
+        self._prepared_token: Optional[int] = None
         instance_key = (output_dtype, device.index, process_group)
         if instance_key not in self.runner_dict:
             with torch.cuda.device(device):
@@ -3614,17 +3643,34 @@ class Fp8BlockScaleGemmAllreduceRunner:
                         output_dtype, process_group.boxed()))
         self.runner = self.runner_dict[instance_key]
 
+    def prepare(self, columns: int, tactic: int = -1) -> None:
+        """Collectively prepare an immutable binding before inference or capture.
+
+        Args:
+            columns: Positive shared output width N, matching all ranks and
+                subsequent calls.
+            tactic: Launch-configuration index; negative values select
+                configuration 0. The effective configuration must match across
+                ranks and subsequent prepared calls.
+        """
+        self._prepared_token = self.runner.prepare_gemm(columns,
+                                                        self.device.index,
+                                                        tactic)
+
     def __call__(self,
                  mat1: torch.Tensor,
                  mat2: torch.Tensor,
                  mat1_scale: torch.Tensor,
                  mat2_scale: torch.Tensor,
                  tactic: int = -1) -> torch.Tensor:
+        if self._prepared_token is not None:
+            return self.runner.run_prepared(mat1, mat2, mat1_scale, mat2_scale,
+                                            tactic, self._prepared_token)
         return self.runner.run_gemm(mat1, mat2, mat1_scale, mat2_scale, tactic)
 
 
 class Fp4GemmAllreduceRunner(TunableRunner):
-    """FP4 runner with the ordering/lifetime contract of GemmAllreduceRunner."""
+    """FP4 runner using GemmAllreduceRunner's checked, unprepared contract."""
 
     runner_dict = dict()
     tuning_config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(

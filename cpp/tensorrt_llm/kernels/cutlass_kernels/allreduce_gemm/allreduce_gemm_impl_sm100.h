@@ -215,14 +215,17 @@ public:
                 _stage_buf.reset(_num_elements, _rendezvous);
             }
 
-            TLLM_CUDA_CHECK(
-                cudaMemset(_tile_barriers.getUnicastPointer(), 0, _tile_barriers.getCapacity() * sizeof(BarrierT)));
-            TLLM_CUDA_CHECK(cudaMemset(
-                _completion_barriers.getUnicastPointer(), 0, _completion_barriers.getCapacity() * sizeof(BarrierT)));
+            _rendezvous->runLocalSetup("GEMM+allreduce barrier initialization",
+                [&]
+                {
+                    TLLM_CUDA_CHECK(cudaMemset(
+                        _tile_barriers.getUnicastPointer(), 0, _tile_barriers.getCapacity() * sizeof(BarrierT)));
+                    TLLM_CUDA_CHECK(cudaMemset(_completion_barriers.getUnicastPointer(), 0,
+                        _completion_barriers.getCapacity() * sizeof(BarrierT)));
 
-            // Ensure local memset is visible across all processes.
-            TLLM_CUDA_CHECK(cudaDeviceSynchronize());
-            _rendezvous->barrier();
+                    // Complete local writes before exchanging success with the other ranks.
+                    TLLM_CUDA_CHECK(cudaDeviceSynchronize());
+                });
         }
 
         int free() override

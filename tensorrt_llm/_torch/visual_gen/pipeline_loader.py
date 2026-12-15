@@ -432,6 +432,7 @@ class PipelineLoader:
         if hasattr(pipeline, "post_load_weights"):
             pipeline.post_load_weights()
         pipeline._setup_runtime_lora()
+        pipeline.prepare_fused_gemm_allreduce(self.device)
         pipeline.initialize_offload_pipeline()
 
         if config.torch_compile.enable:

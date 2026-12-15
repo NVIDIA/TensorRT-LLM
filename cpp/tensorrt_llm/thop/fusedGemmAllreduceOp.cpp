@@ -27,6 +27,7 @@
 #include <ATen/cuda/EmptyTensor.h>
 
 #include <algorithm>
+#include <array>
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cstddef>
@@ -53,6 +54,15 @@ enum class GemmAllreduceRunnerKind : int64_t
     kFp8BlockScale,
 };
 
+using LaunchConfigKey = std::array<int64_t, 6>;
+
+LaunchConfigKey launchConfigKey(GemmAllReduceImplInterface::LaunchConfig const& config)
+{
+    return {static_cast<int64_t>(config.impl), static_cast<int64_t>(config.schedule),
+        static_cast<int64_t>(config.tile_shape), static_cast<int64_t>(config.cluster_shape), config.MMA_SMs,
+        config.transposed};
+}
+
 struct AllocationKey
 {
     int64_t device_index;
@@ -63,13 +73,15 @@ struct AllocationKey
     at::ScalarType input_dtype;
     at::ScalarType output_dtype;
     GemmAllreduceRunnerKind runner_kind{GemmAllreduceRunnerKind::kDefault};
+    LaunchConfigKey launch_config;
+    bool prepared{false};
 
     bool operator==(AllocationKey const& other) const
     {
         return device_index == other.device_index && stream_id == other.stream_id && columns == other.columns
             && group == other.group && rendezvous_identity == other.rendezvous_identity
             && input_dtype == other.input_dtype && output_dtype == other.output_dtype
-            && runner_kind == other.runner_kind;
+            && runner_kind == other.runner_kind && launch_config == other.launch_config && prepared == other.prepared;
     }
 };
 
@@ -93,6 +105,11 @@ struct AllocationKeyHash
         hash_combine(seed, static_cast<int>(key.input_dtype));
         hash_combine(seed, static_cast<int>(key.output_dtype));
         hash_combine(seed, static_cast<int64_t>(key.runner_kind));
+        hash_combine(seed, key.prepared);
+        for (auto value : key.launch_config)
+        {
+            hash_combine(seed, value);
+        }
 
         return seed;
     }
@@ -164,6 +181,24 @@ public:
         return mCompletionEvents[key.device_index];
     }
 
+    int64_t bindingToken(AllocationKey const& key) const
+    {
+        return mEntries.at(key).token;
+    }
+
+    std::pair<PersistentWorkspaceInterface*, tensorrt_llm::runtime::IpcNvlsHandle*> preparedWorkspace(
+        AllocationKey const& key, int64_t token, int64_t rows) const
+    {
+        // Never turn a local cache miss into a collective during execution.
+        auto const found = mEntries.find(key);
+        TORCH_CHECK(found != mEntries.end() && found->second.token == token,
+            "GEMM+allreduce prepared binding does not match device, group, width, dtype or launch config");
+        TORCH_CHECK(static_cast<size_t>(rows)
+                <= getPreferredWorkspaceSize() / (key.columns * c10::elementSize(key.output_dtype)),
+            "GEMM+allreduce input exceeds prepared workspace capacity");
+        return {found->second.workspace.get(), found->second.handle->getHandle()};
+    }
+
     std::pair<PersistentWorkspaceInterface*, tensorrt_llm::runtime::IpcNvlsHandle*> getWorkspace(
         GemmAllReduceImplInterface* runner, GemmAllReduceImplInterface::ProblemArgs const& problem,
         AllocationKey const& key, at::ScalarType outputDtype,
@@ -184,7 +219,8 @@ public:
             // Bindings never change, and entries are never evicted: captured
             // graphs retain valid workspace addresses even after later warmups.
             TLLM_CHECK_WITH_INFO(found != mEntries.end(),
-                "GEMM+allreduce workspace must be warmed up on the capture stream before CUDA graph capture");
+                "GEMM+allreduce workspace and launch config must be warmed up on the capture stream before CUDA graph "
+                "capture");
         }
         else
         {
@@ -195,18 +231,26 @@ public:
             // output shape and workspace binding must agree across ranks.
             std::vector<int64_t> metadata{m, n, static_cast<int64_t>(key.input_dtype),
                 static_cast<int64_t>(key.output_dtype), static_cast<int64_t>(key.runner_kind),
-                static_cast<int64_t>(capacity), slot, nextSlot,
-                mEntriesPerDevice[key.device_index] < kMaxSlotsPerDevice};
+                static_cast<int64_t>(capacity), key.prepared};
+            auto const configOffset = metadata.size();
+            metadata.insert(metadata.end(), key.launch_config.begin(), key.launch_config.end());
+            auto const bindingOffset = metadata.size();
+            metadata.insert(metadata.end(), {slot, nextSlot, mEntriesPerDevice[key.device_index] < kMaxSlotsPerDevice});
             auto const peers = rendezvous->allGather(metadata);
             bool available = true;
             for (int peer = 0; peer < rendezvous->size(); ++peer)
             {
                 auto const offset = peer * metadata.size();
-                TLLM_CHECK_WITH_INFO(std::equal(metadata.begin(), metadata.begin() + 6, peers.begin() + offset),
+                TLLM_CHECK_WITH_INFO(
+                    std::equal(metadata.begin(), metadata.begin() + configOffset, peers.begin() + offset),
                     "GEMM+allreduce workspace descriptors must match across ranks");
-                TLLM_CHECK_WITH_INFO(peers[offset + 6] == slot && peers[offset + 7] == nextSlot,
+                TLLM_CHECK_WITH_INFO(std::equal(key.launch_config.begin(), key.launch_config.end(),
+                                         peers.begin() + offset + configOffset),
+                    "GEMM+allreduce launch configurations must match across ranks");
+                TLLM_CHECK_WITH_INFO(
+                    peers[offset + bindingOffset] == slot && peers[offset + bindingOffset + 1] == nextSlot,
                     "GEMM+allreduce stream bindings differ across ranks; warm a new stream on every rank together");
-                available = available && peers[offset + 8];
+                available = available && peers[offset + bindingOffset + 2];
             }
             TLLM_CHECK_WITH_INFO(requiredSize <= capacity,
                 "Please set TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE to at least %zu bytes", requiredSize);
@@ -226,10 +270,11 @@ public:
                 int const maxM = capacity / (n * elementSize);
                 maxProblem.argProblemShape(maxM, n, 512, 1)
                     .argRanks(problem.rank, problem.ranks)
-                    .argLaunchConfig(runner->getSupportedLaunchConfigs()[0]);
+                    .argLaunchConfig(problem.launch_config);
                 auto workspace = runner->getPersistentWorkspace(maxProblem);
                 workspace->allocate();
-                found = mEntries.emplace(key, Entry{nextSlot, std::move(workspace), std::move(handle)}).first;
+                found = mEntries.emplace(key, Entry{nextSlot, mNextToken++, std::move(workspace), std::move(handle)})
+                            .first;
                 ++mNextSlot[groupKey];
                 ++mEntriesPerDevice[key.device_index];
             }
@@ -245,11 +290,13 @@ private:
     struct Entry
     {
         int64_t slot;
+        int64_t token;
         std::shared_ptr<PersistentWorkspaceInterface> workspace;
         std::shared_ptr<IpcNvlsHandleWrapper> handle;
     };
 
     std::mutex mMutex;
+    int64_t mNextToken{0};
     std::map<int64_t, at::cuda::CUDAEvent> mCompletionEvents;
     std::unordered_map<AllocationKey, Entry, AllocationKeyHash> mEntries;
     std::map<std::tuple<int64_t, std::set<int>, uintptr_t>, int64_t> mNextSlot;
@@ -262,15 +309,43 @@ GemmAllreduceNvlsMemoryManager* getGemmAllreduceNvlsMemoryManager()
     return &gNvlsMemoryManager;
 }
 
+int64_t prepareGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInterface::LaunchConfig const& config,
+    int64_t columns, int64_t deviceIndex, at::ScalarType inputDtype, at::ScalarType outputDtype,
+    tensorrt_llm::runtime::IpcNvlsRendezvousPtr const& rendezvous, GemmAllreduceRunnerKind runnerKind)
+{
+    TORCH_CHECK(columns > 0, "GEMM N dimension must be positive");
+    auto const stream = at::cuda::getCurrentCUDAStream(deviceIndex);
+    c10::cuda::CUDAGuard const deviceGuard(stream.device());
+    cudaStreamCaptureStatus captureStatus;
+    TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
+    TORCH_CHECK(
+        captureStatus == cudaStreamCaptureStatusNone, "GEMM+allreduce preparation must run before CUDA graph capture");
+    std::set<int> group;
+    for (int rank = 0; rank < rendezvous->size(); ++rank)
+    {
+        group.insert(rank);
+    }
+    // Prepared bindings are independent of stream and M, in a namespace
+    // distinct from the raw runner's default-stream bindings.
+    AllocationKey key{stream.device_index(), 0, columns, group, rendezvous->identity(), inputDtype, outputDtype,
+        runnerKind, launchConfigKey(config), true};
+    GemmAllReduceImplInterface::ProblemArgs problem;
+    problem.argProblemShape(1, columns, 128, 1).argRanks(rendezvous->rank(), group).argLaunchConfig(config);
+    auto* manager = getGemmAllreduceNvlsMemoryManager();
+    auto lock = manager->acquireLock();
+    manager->getWorkspace(runner, problem, key, outputDtype, rendezvous, stream);
+    return manager->bindingToken(key);
+}
+
 at::Tensor runGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInterface::ProblemArgs& problem,
     at::ScalarType inputDtype, at::ScalarType outputDtype, c10::cuda::CUDAStream stream,
     tensorrt_llm::runtime::IpcNvlsRendezvousPtr rendezvous = nullptr,
-    GemmAllreduceRunnerKind runnerKind = GemmAllreduceRunnerKind::kDefault)
+    GemmAllreduceRunnerKind runnerKind = GemmAllreduceRunnerKind::kDefault, int64_t preparedToken = -1)
 {
     c10::cuda::CUDAGuard const deviceGuard(stream.device());
     TORCH_CHECK(std::get<1>(problem.problem_size) > 0 && std::get<2>(problem.problem_size) > 0,
         "GEMM N and K dimensions must be positive");
-    if (std::get<0>(problem.problem_size) == 0)
+    if (std::get<0>(problem.problem_size) == 0 && preparedToken < 0)
     {
         return at::detail::empty_cuda(
             {0, std::get<1>(problem.problem_size)}, outputDtype, stream.device(), std::nullopt);
@@ -280,10 +355,17 @@ at::Tensor runGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInte
         rendezvous = tensorrt_llm::runtime::makeMpiIpcNvlsRendezvous(problem.ranks);
     }
     AllocationKey key{stream.device_index(), stream.id(), std::get<1>(problem.problem_size), problem.ranks,
-        rendezvous->identity(), inputDtype, outputDtype, runnerKind};
+        rendezvous->identity(), inputDtype, outputDtype, runnerKind, launchConfigKey(problem.launch_config)};
+    if (preparedToken >= 0)
+    {
+        key.stream_id = 0;
+        key.prepared = true;
+    }
     auto* manager = getGemmAllreduceNvlsMemoryManager();
     auto lock = manager->acquireLock();
-    auto [workspace, handle] = manager->getWorkspace(runner, problem, key, outputDtype, rendezvous, stream);
+    auto [workspace, handle] = preparedToken >= 0
+        ? manager->preparedWorkspace(key, preparedToken, std::get<0>(problem.problem_size))
+        : manager->getWorkspace(runner, problem, key, outputDtype, rendezvous, stream);
     cudaStreamCaptureStatus captureStatus;
     TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
     at::cuda::CUDAEvent* completion = nullptr;
@@ -297,6 +379,10 @@ at::Tensor runGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInte
     }
     auto D = at::detail::empty_cuda({std::get<0>(problem.problem_size), std::get<1>(problem.problem_size)}, outputDtype,
         stream.device(), std::nullopt);
+    if (std::get<0>(problem.problem_size) == 0)
+    {
+        return D;
+    }
     problem.argD((void*) handle->uc_ptr, (void*) handle->mc_ptr, (void**) handle->ipc_uc_ptrs.data());
     problem.argWorkspace(workspace);
     runner->run(problem, stream);
@@ -452,8 +538,29 @@ public:
         mConfigs = mRunner->getSupportedLaunchConfigs();
     }
 
+    int64_t prepareGemm(int64_t columns, int64_t deviceIndex, int64_t configIdx) const
+    {
+        configIdx = configIdx < 0 ? 0 : configIdx;
+        TORCH_CHECK(configIdx < static_cast<int64_t>(mConfigs.size()), "configIdx out of bounds");
+        return prepareGemmImpl(mRunner.get(), mConfigs[configIdx], columns, deviceIndex, at::ScalarType::Float8_e4m3fn,
+            mOutputDtype, mRendezvous, GemmAllreduceRunnerKind::kFp8BlockScale);
+    }
+
     at::Tensor runGemm(at::Tensor const& mat1, at::Tensor const& mat2, at::Tensor const& mat1Scale,
         at::Tensor const& mat2Scale, int64_t configIdx) const
+    {
+        return runGemmBound(mat1, mat2, mat1Scale, mat2Scale, configIdx, -1);
+    }
+
+    at::Tensor runPrepared(at::Tensor const& mat1, at::Tensor const& mat2, at::Tensor const& mat1Scale,
+        at::Tensor const& mat2Scale, int64_t configIdx, int64_t token) const
+    {
+        TORCH_CHECK(token >= 0, "Invalid GEMM+allreduce prepared binding token");
+        return runGemmBound(mat1, mat2, mat1Scale, mat2Scale, configIdx, token);
+    }
+
+    at::Tensor runGemmBound(at::Tensor const& mat1, at::Tensor const& mat2, at::Tensor const& mat1Scale,
+        at::Tensor const& mat2Scale, int64_t configIdx, int64_t token) const
     {
         TORCH_CHECK(
             mat1.scalar_type() == at::ScalarType::Float8_e4m3fn && mat2.scalar_type() == at::ScalarType::Float8_e4m3fn,
@@ -502,7 +609,7 @@ public:
 
         auto stream = at::cuda::getCurrentCUDAStream(mat1.get_device());
         return runGemmImpl(mRunner.get(), problemArgs, at::ScalarType::Float8_e4m3fn, mOutputDtype, stream, mRendezvous,
-            GemmAllreduceRunnerKind::kFp8BlockScale);
+            GemmAllreduceRunnerKind::kFp8BlockScale, token);
     }
 
     int64_t getNumConfigs() const
@@ -529,6 +636,9 @@ public:
         , mRendezvous(tensorrt_llm::runtime::makeTorchDistIpcNvlsRendezvous(std::move(processGroup)))
         , mRank(mRendezvous->rank())
     {
+        // The dense collective stores peer pointers in fixed eight-entry arrays.
+        constexpr int kMaxRanks = 8;
+        TORCH_CHECK(mRendezvous->size() <= kMaxRanks, "Dense GEMM+allreduce supports at most eight ranks");
         for (int rank = 0; rank < mRendezvous->size(); ++rank)
         {
             mGroup.insert(rank);
@@ -560,7 +670,26 @@ public:
         mConfigs = mRunner->getSupportedLaunchConfigs();
     }
 
+    int64_t prepareGemm(int64_t columns, int64_t deviceIndex, int64_t configIdx) const
+    {
+        configIdx = configIdx < 0 ? 0 : configIdx;
+        TORCH_CHECK(configIdx < static_cast<int64_t>(mConfigs.size()), "configIdx out of bounds");
+        return prepareGemmImpl(mRunner.get(), mConfigs[configIdx], columns, deviceIndex, mInputDtype, mOutputDtype,
+            mRendezvous, GemmAllreduceRunnerKind::kDefault);
+    }
+
     at::Tensor runGemm(at::Tensor const& mat1, at::Tensor const& mat2, int64_t configIdx) const
+    {
+        return runGemmBound(mat1, mat2, configIdx, -1);
+    }
+
+    at::Tensor runPrepared(at::Tensor const& mat1, at::Tensor const& mat2, int64_t configIdx, int64_t token) const
+    {
+        TORCH_CHECK(token >= 0, "Invalid GEMM+allreduce prepared binding token");
+        return runGemmBound(mat1, mat2, configIdx, token);
+    }
+
+    at::Tensor runGemmBound(at::Tensor const& mat1, at::Tensor const& mat2, int64_t configIdx, int64_t token) const
     {
         TORCH_CHECK(mat1.is_cuda() && mat2.is_cuda(), "GEMM+allreduce inputs must be CUDA tensors");
         TORCH_CHECK(mat1.device() == mat2.device(), "GEMM+allreduce inputs must be on the same CUDA device");
@@ -590,7 +719,8 @@ public:
             .argLaunchConfig(mConfigs[configIdx]);
 
         auto stream = at::cuda::getCurrentCUDAStream(mat1.get_device());
-        return runGemmImpl(mRunner.get(), problemArgs, mInputDtype, mOutputDtype, stream, mRendezvous);
+        return runGemmImpl(mRunner.get(), problemArgs, mInputDtype, mOutputDtype, stream, mRendezvous,
+            GemmAllreduceRunnerKind::kDefault, token);
     }
 
     int64_t getNumConfigs() const
@@ -623,11 +753,15 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 #ifdef USING_OSS_CUTLASS_ALLREDUCE_GEMM
     m.class_<torch_ext::Fp8BlockScaleGemmAllreduceRunner>("Fp8BlockScaleGemmAllreduceRunner")
         .def(torch::init<at::ScalarType, c10::intrusive_ptr<c10d::ProcessGroup>>())
+        .def("prepare_gemm", &torch_ext::Fp8BlockScaleGemmAllreduceRunner::prepareGemm)
+        .def("run_prepared", &torch_ext::Fp8BlockScaleGemmAllreduceRunner::runPrepared)
         .def("run_gemm", &torch_ext::Fp8BlockScaleGemmAllreduceRunner::runGemm)
         .def("get_num_configs", &torch_ext::Fp8BlockScaleGemmAllreduceRunner::getNumConfigs);
 
     m.class_<torch_ext::GemmAllreduceRunner>("GemmAllreduceRunner")
         .def(torch::init<at::ScalarType, at::ScalarType, c10::intrusive_ptr<c10d::ProcessGroup>>())
+        .def("prepare_gemm", &torch_ext::GemmAllreduceRunner::prepareGemm)
+        .def("run_prepared", &torch_ext::GemmAllreduceRunner::runPrepared)
         .def("run_gemm", &torch_ext::GemmAllreduceRunner::runGemm)
         .def("get_num_configs", &torch_ext::GemmAllreduceRunner::getNumConfigs);
 #endif

@@ -21,10 +21,137 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 namespace tr = tensorrt_llm::runtime;
 
 namespace
 {
+struct SetupGatherState
+{
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::array<int64_t, 2> failures{};
+    int arrivals = 0;
+};
+
+class SetupTestRendezvous : public tr::IpcNvlsRendezvous
+{
+public:
+    SetupTestRendezvous(int rank, SetupGatherState& state)
+        : mRank(rank)
+        , mState(state)
+    {
+    }
+
+    tr::IpcNvlsHandle* allocate(size_t) const override
+    {
+        throw std::logic_error("Unexpected allocation during local setup");
+    }
+
+    void barrier() const override
+    {
+        throw std::logic_error("Unexpected barrier during local setup");
+    }
+
+    std::vector<int64_t> allGather(std::vector<int64_t> const& values) const override
+    {
+        std::unique_lock<std::mutex> lock(mState.mutex);
+        mState.failures.at(mRank) = values.at(0);
+        ++mState.arrivals;
+        mState.ready.notify_all();
+        if (!mState.ready.wait_for(lock, std::chrono::seconds(5), [&] { return mState.arrivals == size(); }))
+        {
+            throw std::runtime_error("A rank skipped the setup outcome exchange");
+        }
+        return {mState.failures.begin(), mState.failures.end()};
+    }
+
+    int rank() const override
+    {
+        return mRank;
+    }
+
+    int size() const override
+    {
+        return 2;
+    }
+
+    uintptr_t identity() const override
+    {
+        return reinterpret_cast<uintptr_t>(&mState);
+    }
+
+    tr::IpcNvlsRendezvousKind kind() const override
+    {
+        return tr::IpcNvlsRendezvousKind::kMPI;
+    }
+
+    std::string describe() const override
+    {
+        return "setup fault injection";
+    }
+
+private:
+    int mRank;
+    SetupGatherState& mState;
+};
+
+TEST(IpcNvlsRendezvousTest, LocalSetupFailureReachesEveryRank)
+{
+    // -1 is the successful control; either rank can fail before the next collective.
+    for (int failingRank : {-1, 0, 1})
+    {
+        SCOPED_TRACE(failingRank);
+        SetupGatherState state;
+        std::array<std::string, 2> errors;
+        std::array<bool, 2> continued{};
+        std::array<std::thread, 2> workers;
+        for (int rank = 0; rank < 2; ++rank)
+        {
+            workers[rank] = std::thread(
+                [&, rank]
+                {
+                    SetupTestRendezvous rendezvous(rank, state);
+                    try
+                    {
+                        rendezvous.runLocalSetup("barrier initialization",
+                            [&]
+                            {
+                                if (rank == failingRank)
+                                {
+                                    throw std::runtime_error("Injected CUDA setup failure");
+                                }
+                            });
+                        continued[rank] = true;
+                    }
+                    catch (std::exception const& error)
+                    {
+                        errors[rank] = error.what();
+                    }
+                });
+        }
+        for (auto& worker : workers)
+        {
+            worker.join();
+        }
+        EXPECT_EQ(state.arrivals, 2);
+        for (int rank = 0; rank < 2; ++rank)
+        {
+            EXPECT_EQ(continued[rank], failingRank < 0);
+            std::string const expected = failingRank < 0 ? ""
+                : rank == failingRank
+                ? "Injected CUDA setup failure"
+                : "NVLS barrier initialization failed on group rank " + std::to_string(failingRank);
+            EXPECT_EQ(errors[rank], expected);
+        }
+    }
+}
+
 #if ENABLE_MULTI_DEVICE
 // Recompute the static NVLS multicast capability exactly as ipcNvlsSupported()
 // must: CUDA driver >= 12010 and CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED on the

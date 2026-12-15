@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <exception>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -106,6 +107,37 @@ public:
     [[nodiscard]] virtual uintptr_t identity() const = 0;
     [[nodiscard]] virtual IpcNvlsRendezvousKind kind() const = 0;
     [[nodiscard]] virtual std::string describe() const = 0;
+
+    //! Run a local setup phase on every rank and exchange its outcome before continuing.
+    //! The callback must not contain collectives. This cannot recover from process death
+    //! or a failure inside the rendezvous itself.
+    template <typename Setup>
+    void runLocalSetup(char const* phase, Setup&& setup) const
+    {
+        std::exception_ptr localError;
+        try
+        {
+            std::forward<Setup>(setup)();
+        }
+        catch (std::exception const&)
+        {
+            localError = std::current_exception();
+        }
+
+        auto const failures = allGather({localError ? 1 : 0});
+        if (localError)
+        {
+            std::rethrow_exception(localError);
+        }
+        for (size_t peer = 0; peer < failures.size(); ++peer)
+        {
+            if (failures[peer])
+            {
+                throw std::runtime_error(
+                    std::string("NVLS ") + phase + " failed on group rank " + std::to_string(peer));
+            }
+        }
+    }
 };
 
 using IpcNvlsRendezvousPtr = std::shared_ptr<IpcNvlsRendezvous const>;

@@ -49,11 +49,11 @@ CUTLASS_GLOBAL void sm90Fp8BlockScaleGemmAllReduceKernel(uint32_t shapeM, uint32
 
         if (allReduceParams.world_size > 1)
         {
-            __threadfence_system();
+            // Publish every writer's tile stores through the leader's system release.
             __syncthreads();
             int const tileIndex = allReduceParams.tile_layout(tileM, tileN);
             using SystemBarrier = typename CollectiveAllReduce::SystemBarrier;
-            SystemBarrier::template arrive_inc<cuda::thread_scope::thread_scope_device>(allReduceParams.barrier_params,
+            SystemBarrier::template arrive_inc<cuda::thread_scope::thread_scope_system>(allReduceParams.barrier_params,
                 threadIdx.x, tileIndex, allReduceParams.rank, allReduceParams.world_size);
 
             constexpr uint32_t kNamedBarrier = 0;
@@ -126,14 +126,18 @@ public:
         void allocate() override
         {
             auto kernel = detail::sm90Fp8BlockScaleGemmAllReduceKernel<BlockScaleGemm, CollectiveAllReduce>;
-            TLLM_CUDA_CHECK(
-                cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BlockScaleTraits::kSmemSize));
-            int device, multiprocessors, cooperative, blocksPerSm;
-            TLLM_CUDA_CHECK(cudaGetDevice(&device));
-            TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device));
-            TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&cooperative, cudaDevAttrCooperativeLaunch, device));
-            TLLM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &blocksPerSm, kernel, BlockScaleTraits::kThreadCount, BlockScaleTraits::kSmemSize));
+            int device = 0, multiprocessors = 0, cooperative = 0, blocksPerSm = 0;
+            mRendezvous->runLocalSetup("FP8 GEMM+allreduce launch setup",
+                [&]
+                {
+                    TLLM_CUDA_CHECK(cudaFuncSetAttribute(
+                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BlockScaleTraits::kSmemSize));
+                    TLLM_CUDA_CHECK(cudaGetDevice(&device));
+                    TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device));
+                    TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&cooperative, cudaDevAttrCooperativeLaunch, device));
+                    TLLM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &blocksPerSm, kernel, BlockScaleTraits::kThreadCount, BlockScaleTraits::kSmemSize));
+                });
             auto capacities = mRendezvous->allGather({cooperative ? blocksPerSm * multiprocessors : 0});
             mWorkerCount = *std::min_element(capacities.begin(), capacities.end());
             TLLM_CHECK_WITH_INFO(
@@ -145,12 +149,15 @@ public:
                 mStageBuffer.reset(mNumElements, mRendezvous);
             }
 
-            TLLM_CUDA_CHECK(
-                cudaMemset(mTileBarriers.getUnicastPointer(), 0, mTileBarriers.getCapacity() * sizeof(BarrierT)));
-            TLLM_CUDA_CHECK(cudaMemset(
-                mCompletionBarriers.getUnicastPointer(), 0, mCompletionBarriers.getCapacity() * sizeof(BarrierT)));
-            TLLM_CUDA_CHECK(cudaDeviceSynchronize());
-            mRendezvous->barrier();
+            mRendezvous->runLocalSetup("GEMM+allreduce barrier initialization",
+                [&]
+                {
+                    TLLM_CUDA_CHECK(cudaMemset(
+                        mTileBarriers.getUnicastPointer(), 0, mTileBarriers.getCapacity() * sizeof(BarrierT)));
+                    TLLM_CUDA_CHECK(cudaMemset(mCompletionBarriers.getUnicastPointer(), 0,
+                        mCompletionBarriers.getCapacity() * sizeof(BarrierT)));
+                    TLLM_CUDA_CHECK(cudaDeviceSynchronize());
+                });
         }
 
         int free() override
