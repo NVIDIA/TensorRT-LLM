@@ -251,16 +251,15 @@ def _unlink_paths(paths) -> None:
 class _VideoResult:
     """A submitted video request's result.
 
-    For a request whose MP4 the pipeline encodes, one task awaits the handle for the request's
-    whole life, shielded from the route's cancellation. A consumer that leaves calls
-    :meth:`release`, which removes the encoder's directory once that same task has the result;
-    after the MP4 was copied into place the directory is already gone.
+    For an MP4 request, one task awaits the handle for the request's whole life, shielded
+    from the route's cancellation. A consumer that leaves calls :meth:`release`. The
+    task drains late frames or cleans up the worker's MP4 directory if it has one.
     """
 
-    def __init__(self, handle: "VisualGenResult", owns_file: bool) -> None:
+    def __init__(self, handle: "VisualGenResult", retain_result: bool) -> None:
         self.handle = handle
         self._task = None
-        if owns_file:
+        if retain_result:
             self._task = asyncio.get_running_loop().create_task(handle.aresult())
             _OWNED_RESULTS.add(self._task)
             self._task.add_done_callback(_OWNED_RESULTS.discard)
@@ -277,7 +276,7 @@ class _VideoResult:
 
 def _release_late_submission(submit: "asyncio.Future") -> None:
     if not submit.cancelled() and submit.exception() is None and submit.result() is not None:
-        _VideoResult(submit.result(), owns_file=True).release()
+        _VideoResult(submit.result(), retain_result=True).release()
 
 
 def _generate_unless_cancelled(generator, prompt, params, cancelled: threading.Event):
@@ -296,16 +295,18 @@ def _accepts_worker_mp4(encoder_format: Optional[str]) -> bool:
     return encoder_format == "mp4" and not server_encodes_every_mp4()
 
 
-async def _submit_video(generator, prompt, params: VisualGenParams) -> _VideoResult:
+async def _submit_video(
+    generator, prompt, params: VisualGenParams, *, retain_result: bool
+) -> _VideoResult:
     """``generator.generate_async`` on a worker thread.
 
     A caller cancelled before a thread starts an MP4 request's submission skips it, so no video
     is generated for it. A caller cancelled once the submission runs hands the request's result
     to cleanup when the submission returns its handle.
     """
-    if not params._accepts_encoded_mp4:
+    if not retain_result:
         handle = await asyncio.to_thread(generator.generate_async, prompt, params)
-        return _VideoResult(handle, owns_file=False)
+        return _VideoResult(handle, retain_result=False)
 
     cancelled = threading.Event()
     submit = asyncio.ensure_future(
@@ -317,7 +318,7 @@ async def _submit_video(generator, prompt, params: VisualGenParams) -> _VideoRes
         cancelled.set()
         submit.add_done_callback(_release_late_submission)
         raise
-    return _VideoResult(handle, owns_file=True)
+    return _VideoResult(handle, retain_result=True)
 
 
 class _VideoRoutesMixin:
@@ -372,7 +373,9 @@ class _VideoRoutesMixin:
                 sync_video_start = time.perf_counter()
                 # Awaited, not fire-and-forget: bad media / bad params must
                 # surface as a 400 rather than a failed job.
-                result = await _submit_video(generator, request.prompt, params)
+                result = await _submit_video(
+                    generator, request.prompt, params, retain_result=resolved_encoder_fmt == "mp4"
+                )
                 _release_references(params)
                 output = await result.get()
             except ValidationError as exc:
@@ -461,8 +464,10 @@ class _VideoRoutesMixin:
             # the event loop can start the next request's diffusion while this
             # video encodes. Only overlaps when >=2 requests are in flight per
             # server (i.e. client num_workers > server count).
-            saved_paths = await asyncio.get_running_loop().run_in_executor(
-                None, lambda: output.save(paths_in, **_save_kwargs)
+            saved_paths = await _await_written_paths(
+                asyncio.get_running_loop().run_in_executor(
+                    None, lambda: output.save(paths_in, **_save_kwargs)
+                )
             )
             latency = time.perf_counter() - sync_video_start  # seconds
             metrics = output.metrics
@@ -625,16 +630,17 @@ class _VideoRoutesMixin:
             request_format = _resolve_tensor_only_format(
                 request.format, params.extra_params, generator.extra_param_specs
             )
-            params._accepts_encoded_mp4 = _accepts_worker_mp4(
-                _preflight_encoder_format(request_format)
-            )
+            resolved_encoder_fmt = _preflight_encoder_format(request_format)
+            params._accepts_encoded_mp4 = _accepts_worker_mp4(resolved_encoder_fmt)
             logger.info(
                 f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
             )
 
             # Awaited before the 202, so bad media / unknown extra_params are a
             # 400 rather than a queued job that later fails.
-            result = await _submit_video(generator, request.prompt, params)
+            result = await _submit_video(
+                generator, request.prompt, params, retain_result=resolved_encoder_fmt == "mp4"
+            )
             _release_references(params)
 
             # Persist the queued job before scheduling the background task so

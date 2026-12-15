@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A cancelled video request leaves no file of an MP4 the pipeline encoded."""
+"""MP4 request cancellation drains the result and cleans up any files."""
 
 import asyncio
 import threading
@@ -284,7 +284,7 @@ def test_a_store_failure_after_the_move_removes_the_file(tmp_path, monkeypatch) 
         handle = _OneShotHandle(output)
         handle.delivered.set()
         await routes._VideoRoutesMixin._generate_video_background(
-            server, "video_x", None, None, "mp4", routes._VideoResult(handle, owns_file=False)
+            server, "video_x", None, None, "mp4", routes._VideoResult(handle, retain_result=False)
         )
 
     asyncio.run(scenario())
@@ -332,7 +332,12 @@ def test_the_async_job_is_postprocessing_while_the_mp4_is_copied(tmp_path, monke
         handle.delivered.set()
         task = asyncio.create_task(
             routes._VideoRoutesMixin._generate_video_background(
-                server, "video_x", None, None, "mp4", routes._VideoResult(handle, owns_file=False)
+                server,
+                "video_x",
+                None,
+                None,
+                "mp4",
+                routes._VideoResult(handle, retain_result=False),
             )
         )
         try:
@@ -383,6 +388,7 @@ class _OneShotHandle:
         self.output = output
         self.delivered = asyncio.Event()
         self.entered = asyncio.Event()
+        self.received = asyncio.Event()
         self.waits = 0
 
     async def aresult(self, timeout=None):
@@ -391,6 +397,7 @@ class _OneShotHandle:
         if self.waits > 1:
             await asyncio.Event().wait()
         await self.delivered.wait()
+        self.received.set()
         return self.output
 
 
@@ -400,7 +407,7 @@ def test_a_cancelled_consumer_leaves_no_mp4(tmp_path, cancel: str) -> None:
 
     async def scenario() -> _OneShotHandle:
         handle = _OneShotHandle(output)
-        result = routes._VideoResult(handle, owns_file=True)
+        result = routes._VideoResult(handle, retain_result=True)
         consumer = asyncio.create_task(result.get())
         await asyncio.sleep(0)
         if cancel == "with_delivery":
@@ -427,7 +434,7 @@ def test_a_result_that_completed_before_the_consumer_left_leaves_no_mp4(tmp_path
     async def scenario() -> _OneShotHandle:
         handle = _OneShotHandle(output)
         handle.delivered.set()
-        result = routes._VideoResult(handle, owns_file=True)
+        result = routes._VideoResult(handle, retain_result=True)
         await asyncio.wait_for(asyncio.gather(*routes._OWNED_RESULTS), timeout=_TIMEOUT)
         result.release()
         await asyncio.sleep(0)
@@ -439,9 +446,11 @@ def test_a_result_that_completed_before_the_consumer_left_leaves_no_mp4(tmp_path
     assert not directory.exists()
 
 
-def test_a_cancelled_sync_request_leaves_no_mp4(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("worker_encode", [True, False], ids=["worker", "serial_frontend"])
+def test_a_cancelled_sync_request_drains_the_result(tmp_path, monkeypatch, worker_encode) -> None:
     monkeypatch.setattr(encoding, "_check_ffmpeg_available", lambda: True)
-    output, directory = _encoded_output(tmp_path)
+    monkeypatch.setattr(routes, "server_encodes_every_mp4", lambda: not worker_encode)
+    output, directory = _encoded_output(tmp_path) if worker_encode else (SimpleNamespace(), None)
     storage = tmp_path / "media"
     storage.mkdir()
     handle = _OneShotHandle(output)
@@ -477,8 +486,56 @@ def test_a_cancelled_sync_request_leaves_no_mp4(tmp_path, monkeypatch) -> None:
     asyncio.run(scenario())
 
     assert handle.waits == 1
-    assert not directory.exists()
+    assert handle.received.is_set()
+    if directory is not None:
+        assert not directory.exists()
     assert not list(storage.iterdir())
+
+
+def test_cancelled_sync_serial_save_removes_the_late_mp4(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(encoding, "_check_ffmpeg_available", lambda: True)
+    monkeypatch.setattr(routes, "server_encodes_every_mp4", lambda: True)
+    writing, finish = threading.Event(), threading.Event()
+
+    def save(paths, **_kwargs):
+        writing.set()
+        assert finish.wait(_TIMEOUT)
+        path = paths[0].with_suffix(".mp4")
+        path.write_bytes(b"mp4")
+        return [path]
+
+    handle = _OneShotHandle(
+        SimpleNamespace(video=SimpleNamespace(dim=lambda: 4), frame_rate=24, save=save)
+    )
+    server = SimpleNamespace(
+        generator=SimpleNamespace(generate_async=lambda *_: handle, extra_param_specs={}),
+        media_storage_path=tmp_path,
+        _parse_video_generation_request=AsyncMock(
+            return_value=SimpleNamespace(format="mp4", prompt="test", response_format="file")
+        ),
+        _parse_visual_gen_params=AsyncMock(return_value=VisualGenParams()),
+        _reject_disabled_path=lambda _: None,
+        create_error_response=Mock(),
+    )
+    raw_request = SimpleNamespace(state=SimpleNamespace(server_arrival_time=0))
+
+    async def scenario() -> None:
+        handle.delivered.set()
+        caller = asyncio.create_task(
+            routes._VideoRoutesMixin.openai_video_generation_sync(server, raw_request)
+        )
+        try:
+            assert await asyncio.to_thread(writing.wait, _TIMEOUT)
+            caller.cancel()
+        finally:
+            finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, timeout=_TIMEOUT)
+
+    asyncio.run(scenario())
+
+    assert handle.waits == 1
+    assert not list(tmp_path.iterdir())
 
 
 def test_a_consumer_cancelled_during_submission_leaves_no_mp4(tmp_path) -> None:
@@ -495,7 +552,9 @@ def test_a_consumer_cancelled_during_submission_leaves_no_mp4(tmp_path) -> None:
     params = SimpleNamespace(_accepts_encoded_mp4=True)
 
     async def scenario() -> None:
-        caller = asyncio.create_task(routes._submit_video(generator, "a", params))
+        caller = asyncio.create_task(
+            routes._submit_video(generator, "a", params, retain_result=True)
+        )
         assert await asyncio.to_thread(submitted.wait, _TIMEOUT)
         caller.cancel()
         release.set()
@@ -531,7 +590,9 @@ def test_cancelled_non_mp4_submission_does_not_run_when_queued(monkeypatch) -> N
         monkeypatch.setattr(loop, "run_in_executor", observe_submission)
         generator = SimpleNamespace(generate_async=lambda *args: invoked.set())
         params = SimpleNamespace(_accepts_encoded_mp4=False)
-        caller = asyncio.create_task(routes._submit_video(generator, "a", params))
+        caller = asyncio.create_task(
+            routes._submit_video(generator, "a", params, retain_result=False)
+        )
         try:
             await asyncio.wait_for(queued.wait(), timeout=_TIMEOUT)
             caller.cancel()
@@ -566,7 +627,9 @@ def test_cancelled_mp4_submission_does_not_run_when_queued(monkeypatch) -> None:
         monkeypatch.setattr(loop, "run_in_executor", observe_submission)
         generator = SimpleNamespace(generate_async=lambda *args: invoked.set())
         params = SimpleNamespace(_accepts_encoded_mp4=True)
-        caller = asyncio.create_task(routes._submit_video(generator, "a", params))
+        caller = asyncio.create_task(
+            routes._submit_video(generator, "a", params, retain_result=True)
+        )
         try:
             await asyncio.wait_for(queued.wait(), timeout=_TIMEOUT)
             caller.cancel()
@@ -593,7 +656,7 @@ def test_a_consumer_that_takes_the_mp4_keeps_it(tmp_path) -> None:
     async def scenario() -> list:
         handle = _OneShotHandle(output)
         handle.delivered.set()
-        result = routes._VideoResult(handle, owns_file=True)
+        result = routes._VideoResult(handle, retain_result=True)
         try:
             got = await result.get()
             return await routes._move_stream_encoded_video(got, storage, "video_x", "mp4")
