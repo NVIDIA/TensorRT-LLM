@@ -730,6 +730,10 @@ class SpeculativeDecodingMode(IntEnum):
 # constant.
 DEFAULT_SAMPLING_SEED = 42
 
+# Key of the worker outputs flagging the requests whose target LM head input
+# rows held NaN or +-inf: bool ``[B]``, in output-row order.
+NONFINITE_REQUESTS_KEY = "nonfinite_requests"
+
 # Key in ``SpecMetadata._rng_window_counter`` for the window counter shared by
 # all unseeded requests. A string so it cannot collide with a slot id.
 _UNSEEDED_RNG_WINDOW_KEY = "unseeded"
@@ -2354,6 +2358,95 @@ def _fill_onehot_draft_prob_rows(draft_probs: torch.Tensor, slots: torch.Tensor,
     draft_probs[:, :draft_len, 0].index_fill_(0, slots, 1.0)
 
 
+def nonfinite_target_rows(
+        hidden_states: object,
+        attn_metadata: object,
+        spec_metadata: object,
+        mapping: Optional[Mapping] = None) -> Optional[torch.Tensor]:
+    """Flag the gathered rows of ``hidden_states`` holding NaN, +inf or -inf, without a host sync.
+
+    The rows are ``hidden_states[spec_metadata.gather_ids]``, the worker's view of the
+    rows the target verifies. Returns None when the shapes do not show that every id
+    indexes ``hidden_states`` (gather ids are built below ``num_tokens``).
+
+    When every rank of ``mapping``'s TP group serves the same requests, each checks
+    its own copy of the rows. A row is then flagged when any rank flags it, so all
+    ranks fail the same requests.
+    """
+    gather_ids = getattr(spec_metadata, "gather_ids", None)
+    num_tokens = getattr(attn_metadata, "num_tokens", None)
+    if (not isinstance(hidden_states, torch.Tensor) or hidden_states.dim() != 2
+            or not isinstance(gather_ids, torch.Tensor)
+            or not isinstance(num_tokens, int)
+            or hidden_states.shape[0] < num_tokens
+            or gather_ids.shape[0] > num_tokens):
+        return None
+    if (getattr(spec_metadata, "skip_verify_row_gather", False)
+            and attn_metadata.num_contexts == 0
+            and gather_ids.shape[0] == hidden_states.shape[0]):
+        # A generation-only step gathers every row in order.
+        rows = hidden_states
+    else:
+        rows = hidden_states[gather_ids]
+    lowest, highest = torch.aminmax(rows, dim=-1)
+    flags = ~(lowest.isfinite() & highest.isfinite())
+    if (mapping is None or mapping.tp_size <= 1
+            or not mapping.tp_group_shares_requests):
+        return flags
+    from ..distributed.ops import allgather
+    return allgather(flags.int(), mapping, dim=0).view(mapping.tp_size,
+                                                       -1).any(dim=0)
+
+
+def publish_nonfinite_requests(outputs: object,
+                               row_flags: Optional[torch.Tensor],
+                               spec_metadata: object,
+                               num_contexts: Optional[int]) -> None:
+    """Flag each request owning a flagged row as ``outputs[NONFINITE_REQUESTS_KEY]``.
+
+    Rows come one per context request, then per generation request: the
+    ``qo_indptr`` window of a ragged step, else a uniform count (verify width
+    or tree size). A step whose rows match neither publishes nothing.
+    """
+    if row_flags is None or num_contexts is None or not isinstance(
+            outputs, dict):
+        return
+    batch = outputs["new_tokens_lens"].shape[0]
+    gens = batch - num_contexts
+    gen_rows = row_flags.shape[0] - num_contexts
+    if gens < 0 or gen_rows < 0:
+        return
+    gen_row_flags = row_flags[num_contexts:]
+    qo_indptr = getattr(spec_metadata, "qo_indptr", None)
+    if getattr(spec_metadata, "verify_lens", None) is not None:
+        if not isinstance(qo_indptr,
+                          torch.Tensor) or qo_indptr.shape[0] != gens + 1:
+            return
+        # Generation request r owns rows [qo_indptr[r], qo_indptr[r + 1]);
+        # rows past the last window land in the dropped slot ``gens``.
+        owner = torch.searchsorted(qo_indptr[1:],
+                                   torch.arange(gen_rows,
+                                                device=qo_indptr.device,
+                                                dtype=qo_indptr.dtype),
+                                   right=True)
+        gen_flags = torch.zeros(gens + 1,
+                                dtype=torch.int32,
+                                device=row_flags.device).index_add_(
+                                    0, owner, gen_row_flags.int())[:gens] > 0
+    elif gens == 0:
+        if gen_rows:
+            return
+        gen_flags = gen_row_flags
+    else:
+        widths = (outputs["new_tokens"].shape[1],
+                  getattr(spec_metadata, "runtime_tokens_per_gen_step", 0))
+        if gen_rows not in [gens * w for w in widths if w > 0]:
+            return
+        gen_flags = gen_row_flags.view(gens, -1).any(dim=1)
+    outputs[NONFINITE_REQUESTS_KEY] = torch.cat(
+        (row_flags[:num_contexts], gen_flags))
+
+
 class SpecWorkerBase(nn.Module, ABC):
     """
     Base class for speculative decoding workers.
@@ -2594,6 +2687,15 @@ class SpecWorkerBase(nn.Module, ABC):
         # Read before the worker's passes, which may leave the field changed.
         num_contexts = (attn_metadata.num_contexts
                         if attn_metadata is not None else None)
+        # Workers take (input_ids, position_ids, hidden_states, ...) when called positionally.
+        hidden_states = kwargs.get("hidden_states",
+                                   args[2] if len(args) > 2 else None)
+        # The worker's own mapping is the group its collectives use (Helix repurposes CP as TP there); a
+        # worker without one runs on the engine's.
+        nonfinite = nonfinite_target_rows(
+            hidden_states, attn_metadata, spec_metadata,
+            getattr(self, "mapping", None)
+            or getattr(attn_metadata, "mapping", None))
         try:
             outputs = self._forward_impl(*args, **kwargs)
         finally:
@@ -2614,6 +2716,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 logits = gathered
             publish_target_logprobs(outputs, logits, spec_metadata,
                                     num_contexts)
+            publish_nonfinite_requests(outputs, nonfinite, spec_metadata,
+                                       num_contexts)
         return outputs
 
     @abstractmethod

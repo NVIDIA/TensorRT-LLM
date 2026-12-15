@@ -57,7 +57,11 @@ from ..pyexecutor.sampler.sampler_features import (
 from ..pyexecutor.sampler.watermark import request_carries_watermark
 from ..pyexecutor.scheduler import ScheduledRequests
 from . import logit_edits, spec_host
-from .interface import OneModelSamplingParams, get_force_num_accepted_tokens_float
+from .interface import (
+    NONFINITE_REQUESTS_KEY,
+    OneModelSamplingParams,
+    get_force_num_accepted_tokens_float,
+)
 from .spec_store_scatter import spec_store_scatter
 from .target_logprobs import OUTPUT_KEY as TARGET_LOGPROBS_KEY
 from .target_logprobs import UNAVAILABLE_KEY as TARGET_LOGPROBS_UNAVAILABLE_KEY
@@ -477,6 +481,10 @@ class SampleStateTensorsSpec(SampleStateTensors):
     # Ids of the requests that asked for logprobs in a step whose forward published no scores (the sampler
     # cannot score the step). It rides on the host tensors so every pipeline stage ends the same requests.
     unscored_request_ids: Optional[list[int]] = None
+    # One flag per sampling request whose target rows held NaN or +-inf (NONFINITE_REQUESTS_KEY), when
+    # the forward published them; they ride on the host tensors so every pipeline stage fails the same
+    # requests.
+    nonfinite: Optional[torch.Tensor] = None
 
 
 @dataclass(kw_only=True)
@@ -910,7 +918,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         assert isinstance(state, SampleStateSpec)
 
         state.sampler_event.synchronize()
-        if self._update_requests_native(state):
+        nonfinite = self._nonfinite_requests(state)
+        if not nonfinite and self._update_requests_native(state):
             return
         new_tokens = state.host.new_tokens.tolist()
         new_tokens_lens_list = state.host.new_tokens_lens.tolist()
@@ -946,7 +955,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         )
         unscored = set(state.host.unscored_request_ids or ())
         for req_idx, req in enumerate(state.requests):
-            if req.state == LlmRequestState.GENERATION_COMPLETE:
+            if req.state == LlmRequestState.GENERATION_COMPLETE or req in nonfinite:
                 continue
             seq_slot = req.py_seq_slot
             assert seq_slot is not None
@@ -994,6 +1003,24 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             req.py_rewind_len = verified_len - num_accepted
             req.py_draft_tokens = next_draft_tokens_list[seq_slot][:runtime_draft_len]
             req.py_decoding_iter += 1
+
+    def _nonfinite_requests(self, state: SampleStateSpec) -> list[LlmRequest]:
+        """List the requests whose target rows held NaN or +-inf in ``state.nonfinite_requests``.
+
+        Their tokens are not applied; the executor fails them. Dummy requests are padding with no
+        client and are left alone.
+        """
+        flags = state.host.nonfinite
+        if flags is None or not self.fail_nonfinite_logits or not bool(flags.any()):
+            return []
+        state.nonfinite_requests.extend(
+            request
+            for request, flagged in zip(state.requests, flags.tolist())
+            if flagged
+            and not request.is_dummy
+            and request.state != LlmRequestState.GENERATION_COMPLETE
+        )
+        return state.nonfinite_requests
 
     def _update_requests_native(self, state: SampleStateSpec) -> bool:
         mod = spec_host.get(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR)
@@ -1322,6 +1349,11 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         host_tensors.log_probs, host_tensors.unscored_request_ids = (
             self._copy_target_logprobs_to_host(outputs, sampling_requests, num_skip)
         )
+        nonfinite = outputs.get(NONFINITE_REQUESTS_KEY)
+        if nonfinite is not None and self.fail_nonfinite_logits:
+            host_tensors.nonfinite = self._copy_to_host(
+                nonfinite[num_skip : num_skip + num_sampling_requests]
+            )
         sampler_event = self._record_sampler_event(side_stream_event=side_stream_event)
 
         # Add dummy draft tokens to context requests for KV cache preparation
