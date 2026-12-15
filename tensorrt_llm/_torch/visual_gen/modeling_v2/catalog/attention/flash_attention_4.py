@@ -113,6 +113,15 @@ def _install_fa4_2cta_hook() -> bool:
         return installed
 
 
+def _two_cta_lift_available() -> bool:
+    """FA4 is loaded, the operator has not set ``FA_DISABLE_2CTA=1``, and the getter hook is in place."""
+    return bool(
+        _flash_attn_fwd is not None
+        and os.environ.get("FA_DISABLE_2CTA") != "1"
+        and _install_fa4_2cta_hook()
+    )
+
+
 @contextlib.contextmanager
 def _fa4_forward_policy(two_cta: bool):
     """Let the FA4 forwards queued in this block use FA4's 2-CTA kernels when ``two_cta``.
@@ -121,12 +130,7 @@ def _fa4_forward_policy(two_cta: bool):
     lifts that default for its own thread or task only; an operator's ``FA_DISABLE_2CTA=1`` and
     FA4's CUDA 12 veto still apply, and FA4 still applies its shape rules.
     """
-    lift = bool(
-        two_cta
-        and _flash_attn_fwd is not None
-        and os.environ.get("FA_DISABLE_2CTA") != "1"
-        and _install_fa4_2cta_hook()
-    )
+    lift = bool(two_cta and _two_cta_lift_available())
     # Every block sets its own value, so a call nested in another call's block sees its own.
     token = _fa4_forward_2cta.set(lift)
     try:
@@ -539,6 +543,15 @@ class FlashAttention4(OpWrapper):
         ):
             raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
         return _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between, two_cta)
+
+    def two_cta_forward_available(self) -> bool:
+        """Whether a ``two_cta=True`` call can lift FA4's 2-CTA forward in this process.
+
+        False when FA4 is not loaded, ``FA_DISABLE_2CTA=1`` is set, or the installed FA4 is not
+        one whose 2-CTA getter this package wraps. FA4's CUDA 12 veto and shape rules still
+        apply per call.
+        """
+        return _two_cta_lift_available()
 
     def last_head_apart_decline(
         self, q: torch.Tensor, k: torch.Tensor, *, two_cta: bool = False

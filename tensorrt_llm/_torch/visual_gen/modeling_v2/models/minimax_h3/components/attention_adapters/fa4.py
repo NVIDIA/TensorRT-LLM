@@ -50,22 +50,39 @@ class H3FA4Attention(H3AdapterBase):
         module_name: str,
         runtime: H3AttentionRuntime | None = None,
     ) -> H3FA4Attention:
-        """Construct ``H3FA4Attention`` from a model config."""
-        del config, layer_idx, module_name, runtime
-        return cls(num_heads=num_heads, head_dim=head_dim)
+        """Construct ``H3FA4Attention`` from a model config, for the GPU its ``device`` names."""
+        del layer_idx, module_name, runtime
+        device = getattr(config, "device", None) or "cuda"
+        return cls(num_heads=num_heads, head_dim=head_dim, two_cta=cls._two_cta_on(device))
+
+    def __init__(self, *, num_heads: int, head_dim: int, two_cta: bool = False) -> None:
+        super().__init__(num_heads=num_heads, head_dim=head_dim)
+        # Passed to every FA4 call of this layer; the call, never the process, carries it.
+        self._two_cta = two_cta
 
     @staticmethod
-    def _two_cta(q: torch.Tensor) -> bool:
-        """Whether this call asks for FA4's 2-CTA forward: on an SM 107 GPU, which holds ``q``.
+    def _two_cta_on(device: torch.device | str) -> bool:
+        """Whether H3 asks for FA4's 2-CTA forward on ``device``: an SM 107 GPU, where its shapes run faster.
 
-        H3's shapes run faster there with it; the call, never the process, carries the request.
+        Says once at load whether the installed FA4 can honor the request.
         """
-        two_cta = q.is_cuda and torch.cuda.get_device_capability(q.device) == (10, 7)
-        if two_cta:
+        if torch.device(device).type != "cuda" or not torch.cuda.is_available():
+            return False
+        if torch.cuda.get_device_capability(device) != (10, 7):
+            return False
+        from .....catalog.attention.flash_attention_4 import flash_attention_4
+
+        if flash_attention_4.two_cta_forward_available():
             logger.info_once(
                 "MiniMax-H3 FA4 on SM 107 asks for the 2-CTA forward", key="h3_fa4_2cta"
             )
-        return two_cta
+        else:
+            logger.warning_once(
+                "MiniMax-H3 FA4 on SM 107 asks for the 2-CTA forward, but the installed FA4 "
+                "or FA_DISABLE_2CTA=1 keeps it off.",
+                key="h3_fa4_2cta",
+            )
+        return True
 
     def forward(
         self,
@@ -88,7 +105,7 @@ class H3FA4Attention(H3AdapterBase):
         if dtype not in (torch.float16, torch.bfloat16):
             q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
         output, _ = flash_attention_4(
-            q, k, v, softmax_scale=self.scale, seqused_k=lengths, two_cta=self._two_cta(q)
+            q, k, v, softmax_scale=self.scale, seqused_k=lengths, two_cta=self._two_cta
         )
         return output.to(dtype)
 
@@ -140,7 +157,7 @@ class H3FA4Attention(H3AdapterBase):
             softmax_scale=self.scale,
             between=between,
             seqused_k=lengths,
-            two_cta=self._two_cta(q),
+            two_cta=self._two_cta,
         )
 
     def last_head_apart_decline(self, q: torch.Tensor, k: torch.Tensor) -> str | None:
@@ -162,4 +179,4 @@ class H3FA4Attention(H3AdapterBase):
         """
         from .....catalog.attention.flash_attention_4 import flash_attention_4
 
-        return flash_attention_4.last_head_apart_decline(q, k, two_cta=self._two_cta(q))
+        return flash_attention_4.last_head_apart_decline(q, k, two_cta=self._two_cta)
