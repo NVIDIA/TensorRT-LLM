@@ -43,6 +43,7 @@ from collections.abc import Callable
 import torch
 
 from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPeerWrite
+from tensorrt_llm.logger import logger
 
 from .qkv_qk_rope_cute import (
     _CUTE_DSL_AVAILABLE,
@@ -88,16 +89,20 @@ def push_store_target(heads_per_rank: int, kind, head, quarter):
 
 cutlass = None
 cute = None
+_COMPILE_ERRORS: tuple[type[BaseException], ...] = (OSError,)
 if _CUTE_DSL_AVAILABLE:
     import cutlass
     import cutlass.cute as cute
     import cutlass.pipeline as pipeline
     import cutlass.utils as utils
     import cutlass.utils.blackwell_helpers as sm100_utils
+    from cutlass.base_dsl.common import DSLBaseError
     from cutlass.cute.nvgpu import cpasync, tcgen05
     from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
     from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
     from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
+
+    _COMPILE_ERRORS = (DSLBaseError, OSError)
 
     from .qkv_qk_rope_cute import (
         _PARTNER_TILES,
@@ -932,12 +937,21 @@ def warm_push_kernel(group_size: int) -> bool:
     Call it at load time, once the group's exchange is available: ``prepare`` has then checked
     that the exchange runs on the current device. The first exchange would compile the kernel
     between a store and a barrier, where an error leaves the peers waiting. Returns False when
-    the kernel cannot run here (no SM100 device or no CuTe DSL): the caller then does not
-    push. A compile error propagates.
+    the kernel cannot run here (no SM100 device or no CuTe DSL) or does not compile: the caller
+    then does not push and projects Q/K/V locally. Nothing is remembered about a failed compile.
+    Other errors propagate.
     """
     if not qkv_qk_rope_push_available():
         return False
-    _get_compiled(torch.device("cuda", torch.cuda.current_device()), group_size)
+    device = torch.device("cuda", torch.cuda.current_device())
+    try:
+        _get_compiled(device, group_size)
+    except _COMPILE_ERRORS as exc:
+        logger.warning(
+            f"The PUSH QKV kernel for {group_size} ranks does not compile on {device}; "
+            f"this rank projects Q/K/V locally: {exc}"
+        )
+        return False
     return True
 
 
