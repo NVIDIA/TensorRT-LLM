@@ -13,6 +13,7 @@
 # limitations under the License.
 """Single-node coverage narrowing, including multi-GPU stage families."""
 
+import difflib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,98 @@ from cbts.coverage.selection import selector
 from cbts.rules.base import PRInputs, RuleResult
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize("bound", ["file", "import"])
+def test_partial_projection_keeps_dependency_hits_and_direct_hit_overlaps(
+    tmp_path: Path, bound: str
+) -> None:
+    stage, family = "H100-PyTorch-1", "H100-PyTorch"
+    a, b, overlap, fallback = [f"test_x.py::test_{s}" for s in ["a", "b", "overlap", "fallback"]]
+    direct_tests = {f"{stage}/{entry}" for entry in [a, b, overlap]}
+    fallback_tests = {f"{stage}/{entry}" for entry in [fallback, overlap]}
+    path = "tensorrt_llm/direct.py"
+    dependency = "tensorrt_llm/dependency.py"
+    old = {path: "def load():\n    return 1\n", dependency: "def helper():\n    return 1\n"}
+    new = {path: "def load():\n    return 2\n", dependency: "def helper():\n    return 2\n"}
+    if bound == "import":
+        old[dependency] = "VALUE = 1\ndef consume():\n    return VALUE\n"
+        new[dependency] = "VALUE = 2\ndef consume():\n    return VALUE\n"
+    for file, source in new.items():
+        target = tmp_path / file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source)
+    diffs = {
+        file: "".join(difflib.unified_diff(old[file].splitlines(True), source.splitlines(True)))
+        for file, source in new.items()
+    }
+
+    class MixedDB:
+        def file_has_touch_rows(self, file: str) -> bool:
+            return file in new
+
+        def tests_touching_func(self, file: str, qualname: str) -> set[str]:
+            if (file, qualname) == (path, "load"):
+                return direct_tests.copy()
+            if (file, qualname) == (dependency, "consume"):
+                return fallback_tests.copy()
+            return set()
+
+        def tests_touching_file(self, file: str) -> set[str]:
+            return direct_tests.copy() if file == path else fallback_tests.copy()
+
+        def known_by_family(self) -> dict[str, set[str]]:
+            return {family: {a, b, overlap, fallback}}
+
+        def untrusted_tests(self, *_args) -> set[str]:
+            return set()
+
+        def model_classes_by_family(self) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+            return {
+                (family, entry): frozenset({("modeling_x.py", "Model")})
+                for entry in [a, b, overlap, fallback]
+            }
+
+    db = MixedDB()
+    cov = selector.CoverageSelector(db, tmp_path).decide(list(new), diffs)
+    assert cov.ok, cov.reason
+    assert cov.changed_function_tests == {(path, "load"): direct_tests}
+    assert cov.dependency_impacted == {family: {overlap, fallback}}
+    result, _ = tier.apply_coverage_tier(
+        PRInputs(list(new), diffs),
+        [],
+        set(),
+        {stage: block_utils.Stage(stage, "gpu", "x86", 1, 1)},
+        SimpleNamespace(blocks=[block_utils.Block("gpu", 0, {}, [a, b, overlap, fallback])]),
+        tmp_path,
+        db,
+    )
+    assert result is not None
+    assert result.removed == {("gpu", 0): {b}}
+    assert result.must_run_reasons["dependency_bound"] == 2
+    assert result.detail["dependency_protected_tests"] == 2
+    assert result.detail["dedup"]["groups"][0]["group_size"] == 2
+
+
+def test_dependency_overlap_in_later_shared_family_is_not_a_direct_only_hit() -> None:
+    entry = "test_x.py::test_overlap"
+    cov = selector.CoverageResult(
+        ok=True,
+        reason="",
+        impacted={"A100": {entry}, "H100": {entry}},
+        dependency_impacted={"H100": {entry}},
+    )
+    assert (
+        tier._entry_reason(
+            entry,
+            ["A100", "H100"],
+            set(),
+            cov,
+            {"A100": {entry}, "H100": {entry}},
+            set(),
+        )
+        == "dependency_bound"
+    )
 
 
 @pytest.mark.parametrize("tier1_mode", ["filtered", "whole_stage"])

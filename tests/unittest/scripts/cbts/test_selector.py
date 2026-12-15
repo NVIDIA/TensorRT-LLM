@@ -75,15 +75,13 @@ class _FakeDB:
         return {}
 
 
-@pytest.mark.parametrize("kind", ["runtime", "new_function", "module_binding", "test_file"])
-def test_dedup_projection_requires_direct_production_function_rows(
-    tmp_path: Path, kind: str
-) -> None:
+@pytest.mark.parametrize("kind", ["runtime", "uncovered_function", "module_binding", "test_file"])
+def test_dedup_evidence_requires_direct_production_function_rows(tmp_path: Path, kind: str) -> None:
     path = "tests/helper.py" if kind == "test_file" else "tensorrt_llm/helper.py"
     old = "def caller():\n    return 1\n"
     new = "def caller():\n    return 2\n"
-    if kind == "new_function":
-        new = "def helper():\n    return 2\n"
+    if kind == "uncovered_function":
+        old, new = "def helper():\n    return 1\n", "def helper():\n    return 2\n"
     elif kind == "module_binding":
         old, new = "VALUE = 1\n", "VALUE = 2\n"
     source = tmp_path / path
@@ -91,7 +89,9 @@ def test_dedup_projection_requires_direct_production_function_rows(
     source.write_text(new)
     diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True)))
     selection = CoverageSelector(_FakeDB(), tmp_path)
-    projection = selection._dedup_projection([path], {path: diff})
+    result = selection.decide([path], {path: diff})
+    assert result.ok, result.reason
+    projection = result.changed_function_tests
     assert projection == (
         {(path, "caller"): {"A10-PyTorch-1/test_caller"}} if kind == "runtime" else {}
     )

@@ -80,6 +80,7 @@ _R_UNTRUSTED = "untrusted"
 _R_NO_DATA = "no_data"
 _R_RULE_KEPT = "rule_kept"
 _R_COARSE = "coarse"
+_R_DEPENDENCY = "dependency_bound"
 
 
 def _entry_reason(
@@ -96,6 +97,9 @@ def _entry_reason(
     dbk = db_key(entry)
     if dbk is None:
         return _R_COARSE
+    # Check all families before returning an earlier family's direct-hit reason.
+    if any(dbk in cov.dependency_impacted.get(family, set()) for family in served_families):
+        return _R_DEPENDENCY
     for family in served_families:
         if dbk not in known.get(family, frozenset()):
             return _R_NO_DATA
@@ -293,6 +297,10 @@ def apply_coverage_tier(
             "source": "coverage",
             "files": len(residual),
             "impacted": n_impacted,
+            "direct_functions": len(cov.changed_function_tests),
+            "dependency_protected_tests": sum(
+                len(tests) for tests in cov.dependency_impacted.values()
+            ),
             "untrusted": cov.n_untrusted,
             "removed_cases": n_removed,
             "dedup": dedup,
