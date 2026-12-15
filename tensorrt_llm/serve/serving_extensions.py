@@ -21,8 +21,8 @@ to ``openai_protocol.py`` / ``openai_server.py``. Lookups are keyed two ways:
 - by the checkpoint's top-level ``model_type`` for chat-request preprocessing
   and the other per-model hooks (:func:`apply_model_chat_extensions`,
   :func:`get_serving_extension`), and
-- by reasoning-parser name for structured-output placement
-  (:func:`structured_output_format_for`).
+- by reasoning-parser name for tool validation and structured-output placement
+  (:func:`validate_tools_for`, :func:`structured_output_format_for`).
 
 Built-in extensions live in :mod:`tensorrt_llm.serve.extensions`; importing
 that package registers them. The hook lookup functions import it on first use so
@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, 
 if TYPE_CHECKING:
     from xgrammar.structural_tag import StructuralTag
 
+    from tensorrt_llm.sampling_params import GuidedDecodingParams
     from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
     from tensorrt_llm.serve.tool_parser.base_tool_parser import BaseToolParser
 
@@ -46,8 +47,9 @@ if TYPE_CHECKING:
 # "template": the chat template asks for a tool call; "grammar": a mandatory
 # tool-call grammar enforces it; "prefer_grammar": the grammar when the request
 # can carry one (xgrammar, request-level tools, a rendered chat prompt),
-# otherwise the template.
-RequiredToolChoiceMode = Literal["template", "grammar", "prefer_grammar"]
+# otherwise the template; "native": the extension's own grammar (see
+# ``ServingExtension.forced_tool_call_decoding``).
+RequiredToolChoiceMode = Literal["template", "grammar", "prefer_grammar", "native"]
 
 
 class OutputMode(enum.Enum):
@@ -78,6 +80,14 @@ class ServingExtension:
     lenient_tool_call_arguments: bool = False
     keeps_message_tools: bool = False
 
+    # The format of the ids the server gives this model's tool calls
+    # (``make_tool_call_id``); None keeps the server's choice.
+    tool_call_id_type: Optional[str] = None
+
+    # Whether this model's chats are rendered without a Jinja chat template, so
+    # a server-level ``chat_template`` is ignored with a warning.
+    ignores_server_chat_template: bool = False
+
     def render_prompt(
         self, request: "ChatCompletionRequest", res: Any = None
     ) -> Optional[List[int]]:
@@ -104,6 +114,9 @@ class ServingExtension:
     def serialize_tool(self, tool) -> Dict[str, Any]:
         """Dump one request tool into the dict handed to the chat template."""
         return tool.model_dump()
+
+    def validate_tools(self, tools: Optional[List[Any]]) -> None:
+        """Raise ValueError if the active parser cannot support request tools."""
 
     def dynamic_tools(self, messages) -> List[Dict[str, Any]]:
         """Tool declarations carried on messages rather than on the request."""
@@ -138,6 +151,10 @@ class ServingExtension:
         ``model_type`` this extension is registered for.
         """
 
+    def apply_chat_extensions_with_resources(self, request, res: Any) -> None:
+        """Like :meth:`apply_chat_extensions`, with render resources ``res`` when needed."""
+        self.apply_chat_extensions(request)
+
     def required_tool_choice_mode(self) -> Optional[RequiredToolChoiceMode]:
         """Return the required-tool policy; boolean permission selects template enforcement."""
         return "template" if self.allows_required_tool_choice() else None
@@ -159,6 +176,25 @@ class ServingExtension:
         """
         return effort
 
+    def forced_tool_call_decoding(
+        self,
+        request: "ChatCompletionRequest",
+        tokenizer: Any,
+        *,
+        tool_parser: Optional[str],
+        guided_decoding_backend: Optional[str],
+    ) -> Optional["GuidedDecodingParams"]:
+        """Guided decoding that forces the call a required or named ``tool_choice`` asks for.
+
+        ``None`` leaves the request to the generic paths: the named-tool begin
+        prefix and the mode :meth:`required_tool_choice_mode` returns. A model
+        whose own grammar describes its tool-call format returns that grammar
+        instead; it replaces both, and cannot be combined with a client-supplied
+        guided-decoding setting. Raises ``ValueError`` for a server configuration
+        the grammar cannot be built for.
+        """
+        return None
+
     def structured_output_format(
         self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]
     ) -> Optional[Dict[str, Any]]:
@@ -170,6 +206,14 @@ class ServingExtension:
         token instead of a structural tag.
         """
         return None
+
+    def decision_unavailable_reason(self) -> Optional[str]:
+        """Return why this model cannot serve first-token decision reads, or None if supported."""
+        return None
+
+    def decision_chat_template_kwargs(self) -> Dict[str, Any]:
+        """Extra chat-template kwargs needed so the generation prompt lands at the answer token."""
+        return {}
 
 
 _BY_MODEL_TYPE: Dict[str, ServingExtension] = {}
@@ -243,6 +287,14 @@ def normalize_reasoning_effort(effort: str, model_type: Optional[str]) -> Option
     _load_builtin_extensions()
     extension = _BY_MODEL_TYPE.get(model_type) if model_type else None
     return effort if extension is None else extension.normalize_reasoning_effort(effort)
+
+
+def validate_tools_for(reasoning_parser: Optional[str], tools: Optional[List[Any]]) -> None:
+    """Validate tools against the active reasoning parser before generation."""
+    _load_builtin_extensions()
+    extension = _BY_REASONING_PARSER.get(reasoning_parser) if reasoning_parser else None
+    if extension is not None:
+        extension.validate_tools(tools)
 
 
 def structured_output_format_for(

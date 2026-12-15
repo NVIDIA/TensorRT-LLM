@@ -212,8 +212,9 @@ whether or not the record is sound.
 
 The per-process files ride back inside `results-<stage>.tar.gz`. Post-merge architecture
 checkpoints first upload single-GPU `cbts_pystart_report_x86_64.tar.gz` and
-`cbts_pystart_report_SBSA.tar.gz`, which the selector requires and hierarchically merges.
+`cbts_pystart_report_SBSA.tar.gz`.
 Multi-GPU coverage remains in each stage's result archive, including partial data after test
 failures. The later `Test Coverage` stage merges all collected single-GPU and multi-GPU files and
-uploads `${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz` for the full report. The selector
-continues to use the single-GPU architecture checkpoints.
+uploads `${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz` with the final SQLite DB and
+`cbts_report/index.html` summary. The selector reads this final archive; trt_jenkins and forest
+consume the summary. Per-file HTML is generated only when `--full-html` is requested.

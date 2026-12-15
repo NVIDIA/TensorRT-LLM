@@ -82,6 +82,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from collections.abc import Iterable
 from typing import Optional
 
 import cuda.bindings.driver as cuda
@@ -97,6 +98,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from ... import cute_dsl_utils
 from ...build_pool import process_built
 from ...kernel_builder import KernelBuilder
 from .utils import TRTLLM_ENABLE_PDL, griddepcontrol_launch_dependents, griddepcontrol_wait
@@ -2828,13 +2830,22 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
 
 
 @functools.cache
+def _num_sms_for_device(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
 def _num_sms() -> int:
-    return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    return _num_sms_for_device(torch.cuda.current_device())
 
 
 @functools.cache
+def _max_active_clusters_for_device(device_index: int, cluster_size: int) -> int:
+    with cute_dsl_utils.ensure_cuda_context(device_index):
+        return utils.HardwareInfo(device_index).get_max_active_clusters(cluster_size)
+
+
 def _max_active_clusters(cluster_size: int) -> int:
-    return utils.HardwareInfo().get_max_active_clusters(cluster_size)
+    return _max_active_clusters_for_device(torch.cuda.current_device(), cluster_size)
 
 
 def mma_n_for(m: int) -> int:
@@ -3184,11 +3195,9 @@ def _device_capability(device_index: int) -> tuple:
 
 def _is_supported_device(device_index: int) -> bool:
     """SM100 / SM103; SM107 only with a Rubin-capable CuTe DSL."""
-    from ...cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
-
     capability = _device_capability(device_index)
     return capability in ((10, 0), (10, 3)) or (
-        capability == (10, 7) and IS_CUTLASS_DSL_RUBIN_AVAILABLE
+        capability == (10, 7) and cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE
     )
 
 
@@ -3270,10 +3279,7 @@ def nvfp4_out_tactic(m: int, n: int, k: int) -> "LowMTactic | MidMTactic | None"
 
 
 @functools.cache
-def _rule_split(n: int, k: int, mid: bool) -> int:
-    """Cluster split-K of the low-M (``mid``: mid-M) kernel for an ``[N, K]`` weight without
-    measured tactics: the largest split whose clusters are all resident, whose grid stays
-    within the kernel's fraction of the SMs and whose CTAs keep its minimum K slice."""
+def _rule_split_for_device(device_index: int, n: int, k: int, mid: bool) -> int:
     kt_total = k // CTA_K
     n_tiles = _ceil_div(n, MMA_M)
     fraction, min_k_tiles = (
@@ -3291,8 +3297,23 @@ def _rule_split(n: int, k: int, mid: bool) -> int:
     return split
 
 
-@functools.cache
+def _rule_split(n: int, k: int, mid: bool) -> int:
+    """Cluster split-K of the low-M (``mid``: mid-M) kernel for an ``[N, K]`` weight without
+    measured tactics: the largest split whose clusters are all resident, whose grid stays
+    within the kernel's fraction of the SMs and whose CTAs keep its minimum K slice."""
+    return _rule_split_for_device(torch.cuda.current_device(), n, k, mid)
+
+
+_rule_split.cache_clear = _rule_split_for_device.cache_clear
+
+
 def default_tactic(m: int, n: int, k: int) -> LowMTactic:
+    """Deterministic low-M tactic for ``(M, N, K)``: measured table first, the rule otherwise."""
+    return _default_tactic_for_device(torch.cuda.current_device(), m, n, k)
+
+
+@functools.cache
+def _default_tactic_for_device(device_index: int, m: int, n: int, k: int) -> LowMTactic:
     """Deterministic low-M tactic for ``(M, N, K)``: measured table first, the rule otherwise."""
     mma_n = mma_n_for(m)
     tuned = _tables().low_m_tuned.get((_tile_n(n), k, mma_n))
@@ -3338,8 +3359,12 @@ def default_tactic(m: int, n: int, k: int) -> LowMTactic:
     return tactic
 
 
-@functools.cache
 def gated_tactic(m: int, n: int, k: int) -> LowMTactic:
+    return _gated_tactic_for_device(torch.cuda.current_device(), m, n, k)
+
+
+@functools.cache
+def _gated_tactic_for_device(device_index: int, m: int, n: int, k: int) -> LowMTactic:
     """:func:`default_tactic` with room for the gate ring: the activation ring (and with it the
     gate ring) shortened to whole quantization groups until the weight ring keeps the rule's
     minimum depth, and the weight ring shortened if it still does not fit.
@@ -3365,8 +3390,12 @@ def gated_tactic(m: int, n: int, k: int) -> LowMTactic:
     return best
 
 
-@functools.cache
 def _gated_tactic_fits(m: int, n: int, k: int) -> bool:
+    return _gated_tactic_fits_for_device(torch.cuda.current_device(), m, n, k)
+
+
+@functools.cache
+def _gated_tactic_fits_for_device(device_index: int, m: int, n: int, k: int) -> bool:
     try:
         gated_tactic(m, n, k)
     except ValueError:
@@ -3374,8 +3403,13 @@ def _gated_tactic_fits(m: int, n: int, k: int) -> bool:
     return True
 
 
-@functools.cache
 def default_mid_tactic(m: int, n: int, k: int) -> MidMTactic:
+    """Deterministic mid-M tactic: measured table first, the rule otherwise."""
+    return _default_mid_tactic_for_device(torch.cuda.current_device(), m, n, k)
+
+
+@functools.cache
+def _default_mid_tactic_for_device(device_index: int, m: int, n: int, k: int) -> MidMTactic:
     """Deterministic mid-M tactic: measured table first, the rule otherwise."""
     mma_n = mid_mma_n_for(m)
     tables = _tables()
@@ -3531,6 +3565,14 @@ def _compiled_mid_kernel(
     return cute.compile(kernel, *head, _dummy_ptr(cutlass.BFloat16), *tail)
 
 
+def _mid_kernels(n: int, k: int, tactic: MidMTactic, use_pdl: bool, nvfp4_out: bool) -> tuple:
+    """The compiled MXFP8 quantization and mid-M GEMM kernels ``tactic`` launches."""
+    return (
+        _compiled_quant(k, _sf_blocks(tactic.mma_n), use_pdl),
+        _compiled_mid_kernel(n, k, tactic, use_pdl, nvfp4_out),
+    )
+
+
 def _run_mid(x, w, w_scale, out, tactic: MidMTactic, use_pdl: bool, nvfp4=None) -> None:
     """The mid-M path into ``out`` (BF16), or with ``nvfp4 = (scales, global_sf)`` its NVFP4
     output (``out`` the codes)."""
@@ -3540,14 +3582,14 @@ def _run_mid(x, w, w_scale, out, tactic: MidMTactic, use_pdl: bool, nvfp4=None) 
     xq = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
     xs = torch.empty((k // CTA_K) * sf_blocks * 512, dtype=torch.uint8, device=x.device)
     stream = _current_stream(x.device)
-    _compiled_quant(k, sf_blocks, use_pdl)(
+    quant, gemm = _mid_kernels(n, k, tactic, use_pdl, nvfp4 is not None)
+    quant(
         _gmem_ptr(cutlass.BFloat16, x),
         _gmem_ptr(cutlass.Float8E4M3FN, xq),
         _gmem_ptr(cutlass.Uint8, xs),
         Int32(m),
         stream,
     )
-    gemm = _compiled_mid_kernel(n, k, tactic, use_pdl, nvfp4 is not None, False)
     operands = (
         _gmem_ptr(cutlass.Float8E4M3FN, w),
         _gmem_ptr(cutlass.Float8E4M3FN, xq),
@@ -3573,8 +3615,14 @@ def _run_mid(x, w, w_scale, out, tactic: MidMTactic, use_pdl: bool, nvfp4=None) 
 _PQ_MIN_A_STAGES = 6
 
 
-@functools.cache
 def default_prequantized_tactic(m: int, n: int, k: int) -> MidMTactic:
+    return _default_prequantized_tactic_for_device(torch.cuda.current_device(), m, n, k)
+
+
+@functools.cache
+def _default_prequantized_tactic_for_device(
+    device_index: int, m: int, n: int, k: int
+) -> MidMTactic:
     """The low-M kernel's ``mma_n`` and split-K for ``(M, N, K)`` (same bits) and the deepest
     weight ring that fits next to the activation ring of the prequantized kernel. The activation
     ring holds every K tile of the CTA unless that leaves fewer than ``_PQ_MIN_A_STAGES`` weight
@@ -3602,6 +3650,39 @@ def precompile_prequantized(n: int, k: int, max_m: int) -> int:
     return KernelBuilder.get().build_kernels(
         (_compiled_mid_kernel, (n, k, t, TRTLLM_ENABLE_PDL, False, True)) for t in tactics
     )
+
+
+def _bf16_tactic(m: int, n: int, k: int) -> "LowMTactic | MidMTactic":
+    """The default tactic of the BF16-output GEMM without a gate: the low-M kernel's up to
+    ``low_m_max_for(N, K)`` rows, the mid-M path's above."""
+    if m <= low_m_max_for(n, k):
+        return default_tactic(m, n, k)
+    return default_mid_tactic(m, n, k)
+
+
+def _bf16_kernels(
+    n: int,
+    k: int,
+    tactic: "LowMTactic | MidMTactic",
+    use_pdl: bool,
+    gated: bool = False,
+    sigmoid: bool = False,
+) -> tuple:
+    """The compiled kernels the BF16-output GEMM launches at ``tactic``."""
+    if isinstance(tactic, MidMTactic):
+        return _mid_kernels(n, k, tactic, use_pdl, False)
+    return (_compiled_kernel(n, k, tactic, use_pdl, gated, sigmoid),)
+
+
+def precompile(n: int, k: int, rows: Iterable[int]) -> int:
+    """JIT-compile the kernels ``trtllm::fp8_block_scale_low_m_gemm`` launches without a gate or
+    sigmoid for an ``[N, K]`` weight at these row counts; returns how many were not compiled yet."""
+    caches = (_compiled_kernel, _compiled_mid_kernel, _compiled_quant)
+    before = sum(cache.cache_info().misses for cache in caches)
+    max_m = max_m_for(n, k)
+    for tactic in {_bf16_tactic(m, n, k) for m in rows if 1 <= m <= max_m}:
+        _bf16_kernels(n, k, tactic, TRTLLM_ENABLE_PDL)
+    return sum(cache.cache_info().misses for cache in caches) - before
 
 
 def run_low_m_gemm_prequantized(
@@ -3685,12 +3766,7 @@ def run_low_m_gemm(
     if variant and m > low_m_max_for(n, k):
         raise ValueError(f"the gated / sigmoid GEMM serves M <= {low_m_max_for(n, k)}, got {m}")
     if tactic is None:
-        if gate is not None:
-            tactic = gated_tactic(m, n, k)
-        elif m <= low_m_max_for(n, k):
-            tactic = default_tactic(m, n, k)
-        else:
-            tactic = default_mid_tactic(m, n, k)
+        tactic = gated_tactic(m, n, k) if gate is not None else _bf16_tactic(m, n, k)
     if m > tactic.mma_n:
         raise ValueError(f"M={m} exceeds tactic.mma_n={tactic.mma_n}")
     if isinstance(tactic, MidMTactic):
@@ -3698,7 +3774,7 @@ def run_low_m_gemm(
             raise ValueError("the gated / sigmoid GEMM needs a low-M tactic")
         _run_mid(x, w, w_scale, out, tactic, use_pdl)
         return out
-    compiled = _compiled_kernel(n, k, tactic, use_pdl, gate is not None, sigmoid)
+    (compiled,) = _bf16_kernels(n, k, tactic, use_pdl, gate is not None, sigmoid)
     gate_args = ()
     if gate is not None:
         gate_args = (_gmem_ptr(cutlass.BFloat16, gate), Int32(gate.stride(0)))
@@ -3719,9 +3795,7 @@ def _nvfp4_default_tactic(m: int, n: int, k: int) -> "LowMTactic | MidMTactic":
     tactic = nvfp4_out_tactic(m, n, k)
     if tactic is not None:
         return tactic
-    if m <= low_m_max_for(n, k):
-        return default_tactic(m, n, k)
-    return default_mid_tactic(m, n, k)
+    return _bf16_tactic(m, n, k)
 
 
 def run_low_m_gemm_nvfp4(
@@ -3934,6 +4008,7 @@ __all__ = [
     "run_low_m_gemm",
     "run_low_m_gemm_nvfp4",
     "run_low_m_gemm_prequantized",
+    "precompile",
     "precompile_prequantized",
     "split_tactic",
     "ue8m0_of_amax",

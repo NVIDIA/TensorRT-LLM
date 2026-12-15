@@ -222,6 +222,8 @@ def _shutdown_manager(manager, monkeypatch):
     if isinstance(manager, Qwen4ExpHybridCacheManager):
         manager._ple_conv_states = {42: object()}
         manager._ple_ngram_contexts = {42: object()}
+        manager._ple_speculative_records = {42: object()}
+        manager._qsa_speculative_records = {42: object()}
 
     def check_before_pool_shutdown():
         assert manager.intermediate_state_indices is None
@@ -232,6 +234,8 @@ def _shutdown_manager(manager, monkeypatch):
         assert not manager.all_ssm_states and not manager.all_conv_states
         if isinstance(manager, Qwen4ExpHybridCacheManager):
             assert not manager._ple_conv_states and not manager._ple_ngram_contexts
+            assert not manager._ple_speculative_records
+            assert not manager._qsa_speculative_records
         if isinstance(manager, InforwardSnapshotHost):
             assert manager.inforward_snapshot_rows == 0
             assert manager.inforward_snapshot_plan == {}
@@ -474,11 +478,14 @@ def test_common_manager_consumes_model_state_contract(state, monkeypatch):
     assert payload.conv is manager.all_conv_states[0]
     assert payload.temporal is manager.all_ssm_states[0]
     if isinstance(state, KDAReplayState):
+        assert isinstance(payload, KDAReplayLayerCache)
         assert payload.kda_k_cache is not None
         assert payload.kda_g_cache is not None
     elif isinstance(state, (ReplayHistory, GDNReplayState)):
+        assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache))
         assert payload.old_x is not None
     else:
+        assert isinstance(payload, GDNLayerCache)
         assert payload.intermediate_ssm is not None
     assert not hasattr(manager, "get_replay_state_update_metadata")
     _shutdown_manager(manager, monkeypatch)
@@ -855,6 +862,19 @@ def test_attention_metadata_builds_the_resolved_mamba_metadata(
     metadata._prepare_mamba_metadata()
     assert built == [(expected, 3, 8, 64)]
     assert metadata.mamba_metadata.prepared == [metadata]
+
+
+def test_attention_metadata_builds_no_mamba_metadata_without_recurrent_state() -> None:
+    """A cache manager that keeps no recurrent state gets no Mamba metadata, whatever class the model resolved."""
+    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+
+    metadata = object.__new__(AttentionMetadata)
+    metadata.mamba_metadata = None
+    metadata.mamba_metadata_cls = Mock()
+    metadata.kv_cache_manager = object.__new__(KVCacheManagerV2)
+    metadata._prepare_mamba_metadata()
+    assert metadata.mamba_metadata is False
+    metadata.mamba_metadata_cls.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -1347,6 +1367,7 @@ def test_gdn_bind_accepts_affine_and_indirect_views(affine):
     state.bind(_layout(layers=(0, 1, 2)), manager.all_ssm_states, manager.all_conv_states)
     assert (state._state_strides is not None) == affine
     assert (state._state_descriptors is not None) != affine
+    assert isinstance(state.old_x, torch.Tensor)
     assert state.old_x.shape == (3, 5, 2, 16, 2, 4)
     owners = []
     for cls in (Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager):
@@ -1558,25 +1579,53 @@ def test_external_cache_reservation_rejects_unusable_quota(monkeypatch, resize_s
     cache.shutdown.assert_called_once()
 
 
-@pytest.mark.parametrize("byte_limit", [1500, 1800])
-def test_external_cache_reservation_handles_native_minimum_and_rounding(monkeypatch, byte_limit):
+@pytest.mark.parametrize(
+    "gpu_quota,byte_limit,granularity,min_quota,fail_expand_above,expected_quota,max_resizes",
+    [
+        (1024, 1500, 256, 768, None, None, None),
+        (1024, 1800, 256, 768, None, 768, None),
+        (4096, 7000, 256, 768, None, 3328, None),
+        # Failed upward probe that leaves a partially expanded pool must lower upper_quota and restore best_quota.
+        (4096, 7000, 256, 768, 2300, 2304, None),
+        # GiB-scale case exercises the 1/4096 early stop; exact bisection needs ~38 resizes.
+        (80 << 30, (140 << 30) - 100, 16 << 20, 32 << 30, None, (70 << 30) - (16 << 20), 20),
+    ],
+)
+def test_external_cache_reservation_handles_native_minimum_and_rounding(
+    monkeypatch,
+    gpu_quota,
+    byte_limit,
+    granularity,
+    min_quota,
+    fail_expand_above,
+    expected_quota,
+    max_resizes,
+):
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as module
 
     manager = object.__new__(KVCacheManagerV2)
-    manager._get_external_cache_bytes = lambda cache: cache.quota
+    manager._get_external_cache_bytes = lambda cache: cache.get_quota(module.GPU_LEVEL)
 
     class Pool:
-        quota = 1024
+        quota = gpu_quota
+        resize_calls = 0
+        shrunk = False
         shutdown_called = False
 
         def get_quota(self, level):
             return self.quota
 
         def resize(self, level, quota):
-            rounded = (quota + 255) // 256 * 256
-            if rounded < 768:
+            self.resize_calls += 1
+            rounded = (quota + granularity - 1) // granularity * granularity
+            if rounded < min_quota:
+                return False
+            if fail_expand_above is not None and self.shrunk and quota > fail_expand_above:
+                self.quota = gpu_quota - granularity
                 return False
             self.quota = rounded
+            if fail_expand_above is not None and quota <= fail_expand_above:
+                self.shrunk = True
             return True
 
         def shutdown(self):
@@ -1585,9 +1634,9 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(monkeypa
     pool = Pool()
     monkeypatch.setattr(module, "KVCacheManagerPy", lambda *args, **kwargs: pool)
     config = KVCacheManagerConfig(
-        tokens_per_block=32, layers=[], cache_tiers=[GpuCacheTierConfig(quota=1024)]
+        tokens_per_block=32, layers=[], cache_tiers=[GpuCacheTierConfig(quota=gpu_quota)]
     )
-    if byte_limit < 2 * 768:
+    if expected_quota is None:
         with pytest.raises(ValueError, match="external cache storage"):
             manager._allocate_cache_pools(
                 config, event_manager=None, cold_page_codec=None, max_gpu_total_bytes=byte_limit
@@ -1597,7 +1646,10 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(monkeypa
         manager._allocate_cache_pools(
             config, event_manager=None, cold_page_codec=None, max_gpu_total_bytes=byte_limit
         )
-        assert pool.quota == 768
+        assert pool.quota + manager._get_external_cache_bytes(pool) <= byte_limit
+        assert pool.quota == expected_quota
+        if max_resizes is not None:
+            assert pool.resize_calls <= max_resizes
         assert not pool.shutdown_called
 
 
@@ -1630,11 +1682,10 @@ def test_kda_affine_estimator_includes_replay_scratch(
 
     monkeypatch.setattr(common, "_get_local_mamba_cache_layout", local_layout)
     monkeypatch.setattr(kda_module, "_get_local_mamba_cache_layout", local_layout)
+    monkeypatch.setattr(glm_module, "_get_local_mamba_cache_layout", local_layout)
     monkeypatch.setattr(
         kda_module, "get_kda_replay_num_spec", lambda *args, **kwargs: 2 if replay else None
     )
-    monkeypatch.setattr(glm_module, "extract_mamba_kv_cache_params", lambda *args, **kwargs: params)
-    monkeypatch.setattr(glm_module, "get_pp_layers", lambda *args, **kwargs: ([0, 1], None))
     config = SimpleNamespace(
         pretrained_config=SimpleNamespace(index_head_dim=128),
         quant_config=SimpleNamespace(mamba_ssm_stochastic_rounding=stochastic_rounding),
@@ -1715,6 +1766,7 @@ def test_layer_payload_preserves_storage_and_strides(kind, layer):
         assert expected_type.__module__ == type(state).__module__
     pairs = [(payload.conv, conv[layer]), (payload.temporal, ssm[layer])]
     if kind == "kda":
+        assert isinstance(payload, KDAReplayLayerCache)
         assert payload.has_kda_replay_caches
         assert not hasattr(payload, "intermediate_ssm")
         assert not hasattr(payload, "intermediate_conv_window")
@@ -1729,11 +1781,15 @@ def test_layer_payload_preserves_storage_and_strides(kind, layer):
             "kda_beta_cache",
         ):
             pairs.append((getattr(payload, name), getattr(state, name)[layer]))
+        assert isinstance(state, KDAReplayState)
         assert payload.prev_num_accepted_tokens is state.prev_num_accepted_tokens
     else:
+        assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache, KDAIntermediateLayerCache))
         pairs.append((payload.intermediate_conv_window, state.intermediate_conv[layer]))
         if kind in ("replay", "gdn"):
+            assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache))
             assert payload.intermediate_ssm is None
+            assert isinstance(state, (ReplayHistory, GDNReplayState))
             assert payload.cache_buf_idx is state.cache_buf_idx
             assert payload.prev_num_accepted_tokens is state.prev_num_accepted_tokens
             history = ("old_x", "old_B", "old_dt")
@@ -1746,12 +1802,15 @@ def test_layer_payload_preserves_storage_and_strides(kind, layer):
                 pairs.append((getattr(payload, name), getattr(state, name)[layer]))
         else:
             pairs.append((payload.intermediate_ssm, state.intermediate_ssm[layer]))
-        if kind == "intermediate":
-            assert payload.mamba_ssm_rand_seed is None
-        elif kind == "kda_intermediate":
+        if kind == "kda_intermediate":
             assert not hasattr(payload, "mamba_ssm_rand_seed")
         else:
-            assert payload.mamba_ssm_rand_seed is state.rand_seed
+            assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache))
+            if kind == "intermediate":
+                assert payload.mamba_ssm_rand_seed is None
+            else:
+                assert isinstance(state, (Mamba2State, ReplayHistory, GDNReplayState))
+                assert payload.mamba_ssm_rand_seed is state.rand_seed
     for view, source in pairs:
         assert view.data_ptr() == source.data_ptr()
         assert view.shape == source.shape
@@ -1839,6 +1898,7 @@ def test_mamba_seed_reset_matches_between_intermediate_and_replay(replay_cls):
         assert torch.all(buffer[:, [0, 2, 4]] == 4)
     for state in (intermediate, replay):
         cache = state.make_layer_cache(0, views.all_conv_states[0], views.all_ssm_states[0])
+        assert isinstance(cache, (Mamba2LayerCache, GDNLayerCache))
         assert cache.mamba_ssm_rand_seed is state.rand_seed
         state.shutdown()
         assert state.rand_seed is None
@@ -2329,19 +2389,24 @@ def test_constructor_validates_before_pool_and_binds_after_slot_capacity(monkeyp
         ngram_context_len=2,
         conv_state_dtype=torch.bfloat16,
     )
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
     manager = ObservedQwen4(
-        4,
-        4,
-        2,
-        2,
-        4,
-        1,
-        [True, False],
-        torch.float32,
-        torch.float32,
-        config,
-        module.CacheTypeCpp.SELF,
-        num_layers=1,
+        mamba_params=MambaKVCacheParams(
+            state_size=4,
+            conv_kernel=4,
+            num_heads=2,
+            n_groups=2,
+            head_dim=4,
+            mamba_layer_mask=[True, False],
+            target_full_attention_layer_mask=[False, True],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.float32,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
+        kv_cache_config=config,
+        kv_cache_type=module.CacheTypeCpp.SELF,
         num_kv_heads=2,
         head_dim=4,
         tokens_per_block=32,
@@ -2628,12 +2693,15 @@ def test_fp4_mla_route_rejects_a_hybrid_family_other_than_kimi_k3():
 
     # A Nemotron-H hybrid pattern with MLA attention geometry.
     config = SimpleNamespace(
+        architectures=["NemotronHForCausalLM"],
         model_type="nemotron_h",
         hybrid_override_pattern="M*",
         kv_lora_rank=512,
         qk_rope_head_dim=64,
     )
-    with pytest.raises(ValueError, match="only on Kimi K3"):
+    with pytest.raises(
+        ValueError, match="NemotronHybridCacheManager does not compose the FP4 MLA cache layout"
+    ):
         get_kv_cache_manager_cls(
             _hybrid_fp4_mla_model_config(config),
             KvCacheConfig(use_kv_cache_manager_v2=True, enable_kv_pool_rebalance=False),
@@ -2645,6 +2713,7 @@ def test_fp4_mla_route_builds_the_kimi_k3_manager():
     from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
 
     config = SimpleNamespace(
+        architectures=["KimiLinearForCausalLM"],
         model_type="kimi_linear",
         linear_attn_config={"full_attn_layers": [2]},
         kv_lora_rank=512,

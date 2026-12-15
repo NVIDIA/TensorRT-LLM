@@ -14,6 +14,8 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.configs import Qwen4ExpTextConfig, Qwen4ExpVisionConfig
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2 import _router_index
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs, ple_host_table, routing
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default import (  # noqa: E501
@@ -83,11 +85,11 @@ _DUMMY_MODEL = "/tmp/dummy_model"
 _ARCH = "Qwen4ExpForConditionalGeneration"
 _TARGET = (
     "models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.modeling."
-    "ModelingV2Qwen38FlashNextFp8Sm10xDefault"
+    "Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2"
 )
 _NVFP4_DEFAULT_TARGET = (
     "models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.modeling."
-    "ModelingV2Qwen38FlashNextNvfp4Sm10xDefault"
+    "Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2"
 )
 
 # The quantization the engine resolves for the FP8 (128x128 blocks) and the NVFP4 exports.
@@ -374,8 +376,10 @@ def test_every_layout_is_admitted_on_every_served_gpu(on_sm103, monkeypatch, gpu
         ),
         (
             dict(member="tep4"),
-            dict(multimodal_config=MultimodalConfig(vision_gpu_normalize=True)),
-            "vision_gpu_normalize",
+            dict(
+                multimodal_config=MultimodalConfig(encoder_attention_backend={"vision": "VANILLA"})
+            ),
+            "vision encoder's attention backend cannot be changed",
         ),
     ],
     ids=[
@@ -399,13 +403,15 @@ def test_every_layout_is_admitted_on_every_served_gpu(on_sm103, monkeypatch, gpu
         "sliding-window",
         "sliding-window-inferred-max-seq-len",
         "eplb",
-        "vision-gpu-normalize",
+        "fixed-vision-backend",
     ],
 )
 def test_what_the_target_does_not_run_declines(on_sm103, config_kwargs, llm_args_kwargs, match):
     """``auto`` falls back to the built-in model and ``require`` says why, once per reason."""
+    args = _llm_args("auto", **llm_args_kwargs)
     config = _routed_config(**config_kwargs)
-    assert modeling_v2_resolve(config, _llm_args("auto", **llm_args_kwargs)) is None
+    config.multimodal_config = args.multimodal_config
+    assert modeling_v2_resolve(config, args) is None
     with pytest.raises(ValueError, match=match):
         modeling_v2_resolve(config, _llm_args("require", **llm_args_kwargs))
 
@@ -514,7 +520,8 @@ def test_a_switch_that_would_do_nothing_declines(on_sm103, monkeypatch):
 
 @pytest.mark.cpu_only
 def test_the_quantization_picks_the_checkpoint(on_sm103):
-    """MIXED_PRECISION routes to the NVFP4 target (its own checks mocked), FP8_BLOCK_SCALES here."""
+    """MIXED_PRECISION routes to the NVFP4 target's vision-language model (its own checks
+    mocked), FP8_BLOCK_SCALES here."""
     from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
         modeling as nvfp4_modeling,
     )
@@ -527,6 +534,33 @@ def test_the_quantization_picks_the_checkpoint(on_sm103):
         )
     assert _qualified(target) == _NVFP4_DEFAULT_TARGET
     _admitted(_routed_config("tep4"))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("member", ["tp1", "tp2", "tep2", "tp4", "tep4"])
+def test_breakable_prefill_cuda_graph_resolves_without_warnings(on_sm103, monkeypatch, member):
+    """Breakable prefill CUDA graphs under attention TP resolve with zero feature warnings;
+    piecewise still declines."""
+    warnings = []
+    monkeypatch.setattr(
+        _router_index.logger,
+        "warning",
+        lambda msg, *a, **k: warnings.append(msg) if msg.startswith("modeling_v2:") else None,
+    )
+    config = _routed_config(member)
+    for mode in ("auto", "require"):
+        llm_args = _llm_args(mode, prefill_cuda_graph_backend="breakable")
+        target = modeling_v2_resolve(config, llm_args)
+        assert _qualified(target) == _TARGET
+        assert PrefillCudaGraph.gaps(target, config, llm_args) == []
+    assert warnings == []
+
+    assert (
+        modeling_v2_resolve(config, _llm_args("auto", prefill_cuda_graph_backend="piecewise"))
+        is None
+    )
+    with pytest.raises(ValueError, match="piecewise"):
+        modeling_v2_resolve(config, _llm_args("require", prefill_cuda_graph_backend="piecewise"))
 
 
 # ------------------------------------------------------------------------ the core ---
@@ -624,7 +658,11 @@ def test_the_tp_sum_runs_at_the_engines_allreduce_strategy(strategy, monkeypatch
 
     monkeypatch.setattr(M.MNNVLAllReduce, "is_mnnvl", staticmethod(is_mnnvl))
     monkeypatch.setattr(dist_ops, "get_allreduce_workspace", lambda mapping: "ipc workspace")
-    monkeypatch.setattr(utils, "mpi_disabled", lambda: False)
+
+    def _mock_mpi_disabled() -> bool:
+        return False
+
+    monkeypatch.setattr(utils, "mpi_disabled", _mock_mpi_disabled)
     monkeypatch.setattr(M, "mnnvl_workspace_args", lambda *args: dict(buffers="mnnvl workspace"))
     monkeypatch.setattr(M, "mnnvl_tp_sum", lambda x, buffers: ("mnnvl", buffers))
     monkeypatch.setattr(
@@ -662,9 +700,21 @@ def test_the_target_opens_its_own_ipc_buffers_at_auto_or_mnnvl_only(
     )
 
     built = []
-    monkeypatch.setattr(M, "can_access_peer", lambda mapping: True)
-    monkeypatch.setattr(M, "get_env_enable_pdl", lambda: True)
-    monkeypatch.setattr(M, "mpi_disabled", lambda: False)
+
+    def _mock_can_access_peer(mapping: Mapping) -> bool:
+        return True
+
+    monkeypatch.setattr(M, "can_access_peer", _mock_can_access_peer)
+
+    def _mock_get_env_enable_pdl() -> bool:
+        return True
+
+    monkeypatch.setattr(M, "get_env_enable_pdl", _mock_get_env_enable_pdl)
+
+    def _mock_mpi_disabled() -> bool:
+        return False
+
+    monkeypatch.setattr(M, "mpi_disabled", _mock_mpi_disabled)
     monkeypatch.setattr(
         M, "_selection_lamport_build", lambda mapping, size: built.append("lamport") or "lamport"
     )
@@ -716,7 +766,11 @@ def test_the_fused_decode_sum_runs_at_auto_with_fp32_accumulation(
     """`hc_allreduce_inject_norm` sums in fp32 only: under the stock all-reduce's opt-out
     (`AR_FP32_ACC_ENV=0`) and at a strategy other than AUTO the decode sites sum through
     `tp_sum`."""
-    monkeypatch.setattr(M, "can_access_peer", lambda mapping: True)
+
+    def _mock_can_access_peer(mapping: Mapping) -> bool:
+        return True
+
+    monkeypatch.setattr(M, "can_access_peer", _mock_can_access_peer)
     monkeypatch.setattr(M, "allreduce_group_args", lambda mapping, s: dict(workspace="ipc"))
     if fp32_acc is None:
         monkeypatch.delenv(M.AR_FP32_ACC_ENV, raising=False)
@@ -848,7 +902,11 @@ def test_a_moe_layer_enters_the_fp8_runner_over_its_window(
     monkeypatch.setattr(M, "fp8_quantize_1x128", quantize)
     monkeypatch.setattr(M, "fp8_block_scale_moe_runner", runner)
     monkeypatch.setattr(M, "moe_prefill_grouped", grouped)
-    monkeypatch.setattr(M, "prefill_grouped_ready", lambda local: local == 128)
+
+    def _mock_prefill_grouped_ready(local: int) -> bool:
+        return local == 128
+
+    monkeypatch.setattr(M, "prefill_grouped_ready", _mock_prefill_grouped_ready)
     monkeypatch.setattr(M, "_MOE_PREFILL_GROUPED_MIN_ROWS", grouped_min)
     out = M._routed_experts(core, x, "router", experts)
     assert [(kind, xq.shape[0]) for kind, xq, *_ in seen] == calls
@@ -953,7 +1011,7 @@ class _HostMoe:
         monkeypatch.setattr(torch.cuda, "current_stream", lambda *args, **kwargs: _HOST_STREAM)
         monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
 
-    def route(self, x):
+    def route(self, x) -> tuple[torch.Tensor, torch.Tensor]:
         top_logits, top_ids = torch.topk(x @ self.router, TOPK, dim=-1)
         return top_ids, torch.softmax(top_logits, dim=-1)
 
@@ -1044,7 +1102,11 @@ def test_the_attention_dp_round_trip_returns_each_ranks_rows(counts, draft, monk
 
     monkeypatch.setattr(M, "allgather", fake_allgather)
     monkeypatch.setattr(M, "reducescatter", fake_reducescatter)
-    monkeypatch.setattr(M, "mpi_disabled", lambda: False)
+
+    def _mock_mpi_disabled() -> bool:
+        return False
+
+    monkeypatch.setattr(M, "mpi_disabled", _mock_mpi_disabled)
     per_rank = []
     for rank in range(world):
         core = _core(f"dep{world}", rank, _mtp() if draft else None)
@@ -1110,7 +1172,8 @@ class _HostA2a:
         rows, ids, w, lo, count = self.got
         torch.testing.assert_close(partials, _expert_out(rows, ids, w, lo, count))
         own = self.xs[self.rank]
-        return _expert_out(own, *self.routes[self.rank], 0, NUM_EXPERTS)
+        own_ids, own_weights = self.routes[self.rank]
+        return _expert_out(own, own_ids, own_weights, 0, NUM_EXPERTS)
 
 
 @pytest.mark.cpu_only
@@ -1132,7 +1195,11 @@ def test_the_attention_dp_alltoall_round_trip(counts, draft, monkeypatch) -> Non
         raise AssertionError("the all-to-all round trip took the default collectives")
 
     monkeypatch.setenv(M.MOE_COMM_METHOD_ENV, "NVLINK_ONE_SIDED")
-    monkeypatch.setattr(M, "mpi_disabled", lambda: False)
+
+    def _mock_mpi_disabled() -> bool:
+        return False
+
+    monkeypatch.setattr(M, "mpi_disabled", _mock_mpi_disabled)
     for name in ("allgather", "reducescatter"):
         monkeypatch.setattr(M, name, forbidden)
     for rank in range(world):
@@ -1288,8 +1355,20 @@ def _sp_ce_scatter(monkeypatch, rank):
     assert torch.equal(got, partial[1][lo:hi] + partial[0][lo:hi])
     four = SimpleNamespace(tp_size=4, gpus_per_node=4, tp_rank=0)
     across = SimpleNamespace(tp_size=2, gpus_per_node=1, tp_rank=0)
-    assert CopyEngineExchange.create(four, 1 << 20) is None
-    assert CopyEngineExchange.create(across, 1 << 20) is None
+    assert (
+        CopyEngineExchange.create(
+            four,
+            1 << 20,
+        )
+        is None
+    )
+    assert (
+        CopyEngineExchange.create(
+            across,
+            1 << 20,
+        )
+        is None
+    )
 
 
 def _sp_project(monkeypatch, rank, overlap):

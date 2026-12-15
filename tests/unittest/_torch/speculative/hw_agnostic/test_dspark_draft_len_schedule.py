@@ -14,6 +14,7 @@
 # limitations under the License.
 """CPU tests for DSpark under a draft length schedule."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -26,6 +27,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
 )
 from tensorrt_llm._torch.speculative import dspark as dspark_module
 from tensorrt_llm._torch.speculative.dspark import DSv4DSparkWorker
+from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.speculative.utils import update_draft_len
 from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, MTPDecodingConfig
@@ -36,11 +38,13 @@ BLOCK = 3
 WINDOW = 4
 
 
-def _worker(num_rows=2):
-    worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
+def _worker(num_rows=2, worker_cls=DSv4DSparkWorker):
+    worker = worker_cls.__new__(worker_cls)
     worker.spec_config = SimpleNamespace(max_draft_len=BLOCK)
     worker.return_confidence = False
     worker.guided_decoder = None
+    worker.mapping = SimpleNamespace(enable_attention_dp=True)
+    worker._d2t = None
     worker._scratch_slot = num_rows
     worker._batch_to_slot = torch.arange(num_rows)
     worker._ctx_len = torch.zeros(num_rows + 1, dtype=torch.long)
@@ -70,10 +74,11 @@ def _worker(num_rows=2):
 
 def _draft_model():
     def forward(main_hidden, bonus, start_pos, **kwargs):
-        return None, None, torch.zeros(bonus.shape[0], BLOCK, 4)
+        return torch.zeros(bonus.shape[0], BLOCK), None, torch.zeros(bonus.shape[0], BLOCK, 4)
 
     return SimpleNamespace(
         block_size=BLOCK,
+        supports_greedy_token_reuse=True,
         forward_batched=Mock(side_effect=forward),
         project_captured_rows=Mock(side_effect=lambda captured, row_index: captured[row_index]),
         write_context_windows_batched=Mock(),
@@ -96,6 +101,7 @@ def _skip_outputs(batch_size):
 def _metadata(captured, **overrides):
     values = dict(
         runtime_draft_len=0,
+        use_rejection_sampling=False,
         is_cuda_graph=False,
         qo_indptr=None,
         verify_lens=None,
@@ -236,6 +242,74 @@ def test_step_without_speculation_follows_the_target_in_the_windows():
     assert worker._valid_len[:2].tolist() == [3, WINDOW]
 
 
+def test_managed_pages_remain_complete_across_five_zero_five_draft_steps():
+    worker = _worker(worker_cls=DSv41DSparkWorker)
+    worker.spec_config.max_draft_len = 5
+    worker._context_kv_only = False
+    worker._ctx_len[:2] = torch.tensor([10, 20])
+    worker._position_initialized[:2] = True
+    worker._kv_windows = None
+    pool = torch.full((2, 32, 2), -1.0)
+    worker._draft_kv_buffers = (pool,)
+    worker._draft_block_tables = torch.tensor([[0], [1]], dtype=torch.int32)
+    worker._draft_capacities = torch.tensor([32, 32])
+    expected = pool.clone()
+    model = _draft_model()
+    model.block_size = 5
+    model.write_context_windows_batched.side_effect = AssertionError("managed KV uses no ring")
+
+    def write_pages(hidden, frames, mask, pools, tables, capacities, *, main_x=None, kv=None):
+        values = main_x if kv is None else kv
+        for row, token in mask.nonzero().tolist():
+            position = int(frames[row, token]) - 1
+            page = int(tables[row, position // 32])
+            assert 0 <= position < capacities[row] and page >= 0
+            pools[0][page, position % 32] = values[row, token]
+
+    model.write_context_pages = Mock(side_effect=write_pages)
+
+    def draft_forward(hidden, bonus, positions, **kwargs):
+        write_pages(
+            None,
+            positions[:, None],
+            torch.ones(2, 1, dtype=torch.bool),
+            kwargs["kv_pages"],
+            kwargs["block_tables"],
+            kwargs["capacities"],
+            main_x=kwargs["main_x"][:, None],
+        )
+        return None, None, torch.zeros(2, 5, 4)
+
+    model.forward_batched.side_effect = draft_forward
+    next_positions = [10, 20]
+    for step, width in enumerate((5, 0, 5)):
+        stride = width + 1
+        captured = torch.arange(2 * stride * 2, dtype=torch.float).view(2 * stride, 2) + 100 * step
+        metadata = _metadata(captured, runtime_draft_len=width)
+        positions = torch.cat([torch.arange(start, start + stride) for start in next_positions])
+        accepted = [3, 1] if step == 0 else [1, 1]
+        if width:
+            worker._draft_gen_block_batched(
+                model,
+                metadata,
+                SimpleNamespace(num_ctx_tokens=0),
+                torch.ones(2, stride, dtype=torch.int32),
+                torch.tensor(accepted, dtype=torch.int32),
+                0,
+                2,
+                len(captured),
+                positions,
+            )
+        else:
+            output = _forward(worker, model, metadata, 2, positions)
+            assert output["next_draft_tokens"].shape == (2, 0)
+        for row, (start, count) in enumerate(zip(next_positions, accepted)):
+            expected[row, start : start + count] = captured[row * stride : row * stride + count]
+            next_positions[row] += count
+        torch.testing.assert_close(pool, expected)
+        assert worker._ctx_len[:2].tolist() == next_positions
+
+
 def test_step_without_speculation_reads_generation_rows_past_the_context_tokens():
     """In a mixed batch the generation rows start after every context token."""
     worker = _worker(num_rows=3)
@@ -307,18 +381,28 @@ def test_warmup_step_without_speculation_restores_the_window_state():
     assert torch.equal(worker._valid_len, saved[1])
 
 
-def test_step_without_speculation_keeps_the_draft_moe_in_lockstep():
+@pytest.mark.parametrize("peer_gens, use_rejection_sampling", [(2, False), (2, True), (3, False)])
+def test_step_without_speculation_keeps_the_draft_moe_in_lockstep(
+    peer_gens, use_rejection_sampling
+):
     """Ranks sharing the draft MoE barrier make the same calls as a drafting peer."""
     worker = _worker()
     model = _draft_model()
     metadata = _metadata(
-        torch.zeros(2, 2), all_rank_num_gens=[2, 1], all_rank_draft_lens=[0, BLOCK]
+        torch.zeros(2, 2),
+        all_rank_num_gens=[2, peer_gens],
+        all_rank_draft_lens=[0, BLOCK],
+        use_rejection_sampling=use_rejection_sampling,
     )
 
     outputs = _forward(worker, model, metadata, 2, torch.tensor([[10, 20]]))
 
     model.forward_batched.assert_called_once()
-    assert model.forward_batched.call_args.kwargs["all_rank_num_tokens"] == [2 * BLOCK, BLOCK]
+    assert model.forward_batched.call_args.kwargs["all_rank_num_tokens"] == [
+        2 * BLOCK,
+        peer_gens * BLOCK,
+    ]
+    assert model.forward_batched.call_args.kwargs["return_logits"] is use_rejection_sampling
     # The block ran for the barrier only; its proposal is dropped.
     assert outputs["next_draft_tokens"].shape == (2, 0)
     assert worker._ctx_len[:2].tolist() == [11, 21]
@@ -336,6 +420,61 @@ def test_idle_rank_without_speculation_still_crosses_the_draft_moe_barrier():
     model.forward_batched.assert_not_called()
     model.run_moe_lockstep_noop.assert_called_once()
     assert model.run_moe_lockstep_noop.call_args.args[0] == [1, 2 * BLOCK]
+
+
+def test_failed_forward_drains_the_side_stream_window_write(monkeypatch):
+    from tensorrt_llm._torch.speculative import dspark_backfill_inputs
+
+    worker = _worker()
+    worker._take_prep_fork = Mock(
+        return_value=(torch.zeros(2, BLOCK + 1, 2), torch.zeros(2, BLOCK + 1, 2))
+    )
+    model = _draft_model()
+    model.dspark_model = SimpleNamespace(_dspark_freqs_table=Mock())
+    model.forward_batched.side_effect = RuntimeError("injected before the window wait")
+    side = Mock()
+    monkeypatch.setattr(dspark_module, "private_stream", lambda *args: side)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    monkeypatch.setattr(
+        dspark_backfill_inputs,
+        "ring_main_kv_backfill_inputs",
+        lambda pos, counts, rows, hidden, width: (
+            pos[:, None],
+            torch.ones((2, 1), dtype=torch.bool),
+            hidden.index_select(0, rows),
+        ),
+    )
+    tokens = torch.zeros((2, 1), dtype=torch.int64)
+    counts = torch.ones(2, dtype=torch.int64)
+    prepared = (
+        tokens.flatten(),
+        torch.tensor([0, 4]),
+        torch.tensor([1, 1]),
+        counts,
+        torch.zeros(2, BLOCK, dtype=torch.int64),
+        torch.zeros(2, BLOCK, dtype=torch.int64),
+        torch.zeros(2, BLOCK, dtype=torch.bool),
+    )
+
+    with pytest.raises(RuntimeError, match="injected before the window wait"):
+        worker._draft_gen_block_batched(
+            model,
+            _metadata(torch.zeros(2, 2)),
+            SimpleNamespace(num_ctx_tokens=0),
+            tokens,
+            counts,
+            0,
+            2,
+            2,
+            tokens,
+            prepared=prepared,
+        )
+
+    model.write_context_windows_batched.assert_called_once()
+    side.synchronize.assert_called_once_with()
 
 
 @pytest.mark.parametrize("num_gens", [2, 0])

@@ -793,9 +793,9 @@ class Mamba2Mixer(nn.Module):
                     rand_seed = layer_cache.mamba_ssm_rand_seed
                     assert rand_seed is not None, (
                         "Mamba SSM stochastic rounding is enabled but the "
-                        "rand_seed buffer was not allocated; check that "
-                        "_util.py passes mamba_ssm_stochastic_rounding=True "
-                        "to the cache manager.")
+                        "rand_seed buffer was not allocated; check that the "
+                        "cache manager receives mamba_ssm_stochastic_rounding=True."
+                    )
                     rand_seed.add_(1)
                     philox_kwargs['rand_seed'] = rand_seed[:1]
                     philox_kwargs['philox_rounds'] = self._philox_rounds
@@ -922,9 +922,9 @@ class Mamba2Mixer(nn.Module):
                                  get_mamba_ssm_rand_seed())
                     assert rand_seed is not None, (
                         "Mamba SSM stochastic rounding is enabled but the "
-                        "rand_seed buffer was not allocated; check that "
-                        "_util.py passes mamba_ssm_stochastic_rounding=True "
-                        "to the cache manager.")
+                        "rand_seed buffer was not allocated; check that the "
+                        "cache manager receives mamba_ssm_stochastic_rounding=True."
+                    )
                     rand_seed.add_(1)
                     ssu_kwargs['rand_seed'] = rand_seed[:1]
                     ssu_kwargs['philox_rounds'] = self._philox_rounds

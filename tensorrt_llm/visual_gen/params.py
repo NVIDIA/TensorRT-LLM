@@ -225,6 +225,30 @@ _TYPE_MAP = {
     "bool_or_bytes_or_dict": (bool, bytes, dict),
 }
 
+
+def is_declared_type(type_expr: str) -> bool:
+    """Whether ``type_expr`` is a type name a pipeline may declare for a value."""
+    return type_expr in _TYPE_MAP or _literal_choices(type_expr) is not None
+
+
+def declared_type_mismatch(type_expr: str, value: Any) -> Optional[str]:
+    """Why ``value`` is not of the declared type, or ``None`` when it is.
+
+    ``None`` is never a mismatch: it stands for a value left unset.
+    """
+    if value is None:
+        return None
+    literal_choices = _literal_choices(type_expr)
+    if literal_choices is not None:
+        if value in literal_choices:
+            return None
+        return f"expected one of {list(literal_choices)}, got {value!r}"
+    expected_types = _TYPE_MAP.get(type_expr)
+    if expected_types and not isinstance(value, expected_types):
+        return f"expected type '{type_expr}', got {type(value).__name__}"
+    return None
+
+
 # Generation config fields that pipelines declare defaults for. If a user
 # sets one of these but the pipeline doesn't declare it in
 # ``default_generation_params``, the request is rejected so unsupported

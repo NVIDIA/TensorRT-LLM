@@ -3,7 +3,7 @@
 
 import math
 from types import SimpleNamespace
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
 import pytest
 import torch
@@ -11,9 +11,54 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner, CUDAGraphRunnerConfig)
 from tensorrt_llm.mapping import Mapping
+
+_T = TypeVar("_T")
+
+
+def isolate_autotuner_cache(monkeypatch: pytest.MonkeyPatch) -> AutoTuner:
+    """Install a fresh AutoTuner singleton for the duration of a test.
+
+    Replacing ``AutoTuner._instance`` isolates all mutable state (profiling
+    cache, stats, ``nvmmh_config``, ``_last_capture``, etc.) without enumerating
+    private fields and restores the prior singleton automatically on teardown.
+    """
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    return tuner
+
+
+def assert_autotuned(tuner: AutoTuner) -> None:
+    """Assert that profiling populated the cache with zero failed tactics."""
+    assert len(tuner.profiling_cache) > 0
+    assert not any(tuner.stats.failed_profiling_count.values())
+
+
+def assert_autotuner_cache_hit(tuner: AutoTuner, fn: Callable[[], _T]) -> _T:
+    """Run ``fn`` and assert every AutoTuner cache lookup hits."""
+    cache = tuner.profiling_cache
+    orig_search = cache.search_cache
+    lookups: List[Tuple[str, bool]] = []
+
+    def tracked_search(*args, **kwargs):
+        custom_op = str(
+            args[0] if args else kwargs.get("custom_op", "<unknown>"))
+        result = orig_search(*args, **kwargs)
+        lookups.append((custom_op, bool(result[0])))
+        return result
+
+    cache.search_cache = tracked_search
+    try:
+        out = fn()
+    finally:
+        cache.search_cache = orig_search
+    misses = [op for op, hit in lookups if not hit]
+    assert lookups and not misses, (
+        f"Expected AutoTuner cache hits, lookups={lookups}, misses={misses}")
+    return out
 
 
 def ceil_div(x: int, y: int) -> int:
@@ -279,7 +324,8 @@ def make_stand_in_multimodal_model(owner_cls: type, decoder_cls: type,
     model = object.__new__(owner_cls)
     torch.nn.Module.__init__(model)
     model.llm = decoder
-    model.model_config = SimpleNamespace(disable_mm_encoder=False)
+    model.model_config = SimpleNamespace(disable_mm_encoder=False,
+                                         extra_attrs={})
     return model
 
 
@@ -311,6 +357,7 @@ def make_breakable_prefill_runner(model: torch.nn.Module,
     decoder_runner = object.__new__(DecoderRunner)
     decoder_runner._model = model
     decoder_runner._dist = dist
+    decoder_runner._moe_load_balancer = None
     decoder_runner._mapping = SimpleNamespace(tp_size=tp_size)
     decoder_runner._config = SimpleNamespace(
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
@@ -400,25 +447,6 @@ def check_breakable_prefill_replay(model: torch.nn.Module, extra_attrs: dict,
                 assert replay_calls == [num_tokens] * index
         finally:
             runner.clear()
-
-
-def make_hf_hybrid_cache_for_tests(
-    config,
-    *,
-    max_cache_len: int,
-    max_batch_size: Optional[int] = None,
-    device=None,
-    dtype=None,
-):
-    """Build Hugging Face ``past_key_values`` for hybrid / sliding-window models in tests.
-
-    Transformers v5 removed ``HybridCache`` in favor of ``StaticCache`` for fixed-length
-    pre-allocated KV.
-    """
-    del max_batch_size, device, dtype  # StaticCache doesn't accept these kwargs.
-    from transformers.cache_utils import StaticCache
-
-    return StaticCache(config=config, max_cache_len=max_cache_len)
 
 
 def dspark_markov_chain_logits_reference(base_logits: torch.Tensor,
@@ -547,6 +575,9 @@ def triton_num_compiled(kernel) -> int:
     return sum(len(cache[0]) for cache in caches.values())
 
 
+_COPY_BLOCK = 1024
+
+
 @triton.jit
 def _late_copy_kernel(src_ptr, dst_ptr, n, delay_ns, BLOCK: tl.constexpr):
     # Releases its PDL dependents at entry, then copies after ~delay_ns.
@@ -563,23 +594,48 @@ def _late_copy_kernel(src_ptr, dst_ptr, n, delay_ns, BLOCK: tl.constexpr):
                                       dtype=tl.int64,
                                       is_pure=False,
                                       pack=1)
-    offs = tl.arange(0, BLOCK)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     tl.store(dst_ptr + offs, tl.load(src_ptr + offs, mask=mask), mask=mask)
 
 
-def late_copy(src: torch.Tensor, dst: torch.Tensor, delay_ns: int) -> None:
-    """``dst.copy_(src)`` by a one-program kernel that releases a PDL-launched
-    successor at entry and stores ``dst`` only ~``delay_ns`` later: a
-    successor that reads ``dst`` before its griddepcontrol.wait sees the old
-    values."""
+@triton.jit
+def _copy_without_wait_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.store(dst_ptr + offs, tl.load(src_ptr + offs, mask=mask), mask=mask)
+
+
+def _check_copy_operands(src: torch.Tensor, dst: torch.Tensor) -> None:
     assert src.is_contiguous() and dst.is_contiguous()
     assert src.dtype == dst.dtype and src.numel() == dst.numel()
-    _late_copy_kernel[(1, )](src,
-                             dst,
-                             src.numel(),
-                             delay_ns,
-                             BLOCK=triton.next_power_of_2(src.numel()))
+
+
+def late_copy(src: torch.Tensor, dst: torch.Tensor, delay_ns: int) -> None:
+    """``dst.copy_(src)`` by a kernel that releases a PDL-launched successor at
+    entry and stores ``dst`` only ~``delay_ns`` later: a successor that reads
+    ``dst`` before its griddepcontrol.wait sees the old values."""
+    _check_copy_operands(src, dst)
+    _late_copy_kernel[(triton.cdiv(src.numel(),
+                                   _COPY_BLOCK), )](src,
+                                                    dst,
+                                                    src.numel(),
+                                                    delay_ns,
+                                                    BLOCK=_COPY_BLOCK)
+
+
+def copy_without_wait(src: torch.Tensor, dst: torch.Tensor) -> None:
+    """``dst.copy_(src)`` launched as a PDL dependent that never executes
+    griddepcontrol.wait: right after ``late_copy`` into ``src``, it reads the
+    values ``src`` held before that copy's delayed stores."""
+    _check_copy_operands(src, dst)
+    _copy_without_wait_kernel[(triton.cdiv(src.numel(), _COPY_BLOCK), )](
+        src,
+        dst,
+        src.numel(),
+        BLOCK=_COPY_BLOCK,
+        # pyrefly: ignore [unexpected-keyword]
+        launch_pdl=True)
 
 
 def chi_square(counts: torch.Tensor,

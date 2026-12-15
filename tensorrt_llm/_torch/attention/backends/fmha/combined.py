@@ -17,10 +17,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.interface import (
-    AttentionForwardArgs,
-    AttentionInputType,
-)
+from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
 
 from .phased import FmhaParams, PhasedFmha
 
@@ -65,33 +62,26 @@ def generation_rows_uniform(
 
 
 class CombinedFmha(PhasedFmha):
-    """Combine context and generation implementations for mixed batches.
-
-    With ``whole_batch_context``, the context implementation supports the whole mixed batch
-    and serves it alone unless the generation library takes this step's generation rows: they
-    must be uniform and ``PhasedFmha.serves_mixed_generation_rows`` must accept them.
-    """
+    """Combine context and generation implementations for mixed batches."""
 
     def __init__(self, attn: "TrtllmAttention"):
         super().__init__(attn)
         self._context_impl: Optional[PhasedFmha] = None
         self._generation_impl: Optional[PhasedFmha] = None
-        self._whole_batch_context = False
 
     def set_fmha_impls(
         self,
         context_impl: PhasedFmha,
         generation_impl: PhasedFmha,
-        *,
-        whole_batch_context: bool = False,
     ) -> None:
         self._context_impl = context_impl
         self._generation_impl = generation_impl
-        self._whole_batch_context = whole_batch_context
-        self.supports_workspace_reclamation = (
-            context_impl.supports_workspace_reclamation
-            and generation_impl.supports_workspace_reclamation
+        impls = (context_impl, generation_impl)
+        self.supports_workspace_reclamation = all(
+            impl.supports_workspace_reclamation for impl in impls
         )
+        self.REQUIRES_PAGED_KV = any(impl.REQUIRES_PAGED_KV for impl in impls)
+        self.NEEDS_BLOCK_EXTENT = any(impl.NEEDS_BLOCK_EXTENT for impl in impls)
 
     def _get_context_impl(self) -> PhasedFmha:
         if self._context_impl is None:
@@ -102,25 +92,6 @@ class CombinedFmha(PhasedFmha):
         if self._generation_impl is None:
             raise RuntimeError("CombinedFmha generation implementation is not configured.")
         return self._generation_impl
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        v: Optional[torch.Tensor],
-        metadata: "TrtllmAttentionMetadata",
-        forward_args: AttentionForwardArgs,
-    ) -> None:
-        if self._whole_batch_context and not (
-            forward_args.attention_input_type == AttentionInputType.mixed
-            and metadata.num_contexts > 0
-            and metadata.num_generations > 0
-            and generation_rows_uniform(q, metadata)
-            and self._get_generation_impl().serves_mixed_generation_rows(metadata)
-        ):
-            self._get_context_impl().forward(q, k, v, metadata, forward_args)
-            return
-        super().forward(q, k, v, metadata, forward_args)
 
     def prepare_workspace(
         self,

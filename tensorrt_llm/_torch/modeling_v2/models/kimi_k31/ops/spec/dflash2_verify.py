@@ -281,7 +281,7 @@ def dflash2_sample_and_accept(worker, logits, attn_metadata, spec_metadata):
     logits = worker._reshape_logits_for_accept(logits, num_contexts, num_gens, spec_metadata)
     if logits.dim() == 1:
         logits = logits.unsqueeze(0)
-    logits = worker._apply_occurrence_penalties(
+    logits = worker._edit_target_logits(
         logits, draft_tokens, num_contexts, batch_size, spec_metadata
     )
     K = draft_tokens.shape[1]
@@ -395,7 +395,7 @@ def dflash2_sample_and_accept(worker, logits, attn_metadata, spec_metadata):
                 FORCE_COUNTER_STRIDE,
                 FORCE_SLOT_STRIDE,
             )
-            return worker._commit_occurrence_counts(
+            return worker._commit_accepted_tokens(
                 agree_verified_tokens(worker, accepted_tokens, num_accepted_tokens),
                 batch_size,
                 spec_metadata,
@@ -415,7 +415,7 @@ def dflash2_sample_and_accept(worker, logits, attn_metadata, spec_metadata):
     num_accepted_tokens = worker._apply_force_accepted_tokens(
         num_accepted_tokens, num_contexts, K, spec_metadata=spec_metadata
     )
-    return worker._commit_occurrence_counts(
+    return worker._commit_accepted_tokens(
         agree_verified_tokens(worker, accepted_tokens, num_accepted_tokens),
         batch_size,
         spec_metadata,

@@ -60,7 +60,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     RouterConfig,
     ServerRole,
 )
-from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, MemoryMonitorConfig
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
@@ -68,6 +68,7 @@ from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.usage import usage_lib
 from test_common.serve.fakes import (
     FakeAsyncLLM,
+    FakeCheckpointExecutor,
     FakeEncodeOnlyLLM,
     FakeLLM,
     FakeLlmArgs,
@@ -96,6 +97,7 @@ _CLEARED_ENV_VARS = (
     # With a runtime-control key, the GPU memory monitor's full mode adds GET /memory_report.
     "TLLM_MEM_MONITOR",
     "TRTLLM_RUNTIME_CONTROL_API_KEY",
+    "TRTLLM_PROMPT_EMBEDS_MAX_BYTES",
 )
 
 
@@ -111,6 +113,7 @@ class AggConfig:
     # memory_monitor_config.mode="full" + a runtime-control key: registers GET /memory_report
     memory_report: bool = False
     num_serve_frontends: int = 1  # FakeLlmArgs.num_serve_frontends
+    checkpoint: bool = False  # authenticated resident checkpoint lifecycle
     return_perf_metrics: bool = False
     perf_metrics_output_dir: bool = False  # sets args.perf_metrics_output_dir=<tmp>/perf
     env: tuple = ()  # (name, value) pairs applied before construction
@@ -121,6 +124,8 @@ class AggConfig:
     # Attached frontend of a multi-frontend server: registers the launcher
     # forwarding routes ahead of the local handlers, which they shadow.
     multi_frontend_attached: bool = False
+    enable_prompt_embeds: bool = False  # OpenAIServer(enable_prompt_embeds=...)
+    hidden_size: Optional[int] = None  # written to the fake config.json when set
 
 
 @dataclass(frozen=True)
@@ -185,7 +190,7 @@ class ServeTestEnv:
 
     # -- builders ---------------------------------------------------------
 
-    def _write_fake_checkpoint(self, model_type: str) -> Path:
+    def _write_fake_checkpoint(self, model_type: str, hidden_size: Optional[int] = None) -> Path:
         """A directory with only a config.json, so load_pretrained_config works.
 
         No tokenizer files are written: they would make AutoProcessor succeed
@@ -194,12 +199,15 @@ class ServeTestEnv:
         model_dir = self.tmp_dir / f"model-{model_type}"
         model_dir.mkdir(parents=True, exist_ok=True)
         architectures = {
+            "beam": ["BeamForCausalLM"],
             "llama": ["LlamaForCausalLM"],
             "gpt_oss": ["GptOssForCausalLM"],
+            "qwen2_vl": ["Qwen2VLForConditionalGeneration"],
         }[model_type]
-        (model_dir / "config.json").write_text(
-            json.dumps({"model_type": model_type, "architectures": architectures})
-        )
+        config = {"model_type": model_type, "architectures": architectures}
+        if hidden_size is not None:
+            config["hidden_size"] = hidden_size
+        (model_dir / "config.json").write_text(json.dumps(config))
         return model_dir
 
     def build_openai_server(self, config: AggConfig) -> OpenAIServer:
@@ -209,13 +217,18 @@ class ServeTestEnv:
             os.environ[name] = value
 
         args = FakeLlmArgs(
-            model=str(self._write_fake_checkpoint(config.model_type)),
+            model=str(self._write_fake_checkpoint(config.model_type, config.hidden_size)),
             return_perf_metrics=config.return_perf_metrics,
             perf_metrics_output_dir=(
                 str(self.tmp_dir / "perf") if config.perf_metrics_output_dir else None
             ),
             sleep_config=SimpleNamespace() if config.runtime_control else None,
             encode_only=config.role in (ServerRole.EMBEDDING, ServerRole.RERANK),
+            cache_transceiver_config=(
+                CacheTransceiverConfig(backend="DEFAULT")
+                if config.role in (ServerRole.CONTEXT, ServerRole.GENERATION)
+                else None
+            ),
             reasoning_parser=config.reasoning_parser,
             num_postprocess_workers=config.num_postprocess_workers,
             num_serve_frontends=config.num_serve_frontends,
@@ -223,8 +236,13 @@ class ServeTestEnv:
             memory_monitor_config=resolve_memory_monitor_environment(
                 MemoryMonitorConfig(mode="full") if config.memory_report else None
             ),
+            env_overrides={"TRTLLM_ENABLE_CHECKPOINT_LIFECYCLE": "1"}
+            if config.checkpoint
+            else None,
         )
         executor = FakeExecutor(resource_governor_queue=object() if config.governor_queue else None)
+        if config.checkpoint:
+            executor = FakeCheckpointExecutor()
         if config.role is ServerRole.VISUAL_GEN:
             # Lazy import: only VisualGen tests pay the visual_gen import cost,
             # and importing it is what lets _is_visual_gen_instance say yes.
@@ -247,7 +265,9 @@ class ServeTestEnv:
             ipc_dir = self.tmp_dir / "multi_frontend_ipc"
             ipc_dir.mkdir(parents=True, exist_ok=True)
             multi_frontend_serving = MultiFrontendServing(
-                launcher_uds=str(ipc_dir / "launcher.sock"), is_launcher=False
+                launcher_uds=str(ipc_dir / "launcher.sock"),
+                is_launcher=False,
+                launcher_pid=os.getppid(),
             )
 
         server = OpenAIServer(
@@ -260,9 +280,13 @@ class ServeTestEnv:
             rl_control_api_key="test-key" if config.rl_control else None,
             enable_runtime_control_endpoints=config.runtime_control,
             runtime_control_api_key=(
-                "test-key" if config.runtime_control or config.memory_report else None
+                "test-key"
+                if config.runtime_control or config.memory_report or config.checkpoint
+                else None
             ),
+            enable_checkpoint_mode=config.checkpoint,
             multi_frontend_serving=multi_frontend_serving,
+            enable_prompt_embeds=config.enable_prompt_embeds,
         )
         self._servers.append(server)
         return server

@@ -15,6 +15,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.disaggregation.native import rank_info
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.unified_draft_cache_worker import (
+    UnifiedDraftCacheWorkerMixin,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.unified_draft_cache import (  # noqa: E501
     DraftHistoryUpdate,
     StandaloneDraftHistory,
@@ -73,17 +76,11 @@ def test_draft_history_refuses_invalid_ranges(valid_length, position, match):
         StandaloneDraftHistory(valid_length, position)
 
 
-class _FakeManager:
-    def __init__(self, request_ids):
-        self.kv_cache_map = {rid: SimpleNamespace(is_active=True) for rid in request_ids}
-        self.published = []
-
-    def set_draft_history(self, request_id, valid_length, position):
-        self.published.append((request_id, valid_length, position))
-
-
 def test_draft_history_update_publishes_only_live_unreplaced_requests():
-    manager = _FakeManager([1, 2, 3, 4])
+    manager = _manager()
+    manager.kv_cache_map = {
+        request_id: SimpleNamespace(is_active=True, capacity=100) for request_id in (1, 2, 3, 4)
+    }
     values = torch.tensor([[3, 10], [4, 11], [5, 12], [6, 13]])
     update = DraftHistoryUpdate.capture(manager, (1, 2, 3, 4), values)
     # The readback is a copy: later device writes do not change it.
@@ -92,7 +89,7 @@ def test_draft_history_update_publishes_only_live_unreplaced_requests():
     manager.kv_cache_map[3] = SimpleNamespace(is_active=True)  # replaced
     manager.kv_cache_map[4].is_active = False  # suspended
     update.publish()
-    assert manager.published == [(1, 3, 10)]
+    assert manager.draft_history == {1: StandaloneDraftHistory(3, 10)}
 
 
 def test_update_resources_publishes_the_finished_forwards_oldest_first(monkeypatch):
@@ -143,7 +140,7 @@ def test_draft_cost_charges_history_and_scratch():
 
 def _manager(*, window=None, capacity=100, draft_layers=(61,)):
     manager = object.__new__(_Manager)
-    manager.kv_cache_map = {7: SimpleNamespace(is_active=True, capacity=capacity)}
+    manager.kv_cache_map = {7: SimpleNamespace(is_active=True, capacity=capacity, history_length=0)}
     manager.draft_history = {}
     manager._draft_dummy_request_ids = set()
     manager._pending_draft_history = deque()
@@ -165,6 +162,79 @@ def test_set_draft_history_checks_the_allocation():
     manager.kv_cache_map[7].is_active = False
     with pytest.raises(ValueError, match="no active cache"):
         manager.set_draft_history(7, 0, 0)
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_overlapping_context_history_survives_page_release_and_late_readback(
+    monkeypatch: pytest.MonkeyPatch, overflow: bool
+) -> None:
+    page_size = 64
+    position = 3 * page_size
+    manager = _manager(window=page_size, capacity=position + page_size)
+    manager.kv_cache_map[7].num_blocks = 4
+    manager.max_blocks_per_seq = 4
+    manager._helix_cp_size = 1
+    manager._ledger_tokens_per_block = page_size
+    manager.set_draft_history(7, 0, 0)
+
+    worker = UnifiedDraftCacheWorkerMixin()
+    worker._ctx_kv_manager = manager
+    worker._managed_request_ids = (7,)
+    worker._managed_snapshot_slots = torch.tensor([0])
+    worker._ctx_len = torch.tensor([0])
+    worker._ctx_position_offset = torch.tensor([0])
+    worker._req_ctx_pos = {7: page_size}
+
+    worker._after_context_chunk(7, 0, page_size)
+    worker._ctx_len[0] = page_size
+    worker.snapshot_managed_draft_history()
+
+    if overflow:
+        lengths = {}
+        assert worker._drop_overflowing_chunk(7, 0, position, lengths)
+        worker._ctx_len[0] = lengths[0]
+    else:
+        worker._req_ctx_pos[7] = position
+        worker._after_context_chunk(7, 0, position)
+        worker._ctx_len[0] = position
+    worker._ctx_position_offset[0] = worker._context_position_offsets[0]
+    worker.snapshot_managed_draft_history()
+
+    # Context resource update retires prefix pages before either readback publishes.
+    pages = [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 5, 6]
+    monkeypatch.setattr(manager, "get_batch_cache_indices", lambda *args, **kwargs: [pages])
+    expected = StandaloneDraftHistory(0 if overflow else page_size, position)
+    assert manager.get_draft_block_indices([7]) == [pages]
+    assert manager.get_draft_history(7) == expected
+
+    manager._pending_draft_history.popleft().publish()
+    assert manager.get_draft_block_indices([7]) == [pages]
+    assert manager.get_draft_history(7) == expected
+    manager._pending_draft_history.popleft().publish()
+    assert manager.get_draft_history(7) == expected
+
+
+def test_a_history_behind_the_committed_cache_needs_only_the_kept_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page_size, window = 64, 128
+    manager = _manager(window=window, capacity=6 * page_size)
+    cache = manager.kv_cache_map[7]
+    cache.num_blocks = 6
+    manager.max_blocks_per_seq = 6
+    manager._helix_cp_size = 1
+    manager._ledger_tokens_per_block = page_size
+    # A decode readback still pending: the published history trails the committed tokens by
+    # four, so its window starts in block 1 while the pool keeps blocks 2 onward.
+    manager.set_draft_history(7, window, 4 * page_size - 2)
+    cache.history_length = 4 * page_size + 2
+    pages = [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 5, 6, 7, 8]
+    monkeypatch.setattr(manager, "get_batch_cache_indices", lambda *args, **kwargs: [pages])
+    assert manager.get_draft_block_indices([7]) == [pages]
+
+    pages[2] = BAD_PAGE_INDEX
+    with pytest.raises(ValueError, match="missing pages"):
+        manager.get_draft_block_indices([7])
 
 
 def test_a_dummy_requests_draft_table_lists_the_pages_it_holds():
@@ -397,6 +467,7 @@ class _Generation:
         manager._kv_reserve_draft_tokens = 0
         manager.max_total_draft_tokens = MAX_DRAFT
         manager._allocated_draft_lens, manager._inflight_draft_lens = {}, {}
+        manager._retained_generation_allocations = {}
         manager._has_cp_helix = helix
         manager.kv_compression_manages_history = False
         manager._sharing = None
@@ -721,11 +792,11 @@ def _draft_config(mla=True):
 _HELIX = SimpleNamespace(has_cp_helix=lambda: True, helix_repurposed_cp_size=1)
 
 
-def _declare(*, draft, disagg=True, mapping=None, mla=True, kv_cache_config=None):
+def _declare(*, draft, disagg=True, mapping=None, mla=True, kv_cache_config=None, spec=None):
     return UnifiedDraftCacheMixin.unified_draft_cache_kwargs(
         model_engine=SimpleNamespace(model=SimpleNamespace(draft_model=draft)),
         draft_config=_draft_config(mla),
-        spec_config=_spec(),
+        spec_config=spec or _spec(),
         mapping=mapping or Mapping(),
         kv_cache_config=kv_cache_config,
         is_disagg=disagg,
@@ -755,6 +826,51 @@ def test_an_fp8_drafter_stores_fp8_context_kv():
     # test_a_context_only_drafter_hands_its_context_over_in_the_draft_layers.
     draft = _mla_drafter(context_kv_only=False)
     assert _declare(draft=draft)["draft_dtype"] == DataType.FP8
+
+
+# --- A standalone DSpark drafter: one [K | V] row per token and layer, declared as a single latent ---
+
+# The K3.1 GQA DSpark drafter: five layers of one row of 16 KV heads' 64-wide K and V per token.
+DSPARK_LAYERS = 5
+DSPARK_ROW = 2 * 16 * 64
+
+
+def _dspark_spec():
+    return SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(
+            is_dflash=lambda: False, is_dspark=lambda: True, use_one_engine=lambda: True
+        ),
+        _use_shared_kv_cache=False,
+        max_draft_len=7,
+        attention_backend="VANILLA",
+    )
+
+
+def _dspark_drafter():
+    return SimpleNamespace(
+        _helix_mapping=None,
+        _kv_factor=1,
+        _num_attn_layers=DSPARK_LAYERS,
+        _head_dim=DSPARK_ROW,
+        fc=SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16)),
+    )
+
+
+def test_an_aggregated_dspark_drafter_keeps_its_context_private():
+    assert _declare(draft=_dspark_drafter(), spec=_dspark_spec(), disagg=False) == {}
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    [dict(disagg=False, mapping=_HELIX), dict(disagg=True)],
+    ids=["aggregated-helix", "disagg"],
+)
+def test_a_distributed_dspark_drafter_gets_draft_layers(deployment):
+    """Under helix and across disaggregated serving the drafter's rows are in the draft layers, as BF16
+    single latents of the row's width."""
+    kwargs = _declare(draft=_dspark_drafter(), spec=_dspark_spec(), **deployment)
+    assert (kwargs["draft_num_layers"], kwargs["draft_kv_factor"]) == (DSPARK_LAYERS, 1)
+    assert (kwargs["draft_head_dim"], kwargs["draft_dtype"]) == (DSPARK_ROW, DataType.BF16)
 
 
 # --- An MLA drafter that keeps its context in the unified draft cache when aggregated ---------

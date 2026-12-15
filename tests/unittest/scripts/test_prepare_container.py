@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Runs jenkins/scripts/prepare_container.sh against a stand-in Slurm queue."""
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.cpu_only
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+PREPARE_CONTAINER = REPO_ROOT / "jenkins" / "scripts" / "prepare_container.sh"
+FAT_NAME = "fat-commit-0a1b2c3d-image-4e5f6a7b-TensorRT-LLM-script-8c9d0e1f"
+JOB_NAME = f"fat_build_{FAT_NAME}"
+NETRC_PASSWORD = "netrc-password-7f3a2b1c"
+
+# Stands in for squeue, scontrol, sbatch, sacct and scancel, as prepare_container.sh calls them.
+# The queue lives in a JSON file, so that sbatch adds to what squeue lists. sacct plays back the
+# planned states of a job, one per call, repeating the last; a final state takes the job off the
+# queue and, when the plan says so, publishes the fat sqsh as a finished builder does.
+_SLURM_STUB = r"""
+import json
+import os
+import sys
+
+state_path = os.environ["SLURM_STUB_STATE"]
+with open(state_path, encoding="utf-8") as state_file:
+    state = json.load(state_file)
+command = sys.argv[1]
+args = sys.argv[2:]
+with open(os.environ["SLURM_STUB_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps([command, *args]) + "\n")
+
+
+def save():
+    with open(state_path, "w", encoding="utf-8") as state_file:
+        json.dump(state, state_file)
+
+
+def options(names):
+    values = {}
+    index = 0
+    while index < len(args):
+        if args[index] in names:
+            values[args[index]] = args[index + 1]
+            index += 2
+        else:
+            index += 1
+    return values
+
+
+jobs = state["jobs"]
+if command == "squeue":
+    selected = options({"-n", "-t", "-o", "-j", "-u"})
+    fields = {"%i": "id", "%r": "reason", "%T": "state", "%j": "name"}
+    for job in jobs:
+        if "-n" in selected and job["name"] != selected["-n"]:
+            continue
+        if "-t" in selected and job["state"] != selected["-t"]:
+            continue
+        if "-j" in selected and job["id"] != selected["-j"]:
+            continue
+        print(" ".join(job[fields[field]] for field in selected["-o"].split()))
+elif command == "scontrol":
+    job = next((job for job in jobs if job["id"] == args[2]), None)
+    if job is None:
+        print(f"slurm_load_jobs error: Invalid job id specified", file=sys.stderr)
+        sys.exit(1)
+    print(f"JobId={job['id']} JobName={job['name']}")
+    print(f"   JobState={job['state']} Reason={job['reason']}")
+    print(f"   Command={job['command']}")
+    print(f"   StdOut={job['stdout']}")
+elif command == "sbatch":
+    plan = state["sbatch"]
+    if plan["rc"] != 0:
+        print("sbatch: error: Batch job submission failed", file=sys.stderr)
+        sys.exit(plan["rc"])
+    name = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--job-name="))
+    jobs.append(
+        {
+            "id": plan["id"],
+            "name": name,
+            "state": "PENDING",
+            "reason": "Priority",
+            "command": args[-1],
+            "stdout": os.environ["FAT_BUILD_LOG_TEMPLATE"].replace("%j", plan["id"]),
+        }
+    )
+    save()
+    print(plan["id"])
+elif command == "sacct":
+    job_id = options({"-j"})["-j"]
+    planned = state["sacct"].get(job_id, [""])
+    current = planned[0]
+    if len(planned) > 1:
+        state["sacct"][job_id] = planned[1:]
+    for job in jobs:
+        if job["id"] == job_id and current not in ("", "PENDING", "RUNNING"):
+            jobs.remove(job)
+            if current == "COMPLETED" and state.get("publish"):
+                open(os.environ["FAT_SQSH_PATH"], "w").close()
+            break
+        if job["id"] == job_id:
+            job["state"] = current
+    save()
+    if current:
+        print(current)
+elif command == "scancel":
+    state["jobs"] = [job for job in jobs if job["id"] != args[-1]]
+    save()
+"""
+
+
+@dataclass
+class _Run:
+    """Outcome of one run of prepare_container.sh."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    calls: list[list[str]]
+
+    def called(self, command: str) -> list[list[str]]:
+        return [call[1:] for call in self.calls if call[0] == command]
+
+    @property
+    def results(self) -> list[str]:
+        return [
+            line for line in self.stdout.splitlines() if line.startswith("FAT_EARLY_SUBMIT_RESULT=")
+        ]
+
+
+class _Stage:
+    """A stage's job workspace, its fat sqsh path and the Slurm queue its runs see."""
+
+    def __init__(self, tmp_path: Path, *, jobs=(), sbatch_rc=0, sacct=None, publish=False):
+        self.tmp_path = tmp_path
+        self.workspace = tmp_path / "job-workspace"
+        self.workspace.mkdir()
+        self.sbatch_wrapper = self.workspace / "cluster-multi_node_test-0a1b2c-fat_build_sbatch.sh"
+        self.sbatch_wrapper.write_text("#!/bin/bash\n", encoding="utf-8")
+        self.netrc = self.workspace / "fat-artifactory-netrc"
+        self.netrc.write_text(
+            f"machine artifactory.nvidia.com login ci-reader password {NETRC_PASSWORD}\n",
+            encoding="utf-8",
+        )
+        self.netrc.chmod(0o600)
+        self.fat_sqsh = tmp_path / "fat_sqsh" / f"{FAT_NAME}.sqsh"
+        self.log_template = str(tmp_path / "slurm-logs" / "fat_build-%j.log")
+        self.state = tmp_path / "slurm_state.json"
+        self.state.write_text(
+            json.dumps(
+                {
+                    "jobs": [self._job(*job) for job in jobs],
+                    "sbatch": {"rc": sbatch_rc, "id": "555"},
+                    "sacct": sacct or {},
+                    "publish": publish,
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.bin_dir = tmp_path / "stub_bin"
+        self.bin_dir.mkdir()
+        stub = tmp_path / "slurm_stub.py"
+        stub.write_text(_SLURM_STUB, encoding="utf-8")
+        for command in ("squeue", "scontrol", "sbatch", "sacct", "scancel"):
+            self._executable(
+                command,
+                f"exec {shlex.quote(sys.executable)} -I -S {shlex.quote(str(stub))} "
+                f'{command} "$@"\n',
+            )
+        # The poll interval and the live tail of the builder's log are not under test; any other
+        # tail is the real one.
+        self._executable("sleep", 'echo \'["sleep"]\' >> "$SLURM_STUB_LOG"\n')
+        self._executable(
+            "tail",
+            'if [ "${1-}" = "-F" ]; then\n'
+            '    echo \'["tail"]\' >> "$SLURM_STUB_LOG"\n'
+            "    exit 0\n"
+            "fi\n"
+            'PATH="${PATH#*:}" exec tail "$@"\n',
+        )
+        self.log = tmp_path / "slurm_calls.jsonl"
+
+    def _executable(self, name: str, body: str) -> None:
+        path = self.bin_dir / name
+        path.write_text("#!/bin/bash\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+
+    def _job(self, job_id: str, state: str, owner: str, reason: str = "None") -> dict:
+        """A queued builder of this fat sqsh, submitted by this stage or by another one."""
+        command = (
+            str(self.sbatch_wrapper)
+            if owner == "own"
+            else str(self.tmp_path / "other-workspace" / "other-fat_build_sbatch.sh")
+        )
+        return {
+            "id": job_id,
+            "name": JOB_NAME,
+            "state": state,
+            "reason": reason,
+            "command": command,
+            "stdout": self.log_template.replace("%j", job_id),
+        }
+
+    def run(self, *, submit_only: bool, fat_sqsh_path: Path | None = None) -> _Run:
+        """Run prepare_container.sh as the stage's wrapper does, in one of its two modes."""
+        if self.log.exists():
+            self.log.unlink()
+        env = {
+            name: value
+            for name, value in os.environ.items()
+            if not name.startswith(("FAT_", "SLURM_")) and name != "BASH_ENV"
+        }
+        env.update(
+            {
+                "PATH": os.pathsep.join((str(self.bin_dir), env.get("PATH", os.defpath))),
+                "FAT_SQSH_PATH": str(fat_sqsh_path or self.fat_sqsh),
+                "FAT_BUILD_SBATCH_PATH": str(self.sbatch_wrapper),
+                "FAT_BUILD_LOG_TEMPLATE": self.log_template,
+                "FAT_ARTIFACTORY_NETRC": str(self.netrc),
+                "SLURM_STUB_STATE": str(self.state),
+                "SLURM_STUB_LOG": str(self.log),
+            }
+        )
+        if submit_only:
+            env["FAT_BUILD_SUBMIT_ONLY"] = "1"
+        result = subprocess.run(
+            ["bash", str(PREPARE_CONTAINER)], env=env, capture_output=True, text=True, timeout=60
+        )
+        calls = (
+            [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+            if self.log.exists()
+            else []
+        )
+        run = _Run(result.returncode, result.stdout, result.stderr, calls)
+        # The netrc reaches the builder only by path.
+        assert NETRC_PASSWORD not in run.stdout + run.stderr
+        assert run.returncode == 0, run.stdout + run.stderr
+        return run
+
+
+def _assert_submit_only(run: _Run, result: str, builder: str = "none") -> None:
+    """A submit-only run reports one result and returns at once, without waiting on a builder."""
+    assert run.results == [f"FAT_EARLY_SUBMIT_RESULT={result} cpu_builder_job_id={builder}"]
+    assert "=== [Fat sqsh early submit] STAGE START" in run.stdout
+    assert f"=== [Fat sqsh early submit] STAGE END ({result})" in run.stdout
+    assert "[Prepare Container]" not in run.stdout
+    assert run.called("sacct") == []
+    assert run.called("sleep") == []
+    assert run.called("tail") == []
+    assert run.called("scancel") == []
+
+
+def test_submit_only_submits_a_builder_when_none_exists(tmp_path: Path) -> None:
+    stage = _Stage(tmp_path)
+
+    run = stage.run(submit_only=True)
+
+    _assert_submit_only(run, "submitted", "555")
+    assert run.called("sbatch") == [
+        [
+            "--parsable",
+            f"--job-name={JOB_NAME}",
+            "--dependency=singleton",
+            str(stage.sbatch_wrapper),
+        ]
+    ]
+    # The builder reads the netrc, and deletes it itself.
+    assert stage.netrc.exists()
+
+
+def test_submit_only_finds_a_cached_fat_sqsh(tmp_path: Path) -> None:
+    stage = _Stage(tmp_path)
+    stage.fat_sqsh.parent.mkdir()
+    stage.fat_sqsh.touch()
+
+    run = stage.run(submit_only=True)
+
+    _assert_submit_only(run, "cached")
+    assert run.called("sbatch") == []
+    assert not stage.netrc.exists()
+
+
+def test_submit_only_skips_a_fat_sqsh_directory_it_cannot_create(tmp_path: Path) -> None:
+    stage = _Stage(tmp_path)
+    blocker = tmp_path / "not-a-directory"
+    blocker.touch()
+
+    run = stage.run(submit_only=True, fat_sqsh_path=blocker / "fat_sqsh" / f"{FAT_NAME}.sqsh")
+
+    _assert_submit_only(run, "skipped")
+    assert run.called("sbatch") == []
+    assert not stage.netrc.exists()
+
+
+@pytest.mark.parametrize("others_running", (False, True))
+def test_submit_only_reports_the_stages_own_queued_builder(
+    tmp_path: Path, others_running: bool
+) -> None:
+    # A rerun after a frontend failover finds the builder that the first run submitted, also
+    # when it is held behind another stage's builder of the same fat sqsh.
+    jobs = [("201", "PENDING", "own", "Dependency" if others_running else "Priority")]
+    if others_running:
+        jobs.insert(0, ("200", "RUNNING", "other"))
+    stage = _Stage(tmp_path, jobs=jobs)
+
+    run = stage.run(submit_only=True)
+
+    _assert_submit_only(run, "own", "201")
+    assert run.called("sbatch") == []
+    assert stage.netrc.exists()
+
+
+def test_submit_only_waits_for_another_stages_builder(tmp_path: Path) -> None:
+    stage = _Stage(tmp_path, jobs=[("200", "RUNNING", "other")])
+
+    run = stage.run(submit_only=True)
+
+    _assert_submit_only(run, "waiting", "200")
+    assert run.called("sbatch") == []
+    # Only a builder of this stage reads its netrc.
+    assert not stage.netrc.exists()
+
+
+def test_submit_only_reports_a_failed_submission(tmp_path: Path) -> None:
+    stage = _Stage(tmp_path, sbatch_rc=1)
+
+    run = stage.run(submit_only=True)
+
+    _assert_submit_only(run, "failed")
+    assert len(run.called("sbatch")) == 1
+    assert not stage.netrc.exists()
+
+
+@pytest.mark.parametrize("submit_only", (True, False))
+def test_no_builder_is_submitted_without_its_netrc(tmp_path: Path, submit_only: bool) -> None:
+    stage = _Stage(tmp_path)
+    stage.netrc.unlink()
+
+    run = stage.run(submit_only=submit_only)
+
+    # A builder without the netrc could only fail its download.
+    assert run.called("sbatch") == []
+    assert "No netrc for a new fat sqsh builder" in run.stdout
+    if submit_only:
+        _assert_submit_only(run, "failed")
+    else:
+        assert run.results == []
+        assert "=== [Prepare Container] STAGE END (no builder netrc)" in run.stdout
+
+
+def test_prepare_container_waits_for_the_builder_that_the_early_submit_started(
+    tmp_path: Path,
+) -> None:
+    stage = _Stage(tmp_path, sacct={"555": ["PENDING", "RUNNING", "COMPLETED"]}, publish=True)
+    _assert_submit_only(stage.run(submit_only=True), "submitted", "555")
+
+    run = stage.run(submit_only=False)
+
+    # Prepare Container follows that builder instead of submitting another one.
+    assert run.results == []
+    assert run.called("sbatch") == []
+    assert "This stage's own builder: 555" in run.stdout
+    assert [call[1] for call in run.called("sacct")] == ["555", "555", "555"]
+    assert f"Fat sqsh ready: {stage.fat_sqsh}" in run.stdout
+    assert "=== [Prepare Container] STAGE END:" in run.stdout
+    assert run.called("scancel") == []
+
+
+def test_prepare_container_cancels_its_queued_builder_after_another_one_publishes(
+    tmp_path: Path,
+) -> None:
+    stage = _Stage(
+        tmp_path,
+        jobs=[("200", "RUNNING", "other"), ("201", "PENDING", "own", "Dependency")],
+        sacct={"200": ["RUNNING", "COMPLETED"]},
+        publish=True,
+    )
+
+    run = stage.run(submit_only=False)
+
+    assert run.called("sbatch") == []
+    assert "This stage's own builder: 201" in run.stdout
+    assert f"Fat sqsh ready: {stage.fat_sqsh}" in run.stdout
+    # The stage's builder never started, so it must not outlive the stage with the netrc.
+    assert run.called("scancel") == [["201"]]
+    assert not stage.netrc.exists()
+
+
+def test_prepare_container_leaves_its_running_builder_alone(tmp_path: Path) -> None:
+    stage = _Stage(tmp_path, jobs=[("300", "RUNNING", "own")], sacct={"300": ["COMPLETED"]})
+
+    run = stage.run(submit_only=False)
+
+    assert run.called("sbatch") == []
+    assert run.called("scancel") == []
+    # The builder that read the netrc deletes it.
+    assert stage.netrc.exists()
+    assert "Fat sqsh not found after builder completed (status=COMPLETED)" in run.stdout

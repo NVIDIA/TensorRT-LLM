@@ -377,6 +377,7 @@ class DecoderForwardTestCase(unittest.TestCase):
 
     def test_forward_allows_guided_context_logits_on_graph_hit(self) -> None:
         engine, kv_cache_manager, resource_manager, graph_runner = self._make_engine()
+        assert isinstance(engine._runner, DecoderRunner)
         engine._runner.guided_decoder = Mock()
         context = self._request([11, 22, 33, 44], 1, seq_slot=0)
         self._prefill_all_but_last_token(engine, kv_cache_manager, resource_manager, context)
@@ -552,7 +553,9 @@ class DecoderForwardTestCase(unittest.TestCase):
 
         expected = torch.tensor([[[13, 5]]] * 3, dtype=torch.int32, device="cuda")
         torch.testing.assert_close(model_kwargs["position_ids"], expected, atol=0, rtol=0)
-        self.assertEqual(model_kwargs["mrope_delta_write_seq_slots"].cpu().tolist(), [0])
+        # The model has no delta cache, so seeding only marks the slot.
+        self.assertEqual(multimodal.py_mrope_delta_cache_slot, 0)
+        self.assertNotIn("mrope_delta_write_seq_slots", model_kwargs)
         # Read slots are dense w.r.t. the generation batch: the padded dummy
         # has no MRoPE metadata, so it resolves to the reserved zero slot
         # (max_num_tokens * pp_size) rather than being dropped, which would
@@ -586,8 +589,12 @@ class DecoderForwardTestCase(unittest.TestCase):
         self.assertEqual(
             model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, engine.max_num_tokens, 2]
         )
-        # Only the two multimodal requests seed the seq-slot delta cache.
-        self.assertEqual(model_kwargs["mrope_delta_write_seq_slots"].cpu().tolist(), [0, 2])
+        # Only the two multimodal requests are seeded, which only marks their slots.
+        self.assertEqual(
+            [getattr(request, "py_mrope_delta_cache_slot", None) for request in requests],
+            [0, None, 2],
+        )
+        self.assertNotIn("mrope_delta_write_seq_slots", model_kwargs)
         # The position is num_tokens - 1, offset by the request's delta; the
         # text-only request keeps the plain scalar position on all 3 axes.
         expected = torch.tensor([[[13, 4, 25]]] * 3, dtype=torch.int32, device="cuda")
@@ -664,7 +671,7 @@ def test_model_engine_resolves_multimodal_prefill_graphs_before_validation(
     monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     model = DummyLegacyMultimodalIndexModel()
-    model.model_config = SimpleNamespace(is_generation=True)
+    model.model_config = SimpleNamespace(is_generation=True, extra_attrs={})
     llm_args = TorchLlmArgs(model="dummy", prefill_cuda_graph_backend=backend)
     monkeypatch.setattr(model_setup, "_configure_deep_gemm_pdl", Mock())
     monkeypatch.setattr(
@@ -700,7 +707,7 @@ class _BreakableMultimodalOwner(MultimodalModelMixin, torch.nn.Module):
 
     def __init__(self, decoder: DecoderModelForCausalLM, disable_mm_encoder: bool) -> None:
         torch.nn.Module.__init__(self)
-        self.model_config = SimpleNamespace(disable_mm_encoder=disable_mm_encoder)
+        self.model_config = SimpleNamespace(disable_mm_encoder=disable_mm_encoder, extra_attrs={})
         # The encoder rule of the models that honor the flag (e.g. Qwen3-VL).
         self.mm_encoder = None if _is_mm_disagg() or disable_mm_encoder else torch.nn.Identity()
         self._decoder = decoder
@@ -728,6 +735,11 @@ class _VerifiedBreakableMultimodalOwner(_BreakableMultimodalOwner):
         ("text_only", False, 1, "text"),
         ("text_only", False, 2, "text"),
         ("text_only_handoff", False, 1, "text"),
+        ("text_only_rotary", False, 1, "text"),
+        ("text_only_v2", False, 1, "text"),
+        # A text-only V2 target sets the flag on its own config; the arguments keep the user's.
+        ("text_only_v2_built", False, 1, "text"),
+        ("text_only_with_projection", True, 1, "staged"),
         # Without an `llm` decoder that path does not apply; the opted-in wrapper stages.
         ("text_only_language_model", True, 1, "staged"),
     ],
@@ -745,15 +757,25 @@ def test_breakable_multimodal_gate_and_runner_agree(
     owner_cls = _VerifiedBreakableMultimodalOwner if verified else _BreakableMultimodalOwner
     owner = owner_cls(decoder, disable_mm_encoder)
     assert (owner.mm_encoder is None) == (deployment != "encoder")
-    if deployment in ("text_only", "text_only_handoff"):
+    if disable_mm_encoder and deployment != "text_only_language_model":
         owner.llm = decoder
+    if deployment == "text_only_rotary":
+        from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
+
+        owner.rotary_emb = MRotaryEmbedding.__new__(MRotaryEmbedding)
+        torch.nn.Module.__init__(owner.rotary_emb)
+    elif deployment.startswith("text_only_v2"):
+        owner.model_config.modeling_v2_target = type(owner)
+        owner.mm_encoders = torch.nn.ModuleDict()
+    elif deployment == "text_only_with_projection":
+        owner.embed_vision = torch.nn.Linear(1, 1)
     engine = object.__new__(ModelEngine)
     engine.model = owner
     engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
     engine.mapping = SimpleNamespace(pp_size=pp_size)
     engine.llm_args = SimpleNamespace(
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
-        disable_mm_encoder=disable_mm_encoder,
+        disable_mm_encoder=disable_mm_encoder and deployment != "text_only_v2_built",
     )
     if expected not in ("staged", "text"):
         with pytest.raises(ValueError, match=expected):
@@ -844,6 +866,8 @@ class ModelEngineTestCase(unittest.TestCase):
         engine.model = DummyLegacyMultimodalIndexModel()
         engine.model.llm = Mock(spec=DecoderModelForCausalLM)
         engine.model.mm_encoder = None
+        # The model loader copies the setting into the model's config, which the check reads.
+        engine.model.model_config = SimpleNamespace(disable_mm_encoder=True, extra_attrs={})
         engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
         engine.llm_args = SimpleNamespace(
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE, disable_mm_encoder=True
@@ -1022,7 +1046,9 @@ class ModelEngineTestCase(unittest.TestCase):
 
         # Test with a huge batch size. The warmup run should bail out of
         # warmup instead of crashing (there's not enough KV cache space for this).
-        model_engine._runner._config.cuda_graph_batch_sizes.append(1000000000)
+        runner = model_engine._runner
+        assert isinstance(runner, DecoderRunner)
+        runner._config.cuda_graph_batch_sizes.append(1000000000)
 
         num_free_before = kv_cache_manager.get_num_free_blocks()
         model_engine.warmup(resource_manager)
@@ -1219,7 +1245,9 @@ def test_pcg_fx_fallback_policy_is_model_specific(
         model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
     )
     monkeypatch.setattr(
-        model_engine_module, "is_hybrid_linear", lambda config: model_kind in ("gdn", "mamba")
+        model_engine_module,
+        "declares_recurrent_state",
+        lambda config: model_kind in ("gdn", "mamba"),
     )
     monkeypatch.setattr(
         model_engine_module.MultimodalItemScheduler, "maybe_create", Mock(return_value=None)
@@ -1271,6 +1299,65 @@ def test_pcg_fx_fallback_policy_is_model_specific(
             assert model.model.compiled_model is compiled
         else:
             assert model.model is compiled
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("declares_state", [False, True])
+def test_init_from_model_overlap_headroom_reads_target_recurrent_declaration(
+    monkeypatch: pytest.MonkeyPatch,
+    declares_state: bool,
+) -> None:
+    """Overlap headroom must honor a modeling_v2_target's recurrent-state declaration."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.recurrent_state_spec import (
+        LayerKind,
+        LayerStateSpec,
+        RecurrentStateSpec,
+    )
+
+    spec = (
+        RecurrentStateSpec(layers=(LayerStateSpec(kind=LayerKind.RECURRENT),))
+        if declares_state
+        else None
+    )
+    target = type(
+        "Target",
+        (),
+        {"get_recurrent_state_spec": staticmethod(lambda cfg, *, quant_config=None: spec)},
+    )
+    model_config = ModelConfig(
+        pretrained_config=SimpleNamespace(
+            architectures=["UnregisteredDummyForCausalLM"],
+            num_hidden_layers=1,
+            torch_dtype=torch.bfloat16,
+        ),
+        modeling_v2_target=target,
+    )
+    engine = object.__new__(ModelEngine)
+    engine.enable_in_graph_sampling = False
+    engine.mapping = Mapping()
+    engine.batch_size = 4
+    engine.max_beam_width = 1
+    engine.llm_args = SimpleNamespace(
+        disable_overlap_scheduler=False,
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
+        scheduler_config=SimpleNamespace(gen_preemption=None),
+    )
+    engine.model = SimpleNamespace(model_config=model_config)
+    monkeypatch.setattr(
+        model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
+    )
+    monkeypatch.setattr(
+        model_engine_module,
+        "prepare_loaded_model",
+        Mock(side_effect=RuntimeError("headroom checked")),
+    )
+
+    with pytest.raises(RuntimeError, match="headroom checked"):
+        engine._init_from_model()
+
+    assert engine.enable_overlap_headroom is (not declares_state)
+    assert engine.max_num_seq_slots == (4 if declares_state else 8)
 
 
 class TestWarmupCleanup(unittest.TestCase):
@@ -1483,11 +1570,13 @@ def test_engine_forward_preserves_raw_decoder_outputs(
 ) -> None:
     engine, resources = _model_engine_with_runner(None, kv_cache_manager=object())
     engine._warmup_depth = int(is_dummy)
-    engine._runner._forward_decoder = Mock(return_value=raw_output)
+    assert isinstance(engine._runner, DecoderRunner)
+    forward_decoder = Mock(return_value=raw_output)
+    engine._runner._forward_decoder = forward_decoder
 
     assert engine.forward(ScheduledRequests(), resources, runtime_draft_len=2) is raw_output
-    assert engine._runner._forward_decoder.call_args.args[0].runtime_draft_len == 2
-    assert engine._runner._forward_decoder.call_args.kwargs == {"is_dummy": is_dummy}
+    assert forward_decoder.call_args.args[0].runtime_draft_len == 2
+    assert forward_decoder.call_args.kwargs == {"is_dummy": is_dummy}
 
 
 @pytest.mark.cpu_only
@@ -1586,6 +1675,7 @@ def test_layerwise_nvtx_flag_controls_real_forward_markers(
     engine.enable_in_graph_sampling = False
     engine.max_beam_width = 1
     engine.batch_size = 4
+    engine.encoder_batch_size = engine.batch_size
     engine.is_spec_decode = False
     engine.input_processor = None
     engine.encoder_max_num_tokens = 16

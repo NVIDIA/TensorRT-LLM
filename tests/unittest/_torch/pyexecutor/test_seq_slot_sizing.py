@@ -55,6 +55,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+from test_common.interface_checks import verify_instance
 
 from tensorrt_llm._torch.pyexecutor import _util as util_module
 from tensorrt_llm._torch.pyexecutor import seq_slot_manager as seq_slot_manager_module
@@ -313,6 +314,16 @@ def test_v2_beam_search_keeps_overlap_headroom(max_beam_width: int) -> None:
     assert seats == 2 * max_batch_size
 
 
+def _new_cache_creator() -> KvCacheCreator:
+    creator = object.__new__(KvCacheCreator)
+    creator._cache_transceiver_config = None
+    return verify_instance(
+        creator,
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator",
+        members=("_cache_transceiver_config", "_get_draft_cache_cost"),
+    )
+
+
 @pytest.mark.parametrize(
     "max_beam_width,has_kv_connector,enable_sleep",
     [
@@ -346,7 +357,7 @@ def test_resolved_v2_agrees_with_the_manager_the_creator_selects(
         pretrained_config=SimpleNamespace(architectures=["LlamaForCausalLM"], num_hidden_layers=2),
         sparse_attention_config=None,
     )
-    creator = object.__new__(KvCacheCreator)
+    creator = _new_cache_creator()
     creator._max_beam_width = max_beam_width
     creator._kv_connector_manager = object() if has_kv_connector else None
     creator._llm_args = SimpleNamespace(sleep_config=SleepConfig() if enable_sleep else None)
@@ -354,11 +365,9 @@ def test_resolved_v2_agrees_with_the_manager_the_creator_selects(
     selected = creator._validate_or_fallback_kv_cache_manager_v2(
         KVCacheManagerV2, model_config, kv_cache_config
     )
-    resolved = resolved_kv_cache_manager_is_v2(
-        kv_cache_config, max_beam_width, enable_sleep=enable_sleep
-    )
+    resolved = resolved_kv_cache_manager_is_v2(kv_cache_config, max_beam_width)
 
-    assert selected is (KVCacheManager if enable_sleep else KVCacheManagerV2)
+    assert selected is KVCacheManagerV2
     assert resolved is issubclass(selected, KVCacheManagerV2)
     assert selected is (KVCacheManagerV2 if resolved else KVCacheManager)
 
@@ -369,14 +378,14 @@ def test_resolved_v2_agrees_with_the_manager_the_creator_selects(
     [(1, False), (4, False), (1, True)],
 )
 def test_skip_softmax_selects_the_dense_manager_resolved_v2_predicts(
-    use_v2, max_beam_width, enable_sleep
-):
+    use_v2: bool, max_beam_width: int, enable_sleep: bool
+) -> None:
     """Skip Softmax keeps the dense KV cache, so it follows the dense V2 rules.
 
     ``resolved_kv_cache_manager_is_v2`` sizes the seat pool from the dense
     rules alone, so the manager the creator selects for a Skip Softmax model
     must be the one those rules predict: V2 when requested, including beam
-    search, and the plain V1 fallback only for a V2-incompatible feature.
+    search and sleep, or V1 when explicitly selected.
     """
     kv_cache_config = KvCacheConfig(use_kv_cache_manager_v2=use_v2)
     model_config = SimpleNamespace(
@@ -385,39 +394,45 @@ def test_skip_softmax_selects_the_dense_manager_resolved_v2_predicts(
         ),
         sparse_attention_config=SkipSoftmaxAttentionConfig(threshold_scale_factor=1000.0),
     )
-    creator = object.__new__(KvCacheCreator)
+    creator = _new_cache_creator()
     creator._model_engine = SimpleNamespace(model=SimpleNamespace(model_config=model_config))
     creator._kv_cache_config = kv_cache_config
     creator._max_beam_width = max_beam_width
     creator._is_disagg = False
-    creator._cache_transceiver_config = None
     creator._speculative_config = None
     creator._llm_args = SimpleNamespace(sleep_config=SleepConfig() if enable_sleep else None)
 
     selected = creator._get_model_kv_cache_manager_cls()
-    resolved = resolved_kv_cache_manager_is_v2(
-        kv_cache_config, max_beam_width, enable_sleep=enable_sleep
-    )
+    resolved = resolved_kv_cache_manager_is_v2(kv_cache_config, max_beam_width)
 
-    assert selected is (KVCacheManagerV2 if use_v2 and not enable_sleep else KVCacheManager)
+    assert selected is (KVCacheManagerV2 if use_v2 else KVCacheManager)
     assert resolved is issubclass(selected, KVCacheManagerV2)
 
 
-@pytest.mark.parametrize("max_beam_width,enable_sleep", [(4, False), (1, True)])
-def test_sparse_kv_cache_manager_v2_does_not_fall_back(max_beam_width, enable_sleep):
-    """A sparse algorithm with its own cache manager still refuses the V1 fallback."""
+@pytest.mark.parametrize("max_beam_width", [1, 4])
+@pytest.mark.parametrize("enable_sleep", [False, True])
+def test_sparse_kv_cache_manager_v2_does_not_fall_back(
+    max_beam_width: int, enable_sleep: bool
+) -> None:
+    """Sparse V2 selection accepts sleep but still rejects unsupported beam search."""
     model_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(architectures=["DeepseekV32ForCausalLM"]),
         sparse_attention_config=SimpleNamespace(algorithm="dsa"),
     )
-    creator = object.__new__(KvCacheCreator)
+    creator = _new_cache_creator()
     creator._max_beam_width = max_beam_width
     creator._llm_args = SimpleNamespace(sleep_config=SleepConfig() if enable_sleep else None)
 
-    with pytest.raises(NotImplementedError, match="sparse-attention models.*'dsa'"):
-        creator._validate_or_fallback_kv_cache_manager_v2(
+    if max_beam_width > 1:
+        with pytest.raises(NotImplementedError, match="sparse-attention models.*'dsa'"):
+            creator._validate_or_fallback_kv_cache_manager_v2(
+                KVCacheManagerV2, model_config, KvCacheConfig()
+            )
+    else:
+        selected = creator._validate_or_fallback_kv_cache_manager_v2(
             KVCacheManagerV2, model_config, KvCacheConfig()
         )
+        assert selected is KVCacheManagerV2
 
 
 @pytest.mark.parametrize("max_beam_width", [1, 2, 4])
@@ -436,7 +451,7 @@ def test_v2_fp4_mla_beam_compatibility(max_beam_width: int, mla: bool, fp4_kv_ca
             quant_mode=SimpleNamespace(has_fp4_kv_cache=lambda: fp4_kv_cache)
         ),
     )
-    creator = object.__new__(KvCacheCreator)
+    creator = _new_cache_creator()
     creator._max_beam_width = max_beam_width
     creator._llm_args = SimpleNamespace(sleep_config=None)
 
@@ -468,8 +483,8 @@ def test_resolved_v2_respects_an_explicit_v1_request():
     "block_reuse_config",
     [{"policy": "per_conversation"}, {"swa_endpoint_rewind_tokens": 32}],
 )
-def test_sleep_rejects_v2_only_block_reuse_config(block_reuse_config):
-    creator = object.__new__(KvCacheCreator)
+def test_sleep_preserves_v2_only_block_reuse_config(block_reuse_config):
+    creator = _new_cache_creator()
     creator._max_beam_width = 1
     creator._llm_args = SimpleNamespace(sleep_config=SleepConfig())
     model_config = SimpleNamespace(
@@ -478,21 +493,17 @@ def test_sleep_rejects_v2_only_block_reuse_config(block_reuse_config):
     )
     kv_cache_config = KvCacheConfig(block_reuse_config=block_reuse_config)
 
-    with pytest.raises(NotImplementedError, match="requires KVCacheManagerV2.*SleepConfig"):
+    assert (
         creator._validate_or_fallback_kv_cache_manager_v2(
             KVCacheManagerV2, model_config, kv_cache_config
         )
+        is KVCacheManagerV2
+    )
 
 
-@pytest.mark.parametrize(
-    "algorithm,has_v1_manager",
-    [
-        ("rocket", True),
-        # MiniMax-M3 only has a V2 manager.
-        ("minimax_m3", False),
-    ],
-)
-def test_sparse_sleep_error_names_the_v1_manager(algorithm: str, has_v1_manager: bool) -> None:
+@pytest.mark.parametrize("algorithm", ["rocket", "minimax_m3"])
+def test_sleep_keeps_selected_sparse_v2_manager(algorithm: str) -> None:
+    """Sleep must not replace a sparse V2 manager, even if the algorithm also has V1."""
     creator = object.__new__(KvCacheCreator)
     creator._max_beam_width = 1
     creator._llm_args = SimpleNamespace(sleep_config=SleepConfig())
@@ -501,12 +512,14 @@ def test_sparse_sleep_error_names_the_v1_manager(algorithm: str, has_v1_manager:
         sparse_attention_config=SimpleNamespace(algorithm=algorithm),
     )
 
-    with pytest.raises(NotImplementedError, match="SleepConfig") as exc_info:
-        creator._validate_or_fallback_kv_cache_manager_v2(
-            KVCacheManagerV2, model_config, KvCacheConfig()
-        )
-
-    assert ("use_kv_cache_manager_v2=False" in str(exc_info.value)) is has_v1_manager
+    manager = util_module.get_sparse_attn_kv_cache_manager(
+        model_config.sparse_attention_config, use_kv_cache_manager_v2=True
+    )
+    assert issubclass(manager, KVCacheManagerV2)
+    assert (
+        creator._validate_or_fallback_kv_cache_manager_v2(manager, model_config, KvCacheConfig())
+        is manager
+    )
 
 
 @pytest.mark.parametrize("max_beam_width", [None, 1, 2, 4])
@@ -843,7 +856,7 @@ def test_sampler_uses_executor_slot_pool_capacity(slot_factor):
 
 def _make_kv_cache_creator(disable_overlap_scheduler: bool, is_v2: bool = True) -> KvCacheCreator:
     """Minimal creator whose only job is to reach _create_kv_cache_manager."""
-    c = object.__new__(KvCacheCreator)
+    c = _new_cache_creator()
     c._mapping = Mapping(world_size=1, tp_size=1, pp_size=1)
     c._kv_cache_config = Mock()
     c._tokens_per_block = 32
@@ -1092,7 +1105,7 @@ def test_kv_estimation_reserves_the_headroom_penalty_workspace(enable_overlap_he
     seats = compute_max_num_sequences(
         mapping, max_batch_size, False, enable_overlap_headroom=enable_overlap_headroom
     )
-    creator = KvCacheCreator.__new__(KvCacheCreator)
+    creator = _new_cache_creator()
     creator._mapping = mapping
     creator._max_batch_size = max_batch_size
     creator._llm_args = SimpleNamespace(disable_overlap_scheduler=False)
@@ -1157,3 +1170,75 @@ def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
         util_module.create_py_executor_resources(**kwargs)
     assert "test_extra" not in resources
     assert manager.slot_manager.get_slot(100) is not None
+
+
+@pytest.mark.parametrize(
+    "is_disagg, role, enable_adp, expected_probe",
+    [
+        (True, "context", False, True),
+        (True, "generation", False, False),
+        (True, "context", True, False),
+        (False, "context", False, False),
+    ],
+)
+def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
+    monkeypatch, is_disagg, role, enable_adp, expected_probe
+):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, ContextChunkCapConfig
+
+    captured = {}
+
+    class _FakeScheduler:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    kv_mgr = object.__new__(KVCacheManagerV2)
+    kv_mgr.enable_block_reuse = False
+    kv_mgr.enable_joint_kv_cache_reuse = False
+    resources = {ResourceManagerType.KV_CACHE_MANAGER: kv_mgr}
+
+    monkeypatch.setattr(util_module, "set_low_latency_dispatch", lambda enabled: None)
+    monkeypatch.setattr(util_module, "KVCacheV2Scheduler", _FakeScheduler)
+    monkeypatch.setattr(
+        util_module,
+        "create_kv_cache_transceiver",
+        Mock(return_value=object() if is_disagg else None),
+    )
+    engine = SimpleNamespace(
+        mm_encoder_item_scheduling_enabled=False,
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
+            )
+        ),
+    )
+    cap = ContextChunkCapConfig(max_tokens_per_request=4096, min_waiting_requests=12)
+    scheduler_config = SchedulerConfig(
+        use_python_scheduler=True,
+        enable_prefix_aware_scheduling=True,
+        capacity_scheduler_policy=util_module.CapacitySchedulerPolicy.MAX_UTILIZATION,
+        waiting_queue_policy=util_module.WaitingQueuePolicy.FCFS,
+        context_chunk_cap=cap,
+    )
+    mapping = Mapping(world_size=1, tp_size=1, pp_size=1, enable_attention_dp=enable_adp)
+    llm_args = SimpleNamespace(
+        extra_resource_managers={},
+        env_overrides={"TRTLLM_DISAGG_ROLE": role},
+        cache_transceiver_config=None,
+    )
+    util_module.create_py_executor_resources(
+        dist=SimpleNamespace(),
+        resources=resources,
+        mapping=mapping,
+        llm_args=llm_args,
+        ctx_chunk_config=(None, 64),
+        model_engine=engine,
+        max_batch_size=2,
+        max_num_tokens=128,
+        max_num_sequences=4,
+        scheduler_config=scheduler_config,
+        cache_transceiver_config=CacheTransceiverConfig(backend="NIXL") if is_disagg else None,
+    )
+    assert captured["context_chunk_cap"] == cap
+    assert captured["context_demotion_probe"] is expected_probe

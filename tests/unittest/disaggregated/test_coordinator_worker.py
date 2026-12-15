@@ -69,8 +69,10 @@ from tensorrt_llm.serve.router import (
     KV_CACHE_HASH_ALGO_V1,
     KV_CACHE_HASH_ALGO_V2,
     ROUTING_CONTENT_REQUIRED,
+    ConversationRouter,
     CoordinatorDelegatingRouter,
     KvCacheAwareRouter,
+    KvCacheAwareServerState,
     LoadBalancingRouter,
 )
 from tensorrt_llm.serve.router_utils import BlockHashMixin as SharedBlockHashMixin
@@ -239,8 +241,10 @@ def test_coordinator_rejects_non_loopback_http_cluster_storage():
 def test_kv_router_rejects_mixed_prepared_hash_algorithms():
     router = KvCacheAwareRouter(server_role=ServerRole.CONTEXT, servers=["server-a", "server-b"])
     router._prepared_ready_servers.update(router.servers)
-    router._server_state["server-a"].set_hash_algo(KV_CACHE_HASH_ALGO_V1)
-    router._server_state["server-b"].set_hash_algo(KV_CACHE_HASH_ALGO_V2)
+    for server, algo in (("server-a", KV_CACHE_HASH_ALGO_V1), ("server-b", KV_CACHE_HASH_ALGO_V2)):
+        state = router._server_state[server]
+        assert isinstance(state, KvCacheAwareServerState)
+        state.set_hash_algo(algo)
 
     with pytest.raises(RuntimeError, match="one hash algorithm per role"):
         router.routing_key_config()
@@ -258,8 +262,12 @@ async def test_coordinator_exposes_role_hash_algorithm():
     assert isinstance(gen_router, KvCacheAwareRouter)
     ctx_router._prepared_ready_servers.add(ctx_server)
     gen_router._prepared_ready_servers.add(gen_server)
-    ctx_router._server_state[ctx_server].set_hash_algo(KV_CACHE_HASH_ALGO_V2)
-    gen_router._server_state[gen_server].set_hash_algo(KV_CACHE_HASH_ALGO_V1)
+    ctx_state = ctx_router._server_state[ctx_server]
+    gen_state = gen_router._server_state[gen_server]
+    assert isinstance(ctx_state, KvCacheAwareServerState)
+    assert isinstance(gen_state, KvCacheAwareServerState)
+    ctx_state.set_hash_algo(KV_CACHE_HASH_ALGO_V2)
+    gen_state.set_hash_algo(KV_CACHE_HASH_ALGO_V1)
 
     info = await coordinator.cluster_info()
 
@@ -299,7 +307,9 @@ async def test_coordinator_publishes_worker_render_fingerprints_to_the_frontend(
     assert info["render_fingerprints"]["generation"] == {}
 
     client = CoordinatorClient("http://coordinator", config)
+    assert isinstance(client.ctx_router, CoordinatorDelegatingRouter)
     local = client.ctx_router._local
+    assert isinstance(local, KvCacheAwareRouter)
     client._sync_render_fingerprints(info)
     assert local._published_render_fingerprints == info["render_fingerprints"]["context"]
     await client.stop()
@@ -321,6 +331,7 @@ async def test_coordinator_expires_stale_reservation():
     )
 
     await coordinator.select("generation", "conversation", 123, None)
+    assert isinstance(coordinator.gen_router, ConversationRouter)
     assert coordinator.gen_router._server_content_load["gen:8000"] == 1
 
     await asyncio.sleep(0.02)
@@ -363,11 +374,11 @@ async def test_coordinator_renew_replaces_reservation_timer():
 
     await coordinator.select("generation", {}, 123, None)
     reservation_key = ("generation", 123)
-    original_reservation = coordinator._reservation_tasks[reservation_key]
+    original_reservation = coordinator._reservation_deadlines[reservation_key]
 
     await coordinator.renew("generation", 123)
 
-    assert coordinator._reservation_tasks[reservation_key] is not original_reservation
+    assert coordinator._reservation_deadlines[reservation_key][0] > original_reservation[0]
     await coordinator.finish("generation", 123)
     assert coordinator._reservation_tasks == {}
 
@@ -955,6 +966,7 @@ async def test_coordinator_select_without_placement_reserves_nothing():
     )
     coordinator = DisaggCoordinatorService(config, _client_factory)
     router = coordinator.ctx_router
+    assert isinstance(router, ConversationRouter)
 
     server, info, req_id = await coordinator.select("context", "t::sa:a", 7, None)
     assert server is None and req_id == 7
@@ -993,6 +1005,7 @@ def test_conversation_coordinator_places_new_conversation_by_content():
                 router = remote.ctx_router
                 assert isinstance(router, CoordinatorDelegatingRouter)
                 hashed = []
+                assert isinstance(router._local, ConversationRouter)
                 original = router._local.content_routing_key
 
                 def counting(request):
@@ -1109,10 +1122,12 @@ def test_coordinator_uds_backlog_is_capped_by_somaxconn(monkeypatch, somaxconn, 
     ("keep_alive_kwargs", "expected_timeout"),
     [({}, 10), ({"keep_alive_timeout": 3600}, 3600)],
 )
+@pytest.mark.parametrize("uds", ["/tmp/coord.sock", None])
+@pytest.mark.parametrize("debug_enabled", [False, True])
 async def test_coordinator_keep_alive_timeout_is_passed_to_uvicorn(
-    monkeypatch, keep_alive_kwargs, expected_timeout
+    monkeypatch, keep_alive_kwargs, expected_timeout, uds, debug_enabled
 ):
-    """Both coordinator listeners honor the configured keep-alive timeout."""
+    """All coordinator listeners honor keep-alive timeout and debug-only access logs."""
     from tensorrt_llm.serve import coordinator_server
 
     server = object.__new__(CoordinatorServer)
@@ -1123,12 +1138,14 @@ async def test_coordinator_keep_alive_timeout_is_passed_to_uvicorn(
     uvicorn_server = SimpleNamespace(serve=AsyncMock())
     monkeypatch.setattr(coordinator_server.uvicorn, "Config", config_factory)
     monkeypatch.setattr(coordinator_server.uvicorn, "Server", Mock(return_value=uvicorn_server))
+    monkeypatch.setattr(coordinator_server.logger, "is_debug_enabled", lambda: debug_enabled)
 
-    await server("localhost", 8332, uds="/tmp/coord.sock", **keep_alive_kwargs)
+    await server("localhost", 8332, uds=uds, **keep_alive_kwargs)
 
-    assert config_factory.call_count == 2  # UDS (hot path) + TCP (health)
+    assert config_factory.call_count == (2 if uds else 1)
     for call in config_factory.call_args_list:
         assert call.kwargs["timeout_keep_alive"] == expected_timeout
+        assert call.kwargs["access_log"] is debug_enabled
 
 
 @pytest.mark.asyncio
