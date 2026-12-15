@@ -284,8 +284,7 @@ def test_synthetic_dataset_token_generation_order(monkeypatch, rand_task_id):
     assert result.exit_code == 0, result.exception
     assert len(rows) == 3
     if rand_task_id is not None:
-        assert [row["lora_request"]["lora_int_id"]
-                for row in rows] == [5, 3, 4]
+        assert [row["lora_request"]["lora_int_id"] for row in rows] == [5, 3, 4]
 
 
 @pytest.mark.parametrize("task_id", [-1, 3])
@@ -415,7 +414,8 @@ def test_synthetic_dataset_staged_stdout_preserves_encoding(monkeypatch):
     row = "adapter-\udcff\rpath"
     write_dataset_to_file([row], None, stage_rows=True)
     stdout.flush()
-    assert data.getvalue() == (row + "\n").encode("ascii", errors="backslashreplace")
+    assert data.getvalue() == (row + "\n").encode("ascii",
+                                                  errors="backslashreplace")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX creation mask")
@@ -439,16 +439,19 @@ def test_synthetic_dataset_respects_restrictive_umask(tmp_path):
 def test_synthetic_dataset_inherits_destination_group(tmp_path):
     from tensorrt_llm.bench.dataset.utils import write_dataset_to_file
 
-    project_gid = next((gid for gid in os.getgroups() if gid != os.getegid()), None)
+    project_gid = next((gid for gid in os.getgroups() if gid != os.getegid()),
+                       None)
     if project_gid is None:
-        pytest.skip("requires a supplementary group different from the active group")
+        pytest.skip(
+            "requires a supplementary group different from the active group")
 
     os.chown(tmp_path, -1, project_gid)
     tmp_path.chmod(0o2770)
     control = tmp_path / "control"
     control.write_text("direct write")
     if control.stat().st_gid != project_gid:
-        pytest.skip("destination filesystem does not inherit the directory group")
+        pytest.skip(
+            "destination filesystem does not inherit the directory group")
 
     output = tmp_path / "dataset"
     write_dataset_to_file(["complete"], output, stage_rows=True)
