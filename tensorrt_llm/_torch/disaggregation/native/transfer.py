@@ -2314,12 +2314,13 @@ class Sender(SenderBase):
 
     def _poll_in_doubt_transfers(self, thread_idx: int) -> None:
         if self._settle_in_doubt_transfers(self._pending_settlements[thread_idx]):
-            # A settled operation drains its owner, which the send status poll reads.
+            # A report that went out changed the transfer count and the pending
+            # settlements, which the send status poll reads.
             TRANSFER_PROGRESS.ring()
 
     def _settle_in_doubt_transfers(self, pending_transfers: dict) -> bool:
-        """Settle what the backend finished; returns whether any operation settled."""
-        settled = False
+        """Settle what the backend finished; returns whether any settlement report went out."""
+        reported = False
         for key, pending in list(pending_transfers.items()):
             meta = pending.write_meta
             try:
@@ -2335,7 +2336,10 @@ class Sender(SenderBase):
                     )
                     if not pending.backend_done:
                         continue
-                    settled = True
+                    # A settled operation drains its owner, which the send status poll
+                    # reads. Ring now: the report below can block while the receiver
+                    # reads nothing.
+                    TRANSFER_PROGRESS.ring()
                 if meta.meta_type == WriteMetaType.AUX:
                     # Without ownership, a receiver takes a drained auxiliary
                     # write's FAILED as that writer's terminal report.
@@ -2372,8 +2376,8 @@ class Sender(SenderBase):
                 else:
                     meta.task.transferred_count += 1
             del pending_transfers[key]
-            settled = True
-        return settled
+            reported = True
+        return reported
 
     @staticmethod
     @nvtx_range("_make_agent_request")

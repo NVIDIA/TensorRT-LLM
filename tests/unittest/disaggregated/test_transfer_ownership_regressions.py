@@ -2632,26 +2632,118 @@ def test_bounce_sender_reports_physical_failure_only_after_drain(monkeypatch, sc
         sender._deliver_kv_to_agent(write_to(74, 5))
         assert dealer.send.call_count == 2
         assert _kv_result_code(dealer.send.call_args.args[0]) is AgentResult.SUCCESS
-        # Each settlement step the send status poll must see rings the executor's doorbell: the
-        # backend's completion, and the final report that a retry gets through. A poll that
-        # changes nothing rings nothing.
+        # Each settlement step the send status poll must see rings the executor's doorbell once
+        # it is published: the backend's completion, before its report goes out, and the final
+        # report that a retry gets through, once the entry is gone. A poll that changes nothing
+        # rings nothing. Each ring records the pending settlements it would read: whether the
+        # backend is done, and whether the initial report went out.
         rings = []
-        monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", lambda: rings.append(1))
+        monkeypatch.setattr(
+            transfer_mod.TRANSFER_PROGRESS,
+            "ring",
+            lambda: rings.append(
+                [
+                    (pending.backend_done, pending.initial_report is None)
+                    for pending in sender._pending_settlements[thread].values()
+                ]
+            ),
+        )
         sender._poll_in_doubt_transfers(thread)
         assert dealer.send.call_count == 2 and rings == []
         assert KvCacheTransceiverV2._retirement_blocked(gen_session)
         status.wait_for_bounce_scatter_drain.return_value = True
         dealer.send.side_effect = [ConnectionResetError("the receiver is restarting"), None]
         sender._poll_in_doubt_transfers(thread)
-        assert rings == [1] and sender._pending_settlements[thread]
+        assert rings == [[(True, True)]], f"the backend's completion rang with {rings}"
+        assert sender._pending_settlements[thread]
         sender._poll_in_doubt_transfers(thread)
-        assert rings == [1, 1]
+        assert rings == [[(True, True)], []], f"the retried report rang with {rings[1:]}"
         settlement = dealer.send.call_args.args[0]
         assert _kv_result_code(settlement) is AgentResult.FAILED_QUIESCED
         assert not sender._pending_settlements[thread]
         Receiver._process_kv_agent_result(receiver, b"", settlement)
         assert not KvCacheTransceiverV2._retirement_blocked(gen_session)
     assert all(probe.args == (0,) for probe in status.wait_for_bounce_scatter_drain.call_args_list)
+
+
+@pytest.mark.cpu_only
+def test_an_in_doubt_send_rings_once_the_backend_settles_it_before_its_report(monkeypatch):
+    """The worker rings once the backend settles an in-doubt send, before the report goes out.
+
+    The settlement drains the send's owner, which lets the executor retire the failed send. The
+    report goes out on a result socket with no send timeout, so it blocks while the receiver reads
+    nothing (a peer that stopped draining); a ring held until it went out left the executor parked
+    until an unrelated ring or its transfer deadline. The report that does go out rings again, for
+    the transfer count and the pending settlement it changed. Fail-before: the worker rang only once
+    the report went out.
+    """
+    rid, peer_rank = 140, 2
+    sender = _make_owned_sender()
+    params = DisaggregatedParams(disagg_request_id=rid)
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
+    task = transfer_mod.KVSendTask(_sole_piece(), params, slice_id=0)
+    session.kv_tasks.append(task)
+    status = Mock(is_completed=Mock(return_value=False))
+    assert task.begin_physical_operation(peer_rank)
+    task.begin_backend_submission(peer_rank, Mock())
+    task.record_backend_submission(peer_rank, status)
+    task.mark_physical_operation_in_doubt(peer_rank)
+    task.fail(RuntimeError("the write's outcome is unknown"))
+    meta = transfer_mod.WriteMeta(
+        task=task,
+        expected_transfers=1,
+        peer_name="gen2",
+        peer_rank=peer_rank,
+        peer_endpoint="receiver",
+        unique_rid=rid,
+        src_ptrs=np.array([0x1000], dtype=np.int64),
+        dst_ptrs=np.array([0x2000], dtype=np.int64),
+        sizes=np.array([0x100], dtype=np.int64),
+        slice_id=0,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+    )
+    sender._retain_in_doubt_transfer(meta, None)  # its IN_DOUBT report already went out
+    thread = hash((rid, peer_rank)) % sender._num_threads
+    sent, sending, release = [], threading.Event(), threading.Event()
+
+    def send(message):  # the receiver reads nothing until the test lets the report go
+        sent.append(message)
+        sending.set()
+        assert release.wait(10), "the test never let the report go"
+
+    sender._get_result_dealer = Mock(return_value=Mock(send=Mock(side_effect=send)))
+    rings = []
+
+    def ring():  # what the executor's send status poll reads, once the ring wakes it
+        rings.append(
+            (
+                KvCacheTransceiverV2._ownership_blocks_retirement(session),
+                task.transferred_count,
+                (task, peer_rank) in sender._pending_settlements[thread],
+            )
+        )
+
+    monkeypatch.setattr(transfer_mod.TRANSFER_PROGRESS, "ring", ring)
+    sender._poll_in_doubt_transfers(thread)  # the backend has not finished: nothing settles
+    assert rings == [] and sent == []
+    assert session.has_failed() and KvCacheTransceiverV2._ownership_blocks_retirement(session)
+    status.is_completed.return_value = True
+    worker = threading.Thread(target=sender._poll_in_doubt_transfers, args=(thread,), daemon=True)
+    worker.start()
+    try:
+        assert sending.wait(10), "the settlement report never went out"
+        # The report's send is held: the settlement is published, and the executor was rung.
+        assert rings == [(False, 0, True)], (
+            f"rings while the report's send was held: {rings}; the executor stayed parked on a "
+            "send it could retire"
+        )
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    assert _kv_result_code(sent[0]) is AgentResult.FAILED_QUIESCED
+    assert rings == [(False, 0, True), (False, 1, False)], f"rings: {rings}"
+    assert session.close()
 
 
 @pytest.mark.cpu_only
