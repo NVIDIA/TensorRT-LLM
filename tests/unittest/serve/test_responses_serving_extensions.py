@@ -171,9 +171,11 @@ class _RecordingExtension(ServingExtension):
         if self.top_p is not None:
             request.top_p = self.top_p
         if self.chat_template_kwargs is not None:
-            request.chat_template_kwargs = dict(self.chat_template_kwargs)
+            setattr(request, "chat_template_kwargs", dict(self.chat_template_kwargs))
         if self.injected_chat_template_kwargs is not None:
-            request.injected_chat_template_kwargs = list(self.injected_chat_template_kwargs)
+            setattr(
+                request, "injected_chat_template_kwargs", list(self.injected_chat_template_kwargs)
+            )
 
     def replay_stored_turn(self, message: dict[str, Any]) -> Optional[dict[str, Any]]:
         self.replayed.append(message)

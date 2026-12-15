@@ -707,7 +707,7 @@ class TestExtensionHooksDirectly:
             injected_chat_template_kwargs="not-a-list",  # type: ignore[arg-type]
         )
         KimiK3ServingExtension().apply_responses_extensions(request)
-        assert request.injected_chat_template_kwargs == ["thinking_effort"]
+        assert getattr(request, "injected_chat_template_kwargs", None) == ["thinking_effort"]
 
     def test_a_generic_extension_derives_nothing(self) -> None:
         from tensorrt_llm.serve.serving_extensions import ServingExtension

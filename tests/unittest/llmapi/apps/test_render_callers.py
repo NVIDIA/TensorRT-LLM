@@ -1023,7 +1023,7 @@ class TestResponsesInputTokens:
             ),
         )
         as_sent = request.model_dump(mode="json")
-        built = _Router.build(tokenizer, ["server1"])
+        built, patcher = _Router.build(tokenizer, ["server1"])
         try:
             built._model_path = "/model"
             built._model_types["/model"] = "muse_spark"
@@ -1047,7 +1047,7 @@ class TestResponsesInputTokens:
             assert router_ids == worker_ids
             assert request.model_dump(mode="json") == as_sent
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
 
     @pytest.mark.asyncio
     async def test_router_matches_worker_for_kimi_k3_responses_without_chat_hook(
@@ -1077,7 +1077,7 @@ class TestResponsesInputTokens:
             store=False,
             reasoning={"effort": "high"},
         )
-        built = _Router.build(tokenizer, ["server1"])
+        built, patcher = _Router.build(tokenizer, ["server1"])
         try:
             built._model_path = "/model"
             built._model_types["/model"] = scratch_type
@@ -1097,7 +1097,7 @@ class TestResponsesInputTokens:
             assert tokenizer.decode(worker_ids) == "high|high|<user>hello world"
             assert router_ids == worker_ids
         finally:
-            built._test_patcher.stop()
+            patcher.stop()
             serving_extensions._BY_MODEL_TYPE.pop(scratch_type, None)
 
     @pytest.mark.asyncio

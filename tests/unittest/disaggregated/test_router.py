@@ -3351,8 +3351,8 @@ def responses_extension_model() -> Any:
             effort = (request.reasoning.effort
                       if request.reasoning is not None else None)
             if effort is not None:
-                request.chat_template_kwargs = {"probe": effort}
-                request.injected_chat_template_kwargs = ["probe"]
+                setattr(request, "chat_template_kwargs", {"probe": effort})
+                setattr(request, "injected_chat_template_kwargs", ["probe"])
             if request.tools:
                 rewritten = []
                 for tool in request.tools:
