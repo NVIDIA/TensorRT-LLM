@@ -251,16 +251,20 @@ public:
         return std::holds_alternative<SsmLifeCycle>((*this)[id]);
     }
 
+    //! All request groups that must have a snapshot at the same prefix endpoint.
+    std::vector<LifeCycleId> const& requiredSsmLifeCycleIds() const noexcept
+    {
+        return mRequiredSsmLifeCycleIds;
+    }
+
+    //! First required SSM group for callers that use a single recurrent slot.
     std::optional<LifeCycleId> requiredSsmLifeCycleId() const
     {
-        for (auto id : mSsmLifeCycleIds)
+        if (mRequiredSsmLifeCycleIds.empty())
         {
-            if (requiresPrefixCoverage((*this)[id]))
-            {
-                return id;
-            }
+            return std::nullopt;
         }
-        return std::nullopt;
+        return mRequiredSsmLifeCycleIds.front();
     }
 
     bool hasSSM() const noexcept
@@ -356,6 +360,7 @@ private:
     TypedVec<LifeCycleId, LifeCycle> mLifeCycleList;
     std::map<LifeCycle, LifeCycleId> mLifeCycleIdMap;
     std::vector<LifeCycleId> mSsmLifeCycleIds;
+    std::vector<LifeCycleId> mRequiredSsmLifeCycleIds;
     std::vector<LifeCycleId> mRegionLifeCycleIds;
     std::map<std::string, LifeCycleId> mRegionLifeCycleIdByName;
 };

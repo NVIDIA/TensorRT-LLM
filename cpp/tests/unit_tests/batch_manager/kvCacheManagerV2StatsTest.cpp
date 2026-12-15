@@ -748,6 +748,62 @@ TEST_F(ReplayCacheTest, PrivateSsmBuffersStayOutOfSnapshotsAndFollowBeams)
     }
 }
 
+TEST_F(ReplayCacheTest, IndependentSnapshotsRequireOneCommonEndpoint)
+{
+    auto config = makeSplitSsmConfig(/*withHostTier=*/false, SplitSsmReplay::kRecurrentRegion);
+    auto& planes = config.regions.front().buffers;
+    RegionConfig extra{.name = "extra", .reusePolicy = ReusePolicy::REQUIRED};
+    extra.buffers.push_back(std::move(planes.back()));
+    planes.pop_back();
+    config.regions.push_back(std::move(extra));
+
+    auto manager = std::make_shared<KvCacheManager>(config);
+    auto const a = manager->getRegionGroupId("recurrent");
+    auto const b = manager->getRegionGroupId("extra");
+    auto const tokens = makeTokens(12);
+    auto source = manager->createKvCache({}, {}, 1);
+    ASSERT_TRUE(source->resume(mStream));
+    ASSERT_TRUE(source->resize(12));
+    auto const matched = [&](int length) {
+        return manager->radixTree().match({}, TokenSpan{tokens.data(), length}, false, true).numTokens;
+    };
+    EXPECT_FALSE(source->acquireSsmSnapshotSlot().has_value());
+    auto const replay = manager->getRegionGroupId("replay");
+    EXPECT_THROW(source->commitWithSnapshots(TokenSpan{tokens.data(), 4}, {replay}), LogicError);
+    EXPECT_THROW(source->commitWithSnapshots(TokenSpan{tokens.data(), 4}, {a, a}), LogicError);
+    EXPECT_EQ(source->numCommittedTokens(), 0);
+    // A alone cannot serve any prefix. At token eight the two states agree.
+    source->commitWithSnapshots(TokenSpan{tokens.data(), 4}, {a});
+    EXPECT_EQ(matched(4), 0);
+    fillSplitSsmBuffers(*manager, *source, 1, mStream);
+    source->commit(TokenSpan{tokens.data() + 4, 4});
+    EXPECT_EQ(matched(8), 8);
+    // Both groups have a checkpoint in block three, but at different offsets.
+    fillSplitSsmBuffers(*manager, *source, 2, mStream);
+    source->commitWithSnapshots(TokenSpan{tokens.data() + 8, 2}, {b});
+    EXPECT_EQ(matched(10), 8);
+    source->commitWithSnapshots(TokenSpan{tokens.data() + 10, 2}, {a});
+    EXPECT_EQ(matched(12), 8);
+    auto reader = manager->createKvCache({}, TokenSpan{tokens.data(), 12}, 2);
+    ASSERT_EQ(reader->numCommittedTokens(), 8);
+    ASSERT_TRUE(reader->resume(mStream));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    for (auto const& buffer : splitSsmBuffers())
+    {
+        if (!buffer.isPrivate)
+        {
+            uint8_t value{};
+            ASSERT_EQ(cudaMemcpy(&value, reinterpret_cast<void const*>(ssmBufferAddress(*manager, *reader, buffer, 0)),
+                          sizeof(value), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+            EXPECT_EQ(value, splitSsmPattern(buffer, 1));
+        }
+    }
+    reader->close();
+    source->close();
+    manager->shutdown();
+}
+
 TEST_F(ReplayCacheTest, RequiredRegionIsRestoredAtAnExactCheckpointEndpoint)
 {
     // The SSM layers keep no buffers: the REQUIRED region "recurrent" is the only REQUIRED SSM lifecycle, and

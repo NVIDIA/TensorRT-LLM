@@ -975,7 +975,7 @@ void backOffMatch(std::vector<BlockRadixTree::MatchResult>& matched, int backoff
 } // namespace
 
 std::vector<BlockRadixTree::MatchResult> BlockRadixTree::pruneMatch(
-    std::vector<MatchResult> matched, std::optional<LifeCycleId> ssmLcId, int alignment) const
+    std::vector<MatchResult> matched, std::vector<LifeCycleId> const& requiredSnapshots, int alignment) const
 {
     // All blocks except the last must be fully matched (mirrors Python: matched[:-1]).
     TLLM_CHECK_DEBUG(matched.size() <= 1
@@ -1002,7 +1002,7 @@ std::vector<BlockRadixTree::MatchResult> BlockRadixTree::pruneMatch(
         }
         // Check SSM snapshot availability first: truncating to the last reusable SSM
         // snapshot changes the matched length that all the attention checks use.
-        if (ssmLcId.has_value())
+        if (!requiredSnapshots.empty())
         {
             int ssmTrunc = 0;
             int ssmMatchLen = 0;
@@ -1011,8 +1011,11 @@ std::vector<BlockRadixTree::MatchResult> BlockRadixTree::pruneMatch(
                 auto const& entry = matched[static_cast<size_t>(i)];
                 // An SSM page holds the recurrent state after exactly this many tokens,
                 // so reuse must stop there instead of anywhere inside the block.
-                int const snapshotLen = entry.block->pageCoverage(*ssmLcId);
-                if (snapshotLen > 0 && entry.numMatchedTokens >= snapshotLen)
+                // Two different offsets in the same block cannot restore one request.
+                int const snapshotLen = entry.block->pageCoverage(requiredSnapshots.front());
+                if (snapshotLen > 0 && entry.numMatchedTokens >= snapshotLen
+                    && std::all_of(requiredSnapshots.begin() + 1, requiredSnapshots.end(),
+                        [&](LifeCycleId id) { return entry.block->pageCoverage(id) == snapshotLen; }))
                 {
                     ssmTrunc = i + 1;
                     ssmMatchLen = snapshotLen;
@@ -1099,7 +1102,7 @@ BlockRadixTree::ReuseMatch BlockRadixTree::match(ReuseScope const& reuseScope, T
         collectOptionalMatches ? &optionalEndpointRanges : nullptr);
     // Content-divergence depth is measured before page or recurrent-snapshot pruning.
     int const numReusableTokensBeforePruning = numMatchedTokens(rawMatched, mTokensPerBlock);
-    auto const ssmLcId = mLifeCycles.requiredSsmLifeCycleId();
+    auto const& requiredSnapshots = mLifeCycles.requiredSsmLifeCycleIds();
     // Page requirements depend on the final endpoint. Back off before pruning
     // so SWA coverage and recurrent snapshots are validated at that endpoint.
     if (backoff > 0)
@@ -1110,18 +1113,18 @@ BlockRadixTree::ReuseMatch BlockRadixTree::match(ReuseScope const& reuseScope, T
     // the prefix the attention pages alone support. Only hybrid models pay for
     // the second pass; without an SSM life cycle the two results are identical.
     std::optional<int> numReusableTokensBeforeHybridPruning;
-    if (ssmLcId.has_value())
+    if (!requiredSnapshots.empty())
     {
-        numReusableTokensBeforeHybridPruning
-            = numMatchedTokens(pruneMatch(rawMatched, std::nullopt, alignment), mTokensPerBlock);
+        numReusableTokensBeforeHybridPruning = numMatchedTokens(pruneMatch(rawMatched, {}, alignment), mTokensPerBlock);
     }
     // Diagnostic only: the same pruning without alignment, to report the reuse it gives up.
     std::optional<int> numReusableTokensBeforeAlignment;
     if (alignment > 1)
     {
-        numReusableTokensBeforeAlignment = numMatchedTokens(pruneMatch(rawMatched, ssmLcId, 1), mTokensPerBlock);
+        numReusableTokensBeforeAlignment
+            = numMatchedTokens(pruneMatch(rawMatched, requiredSnapshots, 1), mTokensPerBlock);
     }
-    auto matched = pruneMatch(std::move(rawMatched), ssmLcId, alignment);
+    auto matched = pruneMatch(std::move(rawMatched), requiredSnapshots, alignment);
     result.numTokens = numMatchedTokens(matched, mTokensPerBlock);
     result.numReusableTokensBeforeAlignment = numReusableTokensBeforeAlignment.value_or(result.numTokens);
     result.numLookupTokens = static_cast<int>(tokens.size());

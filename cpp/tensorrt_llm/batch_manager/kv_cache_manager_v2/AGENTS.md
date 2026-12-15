@@ -126,8 +126,8 @@ The sparse fetch path configured by `sparseCache` still uses one group per layer
 its setup uses the checked layer lookup and rejects split layers.
 
 SSM lifecycles of layer buffers are deduplicated by policy, so layer configs give
-a manager up to three SSM groups; iterate `ssmLifeCycleIds()` for working state
-and use `requiredSsmLifeCycleId()` only for prefix pruning.
+a manager up to three SSM groups. Iterate `ssmLifeCycleIds()` for working state.
+Check every member of `requiredSsmLifeCycleIds()` when pruning prefixes.
 
 `KVCacheManagerConfig::regions` declares buffers whose lifecycle comes from a
 `RegionConfig` rather than from a layer config. Each region has a lifecycle of
@@ -143,7 +143,9 @@ kind-dispatch site already handles:
 
 - A request region (`kRequest`) holds one slot per cache and beam on layers with an
   `SsmLayerConfig`. Its `SsmLifeCycle` carries the region’s reuse policy. The
-  single `REQUIRED` SSM lifecycle is snapshotted at commit and restored on reuse. Only a request region may set `fixedSlotCount`.
+  caller can select the groups to snapshot at each commit with `commitWithSnapshots`.
+  Prefix reuse requires every required group at the same exact token position.
+  Only a request region may set `fixedSlotCount`.
 - A token-block region (`kTokenBlock`) uses the `REQUIRED` policy, sits on
   layers that have an `AttentionLayerConfig`, and is an
   `AttnLifeCycle{windowSize, 0, REQUIRED, regionIndex}`: one page per token
