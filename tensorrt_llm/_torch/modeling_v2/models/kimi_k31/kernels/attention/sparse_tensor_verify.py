@@ -279,6 +279,7 @@ class K31SparseTensorVerifyKernel:
         output_address: Int64,
         score_scale_address: Int64,
         value_scale_address: Int64,
+        kv_lens_address: Int64,
         rows: Int64,
         stream: cuda.CUstream,
     ):
@@ -317,6 +318,7 @@ class K31SparseTensorVerifyKernel:
             output_address,
             score_scale_address,
             value_scale_address,
+            kv_lens_address,
         ).launch(
             grid=(KEY_SPLITS, 8, 1),
             block=(WARPS * 32, 1, 1),
@@ -335,6 +337,7 @@ class K31SparseTensorVerifyKernel:
         output_address: Int64,
         score_scale_address: Int64,
         value_scale_address: Int64,
+        kv_lens_address: Int64,
     ):
         pool_address = pool_map.get_ptr().toint()
         thread, _, _ = cute.arch.thread_idx()
@@ -370,6 +373,7 @@ class K31SparseTensorVerifyKernel:
         cute.arch.griddepcontrol_wait()
         logs = _load(score_scale_address + 4).bitcast(Float32)
         value_scale = _load(value_scale_address).bitcast(Float32)
+        causal_limit = _load(kv_lens_address) - Int32(7) + row
         slot = cute.make_tensor(mem.tslot.data_ptr(), cute.make_layout((1,)))
         tbase = Int32(slot[0])
         if thread < 10:
@@ -451,10 +455,12 @@ class K31SparseTensorVerifyKernel:
             # A bijective 8x4 transpose within each 32-key quarter puts all
             # four of a probability lane's operands in one aligned shared vector.
             dst = (thread & -32) + (lane % 8) * 4 + lane // 8
-            present = valid[key] >= 0
+            inside = (split * key_count + key) < causal_limit
+            present = inside & (valid[key] >= 0)
             kept[dst] = Int32(present)
+            absent_score = cutlass.select_(inside, Float32(0.0), Float32(float("-inf")))
             for h in cutlass.range_constexpr(6):
-                scores[h * key_count + dst] = cutlass.select_(present, v[h], Float32(0.0))
+                scores[h * key_count + dst] = cutlass.select_(present, v[h], absent_score)
         cute.arch.fence_view_async_tmem_load()
         _tcgen05_fence(before=True)
         # Four score warps publish each panel to its six head warps.
@@ -647,7 +653,9 @@ class K31SparseTensorVerifyKernel:
                 high = (terms[j] & Int32(-65536)).bitcast(Float32)
                 acc = vb._fma(low, new, acc * old)
                 upper = vb._fma(high, new, upper * old)
-            norm = Float32(448.0) * cute.arch.rcp_approx(total)
+            norm = cutlass.select_(
+                total > Float32(0.0), Float32(448.0) * cute.arch.rcp_approx(total), Float32(0.0)
+            )
             _out(output_address + Int64((row * 6 + h) * 512 + col) * 2, acc * norm)
             _out(output_address + Int64((row * 6 + h) * 512 + col + 32) * 2, upper * norm)
         cute.arch.cluster_wait()
@@ -662,7 +670,7 @@ K31SparseTensorVerifyKernel.kernel.set_name_prefix(
 def _compile(device):
     with torch.cuda.device(device):
         pointer = Int64(1 << 20)
-        return cute.compile(K31SparseTensorVerifyKernel(), *[pointer] * 7, cuda.CUstream(0))
+        return cute.compile(K31SparseTensorVerifyKernel(), *[pointer] * 8, cuda.CUstream(0))
 
 
 class SparseTensorVerify:
@@ -672,10 +680,10 @@ class SparseTensorVerify:
         self._prepared = {}
         self._lock = threading.Lock()
 
-    def try_run(self, query, pool, selection, output, score_scale, value_scale):
+    def try_run(self, query, pool, selection, output, score_scale, value_scale, kv_lens):
         if not all(
             isinstance(t, torch.Tensor)
-            for t in (query, pool, selection, output, score_scale, value_scale)
+            for t in (query, pool, selection, output, score_scale, value_scale, kv_lens)
         ):
             return False
         if (
@@ -695,11 +703,13 @@ class SparseTensorVerify:
             or pool.numel() // 576 > 0x7FFFFFFF
             or score_scale.numel() < 2
             or value_scale.numel() < 1
+            or kv_lens.numel() < 1
             or score_scale.dtype != torch.float32
             or value_scale.dtype != torch.float32
+            or kv_lens.dtype != torch.int32
             or any(
                 t.device != query.device or not t.is_contiguous()
-                for t in (pool, output, selection, score_scale, value_scale)
+                for t in (pool, output, selection, score_scale, value_scale, kv_lens)
             )
             or (pool.data_ptr() | selection.data_ptr() | query.data_ptr()) % 16
             or torch.cuda.get_device_capability(query.device) != (10, 3)
@@ -722,7 +732,7 @@ class SparseTensorVerify:
         compiled(
             *[
                 Int64(t.data_ptr())
-                for t in (query, pool, selection, output, score_scale, value_scale)
+                for t in (query, pool, selection, output, score_scale, value_scale, kv_lens)
             ],
             Int64(rows),
             cuda.CUstream(torch.cuda.current_stream(query.device).cuda_stream),

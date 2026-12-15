@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import threading
+import weakref
 from collections.abc import Iterator
 from contextlib import nullcontext
 from multiprocessing.shared_memory import SharedMemory
@@ -116,10 +117,12 @@ def publish_dspark_real_rows(attrs: dict, attn_metadata, spec_metadata) -> int:
     return rows
 
 
-_EP_SUBGROUP_CACHE: dict[tuple[int, tuple[int, ...]], object] = {}
+_EP_SUBGROUP_CACHE: dict[tuple[int, ...], object] = {}
+_EP_SUBGROUP_WORLD_REF: Optional[weakref.ref] = None
 
 
 def _megamoe_ep_group(mapping: Mapping):
+    global _EP_SUBGROUP_WORLD_REF
     import torch.distributed as dist
 
     from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
@@ -134,21 +137,23 @@ def _megamoe_ep_group(mapping: Mapping):
         except (NotImplementedError, AttributeError):
             return dist.group.WORLD
     # PP > 1 (or other world > ep_size): create per-PP-stage EP subgroups in lockstep
-    # across all ranks so torch.distributed.new_group never deadlocks. Key by WORLD identity
-    # so worker restarts with a recreated default ProcessGroup never return a destroyed group.
+    # across all ranks so torch.distributed.new_group never deadlocks. Track the live default
+    # ProcessGroup via a weakref so worker restarts with a recreated WORLD at the same memory
+    # address never reuse destroyed NCCL subgroups.
     if dist.get_world_size() != mapping.world_size:
         raise ValueError(
             f"MegaMoE torch.distributed world={dist.get_world_size()} != mapping.world_size={mapping.world_size}"
         )
-    world_id = id(dist.distributed_c10d._get_default_group())
-    my_key = (world_id, tuple(mapping.moe_ep_group))
+    default_group = dist.distributed_c10d._get_default_group()
+    if _EP_SUBGROUP_WORLD_REF is None or _EP_SUBGROUP_WORLD_REF() is not default_group:
+        _EP_SUBGROUP_CACHE.clear()
+        _EP_SUBGROUP_WORLD_REF = weakref.ref(default_group)
+    my_key = tuple(mapping.moe_ep_group)
     if my_key in _EP_SUBGROUP_CACHE:
         return _EP_SUBGROUP_CACHE[my_key]
-    for stale_key in [k for k in _EP_SUBGROUP_CACHE if k[0] != world_id]:
-        _EP_SUBGROUP_CACHE.pop(stale_key, None)
     # Create all EP groups in deterministic order across every rank in WORLD.
     for group_ranks in mapping.moe_ep_groups:
-        key = (world_id, tuple(group_ranks))
+        key = tuple(group_ranks)
         if key not in _EP_SUBGROUP_CACHE:
             _EP_SUBGROUP_CACHE[key] = dist.new_group(ranks=list(group_ranks), backend="nccl")
     return _EP_SUBGROUP_CACHE[my_key]

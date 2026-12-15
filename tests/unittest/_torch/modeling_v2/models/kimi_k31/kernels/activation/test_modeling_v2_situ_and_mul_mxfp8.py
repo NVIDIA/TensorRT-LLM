@@ -53,3 +53,24 @@ def test_verify_situ_quant_scale_padding(rows: int, caps: tuple[float, float]) -
     assert torch.equal(codes[3:5].view(torch.uint8), expected_codes.view(torch.uint8))
     # R128c4 places these rows' first groups sixteen bytes apart.
     assert torch.equal(scales[48:65:16], expected_scales[:17:16])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires SM103",
+)
+def test_situ_and_mul_mxfp8_handles_65536_rows() -> None:
+    """Grid-Y overflow guard: rows >= 65536 must launch cleanly and match reference on tail rows."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.activation.situ_and_mul_mxfp8 import (
+        prepare_bf16_situ_table,
+    )
+
+    rows = 65536
+    x = torch.randn((rows, 256), device="cuda", dtype=torch.bfloat16)
+    table = prepare_bf16_situ_table(x.device, 4.0, 25.0)
+    for tab in (None, table):
+        codes, scales = situ_and_mul_mxfp8(x, 4.0, 25.0, table=tab)
+        torch.cuda.synchronize()
+        assert codes.shape == (rows, 128)
+        ref_codes, _ = torch.ops.trtllm.mxfp8_quantize(situ_and_mul(x[-128:], 4.0, 25.0), True, 32)
+        assert torch.equal(codes[-128:].view(torch.uint8), ref_codes.view(torch.uint8))

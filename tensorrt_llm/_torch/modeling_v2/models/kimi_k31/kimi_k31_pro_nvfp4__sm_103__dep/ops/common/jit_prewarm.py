@@ -633,8 +633,8 @@ def prewarm_dep24_verify(max_batch_size: Optional[int]) -> None:
             )
 
 
-def prewarm_packed_conv(*, launch: bool = True) -> int:
-    """Compile the request-count specializations and optionally load them on the current device."""
+def prewarm_packed_conv() -> int:
+    """Compile and load the request-count specializations on the current device."""
     import cuda.bindings.driver as cuda
     import torch
 
@@ -651,34 +651,33 @@ def prewarm_packed_conv(*, launch: bool = True) -> int:
             if key not in conv._kernels:
                 conv._kernels[key] = conv._compile(requests, warps, stream)
                 count += 1
-        if launch:
-            # TVM FFI initializes the device library on the first invocation. Use one
-            # live row per request before PP sends/receives can be in flight on this device.
-            n = PACKED_CONV_MAX_REQUESTS
-            src = torch.zeros((n, 4 * conv._DIM), dtype=torch.bfloat16, device=device)
-            weight = src.new_zeros((3 * conv._DIM, 4))
-            state = src.new_zeros((1, 3 * conv._DIM, 3))
-            starts = torch.arange(n + 1, dtype=torch.int32, device=device)
-            slots = torch.full((n,), -1, dtype=torch.int32, device=device)
-            has_init = torch.zeros(n, dtype=torch.bool, device=device)
-            outputs = [src.new_empty((n, conv._HEADS, 128)) for _ in range(3)]
-            for requests, warps in variants:
-                kernel = conv._kernels[(device, requests, warps)]
-                q, k, v = (out[:requests].unsqueeze(0) for out in outputs)
-                kernel(
-                    src[:requests],
-                    weight,
-                    state,
-                    starts[: requests + 1],
-                    slots[:requests],
-                    has_init[:requests],
-                    q,
-                    k,
-                    v,
-                    1,
-                    stream,
-                )
-            current_stream.synchronize()
+        # TVM FFI initializes the device library on the first invocation. Use one
+        # live row per request before PP sends/receives can be in flight on this device.
+        n = PACKED_CONV_MAX_REQUESTS
+        src = torch.zeros((n, 4 * conv._DIM), dtype=torch.bfloat16, device=device)
+        weight = src.new_zeros((3 * conv._DIM, 4))
+        state = src.new_zeros((1, 3 * conv._DIM, 3))
+        starts = torch.arange(n + 1, dtype=torch.int32, device=device)
+        slots = torch.full((n,), -1, dtype=torch.int32, device=device)
+        has_init = torch.zeros(n, dtype=torch.bool, device=device)
+        outputs = [src.new_empty((n, conv._HEADS, 128)) for _ in range(3)]
+        for requests, warps in variants:
+            kernel = conv._kernels[(device, requests, warps)]
+            q, k, v = (out[:requests].unsqueeze(0) for out in outputs)
+            kernel(
+                src[:requests],
+                weight,
+                state,
+                starts[: requests + 1],
+                slots[:requests],
+                has_init[:requests],
+                q,
+                k,
+                v,
+                1,
+                stream,
+            )
+        current_stream.synchronize()
     return count
 
 
@@ -686,15 +685,14 @@ def _cache_size(fn) -> int:
     return fn.cache_info().currsize
 
 
-def mxfp8_variants(
+def _mxfp8_variant_rows(
     shapes: Set[Tuple[int, int]], prequantized: Set[Tuple[int, int]]
-) -> List[Tuple[str, tuple]]:
-    """The distinct (builder, args) the low-M / mid-M GEMM entry points compile for M = 1..MAX_M: per (N, K) of
-    ``run_mxfp8_lowm_gemm`` (``shapes``) and of ``run_mxfp8_lowm_prequantized`` (``prequantized``)."""
+) -> Dict[Tuple[str, tuple], int]:
+    """Map each distinct ``(builder, args)`` compiled for M = 1..MAX_M to a valid representative M."""
     from ....kernels.gemm import mxfp8_lowm_gemm as mx
 
     pdl = mx.get_env_enable_pdl()
-    out: Dict[Tuple[str, tuple], None] = {}
+    out: Dict[Tuple[str, tuple], int] = {}
     panels = mx.recorded_panel_shapes()
     # When shared gate_up (12288, 7168) is panel-packed while KDA QKVG (49152, 7168) stays
     # row-major, the four-peer KDA verify group still launches row-major (12288, 7168) shards.
@@ -715,12 +713,12 @@ def mxfp8_variants(
                 candidates.extend(tactics)
             for tactic in candidates:
                 if isinstance(tactic, mx.Mxfp8MidMTactic):
-                    out[("mid_quant", (k, mx._sf_blocks(tactic.mma_n) * tactic.m_tiles, pdl))] = (
-                        None
+                    out.setdefault(
+                        ("mid_quant", (k, mx._sf_blocks(tactic.mma_n) * tactic.m_tiles, pdl)), m
                     )
-                    out[("mid", (n, k, tactic, pdl, False))] = None
+                    out.setdefault(("mid", (n, k, tactic, pdl, False)), m)
                 else:
-                    out[("low", (n, k, tactic, pdl, False))] = None
+                    out.setdefault(("low", (n, k, tactic, pdl, False)), m)
     preq_shapes = set(prequantized)
     if (7168, 6144) in shapes or (7168, 6144) in panels:
         preq_shapes.add((7168, 6144))
@@ -730,21 +728,31 @@ def mxfp8_variants(
             if (n, k) in panels:
                 tactic = mx.panel_tactic(tactic, n, k)
             if isinstance(tactic, mx.Mxfp8MidMTactic):
-                out[("mid", (n, k, tactic, pdl, True))] = None
+                out.setdefault(("mid", (n, k, tactic, pdl, True)), m)
             else:
-                out[("low", (n, k, tactic, pdl, True))] = None
+                out.setdefault(("low", (n, k, tactic, pdl, True)), m)
             sv_tactic = mx.select_shared_verify_preq_tactic(m, n, k)
             if sv_tactic is not None:
                 if (n, k) in panels:
                     sv_tactic = mx.panel_tactic(sv_tactic, n, k)
-                out[("low", (n, k, sv_tactic, pdl, True))] = None
-    return list(out)
+                out.setdefault(("low", (n, k, sv_tactic, pdl, True)), m)
+    return out
+
+
+def mxfp8_variants(
+    shapes: Set[Tuple[int, int]], prequantized: Set[Tuple[int, int]]
+) -> List[Tuple[str, tuple]]:
+    """The distinct (builder, args) the low-M / mid-M GEMM entry points compile for M = 1..MAX_M: per (N, K) of
+    ``run_mxfp8_lowm_gemm`` (``shapes``) and of ``run_mxfp8_lowm_prequantized`` (``prequantized``)."""
+    return list(_mxfp8_variant_rows(shapes, prequantized))
 
 
 def prewarm_mxfp8(
-    shapes: Set[Tuple[int, int]], prequantized: Set[Tuple[int, int]]
+    shapes: Set[Tuple[int, int]], prequantized: Set[Tuple[int, int]], *, launch: bool = False
 ) -> Tuple[int, int]:
-    """Compile the low-M / mid-M GEMM variants and the R128c4 activation quant configs; ``(gemm, quant)`` counts."""
+    """Compile (and optionally device-load) the low-M / mid-M GEMM variants and R128c4 quant configs."""
+    import torch
+
     from ....kernels.gemm import mxfp8_lowm_gemm as mx
     from ....kernels.gemm import mxfp8_quantize_r128c4 as q
 
@@ -753,18 +761,84 @@ def prewarm_mxfp8(
         "mid": mx._compiled_mid_kernel,
         "mid_quant": mx._compiled_mid_quant,
     }
+    variants = _mxfp8_variant_rows(shapes, prequantized)
     before = sum(_cache_size(b) for b in builders.values())
-    for kind, args in mxfp8_variants(shapes, prequantized):
+    for kind, args in variants:
         builders[kind](*args)
     gemm = sum(_cache_size(b) for b in builders.values()) - before
     pdl = q.get_env_enable_pdl()
     before = _cache_size(q._compiled)
+    quant_variants: List[Tuple[int, Tuple[int, int, int], int]] = []
     for k in sorted({k for _, k in shapes | prequantized}):
         if k % q.SF_VEC:
             continue
-        for config in sorted({q.default_config(m, k) for m in range(1, QUANT_MAX_ROWS + 1)}):
+        seen_cfg: Dict[Tuple[int, int, int], int] = {}
+        for m in range(1, QUANT_MAX_ROWS + 1):
+            seen_cfg.setdefault(q.default_config(m, k), m)
+        for config, m in sorted(seen_cfg.items()):
             q._compiled(k, *config, pdl)
-    return gemm, _cache_size(q._compiled) - before
+            quant_variants.append((k, config, m))
+    quant = _cache_size(q._compiled) - before
+    if launch:
+        device = torch.device("cuda", torch.cuda.current_device())
+        stream = torch.cuda.current_stream(device)
+        with torch.cuda.device(device):
+            weights: Dict[Tuple[int, int, bool], Tuple[torch.Tensor, torch.Tensor]] = {}
+            for (kind, args), m in variants.items():
+                if kind == "mid_quant":
+                    # Launched via its owning non-prequantized mid-M GEMM below.
+                    continue
+                n, k, tactic, use_pdl, preq = args
+                w_key = (n, k, bool(tactic.weight_panels))
+                pair = weights.get(w_key)
+                if pair is None:
+                    try:
+                        w = torch.zeros((n, k), dtype=torch.float8_e4m3fn, device=device)
+                        ws = torch.full(
+                            (-(-n // mx.MMA_M) * (k // mx.CTA_K) * 512,),
+                            127,
+                            dtype=torch.uint8,
+                            device=device,
+                        )
+                        if tactic.weight_panels:
+                            w = mx.pack_mxfp8_weight_panels_inplace(w)
+                    except Exception as error:  # noqa: BLE001 (isolate prewarm launch per variant)
+                        logger.warning(
+                            f"[K31 prewarm] mxfp8 {kind} {(n, k, m)!r} weight prep failed ({error!r})"
+                        )
+                        continue
+                    pair = weights[w_key] = (w, ws)
+                w, ws = pair
+                try:
+                    if preq:
+                        xq = torch.zeros((m, k), dtype=torch.float8_e4m3fn, device=device)
+                        xs = torch.full(
+                            (-(-m // mx.MMA_M) * (k // mx.CTA_K) * 512,),
+                            127,
+                            dtype=torch.uint8,
+                            device=device,
+                        )
+                        mx.run_mxfp8_lowm_prequantized(
+                            xq, xs, w, ws, tactic=tactic, use_pdl=use_pdl
+                        )
+                    else:
+                        x = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+                        mx.run_mxfp8_lowm_gemm(x, w, ws, tactic=tactic, use_pdl=use_pdl)
+                except Exception as error:  # noqa: BLE001 (isolate prewarm launch per variant)
+                    logger.warning(
+                        f"[K31 prewarm] mxfp8 {kind} {(n, k, m)!r} launch failed ({error!r})"
+                    )
+            del weights
+            for k, config, m in quant_variants:
+                try:
+                    x = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+                    q.mxfp8_quantize_r128c4(x, config=config)
+                except Exception as error:  # noqa: BLE001 (isolate prewarm launch per variant)
+                    logger.warning(
+                        f"[K31 prewarm] mxfp8_quantize_r128c4 {(k, config, m)!r} launch failed ({error!r})"
+                    )
+            stream.synchronize()
+    return gemm, quant
 
 
 def prewarm_flashinfer_ctx(shapes: Set[Tuple[int, int]]) -> int:
@@ -1127,9 +1201,7 @@ def prewarm_dep24_wide_shared_verify(workspace, experts) -> None:
     )
     id_type = stage.Int32 if bucket.topk_idx.dtype == torch.int32 else stage.Int64
     for part in (stage._ROUTE_ONLY, stage._QUANT_ONLY):
-        stage._compiled_stage(
-            3584, stage._QUANT_ROWS, True, id_type, experts._padded_ep_size, part, False
-        )
+        stage._compiled_stage(3584, stage._QUANT_ROWS, True, id_type, experts._padded_ep_size, part)
 
 
 def prewarm_completions() -> int:

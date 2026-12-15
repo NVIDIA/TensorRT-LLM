@@ -184,10 +184,15 @@ def _situ_and_mul_mxfp8_kernel(
     SHARED_VERIFY: tl.constexpr,
     FILL_PADDING: tl.constexpr,
     SHARED_CAPS: tl.constexpr,
+    FLAT_TILES: tl.constexpr = 0,
     table=None,
 ) -> None:
     """Compute SiTU-gated multiply and store MXFP8 codes + R128c4 scales."""
-    if table is None:
+    if FLAT_TILES > 0:
+        pid = tl.program_id(axis=0).to(tl.int64)
+        j = (pid % FLAT_TILES).to(tl.int32)
+        i = pid // FLAT_TILES
+    elif table is None:
         i = tl.program_id(axis=0).to(tl.int64)
         j = tl.program_id(axis=1)
     else:
@@ -311,7 +316,11 @@ def situ_and_mul_mxfp8(
     pdl = get_env_enable_pdl() if use_pdl is None else use_pdl
     launch_with_pdl = not shared_verify and pdl and get_sm_version() >= 90
     tiles = triton.cdiv(d_out, block)
-    grid = (rows, tiles) if table is None else (tiles, rows)
+    flat_tiles = tiles if (table is not None and rows >= 65536) else 0
+    if flat_tiles:
+        grid = (tiles * rows,)
+    else:
+        grid = (rows, tiles) if table is None else (tiles, rows)
     _situ_and_mul_mxfp8_kernel[grid](
         q_ptr=codes,
         s_ptr=scales,
@@ -329,6 +338,7 @@ def situ_and_mul_mxfp8(
         SHARED_VERIFY=shared_verify,
         FILL_PADDING=fill_padding and shared_verify,
         SHARED_CAPS=shared_verify and beta == 4.0 and linear_beta == 25.0,
+        FLAT_TILES=flat_tiles,
         table=table,
         launch_pdl=launch_with_pdl,
     )

@@ -1049,7 +1049,7 @@ class _KimiConversationPrefixCache:
 
         footer_kwargs: Dict[str, Any] = {}
         for key in ("tool_choice", "response_format", "response_schema"):
-            if key in kwargs and kwargs[key] is not None:
+            if key in kwargs:
                 footer_kwargs[key] = kwargs[key]
         footer_kwargs_key = _canonical_json_key(footer_kwargs) if footer_kwargs else ""
         if footer_kwargs_key is None:

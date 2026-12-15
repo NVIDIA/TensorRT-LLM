@@ -325,6 +325,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                             rcp6,
                         )
             else:
+                if cutlass.const_expr(self.use_pdl):
+                    _griddepcontrol_wait()
                 pad_cta = cta - route_ctas - quant_ctas
                 slot = m * TOP_K + pad_cta * _PAD_SLOTS_PER_CTA + tidx
                 if slot < capacity * TOP_K:

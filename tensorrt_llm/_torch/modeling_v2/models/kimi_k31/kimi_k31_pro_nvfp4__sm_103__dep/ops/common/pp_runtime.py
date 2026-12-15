@@ -358,6 +358,40 @@ def _reserve_pp_seq_slots(scheduler, compute, claims, refused, leader_slots=None
     return refused
 
 
+def _release_pp_claim(scheduler, req) -> None:
+    """Undo a provisionally reserved PP context chunk without discarding committed history."""
+    if getattr(req, "is_first_context_chunk", True):
+        scheduler.release_context_admission(req)
+        return
+    grew = getattr(req, "_k31_pp_grew_managers", None)
+    req._k31_pp_grew_managers = None
+    if grew is None:
+        return
+    for attr in grew:
+        mgr = getattr(scheduler, attr, None)
+        if mgr is not None and hasattr(mgr, "revert_unexecuted_context_chunk"):
+            mgr.revert_unexecuted_context_chunk(req)
+
+
+def _record_pp_continuation_growth(scheduler, req) -> None:
+    """Record which KV managers grew *req* for a provisional continuation claim."""
+    grew: list[str] = []
+    for attr, cap_attr in (
+        ("kv_cache_manager", "py_ctx_pre_resize_cap"),
+        ("draft_kv_cache_manager", "py_draft_ctx_pre_resize_cap"),
+    ):
+        if getattr(scheduler, attr, None) is not None and getattr(req, cap_attr, None) is not None:
+            grew.append(attr)
+    req._k31_pp_grew_managers = tuple(grew)
+
+
+def _clear_pp_continuation_pre_resize_caps(req) -> None:
+    for cap_attr in ("py_ctx_pre_resize_cap", "py_draft_ctx_pre_resize_cap"):
+        if hasattr(req, cap_attr):
+            setattr(req, cap_attr, None)
+    req._k31_pp_grew_managers = None
+
+
 def _settle_pp_claim(scheduler, req, plan, common: int, *, refused: bool = False) -> bool:
     """Keep the native reservation only after every stage confirmed this exact start."""
     counts = getattr(scheduler, "_k31_pp_admit_counts", None)
@@ -367,9 +401,13 @@ def _settle_pp_claim(scheduler, req, plan, common: int, *, refused: bool = False
         counts["ok"] += 1
         req._k31_pp_reuse_cap = None
         req._k31_pp_recompute_prefix = False
+        req._k31_pp_grew_managers = None
         return True
     _release_pp_seq_slot(scheduler, req)
-    scheduler.release_context_admission(req)
+    _release_pp_claim(scheduler, req)
+    if not getattr(req, "is_first_context_chunk", True):
+        counts["refuse"] += 1
+        return False
     req._k31_pp_recompute_prefix = common == 0
     if common > 0 and (not refused or common < plan[0]):
         req._k31_pp_reuse_cap = common
@@ -434,7 +472,7 @@ def _finish_pp_admissions(
                 continue
             if any_agent_unready:
                 _release_pp_seq_slot(scheduler, req)
-                scheduler.release_context_admission(req)
+                _release_pp_claim(scheduler, req)
                 released_count += 1
                 if record_rejected:
                     rejected = getattr(scheduler, "_k31_pp_recently_rejected_ids", None)
@@ -459,7 +497,7 @@ def _finish_pp_admissions(
                     if rejected is None:
                         rejected = scheduler._k31_pp_recently_rejected_ids = set()
                     rejected.add(int(req.request_id))
-                if any_refused:
+                if any_refused or not getattr(req, "is_first_context_chunk", True):
                     vote_had_refused = True
         if vote_had_ok or any_deferred:
             if hasattr(scheduler, "_stalled_schedules"):
@@ -489,6 +527,14 @@ def _queue_pp_admissions(scheduler, batch, dist) -> None:
         refused = _reserve_pp_seq_slots(
             scheduler, compute, claims, refused, batch._k31_pp_claim_slots
         )
+    for req, plan in claims:
+        if (
+            not getattr(req, "is_first_context_chunk", True)
+            and req.request_id not in refused
+            and req.context_current_position == plan[0]
+            and getattr(req, "_k31_pp_grew_managers", None) is None
+        ):
+            _record_pp_continuation_growth(scheduler, req)
     positions = _pp_claim_positions(
         claims,
         refused,
@@ -506,9 +552,10 @@ def _queue_pp_admissions(scheduler, batch, dist) -> None:
         batch.reset_context_requests([req for req in requests if req.request_id not in new_ids])
 
 
-def _agree_pp_context_reuse(scheduler, batch, dist) -> None:
-    """Release a fresh admission everywhere if any stage could not claim its recurrent state."""
-    reuse_ids = getattr(batch, "_k31_reused_ctx", ())
+def _agree_pp_context_reuse(scheduler, batch, dist, *, reuse_ids=None) -> None:
+    """Release an unagreed context claim everywhere if any stage could not allocate it."""
+    if reuse_ids is None:
+        reuse_ids = getattr(batch, "_k31_reused_ctx", ())
     if not reuse_ids:
         if batch.context_requests or batch.encoder_requests or batch.generation_requests:
             scheduler._k31_pp_sync_refusals = 0
@@ -516,15 +563,16 @@ def _agree_pp_context_reuse(scheduler, batch, dist) -> None:
     chunks = batch._k31_ctx_chunks
     requests = batch.context_requests
     refused = getattr(batch, "_k31_admission_refused", ())
+    reuse_set = set(reuse_ids)
     misses = [
         req.request_id
         for req in requests
-        if req.request_id in reuse_ids
+        if req.request_id in reuse_set
         and (req.request_id in refused or req.context_current_position != chunks[req.request_id][0])
     ]
     local_ready = _local_agent_ready(scheduler)
     local_deferred = _local_deferred_reclaim(scheduler) or not local_ready
-    # One fixed-size reduction per group of fresh admissions. Each position
+    # One fixed-size reduction per group of context claims. Each position
     # in the buffer is identified by the Stage-0 schedule on every rank; the
     # trailing flag agrees across PP stages on whether any stage has deferred
     # reclaim or a fenced recovery agent so `_k31_pp_sync_refusals`,
@@ -549,15 +597,26 @@ def _agree_pp_context_reuse(scheduler, batch, dist) -> None:
     if retry:
         rejected_reqs = [req for req in requests if req.request_id in retry]
         for req in rejected_reqs:
-            scheduler.release_context_admission(req)
-            if not any_agent_unready:
+            _release_pp_claim(scheduler, req)
+            if not any_agent_unready and getattr(req, "is_first_context_chunk", True):
                 req._k31_pp_recompute_prefix = chunks[req.request_id][0] > 0
         kept_ctx = [req for req in requests if req.request_id not in retry]
+        for req in kept_ctx:
+            if req.request_id in reuse_set:
+                req._k31_pp_grew_managers = None
         batch.reset_context_requests(kept_ctx)
         logger.warning(
             "Recomputing PP context prefixes missing from a stage for requests %s", retry
         )
         whole_batch_rejected = not (kept_ctx or batch.encoder_requests or batch.generation_requests)
+        if not whole_batch_rejected and getattr(batch, "_k31_async_claims", False):
+            # In fallback mode, unagreed async first claims sitting in `kept_ctx` will be
+            # stripped immediately by `_queue_pp_admissions`, so they are not real forward work.
+            async_pending = set(getattr(batch, "_k31_reused_ctx", ()))
+            real_kept = [req for req in kept_ctx if req.request_id not in async_pending]
+            whole_batch_rejected = not (
+                real_kept or batch.encoder_requests or batch.generation_requests
+            )
         if whole_batch_rejected and any_deferred is None:
             any_deferred = any(bool(v) for v in dist.pp_allgather(local_deferred))
         if whole_batch_rejected and not any_deferred:
@@ -572,8 +631,18 @@ def _agree_pp_context_reuse(scheduler, batch, dist) -> None:
                 scheduler._k31_pp_sync_refusals = sync_stalls
         else:
             scheduler._k31_pp_sync_refusals = 0
+            if not whole_batch_rejected:
+                if hasattr(scheduler, "_stalled_schedules"):
+                    scheduler._stalled_schedules = 0
+                scheduler._k31_pp_refusal_stalls = 0
     else:
+        for req in requests:
+            if req.request_id in reuse_set:
+                req._k31_pp_grew_managers = None
         scheduler._k31_pp_sync_refusals = 0
+        if hasattr(scheduler, "_stalled_schedules"):
+            scheduler._stalled_schedules = 0
+        scheduler._k31_pp_refusal_stalls = 0
 
 
 def _is_pp_first_claim(req) -> bool:
@@ -583,6 +652,19 @@ def _is_pp_first_claim(req) -> bool:
         and not req.py_served_prefix_end
         and not req.is_dummy_request
     )
+
+
+def _is_pp_continuation_claim(req) -> bool:
+    return (
+        req.is_context_init_state
+        and not req.is_first_context_chunk
+        and not getattr(req, "_k31_pp_reserved_chunk", None)
+        and not req.is_dummy_request
+    )
+
+
+def _is_pp_context_claim(req) -> bool:
+    return _is_pp_first_claim(req) or _is_pp_continuation_claim(req)
 
 
 def _schedule_pp_fallback(scheduler, requests, inflight, schedule):
@@ -601,8 +683,14 @@ def _schedule_pp_fallback(scheduler, requests, inflight, schedule):
     # scheduler from falsely failing another waiting request against `prev_stalled`.
     if has_pending_votes and hasattr(scheduler, "_stalled_schedules"):
         scheduler._stalled_schedules = 0
+    for req in requests:
+        if req.request_id not in inflight and _is_pp_continuation_claim(req):
+            _clear_pp_continuation_pre_resize_caps(req)
     out = schedule(scheduler, requests, inflight)
-    real_ctx = [req for req in out.context_requests if not _is_pp_first_claim(req)]
+    for req in out.context_requests:
+        if _is_pp_continuation_claim(req):
+            _record_pp_continuation_growth(scheduler, req)
+    real_ctx = [req for req in out.context_requests if not _is_pp_context_claim(req)]
     real_forward = bool(
         out.encoder_requests
         or real_ctx
@@ -628,8 +716,8 @@ def _schedule_pp_fallback(scheduler, requests, inflight, schedule):
             else 0
         )
     )
-    provisional_fresh = [req for req in out.context_requests if _is_pp_first_claim(req)]
-    if has_pending_votes or (inner_cleared and (provisional_fresh or refusal_stalls > 0)):
+    provisional_claims = [req for req in out.context_requests if _is_pp_context_claim(req)]
+    if has_pending_votes or (inner_cleared and (provisional_claims or refusal_stalls > 0)):
         scheduler._stalled_schedules = prev_stalled
     if refusal_stalls > 0:
         scheduler._k31_pp_refusal_stalls = 0
@@ -641,13 +729,16 @@ def _schedule_pp_fallback(scheduler, requests, inflight, schedule):
         failed = getattr(scheduler, "_failed_requests", None)
         if failed and out.failed_requests is not failed:
             out.failed_requests.extend(failed)
-    if out.failed_requests and provisional_fresh:
+    if out.failed_requests and provisional_claims:
         failed_ids = {req.request_id for req in out.failed_requests}
         kept = []
         for req in out.context_requests:
-            if req.request_id in failed_ids and _is_pp_first_claim(req):
-                if hasattr(scheduler, "release_context_admission"):
-                    scheduler.release_context_admission(req)
+            if req.request_id in failed_ids and _is_pp_context_claim(req):
+                if getattr(req, "is_first_context_chunk", True):
+                    if hasattr(scheduler, "release_context_admission"):
+                        scheduler.release_context_admission(req)
+                else:
+                    _release_pp_claim(scheduler, req)
             else:
                 kept.append(req)
         out.context_requests[:] = kept
@@ -838,18 +929,23 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import BudgetTracker, ScheduleAction
 
     current, fresh = [], []
+    continuations = []
     for req in requests:
-        if req.is_context_init_state and req.request_id not in inflight and _is_pp_first_claim(req):
-            fresh.append(req)
-        else:
-            if (
-                req.request_id not in inflight
-                and not req.is_context_init_state
-                and scheduler.is_request_in_schedulable_state(req)
+        if req.is_context_init_state and req.request_id not in inflight:
+            if _is_pp_first_claim(req):
+                fresh.append(req)
+                continue
+            if _is_pp_continuation_claim(req):
+                continuations.append(req)
+                continue
+        if req.request_id not in inflight and not req.is_context_init_state:
+            if scheduler.is_request_in_schedulable_state(req) or getattr(
+                req, "is_disagg_generation_init_state", False
             ):
                 return _schedule_pp_fallback(scheduler, requests, inflight, schedule)
-            current.append(req)
-    if not fresh:
+        current.append(req)
+    pending_claims = continuations + fresh
+    if not pending_claims:
         prev_stalled = getattr(scheduler, "_stalled_schedules", 0)
         has_pending_votes = bool(getattr(scheduler, "_k31_pp_votes", ()))
         out = schedule(scheduler, current, inflight)
@@ -867,10 +963,89 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
     prev_stalled = getattr(scheduler, "_stalled_schedules", 0)
     planner = scheduler._prefix_wait_planner
     scheduler._prefix_wait_planner = None
+    has_current_schedulable = any(
+        req.request_id not in inflight and req.is_context_init_state for req in current
+    )
+    direct_continuations_attempted = False
     try:
-        actual = schedule(scheduler, current, inflight)
+        if continuations and not has_current_schedulable:
+            # Avoid an empty-forward bubble (and ADP fleet veto) when unreserved continuations
+            # are the only runnable work: schedule them directly with full native Stage-0
+            # preemption, then agree follower allocation synchronously before forward.
+            direct_continuations_attempted = True
+            for req in continuations:
+                _clear_pp_continuation_pre_resize_caps(req)
+            fresh_ids = {req.request_id for req in fresh}
+            sched_with_cont = [req for req in requests if req.request_id not in fresh_ids]
+            actual = schedule(scheduler, sched_with_cont, inflight)
+            for req in actual.context_requests:
+                if _is_pp_continuation_claim(req):
+                    _record_pp_continuation_growth(scheduler, req)
+            if actual.encoder_requests or actual.context_requests or actual.generation_requests:
+                scheduled_cont_ids = {req.request_id for req in actual.context_requests}
+                continuations = [
+                    req for req in continuations if req.request_id not in scheduled_cont_ids
+                ]
+            else:
+                continuations = []
+            pending_claims = continuations + fresh
+        else:
+            has_held_attr = hasattr(scheduler, "_transfer_held_requests")
+            saved_held = list(scheduler._transfer_held_requests) if has_held_attr else None
+            actual = schedule(scheduler, current, inflight)
+            if (
+                continuations
+                and not actual.failed_requests
+                and not (
+                    actual.encoder_requests or actual.context_requests or actual.generation_requests
+                )
+            ):
+                direct_continuations_attempted = True
+                if has_held_attr:
+                    scheduler._transfer_held_requests = saved_held
+                if hasattr(scheduler, "_stalled_schedules"):
+                    scheduler._stalled_schedules = prev_stalled
+                for req in continuations:
+                    _clear_pp_continuation_pre_resize_caps(req)
+                fresh_ids = {req.request_id for req in fresh}
+                sched_with_cont = [req for req in requests if req.request_id not in fresh_ids]
+                actual = schedule(scheduler, sched_with_cont, inflight)
+                for req in actual.context_requests:
+                    if _is_pp_continuation_claim(req):
+                        _record_pp_continuation_growth(scheduler, req)
+                if actual.encoder_requests or actual.context_requests or actual.generation_requests:
+                    scheduled_cont_ids = {req.request_id for req in actual.context_requests}
+                    continuations = [
+                        req for req in continuations if req.request_id not in scheduled_cont_ids
+                    ]
+                else:
+                    continuations = []
+                pending_claims = continuations + fresh
     finally:
         scheduler._prefix_wait_planner = planner
+
+    if (
+        getattr(actual, "fitting_disagg_gen_init_requests", ())
+        or actual.generation_requests
+        or actual.encoder_requests
+    ):
+        # A mixed batch disables PP context agreement in `from_scheduler_result`, so skip
+        # lookahead proposals here to avoid allocating provisional KV growth without a vote.
+        return actual
+    if not pending_claims:
+        if actual.encoder_requests or actual.context_requests or actual.generation_requests:
+            if hasattr(scheduler, "_stalled_schedules"):
+                scheduler._stalled_schedules = 0
+            scheduler._k31_pp_refusal_stalls = 0
+        elif actual.failed_requests:
+            scheduler._k31_pp_refusal_stalls = 0
+        elif (
+            direct_continuations_attempted
+            and bool(getattr(scheduler, "_k31_pp_votes", ()))
+            and getattr(scheduler, "_stalled_schedules", None) == 0
+        ):
+            scheduler._stalled_schedules = prev_stalled
+        return actual
 
     selected = {req.request_id for req in actual.context_requests}
     held = [
@@ -929,7 +1104,7 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
                 refusal_stalls > 0 or (not proposals and inner_cleared and not has_held_claims)
             )
             if need_tick and hasattr(scheduler, "_detect_deadlock"):
-                scheduler._detect_deadlock(requests, inflight, fresh, set(), False)
+                scheduler._detect_deadlock(requests, inflight, pending_claims, set(), False)
                 failed = getattr(scheduler, "_failed_requests", None)
                 if failed and actual.failed_requests is not failed:
                     actual.failed_requests.extend(failed)
@@ -938,8 +1113,11 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
             kept = []
             for req in proposals:
                 if req.request_id in failed_ids:
-                    if hasattr(scheduler, "release_context_admission"):
-                        scheduler.release_context_admission(req)
+                    if getattr(req, "is_first_context_chunk", True):
+                        if hasattr(scheduler, "release_context_admission"):
+                            scheduler.release_context_admission(req)
+                    else:
+                        _release_pp_claim(scheduler, req)
                 else:
                     kept.append(req)
             proposals[:] = kept
@@ -958,14 +1136,17 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
     )
     slots = scheduler.max_num_requests - len(held)
     seq_slots = getattr(scheduler, "_k31_pp_seq_slots", None)
-    if seq_slots is not None:
-        slots = min(slots, _available_pp_seq_slots(seq_slots, actual.context_requests))
+    fresh_seq_slots = (
+        _available_pp_seq_slots(seq_slots, actual.context_requests)
+        if seq_slots is not None
+        else None
+    )
     mapper = getattr(scheduler.kv_cache_manager, "index_mapper", None)
     if mapper is not None:
         free = mapper.num_free_slots()
         if free < slots:
             caches = scheduler.kv_cache_manager.kv_cache_map
-            slots = min(slots, free + sum(req.py_request_id in caches for req in fresh))
+            slots = min(slots, free + sum(req.py_request_id in caches for req in pending_claims))
     if slots <= 0 or lookahead_tokens <= 0:
         return _finalize_stall()
     budget = BudgetTracker(lookahead_tokens, slots)
@@ -983,7 +1164,7 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
     held = sum(shares)
     budget.hold(held, len(starved))
     lookahead_pass = next(_PP_ONBOARD_PASS_COUNTER)
-    for late, group in ((False, others), (True, starved)):
+    for late, group in ((False, continuations + others), (True, starved)):
         if late:
             budget.release(held, len(starved))
         for index, req in enumerate(group):
@@ -993,12 +1174,24 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
                 cap = budget.remaining_tokens - held
             if budget.requests_full or not scheduler._has_context_chunk_budget(budget):
                 break
+            if (
+                fresh_seq_slots is not None
+                and seq_slots.get_slot(req.request_id) is None
+                and fresh_seq_slots <= 0
+            ):
+                continue
             if req.request_id in waits and (
                 waits[req.request_id] is None or waits[req.request_id] in owners
             ):
                 continue
-            if proposals and scheduler._first_chunk_waits_for_budget(req, budget):
+            if (
+                req.is_first_context_chunk
+                and proposals
+                and scheduler._first_chunk_waits_for_budget(req, budget)
+            ):
                 continue
+            if not req.is_first_context_chunk:
+                _clear_pp_continuation_pre_resize_caps(req)
             # Lookahead must never evict work selected for this forward. Native
             # prepare and resize check both the index mapper and actual KV pools.
             # Onboard each lookahead pass on its own side CUDA stream from the
@@ -1015,6 +1208,10 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
                 break
             if action is not ScheduleAction.SCHEDULED:
                 continue
+            if not req.is_first_context_chunk:
+                _record_pp_continuation_growth(scheduler, req)
+            if fresh_seq_slots is not None and seq_slots.get_slot(req.request_id) is None:
+                fresh_seq_slots -= 1
             proposals.append(req)
             owners.add(req.request_id)
             budget.commit(req, cost, 0)
@@ -2648,8 +2845,19 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         orig_from_sched = SerializableSchedulerOutput.from_scheduler_result
         orig_pp_sched_prop = PyExecutor._pp_schedule_and_propagate
         orig_v2_sched_req = KVCacheV2Scheduler.schedule_request
+        orig_v2_suspend_req = KVCacheV2Scheduler._suspend_request
         orig_srpt_clock = KVCacheV2Scheduler._advance_ctx_srpt_clock
         orig_update_context = PyExecutor._update_v2_context_resources
+
+        def _k31_v2_suspend_request(self, req):
+            recorded = getattr(self, "_k31_pp_suspended_ids", None)
+            if recorded is not None:
+                recorded.add(int(req.request_id))
+            if getattr(req, "_k31_pp_reserved_chunk", None) is not None:
+                req._k31_pp_reserved_chunk = None
+            if getattr(req, "_k31_pp_grew_managers", None) is not None:
+                req._k31_pp_grew_managers = None
+            return orig_v2_suspend_req(self, req)
 
         def _k31_update_context(self, scheduled_batch):
             if (
@@ -2701,6 +2909,22 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             if rejected_ids:
                 out._k31_pp_settled_rejected_ids = tuple(sorted(rejected_ids))
                 rejected_ids.clear()
+            suspended_ids = set(getattr(scheduler, "_k31_pp_suspended_ids", None) or ())
+            if getattr(scheduler, "_k31_pp_suspended_ids", None) is not None:
+                scheduler._k31_pp_suspended_ids = None
+            for paused in getattr(scheduled_requests, "paused_requests", ()):
+                suspended_ids.add(int(paused.request_id))
+            if suspended_ids:
+                out._k31_pp_suspended_ids = scheduled_requests._k31_pp_suspended_ids = tuple(
+                    sorted(suspended_ids)
+                )
+            s0_pending_ids = getattr(scheduler, "_k31_pp_s0_pending_ids", None)
+            if s0_pending_ids is not None:
+                scheduler._k31_pp_s0_pending_ids = None
+                if s0_pending_ids:
+                    out._k31_pp_s0_pending_ids = scheduled_requests._k31_pp_s0_pending_ids = tuple(
+                        sorted(s0_pending_ids)
+                    )
             out._k31_async_claims = scheduled_requests._k31_async_claims = (
                 scheduler is not None and not _PP_RUNTIME_CFG["agree_pp_reuse"]
             )
@@ -2710,7 +2934,26 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 and not scheduled_requests.generation_requests
                 and not scheduled_requests.encoder_requests
             ):
-                reuse_ids = tuple(req.request_id for req in planned if _is_pp_first_claim(req))
+                if out._k31_async_claims:
+                    sync_claims = tuple(
+                        req.request_id
+                        for req in scheduled_requests.context_requests
+                        if _is_pp_continuation_claim(req)
+                    )
+                    sync_set = set(sync_claims)
+                    if sync_claims:
+                        out._k31_sync_ctx_claims = scheduled_requests._k31_sync_ctx_claims = (
+                            sync_claims
+                        )
+                    reuse_ids = tuple(
+                        req.request_id
+                        for req in planned
+                        if _is_pp_context_claim(req) and req.request_id not in sync_set
+                    )
+                else:
+                    reuse_ids = tuple(
+                        req.request_id for req in planned if _is_pp_context_claim(req)
+                    )
                 out._k31_reused_ctx = scheduled_requests._k31_reused_ctx = reuse_ids
                 slots = getattr(scheduler, "_k31_pp_seq_slots", None)
                 if out._k31_async_claims and reuse_ids and slots is not None:
@@ -2725,7 +2968,9 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     ]
                     refused = _reserve_pp_seq_slots(scheduler, compute, claims, ())
                     slot_plan = {
-                        rid: slots.get_slot(rid) for rid in reuse_ids if rid not in refused
+                        rid: slots.get_slot(rid)
+                        for rid in reuse_ids
+                        if rid not in refused and slots.get_slot(rid) is not None
                     }
                     out._k31_pp_claim_slots = scheduled_requests._k31_pp_claim_slots = slot_plan
             return out
@@ -2769,10 +3014,14 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             finally:
                 _PP_LOOKAHEAD.reset(ahead)
                 _PP_ADMISSION_SCHEDULER.reset(check)
-            if not self.enable_attention_dp and getattr(res[0], "_k31_reused_ctx", ()):
+            if not self.enable_attention_dp and (
+                getattr(res[0], "_k31_reused_ctx", ())
+                or getattr(res[0], "_k31_sync_ctx_claims", ())
+            ):
                 # A TP group shares a schedule across several independent PP columns.
                 # Only attention DP can retry a request within its own column.
                 res[0]._k31_reused_ctx = ()
+                res[0]._k31_sync_ctx_claims = ()
             if not self._pp_rank_schedules() and getattr(self, "_is_kv_manager_v2", False):
                 scheduled_batch, fitting_disagg_gen_init_requests, _, _ = res
                 # Capture the exact batch Stage 0 chose so PP stages 1..pp-1 allocate V2 KV
@@ -2789,6 +3038,72 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         def _k31_try_context(self, req, budget, preempt_for_pages, token_cap=None):
             plan = getattr(req, "_k31_pp_reserved_chunk", None)
             if plan is None:
+                forced_mixed = getattr(self, "_k31_pp_forced_mixed_chunks", None)
+                if forced_mixed is not None:
+                    info = forced_mixed.get(int(req.request_id))
+                    if info is not None:
+                        from tensorrt_llm._torch.pyexecutor.llm_request import (
+                            get_draft_token_length,
+                            rewind_context_after_cache_drop,
+                        )
+                        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
+                            ScheduleAction,
+                        )
+
+                        s0_pos, s0_chunk, s0_snaps = info
+                        rid = int(req.request_id)
+                        lookup_points = getattr(self, "_k31_pp_forced_mixed_lookup", {}).get(rid)
+                        if lookup_points is not None:
+                            _set_pp_snapshot_points(req, lookup_points)
+                        if not self._prepare_context_pair(req):
+                            return ScheduleAction.SKIP, 0, False
+                        if int(req.context_current_position) > int(s0_pos):
+                            if not getattr(req, "is_first_context_chunk", True):
+                                return ScheduleAction.SKIP, 0, False
+                            self._free_kv_caches(req)
+                            rewind_context_after_cache_drop(
+                                req, self.kv_cache_manager.tokens_per_block
+                            )
+                            caps = getattr(self.kv_cache_manager, "_k31_pp_reuse_caps", None)
+                            if isinstance(caps, dict):
+                                caps[rid] = max(int(s0_pos), 0)
+                            if not self._prepare_context_pair(req):
+                                return ScheduleAction.SKIP, 0, False
+                            if int(req.context_current_position) > int(s0_pos):
+                                self._free_kv_caches(req)
+                                rewind_context_after_cache_drop(
+                                    req, self.kv_cache_manager.tokens_per_block
+                                )
+                                if isinstance(caps, dict):
+                                    caps[rid] = 0
+                                if not self._prepare_context_pair(req):
+                                    return ScheduleAction.SKIP, 0, False
+                        if int(req.context_current_position) != int(s0_pos):
+                            return ScheduleAction.SKIP, 0, False
+                        target_chunk = max(int(s0_chunk), 1)
+                        if int(req.context_remaining_length) < target_chunk:
+                            return ScheduleAction.SKIP, 0, False
+                        _set_pp_snapshot_points(req, s0_snaps)
+                        req.context_chunk_size = target_chunk
+                        replay_fn = getattr(self.kv_cache_manager, "context_replay_tokens", None)
+                        replay_tokens = (replay_fn(req) or 0) if callable(replay_fn) else 0
+                        draft_len = get_draft_token_length(req) if req.is_last_context_chunk else 0
+                        chunk_tokens = target_chunk + replay_tokens + draft_len
+                        resize_tokens = target_chunk + draft_len
+                        if not budget.can_fit_tokens(chunk_tokens):
+                            return ScheduleAction.SKIP, 0, False
+                        if not self._try_allocate_context(req, resize_tokens):
+                            return ScheduleAction.SKIP, 0, False
+                        if getattr(self, "cross_kv_cache_manager", None) is not None:
+                            cross_action = self._try_schedule_cross_context(req)
+                            if cross_action is not ScheduleAction.SCHEDULED:
+                                self._suspend_request(req)
+                                return cross_action, 0, False
+                        return (
+                            ScheduleAction.SCHEDULED,
+                            chunk_tokens,
+                            target_chunk < int(req.context_remaining_length),
+                        )
                 return orig_try_context(self, req, budget, preempt_for_pages, token_cap)
             from tensorrt_llm._torch.pyexecutor.llm_request import get_draft_token_length
             from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import ScheduleAction
@@ -2819,8 +3134,15 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             forced = getattr(self, "_k31_pp_forced_batch", None)
             if forced is None:
                 clock_requests = active_requests
+                self._k31_pp_suspended_ids = set()
+                self._k31_pp_s0_pending_ids = set()
                 if getattr(self, "_k31_pp_votes", None):
                     _finish_pp_admissions(self, record_rejected=True)
+                    self._k31_pp_s0_pending_ids = {
+                        int(r.request_id)
+                        for r in active_requests
+                        if getattr(r, "_k31_pp_pending", False)
+                    }
                     active_requests = [
                         r for r in active_requests if not getattr(r, "_k31_pp_pending", False)
                     ]
@@ -2861,7 +3183,15 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                             self, active_requests, inflight_request_ids, orig_v2_sched_req
                         )
                 else:
+                    for req in active_requests:
+                        if req.request_id not in inflight_request_ids and _is_pp_continuation_claim(
+                            req
+                        ):
+                            _clear_pp_continuation_pre_resize_caps(req)
                     out = orig_v2_sched_req(self, active_requests, inflight_request_ids)
+                    for req in out.context_requests:
+                        if _is_pp_continuation_claim(req):
+                            _record_pp_continuation_growth(self, req)
                 if held_only:
                     if hasattr(self, "_stalled_schedules"):
                         self._stalled_schedules = 0
@@ -2870,13 +3200,19 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             self._k31_pp_forced_batch = None
             scheduled_batch, fitting_disagg = forced
             forced_chunks = getattr(scheduled_batch, "_k31_ctx_chunks", None) or {}
+            s0_suspended = getattr(scheduled_batch, "_k31_pp_suspended_ids", ())
+            s0_recompute = tuple(
+                int(r.request_id) for r in getattr(scheduled_batch, "recompute_paused_requests", ())
+            )
             if getattr(self, "_k31_pp_votes", None):
                 settled_rejected = getattr(scheduled_batch, "_k31_pp_settled_rejected_ids", ())
-                wait_ids = (
-                    set(forced_chunks).union(settled_rejected)
-                    if settled_rejected
-                    else forced_chunks
-                )
+                wait_ids = set(forced_chunks)
+                if settled_rejected:
+                    wait_ids.update(settled_rejected)
+                if s0_suspended:
+                    wait_ids.update(s0_suspended)
+                if s0_recompute:
+                    wait_ids.update(s0_recompute)
                 _finish_pp_admissions(self, wait_ids)
             ctx_reqs = [
                 *scheduled_batch.context_requests,
@@ -2885,8 +3221,122 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             gen_reqs = list(scheduled_batch.generation_requests)
             enc_reqs = list(scheduled_batch.encoder_requests)
             disagg_reqs = list(fitting_disagg or ())
+            evicted = []
+            recompute_evicted = []
+            recompute_set = set(s0_recompute)
+            suspended_set = set(s0_suspended)
+            if recompute_set:
+                for other in active_requests:
+                    oid = int(other.request_id)
+                    if (
+                        oid in recompute_set
+                        and getattr(self, "_preempt_or_defer", None) is not None
+                    ):
+                        if getattr(other, "_k31_pp_reserved_chunk", None) is not None:
+                            other._k31_pp_reserved_chunk = None
+                        if getattr(other, "_k31_pp_grew_managers", None) is not None:
+                            other._k31_pp_grew_managers = None
+                        self._preempt_or_defer(other, recompute_evicted)
+            if suspended_set:
+                for other in active_requests:
+                    oid = int(other.request_id)
+                    if (
+                        oid in suspended_set
+                        and oid not in recompute_set
+                        and self.kv_cache_manager.is_request_active(oid)
+                    ):
+                        self._suspend_request(other)
+                        evicted.append(other)
             if gen_reqs or enc_reqs or disagg_reqs:
-                return orig_v2_sched_req(self, active_requests, inflight_request_ids)
+                s0_pending_set = set(getattr(scheduled_batch, "_k31_pp_s0_pending_ids", ()))
+                # Restrict follower mixed-batch candidates to Stage 0's exact selected membership
+                # across context, generation, encoder, and disagg-gen-init requests (and exclude
+                # Stage-0 suspended / recompute-paused / pending IDs) so the follower can never
+                # admit surplus generations or unselected transfers or steal Stage 0's token budget.
+                s0_ctx_ids = {int(r.request_id) for r in scheduled_batch.context_requests}
+                s0_gen_ids = {int(r.request_id) for r in gen_reqs}
+                s0_enc_ids = {int(r.request_id) for r in enc_reqs}
+                s0_disagg_ids = {int(r.request_id) for r in disagg_reqs}
+                s0_selected_ids = s0_ctx_ids | s0_gen_ids | s0_enc_ids | s0_disagg_ids
+                filtered_active = [
+                    r
+                    for r in active_requests
+                    if int(r.request_id) in s0_selected_ids
+                    and int(r.request_id) not in suspended_set
+                    and int(r.request_id) not in recompute_set
+                    and int(r.request_id) not in s0_pending_set
+                    and not getattr(r, "_k31_pp_pending", False)
+                ]
+                prev_caps = getattr(self.kv_cache_manager, "_k31_pp_reuse_caps", None)
+                prev_mixed = getattr(self, "_k31_pp_forced_mixed_chunks", None)
+                prev_mixed_lookup = getattr(self, "_k31_pp_forced_mixed_lookup", None)
+                if s0_ctx_ids and forced_chunks:
+                    self.kv_cache_manager._k31_pp_reuse_caps = {
+                        rid: int(info[0]) for rid, info in forced_chunks.items()
+                    }
+                    self._k31_pp_forced_mixed_chunks = forced_chunks
+                    self._k31_pp_forced_mixed_lookup = (
+                        getattr(scheduled_batch, "_k31_ctx_lookup_points", None) or {}
+                    )
+                try:
+                    out_mixed = orig_v2_sched_req(self, filtered_active, inflight_request_ids)
+                finally:
+                    self.kv_cache_manager._k31_pp_reuse_caps = prev_caps
+                    self._k31_pp_forced_mixed_chunks = prev_mixed
+                    self._k31_pp_forced_mixed_lookup = prev_mixed_lookup
+                out_gen_ids = {int(r.request_id) for r in out_mixed.generation_requests}
+                if out_gen_ids != s0_gen_ids:
+                    raise RuntimeError(
+                        f"PP downstream follower mixed-batch generation mismatch: "
+                        f"scheduled={sorted(out_gen_ids)} != s0={sorted(s0_gen_ids)}"
+                    )
+                out_enc_ids = {int(r.request_id) for r in out_mixed.encoder_requests}
+                if out_enc_ids != s0_enc_ids:
+                    raise RuntimeError(
+                        f"PP downstream follower mixed-batch encoder mismatch: "
+                        f"scheduled={sorted(out_enc_ids)} != s0={sorted(s0_enc_ids)}"
+                    )
+                out_disagg_ids = {
+                    int(r.request_id)
+                    for r in getattr(out_mixed, "fitting_disagg_gen_init_requests", ())
+                }
+                if out_disagg_ids != s0_disagg_ids:
+                    raise RuntimeError(
+                        f"PP downstream follower mixed-batch disagg-gen-init mismatch: "
+                        f"scheduled={sorted(out_disagg_ids)} != s0={sorted(s0_disagg_ids)}"
+                    )
+                out_ctx_by_id = {int(r.request_id): r for r in out_mixed.context_requests}
+                if set(out_ctx_by_id) != s0_ctx_ids:
+                    raise RuntimeError(
+                        f"PP downstream follower mixed-batch context mismatch: "
+                        f"scheduled={sorted(out_ctx_by_id)} != s0={sorted(s0_ctx_ids)}"
+                    )
+                for rid in s0_ctx_ids:
+                    info = forced_chunks.get(rid)
+                    if info is not None:
+                        req = out_ctx_by_id[rid]
+                        if int(req.context_current_position) != int(info[0]) or int(
+                            req.context_chunk_size
+                        ) != int(info[1]):
+                            raise RuntimeError(
+                                f"PP downstream follower mixed-batch chunk mismatch for req {rid}: "
+                                f"local=({req.context_current_position}, {req.context_chunk_size}) "
+                                f"!= s0=({info[0]}, {info[1]})"
+                            )
+                        _set_pp_snapshot_points(req, info[2])
+                if evicted:
+                    existing_paused = {int(r.request_id) for r in out_mixed.paused_requests}
+                    for other in evicted:
+                        if int(other.request_id) not in existing_paused:
+                            out_mixed.paused_requests.append(other)
+                if recompute_evicted:
+                    existing_recomp = {
+                        int(r.request_id) for r in out_mixed.recompute_paused_requests
+                    }
+                    for other in recompute_evicted:
+                        if int(other.request_id) not in existing_recomp:
+                            out_mixed.recompute_paused_requests.append(other)
+                return out_mixed
 
             from tensorrt_llm._torch.pyexecutor.llm_request import get_draft_token_length
             from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
@@ -2899,8 +3349,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     encoder_requests=[],
                     context_requests=[],
                     generation_requests=[],
-                    paused_requests=[],
-                    recompute_paused_requests=[],
+                    paused_requests=evicted,
+                    recompute_paused_requests=recompute_evicted,
                     failed_requests=[],
                     fitting_disagg_gen_init_requests=[],
                     num_fitting_requests=0,
@@ -2909,28 +3359,11 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             caps = {rid: int(info[0]) for rid, info in forced_chunks.items()}
             prev_caps = getattr(self.kv_cache_manager, "_k31_pp_reuse_caps", None)
             self.kv_cache_manager._k31_pp_reuse_caps = caps
-            scheduled_ids = {int(r.request_id) for r in ctx_reqs}
-            evicted = []
             refused = scheduled_batch._k31_admission_refused = set()
-            admissions = set(getattr(scheduled_batch, "_k31_reused_ctx", ()))
+            admissions = set(getattr(scheduled_batch, "_k31_reused_ctx", ())) | set(
+                getattr(scheduled_batch, "_k31_sync_ctx_claims", ())
+            )
             pp_exec = getattr(self, "_k31_pp_executor", None)
-
-            def _try_suspend_other_active() -> bool:
-                suspended_any = False
-                for other in reversed(active_requests):
-                    oid = int(other.request_id)
-                    if (
-                        oid in scheduled_ids
-                        or oid in inflight_request_ids
-                        or getattr(other, "_k31_pp_pending", False)
-                        or getattr(other, "_k31_pp_reserved_chunk", None)
-                    ):
-                        continue
-                    if self.kv_cache_manager.is_request_active(oid):
-                        self._suspend_request(other)
-                        evicted.append(other)
-                        suspended_any = True
-                return suspended_any
 
             proposal_ids = {r.request_id for r in getattr(scheduled_batch, "_k31_pp_proposals", ())}
             raw_retries = (
@@ -2941,9 +3374,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             def _try_reclaim_for_follower(rid) -> bool:
                 if rid in proposal_ids:
                     return False
-                if _try_suspend_other_active():
-                    return True
-                # If a pending first-chunk admission vote already finished on Stage 0 as rejected
+                # If a pending admission vote already finished on Stage 0 as rejected
                 # (freeing pages Stage 0 reused for this continuation) while the local Iallreduce
                 # handle has not flipped Test() yet, settle pending votes now before polling sends.
                 if getattr(self, "_k31_pp_votes", None):
@@ -3046,10 +3477,20 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                                 f"PP downstream follower failed to prepare KV for req {rid} "
                                 f"(s0_pos={s0_pos}, s0_chunk={s0_chunk})"
                             )
-                        # Guard against a follower holding a deeper cached prefix than Stage 0:
-                        # re-claim capped strictly to s0_pos so every PP stage runs the exact same
-                        # [s0_pos, s0_pos + s0_chunk) slice.
+                        # Guard against a follower holding a deeper cached prefix than Stage 0 on a
+                        # first-chunk claim: re-claim capped strictly to s0_pos so every PP stage
+                        # runs the exact same [s0_pos, s0_pos + s0_chunk) slice. Never destructively
+                        # free/rewind committed history for a continuation chunk — refuse mismatch.
                         if int(req.context_current_position) > int(s0_pos):
+                            if not getattr(req, "is_first_context_chunk", True):
+                                if rid in admissions:
+                                    refused.add(rid)
+                                    continue
+                                raise RuntimeError(
+                                    f"PP downstream follower continuation ahead of leader for req {rid}: "
+                                    f"local_pos={req.context_current_position} > s0_pos={s0_pos} "
+                                    f"(s0_chunk={s0_chunk}); aborting before destructive rewind"
+                                )
                             from tensorrt_llm._torch.pyexecutor.llm_request import (
                                 rewind_context_after_cache_drop,
                             )
@@ -3094,7 +3535,9 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                             )
                         if int(req.context_current_position) != int(s0_pos):
                             if rid in admissions:
-                                # The claim stays pinned until every stage agrees on this admission.
+                                if not getattr(req, "is_first_context_chunk", True):
+                                    refused.add(rid)
+                                # First-chunk claim stays pinned until every stage agrees on this admission.
                                 continue
                             raise RuntimeError(
                                 f"PP downstream follower position mismatch for req {rid}: "
@@ -3115,6 +3558,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                             draft_len = get_draft_token_length(req)
                             if draft_len > 0:
                                 resize_tokens += draft_len
+                        if not getattr(req, "is_first_context_chunk", True):
+                            _clear_pp_continuation_pre_resize_caps(req)
                         allocated = False
                         reprepared = True
                         for _attempt in range(17):
@@ -3149,6 +3594,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                                 f"PP downstream follower failed to allocate {resize_tokens} KV tokens "
                                 f"for req {rid} (s0_pos={s0_pos}, s0_chunk={s0_chunk})"
                             )
+                        if not getattr(req, "is_first_context_chunk", True) and rid in admissions:
+                            _record_pp_continuation_growth(self, req)
                     finally:
                         if side_token is not None:
                             _PP_ONBOARD_SIDE_STREAM.reset(side_token)
@@ -3157,7 +3604,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                     context_requests=ctx_reqs,
                     generation_requests=[],
                     paused_requests=evicted,
-                    recompute_paused_requests=[],
+                    recompute_paused_requests=recompute_evicted,
                     failed_requests=self._failed_requests,
                     fitting_disagg_gen_init_requests=[],
                     num_fitting_requests=len(ctx_reqs),
@@ -3215,6 +3662,10 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             ``starved_ctx`` per iteration on PP>1 context schedulers, reserving at most 25% of the
             chunk budget for starved long prompts while short high-hit returning turns continue
             without HoL blocking."""
+            if getattr(self, "_k31_pp_forced_mixed_chunks", None) is not None:
+                # Stage 0 already chose exact chunk sizes for this forced mixed-batch replay;
+                # bypass local follower starvation holds so differing ages cannot reject them.
+                return list(pending_ctx), []
             others, starved = orig_split_starved(self, pending_ctx)
             if (
                 not starved
@@ -3297,7 +3748,18 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                             dispatched.append((req, plan))
                             req._k31_pp_reserved_chunk = None
                     scheduled_batch._k31_dispatched_claims = dispatched
+                    sync_claims = getattr(scheduled_batch, "_k31_sync_ctx_claims", ())
+                    if sync_claims:
+                        _agree_pp_context_reuse(
+                            self.scheduler, scheduled_batch, self.dist, reuse_ids=sync_claims
+                        )
                     _queue_pp_admissions(self.scheduler, scheduled_batch, self.dist)
+                    if not sync_claims and (
+                        scheduled_batch.context_requests
+                        or scheduled_batch.encoder_requests
+                        or scheduled_batch.generation_requests
+                    ):
+                        self.scheduler._k31_pp_sync_refusals = 0
                     counts = getattr(self.scheduler, "_k31_pp_admit_counts", None)
                     if counts and self.iter_counter % 100 == 0:
                         if self.dist.is_first_pp_rank:
@@ -3346,10 +3808,16 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 scheduled_requests._k31_async_claims = getattr(self, "_k31_async_claims", False)
                 if hasattr(self, "_k31_reused_ctx"):
                     scheduled_requests._k31_reused_ctx = self._k31_reused_ctx
+                if hasattr(self, "_k31_sync_ctx_claims"):
+                    scheduled_requests._k31_sync_ctx_claims = self._k31_sync_ctx_claims
                 if hasattr(self, "_k31_pp_settled_rejected_ids"):
                     scheduled_requests._k31_pp_settled_rejected_ids = (
                         self._k31_pp_settled_rejected_ids
                     )
+                if hasattr(self, "_k31_pp_suspended_ids"):
+                    scheduled_requests._k31_pp_suspended_ids = self._k31_pp_suspended_ids
+                if hasattr(self, "_k31_pp_s0_pending_ids"):
+                    scheduled_requests._k31_pp_s0_pending_ids = self._k31_pp_s0_pending_ids
             return scheduled_requests, fitting, num_fit
 
         SerializableSchedulerOutput.from_scheduler_result = _k31_from_scheduler_result
@@ -3363,6 +3831,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         KVCacheV2Scheduler._try_schedule_context = _k31_try_context
         KVCacheV2Scheduler._advance_ctx_srpt_clock = _k31_srpt_clock
         KVCacheV2Scheduler.schedule_request = _k31_v2_schedule_request
+        KVCacheV2Scheduler._suspend_request = _k31_v2_suspend_request
         KVCacheV2Scheduler._uncached_tokens = _k31_uncached_tokens
         KVCacheV2Scheduler._split_starved_ctx = _k31_split_starved_ctx
         PyExecutor._k31_pp_v2_schedule_sync_patched = True
@@ -3736,9 +4205,9 @@ def prewarm_pp_context_kernels(
                         mx=True,
                     )
 
-        # 3. Compile the packed convolution for one to five requests at every supported width.
+        # 3. Compile and load the packed convolution for one to five requests at every supported width.
         if torch.cuda.get_device_capability(device) == (10, 3):
-            _jp.prewarm_packed_conv(launch=_jp.prewarm_enabled())
+            _jp.prewarm_packed_conv()
 
         # 4. Prewarm FP8 MLA context Q pack / fill Triton kernels (_prepare_fp8_ctx_q).
         _fq = torch.zeros((8, 128, 576), dtype=torch.bfloat16, device=device)
@@ -3809,7 +4278,7 @@ def prewarm_pp_context_kernels(
         #    (224, 7168)), FlashInfer cute-dsl ctx MXFP8 GEMM (M=257..2047), KDA BT16
         #    chunked prefill (both with/without checkpoints), and GVR prefill.
         _dep_shapes_set = set(_dep_m8_shapes)
-        _jp.prewarm_mxfp8(_dep_shapes_set, {(7168, 6144), (7168, 12288)})
+        _jp.prewarm_mxfp8(_dep_shapes_set, {(7168, 6144), (7168, 12288)}, launch=True)
         _jp.prewarm_flashinfer_ctx(_dep_shapes_set)
         _jp.prewarm_gvr_prefill()
 

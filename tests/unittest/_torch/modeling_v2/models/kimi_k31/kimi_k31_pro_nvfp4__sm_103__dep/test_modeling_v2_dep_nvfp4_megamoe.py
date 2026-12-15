@@ -882,3 +882,46 @@ def test_flag_override_validates_inactive_buckets(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv(name, "16:2,17:0")
     with pytest.raises(ValueError, match="flag batch"):
         _MEGAMOE_MOD.token_in_flag_batch_override(16)
+
+
+@pytest.mark.cpu_only
+def test_ep_subgroup_cache_invalidates_when_default_world_recreated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch.distributed as dist
+
+    class _FakeWorld:
+        pass
+
+    worlds = [_FakeWorld(), _FakeWorld()]
+    current_world = [worlds[0]]
+    created: list[tuple[tuple[int, ...], int]] = []
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist.distributed_c10d, "_get_default_group", lambda: current_world[0])
+
+    def _fake_new_group(ranks, backend=None):
+        handle = (tuple(ranks), len(created))
+        created.append(handle)
+        return handle
+
+    monkeypatch.setattr(dist, "new_group", _fake_new_group)
+    monkeypatch.setattr(_OPS_MOD, "_EP_SUBGROUP_CACHE", {})
+    monkeypatch.setattr(_OPS_MOD, "_EP_SUBGROUP_WORLD_REF", None)
+
+    from tensorrt_llm._torch.distributed import initialization as dist_init
+
+    monkeypatch.setattr(dist_init, "ensure_cutedsl_torch_distributed", lambda _ws: None)
+    mapping = Mapping(world_size=8, rank=0, tp_size=4, moe_ep_size=4, moe_tp_size=1, pp_size=2)
+    g1 = _OPS_MOD._megamoe_ep_group(mapping)
+    assert _OPS_MOD._megamoe_ep_group(mapping) is g1
+    assert len(created) == 2
+
+    # Simulate destroy_process_group() + init_process_group() even if Python reuses object id.
+    current_world[0] = worlds[1]
+    g2 = _OPS_MOD._megamoe_ep_group(mapping)
+    assert g2 is not g1
+    assert len(created) == 4

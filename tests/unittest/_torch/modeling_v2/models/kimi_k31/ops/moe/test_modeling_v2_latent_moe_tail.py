@@ -234,7 +234,7 @@ def test_tp32_wide_tail_rotation(mpi_pool_executor) -> None:
     run_per_rank(mpi_pool_executor, _rank_wide_tail, world=WORLD)
 
 
-@pytest.mark.cpu_only
+@pytest.mark.gpu4
 def test_reduce_shared_ahead_eligibility_and_precompile_contract(monkeypatch) -> None:
     """Verify:
     1. K31LatentMoeTailPushShared routes to reduce_shared_ahead when can_reduce_shared_ahead(M)

@@ -948,3 +948,47 @@ def test_fast_whitespace_splitter_linear_on_structured_and_prose_inputs(monkeypa
     assert pat.match(" " * 20, pos=1) is None
     assert pat.search("a" * 15 + "\n" + "b" * 15) is None
     assert pat.search("a" * 15 + "\n" + "b" * 16) is not None
+
+
+@pytest.mark.cpu_only
+def test_conv_cache_distinguishes_explicit_none_footer_kwarg(monkeypatch) -> None:
+    """Explicit tool_choice=None must not collide in the footer cache with omitted tool_choice."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import (
+        _install_kimi_chat_segment_cache,
+    )
+
+    class TikTokenTokenizer:
+        __module__ = "fake_kimi.tokenization_kimi"
+        special_tokens = {"<|end_of_msg|>": 163586}
+
+        def __init__(self):
+            self.calls = []
+
+        def get_added_vocab(self):
+            return dict(self.special_tokens)
+
+        def _encode_chat_segments(self, segments):
+            return []
+
+        def _encode_text_piece(self, text, *, allow_special_tokens=False):
+            return []
+
+        def apply_chat_template(self, conversation, **kwargs):
+            self.calls.append((len(conversation), dict(kwargs)))
+            base = [10, 163586] * len(conversation)
+            if not kwargs.get("add_generation_prompt", False):
+                return base
+            if "tool_choice" in kwargs:
+                return base + ([901] if kwargs["tool_choice"] is None else [902])
+            return base + [900]
+
+    tok = TikTokenTokenizer()
+    _install_kimi_chat_segment_cache(tok)
+    monkeypatch.setenv("TRTLLM_K31_PREFIX_TOKEN_CACHE", "1")
+    msgs = [{"role": "user", "content": "hi"}]
+    omitted = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
+    explicit_none = tok.apply_chat_template(
+        msgs, tokenize=True, add_generation_prompt=True, tool_choice=None
+    )
+    assert omitted[-1] == 900
+    assert explicit_none[-1] == 901

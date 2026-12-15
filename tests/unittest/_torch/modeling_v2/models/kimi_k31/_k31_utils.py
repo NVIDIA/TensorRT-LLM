@@ -47,9 +47,12 @@ from _validating import ULP  # noqa: E402 — needs the path declared above
 @pytest.fixture(scope="module", name="tp_simulation")
 def tp_simulation_fixture():
     """Bound the lifetime of CUDA workers even when a rank stalls inside a driver call."""
+    import importlib
     import multiprocessing
 
-    with multiprocessing.get_context("spawn").Pool(1) as pool:
+    with multiprocessing.get_context("spawn").Pool(
+        1, initializer=importlib.import_module, initargs=("test_common.magic_import",)
+    ) as pool:
 
         def run(fn, arg):
             try:

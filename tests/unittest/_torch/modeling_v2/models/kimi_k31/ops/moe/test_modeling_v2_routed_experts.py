@@ -187,3 +187,16 @@ def test_attention_tp_matches_engine(monkeypatch, split: str) -> None:
         # Allow one BF16 spacing at the row peak (2 x 2^-8). Bound relative RMS
         # at 1/2048 so isolated rounding differences cannot hide systematic drift.
         assert_within_ulp(got, expected, element_ulp=2.0, rms_ulp=0.125)
+
+
+@pytest.mark.cpu_only
+def test_dense_w2_only_allocated_for_sm103_mxfp4_tep() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep.modeling import (
+        _K31Mxfp4TepRoutedExperts,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.routed_experts import (
+        K31RoutedExperts,
+    )
+
+    assert K31RoutedExperts._build_dense_w2 is False
+    assert _K31Mxfp4TepRoutedExperts._build_dense_w2 is True

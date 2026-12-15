@@ -4,7 +4,6 @@
 
 import math
 import os
-import tempfile
 from functools import cache, partial
 from pathlib import Path
 from typing import Optional
@@ -333,17 +332,18 @@ def _compile_filter():
 
 
 def _local_build_dir() -> str:
-    """Return a node-local build directory so TVM-FFI never locks NFS ~/.cache/tvm-ffi."""
-    base = (
-        os.environ.get("FLASHINFER_WORKSPACE_BASE")
-        or os.environ.get("CUTE_DSL_CACHE_DIR")
-        or os.environ.get("TRTLLM_CACHE_DIR")
-        or os.environ.get("TMPDIR")
-        or tempfile.gettempdir()
+    """Return a private node-local build directory so TVM-FFI never locks NFS ~/.cache/tvm-ffi."""
+    from ....kernels.attention._tvm_ffi_build import resolve_tvm_ffi_build_dir
+
+    return resolve_tvm_ffi_build_dir(
+        "k31_fp8_topk_boundary",
+        (
+            os.environ.get("FLASHINFER_WORKSPACE_BASE"),
+            os.environ.get("CUTE_DSL_CACHE_DIR"),
+            os.environ.get("TRTLLM_CACHE_DIR"),
+            os.environ.get("TMPDIR"),
+        ),
     )
-    path = Path(base) / "k31_fp8_topk_boundary"
-    path.mkdir(parents=True, exist_ok=True)
-    return str(path)
 
 
 class HybridTopK:
@@ -506,6 +506,9 @@ def prewarm_hybrid_topk(device: torch.device) -> Optional[HybridTopK]:
             out = torch.empty((4096, _TOP_K), device=device, dtype=torch.int32)
             runner.run(q, w, k, s, out, _MIN_KEYS - 4096)
         return runner
-    except (RuntimeError, ValueError, ImportError) as error:
-        logger.warning(f"Kimi FP8 hybrid top-k prewarm failed on {device} ({error!r})")
+    except (RuntimeError, ValueError, ImportError, OSError) as error:
+        logger.warning_once(
+            f"Kimi FP8 hybrid top-k prewarm failed on {device} ({error!r})",
+            key="k31_fp8_hybrid_topk_prewarm",
+        )
         return None

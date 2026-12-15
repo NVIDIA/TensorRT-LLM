@@ -261,13 +261,16 @@ class K31RoutedExperts(nn.Module):
     """One MoE layer's routed experts on this rank; see the module docstring.
 
     A target may override :meth:`route` (the fused route + quantize, or None where it declines) and ``_experts``
-    (this rank's experts on routed MXFP8 rows, written into ``output`` where given), and set ``_routes_in_kernel``
-    where the runner routes from the logits without a token exchange. A target with another expert format overrides
-    ``_declare_expert_weights``, ``cache_derived_state``, :meth:`route` and ``_experts`` together.
+    (this rank's experts on routed MXFP8 rows, written into ``output`` where given), set ``_routes_in_kernel``
+    where the runner routes from the logits without a token exchange, and set ``_build_dense_w2`` where its
+    packed-TMA FC2 path consumes a dense 96B/row ``w2_weight_dense`` copy. A target with another expert format
+    overrides ``_declare_expert_weights``, ``cache_derived_state``, :meth:`route` and ``_experts`` together.
     """
 
     #: Without a token exchange the experts route inside the runner from the logits (no separated routing).
     _routes_in_kernel = False
+    #: Build a dense 96B/row FC2 copy for SM103 TEP Tier-1B packed UINT8 TMA (opt-in by subclass).
+    _build_dense_w2 = False
 
     def __init__(
         self,
@@ -361,13 +364,23 @@ class K31RoutedExperts(nn.Module):
         self.act_alpha = torch.full((local,), self.caps[0], dtype=torch.float32, device=device)
         self.act_beta = torch.full((local,), self.caps[1], dtype=torch.float32, device=device)
         if (
-            self.intermediate_size_lean == 192
+            self._build_dense_w2
+            and self.intermediate_size_lean == 192
             and self.w2_weight.shape[-1] == 128
             and self.w2_weight.is_cuda
             and w4a8_dense_w2_enabled()
             and w4a8_packed_tma_enabled()
         ):
-            self.w2_weight_dense = self.w2_weight[:, :, :96].contiguous()
+            dense_src = self.w2_weight[:, :, :96]
+            if (
+                self.w2_weight_dense is not None
+                and self.w2_weight_dense.shape == dense_src.shape
+                and self.w2_weight_dense.dtype == dense_src.dtype
+                and self.w2_weight_dense.device == dense_src.device
+            ):
+                self.w2_weight_dense.copy_(dense_src)
+            else:
+                self.w2_weight_dense = dense_src.contiguous()
             logger.info_once(
                 "Kimi K3.1 routed MoE: dense Tier-1B 96B/row w2 armed for packed UINT8 TMA FC2",
                 key="k31_w4a8_dense_w2",

@@ -196,6 +196,7 @@ def test_routed_experts_parameter_shapes_across_tep_layouts(
     experts = _make_routed_experts(
         monkeypatch, tp_size=tp_size, moe_tp=moe_tp, moe_ep=moe_ep, rank=rank
     )
+    assert experts._chunk_stream is None
     assert experts.tp_size == moe_tp
     assert experts.ep_size == moe_ep
     assert experts.expert_size_per_partition == expected_local

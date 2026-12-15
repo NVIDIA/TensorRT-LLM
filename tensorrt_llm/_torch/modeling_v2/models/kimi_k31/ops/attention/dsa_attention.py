@@ -524,6 +524,7 @@ class K31MLAAttention:
                 output,
                 mla_bmm1_scale,
                 mla_bmm2_scale,
+                metadata.kv_lens_cuda_runtime,
             ):
                 return output
         if (

@@ -5,13 +5,13 @@
 import functools
 import hashlib
 import os
-import tempfile
 from collections.abc import Callable
-from pathlib import Path
 
 import torch
 
 from tensorrt_llm.logger import logger
+
+from ._tvm_ffi_build import resolve_tvm_ffi_build_dir
 
 PrefillRemap = Callable[
     [torch.Tensor, torch.Tensor, torch.Tensor, int, int, int, int], torch.Tensor
@@ -105,14 +105,13 @@ def prewarm_prefill_radix_remap(device: torch.device) -> PrefillRemap | None:
     """Compile and load the SM103 radix kernel on this worker before accepting prefill batches."""
     cache_root = os.getenv("CUTE_DSL_CACHE_DIR") or os.getenv("TRTLLM_CACHE_DIR")
     name = "k31_prefill_radix_remap_" + hashlib.sha256(_CUDA_SOURCE.encode()).hexdigest()[:16]
-    build_dir = Path(cache_root or tempfile.gettempdir()) / name
     with torch.cuda.device(device):
         try:
             import tvm_ffi.cpp
 
-            build_dir.mkdir(parents=True, exist_ok=True)
+            build_dir = resolve_tvm_ffi_build_dir(name, (cache_root,))
             launch = tvm_ffi.cpp.load_inline(
-                name, cuda_sources=_CUDA_SOURCE, backend="cuda", build_directory=str(build_dir)
+                name, cuda_sources=_CUDA_SOURCE, backend="cuda", build_directory=build_dir
             ).remap
         except (ImportError, OSError, RuntimeError) as error:
             logger.warning_once(

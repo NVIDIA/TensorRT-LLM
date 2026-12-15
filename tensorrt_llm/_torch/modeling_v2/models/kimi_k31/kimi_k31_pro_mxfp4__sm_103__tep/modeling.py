@@ -3540,8 +3540,14 @@ def _k31_shared_on_priority_stream(front_tp: int, m: int) -> bool:
     return front_tp in _K31_SHARED_PRIORITY_TP and m <= _K31_FRONT_FOLD_MAX_ROWS
 
 
+class _K31Mxfp4TepRoutedExperts(K31RoutedExperts):
+    """SM103 MXFP4 TEP routed experts: opt into the dense 96B/row FC2 copy at MoE TP16."""
+
+    _build_dense_w2 = True
+
+
 class K31MoE(nn.Module):
-    """Kimi K3.1 latent MoE block: the routed experts (``K31RoutedExperts``) and the shared expert."""
+    """Kimi K3.1 latent MoE block: the routed experts (``_K31Mxfp4TepRoutedExperts``) and the shared expert."""
 
     # Low-M GEMM plan of the latent projections (set at construction on SM 10.3 generation layouts).
     _k31_low_m_plan = None
@@ -3587,7 +3593,7 @@ class K31MoE(nn.Module):
         # Resolved here so ``load_weights`` reads the checkpoint layout off the
         # module instead of re-deriving it at each of its three call sites.
         self.expert_ckpt_spec = expert_ckpt_spec(routed_quant_config.quant_algo)
-        self.routed_experts = K31RoutedExperts(
+        self.routed_experts = _K31Mxfp4TepRoutedExperts(
             model_config,
             self._routed_mapping(model_config),
             num_experts=self.num_experts,

@@ -346,6 +346,12 @@ class K31TepNvfp4RoutedExperts(K31RoutedExperts):
 
     backend = "TRTLLM"
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # CuTe NVFP4 MoE keeps its Stream-K/split-K/finalize workspaces per device rather than
+        # per workspace_slot; run chunks sequentially so two streams cannot race on one buffer.
+        self._chunk_stream = None
+
     def _declare_expert_weights(self) -> None:
         self.ep_size = self.mapping.moe_ep_size
         self.ep_rank = self.mapping.moe_ep_rank
