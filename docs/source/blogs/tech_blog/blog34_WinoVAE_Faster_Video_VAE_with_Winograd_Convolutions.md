@@ -423,11 +423,11 @@ The standalone benchmark times the same 189-frame, 1280 × 720 video shape for e
 
 <a id="table-component-latency"></a>
 
-*Table 3. Standalone VAE latency for 189 frames at 1280 × 720. The B300 and H200 rows are historical measurements from separate development runs.*
+*Table 3. Standalone VAE latency for 189 frames at 1280 × 720. The B300 row uses the same TensorRT-LLM revision as the Sim-Bimanual test. The H200 row is from an earlier development run.*
 
 | GPU | BF16 encode | WinoVAE encode | BF16 decode | WinoVAE decode |
 | :--- | ---: | ---: | ---: | ---: |
-| B300 | 1.498 s | 0.454 s | 4.618 s | 1.269 s |
+| B300 | 1.427 s | 0.440 s | 4.356 s | 1.235 s |
 | H200 | 2.44 s | 0.92 s | 7.65 s | 2.61 s |
 
 ### End-to-end generation latency on B300
@@ -444,23 +444,33 @@ A separate GPU profile of the same workload shows decoder activity falling from 
 
 </div>
 
-*Figure 13. Decoder activity on the same 901-frame Sim-Bimanual workload as Figure 1. The bars share a scale and sum CUPTI kernel and memory operations over 114 calls. Each fused kernel is counted in one category. The Other operations category includes GEMMs without a more specific kernel name. The unprofiled generation run runs supply the end-to-end wall times.*
+*Figure 13. Decoder activity on the same 901-frame Sim-Bimanual workload as Figure 1. The bars share a scale and sum CUPTI kernel and memory operations over 114 calls. Each fused kernel is counted in one category. The Other operations category includes GEMMs without a more specific kernel name. Separate unprofiled runs supply the end-to-end wall times.*
 
-### Encoder and decoder accuracy against FP32 Diffusers
+### Encoder and decoder accuracy against FP32 Wan VAE
 
-Accuracy is tested separately with trained Cosmos3-Nano VAE weights and a 121-frame Cosmos3-Edge image-to-video sample resized from 832 × 480 to 1280 × 720. The Wan VAE implementation in Hugging Face Diffusers, evaluated in FP32, is the numerical reference. Every implementation receives the same input. Decode latents come from the reference's encoding, so differences in encoding cannot change the decoder's test input. Diffusers in BF16 provides an additional baseline for rounding error. Relative-L2 error is the norm of the output difference divided by the reference-output norm.
+We tested three public 121-frame excerpts at 1280 × 720 using the released Sim-Bimanual VAE weights on B300. The two BF16 encoders processed the same clip, and both decoders received the same BF16-rounded latents from the FP32 reference encoder. This isolates decoder error from encoder differences.
 
 <a id="table-accuracy"></a>
 
-*Table 4. Relative-L2 error against FP32 Diffusers on one GB200. Encoding is compared in latent space and decoding in pixel-tensor space.*
+*Table 4. BF16 Wan VAE → WinoVAE, each compared with FP32 Wan VAE. Relative L2 is the norm of the difference divided by the reference norm. PSNR measures pixel differences in decibels. LPIPS estimates perceptual difference per frame using AlexNet.*
 
-| VAE implementation | Decode error | Encode error |
-| :--- | ---: | ---: |
-| BF16 Wan VAE | 0.3695% | 0.4542% |
-| WinoVAE | 0.3448% | 0.3828% |
-| Diffusers BF16 | 0.3678% | 0.4545% |
+| Clip | Encode relative L2 | Decode relative L2 | Decode PSNR (dB) | Decode LPIPS |
+| :--- | ---: | ---: | ---: | ---: |
+| Big Buck Bunny | 0.560% → 0.494% | 0.297% → 0.257% | 60.58 → 61.84 | 8.31e-05 → 6.74e-05 |
+| Sintel (official trailer) | 0.932% → 0.898% | 0.227% → 0.184% | 60.16 → 61.97 | 1.72e-04 → 1.19e-04 |
+| Tears of Steel | 0.898% → 0.907% | 0.229% → 0.185% | 60.99 → 62.83 | 1.02e-04 → 7.34e-05 |
 
-For this checkpoint and input, WinoVAE remains near the existing BF16 implementations' error scale. Establishing broader perceptual quality requires evaluation across videos.
+<a id="figure-14"></a>
+
+<div align="center" style="max-width: 785px; margin: 0 auto;">
+
+![The same Big Buck Bunny frame reconstructed by FP32 Wan VAE, BF16 Wan VAE, and WinoVAE.](../media/winovae/accuracy_comparison.png)
+
+</div>
+
+*Figure 14. Frame 61 of the Big Buck Bunny excerpt. Every decoder receives the same latents. Each reconstruction is resized for display. Big Buck Bunny © 2008 Blender Foundation / www.bigbuckbunny.org.* [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)
+
+Both decoders have comparable error on these excerpts. WinoVAE has slightly lower relative L2 and LPIPS in this decode test, while encode error is close in both directions. [Clip sources and measurement protocol](../media/winovae/measurement_notes.md#trained-checkpoint-accuracy)
 
 ### Frame-buffer capacity and peak memory
 
@@ -478,7 +488,7 @@ The transformed tensors in Figure 10 are only part of the memory footprint. Wino
 
 Reducing capacity from four chunks to one saves 1.52 GiB at a measured latency cost of 0.8%. The spatial Winograd workspace remains allocated at every frame-buffer capacity.
 
-A separate trained-weight test on B300 measured first-call decoder allocation with both implementations. For the 121-frame clip, peak allocation was **6.38 GiB for BF16 Wan VAE and 11.04 GiB for WinoVAE** at 832 × 480. At 1280 × 720, the corresponding peaks were **13.20 and 17.73 GiB**. [Measurement notes](../media/winovae/measurement_notes.md#memory)
+On the matched 189-frame 720p workload in Table 3, peak allocation on the first B300 decode increased from **12.74 to 17.30 GiB**. Peak encode allocation increased from **7.09 to 23.53 GiB** with WinoVAE's encoder chunk size set to 24 input frames. Both measurements use fresh models, with weights and inputs already resident. [Measurement notes](../media/winovae/measurement_notes.md#memory)
 
 ## Benchmark and measurement notes
 

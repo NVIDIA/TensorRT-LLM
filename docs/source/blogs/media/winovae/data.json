@@ -1319,5 +1319,412 @@
         }
       }
     }
+  },
+  "component_benchmark": {
+    "revision": "5c3a6db54e4a4b760f4e0f9ca5f99908feceec27",
+    "workload": "t2v_720p_189f",
+    "seed": 1234,
+    "decode_chunk": 1,
+    "encoder_chunk_frames": 24,
+    "frame_buffer_chunks": 4,
+    "warmups": 2,
+    "graph_replays": 10,
+    "l2_flush_mib": 128,
+    "gpus": {
+      "b300": [
+        {
+          "label": "b300-performance-native-winovae",
+          "time": "2026-12-15T00:56:38-08:00",
+          "order": "native,winovae",
+          "raw_result_sha256": "9bb2ab26c486a42102a9ebf20139136e9fd7ad44520aac8a9d94e92442306dd8",
+          "torch": "2.15.0+cu132",
+          "cudnn_version": 92600,
+          "gpu": "NVIDIA B300 SXM6 AC",
+          "measurements": [
+            {
+              "backend": "native",
+              "op": "decode",
+              "span_us": {
+                "median_us": 4355979.4525,
+                "p90_us": 4359113.921,
+                "min_us": 4342927.373,
+                "max_us": 4360795.048
+              },
+              "graph": true
+            },
+            {
+              "backend": "winovae",
+              "op": "decode",
+              "span_us": {
+                "median_us": 1235146.277,
+                "p90_us": 1237103.118,
+                "min_us": 1227732.558,
+                "max_us": 1237638.671
+              },
+              "graph": true
+            },
+            {
+              "backend": "native",
+              "op": "encode",
+              "span_us": {
+                "median_us": 1427146.513,
+                "p90_us": 1428290.839,
+                "min_us": 1423184.655,
+                "max_us": 1428432.14
+              },
+              "graph": true
+            },
+            {
+              "backend": "winovae",
+              "op": "encode",
+              "span_us": {
+                "median_us": 439921.592,
+                "p90_us": 442489.345,
+                "min_us": 434652.133,
+                "max_us": 442796.673
+              },
+              "graph": true
+            }
+          ]
+        },
+        {
+          "label": "b300-performance-winovae-native",
+          "time": "2026-12-15T01:02:16-08:00",
+          "order": "winovae,native",
+          "raw_result_sha256": "94664221a010ab0591f8d16c0df14485d48c253717169658d8dbec489c43d708",
+          "torch": "2.15.0+cu132",
+          "cudnn_version": 92600,
+          "gpu": "NVIDIA B300 SXM6 AC",
+          "measurements": [
+            {
+              "backend": "winovae",
+              "op": "decode",
+              "span_us": {
+                "median_us": 1233471.3205,
+                "p90_us": 1237791.509,
+                "min_us": 1225067.346,
+                "max_us": 1238251.732
+              },
+              "graph": true
+            },
+            {
+              "backend": "native",
+              "op": "decode",
+              "span_us": {
+                "median_us": 4359759.1995,
+                "p90_us": 4364647.453,
+                "min_us": 4350329.756,
+                "max_us": 4369936.827
+              },
+              "graph": true
+            },
+            {
+              "backend": "winovae",
+              "op": "encode",
+              "span_us": {
+                "median_us": 443024.23600000003,
+                "p90_us": 443702.718,
+                "min_us": 430961.591,
+                "max_us": 443833.566
+              },
+              "graph": true
+            },
+            {
+              "backend": "native",
+              "op": "encode",
+              "span_us": {
+                "median_us": 1429400.888,
+                "p90_us": 1430047.771,
+                "min_us": 1428538.88,
+                "max_us": 1430263.008
+              },
+              "graph": true
+            }
+          ]
+        }
+      ]
+    },
+    "b300_telemetry": {
+      "scope": "both backend orders combined, GPU utilization at least 50%",
+      "driver": "620.70.10",
+      "samples": 2503,
+      "busy_samples": 1380,
+      "clock_event_masks": {
+        "0x0000000000000004": 1346,
+        "0x0000000000000000": 34
+      },
+      "software_power_cap_busy_fraction": 0.9753623188405797,
+      "median_sm_clock_mhz": 1882.0,
+      "median_power_w": 1042.3249999999998,
+      "power_limit_w": 1100.0
+    }
+  },
+  "b300_first_call_memory": {
+    "revision": "5c3a6db54e4a",
+    "device": "NVIDIA B300 SXM6 AC",
+    "torch": "2.15.0+cu132",
+    "cudnn": 92600,
+    "seed": 1234,
+    "winovae_options": {
+      "encoder_chunk_frames": 24,
+      "frame_buffer_chunks": 4
+    },
+    "decode_chunk": 1,
+    "workload": "t2v_720p_189f",
+    "measurement": "first eager call of a new VAE instance, absolute PyTorch peak allocated; live model and active input included; setup and graph pools excluded",
+    "rows": [
+      {
+        "backend": "native",
+        "op": "decode",
+        "input_shape": [
+          1,
+          48,
+          48,
+          45,
+          80
+        ],
+        "output_shape": [
+          1,
+          3,
+          189,
+          720,
+          1280
+        ],
+        "start_allocated_bytes": 1426170368,
+        "first_call_peak_allocated_bytes": 13679136256,
+        "peak_increase_bytes": 12252965888,
+        "start_allocated_gib": 1.3282246589660645,
+        "first_call_peak_allocated_gib": 12.739688396453857,
+        "peak_increase_gib": 11.411463737487793
+      },
+      {
+        "backend": "winovae",
+        "op": "decode",
+        "input_shape": [
+          1,
+          48,
+          48,
+          45,
+          80
+        ],
+        "output_shape": [
+          1,
+          3,
+          189,
+          720,
+          1280
+        ],
+        "start_allocated_bytes": 1440170496,
+        "first_call_peak_allocated_bytes": 18579239936,
+        "peak_increase_bytes": 17139069440,
+        "start_allocated_gib": 1.3412632942199707,
+        "first_call_peak_allocated_gib": 17.30326557159424,
+        "peak_increase_gib": 15.962002277374268
+      },
+      {
+        "backend": "native",
+        "op": "encode",
+        "input_shape": [
+          1,
+          3,
+          189,
+          720,
+          1280
+        ],
+        "output_shape": [
+          1,
+          48,
+          48,
+          45,
+          80
+        ],
+        "start_allocated_bytes": 2508485632,
+        "first_call_peak_allocated_bytes": 7609632768,
+        "peak_increase_bytes": 5101147136,
+        "start_allocated_gib": 2.336209297180176,
+        "first_call_peak_allocated_gib": 7.08702278137207,
+        "peak_increase_gib": 4.7508134841918945
+      },
+      {
+        "backend": "winovae",
+        "op": "encode",
+        "input_shape": [
+          1,
+          3,
+          189,
+          720,
+          1280
+        ],
+        "output_shape": [
+          1,
+          48,
+          48,
+          45,
+          80
+        ],
+        "start_allocated_bytes": 2508125696,
+        "first_call_peak_allocated_bytes": 25262559232,
+        "peak_increase_bytes": 22754433536,
+        "start_allocated_gib": 2.335874080657959,
+        "first_call_peak_allocated_gib": 23.527591705322266,
+        "peak_increase_gib": 21.191717624664307
+      }
+    ],
+    "raw_result_sha256": "153400cb868818f91e4188f7f2023c0af2b9961ef2e9c901af500930e1d7deca"
+  },
+  "trained_clip_accuracy": {
+    "revision": "5c3a6db54e4a",
+    "gpu": "NVIDIA B300 SXM6 AC",
+    "pytorch": "2.15.0+cu132",
+    "cuda": "13.2",
+    "cudnn": 92600,
+    "winovae_options": {
+      "encoder_chunk_frames": 24,
+      "frame_buffer_chunks": 4
+    },
+    "decode_chunk": 1,
+    "decode_reference": "FP32 Wan VAE on the same BF16-rounded FP32-encoded latents",
+    "tf32": false,
+    "psnr_peak_to_peak": 2,
+    "lpips_variant": "AlexNet, v0.1, mean over full-resolution frames",
+    "display_selection": {
+      "clip": "big-buck-bunny",
+      "index_zero_based": 60
+    },
+    "checkpoint": "4c7a39edfaca8f5572286690d78a093238745c26",
+    "raw_result_sha256": "044671047a4142ec881f0d64e05ac1196f1d7911949834e1f6f82f8d24f7eb99",
+    "clips": [
+      {
+        "source": {
+          "slug": "big-buck-bunny",
+          "title": "Big Buck Bunny",
+          "url": "https://download.blender.org/peach/bigbuckbunny_movies/big_buck_bunny_720p_h264.mov.zip",
+          "sha256": "e24c415846c0611071071f31f347b3d321f8d00a6075393b96de699a271a84c9",
+          "input_width_height": [
+            1280,
+            720
+          ],
+          "test_width_height": [
+            1280,
+            720
+          ],
+          "transform": "1280×720 source, no rescaling",
+          "start_seconds": 60,
+          "fps": 24,
+          "frames": 121,
+          "credit": "© 2008 Blender Foundation / www.bigbuckbunny.org",
+          "license": "https://creativecommons.org/licenses/by/3.0/",
+          "license_source": "https://peach.blender.org/about/",
+          "source_sha256": "b0c9ade80b086179feee41514929de583966eec87c703575d97f051f88b33b67"
+        },
+        "native": {
+          "encode_relative_l2": 0.005597443785518408,
+          "decode": {
+            "relative_l2": 0.002974096194172983,
+            "psnr_db": 60.57614488906229,
+            "lpips_mean": 8.310228807482222e-05,
+            "lpips_median": 8.136078395182267e-05,
+            "max_abs_error_minus1_to_1": 0.08619281649589539
+          }
+        },
+        "winovae": {
+          "encode_relative_l2": 0.0049437787383794785,
+          "decode": {
+            "relative_l2": 0.002572546394122234,
+            "psnr_db": 61.83598079954926,
+            "lpips_mean": 6.738410406834485e-05,
+            "lpips_median": 6.604765803785995e-05,
+            "max_abs_error_minus1_to_1": 0.0804038941860199
+          }
+        }
+      },
+      {
+        "source": {
+          "slug": "sintel",
+          "title": "Sintel (official trailer)",
+          "url": "https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4",
+          "sha256": "57e4ee5420099f6f46d541ed9f06e443c404e76ef1a70e968d3be96ac2181b80",
+          "input_width_height": [
+            1280,
+            720
+          ],
+          "test_width_height": [
+            1280,
+            720
+          ],
+          "transform": "1280×720 source, no rescaling",
+          "start_seconds": 18,
+          "fps": 24,
+          "frames": 121,
+          "credit": "© 2010 Blender Foundation / durian.blender.org",
+          "license": "https://creativecommons.org/licenses/by/3.0/",
+          "license_source": "https://durian.blender.org/about/",
+          "source_sha256": "cb0fe73fc0a7d543459996c0cdab730997e6eac1013d3ede18796f777cb7f273"
+        },
+        "native": {
+          "encode_relative_l2": 0.009321076795458794,
+          "decode": {
+            "relative_l2": 0.0022659435552080482,
+            "psnr_db": 60.16348773710679,
+            "lpips_mean": 0.00017151993269789656,
+            "lpips_median": 0.00016008762759156525,
+            "max_abs_error_minus1_to_1": 0.12056306004524231
+          }
+        },
+        "winovae": {
+          "encode_relative_l2": 0.008978222496807575,
+          "decode": {
+            "relative_l2": 0.0018395563406801122,
+            "psnr_db": 61.97420761137387,
+            "lpips_mean": 0.00011897847748176081,
+            "lpips_median": 0.00011932814959436655,
+            "max_abs_error_minus1_to_1": 0.1134151816368103
+          }
+        }
+      },
+      {
+        "source": {
+          "slug": "tears-of-steel",
+          "title": "Tears of Steel",
+          "url": "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov",
+          "sha256": "00758b34277f693c0cbc2437c33eb9a26ac1696f68f2e6b26e920b8bffb3066e",
+          "input_width_height": [
+            1280,
+            534
+          ],
+          "test_width_height": [
+            1280,
+            720
+          ],
+          "transform": "1280×534 live-action/VFX source, padded vertically to 1280×720, no rescaling",
+          "start_seconds": 75,
+          "fps": 24,
+          "frames": 121,
+          "credit": "© 2012 Blender Foundation / mango.blender.org",
+          "license": "https://creativecommons.org/licenses/by/3.0/",
+          "license_source": "https://mango.blender.org/about/"
+        },
+        "native": {
+          "encode_relative_l2": 0.008983137086033821,
+          "decode": {
+            "relative_l2": 0.002288539233181677,
+            "psnr_db": 60.99450237619382,
+            "lpips_mean": 0.00010225863944236882,
+            "lpips_median": 0.00010602215479593724,
+            "max_abs_error_minus1_to_1": 0.10778835415840149
+          }
+        },
+        "winovae": {
+          "encode_relative_l2": 0.009070814587175846,
+          "decode": {
+            "relative_l2": 0.0018530395587552447,
+            "psnr_db": 62.82797580276076,
+            "lpips_mean": 7.34163820972062e-05,
+            "lpips_median": 7.286754407687113e-05,
+            "max_abs_error_minus1_to_1": 0.12566444277763367
+          }
+        }
+      }
+    ]
   }
 }
