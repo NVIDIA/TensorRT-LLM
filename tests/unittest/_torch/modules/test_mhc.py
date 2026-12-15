@@ -4535,19 +4535,29 @@ def test_sm103_post_collapse_norm_cluster_and_postmoe_fold(
 
 @requires_cuda
 @pytest.mark.parametrize(
-    ("m", "out_sq", "shared_add"),
+    ("m", "fold", "skip_bf16", "after_wait", "out_sq", "backend"),
     [
-        (32, True, False),
-        (32, False, False),
-        (32, False, True),
-        (128, False, False),
-        (128, True, False),
-        (128, False, True),
+        (32, "plane", True, False, False, "tma"),
+        (32, "shared_add", True, False, False, "tma"),
+        (32, "indexed", True, False, False, "cluster"),
+        (32, "weighted", True, False, False, "cluster"),
+        (32, "plane", False, False, False, "cluster"),
+        (32, "plane", True, True, False, "cluster"),
+        (32, "plane", True, False, True, "cluster"),
+        (128, "masked", False, True, False, "tma"),
+        (128, "masked", False, True, True, "cute"),
+        (128, "shared_add", False, False, False, "tma"),
     ],
 )
 @torch.inference_mode()
 def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
-    m: int, out_sq: bool, shared_add: bool, monkeypatch: pytest.MonkeyPatch
+    m: int,
+    fold: str,
+    skip_bf16: bool,
+    after_wait: bool,
+    out_sq: bool,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check TMA dispatch and bitwise graph outputs for both residual-read orderings."""
     import triton
@@ -4562,16 +4572,18 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     x[0, :32].zero_()
     plane[0, :, :32].zero_()
     indices = scores = None
-    if m == 128 and not shared_add:
+    if fold in ("indexed", "masked"):
         indices = torch.zeros((m, 6), device=x.device, dtype=torch.int64)
         indices[1, 1:] = -1
-        scores = torch.ones_like(indices, dtype=torch.float32)
+    if fold in ("weighted", "masked"):
+        scores = torch.ones((m, 6), device=x.device, dtype=torch.float32)
+    if scores is not None and fold == "masked":
         scores[1, 0], plane[1, 0, 0], x[1, 0] = 2.0**-30, -(2.0**-126), -0.0
         post[1].fill_(1)
         comb[1].fill_(1)
     folded = (
         mhc_lowm.MoeSharedAdd(x, plane[:, 0].contiguous())
-        if shared_add
+        if fold == "shared_add"
         else mhc_lowm.MoeCombinePlane(
             x, plane, indices, int(indices is not None), scores, single_round=not out_sq
         )
@@ -4579,9 +4591,7 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     res_input = res.clone()
     res_sq = torch.empty(m, dtype=torch.float32, device=x.device) if out_sq else None
     args = (post, comb, pre, weight, V41_RMS_NORM_EPS)
-    pdl = m == 32 or not shared_add
-    skip_bf16 = m == 32 and not out_sq
-    after_wait = pdl and not skip_bf16
+    pdl = m == 32 or fold != "shared_add"
 
     def run(residual: torch.Tensor) -> tuple[torch.Tensor, ...]:
         return mhc_lowm.mhc_post_collapse_norm(
@@ -4616,21 +4626,21 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
             produce()
             actual = run(res_input)
     pcn = [name for name in kernels if "mhcPcn" in name]
-    if m == 128 and out_sq:
+    if backend == "cute":
         assert not pcn
+    elif backend == "cluster":
+        assert len(pcn) == 1 and "mhcPcnClusterSm103Kernel<5120, 2, 320," in pcn[0], pcn
     else:
-        tma = f"mhcPcnClusterSm103Kernel<5120, 1, 640, true, {str(out_sq).lower()}, {str(pdl).lower()}, true,"
+        tma = f"mhcPcnClusterSm103Kernel<5120, 1, 640, true, false, {str(pdl).lower()}, true,"
         assert len(pcn) == 1 and tma in pcn[0], pcn
 
     res.mul_(0.5)
     # The original SM103 and CuTe paths have different denormal handling. Probe a full scale block.
     res[0, :, :32].fill_(2.0**-130)
     assert res[0, 0, 0].view(torch.int16).item() == 8
-    if m == 128 and not shared_add:
+    if fold == "masked":
         res[1, :, 0].fill_(-0.0)
-    if after_wait:
-        res_input.zero_()
-    else:
+    if not after_wait:
         res_input.copy_(res)
     graph.replay()
     torch.cuda.synchronize()
@@ -4644,7 +4654,7 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
         else:
             mp.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
         expected = run(res)
-    if m == 128 and not shared_add:
+    if fold == "masked":
         assert (expected[0][1, :, 0].contiguous().view(torch.int16) == 0).all()
     materialized = 1 if skip_bf16 else 2
     for got, ref in zip(actual[:materialized], expected[:materialized]):
@@ -4656,11 +4666,8 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     actual_q, actual_scales = actual[2]
     expected_q, expected_scales = expected[2]
     assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
-    if m == 32:
-        index = _mxfp8_scale_index(m, hidden)
-        assert torch.equal(actual_scales[index], expected_scales[index])
-    else:
-        assert torch.equal(actual_scales, expected_scales)
+    index = _mxfp8_scale_index(m, hidden)
+    assert torch.equal(actual_scales[index], expected_scales[index])
 
 
 @requires_cuda
