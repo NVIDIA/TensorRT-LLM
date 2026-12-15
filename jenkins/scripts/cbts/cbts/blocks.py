@@ -34,7 +34,7 @@ from typing import Iterable, Mapping, Optional
 import yaml
 
 # Target wall-time per pytest-split shard (used to size a narrowed stage's splits).
-TARGET_SHARD_SECONDS = 2 * 60 * 60
+TARGET_SHARD_SECONDS = 60 * 60
 
 
 @dataclass
