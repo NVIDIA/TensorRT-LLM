@@ -4076,7 +4076,7 @@ class OpenAIServer(_VideoRoutesMixin):
             sampling_params = request.to_sampling_params(
                 vocab_size=self._logit_bias_vocab_size(),
                 structured_output_format=resolve_structured_output_format(
-                    use_harmony=self.use_harmony,
+                    use_harmony=True,
                     extension=get_serving_extension("gpt_oss"),
                     reasoning_parser=None))
             if sampling_params.thinking_token_budget is not None:
