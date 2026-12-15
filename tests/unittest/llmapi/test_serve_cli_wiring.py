@@ -220,19 +220,18 @@ def test_serve_grpc_passes_internal_auth_key_to_rank_info(
 ) -> None:
     module = _lookup_module("serve")
     config = tmp_path / "serve.yaml"
-    config.write_text("internal_request_auth_key: key-x\n")
-    rank_info_calls: list[tuple[dict, bytes]] = []
-
-    def record_auth_key(llm_args: dict, key: bytes) -> None:
-        rank_info_calls.append((llm_args, key))
-
-    monkeypatch.setattr(module, "_set_rank_info_auth_key", record_auth_key)
+    config.write_text(
+        "internal_request_auth_key: key-x\ncache_transceiver_config:\n  backend: DEFAULT\n"
+    )
     monkeypatch.setattr(module, "_check_context_only_settings", lambda *args, **kwargs: None)
 
     launcher_calls: list[dict] = []
+    observed_rank_info_keys: list[Optional[bytes]] = []
 
     def fake_launcher(**kwargs) -> None:
         launcher_calls.append(dict(kwargs))
+        transceiver = kwargs["llm_args"].get("cache_transceiver_config")
+        observed_rank_info_keys.append(getattr(transceiver, "_rank_info_auth_key", None))
 
     if protocol == "smg":
         monkeypatch.setattr(
@@ -278,9 +277,7 @@ def test_serve_grpc_passes_internal_auth_key_to_rank_info(
     )
 
     assert len(launcher_calls) == 1
-    assert len(rank_info_calls) == 1
-    assert rank_info_calls[0][1] == b"key-x"
-    assert rank_info_calls[0][0] is launcher_calls[0]["llm_args"]
+    assert observed_rank_info_keys == [b"key-x"]
     if protocol == "openengine":
         assert launcher_calls[0]["subagent_affinity_auth_key"] == "key-x"
 
