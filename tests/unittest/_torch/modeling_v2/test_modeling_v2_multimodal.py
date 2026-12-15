@@ -16,8 +16,10 @@ from tensorrt_llm._torch.modeling_v2.multimodal import (
     MultimodalModelForCausalLM,
 )
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import use_mrope
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     _validate_multimodal_input,
+    maybe_bind_mrope_delta_cache,
     setup_mm_encoder_attn_metadata,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
@@ -145,6 +147,13 @@ def test_embedding_dtype_uses_configured_activations() -> None:
     model = _model(text_dtype=torch.bfloat16)
     assert model.text_embedding_layer.weight.dtype == torch.float32
     assert model.embedding_dtype == torch.bfloat16
+
+
+def test_mrope_decoder_binds_no_engine_delta_table() -> None:
+    model = _model()
+    model.config.rope_scaling = {"type": "mrope"}
+    assert use_mrope(model) and not model.uses_mrope_deltas
+    assert maybe_bind_mrope_delta_cache(model, 4) is None
 
 
 def test_decoder_kv_layer_specs_reach_engine_config(monkeypatch: pytest.MonkeyPatch) -> None:
