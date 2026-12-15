@@ -16,10 +16,9 @@
 
 The encoder is the one the frontend runs (:class:`tensorrt_llm.media.encoding._FfmpegCliEncoder`):
 the same ffmpeg command line, the same padded WAV and the same ``rgb24`` frame bytes in the same
-order. libx264 picks its thread count from the CPUs its process may use, and the thread count
-changes the bitstream, so the MP4 bytes match a frontend encode only on an equal CPU set. ffmpeg
-starts once the audio is decoded, since the WAV is one of its inputs; frame chunks pushed before
-then wait in host memory.
+order. The command fixes libx264's thread count, so with the same ffmpeg build the MP4 bytes match
+a frontend encode whatever CPUs either process may use. ffmpeg starts once the audio is decoded,
+since the WAV is one of its inputs; frame chunks pushed before then wait in host memory.
 """
 
 import os

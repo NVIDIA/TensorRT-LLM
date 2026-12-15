@@ -16,6 +16,7 @@
 """Compare real worker-streamed and whole-clip MP4 output."""
 
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -57,3 +58,26 @@ def test_streamed_mp4_matches_whole_clip_encode(
         encoder.discard()
 
     assert digest == hashlib.sha256(Path(whole).read_bytes()).hexdigest()
+
+
+def test_mp4_bytes_do_not_depend_on_the_cpus_ffmpeg_may_use(
+    tmp_path: Path, _visual_gen_deps
+) -> None:
+    cpus = sorted(os.sched_getaffinity(0))
+    if len(cpus) < 2:
+        pytest.skip("needs two CPUs")
+    generator = torch.Generator().manual_seed(1)
+    # Large enough that libx264's default thread count changes the bitstream with the CPUs.
+    video = torch.randint(0, 256, (16, 256, 256, 3), dtype=torch.uint8, generator=generator)
+    digests = []
+    for name, allowed in (("one_cpu", {cpus[0]}), ("all_cpus", set(cpus))):
+        # ffmpeg inherits the affinity of the thread that starts it.
+        os.sched_setaffinity(0, allowed)
+        try:
+            (path,) = save_videos(
+                video[None], [str(tmp_path / name)], frame_rate=24.0, format="mp4"
+            )
+        finally:
+            os.sched_setaffinity(0, cpus)
+        digests.append(hashlib.sha256(Path(path).read_bytes()).hexdigest())
+    assert digests[0] == digests[1]

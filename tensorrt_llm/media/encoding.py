@@ -79,6 +79,11 @@ _X264_PRESETS = (
     "placebo",
 )
 
+# libx264's bitstream depends on its thread count, and by default it derives that count from the
+# CPUs the process may use. A fixed count makes the bytes independent of those CPUs, for a given
+# ffmpeg build and settings.
+_X264_THREADS = 8
+
 
 def _x264_preset() -> str:
     """libx264 preset; ``TRTLLM_VIDEO_ENCODING_X264_PRESET`` overrides the medium default."""
@@ -527,6 +532,8 @@ class _FfmpegCliEncoder(_VideoEncoder):
             _x264_preset(),
             "-crf",
             "23",
+            "-threads:v",
+            str(_X264_THREADS),
             *audio_output_args,
             output_path,
         ]
