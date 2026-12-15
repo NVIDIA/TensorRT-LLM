@@ -1299,34 +1299,6 @@ class MuseSparkForConditionalGeneration(MultimodalModelMixin, PreTrainedModel):
     # selects the rows active in this chunk and merges them with
     # `fuse_input_embeds` (see the class docstring).
 
-    def get_language_model_extra_forward_kwargs(
-        self,
-        *,
-        raw_input_ids: Optional[torch.Tensor],
-        position_ids: Optional[torch.Tensor],
-        mm_inputs: Any,
-        spec_metadata: Any = None,
-        lora_params: Optional[Dict[str, Any]] = None,
-        resource_manager: Any = None,
-        **forward_kwargs: Any,
-    ) -> Dict[str, Any]:
-        """Forward what speculative decoding and LoRA need to the decoder.
-
-        The mixin's default forwards none of these, and the decoder's
-        `forward` defaults them to `None`, so without this neither
-        speculative decoding nor LoRA would reach the decoder. A one-engine
-        drafter also needs `resource_manager`, to find the KV cache manager
-        its layers share with the target, and the prompt's token IDs as
-        `orig_input_ids`: a step with media passes the decoder
-        `inputs_embeds` instead of `input_ids`.
-        """
-        return {
-            "spec_metadata": spec_metadata,
-            "lora_params": lora_params,
-            "resource_manager": resource_manager,
-            "orig_input_ids": raw_input_ids,
-        }
-
     def load_weights(self, weights, weight_mapper=None) -> Dict[str, int]:
         """Load the tower and the decoder from one checkpoint.
 

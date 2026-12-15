@@ -1280,27 +1280,6 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     ):
         return self.llm.load_draft_weights(weights, weight_mapper=weight_mapper)
 
-    def get_language_model_extra_forward_kwargs(
-        self,
-        *,
-        raw_input_ids: Optional[torch.Tensor],
-        position_ids: Optional[torch.Tensor],
-        mm_inputs: Any,
-        spec_metadata: Any = None,
-        resource_manager: Any = None,
-        **forward_kwargs: Any,
-    ) -> Dict[str, Any]:
-        # The mixin's default forwards only the five common arguments. The
-        # decoder's speculative worker indexes spec_metadata unconditionally,
-        # and MTP drafting needs the pre-fusion token ids once fused
-        # inputs_embeds replace input_ids for image prompts (Qwen3-VL contract).
-        del position_ids, mm_inputs, forward_kwargs
-        return {
-            "spec_metadata": spec_metadata,
-            "resource_manager": resource_manager,
-            "orig_input_ids": raw_input_ids,
-        }
-
     @property
     def embedding_dim(self) -> int:
         return self.text_embedding_layer.embedding_dim

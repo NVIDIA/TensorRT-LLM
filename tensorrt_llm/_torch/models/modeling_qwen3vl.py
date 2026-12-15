@@ -1938,8 +1938,6 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         mm_inputs: PreparedLlmInputs,
         multimodal_params: List[MultimodalParams],
         num_generation_requests: int,
-        spec_metadata: Any,
-        resource_manager: Any = None,
         mrope_delta_write_seq_slots: Optional[torch.Tensor] = None,
         mrope_delta_read_seq_slots: Optional[torch.Tensor] = None,
         mm_token_indices: Optional[torch.Tensor] = None,
@@ -1965,9 +1963,6 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         return {
             "deepstack_embeds": deepstack_embeds,
             "mrope_config": mrope_config,
-            "spec_metadata": spec_metadata,
-            "resource_manager": resource_manager,
-            "orig_input_ids": raw_input_ids,
         }
 
     def _get_requests_with_mm_data(self, multimodal_params):
