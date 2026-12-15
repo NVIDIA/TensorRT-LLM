@@ -1754,6 +1754,8 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         self.mega_ws: Dict[int, object] = {}
         self.c1_ws: Dict[int, object] = {}
         self._built_for: Optional[tuple] = None
+        # Set by initialize_rehearsal_state (see post_load_weights).
+        self._rehearsed = False
         self._prefill: Optional[PrefillTarget] = None
         self._decode: Optional[DecodeTarget] = None
 
@@ -1811,11 +1813,12 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
             for i in sorted(self.moe_layers)
         }
         self._build_embed_owners()
-        # The engines bind the MoE scalars just derived and stream the shared expert tiled from the weights' values
-        # now: an earlier build's engines and tiles (on the rehearsal's dummy weights, say) are dropped, not kept.
-        self.moe_engines = {}
-        self.moe16_engines = {}
-        forget_pretiled()
+        if self._rehearsed:
+            # The engines bind the MoE scalars, and the shared expert's tiles copy the weights. Drop those that
+            # the build on the rehearsal's dummy weights made.
+            self.moe_engines = {}
+            self.moe16_engines = {}
+            forget_pretiled()
         self.prebuild_kernels()
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
@@ -1827,7 +1830,9 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
 
     def initialize_rehearsal_state(self) -> None:
         """Set the per-tensor scales of the routed experts to 1. Then the MoE scalars that
-        ``post_load_weights`` derives from the rehearsal's dummy weights are finite."""
+        ``post_load_weights`` derives from the rehearsal's dummy weights are finite. Each later
+        ``post_load_weights`` drops the engines and tiles of the build before it."""
+        self._rehearsed = True
         for i in self.moe_layers:
             for name in _EXPERT_PER_TENSOR_SCALES:
                 self.w[f"l{i}_e_{name}"].data.fill_(1.0)

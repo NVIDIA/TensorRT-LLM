@@ -279,6 +279,9 @@ class DecoderCudaGraphs:
     # The MoE load balancer whose before_capture hook runs between the warmup's two passes
     # (warmup_and_capture); None without one.
     _moe_load_balancer: BaseMoeLoadBalancer | None = None
+    # Whether the warmup rehearsed the model on dummy weights before the checkpoint loaded
+    # (DecoderWarmup.rehearse sets it).
+    rehearsed: bool = False
 
     def __init__(
         self,
@@ -1120,14 +1123,10 @@ class DecoderCudaGraphs:
                 )
                 # Context-only workers only use the separate prefill capture.
                 if not context_only:
-                    from tensorrt_llm._torch.kernel_builder import KernelBuilder
                     from tensorrt_llm._torch.modules.linear import (
                         cuda_graph_gemm_tuning,
                         flashinfer_mxfp8_autotune,
                         flashinfer_mxfp8_decode_graph_capture,
-                    )
-                    from tensorrt_llm._torch.pyexecutor.model_loader import (
-                        rehearses_on_dummy_weights,
                     )
 
                     # The automatic MiniMax-M3 MXFP8 selection is decode-graph-only.
@@ -1144,12 +1143,10 @@ class DecoderCudaGraphs:
                         cuda_graph_gemm_tuning(
                             tune=is_warmup_only, world_size=self.mapping.world_size
                         ),
-                        # For a model that rehearses, the autotuner times the PARALLEL ops'
-                        # profiles of all shapes together at the end of the pass.
+                        # After a rehearsal, the autotuner times the PARALLEL ops' profiles of
+                        # all shapes together at the end of the pass.
                         AutoTuner.get().tuning_pass("decode-graph warmup")
-                        if is_warmup_only
-                        and KernelBuilder.get().rehearse
-                        and rehearses_on_dummy_weights(self.model)
+                        if is_warmup_only and self.rehearsed
                         else contextlib.nullcontext(),
                     ):
                         self._capture_generation_cuda_graphs(

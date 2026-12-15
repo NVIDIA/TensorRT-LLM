@@ -21,7 +21,6 @@ from tensorrt_llm._torch.attention.backends.fp4_mla.graph_resolvers import (
     kv_regime_variant,
     packed_split_variant,
 )
-from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
     DecoderCudaGraphs,
@@ -34,12 +33,6 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.mapping import Mapping
-
-
-@pytest.fixture(autouse=True)
-def _rehearsal_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Turn the rehearsal off: the stand-in models have no model config to read."""
-    monkeypatch.setattr(KernelBuilder, "_instance", KernelBuilder(rehearse=False))
 
 
 @pytest.mark.cpu_only

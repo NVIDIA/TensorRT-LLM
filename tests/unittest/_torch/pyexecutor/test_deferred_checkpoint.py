@@ -333,9 +333,15 @@ def test_a_rehearsal_queues_the_prewarms_kernels_without_a_forward(monkeypatch, 
     resources = SimpleNamespace(get_resource_manager=lambda _: manager)
     # No KV cache manager, or no context warmups: the rehearsal runs no forward, as the
     # warmup's early returns do. The MSA indexer's prewarm needs the KV cache manager.
-    runner = SimpleNamespace(_context_warmups_supported=False, mapping=SimpleNamespace(cp_size=1))
+    runner = SimpleNamespace(
+        _context_warmups_supported=False,
+        mapping=SimpleNamespace(cp_size=1),
+        _graphs=SimpleNamespace(rehearsed=False),
+    )
     warmup.DecoderWarmup.rehearse(runner, resources)
     assert queued == ["sampling"] + ([("msa_indexer", manager)] if kv_cache else [])
+    # The decode graphs' warmup-only pass then runs as after a rehearsal.
+    assert runner._graphs.rehearsed
 
 
 @pytest.mark.cpu_only

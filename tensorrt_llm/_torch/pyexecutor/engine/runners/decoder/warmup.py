@@ -440,6 +440,7 @@ class DecoderWarmup:
     def rehearse(self, resource_manager: ResourceManager) -> None:
         """Queue the sampling and MSA indexer builds. Then run the rehearsal batches eagerly in the
         caller's KernelBuilder rehearsal, so that the ops queue their kernel builds."""
+        self._graphs.rehearsed = True
         queue_sampling_module_build()
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
