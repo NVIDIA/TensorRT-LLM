@@ -8,6 +8,10 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequantized_swap_ab_gemm import (  # noqa: E501
+    EVERY_M_TO,
+    MAX_NUM_TOKENS,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequantized_swap_ab_gemm import (
     fp8_prequantized_swap_ab_gemm as op,
 )
 from tensorrt_llm.quantization.utils.fp8_utils import (
@@ -282,12 +286,19 @@ def _points(spec, seed: int) -> None:
         _compare(out, op.reference(codes, scale, weight, weight_scale, output_dtype, flag))
 
 
-def _cell_params():
-    """`op.CELLS`, a cell whose spec says `large` under pytest's `large` marker: pre-merge
-    deselects it, and the stage that runs the rest drives it."""
-    return [
-        pytest.param(c, marks=pytest.mark.large) if c.spec.get("large") else c for c in op.CELLS
-    ]
+def _cell_params() -> list:
+    """Keep both full sweeps for Q, wide gate-up and a partially filled scale word."""
+    pre_merge_shapes = {(2048, 6144), (12288, 6144), (6144, 768)}
+    full_sweeps = {(1, EVERY_M_TO), (EVERY_M_TO + 1, MAX_NUM_TOKENS)}
+    params = []
+    for cell in op.CELLS:
+        spec = cell.spec
+        full_sweep = spec.get("m_range") in full_sweeps
+        if spec.get("large") or (full_sweep and (spec["n"], spec["k"]) not in pre_merge_shapes):
+            params.append(pytest.param(cell, marks=pytest.mark.post_merge))
+        else:
+            params.append(cell)
+    return params
 
 
 @pytest.mark.parametrize("cell", _cell_params(), ids=[c.why[:44] for c in op.CELLS])
