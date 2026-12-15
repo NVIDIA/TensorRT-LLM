@@ -694,19 +694,15 @@ class ZeroMqQueue:
     def _send_data(self,
                    data: bytes,
                    flags: int = 0,
-                   routing_id: Optional[bytes] = None,
-                   *,
-                   socket: Optional[zmq.Socket] = None):
+                   routing_id: Optional[bytes] = None):
         """Send data using appropriate API based on socket type."""
-        if socket is None:
-            socket = self.socket
         if self.socket_type == zmq.ROUTER:
             identity = routing_id if routing_id is not None else self._last_identity
             if identity is None:
                 raise ValueError("ROUTER socket requires identity")
-            socket.send_multipart([identity, data], flags=flags)
+            self.socket.send_multipart([identity, data], flags=flags)
         else:
-            socket.send(data, flags=flags)
+            self.socket.send(data, flags=flags)
 
     def send_raw(self, data: bytes) -> None:
         """Send pre-serialized bytes, such as a signed serve_engine.v1 frame."""
@@ -729,17 +725,13 @@ class ZeroMqQueue:
         Returns whether the bytes were sent; like ``put_noblock`` it logs
         instead of raising when the peer does not take them.
         """
-        sock = self.socket
-        if sock is None:
+        if self.socket is None:
             logger.warning(
                 f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
             )
             return False
         try:
             self.setup_lazily()
-            if isinstance(sock, zmq.asyncio.Socket):
-                # A synchronous send and poll must observe EAGAIN and POLLOUT directly.
-                sock = zmq.Socket.shadow(sock.underlying)
         except (AttributeError, zmq.ZMQError) as exc:
             if isinstance(exc, zmq.ZMQError) and exc.errno not in (zmq.ENOTSOCK,
                                                                    zmq.ETERM):
@@ -753,14 +745,15 @@ class ZeroMqQueue:
                 raise ValueError(f"timeout_ms must be >= 0, got {timeout_ms}")
             deadline = time.monotonic() + (timeout_ms / 1000.0)
             while True:
-                if self.socket is None:
+                sock: Optional[zmq.Socket] = self.socket
+                if sock is None:
                     logger.warning(
                         f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
                     )
                     return False
                 try:
                     try:
-                        self._send_data(data, flags=zmq.NOBLOCK, socket=sock)
+                        self._send_data(data, flags=zmq.NOBLOCK)
                         return True
                     except zmq.Again:
                         remaining_s = deadline - time.monotonic()
@@ -795,7 +788,7 @@ class ZeroMqQueue:
                 )
                 return False
             try:
-                self._send_data(data, flags=zmq.NOBLOCK, socket=sock)
+                self._send_data(data, flags=zmq.NOBLOCK)
                 return True
             except zmq.Again:
                 if attempt < retry:
