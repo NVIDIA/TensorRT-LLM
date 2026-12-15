@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import ast
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 
 from cbts.coverage.selection.pytest_change_analysis import PytestImpactIndex
@@ -64,19 +65,31 @@ class CoverageResult:
     caller_bounded_funcs: list[str] = field(default_factory=list)
     # residual file the forge API returned no patch for (binary / rename / oversized); declines
     no_diff_files: list[str] = field(default_factory=list)
-    # Direct changed-production-function rows available for GPU deduplication.
+    # Direct runtime rows for changed production functions and binding consumers.
     changed_function_tests: dict[tuple[str, str], set[str]] = field(default_factory=dict)
-    # Tests retained by any dependency/caller/file bound, including direct-hit overlaps.
+    consumer_function_tests: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    # Declaration-only hits and protected bounds, including overlaps with runtime hits.
     dependency_impacted: dict[str, set[str]] = field(default_factory=dict)
 
 
 @dataclass
 class _ImpactEvidence:
     direct_functions: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    consumer_functions: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    declaration_tests: set[str] = field(default_factory=set)
     dependency_tests: set[str] = field(default_factory=set)
 
 
-# Fallback for a changed function with no DB rows: whole file / its importers / nothing.
+def _by_family(tests: Iterable[str]) -> dict[str, set[str]]:
+    result: dict[str, set[str]] = {}
+    for test in tests:
+        stage, nodeid = split_stage(test)
+        if stage:
+            result.setdefault(stage_family(stage), set()).add(nodeid)
+    return result
+
+
+# Fallback for a function with no DB rows: runtime file touches / importers / nothing.
 NO_DATA_POLICIES = ("file", "importers", "ignore")
 DEFAULT_NO_DATA_POLICY = "file"
 
@@ -271,9 +284,18 @@ class CoverageSelector:
                             impacted |= external_tests
                             evidence.dependency_tests.update(external_tests)
                         for consumer in sorted(dependencies.binding_consumers):
+                            direct = self.db.tests_touching_func(cf, consumer)
+                            if direct:
+                                impacted |= direct
+                                if not path.startswith("tensorrt_llm/"):
+                                    evidence.dependency_tests.update(direct)
+                                elif consumer in import_executed:
+                                    evidence.declaration_tests.update(direct)
+                                else:
+                                    evidence.consumer_functions[(cf, consumer)] = direct
+                                continue
                             if (
-                                not self.db.tests_touching_func(cf, consumer)
-                                and "." not in consumer
+                                "." not in consumer
                                 and consumer not in dependencies.new_declaration_bindings
                             ):
                                 consumer_paths: dict[str, set[str]] = {}
@@ -303,8 +325,8 @@ class CoverageSelector:
                                         )
                                     impacted |= external_tests
                                     evidence.dependency_tests.update(external_tests)
-                            tests, bounded, limitation = self._qualname_impact(
-                                cf, consumer, dependencies, allow_caller_bound=True
+                            tests, bounded, limitation = self._uncovered_impact(
+                                cf, consumer, dependencies, import_executed, allow_caller_bound=True
                             )
                             if limitation:
                                 return (
@@ -316,30 +338,33 @@ class CoverageSelector:
                                 )
                             impacted |= tests
                             evidence.dependency_tests.update(tests)
-                            if not self.db.tests_touching_func(cf, consumer):
-                                no_data.add(f"{cf}::{consumer}")
-                                if bounded:
-                                    caller_bounded.add(f"{cf}::{consumer}")
+                            no_data.add(f"{cf}::{consumer}")
+                            if bounded:
+                                caller_bounded.add(f"{cf}::{consumer}")
                         import_resolved = True
                     continue
-                tests, bounded, limitation = self._qualname_impact(
+                direct = self.db.tests_touching_func(cf, qualname)
+                if direct:
+                    impacted |= direct
+                    if path.startswith("tensorrt_llm/"):
+                        evidence.direct_functions[(cf, qualname)] = direct
+                    else:
+                        evidence.dependency_tests.update(direct)
+                    continue
+                tests, bounded, limitation = self._uncovered_impact(
                     cf,
                     qualname,
                     dependencies,
+                    import_executed,
                     allow_caller_bound=qualname in dependencies.binding_consumers,
                 )
                 if limitation:
                     return impacted, sorted(no_data), sorted(caller_bounded), no_diff, limitation
                 impacted |= tests
-                direct_tests = self.db.tests_touching_func(cf, qualname)
-                if direct_tests and path.startswith("tensorrt_llm/"):
-                    evidence.direct_functions[(cf, qualname)] = direct_tests
-                else:
-                    evidence.dependency_tests.update(tests)
-                if not direct_tests:
-                    no_data.add(f"{cf}::{qualname}")
-                    if bounded:
-                        caller_bounded.add(f"{cf}::{qualname}")
+                evidence.dependency_tests.update(tests)
+                no_data.add(f"{cf}::{qualname}")
+                if bounded:
+                    caller_bounded.add(f"{cf}::{qualname}")
         return impacted, sorted(no_data), sorted(caller_bounded), no_diff, None
 
     def _external_reference_names(self, path: str, names: set[str]) -> set[str]:
@@ -500,18 +525,16 @@ class CoverageSelector:
             return None, f"import target is not a static function: {target_path}::{target.name}"
         return (canon(target_path), target.name), None
 
-    def _qualname_impact(
+    def _uncovered_impact(
         self,
         cf: str,
         qualname: str,
         dependencies: PythonChangeFacts,
+        import_executed: set[str],
         *,
         allow_caller_bound: bool = False,
     ) -> tuple[set[str], bool, str | None]:
         """Return tests, whether local callers bounded them, and any decline reason."""
-        tests = self.db.tests_touching_func(cf, qualname)
-        if tests:
-            return tests, False, None
         if allow_caller_bound:
             caller_tests, limitation = self._caller_bound(
                 cf,
@@ -524,7 +547,7 @@ class CoverageSelector:
                 return set(), False, limitation
             if caller_tests is not None:
                 return caller_tests, True, None
-        return self._no_data_fallback(cf), False, None
+        return self._no_data_fallback(cf, import_executed), False, None
 
     def _caller_bound(
         self,
@@ -554,10 +577,10 @@ class CoverageSelector:
             bound |= transitive
         return bound or None, None
 
-    def _no_data_fallback(self, cf: str) -> set[str]:
+    def _no_data_fallback(self, cf: str, import_executed: set[str]) -> set[str]:
         """Tests to force-run for a changed function the DB never captured."""
         if self._no_data_policy == "file":
-            return self.db.tests_touching_file(cf)
+            return self.db.tests_touching_file(cf, exclude_qualnames=import_executed)
         if self._no_data_policy == "importers":
             return self.db.tests_touching_func(cf, "<module>")
         return set()
@@ -592,17 +615,16 @@ class CoverageSelector:
         if decline is not None:
             return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
 
-        impacted: dict[str, set[str]] = {}
-        for test in impacted_tests:
-            stage, nodeid = split_stage(test)
-            if stage:
-                impacted.setdefault(stage_family(stage), set()).add(nodeid)
-
-        dependency_impacted: dict[str, set[str]] = {}
-        for test in evidence.dependency_tests:
-            stage, nodeid = split_stage(test)
-            if stage:
-                dependency_impacted.setdefault(stage_family(stage), set()).add(nodeid)
+        impacted = _by_family(impacted_tests)
+        dependency_impacted = _by_family(evidence.dependency_tests)
+        if evidence.declaration_tests:
+            # A class body may be observed on a different shard from the method.
+            # Only declaration protection can be lifted by a runtime hit.
+            functions = evidence.direct_functions | evidence.consumer_functions
+            runtime = _by_family(chain.from_iterable(functions.values()))
+            for family, nodes in _by_family(evidence.declaration_tests).items():
+                if declaration_only := nodes - runtime.get(family, set()):
+                    dependency_impacted.setdefault(family, set()).update(declaration_only)
 
         untrusted = self.untrusted_families()
         skippable: dict[str, set[str]] = {}
@@ -626,5 +648,6 @@ class CoverageSelector:
             no_data_funcs=no_data_funcs,
             caller_bounded_funcs=caller_bounded_funcs,
             changed_function_tests=evidence.direct_functions,
+            consumer_function_tests=evidence.consumer_functions,
             dependency_impacted=dependency_impacted,
         )

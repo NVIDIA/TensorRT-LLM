@@ -159,7 +159,7 @@ The analysis also declines if the binding is consumed by import-executed code. O
 are resolved exactly like changed function bodies. If a consumer is new or absent from the DB, Tier 2
 may walk direct, unshadowed local caller edges until every branch reaches a qualname with DB rows. An
 unresolved branch, cycle, or use of the function as a value falls back to the configured no-data policy
-(the whole file by default).
+(runtime touches in the same file by default, §5).
 This is why `_LINUX_EBADHANDLE = 521` can be bounded through `_is_lock_infra_error` and its recorded
 callers without treating all import-time execution as safe or assuming that `_` means private.
 
@@ -169,9 +169,9 @@ A named closure's body is recorded under its own qualname (`COLLECTION.md` §2.1
 changed line reaches it resolve to the closure itself, not its enclosing def:
 
 - **A direct line change inside the closure** resolves to that qualname through `qualnames_for_lines`
-  and goes through the ordinary `_qualname_impact` path below like any other function:
-  `tests_touching_func(f, q)` if it has rows, a local-caller bound or the configured no-data fallback
-  (file-level by default) if it does not yet.
+  and uses `tests_touching_func(f, q)` when it has rows. Otherwise `_uncovered_impact`
+  tries a local-caller bound for eligible consumers and applies the configured no-data
+  policy if no bound is available.
 - **Binding-consumer resolution** — "does this def use a binding that just changed" — is a separate
   mechanism, `_FunctionNames` in `python_change_analysis.py`. `_recorded_definition_groups` records a
   nested def under its own qualname, so it gets its own fact there too; only a nested def's *signature*
@@ -205,6 +205,14 @@ for each residual file:
        ├ has DB rows     → tests_touching_func(cf, q)       precise (includes closures, §4.1)
        └ no DB rows      → no_data_policy fallback (file by default)
 ```
+
+For the default `file` fallback, `tests_touching_file` excludes `<module>` and
+class-body qualnames identified by the post-image AST. The filter applies to
+each touch. An entry that both imports the file and executes a method in it
+still runs, even if that method is unchanged. An import alone no longer forces
+the entry to run through this fallback. This can miss import-time effects that
+leave no runtime rows. The explicit `importers` policy still looks up
+`<module>` directly, and `ignore` adds no fallback entries.
 
 Comments and blank lines are stripped upstream by `strip_noop_diff_lines` (`^\s*#` and empty
 lines), so a change that edits a function body and adds a module-level comment is not mistaken
@@ -263,6 +271,7 @@ ones:
 | `rule_kept` | a Tier 1 rule already asked to keep it |
 | `coarse` | the entry carries `-k` and expands to many nodeids, so there is no 1:1 DB key |
 | `no_data` | the entry has no rows in the DB |
+| `dependency_bound` | a dependency bound or declaration-only hit protects the entry |
 | `impacted` | it entered changed code |
 | `untrusted` | see the previous section |
 | **`safe`** | none of the above → **removed** |
@@ -286,11 +295,17 @@ Missing or untrusted coverage keeps cases running; empty stages are not re-added
 
 ### GPU deduplication of Tier-2 hits
 
-After coverage narrowing, GPU entries selected **only by Tier 2** are grouped within
-each stage family by both their exact, nonempty set of changed production
-functions and their observed model implementation class set.
+After coverage narrowing, each GPU entry selected **only by Tier 2** gets a
+projection of its observed production functions. This is the union of changed
+functions it executed and functions or methods it executed that static analysis
+identified as consumers of a changed binding. A function in both sets appears
+once. Each function is identified by its file and qualified name.
+
+Two entries share a group only if their stage family, model implementation class
+set and nonempty projected function set all match exactly. For example, entries
+covering `{load}` and `{load, consume}` have separate quotas.
 Each group keeps at least `ceil(group_size * 0.2)` trusted entries (minimum one),
-chosen by test-entry string order, not YAML order or measured execution time.
+ordered by raw test-entry string, then YAML stem and block index for ties.
 For example, a group of seven keeps two entries. The default ratio is
 `DEFAULT_DEDUP_KEEP_RATIO` in `dedup.py`.
 
@@ -306,12 +321,15 @@ These identities distinguish implementations, not checkpoint sizes or weight IDs
 Tier-1 selections, including overlap with coverage hits and whole-stage rule
 selections, are excluded from the groups and retained separately. CPU,
 PackageSanityCheck, multi-node, unknown, incomplete-capture, and empty-projection
-entries are not deduplicated. Direct coverage for one changed production function
-can still be used when another change needs import, caller, or file-level impact
-bounds. Every entry selected by any such dependency bound is retained separately,
-including entries that also hit a directly covered changed function. A bound in
-any served stage family protects the shared entry in every family. Only entries
-selected exclusively by direct function evidence enter the model/function groups.
+entries are not deduplicated. Module and class-body consumer rows provide no
+function identity. An entry with only declaration evidence stays protected.
+If the same entry also has runtime evidence in that family, even on another
+shard, only the runtime functions contribute to its projection.
+
+Caller and file fallbacks, imported targets, external test references and
+non-production dependencies always protect their entries. This protection
+applies even if the same entry also has runtime evidence. A bound in any
+served stage family protects the shared entry in every family.
 
 For shared blocks, an entry is removed only when redundant in every served GPU
 family. Representatives are pinned across all groups before any removal, so shared
@@ -319,9 +337,9 @@ blocks can retain more than the requested fraction. The coverage reason records
 the ratio, model sets, groups, selected representatives and duplicate removals
 under `dedup`.
 
-This policy preserves observed coverage of changed functions, not the full
-function coverage union. A function-level signature cannot distinguish branches,
-inputs or assertions; retaining 20% does not establish equivalent fault detection.
+The guarantee covers observed combinations of projected functions. Full
+execution traces, branches, inputs and assertions can still differ within a
+group. Retaining 20% does not establish equivalent fault detection.
 
 ## 8. Where the DB comes from
 

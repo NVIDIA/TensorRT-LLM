@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Deduplicate trusted GPU entries by their nonempty changed-function footprint."""
+"""Deduplicate trusted GPU entries by changed functions and runtime binding consumers."""
 
 from __future__ import annotations
 

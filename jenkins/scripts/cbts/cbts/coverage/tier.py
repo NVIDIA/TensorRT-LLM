@@ -227,7 +227,7 @@ def apply_coverage_tier(
         caller_bounded = set(cov.caller_bounded_funcs)
         fallback_count = len(set(cov.no_data_funcs) - caller_bounded)
         bound = {
-            "file": "bounded to each file's whole test set",
+            "file": "bounded to runtime touches in each file",
             "importers": "bounded via importers",
             "ignore": "NOT bounded",
         }[no_data_policy]
@@ -259,14 +259,16 @@ def apply_coverage_tier(
                 for stage in stages.values()
             ):
                 tier2_entries.pop(key, None)
+    # A function can be both changed and a consumer. Both use the same DB rows.
+    projection = cov.changed_function_tests | cov.consumer_function_tests
     dedup = deduplicate_gpu_entries(
-        cov.changed_function_tests,
+        projection,
         stages,
         yaml_index,
         removed,
         tier2_entries,
         untrusted,
-        models=db.model_classes_by_family() if cov.changed_function_tests else {},
+        models=db.model_classes_by_family() if projection and tier2_entries else {},
     )
     n_deduplicated = int(dedup["removed_cases"])
     if n_deduplicated:
@@ -298,6 +300,7 @@ def apply_coverage_tier(
             "files": len(residual),
             "impacted": n_impacted,
             "direct_functions": len(cov.changed_function_tests),
+            "consumer_functions": len(cov.consumer_function_tests),
             "dependency_protected_tests": sum(
                 len(tests) for tests in cov.dependency_impacted.values()
             ),

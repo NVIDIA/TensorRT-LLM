@@ -450,7 +450,7 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     type=click.Choice(NO_DATA_POLICIES),
     default=DEFAULT_NO_DATA_POLICY,
     help="How to treat a changed function with no rows in the coverage DB: "
-    "'file' force-runs every test entering that file, 'importers' only the "
+    "'file' keeps tests with touches beyond module and class bodies, 'importers' only the "
     "file's <module> touch set, 'ignore' treats it as impacting nothing "
     f"(default: {DEFAULT_NO_DATA_POLICY}).",
 )
