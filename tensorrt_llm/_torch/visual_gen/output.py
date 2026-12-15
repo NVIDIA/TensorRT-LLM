@@ -121,12 +121,21 @@ class PipelineOutput:
                 setattr(self, f.name, SharedTensorContainer.from_dict(v).get_local_view().clone())
 
     def release_handles(self) -> None:
-        """Consume the handle dicts that will not be rebuilt, so the producer can free them."""
+        """Consume the handle dicts that will not be rebuilt, so the producer can free them.
+
+        Every handle is attempted; the first failure is raised after the rest were released.
+        """
+        failure: Optional[Exception] = None
         for f in fields(self):
             v = getattr(self, f.name)
             if isinstance(v, dict) and "method_key" in v:
                 setattr(self, f.name, None)
-                SharedTensorContainer.release_dict(v)
+                try:
+                    SharedTensorContainer.release_dict(v)
+                except Exception as e:
+                    failure = failure or e
+        if failure is not None:
+            raise failure
 
 
 class CudaPhaseTimer:

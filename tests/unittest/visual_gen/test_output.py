@@ -951,6 +951,31 @@ def test_a_partly_rebuilt_response_releases_its_remaining_handles():
         loop.close()
 
 
+def test_release_handles_releases_later_handles_after_a_failed_release():
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
+
+    baseline = len(_LocalTensorStore._store)
+    output = PipelineOutput(video=torch.ones(2), audio=torch.ones(3))
+    output.to_handle(local=True)
+    video_handle = output.video
+    release = SharedTensorContainer.release_dict
+
+    def first_release_fails(tensor_info):
+        if tensor_info is video_handle:
+            raise RuntimeError("counter release failed")
+        release(tensor_info)
+
+    with patch.object(SharedTensorContainer, "release_dict", side_effect=first_release_fails):
+        with pytest.raises(RuntimeError, match="counter release failed"):
+            output.release_handles()
+    assert output.video is None and output.audio is None
+    # The audio handle was released; only the video handle, whose release failed, remains.
+    assert len(_LocalTensorStore._store) == baseline + 1
+    release(video_handle)
+    assert len(_LocalTensorStore._store) == baseline
+
+
 def test_store_unrelated_response_unaffected_by_abandon():
     """An abandoned id must not block storage of responses for other ids."""
     client, loop = _make_minimal_client_state()
