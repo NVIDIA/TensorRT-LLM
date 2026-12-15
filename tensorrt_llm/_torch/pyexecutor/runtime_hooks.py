@@ -185,6 +185,14 @@ class MsaRuntimePolicy:
     # calls the model's one-launch update that also fills the out-cache-loc tail; the engine builds that metadata and
     # hands it the policy before the model runs.
     kv_update_tail: Optional[MsaKvUpdateTail] = None
+    # A pure-decode step of the requests the metadata's previous step ran keeps that step's block-id table while the
+    # requests' page indices are unchanged, instead of rebuilding it from the KV cache manager, and skips its upload
+    # while the H2D skip cache shows the device still holds it. Needs ``RuntimeHooks.skip_unchanged_h2d``.
+    steady_decode_step: bool = False
+    # With steady_decode_step: a step whose requests' page indices changed (a page boundary, an eviction, a resume or
+    # a rewind) updates only the changed block-table columns of the kept table and, while the device holds the kept
+    # table, stages only those columns in the open step-input pack. The tables a forward reads are the same.
+    incremental_block_table: bool = False
 
 
 @dataclass(frozen=True)

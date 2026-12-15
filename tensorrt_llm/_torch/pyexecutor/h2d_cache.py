@@ -191,6 +191,67 @@ def forget(dst: torch.Tensor) -> None:
         cache.forget(dst)
 
 
+def _view_key(dst: torch.Tensor) -> tuple:
+    return (dst.storage_offset(), tuple(dst.shape), tuple(dst.stride()), dst.dtype)
+
+
+def shadow_token(dst: torch.Tensor) -> Optional[tuple]:
+    """The active cache's current shadow entry of the view ``dst`` (an opaque token), or None.
+
+    Taken right after ``copy_h2d_if_changed(dst, src)`` or ``note_written(dst, src)``, it stands for "``dst`` holds
+    ``src``". While ``holds(dst, token)``, nothing has written ``dst``'s storage through the cache since, and a
+    ``copy_h2d_if_changed(dst, src)`` with an equal ``src`` would skip; a caller that knows its ``src`` is unchanged
+    may then skip the call and its comparison.
+    """
+    cache = _active.get()
+    if cache is None or not dst.is_cuda:
+        return None
+    addr = dst.untyped_storage().data_ptr()
+    entry = cache._shadow.get(addr)
+    if entry is None or entry[1] != _view_key(dst):
+        return None
+    return (cache, entry, addr)
+
+
+def holds(dst: torch.Tensor, token: Optional[tuple]) -> bool:
+    """Whether ``token`` (``shadow_token``) is still the active cache's shadow entry of the view ``dst``.
+
+    False after any copy into ``dst``'s storage that the cache issued, ``forget``, ``clear``, a write through another
+    view of the same storage, or a change of the active cache.
+    """
+    if token is None:
+        return False
+    cache, entry, addr = token
+    return (
+        _active.get() is cache
+        and cache._shadow.get(addr) is entry
+        and dst.untyped_storage().data_ptr() == addr
+        and entry[1] == _view_key(dst)
+    )
+
+
+def note_written(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Record that the view ``dst`` holds the host values ``src``, written by the caller through another route (for
+    example only the elements that changed, staged in the open step-input pack), as ``copy_h2d_if_changed(dst, src)``
+    records its own copy.
+
+    Those writes must land ahead of every later read and write of ``dst``, as a packed copy does; a failed step
+    clears the cache, as it does for packed copies. No-op without an active cache.
+    """
+    cache = _active.get()
+    if cache is None or src.is_cuda or not dst.is_cuda:
+        return
+    storage = dst.untyped_storage()
+    addr = storage.data_ptr()
+    key = _view_key(dst)
+    entry = cache._shadow.get(addr)
+    buffer = entry[2] if entry is not None and entry[1] == key else DeviceCopyBuffer(dst)
+    buffer.invalidate()
+    buffer.record(src)
+    # A new tuple, so tokens taken before this write no longer hold.
+    cache._shadow[addr] = (storage, key, buffer)
+
+
 def fill_tail_if_changed(buf: torch.Tensor, start: int, value: int) -> None:
     """``buf[start:].fill_(value)`` unless the active cache's last tail fill of ``buf`` was the same.
 

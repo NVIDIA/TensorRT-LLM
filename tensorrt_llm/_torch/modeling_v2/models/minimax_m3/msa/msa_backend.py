@@ -84,6 +84,8 @@ from .msa_indexer import (
     segmented_proxy_plan,
 )
 from .msa_prefill import M31MsaPrefillFmha
+from .steady_block_ids import BlockIdStep, BlockTableWriter, SteadyBlockIds
+from .steady_block_ids import upload as upload_block_table
 
 # NVFP4_STEP_CACHE (NVFP4 index-K): run_indexer builds the NVFP4 compact page tables once per step, not per
 # layer.
@@ -203,6 +205,29 @@ SKIP_UNCHANGED_BLOCK_TABLE = True
 # (on_update_kv_lens, which opens every forward, so a captured forward fills its own tail at each replay) instead of an
 # eager fill between the decode graphs; False fills it in prepare() as before.
 TAIL_FILL_IN_FORWARD = True
+
+
+# MsaRuntimePolicy.steady_decode_step: the kept block-id table reaches msa_block_table through the H2D skip cache and
+# the step-input pack.
+_BLOCK_TABLE_WRITER = BlockTableWriter(
+    holds=h2d_cache.holds,
+    copy_if_changed=lambda view, host, pack: copy_h2d_if_changed(view, host, pack=pack),
+    pack_open=step_inputs.is_open,
+    pack_copy=step_inputs.copy_,
+    note_written=h2d_cache.note_written,
+    token=h2d_cache.shadow_token,
+)
+
+
+class _KeptBlockIds:
+    """The KV cache manager as build_paged_kv_slot_mapping reads it, with this step's block-id table already known."""
+
+    def __init__(self, manager, table: torch.Tensor) -> None:
+        self.tokens_per_block = manager.tokens_per_block
+        self._table = table
+
+    def get_block_ids_per_seq(self, request_ids) -> torch.Tensor:
+        return self._table
 
 
 def _fill_unused_slots(buf: torch.Tensor, start: int) -> None:
@@ -365,6 +390,9 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
     # True only with speculative decoding; otherwise on_update_kv_lens and its
     # staging are skipped and non-speculative steps run as before.
     _msa_kv_lens_dynamic: bool = False
+    # MsaRuntimePolicy.steady_decode_step: the block-id table of the last pure-decode step and what it was built from
+    # (created on first use).
+    _msa_steady_block_ids: Optional[SteadyBlockIds] = None
 
     def __post_init__(self) -> None:
         super(_StockMsaMetadata, self).__post_init__()
@@ -1399,6 +1427,42 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
                 table = torch.where(ar[None, :] < dev_buf[:total_q, None], ar[None, :], -1)
                 self._msa_prefill_identity = table
 
+    def _steady_block_id_step(self, kv_cache_manager, request_ids) -> Optional[BlockIdStep]:
+        """MsaRuntimePolicy.steady_decode_step: this pure-decode step's block-id table from the one the previous step
+        kept (steady_block_ids.py), or None for a step it does not serve, which also forgets the kept table.
+
+        It serves a pure-decode, beam-1 step outside capture with the H2D skip cache active, whose block table takes
+        that cache (SKIP_UNCHANGED_BLOCK_TABLE) and whose KV cache manager reports its block-id sources.
+        """
+        policy = self.msa_policy
+        tracker = self._msa_steady_block_ids
+        if not (
+            policy.steady_decode_step
+            and SKIP_UNCHANGED_BLOCK_TABLE
+            and h2d_cache.enabled()
+            and int(self.num_contexts or 0) == 0
+            and self.beam_width == 1
+            and hasattr(kv_cache_manager, "block_id_column_updates")
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            if tracker is not None:
+                tracker.drop()
+            return None
+        if tracker is None:
+            tracker = self._msa_steady_block_ids = SteadyBlockIds(pin=maybe_pin_memory)
+            logger.info_once(
+                "[M3 host] MSA steady decode: unchanged block-id tables kept"
+                + (
+                    "; page-boundary steps update and stage only their changed columns"
+                    if policy.incremental_block_table
+                    else ""
+                ),
+                key="msa_steady_decode_step",
+            )
+        return tracker.begin(
+            kv_cache_manager, request_ids, incremental=policy.incremental_block_table
+        )
+
     def _build_msa_fields(self) -> None:
         """Populate the MSA cache-write buffers for this step.
 
@@ -1427,13 +1491,18 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         kv_cache_manager = self.kv_cache_manager
         cache_device = _cache_device(self)
         page_size = int(kv_cache_manager.tokens_per_block)
+        steady = self._steady_block_id_step(kv_cache_manager, request_ids)
 
         # Built in prepare() (outside capture), so these transients are
         # fine: forwards read only the persistent buffers filled below.
         # qo_offset is the prefix length, so one build covers prefill
         # (num_cached) and decode (kv_len - qo_len).
         mapping = build_paged_kv_slot_mapping(
-            kv_cache_manager=kv_cache_manager,
+            kv_cache_manager=(
+                kv_cache_manager
+                if steady is None
+                else _KeptBlockIds(kv_cache_manager, steady.table)
+            ),
             request_ids=request_ids,
             qo_lens_cpu=qo_lens_cpu,
             qo_offset_cpu=qo_offset_cpu,
@@ -1503,7 +1572,16 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
         # the prepare-time expansion below reads it first.
         block_table_host = maybe_pin_memory(block_ids_cpu.to(torch.int32))
         pack_block_table = self.msa_subpage_block_table is None or SUBPAGE_IN_GRAPH
-        if SKIP_UNCHANGED_BLOCK_TABLE:
+        if steady is not None:
+            block_table_changed = upload_block_table(
+                self._msa_steady_block_ids,
+                steady,
+                self.msa_block_table[:batch_size, :block_table_cols],
+                block_table_host,
+                pack=pack_block_table,
+                writer=_BLOCK_TABLE_WRITER,
+            )
+        elif SKIP_UNCHANGED_BLOCK_TABLE:
             block_table_changed = copy_h2d_if_changed(
                 self.msa_block_table[:batch_size, :block_table_cols],
                 block_table_host,

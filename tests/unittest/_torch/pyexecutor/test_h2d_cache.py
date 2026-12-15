@@ -433,3 +433,80 @@ def test_failed_copy_through_another_view_invalidates_the_old_record(cache, monk
     assert cache.copy(dst, host, pack=False)
     torch.cuda.synchronize()
     assert dst.tolist() == host.tolist()
+
+
+def test_shadow_token_is_none_without_a_cache_or_a_shadow(cache):
+    dst = _device_zeros(4)
+    assert h2d_cache.shadow_token(dst) is None
+    assert not h2d_cache.holds(dst, None)
+    copy_h2d_if_changed(dst, _host([1, 2, 3, 4]))
+    # Another view of the same storage has no shadow of its own.
+    assert h2d_cache.shadow_token(dst[:2]) is None
+    with h2d_cache.active(None):
+        assert h2d_cache.shadow_token(dst) is None
+
+
+def test_token_holds_until_the_cache_writes_the_storage_again(cache):
+    dst = _device_zeros(8)
+    view = dst[:4]
+    copy_h2d_if_changed(view, _host([1, 2, 3, 4]))
+    token = h2d_cache.shadow_token(view)
+    assert h2d_cache.holds(view, token)
+    # A skipped copy of the same values keeps the token.
+    assert copy_h2d_if_changed(view, _host([1, 2, 3, 4])) is False
+    assert h2d_cache.holds(view, token)
+    # The token is for that view only.
+    assert not h2d_cache.holds(dst[:3], token)
+    assert copy_h2d_if_changed(view, _host([1, 2, 3, 5])) is True
+    assert not h2d_cache.holds(view, token)
+    token = h2d_cache.shadow_token(view)
+    copy_h2d_if_changed(dst[4:], _host([7, 7, 7, 7]))
+    assert not h2d_cache.holds(view, token)
+
+
+@pytest.mark.parametrize("how", ["forget", "clear", "pool_shared", "other_cache"])
+def test_token_stops_holding_after_writes_outside_its_entry(cache, how):
+    dst = _device_zeros(4)
+    copy_h2d_if_changed(dst, _host([1, 2, 3, 4]))
+    token = h2d_cache.shadow_token(dst)
+    if how == "forget":
+        h2d_cache.forget(dst)
+    elif how == "clear":
+        cache.clear()
+    elif how == "pool_shared":
+        copy_h2d_pool_shared(dst, _host([1, 2, 3, 4]))
+    else:
+        with h2d_cache.active(H2DSkipCache()):
+            assert not h2d_cache.holds(dst, token)
+        return
+    assert not h2d_cache.holds(dst, token)
+
+
+def test_note_written_records_values_written_through_another_route(cache):
+    dst = _device_zeros(6)
+    view = dst[:6].view(2, 3)
+    old = _host([[1, 2, 3], [4, 5, 6]])
+    copy_h2d_if_changed(view, old)
+    token = h2d_cache.shadow_token(view)
+    new = _host([[1, 2, 3], [4, 9, 6]])
+    # The caller writes only the changed element, then records the whole table.
+    view[1, 1:2].copy_(new[1, 1:2], non_blocking=True)
+    h2d_cache.note_written(view, new)
+    assert not h2d_cache.holds(view, token)
+    token = h2d_cache.shadow_token(view)
+    assert h2d_cache.holds(view, token)
+    # The cache now skips the full copy of the noted values, and issues one of the old values.
+    assert copy_h2d_if_changed(view, new) is False
+    assert h2d_cache.holds(view, token)
+    torch.cuda.synchronize()
+    assert view.tolist() == new.tolist()
+    assert copy_h2d_if_changed(view, old) is True
+    torch.cuda.synchronize()
+    assert view.tolist() == old.tolist()
+
+
+def test_note_written_without_a_cache_is_a_no_op():
+    assert not h2d_cache.enabled()
+    dst = _device_zeros(2)
+    h2d_cache.note_written(dst, _host([1, 2]))
+    assert h2d_cache.shadow_token(dst) is None

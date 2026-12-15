@@ -36,6 +36,7 @@ from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
@@ -1756,6 +1757,59 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
         # BAD_PAGE_INDEX marks padding, which this tensor reports as 0.
         rows[rows == BAD_PAGE_INDEX] = 0
         return padded_tensor
+
+    def block_id_sources(self, request_ids) -> List[np.ndarray]:
+        """Copies of the page-index rows :meth:`get_block_ids_per_seq` reads for ``request_ids``.
+
+        The table that method builds is a function of these rows alone, so a
+        caller that keeps a table together with its sources can tell, through
+        :meth:`block_ids_per_seq_unchanged` or :meth:`block_id_column_updates`,
+        whether a rebuild would give the same table.
+        """
+        return [
+            np.array(self.kv_cache_map[req_id].get_base_page_indices(0), copy=True)
+            for req_id in request_ids
+        ]
+
+    def block_ids_per_seq_unchanged(self, request_ids, sources: Sequence[np.ndarray]) -> bool:
+        """Whether :meth:`get_block_ids_per_seq` of ``request_ids`` would rebuild the table made from ``sources``
+        (:meth:`block_id_sources` of the same requests): every request's page-index row is still equal to its source,
+        in length and values."""
+        if len(sources) != len(request_ids):
+            return False
+        for req_id, source in zip(request_ids, sources):
+            row = np.asarray(self.kv_cache_map[req_id].get_base_page_indices(0))
+            if row.shape != source.shape or not np.array_equal(row, source):
+                return False
+        return True
+
+    def block_id_column_updates(
+        self, request_ids, sources: Sequence[np.ndarray]
+    ) -> Optional[Tuple[List[np.ndarray], List[Tuple[int, int, int, np.ndarray]]]]:
+        """The changes :meth:`get_block_ids_per_seq` of ``request_ids`` would show against the table made from
+        ``sources`` (:meth:`block_id_sources` of the same requests).
+
+        Returns ``(new_sources, spans)``: ``new_sources`` as :meth:`block_id_sources` returns them now, and for each
+        changed row one ``(row, lo, hi, values)``, where ``values`` (int32, ``BAD_PAGE_INDEX`` reported as 0, as in
+        :meth:`get_block_ids_per_seq`) are the rebuilt table's columns ``lo:hi``, from the first through the last
+        changed one. Every column outside the spans is unchanged. None when the number of rows or a row's length
+        changed (the rebuilt table's shape could change).
+        """
+        if len(sources) != len(request_ids):
+            return None
+        new_sources = self.block_id_sources(request_ids)
+        spans = []
+        for row, (old, new) in enumerate(zip(sources, new_sources)):
+            if old.shape != new.shape:
+                return None
+            changed = np.flatnonzero(old != new)
+            if changed.size == 0:
+                continue
+            lo, hi = int(changed[0]), int(changed[-1]) + 1
+            values = new[lo:hi].astype(np.int32)
+            values[values == BAD_PAGE_INDEX] = 0
+            spans.append((row, lo, hi, values))
+        return new_sources, spans
 
 
 class MiniMaxM3DraftKVCacheView:
