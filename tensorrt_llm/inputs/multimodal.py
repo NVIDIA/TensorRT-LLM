@@ -25,7 +25,8 @@ from blake3 import blake3
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
                                                  BaseModalityData, VideoData,
-                                                 _hash_serialized_item)
+                                                 _hash_serialized_item,
+                                                 has_multimodal_input)
 from tensorrt_llm.logger import logger
 
 # Default hasher
@@ -1165,17 +1166,17 @@ class MultimodalParams:
 
         # Handle dictionary case
         if isinstance(input_data, dict):
-            if operation in ("to_tensor", "release_handles"
+            if operation in ("to_tensor", "detach_handles"
                              ) and self._is_shared_tensor_dict(input_data):
+                if operation == "detach_handles":
+                    kwargs["detached"].append(input_data)
+                    return None
                 # Convert shared tensor dict back to tensor
                 try:
                     # Import here to avoid circular imports
                     from tensorrt_llm._torch.shared_tensor import \
                         SharedTensorContainer
 
-                    if operation == "release_handles":
-                        SharedTensorContainer.release_dict(input_data)
-                        return None
                     return SharedTensorContainer.from_dict(
                         input_data).get_local_view()
                 except Exception as e:
@@ -1229,10 +1230,22 @@ class MultimodalParams:
         # For any other type, return as-is
         return input_data
 
+    def _detach_handles(self) -> list[dict[str, Any]]:
+        """Detach and return all shared-tensor handle dicts from ``multimodal_data``."""
+        detached: list[dict[str, Any]] = []
+        self.multimodal_data = self._apply_tensor_operation(
+            self.multimodal_data, "detach_handles", detached=detached)
+        return detached
+
     def release_handles(self) -> None:
         """Reclaim exports when preprocessed inputs will not be submitted."""
-        self.multimodal_data = self._apply_tensor_operation(
-            self.multimodal_data, "release_handles")
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+        for handle in self._detach_handles():
+            try:
+                SharedTensorContainer.release_dict(handle)
+            except Exception as error:
+                logger.error(f"Failed to release multimodal handle: {error}")
 
     def to_handle(self, element: str) -> None:
         """Move specified multimodal data element to shared tensor.
@@ -1391,6 +1404,14 @@ class MultimodalParams:
     def has_content(self) -> bool:
         """Check if this object contains any multimodal data."""
         return bool(self.multimodal_input or self.multimodal_data)
+
+
+def select_multimodal_inputs(
+        params: Sequence[MultimodalParams]) -> list[MultimodalParams]:
+    """Select forward inputs carrying media or embeddings, skipping position metadata alone."""
+    return [
+        param for param in params if has_multimodal_input(param.multimodal_data)
+    ]
 
 
 def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping]) -> None:

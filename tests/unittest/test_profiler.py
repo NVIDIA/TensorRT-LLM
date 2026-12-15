@@ -250,6 +250,7 @@ print(json.dumps({
     assert Path(info["file"]).resolve() == parent_extension
     assert info["sha256"] == expected_hash
     assert type(info["enable_nccl_profiling"]) is bool
+    # pyrefly: ignore [missing-attribute]  # Exported by the native BuildInfo submodule.
     assert info["enable_nccl_profiling"] == bindings.BuildInfo.ENABLE_NCCL_PROFILING
     assert result.stderr.count("Invalid TLLM_PROFILE_CUSTOM_REGIONS region:") == int(
         selector == "unknown"

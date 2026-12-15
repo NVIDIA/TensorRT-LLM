@@ -112,6 +112,7 @@ async def test_media_process_pool_keeps_decode_picklable():
             with patch.object(BaseMediaIO, "_executor", pool):
                 image = await ImageMediaIO(format="pil").async_load(url)
         assert image.size == (2, 3)
+        assert isinstance(image, Image.Image)
         assert image.getpixel((0, 0)) == (255, 0, 0)
         observer.assert_not_called()
     finally:
