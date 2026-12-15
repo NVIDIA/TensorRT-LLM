@@ -195,6 +195,24 @@ def e2m1x8_to_f32x8(w, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def e4m3x4_to_f32x4(w, *, loc=None, ip=None):
+    """Return four f32, unscaled E4M3 values, from a u32 word of four E4M3 bytes (cvt.rn.f16x2.e4m3x2, cvt.f32.f16)."""
+    return asm(
+        "{ .reg .b16 p0, p1; .reg .b32 h0, h1; .reg .f16 l0, u0, l1, u1;\n"
+        " mov.b32 {p0, p1}, $4;\n"
+        " cvt.rn.f16x2.e4m3x2 h0, p0;\n cvt.rn.f16x2.e4m3x2 h1, p1;\n"
+        " mov.b32 {l0, u0}, h0;\n mov.b32 {l1, u1}, h1;\n"
+        " cvt.f32.f16 $0, l0;\n cvt.f32.f16 $1, u0;\n"
+        " cvt.f32.f16 $2, l1;\n cvt.f32.f16 $3, u1; }",
+        [u32(w)],
+        [Float32] * 4,
+        side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def min_bf16x2(a, b, *, loc=None, ip=None):
     """Return the u32 word of the two BF16 minima of the halves of the words a and b (min.bf16x2); no side effects."""
     return asm(

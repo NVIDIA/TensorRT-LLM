@@ -40,6 +40,7 @@ from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 
 from ._health import OpenEngineHealthServicer
 from .bindings import encoder_transfer_pb2_grpc, openengine_pb2_grpc
+from .capabilities import remote_engine_capabilities
 from .control import OpenEngineControlServicer
 from .coordinator import CoordinationError, Coordinator, FrontendClient
 from .encoder_nixl import NixlEncoderCache
@@ -87,12 +88,15 @@ def _is_loopback(host: str) -> bool:
 def _kv_transfer_backend(llm: Any) -> str:
     """Name of the KV cache transfer backend, or "" when disaggregation is off.
 
-    Presence is decided by the config object, not by `backend`: that field is
+    Remote frontends serve aggregated requests only. For local engines,
+    presence is decided by the config object. Its `backend` field is
     Optional and defaults to None, and leaving it unset is the documented way to
     take the default transceiver. Keying on it would make a correctly configured
     disagg worker advertise kv_connector.enabled=False, so a router doing
     capability discovery would never send it a remote prefill.
     """
+    if remote_engine_capabilities(llm) is not None:
+        return ""
     cache_config = getattr(getattr(llm, "args", None), "cache_transceiver_config", None)
     if cache_config is None:
         return ""
@@ -126,6 +130,16 @@ class OpenEngineServer:
         max_media_preparations: int | None = None,
         metrics: OpenEngineMetrics | None = None,
     ) -> None:
+        if remote_engine_capabilities(llm) is not None:
+            if events_config(llm) is not None:
+                raise ValueError(
+                    "Remote OpenEngine does not support "
+                    "kv_cache_config.kv_events_config.enable_kv_cache_events with publisher=zmq"
+                )
+            if getattr(llm.args, "_enable_routing_load", False):
+                raise ValueError(
+                    "Remote OpenEngine does not support --openengine-enable-load-metrics"
+                )
         if max_media_preparations is None:
             max_media_preparations = int(
                 os.getenv("TRTLLM_OPENENGINE_MEDIA_PREPARATION_LIMIT", "4")

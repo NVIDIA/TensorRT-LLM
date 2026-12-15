@@ -6,6 +6,7 @@ import functools
 import itertools
 import math
 import os
+import weakref
 from dataclasses import replace
 from typing import ClassVar, Dict, List, Optional, Sequence, Tuple, Type
 
@@ -2725,10 +2726,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return (self.use_tvm_ffi, 'gelu_fp4out')
 
     # a/b: fp4, scale: fp8, output: fp4 + sfc, fused non-gated GELU(tanh)
-    @torch.library.custom_op(
-        "trtllm::cute_dsl_nvfp4_dense_gemm_gelu_fp4out_blackwell",
-        mutates_args=(),
-        device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_nvfp4_dense_gemm_gelu_fp4out_blackwell",
+                    mutates_args=())
     def cute_dsl_nvfp4_dense_gemm_gelu_fp4out_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -3075,10 +3074,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return c_tensor, raw_sf_tensor
 
     # a/b: fp4, scale: fp8, output: fp4 + raw sf (deferred), fused non-gated GELU(tanh)
-    @torch.library.custom_op(
+    @fast_custom_op(
         "trtllm::cute_dsl_nvfp4_dense_gemm_gelu_deferred_fp4out_blackwell",
-        mutates_args=(),
-        device_types="cuda")
+        mutates_args=())
     def cute_dsl_nvfp4_dense_gemm_gelu_deferred_fp4out_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -5666,9 +5664,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return c_tensor
 
     # a/b: fp8, scale: fp32, output: bf16
-    @torch.library.custom_op("trtllm::cute_dsl_fp8_gemm_blackwell",
-                             mutates_args=(),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_fp8_gemm_blackwell", mutates_args=())
     def cute_dsl_fp8_gemm_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -6021,9 +6017,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
 
     # a/b: fp8, scale: fp32, output: bf16
-    @torch.library.custom_op("trtllm::cute_dsl_fp8_bmm_blackwell",
-                             mutates_args=("output", ),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_fp8_bmm_blackwell",
+                    mutates_args=("output", ))
     def cute_dsl_fp8_bmm_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -8284,7 +8279,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         """
         kernel_cache = dict()
         buffers = get_memory_buffers()
-        _row_states_initialized = False
+        _initialized_row_states_storages: weakref.WeakSet = weakref.WeakSet()
         _row_states_buffer_name = "sp_mcta_row_states"
         _buf_prefix = "sp_mcta_"
         _kernel_class = SinglePassMultiCTARadixTopKKernel
@@ -8490,20 +8485,23 @@ if IS_CUTLASS_DSL_AVAILABLE:
             compiled_kernel = cls.kernel_cache[key]
             reserve = torch.cuda.is_current_stream_capturing()
 
-            # Allocate row_states once with num_sms rows — large enough for
-            # any ctas_per_group config because group_id < num_groups
-            # <= num_sms // ctas_per_group <= num_sms.  The kernel resets
-            # the slots it used at end-of-kernel, so the buffer stays clean
-            # across calls without re-zeroing (FlashInfer pattern).
-            # extra buffer: 148 * 770 * 4 bytes = 452960 bytes = 440 KB
+            # Size row_states for num_sms rows — large enough for any
+            # ctas_per_group config because group_id < num_groups
+            # <= num_sms // ctas_per_group <= num_sms (148 * 770 * 4 bytes
+            # ~= 440 KB). The kernel resets the slots it used at end-of-kernel,
+            # so each underlying storage only needs zeroing before its first
+            # launch. A zero recorded during CUDA graph capture executes only
+            # on replay, so only an eager zero marks the storage initialized.
             buf_name = cls._row_states_buffer_name
             row_states = cls.buffers.get_buffer([num_sms, cls._state_size],
                                                 torch.int32,
                                                 buffer_name=buf_name,
                                                 reserve_buffer=reserve)
-            if not cls._row_states_initialized:
+            row_states_storage = row_states.untyped_storage()
+            if row_states_storage not in cls._initialized_row_states_storages:
                 row_states.zero_()
-                cls._row_states_initialized = True
+                if not reserve:
+                    cls._initialized_row_states_storages.add(row_states_storage)
 
             # Allocate outputs
             if output_indices is not None:
@@ -8547,7 +8545,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         """
         kernel_cache = dict()
         buffers = get_memory_buffers()
-        _row_states_initialized = False
+        _initialized_row_states_storages: weakref.WeakSet = weakref.WeakSet()
         _row_states_buffer_name = "sp_mcta_cluster_row_states"
         _buf_prefix = "sp_mcta_cluster_"
         _kernel_class = SinglePassMultiCTARadixTopKClusterKernel
@@ -10180,9 +10178,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      context_lens, schedule_meta, num_phys_blocks, exp_B)
             return logits
 
-    @torch.library.custom_op("trtllm::cute_dsl_fp8_paged_mqa_logits",
-                             mutates_args=(),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_fp8_paged_mqa_logits", mutates_args=())
     def cute_dsl_fp8_paged_mqa_logits(
         q: torch.Tensor,
         kv_fused: torch.Tensor,
@@ -18386,6 +18382,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     if a_path == "tma" and cluster_shape_mn[1] > 1:
                         continue
 
+                    if k % mma_tiler_k != 0:
+                        continue
+
                     mma_tiler = (mma_tiler_m, mma_n, mma_tiler_k)
                     mma_inst_shape = (mma_inst_m, mma_n, mma_inst_k)
 
@@ -18596,6 +18595,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     a_path = "cpasync"
                 assert mma_tiler[
                     0] >= self.tile_size, f"Tactic ({tactic}) is incompatible with tile size ({self.tile_size})"
+                if n % (mma_tiler[1] * cluster_shape_mn[1]) != 0:
+                    raise ValueError(
+                        f"Tactic ({tactic}) is incompatible with N={n}: "
+                        f"mma_n={mma_tiler[1]} and cluster_n={cluster_shape_mn[1]} "
+                        "require N to be divisible by their product.")
+                if k % mma_tiler[2] != 0:
+                    raise ValueError(
+                        f"Tactic ({tactic}) is incompatible with K={k}: "
+                        f"Rubin FC1 requires K to be divisible by mma_k={mma_tiler[2]}."
+                    )
 
                 # c_stride_m for locality domain strided output (0 = default contiguous)
                 c_stride_m_val = cutlass.Int64(

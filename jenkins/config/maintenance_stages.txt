@@ -28,6 +28,5 @@
 # H100_PCIe-*
 # DGX_H100-*
 
-Reason: H100_PCIe-PyTorch-Perf-1 was retired from main. The A100X package sanity check is temporarily paused due to limited A100X capacity.
+Reason: H100_PCIe-PyTorch-Perf-1 was retired from main.
 H100_PCIe-PyTorch-Perf-1
-A100X-PackageSanityCheck-PY312-UB2404

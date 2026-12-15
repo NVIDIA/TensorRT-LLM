@@ -54,6 +54,12 @@ class H3SequenceSharder:
             )
         return tensor.narrow(dim, self.rank * rows, rows).contiguous()
 
+    def local_row_range(self, seq_len: int) -> tuple[int, int]:
+        """Rows ``[start, stop)`` that ``shard`` keeps of ``seq_len`` rows, once they are padded
+        to a multiple of the rank count."""
+        rows = (seq_len + _padding_to_multiple(seq_len, self.size)) // self.size
+        return self.rank * rows, (self.rank + 1) * rows
+
     def shard_rope(
         self, rope: tuple[torch.Tensor, torch.Tensor], *, seq_len: int, seq_dim: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -143,6 +149,7 @@ def shard_dit_inputs(
     has_existing_padding: bool | None = None,
     valid_seq_len_if_padded: int | None = None,
     has_interior_padding: bool | None = None,
+    hidden_states_are_local: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -153,7 +160,12 @@ def shard_dit_inputs(
     torch.Tensor,
 ]:
     """Pad and shard the DiT inputs. The returned token tags cover the whole padded sequence,
-    which each attention call sees."""
+    which each attention call sees.
+
+    With ``hidden_states_are_local`` the caller passes this rank's rows of the padded sequence
+    (``sharder.local_row_range``) instead of the whole unpadded sequence. They are returned as
+    they are, and every other output is what the call without it returns.
+    """
     sequence_length = token_tags.shape[0]
     pad = _padding_to_multiple(sequence_length, sharder.size)
     if has_existing_padding is None:
@@ -169,7 +181,8 @@ def shard_dit_inputs(
             )
     token_tags_for_mask = token_tags
     if pad:
-        packed_hidden_states = _pad_tensor_dim(packed_hidden_states, 1, pad)
+        if not hidden_states_are_local:
+            packed_hidden_states = _pad_tensor_dim(packed_hidden_states, 1, pad)
         adaln_indices = _pad_tensor_dim(adaln_indices, 0, pad)
         timestep_indices = _pad_tensor_dim(timestep_indices, 0, pad)
         token_tags_for_mask = _pad_tensor_dim(token_tags, 0, pad, -1)
@@ -204,8 +217,17 @@ def shard_dit_inputs(
                     .expand(packed_hidden_states.shape[0], -1)
                 )
 
-    padded_sequence_length = packed_hidden_states.shape[1]
-    packed_hidden_states = sharder.shard(packed_hidden_states, dim=1)
+    if hidden_states_are_local:
+        padded_sequence_length = sequence_length + pad
+        local_rows = padded_sequence_length // sharder.size
+        if packed_hidden_states.shape[1] != local_rows:
+            raise ValueError(
+                f"Rank-local H3 hidden states have {packed_hidden_states.shape[1]} rows, "
+                f"expected {local_rows} of the {padded_sequence_length} padded rows."
+            )
+    else:
+        padded_sequence_length = packed_hidden_states.shape[1]
+        packed_hidden_states = sharder.shard(packed_hidden_states, dim=1)
     adaln_indices = sharder.shard(adaln_indices, dim=0)
     timestep_indices = sharder.shard(timestep_indices, dim=0)
     rotary_emb = sharder.shard_rope(

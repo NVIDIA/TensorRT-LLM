@@ -493,6 +493,7 @@ def test_server_chat_template_path_uses_v41_custom_tokenizer():
 
     assert "Reasoning Effort: 100" in prompt
     assert "## Tools" in prompt
+    assert isinstance(prompt, str)
     assert prompt.endswith("<｜Assistant｜><think>")
 
 
