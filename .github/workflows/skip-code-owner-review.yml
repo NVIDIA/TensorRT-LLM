@@ -1,0 +1,315 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Skip Code Owner Review
+
+on:
+  # Runs static default-branch API logic only. It never checks out or runs PR code.
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  skip-code-owner-review:
+    name: Enqueue PR without CODEOWNERS approval
+    concurrency:
+      group: skip-code-owner-review-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    if: >-
+      github.repository == 'NVIDIA/TensorRT-LLM' &&
+      github.event.issue.pull_request != null &&
+      github.event.sender.type != 'Bot' &&
+      startsWith(github.event.comment.body, '/bot skip-code-owner-review --comment')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate command, check team membership, and enqueue PR
+        id: enqueue
+        uses: actions/github-script@v8
+        env:
+          AGENT_TOKEN: ${{ secrets.TRTLLM_AGENT_SHARED_TOKEN }}
+          ALLOWED_TEAM_ORG: NVIDIA
+          ALLOWED_TEAM_SLUG: trt-llm-codeowner-bypass
+        with:
+          github-token: ${{ secrets.TRTLLM_AGENT_SHARED_TOKEN }}
+          script: |
+            const usage = 'Usage: `/bot skip-code-owner-review --comment "reason"`';
+            const teamOrg = process.env.ALLOWED_TEAM_ORG;
+            const teamSlug = process.env.ALLOWED_TEAM_SLUG;
+            const pullNumber = context.payload.issue.number;
+            const actor = context.payload.sender?.login || context.actor;
+            const commentBody = context.payload.comment?.body || '';
+
+            function fail(message) {
+              core.setOutput('failure_comment', message);
+              core.setFailed(message);
+            }
+
+            function tokenizeLine(line) {
+              const tokens = [];
+              let current = '';
+              let inToken = false;
+              let quote = null;
+
+              for (let i = 0; i < line.length; i += 1) {
+                const ch = line[i];
+
+                if (quote === "'") {
+                  if (ch === "'") {
+                    quote = null;
+                  } else {
+                    current += ch;
+                  }
+                  continue;
+                }
+
+                if (quote === '"') {
+                  if (ch === '"') {
+                    quote = null;
+                  } else if (ch === '\\' && i + 1 < line.length) {
+                    const next = line[i + 1];
+                    if (next === '"' || next === '\\') {
+                      current += next;
+                      i += 1;
+                    } else {
+                      current += ch;
+                    }
+                  } else {
+                    current += ch;
+                  }
+                  continue;
+                }
+
+                if (ch === '"' || ch === "'") {
+                  quote = ch;
+                  inToken = true;
+                } else if (/\s/.test(ch)) {
+                  if (inToken) {
+                    tokens.push(current);
+                    current = '';
+                    inToken = false;
+                  }
+                } else if (ch === '\\' && i + 1 < line.length) {
+                  current += line[i + 1];
+                  inToken = true;
+                  i += 1;
+                } else {
+                  current += ch;
+                  inToken = true;
+                }
+              }
+
+              if (quote !== null) {
+                return { error: `Unclosed quote in command. ${usage}` };
+              }
+              if (inToken) {
+                tokens.push(current);
+              }
+              return { tokens };
+            }
+
+            function parseCommand(body) {
+              const firstLine = body.split(/\r?\n/, 1)[0].trim();
+              const parsed = tokenizeLine(firstLine);
+              if (parsed.error) {
+                return parsed;
+              }
+
+              const { tokens } = parsed;
+              if (tokens[0] !== '/bot' || tokens[1] !== 'skip-code-owner-review') {
+                return { error: `Invalid command format. ${usage}` };
+              }
+
+              let rawReason = null;
+              if (tokens.length === 4 && tokens[2] === '--comment') {
+                rawReason = tokens[3];
+              } else if (tokens.length === 3 && tokens[2].startsWith('--comment=')) {
+                rawReason = tokens[2].slice('--comment='.length);
+              } else {
+                return { error: `Invalid arguments. ${usage}` };
+              }
+
+              const reason = rawReason.trim();
+              if (!reason) {
+                return { error: `A non-empty \`--comment\` reason is required. ${usage}` };
+              }
+              return { reason };
+            }
+
+            function formatGraphqlError(error) {
+              if (Array.isArray(error?.errors) && error.errors.length > 0) {
+                const messages = error.errors
+                  .map((item) => item?.message)
+                  .filter((message) => typeof message === 'string' && message.trim() !== '');
+                if (messages.length > 0) {
+                  return messages.join('; ');
+                }
+              }
+              return error?.message || String(error);
+            }
+
+            if (!process.env.AGENT_TOKEN) {
+              fail('`TRTLLM_AGENT_SHARED_TOKEN` is not configured.');
+              return;
+            }
+
+            const command = parseCommand(commentBody);
+            if (command.error) {
+              fail(command.error);
+              return;
+            }
+
+            if (!actor) {
+              fail('Could not determine the command author.');
+              return;
+            }
+
+            try {
+              const membership = await github.request(
+                'GET /orgs/{org}/teams/{team_slug}/memberships/{username}',
+                {
+                  org: teamOrg,
+                  team_slug: teamSlug,
+                  username: actor,
+                }
+              );
+              if (membership.data.state !== 'active') {
+                console.log(`${actor} membership state in ${teamOrg}/${teamSlug}: ${membership.data.state}`);
+                fail(
+                  `@${actor} is not an active member of \`${teamOrg}/${teamSlug}\`. ` +
+                  'Ask an active member of that team to run this command.'
+                );
+                return;
+              }
+            } catch (error) {
+              if (error.status === 404) {
+                console.log(`${actor} is not a member of ${teamOrg}/${teamSlug} (404).`);
+                fail(
+                  `@${actor} is not an active member of \`${teamOrg}/${teamSlug}\`. ` +
+                  'Ask an active member of that team to run this command.'
+                );
+                return;
+              }
+              fail(
+                `Could not verify team membership for @${actor} in \`${teamOrg}/${teamSlug}\`: ` +
+                `${error.message || String(error)}`
+              );
+              return;
+            }
+
+            const prQuery = `
+              query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    id
+                    state
+                    isDraft
+                    baseRefName
+                    headRefOid
+                    isMergeQueueEnabled
+                    isInMergeQueue
+                  }
+                }
+              }
+            `;
+
+            let pullRequest;
+            try {
+              const prResult = await github.graphql(prQuery, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                number: pullNumber,
+              });
+              pullRequest = prResult.repository?.pullRequest;
+            } catch (error) {
+              fail(`Could not read PR #${pullNumber}: ${formatGraphqlError(error)}`);
+              return;
+            }
+
+            if (!pullRequest) {
+              fail(`PR #${pullNumber} was not found.`);
+              return;
+            }
+            if (pullRequest.state !== 'OPEN') {
+              fail(`PR #${pullNumber} is ${pullRequest.state}. Only open pull requests can enter the merge queue.`);
+              return;
+            }
+            if (pullRequest.isDraft) {
+              fail(`PR #${pullNumber} is a draft. Mark it ready for review before adding it to the merge queue.`);
+              return;
+            }
+            if (!pullRequest.isMergeQueueEnabled) {
+              fail(`Merge queue is not enabled for target branch \`${pullRequest.baseRefName}\`.`);
+              return;
+            }
+            if (pullRequest.isInMergeQueue) {
+              fail(`PR #${pullNumber} is already in the merge queue.`);
+              return;
+            }
+
+            const enqueueMutation = `
+              mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
+                enqueuePullRequest(
+                  input: {
+                    pullRequestId: $pullRequestId
+                    expectedHeadOid: $expectedHeadOid
+                  }
+                ) {
+                  mergeQueueEntry {
+                    position
+                    state
+                  }
+                }
+              }
+            `;
+
+            try {
+              const enqueueResult = await github.graphql(enqueueMutation, {
+                pullRequestId: pullRequest.id,
+                expectedHeadOid: pullRequest.headRefOid,
+              });
+              const entry = enqueueResult.enqueuePullRequest?.mergeQueueEntry;
+              if (!entry) {
+                fail(`GitHub did not return a merge queue entry for PR #${pullNumber}.`);
+                return;
+              }
+              console.log(
+                `Enqueued PR #${pullNumber} (base=${pullRequest.baseRefName}, ` +
+                `head=${pullRequest.headRefOid}, position=${entry.position}, ` +
+                `state=${entry.state}) by @${actor} (${teamOrg}/${teamSlug}). ` +
+                `Reason: ${command.reason}`
+              );
+            } catch (error) {
+              fail(`Could not add PR #${pullNumber} to the merge queue: ${formatGraphqlError(error)}`);
+            }
+
+      - name: Comment on failure
+        if: always() && steps.enqueue.outputs.failure_comment != ''
+        continue-on-error: true
+        uses: actions/github-script@v8
+        env:
+          FAILURE_COMMENT: ${{ steps.enqueue.outputs.failure_comment }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `:x: ${process.env.FAILURE_COMMENT}`,
+            });
