@@ -70,6 +70,10 @@ l0_h100:
   # ------------- MoE: test_moe_impl (by impl) ---------------
   # Any CUDA GPU: MegaMoE CuteDSL's input staging captured in a CUDA graph.
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_staging_cuda_graph_replay_resets_rows_an_eager_launch_wrote
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_w4a16_weight_shapes_gated_and_nongated
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_w4a16_unaligned_rows_raise_diagnostic
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_w4a16_aligned_rows_accepted
+  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_w4a16_unaligned_cols_raise_diagnostic
   - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_without_pre_quant_scale
   - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_undeclared_pre_quant_scale
   - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sharded_vanilla_scales

@@ -46,6 +46,7 @@ from tensorrt_llm._torch.modeling_v2.weight_layout.transform import tp_shard
 from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4 as core_nvfp4
 from tensorrt_llm._torch.moe.fused_moe import quantization as legacy
 from tensorrt_llm._torch.moe.fused_moe.activation import ActivationType
+from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm.quantization.mode import QuantMode
 
 _FP8 = torch.float8_e4m3fn
@@ -296,7 +297,8 @@ def test_int8_woq_fc1_padding_and_mixed_gemm_match_legacy(sm: int) -> None:
     module.tp_rank = 0
     module.initial_local_expert_ids = [0]
     module.is_gated_activation = True
-    module._int8woq_inter_padded = 192
+    module._woq_inter_padded = 192
+    module.weight_loading_mode = MoEWeightLoadingMode.VANILLA
     module.sm_version = 80 if sm >= 90 else sm
     module.dtype = torch.bfloat16
     module.fc31_weight_scale = nn.Parameter(
