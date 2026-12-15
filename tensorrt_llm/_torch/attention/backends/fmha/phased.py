@@ -137,6 +137,27 @@ def _host_sum(t: torch.Tensor, start: int, end: int) -> int:
     return int(t[start:end].sum())
 
 
+def _context_max_lens(metadata: "TrtllmAttentionMetadata") -> tuple[int, int]:
+    """``(max_q_len, max_kv_len)`` of the step's context requests, cached on metadata when available."""
+    cached_fn = getattr(type(metadata), "context_max_lens", None)
+    if cached_fn is not None:
+        return cached_fn(metadata)
+    num_contexts = metadata.num_contexts
+    return (
+        _host_max(metadata.prompt_lens_cpu_runtime, 0, num_contexts),
+        _host_max(metadata.kv_lens_runtime, 0, num_contexts),
+    )
+
+
+def _generation_max_kv_len(metadata: "TrtllmAttentionMetadata") -> int:
+    """Maximum KV length of the step's generation requests, cached on metadata when available."""
+    cached_fn = getattr(type(metadata), "generation_max_kv_len", None)
+    if cached_fn is not None:
+        return cached_fn(metadata)
+    seq_offset = metadata.num_contexts
+    return _host_max(metadata.kv_lens_runtime, seq_offset, seq_offset + metadata.num_generations)
+
+
 def _leading_rows(t: torch.Tensor, n: int) -> torch.Tensor:
     """``t[:n]``; ``t`` itself when it has n rows."""
     return t if t.shape[0] == n else t[:n]
@@ -328,7 +349,7 @@ class PhasedFmha(Fmha):
         max_kv_len: int,
         num_gen_tokens: int = 0,
     ) -> FmhaParams:
-        """FmhaParams of the context phase of a call (forward(), and TrtllmAttention's context plan).
+        """FmhaParams of the context phase of a call (forward() and NativeFmha._is_supported()).
 
         Args:
             q, k, v: The call's inputs [num_tokens, ...], context tokens first; k / v None with fused QKV.
@@ -356,7 +377,7 @@ class PhasedFmha(Fmha):
             # An expanded MLA prefix or KV chunk can be longer than its Q span.
             params.key_input = k
             params.value_input = v
-        else:
+        elif k is not None or v is not None:
             kv_row_total = (
                 _host_sum(metadata.kv_lens_runtime, 0, num_seqs)
                 if metadata.kv_lens_runtime is not None
@@ -366,6 +387,9 @@ class PhasedFmha(Fmha):
             params.value_input = (
                 _kv_rows(v, num_ctx_tokens, kv_row_total) if v is not None else None
             )
+        else:
+            params.key_input = None
+            params.value_input = None
         params.output = out_tensor if fused_epilogue else _leading_rows(out_tensor, num_ctx_tokens)
         params.sequence_lengths = metadata.kv_lens_cuda_runtime
         params.context_lengths = metadata.prompt_lens_cuda_runtime
@@ -414,7 +438,7 @@ class PhasedFmha(Fmha):
         token_offset = 0 if is_gen_only else metadata.num_ctx_tokens
         num_seqs = metadata.num_generations
 
-        max_past_kv_len = _host_max(metadata.kv_lens_runtime, seq_offset, seq_offset + num_seqs)
+        max_past_kv_len = _generation_max_kv_len(metadata)
         input_seq_length = num_gen_tokens // num_seqs if num_seqs > 0 else 1
 
         params.use_spec_decoding = metadata.is_spec_decoding_enabled and metadata.use_spec_decoding
@@ -504,11 +528,10 @@ class PhasedFmha(Fmha):
 
         total_num_blocks = self._get_total_num_blocks(metadata) if self.NEEDS_BLOCK_EXTENT else 0
         phase_num_gen_tokens = num_gen_tokens if has_generation else 0
-        host_past_key_value_lengths = metadata.kv_lens_runtime
 
         params = None
         if has_context:
-            host_context_lengths = metadata.prompt_lens_cpu_runtime
+            max_q_len, max_kv_len = _context_max_lens(metadata)
             params = self.context_params(
                 q,
                 k,
@@ -517,8 +540,8 @@ class PhasedFmha(Fmha):
                 forward_args,
                 workspace,
                 total_num_blocks,
-                max_q_len=_host_max(host_context_lengths, 0, num_contexts),
-                max_kv_len=_host_max(host_past_key_value_lengths, 0, num_contexts),
+                max_q_len=max_q_len,
+                max_kv_len=max_kv_len,
                 num_gen_tokens=phase_num_gen_tokens,
             )
             if attn.is_mla_enable:

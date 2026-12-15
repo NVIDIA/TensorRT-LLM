@@ -162,6 +162,7 @@ CONTRACTS = (
             "tensorrt_llm.serve.openai_disagg_server",
             "tensorrt_llm.serve.openai_disagg_service",
             "tensorrt_llm.serve.disagg_coordinator",
+            "tensorrt_llm.serve.output_length_predictor",
             "tensorrt_llm.serve.router",
         ),
         forbidden=("tensorrt_llm.serve.responses_utils",),

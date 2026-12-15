@@ -23,8 +23,9 @@ frames the streaming processor makes, with the pauses a generation has, and
 read what a client would.
 
 The interval is patched where the stream reads it. A keepalive can never come
-early, so the gaps between frames are asserted exactly; counts are asserted
-with the slack a loaded machine needs.
+early, so the gaps between frames are asserted exactly; silent pauses are held
+open with ``asyncio.Event`` gates and released once the expected keepalive
+count has arrived.
 """
 
 import asyncio
