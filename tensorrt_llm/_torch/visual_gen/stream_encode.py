@@ -167,24 +167,27 @@ class StreamingMp4Encoder:
         return (self.bytes_fed, size)
 
     def _wait(self, ready) -> None:
-        """Wait until ``ready()`` or the writer has ended; fail after a stall without progress."""
+        """Wait until ``ready()`` or the writer has ended; fail after a stall without progress.
+
+        A writer error or a discard is checked first on every wake, before ``ready()``.
+        """
         progress, last_progress = self._progress(), time.monotonic()
         with self._staged:
-            while not ready() and self._thread is not None and self._thread.is_alive():
-                if self._aborted.is_set():
-                    raise RuntimeError("The streaming MP4 encode was discarded.")
+            while True:
                 if self._error is not None:
                     raise RuntimeError(
                         f"Streaming MP4 encode failed: {self._error}"
                     ) from self._error
+                if self._aborted.is_set():
+                    raise RuntimeError("The streaming MP4 encode was discarded.")
+                if ready() or self._thread is None or not self._thread.is_alive():
+                    return
                 self._staged.wait(timeout=_PROGRESS_POLL_SECONDS)
                 now, current = time.monotonic(), self._progress()
                 if current != progress:
                     progress, last_progress = current, now
                 elif now - last_progress > _STALL_TIMEOUT_SECONDS and self._thread.is_alive():
                     break
-            else:
-                return
         self.discard()
         raise RuntimeError(
             f"Streaming MP4 encode timed out: ffmpeg made no progress for "
@@ -269,7 +272,7 @@ class StreamingMp4Encoder:
                 f"on the worker's {len(os.sched_getaffinity(0))} cpus"
             )
         except (OSError, RuntimeError, ValueError) as error:
-            self._error = error
+            failure: BaseException = error
             with self._process_lock:
                 if self._process is not None and self._process.poll() is None:
                     self._process.kill()
@@ -277,16 +280,17 @@ class StreamingMp4Encoder:
                 returncode = self._process.wait()
                 if isinstance(error, BrokenPipeError):
                     # ffmpeg exited before taking all frames; its log says why.
-                    self._error = RuntimeError(
+                    failure = RuntimeError(
                         f"ffmpeg exited {returncode}: {self._read_log(stderr_path)}"
                     )
-                    self._error.__cause__ = error
+                    failure.__cause__ = error
+            with self._staged:
+                # Published whole, before any budget opens: a waiting producer raises it.
+                self._error = failure
+                self._staged.notify_all()
             if writing is not None:
                 self._unstage(writing)
                 writing = None
-            with self._staged:
-                # A producer waiting on the budget raises this error instead of stalling.
-                self._staged.notify_all()
             # The producer stops at the end marker; consume the chunks still queued before it.
             while not end_seen and (item := self._chunks.get()) is not None:
                 self._unstage(item[0])

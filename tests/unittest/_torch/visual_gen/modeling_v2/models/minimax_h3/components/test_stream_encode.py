@@ -392,16 +392,32 @@ def test_a_failed_write_reaches_a_producer_waiting_on_the_budget(monkeypatch) ->
     monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 30.0)
     monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
     encoder = StreamingMp4Encoder(2, 24.0, 24000)
-    # Exits without reading, so the first write (larger than a pipe buffer) fails.
-    encoder._encoder.command = lambda *args: [sys.executable, "-c", "import sys; sys.exit(3)"]
-    started = time.monotonic()
+    # Never reads: the first frame (larger than a pipe buffer) stays in the write until the kill.
+    encoder._encoder.command = lambda *args: [
+        sys.executable, "-c", "import time; time.sleep(30)"
+    ]
+    waiting = threading.Event()
+    wait = encoder._wait
+
+    def observed_wait(ready):
+        if encoder._thread is not None:
+            waiting.set()
+        return wait(ready)
+
+    encoder._wait = observed_wait
+    frame = torch.zeros(1, 256, 256, 3, dtype=torch.uint8)
     try:
         encoder.set_audio(None)
-        with pytest.raises(RuntimeError, match="ffmpeg exited 3"):
-            for _ in range(2):
-                encoder.push(torch.zeros(1, 256, 256, 3, dtype=torch.uint8))
-            encoder.finish()
-        assert time.monotonic() - started < 10
+        encoder.push(frame)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            second = pool.submit(encoder.push, frame)
+            assert waiting.wait(10)
+            assert not second.done()
+            while encoder._process is None:
+                time.sleep(0.01)
+            encoder._process.kill()
+            with pytest.raises(RuntimeError, match="ffmpeg exited"):
+                second.result(timeout=10)
         encoder.discard()
         assert not encoder._thread.is_alive()
         assert encoder._staged_bytes == 0
