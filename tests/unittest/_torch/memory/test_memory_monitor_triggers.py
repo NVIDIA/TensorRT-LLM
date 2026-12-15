@@ -1961,6 +1961,9 @@ def test_oom_kv_borrow_and_monitor_interaction(armed, monkeypatch):
     kv_mgr._sparse_kv_offload = object()
     assert not kv_mgr.can_borrow_gpu_memory_for_oom()
     kv_mgr._sparse_kv_offload = None
+    kv_mgr._enable_kv_pool_rebalance = True
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr._enable_kv_pool_rebalance = False
     kv_mgr.max_beam_width = 4
     assert not kv_mgr.can_borrow_gpu_memory_for_oom()
     kv_mgr.max_beam_width = 1
