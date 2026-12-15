@@ -162,14 +162,15 @@ def test_logger_only_kv_refresh_uses_loop_sequence_when_iteration_counter_stalls
 
 
 def test_request_candidates_keep_enum_keys_and_diagnostic_requests_are_not_completions() -> None:
+    drafted_per_position = [2, 1]
     source = {
         "finished_reason": "stop",
         MetricNames.REQUEST_QUEUE_TIME: 0.0,
-        MetricNames.SPEC_DEC_DRAFTED_PER_POS: [2, 1],
+        MetricNames.SPEC_DEC_DRAFTED_PER_POS: drafted_per_position,
     }
     request = PerfMetricsCollector.collect_request(source)
     assert request.request_metrics() == source
-    source[MetricNames.SPEC_DEC_DRAFTED_PER_POS].append(99)
+    drafted_per_position.append(99)
     assert request.per_req[MetricNames.SPEC_DEC_DRAFTED_PER_POS] == (2, 1)
     messages = []
     LoggerExposure(messages.append).emit(request)

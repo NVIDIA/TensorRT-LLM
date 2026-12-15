@@ -156,6 +156,7 @@ class _ReceiveCase:
             params=self.request.py_disaggregated_params,
             receiver=self.receiver,
             aux_buffer=self.aux,
+            prompt_embeds_digest=None,
         )
         self.session.receive(
             Chunk(

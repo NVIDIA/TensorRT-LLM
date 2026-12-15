@@ -36,7 +36,8 @@ import pytest
 import torch
 
 from tensorrt_llm.bindings import executor as tllm
-from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase, Logprob
+from tensorrt_llm.executor.request import GenerationRequest
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult, GenerationResultBase, Logprob
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -162,8 +163,8 @@ def test_sampler_logprobs_survive_prompt_response_wrapper(streaming, beam_search
     from tensorrt_llm.llmapi.engine_client.result import LogProbsResult
 
     params = SamplingParams(n=2 if beam_search else 1, use_beam_search=beam_search, logprobs=1)
-    result = GenerationResultBase(id=0, sampling_params=params)
-    result._streaming = streaming
+    request = GenerationRequest([1], params, streaming=streaming).set_id(0)
+    result = GenerationResult(request)
     prompt_logprobs = [{1: Logprob(logprob=-0.25, rank=1)}]
     wrapped = LogProbsResult(prompt=prompt_logprobs)
     sequences = [[10, 11], [20, 21]] if beam_search else [[10, 11]]

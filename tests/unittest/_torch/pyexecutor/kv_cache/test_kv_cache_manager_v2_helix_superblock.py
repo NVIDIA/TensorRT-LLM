@@ -513,6 +513,7 @@ def _failing_gen_scheduler(
         has_cp_helix=True,
         enable_recompute_pause=enable_recompute_pause,
         _single_beam=False,
+        _guarantees_completion=False,
         _recompute_pause_waiter_id=None,
         _recompute_pause_wait_iters=0,
         kv_cache_manager=SimpleNamespace(
