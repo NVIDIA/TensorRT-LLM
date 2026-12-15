@@ -18,8 +18,12 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from _torch.moe.moe_test_utils import begin_moe_refit, finalize_moe_refit
-from _torch.moe.quantize_utils import make_nvfp4_alpha_module, nvfp4_expert_scales
+from _torch.moe.moe_test_utils import (
+    begin_moe_refit,
+    finalize_moe_refit,
+    make_nvfp4_alpha_module,
+    nvfp4_expert_scales,
+)
 from torch import nn
 from transformers.configuration_utils import PretrainedConfig
 from utils.util import getSMVersion
@@ -562,7 +566,7 @@ def test_split_backend_fc31_scale_c_uses_up_column():
     module.fc31_scale_c = torch.nn.Parameter(torch.zeros(1), requires_grad=False)
     tmp = {0: nvfp4_expert_scales(0.25, 0.5, 0.5)}
 
-    method = NVFP4TRTLLMGenFusedMoEBaseMethod.__new__(NVFP4TRTLLMGenFusedMoEBaseMethod)
+    method = NVFP4TRTLLMGenFusedMoEBaseMethod()
     assert method.supports_split_gate_up_weight_scale_2
     module.fc31_up_alpha = torch.zeros(1)
     method._reconcile_and_compute_alphas(

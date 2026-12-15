@@ -578,9 +578,10 @@ In [V1 MoE tests](../../../../tests/unittest/_torch/moe/):
   `test_moe_impl.py` for shared execution contracts and `test_moe_module.py`
   for integration. Keep shared matrices and skips aligned with eligibility.
   Do not extend `test_fused_moe.py`.
-- Group shared weight loading, refit and quantization format tests by behavior
-  in `test_moe_weight_loading.py`. Parameterize over supported implementations
-  and quantization formats.
+- Add shared weight loading, refit and quantization format tests to
+  `test_moe_weight_loading.py`. Parameterize across implementations and formats
+  that share the same behavior and assertions. Existing staged post-load hook
+  and NVFP4 streaming loader tests remain in `test_moe_impl.py`.
 - Put implementation-specific weight layouts, state management, dispatch and
   tuning in `impls/test_<provider>_<technique>_<kernel_name>.py`. For example,
   `impls/test_trtllm_trtllm_gen_fused_moe.py` covers TRTLLM-Gen BF16 host and

@@ -19,8 +19,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 from _torch.moe import mxfp8_refit_test_utils as mxfp8
-from _torch.moe.moe_test_utils import finalize_moe_refit, refit_moe_in_buckets
-from _torch.moe.quantize_utils import make_nvfp4_alpha_module, nvfp4_expert_scales
+from _torch.moe.moe_test_utils import (
+    finalize_moe_refit,
+    make_nvfp4_alpha_module,
+    nvfp4_expert_scales,
+    refit_moe_in_buckets,
+)
 
 from tensorrt_llm._torch.moe.fused_moe import quantization
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
@@ -32,7 +36,7 @@ from tensorrt_llm._torch.moe.fused_moe.quantization import (
 )
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
-# MXFP8 block scales must be swizzled exactly once, even when a later
+# The loader must swizzle MXFP8 block scales exactly once, even when a later
 # bucket updates only w2. Compare each backend with its own full load.
 
 
@@ -118,6 +122,33 @@ def test_mxfp8_repeated_finalize_is_noop(backend):
 
 @mxfp8.requires_mxfp8_moe
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
+def test_mxfp8_pending_slots_drained_after_finalize(backend: mxfp8.Backend) -> None:
+    """White-box check on the mechanism itself: staging arms the pending sets,
+    finalize drains them. A non-empty set after finalize means a later bucket
+    would re-swizzle."""
+    torch.manual_seed(20260821)
+    generator = torch.Generator(device="cuda").manual_seed(1234)
+    weights = mxfp8.expert_weights(generator)
+
+    module = mxfp8.make_module(backend)
+    impl = mxfp8.backend_of(module)
+    module.load_weights([mxfp8.split(weights, {"w1", "w3"})], allow_partial_loading=True)
+    assert impl._mxfp8_w3_w1_sf_pending_slots, "staging w3/w1 scales must arm the w3_w1 pending set"
+    assert not impl._mxfp8_w2_sf_pending_slots, (
+        "a w3/w1-only bucket must NOT arm the w2 pending set"
+    )
+
+    module.load_weights([mxfp8.split(weights, {"w2"})], allow_partial_loading=True)
+    assert impl._mxfp8_w2_sf_pending_slots
+
+    finalize_moe_refit(module)
+    torch.cuda.synchronize()
+    assert not impl._mxfp8_w3_w1_sf_pending_slots
+    assert not impl._mxfp8_w2_sf_pending_slots
+
+
+@mxfp8.requires_mxfp8_moe
+@pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 def test_mxfp8_two_sequential_refits_match_single_shot(backend):
     """A second full update_weights cycle must land on the same bytes as a
     fresh load of the same tensors -- i.e. refits do not accumulate state."""
@@ -180,7 +211,7 @@ def test_mxfp8_fused_gate_up_proj_refit_matches_vanilla_load(backend):
     mxfp8.assert_matches(module, expected_b, "FUSED_GATE_UP_PROJ refit")
 
 
-# NVFP4 checkpoint compatibility must be checked before writing any expert.
+# An NVFP4 method must check checkpoint compatibility before it writes an expert.
 
 HIDDEN = 64
 INTERMEDIATE = 32
@@ -393,8 +424,8 @@ def test_nvfp4_moe_rejects_32_element_scale_blocks() -> None:
         NVFP4CutlassFusedMoEMethod().create_weights(module)
 
 
-# A checkpoint may have different gate and up scales. Some kernels
-# accept both alphas while others require a single reconciled value.
+# Gate and up projections can have different weight_scale_2 values.
+# Some kernels accept both alphas. Others require a single reconciled value.
 
 
 class _StubNVFP4Method(NVFP4FusedMoEMethod):
@@ -422,12 +453,6 @@ class _SplitAlphaMethod(_StubNVFP4Method):
     supports_split_gate_up_weight_scale_2 = True
 
 
-def _make_method(cls):
-    # The methods under test only use `self` for class attributes and helper
-    # methods, so skip __init__ (it wants a full MoE module).
-    return cls.__new__(cls)
-
-
 def _expected_alpha(weight_scale_2: float, input_scale: torch.Tensor):
     # Same formula as load_expert_fc31_alpha_nvfp4 / load_expert_fc2_alpha_nvfp4.
     return 1.0 / (input_scale * (1.0 / torch.tensor(weight_scale_2)))
@@ -442,7 +467,7 @@ def test_equal_gate_up_scales_unchanged():
     for cls in (_SingleAlphaMethod, _SplitAlphaMethod):
         module = make_nvfp4_alpha_module(2)
         up_alpha = torch.zeros(2)
-        _make_method(cls)._reconcile_and_compute_alphas(
+        cls()._reconcile_and_compute_alphas(
             module, tmp, module.fc31_alpha.data, module.fc2_alpha.data, dst_fc31_up_alpha=up_alpha
         )
         # The up half agrees with the gate half, so fc31_scale_c is unaffected.
@@ -469,7 +494,7 @@ def test_split_backend_keeps_both_scales():
     up_alpha = torch.zeros(1)
     tmp = {0: nvfp4_expert_scales(0.25, 0.5, 0.5)}
 
-    _make_method(_SplitAlphaMethod)._reconcile_and_compute_alphas(
+    _SplitAlphaMethod()._reconcile_and_compute_alphas(
         module, tmp, module.fc31_alpha.data, module.fc2_alpha.data, dst_fc31_up_alpha=up_alpha
     )
 
@@ -489,7 +514,7 @@ def test_single_alpha_backend_reconciles_and_warns(monkeypatch):
 
     warnings = []
     monkeypatch.setattr(quantization.logger, "warning", warnings.append)
-    _make_method(_SingleAlphaMethod)._reconcile_and_compute_alphas(
+    _SingleAlphaMethod()._reconcile_and_compute_alphas(
         module, tmp, module.fc31_alpha.data, module.fc2_alpha.data
     )
 
@@ -506,15 +531,15 @@ def test_resolve_gate_up_weight_scale_2():
     gate = torch.tensor(0.25)
     up = torch.tensor(0.5)
 
-    split = _make_method(_SplitAlphaMethod)._resolve_gate_up_weight_scale_2(gate, up)
+    split = _SplitAlphaMethod()._resolve_gate_up_weight_scale_2(gate, up)
     assert split[0] is gate and split[1] is up
 
-    single = _make_method(_SingleAlphaMethod)._resolve_gate_up_weight_scale_2(gate, up)
+    single = _SingleAlphaMethod()._resolve_gate_up_weight_scale_2(gate, up)
     torch.testing.assert_close(single[0], up)
     torch.testing.assert_close(single[1], up)
 
     # Equal scales are returned untouched by both.
     for cls in (_SplitAlphaMethod, _SingleAlphaMethod):
-        resolved = _make_method(cls)._resolve_gate_up_weight_scale_2(gate, gate)
+        resolved = cls()._resolve_gate_up_weight_scale_2(gate, gate)
         torch.testing.assert_close(resolved[0], gate)
         torch.testing.assert_close(resolved[1], gate)

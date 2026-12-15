@@ -34,7 +34,6 @@ from unittest.mock import ANY, MagicMock, Mock, patch
 import pytest
 import torch
 import torch.distributed as dist
-from _torch.moe import mxfp8_refit_test_utils as mxfp8
 from _torch.moe.moe_test_utils import (
     IS_CI_MODE,
     MoeModelConfig,
@@ -167,8 +166,6 @@ from tensorrt_llm._torch.moe.fused_moe.quantization import (
     FusedMoEMethodBase,
     FusedMoEQuantScalesDeepSeekFP8BlockScales,
     MXFP4WeightTRTLLMGenFusedMoEMethod,
-    MXFP8CuteDslFusedMoEMethod,
-    MXFP8CutlassFusedMoEMethod,
     NVFP4FusedMoEMethod,
     NVFP4MarlinFusedMoEMethod,
     NVFP4MegaMoECuteDslMethod,
@@ -9925,15 +9922,6 @@ def _forward_in_two_chunks(backend) -> Tuple[torch.Tensor, torch.Tensor]:
         use_dp_padding=None,
     )
     return x, out
-
-
-@mxfp8.requires_mxfp8_moe
-@pytest.mark.parametrize("backend", mxfp8.BACKENDS)
-def test_mxfp8_moe_quant_method_is_selected(backend):
-    """Guard the premise: this module must actually use the MXFP8 method."""
-    module = mxfp8.make_module(backend)
-    expected = MXFP8CuteDslFusedMoEMethod if backend == "CUTEDSL" else MXFP8CutlassFusedMoEMethod
-    assert type(mxfp8.backend_of(module).quant_method) is expected
 
 
 @pytest.mark.cpu_only

@@ -14,17 +14,27 @@
 # limitations under the License.
 """MXFP8 MoE construction, checkpoint data and bitwise refit checks."""
 
+from typing import Literal
+
 import pytest
 import torch
-from _torch.moe.moe_test_utils import mxfp8_fused_fc12_skip_reason
+from _torch.moe.moe_test_utils import (
+    MoeModelConfig,
+    get_quick_skip_reason,
+    mxfp8_fused_fc12_skip_reason,
+)
 from transformers.configuration_utils import PretrainedConfig
 from utils.util import getSMVersion
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
 from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
+from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassMxfp8Impl
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._torch.moe.fused_moe.quantization import (
+    MXFP8CuteDslFusedMoEMethod,
+    MXFP8CutlassFusedMoEMethod,
+)
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -45,20 +55,33 @@ requires_mxfp8_moe = pytest.mark.skipif(
 )
 
 
-BACKENDS = ["CUTLASS", "CUTEDSL"]
+Backend = Literal["CUTLASS", "CUTEDSL"]
+BACKENDS: list[Backend] = ["CUTLASS", "CUTEDSL"]
 Weights = dict[str, torch.Tensor]
 Snapshot = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
-def _skip_if_backend_unavailable(backend: str) -> None:
-    if backend == "CUTLASS" and get_sm_version() not in (100, 103, 107):
-        pytest.skip("CUTLASS MXFP8 MoE is limited to SM100/SM103/SM107 by can_implement")
+def _skip_if_backend_unavailable(backend: Backend) -> None:
+    if backend == "CUTLASS":
+        reason = get_quick_skip_reason(
+            TrtllmCutlassMxfp8Impl.descriptor.impl_id,
+            QuantAlgo.MXFP8,
+            torch.bfloat16,
+            MoeModelConfig(
+                num_experts=NUM_EXPERTS,
+                top_k=TOP_K,
+                hidden_size=HIDDEN_SIZE,
+                intermediate_size=INTERMEDIATE_SIZE,
+            ),
+        )
+        if reason is not None:
+            pytest.skip(reason)
     if backend == "CUTEDSL" and (reason := mxfp8_fused_fc12_skip_reason()) is not None:
         pytest.skip(reason)
 
 
 def make_module(
-    backend: str = "CUTLASS",
+    backend: Backend = "CUTLASS",
     weight_loading_mode: MoEWeightLoadingMode = MoEWeightLoadingMode.VANILLA,
 ) -> torch.nn.Module:
     """Build an MXFP8 MoE for the given backend and checkpoint loading mode."""
@@ -74,12 +97,18 @@ def make_module(
         moe_backend=backend,
         quant_config=QuantConfig(quant_algo=QuantAlgo.MXFP8, group_size=BLOCK_SIZE),
     )
+    if backend == "CUTEDSL" and model_config.moe_disable_finalize_fusion:
+        pytest.skip("CuTe DSL MXFP8 requires fused finalize")
     module = create_moe(
         routing_method=RenormalizeMoeRoutingMethod(top_k=TOP_K),
         reduce_results=True,
         model_config=model_config,
         weight_loading_mode=weight_loading_mode,
+        allow_backend_degradation=False,
     )
+    expected = MXFP8CuteDslFusedMoEMethod if backend == "CUTEDSL" else MXFP8CutlassFusedMoEMethod
+    actual = type(backend_of(module).quant_method)
+    assert actual is expected, f"Expected {expected.__name__}, got {actual.__name__}"
     module.cuda()
     return module
 
