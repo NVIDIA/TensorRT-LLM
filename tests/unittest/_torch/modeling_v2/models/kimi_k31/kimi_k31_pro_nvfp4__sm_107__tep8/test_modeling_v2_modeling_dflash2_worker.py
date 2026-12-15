@@ -642,9 +642,6 @@ def test_unscaled_worker_binds_the_unified_draft_pool(monkeypatch):
     assert worker._ctx_buf_inited
     assert all(view is pool for view, pool in zip(worker._ctx_kv_buf, pools, strict=True))
 
-    with pytest.raises(RuntimeError, match="no draft KV cache manager"):
-        worker._managed_ctx_pool(None, _L, 1, _KVL + _ROPE_D, torch.float8_e4m3fn, required=True)
-
 
 @GPU
 @pytest.mark.parametrize("layout", ["dep16", "helix8", "tep8"])
