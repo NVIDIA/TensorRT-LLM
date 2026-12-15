@@ -2542,8 +2542,8 @@ def test_trtllm_gen_moe_nearest_pow2_bucket_mapping_and_guards() -> None:
 def test_trtllm_gen_moe_dummy_routing_logits_replaces_constraint_resized_buckets(
 ) -> None:
     """With need_dummy_topk=False and real runner ConstraintSpecs, the pre-hook
-    still replaces AutoTuner's unseeded resized routing_logits per bucket and
-    preserves caller dtype without advancing the global CUDA RNG."""
+    synthesizes deterministic per-bucket logits independent of caller_logits
+    values, call row count, and global CUDA RNG, while preserving caller dtype."""
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
         FP8BlockScaleMoERunner, prepare_dummy_topk_and_hook)
     from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
@@ -2552,15 +2552,17 @@ def test_trtllm_gen_moe_dummy_routing_logits_replaces_constraint_resized_buckets
     weights_stack = [torch.zeros(1, device="cuda")] * 4
     tuner = AutoTuner.get()
 
-    def collect(seed: int, dtype: torch.dtype) -> dict[int, torch.Tensor]:
-        hidden_states = torch.zeros(32, hidden, device="cuda")
-        scale = torch.ones(hidden // 128, 32, device="cuda")
-        caller_logits = torch.full((32, num_experts),
-                                   1.5,
+    def collect(call_rows: int, seed: int, dtype: torch.dtype,
+                fill_val: float) -> dict[int, torch.Tensor]:
+        hidden_states = torch.zeros(call_rows, hidden, device="cuda")
+        scale = torch.ones(hidden // 128, call_rows, device="cuda")
+        caller_logits = torch.full((call_rows, num_experts),
+                                   fill_val,
                                    dtype=dtype,
                                    device="cuda")
         with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
             torch.cuda.manual_seed(seed)
+            rng_start = torch.cuda.get_rng_state()
             with autotune():
                 logits, weights, ids, config = prepare_dummy_topk_and_hook(
                     None, None, hidden_states, caller_logits,
@@ -2568,7 +2570,9 @@ def test_trtllm_gen_moe_dummy_routing_logits_replaces_constraint_resized_buckets
                     FP8BlockScaleMoERunner.get_tuning_config(1), top_k,
                     num_experts, num_experts, None, None, None)
             assert weights is None and ids is None
-            assert logits is caller_logits
+            assert logits is not None and logits is not caller_logits
+            assert logits.dtype == dtype
+            assert torch.equal(torch.cuda.get_rng_state(), rng_start)
             inputs = [
                 logits, None, hidden_states, scale, *weights_stack, None, None
             ]
@@ -2581,19 +2585,83 @@ def test_trtllm_gen_moe_dummy_routing_logits_replaces_constraint_resized_buckets
                 rows = tensors[2].shape[0]
                 assert tensors[0].shape == (rows, num_experts)
                 assert tensors[0].dtype == dtype
-                if rows == 32:
-                    assert tensors[0] is caller_logits
+                if rows == call_rows:
+                    assert tensors[0] is logits
                 out[rows] = tensors[0].clone()
         return out
 
-    ref_fp32 = collect(seed=111, dtype=torch.float32)
-    other_fp32 = collect(seed=999, dtype=torch.float32)
+    ref_fp32 = collect(call_rows=32,
+                       seed=111,
+                       dtype=torch.float32,
+                       fill_val=1.5)
+    diff_val_fp32 = collect(call_rows=32,
+                            seed=999,
+                            dtype=torch.float32,
+                            fill_val=-80.0)
+    diff_rows_fp32 = collect(call_rows=16,
+                             seed=777,
+                             dtype=torch.float32,
+                             fill_val=0.0)
     for rows in (16, 32, 64, 128):
-        torch.testing.assert_close(other_fp32[rows],
+        torch.testing.assert_close(diff_val_fp32[rows],
                                    ref_fp32[rows],
                                    rtol=0,
                                    atol=0)
+        torch.testing.assert_close(diff_rows_fp32[rows],
+                                   ref_fp32[rows],
+                                   rtol=0,
+                                   atol=0)
+    assert not torch.equal(ref_fp32[32], torch.full_like(ref_fp32[32], 1.5))
     assert not torch.equal(ref_fp32[16], ref_fp32[64][:16])
+
+
+@pytest.mark.parametrize(
+    "num_experts,ep_size,top_k,num_tokens",
+    [
+        (384, 16, 6, 1024),
+        (384, 8, 6, 1024),
+        (288, 16, 8, 1024),
+    ],
+)
+def test_trtllm_gen_moe_balanced_dummy_topk_balances_across_pure_ep_ranks(
+        num_experts: int, ep_size: int, top_k: int, num_tokens: int,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """In pure EP with ep_size > top_k, balanced dummy routing must stride across
+    all num_experts so per-expert and per-rank loads stay balanced even when
+    num_tokens is not a multiple of num_experts."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        FP8BlockScaleMoERunner, prepare_dummy_topk_and_hook)
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                        lambda: "auto")
+    local_num_experts = num_experts // ep_size
+    hidden_states = torch.zeros(num_tokens, 128, device="cuda")
+    topk_ids = torch.zeros(num_tokens, top_k, dtype=torch.int32, device="cuda")
+    topk_weights = torch.ones(num_tokens, top_k, device="cuda")
+
+    with autotune():
+        _, _, ids, _ = prepare_dummy_topk_and_hook(
+            topk_weights,
+            topk_ids,
+            hidden_states,
+            None,
+            RoutingMethodType.DeepSeekV3,
+            FP8BlockScaleMoERunner.get_tuning_config(ep_size, use_dp=False),
+            top_k,
+            num_experts,
+            local_num_experts,
+            1,
+            1,
+            1.5,
+            use_dp=False)
+
+    counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
+    assert int(counts.max().item()) - int(counts.min().item()) <= 1
+    per_rank = counts.view(ep_size, local_num_experts).sum(dim=1)
+    assert int(per_rank.max().item()) - int(
+        per_rank.min().item()) <= local_num_experts
 
 
 def test_fp4_moe_tunes_on_dummy_topk_and_runs_on_runtime_topk(monkeypatch):

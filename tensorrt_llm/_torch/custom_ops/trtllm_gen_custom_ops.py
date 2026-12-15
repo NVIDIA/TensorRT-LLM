@@ -286,9 +286,7 @@ def prepare_dummy_topk_and_hook(
             f"make_balanced_dummy_topk requires num_experts>={top_k} in "
             f"the global regime; got num_experts={num_experts}")
         k_fill = min(top_k, n_target)
-        stride = max(1, min(local_num_experts, n_target // k_fill))
-        if stride * k_fill > n_target:
-            stride = max(1, n_target // k_fill)
+        stride = max(1, n_target // k_fill)
         base = torch.arange(k_fill, device=device, dtype=torch.int32) * stride
         token_idx = torch.arange(num_tokens, device=device,
                                  dtype=torch.int32).unsqueeze(1)
@@ -440,13 +438,11 @@ def prepare_dummy_topk_and_hook(
         # Don't pass routing_logits to avoid C++ warning about all three being provided
         routing_logits_for_tuner = None
     else:
-        # Normal routing: need routing_logits, topk will be computed by kernel
-        if routing_logits is None:
-            routing_logits_for_tuner = make_dummy_routing_logits(
-                hidden_states.shape[0], hidden_states.device,
-                routing_logits_dtype)
-        else:
-            routing_logits_for_tuner = routing_logits
+        # Normal routing: always synthesize seeded dummy logits (preserving
+        # caller dtype) so warmup constant/skewed logits never collapse
+        # profiling on matching-row buckets.
+        routing_logits_for_tuner = make_dummy_routing_logits(
+            hidden_states.shape[0], hidden_states.device, routing_logits_dtype)
         topk_weights_for_tuner = topk_weights
         topk_ids_for_tuner = topk_ids
         assert topk_weights_for_tuner is None
