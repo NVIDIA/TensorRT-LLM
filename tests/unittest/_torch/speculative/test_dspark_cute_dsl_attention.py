@@ -4,6 +4,7 @@
 """GPU correctness tests for the DSpark CuteDSL attention op."""
 
 from collections.abc import Callable
+from functools import lru_cache
 from unittest.mock import Mock
 
 import pytest
@@ -27,6 +28,7 @@ _ROPE_DIM = 64
 _IS_SM103 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
 _H8_SWITCH = "TRTLLM_ENABLE_DSPARK_SM103_H8"
 _H8_OP = "try_dspark_attention_h8_sm103"
+_compile_h8_fallback = lru_cache(maxsize=1)(attention_op._compile_dspark_attention)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -399,6 +401,7 @@ def test_dspark_h8_warmup_preserves_graph_fallback(
     monkeypatch.setenv(_H8_SWITCH, "0" if mode == "disabled" else str(True))
     monkeypatch.setattr(torch.ops.trtllm, _H8_OP, native, raising=False)
     monkeypatch.setattr(attention_op, "_dspark_attention_kernel_cache", {})
+    monkeypatch.setattr(attention_op, "_compile_dspark_attention", _compile_h8_fallback)
     if mode == "fault":
         monkeypatch.setattr(
             torch.cuda, "synchronize", Mock(side_effect=RuntimeError("native CUDA fault"))
