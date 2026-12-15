@@ -133,6 +133,13 @@ def test_validate_streaming_support_rejects_unsupported_parallelism() -> None:
     with pytest.raises(ValueError, match="context parallelism"):
         validate_streaming_support(config, **{**supported, "cp_size": 2})
 
+    ulysses = {**supported, "cp_size": 8, "has_cp_ulysses": True}
+    validate_streaming_support(config, **ulysses)
+    with pytest.raises(ValueError, match="Ulysses CP"):
+        validate_streaming_support(config, **ulysses, enable_attention_dp=True)
+    with pytest.raises(ValueError, match="Ulysses CP"):
+        validate_streaming_support(config, **{**ulysses, "data_parallel_size": 2})
+
 
 @pytest.mark.parametrize(
     "endpoint,replay_endpoint,ranks_per_host,overlaps",

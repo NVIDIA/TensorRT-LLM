@@ -3220,6 +3220,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 # Ranks bind by global rank; only those sharing a host can collide.
                 ranks_per_host=min(mapping.dp_size, mapping.gpus_per_node),
                 data_parallel_size=mapping.dp_size,
+                has_cp_ulysses=mapping.has_cp_ulysses(),
+                enable_attention_dp=mapping.enable_attention_dp,
             )
             if self.event_buffer_max_size > 0:
                 logger.warning(
