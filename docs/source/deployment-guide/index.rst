@@ -26,8 +26,12 @@ Model-Specific Deployment Guides
 
 The deployment guides below provide more detailed instructions for serving specific models with TensorRT LLM.
 
-.. trtllm_config_selector::
-   :deployments-only:
+For Beam NVFP4 on four GB300 GPUs, follow the :doc:`Beam deployment guide <deployment-guide-for-beam-on-trtllm>`
+to set the checkpoint paths. Save the FP8 scales beside the DFlash2 YAML.
+
+* :download:`BF16 KV baseline <../../../examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml>`
+* :download:`DFlash2 with FP8 KV <../../../examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml>`
+* :download:`Calibrated FP8 KV scales <../../../examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json>`
 
 .. toctree::
    :maxdepth: 1
