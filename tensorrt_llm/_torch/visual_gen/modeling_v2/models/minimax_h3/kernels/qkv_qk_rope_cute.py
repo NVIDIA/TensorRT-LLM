@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""MiniMax-H3 Blackwell SM100 CuTe-DSL fused QKV GEMM + QK-RMSNorm + Partial RoPE kernel.
+"""MiniMax-H3 SM100/SM103/SM107 CuTe-DSL fused QKV GEMM + QK-RMSNorm + Partial RoPE kernel.
 
-SM100 Blackwell persistent warp-specialized 2-CTA CuTe-DSL QKV+QK-Norm+RoPE
+Persistent warp-specialized 2-CTA CuTe-DSL QKV+QK-Norm+RoPE
 tcgen05 GEMM with fused per-head Q/K RMSNorm and split-half partial RoPE epilogue
 (outputting contiguous ``(q_out, k_out, v_out)`` directly via TMA stores) in an opaque
 ``torch.library.custom_op("trtllm::minimax_h3_v2_qkv_qk_rope_cute")`` safe for
@@ -748,7 +748,8 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
 
                         # pass 1: per-head 1/rms of the bf16-rounded projection
                         if cutlass.const_expr(self.exact):
-                            # the SM 107 Triton reduction tree, operation for operation
+                            # the unfused path's Triton reduction tree, operation for operation
+                            # (SM103 and SM107)
                             rstd = []
                             for h in cutlass.range_constexpr(2):
                                 ch = []

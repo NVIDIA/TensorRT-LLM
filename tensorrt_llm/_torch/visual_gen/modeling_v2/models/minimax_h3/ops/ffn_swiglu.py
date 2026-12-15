@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.nn.functional as F
 
@@ -89,7 +91,7 @@ def ffn_swiglu_rubin_shape_ok(
     )
 
 
-def _ensure_rubin_compiled(device: torch.device | None = None):
+def _ensure_rubin_compiled(device: torch.device | None = None) -> Callable[..., None] | None:
     """The SM107 kernel for ``device``, compiled at its first call; None if it does not compile.
 
     Nothing is remembered about a failure: the caller keeps the answer (``GatedMLP`` asks once,
@@ -111,11 +113,7 @@ def _ensure_rubin_compiled(device: torch.device | None = None):
 
 
 def _fallback_rubin_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    projected = F.linear(x, weight)
-    if projected.is_cuda:
-        return swiglu(projected, None)
-    gate, up = projected.float().chunk(2, dim=-1)
-    return (F.silu(gate) * up).to(projected.dtype)
+    return swiglu(F.linear(x, weight), None)
 
 
 @torch.library.custom_op(

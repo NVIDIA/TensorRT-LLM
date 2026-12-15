@@ -19,6 +19,8 @@ Key design points:
   (``M <= 512``) and unsharded ``N=1`` reference (``M = 37757``) remain bit-identical to stock.
 """
 
+from collections.abc import Callable
+
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -634,7 +636,7 @@ def _device_index(device: torch.device) -> int:
     return device.index if device.index is not None else torch.cuda.current_device()
 
 
-def _get_compiled(device: torch.device, banded: bool):
+def _get_compiled(device: torch.device, banded: bool) -> Callable[..., None]:
     key = (_device_index(device), banded)
     fn = _compiled.get(key)
     if fn is None:
@@ -662,7 +664,7 @@ def _get_compiled(device: torch.device, banded: bool):
     return fn
 
 
-def _compiled_or_none(device: torch.device, rows: int):
+def _compiled_or_none(device: torch.device, rows: int) -> Callable[..., None] | None:
     """The compiled kernel for ``rows``, or None when it does not compile on ``device``.
 
     Nothing is remembered about a failure: the caller keeps the answer (``GatedMLP`` asks

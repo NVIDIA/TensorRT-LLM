@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""MiniMax-H3 SM100 fused QKV GEMM + QK-RMSNorm + partial RoPE that stores into the head owners.
+"""MiniMax-H3 SM100/SM103/SM107 fused QKV GEMM + QK-RMSNorm + partial RoPE that stores into the head owners.
 
 PUSH variant of ``qkv_qk_rope_cute.py`` for sync Ulysses with the peer-write exchange
 (``tensorrt_llm/_torch/visual_gen/parallel/ulysses_peer_write.py``). The GEMM, the per-head

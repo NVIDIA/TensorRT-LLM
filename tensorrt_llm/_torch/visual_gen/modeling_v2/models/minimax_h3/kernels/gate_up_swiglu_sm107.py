@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # H3 GateUp GEMM and SwiGLU on SM107, with a BF16 projection boundary.
 #
+from collections.abc import Callable
 from typing import Tuple
 
 import torch
@@ -130,13 +131,14 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
     class GateUpSwiGLUBreuseKernel:
         def __init__(
             self,
-            cluster_shape_mn=(4, 2),
-            num_ab_stage=4,
-            swizzle_size=8,
-            fallback_cluster_shape_mn=(2, 1),
-            mma_tile_k=64,
-            skew_kb=2,
-        ):
+            *,
+            cluster_shape_mn: Tuple[int, int],
+            num_ab_stage: int,
+            swizzle_size: int,
+            fallback_cluster_shape_mn: Tuple[int, int],
+            mma_tile_k: int,
+            skew_kb: int,
+        ) -> None:
             self.acc_dtype = cutlass.Float32
             self.cta_group = tcgen05.CtaGroup.TWO
             self.mma_inst_shape = (256, 256, 16)
@@ -737,7 +739,7 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
                 acc_pipeline.producer_tail(acc_producer_state)
                 acc2_pipeline.producer_tail(acc2_producer_state)
 
-            # ---------------- Epilogue warps: TMEM -> BF16 regs -> release -> SG -> E4M3 -> global ----------------
+            # ---------------- Epilogue warps: TMEM -> BF16 regs -> release -> SwiGLU -> BF16 -> global ----------------
             if warp_idx < self.mma_warp_id:
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 tCtAcc = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
@@ -773,6 +775,7 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
                     cute.nvgpu.CopyUniversalOp(), mOut.element_type, num_bits_per_copy=256
                 )
 
+                # Unit scale for _scale_to_bf16x2: this BF16 kernel has no operand scales.
                 s_ab = cutlass.Float32(1.0)
                 m_total = mOut.shape[0]
 
@@ -800,7 +803,7 @@ if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is
                     out_col = n_t * HALF_TILE_N + hh * (HALF_TILE_N // 2)
                     sub_g = hh * (num_sub // 2)
 
-                    # ---- drain: TMEM fp32 -> bf16_rn(acc * sa*sw) staged in registers ----
+                    # ---- drain: TMEM fp32 -> bf16_rn(acc) staged in registers ----
                     acc_pipeline.consumer_wait(acc_consumer_state)
                     cute.arch.sync_warp()
                     for j in cutlass.range_constexpr(num_sub):
@@ -869,11 +872,11 @@ _CFG = dict(
 _compiled = {}
 
 
-def _cache_key(device_index):
+def _cache_key(device_index: int) -> Tuple[int, str]:
     return device_index, repr(sorted(_CFG.items()))
 
 
-def get_compiled(device_index):
+def get_compiled(device_index: int) -> Callable[..., None]:
     """The compiled kernel for ``device_index``, compiled on that device at its first call."""
     key = _cache_key(device_index)
     fn = _compiled.get(key)

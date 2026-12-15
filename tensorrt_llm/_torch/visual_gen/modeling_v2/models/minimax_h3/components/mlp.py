@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import torch
 from torch import nn
 
 from tensorrt_llm._utils import get_sm_version
@@ -93,7 +94,7 @@ class GatedMLP(nn.Module):
             x=x,
         )
 
-    def _gate_up_swiglu(self, x2d):
+    def _gate_up_swiglu(self, x2d: torch.Tensor) -> torch.Tensor:
         rows = x2d.shape[0]
         if (
             self.u8_projection_bundle

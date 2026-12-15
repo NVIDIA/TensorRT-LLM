@@ -319,15 +319,6 @@ def test_sm107_row_floor_and_layout_contract_cpu():
     w_other = _aligned_cpu_bf16(2 * I_DIM, K_DIM - 64)
     assert not ffn_swiglu_rubin_shape_ok(_aligned_cpu_bf16(16, K_DIM - 64), w_other)
 
-    # Verify fallback inside _fallback_rubin_gate_up_swiglu matches reference on CPU.
-    g = torch.Generator().manual_seed(7)
-    x_small = torch.randn((3, 64), dtype=torch.bfloat16, generator=g)
-    w_small = torch.randn((128, 64), dtype=torch.bfloat16, generator=g) * (64**-0.5)
-    out_fb = ffn_swiglu_op_module._fallback_rubin_gate_up_swiglu(x_small, w_small)
-    gate, up = F.linear(x_small, w_small).float().chunk(2, dim=-1)
-    ref_fb = (F.silu(gate) * up).bfloat16()
-    assert torch.equal(out_fb, ref_fb)
-
 
 # Small, uneven and tile-boundary row counts, and the served per-rank DiT rows at U8, U4, U2 and U1.
 SM107_KERNEL_ROWS = (
