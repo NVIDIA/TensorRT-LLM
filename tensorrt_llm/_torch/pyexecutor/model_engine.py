@@ -152,11 +152,8 @@ class ModelEngine:
         startup_timer: _StartupTimer | None = None,
         defer_checkpoint: bool = False,
     ):
-        """``defer_checkpoint``: build the engine on dummy weights for a KernelBuilder
-        rehearsal, where the loader can (``ModelLoader.load``); ``has_deferred_checkpoint``
-        then tells, and the caller runs ``rehearse`` and ``load_deferred_checkpoint``.
-        Otherwise the builds that need no forward go on while the checkpoint loads;
-        ``has_load_builds`` then tells, and the caller runs ``join_load_builds``."""
+        """With ``defer_checkpoint``, the loader can give the model dummy weights. If
+        ``has_deferred_checkpoint`` is then True, call ``rehearse`` and ``load_deferred_checkpoint``."""
         # cleanup() also runs on an engine whose construction failed part-way.
         self._cleanup_done = False
         self.model_loader: ModelLoader | None = None
@@ -301,9 +298,8 @@ class ModelEngine:
     ) -> None:
         """Load the model, or take the given one, at the requested capacity."""
         self.moe_load_balancer: BaseMoeLoadBalancer | None = None
-        # With a startup timer, a ``model_weight_loading`` completion event tells
-        # startup observers the checkpoint is loaded: after the load below, or after
-        # load_deferred_checkpoint when the loader deferred it.
+        # With a startup timer, publish the ``model_weight_loading`` completion when the
+        # checkpoint is loaded: after the load below, or in load_deferred_checkpoint.
         self._publishes_weight_loading = startup_timer is not None
         if model is None:
             # Keep the model_loader to support reloading the model weights later
@@ -1232,22 +1228,6 @@ class ModelEngine:
         self.set_warmup_purpose("rehearsal")
         with self.warmup_scope():
             self._runner.rehearse(resource_manager)
-
-    @property
-    def has_load_builds(self) -> bool:
-        """True while builds the model loader queued beside the checkpoint load go on
-        (``ModelLoader.has_load_builds``)."""
-        return self.model_loader is not None and self.model_loader.has_load_builds
-
-    def join_load_builds(self) -> None:
-        """Wait for the builds the model loader queued beside the checkpoint load."""
-        self.model_loader.join_load_builds()
-
-    def forget_load_builds(self) -> None:
-        """Stop the builds the model loader queued beside the checkpoint load without waiting
-        for them (``ModelLoader.forget_load_builds``); a no-op once they were joined."""
-        if self.model_loader is not None:
-            self.model_loader.forget_load_builds()
 
     def load_deferred_checkpoint(self) -> None:
         """Load the checkpoint the model loader deferred, as a weight update does."""

@@ -110,7 +110,6 @@ from tensorrt_llm._torch.moe.fused_moe.routing import (
     MiniMaxM2MoeRoutingMethod,
     MiniMaxM3MoeRoutingMethod,
 )
-from tensorrt_llm._torch.pyexecutor.model_loader import initialize_dummy_weights
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm.llmapi import MiniMaxM3SparseAttentionConfig, RocketSparseAttentionConfig
 from tensorrt_llm.mapping import Mapping
@@ -3288,27 +3287,23 @@ def test_minimax_m3_fused_routing_cuda_graph_replay_tracks_inputs() -> None:
 
 
 @pytest.mark.cpu_only
-def test_minimax_m3_gate_dummy_state_splits_the_weight_as_a_load_does() -> None:
-    """Dummy weights give the router the BF16 split weight a checkpoint load gives it."""
+@pytest.mark.parametrize("stripped", [False, True], ids=["has_weights", "stripped"])
+def test_minimax_m3_gate_rehearsal_state_splits_the_weight_as_a_load_does(stripped: bool) -> None:
+    """The rehearsal's dummy weights give the router the BF16 split weight that a checkpoint
+    load gives it. A gate without weights (``remove_weights``) gets no split weight."""
     loaded, dummy = (
         modeling_minimaxm3.MiniMaxM3Gate(64, 8, top_k=2, routed_scaling_factor=1.0)
         for _ in range(2)
     )
     weight = torch.randn(8, 64) * 0.02
     loaded.load_weights([{"weight": weight}])
-    dummy.weight.data.copy_(weight)
-    dummy.initialize_dummy_state(low=-1e-3, high=1e-3, seed=0)
-    assert torch.equal(dummy.split_weight, loaded.split_weight)
-
-
-@pytest.mark.cpu_only
-def test_minimax_m3_gate_dummy_state_skips_a_stripped_gate() -> None:
-    """Dummy weights leave alone a gate whose layer another pipeline rank runs: its
-    weights are removed, so it has no weight to split."""
-    gate = modeling_minimaxm3.MiniMaxM3Gate(64, 8, top_k=2, routed_scaling_factor=1.0)
-    remove_weights(gate)
-    initialize_dummy_weights(gate)
-    assert not hasattr(gate, "split_weight")
+    if stripped:
+        remove_weights(dummy)
+    else:
+        dummy.weight.data.copy_(weight)
+    dummy.initialize_rehearsal_state()
+    split_weight = getattr(dummy, "split_weight", None)
+    assert split_weight is None if stripped else torch.equal(split_weight, loaded.split_weight)
 
 
 @pytest.mark.gpu

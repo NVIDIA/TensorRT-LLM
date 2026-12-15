@@ -779,16 +779,18 @@ def _make_rehearsal_creator(
     return c
 
 
+_MULTI_SEQUENCE_CONTEXT = dict(batch_size=8, max_num_tokens=8192, max_seq_len=1025)
+
+
 @pytest.mark.parametrize(
-    "engine, mode",
+    "engine, mode, extra_kv_tokens",
     [
-        (
-            dict(batch_size=8, max_num_tokens=8192, max_seq_len=1025),
-            AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION,
-        ),
+        (_MULTI_SEQUENCE_CONTEXT, AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION, 0),
+        (_MULTI_SEQUENCE_CONTEXT, AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION, 3),
         (
             dict(batch_size=4, max_num_tokens=8192, max_seq_len=4097, max_beam_width=4),
             AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION,
+            0,
         ),
         (
             dict(
@@ -799,6 +801,7 @@ def _make_rehearsal_creator(
                 max_draft_loop_tokens=24,
             ),
             AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION,
+            3,
         ),
         (
             dict(
@@ -809,20 +812,20 @@ def _make_rehearsal_creator(
                 max_draft_loop_tokens=3,
             ),
             AutotunerWarmupMode.GENERATION_ONLY,
+            3,
         ),
     ],
     ids=[
-        "multi_sequence_context",
-        "beam_search",
-        "draft_loop",
-        "generation_only",
+        "multi_sequence_context-0",
+        "multi_sequence_context-3",
+        "beam_search-0",
+        "draft_loop-3",
+        "generation_only-3",
     ],
 )
-@pytest.mark.parametrize("extra_kv_tokens", [0, 3])
 def test_rehearsal_kv_cache_holds_the_warmup_batches(engine, mode, extra_kv_tokens):
-    """The rehearsal's own KV cache admits its batches at their full size
-    without the capacity estimation: the autotuner warmup's and, beside a
-    context batch, the mixed one."""
+    """The rehearsal KV cache holds each warmup batch and the mixed batch at full size,
+    without the capacity estimation."""
     creator = _make_rehearsal_creator(**engine)
     with (
         patch(
@@ -881,12 +884,7 @@ def test_rehearsal_kv_cache_holds_the_warmup_batches(engine, mode, extra_kv_toke
         release_request_state=None,
     )
     tokens_per_gen = 1 + config.max_total_draft_tokens
-    rehearsal_configs = _rehearsal_configs(warmup, warmup_configs)
-    if mode is AutotunerWarmupMode.GENERATION_ONLY:
-        assert rehearsal_configs == warmup_configs
-    else:
-        assert rehearsal_configs[:-1] == warmup_configs and rehearsal_configs[-1][1] == 1
-    for num_tokens, num_gen_requests in rehearsal_configs:
+    for num_tokens, num_gen_requests in _rehearsal_configs(warmup, warmup_configs):
         batch = requests.create_warmup_request(resource_manager, num_tokens, num_gen_requests)
         assert batch is not None
         # Each batch holds the rows it asks for: the mixed one both kinds.

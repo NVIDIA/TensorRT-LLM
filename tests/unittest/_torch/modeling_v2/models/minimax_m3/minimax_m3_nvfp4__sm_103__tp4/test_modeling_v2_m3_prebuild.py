@@ -326,7 +326,7 @@ def _loading_core(monkeypatch, num_experts: int = 4):
         _built_for=None,
         _build_embed_owners=lambda: None,
     )
-    for name in ("post_load_weights", "initialize_dummy_state", "_derive_moe"):
+    for name in ("post_load_weights", "initialize_rehearsal_state", "_derive_moe"):
         setattr(core, name, getattr(modeling.MiniMaxM3Tp4ModelingV2, name).__get__(core))
     monkeypatch.setattr(modeling, "PrefillTarget", lambda core: None)
     monkeypatch.setattr(modeling, "DecodeTarget", lambda core: None)
@@ -336,9 +336,8 @@ def _loading_core(monkeypatch, num_experts: int = 4):
 def test_the_checkpoint_after_a_rehearsal_rebuilds_what_its_dummy_weights_built(
     monkeypatch,
 ) -> None:
-    """The KernelBuilder rehearsal builds on dummy weights, then the checkpoint loads into the same tensors
-    (``ModelLoader.load_deferred_checkpoint``): the build after it derives the MoE scalars from the checkpoint's scales
-    and finds none of the engines and shared-expert tiles built on the dummy weights."""
+    """After a rehearsal on dummy weights, the checkpoint loads into the same tensors. The next build derives the MoE
+    scalars from the checkpoint scales. It starts without the engines and shared-expert tiles of the dummy build."""
     monkeypatch.setattr(m3_moe_op, "_PRETILED", {})
     core = _loading_core(monkeypatch)
     seen = []
@@ -350,10 +349,11 @@ def test_the_checkpoint_after_a_rehearsal_rebuilds_what_its_dummy_weights_built(
         m3_moe_op._PRETILED["shared expert"] = "tiles"
 
     core.prebuild_kernels = prebuild_kernels
-    # Dummy weights (fill_rehearsal_values), whose expert scales disagree, then the scales initialize_dummy_state gives.
+    # Fill the dummy weights as fill_rehearsal_values does. Their expert scales disagree.
+    # Then initialize_rehearsal_state sets the expert scales.
     for tensor in core.w.values():
         tensor.uniform_(-1e-3, 1e-3)
-    core.initialize_dummy_state(low=-1e-3, high=1e-3, seed=0)
+    core.initialize_rehearsal_state()
     core.post_load_weights()
     for value in dataclasses.asdict(core.moe[1]).values():
         assert torch.isfinite(value).all()

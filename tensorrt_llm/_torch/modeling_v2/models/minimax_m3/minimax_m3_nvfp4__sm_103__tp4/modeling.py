@@ -1824,10 +1824,9 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         """The staged loaders' entry to the same build (``post_load_weights``)."""
         self.post_load_weights()
 
-    def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
-        """Unit per-tensor scales for the routed experts on dummy weights (``initialize_dummy_states``), so that the
-        MoE scalars ``post_load_weights`` derives from them are finite."""
-        del low, high, seed  # The other dummy weights are already in place.
+    def initialize_rehearsal_state(self) -> None:
+        """Set the per-tensor scales of the routed experts to 1. Then the MoE scalars that
+        ``post_load_weights`` derives from the rehearsal's dummy weights are finite."""
         for i in self.moe_layers:
             for name in _EXPERT_PER_TENSOR_SCALES:
                 self.w[f"l{i}_e_{name}"].data.fill_(1.0)
@@ -4627,14 +4626,12 @@ class ModelingV2MiniMaxM3Nvfp4Sm103Tp4(
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
 
-    # The warmup's forwards are rehearsed on dummy weights while the checkpoint loads after them
-    # (ModelLoader.load): the dummy weights build what the checkpoint's do, and the post-load
-    # processing on the checkpoint's builds its derived state again.
+    # The warmup rehearses on dummy weights before the checkpoint loads. The dummy weights build
+    # what the checkpoint builds, and post_load_weights builds the derived state again.
     rehearses_on_dummy_weights = True
 
-    # The FlashInfer JIT modules the warmup builds, queued first in the rehearsal
-    # (Rehearsal.rehearse); where the checkpoint cannot load after one, beside the checkpoint
-    # load (ModelLoader._start_load_builds).
+    # The FlashInfer JIT modules that the warmup builds. The rehearsal queues them before its
+    # forwards (Rehearsal.rehearse).
     flashinfer_modules_to_prebuild = (
         "sampling",
         "trtllm_gen_fmha",

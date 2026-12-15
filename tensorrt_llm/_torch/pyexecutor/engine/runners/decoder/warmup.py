@@ -18,7 +18,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts_mla_warmup import PrimsTSDenseMlaWarmup
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
-from tensorrt_llm._torch.autotuner import AutoTuner, autotune, build_kernels
+from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.distributed.ops import warmup_named_allreduce_topologies
 from tensorrt_llm._torch.kernel_builder import KernelBuilder
@@ -438,18 +438,8 @@ class DecoderWarmup:
             release_mma_staging_buffers()
 
     def rehearse(self, resource_manager: ResourceManager) -> None:
-        """The forwards of the rehearsal's batches (``_rehearsal_configs``), run eagerly in the
-        autotuner's build state on whatever weights the model holds, inside the caller's
-        KernelBuilder rehearsal.
-
-        They supply the largest shapes: each op the forwards reach sweeps its own shapes
-        down from them, and an op that tunes queues the builds its tuning will time.
-        Every rank calls it. Its requests are released and its workspaces freed.
-
-        First it queues the builds of the kernels two of the warmup's prewarms load, which,
-        like those prewarms, need no forward: the sampling kernels and the MiniMax-M3 MSA
-        indexer's KV-split proxy variants.
-        """
+        """Queue the sampling and MSA indexer builds. Then run the rehearsal batches eagerly in the
+        caller's KernelBuilder rehearsal, so that the ops queue their kernel builds."""
         queue_sampling_module_build()
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
@@ -469,16 +459,14 @@ class DecoderWarmup:
         from tensorrt_llm._torch.custom_ops.torch_custom_ops import MoERunner
 
         try:
-            # force_eager: no torch.compile traces, whole-model or op-level. Window
-            # requests come from plain memory, so the NCCL window pool grows only with
-            # the warmup that sizes it, not with these eager forwards' buffers too.
+            # force_eager: no torch.compile traces. Window requests use plain memory, so that
+            # only the warmup that sizes the NCCL window pool makes it grow.
             with (
                 torch.inference_mode(),
                 torch.compiler.set_stance("force_eager"),
                 self._torch_compile_bypass(),
                 nccl_window_allocation_suppressed(),
                 self._graphs.no_cuda_graph(),
-                build_kernels(),
             ):
                 for num_tokens, num_gen_requests in warmup_configs:
                     self._rehearse_batch(resource_manager, num_tokens, num_gen_requests)
@@ -2165,8 +2153,7 @@ class DecoderWarmup:
     def _prewarm_minimax_m3_msa_indexer(
         self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
     ) -> None:
-        """Load the MSA indexer's KV-split proxy variants, which no warmup forward plans,
-        compiling those the rehearsal did not build (``_queue_minimax_m3_msa_indexer_builds``)."""
+        """Compile the MSA indexer's KV-split proxy variants, which no warmup forward plans."""
         sparse_classes = runtime_hooks_of(self.model).sparse_attention
         if sparse_classes is not None and sparse_classes.indexer_prewarm is not None:
             # The model's own sparse attention classes prewarm their own kernels.
@@ -2190,9 +2177,8 @@ class DecoderWarmup:
 def _minimax_m3_msa_indexer_prewarm_args(
     warmup: DecoderWarmup, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
 ) -> tuple[torch.dtype, int, int] | None:
-    """The arguments of the MSA indexer's split-proxy prewarm (``prewarm_split_proxy_variants``)
-    on ``kv_cache_manager``, or None for a model without that indexer. A function of the warmup,
-    not a method: tests run the warmup's methods on stand-in objects."""
+    """Return the arguments of ``prewarm_split_proxy_variants`` on ``kv_cache_manager``, or None
+    for a model without the MSA indexer."""
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
         MiniMaxM3KVCacheManagerV2,
     )
@@ -2221,9 +2207,8 @@ def _minimax_m3_msa_indexer_prewarm_args(
 def _queue_minimax_m3_msa_indexer_builds(
     warmup: DecoderWarmup, kv_cache_manager: KVCacheManager | KVCacheManagerV2
 ) -> None:
-    """In the rehearsal, queue the builds of the MSA indexer's KV-split proxy variants, which the
-    warmup's prewarm (``DecoderWarmup._prewarm_minimax_m3_msa_indexer``) then loads. A function of
-    the warmup, not a method: tests run the warmup's methods on stand-in objects."""
+    """In the rehearsal, queue the builds of the MSA indexer's KV-split proxy variants. Use the
+    uncached prewarm, so that the warmup's prewarm still runs and loads the built variants."""
     args = _minimax_m3_msa_indexer_prewarm_args(warmup, kv_cache_manager)
     if args is None:
         return
@@ -2232,23 +2217,18 @@ def _queue_minimax_m3_msa_indexer_builds(
         # The model's own sparse attention classes prewarm their own kernels instead.
         return
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_indexer import (
-        queue_split_proxy_variant_builds,
+        prewarm_split_proxy_variants,
     )
 
     with torch.inference_mode():
-        queue_split_proxy_variant_builds(*args)
+        prewarm_split_proxy_variants.__wrapped__(*args)
 
 
 def _rehearsal_configs(
     warmup: DecoderWarmup, warmup_configs: list[tuple[int, int]]
 ) -> list[tuple[int, int]]:
-    """The rehearsal's batches as ``(num_tokens, num_gen_requests)``: the autotuner warmup's
-    ``warmup_configs`` and, where they have both a context and a generation batch, one mixed
-    batch. Its one generation request and its context rows add up to the context batch's
-    tokens, as far as one request fewer than the batch size holds them. A step with both kinds
-    of rows can take paths that neither a pure prefill nor a pure decode takes, such as those
-    of a model whose decode kernels run pure generation steps only. A function of the warmup,
-    not a method: tests run the warmup's methods on stand-in objects."""
+    """Return ``warmup_configs`` plus a mixed batch of one generation request and up to the context
+    batch's tokens, if both kinds are present. A mixed step can take paths of its own."""
     context_tokens = [num_tokens for num_tokens, num_gen in warmup_configs if num_gen == 0]
     if not context_tokens or not any(num_gen for _, num_gen in warmup_configs):
         return warmup_configs
@@ -2266,14 +2246,8 @@ def _rehearsal_configs(
 def _autotuner_warmup_configs(
     warmup: DecoderWarmup, resource_manager: ResourceManager, mode: AutotunerWarmupMode
 ) -> tuple[list[tuple[int, int]], int]:
-    """The autotuner warmup's batches for ``mode`` as ``(num_tokens, num_gen_requests)``, and
-    its largest token count. A function of the warmup, not a method: tests run the warmup's
-    methods on stand-in objects.
-
-    A context batch of the most tokens this rank's KV cache holds, then generation requests:
-    one with its draft tokens, or ``max_batch_size`` of them (``CONTEXT_AND_FULL_GENERATION``);
-    with ``GENERATION_ONLY``, the generation batch alone.
-    """
+    """Return the autotuner warmup batches for ``mode`` as ``(num_tokens, num_gen_requests)``, and
+    their largest token count. See ``AutotunerWarmupMode`` for the batches of each mode."""
     kv_cache_manager = resource_manager.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
     tokens_per_gen_request = 1 + warmup._config.max_total_draft_tokens
     num_gen_requests = min(
@@ -2306,14 +2280,8 @@ def _autotuner_warmup_configs(
 
 
 def _select_mxfp8_methods(warmup: DecoderWarmup) -> tuple[list, list, list]:
-    """This rank's MXFP8 linear methods, and those the autotuner warmup tunes. A
-    function of the warmup, not a method: tests run the warmup's methods on
-    stand-in objects.
-
-    Returns ``(all, native, flashinfer)``. It also sets each method's dispatch
-    for the warmup and serving, the same way on every call; the warmup then
-    agrees the FlashInfer choice across ranks.
-    """
+    """Return ``(all, native, flashinfer)``: the MXFP8 linear methods of the rank, and those that
+    the autotuner warmup tunes. Also set the dispatch of each method, the same on every call."""
     from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
         IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
     )
@@ -2374,19 +2342,15 @@ def _select_mxfp8_methods(warmup: DecoderWarmup) -> tuple[list, list, list]:
 
 
 def _generation_only(warmup: DecoderWarmup) -> bool:
-    """Whether the warmup runs pure-generation shapes only: Helix ranks on a disaggregated
-    generation server and decode-only workers never run a context batch; aggregated Helix ranks
-    prefill too. All follow from the configuration, so every rank agrees. A function of the
-    warmup, not a method: tests run the warmup's methods on stand-in objects.
-    """
+    """Return True if the warmup runs pure-generation shapes only (Helix ranks of a disaggregated
+    generation server, and decode-only workers)."""
     disagg_helix = warmup.mapping.has_cp_helix() and warmup._config.is_disagg
     return disagg_helix or is_decode_only(warmup.sparse_attention_config)
 
 
 def _autotuner_warmup_mode(warmup: DecoderWarmup) -> AutotunerWarmupMode:
-    """The batches the autotuner warmup tunes on (``AutotunerWarmupMode``), which the rehearsal
-    runs too. A function of the warmup, not a method: tests run the warmup's methods on stand-in
-    objects."""
+    """Return the batches that the autotuner warmup tunes on (``AutotunerWarmupMode``). The
+    rehearsal runs the same batches."""
     if _generation_only(warmup):
         return AutotunerWarmupMode.GENERATION_ONLY
     if warmup.mapping.has_cp_helix():

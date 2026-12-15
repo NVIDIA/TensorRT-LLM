@@ -2185,10 +2185,8 @@ class KvCacheCreator:
         self._encoder_profile_output = None
 
     def _num_kv_pool_groups(self) -> int:
-        """How many pool groups KVCacheManagerV2 divides the quota derived from
-        max_tokens across (1 for V1): VSWA pools (distinct attention windows)
-        and hybrid recurrent/attention pools (distinct layer types without
-        sliding windows)."""
+        """Return the number of pool groups that share the KVCacheManagerV2 quota (1 for V1).
+        VSWA and hybrid recurrent/attention models have more than one pool group."""
         if not self._is_kv_cache_manager_v2:
             return 1
         unified_layer_specs = self._build_unified_dflash_layer_specs(
@@ -2231,11 +2229,8 @@ class KvCacheCreator:
         return num_pool_groups
 
     def _get_token_num_for_rehearsal(self) -> int:
-        """KV cache capacity for the KernelBuilder rehearsal's forwards
-        (``DecoderWarmup.rehearse``), which run one batch at a time: the largest
-        of the autotuner warmup's context batch, its generation-only batch and
-        the rehearsal's mixed batch (``_rehearsal_configs``), as
-        ``create_warmup_request`` allocates them."""
+        """Return the KV cache tokens for the rehearsal forwards, which run one batch at a time.
+        The largest of the context, generation-only and mixed batches sets the size."""
         # The warmup's batch bounds are the model engine's.
         engine = self._model_engine
         tokens_per_block = self._tokens_per_block
@@ -2275,13 +2270,10 @@ class KvCacheCreator:
         return num_blocks * tokens_per_block
 
     def _size_throwaway_kv_cache(self, get_tokens: Callable[[], int]) -> None:
-        """Size the KV cache config for throwaway managers
-        (``build_managers(estimating_kv_cache=True)``) that hold
-        ``get_tokens()`` tokens."""
-        # User-provided pool sizing can underprovision a throwaway cache and
-        # cause warmup to hang or fail. Override it before budgeting, as the
-        # pool group count depends on it; configure_kv_cache_capacity()
-        # restores it for serving.
+        """Size the KV cache config for the throwaway managers of
+        ``build_managers(estimating_kv_cache=True)``, to hold ``get_tokens()`` tokens."""
+        # User pool sizing can make a throwaway cache too small. Override it before get_tokens(),
+        # which depends on it; configure_kv_cache_capacity() restores it for serving.
         self._kv_cache_config.pool_ratio = None
         max_tokens = get_tokens()
         if self._kv_cache_config.max_tokens is not None:
@@ -2299,9 +2291,8 @@ class KvCacheCreator:
         self._kv_cache_config.max_tokens = max_tokens
 
     def prepare_rehearsal(self) -> None:
-        """Size the KV cache config for the KernelBuilder rehearsal's throwaway
-        managers from the rehearsal's own forwards, whether or not the capacity
-        estimation runs."""
+        """Size the KV cache config of the rehearsal's throwaway managers for the rehearsal
+        forwards, also when the capacity estimation does not run."""
         # build_managers then builds from this config instead of sizing for
         # serving (configure_kv_cache_capacity).
         self._skip_est = False

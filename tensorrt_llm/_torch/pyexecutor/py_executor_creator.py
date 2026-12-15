@@ -1356,14 +1356,8 @@ def _create_py_executor(
             model_weights_restore_mode = sleep_config.restore_modes[
                 ExecutorMemoryType.MODEL_WEIGHTS_MAIN]
 
-        # The model is built on dummy weights for a KernelBuilder rehearsal; its
-        # checkpoint loads after the rehearsal below. Not with what takes the
-        # weights over as they load (DWDP) or captures graphs on them (the
-        # multimodal encoders' CUDA graphs), nor with context parallelism, whose
-        # forwards the rehearsal does not run (DecoderWarmup.rehearse). The same
-        # opt-in starts the builds that need no forward while the checkpoint
-        # loads (ModelLoader._start_load_builds), joined below: not beside the
-        # encoders' CUDA graphs either, which the engine captures as it is built.
+        # Rehearse on dummy weights, then load the checkpoint. Do not rehearse with DWDP or encoder
+        # CUDA graphs (they use the weights as they load) or with context parallelism (no forwards).
         mm_config = llm_args.multimodal_config
         model_engine = ModelEngine(
             model_path=checkpoint_dir,
@@ -1383,9 +1377,6 @@ def _create_py_executor(
                               and mapping.cp_size == 1),
         )
         model_engine_slot[0] = model_engine
-        # A startup that fails before the builds the model loader queued beside
-        # the checkpoint load are joined (below) stops them here.
-        startup_cleanup.callback(model_engine.forget_load_builds)
 
     # Model loading can disable reuse after runtime features were created.
     model_engine.attn_runtime_features.cache_reuse = (
@@ -1834,11 +1825,6 @@ def _create_py_executor(
                 model_engine.load_deferred_checkpoint()
             with _startup_timer.phase("gpu_builds"):
                 rehearsal.join()
-    elif model_engine.has_load_builds:
-        # A model that does not rehearse had builds that need no forward made
-        # while its checkpoint loaded (ModelLoader.load).
-        with _startup_timer.phase("gpu_builds"):
-            model_engine.join_load_builds()
 
     if not skip_est:
         log_memory_usage("after loading weights")

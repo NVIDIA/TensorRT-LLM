@@ -220,10 +220,8 @@ class _DummyModelEngine:
         self.max_seq_len = max_seq_len
         self.max_num_tokens = 128
         self.max_num_seq_slots = 4
-        # Built with the checkpoint loaded and no builds beside it, so the creator runs no
-        # rehearsal and waits for no load-time builds.
+        # Built with the checkpoint loaded: the creator runs no rehearsal.
         self.has_deferred_checkpoint = False
-        self.has_load_builds = False
         sparse_attention_config = (
             SimpleNamespace(algorithm=sparse_algorithm) if sparse_algorithm is not None else None
         )
@@ -266,9 +264,6 @@ class _DummyModelEngine:
     def set_warmup_purpose(self, purpose):
         """Record the label the creator gives the following warmup passes."""
         self.warmup_purpose = purpose
-
-    def forget_load_builds(self):
-        """No builds were queued beside the checkpoint load (no-op)."""
 
 
 def _make_llm_args():
@@ -695,10 +690,8 @@ def test_executor_startup_releases_encoder_profile_after_failure(
             moe_load_balancer=None,
             set_warmup_purpose=lambda purpose: None,
             spec_config=None,
-            # Loaded with the checkpoint and no builds beside it.
+            # Built with the checkpoint loaded: the creator runs no rehearsal.
             has_deferred_checkpoint=False,
-            has_load_builds=False,
-            forget_load_builds=lambda: None,
         )
 
     output_refs = []

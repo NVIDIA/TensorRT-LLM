@@ -3,13 +3,11 @@
 
 import copy
 import os
-import sys
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import (TYPE_CHECKING, Any, Callable, Iterable, Iterator, Optional,
-                    Tuple)
+from typing import Any, Callable, Iterable, Iterator, Optional, Tuple
 
 import torch
 
@@ -73,9 +71,6 @@ from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
                            resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
 from .runtime_hooks import RuntimeHooks
-
-if TYPE_CHECKING:
-    from .rehearsal import Rehearsal
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -537,50 +532,11 @@ def validate_lm_head_output_dtype(model: torch.nn.Module,
             f"{type(model).__name__}: no LMHead was constructed.")
 
 
-# Bounds for uniform dummy values of the 1-byte types torch cannot sample
-# directly. They are not the widest possible, only small enough to avoid NaNs.
-# FP4 bytes are 2 packed values: up to 64, the high 4 bits stay 0.
-_DUMMY_QUANTIZED_BOUNDS = {
-    torch.float8_e4m3fn: (-3.0, 3.0),
-    torch.int8: (-3.0, 3.0),
-    float4_e2m1x2: (0, 64),
-}
-
-
-def _fill_dummy_quantized(tensor: torch.Tensor,
-                          generator: torch.Generator) -> None:
-    """Uniform values of a type in `_DUMMY_QUANTIZED_BOUNDS`, sampled in FP16 and cast."""
-    low, high = _DUMMY_QUANTIZED_BOUNDS[tensor.dtype]
-    values = torch.empty(tensor.shape,
-                         dtype=torch.float16,
-                         device=tensor.device)
-    tensor.copy_(
-        values.uniform_(low, high, generator=generator).to(tensor.dtype))
-
-
-def runner_rehearses(model: torch.nn.Module, llm_args: TorchLlmArgs) -> bool:
-    """Whether the runner ``model`` starts with runs the KernelBuilder rehearsal's
-    forwards: a decoder runner with context warmups (``resolve_runner_type``),
-    not an encoder-decoder one. Encode-only, multimodal-encoder-only and pooling
-    (not generation) models run on encoder executors, without a decoder runner.
-    """
-    if (llm_args.encode_only or llm_args.mm_encoder_only
-            or not model.model_config.is_generation):
-        return False
-    from .engine.runners import DecoderRunner, resolve_runner_type
-
-    runner_cls = resolve_runner_type(model)
-    return (issubclass(runner_cls, DecoderRunner)
-            and runner_cls._context_warmups_supported)
-
-
 def rehearses_on_dummy_weights(model: torch.nn.Module) -> bool:
-    """Whether ``model``'s dummy weights build what its checkpoint load builds
-    (``rehearses_on_dummy_weights``). A Modeling V2 target says so in its own
-    class (``ModelConfig.modeling_v2_target``): one built on a Modeling V1
-    model holds state of its own the V1 model's declaration does not cover.
-    """
-    target = getattr(model.model_config, "modeling_v2_target", None)
+    """Return True if the class of ``model`` sets `rehearses_on_dummy_weights`.
+    A Modeling V2 target must set it in its own class: the value of a V1 parent does not apply."""
+    model_config = getattr(model, "model_config", None)
+    target = getattr(model_config, "modeling_v2_target", None)
     if target is not None:
         return vars(target).get("rehearses_on_dummy_weights", False)
     return getattr(model, "rehearses_on_dummy_weights", False)
@@ -590,16 +546,18 @@ def fill_rehearsal_values(tensors: Iterable[torch.Tensor],
                           low: float = -1e-3,
                           high: float = 1e-3,
                           seed: int = 0) -> None:
-    """Values a forward can run on, for tensors that have none of their own.
-
-    Floating and quantized tensors get dummy values as `initialize_dummy_weights` gives
-    them; any other tensor gets zeros, so an index stays in range.
-    """
+    """Fill each tensor as `initialize_dummy_weights` fills a weight of its type.
+    Fill the other types with zeros, so that an index stays in range."""
     for tensor in tensors:
         generator = torch.Generator(device=tensor.device)
         generator.manual_seed(seed)
-        if tensor.dtype in _DUMMY_QUANTIZED_BOUNDS:
-            _fill_dummy_quantized(tensor, generator)
+        if tensor.dtype in (torch.float8_e4m3fn, torch.int8, float4_e2m1x2):
+            bounds = (0, 64) if tensor.dtype == float4_e2m1x2 else (-3.0, 3.0)
+            values = torch.empty(tensor.shape,
+                                 dtype=torch.float16,
+                                 device=tensor.device)
+            tensor.copy_(
+                values.uniform_(*bounds, generator=generator).to(tensor.dtype))
         elif torch.is_floating_point(tensor) and tensor.element_size() >= 2:
             tensor.uniform_(low, high, generator=generator)
         else:
@@ -633,6 +591,23 @@ def initialize_dummy_weights(
     to not generate NaNs/inf for these.
     """
 
+    def _get_random_min_max(dtype: torch.dtype) -> Tuple[int, int]:
+        """Return safe (min, max) bounds for uniform sampling of `dtype`."""
+        # These values are not necessarily the largest possible min/max,
+        # they need to be small enough to avoid NaNs.
+        if dtype in (torch.float8_e4m3fn, torch.int8):
+            return (-3.0, 3.0)
+
+        elif dtype == float4_e2m1x2:
+            # These correspond to bits of 2 packed FP4 values.
+            # Because we only go up to 64, the high 4 bits will
+            # always be 0. But this is fine - we just need values
+            # that won't generate NaNs.
+            return (0, 64)
+
+        else:
+            raise NotImplementedError(f"Unknown quantized type: {dtype}.")
+
     # Calibration scalars (input_scale / inv_input_scale / kv_scales /
     # inv_kv_scales / alpha / scalar_alpha) must keep their create_weights
     # default (typically 1.0). Randomizing them breaks FP8 attention output
@@ -656,26 +631,24 @@ def initialize_dummy_weights(
         dtype = param.data.dtype
 
         if param.data.element_size() < 2:
-            if dtype not in _DUMMY_QUANTIZED_BOUNDS:
-                raise NotImplementedError(f"Unknown quantized type: {dtype}.")
-            _fill_dummy_quantized(param.data, generator)
+            # We need to do a cast/round since torch doesn't have uniform_
+            # support for these dtypes.
+            tmp_param = torch.empty(param.data.shape,
+                                    dtype=torch.float16,
+                                    device=param.data.device)
+
+            quant_min, quant_max = _get_random_min_max(dtype)
+            tmp_param = tmp_param.uniform_(quant_min,
+                                           quant_max,
+                                           generator=generator)
+
+            param.data.copy_(tmp_param.to(dtype))
 
         # Note: no need to to mess with int32 params, these are probably
         # constants and not weights.
         elif torch.is_floating_point(param):
             param.uniform_(low, high, generator=generator)
 
-    initialize_dummy_states(model, low=low, high=high, seed=seed)
-
-
-def initialize_dummy_states(
-    model: torch.nn.Module,
-    low: float = -1e-3,
-    high: float = 1e-3,
-    seed: int = 0,
-) -> None:
-    """Let each module build, on dummy weights in place, what its load builds
-    beyond the checkpoint's tensors (``initialize_dummy_state``)."""
     # Non-persistent buffers are intentionally absent from state_dict(). Let
     # modules that need such buffers during dummy execution initialize them
     # explicitly after the regular state has been populated.
@@ -995,13 +968,8 @@ def _holds_its_bytes(tensor: torch.Tensor) -> bool:
 
 
 class _ModuleTree:
-    """Each module's submodules, attributes and parameters, to put the module tree
-    back as it was.
-
-    Putting back a submodule slot is not enough: assigning a module to an attribute
-    (e.g. a draft's `embed_tokens = None` tied to the target's) moves the name from
-    the attributes to the submodules.
-    """
+    """Record the submodules, attributes and parameters of each module, to put the module tree
+    back as it was. Torch moves a module assigned to an attribute into the submodules."""
 
     def __init__(self, model: torch.nn.Module) -> None:
         self._modules = [(module, dict(module._modules), {
@@ -1024,13 +992,8 @@ class _ModuleTree:
         }
 
     def restore(self) -> None:
-        """Put back the submodules, and the attributes as they were.
-
-        An attribute that was None is None again: what a forward or post-load
-        processing set it to since was built on dummy weights or a KV cache of
-        the rehearsal, or refers to a module this drops. The checkpoint load or
-        the first forward sets it again.
-        """
+        """Put back the submodules and attributes. Set each attribute that was None to None again,
+        because the rehearsal set it; the checkpoint load or the first forward sets it again."""
         for module, children, attributes in self._modules:
             module._modules.clear()
             module._modules.update(children)
@@ -1041,16 +1004,8 @@ class _ModuleTree:
                     module.__dict__.setdefault(name, value)
 
     def restore_parameters(self) -> None:
-        """Give each parameter slot its layout back, for the checkpoint to load into.
-
-        A parameter that post-load processing released or replaced with another
-        layout gets its tensor as created back: the checkpoint loads into the
-        memory it was created in, as a load without the rehearsal does, so that
-        post-load processing frees the same memory and leaves the allocator's
-        cache as fragmented as it does then. One whose memory was released in
-        place is created again, empty. Slots that shared a parameter share one
-        again.
-        """
+        """Give each parameter slot back its layout as created. Where possible, also give back
+        its memory as created: the checkpoint then loads into the memory a direct load uses."""
         kept: dict[int, torch.nn.Parameter] = {}
         for module, name, key, shape, dtype, device, _ in self._parameters:
             param = module._parameters.get(name)
@@ -1520,9 +1475,6 @@ class ModelLoader:
         self._gms_backend = None
         self._checkpoint_loader: Optional[BaseCheckpointLoader] = None
         self._deferred: Optional[_DeferredCheckpoint] = None
-        # The rehearsal that holds the builds `_start_load_builds` queued open
-        # until `join_load_builds`.
-        self._load_builds: Optional[Rehearsal] = None
         # Mostly weight loading and processing time metrics, updated when load() is called.
         self._metrics: dict[str, float] = {}
         self._startup_metadata: _CheckpointStartupMetadata = {}
@@ -1747,15 +1699,8 @@ class ModelLoader:
         Args:
             checkpoint_dir: The directory of the model checkpoint.
             checkpoint_loader: The loader object for model checkpoints.
-            defer_checkpoint: The caller's one opt-in to the KernelBuilder
-                startup. Where the checkpoint can load later as it would now
-                (`_can_defer_checkpoint`) and the KernelBuilder rehearsal is
-                on, return the model with dummy weights instead;
-                `has_deferred_checkpoint` then tells, and
-                `load_deferred_checkpoint` loads the checkpoint. Otherwise the
-                builds of the model's `flashinfer_modules_to_prebuild`, which
-                need no forward, go on while the checkpoint loads
-                (`_start_load_builds`), until the caller's `join_load_builds`.
+            defer_checkpoint: If `_can_defer_checkpoint` allows it, return the
+                model on dummy weights. `load_deferred_checkpoint` loads the checkpoint.
 
         Returns:
             The loaded and initialized PyTorch model.
@@ -1782,17 +1727,11 @@ class ModelLoader:
             if self._deferred is None:
                 self._finish_load()
             # Attribute the parameters the model ended up with, whichever load
-            # path produced them (a deferred load keeps the same modules). Only
-            # a weak reference; read when reporting.
+            # path produced them. Only a weak reference; read when reporting.
             monitor_claims.claim_module_memory(model, monitor_names.WEIGHTS)
         except BaseException:
-            # The load error stays the one callers see.
-            try:
-                self.forget_load_builds()
-            except Exception as forget_error:  # noqa: BLE001 - logged
-                logger.error("Stopping the load's builds after a failed load "
-                             f"also failed: {forget_error!r}")
             if self._model_in_load is not None:
+                # The load error stays the one callers see.
                 try:
                     release_localized_moe_weights(self._model_in_load)
                 except Exception as release_error:  # noqa: BLE001 - logged
@@ -1810,11 +1749,7 @@ class ModelLoader:
         checkpoint_loader: BaseCheckpointLoader,
         defer_checkpoint: bool = False,
     ) -> tuple[DecoderModelForCausalLM, BaseMoeLoadBalancer | None]:
-        """Do all the work of `load()`, which times it as the total loading time.
-
-        A deferred checkpoint load stops after the dummy weights
-        (`_load_rehearsal_weights`).
-        """
+        """Do all the work of `load()`, which times it as the total loading time."""
         self._checkpoint_loader = checkpoint_loader
         config: ModelConfig = self._load_and_validate_config(
             checkpoint_dir, checkpoint_loader)
@@ -1871,10 +1806,7 @@ class ModelLoader:
         # of their own until it loads get dummy values instead.
         rehearsal_slots: list[tuple[torch.nn.Module, str]] = []
         if defer_checkpoint and self._can_defer_checkpoint(
-                model,
-                checkpoint_loader,
-                is_meta_init=is_meta_init,
-                moe_load_balancer=moe_load_balancer):
+                model, checkpoint_loader, moe_load_balancer):
             rehearsal_slots = _meta_tensor_slots(model)
 
         # GMS allocates its own memory later
@@ -1922,9 +1854,9 @@ class ModelLoader:
             return model, moe_load_balancer
 
         weights_preloaded = False
+        weights_checkpoint_dir = getattr(model, "llm_checkpoint_dir",
+                                         checkpoint_dir)
         if load_format == LoadFormat.AUTO:
-            if defer_checkpoint:
-                self._start_load_builds(model)
             weights_preloaded = self._load_checkpoint_weights(
                 checkpoint_loader,
                 checkpoint_dir,
@@ -1960,8 +1892,7 @@ class ModelLoader:
             gms_writer = (gms_result.weight_mapper is not None
                           or gms_result.weights_preloaded)
             if gms_result.weight_mapper is not None:
-                self._checkpoint_dirs_read.append(
-                    getattr(model, "llm_checkpoint_dir", checkpoint_dir))
+                self._checkpoint_dirs_read.append(weights_checkpoint_dir)
             if gms_writer and loads_draft_weights:
                 self._checkpoint_dirs_read.append(
                     self.spec_config.speculative_model)
@@ -1983,7 +1914,6 @@ class ModelLoader:
         self._post_load(
             checkpoint_loader,
             model,
-            checkpoint_dir=checkpoint_dir,
             load_format=load_format,
             weights_preloaded=weights_preloaded,
             post_transform_qualification=post_transform_qualification,
@@ -1995,81 +1925,27 @@ class ModelLoader:
         self,
         model: DecoderModelForCausalLM,
         checkpoint_loader: BaseCheckpointLoader,
-        *,
-        is_meta_init: bool,
         moe_load_balancer: BaseMoeLoadBalancer | None,
     ) -> bool:
-        """Whether the checkpoint can load after a KernelBuilder rehearsal on
-        dummy weights as it would load now, and the rehearsal runs.
-
-        Only where the AUTO loader of a checkpoint that is not MX fills tensors
-        materialized from meta outside a weights memory tag, nothing else
-        holds them (MoE load balancer, pinned host copies, die-local MegaMoE
-        banks), and every module of the model can reload its weights. And only
-        for a model whose dummy weights build what its checkpoint load builds
-        (`rehearses_on_dummy_weights`), where its runner rehearses. A Modeling
-        V1 model reloads through the refit hooks of its modules; a Modeling V2
-        target that declares it builds again, in the post-load processing of
-        the checkpoint, everything it derived from the dummy weights.
-        """
-        if not (self.llm_args.load_format == LoadFormat.AUTO
+        """Return True if the model can rehearse on dummy weights and the checkpoint can
+        then load with the same result as a direct load."""
+        if not (rehearses_on_dummy_weights(model)
+                and KernelBuilder.get().rehearse
+                and self.llm_args.load_format == LoadFormat.AUTO
                 and checkpoint_loader.checkpoint_format != CheckpointFormat.MX
-                and is_meta_init and self.model_weights_memory_tag is None
+                and self.model_weights_memory_tag is None
                 and moe_load_balancer is None
                 and os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") == "none"):
             return False
-        if not all(
-                getattr(module, "supports_weight_reload", True) and not getattr(
-                    module, "_requires_regular_checkpoint_loading", False)
-                for module in model.modules()):
+        # A DFlash or DSpark drafter has no dummy state, so it loads directly.
+        spec_dec_mode = getattr(self.spec_config, "spec_dec_mode", None)
+        if spec_dec_mode is not None and (spec_dec_mode.is_dflash()
+                                          or spec_dec_mode.is_dspark()):
             return False
-        return (KernelBuilder.get().rehearse
-                and rehearses_on_dummy_weights(model)
-                and runner_rehearses(model, self.llm_args))
-
-    def _start_load_builds(self, model: DecoderModelForCausalLM) -> None:
-        """Before the checkpoint of a model that does not rehearse loads, queue
-        the builds of the FlashInfer JIT modules its warmup builds
-        (``flashinfer_modules_to_prebuild``) on the rank's worker processes,
-        inside a rehearsal that stays open until `join_load_builds`. They need
-        no forward, so the workers make them while the checkpoint loads."""
-        modules = getattr(model, "flashinfer_modules_to_prebuild", ())
-        if not modules or not KernelBuilder.get().rehearse:
-            return
-        from ..flashinfer_utils import queue_flashinfer_module_builds
-        from .rehearsal import Rehearsal
-
-        rehearsal = Rehearsal().__enter__()
-        try:
-            with KernelBuilder.get().rehearsal():
-                queue_flashinfer_module_builds(modules)
-        except BaseException:
-            rehearsal.__exit__(*sys.exc_info())
-            raise
-        self._load_builds = rehearsal
-        logger.info(f"Building FlashInfer's {', '.join(modules)} JIT modules "
-                    "while the checkpoint loads.")
-
-    @property
-    def has_load_builds(self) -> bool:
-        """True after `load` queued builds to go on while the checkpoint loaded
-        (`_start_load_builds`), until `join_load_builds`."""
-        return self._load_builds is not None
-
-    def join_load_builds(self) -> None:
-        """Wait for the builds `load` queued while the checkpoint loaded, stop
-        the workers and free the memory they held (``Rehearsal.join``)."""
-        rehearsal, self._load_builds = self._load_builds, None
-        if rehearsal is not None:
-            rehearsal.join()
-
-    def forget_load_builds(self) -> None:
-        """Stop the workers of builds `load` queued without waiting for them, as
-        a failed rehearsal does; their modules build on first use. A no-op once
-        `join_load_builds` ran."""
-        rehearsal, self._load_builds = self._load_builds, None
-        if rehearsal is not None:
-            rehearsal.__exit__(RuntimeError, None, None)
+        return all(
+            getattr(module, "supports_weight_reload", True) and
+            not getattr(module, "_requires_regular_checkpoint_loading", False)
+            for module in model.modules())
 
     def _load_rehearsal_weights(
         self,
@@ -2083,12 +1959,8 @@ class ModelLoader:
         source_identity: Optional[SourceIdentity],
         post_transform_qualification: PostTransformQualificationDecision,
     ) -> _DeferredCheckpoint:
-        """What `LoadFormat.DUMMY` loads, into the tensors that hold no value
-        (``rehearsal_slots``), and the post-load hooks on these dummy weights.
-
-        Returns what `load_deferred_checkpoint` needs to load the checkpoint:
-        the module tree as created and the inputs of the load.
-        """
+        """Fill the tensors that hold no values (``rehearsal_slots``) with dummy values and run
+        the post-load hooks. Return the inputs that `load_deferred_checkpoint` needs."""
         logger.info(
             "Loading dummy weights for a KernelBuilder rehearsal; the checkpoint "
             "loads after it.")
@@ -2109,7 +1981,9 @@ class ModelLoader:
             fill_rehearsal_values(
                 getattr(module, name).detach()
                 for module, name in rehearsal_slots)
-            initialize_dummy_states(model)
+            for module in model.modules():
+                if hasattr(module, "initialize_rehearsal_state"):
+                    module.initialize_rehearsal_state()
             if loads_draft_weights:
                 model.draft_model.load_weights_from_target_model(model)
             model_hooks.walk_full_post_load(model)
@@ -2130,14 +2004,8 @@ class ModelLoader:
         source_identity: Optional[SourceIdentity],
         post_transform_qualification: PostTransformQualificationDecision,
     ) -> bool:
-        """The `LoadFormat.AUTO` read of the target and any separate draft
-        checkpoint; the directories it reads files from are recorded for the
-        page-cache release.
-
-        Returns:
-            Whether the checkpoint loader wrote the target weights into the
-            model directly.
-        """
+        """Read the target and any separate draft checkpoint with the AUTO loader, and record the
+        directories it reads. Return True if the loader wrote the weights into the model."""
         # read the checkpoint with the checkpoint loader, built-in or custom
         with _weight_load_threads(self._weight_load_num_threads):
             self.weight_mapper, weights_preloaded = load_model_from_auto_load_format(
@@ -2165,16 +2033,14 @@ class ModelLoader:
         checkpoint_loader: BaseCheckpointLoader,
         model: DecoderModelForCausalLM,
         *,
-        checkpoint_dir: str,
         load_format: LoadFormat,
         weights_preloaded: bool,
         post_transform_qualification: PostTransformQualificationDecision,
         source_identity: Optional[SourceIdentity],
         moe_load_balancer: BaseMoeLoadBalancer | None,
     ) -> None:
-        """The post-load hooks and publish step, the MoE load balancer's
-        finalization, the release of the memory they freed, the final weight
-        manifest and the low-M GEMM dispatch."""
+        """Run the post-load hooks and the MX publish step, and finalize the MoE load balancer.
+        Then release the freed memory, write the weight manifest and prepare the low-M GEMMs."""
         with timing_metric(
                 ModelLoaderMetricNames.POST_LOAD_PROCESSING_SECONDS.value,
                 self._metrics):
@@ -2257,17 +2123,8 @@ class ModelLoader:
         return self._deferred is not None
 
     def load_deferred_checkpoint(self, model: DecoderModelForCausalLM) -> None:
-        """Load the checkpoint a `load(defer_checkpoint=True)` left out.
-
-        The model goes back to the state `load` had it in before it put dummy
-        weights in: the module tree as created, and each parameter in its
-        creation layout, through `pre_reload_weights` as for a weight update
-        and otherwise created again. The rest of the load then runs as `load`
-        runs it, the page-cache release of the files it reads included.
-
-        Args:
-            model: The model `load` returned.
-        """
+        """Load the checkpoint that `load(defer_checkpoint=True)` left out. First put the module
+        tree and the parameter layouts back as created, then run the rest of the load."""
         deferred, self._deferred = self._deferred, None
         assert deferred is not None, "no checkpoint load was deferred"
         qualification = deferred.post_transform_qualification
@@ -2292,7 +2149,6 @@ class ModelLoader:
                 post_transform_qualification=qualification)
             self._post_load(deferred.checkpoint_loader,
                             model,
-                            checkpoint_dir=deferred.checkpoint_dir,
                             load_format=LoadFormat.AUTO,
                             weights_preloaded=weights_preloaded,
                             post_transform_qualification=qualification,
@@ -2387,12 +2243,8 @@ class ModelLoader:
 
         A second call is a no-op because both handles are dropped. Cleanup is
         best effort so shutdown and destructor paths do not propagate backend
-        failures. Builds still queued from the load are forgotten.
+        failures.
         """
-        try:
-            self.forget_load_builds()
-        except Exception as exc:  # noqa: BLE001 - shutdown must remain best effort
-            logger.warning(f"Failed to stop the load's builds: {exc!r}")
         if self._gms_backend is not None:
             gms_backend = self._gms_backend
             self._gms_backend = None
