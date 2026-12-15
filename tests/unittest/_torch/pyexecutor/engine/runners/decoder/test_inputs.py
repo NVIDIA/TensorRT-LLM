@@ -346,11 +346,13 @@ class TestCachedKvTokenLogging(unittest.TestCase):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("stages_inputs", [False, True])
 @pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize("draft_rows", [False, True])
 def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
-    stages_inputs: bool, multimodal: bool
+    stages_inputs: bool, multimodal: bool, draft_rows: bool
 ) -> None:
     """Multimodal batches replay a breakable prefill graph only when replay refreshes the
-    body inputs; a runner on the plain text body keeps them eager, as before."""
+    body inputs; a runner on the plain text body keeps them eager, as before. A batch
+    whose only prompt-embedding row is a draft row stays eager too."""
     preparer = object.__new__(DecoderInputPreparer)
     preparer._config = SimpleNamespace(
         enable_attention_dp=False,
@@ -377,7 +379,10 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
         total_num_tokens=5,
         num_ctx_requests=1,
         remote_tail_modes=set(),
-        lists=HostLists(multimodal_params_list=[object()] if multimodal else []),
+        lists=HostLists(
+            multimodal_params_list=[object()] if multimodal else [],
+            prompt_embeds_draft_tail_rows=[(object(), 0)] if draft_rows else [],
+        ),
     )
     attn_metadata = SimpleNamespace(padded_num_tokens=None)
     incoming_flag = get_per_request_prefill_cuda_graph_flag()
@@ -390,7 +395,7 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
             False,
             is_dummy=False,
         )
-        replays = stages_inputs or not multimodal
+        replays = (stages_inputs or not multimodal) and not draft_rows
         assert host.virtual_num_tokens == (8 if replays else 5)
         assert attn_metadata.padded_num_tokens == (8 if replays else None)
         assert get_per_request_prefill_cuda_graph_flag() is replays

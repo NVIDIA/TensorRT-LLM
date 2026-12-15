@@ -375,6 +375,37 @@ def _init_specdec_with_mocked_base(model_config, **kwargs):
     return captured_kwargs
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("drafter", [True, False])
+def test_specdec_one_engine_hands_prompt_embeds_ids_to_the_drafter(drafter: bool) -> None:
+    # A pass that takes prompt embeddings runs the target on inputs_embeds and
+    # the drafter on the scheduled ids; the target body never sees those ids.
+    model = SpecDecOneEngineForCausalLM.__new__(SpecDecOneEngineForCausalLM)
+    nn.Module.__init__(model)
+    drafted = {}
+    model.spec_worker = (lambda **kwargs: drafted.update(kwargs)) if drafter else None
+    ids = torch.tensor([5, 0, 0, 7])
+    extra = model.prompt_embeds_model_inputs(ids, torch.tensor([1, 2]))
+    assert extra == ({"draft_input_ids": ids} if drafter else {})
+    if not drafter:
+        return
+    model.spec_decode_fast_paths = False
+    model.layer_idx = -1
+    model.draft_model = None
+    body_kwargs = {}
+    hidden = torch.zeros(4, 2)
+    model.model = lambda **kwargs: body_kwargs.update(kwargs) or hidden
+    model._verify_logits = lambda *args: (torch.zeros(4, 3), False)
+    model.forward(
+        SimpleNamespace(num_contexts=1, padded_num_tokens=None),
+        input_ids=None,
+        inputs_embeds=torch.zeros(4, 2),
+        **extra,
+    )
+    assert "draft_input_ids" not in body_kwargs
+    assert drafted["input_ids"] is ids
+
+
 def test_specdec_one_engine_reads_from_pretrained_config() -> None:
     """Default path: hidden_size/vocab_size come from pretrained_config."""
     hidden_size = 4096

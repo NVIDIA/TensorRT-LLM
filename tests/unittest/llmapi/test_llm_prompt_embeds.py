@@ -31,6 +31,7 @@ from tensorrt_llm.llmapi import (
     CapacitySchedulerPolicy,
     CudaGraphConfig,
     KvCacheConfig,
+    MambaStateConfig,
     MTPDecodingConfig,
     SchedulerConfig,
     TorchCompileConfig,
@@ -331,7 +332,8 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
     # embeddings of the true ids and the scheduled ids are placeholders (id 0).
     # It covers rows at a chunk's start, a row past the chunk (read through the
     # lookahead token), a request without rows in the same batch, and a second
-    # run that starts after a prefix-cache hit.
+    # run that starts after a prefix-cache hit. Block reuse on this hybrid model
+    # needs recurrent-state snapshots.
     from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextMTP
 
     model = get_model_path(QWEN3_5)
@@ -360,7 +362,11 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
     with LLM(
         model=model,
         speculative_config=MTPDecodingConfig(max_draft_len=3),
-        kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.3, enable_block_reuse=True),
+        kv_cache_config=KvCacheConfig(
+            free_gpu_memory_fraction=0.3,
+            enable_block_reuse=True,
+            mamba_state_config=MambaStateConfig(periodic_snapshot_interval=64),
+        ),
         enable_chunked_prefill=True,
         max_num_tokens=64,
         max_batch_size=2,
@@ -375,19 +381,22 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
         embeds = [_placeholder_request(ids[0], mask, table), ids[1]]
         params = SamplingParams(max_tokens=4, temperature=0.0)
 
-        def step0_fc_inputs(requests: list, salt: str) -> List[torch.Tensor]:
+        def step0_fc_inputs(requests: list, salt: str) -> tuple[torch.Tensor, list[int]]:
             captured.clear()
-            llm.generate(requests, params, cache_salt=salt)
-            return list(captured)
+            outputs = llm.generate(requests, params, cache_salt=salt)
+            cached = [output.cached_tokens for output in outputs]
+            # Every context token not served from the cache reaches step 0.
+            assert sum(t.shape[0] for t in captured) == sum(map(len, ids)) - sum(cached)
+            return torch.cat(captured), cached
 
         for run in range(2):
             # The second run reuses the first one's blocks, so its context
             # starts past the cached prefix.
-            expected = step0_fc_inputs(ids, "ids")
-            actual = step0_fc_inputs(embeds, "embeds")
-            assert len(actual) == len(expected) > 1, run
-            for got, want in zip(actual, expected):
-                torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
+            expected, expected_cached = step0_fc_inputs(ids, "ids")
+            actual, cached = step0_fc_inputs(embeds, "embeds")
+            assert cached == expected_cached, run
+            assert (cached[0] > 0) == (run == 1), cached
+            torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.gpu2

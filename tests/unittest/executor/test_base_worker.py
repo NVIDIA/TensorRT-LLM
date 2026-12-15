@@ -1543,6 +1543,43 @@ def test_speculative_prompt_embeds_allowlist(case: str,
 
 
 @pytest.mark.cpu_only
+def test_setup_engine_records_speculative_prompt_embeds_reason(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The verdict is computed once from the built engine, and admission reads it.
+    import tensorrt_llm._torch.pyexecutor.model_loader as model_loader
+    import tensorrt_llm._torch.pyexecutor.py_executor_creator as creator
+    from tensorrt_llm.llmapi.llm_args import NGramDecodingConfig
+
+    engine = SimpleNamespace(max_seq_len=None)
+    monkeypatch.setattr(BaseWorker, "_configure_device", lambda self: None)
+    monkeypatch.setattr(model_loader, "construct_checkpoint_loader",
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(creator, "create_py_executor", lambda **kwargs: engine)
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._backend = "pytorch"
+    worker._hf_model_dir = None
+    worker._tokenizer = None
+    worker._resource_governor_queue = None
+    worker._lora_config = None
+    worker.llm_args = SimpleNamespace(
+        speculative_config=NGramDecodingConfig(max_draft_len=3),
+        parallel_config=SimpleNamespace(to_mapping=lambda: None),
+        checkpoint_loader=None,
+        checkpoint_format=None,
+        mx_config=None,
+        checkpoint_io_policy=None,
+        load_format=None,
+        is_partial_model_loading=False,
+        max_seq_len=None,
+    )
+    BaseWorker.setup_engine(worker)
+    assert worker.engine is engine
+    assert worker._speculative_prompt_embeds_reason.startswith(
+        "decoding mode NGRAM")
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
 @pytest.mark.parametrize("v2", [True, False], ids=["v2", "v1"])
 @pytest.mark.parametrize("schedule_style",
