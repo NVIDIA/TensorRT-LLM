@@ -2022,9 +2022,7 @@ class SparseMlaAttentionSM103V4(SparseMlaAttentionGB300):
         b = g % P_BUFS
         s = g % self.kv_stages
         self.wait(bars + self.B_P_FULL + b, (g // P_BUFS) & 1)
-        if cutlass.const_expr(self.swa):
-            tcgen05_after_thread_sync()
-        else:
+        if cutlass.const_expr(not self.swa):
             if j > 1:
                 fs = nf % STAT_SLOTS
                 need = flags[fs * 4] | flags[fs * 4 + 1] | flags[fs * 4 + 2] | flags[fs * 4 + 3]
@@ -2032,14 +2030,15 @@ class SparseMlaAttentionSM103V4(SparseMlaAttentionGB300):
                     self.wait(bars + self.B_O_READY, nr & 1)
                     nr = nr + 1
                 nf = nf + 1
-                tcgen05_after_thread_sync()
+        # Every tile consumes P, including the second tile that skips rescaling.
+        tcgen05_after_thread_sync()
         for c in cutlass.range_constexpr(4):
             u = it * 4 + c
             slot = u % O_SLOTS
             if j == 0:
                 if u >= O_SLOTS:
                     self.wait(bars + self.B_O_FREE + slot, (u // O_SLOTS - 1) & 1)
-                tcgen05_after_thread_sync()
+                    tcgen05_after_thread_sync()
             tO = cute.make_tensor(tmem_ptr + O_COL0 + 64 * slot, tO_layout)
             pv_mma.set(tcgen05.Field.ACCUMULATE, j > 0)
             for kk in cutlass.range_constexpr(KEYS // 32):
@@ -2052,9 +2051,10 @@ class SparseMlaAttentionSM103V4(SparseMlaAttentionGB300):
                     tcgen05.commit(bars + self.B_O_FULL + (it % 2) * 4 + c)
         with cute.arch.elect_one():
             tcgen05.commit(bars + self.B_KV_EMPTY + s)
-            tcgen05.commit(bars + self.B_P_EMPTY + b)
             if cutlass.const_expr(not self.swa):
+                # Publish the accumulator phase before softmax can reuse this P slot.
                 tcgen05.commit(bars + self.B_O_DONE)
+            tcgen05.commit(bars + self.B_P_EMPTY + b)
         return pv_mma, nf, nr
 
     @cute.jit
