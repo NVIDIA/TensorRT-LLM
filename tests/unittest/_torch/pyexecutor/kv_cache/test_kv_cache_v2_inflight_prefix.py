@@ -32,7 +32,11 @@ import torch
 
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    LlmRequest,
+    SamplingConfig,
+    new_private_cache_salt,
+)
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
     MAX_WAIT_PASSES,
@@ -104,9 +108,9 @@ def _request(request_id, tokens, salt=None):
     )
 
 
-def _prefilling_owner(manager, planner, tokens=None):
+def _prefilling_owner(manager, planner, tokens=None, salt=None):
     """A request the planner saw and the scheduler admitted, one chunk in."""
-    owner = _request(1, SHARED + [7] * 40 if tokens is None else tokens)
+    owner = _request(1, SHARED + [7] * 40 if tokens is None else tokens, salt=salt)
     assert planner.plan([owner]) == {}
     manager.kv_cache_map[owner.py_request_id] = object()
     planner.add_owner(owner)
@@ -154,6 +158,17 @@ def test_wait_conditions(reusable, snapshot_ok, salt, waits):
     _prefilling_owner(manager, planner)
 
     assert (planner.plan([_request(2, SHARED + [9] * 40, salt=salt)]) == {2: None}) is waits
+
+
+def test_private_scope_never_waits():
+    # A media request without an identity commits no KV blocks, so the
+    # children that share its private salt must not wait for it.
+    manager = _CacheManager()
+    planner = PrefixWaitPlanner(manager)
+    salt = new_private_cache_salt()
+    _prefilling_owner(manager, planner, salt=salt)
+
+    assert planner.plan([_request(2, SHARED + [9] * 40, salt=salt)]) == {}
 
 
 def test_short_shared_prefix_does_not_wait():

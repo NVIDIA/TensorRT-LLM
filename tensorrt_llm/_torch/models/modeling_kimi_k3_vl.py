@@ -438,6 +438,9 @@ class KimiK3InputProcessor(KimiK3TokenIdExpansionMixin, KimiK25InputProcessor):
     sequences via ``call_with_token_ids``.
     """
 
+    # Kimi K3 rejects a video, so the encoded size limit applies before it is read.
+    decodes_video_bytes = False
+
 
 # ---------------------------------------------------------------------------
 # Full VLM Model

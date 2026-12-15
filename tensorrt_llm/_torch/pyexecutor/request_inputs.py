@@ -47,6 +47,7 @@ class PythonRequestInputs:
     prompt_embeds: PromptEmbeds | None = None
     sparse_embedding_bias: EmbeddingBias | None = None
     checkpoint_validation_token: str | None = None
+    private_cache_salt: str | None = None
 
     @classmethod
     def from_native_request(cls, request: Request) -> "PythonRequestInputs":
@@ -108,6 +109,10 @@ class ExecutorRequest:
         # Include both owners explicitly; the bound request's reducer omits its
         # dynamic Python attributes. Never serialize execution state here.
         return type(self), (self.request, self.inputs)
+
+    @property
+    def cache_salt(self) -> str | None:
+        return self.inputs.private_cache_salt or self.request.cache_salt
 
     @property
     def py_scheduling_params(self) -> SchedulingParams | None:

@@ -25,7 +25,7 @@ from tensorrt_llm.inputs import (ContentFormat, ConversationMessage,
                                  MultimodalData, MultimodalDataTracker,
                                  async_load_base64_tensor)
 from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
-                                          is_local_media_url)
+                                          ImageMediaIO, is_local_media_url)
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
@@ -286,6 +286,9 @@ def parse_chat_message_content_part(
         image_io = _make_media_io("image",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
+        if isinstance(image_io, ImageMediaIO):
+            # The image is identified by its encoded bytes.
+            image_io = image_io.sourced()
         return MultimodalData(modality="image",
                               data=_load_request_media(image_io, str_content),
                               is_embedding=False)
@@ -708,6 +711,7 @@ def parse_chat_messages_coroutines(
             msg_placeholder_counts = {}
             # Items added from here on are this message's.
             placeholder_order_start = mm_data_tracker.num_items()
+            mm_data_tracker.next_message()
             if parsed_msg["media"]:
                 for mdata in parsed_msg["media"]:
                     placeholder = mm_data_tracker.add_data(

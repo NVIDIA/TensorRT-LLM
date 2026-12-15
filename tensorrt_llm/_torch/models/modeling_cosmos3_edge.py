@@ -12,7 +12,7 @@ interleaved multimodal RoPE. Generator experts are not constructed.
 import math
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import safetensors.torch
 import torch
@@ -972,6 +972,35 @@ class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
         # Benchmark clips are already sampled. Do not resample them to the
         # shared ten-frame default.
         return {"video": {"num_frames": -1, "fps": -1}}
+
+    def get_mm_item_hash_inputs(
+        self,
+        modality: str,
+        items: Sequence[Any],
+        inputs: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        settings = super().get_mm_item_hash_inputs(modality, items, inputs)
+        if modality == "image":
+            mm_processor_kwargs = inputs.get("mm_processor_kwargs") or {}
+            # `per_image_kwargs` gives each image slot its own resize bounds, so
+            # the same image can get another grid in another slot. HF versions
+            # differ on whether the flat key applies next to `images_kwargs`.
+            # A request without the option gets the processor's configured one.
+            nested = mm_processor_kwargs.get("images_kwargs") or {}
+            processor: Any = self.processor  # The class comes from the checkpoint.
+            slots = (
+                nested.get("per_image_kwargs")
+                or mm_processor_kwargs.get("per_image_kwargs")
+                or getattr(processor.image_processor, "per_image_kwargs", None)
+            )
+            for entry, slot in zip(settings, slots or ()):
+                # A bound of 0 or None selects the processor default.
+                bounds = {
+                    k: slot[k] or None for k in ("min_pixels", "max_pixels") if k in (slot or {})
+                }
+                if bounds:
+                    entry["per_image_kwargs"] = bounds
+        return settings
 
 
 def _edge_positional_embedding_params(config) -> PositionalEmbeddingParams:
