@@ -193,9 +193,7 @@ physical transfer volume.
 An active observer records it when the stream is outside CUDA graph capture,
 the runtime has no pending error, and the driver can supply the ID. Other KV
 metadata remains available when the stream ID is omitted. Chrome/CUPTI stream
-indices can differ from this ID. Integer fields that cannot be represented
-accurately as signed int64 are omitted. Observational aggregate overflow does
-not change submission.
+indices can differ from this ID.
 The native boundary has no reliable request/rank identity, so none is invented.
 
 These CPU scopes measure enqueue work, not asynchronous completion. Correlate
