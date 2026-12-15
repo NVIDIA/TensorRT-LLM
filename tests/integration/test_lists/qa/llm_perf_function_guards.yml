@@ -1,0 +1,14 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+version: 0.0.1
+llm_perf_function_guards:
+# 1: Host (CPU-only) performance function guards (no GPU or model weights required)
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 0
+  tests:
+  - perf/function_guards/test_prefix_wait_planner_residency.py
+  - perf/function_guards/test_deferred_router_gemm.py
+  - perf/function_guards/test_prefix_token_cache_work.py
