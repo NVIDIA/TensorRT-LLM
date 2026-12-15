@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,7 +16,11 @@
 import csv
 from pathlib import Path
 
+import pytest
+
 from tensorrt_llm.evaluate.mmlu import MMLU
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _write_mmlu_counts(root: Path, counts: dict[str, int]) -> None:

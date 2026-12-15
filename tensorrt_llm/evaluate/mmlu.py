@@ -16,7 +16,6 @@
 # limitations under the License.
 
 import json
-import math
 from typing import Any, Iterable, List, Optional
 
 import click
@@ -132,11 +131,6 @@ class MMLU(Evaluator):
         self.dataset_path = dataset_path
         self.num_samples = num_samples
         self.random_seed = random_seed
-        if num_samples is None:
-            self.num_samples_per_subject = None
-        else:
-            self.num_samples_per_subject = math.ceil(
-                num_samples / len(self.SUBJECT_TO_SUBCATEGORIES))
         self.num_fewshot = num_fewshot
 
     def dowload_dataset(self):
