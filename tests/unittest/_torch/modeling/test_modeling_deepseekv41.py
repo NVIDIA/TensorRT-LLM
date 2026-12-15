@@ -4331,6 +4331,104 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     vlm_pre.pre_reload_weights()
     assert not moe_model.__dict__.get("_v4_partial_moe_staging")
 
+    # 11. W4A8MXFP4FP8 stages all-expert input_scale across EP ranks; DeepseekV4MoE.post_load_weights
+    #     refreshes _full_tp_shared_weights in place after shared_experts.transform_weights().
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import (
+        DeepseekV4MoE,
+        full_tp_shared_expert_weights,
+    )
+    from tensorrt_llm._torch.moe.fused_moe.quantization import W4A8MXFP4FP8TRTLLMGenFusedMoEMethod
+
+    class _FakeW4A8FP8Experts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(1))
+            self.num_experts = 2
+            self.initial_local_expert_ids = [0]
+            self.quant_method = W4A8MXFP4FP8TRTLLMGenFusedMoEMethod.__new__(
+                W4A8MXFP4FP8TRTLLMGenFusedMoEMethod
+            )
+            self.loaded_calls: list[dict[str, torch.Tensor]] = []
+
+        def load_weights(self, weights: list[dict[str, torch.Tensor]]) -> None:
+            self.loaded_calls.append(weights[0])
+
+    fp8_moe_model = _FakeModel()
+    fp8_experts = _FakeW4A8FP8Experts()
+    fp8_moe_model.model.layers[0].mlp.experts = fp8_experts
+    fp8_moe_model.pre_reload_weights()
+    inp_s = torch.tensor(0.5, dtype=torch.float32)
+    # Local expert 0 complete except non-local expert 1's input_scale -> stays staged.
+    v41.DeepseekV41WeightLoader(fp8_moe_model).load_weights(
+        {
+            "model.layers.0.mlp.experts.0.w1.weight": w0_1.view(torch.uint8),
+            "model.layers.0.mlp.experts.0.w1.weight_scale": s0_1,
+            "model.layers.0.mlp.experts.0.w1.input_scale": inp_s,
+            "model.layers.0.mlp.experts.0.w2.weight": w0_2.view(torch.uint8),
+            "model.layers.0.mlp.experts.0.w2.weight_scale": s0_2,
+            "model.layers.0.mlp.experts.0.w2.input_scale": inp_s,
+            "model.layers.0.mlp.experts.0.w3.weight": w0_3.view(torch.uint8),
+            "model.layers.0.mlp.experts.0.w3.weight_scale": s0_3,
+            "model.layers.0.mlp.experts.0.w3.input_scale": inp_s,
+            "model.layers.0.mlp.experts.1.w1.input_scale": inp_s,
+            "model.layers.0.mlp.experts.1.w2.input_scale": inp_s,
+        },
+        allow_partial_loading=True,
+    )
+    assert fp8_experts.loaded_calls == []
+    # Arriving non-local expert 1 w3.input_scale completes staging with all input_scales intact.
+    v41.DeepseekV41WeightLoader(fp8_moe_model).load_weights(
+        {"model.layers.0.mlp.experts.1.w3.input_scale": inp_s},
+        allow_partial_loading=True,
+    )
+    assert len(fp8_experts.loaded_calls) == 1
+    assert "1.w3.input_scale" in fp8_experts.loaded_calls[0]
+    assert "1.w1.weight" not in fp8_experts.loaded_calls[0]
+
+    # DeepseekV4MoE.post_load_weights() runs transform_weights() on shared_experts and copies
+    # refreshed _full_tp_shared_weights in place (same data_ptr()).
+    class _FakeSharedProj(nn.Module):
+        def __init__(self, shape: tuple[int, int], fill: float):
+            super().__init__()
+            self.weight = nn.Parameter(
+                torch.full(shape, fill, dtype=torch.float32).to(torch.float8_e4m3fn),
+                requires_grad=False,
+            )
+            self.weight_scale_block128 = torch.ones((shape[0] // 128, shape[1] // 128))
+            self.pending_scale = 1.0
+            self.transformed = 0
+
+        def transform_weights(self) -> None:
+            self.transformed += 1
+            self.weight_scale_block128.fill_(self.pending_scale)
+
+    moe_cache = DeepseekV4MoE.__new__(DeepseekV4MoE)
+    nn.Module.__init__(moe_cache)
+    moe_cache.shared_experts = SimpleNamespace(
+        gate_up_proj=_FakeSharedProj((256, 128), 1.0),
+        down_proj=_FakeSharedProj((128, 128), 1.0),
+    )
+    moe_cache._full_tp_shared_piece = (0, 2)
+    moe_cache._full_tp_shared_weights = full_tp_shared_expert_weights(
+        moe_cache.shared_experts, *moe_cache._full_tp_shared_piece
+    )
+    assert moe_cache._full_tp_shared_weights is not None
+    shared_ptrs = tuple(t.data_ptr() for t in moe_cache._full_tp_shared_weights)
+    moe_cache.shared_experts.gate_up_proj.weight.data.copy_(
+        torch.full((256, 128), 2.0, dtype=torch.float32).to(torch.float8_e4m3fn)
+    )
+    moe_cache.shared_experts.gate_up_proj.pending_scale = 2.0
+    moe_cache.shared_experts.down_proj.pending_scale = 4.0
+    moe_cache.post_load_weights()
+    assert moe_cache.shared_experts.gate_up_proj.transformed == 1
+    assert moe_cache.shared_experts.down_proj.transformed == 1
+    assert tuple(t.data_ptr() for t in moe_cache._full_tp_shared_weights) == shared_ptrs
+    expected_shared = full_tp_shared_expert_weights(
+        moe_cache.shared_experts, *moe_cache._full_tp_shared_piece
+    )
+    for actual, exp in zip(moe_cache._full_tp_shared_weights, expected_shared):
+        assert torch.equal(actual, exp)
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_private_engram_table_refit_preserves_storage_and_lookups(monkeypatch):

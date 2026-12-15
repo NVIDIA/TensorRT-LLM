@@ -738,7 +738,11 @@ class DeepseekV4WeightLoader:
         weight and scale for ``initial_local_expert_ids`` has arrived, returns
         the complete local-expert dict and clears the staged entry.
         """
-        from ..moe.fused_moe.quantization import WFP4A16FusedMoEMethod
+        from ..moe.fused_moe.quantization import (
+            W4A8MXFP4FP8CutlassFusedMoEMethod,
+            W4A8MXFP4FP8TRTLLMGenFusedMoEMethod,
+            WFP4A16FusedMoEMethod,
+        )
 
         local_ids = getattr(module, "initial_local_expert_ids", None)
         if local_ids is None:
@@ -764,13 +768,25 @@ class DeepseekV4WeightLoader:
         unused_scale_suffix = (
             "weight_scale" if scale_suffix == "weight_scale_inv" else "weight_scale_inv"
         )
-        local_weights = {
-            k: v
-            for k, v in module_weights.items()
-            if k.split(".", 1)[0].isdigit()
-            and int(k.split(".", 1)[0]) in needed_ids
-            and not k.endswith(f".{unused_scale_suffix}")
-        }
+        needs_all_input_scales = isinstance(
+            quant_method,
+            (W4A8MXFP4FP8CutlassFusedMoEMethod, W4A8MXFP4FP8TRTLLMGenFusedMoEMethod),
+        )
+        num_experts = int(
+            getattr(module, "num_experts", 0)
+            or getattr(getattr(module, "backend", None), "num_experts", 0)
+            or 0
+        )
+        local_weights = {}
+        for k, v in module_weights.items():
+            head = k.split(".", 1)[0]
+            if not head.isdigit():
+                continue
+            eid = int(head)
+            if eid in needed_ids and not k.endswith(f".{unused_scale_suffix}"):
+                local_weights[k] = v
+            elif needs_all_input_scales and k.endswith(".input_scale") and 0 <= eid < num_experts:
+                local_weights[k] = v
         if not local_weights:
             return None
         expected = [
@@ -779,6 +795,12 @@ class DeepseekV4WeightLoader:
             for proj in ("w1", "w2", "w3")
             for kind in ("weight", scale_suffix)
         ]
+        if needs_all_input_scales and num_experts > 0:
+            expected.extend(
+                f"{eid}.{proj}.input_scale"
+                for eid in range(num_experts)
+                for proj in ("w1", "w2", "w3")
+            )
         moe_staging = self.model.__dict__.setdefault("_v4_partial_moe_staging", {})
         if stage_key not in moe_staging and all(k in local_weights for k in expected):
             return local_weights
@@ -1476,13 +1498,13 @@ class DeepseekV4WeightLoader:
                             orig_name, module, module_weights
                         )
                         if module_weights is None:
-                            if mark_consumed:
+                            if isinstance(weights, ConsumableWeightsDict):
                                 weights.mark_consumed(name)
                             continue
                     _call_child_load_weights(
                         module, [module_weights], allow_partial_loading=allow_partial_loading
                     )
-                    if mark_consumed:
+                    if isinstance(weights, ConsumableWeightsDict):
                         weights.mark_consumed(name)
                 elif names[-1] == "backend" and is_moe_weight_owner(module):
                     # Special case: ConfigurableMoE.backend (TRTLLMGenFusedMoE)
@@ -1508,13 +1530,13 @@ class DeepseekV4WeightLoader:
                             orig_name, module, module_weights
                         )
                         if module_weights is None:
-                            if mark_consumed:
+                            if isinstance(weights, ConsumableWeightsDict):
                                 weights.mark_consumed(parent_name)
                             continue
                     _call_child_load_weights(
                         module, [module_weights], allow_partial_loading=allow_partial_loading
                     )
-                    if mark_consumed:
+                    if isinstance(weights, ConsumableWeightsDict):
                         weights.mark_consumed(parent_name)
                 elif names[-1] == "self_attn":
                     if f"{name}.o_a_proj" in weights:
@@ -1525,7 +1547,6 @@ class DeepseekV4WeightLoader:
                         not allow_partial_loading
                         and mqa is not None
                         and not name.startswith("draft_model")
-                        and not is_shared_mtp_layer
                     ):
                         sink_candidate_attns.append((name, module))
                     if attn_sink_key in weights:
@@ -1876,13 +1897,8 @@ class DeepseekV4Attention(MLA):
         # Pre-allocate the local per-head sink buffer before CUDA graph capture so
         # refit updates it in place without changing its device pointer. Full
         # loads clear mqa.attn_sink back to None when a layer has no sink key.
-        local_heads = (
-            self.num_heads
-            if model_config.mapping.enable_attention_dp
-            else self.num_heads // model_config.mapping.tp_size
-        )
         self.attn_sink = nn.Parameter(
-            torch.zeros(local_heads, dtype=torch.float32), requires_grad=False
+            torch.zeros(self.num_heads_tp, dtype=torch.float32), requires_grad=False
         )
         if getattr(self, "mqa", None) is not None:
             setattr(self.mqa, "attn_sink", self.attn_sink)
@@ -2533,14 +2549,49 @@ class DeepseekV4MoE(nn.Module):
         if self._full_tp_shared_weights is None:
             if torch.cuda.is_current_stream_capturing():
                 return None
-            weights = full_tp_shared_expert_weights(
-                self.shared_experts, *self._full_tp_shared_piece
-            )
+            with torch.inference_mode(False):
+                weights = full_tp_shared_expert_weights(
+                    self.shared_experts, *self._full_tp_shared_piece
+                )
             if weights is None:
                 self._full_tp_shared_piece = None
                 return None
             self._full_tp_shared_weights = weights
         return self._full_tp_shared_weights
+
+    @torch.no_grad()
+    def post_load_weights(self) -> None:
+        """Refresh ``_full_tp_shared_weights`` in place after refit once ``shared_experts``
+        has finished ``transform_weights()`` so captured decode CUDA graphs keep their addresses."""
+        if (
+            self._full_tp_shared_weights is None
+            or self._full_tp_shared_piece is None
+            or self.shared_experts is None
+        ):
+            return
+        for proj in (self.shared_experts.gate_up_proj, self.shared_experts.down_proj):
+            if hasattr(proj, "process_weights_after_loading"):
+                proj.process_weights_after_loading()
+            if hasattr(proj, "transform_weights"):
+                proj.transform_weights()
+        with torch.inference_mode(False):
+            refreshed = full_tp_shared_expert_weights(
+                self.shared_experts, *self._full_tp_shared_piece
+            )
+        if refreshed is None:
+            return
+        cached = self._full_tp_shared_weights
+        if all(
+            not old.is_inference()
+            and old.shape == new.shape
+            and old.dtype == new.dtype
+            and old.device == new.device
+            for old, new in zip(cached, refreshed)
+        ):
+            for old, new in zip(cached, refreshed):
+                old.copy_(new)
+        else:
+            self._full_tp_shared_weights = refreshed
 
     def compute_routed_output(
         self,
