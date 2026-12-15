@@ -308,6 +308,83 @@ def test_encoder_timeout_spares_a_flush_that_keeps_writing(monkeypatch) -> None:
         encoder.discard()
 
 
+def test_encoder_timeout_ignores_a_stalled_child_that_keeps_logging(monkeypatch) -> None:
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
+    chatty = (
+        "import sys, time\n"
+        "while True:\n"
+        "    sys.stderr.write('frame= 0\\n'); sys.stderr.flush(); time.sleep(0.01)\n"
+    )
+    encoder._encoder.command = lambda *args: [sys.executable, "-c", chatty]
+    try:
+        encoder.set_audio(None)
+        encoder.push(torch.zeros(1, 256, 256, 3, dtype=torch.uint8))
+        with pytest.raises(RuntimeError, match="no progress"):
+            encoder.finish()
+        assert encoder._process.poll() is not None
+        assert not os.path.exists(encoder.directory)
+    finally:
+        encoder.discard()
+
+
+class _PausedEvent:
+    def __init__(self) -> None:
+        self.release = threading.Event()
+
+    def synchronize(self) -> None:
+        assert self.release.wait(30)
+
+
+def test_encoder_timeout_and_discard_are_bounded_on_a_paused_readiness_event(monkeypatch) -> None:
+    encoder = StreamingMp4Encoder(2, 24.0, 24000)
+    monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
+    reader = "import sys; sys.stdin.buffer.read()"
+    encoder._encoder.command = lambda *args: [sys.executable, "-c", reader]
+    paused = _PausedEvent()
+    try:
+        encoder.set_audio(None)
+        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        encoder._stage(torch.zeros(1, 8, 8, 3, dtype=torch.uint8), paused)
+        with pytest.raises(RuntimeError, match="no progress"):
+            encoder.finish()
+        assert encoder._thread.is_alive()
+        assert not os.path.exists(encoder.directory)
+    finally:
+        paused.release.set()
+        encoder._thread.join(10)
+        encoder.discard()
+    assert not encoder._thread.is_alive()
+
+
+def test_push_waits_while_the_staged_frames_exceed_the_budget(monkeypatch) -> None:
+    frame_bytes = 256 * 256 * 3
+    monkeypatch.setattr(stream_encode, "_STAGING_BUDGET_BYTES", 2 * frame_bytes)
+    monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
+    encoder = StreamingMp4Encoder(6, 24.0, 24000)
+    # Takes one frame every 50 ms, more slowly than the pushes below arrive.
+    slow = (
+        "import sys, time\n"
+        f"while sys.stdin.buffer.read({frame_bytes}):\n"
+        "    time.sleep(0.05)\n"
+        "open(sys.argv[1], 'wb').write(b'mp4')\n"
+    )
+    encoder._encoder.command = lambda *args: [sys.executable, "-c", slow, args[-1]]
+    staged = []
+    try:
+        encoder.set_audio(None)
+        for _ in range(6):
+            encoder.push(torch.zeros(1, 256, 256, 3, dtype=torch.uint8))
+            staged.append(encoder._staged_bytes)
+        assert encoder.finish() == encoder.output_path
+        assert max(staged) <= 2 * frame_bytes
+        assert encoder._staged_bytes == 0
+    finally:
+        encoder.discard()
+
+
 def test_discard_while_preparing_command_does_not_spawn_ffmpeg(monkeypatch) -> None:
     encoder = StreamingMp4Encoder(1, 24.0, 24000)
     preparing, release, attempted = (threading.Event() for _ in range(3))

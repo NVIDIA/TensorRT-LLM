@@ -39,15 +39,19 @@ from tensorrt_llm.media.encoding import _check_ffmpeg_available, _FfmpegCliEncod
 
 _STALL_TIMEOUT_SECONDS = 120.0
 _PROGRESS_POLL_SECONDS = 1.0
+_STAGING_BUDGET_BYTES = 256 << 20
+_WRITE_SLICE_BYTES = 4 << 20
 
 
 class StreamingMp4Encoder:
     """One ffmpeg process per video, fed from a writer thread.
 
     ``push`` takes ``(T, H, W, 3)`` uint8 frames on the GPU in display order and returns once their
-    device-to-host copy is queued. ``set_audio`` hands over the pipeline's audio output with the
-    event that marks it complete. ``finish`` waits for ffmpeg and returns the MP4 path, which the
-    caller owns (its directory is removed with :meth:`discard`).
+    device-to-host copy is queued. Once the audio is set, ``push`` first waits while the frames
+    staged for ffmpeg exceed ``_STAGING_BUDGET_BYTES``. ``set_audio`` hands over the pipeline's
+    audio output with the event that marks it complete. ``finish`` waits for ffmpeg and returns
+    the MP4 path, which the caller owns (its directory is removed with :meth:`discard`). Both waits
+    fail after ``_STALL_TIMEOUT_SECONDS`` in which neither the bytes fed to ffmpeg nor its MP4 grow.
     """
 
     def __init__(self, num_frames: int, frame_rate: float, audio_sample_rate: int) -> None:
@@ -57,6 +61,9 @@ class StreamingMp4Encoder:
         self.directory = tempfile.mkdtemp(prefix="trtllm-stream-encode-")
         self.output_path = os.path.join(self.directory, "video.mp4")
         self.frames_written = 0
+        self.bytes_fed = 0
+        self._staged_bytes = 0
+        self._staged = threading.Condition()
         self._encoder = _FfmpegCliEncoder()
         self._chunks: "queue.Queue[Optional[tuple[torch.Tensor, torch.cuda.Event]]]" = queue.Queue()
         self._audio: Optional[torch.Tensor] = None
@@ -91,6 +98,13 @@ class StreamingMp4Encoder:
         if frames.dim() != 4 or frames.shape[-1] != 3 or frames.dtype != torch.uint8:
             raise ValueError(f"Expected (T, H, W, 3) uint8 frames, got {tuple(frames.shape)}")
         frames = frames.contiguous()
+        nbytes = frames.numel()
+        if self._audio_set.is_set():
+            # Before the audio is set ffmpeg cannot start, so nothing would drain the staging.
+            self._wait(
+                lambda: self._staged_bytes == 0
+                or self._staged_bytes + nbytes <= _STAGING_BUDGET_BYTES
+            )
         host = torch.empty(frames.shape, dtype=torch.uint8, pin_memory=frames.is_cuda)
         host.copy_(frames, non_blocking=frames.is_cuda)
         ready = torch.cuda.Event() if frames.is_cuda else None
@@ -101,25 +115,13 @@ class StreamingMp4Encoder:
             self._frame_shape = (frames.shape[1], frames.shape[2])
             self._thread = threading.Thread(target=self._run, name="stream-encode", daemon=True)
             self._thread.start()
-        self._chunks.put((host, ready))
+        self._stage(host, ready)
 
     def finish(self) -> str:
         if self._thread is None:
             raise RuntimeError("No frames were pushed to the streaming encoder.")
         self._chunks.put(None)
-        progress = self._progress()
-        last_progress = time.monotonic()
-        while self._thread.is_alive():
-            self._thread.join(timeout=_PROGRESS_POLL_SECONDS)
-            now, current = time.monotonic(), self._progress()
-            if current != progress:
-                progress, last_progress = current, now
-            elif self._thread.is_alive() and now - last_progress > _STALL_TIMEOUT_SECONDS:
-                self.discard()
-                raise RuntimeError(
-                    f"Streaming MP4 encode timed out: ffmpeg made no progress for "
-                    f"{_STALL_TIMEOUT_SECONDS:g} s."
-                )
+        self._wait(lambda: False)
         if self._error is not None:
             raise RuntimeError(f"Streaming MP4 encode failed: {self._error}") from self._error
         if self.frames_written != self.num_frames:
@@ -137,18 +139,52 @@ class StreamingMp4Encoder:
             with self._process_lock:
                 if self._process is not None and self._process.poll() is None:
                     self._process.kill()
-            self._thread.join()
+            # A writer blocked on a CUDA event cannot see the abort; it exits once the event fires.
+            self._thread.join(timeout=_STALL_TIMEOUT_SECONDS)
+            if self._thread.is_alive():
+                logger.warning("The streaming MP4 writer did not stop; removing its files anyway.")
+        with self._staged:
+            self._staged.notify_all()
         shutil.rmtree(self.directory, ignore_errors=True)
 
-    def _progress(self) -> tuple[int, int, int]:
-        """Frames written to ffmpeg and the sizes of its MP4 and log; any advance is progress."""
-        sizes = []
-        for path in (self.output_path, os.path.join(self.directory, "ffmpeg.log")):
-            try:
-                sizes.append(os.path.getsize(path))
-            except OSError:
-                sizes.append(-1)
-        return (self.frames_written, *sizes)
+    def _stage(self, host: torch.Tensor, ready: Optional[torch.cuda.Event]) -> None:
+        with self._staged:
+            self._staged_bytes += host.numel()
+        self._chunks.put((host, ready))
+
+    def _unstage(self, host: torch.Tensor) -> None:
+        with self._staged:
+            self._staged_bytes -= host.numel()
+            self._staged.notify_all()
+
+    def _progress(self) -> tuple[int, int]:
+        """Bytes fed to ffmpeg and the size of its MP4; either growing is progress."""
+        try:
+            size = os.path.getsize(self.output_path)
+        except OSError:
+            size = -1
+        return (self.bytes_fed, size)
+
+    def _wait(self, ready) -> None:
+        """Wait until ``ready()`` or the writer has ended; fail after a stall without progress."""
+        progress, last_progress = self._progress(), time.monotonic()
+        with self._staged:
+            while not ready() and self._thread is not None and self._thread.is_alive():
+                if self._aborted.is_set():
+                    raise RuntimeError("The streaming MP4 encode was discarded.")
+                self._staged.wait(timeout=_PROGRESS_POLL_SECONDS)
+                now, current = time.monotonic(), self._progress()
+                if current != progress:
+                    progress, last_progress = current, now
+                elif now - last_progress > _STALL_TIMEOUT_SECONDS and self._thread.is_alive():
+                    break
+            else:
+                return
+        self.discard()
+        raise RuntimeError(
+            f"Streaming MP4 encode timed out: ffmpeg made no progress for "
+            f"{_STALL_TIMEOUT_SECONDS:g} s."
+        )
 
     @staticmethod
     def _read_log(path: str) -> str:
@@ -194,8 +230,13 @@ class StreamingMp4Encoder:
                     host, ready = item
                     if ready is not None:
                         ready.synchronize()
-                    self._process.stdin.write(memoryview(host.numpy().reshape(-1)))
+                    data = memoryview(host.numpy().reshape(-1))
+                    for start in range(0, len(data), _WRITE_SLICE_BYTES):
+                        piece = data[start : start + _WRITE_SLICE_BYTES]
+                        self._process.stdin.write(piece)
+                        self.bytes_fed += len(piece)
                     self.frames_written += host.shape[0]
+                    self._unstage(host)
                 end_seen = True
                 last_write = time.monotonic()
                 self._process.stdin.close()
@@ -232,5 +273,8 @@ class StreamingMp4Encoder:
                     )
                     self._error.__cause__ = error
             # The producer stops at the end marker; consume the chunks still queued before it.
-            while not end_seen and self._chunks.get() is not None:
-                pass
+            while not end_seen and (item := self._chunks.get()) is not None:
+                self._unstage(item[0])
+        finally:
+            with self._staged:
+                self._staged.notify_all()
