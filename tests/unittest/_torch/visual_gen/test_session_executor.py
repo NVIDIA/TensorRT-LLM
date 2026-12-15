@@ -45,8 +45,13 @@ from tensorrt_llm._torch.visual_gen import pipeline as pipeline_module
 from tensorrt_llm._torch.visual_gen import session_worker as session_worker_module
 from tensorrt_llm._torch.visual_gen import slot_pool as slot_pool_module
 from tensorrt_llm._torch.visual_gen import streaming_executor as streaming_module
-from tensorrt_llm._torch.visual_gen.batching import DynamicBatchScheduler, request_batch_key
+from tensorrt_llm._torch.visual_gen.batching import (
+    BatchInfo,
+    DynamicBatchScheduler,
+    request_batch_key,
+)
 from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest, DiffusionResponse
+from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.pipeline import (
     AdvanceResult,
@@ -267,6 +272,81 @@ def _make_client():
     client._monitor_worker_liveness = False
     client._shutdown_started = False
     return client
+
+
+@pytest.mark.parametrize(
+    "client_class",
+    [executor_module.DiffusionRemoteClient, StreamingDiffusionRemoteClient],
+    ids=["generation", "streaming"],
+)
+def test_ce_coordinator_keeps_output_producer_alive_through_handoff(client_class, monkeypatch):
+    async def check():
+        client = client_class.__new__(client_class)
+        client._ce_single_flight = True
+        client._ce_pending_response_ids = set()
+        client.pending_requests = queue.Queue()
+        client._request_to_send = None
+        client._iter_stats = SimpleNamespace(record_request_started=lambda *_: None)
+        client._event_loop = asyncio.get_running_loop()
+        sent, handoff, stored, aborted = [], [], [], []
+        client.requests_ipc = SimpleNamespace(
+            put_nowait=lambda req: sent.append(
+                req.request_id if isinstance(req, DiffusionRequest) else req.session_id
+            )
+        )
+        responses = []
+        client.responses_ipc = SimpleNamespace(
+            poll=lambda timeout: bool(responses), get=lambda: responses.pop(0)
+        )
+
+        async def store(response):
+            stored.append(response.request_id)
+
+        client._store_response = store
+        client._synchronize_ce_output_clones = lambda output: handoff.append("sync")
+        client._abort_worker_group = lambda error: aborted.append(error)
+        client.pending_requests.put(
+            DiffusionRequest(99, ["prompt"], batch_info=BatchInfo((1, 4), (1, 1), (1, 4)))
+        )
+        if client_class is StreamingDiffusionRemoteClient:
+            client.pending_requests.put(SessionOpen(DiffusionRequest(3, ["session"])))
+        client.pending_requests.put(DiffusionRequest(2, ["prompt"]))
+
+        client._process_requests(max_requests=2)
+        client._process_requests(max_requests=2)
+        assert sent == [99]
+        if client_class is StreamingDiffusionRemoteClient:
+            assert isinstance(client._request_to_send, SessionOpen)
+
+        output, second_output, failed_output = PipelineOutput(), PipelineOutput(), PipelineOutput()
+
+        def to_tensor(self):
+            if self is failed_output:
+                raise RuntimeError("cannot rebuild IPC output")
+            handoff.append("clone")
+
+        monkeypatch.setattr(PipelineOutput, "to_tensor", to_tensor)
+        responses.append(DiffusionResponse(1, output=output))
+        client._process_responses(max_responses=1)
+        assert handoff == ["clone", "sync"]
+        client._process_requests(max_requests=2)
+        assert sent == [99] and client._ce_pending_response_ids == {4}
+
+        responses.append(DiffusionResponse(4, output=second_output))
+        client._process_responses(max_responses=1)
+        assert handoff == ["clone", "sync", "clone", "sync"]
+        client._process_requests(max_requests=2)
+        assert sent == ([99, 3, 2] if client_class is StreamingDiffusionRemoteClient else [99, 2])
+
+        responses.append(DiffusionResponse(2, output=failed_output))
+        client._process_responses(max_responses=1)
+        assert not client._ce_pending_response_ids
+        assert len(aborted) == 1 and "cannot rebuild IPC output" in aborted[0]
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert stored == [1, 4]
+
+    asyncio.run(check())
 
 
 class Harness:

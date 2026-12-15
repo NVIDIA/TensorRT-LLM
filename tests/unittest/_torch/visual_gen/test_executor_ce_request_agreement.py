@@ -17,12 +17,16 @@
 
 import queue
 import threading
+import time
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.visual_gen import executor as executor_module
@@ -186,6 +190,93 @@ def test_request_waits_for_peer_completion_before_publishing(
         assert errors == {}
         assert response.error_msg is None
         assert response.output is not None
+
+
+def _run_gloo_request_recovery_rank(rank: int, rendezvous_file: str) -> None:
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        executor = object.__new__(executor_module.DiffusionExecutor)
+        executor.rank = rank
+        executor.world_size = 2
+        executor.device_id = rank
+        executor.in_client_process = False
+        executor._request_status_group = None
+        executor.response_queue = queue.Queue()
+        executor.memory_monitor = SimpleNamespace(report_error=lambda _: None)
+
+        def run_inference(request: SimpleNamespace) -> SimpleNamespace:
+            if rank == 1 and request.request_id == 1:
+                raise RuntimeError("rank 1 failed before CE")
+            return SimpleNamespace(
+                to_handle=lambda *, local: None,
+                release_handles=lambda: None,
+            )
+
+        executor.pipeline = SimpleNamespace(
+            _ulysses_ce_context=SimpleNamespace(has_live_transport=True),
+            ulysses_ce_use_count=0,
+            default_generation_params={},
+            extra_param_specs={},
+            prepare_request=lambda _: None,
+            request_warmup_cache_key=lambda _: (None,),
+            _warmed_up_shapes=set(),
+            classify_request_failure=lambda _: "server",
+            run_inference=run_inference,
+        )
+
+        first_status_group = None
+        for request_id in (1, 2):
+            request = SimpleNamespace(
+                request_id=request_id,
+                batch_info=None,
+                params=SimpleNamespace(extra_params=None),
+            )
+            executor.process_request(request)
+            status_group = executor._request_status_group
+            assert status_group is not None
+            assert dist.get_backend(status_group) == "gloo"
+            if request_id == 1:
+                first_status_group = status_group
+            else:
+                assert status_group is first_status_group
+            if rank == 0:
+                response = executor.response_queue.get_nowait()
+                assert response.request_id == request_id
+                if request_id == 1:
+                    assert response.output is None
+                    assert "another rank" in response.error_msg
+                else:
+                    assert response.error_msg is None
+                    assert response.output is not None
+                assert executor.response_queue.empty()
+            else:
+                assert executor.response_queue.empty()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_real_gloo_status_group_recovers_after_pre_ce_failure(tmp_path: Path) -> None:
+    context = mp.spawn(
+        _run_gloo_request_recovery_rank,
+        args=(str(tmp_path / "gloo-init"),),
+        nprocs=2,
+        join=False,
+    )
+    deadline = time.monotonic() + 90
+    try:
+        while not context.join(timeout=5):
+            assert time.monotonic() < deadline, "Gloo request recovery did not finish"
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.kill()
+                process.join()
 
 
 def test_ce_request_skips_status_group_without_live_transport(

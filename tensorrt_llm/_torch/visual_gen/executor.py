@@ -1121,6 +1121,11 @@ class DiffusionRemoteClient:
 
         # --- Detect external launcher (torchrun / srun) ---
         ext = _detect_external_launch()
+        # External rank 0 shares its process with the coordinator, so it does
+        # not pass CUDA IPC handles across a worker lifetime boundary.
+        self._ce_single_flight = ext is None and args.parallel_config.ulysses_head_plan is not None
+        # One worker request can publish several original request responses.
+        self._ce_pending_response_ids: Set[int] = set()
 
         try:
             # Generate shared HMAC keys for IPC authentication and bind the
@@ -1474,6 +1479,8 @@ class DiffusionRemoteClient:
         req = None
         try:
             for index in range(max_requests):
+                if getattr(self, "_ce_pending_response_ids", None):
+                    break
                 if self._request_to_send is None:
                     req = self.pending_requests.get(timeout=POLL_TIMEOUT if index == 0 else 0)
                     if req is None:
@@ -1488,6 +1495,7 @@ class DiffusionRemoteClient:
                 logger.info(f"DiffusionClient: Sending request {req.request_id}")
                 self.requests_ipc.put_nowait(req)
                 self._request_to_send = None
+                self._mark_ce_request_sent(req)
                 # The client tracks requests handed to workers as in flight.
                 self._iter_stats.record_request_started(
                     req.request_id, self.pending_requests.qsize()
@@ -1506,6 +1514,43 @@ class DiffusionRemoteClient:
             logger.error(f"DiffusionClient: Error sending request: {e}")
             logger.error(traceback.format_exc())
 
+    def _mark_ce_request_sent(self, req: DiffusionRequest) -> None:
+        if getattr(self, "_ce_single_flight", False):
+            self._ce_pending_response_ids = set(
+                req.batch_info.request_ids if req.batch_info else (req.request_id,)
+            )
+
+    @staticmethod
+    def _synchronize_ce_output_clones(output: PipelineOutput) -> None:
+        # to_tensor() clones CUDA IPC views on this thread's current stream.
+        # Keep the producer alive until those asynchronous reads have finished.
+        devices = {
+            value.device
+            for value in vars(output).values()
+            if isinstance(value, torch.Tensor) and value.is_cuda
+        }
+        for device in devices:
+            torch.cuda.current_stream(device).synchronize()
+
+    def _materialize_response(self, response: DiffusionResponse) -> None:
+        output = response.output
+        pending = getattr(self, "_ce_pending_response_ids", set())
+        ce_request = response.request_id in pending
+        if isinstance(output, PipelineOutput):
+            try:
+                output.to_tensor()
+            finally:
+                if ce_request:
+                    self._synchronize_ce_output_clones(output)
+        if ce_request:
+            pending.remove(response.request_id)
+
+    def _response_processing_failed(self, error: Exception) -> None:
+        logger.error(f"DiffusionClient: Error processing response: {error}")
+        if getattr(self, "_ce_pending_response_ids", None):
+            self._ce_pending_response_ids.clear()
+            self._abort_worker_group(f"DiffusionClient: CE output handoff failed: {error}")
+
     def _process_responses(self, max_responses: int = 1):
         """Poll once, then drain a bounded burst of already-ready responses."""
         try:
@@ -1517,15 +1562,14 @@ class DiffusionRemoteClient:
                     if response.request_id == -1:
                         logger.info("DiffusionClient: Received READY signal")
 
-                    if isinstance(response.output, PipelineOutput):
-                        response.output.to_tensor()
+                    self._materialize_response(response)
 
                     # Schedule the lock acquisition and event setting in the event loop
                     asyncio.run_coroutine_threadsafe(
                         self._store_response(response), self._event_loop
                     )
         except Exception as e:
-            logger.error(f"DiffusionClient: Error processing response: {e}")
+            self._response_processing_failed(e)
 
     async def _store_response(self, response: DiffusionResponse):
         """Store response in the completed_responses dict (async helper).

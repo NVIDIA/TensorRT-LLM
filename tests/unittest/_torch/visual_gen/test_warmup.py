@@ -87,6 +87,8 @@ def test_ce_replay_tracks_only_exchanges_used_by_capture_key(
     context._exchanges = {object(): exchange for exchange in exchanges}
 
     def forward(value: torch.Tensor, plan: str) -> torch.Tensor:
+        if state.capturing and plan in ("ce_first", "ce_second"):
+            assert graph_runner_module.in_cuda_graph_runner_scope()
         if plan == "ce_first" or (plan == "native" and not state.capturing):
             exchanges[0].ce_use_count += 1
         if plan == "ce_second":

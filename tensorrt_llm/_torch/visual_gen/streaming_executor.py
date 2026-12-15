@@ -32,7 +32,6 @@ from tensorrt_llm._torch.visual_gen.executor import (
     _reap_worker_process,
     find_free_port,
 )
-from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.session_channel import SessionChannel
 from tensorrt_llm._torch.visual_gen.session_protocol import (
     AdmissionFailure,
@@ -464,12 +463,17 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                     self._request_to_send = req
 
                 req = self._request_to_send
+                # Even a later session open can retire the producer while an
+                # earlier generation output is still being cloned from CUDA IPC.
+                if getattr(self, "_ce_pending_response_ids", None):
+                    return
                 if isinstance(req, DiffusionRequest):
                     logger.info(f"DiffusionClient: Sending request {req.request_id}")
                 self.requests_ipc.put_nowait(req)
                 self._request_to_send = None
                 # The client tracks requests handed to workers as in flight.
                 if isinstance(req, DiffusionRequest):
+                    self._mark_ce_request_sent(req)
                     self._iter_stats.record_request_started(
                         req.request_id, self.pending_requests.qsize()
                     )
@@ -600,15 +604,14 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                                 response.output.get("supports_sessions", False)
                             )
 
-                    if isinstance(response.output, PipelineOutput):
-                        response.output.to_tensor()
+                    self._materialize_response(response)
 
                     # Schedule the lock acquisition and event setting in the event loop
                     asyncio.run_coroutine_threadsafe(
                         self._store_response(response), self._event_loop
                     )
         except Exception as e:
-            logger.error(f"DiffusionClient: Error processing response: {e}")
+            self._response_processing_failed(e)
             return False
         return True
 

@@ -502,6 +502,11 @@ def test_wan22_t2v_lpips_against_golden_tp(
 
 
 @pytest.mark.skip_less_device(4)
+@pytest.mark.skipif(
+    torch.cuda.device_count() >= 4
+    and any(torch.cuda.get_device_capability(rank) not in ((10, 0), (10, 3)) for rank in range(4)),
+    reason="Head-group CE quality comparison requires four SM100 or SM103 GPUs",
+)
 def test_wan22_t2v_ce_lpips_against_golden(
     _visual_gen_deps: object,
     tmp_path: Path,
