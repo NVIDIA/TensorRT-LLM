@@ -50,6 +50,9 @@ class _WaitingQueue(list):
     def remove_by_ids(self, ids):
         self[:] = [item for item in self if getattr(item, "id", None) not in ids]
 
+    def pop_request(self):
+        return self.pop(0)
+
 
 def _executor(*, batch_wait_timeout_ms: int = 0, prefix_reservations: bool = False):
     executor = object.__new__(PyExecutor)
@@ -325,7 +328,6 @@ def test_early_intake_defers_shutdown_and_control_signals_and_fatal_drains_accum
     ex.kv_cache_transceiver = None
     ex._disagg_coordinator = MagicMock()
     ex.waiting_queue = _WaitingQueue()
-    ex.waiting_queue.pop_request = lambda: ex.waiting_queue.pop(0)
     ex.executor_request_queue = SimpleNamespace(
         get_request_queue=queue.Queue, enqueue_shutdown_request=lambda: None
     )

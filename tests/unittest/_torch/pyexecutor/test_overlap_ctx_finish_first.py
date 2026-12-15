@@ -962,8 +962,8 @@ def test_real_handle_errors_vote_before_teardown_graceful_drain_and_adp_fatal(mo
         ex._pending_transfer_responses = []
         ex._pending_response_terminations = []
         ex._staged_responses = []
-        ex.enqueued_batches = []
-        ex._enqueue_responses = lambda resps: ex.enqueued_batches.append(list(resps))
+        enqueued_batches = []
+        ex._enqueue_responses = lambda resps: enqueued_batches.append(list(resps))
         ex._flush_staged_responses = lambda: None
         ex._wait_for_model_engine_input_copy = lambda: None
         ex._terminate_request = lambda req: None
@@ -990,11 +990,11 @@ def test_real_handle_errors_vote_before_teardown_graceful_drain_and_adp_fatal(mo
             )
         )
         ex._accumulate_spec_dec_stats = lambda *a, **k: None
-        return ex
+        return ex, enqueued_batches
 
     def _run_two_ranks(*, graceful_drain: bool, budget_size: float):
-        r0 = _make_real_error_rank(0, graceful_drain=graceful_drain, budget_size=budget_size)
-        r1 = _make_real_error_rank(1, graceful_drain=graceful_drain, budget_size=budget_size)
+        r0, eq0 = _make_real_error_rank(0, graceful_drain=graceful_drain, budget_size=budget_size)
+        r1, eq1 = _make_real_error_rank(1, graceful_drain=graceful_drain, budget_size=budget_size)
         barrier = threading.Barrier(2)
         slots = [None, None]
         results = [None, None]
@@ -1029,10 +1029,10 @@ def test_real_handle_errors_vote_before_teardown_graceful_drain_and_adp_fatal(mo
         t1.join(timeout=5.0)
         assert not t0.is_alive() and not t1.is_alive(), "Deadlock in multi-rank finish-first"
         assert errors == [None, None], f"Unexpected exceptions: {errors}"
-        return r0, r1, results
+        return r0, r1, eq0, eq1, results
 
     # Case 1: graceful drain + non-fatal sampling error on rank 0 (budget has room)
-    r0, r1, res = _run_two_ranks(graceful_drain=True, budget_size=1.0)
+    r0, r1, _eq0, _eq1, res = _run_two_ranks(graceful_drain=True, budget_size=1.0)
     assert res == [False, False]
     assert r0._fatal_error is None and r1._fatal_error is None
     assert r0.active_requests == [] and r1.active_requests == []
@@ -1041,16 +1041,16 @@ def test_real_handle_errors_vote_before_teardown_graceful_drain_and_adp_fatal(mo
     assert len(r1._pending_transfer_responses) == 1
 
     # Case 2: error budget exhausted on rank 0 (0.05 - 0.1 < 0) -> coordinated fatal without raising
-    r0f, r1f, resf = _run_two_ranks(graceful_drain=False, budget_size=0.05)
+    r0f, r1f, eq0f, eq1f, resf = _run_two_ranks(graceful_drain=False, budget_size=0.05)
     assert resf == [False, False]
     assert r0f._fatal_error is not None and r1f._fatal_error is not None
     assert r0f.is_shutdown is True and r1f.is_shutdown is True
     assert r0f.active_requests == [] and r1f.active_requests == []
     # Both ranks ran collective-aligned _enqueue_responses the exact same number of times.
-    assert len(r0f.enqueued_batches) == len(r1f.enqueued_batches) == 2
+    assert len(eq0f) == len(eq1f) == 2
 
     # Case 3: immediate_fatal on non-ADP TP2 fails-stop without re-entering allgather.
-    ex_imm = _make_real_error_rank(
+    ex_imm, _ = _make_real_error_rank(
         0,
         graceful_drain=False,
         budget_size=1.0,
@@ -1096,8 +1096,8 @@ def test_finish_first_post_process_peer_fatal_and_non_fatal_abort_cleanup(monkey
         ex._pending_transfer_responses = []
         ex._pending_response_terminations = []
         ex._staged_responses = []
-        ex.enqueued_batches = []
-        ex._enqueue_responses = lambda resps: ex.enqueued_batches.append(list(resps))
+        enqueued_batches = []
+        ex._enqueue_responses = lambda resps: enqueued_batches.append(list(resps))
         ex._flush_staged_responses = lambda: None
         ex._wait_for_model_engine_input_copy = lambda: None
         ex._terminate_request = lambda req: None
@@ -1115,7 +1115,7 @@ def test_finish_first_post_process_peer_fatal_and_non_fatal_abort_cleanup(monkey
             r.create_error_response = lambda msg, rid=r.py_request_id: ("err", rid, msg)
         ex.active_requests = [req_prev, req_curr]
         ex.previous_batch = _pending(req_prev)
-        ex.scheduled_batch = _batch(req_curr)
+        sched_batch = _batch(req_curr)
         ex._update_requests = lambda s, defer_error_handling=False: (True, None)
 
         def _proc_prev(curr, cancel_request_ids=None, exclude_response_obj_ids=None):
@@ -1127,11 +1127,11 @@ def test_finish_first_post_process_peer_fatal_and_non_fatal_abort_cleanup(monkey
                 ex.active_requests.remove(req_prev)
 
         ex._process_previous_batch = _proc_prev
-        return ex
+        return ex, sched_batch, enqueued_batches
 
     for attention_dp in (False, True):
-        r0 = _make_rank(0, attention_dp=attention_dp)
-        r1 = _make_rank(1, attention_dp=attention_dp)
+        r0, sb0, _eq0 = _make_rank(0, attention_dp=attention_dp)
+        r1, sb1, eq1 = _make_rank(1, attention_dp=attention_dp)
         bar = threading.Barrier(2)
         slots = [None, None]
         for idx, ex in enumerate((r0, r1)):
@@ -1148,16 +1148,14 @@ def test_finish_first_post_process_peer_fatal_and_non_fatal_abort_cleanup(monkey
         results = [None, None]
         errors = [None, None]
 
-        def _run(i, ex):
+        def _run(i, ex, sb):
             try:
-                results[i] = PyExecutor._finish_previous_batch_before_forward(
-                    ex, ex.scheduled_batch
-                )
+                results[i] = PyExecutor._finish_previous_batch_before_forward(ex, sb)
             except BaseException as exc:
                 errors[i] = exc
 
-        t0 = threading.Thread(target=_run, args=(0, r0))
-        t1 = threading.Thread(target=_run, args=(1, r1))
+        t0 = threading.Thread(target=_run, args=(0, r0, sb0))
+        t1 = threading.Thread(target=_run, args=(1, r1, sb1))
         t0.start()
         t1.start()
         t0.join(timeout=5.0)
@@ -1168,7 +1166,7 @@ def test_finish_first_post_process_peer_fatal_and_non_fatal_abort_cleanup(monkey
         if attention_dp:
             assert errors[1] is r1._fatal_error
             # Rank 1 must NOT issue an unpaired ADP gather inside _handle_errors.
-            assert r1.enqueued_batches == []
+            assert eq1 == []
         else:
             assert errors[1] is None and results[1] is False
 
