@@ -4154,14 +4154,29 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
     with with_multi_stream(True):
         module.lagged_coefficients(residual)
         with torch.cuda.graph(graph):
-            assert module.coefficient_kernel_ready(m)
+            # Hide readiness entries locally so prior JIT cache hits cannot mask a cold capture.
+            fused = (v2.MhcCoefficientTcV2Kernel, module.hidden_size, module.sinkhorn_iters)
+            with monkeypatch.context() as cold:
+                cold.setattr(tc, "_COMPILED", tc._COMPILED - {fused})
+                assert not module.coefficient_kernel_ready(m)
+                with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
+                    launch(*args)
+            with monkeypatch.context() as partial:
+                partial.setattr(v2.mhc_boundary, "_COMPILED", set())
+                assert module.coefficient_kernel_ready(m)
+                with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
+                    launch(*args, deferred_sinkhorn=True)
+            deferred_outputs = launch(*args, deferred_sinkhorn=True)
             outputs = module.lagged_coefficients(residual, release_after_wait=True)
     assert launches == [32, 32]
     for _ in range(2):
         residual.normal_()
         graph.replay()
-        for got, want in zip(outputs, tc.mhc_coefficients_tc(*args)):
+        for got, deferred_got, want in zip(
+            outputs, deferred_outputs, tc.mhc_coefficients_tc(*args)
+        ):
             assert torch.equal(got.view_as(want), want)
+            assert torch.equal(deferred_got, want)
         assert not module._tc_counters.any()
 
 

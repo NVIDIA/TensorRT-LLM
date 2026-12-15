@@ -2824,6 +2824,36 @@ def test_context_only_logits_do_not_call_omitted_output_head():
         head(hidden_states)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "tuning,multi_stream,capturing",
+    [(True, False, False), (False, False, False), (True, True, False), (True, False, True)],
+)
+def test_mhc_grid_tuning_in_model_forward(monkeypatch, tuning, multi_stream, capturing):
+    model = DeepseekV41Model.__new__(DeepseekV41Model)
+    nn.Module.__init__(model)
+    model.disagg_context_only = False
+    model._tune_mhc_grids = True
+    model.model_config = SimpleNamespace(max_num_tokens=1536)
+    model.layers = [
+        Mock(spec=v41.DeepseekV41DecoderLayer, _mhc_coeff_stream=stream, hc_ffn=Mock())
+        for stream in (None, object(), object())
+    ]
+    monkeypatch.setattr(v41.AutoTuner, "_instance", SimpleNamespace(is_tuning_mode=tuning))
+    monkeypatch.setattr(v41, "do_multi_stream", lambda: multi_stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(v4.DeepseekV4Model, "forward", Mock())
+
+    model.forward(SimpleNamespace(begin_model_forward=Mock()))
+    first, local, other = (layer.hc_ffn.tune_split_coefficients for layer in model.layers)
+    first.assert_not_called()
+    other.assert_not_called()
+    if tuning and not multi_stream and not capturing:
+        local.assert_called_once_with(1536)
+    else:
+        local.assert_not_called()
+
+
 @pytest.mark.parametrize("mode", [None, "source", "destination"])
 def test_context_only_forward_routes_warmup_to_source_and_refuses_destination(monkeypatch, mode):
     model = DeepseekV41Model.__new__(DeepseekV41Model)
