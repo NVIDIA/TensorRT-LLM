@@ -107,29 +107,32 @@ class ShortcutMedia:
         lora_params: Any = None,
         **kwargs: Any,
     ) -> Any:
-        params = kwargs.pop("multimodal_params", None)
-        if params:
-            if self.vision is None:
-                raise ValueError("Visual inputs are not supported with disable_mm_encoder=True.")
-            prepared = self.prepare_multimodal_inputs(
-                input_ids=input_ids,
-                positions=position_ids,
-                multimodal_params=params,
-                num_context_requests=attn_metadata.num_contexts,
-                attn_metadata=attn_metadata,
+        with self.model.eplb.forward_scope():
+            params = kwargs.pop("multimodal_params", None)
+            if params:
+                if self.vision is None:
+                    raise ValueError(
+                        "Visual inputs are not supported with disable_mm_encoder=True."
+                    )
+                prepared = self.prepare_multimodal_inputs(
+                    input_ids=input_ids,
+                    positions=position_ids,
+                    multimodal_params=params,
+                    num_context_requests=attn_metadata.num_contexts,
+                    attn_metadata=attn_metadata,
+                    **kwargs,
+                )
+                if prepared.inputs_embeds is not None:
+                    if inputs_embeds is not None:
+                        raise ValueError("Both visual inputs and input embeddings were provided.")
+                    inputs_embeds = prepared.inputs_embeds
+            return super().forward(
+                attn_metadata,
+                input_ids,
+                position_ids,
+                inputs_embeds,
+                return_context_logits,
+                spec_metadata,
+                lora_params,
                 **kwargs,
             )
-            if prepared.inputs_embeds is not None:
-                if inputs_embeds is not None:
-                    raise ValueError("Both visual inputs and input embeddings were provided.")
-                inputs_embeds = prepared.inputs_embeds
-        return super().forward(
-            attn_metadata,
-            input_ids,
-            position_ids,
-            inputs_embeds,
-            return_context_logits,
-            spec_metadata,
-            lora_params,
-            **kwargs,
-        )

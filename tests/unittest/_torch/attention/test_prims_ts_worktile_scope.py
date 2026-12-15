@@ -22,15 +22,15 @@ pytest.importorskip("cutlass")
 # The PrimTS compile entry points the scope must wrap. PrimTS is vendored and these decorators come from
 # 3rdparty/vendor_patches/flashinfer-prims-ts.patch, so a re-vendor that regenerates the patch has to keep them.
 _SCOPED_COMPILES = {
-    "_block_sparse/compiler.py": {"_compile_block_sparse"},
-    "_compile_cache.py": {"build_and_load_attention_kernel"},
-    "context.py": {"_get_compiled_context", "_get_compiled_paged_context"},
-    "decode.py": {"_get_compiled_decode"},
-    "kernels/fmha_decode/block_sparse_inspect.py": {
+    "variants/block_sparse/compile.py": {"compile_block_sparse"},
+    "compile_cache.py": {"build_and_load_attention_kernel"},
+    "variants/context/compile.py": {"get_compiled_context", "get_compiled_paged_context"},
+    "variants/decode/launch.py": {"get_compiled_decode"},
+    "variants/block_sparse/kernel/inspect.py": {
         "compile_block_sparse_inspection",
         "compile_paged_block_sparse_metadata_inspection",
     },
-    "mla_decode.py": {"_compile_mla_decode"},
+    "variants/mla_decode/launch.py": {"compile_mla_decode"},
 }
 
 _CHILD = """

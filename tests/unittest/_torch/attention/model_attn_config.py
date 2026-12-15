@@ -96,6 +96,7 @@ class ModelAttnConfig:
         cfg = self.sparse_attention_config
         if cfg is None:
             return None
+        assert isinstance(cfg, DeepSeekSparseAttentionConfig)
         return cfg.index_topk
 
 
