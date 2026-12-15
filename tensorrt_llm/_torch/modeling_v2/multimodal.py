@@ -274,6 +274,11 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
     def runtime_hooks(self) -> Any:
         return getattr(self.llm, "runtime_hooks", None)
 
+    @property
+    def uses_mrope_deltas(self) -> bool:
+        """The V2 decoder takes explicit M-RoPE positions and reads no per-slot deltas."""
+        return False
+
     def apply_llm_torch_compile(self, *, backend, fullgraph: bool) -> None:
         """Compile only the language model's core; the tower stays eager."""
         self.llm.model = torch.compile(self.llm.model, backend=backend, fullgraph=fullgraph)
