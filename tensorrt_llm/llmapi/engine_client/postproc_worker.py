@@ -12,6 +12,7 @@ import zmq
 from ..._utils import nvtx_range_debug
 from ...bindings import executor as tllm
 from ...executor.ipc import ZeroMqQueue
+from ...executor.packed_postproc import PackedPostprocDelivery
 from ...executor.request import PostprocArgs, PostprocParams
 from ...executor.utils import (ErrorResponse, PostprocWorkerConfig,
                                bucket_responses_by_frontend, is_llm_response)
@@ -412,7 +413,13 @@ class PostprocWorker(PostprocProcessor):
                     self._to_stop.set()
                     yield None
                     break
-                await handle_single_input(inp, batch)
+                if isinstance(inp, PackedPostprocDelivery):
+                    for response in inp.responses():
+                        await handle_single_input(
+                            PostprocWorker.Input(response, streaming=True),
+                            batch)
+                else:
+                    await handle_single_input(inp, batch)
 
             yield batch
 

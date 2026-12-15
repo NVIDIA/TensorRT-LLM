@@ -26,6 +26,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures import wait as wait_futures
 from contextlib import ExitStack, closing
+from functools import partial
 from pathlib import Path
 from queue import Empty
 from typing import Any, List, Optional
@@ -48,6 +49,7 @@ from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
 from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
 from .ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from .mpi_session import set_mpi_session_cpp
+from .packed_postproc import pack_postproc_responses, streaming_clients
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
@@ -783,6 +785,7 @@ def worker_main(
         entry_name="worker_main",
     )
 
+    request_queue: Optional[IpcQueue] = None
     result_queue: Optional[IpcQueue] = None
     result_queues: Optional[List[IpcQueue]] = None
     resource_governor_queue: Optional[IpcQueue] = None
@@ -1064,12 +1067,18 @@ def worker_main(
         if notified_proxy_threads:
             return
         notified_proxy_threads = True
-        # Signal the dispatcher thread in every frontend proxy to quit
-        if serve_engine_wire_mode != "off" and (
-                result_queue is not None or frontend_result_queues is not None):
-            # Stop the response thread before sending the shutdown sentinel or
-            # resetting wire state so no in-flight publish can race with frame_seq
-            # teardown or trail the sentinel on a result queue.
+        wire = serve_engine_wire_mode != "off" and (
+            result_queue is not None or frontend_result_queues is not None)
+        # A gated publisher can already own the last batch when intake sees
+        # shutdown. Wake it before joining and transferring its sockets.
+        if worker is not None and host is not None and host.rank0_io_gate_ms:
+            if (gate := worker.engine._r0_io_gate) is not None:
+                gate.resume(shutdown=True)
+        if shm_relay is not None:
+            stop_relay_postproc_workers()
+            return
+        if wire or (host is not None and
+                    (host.rank0_io_gate_ms or host.packed_postproc)):
             publisher_stopped = True
             stop_err_detail: Optional[str] = None
             if worker is not None:
@@ -1085,13 +1094,13 @@ def worker_main(
                             f"before notifying proxy threads: {stop_err}")
                     publisher_stopped = not resp_thread.is_alive()
             worker_publisher_stopped = publisher_stopped
-            from .zmq_wire.worker_bridge import (dump_wire_stats_if_configured,
-                                                 reset_worker_wire_state,
-                                                 send_shutdown_sentinel)
             if not publisher_stopped:
                 if worker is not None:
                     worker._publisher_stop_timed_out = True
-                dump_wire_stats_if_configured()
+                if wire:
+                    from .zmq_wire.worker_bridge import \
+                        dump_wire_stats_if_configured
+                    dump_wire_stats_if_configured()
                 msg = (
                     "await_response_thread did not stop within the shutdown "
                     "timeout; skipping serve_engine shutdown sentinel and wire "
@@ -1102,6 +1111,18 @@ def worker_main(
                 if raise_on_failure:
                     raise RuntimeError(msg)
                 return
+
+        def _handoff_socket_owner(q_obj: object) -> None:
+            # libzmq requires a full barrier before migrating a socket.
+            zmq_q = getattr(q_obj, "queue", q_obj)
+            transfer = getattr(zmq_q, "transfer_thread_ownership", None)
+            if callable(transfer):
+                transfer()
+
+        if wire:
+            from .zmq_wire.worker_bridge import (dump_wire_stats_if_configured,
+                                                 reset_worker_wire_state,
+                                                 send_shutdown_sentinel)
             if supervised is not None:
                 # The owner drains and stops all frontends before shutdown.
                 dump_wire_stats_if_configured()
@@ -1109,15 +1130,6 @@ def worker_main(
                 return
             strict = serve_engine_wire_mode == "strict"
             failed_lanes: list[str] = []
-
-            # await_response_thread has exited and been joined above, forming
-            # the full memory barrier required by libzmq before migrating the
-            # result sockets back to the worker_main thread for sentinel send.
-            def _handoff_socket_owner(q_obj: object) -> None:
-                zmq_q = getattr(q_obj, "queue", q_obj)
-                transfer = getattr(zmq_q, "transfer_thread_ownership", None)
-                if callable(transfer):
-                    transfer()
 
             try:
                 if result_queue is not None:
@@ -1163,18 +1175,14 @@ def worker_main(
                     if raise_on_failure:
                         raise RuntimeError(msg)
             return
-        if result_queue is not None:
-            result_queue.put(None)
-        elif frontend_result_queues is not None:
-            for q in frontend_result_queues:
-                q.put(None)
-        else:
-            assert result_queues is not None
-            if shm_relay is not None:
-                stop_relay_postproc_workers()
-            else:
-                for q in result_queues:
-                    q.put(None)
+        queues = ([result_queue]
+                  if result_queue is not None else frontend_result_queues
+                  if frontend_result_queues is not None else result_queues)
+        assert queues is not None
+        for q in queues:
+            if worker_publisher_stopped:
+                _handoff_socket_owner(q)
+            q.put(None)
 
     relay_entered_main_try = False
     try:
@@ -1333,6 +1341,19 @@ def worker_main(
                 and serve_engine_wire_mode == "off"):
             worker.engine.peer_response_packer = pack_final_responses
 
+        host = (llm_args.generation_host_config if isinstance(
+            llm_args, TorchLlmArgs) else None)
+        if (host is not None and host.packed_postproc
+                and postproc_worker_config.enabled
+                and serve_engine_wire_mode != "strict"
+                and worker.engine.enable_attention_dp):
+            worker.engine.peer_response_packer = partial(
+                pack_postproc_responses,
+                lanes=postproc_worker_config.num_postprocess_workers)
+            if is_leader:
+                worker.engine._response_channel.ordered_postproc = True
+                worker._streaming_clients = streaming_clients()
+
         _maybe_disable_worker_gc()
 
         relay_entered_main_try = True
@@ -1426,8 +1447,12 @@ def worker_main(
                         # ranks.
                         worker.engine.set_resource_governor_queue(
                             resource_governor_queue)
-                    if (isinstance(llm_args, TorchLlmArgs)
-                            and llm_args.enable_client_io_during_gpu_wait):
+                    assert request_queue is not None
+                    if host is not None and host.rank0_io_gate_ms:
+                        request_queue.parse_gate = worker.engine.wait_for_r0_io_window
+                        worker._await_response_helper.io_gate = worker.engine.wait_for_r0_io_window
+                    elif (isinstance(llm_args, TorchLlmArgs)
+                          and llm_args.enable_client_io_during_gpu_wait):
                         # Parse each received request while the executor waits on the GPU.
                         request_queue.parse_gate = worker.engine.wait_for_intake_window
 
@@ -1519,6 +1544,12 @@ def worker_main(
                 # This will be captured by mpi4py and handled by future.done_callback
                 raise e
             finally:
+                # Release bound methods before worker.__exit__ collects the
+                # engine. MPI workers can host another engine in this process.
+                if is_leader and request_queue is not None:
+                    if host is not None and host.rank0_io_gate_ms:
+                        worker._await_response_helper.io_gate = None
+                        request_queue.parse_gate = None
                 if control_server is not None:
                     # Drain control RPCs while the worker context still owns the engine.
                     control_server.close()
