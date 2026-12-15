@@ -363,7 +363,7 @@ def _check_agg_helix_sparse_attention(sparse_attention_config,
                                None) == "fp4":
         raise NotImplementedError(
             "DSA under aggregated Helix context parallelism needs a BF16 or "
-            "FP8 KV cache and index keys, not FP4.")
+            "FP8 KV cache and FP8 index keys, not FP4.")
     if metadata_cls is not None and not hasattr(metadata_cls,
                                                 "helix_agg_plan_summary"):
         raise NotImplementedError(

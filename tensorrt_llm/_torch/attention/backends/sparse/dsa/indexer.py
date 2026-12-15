@@ -2185,7 +2185,9 @@ class Indexer(nn.Module):
                     num_k_tokens = chunk.k_token_end - chunk.k_token_start
                     if helix_keys is not None:
                         k_rows = slice(chunk.k_token_start, chunk.k_token_end)
-                        chunk_k_fp8, chunk_k_scale = helix_keys[0][k_rows], helix_keys[1][k_rows]
+                        # DeepGEMM needs the scales 16-byte aligned; a chunk may start at any key.
+                        chunk_k_fp8 = helix_keys[0][k_rows]
+                        chunk_k_scale = helix_keys[1][k_rows].clone()
                     else:
                         chunk_k_fp8, chunk_k_scale = torch.ops.trtllm.indexer_k_cache_gather_op(
                             k_cache_4d,

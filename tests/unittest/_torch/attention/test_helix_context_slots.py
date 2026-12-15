@@ -16,6 +16,7 @@ pytestmark = pytest.mark.cpu_only
 def _metadata(cp_size: int, rank: int, page: int) -> SimpleNamespace:
     lengths = [1, 65, 2, 63, 0, 3, 67, 65]
     return SimpleNamespace(
+        helix_context_slots_need_cached_kv=True,
         enable_context_mla_with_cached_kv=True,
         num_contexts=len(lengths),
         num_ctx_tokens=sum(lengths),

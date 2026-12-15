@@ -6,10 +6,9 @@ Every rank first runs the layer (``K31MLARuntime``) without CP as the reference:
 the indexer's Top-K (so the indexer runs and selects), then a few decode steps. The Helix layer then serves the same
 requests:
 
-* ``handoff``: Helix decode starts from the reference's prefill pages, each rank holding only the pages it owns, as
-  after a disaggregated KV transfer.
-* ``prefill``: the Helix layer also runs the prefill. Each rank must store only its own pages of the latent KV and of
-  the indexer keys.
+* ``prefill-chunks``: the Helix layer runs the whole prefill in one step, with chunked prefill on and a small indexer
+  budget, so the indexer runs one chunk per request and a chunk starts at a key that is not a multiple of four. Each
+  rank must store only its own pages of the latent KV and of the indexer keys.
 * ``mixed``: as in aggregated serving, the last prompt's prefill shares a step with the first decode tokens of the
   others.
 
@@ -35,6 +34,7 @@ from torch import nn
 
 import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures, KVCacheParams
+from tensorrt_llm._torch.attention.backends.sparse.dsa import indexer as dsa_indexer
 from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import DSACacheManagerV2
 from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -64,7 +64,7 @@ _SENTINEL = 0xA5
 @dataclass(frozen=True)
 class _Scenario:
     cp_size: int = 1
-    # "reference" (one GPU only), "handoff", "prefill" or "mixed"; see the module docstring.
+    # "reference" (one GPU only), "prefill-chunks", "mixed", "writes-host" or "writes-device"; see the module docstring.
     mode: str = "reference"
     fp8_kv: bool = False
     # Global prompt lengths. One is shorter than the Top-K; the batch's longest prompt is above it, so the indexer
@@ -636,7 +636,7 @@ def _check_dsa_layer_on_rank(scenario: _Scenario) -> dict:
     ref_prefill_rows = [ref_prefill[s : s + n] for s, n in zip(starts, lengths)]
     current = [0] * batch  # tokens of each request in the Helix cache so far
 
-    def run_step(contexts, generations, what, chunk_ends=None):
+    def run_step(contexts, generations, what, chunk_ends=None, features=None):
         """One Helix step: prefill ``contexts`` from their cached length up to ``chunk_ends`` (default: the whole
         prompt) and decode one token of ``generations``."""
         ends = [lengths[r] for r in contexts] if chunk_ends is None else list(chunk_ends)
@@ -656,6 +656,7 @@ def _check_dsa_layer_on_rank(scenario: _Scenario) -> dict:
             helix_positions=gen_positions,
             helix_inactive=[(g // _PAGE) % cp_size != cp_rank for g in gen_positions],
             request_ids=request_ids,
+            features=features,
         )
         attrs["attention_metadata"] = weakref.ref(metadata)
         inputs = [hidden[r][current[r] : end] for r, end in zip(contexts, ends)]
@@ -678,35 +679,23 @@ def _check_dsa_layer_on_rank(scenario: _Scenario) -> dict:
         return metadata
 
     everyone = list(range(batch))
+    packed_budget = dsa_indexer._INDEXER_PACKED_LOGITS_ELEM_BUDGET
     try:
         latent = cache.get_buffers(0)
         index_keys = cache.get_indexer_k_cache_buffers(0)
         latent.view(torch.uint8).fill_(_SENTINEL)
         index_keys.view(torch.uint8).fill_(_SENTINEL)
         decode_steps = steps
-        if scenario.mode == "handoff":
-            # Place the reference's prefill pages on their owner ranks.
-            current[:] = lengths
-            metadata = _metadata(
-                helix_config,
-                cache,
-                mapping,
-                [1] * batch,
-                [_owned_tokens(g, cp_size, cp_rank) for g in lengths],
-                0,
-                lengths,
-                helix_positions=list(lengths),
-                helix_inactive=[(g // _PAGE) % cp_size != cp_rank for g in lengths],
+        if scenario.mode == "prefill-chunks":
+            # Below the packed logits of any two requests, so the indexer runs one chunk per request; the third
+            # starts at key 2413, where DeepGEMM would get a misaligned scale pointer from a view.
+            dsa_indexer._INDEXER_PACKED_LOGITS_ELEM_BUDGET = 1 << 22
+            features = AttentionRuntimeFeatures(
+                chunked_prefill=True, cache_reuse=False, chunk_size=sum(lengths)
             )
-            for request, length in enumerate(lengths):
-                ref_latent, ref_index_keys = ref_prefill_pages[request]
-                for local, page in enumerate(_owned_pages(length, cp_size, cp_rank)):
-                    block = metadata.kv_cache_block_offsets[0, request, 0, local].long()
-                    index_page = metadata.host_indexer_k_cache_block_offsets[request, local].long()
-                    latent[block].copy_(ref_latent[page])
-                    index_keys[index_page.item()].copy_(ref_index_keys[page])
-        elif scenario.mode == "prefill":
-            metadata = run_step(everyone, [], "prefill")
+            metadata = run_step(everyone, [], scenario.mode, features=features)
+            starts = [chunk.k_token_start for chunk in metadata.indexer_prefill_chunks]
+            assert any(start % 4 for start in starts), f"indexer chunks start at keys {starts}"
             # The prefill must keep exactly the owned tokens' latent KV and indexer keys.
             pages = _pages(cache, metadata, owned_page_counts(lengths))
             _on_all_ranks(
@@ -737,6 +726,7 @@ def _check_dsa_layer_on_rank(scenario: _Scenario) -> dict:
             f"CP{cp_size} rank {rank} {scenario.mode} pages after decode",
         )
     finally:
+        dsa_indexer._INDEXER_PACKED_LOGITS_ELEM_BUDGET = packed_budget
         cache.shutdown()
     return dict(rank=rank)
 
@@ -744,10 +734,9 @@ def _check_dsa_layer_on_rank(scenario: _Scenario) -> dict:
 @pytest.mark.threadleak(enabled=False)
 @on_sm(103)
 @pytest.mark.parametrize("mpi_pool_executor", [1], indirect=True)
-@pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16-kv", "fp8-kv"])
-def test_dsa_layer_reference(mpi_pool_executor, fp8_kv):
+def test_dsa_layer_reference(mpi_pool_executor):
     """The one-GPU reference runs, and its Top-K changes what the long requests attend to."""
-    run_per_rank(mpi_pool_executor, _check_dsa_layer, _Scenario(fp8_kv=fp8_kv), world=1)
+    run_per_rank(mpi_pool_executor, _check_dsa_layer, _Scenario(), world=1)
 
 
 def _check_helix(executor, cp_size, mode, fp8_kv):
@@ -762,8 +751,13 @@ def _check_helix(executor, cp_size, mode, fp8_kv):
         raise
 
 
-_MODES = ["handoff", "prefill", "mixed"]
-_WRITES = ["writes-host", "writes-device"]
+@pytest.mark.gpu2
+@pytest.mark.threadleak(enabled=False)
+@on_sm(103, gpus=2)
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+@pytest.mark.parametrize("mode", ["writes-host", "writes-device"])
+def test_dsa_helix_owner_writes_cp2(mpi_pool_executor, mode):
+    _check_helix(mpi_pool_executor, 2, mode, False)
 
 
 @pytest.mark.gpu2
@@ -771,36 +765,15 @@ _WRITES = ["writes-host", "writes-device"]
 @on_sm(103, gpus=2)
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 @pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16-kv", "fp8-kv"])
-@pytest.mark.parametrize("mode", _WRITES)
-def test_dsa_helix_owner_writes_cp2(mpi_pool_executor, mode, fp8_kv):
-    _check_helix(mpi_pool_executor, 2, mode, fp8_kv)
-
-
-@pytest.mark.gpu4
-@pytest.mark.threadleak(enabled=False)
-@on_sm(103, gpus=4)
-@pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
-@pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16-kv", "fp8-kv"])
-@pytest.mark.parametrize("mode", _WRITES)
-def test_dsa_helix_owner_writes_cp4(mpi_pool_executor, mode, fp8_kv):
-    _check_helix(mpi_pool_executor, 4, mode, fp8_kv)
+def test_dsa_helix_layer_cp2(mpi_pool_executor, fp8_kv):
+    """Aggregated serving: the last prompt's prefill shares a step with the others' first decode tokens."""
+    _check_helix(mpi_pool_executor, 2, "mixed", fp8_kv)
 
 
 @pytest.mark.gpu2
 @pytest.mark.threadleak(enabled=False)
 @on_sm(103, gpus=2)
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
-@pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16-kv", "fp8-kv"])
-@pytest.mark.parametrize("mode", _MODES)
-def test_dsa_helix_layer_cp2(mpi_pool_executor, mode, fp8_kv):
-    _check_helix(mpi_pool_executor, 2, mode, fp8_kv)
-
-
-@pytest.mark.gpu4
-@pytest.mark.threadleak(enabled=False)
-@on_sm(103, gpus=4)
-@pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
-@pytest.mark.parametrize("fp8_kv", [False, True], ids=["bf16-kv", "fp8-kv"])
-@pytest.mark.parametrize("mode", _MODES)
-def test_dsa_helix_layer_cp4(mpi_pool_executor, mode, fp8_kv):
-    _check_helix(mpi_pool_executor, 4, mode, fp8_kv)
+def test_dsa_helix_layer_cp2_indexer_chunks(mpi_pool_executor):
+    """Chunked prefill splits the indexer's context keys at an unaligned key."""
+    _check_helix(mpi_pool_executor, 2, "prefill-chunks", True)

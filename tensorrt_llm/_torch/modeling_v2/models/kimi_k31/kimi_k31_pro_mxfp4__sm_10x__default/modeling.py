@@ -101,11 +101,13 @@ and the index keys through KV cache manager V2's Python NIXL transceiver.
 **Helix context parallelism** follows the engine's Helix support (mapping + attention backend), functional only
 (`ops/attention/helix`): the causal LM builds every layer but the MLA attention on the repurposed mapping (CP ranks
 become TP ranks); each MLA layer attends through the engine's DSA attention backend over its CP-owned pages, every
-rank projecting the queries of its TP rank's heads (every head's at TP 1), and combines its CP group's partials into
-its 1/cp of those heads before `o_proj`; a drafter's context is page-sharded over the ranks of each CP group in the KV
-cache manager's unified draft cache, which the engine worker manages (`K31HelixDFlashWorker`). The layouts are TP x CP
-over 2, 4, 8, 16 or 32 ranks (TP 1 x CP 8, TP 2 x CP 4, TP 4 x CP 2, ...); the DFlash2 drafter, which shards its
-context over every rank of the layout, takes TP 1 only. Without Helix none of this runs.
+rank projecting the queries of its TP rank's heads (every head's at TP 1). Generation rows combine the CP group's
+partials into each rank's 1/cp of those heads before `o_proj`; context rows attend over the chunk's keys with only
+that 1/cp of the heads (`ops/attention/helix_prefill`), with no combine. A drafter's context is page-sharded over the
+ranks of each CP group in the KV cache manager's unified draft cache, which the engine worker manages
+(`K31HelixDFlashWorker`). The layouts are TP x CP over 2, 4, 8, 16 or 32 ranks (TP 1 x CP 8, TP 2 x CP 4, TP 4 x
+CP 2, ...); the DFlash2 drafter, which shards its context over every rank of the layout, takes TP 1 only. Without
+Helix none of this runs.
 
 **KV dtypes.** The MLA latent cache is FP8 (per-tensor E4M3, scale 1; `kv_cache_config.dtype: fp8`) or BF16 (`auto`
 over a checkpoint without a KV-cache scheme); the index keys are FP8 with a per-128 UE8M0 scale in a V2 extra buffer;
