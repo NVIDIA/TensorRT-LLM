@@ -7,7 +7,7 @@
 attention DP), without speculative decoding or with a DFlash 2 drafter, when ``modeling_v2``
 routes it. It owns exactly one target parameter set: the full-model component
 (``model.BeamFullModelNvfp4Sm103Tp4``), constructed from the checkpoint's own ``config.json``
-and filled by ``weights.BeamNvfp4CheckpointLoader`` through the component's transactional
+and filled by ``load_checkpoint`` through the component's transactional
 ``load``; there is no second embedding, head or expert copy.
 
 Each engine step is the native runtime's batch of one or more requests (up to the engine's
@@ -246,7 +246,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
 
     The KV cache is BF16, or FP8 when the configuration's ``kv_cache_quant_algo`` is FP8
     (``kv_cache_config.dtype="fp8"``): then the target's and the drafter's caches both hold E4M3
-    codes, each layer with its own FP32 scale from the scale table ``load_beam_checkpoint`` takes.
+    codes, each layer with its own FP32 scale from the calibration file.
     """
 
     # A non-speculative prefill requesting context logits projects every packed token.
@@ -358,17 +358,12 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
     def vocab_size_padded(self) -> int:
         return self.model.vocab_size
 
-    # The generic load_checkpoint hook bypasses the registered loader and its scale table.
-    def load_beam_checkpoint(
-        self, checkpoint_dir: str, kv_cache_scales: Optional[dict] = None
-    ) -> dict:
-        """Fill every parameter from ``checkpoint_dir`` (collective; see the component's load).
+    def load_checkpoint(self, checkpoint_dir: str) -> dict:
+        """Stream packed target weights and install the scales validated during routing.
 
-        ``kv_cache_scales`` is the FP8 KV cache's scale table (``weights.read_kv_cache_scales``):
-        ``"target"`` holds one scale per logical layer of the target and, with a drafter,
-        ``"draft"`` one per draft layer. It is required with an FP8 KV cache and refused with a
-        BF16 one; the checkpoint holds no KV-cache scales of its own.
+        The runtime loads the separate DFlash checkpoint through its HF loader afterwards.
         """
+        kv_cache_scales = self.model_config.extra_attrs.get("beam_kv_cache_scales")
         if os.path.realpath(checkpoint_dir) != os.path.realpath(self.checkpoint_dir):
             raise ValueError(
                 f"weights from {checkpoint_dir!r} do not belong to the configuration of "
@@ -391,15 +386,20 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             raise ValueError("LoRA requests are not supported by this Beam target")
 
     def load_weights(self, weights: dict) -> None:
-        """Reject the default HF loader before it can silently leave weights unloaded."""
-        raise ValueError(
-            "Beam requires BeamNvfp4CheckpointLoader supplied through checkpoint_loader; "
-            "the default HF load_weights path is not supported"
-        )
+        raise ValueError("Beam requires load_checkpoint with the packed target directory")
 
     def _check_kv_cache_scales(self, table: Optional[dict]) -> None:
-        from .weights import validate_scale_selection
+        from tensorrt_llm._torch.distributed import Distributed
 
+        from .weights import table_identity, validate_scale_selection
+
+        # Agree before entering the component's collective weight load.
+        identities = Distributed.get(self.model_config.mapping).allgather(table_identity(table))
+        if any(identity != identities[0] for identity in identities):
+            digests = [None if i is None else i[0] for i in identities]
+            raise ValueError(
+                f"the ranks hold different FP8 KV-cache scale tables (sha256 per rank: {digests})"
+            )
         validate_scale_selection(
             table,
             fp8=self.kv_cache_quant_algo == QuantAlgo.FP8,

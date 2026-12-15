@@ -83,7 +83,8 @@ Each recipe selects the Beam target and its supporting pieces by name:
 
 - `modeling_v2: require` builds the ModelingV2 Beam target and fails clearly if the configuration
   does not fit it.
-- `checkpoint_format: beam_nvfp4` selects the target's checkpoint loader.
+- Leave `checkpoint_format` at its default. Beam loads the packed target weights through
+  `load_checkpoint()`. The Hugging Face loader reads the DFlash2 weights.
 - The standard tokenizer loader recognizes Beam checkpoints through the shared config
   and tokenizer registries; no `custom_tokenizer` setting is required.
 - The recipe sets `reasoning_parser: beam_harmony_text` to separate the model's analysis
@@ -231,7 +232,6 @@ from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
 llm = LLM(
     model="<TARGET_CHECKPOINT>",
     modeling_v2="require",
-    checkpoint_format="beam_nvfp4",
     beam_kv_cache_scale_file="examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json",
     reasoning_parser="beam_harmony_text",
     tensor_parallel_size=4,
@@ -276,7 +276,6 @@ With `TLLM_LOG_LEVEL=info`, each rank of a worker logs the facts that identify t
 configuration:
 
 - `[modeling_v2] ModelingV2BeamFullModelNvfp4Sm103Tp4: 52 layers, rank <r> of 4, ... speculative decoding DFlash, KV cache FP8`
-- `checkpoint_format beam_nvfp4: BeamNvfp4CheckpointLoader, KV-cache scale table <KV_SCALES> sha256 <digest>`
 - `[modeling_v2] FP8 KV cache: {...}` with the scale table's digest and the per-layer target and draft scales
 - `DFlash: target and draft KV layers share one KV cache manager (57 layers, disagg=False)`
 

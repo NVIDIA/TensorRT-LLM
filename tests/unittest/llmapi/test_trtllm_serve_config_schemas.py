@@ -940,7 +940,12 @@ def test_visual_gen_ulysses_mode_schema_matches_runtime(
 
 @pytest.mark.parametrize(
     ("checkpoint_format", "dtype", "valid"),
-    [("HF", "fp8", False), ("beam_nvfp4", "auto", False), ("beam_nvfp4", "fp8", True)],
+    [
+        ("MX", "fp8", False),
+        ("HF", "fp8", True),
+        ("beam_nvfp4", "auto", False),
+        ("beam_nvfp4", "fp8", True),
+    ],
 )
 def test_beam_scale_file_launch_rules(
     schemas: dict[str, dict], checkpoint_format: str, dtype: str, valid: bool
@@ -951,7 +956,9 @@ def test_beam_scale_file_launch_rules(
         "checkpoint_format": checkpoint_format,
         "kv_cache_config": {"dtype": dtype},
     }
-    assert Draft202012Validator(schemas[generator.SERVE_SCHEMA]).is_valid(config) == valid
+    validator = Draft202012Validator(schemas[generator.SERVE_SCHEMA])
+    assert validator.is_valid(config) == valid
+    assert not validator.is_valid({**config, "modeling_v2": "off"})
     disagg = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     assert disagg.is_valid(config) == valid
     for section in ("context_servers", "generation_servers"):
