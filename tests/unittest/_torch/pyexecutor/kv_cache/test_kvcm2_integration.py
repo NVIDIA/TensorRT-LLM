@@ -1055,7 +1055,7 @@ def test_manager_without_regions_builds_as_before(monkeypatch, enable_block_reus
     assert len(with_hooks["buffer_grouping"]) == 2
 
 
-def _buffer_layout_snapshot(manager: KVCacheManagerV2) -> dict:
+def _buffer_layout_snapshot(manager: KimiK3HybridCacheManager) -> dict:
     """Every buffer's slot placement and page-index geometry, keyed by (global model layer, role).
 
     A buffer on a virtual HP-ring layer past the model layers is keyed by the FP4 MLA layer its
@@ -1076,9 +1076,11 @@ def _buffer_layout_snapshot(manager: KVCacheManagerV2) -> dict:
         for pool in variant.coalesced_buffers
         for buffer in pool.buffer_ids
     }
+    layout = manager.fp4_mla_layout
+    assert layout is not None
     hp_model_layers = {
-        int(layer_id): manager.pp_layers[manager.fp4_mla_layout._fp4_mla_compact_to_local[compact]]
-        for compact, layer_id in enumerate(manager.fp4_mla_layout._hp_manager_layer_ids)
+        int(layer_id): manager.pp_layers[layout._fp4_mla_compact_to_local[compact]]
+        for compact, layer_id in enumerate(layout._hp_manager_layer_ids)
     }
 
     def key(buffer) -> tuple[int, str]:

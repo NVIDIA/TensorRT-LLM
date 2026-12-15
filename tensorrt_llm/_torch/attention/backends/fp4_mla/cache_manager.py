@@ -357,7 +357,9 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
     def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
         return self.DISAGG_IGNORED_ROLES
 
-    def get_disagg_global_layer_ids(self, layer_group_id: int) -> list[int]:
+    def get_disagg_global_layer_ids(
+        self: "Fp4MlaKVCacheManagerV2", layer_group_id: int
+    ) -> list[int]:
         result = []
         roles = {int(buf.layer_id): buf.role for buf in self.impl.buffer_grouping[layer_group_id]}
         for layer_id, role in roles.items():
