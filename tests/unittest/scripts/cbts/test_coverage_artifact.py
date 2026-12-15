@@ -1354,6 +1354,8 @@ def test_prepare_of_the_pinned_build_exits_1_when_its_download_fails(
 
 
 class _ArtifactHandler(BaseHTTPRequestHandler):
+    server: "_ArtifactServer"
+
     def do_GET(self) -> None:
         body = self.server.routes.get(self.path)
         self.send_response(404 if body is None else 200)

@@ -33,6 +33,9 @@ from tensorrt_llm.inputs.utils import (NATIVE_MISTRAL_MODEL_TYPES,
                                        apply_mm_placeholders,
                                        close_pending_loads)
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve.prompt_embeds import (PROMPT_EMBEDS_PART_TYPE,
+                                              ChatPromptEmbedsPart,
+                                              new_chat_part)
 from tensorrt_llm.serve.serving_extensions import get_serving_extension
 
 
@@ -337,12 +340,15 @@ def parse_chat_message_content_parts(
     parts: Iterable[ChatCompletionContentPartParam],
     mm_data_tracker: MultimodalDataTracker,
     keep_content_parts: bool = False,
+    prompt_embeds_parts: Optional[list[ChatPromptEmbedsPart]] = None,
 ) -> ConversationMessage:
     """Parse multiple parts of a chat message.
 
     Builds both the flattened text (`content`) for backward compatibility and an ordered
     `content_parts` list that preserves the interleaved positions of text and media items.
     `content_parts` is kept for text-only messages too when `keep_content_parts` is set.
+    `prompt_embeds` parts render as markers and are appended to
+    `prompt_embeds_parts`; with None they are refused.
     """
     text_parts: list[str] = []
     media_parts: list[MultimodalData] = []
@@ -351,6 +357,18 @@ def parse_chat_message_content_parts(
     media_index = 0
     try:
         for part in parts:
+            if isinstance(part,
+                          dict) and part.get("type") == PROMPT_EMBEDS_PART_TYPE:
+                if prompt_embeds_parts is None:
+                    raise ValueError(
+                        "prompt_embeds content parts are only accepted "
+                        "by /v1/chat/completions.")
+                # Rendered as a marker; the chat route replaces it with the rows.
+                embeds_part = new_chat_part(part)
+                prompt_embeds_parts.append(embeds_part)
+                text_parts.append(embeds_part.marker)
+                content_parts.append(embeds_part.marker)
+                continue
             parse_res = parse_chat_message_content_part(part, mm_data_tracker)
             if parse_res:
                 if isinstance(parse_res, str):
@@ -380,12 +398,14 @@ def parse_chat_message_content_parts(
 
 
 def parse_chat_message_content(
-        message: ChatCompletionMessageParam,
-        mm_data_tracker: MultimodalDataTracker,
-        lenient_tool_call_arguments: bool = False,
-        keep_message_tools: bool = False,
-        keep_text_parts: bool = False,
-        raw_tool_call_arguments: bool = False) -> ConversationMessage:
+    message: ChatCompletionMessageParam,
+    mm_data_tracker: MultimodalDataTracker,
+    lenient_tool_call_arguments: bool = False,
+    keep_message_tools: bool = False,
+    keep_text_parts: bool = False,
+    raw_tool_call_arguments: bool = False,
+    prompt_embeds_parts: Optional[list[ChatPromptEmbedsPart]] = None
+) -> ConversationMessage:
     """Parse the content of a chat message.
 
     With `keep_text_parts`, a content list keeps its text parts as separate
@@ -412,6 +432,7 @@ def parse_chat_message_content(
         content,
         mm_data_tracker,
         keep_content_parts=keep_text_parts and is_part_list,
+        prompt_embeds_parts=prompt_embeds_parts,
     )
     try:
         if role == "assistant":
@@ -600,6 +621,7 @@ def parse_chat_messages_coroutines(
     request_media_io_kwargs: Optional[Dict[str, Dict[str, Any]]] = None,
     model_type_override: Optional[str] = None,
     resolve_media: bool = True,
+    prompt_embeds_parts: Optional[list[ChatPromptEmbedsPart]] = None,
 ) -> Tuple[List[ConversationMessage], Coroutine[Any, Any, tuple[Optional[Dict[
         str, List[Any]]], Optional[Dict[str, List[Any]]]]], list[dict[str,
                                                                       int]]]:
@@ -622,6 +644,9 @@ def parse_chat_messages_coroutines(
         resolve_media: When False the returned coroutine closes the
             pending loads instead of running them and yields
             `(None, None)`.
+        prompt_embeds_parts: List that receives the `prompt_embeds` parts,
+            in order, each rendered as its marker; None refuses such parts.
+            Parts beside multimodal content are refused.
 
     Returns:
         `(conversation, mm_coroutine, mm_placeholder_counts)` where
@@ -674,7 +699,8 @@ def parse_chat_messages_coroutines(
                 lenient_tool_call_arguments,
                 keep_message_tools=serving_extension.keeps_message_tools,
                 keep_text_parts=native_mistral,
-                raw_tool_call_arguments=native_mistral)
+                raw_tool_call_arguments=native_mistral,
+                prompt_embeds_parts=prompt_embeds_parts)
             conversation.append(parsed_msg)
             current_media = parsed_msg["media"]
 
@@ -710,6 +736,10 @@ def parse_chat_messages_coroutines(
 
     # ``item_order`` is populated synchronously by ``add_data``, so it can
     # be returned directly (not through the coroutine).
+    if prompt_embeds_parts and any(msg["media"] for msg in conversation):
+        mm_data_tracker.close_pending()
+        raise ValueError(
+            "prompt_embeds parts cannot be combined with multimodal content.")
     mm_coroutine = (mm_data_tracker.retrieve_all_async()
                     if resolve_media else mm_data_tracker.discard_all_async())
     return (conversation, mm_coroutine, mm_placeholder_counts,

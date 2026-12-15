@@ -189,6 +189,9 @@ class VisualGenResult:
 class VisualGen:
     """High-level API for visual generation."""
 
+    # The client this engine reaches its workers through.
+    _client_class = DiffusionRemoteClient
+
     @classmethod
     @set_api_status("prototype")
     def supported_models(cls) -> List[str]:
@@ -272,13 +275,14 @@ class VisualGen:
                     req_hmac_key=None,
                     resp_hmac_key=None,
                     local_rank=local_rank,
+                    executor_factory=self._client_class.executor_class,
                 )
                 sys.exit(0)
             logger.info(
                 f"VisualGen: rank 0/{world_size} — coordinator + worker (external launch mode)"
             )
 
-        self.executor = DiffusionRemoteClient(
+        self.executor = self._client_class(
             args=self.args,
         )
         self._req_counter = itertools.count()

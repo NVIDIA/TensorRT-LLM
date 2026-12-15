@@ -27,7 +27,7 @@ from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.rpc_worker_mixin import RpcWorkerMixin
 from tensorrt_llm.executor.utils import ErrorResponse, RequestError
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
-from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
+from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -40,7 +40,7 @@ def test_proxy_registers_result_before_immediate_response(send_fails: bool) -> N
     Args:
         send_fails: Whether the RPC send fails instead of returning an error reply.
     """
-    proxy = RpcExecutorMixin()
+    proxy = object.__new__(GenerationExecutorRpcProxy)
     proxy._results = {}
     proxy.rpc_client = MagicMock()
     proxy._get_next_client_id = MagicMock(return_value=17)
@@ -67,6 +67,7 @@ def test_proxy_registers_result_before_immediate_response(send_fails: bool) -> N
 
 
 class _WorkerBaseStub:
+    await_responses_hook: Callable[[], None] | None
     submit = BaseWorker.submit
     proxy_holds_results = False  # an RPC worker keeps every request's result
 
@@ -95,11 +96,12 @@ class _WorkerBaseStub:
 
 
 class _RpcWorkerStub(RpcWorkerMixin, _WorkerBaseStub):
+    postproc_config: SimpleNamespace
     _pop_result = BaseWorker._pop_result
 
     def __init__(self, engine_responses):
         self.engine_responses = engine_responses
-        self.await_responses_hook: Callable[[], None] | None = None
+        self.await_responses_hook = None
         self.engine = SimpleNamespace(
             shutdown_event=Event(),
             execution_error=None,

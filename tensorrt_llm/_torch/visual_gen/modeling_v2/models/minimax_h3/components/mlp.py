@@ -68,6 +68,7 @@ class GatedMLP(nn.Module):
             self.fuse_bf16_gate_up_swiglu
             and h3_gate_up_swiglu.supports_projection(self.gate_up_proj)
         )
+        self._sm_supports_swiglu_block_fp8 = get_sm_version() != 107
 
     def _can_fuse_gate_up_swiglu_bf16(self, x):
         return h3_gate_up_swiglu.can_use(
@@ -82,9 +83,9 @@ class GatedMLP(nn.Module):
             return self.down_proj(h.reshape(*x.shape[:-1], h.shape[-1]))
         h = self.gate_up_proj(x)
         if (
-            self.down_proj.has_fp8_block_scales
+            self._sm_supports_swiglu_block_fp8
+            and self.down_proj.has_fp8_block_scales
             and self.down_proj.packed_sm100
-            and get_sm_version() != 107
         ):
             packed = swiglu_block_fp8(h.reshape(-1, h.shape[-1]))
             out = self.down_proj(packed)
