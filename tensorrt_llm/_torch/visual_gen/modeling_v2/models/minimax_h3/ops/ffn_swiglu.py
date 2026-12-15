@@ -241,7 +241,7 @@ class H3GateUpSwiGLU(OpWrapper):
             (out_features, in_features), in_features
         ):
             return _ensure_rubin_compiled(proj_dev) is not None
-        if ffn_swiglu_cute_u8_available() and ffn_swiglu_cute_shape_ok(
+        if ffn_swiglu_cute_u8_available(proj_dev) and ffn_swiglu_cute_shape_ok(
             (out_features, in_features), in_features
         ):
             _resolve_u8_variants(proj_dev)

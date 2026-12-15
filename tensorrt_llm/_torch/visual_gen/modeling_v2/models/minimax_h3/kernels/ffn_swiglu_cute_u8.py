@@ -24,7 +24,6 @@ from collections.abc import Callable
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 from .ffn_swiglu_cute import I_DIM, K_DIM, N_DIM, ffn_swiglu_cute, validate_gate_up_swiglu_inputs
@@ -615,9 +614,16 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
 _compiled = {}
 
 
-def ffn_swiglu_cute_u8_available() -> bool:
-    """Return True when the SM100 U8-tuned CuTe-DSL FFN Gate+Up+SwiGLU kernel can run."""
-    return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() == 100
+def ffn_swiglu_cute_u8_available(device: torch.device | None = None) -> bool:
+    """Return True when the SM100 U8-tuned CuTe-DSL FFN Gate+Up+SwiGLU kernel can run on ``device``.
+
+    ``None``, or a CUDA device without an index, means the current CUDA device.
+    """
+    if not (_CUTE_DSL_AVAILABLE and torch.cuda.is_available()):
+        return False
+    if device is None or (device.type == "cuda" and device.index is None):
+        device = torch.device("cuda", torch.cuda.current_device())
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 0)
 
 
 def _aligned(tensor: torch.Tensor, align: int = 256) -> bool:
@@ -667,8 +673,10 @@ def _get_compiled(device: torch.device, banded: bool) -> Callable[..., None]:
 def _compiled_or_none(device: torch.device, rows: int) -> Callable[..., None] | None:
     """The compiled kernel for ``rows``, or None when it does not compile on ``device``.
 
-    Nothing is remembered about a failure: the caller keeps the answer (``H3GateUpSwiGLU`` asks
-    once, at load, through ``ffn_swiglu_cute_u8_variants``), and a later call compiles again.
+    Nothing is remembered here about a failure, and a later call compiles again. The caller keeps
+    the answer: ``H3GateUpSwiGLU`` asks once per device, at the first load, through
+    ``ffn_swiglu_cute_u8_variants``, and later loads on that device reuse it, a failed variant
+    included.
     Errors from allocating or launching propagate to the caller.
     """
     try:

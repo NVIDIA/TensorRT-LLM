@@ -80,7 +80,7 @@ requires_sm100 = pytest.mark.skipif(not _sm100(), reason="bundle kernels are SM1
 class _Proj(SimpleNamespace):
     """A projection as ``supports_projection`` sees it at load."""
 
-    def __init__(self, out_features=GATE_UP_N, in_features=HIDDEN):
+    def __init__(self, out_features=GATE_UP_N, in_features=HIDDEN, device=None):
         super().__init__(
             has_any_quant=False,
             tp_size=1,
@@ -88,18 +88,25 @@ class _Proj(SimpleNamespace):
             in_features=in_features,
             out_features=out_features,
         )
+        if device is not None:
+            self.weight = SimpleNamespace(is_cuda=True, device=device)
 
 
 @pytest.fixture
 def sm100_selection(monkeypatch):
-    """A CPU stand-in for an SM100 device 0 with the U8 kernel; records compiles and log lines."""
+    """A CPU stand-in for CUDA devices whose architectures ``state.caps`` gives (device 0 SM100
+    unless a test says otherwise), with the U8 kernel present; records compiles and log lines."""
+    state = SimpleNamespace(
+        variants=frozenset({False, True}), compiles=[], said=[], caps={0: (10, 0)}, current=0
+    )
     monkeypatch.setattr(ffn_swiglu_op_module, "_u8_variants", {})
     monkeypatch.setattr(ffn_swiglu_op_module, "ffn_swiglu_rubin_available", lambda d=None: False)
-    monkeypatch.setattr(ffn_swiglu_op_module, "ffn_swiglu_cute_u8_available", lambda: True)
     monkeypatch.setattr(ffn_swiglu_op_module, "ffn_swiglu_cute_available", lambda d=None: True)
-    monkeypatch.setattr(ffn_swiglu_op_module.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(ffn_swiglu_cute_u8_module, "_CUTE_DSL_AVAILABLE", True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: state.current)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: state.caps[d.index])
     monkeypatch.setattr(ffn_swiglu_op_module.torch.distributed, "is_initialized", lambda: False)
-    state = SimpleNamespace(variants=frozenset({False, True}), compiles=[], said=[])
 
     def variants(device):
         state.compiles.append(device.index)
@@ -134,7 +141,9 @@ def test_load_resolves_the_variants_once_per_device_for_the_kernel_shape(sm100_s
     ],
     ids=["banded-only", "rank3", "none-compiled"],
 )
-def test_load_reports_the_resolved_rows_on_rank0(monkeypatch, sm100_selection, rank, variants, expected):
+def test_load_reports_the_resolved_rows_on_rank0(
+    monkeypatch, sm100_selection, rank, variants, expected
+):
     monkeypatch.setattr(ffn_swiglu_op_module.torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(ffn_swiglu_op_module.torch.distributed, "get_rank", lambda: rank)
     sm100_selection.variants = variants
@@ -146,11 +155,43 @@ def test_load_reports_the_resolved_rows_on_rank0(monkeypatch, sm100_selection, r
 
 
 @pytest.mark.cpu_only
-def test_no_resolution_without_the_u8_kernel(monkeypatch, sm100_selection):
-    """Off SM100 (or without CuTe-DSL) nothing compiles and every call keeps its kernel."""
-    monkeypatch.setattr(ffn_swiglu_op_module, "ffn_swiglu_cute_u8_available", lambda: False)
+@pytest.mark.parametrize("cute_dsl", [True, False], ids=["sm90", "no-cute-dsl"])
+def test_no_resolution_without_the_u8_kernel(monkeypatch, sm100_selection, cute_dsl):
+    """Off SM100, or without CuTe-DSL, nothing compiles and every call keeps its kernel."""
+    sm100_selection.caps = {0: (9, 0) if cute_dsl else (10, 0)}
+    monkeypatch.setattr(ffn_swiglu_cute_u8_module, "_CUTE_DSL_AVAILABLE", cute_dsl)
     assert ffn_swiglu_op_module.h3_gate_up_swiglu.supports_projection(_Proj())
     assert sm100_selection.compiles == [] and ffn_swiglu_op_module._u8_variants == {}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("caps", "current", "device", "compiled_on"),
+    [
+        ({0: (10, 3), 1: (10, 0)}, 0, torch.device("cuda", 1), [1]),
+        ({0: (10, 0), 1: (10, 3)}, 0, torch.device("cuda", 1), []),
+        ({0: (10, 3), 1: (10, 0)}, 1, None, [1]),
+        ({0: (10, 3), 1: (10, 0)}, 1, torch.device("cuda"), [1]),
+        ({0: (10, 0), 1: (10, 3)}, 1, None, []),
+    ],
+    ids=[
+        "sm103-dev0-sm100-proj",
+        "sm100-dev0-sm103-proj",
+        "no-weight-current-sm100",
+        "no-index-current-sm100",
+        "no-weight-current-sm103",
+    ],
+)
+def test_load_checks_the_architecture_of_the_projection_device(
+    sm100_selection, caps, current, device, compiled_on
+):
+    """The load check asks about the projection's device (the current device when the weight has
+    none or no index), not device 0: mixed architectures neither skip an SM100 projection nor
+    compile for another architecture."""
+    sm100_selection.caps, sm100_selection.current = caps, current
+    assert ffn_swiglu_op_module.h3_gate_up_swiglu.supports_projection(_Proj(device=device))
+    assert sm100_selection.compiles == compiled_on
+    assert ffn_swiglu_op_module._u8_variants == {i: frozenset({False, True}) for i in compiled_on}
 
 
 @pytest.mark.cpu_only
@@ -179,7 +220,17 @@ def test_call_routes_by_rows_and_the_variants_resolved_at_load(
         ffn_swiglu_op_module, "ffn_swiglu_cute", lambda x, w: routed.append(("stock", x.shape[0]))
     )
     w = SimpleNamespace(shape=(GATE_UP_N, HIDDEN))
-    rows_seen = (U8_MIN - 1, U8_MIN, 4720, BANDED_MIN - 1, BANDED_MIN, U8_MAX, U8_MAX + 1, 512, 9478)
+    rows_seen = (
+        U8_MIN - 1,
+        U8_MIN,
+        4720,
+        BANDED_MIN - 1,
+        BANDED_MIN,
+        U8_MAX,
+        U8_MAX + 1,
+        512,
+        9478,
+    )
     for rows in rows_seen:
         x = SimpleNamespace(shape=(rows, HIDDEN), device=torch.device("cuda", device))
         ffn_swiglu_op_module.h3_gate_up_swiglu(x, w)
@@ -221,7 +272,9 @@ def test_op_takes_the_u8_kernel_with_the_default_bytes_across_the_range(rows):
     assert ffn_swiglu_cute_u8_module.ffn_swiglu_cute_u8_available()
     op = ffn_swiglu_op_module.h3_gate_up_swiglu
     assert op.supports_projection(_Proj())
-    assert ffn_swiglu_op_module._u8_variants[torch.cuda.current_device()] == frozenset({False, True})
+    assert ffn_swiglu_op_module._u8_variants[torch.cuda.current_device()] == frozenset(
+        {False, True}
+    )
     x = _activation(rows, HIDDEN, seed=rows)
     w = _weight(GATE_UP_N, HIDDEN, seed=7)
     x[: rows // 8, :] -= 60.0  # gates far below zero exercise the exponent clamp
@@ -346,7 +399,9 @@ def test_gated_mlp_built_with_the_fused_path_runs_the_u8_kernel():
         fuse_bf16_gate_up_swiglu=True,
     ).cuda()
     assert mlp._fuse_gate_up_swiglu_static
-    assert ffn_swiglu_op_module._u8_variants[torch.cuda.current_device()] == frozenset({False, True})
+    assert ffn_swiglu_op_module._u8_variants[torch.cuda.current_device()] == frozenset(
+        {False, True}
+    )
     with torch.no_grad():
         mlp.gate_up_proj.weight.copy_(_weight(GATE_UP_N, HIDDEN, seed=7))
         mlp.down_proj.weight.copy_(_weight(HIDDEN, GATE_UP_N // 2, seed=8))
