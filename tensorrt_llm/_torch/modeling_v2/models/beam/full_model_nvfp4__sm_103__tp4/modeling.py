@@ -90,6 +90,23 @@ def _checkpoint_config(pretrained_config: PretrainedConfig | None) -> tuple:
     return checkpoint_dir, check_checkpoint(checkpoint_dir)
 
 
+def _draft_position_capacity(served: int, advertised: int, spec_config) -> int:
+    """Cover the executor's speculative rows and the drafter's final lookahead block."""
+    from tensorrt_llm._torch.speculative import get_num_extra_kv_tokens
+    from tensorrt_llm._torch.speculative.dflash import dflash_position_ceiling
+
+    if advertised < served:
+        raise ValueError(
+            f"Beam DFlash drafter supports {advertised} positions, but max_seq_len is {served}. "
+            "Lower max_seq_len or use the matching Beam drafter."
+        )
+    # Bound both eager and overlap execution. Only the drafter's internal position
+    # table needs this padding. It never raises the target's request limit.
+    width = spec_config.tokens_per_gen_step
+    runtime = served + 2 * (width - 1) + get_num_extra_kv_tokens(spec_config)
+    return max(advertised, dflash_position_ceiling(runtime, width, spec_config.max_draft_len))
+
+
 def _log_trace(phase: str, trace: list) -> None:
     """Record the stages a traced step executed, in what order, and its requests' spans."""
     layers = [r["layer"] for r in trace if r["stage"] == "layer"]
@@ -316,6 +333,13 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             read_config(spec_config.speculative_model),
             checkpoint_config,
             spec_config.target_layer_ids,
+        )
+        # The external drafter has its own config. Size RoPE before its layers are built.
+        draft = self.draft_config.pretrained_config
+        draft.max_position_embeddings = _draft_position_capacity(
+            model_config.max_seq_len or model_config.pretrained_config.max_position_embeddings,
+            draft.max_position_embeddings,
+            spec_config,
         )
         draft_algo = self.draft_config.quant_config.kv_cache_quant_algo
         if (None if draft_algo is None else QuantAlgo(draft_algo)) != self.kv_cache_quant_algo:
