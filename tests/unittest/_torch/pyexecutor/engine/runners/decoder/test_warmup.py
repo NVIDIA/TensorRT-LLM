@@ -2957,11 +2957,13 @@ class _TrackableBuffer(bytearray):
     ],
 )
 def test_warmup_releases_split_segment_only_for_eligible_eager_workspace(
+    monkeypatch: pytest.MonkeyPatch,
     mode: str,
     expect_released: bool,
     expect_serving_reclaimer: bool,
 ) -> None:
     """Free split eager-scratch storage before empty_cache() only when safe and uncaptured."""
+    monkeypatch.setenv("TRTLLM_RECLAIM_WORKSPACE", "1")
     config = decoder_config()
     model = DummyModel(torch.half)
     backend = Mock(
@@ -2978,8 +2980,6 @@ def test_warmup_releases_split_segment_only_for_eligible_eager_workspace(
     engine = decoder_warmup(config, model=model, graphs=graphs)
     engine._eager_workspace_reclaimable = True
 
-    backing = _TrackableBuffer(48)
-    storage_ref = weakref.ref(backing)
     with patch.object(TrtllmAttentionMetadata, "_post_init_with_buffers", lambda self, _b: None):
         metadata = TrtllmAttentionMetadata(
             seq_lens=None,
@@ -2987,67 +2987,104 @@ def test_warmup_releases_split_segment_only_for_eligible_eager_workspace(
             max_num_requests=4,
             max_num_tokens=16,
             max_seq_len=16,
-            workspace=torch.frombuffer(backing, dtype=torch.int8),
+            workspace=None,
             locality_domain_enabled=(mode == "ineligible_locality_domain"),
         )
-    del backing
-    plan_view = None
-    if mode == "ineligible_non_reclaimable_primts":
-        metadata.workspace_reclaimable = False
-        plan_view = metadata.workspace[:16]
     engine._metadata.attn_metadata = metadata
+
+    storage_refs: list[weakref.ReferenceType[_TrackableBuffer]] = []
+    plan_view: torch.Tensor | None = None
+    mamba_done = False
+
+    def _mamba_warmup(*_args, **_kwargs) -> None:
+        nonlocal mamba_done, plan_view
+        backing = _TrackableBuffer(48)
+        storage_refs.append(weakref.ref(backing))
+        metadata.workspace = torch.frombuffer(backing, dtype=torch.int8)
+        del backing
+        if mode == "ineligible_non_reclaimable_primts":
+            metadata.workspace_reclaimable = False
+            plan_view = metadata.workspace[:16]
+        mamba_done = True
 
     cache_manager = _StandInMambaCacheManager(available_tokens=64)
     resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: cache_manager})
 
-    storage_freed_at_empty_cache: list[bool] = []
-    guard_entered = 0
+    events: list[str] = []
+    flush_observations: list[tuple[bool, bool, bool]] = []
     in_guard = False
+    orig_torch_empty = torch.empty
+
+    def _tracking_empty(*args, **kwargs):
+        out = orig_torch_empty(*args, **kwargs)
+        if mamba_done:
+            events.append("alloc_replacement")
+        return out
 
     @contextlib.contextmanager
     def _fake_release_guard():
-        nonlocal guard_entered, in_guard
-        guard_entered += 1
+        nonlocal in_guard
+        events.append("guard_enter")
         in_guard = True
         try:
             yield
         finally:
             in_guard = False
+            if metadata.workspace is None:
+                events.append("guard_exit_dropped")
 
     def _empty_cache() -> None:
         if in_guard:
             raise AssertionError("empty_cache() must run after release_guard() exits")
         gc.collect()
-        storage_freed_at_empty_cache.append(storage_ref() is None)
+        events.append("empty_cache")
+        flush_observations.append(
+            (
+                metadata.workspace is None,
+                bool(storage_refs) and storage_refs[0]() is None,
+                "alloc_replacement" not in events,
+            )
+        )
 
-    with (
-        patch.object(decoder_warmup_module, "warmup_sampling_module"),
-        patch.object(decoder_warmup_module, "log_mem_snapshot"),
-        patch.object(decoder_warmup_module.AutoTuner, "get"),
-        patch.object(engine, "_prewarm_fmha_libraries"),
-        patch.object(engine, "_prewarm_cute_dsl_indexer_q"),
-        patch.object(engine, "_prewarm_throwaway_topk"),
-        patch.object(engine, "_prewarm_model_decode_kernels"),
-        patch.object(engine, "_prewarm_prims_ts_sparse_mla"),
-        patch.object(engine, "_run_attention_warmup"),
-        patch.object(engine, "_run_autotuner_warmup"),
-        patch.object(engine, "_run_mamba_hybrid_warmup"),
-        patch.object(engine, "_prewarm_lowm_mma_row_buckets"),
-        patch.object(engine, "_prewarm_fp8_low_m_gemms"),
-        patch.object(graphs, "warmup_and_capture"),
-        patch.object(engine._prims_ts_dense_mla_warmup, "run"),
-        patch.object(engine, "_warmup_dg_paged_mqa_logits_metadata"),
-        patch.object(engine, "_warmup_cute_dsl_radix_topk"),
-        patch.object(graphs, "preallocate_padding_dummies"),
-        patch.object(
-            decoder_warmup_module, "release_guard", side_effect=_fake_release_guard, create=True
-        ),
-        patch.object(torch.cuda, "empty_cache", side_effect=_empty_cache),
+    for attr in (
+        "_prewarm_fmha_libraries",
+        "_prewarm_cute_dsl_indexer_q",
+        "_prewarm_throwaway_topk",
+        "_prewarm_model_decode_kernels",
+        "_prewarm_prims_ts_sparse_mla",
+        "_run_attention_warmup",
+        "_run_autotuner_warmup",
+        "_prewarm_lowm_mma_row_buckets",
+        "_prewarm_fp8_low_m_gemms",
+        "_warmup_dg_paged_mqa_logits_metadata",
+        "_warmup_cute_dsl_radix_topk",
     ):
-        reclaimer = engine._warmup_scheduled(resource_manager, cache_manager)
+        monkeypatch.setattr(engine, attr, Mock())
+    monkeypatch.setattr(decoder_warmup_module, "warmup_sampling_module", Mock())
+    monkeypatch.setattr(decoder_warmup_module, "log_mem_snapshot", Mock())
+    monkeypatch.setattr(decoder_warmup_module.AutoTuner, "get", Mock())
+    monkeypatch.setattr(engine, "_run_mamba_hybrid_warmup", _mamba_warmup)
+    monkeypatch.setattr(graphs, "warmup_and_capture", Mock())
+    monkeypatch.setattr(engine._prims_ts_dense_mla_warmup, "run", Mock())
+    monkeypatch.setattr(graphs, "preallocate_padding_dummies", Mock())
+    monkeypatch.setattr(decoder_warmup_module, "release_guard", _fake_release_guard, raising=False)
+    monkeypatch.setattr(torch, "empty", _tracking_empty)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _empty_cache)
+    reclaimer = engine._warmup_scheduled(resource_manager, cache_manager)
 
-    assert storage_freed_at_empty_cache and storage_freed_at_empty_cache[0] is expect_released
-    assert guard_entered == (1 if expect_released else 0)
+    assert len(storage_refs) == 1
+    assert flush_observations and flush_observations[0] == (expect_released, expect_released, True)
+    if expect_released:
+        assert events[:4] == [
+            "guard_enter",
+            "guard_exit_dropped",
+            "empty_cache",
+            "alloc_replacement",
+        ]
+        assert events.count("alloc_replacement") == 1
+    else:
+        assert "guard_enter" not in events
+        assert "alloc_replacement" not in events
     assert metadata.workspace is not None
     assert metadata.workspace.numel() == 48
     assert metadata.workspace.untyped_storage().nbytes() == 48

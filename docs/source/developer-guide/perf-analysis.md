@@ -15,12 +15,16 @@ Given the potential long runtimes of Large Languages Models (LLMs) and the diver
 workspace memory on supported PyTorch fallback paths. After three consecutive
 underfilled model forwards, excess capacity is released to the PyTorch allocator,
 without shrinking below the warmup baseline. CUDA graph workspace is unchanged.
+Before CUDA graph capture, decoder warmup also reallocates uncaptured eager
+attention scratch across the post-Mamba cache flush, including breakable prefill.
+Releasing the pinned segment before KV-cache sizing can leave more memory
+available for the initial KV cache.
 
 This can reduce memory retained after workload spikes, but demand tracking and
 repeated reclamation/reallocation can affect performance. It does not reduce the
 initial spike's allocation requirement or necessarily reduce allocator-reserved
 memory. Set `TRTLLM_RECLAIM_WORKSPACE=0` before starting the process to disable
-this behavior if it causes performance regression. This setting also controls eager CUTLASS MoE runner workspace reclamation.
+both warmup relocation and serving-time reclamation. This setting also controls eager CUTLASS MoE runner workspace reclamation.
 CUTLASS uses its native workspace sizing to accumulate the maximum demand across
 all layers and chunks in a model forward. After three successful forwards using at most half the retained capacity, it
 replaces the backing with the larger of that window's maximum demand and the
