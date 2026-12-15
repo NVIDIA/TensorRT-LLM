@@ -230,21 +230,41 @@ class OomKvCacheBorrower:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 freed_bytes = int(kv_manager.borrow_gpu_memory_for_oom(target_borrow))
-                if freed_bytes > 0:
-                    self._borrow_events += 1
-                    self._total_borrowed_bytes += freed_bytes
-                    if self._on_memory_freed is not None:
-                        self._on_memory_freed(freed_bytes)
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    get_status = getattr(kv_manager, "get_oom_borrow_quota_status", None)
-                    if callable(get_status):
-                        current_quota, baseline_quota = get_status()
             except recoverable as exc:
                 logger.warning(
                     f"OOM KV-cache borrow at {site!r} failed ({type(exc).__name__}: {exc})"
                 )
                 return 0
+            if freed_bytes > 0:
+                self._borrow_events += 1
+                self._total_borrowed_bytes += freed_bytes
+                # Post-shrink helpers are best-effort: the KV GPU tier shrink has already
+                # committed, so a failure here must not hide freed_bytes and skip the retry.
+                if self._on_memory_freed is not None:
+                    try:
+                        self._on_memory_freed(freed_bytes)
+                    except recoverable as exc:
+                        logger.warning(
+                            f"OOM KV-cache borrow post-shrink callback at {site!r} failed "
+                            f"({type(exc).__name__}: {exc})"
+                        )
+                if torch.cuda.is_available():
+                    try:
+                        torch.cuda.empty_cache()
+                    except RuntimeError as exc:
+                        logger.debug(
+                            f"OOM KV-cache borrow empty_cache after shrink at {site!r} failed "
+                            f"({type(exc).__name__}: {exc})"
+                        )
+                get_status = getattr(kv_manager, "get_oom_borrow_quota_status", None)
+                if callable(get_status):
+                    try:
+                        current_quota, baseline_quota = get_status()
+                    except recoverable as exc:
+                        logger.debug(
+                            f"OOM KV-cache borrow quota status read at {site!r} failed "
+                            f"({type(exc).__name__}: {exc})"
+                        )
 
         if freed_bytes > 0:
             quota_detail = ""
