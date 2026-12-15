@@ -3501,7 +3501,7 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
         torch.cuda.current_device()
     ):
         pytest.skip("SM103 H8 sparse decode kernel required")
-    rows = 24
+    rows = 64
     layout = CSA2Layout((0,), (), (), index_topk=512, window_size=128)
     manager = CSA2CacheManager(
         KvCacheConfig(
@@ -3573,21 +3573,23 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
             pos: torch.Tensor,
             prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
             out: torch.Tensor | None = None,
-        ) -> torch.Tensor | None:
+            **kwargs,
+        ):
             seen_preq.append(prequantized)
             if prequantized is None:
                 seen_bf16.append(output.clone())
-            return orig_proj(output, pos, prequantized=prequantized, out=out)
+            assert out is None or kwargs.get("streamk_mhc") is None
+            return orig_proj(output, pos, prequantized=prequantized, out=out, **kwargs)
 
         monkeypatch.setattr(model, "_project_output_mxfp8", rec_proj)
 
-        def run(fused: bool) -> torch.Tensor:
+        def run(fused: bool, **kwargs) -> torch.Tensor:
             swa_buf.copy_(swa_base)
             metadata.reset_routing()
             with monkeypatch.context() as patch:
                 if not fused:
                     patch.setattr(model, "_rope_tables_match", lambda: False)
-                return model(hidden, positions, metadata)
+                return model(hidden, positions, metadata, **kwargs)
 
         unfused = run(False)
         assert seen_preq[-1] is None and len(seen_bf16) == 1
@@ -3600,6 +3602,10 @@ def test_sm103_h8_module_forward_mxfp8_and_cuda_graph(monkeypatch: pytest.Monkey
         assert torch.equal(preq[0].view(torch.uint8), ef.view(torch.uint8))
         assert torch.equal(preq[1], es)
         torch.testing.assert_close(fused, unfused, atol=0, rtol=0)
+        request = SimpleNamespace(project=lambda _: pytest.fail("out must bypass Stream-K"))
+        out = torch.empty_like(fused)
+        assert run(True, out=out, streamk_mhc=request) is out
+        torch.testing.assert_close(out, fused, atol=0, rtol=0)
         # Warm CUDA graph replay with changing hidden and positions matches unfused bit-for-bit.
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):

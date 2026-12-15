@@ -30,6 +30,8 @@ def streamk_column_masks(layout: StreamKLayout, cols: int, k_blocks: int) -> tup
         start = tile * k_blocks
         first = ((start + 1) * layout.clusters - 1) // iters
         last = ((start + k_blocks) * layout.clusters - 1) // iters
+        if last - first >= layout.max_planes:
+            raise ValueError("Stream-K tile requires more partial planes than allocated")
         for plane in range(last - first):
             masks[plane] |= 1 << tile
     return tuple(masks)

@@ -4562,31 +4562,33 @@ def test_private_engram_table_refit_preserves_storage_and_lookups(monkeypatch):
 
 @pytest.mark.cpu_only
 def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
-    from tensorrt_llm._torch.models import modeling_deepseekv41 as model
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import Csa2ObPartials
 
-    attn = model.DeepseekV41Attention.__new__(model.DeepseekV41Attention)
+    attn = v41.DeepseekV41Attention.__new__(v41.DeepseekV41Attention)
     torch.nn.Module.__init__(attn)
     attn.o_b_proj = SimpleNamespace(reduce_output=False)
 
     def project(_, hidden_states, positions, metadata, *, hidden_states_mxfp8, streamk_mhc):
-        assert streamk_mhc == (model.Csa2ObMhc(1e-6, True, False) if len(positions) == 64 else None)
-        return hidden_states
+        assert streamk_mhc == (v41.Csa2ObMhc(1e-6, True, False) if len(positions) == 64 else None)
+        return projected
 
-    monkeypatch.setattr(model.CSA2Attention, "forward", project)
-    monkeypatch.setattr(model, "is_in_breakable_cuda_graph", lambda: False)
+    monkeypatch.setattr(v41.CSA2Attention, "forward", project)
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: False)
     norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
 
     def pre_mapping(r, *args, return_coeff_event=False, **kwargs):
         result = (None, None, None, r[:, 0])
         return (*result, None) if return_coeff_event else result
 
+    def split(x, r, *args, **kwargs):
+        assert x is projected
+        return r, None, None, None, r[:, 0], None
+
     decoder = SimpleNamespace(
         engram=None,
         _mhc_split=lambda *args, ffn=False, **kwargs: ffn,
         hc_attn=SimpleNamespace(pre_mapping_lagged=pre_mapping),
-        hc_ffn=SimpleNamespace(
-            split_hc_lagged=lambda x, r, *a, **kw: (r, None, None, None, x, None)
-        ),
+        hc_ffn=SimpleNamespace(split_hc_lagged=split),
         input_layernorm=norm,
         post_attention_layernorm=norm,
         self_attn=attn,
@@ -4602,7 +4604,8 @@ def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
     )
     for rows in (64, 63):
         residual = torch.randn(rows, 4, 8)
-        state = model.DeepseekV41DecoderLayer.forward(
-            decoder, torch.arange(rows), model.HCState.resolved(residual), None
+        projected = object.__new__(Csa2ObPartials) if rows == 64 else residual[:, 0]
+        state = v41.DeepseekV41DecoderLayer.forward(
+            decoder, torch.arange(rows), v41.HCState.resolved(residual), None
         )
         torch.testing.assert_close(state.x_prev, residual[:, 0])

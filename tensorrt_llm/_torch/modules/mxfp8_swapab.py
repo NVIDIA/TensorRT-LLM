@@ -335,9 +335,7 @@ def _gemm_cache_key(
         clusters,
     )
     if cfg.stream_k:
-        key = (*key, "streamk", cfg.stream_k_planes, defer_streamk)
-        if cfg.swap_ab and not defer_streamk:
-            key = (*key, m_exec, n, k)
+        return (*key, "streamk", cfg.stream_k_planes, defer_streamk, m_exec, n, k)
     return key
 
 
@@ -448,24 +446,18 @@ def _run_cutedsl_mxfp8_gemm(
         psa = ptr(act_scale, cutlass.Float8E8M0FNU, 16)
         psb = ptr(weight_scale, cutlass.Float8E8M0FNU, 16)
         pc = ptr(partials, cutlass.Float32 if cfg.stream_k else cutlass.BFloat16, 16)
-        streamk_args = (
-            {"stream_k_out": ptr(out, cutlass.BFloat16, 16)}
-            if cfg.stream_k and out is not None
-            else {}
-        )
-        if streamk_args:
+        streamk_args = {}
+        if cfg.stream_k:
             tile_m = cfg.tile[0] // (2 if cfg.tile[0] == 256 else 1)
-            layout = StreamKLayout(
-                m_exec,
-                tile_m * cfg.cluster[0],
-                cfg.tile[1] * cfg.cluster[1],
-                clusters,
-                cfg.stream_k_planes,
-            )
+            cluster_m, cluster_n = tile_m * cfg.cluster[0], cfg.tile[1] * cfg.cluster[1]
+            layout = StreamKLayout(m_exec, cluster_m, cluster_n, clusters, cfg.stream_k_planes)
             masks = streamk_column_masks(layout, n, (k + 127) // 128)
-            if not masks:
+            if not masks or not cfg.swap_ab:
                 raise ValueError("Stream-K reduction requires a one-row Swap-AB grid")
-            streamk_args["stream_k_masks"] = masks
+            if out is not None:
+                streamk_args = dict(
+                    stream_k_out=ptr(out, cutlass.BFloat16, 16), stream_k_masks=masks
+                )
         if cfg.swap_ab:
             compiled = cute.compile(
                 gemm.wrapper,
@@ -508,7 +500,6 @@ def _run_cutedsl_mxfp8_gemm(
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                 False,
                 options="--opt-level 2 --enable-tvm-ffi",
-                **streamk_args,
             )
         store[key] = compiled
 
@@ -529,6 +520,7 @@ def _run_cutedsl_mxfp8_gemm(
             *((out.data_ptr(),) if cfg.stream_k and out is not None else ()),
         )
     else:
+        assert out is not None
         compiled(
             m_exec,
             n,
@@ -540,9 +532,8 @@ def _run_cutedsl_mxfp8_gemm(
             weight.data_ptr(),
             act_scale.data_ptr(),
             weight_scale.data_ptr(),
-            partials.data_ptr(),
+            out.data_ptr(),
             alpha,
-            *((out.data_ptr(),) if cfg.stream_k and out is not None else ()),
         )
     if out is None:
         return partials

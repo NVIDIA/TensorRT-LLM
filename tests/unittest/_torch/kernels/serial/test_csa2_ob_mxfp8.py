@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.custom_ops.mxfp8_gemm import MXFP8GemmUnifiedRunner
+from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
 from tensorrt_llm._torch.modules import mxfp8_swapab
 from tensorrt_llm._torch.modules.mxfp8_swapab import (
     CSA2_STREAMK_CLUSTERS,
@@ -25,8 +27,7 @@ pytestmark = pytest.mark.skipif(
 def ob_inputs(request):
     def quantize(rows):
         x = torch.randn(rows, 8192, dtype=torch.bfloat16, device="cuda")
-        fp8, scale = torch.ops.trtllm.mxfp8_quantize(x, True)
-        return fp8, scale
+        return torch.ops.trtllm.mxfp8_quantize(x, True)
 
     return [*quantize(getattr(request, "param", 1536)), *quantize(5120)]
 
@@ -35,6 +36,9 @@ def ob_inputs(request):
 def _fill_scales_after_pdl(scales, count: tl.constexpr):
     tl.extra.cuda.gdc_launch_dependents()
     tl.extra.cuda.gdc_wait()
+    start = tl.extra.cuda.globaltimer()
+    while tl.extra.cuda.globaltimer() - start < 200_000:
+        pass
     for block in range(tl.cdiv(count, 1024)):
         i = block * 1024 + tl.arange(0, 1024)
         tl.store(scales + i, 127, i < count)
@@ -50,12 +54,12 @@ def test_high_ob_tactics_bitwise_and_graph(ob_inputs, monkeypatch):
         pytest.skip("Requires 15 eight-CTA clusters")
     tactic = ("cutedsl_sm103_ob", 0)
     runner(ob_inputs, tactic=tactic)
-    runner(ob_inputs)
     scale_bytes = ob_inputs[-1].view(torch.uint8)
 
     def write_scales():
-        # pyrefly: ignore [unexpected-keyword]  # Triton consumes this launch option.
-        _fill_scales_after_pdl[(1,)](scale_bytes, scale_bytes.numel(), launch_pdl=True)
+        if TRTLLM_ENABLE_PDL:
+            # pyrefly: ignore [unexpected-keyword]  # Triton consumes this launch option.
+            _fill_scales_after_pdl[(1,)](scale_bytes, scale_bytes.numel(), launch_pdl=True)
 
     write_scales()
     graph = torch.cuda.CUDAGraph()
@@ -65,8 +69,9 @@ def test_high_ob_tactics_bitwise_and_graph(ob_inputs, monkeypatch):
         captured = runner(ob_inputs, tactic=tactic)
     act = ob_inputs[0]
     act.copy_(act[:1].clone().expand_as(act))
-    expected = runner([*ob_inputs[:-1], torch.full_like(scale_bytes, 127)])
-    scale_bytes.fill_(126)
+    expected = runner(ob_inputs)
+    if TRTLLM_ENABLE_PDL:
+        scale_bytes.fill_(126)
     graph.replay()
     assert torch.equal(captured.view(torch.uint8), expected.view(torch.uint8))
 
@@ -88,6 +93,7 @@ def test_ob_streamk_accuracy_and_graph(ob_inputs, monkeypatch):
     tactic = ("cutedsl_sm103_ob", 1)
     assert tactic in runner.get_valid_tactics(ob_inputs, None)
     act, a_scale, weight, weight_scale = ob_inputs
+    project = partial(runner, ob_inputs, tactic=tactic)
     if act.shape[0] == 32:
         from tensorrt_llm._torch.custom_ops import torch_custom_ops
         from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention import (
@@ -103,13 +109,7 @@ def test_ob_streamk_accuracy_and_graph(ob_inputs, monkeypatch):
         monkeypatch.setattr(v2, "_tuned", set())
         v2._tune_weight(weight, weight_scale)
         alpha = torch.ones(1, device=act.device)
-
-        def project():
-            return v2._quantized_gemm(act, a_scale, weight, weight_scale, alpha)
-    else:
-
-        def project():
-            return runner(ob_inputs, tactic=tactic)
+        project = partial(v2._quantized_gemm, act, a_scale, weight, weight_scale, alpha)
 
     project()
     runner(ob_inputs)
@@ -117,7 +117,6 @@ def test_ob_streamk_accuracy_and_graph(ob_inputs, monkeypatch):
     with torch.cuda.graph(graph):
         assert tactic in runner.get_valid_tactics(ob_inputs, None)
         captured = project()
-    # A repeated row exercises the same partial-plane layout with new values.
     row = act[:1].clone()
     act.copy_(row.expand_as(act))
     ref = runner(ob_inputs)
@@ -133,8 +132,8 @@ def test_ob_streamk_accuracy_and_graph(ob_inputs, monkeypatch):
 
 
 @pytest.mark.parametrize("ob_inputs", [64], indirect=True)
-@pytest.mark.parametrize("nvfp4,residual_after_wait", [(False, False), (True, True)])
-def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, residual_after_wait, monkeypatch):
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, monkeypatch):
     from tensorrt_llm._torch.attention.backends.sparse.csa2.module import DeepseekV41Attention
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
     from tensorrt_llm._torch.modules.mhc.hyper_connection import mHC
@@ -151,7 +150,7 @@ def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, residual_after_wait, monkeyp
     ):
         pytest.skip("Requires PDL and a full GB300 launch")
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
-    request = Csa2ObMhc(1e-6, residual_after_wait=residual_after_wait, nvfp4=nvfp4)
+    request = Csa2ObMhc(1e-6, residual_after_wait=nvfp4, nvfp4=nvfp4)
     linear = SimpleNamespace(
         weight=weight,
         weight_scale=weight_scale,
@@ -181,7 +180,7 @@ def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, residual_after_wait, monkeyp
             norm,
             norm_eps,
             nvfp4_scale=scale,
-            residual_after_wait=residual_after_wait,
+            residual_after_wait=nvfp4,
         )
         out = result[4]
         return (
@@ -197,9 +196,8 @@ def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, residual_after_wait, monkeyp
 
     fused()
     project = DeepseekV41Attention._quantized_o_b
-    ordinary = project(attn, act, scales, streamk_mhc=request, allowed_backends=("trtllm_cutlass",))
-    assert isinstance(ordinary, torch.Tensor)
-    cold = Csa2ObMhc(3e-6, residual_after_wait, nvfp4)
+    cold = Csa2ObMhc(3e-6, nvfp4, nvfp4)
+    operands = (act, scales.view(torch.uint8), weight, weight_scale.view(torch.uint8))
     if not nvfp4:
         split(project(attn, act, scales), cold.norm_eps)
     fallback = ()
@@ -211,15 +209,11 @@ def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, residual_after_wait, monkeyp
             assert isinstance(ordinary, torch.Tensor)
             fallback = split(ordinary, cold.norm_eps)
     act.copy_(act[:1].clone().expand_as(act))
-    expected = split(
-        _run_cutedsl_mxfp8_gemm(
-            act,
-            scales.view(torch.uint8),
-            weight,
-            weight_scale.view(torch.uint8),
-            _CSA2_STREAMK_CONFIG,
-        )
-    )
+    native = project(attn, act, scales, streamk_mhc=request, allowed_backends=("trtllm_cutlass",))
+    assert isinstance(native, torch.Tensor)
+    streamk = _run_cutedsl_mxfp8_gemm(*operands, _CSA2_STREAMK_CONFIG)
+    torch.testing.assert_close(streamk, native, atol=0.02, rtol=0.02)
+    expected = split(streamk)
     if not nvfp4:
         fallback_ref = split(project(attn, act, scales), cold.norm_eps)
         captured, expected = captured + fallback, expected + fallback_ref
