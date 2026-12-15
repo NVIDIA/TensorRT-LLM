@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import (Any, Callable, Dict, Iterable, Iterator, List, Optional,
-                    Tuple)
+                    Protocol, Tuple)
 
 import click
 import numpy as np
@@ -995,7 +995,92 @@ def _evaluated_samples(results: dict) -> Optional[int]:
                for count in counts.values()) if counts else None
 
 
+class _TaskEvaluatorFactory(Protocol):
+
+    def __call__(self, *, dataset_path: Optional[str],
+                 num_samples: Optional[int], random_seed: int,
+                 apply_chat_template: bool, fewshot_as_multiturn: bool,
+                 num_fewshot: Optional[int], stop_strings: Optional[List[str]],
+                 system_prompt: Optional[str], is_multimodal: bool,
+                 chat_template_kwargs: Optional[dict[str,
+                                                     Any]], log_samples: bool,
+                 output_path: Optional[str], output_dir: Optional[str],
+                 post_process_fn: Optional[Callable[[str], str]],
+                 preserve_caller_max_tokens: bool) -> "LmEvalEvaluator":
+        ...
+
+
+def _run_task_command(factory: _TaskEvaluatorFactory, ctx: click.Context,
+                      **kwargs) -> tuple[float, Optional[int]]:
+    llm: PyTorchLLM = ctx.obj
+
+    # Resolve the post-processor: accept a callable (already-bound) or a
+    # string key coming from CLI flags.
+    post_process_fn = kwargs.pop("post_process_fn", None)
+    if isinstance(post_process_fn, str):
+        if post_process_fn == "strip_thinking_mmmu":
+            from .post_processing import strip_thinking_and_extract_mmmu_answer
+            post_process_fn = strip_thinking_and_extract_mmmu_answer
+        elif post_process_fn == "kimi_k3_mmmu":
+            from .post_processing import extract_kimi_k3_mmmu_answer
+            post_process_fn = extract_kimi_k3_mmmu_answer
+        else:
+            raise click.BadParameter(
+                f"Unknown --post_process_fn={post_process_fn!r}; expected "
+                "'strip_thinking_mmmu' or 'kimi_k3_mmmu'.")
+
+    evaluator = factory(
+        dataset_path=kwargs.pop("dataset_path", None),
+        num_samples=kwargs.pop("num_samples", None),
+        random_seed=kwargs.pop("random_seed", 0),
+        apply_chat_template=kwargs.pop("apply_chat_template", False),
+        fewshot_as_multiturn=kwargs.pop("fewshot_as_multiturn", False),
+        num_fewshot=kwargs.pop("num_fewshot", None),
+        stop_strings=kwargs.pop("stop_strings", None),
+        system_prompt=kwargs.pop("system_prompt", None),
+        is_multimodal=kwargs.pop("is_multimodal", False),
+        chat_template_kwargs=kwargs.pop("chat_template_kwargs", None),
+        log_samples=kwargs.pop("log_samples", False),
+        output_path=kwargs.pop("output_path", None),
+        output_dir=kwargs.pop("output_dir", None),
+        post_process_fn=post_process_fn,
+        preserve_caller_max_tokens=kwargs.pop("preserve_caller_max_tokens",
+                                              False))
+    # Optional sampling overrides (default: greedy, as before).
+    # When any of temperature / top_p / top_k / seed is set, the wrapper
+    # uses CLI values in preference to the task yaml's gen_kwargs so
+    # model-card sampling recipes can be faithfully reproduced.
+    temperature = kwargs.pop("temperature", None)
+    top_p = kwargs.pop("top_p", None)
+    top_k = kwargs.pop("top_k", None)
+    seed = kwargs.pop("sampling_seed", None)
+    sampling_override = any(x is not None
+                            for x in (temperature, top_p, top_k, seed))
+    sp_kwargs = {}
+    if temperature is not None:
+        sp_kwargs["temperature"] = float(temperature)
+    if top_p is not None:
+        sp_kwargs["top_p"] = float(top_p)
+    if top_k is not None:
+        sp_kwargs["top_k"] = int(top_k)
+    if seed is not None:
+        sp_kwargs["seed"] = int(seed)
+    sampling_params = SamplingParams(
+        max_tokens=kwargs.pop("max_output_length"),
+        truncate_prompt_tokens=kwargs.pop("max_input_length"),
+        stop=kwargs.pop("stop", None),
+        **sp_kwargs)
+    score = evaluator.evaluate(llm,
+                               sampling_params,
+                               sampling_override=sampling_override)
+    llm.shutdown()
+    return float(score), evaluator.evaluated_samples
+
+
 class LmEvalEvaluator(Evaluator):
+
+    # CLI subclasses bind the lm-eval task name in their constructors.
+    command_harness = classmethod(_run_task_command)
 
     def __init__(self,
                  task_name: str,
@@ -1232,73 +1317,6 @@ class LmEvalEvaluator(Evaluator):
                 f"lm-eval {self.task_name} average accuracy: {result_acc:.2f}")
         self.evaluated_samples = _evaluated_samples(results)
         return result_acc
-
-    @classmethod
-    def command_harness(cls, ctx, **kwargs) -> tuple[float, Optional[int]]:
-        llm: PyTorchLLM = ctx.obj
-
-        # Resolve the post-processor: accept a callable (already-bound) or a
-        # string key coming from CLI flags.
-        post_process_fn = kwargs.pop("post_process_fn", None)
-        if isinstance(post_process_fn, str):
-            if post_process_fn == "strip_thinking_mmmu":
-                from .post_processing import \
-                    strip_thinking_and_extract_mmmu_answer
-                post_process_fn = strip_thinking_and_extract_mmmu_answer
-            elif post_process_fn == "kimi_k3_mmmu":
-                from .post_processing import extract_kimi_k3_mmmu_answer
-                post_process_fn = extract_kimi_k3_mmmu_answer
-            else:
-                raise click.BadParameter(
-                    f"Unknown --post_process_fn={post_process_fn!r}; expected "
-                    "'strip_thinking_mmmu' or 'kimi_k3_mmmu'.")
-
-        evaluator = cls(
-            dataset_path=kwargs.pop("dataset_path", None),
-            num_samples=kwargs.pop("num_samples", None),
-            random_seed=kwargs.pop("random_seed", 0),
-            apply_chat_template=kwargs.pop("apply_chat_template", False),
-            fewshot_as_multiturn=kwargs.pop("fewshot_as_multiturn", False),
-            num_fewshot=kwargs.pop("num_fewshot", None),
-            stop_strings=kwargs.pop("stop_strings", None),
-            system_prompt=kwargs.pop("system_prompt", None),
-            is_multimodal=kwargs.pop("is_multimodal", False),
-            chat_template_kwargs=kwargs.pop("chat_template_kwargs", None),
-            log_samples=kwargs.pop("log_samples", False),
-            output_path=kwargs.pop("output_path", None),
-            output_dir=kwargs.pop("output_dir", None),
-            post_process_fn=post_process_fn,
-            preserve_caller_max_tokens=kwargs.pop("preserve_caller_max_tokens",
-                                                  False))
-        # Optional sampling overrides (default: greedy, as before).
-        # When any of temperature / top_p / top_k / seed is set, the wrapper
-        # uses CLI values in preference to the task yaml's gen_kwargs so
-        # model-card sampling recipes can be faithfully reproduced.
-        temperature = kwargs.pop("temperature", None)
-        top_p = kwargs.pop("top_p", None)
-        top_k = kwargs.pop("top_k", None)
-        seed = kwargs.pop("sampling_seed", None)
-        sampling_override = any(x is not None
-                                for x in (temperature, top_p, top_k, seed))
-        sp_kwargs = {}
-        if temperature is not None:
-            sp_kwargs["temperature"] = float(temperature)
-        if top_p is not None:
-            sp_kwargs["top_p"] = float(top_p)
-        if top_k is not None:
-            sp_kwargs["top_k"] = int(top_k)
-        if seed is not None:
-            sp_kwargs["seed"] = int(seed)
-        sampling_params = SamplingParams(
-            max_tokens=kwargs.pop("max_output_length"),
-            truncate_prompt_tokens=kwargs.pop("max_input_length"),
-            stop=kwargs.pop("stop", None),
-            **sp_kwargs)
-        score = evaluator.evaluate(llm,
-                                   sampling_params,
-                                   sampling_override=sampling_override)
-        llm.shutdown()
-        return float(score), evaluator.evaluated_samples
 
 
 def _parse_stop_strings(ctx, param, value):

@@ -378,6 +378,7 @@ def _steady_decode_stage_kernel(
             window_ids = tl.load(host_tokens + i[:, None] - ks[None, :], mask=here, other=0)
         else:
             window_ids = tl.load(
+                # pyrefly: ignore [unbound-name]
                 next_new_tokens + back * nnt_tok_stride + src[:, None] * nnt_slot_stride,
                 mask=here,
                 other=0,
@@ -410,44 +411,54 @@ def _steady_decode_stage_kernel(
     if FROM_HOST:
         tl.store(prev_kv_offsets + i, lens, mask=req)
     else:
-        tl.store(prev_batch_idx + i, slot_r, mask=req_real)
-        tl.store(prev_kv_offsets + i, lens_r - T, mask=req)
+        tl.store(prev_batch_idx + i, slot_r, mask=req_real)  # pyrefly: ignore [unbound-name]
+        tl.store(prev_kv_offsets + i, lens_r - T, mask=req)  # pyrefly: ignore [unbound-name]
     if HAS_KV:
-        tl.store(kv_lens_out + i, kv_lens, mask=req)
+        tl.store(kv_lens_out + i, kv_lens, mask=req)  # pyrefly: ignore [unbound-name]
     if HAS_PROMPT:
-        tl.store(prompt_lens_out + i, prompt_lens, mask=req)
+        tl.store(prompt_lens_out + i, prompt_lens, mask=req)  # pyrefly: ignore [unbound-name]
     if HAS_RNG:
-        tl.store(req_seeds_out + i, req_seed, mask=req)
-        tl.store(req_offsets_out + i, req_offset, mask=req)
-        tl.store(seeds_out + i, row_seed, mask=tok)
+        tl.store(req_seeds_out + i, req_seed, mask=req)  # pyrefly: ignore [unbound-name]
+        tl.store(req_offsets_out + i, req_offset, mask=req)  # pyrefly: ignore [unbound-name]
+        tl.store(seeds_out + i, row_seed, mask=tok)  # pyrefly: ignore [unbound-name]
+        # pyrefly: ignore [unbound-name]
         tl.store(offsets_out + i, row_offset + j.to(tl.int64) * rng_span, mask=tok)
     tl.store(draft_tokens + i, dval, mask=drf)
     if GLUE:
-        tl.store(hook_pos + i, hooked, mask=tok)
+        tl.store(hook_pos + i, hooked, mask=tok)  # pyrefly: ignore [unbound-name]
         if FROM_HOST:
-            tl.store(rows + i, row, mask=real)
+            tl.store(rows + i, row, mask=real)  # pyrefly: ignore [unbound-name]
+            # pyrefly: ignore [unbound-name]
             seed_value = tl.where(seed_text != 0, seed_lookup, dead)
             tl.store(
+                # pyrefly: ignore [unbound-name]
                 history + seed_row * history_columns + seed_position,
                 seed_value.to(tl.int32),
-                mask=seeded,
+                mask=seeded,  # pyrefly: ignore [unbound-name]
             )
             # The earlier cells include the seeds stored above.
             tl.debug_barrier()
             window_history = tl.load(
-                cells[:, None] + tl.maximum(cell, 0), mask=earlier, other=dead
+                # pyrefly: ignore [unbound-name]
+                cells[:, None] + tl.maximum(cell, 0),
+                mask=earlier,  # pyrefly: ignore [unbound-name]
+                other=dead,
             ).to(tl.int64)
         # This step's cells as the history holds them (int32); dead out of range.
         window = tl.where(
-            here,
-            tl.where(in_range, window_compressed.to(tl.int32).to(tl.int64), dead),
-            window_history,
+            here,  # pyrefly: ignore [unbound-name]
+            tl.where(
+                in_range,  # pyrefly: ignore [unbound-name]
+                window_compressed.to(tl.int32).to(tl.int64),  # pyrefly: ignore [unbound-name]
+                dead,
+            ),
+            window_history,  # pyrefly: ignore [unbound-name]
         )
         scatter_and_hash_decode_rows(
             cells,
             history_columns,
-            position,
-            compressed,
+            position,  # pyrefly: ignore [unbound-name]
+            compressed,  # pyrefly: ignore [unbound-name]
             window,
             multipliers,
             moduli,

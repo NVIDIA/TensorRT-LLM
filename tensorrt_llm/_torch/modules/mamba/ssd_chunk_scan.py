@@ -362,6 +362,8 @@ def _chunk_scan_fwd_kernel(
     prev_states_dstate = stride_states_dstate
 
     chunk_size_limit = min(chunk_size, seqlen - c_idx * chunk_size)
+    seq_idx_m = 0
+    seq_idx_prev = 0
     if HAS_SEQ_IDX:
         seq_idx_ptr += (pid_b * stride_seq_idx_batch +
                         c_idx * chunk_size * stride_seq_idx_seqlen)
@@ -403,6 +405,7 @@ def _chunk_scan_fwd_kernel(
                       other=0.0).to(tl.float32)
 
     # - handle chunk state limit
+    dA_cs_m_boundary = 0.0
     if HAS_INITSTATES:
 
         # have to split this if otherwise compilation will have problems

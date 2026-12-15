@@ -180,6 +180,7 @@ def _fwd_kernel(
     # Page table start for this sequence's prefix
     cur_seq_page_start = tl.load(page_table_indptr + cur_seq)
 
+    cur_seq_mask_start = 0
     if USE_CUSTOM_MASK:
         cur_seq_mask_start = tl.load(mask_indptr + cur_seq)
 
@@ -229,8 +230,11 @@ def _fwd_kernel(
     # tail tile is filtered by the per-row window_mask below.
     prefix_loop_hi = cur_seq_len_prefix
     if USE_VARIABLE_WINDOW:
-        prefix_loop_lo = tl.maximum(0, tile_start // BLOCK_N * BLOCK_N)
-        prefix_loop_hi = tl.minimum(cur_seq_len_prefix, tile_end)
+        prefix_loop_lo = tl.maximum(
+            0,
+            tile_start // BLOCK_N * BLOCK_N,  # pyrefly: ignore [unbound-name]
+        )
+        prefix_loop_hi = tl.minimum(cur_seq_len_prefix, tile_end)  # pyrefly: ignore [unbound-name]
     elif WINDOW_LEFT >= 0:
         block_q_min = cur_seq_len_prefix + cur_block_m * BLOCK_M
         prefix_loop_lo = block_q_min - WINDOW_LEFT
@@ -247,8 +251,9 @@ def _fwd_kernel(
         final_mask = mask_m[:, None] & mask_n[None, :]
         if USE_VARIABLE_WINDOW:
             key_positions = start_n + offs_n[None, :]
+            # pyrefly: ignore [unbound-name]
             final_mask &= (key_positions >= query_starts[:, None]) & (
-                key_positions <= query_ends[:, None]
+                key_positions <= query_ends[:, None]  # pyrefly: ignore [unbound-name]
             )
         elif WINDOW_LEFT >= 0:
             q_pos_s1 = cur_seq_len_prefix + cur_block_m * BLOCK_M + offs_m[:, None]
@@ -375,8 +380,9 @@ def _fwd_kernel(
             final_mask &= custom_mask
         elif USE_VARIABLE_WINDOW:
             key_positions = cur_seq_len_prefix + start_n + offs_n[None, :]
+            # pyrefly: ignore [unbound-name]
             final_mask &= (key_positions >= query_starts[:, None]) & (
-                key_positions <= query_ends[:, None]
+                key_positions <= query_ends[:, None]  # pyrefly: ignore [unbound-name]
             )
         elif IS_CAUSAL:
             mask_causal = (cur_block_m * BLOCK_M + offs_m[:, None]) >= (start_n + offs_n[None, :])

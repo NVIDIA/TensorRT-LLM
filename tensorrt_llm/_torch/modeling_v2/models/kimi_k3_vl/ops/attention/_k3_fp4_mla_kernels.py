@@ -1415,8 +1415,8 @@ def _fp4_mla_generation_fused_qk_rope_cache_update_kernel(
             )
     elif USE_HELIX:
         hp_pos_offset = rope_first_new_pos - first_new_pos
+    work_idx = tl.program_id(1)
     if FUSE_ROPE_CACHE_STORE:
-        work_idx = tl.program_id(1)
         dim_block = work_idx
         if work_idx >= 0:
             q_program = work_idx

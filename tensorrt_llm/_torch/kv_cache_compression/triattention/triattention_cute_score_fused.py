@@ -474,10 +474,12 @@ class _TriAttentionScoreKernel:
             )
             if cutlass.const_expr(self.write_partial_stats):
                 fragment_real_next = cute.make_tensor(
+                    # pyrefly: ignore [unbound-name]
                     cpasync_raw_k_real_next.iterator + fragment_offset,
                     raw_tma_smem_layout.outer,
                 )
                 fragment_imag_next = cute.make_tensor(
+                    # pyrefly: ignore [unbound-name]
                     cpasync_raw_k_imag_next.iterator + fragment_offset,
                     raw_tma_smem_layout.outer,
                 )
@@ -500,21 +502,20 @@ class _TriAttentionScoreKernel:
                     raw_tma_atom,
                     0,
                     cute.make_layout(1),
-                    cute.group_modes(fragment_real_next, 0, 2),
+                    cute.group_modes(fragment_real_next, 0, 2),  # pyrefly: ignore [unbound-name]
                     cute.group_modes(raw_tma_source_tiles, 0, 2),
                 )
                 partition_imag_next, _ = cpasync.tma_partition(
                     raw_tma_atom,
                     0,
                     cute.make_layout(1),
-                    cute.group_modes(fragment_imag_next, 0, 2),
+                    cute.group_modes(fragment_imag_next, 0, 2),  # pyrefly: ignore [unbound-name]
                     cute.group_modes(raw_tma_source_tiles, 0, 2),
                 )
-            raw_tma_shared_partition_real.append(partition_real)
-            raw_tma_shared_partition_imag.append(partition_imag)
-            if cutlass.const_expr(self.write_partial_stats):
                 raw_tma_shared_partition_real_next.append(partition_real_next)
                 raw_tma_shared_partition_imag_next.append(partition_imag_next)
+            raw_tma_shared_partition_real.append(partition_real)
+            raw_tma_shared_partition_imag.append(partition_imag)
             raw_tma_global_partition = global_partition
         raw_tensormap_manager = utils.TensorMapManager(
             utils.TensorMapUpdateMode.GMEM,
@@ -590,6 +591,7 @@ class _TriAttentionScoreKernel:
                                     )
                                     // K_PLANES_PER_POOL_PAGE
                                 )
+                            # pyrefly: ignore [unbound-name]
                             producer_prefetched_page_ids_lane0[fragment] = fragment_page_id
         tCrRawBf16ASplit = raw_bf16_tiled_mma.make_fragment_A(cpasync_raw_k_0)
         tCrRawBf16B0 = raw_bf16_tiled_mma.make_fragment_B(sRawBf16B0)
@@ -722,6 +724,7 @@ class _TriAttentionScoreKernel:
                     )
                     if cutlass.const_expr(self.fragments_per_phase > 1):
                         for fragment in cutlass.range_constexpr(1, self.fragments_per_phase):
+                            # pyrefly: ignore [unbound-name]
                             prefetched_page_fragments[fragment] = cute.arch.shuffle_sync(
                                 producer_prefetched_page_ids_lane0[fragment],
                                 0,
@@ -761,6 +764,7 @@ class _TriAttentionScoreKernel:
                 )
                 if cutlass.const_expr(self.fragments_per_phase > 1):
                     for fragment in cutlass.range_constexpr(1, self.fragments_per_phase):
+                        # pyrefly: ignore [unbound-name]
                         physical_page_fragments[fragment] = cute.arch.shuffle_sync(
                             producer_prefetched_page_ids_lane0[fragment],
                             0,
@@ -1144,11 +1148,13 @@ class _TriAttentionScoreKernel:
                         stats_head_base = subtile_idx * cute.size(stats_output)
                         for stats_value in cutlass.range_constexpr(cute.size(stats_output)):
                             stats_head = stats_head_base + stats_value
+                            # pyrefly: ignore [unbound-name]
                             stats_page_scores_m128[stats_head] = cutlass.Float32(
                                 stats_output[stats_value]
                             )
                             if tiles_processed == 0:
                                 if tidx == 0:
+                                    # pyrefly: ignore [unbound-name]
                                     sStats[stats_head] = cutlass.Float32(stats_output[stats_value])
             cute.arch.fence_view_async_tmem_load()
             with cute.arch.elect_one():
@@ -1165,6 +1171,7 @@ class _TriAttentionScoreKernel:
             if cutlass.const_expr(self.write_partial_stats):
                 if tiles_processed == 0:
                     for stats_head in cutlass.range_constexpr(PADDED_HEAD_COLUMNS):
+                        # pyrefly: ignore [unbound-name]
                         stats_origins_m128[stats_head] = sStats[stats_head]
                 stats_token = tile_start_token + tidx
                 if tidx < EPILOGUE_THREADS:
@@ -1173,10 +1180,12 @@ class _TriAttentionScoreKernel:
                     ):
                         for stats_head in cutlass.range_constexpr(PADDED_HEAD_COLUMNS):
                             stats_delta = (
+                                # pyrefly: ignore [unbound-name]
                                 stats_page_scores_m128[stats_head] - stats_origins_m128[stats_head]
                             )
+                            # pyrefly: ignore [unbound-name]
                             stats_sums_m128[stats_head] = stats_sums_m128[stats_head] + stats_delta
-                            stats_square_sums_m128[stats_head] = (
+                            stats_square_sums_m128[stats_head] = (  # pyrefly: ignore [unbound-name]
                                 stats_square_sums_m128[stats_head] + stats_delta * stats_delta
                             )
             tile_index += self.page_shards
@@ -1187,7 +1196,8 @@ class _TriAttentionScoreKernel:
             acc_pipeline.producer_tail(acc_producer_state)
         if cutlass.const_expr(self.write_partial_stats):
             for stats_head in cutlass.range_constexpr(PADDED_HEAD_COLUMNS):
-                stats_sum = stats_sums_m128[stats_head]
+                stats_sum = stats_sums_m128[stats_head]  # pyrefly: ignore [unbound-name]
+                # pyrefly: ignore [unbound-name]
                 stats_square_sum = stats_square_sums_m128[stats_head]
                 for stats_offset in (16, 8, 4, 2, 1):
                     stats_sum = stats_sum + cute.arch.shuffle_sync_bfly(stats_sum, stats_offset)
@@ -1198,7 +1208,7 @@ class _TriAttentionScoreKernel:
                     stats_scratch_base = (
                         STATS_ORIGIN_SLOTS + (warp_idx * PADDED_HEAD_COLUMNS + stats_head) * 2
                     )
-                    sStats[stats_scratch_base] = stats_sum
+                    sStats[stats_scratch_base] = stats_sum  # pyrefly: ignore [unbound-name]
                     sStats[stats_scratch_base + 1] = stats_square_sum
             cute.arch.barrier()
             if warp_idx == 0:
@@ -1210,6 +1220,7 @@ class _TriAttentionScoreKernel:
                         stats_scratch_base = (
                             STATS_ORIGIN_SLOTS + (stats_warp * PADDED_HEAD_COLUMNS + lane_idx) * 2
                         )
+                        # pyrefly: ignore [unbound-name]
                         stats_sum = stats_sum + sStats[stats_scratch_base]
                         stats_square_sum = stats_square_sum + sStats[stats_scratch_base + 1]
                     stats_count_i32 = tiles_processed * CTA_M
@@ -1226,7 +1237,7 @@ class _TriAttentionScoreKernel:
                     stats_m2 = cutlass.Float32(0.0)
                     if cutlass.dynamic_expr(stats_count_i32 > 0):
                         inverse_count = cutlass.Float32(1.0) / stats_count
-                        stats_origin = sStats[lane_idx]
+                        stats_origin = sStats[lane_idx]  # pyrefly: ignore [unbound-name]
                         stats_mean = stats_origin + stats_sum * inverse_count
                         stats_m2 = cute.arch.fmax(
                             stats_square_sum - stats_sum * stats_sum * inverse_count,

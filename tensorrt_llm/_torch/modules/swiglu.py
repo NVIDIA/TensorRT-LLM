@@ -16,11 +16,10 @@ def scale_and_clamp(x, scale, dtype):
     elif dtype == tl.float16:
         clamp_min = -65504.0
         clamp_max = 65504.0
-    elif dtype == tl.bfloat16:
+    else:
+        tl.static_assert(dtype == tl.bfloat16, f"Unsupported dtype: {dtype}")
         clamp_min = -3.3895313892515355e38
         clamp_max = 3.3895313892515355e38
-    else:
-        tl.static_assert(False, f"Unsupported dtype: {dtype}")
 
     return tl.clamp(x.to(tl.float32) / scale, clamp_min, clamp_max).to(dtype)
 

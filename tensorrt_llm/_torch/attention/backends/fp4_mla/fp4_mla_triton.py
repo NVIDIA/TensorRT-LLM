@@ -179,6 +179,7 @@ def _fp4_mla_qk_scores_tile(
     ASSUME_FULL_HEADS: tl.constexpr,
     ASSUME_VALID_PAGES: tl.constexpr,
 ):
+    valid_physical_page = True
     if ASSUME_VALID_PAGES:
         safe_compact_page = compact_page
         physical_page = tl.load(src_page_ids_ptr + safe_compact_page).to(tl.int64)
@@ -206,6 +207,8 @@ def _fp4_mla_qk_scores_tile(
     scale_offsets = tl.arange(0, BLOCK_K // FP4_BLOCK)
     residual_groups = K_RESIDUAL_D // FP4_BLOCK
     non_residual_groups = K_HEAD_D // FP4_BLOCK - residual_groups
+    q_desc = None
+    k_desc = None
     if USE_TMA_DATA_LOAD and FULL_BLOCK_END > 0:
         tl.assume(q_fp4_s0 % 8 == 0)
         tl.assume(q_fp4_s1 == 1)
@@ -224,6 +227,8 @@ def _fp4_mla_qk_scores_tile(
             strides=[kv_s0, kv_s2, kv_s4],
             block_shape=[1, BLOCK_T, BLOCK_K // 2],
         )
+    k_tail_desc = None
+    q_tail_desc = None
     if (
         _ENABLE_RESIDUAL_Q_FAST_PATH
         and USE_TMA_DATA_LOAD
@@ -604,6 +609,7 @@ def _fp4_mla_attention_page_stats_kernel(
 
     page_max = tl.full((BLOCK_H,), -float("inf"), dtype=tl.float32)
     page_sum = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    p_desc = None
     if USE_TMA_DATA_LOAD and PACK_PROBS and ASSUME_FULL_HEADS and ASSUME_VALID_PAGES:
         tl.assume(p_s0 % 8 == 0)
         tl.assume(p_s1 == 1)
@@ -690,6 +696,7 @@ def _fp4_mla_attention_page_stats_kernel(
             even_probs, odd_probs = tl.split(pairs)
             packed = _fp4_e2m1_quantize_packed(even_probs, odd_probs)
 
+            valid_compact_page = True
             if not ASSUME_VALID_PAGES:
                 valid_compact_page = (page_table_start + page_rel >= 0) & (
                     page_table_start + page_rel < page_ids_len
@@ -1052,6 +1059,7 @@ def _fp4_mla_attention_pv_kernel(
         v_sf_offsets = _fp4_mla_swizzled_sf_offset(
             safe_offs_v[:, None], scale_cols[None, :], SF_PER_PAGE
         )
+    p_desc = None
     if USE_TMA_P_LOAD:
         tl.assume(p_s0 % 8 == 0)
         tl.assume(p_s1 == 1)
@@ -1061,6 +1069,7 @@ def _fp4_mla_attention_pv_kernel(
             strides=[p_s0, p_s1],
             block_shape=[BLOCK_H, PAGE_SIZE // 2],
         )
+    out_desc = None
     if not PARTIAL_OUT and USE_TMA_V_LOAD and ASSUME_FULL_HEADS and ASSUME_FULL_V:
         tl.assume(out_s1 % 8 == 0)
         tl.assume(out_s2 == 1)
@@ -1070,6 +1079,7 @@ def _fp4_mla_attention_pv_kernel(
             strides=[out_s1, out_s2],
             block_shape=[BLOCK_H, BLOCK_V],
         )
+    v_desc = None
     if USE_TMA_V_LOAD:
         tl.assume(kv_s0 % 8 == 0)
         tl.assume(kv_s2 % 8 == 0)
@@ -1100,6 +1110,8 @@ def _fp4_mla_attention_pv_kernel(
         page_start = page_rel * PAGE_SIZE
         if ASSUME_FULL_PAGES or page_start < kv_len:
             compact_page = page_table_start + page_rel
+            valid_compact_page = True
+            valid_physical_page = True
             if ASSUME_VALID_PAGES:
                 safe_compact_page = compact_page
                 physical_page = tl.load(src_page_ids_ptr + safe_compact_page).to(tl.int64)

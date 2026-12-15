@@ -169,12 +169,13 @@ def _response_format_to_guided_decoding_params(
         content = {"type": "regex", "pattern": guided_decoding_params.regex}
     elif guided_decoding_params.grammar is not None:
         content = {"type": "grammar", "grammar": guided_decoding_params.grammar}
+    else:
+        return guided_decoding_params
 
     extension_format = structured_output_format_for(reasoning_parser)
     if extension_format is not None:
         # A registered per-model serving extension owns the placement of the
         # constraint relative to this model's reasoning markup.
-        # pyrefly: ignore[unbound-name]
         stag_format = extension_format(content, chat_template_kwargs)
         if stag_format is None:
             return guided_decoding_params
@@ -205,7 +206,6 @@ def _response_format_to_guided_decoding_params(
                     },
                     "end": parser.reasoning_end,
                 },
-                # pyrefly: ignore[unbound-name]
                 content,
             ],
         }

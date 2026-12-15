@@ -59,6 +59,8 @@ def _pack_move_sources_kernel(
     dense_end = tl.load(dense_move_offsets + request + 1)
     dense_count = dense_end - dense_begin
     valid_len = tl.load(valid_seq_lens + request)
+    swa_begin = dense_begin
+    swa_count = 0
     if HAS_SWA:
         swa_begin = tl.load(swa_move_offsets + request)
         swa_end = tl.load(swa_move_offsets + request + 1)

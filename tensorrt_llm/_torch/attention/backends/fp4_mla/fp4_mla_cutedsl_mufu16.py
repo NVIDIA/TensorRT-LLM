@@ -2268,6 +2268,7 @@ def _issue_mxf4nvf4_mma_tile_from_base(
         sB_stage = sB.subview(b_stage_words * b_stage)
     else:
         sB_stage = sB.subview(b_stage_words * stage)
+    sSFB_stage = None
     if cutlass.const_expr(stage_sfb_from_smem):
         if cutlass.const_expr(use_sfb_stage_byte_offset):
             sSFB_stage = sSFB.subview(sfb_stage_byte_offset)
@@ -2275,6 +2276,7 @@ def _issue_mxf4nvf4_mma_tile_from_base(
             sSFB_stage = sSFB.subview(sfb_stage_bytes * sfb_stage)
         else:
             sSFB_stage = sSFB.subview(sfb_stage_bytes * stage)
+    desc_a_s2t_base = None
     if cutlass.const_expr(stage_sfa_from_smem):
         if cutlass.const_expr(use_sfa_stage_byte_offset):
             sSFA_stage = sSFA.subview(sfa_stage_byte_offset)
@@ -2285,6 +2287,7 @@ def _issue_mxf4nvf4_mma_tile_from_base(
         desc_a_s2t_base = prims.Tcgen05SmemDesc.build(
             sSFA_stage, leading_byte_offset=16, stride_byte_offset=128, layout=0
         )
+    desc_b_s2t_base = None
     if cutlass.const_expr(stage_sfb_from_smem):
         desc_b_s2t_base = prims.Tcgen05SmemDesc.build(
             sSFB_stage,
@@ -2292,6 +2295,7 @@ def _issue_mxf4nvf4_mma_tile_from_base(
             stride_byte_offset=sfb_s2t_stride_byte_offset,
             layout=0,
         )
+    desc_a_mma_base = None
     if cutlass.const_expr(not a_from_tmem):
         if cutlass.const_expr(use_a_stage_word_offset):
             sA_stage = sA.subview(a_stage_word_offset)

@@ -117,8 +117,8 @@ def _compress_project_kernel(
         if RATIO == 1:
             pooled = tl.load(X + row * x_stride + cols).to(tl.float32)
         else:
-            first = window * 2
-            base = tl.load(CU_SEQ + owner) - start
+            first = window * 2  # pyrefly: ignore [unbound-name]
+            base = tl.load(CU_SEQ + owner) - start  # pyrefly: ignore [unbound-name]
             # The native kernel folds the window's new positions in first, then a cached one.
             cached = first < start
             a = tl.where(cached, first + 1, first)

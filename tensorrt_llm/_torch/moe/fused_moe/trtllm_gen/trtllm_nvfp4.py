@@ -40,6 +40,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         dsv4_route_nvfp4_quant,
         routing_table_max_ctas,
     )
+else:
+    ROUTING_TABLES_MAX_TOKENS = 0
 
 
 @register_moe_impl
@@ -62,7 +64,7 @@ class TrtllmTrtllmGenNvfp4Impl(TRTLLMGenNvfp4Base):
     takes_lamport_fc2_out = True
 
     #: Rows up to which the route kernel's tables split each call's experts over the EP ranks.
-    dynamic_ep_max_rows = ROUTING_TABLES_MAX_TOKENS if IS_CUTLASS_DSL_AVAILABLE else 0
+    dynamic_ep_max_rows = ROUTING_TABLES_MAX_TOKENS
 
     #: Whether routing runs as one launch, fused with quantization, and with routing tables; set
     #: after loading.

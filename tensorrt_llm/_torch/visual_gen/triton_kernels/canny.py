@@ -149,8 +149,8 @@ def _nms_kernel(bdx, bdy, mag, out, lo, hi, H, W, R: tl.constexpr, BLOCK: tl.con
         if r < R - 1:
             pL, pC, pR = cL, cC, cR
             cL, cC, cR = nL, nC, nR
-            nL, nC, nR = fL, fC, fR
-            dx, dy = fdx, fdy
+            nL, nC, nR = fL, fC, fR  # pyrefly: ignore [unbound-name]
+            dx, dy = fdx, fdy  # pyrefly: ignore [unbound-name]
 
 
 def _hysteresis(strong: torch.Tensor, weak: torch.Tensor) -> torch.Tensor:

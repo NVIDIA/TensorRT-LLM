@@ -13,11 +13,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import pytest
 
+from tensorrt_llm import _utils
 from tensorrt_llm._torch.utils import is_torch_compiling, torch_compiling
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize(
+    "torch_c, expected",
+    [
+        (
+            SimpleNamespace(
+                _PYBIND11_COMPILER_TYPE="_gcc",
+                _PYBIND11_STDLIB="_libstdcpp",
+                _PYBIND11_BUILD_ABI="_cxxabi1011",
+            ),
+            "_gcc_libstdcpp_cxxabi1011",
+        ),
+        (
+            SimpleNamespace(_PYBIND11_COMPILER_TYPE="_gcc"),
+            "system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1",
+        ),
+        (SimpleNamespace(), "system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1"),
+    ],
+)
+def test_torch_pybind11_abi(monkeypatch, torch_c, expected):
+    monkeypatch.setattr(_utils, "TORCH_PYBIND11_ABI", None)
+    monkeypatch.setattr(
+        _utils, "torch", SimpleNamespace(_C=torch_c, compiled_with_cxx11_abi=lambda: True)
+    )
+    assert _utils.torch_pybind11_abi() == expected
 
 
 def test_torch_compiling_restores_flag_after_exception() -> None:
