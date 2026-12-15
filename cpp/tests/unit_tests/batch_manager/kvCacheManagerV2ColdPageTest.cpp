@@ -1930,17 +1930,27 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
     }
 
-    // Best-effort rounding down & newly-regrown GPU slot zeroing:
-    // Close `active` so clearReusableBlocks() can wipe the inverted chain above, then reopen an
-    // active cache, shrink with an unaligned target (verifying downward quantization and
-    // idempotency), poison a tail slot, shrink past it, regrow, and assert the regrown slot reads
-    // all zeros (no stale NaN/Inf bytes exposed to attention tails).
+    // Best-effort rounding down, constraint floor & newly-regrown GPU slot zeroing:
+    // Close `active` and synchronize `stream` so its event-gated slots are immediately reusable
+    // before `clearReusableBlocks()` and `active2->resize(...)` (preventing fresh tail slot ids
+    // from pinning the pool above the 20-slot target under GPU contention). Then shrink with an
+    // unaligned target (verifying downward quantization and idempotency), verify the hot-level
+    // minBatchConstraints floor scaled by 1/maxUtilForResume, poison a tail slot, shrink past it,
+    // regrow, and assert the regrown slot reads all zeros (no stale NaN/Inf bytes exposed to
+    // attention tails).
     active->close();
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
     manager->clearReusableBlocks();
     {
         auto active2 = manager->createKvCache({}, {}, 7);
         ASSERT_TRUE(active2->resume(stream));
         ASSERT_TRUE(active2->resize(config.tokensPerBlock * 2));
+        auto const active2Pages = active2->getBasePageIndices(LayerGroupId{0});
+        ASSERT_EQ(active2Pages.size(), 2u);
+        for (auto const p : active2Pages)
+        {
+            ASSERT_LT(p, 20);
+        }
 
         size_t const unalignedTarget = (size_t{20} << 20) + (size_t{512} << 10);
         size_t const expectedRoundedDown = roundDown(unalignedTarget, gpuGran);
@@ -1951,7 +1961,8 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         EXPECT_TRUE(manager->resize(kHotLevel, unalignedTarget, /*bestEfforts=*/true));
         EXPECT_EQ(manager->getQuota(kHotLevel), firstUnalignedQuota);
 
-        // Optional hot-level minBatchConstraints floor prevents shrinking below one max-length request.
+        // Optional hot-level minBatchConstraints floor prevents shrinking below one max-length
+        // request plus maxUtilForResume headroom (ceil(24 / 0.97) == 25 slots).
         EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
         EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
         BatchDesc minReqBatch;
@@ -1961,7 +1972,7 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         minReqBatch.kvCaches.push_back(minReqDesc);
         EXPECT_TRUE(manager->resize(kHotLevel, size_t{8} << 20, /*bestEfforts=*/true, {minReqBatch}));
         SlotCount const flooredSlots = storage.getStatistics(kHotLevel, pgIdx).total;
-        EXPECT_GE(flooredSlots, 24);
+        EXPECT_GE(flooredSlots, 25);
         EXPECT_LT(manager->getQuota(kHotLevel), initialQuota);
         // Already at the floor: another shrink with the same floor refuses without dropping pages.
         EXPECT_FALSE(manager->resize(kHotLevel, size_t{8} << 20, /*bestEfforts=*/true, {minReqBatch}));
