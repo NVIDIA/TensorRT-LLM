@@ -76,7 +76,8 @@ def try_bf16_head_keys(
     rows = x.shape[0]
     if not 0 <= vocab_offset < _VOCAB_LIMIT - valid_vocab:
         return None
-    torch.ops.trtllm.bf16_head_sm103(x, weight, valid_vocab, vocab_offset, keys)
+    if not torch.ops.trtllm.bf16_head_sm103(x, weight, valid_vocab, vocab_offset, keys):
+        return None
     return keys[:rows]
 
 

@@ -433,6 +433,7 @@ def test_group_sharded_verify_matches_replicated_head(mpi_pool_executor, group_s
 
 @torch.inference_mode()
 def _run_sm103_dep4(world: int):
+    from contextlib import nullcontext
     from unittest.mock import patch
 
     from tensorrt_llm._torch.modules.bf16_argmax_head import configure_bf16_head
@@ -499,9 +500,19 @@ def _run_sm103_dep4(world: int):
             graph.replay()
             results.append((tokens.clone(), (x @ head.weight.T).argmax(-1)))
 
+        # Only the winning shard declines the native launch. It must still publish
+        # the lower token in this round while its peers use native keys.
+        x = head.weight.new_zeros((3, 5120))
+        start = rank * max_rows
+        x[:, start : start + len(x)].fill_diagonal_(1)
+        refusal = patch.object(torch.ops.trtllm, "bf16_head_sm103", return_value=False)
+        with refusal if rank == 1 else nullcontext():
+            tokens = group.sample(group.logits(x))
+        results.append((tokens, (x @ head.weight.T).argmax(-1)))
+
     # Finish all collective rounds before checking any rank's observations.
     torch.cuda.synchronize()
-    assert calls == [(12, True)] * 2 + [(16, False)] * 2
+    assert calls == [(12, True)] * 2 + [(16, False)] * 2 + [(12, rank != 1)]
     for actual, expected in results:
         assert torch.equal(actual, expected), f"rank {rank}: {actual} != {expected}"
     return True

@@ -129,7 +129,7 @@ std::optional<at::Tensor> bf16HeadLogitsSm103(at::Tensor const& x, at::Tensor co
 }
 
 //! Folds BF16-rounded logits into the caller's pre-zeroed ordered-key buffer.
-void bf16HeadSm103(at::Tensor const& x, at::Tensor const& weight, int64_t validVocab, int64_t offset, at::Tensor& out)
+bool bf16HeadSm103(at::Tensor const& x, at::Tensor const& weight, int64_t validVocab, int64_t offset, at::Tensor& out)
 {
     TORCH_CHECK(isBf16Operand(x) && isBf16Operand(weight) && x.device() == weight.device(),
         "expected contiguous, aligned CUDA BF16 operands with hidden size 5120 on the same device");
@@ -144,11 +144,26 @@ void bf16HeadSm103(at::Tensor const& x, at::Tensor const& weight, int64_t validV
     c10::cuda::CUDAGuard const guard(x.device());
     auto const* props = at::cuda::getCurrentDeviceProperties();
     TORCH_CHECK(props->major == 10 && props->minor == 3, "SM103 BF16 LM head requires an SM103 GPU");
-    C10_CUDA_CHECK(lha::launchBf16HeadSm103(reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr()),
+    auto const status = lha::launchBf16HeadSm103(reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr()),
         reinterpret_cast<__nv_bfloat16 const*>(weight.data_ptr()),
         reinterpret_cast<unsigned long long*>(out.data_ptr()), static_cast<int>(rows), static_cast<int>(weight.size(0)),
         static_cast<int>(validVocab), static_cast<int>(offset), props->multiProcessorCount, common::getEnvEnablePDL(),
-        at::cuda::getCurrentCUDAStream(x.get_device())));
+        at::cuda::getCurrentCUDAStream(x.get_device()));
+    // A rejected tensor map or launch leaves the keys untouched. The rank can still
+    // publish its contribution through the existing fallback in this round.
+    if (status == cudaErrorInvalidValue || status == cudaErrorInvalidConfiguration
+        || status == cudaErrorLaunchOutOfResources || status == cudaErrorNotSupported
+        || status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice)
+    {
+        auto const pending = cudaGetLastError();
+        if (pending != status)
+        {
+            C10_CUDA_CHECK(pending);
+        }
+        return false;
+    }
+    C10_CUDA_CHECK(status);
+    return true;
 }
 
 } // namespace
@@ -160,7 +175,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def("prepare_bf16_head_sm103(int device) -> bool", &tensorrt_llm::torch_ext::prepareBf16HeadSm103);
     m.def("bf16_head_logits_sm103(Tensor x, Tensor weight) -> Tensor?");
-    m.def("bf16_head_sm103(Tensor x, Tensor weight, int valid_vocab, int offset, Tensor(a!) out) -> ()");
+    m.def("bf16_head_sm103(Tensor x, Tensor weight, int valid_vocab, int offset, Tensor(a!) out) -> bool");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)

@@ -304,16 +304,15 @@ __global__ void bf16Head(__grid_constant__ CUtensorMap const weightMap, __grid_c
     }
 }
 
-bool encodeMap(CUtensorMap& map, __nv_bfloat16 const* ptr, int rows, uint32_t tileRows)
+CUresult encodeMap(CUtensorMap& map, __nv_bfloat16 const* ptr, int rows, uint32_t tileRows)
 {
     uint64_t const shape[] = {kSm103HeadHidden, static_cast<uint64_t>(rows)};
     uint64_t const stride[] = {kSm103HeadHidden * sizeof(__nv_bfloat16)};
     uint32_t const tile[] = {kTileK, tileRows};
     uint32_t const step[] = {1, 1};
     return cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<__nv_bfloat16*>(ptr), shape,
-               stride, tile, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-               CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE)
-        == CUDA_SUCCESS;
+        stride, tile, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
 }
 
 template <int TileRows>
@@ -321,9 +320,15 @@ cudaError_t launch(__nv_bfloat16 const* x, __nv_bfloat16 const* weight, unsigned
     int weightRows, int validVocab, int vocabOffset, int smCount, bool pdl, cudaStream_t stream)
 {
     CUtensorMap weightMap{}, xMap{};
-    if (!encodeMap(weightMap, weight, weightRows, kTileVocab) || !encodeMap(xMap, x, rows, TileRows))
+    auto mapStatus = encodeMap(weightMap, weight, weightRows, kTileVocab);
+    if (mapStatus == CUDA_SUCCESS)
     {
-        return cudaErrorInvalidValue;
+        mapStatus = encodeMap(xMap, x, rows, TileRows);
+    }
+    if (mapStatus != CUDA_SUCCESS)
+    {
+        return mapStatus == CUDA_ERROR_INVALID_VALUE || mapStatus == CUDA_ERROR_NOT_SUPPORTED ? cudaErrorNotSupported
+                                                                                              : cudaErrorUnknown;
     }
     cudaLaunchConfig_t config{};
     // Four TMA stages leave room for two independent CTAs on each SM.
