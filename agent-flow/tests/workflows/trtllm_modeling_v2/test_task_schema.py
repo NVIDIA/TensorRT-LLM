@@ -224,6 +224,14 @@ def test_a_drafter_shipped_in_mtp_config_is_a_dspark_drafter(tmp_path):
     checkpoint = _checkpoint(tmp_path)
     config = json.loads((checkpoint / "config.json").read_text())
     del config["num_nextn_predict_layers"]
+    assert derive.checkpoint_drafter({"dspark_config": None, "num_nextn_predict_layers": 1}) == (
+        "mtp",
+        1,
+    )
+    assert derive.checkpoint_drafter(
+        {"dspark_enabled": False, "dspark_config": {"enabled": False}}
+    ) == (None, None)
+    assert derive.checkpoint_drafter({"dspark_config": {"block_size": 4}}) == ("dspark", 4)
     # An mtp_config block with a Markov head verifies block_size tokens (1 anchor + K drafts).
     config["mtp_config"] = {
         "num_hidden_layers": 3,

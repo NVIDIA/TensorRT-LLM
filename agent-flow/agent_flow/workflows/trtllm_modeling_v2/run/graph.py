@@ -322,11 +322,13 @@ def validate(
         errors += [f"{where}: {e}" for e in _soft_errors(t, tasks)]
         errors += [f"{where}: {e}" for e in _gating_errors(t, tasks)]
         if t.kind == CHECK_KIND:
-            errors += [f"{where}: {e}" for e in _check_task_errors(t, keys)]
-        elif keys is not None and t.status == "pending" and set(t.satisfies) - keys:
-            errors.append(
-                f"{where}: unknown contract keys {sorted(set(t.satisfies) - keys)}; use contract.yaml"
-            )
+            errors += [f"{where}: {e}" for e in _check_task_errors(t)]
+        if keys is not None and (t.kind == CHECK_KIND or t.status == "pending"):
+            unknown_keys = set(t.satisfies) - keys
+            if unknown_keys:
+                errors.append(
+                    f"{where}: unknown contract keys {sorted(unknown_keys)}; use contract.yaml"
+                )
         unknown = [tag for tag in t.tags if tag not in WORKER_TAGS]
         if unknown:
             errors.append(f"{where}: tags {unknown} are not among {list(WORKER_TAGS)}")
@@ -407,19 +409,11 @@ def _soft_errors(task: Task, tasks: Mapping[str, Task]) -> list[str]:
     return errors
 
 
-def _check_task_errors(task: Task, known_checks: Iterable[str] | None) -> list[str]:
+def _check_task_errors(task: Task) -> list[str]:
     """Why a ``check`` task is not admissible: it runs contract checks and nothing else."""
     errors = []
     if not task.satisfies:
         errors.append("a `check` task runs the contract checks in its `satisfies`, and names none")
-    if known_checks is not None:
-        known = set(known_checks)
-        unknown = [key for key in task.satisfies if key not in known]
-        if unknown:
-            errors.append(
-                f"a `check` task runs contract checks, and {', '.join(unknown)} "
-                "is no check of the contract"
-            )
     if task.touches:
         errors.append("a `check` task changes nothing: its `touches` stay empty")
     if task.tags:

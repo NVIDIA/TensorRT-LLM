@@ -19,7 +19,7 @@ from typing import Any, Mapping, Sequence
 
 from ..files import read_json
 from . import SPOOLCTL_PATH, steps
-from .scheduler import MPI_SETTING_PREFIXES, SpoolPaths
+from .scheduler import MPI_SETTING_PREFIXES, MPI_SETTINGS_KEPT, SpoolPaths
 from .server_runtime import MULTI_TASK_SLURM_VARS, rank_launch
 from .sessions import (
     GATE_ROLES,
@@ -60,12 +60,6 @@ SINGLE_PROCESS_WORKER_ENV = "TLLM_WORKER_USE_SINGLE_PROCESS"
 # declares): they bootstrap nothing, and a one-task process that starts `mpirun` itself (the
 # tree's disaggregated launcher does) needs them -- a container running as root, for one,
 # cannot start its workers without `OMPI_ALLOW_RUN_AS_ROOT`.
-MPI_SETTINGS_KEPT: tuple[str, ...] = (
-    "OMPI_ALLOW_RUN_AS_ROOT",
-    "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
-    "PRTE_ALLOW_RUN_AS_ROOT",
-    "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM",
-)
 
 
 def single_task_scrub(keep: Sequence[str] = ()) -> str:

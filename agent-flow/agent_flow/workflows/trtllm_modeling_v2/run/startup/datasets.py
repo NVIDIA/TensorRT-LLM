@@ -20,7 +20,6 @@ holds it beside the models (:func:`models_root`) is what the tree's own tests re
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import subprocess
 import sys
@@ -30,13 +29,15 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from ...infra.files import write_text_atomic
-from ...spec.verification import DATASET_ACCEPTANCE, DEFAULT_BENCHMARK
+from ...checks import check_config, e2e
+from ...checks.harness.workload_io import KNOWN_DATASETS
+from ...infra.files import read_json, write_json_atomic
+from ...spec.verification import RUN_DISAGG
 
 DIRNAME = "datasets"
 STATUS_FILENAME = "status.json"
 #: Benchmark -> the dataset repository and where the tree's tests read it under the models root.
-KNOWN: dict[str, str] = {"gsm8k": "openai/gsm8k", "gsm8k_inferencex": "openai/gsm8k"}
+KNOWN = {name: info["source"] for name, info in KNOWN_DATASETS.items()}
 #: How long a gate waits for a dataset still being staged.
 WAIT_S = 30 * 60.0
 STAGING, READY, FAILED = "staging", "ready", "failed"
@@ -53,18 +54,14 @@ except Exception:
 
 
 def status(workspace: Path) -> dict[str, dict[str, Any]]:
-    try:
-        data = json.loads((Path(workspace) / DIRNAME / STATUS_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    return read_json(workspace / DIRNAME / STATUS_FILENAME) or {}
 
 
 def _set(workspace: Path, benchmark: str, **entry: Any) -> None:
     data = status(workspace)
     data[benchmark] = {**entry, "at": time.time()}
     (Path(workspace) / DIRNAME).mkdir(parents=True, exist_ok=True)
-    write_text_atomic(Path(workspace) / DIRNAME / STATUS_FILENAME, json.dumps(data, indent=1))
+    write_json_atomic(workspace / DIRNAME / STATUS_FILENAME, data)
 
 
 def _holds_files(path: Path) -> bool:
@@ -77,28 +74,18 @@ def _holds_files(path: Path) -> bool:
 
 
 def benchmarks(task_data: Mapping[str, Any]) -> list[str]:
-    """The known benchmarks the run's tests read.
-
-    Those they score, and the default benchmark an acceptance workload draws
-    from when its test scores none.
-    """
+    """Stage only corpora actually read through the models root or a deployment."""
     from ..validation import contract as contract_mod
 
-    try:
-        tests = contract_mod.run_tests(task_data, 1)
-    except Exception:
-        return [DEFAULT_BENCHMARK]
-    found = {
-        str(name).lower()
-        for test in tests
-        for name in test.benchmarks
-        if str(name).lower() in KNOWN
-    }
-    if DEFAULT_BENCHMARK in KNOWN and any(
-        DATASET_ACCEPTANCE in test.datasets and not test.benchmarks for test in tests
-    ):
-        found.add(DEFAULT_BENCHMARK)
-    return sorted(found)
+    found: set[str] = set()
+    for test in contract_mod.run_tests(task_data, 1):
+        if test.runner == RUN_DISAGG:
+            found.update(test.benchmarks)
+        elif test.datasets:
+            spec = check_config.spec_for(task_data, test.feature, 1)
+            reads, _ = e2e.dataset_inputs(spec, test)
+            found.update(reads)
+    return sorted(found.intersection(KNOWN))
 
 
 def stage(
@@ -157,18 +144,30 @@ def start(
     note: Callable[[str], None] = lambda said: None,
 ) -> threading.Thread | None:
     """Stage every benchmark's dataset in a background thread; ``None`` with nothing to stage."""
-    names = benchmarks(task_data)
+    try:
+        names = benchmarks(task_data)
+    except (OSError, ValueError) as exc:
+        note(f"dataset staging skipped: {exc}")
+        return None
     if not names:
         return None
     for name in names:
         _set(workspace, name, state=STAGING)
 
     def work() -> None:
+        copies = {}
         for name in names:
-            try:
-                entry = stage(task_data, workspace, name, python=python)
-            except Exception as exc:  # a dataset is never the run's failure
-                entry = {"state": FAILED, "path": "", "detail": f"{type(exc).__name__}: {exc}"}
+            repo = KNOWN[name]
+            if repo not in copies:
+                try:
+                    copies[repo] = stage(task_data, workspace, name, python=python)
+                except Exception as exc:  # a dataset is never the run's failure
+                    copies[repo] = {
+                        "state": FAILED,
+                        "path": "",
+                        "detail": f"{type(exc).__name__}: {exc}",
+                    }
+            entry = copies[repo]
             _set(workspace, name, **entry)
             note(
                 f"{name}: {entry['path']} ({entry.get('source')})"

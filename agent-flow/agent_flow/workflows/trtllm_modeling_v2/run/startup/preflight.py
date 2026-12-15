@@ -132,6 +132,7 @@ class PreflightResult:
     devices: tuple[int, ...]
     world_size: int
     environment: RunEnvironment
+    contract: contract_mod.Contract
     family: str = ""
     target_rel: str = ""
     checkpoint_config: dict[str, Any] = field(default_factory=dict)
@@ -493,7 +494,9 @@ def _uncommitted(task_data: Mapping[str, Any], declared: str) -> str:
     return str(rel) if dirt and dirt.strip() else ""
 
 
-def check_variant_anchors(task_data: Mapping[str, Any], world_size: int) -> list[str]:
+def check_variant_anchors(
+    task_data: Mapping[str, Any], world_size: int, compiled: contract_mod.Contract | None = None
+) -> list[str]:
     """Check that each relative benchmark has a base measurement on the same member."""
     notes: list[str] = []
     tests = contract_mod.run_tests(task_data, world_size)
@@ -502,7 +505,7 @@ def check_variant_anchors(task_data: Mapping[str, Any], world_size: int) -> list
     }
     if not relative:
         return notes
-    checks = contract_mod.compile_contract(task_data, world_size).checks
+    checks = (compiled or contract_mod.compile_contract(task_data, world_size)).checks
     for name in dict.fromkeys(t.feature for t in tests if (t.feature, t.name) in relative):
         own = [c for c in checks if c.unit == name and (name, c.gate) in relative]
         alone = [c.member for c in own if not c.after]
@@ -585,7 +588,9 @@ def check_tests(
     return notes
 
 
-def check_ci_test(task_data: Mapping[str, Any], world_size: int) -> list[str]:
+def check_ci_test(
+    task_data: Mapping[str, Any], world_size: int, compiled: contract_mod.Contract | None = None
+) -> list[str]:
     """The run delivers a CI test for its target, unless its profile owes none (``completion.ci_waiver``).
 
     The run writes the target's e2e test when it owes a test of datasets
@@ -595,7 +600,7 @@ def check_ci_test(task_data: Mapping[str, Any], world_size: int) -> list[str]:
     """
     if ci_waiver(task_data):
         return []
-    if contract_mod.generates_e2e(contract_mod.compile_contract(task_data, world_size)):
+    if contract_mod.generates_e2e(compiled or contract_mod.compile_contract(task_data, world_size)):
         return []
     nodes = contract_mod.e2e_pytest_nodes(task_data, world_size)
     if not nodes:
@@ -781,13 +786,8 @@ def check_gate_budgets(task_data: Mapping[str, Any]) -> list[str]:
         wall = test.timeout
         if test.runner == verification_mod.RUN_SERVE:
             options = serve.ServeSpec.from_test(test)
-            base = base_unit(task_data, unit) if variants_mod.is_variant(task_data, unit) else unit
-            data = (
-                check_config.variant_spec(task_data, unit, world_size=world)
-                if base != unit
-                else task_data
-            )
-            boot = serve.resolve_boot_spec(data, unit, features_through(task_data, base))
+            data = check_config.spec_for(task_data, unit, world)
+            boot = serve.resolve_boot_spec(data, unit, features_through(task_data, unit))
             wall = options.wall_time(len(serve.serve_requests(data, options, boot)))
         elif test.runner == verification_mod.RUN_DISAGG:
             deployment = disagg_checks.DisaggSpec.from_test(test, task_data)
@@ -1082,6 +1082,7 @@ def run_preflight(
     task_data: Mapping[str, Any],
     *,
     runner: CommandRunner = _default_runner,
+    compiled: contract_mod.Contract | None = None,
 ) -> PreflightResult:
     """Assert every precondition in order and resolve the run's identity."""
     notes: list[str] = []
@@ -1105,12 +1106,13 @@ def run_preflight(
     # The checks that only read files run before anything that touches the host.
     check_checkpoint_fit(task_data, world_size)
     notes.extend(check_accuracy_anchors(task_data, world_size=world_size))
-    notes.extend(check_variant_anchors(task_data, world_size))
+    compiled = compiled or contract_mod.compile_contract(task_data, world_size)
+    notes.extend(check_variant_anchors(task_data, world_size, compiled))
     notes.extend(check_launch_settings(task_data))
     notes.extend(check_disagg_placement(task_data, world_size))
     family, target_rel = resolve_target_identity(task_data, checkpoint_config)
     notes.extend(check_tests(task_data, world_size, family=family, target_rel=target_rel))
-    notes.extend(check_ci_test(task_data, world_size))
+    notes.extend(check_ci_test(task_data, world_size, compiled))
     notes.extend(check_gate_budgets(task_data))
     notes.extend(check_speculation_support(task_data))
     notes.extend(check_capture_lists(task_data))
@@ -1151,6 +1153,7 @@ def run_preflight(
         environment=environment,
         family=family,
         target_rel=target_rel,
+        contract=compiled,
         checkpoint_config=checkpoint_config,
         notes=notes,
     )

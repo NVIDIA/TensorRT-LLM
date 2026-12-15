@@ -23,8 +23,8 @@ work and write.
   piece before spending a model load on it. When landing code, `satisfies`
   in your decision replaces the planner's selection. Name the fewest relevant
   keys from `contract.yaml` (`<feature>:<test>@<member>`); omit the field to
-  keep the plan. Named checks run on integration even if they passed before.
-  The workflow handles final confirmation and reports failed checks.
+  keep the plan. The workflow reuses matching results, confirms the final
+  target and reports failed checks.
 - **The workflow's checks are the reference, not the only checks.** Start
   from `trtllm-modeling-v2 gate <test>` and the checks it runs: they use the
   settings the verdicts use. The `e2e` and `boot` tests run the target's

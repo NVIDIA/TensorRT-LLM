@@ -246,7 +246,8 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   chat_template_kwargs: {enable_thinking: false}}` for a thinking model scored without
   thinking). The generated e2e test otherwise runs `accuracy_core.py`'s task as it is (for
   GSM8K, 1319 questions, 4096 input and 256 output tokens, seed 0, the mean of its filters).
-  `gsm8k_inferencex` uses the separate InferenceX protocol and reference rows.
+  `gsm8k_inferencex` uses its own protocol and reference rows. Its run time is
+  reported as unestimated; the output limit alone does not predict generated length.
   A recipe that matches neither, like the
   [GPT-OSS 120B GSM8K test](../../../../../tests/integration/defs/accuracy/modeling_v2/gpt_oss/gpt_oss_120b__sm_10x__default/test_accuracy.py)
   (chat template, multi-turn examples, an 8192-token output budget and `flexible-extract`), is
@@ -276,15 +277,13 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   configuration names (dtype, quantization, KV-cache quantization, speculation); the spec's
   `discriminators` say the same for preflight. Its score is
   the user's, else the reference implementation's (HuggingFace `transformers`, where it
-  runs the checkpoint natively), else an earlier run's. Without any, record a **low
-  placeholder** (e.g. 10 on GSM8K, in percent): it lets a working target integrate and catches an
-  engine that answers nothing. The first benchmark that passes on the placeholder at a member
-  keeps its score as the unit's anchor there (`anchors.json`), and every later benchmark of the
-  unit at that member is held to it, as a variant is to its unit's score. Commit the row to the
-  run's branch: each check measures a snapshot of a commit and reads its anchor table there, and
-  preflight refuses an uncommitted one. A placeholder or the candidate's own score is useful for
-  bring-up; neither independently establishes checkpoint accuracy. For that claim use a matched,
-  independently measured reference, or report it as unverified.
+  runs the checkpoint natively), else an earlier run's. For exploratory GSM8K graph runs only,
+  a low placeholder (e.g. 10 percent) lets a working target integrate. Its first passing score
+  at each member anchors later revisions there. This heuristic does not apply to InferenceX
+  or standalone acceptance. Commit the row on the run's branch so the check reads it from
+  the measured commit. A placeholder or the candidate's own score does not establish checkpoint
+  accuracy. Use an independently measured reference under the same protocol or report
+  accuracy as unverified.
 - **Staging.** For `accept`, supply `accuracy.dataset_path` (mounted at runtime into an overlay
   models root for GSM8K and InferenceX; relative paths resolve beside the task) or have data under
   `$LLM_MODELS_ROOT/datasets/`: `accept` downloads nothing. A graph run stages a benchmark's

@@ -99,8 +99,8 @@ def run_deliver_phase(
     assessment: Callable[[Sequence[str]], Completion],
     *,
     audit_base: str = "",
-) -> bool:
-    """Run delivered tests, then re-read the same completion policy on the final tree."""
+) -> Completion | None:
+    """Return the final assessment only when the delivered tests and the final tree pass."""
     print_rule("[bold magenta]deliver[/bold magenta]", log)
     report = delivery_report(workflow, run_tests=True, audit_base=audit_base)
     workflow.journal.section("delivery checks", f"```\n{report.render()}\n```")
@@ -130,13 +130,13 @@ def run_deliver_phase(
     )
     if result.ready:
         print_message(f"[bold green]✔ contract: {result.evaluation.render()}[/bold green]", log)
-        return True
+        return result
     detail = "\n".join(result.gaps) or "required work or unread worker reports remain"
     workflow.journal.section("delivery blocked", detail)
     print_message(f"[bold red]✘ delivery blocked:\n{escape_markup(detail)}[/bold red]", log)
     verdict = "delivery-failed:contract" if not result.evaluation.holds else "delivery-failed"
     workflow._close_run(state, log, verdict=verdict)
-    return False
+    return None
 
 
 def delivery_failures(workflow) -> list[str]:
@@ -175,6 +175,14 @@ def delivery_report(workflow, *, run_tests: bool = False, audit_base: str = "") 
     Cheap, and safe to repeat, unless ``run_tests`` has the delivered tests
     run first (:func:`tests_check`).
     """
+    report = _file_checks(workflow, audit_base)
+    tested = tests_check(workflow, report, run=run_tests)
+    if run_tests:
+        report = _file_checks(workflow, audit_base)
+    return DeliveryReport(checks=(*report.checks, tested)) if tested else report
+
+
+def _file_checks(workflow, audit_base: str) -> DeliveryReport:
     commit_policy = CommitPolicy.from_task(workflow.task_data, workspace=workflow.workspace)
     if audit_base:
         commit_policy = replace(commit_policy, base_ref=audit_base)
@@ -233,11 +241,7 @@ def delivery_report(workflow, *, run_tests: bool = False, audit_base: str = "") 
     )
     if extra_audit is not None:
         report = DeliveryReport(checks=(extra_audit, *report.checks))
-    tested = tests_check(workflow, report, run=run_tests)
-    if run_tests:
-        report = delivery_report(workflow, audit_base=audit_base)
-        report = DeliveryReport(checks=tuple(c for c in report.checks if c.name != "tests"))
-    return DeliveryReport(checks=(*report.checks, *((tested,) if tested else ())))
+    return report
 
 
 #: Append-only workspace record of task commits that modified extra-check judging files.

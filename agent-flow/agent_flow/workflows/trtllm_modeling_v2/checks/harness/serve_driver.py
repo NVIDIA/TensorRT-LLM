@@ -296,8 +296,8 @@ def run(spec: dict[str, Any]) -> dict[str, Any]:
                 wio.emit(wio.RECORD_MARKER, ask(port, index, dict(request), timeout))
     finally:
         report.update(stop(server, world, before))
-        tail = runtime.tail(log_path)
         if not report["healthy"]:
+            tail = runtime.tail(log_path)
             report["cause"] = last_error(tail)
             print(tail, flush=True)
         print(runtime.resolved(log_path), end="", flush=True)

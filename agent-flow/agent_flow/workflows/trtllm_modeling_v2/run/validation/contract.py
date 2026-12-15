@@ -43,6 +43,7 @@ from ...checks.check_config import (
     resolve_llm_api_options,
     resolve_runtime,
 )
+from ...infra.compute.scheduler import MPI_SETTINGS_KEPT
 from ...infra.files import read_json, write_text_atomic
 from ...spec import variants as variants_mod
 from ...spec import verification as verification_mod
@@ -54,6 +55,7 @@ from ...spec.task_schema import (
     SPECULATORS,
     TaskSchemaError,
     assembly_units,
+    features_through,
     members_for,
     parse_parallel_segment,
     profile_of,
@@ -132,6 +134,16 @@ class Check:
     @property
     def key(self) -> str:
         return f"{self.unit}:{self.gate}@{self.member}"
+
+    def has_scores(self, measured: float | None, scores: Mapping[str, float]) -> bool:
+        """Legacy single-benchmark results carry the primary score in measured."""
+        if not self.scores:
+            return True
+        if _score(measured) is None:
+            return False
+        if not scores:
+            return len(self.benchmarks) <= 1
+        return all(_score(scores.get(name)) is not None for name in self.benchmarks)
 
 
 @dataclass(frozen=True)
@@ -218,15 +230,6 @@ class LandingBudget:
         return "\n".join(lines)
 
 
-def _effective_evaluator_kwargs(
-    spec: Mapping[str, Any], test: verification_mod.Test
-) -> dict[str, Any]:
-    """``accuracy.evaluator_kwargs`` with ``test.evaluator_kwargs`` laid over it."""
-    merged = dict((spec.get("accuracy") or {}).get("evaluator_kwargs") or {})
-    merged.update(test.evaluator_kwargs or {})
-    return merged
-
-
 def landing_budget(
     task_data: Mapping[str, Any], contract: Contract, world_size: int
 ) -> LandingBudget:
@@ -256,12 +259,9 @@ def landing_budget(
         if test is None:
             unestimated += 1
             continue
-        if variants_mod.is_variant(task_data, check.unit) and check.unit not in specs:
-            specs[check.unit] = check_config.variant_spec(
-                task_data, check.unit, world_size=world_size
-            )
-        spec = specs.get(check.unit, task_data)
-        kwargs = _effective_evaluator_kwargs(spec, test)
+        if check.unit not in specs:
+            specs[check.unit] = check_config.spec_for(task_data, check.unit, world_size)
+        kwargs = check_config.evaluator_kwargs(specs[check.unit], test.evaluator_kwargs)
 
         minutes = verification_mod.estimate_run_minutes(test, evaluator_kwargs=kwargs)
         if minutes is None:
@@ -386,10 +386,7 @@ _INFRA_ENV_NAMES = frozenset(
         "CUDA_CACHE_PATH",
         "TRITON_CACHE_DIR",
         "OMPI_MCA_btl_tcp_if_include",
-        "OMPI_ALLOW_RUN_AS_ROOT",
-        "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
-        "PRTE_ALLOW_RUN_AS_ROOT",
-        "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM",
+        *MPI_SETTINGS_KEPT,
         "PMIX_MCA_gds",
         "NCCL_SOCKET_IFNAME",
         "NCCL_DEBUG",
@@ -506,11 +503,8 @@ def test_members(
         return [verification_mod.module_member(test.devices or 1)]
     if test.members and list(test.members) != [verification_mod.ALL_MEMBERS]:
         return list(test.members)
-    if variants_mod.is_variant(task_data, test.feature):
-        spec = check_config.variant_spec(task_data, test.feature, world_size=world_size)
-        everywhere = order_members_by_cost(members_for(spec, test.feature, world_size))
-    else:
-        everywhere = order_members_by_cost(members_for(task_data, test.feature, world_size))
+    spec = check_config.spec_for(task_data, test.feature, world_size)
+    everywhere = order_members_by_cost(members_for(spec, test.feature, world_size))
     return everywhere if test.members else everywhere[:1]
 
 
@@ -730,16 +724,6 @@ def e2e_pytest_nodes(task_data: Mapping[str, Any], world_size: int) -> dict[str,
     return out
 
 
-def _built(task_data: Mapping[str, Any], units: Sequence[str], feature: str) -> list[str]:
-    """The features the target of ``feature`` implements (a variant's unit's)."""
-    unit = (
-        variants_mod.base_unit(task_data, feature)
-        if variants_mod.is_variant(task_data, feature)
-        else feature
-    )
-    return list(units[1 : units.index(unit) + 1]) if unit in units else []
-
-
 def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
     """Every check the run owes: each test (:func:`run_tests`) at each of its members, in order.
 
@@ -754,10 +738,10 @@ def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
     specs: dict[str, Mapping[str, Any]] = {}
     for test in tests:
         feature = test.feature
-        if variants_mod.is_variant(task_data, feature) and feature not in specs:
-            specs[feature] = check_config.variant_spec(task_data, feature, world_size=world_size)
-        spec = specs.get(feature, task_data)
-        built = _built(task_data, units, feature)
+        if feature not in specs:
+            specs[feature] = check_config.spec_for(task_data, feature, world_size)
+        spec = specs[feature]
+        built = features_through(task_data, feature)
         relative = bool(relative_benchmark(task_data, test, tests))
         base = variants_mod.base_unit(task_data, feature) if relative else ""
         members = test_members(task_data, test, world_size)
@@ -820,11 +804,7 @@ def benchmark_rows(
         if not datasets and not pytest_e2e:
             continue
         if test.feature not in specs:
-            specs[test.feature] = (
-                check_config.variant_spec(task_data, test.feature, world_size=world_size)
-                if variants_mod.is_variant(task_data, test.feature)
-                else task_data
-            )
+            specs[test.feature] = check_config.spec_for(task_data, test.feature, world_size)
         if pytest_e2e:
             accuracy = specs[test.feature].get("accuracy") or {}
             path = resolve_per_unit(accuracy, "reference_yaml", test.feature)
@@ -1005,14 +985,7 @@ class Verdict:
         return not check.inputs or self.inputs == check.inputs
 
     def has_scores(self, check: Check) -> bool:
-        """Legacy single-benchmark verdicts carry the primary score in measured."""
-        if not check.scores:
-            return True
-        if _score(self.measured) is None:
-            return False
-        if not self.benchmark_scores:
-            return len(check.benchmarks) <= 1
-        return all(_score(self.benchmark_scores.get(name)) is not None for name in check.benchmarks)
+        return check.has_scores(self.measured, self.benchmark_scores)
 
 
 #: Fields written only when they say something.

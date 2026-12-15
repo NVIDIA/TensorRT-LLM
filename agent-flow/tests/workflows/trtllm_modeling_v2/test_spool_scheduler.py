@@ -1004,23 +1004,30 @@ def test_the_gate_pool_skips_a_session_in_hand_over_for_one_that_can_take_the_jo
     assert executor._pick(gate) == busy
 
 
-def test_delivery_uses_remaining_time_but_reattaches_with_the_original_limit(tmp_path, monkeypatch):
+@pytest.fixture
+def interrupted_queue(monkeypatch):
+    queued = []
+    submit = spoolctl.queue_job
+
+    def queue(root, name, script, **kwargs):
+        queued.append(name)
+        submit(root, name, script, **kwargs)
+        _finish(root, name)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(spoolctl, "queue_job", queue)
+    return queued
+
+
+def test_delivery_uses_remaining_time_but_reattaches_with_the_original_limit(
+    tmp_path, interrupted_queue
+):
     from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger
     from agent_flow.workflows.trtllm_modeling_v2.run.validation.test_jobs import SessionJobs
 
     spool = session(tmp_path, "short", left_s=1800)
     jobs = SessionJobs(RunEnvironment("session_spool", "python", spool=str(spool)), "tests")
     book = ledger.JobLedger(tmp_path / "jobs")
-    queued = []
-    real_queue = spoolctl.queue_job
-
-    def queue(root, name, script, **kwargs):
-        queued.append(name)
-        real_queue(root, name, script, **kwargs)
-        _finish(root, name)
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(spoolctl, "queue_job", queue)
     with pytest.raises(KeyboardInterrupt), book.scope("delivery:batch-1"):
         jobs("test-batch", tmp_path)
     session(tmp_path, "short", left_s=90)
@@ -1035,7 +1042,7 @@ def test_delivery_uses_remaining_time_but_reattaches_with_the_original_limit(tmp
     ):
         session(tmp_path, "short", left_s=1800)
         jobs("test-batch", tmp_path)
-    assert len(queued) == 1
+    assert len(interrupted_queue) == 1
 
 
 def test_gate_jobs_reach_any_sessions_but_not_work_ones():
@@ -1105,7 +1112,7 @@ def _finish(spool: Path, name: str, rc: int = 0) -> None:
 
 
 def test_a_restarted_check_waits_for_the_job_it_submitted_instead_of_submitting_again(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, interrupted_queue
 ):
     from agent_flow.workflows.trtllm_modeling_v2.infra.compute import ledger
     from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandSpec
@@ -1114,14 +1121,7 @@ def test_a_restarted_check_waits_for_the_job_it_submitted_instead_of_submitting_
     spool = tmp_path / "spool"
     _beating(spool)
     evidence = tmp_path / "evidence" / "jobs"
-    queued: list[str] = []
-    real_queue = spoolctl.queue_job
-
-    def queue(root, name, script, **kwargs):
-        queued.append(name)
-        real_queue(root, name, script, **kwargs)
-        _finish(root, name)
-        raise KeyboardInterrupt  # the process is lost once its job is queued
+    queued = interrupted_queue
 
     def attempt() -> tuple[str, object]:
         # Each attempt is a new process: a new ledger and executor over the same directory.
@@ -1131,10 +1131,8 @@ def test_a_restarted_check_waits_for_the_job_it_submitted_instead_of_submitting_
             report = ledger.name(12)  # a name the check draws before its job
             return report, executor.execute(CommandSpec(argv=f"run-case --report {report}"))
 
-    monkeypatch.setattr(spoolctl, "queue_job", queue)
     with pytest.raises(KeyboardInterrupt):
         attempt()
-    monkeypatch.setattr(spoolctl, "queue_job", real_queue)
     report, result = attempt()
     assert len(queued) == 1, queued
     assert result.returncode == 0 and result.stdout == "ran once\n"

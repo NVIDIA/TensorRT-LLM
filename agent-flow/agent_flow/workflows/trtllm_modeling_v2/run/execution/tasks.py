@@ -199,7 +199,10 @@ class ExecutionStage:
         if verdict not in ("delivered", "delivery-blocked"):
             self.workflow._close_run(state, log, verdict=verdict)
             return False
-        return deliver.run_deliver_phase(self.workflow, state, log, orchestrator.completion)
+        return (
+            deliver.run_deliver_phase(self.workflow, state, log, orchestrator.completion)
+            is not None
+        )
 
     # --------------------------------------------------------------- dispatch
     def _next_turn(self, role: str, unit: str) -> int:
@@ -815,9 +818,7 @@ class ExecutionStage:
             result.annotate(uncertified_report(result.data.get("uncertified")))
         if task.kind == "survey" and result.decision == "DRAFT_READY":
             try:
-                rows = load_vocabulary(
-                    self.workflow.vocabulary_path, units=assembly_units(self.workflow.task_data)
-                )
+                rows = self._survey_rows()
             except VocabularyError as exc:
                 result.decision = f"vocabulary.yaml does not validate: {exc}"
             else:

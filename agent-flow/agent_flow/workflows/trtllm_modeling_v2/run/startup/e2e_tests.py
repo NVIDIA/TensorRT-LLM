@@ -33,7 +33,6 @@ from ...checks import check_config, e2e
 from ...checks.accuracy import resolve_model_key
 from ...infra.compute.environment import resolve_environment
 from ...infra.git import CommitPolicy, git_output
-from ...spec import variants as variants_mod
 from ...spec.task_schema import (
     TaskSchemaError,
     features_through,
@@ -73,16 +72,10 @@ def build(task_data, environment, contract, preflight) -> dict[str, Any]:
             continue
         feature = check.unit
         if feature not in specs:
-            if variants_mod.is_variant(task_data, feature):
-                spec = check_config.variant_spec(
-                    task_data,
-                    feature,
-                    world_size=world,
-                )
-                unit = variants_mod.base_unit(task_data, feature)
-            else:
-                spec, unit = task_data, feature
-            specs[feature] = (spec, list(features_through(task_data, unit)))
+            specs[feature] = (
+                check_config.spec_for(task_data, feature, world),
+                list(features_through(task_data, feature)),
+            )
         spec, features = specs[feature]
         size = parse_parallel_segment(check.member)[1]
         env = replace(environment, world_size=size) if size else environment

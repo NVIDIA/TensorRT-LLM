@@ -38,13 +38,12 @@ from .task_schema import (
     DISAGG_FEATURE,
     FEATURE_FAMILIES,
     PARALLEL_PATTERN,
-    PROFILE_BRINGUP,
     PROFILE_CERTIFIED,
     PROFILE_SMOKE,
     PROFILE_STANDARD,
     PROFILES,
     SPECULATORS,
-    profile_of,
+    widest_world_size,
 )
 from .verification import DEFAULT_BENCHMARK
 
@@ -348,28 +347,23 @@ def draft_layers(config: Mapping[str, Any]) -> int:
 def checkpoint_drafter(config: Mapping[str, Any]) -> tuple[str | None, int | None]:
     """The drafter the checkpoint carries: ``("dspark" | "dflash" | "mtp", draft length)``, else ``(None, None)``.
 
-    A DSpark drafter is named by ``dspark_*`` / ``dspark_config`` keys, or ships beside the
-    weights in an ``mtp_config`` block with a Markov head (``markov_head_type``). Such a
-    ``rnn_hidden`` block verifies ``block_size`` tokens in one window: the anchor token plus
-    ``block_size - 1`` drafts. An embedded DFly/DFlash drafter is named by
-    ``dfly_num_hidden_layers``; its layer count is not assumed to equal ``max_draft_len``.
+    Only the embedded rnn_hidden format counts the anchor in its window.
+    A DFly layer count identifies a drafter but not its draft length.
     """
     native = config.get("mtp")
     if isinstance(native, Mapping) and isinstance(native.get("dspark"), Mapping):
         return "dspark", _positive(native.get("depth")) or None
-    if any(str(k).startswith("dspark_") for k in config):
-        nested = config.get("dspark_config")
-        nested_size = _positive(nested.get("block_size")) if isinstance(nested, Mapping) else 0
-        return "dspark", _positive(config.get("dspark_block_size")) or nested_size or None
+    nested = config.get("dspark_config")
+    dspark = nested if isinstance(nested, Mapping) else {}
+    size = _positive(dspark.get("block_size")) or _positive(config.get("dspark_block_size"))
+    if size or dspark.get("target_layer_ids") or config.get("dspark_target_layer_ids"):
+        return "dspark", size or None
     block = config.get("mtp_config")
-    if isinstance(block, Mapping) and block.get("markov_head_type"):
+    if isinstance(block, Mapping) and block.get("markov_head_type") == "rnn_hidden":
         size = _positive(block.get("block_size"))
-        return "dspark", size - 1 if block[
-            "markov_head_type"
-        ] == "rnn_hidden" and size > 1 else None
+        return "dspark", size - 1 if size > 1 else None
     if _positive(config.get("dfly_num_hidden_layers")):
-        explicit_len = _positive(config.get("dfly_max_draft_len") or config.get("dfly_draft_len"))
-        return "dflash", explicit_len or None
+        return "dflash", None
     layers = draft_layers(config)
     return ("mtp", layers) if layers else (None, None)
 
@@ -683,7 +677,6 @@ def derive_spec(
         "runtime": runtime,
         "environment": dict(site["environment"]),
         "accuracy": accuracy,
-        **({"verification": verification} if verification else {}),
     }
     kv_variants = {
         f"kv_{dtype}": {
@@ -725,21 +718,20 @@ def derive_spec(
     if chosen:
         spec["profile"] = {"default": spec.get("profile") or PROFILE_STANDARD, **chosen}
     if benchmark != DEFAULT_BENCHMARK:
-        # One requested scoring protocol for all generated accuracy cases. Do not
-        # turn smoke tests into benchmarks or replace a deployment's own recipe.
-        for unit in ["core", *built, *kv_variants]:
-            level = profile_of(spec, unit)
-            if unit == DISAGG_FEATURE:
-                deployment = verification[unit]["e2e"]
-                if deployment.get("deployment"):
-                    deployment.setdefault("datasets", [benchmark])
-            elif level != PROFILE_SMOKE and not (unit in kv_variants and level == PROFILE_BRINGUP):
-                scored = ["generate", benchmark]
-                if unit in built and speculator:
-                    scored.append("acceptance")
-                verification[unit] = {"e2e": {"datasets": scored}}
-        if verification:
-            spec["verification"] = verification
+        # Change only the benchmark of cases the flow actually generates. A
+        # deployment's explicit datasets and a pytest node belong to the site.
+        from ..run.validation.contract import flow_tests
+
+        for test in flow_tests(spec, widest_world_size(spec, 1)):
+            if DEFAULT_BENCHMARK not in test.datasets:
+                continue
+            entry = verification.setdefault(test.feature, {}).setdefault(test.name, {})
+            if test.feature != DISAGG_FEATURE or entry.get("deployment"):
+                entry.setdefault(
+                    "datasets", [benchmark if d == DEFAULT_BENCHMARK else d for d in test.datasets]
+                )
+    if verification:
+        spec["verification"] = verification
     # The chunk size is the chunked variant's, not core's.
     if chunked:
         params.pop("chunk_tokens", None)

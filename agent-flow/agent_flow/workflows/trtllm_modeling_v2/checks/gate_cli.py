@@ -45,16 +45,16 @@ from ..spec import verification as verification_mod
 from ..spec.task_schema import (
     TaskSchemaError,
     assembly_units,
+    features_through,
     parse_parallel_segment,
     read_task_yaml,
     validate_task,
     widest_world_size,
 )
-from . import acceptance, check_config, check_runtime, e2e, pytest_node, user_tests
 from . import boot as boot_checks
+from . import check_config, check_runtime, e2e, pytest_node, user_tests
 from . import verdict as check_result
 from .accuracy import DEFAULT_BENCHMARK
-from .harness import workload_io
 
 
 def _parse(argv: list[str]) -> argparse.Namespace:
@@ -145,12 +145,9 @@ def features_for(task_data: Mapping[str, Any], unit: str) -> list[str]:
 
     A configuration variant's target is its unit's.
     """
-    if variants_mod.is_variant(task_data, unit):
-        unit = variants_mod.base_unit(task_data, unit)
-    units = assembly_units(task_data)
-    if unit not in units:
+    if unit not in assembly_units(task_data) and not variants_mod.is_variant(task_data, unit):
         return [str(f) for f in task_data.get("features") or ()]
-    return [str(u) for u in units[1 : units.index(unit) + 1]]
+    return list(features_through(task_data, unit))
 
 
 @contextlib.contextmanager
@@ -242,13 +239,12 @@ def run_gate(args: argparse.Namespace) -> check_result.GateResult:
             test = replace(test, timeout=args.timeout)
         members = contract_mod.test_members(task_data, test, world)
         member = args.member or members[0]
-        if variants_mod.is_variant(task_data, unit):
-            task_data = check_config.variant_spec(
-                task_data,
-                unit,
-                world_size=world,
-                options_dir=args.workdir.resolve() / variants_mod.OPTIONS_DIRNAME,
-            )
+        task_data = check_config.spec_for(
+            task_data,
+            unit,
+            world,
+            options_dir=args.workdir.resolve() / variants_mod.OPTIONS_DIRNAME,
+        )
         size = parse_parallel_segment(member)[1] or 1
         spec = disagg.DisaggSpec.from_test(test, task_data)
         if spec is not None:
@@ -308,7 +304,7 @@ def with_staged_dataset(
 
     accuracy = dict(spec.get("accuracy") or {})
     benchmark = str(test.benchmarks[0] if test and test.benchmarks else DEFAULT_BENCHMARK)
-    if accuracy.get("dataset_path") or benchmark not in datasets_mod.status(workspace):
+    if accuracy.get("dataset_path"):
         return spec
     path = datasets_mod.wait(workspace, benchmark)
     if not path:
@@ -331,7 +327,6 @@ def staged_models_root_env(
         return {}
     from ..run.startup import datasets as datasets_mod
 
-    staged = datasets_mod.status(workspace) if workspace is not None else {}
     explicit_raw = (spec.get("accuracy") or {}).get("dataset_path")
     explicit = str(explicit_raw).strip() if explicit_raw is not None else ""
     outer = (spec.get("environment") or {}).get("env") or {}
@@ -346,7 +341,7 @@ def staged_models_root_env(
                     f"accuracy.dataset_path does not exist or is not a directory: {explicit}"
                 )
             path = explicit
-        elif workspace is not None and name in staged:
+        elif workspace is not None:
             path = datasets_mod.wait(workspace, name)
         else:
             continue
@@ -368,7 +363,7 @@ def _run_datasets(
     references: Mapping[str, float] | None,
     datasets: Sequence[str],
     resolve_relative: Callable[[str], tuple[Any, str]] | None,
-) -> tuple[check_result.GateResult, list[dict[str, Any]] | None]:
+) -> check_result.GateResult:
     """Bind just the selected case's reference and offline data before launch."""
     unit = test.feature
     refs = dict(references or {})
@@ -381,7 +376,7 @@ def _run_datasets(
         dataset = test.benchmarks[0]
         score, why = resolve_relative(dataset)
         if isinstance(score, check_result.GateResult):
-            return score, None
+            return score
         if score is None:
             return check_result.GateResult(
                 name=test.name,
@@ -389,31 +384,18 @@ def _run_datasets(
                 passed=False,
                 detail=f"{why}, so {unit}, whose {dataset} anchor is that score, has "
                 "nothing to be judged against",
-            ), None
+            )
         refs[dataset] = float(score)
     node = e2e.node_id(family, target_rel, unit, test.name, member)
-    selected = set(datasets) if datasets else None
-    reads = []
-    if "dataset_path" not in check_config.evaluator_kwargs(spec, test.evaluator_kwargs):
-        reads.extend(b for b in test.benchmarks if selected is None or b in selected)
     test_root = str(
         (test.env or {}).get(e2e.MODELS_ROOT_ENV) or environment.env.get(e2e.MODELS_ROOT_ENV) or ""
     )
     try:
-        if verification_mod.DATASET_ACCEPTANCE in test.datasets and (
-            selected is None or verification_mod.DATASET_ACCEPTANCE in selected
-        ):
-            benchmark = test.benchmarks[0] if test.benchmarks else DEFAULT_BENCHMARK
-            accuracy = spec.get("accuracy") or {}
-            workload = acceptance.resolve_acceptance_workload(accuracy, unit, benchmark=benchmark)
-            source = (workload.dataset or {}).get("source")
-            default = (workload_io.KNOWN_DATASETS.get(benchmark) or {}).get("source")
-            if source and source in (accuracy.get("dataset_path"), default):
-                reads.append(benchmark)
+        reads, _ = e2e.dataset_inputs(spec, test, datasets)
         root_env = staged_models_root_env(
             workspace,
             spec,
-            reads,
+            sorted(reads),
             base_root=test_root,
             overlay_dir=workdir,
         )
@@ -424,8 +406,8 @@ def _run_datasets(
             passed=False,
             detail=f"dataset binding: {exc}",
             void=str(exc),
-        ), None
-    return e2e.run_e2e(
+        )
+    result, _ = e2e.run_e2e(
         environment,
         task_data=spec,
         test=test,
@@ -438,6 +420,7 @@ def _run_datasets(
         datasets=datasets,
         target_rel=target_rel,
     )
+    return result
 
 
 def dispatch_test(
@@ -456,8 +439,6 @@ def dispatch_test(
     datasets: Sequence[str] = (),
     resolve_relative: Callable[[str], tuple[Any, str]] | None = None,
     timeout: int | None = None,
-    on_e2e_lines: Callable[[check_result.GateResult, list[dict[str, Any]]], check_result.GateResult]
-    | None = None,
 ) -> check_result.GateResult:
     """Run ``test`` at ``member`` via its runner (datasets, disagg, serve, or pytest).
 
@@ -469,7 +450,7 @@ def dispatch_test(
 
     unit = test.feature
     if test.runner == verification_mod.RUN_DATASETS:
-        result, lines = _run_datasets(
+        result = _run_datasets(
             environment,
             test,
             spec,
@@ -483,8 +464,6 @@ def dispatch_test(
             datasets,
             resolve_relative,
         )
-        if on_e2e_lines is not None and lines is not None:
-            result = on_e2e_lines(result, lines)
     elif test.runner == verification_mod.RUN_DISAGG:
         disagg_spec = disagg.DisaggSpec.from_test(test, spec)
         if disagg_spec is not None and timeout:
@@ -572,7 +551,6 @@ class Run:
                 )
             from ..run.validation import anchors as anchors_mod
             from ..run.validation import contract as contract_mod
-            from . import accuracy as accuracy_checks
 
             rel_bench = contract_mod.relative_benchmark(
                 self.declared, test, contract_mod.run_tests(self.declared, self.world)
@@ -582,30 +560,16 @@ class Run:
                 def resolve_relative(_dataset: str) -> tuple[Any, str]:
                     return self._base_score(test, member)
 
-            for dataset in test.benchmarks:
-                if dataset in references or (only and dataset not in only):
-                    continue
-                if rel_bench and dataset == rel_bench:
-                    continue
-                plausible = anchors_mod.PLAUSIBLE_ANCHOR.get(dataset)
-                if plausible is None:
-                    continue
-                try:
-                    row_score = accuracy_checks.lookup_reference_row(
-                        task_data, test.feature, dataset
-                    ).score
-                except (KeyError, OSError, TypeError, ValueError):
-                    continue
-                if row_score < plausible:
-                    own = anchors_mod.measured(
-                        self.workspace,
-                        test.feature,
-                        f"{test.name}[{dataset}]",
-                        member,
-                        protocol=check_config.evaluator_kwargs(task_data, test.evaluator_kwargs),
-                    )
-                    if own is not None:
-                        references[dataset] = own.score
+            candidates = (
+                d
+                for d in test.benchmarks
+                if d != rel_bench and d not in references and (not only or d in only)
+            )
+            for dataset, _, own in anchors_mod.placeholders(
+                self.workspace, task_data, test, member, candidates
+            ):
+                if own is not None:
+                    references[dataset] = own.score
 
         return dispatch_test(
             self.environment,

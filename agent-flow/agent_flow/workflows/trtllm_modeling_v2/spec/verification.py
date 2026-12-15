@@ -184,8 +184,6 @@ DATASET_REF_MINUTES: dict[str, float] = {
     "json_mode_eval": 2.0,
     "cnn_dailymail": 3.0,
     "gsm8k": 6.0,
-    # Its output budget is 48x GSM8K's; a model that reasons first fills a good share of it.
-    "gsm8k_inferencex": 30.0,
     "mmlu": 10.0,
     "mmmu": 12.0,
     "gpqa_diamond": 32.0,
@@ -338,8 +336,7 @@ def estimate_run_minutes(
 ) -> float | None:
     """Estimated pure execution time (minutes, excluding model load) for one run of ``test``.
 
-    Returns ``None`` for tests whose workload is not from :data:`DATASETS` (arbitrary
-    ``pytest`` nodes). When ``evaluator_kwargs`` enables thinking mode,
+    Returns ``None`` without a reference timing. When ``evaluator_kwargs`` enables thinking mode,
     short-output benchmarks are scaled by :data:`THINKING_MULTIPLIER`.
     """
     if test.runner == RUN_SERVE:

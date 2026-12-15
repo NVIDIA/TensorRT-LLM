@@ -562,10 +562,8 @@ def test_a_speculators_benchmark_needs_the_row_its_engine_is_matched_to(tmp_path
     rows = [{"accuracy": 80.0}, {"spec_dec_algo": "MTP", "accuracy": 79.0}]
     (repo / e2e.REFERENCES_DIR / "gsm8k.yaml").write_text(yaml.safe_dump({"Qwen/Qwen3-8B": rows}))
     preflight.check_accuracy_anchors(data)
-    # The check reads the same row its runner is judged by.
-    runner = CheckRunner(_workflow(tmp_path, data))
-    assert runner._reference_row("mtp", data, "gsm8k") == 79.0
-    assert runner._reference_row("core", data, "gsm8k") == 80.0
+    assert accuracy_checks.lookup_reference_row(data, "mtp", "gsm8k").score == 79.0
+    assert accuracy_checks.lookup_reference_row(data, "core", "gsm8k").score == 80.0
     # A spec that names another spec_dec_algo than the engine runs is refused.
     spec["accuracy"]["discriminators"] = {"mtp": {"spec_dec_algo": "Eagle3"}}
     with pytest.raises(preflight.PreflightError, match="but its engine runs 'MTP'"):
@@ -1366,7 +1364,6 @@ def test_gate_cli_disagg_receives_staged_dataset(tmp_path, monkeypatch):
     data = _load(tmp_path, spec)
     task_file = ws / "task.yaml"
     task_file.write_text(yaml.safe_dump(spec), encoding="utf-8")
-    monkeypatch.setattr(datasets_mod, "status", lambda _ws: {"gsm8k": {"status": "ready"}})
     monkeypatch.setattr(datasets_mod, "wait", lambda _ws, _name: "/staged/gsm8k")
 
     seen: list[dict] = []
@@ -1511,12 +1508,15 @@ def test_a_failing_dataset_fails_the_check_and_says_which(tmp_path):
 
 
 def test_an_explicit_corpus_does_not_bind_an_unused_missing_default(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import datasets
+
     spec = _spec(tmp_path)
     spec["accuracy"]["dataset_path"] = str(tmp_path / "missing")
     spec["verification"] = {"core": {"e2e": {"evaluator_kwargs": {"dataset_path": "/other/gsm8k"}}}}
     data = _load(tmp_path, spec)
     workflow = _workflow(tmp_path, data)
     check = _contract(data)["core:e2e@tep4"]
+    assert not datasets.benchmarks(data)
     result = CheckRunner(workflow)._gate_call(check)(lambda cmd, *_: e2e_answer(cmd))
     assert result.passed, result.detail
 
@@ -1956,8 +1956,8 @@ def test_a_check_reads_its_own_results_not_a_workers_run_of_the_same_test(tmp_pa
 # ----------------------------------------------------------------------------- landing budget
 
 
-def test_every_catalog_dataset_has_a_positive_reference_timing():
-    assert set(verification_mod.DATASET_REF_MINUTES) == set(verification_mod.DATASETS)
+def test_reference_timings_only_cover_datasets_with_an_estimate():
+    assert set(verification_mod.DATASET_REF_MINUTES) <= set(verification_mod.DATASETS)
     assert all(m > 0 for m in verification_mod.DATASET_REF_MINUTES.values())
     assert verification_mod.HEAVY_DATASETS <= set(verification_mod.BENCHMARKS)
     assert verification_mod.LONG_OUTPUT_BENCHMARKS <= verification_mod.HEAVY_DATASETS
@@ -1996,6 +1996,8 @@ def test_estimate_run_minutes_scales_thinking_without_double_counting_long_cot()
     thinking = {"chat_template_kwargs": {"enable_thinking": True}}
     no_thinking = {"chat_template_kwargs": {"enable_thinking": False}}
 
+    inferencex = replace(gsm, datasets=("generate", "gsm8k_inferencex"))
+    assert verification_mod.estimate_run_minutes(inferencex, evaluator_kwargs=thinking) is None
     assert verification_mod.estimate_run_minutes(gsm) == 6.5
     assert verification_mod.estimate_run_minutes(gsm, evaluator_kwargs=no_thinking) == 6.5
     assert verification_mod.estimate_run_minutes(gsm, evaluator_kwargs=thinking) == 30.5
@@ -2320,7 +2322,6 @@ def test_custom_reference_reaches_generated_case(tmp_path: Path, external: bool)
     assert "81.092" in preflight.check_accuracy_anchors(data)[0]
     checked = delivery.check_accuracy_reference(repo, None, model, task_data=data)[0]
     assert checked.passed and "81.092" in checked.detail
-    assert CheckRunner(wf)._reference_row("core", data, "gsm8k") == 81.092
     case = next(c for c in _tree_runner().parse_cases(e2e_tests.cases(wf)) if c["test"] == "e2e")
     benchmark = next(x for x in case["datasets"] if x["kind"] == "benchmark")
     if external:
@@ -2450,6 +2451,11 @@ def test_an_acceptance_test_that_scores_no_benchmark_stages_the_default_one(tmp_
     data = _load(tmp_path, _spec(tmp_path, tests, features=["mtp"]))
     # Its workload is drawn from the default benchmark's dataset, so that one is staged.
     assert datasets.benchmarks(data) == [verification_mod.DEFAULT_BENCHMARK]
+    tests["mtp"]["accept"]["datasets"] = ["mmlu", "acceptance"]
+    data = _load(tmp_path, _spec(tmp_path, tests, features=["mtp"]))
+    assert datasets.benchmarks(data) == [verification_mod.DEFAULT_BENCHMARK]
+    data["accuracy"]["acceptance"] = {"prompts": ["Count to ten."]}
+    assert not datasets.benchmarks(data)
 
 
 def test_same_basename_model_roots_stage_separately(tmp_path: Path) -> None:

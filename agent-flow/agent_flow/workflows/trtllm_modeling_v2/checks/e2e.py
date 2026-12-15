@@ -85,9 +85,8 @@ MODELS_ROOT_ENV = "LLM_MODELS_ROOT"
 #: How a case names a path under the models root.
 MODELS_ROOT_PREFIX = "${LLM_MODELS_ROOT}"
 #: Where the tree's tests read a benchmark's dataset under the models root.
-DATASET_DIRS: dict[str, str] = {
-    "gsm8k": "datasets/openai/gsm8k",
-    "gsm8k_inferencex": "datasets/openai/gsm8k",
+DATASET_DIRS = {
+    name: f"datasets/{info['source']}" for name, info in workload_io.KNOWN_DATASETS.items()
 }
 #: The message of the flow's own commit of the generated files.
 COMMIT_SUBJECT = "[None][test] {target}: the e2e test the trtllm_modeling_v2 run generated"
@@ -326,7 +325,7 @@ def portable(value: Any, root: str) -> Any:
         return {str(k): portable(v, root) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [portable(v, root) for v in value]
-    if root and isinstance(value, str) and (value == root or value.startswith(root + "/")):
+    if isinstance(value, str) and _under_models_root(value, root):
         return MODELS_ROOT_PREFIX + value[len(root) :]
     return value
 
@@ -366,6 +365,37 @@ def _under_models_root(path: str, root: str) -> bool:
     return bool(root) and (path == root or path.startswith(root + "/"))
 
 
+def dataset_inputs(
+    spec: Mapping[str, Any], test: Test, selected: Sequence[str] = ()
+) -> tuple[set[str], set[str]]:
+    """Benchmarks needing a models-root binding, and files or directories read directly."""
+    requested = set(selected or test.datasets)
+    benchmarks = requested.intersection(test.benchmarks)
+    paths: set[str] = set()
+    kwargs = check_config.evaluator_kwargs(spec, test.evaluator_kwargs)
+    if benchmarks and "dataset_path" in kwargs:
+        paths.add(str(kwargs["dataset_path"]))
+        benchmarks.clear()
+    if DATASET_ACCEPTANCE in requested and DATASET_ACCEPTANCE in test.datasets:
+        name = test.benchmarks[0] if test.benchmarks else DEFAULT_BENCHMARK
+        accuracy = spec.get("accuracy") or {}
+        workload = acceptance_checks.resolve_acceptance_workload(
+            accuracy, test.feature, benchmark=name
+        )
+        source = (workload.dataset or {}).get("source")
+        if source == accuracy.get("dataset_path") and source:
+            benchmarks.add(name)
+        elif source:
+            # An accuracy task without a corpus of its own draws acceptance prompts
+            # from the default corpus. Preserve the protocol name when it has one.
+            corpus = name if name in DATASET_DIRS else DEFAULT_BENCHMARK
+            if source == workload_io.KNOWN_DATASETS[corpus]["source"]:
+                benchmarks.add(corpus)
+            else:
+                paths.add(source)
+    return benchmarks, paths
+
+
 def _benchmark(
     spec: Mapping[str, Any], name: str, test: Test, *, root: str = "", model_name: str | None = None
 ) -> dict:
@@ -378,7 +408,7 @@ def _benchmark(
         # A known benchmark's host-local `accuracy.dataset_path` outside `LLM_MODELS_ROOT` is
         # mounted at `$LLM_MODELS_ROOT/datasets/<repo>` by `staged_models_root_env` during the
         # run; omitting it here keeps the committed `e2e_cases.yaml` free of host-local paths.
-        if not (name in DATASET_DIRS and not _under_models_root(text_path, root)):
+        if name not in DATASET_DIRS or _under_models_root(text_path, root):
             kwargs["dataset_path"] = text_path
     disc = resolve_discriminators(accuracy, test.feature) or {}
     extra_spec = disc.get("extra_acc_spec")
@@ -422,23 +452,18 @@ def _acceptance(
         load["prompts"] = list(workload.prompts)
     else:
         dataset = dict(workload.dataset or {})
-        known = {
-            name: f"{MODELS_ROOT_PREFIX}/{where}"
-            for name, where in DATASET_DIRS.items()
-            if root and workload_io.KNOWN_DATASETS.get(name, {}).get("source") == dataset["source"]
-        }
-        if known:
-            dataset["source"] = next(iter(known.values()))
+        source = dataset["source"]
+        known = workload_io.KNOWN_DATASETS.get(benchmark, {})
+        if root and source in {row["source"] for row in workload_io.KNOWN_DATASETS.values()}:
+            dataset["source"] = f"{MODELS_ROOT_PREFIX}/datasets/{source}"
         elif (
             benchmark in DATASET_DIRS
-            and accuracy.get("dataset_path")
-            and dataset.get("source") == str(accuracy["dataset_path"])
-            and not _under_models_root(str(dataset["source"]), root)
+            and source == accuracy.get("dataset_path")
+            and not _under_models_root(source, root)
         ):
             dataset["source"] = f"{MODELS_ROOT_PREFIX}/{DATASET_DIRS[benchmark]}"
-            known_cfg = workload_io.KNOWN_DATASETS.get(benchmark) or {}
-            if dataset.get("config") is None and known_cfg.get("config") is not None:
-                dataset["config"] = known_cfg["config"]
+            if dataset.get("config") is None and known.get("config") is not None:
+                dataset["config"] = known["config"]
         load["dataset"] = dataset
     return {
         "name": DATASET_ACCEPTANCE,
@@ -799,6 +824,7 @@ __all__ = [
     "case_id",
     "class_name",
     "commit_generated",
+    "dataset_inputs",
     "describe",
     "generated_files",
     "generated_paths",

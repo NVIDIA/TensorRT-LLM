@@ -423,13 +423,11 @@ def job_spec_from_script(name: str, text: str, submitted: float = 0.0) -> JobSpe
 
 
 #: Root-container permissions that never attach a child process to the outer Slurm/PMIx allocation.
-_MPI_ROOT_KEPT = frozenset(
-    {
-        "OMPI_ALLOW_RUN_AS_ROOT",
-        "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
-        "PRTE_ALLOW_RUN_AS_ROOT",
-        "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM",
-    }
+MPI_SETTINGS_KEPT = (
+    "OMPI_ALLOW_RUN_AS_ROOT",
+    "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
+    "PRTE_ALLOW_RUN_AS_ROOT",
+    "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM",
 )
 DECLARED_MPI_VARS_ENV = "MV2FLOW_DECLARED_MPI_VARS"
 MPI_SETTING_PREFIXES = ("OMPI_MCA_", "PMIX_MCA_", "PRTE_MCA_", "OMPI_ALLOW_", "PRTE_ALLOW_")
@@ -437,7 +435,9 @@ MPI_SETTING_PREFIXES = ("OMPI_MCA_", "PMIX_MCA_", "PRTE_MCA_", "OMPI_ALLOW_", "P
 
 def _declared_mpi_kept(env: Mapping[str, str]) -> frozenset[str]:
     names = env.get(DECLARED_MPI_VARS_ENV, "").split(",")
-    return _MPI_ROOT_KEPT.union(k for k in names if k.startswith(MPI_SETTING_PREFIXES))
+    return frozenset(MPI_SETTINGS_KEPT).union(
+        k for k in names if k.startswith(MPI_SETTING_PREFIXES)
+    )
 
 
 def scrub_environment(env: Mapping[str, str]) -> dict[str, str]:
@@ -2248,6 +2248,7 @@ __all__ = [
     "JobSpec",
     "KILL_GRACE_S",
     "MAX_RERUNS",
+    "MPI_SETTINGS_KEPT",
     "NAME_PATTERN",
     "POLL_S",
     "RC_CANCELLED",

@@ -37,7 +37,7 @@ from agent_flow.agent_runtime import AgentConfig
 from agent_flow.console import print_message
 from agent_flow.logger import get_logger
 
-from ..agents.prompts import PromptBundle, build_trtllm_modeling_v2_prompts
+from ..agents.prompts import DEFAULT_PROMPTS, PromptBundle
 from ..agents.roles import PACKAGED_SKILLS_DIR, resolve_role_agents
 from ..agents.turns import ActivitySink, InProcessTurnExecutor, TurnRequest
 from ..checks import boot as boot_checks
@@ -110,6 +110,13 @@ def _same_tree(a: Path, b: Path) -> bool:
         p.relative_to(b) for p in b.rglob("*") if p.is_file() and "__pycache__" not in p.parts
     )
     return files_a == files_b and all(filecmp.cmp(a / f, b / f, shallow=False) for f in files_a)
+
+
+def load_run_task(path: Path, workspace: Path) -> dict[str, Any]:
+    """Resolve the same task defaults for graph runs and independent acceptance."""
+    data = load_and_validate_task_yaml(path)
+    check_runtime.default_triton_cache(data, workspace)
+    return data
 
 
 class TrtllmModelingV2Workflow:
@@ -206,7 +213,7 @@ class TrtllmModelingV2Workflow:
 
         self.task_data: dict[str, Any] = {}
         self.environment: RunEnvironment | None = None
-        self.prompts: PromptBundle = prompts or build_trtllm_modeling_v2_prompts()
+        self.prompts = prompts or DEFAULT_PROMPTS
         self._agent_configs: dict[str, AgentConfig] | None = None
         self._agent_config_lock = threading.Lock()
         # Set by ``_run_preflight``, which every path through ``run`` reaches
@@ -356,30 +363,18 @@ class TrtllmModelingV2Workflow:
     def _run_stages(self, state: WorkflowState, log) -> None:
         """Preflight, then the stage the run is at, to its close."""
         self._state = state
+        # Resumed stages need the same resolved environment as new runs.
+        if not bootstrap._run_preflight(self, state, log):
+            return
+        if self.dry_run:
+            print_message(
+                "[bold cyan]→ --dry-run: preflight passed; stopping before execution.[/bold cyan]",
+                log,
+            )
+            return
         if state.stage == STAGE_PREFLIGHT:
-            if not bootstrap._run_preflight(self, state, log):
-                return
-            if self.dry_run:
-                print_message(
-                    "[bold cyan]→ --dry-run: preflight passed; stopping before the "
-                    "first agent turn.[/bold cyan]",
-                    log,
-                )
-                return
             state.stage = STAGE_EXECUTION
             self._checkpoint(state)
-        else:
-            # Resuming past preflight still needs the resolved
-            # environment, since every prompt and every gate carries it.
-            if not bootstrap._run_preflight(self, state, log):
-                return
-            if self.dry_run:
-                print_message(
-                    "[bold cyan]→ --dry-run: preflight passed; stopping before the "
-                    f"{state.stage} stage.[/bold cyan]",
-                    log,
-                )
-                return
 
         if state.stage == STAGE_EXECUTION:
             self.journal.mark_started()
@@ -420,7 +415,13 @@ class TrtllmModelingV2Workflow:
         words = (self._git(repo, "rev-parse", "HEAD") or "").split() if repo else []
         return words[0] if words else ""
 
-    def _commit_marker(self, head: str, reads: Collection[str] | None = None) -> str:
+    def _commit_marker(
+        self,
+        head: str,
+        reads: Collection[str] | None = None,
+        *,
+        libraries: Sequence[str] | None = None,
+    ) -> str:
         """Commit ``head``'s marker, as :meth:`_target_marker` describes it.
 
         The native libraries are the checkout's: every snapshot links them
@@ -448,7 +449,8 @@ class TrtllmModelingV2Workflow:
                 if (wanted is None or not path.endswith(".py") or path in wanted)
                 and gate_relevant(path, keep=keep, denied=policy.denied_paths)
             }
-            libraries = native_libraries(Path(repo))
+            if libraries is None:
+                libraries = native_libraries(Path(repo))
         except (OSError, ValueError):
             # Unreadable, or a name git printed that is not text: unknown, not unchanged.
             return ""
@@ -520,7 +522,7 @@ class TrtllmModelingV2Workflow:
                 reads = None
             if len(cache) > 256:
                 cache.clear()
-            cache[key] = self._commit_marker(head, reads) if reads else ""
+            cache[key] = self._commit_marker(head, reads, libraries=libraries) if reads else ""
         return bool(cache[key]) and cache[key] == verdict.reads_marker
 
     def _committed_blobs(self, repo: str, head: str) -> dict[str, str] | None:
@@ -577,8 +579,7 @@ class TrtllmModelingV2Workflow:
         source = Path(task)
         if not source.is_file():
             raise FileNotFoundError(f"--task must be a path to an existing YAML file; got {source}")
-        self.task_data = load_and_validate_task_yaml(source)
-        check_runtime.default_triton_cache(self.task_data, self.workspace)
+        self.task_data = load_run_task(source, self.workspace)
 
         if self.resume:
             state = load_state(self.state_path)
@@ -604,6 +605,9 @@ class TrtllmModelingV2Workflow:
             self._refresh_workspace_spec(source, log)
             return state
 
+        return self._new_state(source)
+
+    def _new_state(self, source: Path) -> WorkflowState:
         if source.resolve() != self.task_path.resolve():
             # The resolved spec, not the user's file: defaults are filled in
             # so what the agents read on disk is fully explicit.
@@ -1018,6 +1022,7 @@ __all__ = [
     "fingerprint",
     "gate_inputs",
     "gate_relevant",
+    "load_run_task",
     "native_libraries",
     "porcelain_paths",
     "tree_blobs",

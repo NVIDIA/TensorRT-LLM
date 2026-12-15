@@ -22,7 +22,6 @@ from ...infra.compute.environment import MAX_TMPDIR_LEN, shares_allocation_with_
 from ...infra.compute.executor import select_command_executor, shell_runner_for
 from ...infra.files import read_json, write_json_atomic
 from ...infra.git import CommitPolicy
-from ...spec import variants
 from ...spec.task_schema import TaskSchemaError, assembly_units, parse_parallel_segment
 from ..records.state import WorkflowState
 from ..validation import contract as contract_mod
@@ -85,14 +84,16 @@ def pass_stands(
     return True, f"passed {age / 3600:.1f} h ago in this environment"
 
 
-def prepare_environment(workflow, state: WorkflowState, log) -> PreflightResult | None:
+def prepare_environment(
+    workflow, state: WorkflowState, log, compiled: contract_mod.Contract | None = None
+) -> PreflightResult | None:
     """Resolve the target, validate its spec and configure the real gate executor."""
     print_rule("[bold magenta]preflight[/bold magenta]", log)
     kwargs: dict[str, Any] = {}
     if workflow._command_runner is not None:
         kwargs["runner"] = workflow._command_runner
     try:
-        result = run_preflight(workflow.task_data, **kwargs)
+        result = run_preflight(workflow.task_data, compiled=compiled, **kwargs)
     except PreflightError as exc:
         # A spec that contradicts itself is fixed in the spec; the
         # infrastructure guide would send the operator the wrong way.
@@ -109,6 +110,7 @@ def prepare_environment(workflow, state: WorkflowState, log) -> PreflightResult 
     state.devices = list(result.devices)
     workflow.environment = result.environment
     workflow._preflight = result
+    workflow._contract = result.contract
 
     workflow.journal.open(
         slug=result.slug,
@@ -220,11 +222,7 @@ def _preview_pytest(workflow, result: PreflightResult, log) -> None:
     for test in contract_mod.run_tests(task, result.world_size):
         if not test.nodes:
             continue
-        spec = (
-            check_config.variant_spec(task, test.feature, world_size=result.world_size)
-            if variants.is_variant(task, test.feature)
-            else task
-        )
+        spec = check_config.spec_for(task, test.feature, result.world_size)
         for member in contract_mod.test_members(task, test, result.world_size):
             nodes = [node for node in test.node_ids(member) if not node.endswith("]")]
             if not nodes:
@@ -357,12 +355,10 @@ def _prove_agents(workflow, log) -> bool:
     return True
 
 
-def _write_contract(workflow, log, compiled: contract_mod.Contract | None = None) -> None:
-    """Publish the compiled contract, its landing budget, and any feature it leaves uncovered."""
+def _write_contract(workflow, log) -> None:
+    """Publish the contract checked at preflight, its budget and any uncovered feature."""
     world_size = workflow._gate_env().world_size
-    contract = workflow._contract = compiled or contract_mod.compile_contract(
-        workflow.task_data, world_size
-    )
+    contract = workflow._contract
     budget = workflow._landing_budget = contract_mod.landing_budget(
         workflow.task_data, contract, world_size
     )

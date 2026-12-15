@@ -27,7 +27,7 @@ from ..spec.task_schema import (
     members_for,
     parse_parallel_segment,
 )
-from ..spec.variants import _deep_merge, base_unit, is_variant, variants
+from ..spec.variants import base_unit, is_variant, variants
 
 
 class _Parser(argparse.ArgumentParser):
@@ -81,6 +81,8 @@ def _put(options: dict[str, Any], path: str, value: Any) -> None:
 
 def parse_runtime_flags(flags: Sequence[str]) -> tuple[dict[str, Any], dict[str, Any], bool]:
     """Public engine keys, sampling keys and chat rendering from workflow runtime flags."""
+    if not flags:
+        return {}, {}, False
     parser = _Parser(add_help=False, argument_default=argparse.SUPPRESS, allow_abbrev=False)
     for name, (_, kind) in _FLAGS.items():
         parser.add_argument(f"--{name}", type=kind)
@@ -261,21 +263,22 @@ def checkpoint_remote_code(checkpoint: str | Path | None) -> bool:
 def launch_conflicts(task_data: Mapping[str, Any], unit: str | None) -> list[str]:
     """Refuse conflicting input spellings before a check constructs its public options."""
     flags, _, _ = parse_runtime_flags(resolve_runtime(task_data, unit).get("extra_flags") or ())
-    options = _unit_options(task_data, unit)
+    return _option_conflicts(flags, _unit_options(task_data, unit))
 
-    def differences(left: Mapping[str, Any], right: Mapping[str, Any], path: str = "") -> list[str]:
-        errors = []
-        for key in left.keys() & right.keys():
-            name = f"{path}.{key}" if path else key
-            if isinstance(left[key], Mapping) and isinstance(right[key], Mapping):
-                errors.extend(differences(left[key], right[key], name))
-            elif left[key] != right[key]:
-                errors.append(
-                    f"{name}: runtime.extra_flags asks {left[key]!r}, options file asks {right[key]!r}"
-                )
-        return errors
 
-    return differences(flags, options)
+def _option_conflicts(
+    flags: Mapping[str, Any], options: Mapping[str, Any], path: str = ""
+) -> list[str]:
+    errors = []
+    for key in flags.keys() & options.keys():
+        name = f"{path}.{key}" if path else key
+        if isinstance(flags[key], Mapping) and isinstance(options[key], Mapping):
+            errors.extend(_option_conflicts(flags[key], options[key], name))
+        elif flags[key] != options[key]:
+            errors.append(
+                f"{name}: runtime.extra_flags asks {flags[key]!r}, options file asks {options[key]!r}"
+            )
+    return errors
 
 
 def _unit_options(task_data: Mapping[str, Any], unit: str | None) -> dict[str, Any]:
@@ -310,7 +313,7 @@ def merge_options(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[s
         if isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
             merged[key] = merge_options(merged[key], value)
         else:
-            merged[key] = value
+            merged[key] = copy.deepcopy(value)
     return merged
 
 
@@ -550,7 +553,7 @@ def _launch_configurations(
     for name, entry in variants(task_data).items():
         unit = base_unit(task_data, name)
         path = resolve_llm_api_options(accuracy, unit)
-        options = _deep_merge(load_llm_api_options(path), entry.get("llm_api_options") or {})
+        options = merge_options(load_llm_api_options(path), entry.get("llm_api_options") or {})
         # The members it resolves are not read here, so any world size does.
         spec = variant_spec(task_data, name, world_size=1)
         configurations.append(
@@ -655,10 +658,10 @@ def check_configuration(
     """
     runtime = resolve_runtime(task_data, unit)
     extra, sampling, chat = parse_runtime_flags(runtime.get("extra_flags") or ())
-    conflicts = launch_conflicts(task_data, unit)
+    options = _unit_options(task_data, unit)
+    conflicts = _option_conflicts(extra, options)
     if conflicts:
         raise ValueError(f"{unit}: conflicting check inputs: " + "; ".join(conflicts))
-    options = merge_options(_unit_options(task_data, unit), extra)
     for switch, key, default in (
         ("chunked_prefill", "enable_chunked_prefill", False),
         ("overlap_scheduler", "disable_overlap_scheduler", True),
@@ -681,7 +684,7 @@ def check_configuration(
         options["cuda_graph_config"] = {} if runtime.get("cuda_graph") else None
     # Explicit extra flags are the final runtime spelling, validated at preflight.
     options = merge_options(options, extra)
-    options.setdefault("max_num_tokens", 8192)
+    options.setdefault("max_num_tokens", DEFAULT_MAX_NUM_TOKENS)
     options.setdefault("max_batch_size", 2048)
     options.setdefault("kv_cache_config", {}).setdefault("free_gpu_memory_fraction", 0.9)
     if checkpoint_remote_code(task_data.get("checkpoint_path")):
@@ -702,10 +705,7 @@ def check_configuration(
                 options[key] = accuracy[key]
     share_batch(options, member or str(task_data["parallel"]), size)
     if features is None:
-        actual_unit = base_unit(task_data, unit) if is_variant(task_data, unit) else unit
-        features = (
-            features_through(task_data, actual_unit) if actual_unit else task_data.get("features")
-        )
+        features = features_through(task_data, unit) if unit else task_data.get("features")
     names = {str(f).lower() for f in features or ()}
     algorithm = next((a for f, a in SPEC_DEC_ALGO.items() if f in names), None)
     if algorithm:
@@ -781,6 +781,15 @@ def _unit_discriminators(block: Any, unit: str) -> Mapping[str, Any]:
     return block
 
 
+def spec_for(
+    data: Mapping[str, Any], unit: str, world_size: int, *, options_dir: Path | None = None
+) -> Mapping[str, Any]:
+    """Resolve a unit or variant, materializing options only when a runner needs a file."""
+    if not is_variant(data, unit):
+        return data
+    return variant_spec(data, unit, world_size=world_size, options_dir=options_dir)
+
+
 def variant_spec(
     data: Mapping[str, Any],
     name: str,
@@ -809,10 +818,9 @@ def variant_spec(
 
     if options_dir is not None:
         base_options = resolve_llm_api_options(accuracy, unit)
-        loaded: dict[str, Any] = {}
-        if base_options and Path(base_options).is_file():
-            loaded = yaml.safe_load(Path(base_options).read_text(encoding="utf-8")) or {}
-        merged = _deep_merge(loaded, entry.get("llm_api_options") or {})
+        merged = merge_options(
+            load_llm_api_options(base_options), entry.get("llm_api_options") or {}
+        )
         options_dir.mkdir(parents=True, exist_ok=True)
         path = options_dir / f"{name}.llm_api.yaml"
         # Replaced whole: a gate of another variant may be reading it now.
@@ -859,6 +867,7 @@ def variant_spec(
 
 
 __all__ = [
+    "spec_for",
     "variant_spec",
     "CaptureList",
     "DEFAULT_MAX_NUM_TOKENS",

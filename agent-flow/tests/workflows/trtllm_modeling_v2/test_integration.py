@@ -394,14 +394,12 @@ def test_a_check_measures_one_commit_while_integrations_move_the_checkout(
             f"origin={root}/tensorrt_llm/__init__.py\n",
         )
 
-    def two_legs(environment, **kwargs):
+    def two_legs(runner):
         for leg in ("A", "B"):
-            kwargs["runner"](f"leg {leg}", None, 10)
+            runner(f"leg {leg}", None, 10)
         return check_result.GateResult(name="boot", member="tp1", passed=True, detail="legs agree")
 
-    monkeypatch.setattr(
-        CheckRunner, "_test_call", lambda self, check: lambda runner: two_legs(None, runner=runner)
-    )
+    monkeypatch.setattr(CheckRunner, "_gate_call", lambda self, check: two_legs)
     workflow = _workflow(tmp_path, shell_runner=shell, git_runner=None)
     workflow.task_data = {"trtllm_repo_path": str(repo)}
     workflow.environment = RunEnvironment(kind="local", python="/py", world_size=1)
