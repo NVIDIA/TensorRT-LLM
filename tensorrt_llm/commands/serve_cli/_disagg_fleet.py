@@ -21,7 +21,7 @@ import gc
 import os
 import signal
 import socket
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import time
@@ -270,12 +270,14 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
 
         async def _serve_and_monitor():
             server_task = asyncio.create_task(
-                CoordinatorServer(coordinator)(
-                    public_host,
-                    coord_port,
-                    uds=coord_uds,
-                    keep_alive_timeout=disagg_cfg.server_keep_alive_timeout,
-                    sockets=[coord_socket]))
+                CoordinatorServer(
+                    coordinator,
+                    request_auth_key=disagg_cfg.internal_request_auth_key)(
+                        public_host,
+                        coord_port,
+                        uds=coord_uds,
+                        keep_alive_timeout=disagg_cfg.server_keep_alive_timeout,
+                        sockets=[coord_socket]))
 
             async def _monitor_fleet():
                 while True:

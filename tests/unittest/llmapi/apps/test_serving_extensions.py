@@ -229,7 +229,6 @@ class TestStructuredOutputDispatch:
                 enable_store=False,
                 use_harmony=False,
                 reasoning_parser=reasoning_parser,
-                thinking_budget_processor=False,
             )
         )
         guided = sp.guided_decoding

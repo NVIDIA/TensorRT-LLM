@@ -18,7 +18,7 @@ import gc
 import os
 import secrets
 import signal
-import subprocess
+import subprocess  # nosec B404
 import sys
 import uuid
 from pathlib import Path
