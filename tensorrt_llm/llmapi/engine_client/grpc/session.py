@@ -207,7 +207,15 @@ class RequestStream:
             return
         if self._accepted_future is None or self._accepted_future.cancelled():
             self._accepted_future = asyncio.get_running_loop().create_future()
-        await asyncio.shield(self._accepted_future)
+        try:
+            await asyncio.shield(self._accepted_future)
+        except asyncio.CancelledError:
+            # The last waiter may leave before a rejection. Observe any later exception
+            # without cancelling the shared future or changing what other waiters receive.
+            self._accepted_future.add_done_callback(
+                lambda future: None if future.cancelled() else future.exception()
+            )
+            raise
 
     def _mark_accepted(self) -> None:
         if not self.accepted:
@@ -278,10 +286,10 @@ class RequestStream:
 class SessionClient:
     """Manages one persistent grpc.aio SessionService.Stream per frontend per engine instance.
 
-    When ``frame_sink`` is provided, validated ``wire_codec.FrameRow`` lists for in-flight handles
-    are forwarded directly to ``frame_sink(frame_seq, rows)`` instead of passing through
-    ``FrameDecoder`` and per-request ``RequestStream`` queues; SubmitAck, iteration stats,
-    in-flight lifecycle bookkeeping, and flow-control progress reporting remain active.
+    When provided, ``frame_sink(frame_seq, rows)`` receives validated ``wire_codec.FrameRow`` lists
+    for in-flight handles and engine-fatal rows for retired handles. Rows bypass ``FrameDecoder``
+    and per-request ``RequestStream`` queues. SubmitAck, iteration stats, in-flight lifecycle
+    bookkeeping, and flow-control progress reporting remain active.
     """
 
     def __init__(
@@ -950,46 +958,44 @@ class SessionClient:
                 stream.cancelled_by_client = True
                 self._inflight.pop(h, None)
                 self._decoder.clear_handle(h)
+                request = cast("pb.request_pb2.Request", req)
+                num_seq = max(1, int(request.sampling.num_sequences))
                 if self._frame_sink is not None:
                     stream._mark_accepted()
                     stream.done = True
-                    sink_cancel_rows.append(
-                        wire_codec.FrameRow(
+                for seq in range(num_seq):
+                    flags = wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_SEQ_FINAL
+                    if seq == num_seq - 1:
+                        flags |= wire_codec.ROW_FLAG_REQUEST_DONE
+                    if self._frame_sink is not None:
+                        sink_cancel_rows.append(
+                            wire_codec.FrameRow(
+                                handle=h,
+                                seq=seq,
+                                tokens=[],
+                                finish=pb.common_pb2.FINISH_REASON_CANCELLED,
+                                row_flags=flags,
+                            )
+                        )
+                        continue
+                    stream._push_row(
+                        DecodedRow(
+                            frame_seq=self._local_consumed_frame_seq,
+                            iter_first=0,
+                            iter_last=0,
                             handle=h,
-                            seq=0,
+                            seq=seq,
                             tokens=[],
+                            replace_from=wire_codec.NO_REPLACE_FROM,
+                            all_token_ids=[],
                             finish=pb.common_pb2.FINISH_REASON_CANCELLED,
-                            row_flags=(
-                                wire_codec.ROW_FLAG_FIRST_ROW
-                                | wire_codec.ROW_FLAG_SEQ_FINAL
-                                | wire_codec.ROW_FLAG_REQUEST_DONE
-                            ),
+                            row_flags=flags,
                             stop_index=wire_codec.NO_STOP_INDEX,
+                            cum_logprob=None,
+                            decoding_iter=0,
+                            cached_tokens=0,
                         )
                     )
-                    continue
-                stream._push_row(
-                    DecodedRow(
-                        frame_seq=self._local_consumed_frame_seq,
-                        iter_first=0,
-                        iter_last=0,
-                        handle=h,
-                        seq=0,
-                        tokens=[],
-                        replace_from=0,
-                        all_token_ids=[],
-                        finish=pb.common_pb2.FINISH_REASON_CANCELLED,
-                        row_flags=(
-                            wire_codec.ROW_FLAG_FIRST_ROW
-                            | wire_codec.ROW_FLAG_SEQ_FINAL
-                            | wire_codec.ROW_FLAG_REQUEST_DONE
-                        ),
-                        stop_index=wire_codec.NO_STOP_INDEX,
-                        cum_logprob=None,
-                        decoding_iter=0,
-                        cached_tokens=0,
-                    )
-                )
             else:
                 remaining.append((req, stream))
         self._pending_submits = remaining
@@ -1416,9 +1422,15 @@ class SessionClient:
         for raw_row in raw_rows:
             handle = int(raw_row.handle)
             stream = self._inflight.get(handle)
-            if stream is None:
-                continue
-            if handle in completed_handles:
+            if stream is None or handle in completed_handles:
+                # The sink must see engine-wide failures even after the request has retired.
+                extra = raw_row.extra
+                if (
+                    isinstance(extra, pb.output_pb2.RowExtra)
+                    and extra.HasField("error")
+                    and extra.error.engine_fatal
+                ):
+                    kept_rows.append(raw_row)
                 continue
             raw_request_done = bool(int(raw_row.row_flags) & wire_codec.ROW_FLAG_REQUEST_DONE)
             if not stream.accepted:

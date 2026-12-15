@@ -454,7 +454,11 @@ class _RecordingEvent:
         self.log.append("wait")
 
 
-def _leaf_with_recorded_kernels(leaf_cls: type, log: list, monkeypatch) -> CuteDslB12xFusedMoE:
+def _leaf_with_recorded_kernels(
+    leaf_cls: type[FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl],
+    log: list,
+    monkeypatch,
+) -> FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl:
     """A leaf whose two kernels -- b12x and the inherited CUTLASS NVFP4
     ``run_moe`` -- only record that they ran.
 

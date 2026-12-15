@@ -40,7 +40,7 @@ import uvicorn
 from aiohttp import web
 from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
-from starlette.routing import Match
+from starlette.routing import Match, Route
 from test_common.serve import app_factory
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
 
@@ -155,6 +155,7 @@ def test_attached_server_forwards_launcher_owned_routes(tmp_path) -> None:
         path = template.replace("{rest:path}", "b1/cancel")
         scope = {"type": "http", "method": method, "path": path, "path_params": {}}
         first = next(r for r in server.app.routes if r.matches(scope)[0] == Match.FULL)
+        assert isinstance(first, Route)
         assert first.endpoint == forwarder.forward, f"{method} {path} is answered locally"
 
     body = msgspec.msgpack.encode({"requests": []})

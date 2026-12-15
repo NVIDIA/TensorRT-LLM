@@ -331,6 +331,8 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
         check_output(hidden, expected_hashes, embeddings, kv, actual)
         native_kv = module.precompute_kv(embeddings)
         assert flashinfer.call_count == capture_calls
+        assert isinstance(kv, torch.Tensor)
+        assert isinstance(native_kv, torch.Tensor)
         assert (kv.float() - native_kv.float()).norm() / native_kv.float().norm() < 1e-3
         assert not generation._pending_history_seeds
         assert pointers == (
