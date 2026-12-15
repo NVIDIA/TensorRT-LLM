@@ -12,8 +12,9 @@ import math
 import os
 from collections.abc import Mapping, Sized
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import Literal, NoReturn, cast
 
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -632,7 +633,7 @@ class CapabilityCache:
                 )
 
         req_msg = cast("pb.request_pb2.Request", req)
-        req_phase = self._validate_phase_and_disagg(req_msg)
+        req_phase, disagg_style = self._validate_phase_and_disagg(req_msg)
         if req.HasField("lora"):
             raise EngineValidationError(
                 "lora is not supported by this engine",
@@ -813,10 +814,10 @@ class CapabilityCache:
                         field="guided.json_object",
                     )
 
-        self._validate_scheduling(req_msg, req_phase=req_phase)
+        self._validate_scheduling(req_msg, req_phase=req_phase, disagg_style=disagg_style)
         self._validate_kv(req)
 
-    def _validate_phase_and_disagg(self, req: pb.request_pb2.Request) -> int:
+    def _validate_phase_and_disagg(self, req: pb.request_pb2.Request) -> tuple[int, int]:
         c = pb.common_pb2
         err_ph, err_da = c.ERROR_CODE_PHASE_NOT_SUPPORTED, c.ERROR_CODE_UNSUPPORTED_IN_DISAGG
         req_phase = int(req.phase)
@@ -832,7 +833,7 @@ class CapabilityCache:
                     else c.ERROR_CODE_UNSUPPORTED
                 )
                 _fail_validation("disagg", "disagg must not be set on aggregated requests", code)
-            return req_phase
+            return req_phase, c.SCHEDULE_STYLE_UNSPECIFIED
 
         if req_phase not in self.disagg_phases:
             _fail_validation("phase", f"phase={req_phase} is not supported", err_ph)
@@ -851,6 +852,12 @@ class CapabilityCache:
         if style != c.SCHEDULE_STYLE_UNSPECIFIED and style not in self.disagg_schedule_styles:
             _fail_validation("disagg.schedule_style", f"unsupported style={style}", err_da)
         if req_phase == c.PHASE_CONTEXT_ONLY:
+            if not self._caps.disagg.ctx_forces_single_token:
+                _fail_validation(
+                    "phase",
+                    "context engine must advertise ctx_forces_single_token=true",
+                    err_da,
+                )
             if disagg.HasField("handoff"):
                 _fail_validation("disagg.handoff", "handoff forbidden on CONTEXT_ONLY")
             if disagg.prompt_tail_omitted_tokens > 0:
@@ -859,19 +866,45 @@ class CapabilityCache:
                 _fail_validation("disagg.schedule_style", "schedule_style required on CONTEXT_ONLY")
             if style == c.SCHEDULE_STYLE_GENERATION_FIRST and not disagg.HasField("request_id"):
                 _fail_validation("disagg.request_id", "request_id required for GENERATION_FIRST")
-            return req_phase
+            return req_phase, style
 
         if not disagg.HasField("handoff"):
             if not self._caps.disagg.benchmark_gen_only:
                 _fail_validation("disagg.handoff", "handoff required", c.ERROR_CODE_HANDOFF_INVALID)
-            return req_phase
+            return req_phase, style
         handoff = disagg.handoff
         if not handoff.handoff_bytes:
             _fail_validation("disagg.handoff", "empty handoff_bytes", c.ERROR_CODE_HANDOFF_INVALID)
         if (max_hb := self.disagg_max_handoff_bytes) > 0 and handoff.ByteSize() > max_hb:
             _fail_validation("disagg.handoff", f"handoff > max_handoff_bytes={max_hb}", err_da)
-        self._validate_handoff_envelope(handoff, style)
-        return req_phase
+        kv = pb.disagg_pb2.KvHandoff()
+        try:
+            kv.ParseFromString(handoff.handoff_bytes)
+        except DecodeError:
+            _fail_validation(
+                "disagg.handoff", "malformed KvHandoff bytes", c.ERROR_CODE_HANDOFF_INVALID
+            )
+        if not disagg.HasField("request_id") or disagg.request_id != kv.disagg_request_id:
+            _fail_validation(
+                "disagg.request_id",
+                "generation request_id must match handoff.disagg_request_id",
+            )
+        kv_style = int(kv.schedule_style)
+        if kv_style not in _VALID_SCHEDULE_STYLES:
+            _fail_validation(
+                "disagg.handoff", "invalid handoff schedule_style", c.ERROR_CODE_HANDOFF_INVALID
+            )
+        if style != c.SCHEDULE_STYLE_UNSPECIFIED and style != kv_style:
+            _fail_validation(
+                "disagg.schedule_style",
+                "schedule_style mismatches handoff",
+                c.ERROR_CODE_HANDOFF_INVALID,
+            )
+        eff_style = style if style != c.SCHEDULE_STYLE_UNSPECIFIED else kv_style
+        if eff_style not in self.disagg_schedule_styles:
+            _fail_validation("disagg.schedule_style", f"unsupported style={eff_style}", err_da)
+        self._validate_handoff_envelope(handoff, eff_style)
+        return req_phase, eff_style
 
     def _validate_handoff_envelope(self, handoff: pb.disagg_pb2.SignedHandoff, style: int) -> None:
         c, cap_pb = pb.common_pb2, pb.capabilities_pb2
@@ -934,10 +967,8 @@ class CapabilityCache:
                     field=f"sampling.{beam_field}",
                 )
 
-        if is_phased:
-            d_seq = max(1, int(caps.disagg.max_num_sequences)) if caps.HasField("disagg") else 1
-            if num_seq > d_seq:
-                _fail_validation("sampling.num_sequences", f"n={num_seq} > disagg {d_seq}", err_da)
+        if is_phased and num_seq > 1:
+            _fail_validation("sampling.num_sequences", f"n={num_seq} > disagg 1", err_da)
 
         max_num_seq = max(1, int(sc.max_num_sequences)) if sc is not None else 1
         if num_seq > max_num_seq:
@@ -1103,7 +1134,11 @@ class CapabilityCache:
                 )
 
     def _validate_scheduling(
-        self, req: pb.request_pb2.Request, *, req_phase: int = pb.common_pb2.PHASE_AGGREGATED
+        self,
+        req: pb.request_pb2.Request,
+        *,
+        req_phase: int = pb.common_pb2.PHASE_AGGREGATED,
+        disagg_style: int = pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED,
     ) -> None:
         caps = self._caps
         sc = caps.sched if caps.HasField("sched") else None
@@ -1111,10 +1146,14 @@ class CapabilityCache:
             c = pb.common_pb2
             if sc is None or not sc.queue_age:
                 _fail_validation("queue_age_us", "unsupported", c.ERROR_CODE_UNSUPPORTED)
+            eff_style = (
+                disagg_style
+                if disagg_style != c.SCHEDULE_STYLE_UNSPECIFIED
+                else (int(req.disagg.schedule_style) if req.HasField("disagg") else 0)
+            )
             if (
                 req_phase == c.PHASE_GENERATION_ONLY
-                and req.HasField("disagg")
-                and int(req.disagg.schedule_style) == c.SCHEDULE_STYLE_GENERATION_FIRST
+                and eff_style == c.SCHEDULE_STYLE_GENERATION_FIRST
             ):
                 _fail_validation("queue_age_us", "forbidden on GENERATION_ONLY + GENERATION_FIRST")
         if not req.HasField("sched"):
@@ -1280,7 +1319,9 @@ def _check_shared_caps(
     b: pb.capabilities_pb2.Capabilities,
     *,
     strict_files_sha256: bool,
-    require_a_key: bool,
+    key_mode: Literal["signing", "overlap", "preserve_all"],
+    require_kv_layout: bool = False,
+    check_digest_overlap: bool = True,
 ) -> list[str]:
     err: list[str] = []
     am = a.model if a.HasField("model") else None
@@ -1311,7 +1352,9 @@ def _check_shared_caps(
     bd = b.disagg if b.HasField("disagg") else None
     al = (int(ad.kv_layout.dtype), bytes(ad.kv_layout.layout_fingerprint)) if ad else (0, b"")
     bl = (int(bd.kv_layout.dtype), bytes(bd.kv_layout.layout_fingerprint)) if bd else (0, b"")
-    if al != bl:
+    if require_kv_layout and (not al[1] or not bl[1]):
+        err.append("disagg.kv_layout.layout_fingerprint missing")
+    elif al != bl:
         err.append("disagg.kv_layout mismatch")
 
     a_sch, ak, a_int_err = _parse_integrity(ad)
@@ -1320,15 +1363,27 @@ def _check_shared_caps(
     if a_sch != b_sch:
         err.append(f"disagg.integrity.scheme ({a_sch} != {b_sch})")
     elif a_sch == pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256 and not (a_int_err or b_int_err):
-        if not (ak[0] in bk if require_a_key else bool(set(ak) & set(bk))):
+        if key_mode == "signing":
+            keys_ok = ak[0] in bk
+        elif key_mode == "preserve_all":
+            keys_ok = set(ak) <= set(bk)
+        else:
+            keys_ok = bool(set(ak) & set(bk))
+        if not keys_ok:
             err.append("disagg.integrity.key_ids incompatible")
 
     # Request digests are optional: both peers omitting digest_versions is allowed,
-    # while any declared version must be a valid u16 in [1, 65535] and peers must overlap.
+    # while any declared version must be a valid u16 in [1, 65535] and peers must overlap
+    # when context-first digest compatibility applies.
     a_dig, a_dig_err = _parse_digest_versions(ad)
     b_dig, b_dig_err = _parse_digest_versions(bd)
     err.extend(m for m in (a_dig_err, b_dig_err) if m is not None)
-    if not (a_dig_err or b_dig_err) and (a_dig or b_dig) and not (a_dig & b_dig):
+    if (
+        check_digest_overlap
+        and not (a_dig_err or b_dig_err)
+        and (a_dig or b_dig)
+        and not (a_dig & b_dig)
+    ):
         err.append("disagg.digest_versions disjoint")
     if bool(ad and ad.uses_engine_state) != bool(bd and bd.uses_engine_state):
         err.append("disagg.uses_engine_state mismatch")
@@ -1356,6 +1411,8 @@ def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: st
         err.append(f"phases {sorted(phases)} mismatch role={role_key!r}")
     if req_phase != pb.common_pb2.PHASE_AGGREGATED and not tb:
         err.append(f"role={role_key!r} requires non-empty transfer_backend")
+    if req_phase == pb.common_pb2.PHASE_CONTEXT_ONLY and not (d and d.ctx_forces_single_token):
+        err.append("role='context' requires ctx_forces_single_token=true")
     if (int_err := _parse_integrity(d)[2]) is not None:
         err.append(int_err)
     if (dig_err := _parse_digest_versions(d)[1]) is not None:
@@ -1374,9 +1431,19 @@ def validate_reconnect_compatibility(
     prev, new = _unwrap_caps(prev_caps), _unwrap_caps(new_caps)
     if expected_role is not None:
         validate_server_role(new, expected_role)
-    err = _check_shared_caps(prev, new, strict_files_sha256=True, require_a_key=False)
     p_ph, p_tb, p_st, p_max, p_d = _disagg_view(prev)
     n_ph, n_tb, n_st, n_max, n_d = _disagg_view(new)
+    is_phased = bool((p_ph | n_ph) - {pb.common_pb2.PHASE_AGGREGATED})
+    key_mode: Literal["overlap", "preserve_all"] = (
+        "preserve_all" if pb.common_pb2.PHASE_GENERATION_ONLY in p_ph else "overlap"
+    )
+    err = _check_shared_caps(
+        prev,
+        new,
+        strict_files_sha256=True,
+        key_mode=key_mode,
+        require_kv_layout=is_phased,
+    )
     if p_ph != n_ph:
         err.append("disagg.phases drifted")
     if p_tb != n_tb:
@@ -1400,11 +1467,13 @@ def validate_pd_peer_pair(
 ) -> None:
     """Validate that P (context) and D (generation) peers advertise compatible capabilities."""
     p, d = _unwrap_caps(p_caps), _unwrap_caps(d_caps)
-    p_ph, p_tb, p_st, p_max, _ = _disagg_view(p)
+    p_ph, p_tb, p_st, p_max, p_d = _disagg_view(p)
     d_ph, d_tb, d_st, d_max, _ = _disagg_view(d)
     err: list[str] = []
     if pb.common_pb2.PHASE_CONTEXT_ONLY not in p_ph:
         err.append("P peer missing PHASE_CONTEXT_ONLY")
+    if not (p_d and p_d.ctx_forces_single_token):
+        err.append("P peer missing ctx_forces_single_token")
     if pb.common_pb2.PHASE_GENERATION_ONLY not in d_ph:
         err.append("D peer missing PHASE_GENERATION_ONLY")
     if not p_tb or not d_tb or p_tb != d_tb:
@@ -1412,7 +1481,16 @@ def validate_pd_peer_pair(
     shared_styles = p_st & d_st
     if not shared_styles:
         err.append("disagg.schedule_styles disjoint or empty")
-    err.extend(_check_shared_caps(p, d, strict_files_sha256=False, require_a_key=True))
+    err.extend(
+        _check_shared_caps(
+            p,
+            d,
+            strict_files_sha256=False,
+            key_mode="signing",
+            require_kv_layout=True,
+            check_digest_overlap=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST in shared_styles,
+        )
+    )
     if d_max > 0 and (p_max == 0 or d_max < p_max):
         err.append(f"disagg.max_handoff_bytes (D={d_max} < P={p_max})")
     if err:

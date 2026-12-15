@@ -56,6 +56,7 @@ def _caps(
     d.schedule_styles.extend(styles)
     d.kv_layout.dtype, d.kv_layout.layout_fingerprint = _C.DTYPE_BF16, b"lyt-v1"
     d.max_beam_width = d.max_num_sequences = 1
+    d.ctx_forces_single_token = True
     d.queue_age, d.max_handoff_bytes, d.uses_engine_state = d_qa, max_ho, True
     d.digest_versions.append(1)
     d.integrity.scheme = _CAP.INTEGRITY_SCHEME_HMAC_SHA256
@@ -63,10 +64,16 @@ def _caps(
     return c
 
 
-def _ho(*, mac: bool = True, es: bytes = b"\xaa" * 12) -> pb.disagg_pb2.SignedHandoff:
-    kv = pb.disagg_pb2.KvHandoff(disagg_request_id=101, ctx_instance_id="ctx-0", engine_state=es)
-    kv.transfer_backend, kv.schedule_style, kv.digest_version = "nixl", _CF, 1
-    kv.first_gen_tokens.append(42)
+def _ho(
+    *, mac: bool = True, es: bytes = b"\xaa" * 12, style: int = _CF, req_id: int = 101
+) -> pb.disagg_pb2.SignedHandoff:
+    kv = pb.disagg_pb2.KvHandoff(disagg_request_id=req_id, ctx_instance_id="ctx-0", engine_state=es)
+    kv.transfer_backend, kv.schedule_style = "nixl", style
+    if style == _CF:
+        kv.digest_version = 1
+        kv.first_gen_tokens.append(42)
+    else:
+        kv.rendezvous_ticket.ctx_instance_id = "ctx-0"
     return wire_codec.sign_handoff(kv, key=(b"secret" if mac else None), key_id="k1")
 
 
@@ -162,6 +169,7 @@ def test_control_release_handoffs_and_disagg_load() -> None:
             with pytest.raises(TypeError):
                 ctrl_m.parse_disagg_load_info(pb.control_pb2.GetLoadRequest())
 
+            seen_before = list(seen)
             bad_items: list[object] = [[], [("", 1)], [("c", -1)], [("c", True)], [("c", 1 << 64)]]
             bad_items.extend(([("c",)], "c", [pb.control_pb2.GetLoadRequest()]))
             for item in bad_items:
@@ -177,6 +185,7 @@ def test_control_release_handoffs_and_disagg_load() -> None:
             for call in bad_calls:
                 with pytest.raises((ValueError, TypeError)):
                     await call()
+            assert seen == seen_before
         finally:
             await ch.close()
             await srv.stop(grace=0)
@@ -218,8 +227,12 @@ def test_capability_properties_and_disagg_request_validation() -> None:
 
     pc.validate_request(_req(_CTX, cf, min_t=10))
     pc.validate_request(_req(_CTX, cf, min_t=10, max_t=128, qa=500))
+    pc.validate_request(_req(_CTX, _DP(schedule_style=_GF, request_id=1 << 40)))
     ho, inv, da = _ho(), _C.ERROR_CODE_INVALID_ARGUMENT, _C.ERROR_CODE_UNSUPPORTED_IN_DISAGG
     ho_err = _C.ERROR_CODE_HANDOFF_INVALID
+    no_single_c = _caps(tb="nixl")
+    no_single_c.disagg.ctx_forces_single_token = False
+    _bad(cap_m.CapabilityCache(no_single_c), _req(_CTX, cf), da, "phase")
     _bad(pc, _req(_AGG), _C.ERROR_CODE_PHASE_NOT_SUPPORTED, "phase")
     _bad(pc, _req(_CTX), inv, "disagg")
     _bad(pc, _req(_CTX, cf, min_t=10, max_t=4), inv, "stop.min_tokens")
@@ -228,6 +241,9 @@ def test_capability_properties_and_disagg_request_validation() -> None:
     _bad(pc, _req(_CTX, _DP(schedule_style=_GF)), inv, "disagg.request_id")
     _bad(pc, _req(_CTX, _DP(schedule_style=_CF, prompt_tail_omitted_tokens=2)), inv)
     _bad(pc, _req(_CTX, cf, n=2), da, "sampling.num_sequences")
+    hi_n_c = _caps(tb="nixl")
+    hi_n_c.disagg.max_num_sequences = 2
+    _bad(cap_m.CapabilityCache(hi_n_c), _req(_CTX, cf, n=2), da, "sampling.num_sequences")
     _bad(pc, _req(_CTX, cf, beam=2), da, "sampling.beam_width")
 
     no_dqa = cap_m.CapabilityCache(_caps((_AGG, _CTX), d_qa=False))
@@ -241,46 +257,101 @@ def test_capability_properties_and_disagg_request_validation() -> None:
     _bad(no_qa, _req(_CTX, cf, qa=10), _C.ERROR_CODE_UNSUPPORTED, "queue_age_us")
 
     dc = cap_m.CapabilityCache(_caps((_GEN,), max_ho=256))
-    dc.validate_request(_req(_GEN, _DP(schedule_style=_CF, handoff=ho), prompt=tuple(range(20))))
+    dc.validate_request(
+        _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=ho), prompt=tuple(range(20)))
+    )
+    dc.validate_request(_req(_GEN, _DP(request_id=101, handoff=ho)))
     _bad(dc, _req(_GEN, _DP()), ho_err, "disagg.handoff")
     _bad(dc, _req(_GEN, _DP(handoff=pb.disagg_pb2.SignedHandoff())), ho_err)
-    _bad(dc, _req(_GEN, _DP(handoff=_ho(es=b"\xbb" * 300))), da, "disagg.handoff")
-    _bad(dc, _req(_GEN, _DP(schedule_style=_GF, handoff=ho)), da, "disagg.schedule_style")
+    _bad(dc, _req(_GEN, _DP(request_id=101, handoff=_ho(es=b"\xbb" * 300))), da, "disagg.handoff")
+    _bad(dc, _req(_GEN, _DP(schedule_style=_CF, handoff=ho)), inv, "disagg.request_id")
+    _bad(
+        dc,
+        _req(_GEN, _DP(request_id=999, schedule_style=_CF, handoff=ho)),
+        inv,
+        "disagg.request_id",
+    )
+    _bad(
+        dc,
+        _req(_GEN, _DP(request_id=101, schedule_style=_GF, handoff=ho)),
+        da,
+        "disagg.schedule_style",
+    )
     _sh = pb.disagg_pb2.SignedHandoff
+    _bad(
+        dc,
+        _req(
+            _GEN,
+            _DP(request_id=101, handoff=_sh(handoff_bytes=b"\xff", mac=b"\x01" * 32, key_id="k1")),
+        ),
+        ho_err,
+        "disagg.handoff",
+    )
     for bad_ho in (
         _ho(mac=False),
         _sh(handoff_bytes=ho.handoff_bytes, mac=b"\x01" * 16, key_id="k1"),
         _sh(handoff_bytes=ho.handoff_bytes, mac=b"\x01" * 32, key_id="  "),
         _sh(handoff_bytes=ho.handoff_bytes, mac=b"\x01" * 32, key_id="bad"),
     ):
-        _bad(dc, _req(_GEN, _DP(schedule_style=_CF, handoff=bad_ho)), ho_err, "disagg.handoff")
-    tail_req = _req(_GEN, _DP(handoff=ho, prompt_tail_omitted_tokens=126))
+        _bad(
+            dc,
+            _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=bad_ho)),
+            ho_err,
+            "disagg.handoff",
+        )
+    tail_req = _req(_GEN, _DP(request_id=101, handoff=ho, prompt_tail_omitted_tokens=126))
     _bad(dc, tail_req, _C.ERROR_CODE_CONTEXT_TOO_LONG)
 
     dc_gf = cap_m.CapabilityCache(_caps((_GEN,), styles=(_CF, _GF)))
-    gf_u = _DP(schedule_style=_GF, handoff=_ho(mac=False))
+    gf_ho = _ho(mac=False, style=_GF)
+    gf_u = _DP(request_id=101, schedule_style=_GF, handoff=gf_ho)
     dc_gf.validate_request(_req(_GEN, gf_u))
-    _bad(dc_gf, _req(_GEN, _DP(schedule_style=_GF, handoff=ho)), ho_err, "disagg.handoff")
+    _bad(
+        dc_gf,
+        _req(_GEN, _DP(request_id=101, schedule_style=_GF, handoff=_ho(mac=True, style=_GF))),
+        ho_err,
+        "disagg.handoff",
+    )
+    _bad(
+        dc_gf,
+        _req(_GEN, _DP(request_id=101, schedule_style=_GF, handoff=ho)),
+        ho_err,
+        "disagg.schedule_style",
+    )
     _bad(dc_gf, _req(_GEN, gf_u, qa=10), inv, "queue_age_us")
+    _bad(dc_gf, _req(_GEN, _DP(request_id=101, handoff=gf_ho), qa=10), inv, "queue_age_us")
+    dc_gf_only = cap_m.CapabilityCache(_caps((_GEN,), styles=(_GF,)))
+    _bad(dc_gf_only, _req(_GEN, _DP(request_id=101, handoff=ho)), da, "disagg.schedule_style")
 
     dc_none_c = _caps((_GEN,), keys=())
     dc_none_c.disagg.integrity.scheme = _CAP.INTEGRITY_SCHEME_NONE
     dc_none = cap_m.CapabilityCache(dc_none_c)
-    dc_none.validate_request(_req(_GEN, _DP(schedule_style=_CF, handoff=_ho(mac=False))))
+    dc_none.validate_request(
+        _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=_ho(mac=False)))
+    )
     for bad_ho in (ho, _sh(handoff_bytes=ho.handoff_bytes, key_id="k1")):
-        _bad(dc_none, _req(_GEN, _DP(schedule_style=_CF, handoff=bad_ho)), ho_err, "disagg.handoff")
+        _bad(
+            dc_none,
+            _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=bad_ho)),
+            ho_err,
+            "disagg.handoff",
+        )
     cap_m.CapabilityCache(_caps((_GEN,), keys=())).validate_request(
-        _req(_GEN, _DP(schedule_style=_CF, handoff=ho))
+        _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=ho))
     )
     _bad(
         cap_m.CapabilityCache(_caps((_GEN,), keys=("",))),
-        _req(_GEN, _DP(schedule_style=_CF, handoff=ho)),
+        _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=ho)),
         ho_err,
         "disagg.handoff",
     )
     dc_bad_sch = _caps((_GEN,))
     dc_bad_sch.disagg.integrity.scheme = 99
-    _bad(cap_m.CapabilityCache(dc_bad_sch), _req(_GEN, _DP(schedule_style=_CF, handoff=ho)), ho_err)
+    _bad(
+        cap_m.CapabilityCache(dc_bad_sch),
+        _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=ho)),
+        ho_err,
+    )
     cap_m.CapabilityCache(_caps((_GEN,), bench=True)).validate_request(_req(_GEN, _DP()))
 
 
@@ -348,12 +419,22 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
         (_mut(p, "disagg.integrity.key_ids", ["   "]), "context", None),
         (_mut(p, "disagg.digest_versions", [0]), "context", None),
         (_mut(p, "disagg.digest_versions", [65536]), "context", None),
+        (_mut(p, "disagg.ctx_forces_single_token", False), "context", None),
     ]
     for bc, role, sec in bad_roles:
         _startup_err(partial(cap_m.validate_server_role, bc, role), secret=sec)
 
     re_p = _caps(keys=("k2", "k3"), max_ho=8192)
     cap_m.validate_reconnect_compatibility(p, re_p, expected_role="context")
+    re_d_grow = _caps((_GEN,), keys=("k1", "k2", "k3"))
+    cap_m.validate_reconnect_compatibility(_caps((_GEN,), keys=("k1", "k2")), re_d_grow)
+    _startup_err(
+        partial(
+            cap_m.validate_reconnect_compatibility,
+            _caps((_GEN,), keys=("k1", "k2")),
+            _caps((_GEN,), keys=("k2",)),
+        )
+    )
     cap_m.validate_pd_peer_pair(cap_m.CapabilityCache(p), cap_m.CapabilityCache(d))
     cap_m.validate_pd_peer_pair(p, _mut(d, "tokenizer.files_sha256", b""))
     cap_m.validate_pd_peer_pair(p, _mut(d, "disagg.max_handoff_bytes", 0))
@@ -363,6 +444,11 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
     gf_p = _mut(_mut(p, "disagg.schedule_styles", [_GF]), "disagg.digest_versions", [])
     gf_d = _mut(_mut(d, "disagg.schedule_styles", [_GF]), "disagg.digest_versions", [])
     cap_m.validate_pd_peer_pair(gf_p, gf_d)
+    cap_m.validate_pd_peer_pair(gf_p, _mut(d, "disagg.schedule_styles", [_GF]))
+    cap_m.validate_pd_peer_pair(
+        _mut(p, "disagg.schedule_styles", [_GF]),
+        _mut(_mut(d, "disagg.schedule_styles", [_GF]), "disagg.digest_versions", [2]),
+    )
 
     common: list[tuple[str, object]] = [("model", None), ("model.name", "x"), ("model.name", "")]
     common += [("model.architecture", "X"), ("model.architecture", "")]
@@ -396,6 +482,13 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
     cap_m.validate_reconnect_compatibility(_mut(p, "disagg.supports_release", False), p)
     p_no_dig = _mut(p, "disagg.digest_versions", [])
     cap_m.validate_reconnect_compatibility(p_no_dig, p_no_dig)
+    _startup_err(
+        partial(
+            cap_m.validate_reconnect_compatibility,
+            _mut(p, "disagg.kv_layout.layout_fingerprint", b""),
+            _mut(p, "disagg.kv_layout.layout_fingerprint", b""),
+        )
+    )
     for bad_dig in ([1], [0], [65536]):
         _startup_err(
             partial(
@@ -411,6 +504,11 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
     pd_pairs: list[tuple[tuple[str, object] | None, tuple[str, object] | None]] = [
         (("model.max_seq_len", 0), None),
         (("disagg.max_handoff_bytes", 0), None),
+        (("disagg.ctx_forces_single_token", False), None),
+        (
+            ("disagg.kv_layout.layout_fingerprint", b""),
+            ("disagg.kv_layout.layout_fingerprint", b""),
+        ),
         (("disagg.schedule_styles", [0, _CF]), ("disagg.schedule_styles", [0, _GF])),
         (("disagg.schedule_styles", []), ("disagg.schedule_styles", [])),
         (("disagg.digest_versions", [0, 1]), ("disagg.digest_versions", [0, 2])),
@@ -437,13 +535,22 @@ def test_frame_decoder_preserves_signed_handoff_bytes_and_mac() -> None:
     fl = wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA
     fl |= wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE
 
-    def _row(h: int, ex: ProtoMessage | None, rf: int = fl) -> wire_codec.FrameRow:
+    def _row(
+        h: int, ex: ProtoMessage | None, rf: int = fl, row_seq: int = 0
+    ) -> wire_codec.FrameRow:
         return wire_codec.FrameRow(
-            handle=h, tokens=[], finish=_C.FINISH_REASON_CONTEXT_DONE, row_flags=rf, extra=ex
+            handle=h,
+            seq=row_seq,
+            tokens=[],
+            finish=_C.FINISH_REASON_CONTEXT_DONE,
+            row_flags=rf,
+            extra=ex,
         )
 
-    def _dec(h: int, ex: ProtoMessage | None, seq: int, rf: int = fl) -> fd_m.DecodedRow:
-        return dec.decode(wire_codec.encode_frame([_row(h, ex, rf)], frame_seq=seq))[0]
+    def _dec(
+        h: int, ex: ProtoMessage | None, seq: int, rf: int = fl, row_seq: int = 0
+    ) -> fd_m.DecodedRow:
+        return dec.decode(wire_codec.encode_frame([_row(h, ex, rf, row_seq)], frame_seq=seq))[0]
 
     signed, unsigned = _ho(mac=True), _ho(mac=False)
     r1 = _dec(11, pb.output_pb2.RowExtra(handoff=signed), 1)
@@ -482,3 +589,7 @@ def test_frame_decoder_preserves_signed_handoff_bytes_and_mac() -> None:
     for bad_ex, rf in bad_rows:
         with pytest.raises(err_m.EngineProtocolError):
             _dec(15, bad_ex, 5, rf)
+    r_seq1 = _dec(16, None, 6, wire_codec.ROW_FLAG_REQUEST_DONE, row_seq=1)
+    assert r_seq1.seq == 1 and r_seq1.handoff is None and r_seq1.raw_handoff_bytes is None
+    with pytest.raises(err_m.EngineProtocolError):
+        _dec(17, pb.output_pb2.RowExtra(handoff=pb.disagg_pb2.SignedHandoff()), 7, fl, row_seq=1)
