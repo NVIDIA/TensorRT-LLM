@@ -48,7 +48,8 @@ class StreamingMp4Encoder:
 
     ``push`` takes ``(T, H, W, 3)`` uint8 frames on the GPU in display order and returns once their
     device-to-host copy is queued. Once the audio is set, ``push`` first waits while the frames
-    staged for ffmpeg exceed ``_STAGING_BUDGET_BYTES``. ``set_audio`` hands over the pipeline's
+    staged for ffmpeg exceed ``_STAGING_BUDGET_BYTES`` (a single larger chunk is still admitted, and
+    the writer may hold one more chunk while it waits for the next). ``set_audio`` hands over the pipeline's
     audio output with the event that marks it complete. ``finish`` waits for ffmpeg and returns
     the MP4 path, which the caller owns (its directory is removed with :meth:`discard`). Both waits
     fail after ``_STALL_TIMEOUT_SECONDS`` in which neither the bytes fed to ffmpeg nor its MP4 grow.
@@ -172,6 +173,10 @@ class StreamingMp4Encoder:
             while not ready() and self._thread is not None and self._thread.is_alive():
                 if self._aborted.is_set():
                     raise RuntimeError("The streaming MP4 encode was discarded.")
+                if self._error is not None:
+                    raise RuntimeError(
+                        f"Streaming MP4 encode failed: {self._error}"
+                    ) from self._error
                 self._staged.wait(timeout=_PROGRESS_POLL_SECONDS)
                 now, current = time.monotonic(), self._progress()
                 if current != progress:
@@ -197,6 +202,7 @@ class StreamingMp4Encoder:
     def _run(self) -> None:
         stderr_path = os.path.join(self.directory, "ffmpeg.log")
         end_seen = False
+        writing: Optional[torch.Tensor] = None
         try:
             self._audio_set.wait()
             if self._aborted.is_set():
@@ -228,6 +234,7 @@ class StreamingMp4Encoder:
                 spawned = time.monotonic()
                 while (item := self._chunks.get()) is not None:
                     host, ready = item
+                    writing = host
                     if ready is not None:
                         ready.synchronize()
                     data = memoryview(host.numpy().reshape(-1))
@@ -237,6 +244,8 @@ class StreamingMp4Encoder:
                         self.bytes_fed += len(piece)
                     self.frames_written += host.shape[0]
                     self._unstage(host)
+                    # Drop this chunk's buffer before waiting for the next one.
+                    writing = item = host = data = piece = None
                 end_seen = True
                 last_write = time.monotonic()
                 self._process.stdin.close()
@@ -272,6 +281,12 @@ class StreamingMp4Encoder:
                         f"ffmpeg exited {returncode}: {self._read_log(stderr_path)}"
                     )
                     self._error.__cause__ = error
+            if writing is not None:
+                self._unstage(writing)
+                writing = None
+            with self._staged:
+                # A producer waiting on the budget raises this error instead of stalling.
+                self._staged.notify_all()
             # The producer stops at the end marker; consume the chunks still queued before it.
             while not end_seen and (item := self._chunks.get()) is not None:
                 self._unstage(item[0])

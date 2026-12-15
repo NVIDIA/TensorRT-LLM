@@ -18,6 +18,7 @@
 import os
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
@@ -380,6 +381,29 @@ def test_push_waits_while_the_staged_frames_exceed_the_budget(monkeypatch) -> No
             staged.append(encoder._staged_bytes)
         assert encoder.finish() == encoder.output_path
         assert max(staged) <= 2 * frame_bytes
+        assert encoder._staged_bytes == 0
+    finally:
+        encoder.discard()
+
+
+def test_a_failed_write_reaches_a_producer_waiting_on_the_budget(monkeypatch) -> None:
+    frame_bytes = 256 * 256 * 3
+    monkeypatch.setattr(stream_encode, "_STAGING_BUDGET_BYTES", frame_bytes)
+    monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 30.0)
+    monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
+    encoder = StreamingMp4Encoder(2, 24.0, 24000)
+    # Exits without reading, so the first write (larger than a pipe buffer) fails.
+    encoder._encoder.command = lambda *args: [sys.executable, "-c", "import sys; sys.exit(3)"]
+    started = time.monotonic()
+    try:
+        encoder.set_audio(None)
+        with pytest.raises(RuntimeError, match="ffmpeg exited 3"):
+            for _ in range(2):
+                encoder.push(torch.zeros(1, 256, 256, 3, dtype=torch.uint8))
+            encoder.finish()
+        assert time.monotonic() - started < 10
+        encoder.discard()
+        assert not encoder._thread.is_alive()
         assert encoder._staged_bytes == 0
     finally:
         encoder.discard()
