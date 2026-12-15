@@ -505,7 +505,7 @@ def _run_sm103_dep4(world: int):
         x = head.weight.new_zeros((3, 5120))
         start = rank * max_rows
         x[:, start : start + len(x)].fill_diagonal_(1)
-        refusal = patch.object(torch.ops.trtllm, "bf16_head_sm103", return_value=False)
+        refusal = patch("torch.ops.trtllm.bf16_head_sm103", return_value=False)
         with refusal if rank == 1 else nullcontext():
             tokens = group.sample(group.logits(x))
         results.append((tokens, (x @ head.weight.T).argmax(-1)))
