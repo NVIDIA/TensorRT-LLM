@@ -20,7 +20,9 @@ def _deterministic_indexer_projection_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    # int64 row: row * hidden_stride passes INT32_MAX once
+    # num_tokens * hidden_stride reaches 2**31 (long deterministic prefill).
+    row = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     k = tl.arange(0, BLOCK_K)
     hidden = tl.load(hidden_ptr + row * hidden_stride + k, k < HIDDEN_SIZE, other=0)
