@@ -218,6 +218,12 @@ def remove_torch_compile(model: torch.nn.Module) -> torch.nn.Module:
 def _init_userbuffers(
     mapping: Mapping, llm_args: TorchLlmArgs, *, hidden_size: int, max_num_tokens: int
 ) -> bool:
+    """Initialize UserBuffers for torch.compile fusion.
+
+    Returns True when UserBuffers is initialized with multicast active. Returns
+    False otherwise; after a multicast fallback, a unicast communicator may
+    remain initialized for non-fused callers.
+    """
     if mapping.tp_size <= 1 or mapping.pp_size > 1:
         return False
 
@@ -234,8 +240,14 @@ def _init_userbuffers(
         )
         return False
 
-    # Disable UB when multicast is unsupported or explicitly skipped
-    if not ub.ub_supported() or os.environ.get("UB_SKIPMC") is not None:
+    # Disable UB for unsupported platforms
+    if not ub.ub_supported():
+        return False
+    if os.environ.get("UB_SKIPMC") is not None:
+        logger.info(
+            "Disabling userbuffers: UB_SKIPMC is set, and the fused "
+            "UserBuffers allreduce kernels require multicast."
+        )
         return False
     # NCCL_SYMMETRIC strategy no longer requires UserBuffer allocator initialization.
     # It uses NCCLWindowAllocator from ncclUtils directly.

@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx import GraphModule, Node
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
@@ -20,7 +23,8 @@ pytestmark = pytest.mark.cpu_only
 
 
 @pytest.fixture(autouse=True)
-def _isolate_environ():
+def _isolate_environ() -> Iterator[None]:
+    """Undo os.environ mutations (e.g. DISABLE_LAMPORT_REDUCE_NORM_FUSION) made by Backend."""
     with patch.dict(os.environ, {}, clear=False):
         yield
 
@@ -33,7 +37,7 @@ def _make_llm_args(allreduce_strategy: str = "AUTO") -> SimpleNamespace:
     return SimpleNamespace(allreduce_strategy=allreduce_strategy)
 
 
-def _optimize_ar_norm_out_fp8_graph(backend: Backend, mapping: Mapping):
+def _optimize_ar_norm_out_fp8_graph(backend: Backend, mapping: Mapping) -> GraphModule:
     with FakeTensorMode() as fake_mode:
         hidden = torch.empty((4, 16), dtype=torch.bfloat16)
         residual = torch.empty((4, 16), dtype=torch.bfloat16)
@@ -41,7 +45,13 @@ def _optimize_ar_norm_out_fp8_graph(backend: Backend, mapping: Mapping):
         scale = torch.empty((1,), dtype=torch.float32)
         workspace = torch.empty((1,), dtype=torch.int64)
 
-        def forward(hidden, residual, gamma, scale, workspace):
+        def forward(
+            hidden: torch.Tensor,
+            residual: torch.Tensor,
+            gamma: torch.Tensor,
+            scale: torch.Tensor,
+            workspace: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             norm_out, residual_out = torch.ops.trtllm.allreduce(
                 hidden,
                 residual,
@@ -66,7 +76,7 @@ def _optimize_ar_norm_out_fp8_graph(backend: Backend, mapping: Mapping):
         return backend.optimize(graph_module, inputs)
 
 
-def _allreduce_nodes(graph_module):
+def _allreduce_nodes(graph_module: GraphModule) -> list[Node]:
     return [
         node
         for node in graph_module.graph.nodes
@@ -74,7 +84,7 @@ def _allreduce_nodes(graph_module):
     ]
 
 
-def _assert_fused_out_fp8_quant(graph_module):
+def _assert_fused_out_fp8_quant(graph_module: GraphModule) -> None:
     ar_nodes = _allreduce_nodes(graph_module)
     assert len(ar_nodes) == 1
     assert ar_nodes[0].args[7] == int(AllReduceStrategy.AUTO)
@@ -84,7 +94,7 @@ def _assert_fused_out_fp8_quant(graph_module):
     assert torch.ops.trtllm.copy_to_userbuffers.default not in targets
 
 
-def _assert_fused_ub_ar(graph_module):
+def _assert_fused_ub_ar(graph_module: GraphModule) -> None:
     ar_nodes = _allreduce_nodes(graph_module)
     assert len(ar_nodes) == 1
     assert ar_nodes[0].args[7] == int(AllReduceStrategy.UB)
@@ -94,8 +104,12 @@ def _assert_fused_ub_ar(graph_module):
     assert torch.ops.trtllm.userbuffers_allreduce_finalize.default in targets
 
 
-def test_backend_does_not_probe_ub_when_disabled(monkeypatch):
-    def _fail_if_called():
+def test_ub_mc_supported_binding_is_exposed() -> None:
+    assert callable(model_setup.ub.ub_mc_supported)
+
+
+def test_backend_does_not_probe_ub_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fail_if_called() -> bool:
         raise AssertionError("UserBuffers must not be queried when enable_userbuffers=False")
 
     monkeypatch.setattr(model_setup.ub, "ub_supported", _fail_if_called)
@@ -107,10 +121,10 @@ def test_backend_does_not_probe_ub_when_disabled(monkeypatch):
     _assert_fused_out_fp8_quant(_optimize_ar_norm_out_fp8_graph(backend, mapping))
 
 
-def test_init_userbuffers_respects_ub_skipmc_env(monkeypatch):
+def test_init_userbuffers_respects_ub_skipmc_env(monkeypatch: pytest.MonkeyPatch) -> None:
     called = {"count": 0}
 
-    def fake_initialize_userbuffers_manager(*args):
+    def fake_initialize_userbuffers_manager(*args: Any) -> None:
         called["count"] += 1
 
     monkeypatch.setenv("UB_SKIPMC", "1")
@@ -138,7 +152,7 @@ def test_init_userbuffers_respects_ub_skipmc_env(monkeypatch):
     backend = Backend(enable_inductor=False, enable_userbuffers=True, mapping=mapping)
     assert not any(custom_pass.pass_name.startswith("ub_") for custom_pass in backend.custom_passes)
 
-    def _fail_if_provisional():
+    def _fail_if_provisional() -> bool:
         raise AssertionError("Backend must finalize non-UB passes when UB_SKIPMC is set")
 
     monkeypatch.setattr(model_setup.ub, "ub_is_initialized", _fail_if_provisional)
@@ -147,10 +161,12 @@ def test_init_userbuffers_respects_ub_skipmc_env(monkeypatch):
 
 
 @pytest.mark.parametrize("mc_ready", [True, False])
-def test_init_userbuffers_tracks_multicast_readiness(monkeypatch, mc_ready):
+def test_init_userbuffers_tracks_multicast_readiness(
+    monkeypatch: pytest.MonkeyPatch, mc_ready: bool
+) -> None:
     state = {"initialized": False}
 
-    def fake_initialize_userbuffers_manager(*args):
+    def fake_initialize_userbuffers_manager(*args: Any) -> None:
         state["initialized"] = True
 
     monkeypatch.delenv("UB_SKIPMC", raising=False)
@@ -185,7 +201,9 @@ def test_init_userbuffers_tracks_multicast_readiness(monkeypatch, mc_ready):
 
 
 @pytest.mark.parametrize("mc_ready", [True, False])
-def test_backend_late_init_commits_after_multicast_initializes(monkeypatch, mc_ready):
+def test_backend_late_init_commits_after_multicast_initializes(
+    monkeypatch: pytest.MonkeyPatch, mc_ready: bool
+) -> None:
     state = {"initialized": False, "mc_ready": False}
 
     monkeypatch.delenv("UB_SKIPMC", raising=False)
@@ -212,7 +230,7 @@ def test_backend_late_init_commits_after_multicast_initializes(monkeypatch, mc_r
     else:
         _assert_fused_out_fp8_quant(optimized)
 
-    def _fail_after_commit():
+    def _fail_after_commit() -> bool:
         raise AssertionError("UserBuffers must not be re-queried after commit")
 
     monkeypatch.setattr(model_setup.ub, "ub_is_initialized", _fail_after_commit)

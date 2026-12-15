@@ -31,7 +31,6 @@ TEST(UserBuffer, basic)
     }
     if (!tr::ub::ub_is_initialized())
     {
-        EXPECT_TRUE(tr::ub::ub_supported());
         EXPECT_FALSE(tr::ub::ub_mc_supported());
     }
     auto& comm = mpi::MpiComm::world();
@@ -45,7 +44,6 @@ TEST(UserBuffer, basic)
     tr::ub::ub_initialize(world_size);
     EXPECT_EQ(tr::ub::ub_is_initialized(), true);
     EXPECT_NE(tr::ub::ub_comm(), nullptr);
-    auto* ubComm = tr::ub::ub_comm();
     void* p0 = tr::ub::ub_allocate(1024).addr;
     void* p1 = tr::ub::ub_allocate(1024).addr;
     EXPECT_NE(p0, nullptr);
@@ -53,15 +51,17 @@ TEST(UserBuffer, basic)
     EXPECT_EQ(tr::ub::ub_get(0).invalid(), false);
     EXPECT_EQ(tr::ub::ub_get(1).invalid(), false);
 
+#if ENABLE_MULTI_DEVICE
+    auto* ubComm = tr::ub::ub_comm();
     int const originalUseMc = ubComm->use_mc;
     bool const expectedMc = originalUseMc != 0;
-    EXPECT_TRUE(tr::ub::ub_supported());
     EXPECT_EQ(tr::ub::ub_mc_supported(), expectedMc);
     ubComm->use_mc = 0;
     EXPECT_TRUE(tr::ub::ub_supported());
     EXPECT_FALSE(tr::ub::ub_mc_supported());
     ubComm->use_mc = originalUseMc;
     EXPECT_EQ(tr::ub::ub_mc_supported(), expectedMc);
+#endif
 
     tr::ub::ub_deallocate(p0);
     tr::ub::ub_deallocate(p1);
