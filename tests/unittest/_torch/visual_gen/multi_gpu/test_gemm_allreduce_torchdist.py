@@ -63,6 +63,24 @@ def _assert_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=6.25e-2)
 
 
+def _check_random_fp16_generations(runner: torch.ScriptObject, rank: int) -> None:
+    torch.manual_seed(1234 + rank)
+    input = torch.randn(257, 1024, device="cuda", dtype=torch.float16)
+    weight = torch.randn(512, 1024, device="cuda", dtype=torch.float16)
+    expected = input.double() @ weight.double().t()
+    dist.all_reduce(expected)
+
+    inputs = [input, -input, input * 2, -input * 2]
+    outputs = [runner.run_gemm(value, weight, -1) for value in inputs]
+    for output, factor in zip(outputs, (1, -1, 2, -2)):
+        # Power-of-two input scaling scales rounding error by the same factor.
+        # Keep the original accuracy criterion in baseline-input units.
+        torch.testing.assert_close(
+            output.double(), expected * factor, rtol=2e-2, atol=6.25e-2 * abs(factor)
+        )
+        torch.testing.assert_close(output, outputs[0] * factor, rtol=0, atol=0)
+
+
 def _run_raw_runner(rank: int, world_size: int, cleanup: ExitStack) -> None:
     process_group = dist.group.WORLD
     # Only constructor metadata is exercised: no nine-rank collective is run.
@@ -103,6 +121,9 @@ def _run_raw_runner(rank: int, world_size: int, cleanup: ExitStack) -> None:
         outputs = [runner.run_gemm(value, weight, -1) for value in inputs]
         for output, factor in zip(outputs, (1, -1, 2, -2)):
             torch.testing.assert_close(output, expected * factor, rtol=0, atol=0)
+
+        if dtype == torch.float16 and world_size == 4:
+            _check_random_fp16_generations(runner, rank)
 
         if dtype == torch.bfloat16:
             fractional_input = torch.rand(4, 1024, device="cuda", dtype=dtype)
@@ -208,6 +229,33 @@ def _quantize_weight_128x128(weight: torch.Tensor) -> tuple[torch.Tensor, torch.
     return quantized, scales
 
 
+def _check_random_fp8_blockscale_generations(runner: torch.ScriptObject, rank: int) -> None:
+    torch.manual_seed(1357 + rank)
+    m, n, k = 257, 512, 1024
+    input = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    input_fp8, input_scale = torch.ops.trtllm.fp8_quantize_1x128(input)
+    weight_fp8, weight_scale = _quantize_weight_128x128(weight)
+    padded_m = (m + 3) // 4 * 4
+    input_scale = input_scale[: padded_m * (k // 128)].view(k // 128, padded_m)
+    scales = [input_scale, input_scale * 2, input_scale * 3]
+    outputs = [runner.run_gemm(input_fp8, weight_fp8, scale, weight_scale, -1) for scale in scales]
+    for output, scale in zip(outputs, scales):
+        # Use the actual quantized operands and this generation's FP32 scales.
+        # Scaling an already BF16-rounded result is not a reference for factor 3.
+        expected = torch.zeros(m, n, device="cuda", dtype=torch.float64)
+        for k_block in range(k // 128):
+            partial = (
+                input_fp8[:, k_block * 128 : (k_block + 1) * 128].double()
+                @ weight_fp8[:, k_block * 128 : (k_block + 1) * 128].double().t()
+            )
+            row_scale = scale[k_block, :m, None].double()
+            column_scale = weight_scale[:, k_block].double().repeat_interleave(128)[:n]
+            expected += partial * row_scale * column_scale[None, :]
+        dist.all_reduce(expected)
+        torch.testing.assert_close(output.double(), expected, rtol=5e-2, atol=1.0)
+
+
 def _run_fp8_blockscale_runner(rank: int, cleanup: ExitStack) -> None:
     process_group = dist.group.WORLD
     torch.manual_seed(1357 + rank)
@@ -279,6 +327,9 @@ def _run_fp8_blockscale_runner(rank: int, cleanup: ExitStack) -> None:
     outputs = [runner.run_gemm(input_fp8, weight_fp8, scale, weight_scale, -1) for scale in scales]
     for output, factor in zip(outputs, (1, 2, 4)):
         torch.testing.assert_close(output, expected * factor, rtol=0, atol=0)
+
+    if process_group.size() == 2:
+        _check_random_fp8_blockscale_generations(runner, rank)
 
     # This output fits 128 MiB but needs more tile flags than the old
     # synthetic 4096x16384 cache shape. Reuse the same N with a larger M.
