@@ -3979,7 +3979,9 @@ def test_failed_receive_stops_waiting_for_a_silent_writer(
     A live writer is ended by its own context-side deadline well within two
     transfer timeouts, so past that the failed receive is retired without it:
     a worker that never acts on its own receive timeout (PP, or idle) would
-    otherwise hold its pages and slot forever.
+    otherwise hold its pages and slot forever. The idle pace wakes for the
+    hold's end: the transceiver's progress deadline is now until the first
+    poll starts the wait, then the wait's end, and none once the hold expired.
     """
     monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
     clock = {"t": 500.0}
@@ -3990,7 +3992,10 @@ def test_failed_receive_stops_waiting_for_a_silent_writer(
 
     receiver.send_cancel_to_senders = Mock(return_value=set())
 
+    # The idle pace polls at once, which starts the wait, and then wakes when it ends.
+    assert transceiver.next_progress_deadline() == 500.0
     assert transceiver.check_gen_transfer_status(0) == ([], [], [])  # the wait starts here
+    assert transceiver.next_progress_deadline() == 500.0 + 2 * timeout_s
     clock["t"] += 2 * timeout_s
     if cancelled:
         assert session.cancel()
@@ -4000,6 +4005,9 @@ def test_failed_receive_stops_waiting_for_a_silent_writer(
 
     clock["t"] += 0.5
     assert not session.failed_receive_awaits_writers()
+    # An expired hold sets no deadline: a passed one would end every later pace at once.
+    deadline = session.writer_wait_deadline(clock["t"])
+    assert deadline is None, f"the expired hold still asks for a wake at {deadline}"
     if cancelled:
         # A cancelled receive keeps the silent writer's KV pages until it settles.
         assert session.has_transferring_tasks()
@@ -4051,6 +4059,9 @@ def test_failed_aux_receive_bounds_its_wait_for_a_silent_aux_writer(
     else:
         clock["t"] += 0.5
     assert not session.failed_receive_awaits_writers()
+    # A hold that ended, by the writer's result or by its expiry, sets no deadline.
+    deadline = session.writer_wait_deadline(clock["t"])
+    assert deadline is None, f"the ended hold still asks for a wake at {deadline}"
     assert not session.has_transferring_tasks()
     assert gen.check_gen_transfer_status(None) == ([], [], [request])
     assert rid not in receiver._sessions and gen._recv_sessions == {}
