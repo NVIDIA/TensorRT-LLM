@@ -516,6 +516,14 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV cache manager - disagg_gen_completion_reservation: a generation worker with no
     # lower tier reserves completion headroom per admitted request.
     disagg_gen_completion_reservation: bool = False
+    # Under attention DP, the pad dummy of an idle rank keeps one open KV cache between iterations: freeing it puts the
+    # cache back to a fresh allocation's state and parks it, and the next pad dummy of that shape takes it back instead
+    # of creating, resuming and resizing a cache (pad_dummy_reserve.py). One block per pad shape stays held for good.
+    # Set on this model's target KV cache manager V2 at construction; the executor parks one generation-shaped cache at
+    # its first padding check.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - adp_pad_reserve: the attention-DP pad dummy's cache is kept
+    # open between uses; the dummy's allocation and release are the KV cache manager's and the executor's.
+    adp_pad_reserve: bool = False
     # Pin the executor thread to this many dedicated physical cores on its GPU's NUMA node (host_stall.py; 0: no pin).
     # Read at executor loop entry; TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
     # MV2-EXCEPTION(modelcore): engine executor loop - executor_thread_pin_cores: pins the executor thread to N cores on

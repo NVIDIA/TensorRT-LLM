@@ -9579,6 +9579,11 @@ class PyExecutor:
         if self._defer_generation_only_release:
             # adjust() moves pages; a deferred close must not hold any.
             mgr.flush_deferred_closes()
+        # A parked pad-dummy cache (RuntimeHooks.adp_pad_reserve) belongs to no
+        # request, so nothing below would suspend it.
+        release_pad_reserve = getattr(mgr, "release_pad_dummy_reserve", None)
+        if release_pad_reserve is not None:
+            release_pad_reserve()
 
         paused: List[LlmRequest] = []
         for req in self.active_requests:
@@ -13436,6 +13441,7 @@ class PyExecutor:
             return
         if not self.enable_attention_dp or _single_rank_adp_skips_padding(self):
             return
+        self._prime_adp_pad_reserve()
 
         expected_num_active_requests = self.expected_num_active_requests
         num_routable_active_requests = len(self.active_requests)
@@ -13595,6 +13601,46 @@ class PyExecutor:
         dummy_request.is_attention_dp_dummy = True
         self.active_requests.append(dummy_request)
         self._pending_adp_dummy_request = dummy_request
+
+    def _prime_adp_pad_reserve(self) -> None:
+        """Park a pad dummy's KV cache at the first padding check (RuntimeHooks.adp_pad_reserve).
+
+        The KV cache manager keeps a pad dummy's cache open once it has been
+        freed (kv_cache/pad_dummy_reserve.py). This allocates and frees, once
+        per executor while the pool still has room, the dummy the padding paths
+        create on this worker (a one-token context dummy on a context-only
+        cache, else a generation dummy), so they find a parked cache the first
+        time they need one. Rank-local; no collective.
+        """
+        mgr = self.kv_cache_manager
+        if (not getattr(mgr, "adp_pad_reserve_enabled", False)
+                or getattr(self, "_adp_pad_reserve_primed", False)
+                or self.is_warmup):
+            return
+        self._adp_pad_reserve_primed = True
+        if (ATTENTION_DP_DUMMY_REQUEST_ID in mgr.kv_cache_map
+                or self.enable_joint_kv_cache_reuse):
+            # A live dummy is parked when it is freed; a paired draft pool's
+            # dummy is never parked.
+            return
+        context_dummy = is_context_only_kv_cache(mgr)
+        try:
+            dummy_requests = mgr.add_dummy_requests(
+                request_ids=[ATTENTION_DP_DUMMY_REQUEST_ID],
+                token_nums=[1] if context_dummy else None,
+                is_gen=not context_dummy,
+                max_num_draft_tokens=(0 if context_dummy else
+                                      self.max_total_draft_tokens),
+            )
+        except (OutOfPagesError, NoFreeSlotsError):
+            dummy_requests = None
+        if not dummy_requests:
+            logger.warning(
+                "[adp pad reserve] could not allocate a pad dummy to park at "
+                "startup; the first pad dummy freed later is parked instead")
+            return
+        dummy_requests[0].is_attention_dp_dummy = True
+        mgr.free_resources(dummy_requests[0])
 
     @nvtx_range("_pad_empty_attention_dp_batch")
     def _pad_empty_attention_dp_batch(

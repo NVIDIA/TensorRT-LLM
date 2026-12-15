@@ -168,6 +168,7 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
+from .pad_dummy_reserve import PadDummyReserve
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
 from .sparse_offload_memory import (
@@ -2676,6 +2677,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # The lender sharing.attach_lender installs, one per manager for its life; None without one.
     # On the class so it exists without running __init__.
     _sharing = None
+    # The attention-DP pad dummy's parked KV caches (enable_adp_pad_reserve); None when off.
+    # On the class so it exists without running __init__.
+    _pad_reserve: Optional[PadDummyReserve] = None
     # Branch snapshots (block_reuse_config.enable_branch_snapshot); declared on
     # the class for instances built without running __init__.
     _commit_branch_snapshots = False
@@ -9676,6 +9680,43 @@ class KVCacheManagerV2(BaseResourceManager):
             return None
         return self._stats_window_size(life_cycle.window_size)
 
+    def enable_adp_pad_reserve(self) -> bool:
+        """Keep the attention-DP pad dummy's KV cache open between uses (a model opt-in,
+        RuntimeHooks.adp_pad_reserve; see pad_dummy_reserve.py). Returns whether it is on: a draft
+        manager and a cross-attention manager keep creating and closing the dummy's cache, and so does
+        a subclass that keeps its own state per cache in ``_create_kv_cache`` / ``_remove_kv_cache``,
+        which a parked cache bypasses."""
+        if self.is_draft or self.kv_cache_type == CacheTypeCpp.CROSS:
+            return False
+        cls = type(self)
+        if (
+            cls._create_kv_cache is not KVCacheManagerV2._create_kv_cache
+            or cls._remove_kv_cache is not KVCacheManagerV2._remove_kv_cache
+        ):
+            logger.warning(
+                f"{cls.__name__} keeps per-cache state in _create_kv_cache / _remove_kv_cache; "
+                "the attention-DP pad dummy's cache is not kept open between uses"
+            )
+            return False
+        if self._pad_reserve is None:
+            self._pad_reserve = PadDummyReserve()
+        return True
+
+    @property
+    def adp_pad_reserve_enabled(self) -> bool:
+        """Whether the attention-DP pad dummy's KV cache is kept open between uses."""
+        return self._pad_reserve is not None
+
+    def release_pad_dummy_reserve(self) -> None:
+        """Close the attention-DP pad dummy's parked KV caches (enable_adp_pad_reserve).
+
+        For callers that need every cache closed or suspended: shutdown, the reuse reset, the memory
+        release and the pool rebalance (``adjust()``). The next pad dummy allocates as before and its
+        cache is parked again when it is freed.
+        """
+        if self._pad_reserve is not None:
+            self._pad_reserve.release(self)
+
     def enable_gil_fast_path(self, enabled: bool = True) -> None:
         """Let this manager's short binding calls (reuse probes, resizes needing no new block,
         storage statistics) keep the GIL when its API lock is free (a model opt-in,
@@ -10675,6 +10716,11 @@ class KVCacheManagerV2(BaseResourceManager):
         ``materialize_history=True`` also backs the declared generation history
         with blocks instead of using the committed-history capacity hint.
 
+        With ``enable_adp_pad_reserve``, the attention-DP pad dummy
+        (``ATTENTION_DP_DUMMY_REQUEST_ID`` alone) takes back the cache an
+        earlier pad dummy of the same shape left parked, instead of a new one
+        (see pad_dummy_reserve.py).
+
         Returns:
             Requests in ``request_ids`` order, or ``None`` when cache creation,
             resume, resize, or beam expansion reports insufficient capacity.
@@ -10697,6 +10743,26 @@ class KVCacheManagerV2(BaseResourceManager):
 
         beam_width = max_beam_width
         requests = []
+
+        reserve_shape = reserved_state = None
+        if self._pad_reserve is not None:
+            reserve_shape = self._pad_reserve.shape_of(
+                self,
+                request_ids,
+                token_nums,
+                is_gen=is_gen,
+                materialize_history=materialize_history,
+                max_num_draft_tokens=max_num_draft_tokens,
+                kv_draft=_kv_draft,
+                beam_width=beam_width,
+                encoder_output_lens=encoder_output_lens,
+                draft_kv_cache_manager=draft_kv_cache_manager,
+                locality_domain_ids=locality_domain_ids,
+            )
+            if reserve_shape is not None:
+                reserved_state = self._pad_reserve.take(self, reserve_shape)
+        # A parked pad-dummy cache is already resumed and sized: only the request is built.
+        allocate = reserved_state is None
 
         def release_resources(
             current_request: LlmRequest, free_draft_resources: bool = False
@@ -10766,66 +10832,70 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             req.is_dummy_request = True
             req.paged_kv_block_ids = []
-            expected_prompt_length = token_num - 1 if is_gen else token_num
-            # Dummy caches skip the prefix lookup and never commit, so they
-            # neither claim nor publish real prefixes (see _create_kv_cache).
-            kv_cache = self._create_kv_cache(
-                req.py_request_id,
-                req.lora_task_id,
-                input_tokens,
-                is_dummy=req.is_dummy,
-                expected_prompt_length=expected_prompt_length,
-                locality_domain_id=request_locality_domain_id,
-            )
-            # Saturated IndexMapper (e.g. disagg gen trans in progress)
-            # returns None; retry next iter.
-            if kv_cache is None:
-                release_resources(req)
-                return None
-            assert kv_cache.num_committed_tokens == 0
-            success = kv_cache.resume(self._stream.cuda_stream)
-            if not success:
-                release_resources(req)
-                return None
-            dummy_capacity = token_num + self._kv_alloc_extra_tokens
-            if is_gen and not materialize_history:
-                kv_cache.enable_swa_scratch_reuse = False
-            # Need to hint the committed history to activate stale-block
-            # optimization and match the solver's pool budget.
-            success = kv_cache.resize(dummy_capacity, history_length=history_hint)
-            if not success:
-                release_resources(req)
-                return None
-            draft_kv_cache = None
-            if draft_kv_cache_manager is not None:
-                draft_locality_domain_id = draft_kv_cache_manager._request_locality_domain_id(req)
-                draft_kv_cache = draft_kv_cache_manager._create_kv_cache(
+            if allocate:
+                expected_prompt_length = token_num - 1 if is_gen else token_num
+                # Dummy caches skip the prefix lookup and never commit, so they
+                # neither claim nor publish real prefixes (see _create_kv_cache).
+                kv_cache = self._create_kv_cache(
                     req.py_request_id,
                     req.lora_task_id,
                     input_tokens,
                     is_dummy=req.is_dummy,
                     expected_prompt_length=expected_prompt_length,
-                    locality_domain_id=draft_locality_domain_id,
+                    locality_domain_id=request_locality_domain_id,
                 )
-                if draft_kv_cache is None:
+                # Saturated IndexMapper (e.g. disagg gen trans in progress)
+                # returns None; retry next iter.
+                if kv_cache is None:
                     release_resources(req)
                     return None
-                assert (
-                    getattr(draft_kv_cache, "locality_domain_id", None) == draft_locality_domain_id
-                )
-                success = draft_kv_cache.resume(draft_kv_cache_manager._stream.cuda_stream)
+                assert kv_cache.num_committed_tokens == 0
+                success = kv_cache.resume(self._stream.cuda_stream)
                 if not success:
-                    release_resources(req, free_draft_resources=True)
+                    release_resources(req)
                     return None
-                # Same history hint as the target cache above: a sliding-window
-                # draft pool then backs only the dummy's window, not its whole
-                # length. The hint exceeds the window only for the
-                # longest-length warmup dummies, which run before any request
-                # holds a draft page.
-                success = draft_kv_cache.resize(dummy_capacity, history_length=history_hint)
+                dummy_capacity = token_num + self._kv_alloc_extra_tokens
+                if is_gen and not materialize_history:
+                    kv_cache.enable_swa_scratch_reuse = False
+                # Need to hint the committed history to activate stale-block
+                # optimization and match the solver's pool budget.
+                success = kv_cache.resize(dummy_capacity, history_length=history_hint)
                 if not success:
-                    release_resources(req, free_draft_resources=True)
+                    release_resources(req)
                     return None
+                draft_kv_cache = None
+                if draft_kv_cache_manager is not None:
+                    draft_locality_domain_id = draft_kv_cache_manager._request_locality_domain_id(
+                        req
+                    )
+                    draft_kv_cache = draft_kv_cache_manager._create_kv_cache(
+                        req.py_request_id,
+                        req.lora_task_id,
+                        input_tokens,
+                        is_dummy=req.is_dummy,
+                        expected_prompt_length=expected_prompt_length,
+                        locality_domain_id=draft_locality_domain_id,
+                    )
+                    if draft_kv_cache is None:
+                        release_resources(req)
+                        return None
+                    assert (
+                        getattr(draft_kv_cache, "locality_domain_id", None)
+                        == draft_locality_domain_id
+                    )
+                    success = draft_kv_cache.resume(draft_kv_cache_manager._stream.cuda_stream)
+                    if not success:
+                        release_resources(req, free_draft_resources=True)
+                        return None
+                    # Same history hint as the target cache above: a sliding-window
+                    # draft pool then backs only the dummy's window, not its whole
+                    # length. The hint exceeds the window only for the
+                    # longest-length warmup dummies, which run before any request
+                    # holds a draft page.
+                    success = draft_kv_cache.resize(dummy_capacity, history_length=history_hint)
+                    if not success:
+                        release_resources(req, free_draft_resources=True)
+                        return None
 
             if is_gen:
                 req.state = LlmRequestState.GENERATION_IN_PROGRESS
@@ -10846,34 +10916,37 @@ class KVCacheManagerV2(BaseResourceManager):
                     req.seqlen_this_rank_cp = req.prompt_len
                     req.total_input_len_cp = token_num * self._helix_cp_size - 1
                     req.py_decoding_iter = 1
-                if not self._ensure_generation_beam_width(req, kv_cache):
-                    release_resources(req, free_draft_resources=draft_kv_cache is not None)
-                    return None
-                # token_num already includes the current generation input.
-                new_capacity = kv_cache.capacity + _kv_draft
-                success = kv_cache.resize(new_capacity, history_length=history_hint)
-                if not success:
-                    release_resources(req, free_draft_resources=draft_kv_cache is not None)
-                    return None
-                if draft_kv_cache is not None:
-                    if not draft_kv_cache_manager._ensure_generation_beam_width(
-                        req, draft_kv_cache
-                    ):
-                        release_resources(req, free_draft_resources=True)
+                if allocate:
+                    if not self._ensure_generation_beam_width(req, kv_cache):
+                        release_resources(req, free_draft_resources=draft_kv_cache is not None)
                         return None
-                    success = (
-                        draft_kv_cache.resize(new_capacity, history_length=history_hint)
-                        if draft_kv_cache_manager._draft_pool_fixes
-                        else draft_kv_cache.resize(new_capacity)
-                    )
+                    # token_num already includes the current generation input.
+                    new_capacity = kv_cache.capacity + _kv_draft
+                    success = kv_cache.resize(new_capacity, history_length=history_hint)
                     if not success:
-                        release_resources(req, free_draft_resources=True)
+                        release_resources(req, free_draft_resources=draft_kv_cache is not None)
                         return None
+                    if draft_kv_cache is not None:
+                        if not draft_kv_cache_manager._ensure_generation_beam_width(
+                            req, draft_kv_cache
+                        ):
+                            release_resources(req, free_draft_resources=True)
+                            return None
+                        success = (
+                            draft_kv_cache.resize(new_capacity, history_length=history_hint)
+                            if draft_kv_cache_manager._draft_pool_fixes
+                            else draft_kv_cache.resize(new_capacity)
+                        )
+                        if not success:
+                            release_resources(req, free_draft_resources=True)
+                            return None
 
             if use_mrope:
                 _populate_dummy_mrope_config(req, token_num, is_gen)
             requests.append(req)
 
+        if reserve_shape is not None:
+            self._pad_reserve.tag(self, requests[0], reserve_shape, reserved_state)
         return requests
 
     def try_commit_blocks(self, request: LlmRequest) -> None:
@@ -10968,11 +11041,16 @@ class KVCacheManagerV2(BaseResourceManager):
             # mirrored, and the target may release the same request twice.
             return
         if kv_cache is not None:
-            for beam_idx in range(int(kv_cache.beam_width)):
-                for pool_idx in range(self.num_pools):
-                    kv_cache.set_base_page_index_buf(BeamIndex(beam_idx), pool_idx, None)
+            self._detach_index_slot(kv_cache)
         self.index_mapper.remove_sequence(request_id)
         self._early_freed_index_requests.add(request_id)
+
+    def _detach_index_slot(self, kv_cache: _KVCache) -> None:
+        """Unbind a cache from its IndexMapper slot's host page-index rows, so the slot can be
+        reused while the cache stays open: the cache no longer writes its page indices there."""
+        for beam_idx in range(int(kv_cache.beam_width)):
+            for pool_idx in range(self.num_pools):
+                kv_cache.set_base_page_index_buf(BeamIndex(beam_idx), pool_idx, None)
 
     def _remove_kv_cache(self, request_id: int) -> None:
         """Forget a sequence made by `_create_kv_cache`: drop it from the map,
@@ -11211,6 +11289,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 and self._locality_domain_pending[locality_domain_id] > 0
             ):
                 self._locality_domain_pending[locality_domain_id] -= 1
+        if self._pad_reserve is not None and self._pad_reserve.park(self, request):
+            # Kept open for the next attention-DP pad dummy; still excluded from the stats.
+            return
         self._remove_kv_cache(request.py_request_id)
 
     def _after_shrink(self, request_id: int, kv_cache: _KVCache) -> None:
@@ -11631,6 +11712,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # the caches it lent against are still alive.
         if self._sharing is not None:
             self._sharing._on_shutdown()
+        self.release_pad_dummy_reserve()
         for kv_cache in self.kv_cache_map.values():
             kv_cache.close()
         self.kv_cache_map.clear()
@@ -12937,6 +13019,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError("KV cache is already asleep with a different restore mode")
             return
         self.validate_sleep_config(mode)
+        # A parked pad-dummy cache belongs to no request; close it like the other dummies' caches.
+        self.release_pad_dummy_reserve()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         if discard and any(
             not self.impl.is_stats_excluded(req_id) or cache.num_committed_tokens != 0
@@ -13037,6 +13121,7 @@ class KVCacheManagerV2(BaseResourceManager):
     ):
         # A deferred close commits its pages for reuse, which must not outlive the clear.
         self.flush_deferred_closes()
+        self.release_pad_dummy_reserve()
         try:
             self.impl.clear_reusable_blocks()
             self._clear_reuse_metadata(on_cleared)

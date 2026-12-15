@@ -2896,6 +2896,7 @@ class KvCacheCreator:
             **self._unified_draft_cache_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
+        _arm_adp_pad_reserve(kv_cache_manager, self._model_engine.model)
 
         if not self._skip_est:
             # When SWA is enabled, max_seq_len is updated inside kv_cache_manager.
@@ -5206,6 +5207,15 @@ def _arm_kv_cache_gil_fast_path(manager, model) -> None:
         return
     if runtime_hooks_of(model).kv_cache_gil_fast_path:
         manager.enable_gil_fast_path()
+
+
+def _arm_adp_pad_reserve(manager, model) -> None:
+    """Keep the attention-DP pad dummy's KV cache open between uses when ``model``'s hooks ask for
+    it (RuntimeHooks.adp_pad_reserve); every other manager creates and closes it each time."""
+    if not isinstance(manager, KVCacheManagerV2):
+        return
+    if runtime_hooks_of(model).adp_pad_reserve:
+        manager.enable_adp_pad_reserve()
 
 
 def _create_kv_cache_manager(
