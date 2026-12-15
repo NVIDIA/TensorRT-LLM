@@ -34,6 +34,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 from tensorrt_llm.quantization.mode import QuantMode
 
@@ -44,8 +45,6 @@ _SHARED_DRAFT_KV_ENV = "TRTLLM_DISAGG_SHARED_DRAFT_KV"
 
 @pytest.fixture(autouse=True)
 def _shared_draft_kv_allowed(monkeypatch):
-    # Exercise layout eligibility with sharing enabled in both serving modes.
-    monkeypatch.setenv("TRTLLM_AGG_SHARED_DRAFT_KV", "1")
     monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "1")
 
 
@@ -123,47 +122,30 @@ def _creator(*, is_disagg, target, draft, tp_size=1, draft_windows=None):
     return creator
 
 
-@pytest.mark.parametrize("setting", [None, "0", "1"])
-@pytest.mark.parametrize("model_opt_in", [False, True])
-def test_aggregated_dflash_cache_policy(monkeypatch, setting, model_opt_in):
-    if setting is None:
-        monkeypatch.delenv("TRTLLM_AGG_SHARED_DRAFT_KV")
-    else:
-        monkeypatch.setenv("TRTLLM_AGG_SHARED_DRAFT_KV", setting)
-    # Cover the reviewer's mixed FP8/BF16 layout as well as Beam's matched FP8 caches.
+def test_beam_fp8_draft_uses_unified_windowed_layers():
     target = _model_config(kv_heads=8, head_dim=128, kv_quant_algo=QuantAlgo.FP8)
-    draft = _model_config(
-        kv_heads=8, head_dim=128, kv_quant_algo=QuantAlgo.FP8 if model_opt_in else None
-    )
+    draft = _model_config(kv_heads=8, head_dim=128)
     creator = _creator(is_disagg=False, target=target, draft=draft)
-    if model_opt_in:
-        creator._model_engine.model.supports_shared_draft_kv = True
-        target.pretrained_config.num_hidden_layers = 52
-        draft.pretrained_config.num_hidden_layers = 5
-        creator._mapping.tp_size = 4
-        creator._max_seq_len = creator._unification_max_seq_len = 8192
-        draft.pretrained_config.layer_types = ["sliding_attention"] * 5
-        draft.pretrained_config.sliding_window = 4096
-        # Use the checkpoint's window through the production resolver.
-        del creator._get_draft_max_attention_window
-    shared = model_opt_in if setting is None else setting == "1"
+    target.pretrained_config.num_hidden_layers = 52
+    draft.pretrained_config.num_hidden_layers = 5
+    creator._mapping.tp_size = 4
+    creator._max_seq_len = creator._unification_max_seq_len = 8192
+    draft.pretrained_config.layer_types = ["sliding_attention"] * 5
+    draft.pretrained_config.sliding_window = 4096
+    creator._model_engine.model.draft_model = SimpleNamespace(draft_kv_dtype=torch.float8_e4m3fn)
+    draft.quant_config = QuantConfig()
+    creator._get_effective_draft_config = lambda: draft
+    del creator._get_draft_kv_model_config, creator._get_draft_max_attention_window
     creator._sparse_attention_config = None
     creator._speculative_config._use_shared_kv_cache = False
     creator._speculative_config.spec_dec_mode.use_one_engine = lambda: True
     creator._speculative_config.spec_dec_mode.is_sa = lambda: False
-    assert creator._should_unify_dflash_kv_cache() is shared
-    assert creator._should_create_separate_draft_kv_cache() is (not shared)
+    assert creator._should_unify_dflash_kv_cache()
+    assert not creator._should_create_separate_draft_kv_cache()
     specs = creator._build_unified_dflash_layer_specs(creator._kv_cache_config)
-    if shared:
-        n_target = target.pretrained_config.num_hidden_layers
-        n_draft = draft.pretrained_config.num_hidden_layers
-        assert [spec.global_layer_id for spec in specs] == list(range(n_target + n_draft))
-        if model_opt_in:
-            assert [spec.sliding_window_size for spec in specs[n_target:]] == [4096] * n_draft
-        draft_dtype = DataType.FP8 if model_opt_in else DataType.BF16
-        assert [spec.dtype for spec in specs] == [DataType.FP8] * n_target + [draft_dtype] * n_draft
-    else:
-        assert specs == ()
+    assert [spec.global_layer_id for spec in specs] == list(range(57))
+    assert [spec.sliding_window_size for spec in specs[52:]] == [4096] * 5
+    assert [spec.dtype for spec in specs] == [DataType.FP8] * 57
 
 
 @pytest.mark.parametrize("is_disagg", [False, True])

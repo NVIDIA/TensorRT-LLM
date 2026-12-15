@@ -502,11 +502,6 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
         }
         logger.info(f"[modeling_v2] DFlash drafter loaded: {self.draft_load_record}")
 
-    @property
-    def supports_shared_draft_kv(self) -> bool:
-        """Whether the target can host draft layers in its own KV cache."""
-        return self.spec_worker is not None and self.use_separate_draft_kv_cache
-
     def forward(
         self,
         attn_metadata: TrtllmAttentionMetadata,
