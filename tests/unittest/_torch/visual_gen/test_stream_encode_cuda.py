@@ -48,15 +48,25 @@ def test_streamed_cuda_chunks_and_audio_reach_writer(monkeypatch) -> None:
     producer = torch.cuda.Stream()
     # Small copies can finish before the writer runs even with the wrong event.
     # Observe the real handoffs as well as the bytes delivered to the writer.
+    handoffs = []
     recorded = []
     waited = []
+    copy_ = torch.Tensor.copy_
     record = torch.cuda.Event.record
     synchronize = torch.cuda.Event.synchronize
     submitting_thread = threading.current_thread()
 
+    def copy_to_host(dst, src, non_blocking=False):
+        result = copy_(dst, src, non_blocking=non_blocking)
+        if threading.current_thread() is submitting_thread and src.is_cuda and dst.is_pinned():
+            handoffs.append(("copy", torch.cuda.current_stream(src.device)))
+        return result
+
     def record_on_stream(event, stream=None):
         if threading.current_thread() is submitting_thread:
-            recorded.append((event, torch.cuda.current_stream() if stream is None else stream))
+            stream = torch.cuda.current_stream() if stream is None else stream
+            recorded.append((event, stream))
+            handoffs.append(("record", stream))
         return record(event, stream)
 
     def wait_for_copy(event):
@@ -68,6 +78,7 @@ def test_streamed_cuda_chunks_and_audio_reach_writer(monkeypatch) -> None:
         with torch.cuda.stream(producer):
             gpu_audio = audio.cuda()
             first, second = frames.cuda().chunk(2)
+        monkeypatch.setattr(torch.Tensor, "copy_", copy_to_host)
         monkeypatch.setattr(torch.cuda.Event, "record", record_on_stream)
         monkeypatch.setattr(torch.cuda.Event, "synchronize", wait_for_copy)
         with torch.cuda.stream(producer):
@@ -76,7 +87,14 @@ def test_streamed_cuda_chunks_and_audio_reach_writer(monkeypatch) -> None:
             encoder.push(second)
         streamed = encoder.finish()
         assert len(recorded) == 3  # Audio and both frame chunks.
-        assert all(stream == producer for _, stream in recorded)
+        # Audio has no staged copy here. Both frame events must follow their copies.
+        assert handoffs == [
+            ("record", producer),
+            ("copy", producer),
+            ("record", producer),
+            ("copy", producer),
+            ("record", producer),
+        ]
         assert [id(event) for event, _ in recorded] == [id(event) for event in waited]
         assert Path(streamed).read_bytes() == frames.numpy().tobytes()
         with wave.open(str(Path(encoder.directory) / "audio.wav"), "rb") as wav:

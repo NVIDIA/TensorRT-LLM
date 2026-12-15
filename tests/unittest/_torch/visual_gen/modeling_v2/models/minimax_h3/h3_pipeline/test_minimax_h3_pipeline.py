@@ -17,7 +17,7 @@
 
 import itertools
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -2154,6 +2154,59 @@ def test_h3_forward_decodes_only_on_vae_ranks(
     assert calls == (["video", "audio"] if rank < size else [])
     assert (output.video is not None) == (rank < size)
     assert (output.audio is not None) == (rank < size)
+
+
+def test_h3_forward_hands_audio_and_frames_to_the_stream_encoder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    audio = torch.zeros(1, 2, 32000)
+    frames = torch.zeros(124, 32, 32, 3, dtype=torch.uint8)
+    encoded = tmp_path / "clip.mp4"
+    events: list[str] = []
+
+    def set_audio(value):
+        assert value is audio
+        events.append("audio")
+
+    def push(value):
+        assert value is frames
+        events.append("frames")
+
+    def finish():
+        events.append("finish")
+        encoded.write_bytes(b"worker output")
+        return str(encoded)
+
+    def decode_video(*args, frame_sink):
+        assert frame_sink is not None
+        frame_sink(frames)
+        return None
+
+    encoder = SimpleNamespace(set_audio=set_audio, push=push, finish=finish)
+
+    def stream_encoder(num_frames, enabled):
+        assert num_frames == len(frames) and enabled
+        return nullcontext(encoder)
+
+    monkeypatch.setattr(pipeline, "_stream_encoder", stream_encoder)
+    monkeypatch.setattr(pipeline, "_decode_audio", lambda *args: audio)
+    monkeypatch.setattr(pipeline, "_decode_video", decode_video)
+
+    output = pipeline.forward(
+        prompt="a synthetic prompt",
+        seed=42,
+        height=32,
+        width=32,
+        num_frames=124,
+        frame_rate=24.0,
+        num_inference_steps=2,
+        stream_encode=True,
+    )
+
+    assert events == ["audio", "frames", "finish"]
+    assert output.encoded_video_path == str(encoded) and encoded.is_file()
+    assert output.video is None and output.audio is None
 
 
 def test_pipeline_accepts_fa4_ulysses(monkeypatch: pytest.MonkeyPatch) -> None:

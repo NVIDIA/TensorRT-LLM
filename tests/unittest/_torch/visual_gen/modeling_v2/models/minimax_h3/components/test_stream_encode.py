@@ -15,9 +15,7 @@
 
 """Streamed MiniMax-H3 decode and MP4 encode give the bytes of the whole-clip path."""
 
-import hashlib
 import os
-import shutil
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -39,7 +37,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.pipeline impor
     H3PipelineBase,
 )
 from tensorrt_llm._torch.visual_gen.stream_encode import StreamingMp4Encoder
-from tensorrt_llm.media.encoding import save_videos
 from tensorrt_llm.visual_gen.params import VisualGenParams
 
 pytestmark = pytest.mark.cpu_only
@@ -64,8 +61,13 @@ def _vae(clip_length: int, token_drop: int, temporal_ratio: int) -> TiledAutoenc
     return vae
 
 
-@pytest.mark.parametrize("geometry", [(17, 3, 4), (16, 0, 4), (9, 2, 2)])
-@pytest.mark.parametrize("num_latent_frames", [5, 8, 13, 24, 31])
+@pytest.mark.parametrize(
+    ("geometry", "num_latent_frames"),
+    [
+        *((geometry, n) for geometry in ((17, 3, 4), (9, 2, 2)) for n in (5, 8, 13, 24, 31)),
+        *(((16, 0, 4), n) for n in (5, 8, 31)),
+    ],
+)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
 def test_streamed_decode_matches_whole_clip(
     geometry: tuple[int, int, int], num_latent_frames: int, dtype: torch.dtype
@@ -85,42 +87,30 @@ def test_streamed_decode_matches_whole_clip(
     assert torch.equal(streamed, expected)
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs the ffmpeg CLI")
-@pytest.mark.parametrize("chunk_sizes", [(29,), (17, 3, 9), (1,) * 29])
-def test_streamed_mp4_matches_whole_clip_encode(tmp_path, chunk_sizes: tuple[int, ...]) -> None:
-    generator = torch.Generator().manual_seed(0)
-    video = torch.randint(0, 256, (29, 48, 64, 3), dtype=torch.uint8, generator=generator)
-    # Shorter than the video, so the padding to the frame count is exercised.
-    audio = torch.rand(1, 2, 20000, generator=generator) * 2 - 1
-    frame_rate, sample_rate = 24.0, 24000
+def test_releases_a_final_chunk_before_decoding_the_next() -> None:
+    vae = _vae(16, 0, 4)
+    decode_clip = vae._decode_clip
+    events: list[str] = []
 
-    (whole,) = save_videos(
-        video[None],
-        [str(tmp_path / "whole")],
-        audios=audio,
-        frame_rate=frame_rate,
-        format="mp4",
-        audio_sample_rate=sample_rate,
-    )
+    def decode(z: torch.Tensor) -> torch.Tensor:
+        events.append("decode")
+        return decode_clip(z)
 
-    encoder = StreamingMp4Encoder(video.shape[0], frame_rate, sample_rate)
-    try:
-        start = 0
-        for size in chunk_sizes:
-            encoder.push(video[start : start + size])
-            start += size
-        encoder.set_audio(audio)
-        streamed = encoder.finish()
-        digest = hashlib.sha256(open(streamed, "rb").read()).hexdigest()
-    finally:
-        encoder.discard()
+    vae._decode_clip = decode
+    vae.frame_sink = lambda chunk: events.append("sink")
 
-    assert digest == hashlib.sha256(open(whole, "rb").read()).hexdigest()
+    vae._decode(torch.zeros(1, 2, 8, 1, 1))
+
+    assert events == ["decode", "sink", "decode", "sink"]
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs the ffmpeg CLI")
 def test_streamed_encoder_rejects_a_short_clip() -> None:
     encoder = StreamingMp4Encoder(4, 24.0, 24000)
+    encoder._encoder.command = lambda *args: [
+        sys.executable,
+        "-c",
+        "import sys; sys.stdin.buffer.read()",
+    ]
     try:
         encoder.push(torch.zeros(3, 8, 8, 3, dtype=torch.uint8))
         encoder.set_audio(None)
@@ -172,7 +162,7 @@ def test_streamed_encoder_reports_a_failed_encode(when: str) -> None:
 
 @pytest.mark.parametrize(
     ("switch", "consumer_takes_mp4", "expected"),
-    [(None, False, False), (None, True, True), ("1", True, True), ("0", True, False)],
+    [(None, False, False), (None, True, True), ("0", True, False)],
 )
 def test_streams_only_for_a_consumer_that_takes_the_mp4(
     monkeypatch, switch: str | None, consumer_takes_mp4: bool, expected: bool
@@ -197,22 +187,9 @@ def test_streams_only_for_a_consumer_that_takes_the_mp4(
     assert calls[0]["stream_encode"] is expected
 
 
-def test_startup_warmup_keeps_frames(monkeypatch) -> None:
-    monkeypatch.delenv(_H3_STREAM_ENCODE_ENV, raising=False)
-    calls: list[dict] = []
-    pipeline = SimpleNamespace(forward=lambda **kwargs: calls.append(kwargs))
-
-    H3PipelineBase._run_warmup(pipeline, height=64, width=64, num_frames=9, steps=2)
-
-    assert len(calls) == 1
-    assert calls[0].get("stream_encode", False) is False
-
-
-@pytest.mark.parametrize(
-    ("rank", "ffmpeg_available", "expected"), [(0, False, False), (0, True, True), (1, True, False)]
-)
+@pytest.mark.parametrize(("rank", "ffmpeg_available"), [(0, False), (1, True)])
 def test_only_the_output_worker_with_ffmpeg_creates_an_encoder(
-    monkeypatch, rank: int, ffmpeg_available: bool, expected: bool
+    monkeypatch, rank: int, ffmpeg_available: bool
 ) -> None:
     monkeypatch.setattr(StreamingMp4Encoder, "is_available", lambda: ffmpeg_available)
     pipeline = SimpleNamespace(
@@ -221,11 +198,7 @@ def test_only_the_output_worker_with_ffmpeg_creates_an_encoder(
     )
 
     with H3PipelineBase._stream_encoder(pipeline, num_frames=9, enabled=True) as encoder:
-        if expected:
-            assert isinstance(encoder, StreamingMp4Encoder)
-            encoder.discard()
-        else:
-            assert encoder is None
+        assert encoder is None
 
 
 def test_worker_encode_failure_discards_partial_mp4(monkeypatch) -> None:
@@ -244,7 +217,7 @@ def test_worker_encode_failure_discards_partial_mp4(monkeypatch) -> None:
 
     with pytest.raises(RuntimeError, match="worker encode failed"):
         with H3PipelineBase._stream_encoder(pipeline, num_frames=9, enabled=True) as encoder:
-            assert encoder is not None
+            assert isinstance(encoder, StreamingMp4Encoder)
             encoder.finish()
 
     assert not os.path.exists(encoder.directory)

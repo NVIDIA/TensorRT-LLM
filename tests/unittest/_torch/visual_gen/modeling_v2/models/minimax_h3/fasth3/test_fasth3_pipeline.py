@@ -18,6 +18,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -111,8 +112,11 @@ def test_warmup_uses_model_schedule(fasth3: bool) -> None:
     assert shapes == [(32, 32, 124)]
     assert steps == (9 if fasth3 else 2)
 
-    for height, width, num_frames in shapes:
-        pipeline._run_warmup(height, width, num_frames, steps)
+    with patch.object(pipeline, "forward", wraps=pipeline.forward) as forward:
+        for height, width, num_frames in shapes:
+            pipeline._run_warmup(height, width, num_frames, steps)
+    assert forward.call_count == 1
+    assert forward.call_args.kwargs.get("stream_encode", False) is False
 
     assert pipeline.transformer.forward_calls == steps - 1
     assert len(pipeline.scheduler.timesteps) == steps - 1

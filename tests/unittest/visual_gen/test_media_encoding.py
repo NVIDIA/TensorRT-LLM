@@ -188,6 +188,10 @@ def test_a_stalled_ffmpeg_probe_counts_as_no_ffmpeg(tmp_path, monkeypatch):
     assert time.monotonic() - started < 30
     # A miss is not cached, so a later probe can still find a working ffmpeg.
     assert encoding._FFMPEG_PATH == ""
+    stalled.write_text("#!/bin/sh\necho 'ffmpeg version test'\n")
+    monkeypatch.setattr(encoding, "_FFMPEG_PROBE_TIMEOUT_SECONDS", 30)
+    assert encoding._check_ffmpeg_available() is True
+    assert encoding._FFMPEG_PATH == str(stalled)
 
 
 def test_resolve_video_format_unknown_string_raises():
