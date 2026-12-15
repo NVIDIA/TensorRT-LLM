@@ -321,6 +321,44 @@ def test_cancelled_non_mp4_submission_does_not_run_when_queued(monkeypatch) -> N
     assert not invoked.is_set()
 
 
+def test_cancelled_mp4_submission_does_not_run_when_queued(monkeypatch) -> None:
+    release = threading.Event()
+    invoked = threading.Event()
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        blocker = loop.run_in_executor(None, release.wait, _TIMEOUT)
+        submit = loop.run_in_executor
+        queued = asyncio.Event()
+
+        def observe_submission(executor, func, *args):
+            future = submit(executor, func, *args)
+            queued.set()
+            return future
+
+        monkeypatch.setattr(loop, "run_in_executor", observe_submission)
+        generator = SimpleNamespace(generate_async=lambda *args: invoked.set())
+        params = SimpleNamespace(_accepts_encoded_mp4=True)
+        caller = asyncio.create_task(routes._submit_video(generator, "a", params))
+        try:
+            await asyncio.wait_for(queued.wait(), timeout=_TIMEOUT)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        finally:
+            release.set()
+            await blocker
+        # The shielded submission still runs on the freed thread; it must return without generating.
+        await submit(None, lambda: None)
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+
+    assert not invoked.is_set()
+    assert not routes._OWNED_RESULTS
+
+
 def test_a_consumer_that_takes_the_mp4_keeps_it(tmp_path) -> None:
     output, directory = _encoded_output(tmp_path)
     storage = tmp_path / "media"

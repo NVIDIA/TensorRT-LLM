@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import shutil
+import threading
 import time
 import traceback
 import uuid
@@ -260,24 +261,36 @@ class _VideoResult:
 
 
 def _release_late_submission(submit: "asyncio.Future") -> None:
-    if not submit.cancelled() and submit.exception() is None:
+    if not submit.cancelled() and submit.exception() is None and submit.result() is not None:
         _VideoResult(submit.result(), owns_file=True).release()
+
+
+def _generate_unless_cancelled(generator, prompt, params, cancelled: threading.Event):
+    """``generator.generate_async``, or None when the caller left before a thread took the call."""
+    if cancelled.is_set():
+        return None
+    return generator.generate_async(prompt, params)
 
 
 async def _submit_video(generator, prompt, params: VisualGenParams) -> _VideoResult:
     """``generator.generate_async`` on a worker thread.
 
-    A caller cancelled while the request is still being submitted hands an MP4 request's result
-    to cleanup once the submission returns its handle.
+    A caller cancelled before a thread starts an MP4 request's submission skips it, so no video
+    is generated for it. A caller cancelled once the submission runs hands the request's result
+    to cleanup when the submission returns its handle.
     """
     if not params._accepts_encoded_mp4:
         handle = await asyncio.to_thread(generator.generate_async, prompt, params)
         return _VideoResult(handle, owns_file=False)
 
-    submit = asyncio.ensure_future(asyncio.to_thread(generator.generate_async, prompt, params))
+    cancelled = threading.Event()
+    submit = asyncio.ensure_future(
+        asyncio.to_thread(_generate_unless_cancelled, generator, prompt, params, cancelled)
+    )
     try:
         handle = await asyncio.shield(submit)
     except asyncio.CancelledError:
+        cancelled.set()
         submit.add_done_callback(_release_late_submission)
         raise
     return _VideoResult(handle, owns_file=True)
