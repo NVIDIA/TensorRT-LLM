@@ -959,7 +959,7 @@ def test_q_only_rejects_invalid_reads_before_native_launch(monkeypatch: pytest.M
     """Invalid read-only input contracts fail before either native phase can run."""
     cache = make_cache(32)
     try:
-        cache.open(cache.test_spec)
+        cache.open(_cache_specs[cache])
         q, _, _ = rand_qkv(CHUNK)
         native_attention = FallbackFmha.attention
 
