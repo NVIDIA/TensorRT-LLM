@@ -372,6 +372,17 @@ _VALID_SCHEDULE_STYLES: frozenset[int] = frozenset(
 _VALID_INTEGRITY_SCHEMES: frozenset[int] = frozenset(
     (pb.capabilities_pb2.INTEGRITY_SCHEME_NONE, pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256)
 )
+_GEN_FIRST_HANDOFF_FIELDS: frozenset[str] = frozenset(
+    (
+        "disagg_request_id",
+        "ctx_instance_id",
+        "ctx_dp_rank",
+        "ctx_endpoint",
+        "transfer_backend",
+        "schedule_style",
+        "rendezvous_ticket",
+    )
+)
 _ROLE_TO_REQUIRED_PHASE: dict[str, int] = {
     "context": pb.common_pb2.PHASE_CONTEXT_ONLY,
     "context_only": pb.common_pb2.PHASE_CONTEXT_ONLY,
@@ -877,6 +888,9 @@ class CapabilityCache:
             _fail_validation("disagg.handoff", "empty handoff_bytes", c.ERROR_CODE_HANDOFF_INVALID)
         if (max_hb := self.disagg_max_handoff_bytes) > 0 and handoff.ByteSize() > max_hb:
             _fail_validation("disagg.handoff", f"handoff > max_handoff_bytes={max_hb}", err_da)
+        # Verify the outer SignedHandoff envelope against the explicit request style BEFORE
+        # parsing untrusted handoff_bytes; omitted style is never treated as GENERATION_FIRST.
+        self._validate_handoff_envelope(handoff, style)
         kv = pb.disagg_pb2.KvHandoff()
         try:
             kv.ParseFromString(handoff.handoff_bytes)
@@ -890,38 +904,68 @@ class CapabilityCache:
                 "generation request_id must match handoff.disagg_request_id",
             )
         kv_style = int(kv.schedule_style)
-        if kv_style not in _VALID_SCHEDULE_STYLES:
-            _fail_validation(
-                "disagg.handoff", "invalid handoff schedule_style", c.ERROR_CODE_HANDOFF_INVALID
+        expected_style = (
+            c.SCHEDULE_STYLE_GENERATION_FIRST
+            if style == c.SCHEDULE_STYLE_GENERATION_FIRST
+            else c.SCHEDULE_STYLE_CONTEXT_FIRST
+        )
+        if kv_style != expected_style:
+            err_field = (
+                "disagg.schedule_style"
+                if style != c.SCHEDULE_STYLE_UNSPECIFIED
+                else "disagg.handoff"
             )
-        if style != c.SCHEDULE_STYLE_UNSPECIFIED and style != kv_style:
             _fail_validation(
-                "disagg.schedule_style",
+                err_field,
                 "schedule_style mismatches handoff",
                 c.ERROR_CODE_HANDOFF_INVALID,
             )
-        eff_style = style if style != c.SCHEDULE_STYLE_UNSPECIFIED else kv_style
-        if eff_style not in self.disagg_schedule_styles:
-            _fail_validation("disagg.schedule_style", f"unsupported style={eff_style}", err_da)
-        self._validate_handoff_envelope(handoff, eff_style)
-        return req_phase, eff_style
+        if kv_style not in self.disagg_schedule_styles:
+            _fail_validation("disagg.schedule_style", f"unsupported style={kv_style}", err_da)
+        if kv_style == c.SCHEDULE_STYLE_GENERATION_FIRST:
+            if not kv.HasField("rendezvous_ticket"):
+                _fail_validation(
+                    "disagg.handoff",
+                    "generation-first handoff requires rendezvous_ticket",
+                    c.ERROR_CODE_HANDOFF_INVALID,
+                )
+            if {f.name for f, _ in kv.ListFields()} - _GEN_FIRST_HANDOFF_FIELDS:
+                _fail_validation(
+                    "disagg.handoff",
+                    "generation-first handoff contains non-subset fields",
+                    c.ERROR_CODE_HANDOFF_INVALID,
+                )
+            self._validate_mac_and_key_id(kv.rendezvous_ticket.mac, kv.rendezvous_ticket.key_id)
+        return req_phase, kv_style
 
-    def _validate_handoff_envelope(self, handoff: pb.disagg_pb2.SignedHandoff, style: int) -> None:
+    def _validate_mac_and_key_id(self, mac: bytes, key_id: str) -> None:
         c, cap_pb = pb.common_pb2, pb.capabilities_pb2
         err_ho = c.ERROR_CODE_HANDOFF_INVALID
         scheme = int(self._caps.disagg.integrity.scheme) if self._caps.HasField("disagg") else 0
-        if style == c.SCHEDULE_STYLE_GENERATION_FIRST or scheme == cap_pb.INTEGRITY_SCHEME_NONE:
-            if handoff.mac or handoff.key_id:
+        if scheme not in _VALID_INTEGRITY_SCHEMES:
+            _fail_validation("disagg.handoff", "unsupported handoff integrity scheme", err_ho)
+        if scheme == cap_pb.INTEGRITY_SCHEME_NONE:
+            if mac or key_id:
                 _fail_validation("disagg.handoff", "handoff mac and key_id must be empty", err_ho)
             return
-        if scheme != cap_pb.INTEGRITY_SCHEME_HMAC_SHA256:
-            _fail_validation("disagg.handoff", "unsupported handoff integrity scheme", err_ho)
-        if len(handoff.mac) != 32 or not handoff.key_id.strip():
+        if len(mac) != 32 or not key_id.strip():
             _fail_validation("disagg.handoff", "handoff needs 32B mac and key_id", err_ho)
         if raw_keys := self._caps.disagg.integrity.key_ids:
             valid_keys = {str(k) for k in raw_keys if str(k).strip()}
-            if handoff.key_id not in valid_keys:
+            if key_id not in valid_keys:
                 _fail_validation("disagg.handoff", "handoff key_id is not accepted", err_ho)
+
+    def _validate_handoff_envelope(self, handoff: pb.disagg_pb2.SignedHandoff, style: int) -> None:
+        c = pb.common_pb2
+        err_ho = c.ERROR_CODE_HANDOFF_INVALID
+        scheme = int(self._caps.disagg.integrity.scheme) if self._caps.HasField("disagg") else 0
+        if scheme not in _VALID_INTEGRITY_SCHEMES:
+            _fail_validation("disagg.handoff", "unsupported handoff integrity scheme", err_ho)
+        if style == c.SCHEDULE_STYLE_GENERATION_FIRST:
+            if handoff.mac or handoff.key_id:
+                _fail_validation("disagg.handoff", "handoff mac and key_id must be empty", err_ho)
+            return
+        self._validate_mac_and_key_id(handoff.mac, handoff.key_id)
 
     def _validate_sampling(
         self, req: ProtoMessage, *, req_phase: int = pb.common_pb2.PHASE_AGGREGATED
@@ -1411,6 +1455,8 @@ def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: st
         err.append(f"phases {sorted(phases)} mismatch role={role_key!r}")
     if req_phase != pb.common_pb2.PHASE_AGGREGATED and not tb:
         err.append(f"role={role_key!r} requires non-empty transfer_backend")
+    if req_phase != pb.common_pb2.PHASE_AGGREGATED and not (d and d.kv_layout.layout_fingerprint):
+        err.append(f"role={role_key!r} requires non-empty kv_layout.layout_fingerprint")
     if req_phase == pb.common_pb2.PHASE_CONTEXT_ONLY and not (d and d.ctx_forces_single_token):
         err.append("role='context' requires ctx_forces_single_token=true")
     if (int_err := _parse_integrity(d)[2]) is not None:
@@ -1448,6 +1494,10 @@ def validate_reconnect_compatibility(
         err.append("disagg.phases drifted")
     if p_tb != n_tb:
         err.append(f"disagg.transfer_backend ({p_tb!r} -> {n_tb!r})")
+    if pb.common_pb2.PHASE_CONTEXT_ONLY in (p_ph | n_ph) and not (
+        n_d and n_d.ctx_forces_single_token
+    ):
+        err.append("disagg.ctx_forces_single_token missing on reconnect")
     if p_d is not None or n_d is not None:
         if p_st and not (p_st <= n_st):
             err.append("disagg.schedule_styles lost")

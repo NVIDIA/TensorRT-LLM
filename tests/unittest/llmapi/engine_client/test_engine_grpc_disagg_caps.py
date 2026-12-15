@@ -65,15 +65,23 @@ def _caps(
 
 
 def _ho(
-    *, mac: bool = True, es: bytes = b"\xaa" * 12, style: int = _CF, req_id: int = 101
+    *,
+    mac: bool = True,
+    es: bytes = b"\xaa" * 12,
+    style: int = _CF,
+    ticket_mac: bool = True,
 ) -> pb.disagg_pb2.SignedHandoff:
-    kv = pb.disagg_pb2.KvHandoff(disagg_request_id=req_id, ctx_instance_id="ctx-0", engine_state=es)
+    kv = pb.disagg_pb2.KvHandoff(disagg_request_id=101, ctx_instance_id="ctx-0")
     kv.transfer_backend, kv.schedule_style = "nixl", style
     if style == _CF:
+        kv.engine_state = es
         kv.digest_version = 1
         kv.first_gen_tokens.append(42)
     else:
         kv.rendezvous_ticket.ctx_instance_id = "ctx-0"
+        if ticket_mac:
+            kv.rendezvous_ticket.key_id = "k1"
+            kv.rendezvous_ticket.mac = b"\x02" * 32
     return wire_codec.sign_handoff(kv, key=(b"secret" if mac else None), key_id="k1")
 
 
@@ -314,20 +322,87 @@ def test_capability_properties_and_disagg_request_validation() -> None:
     )
     _bad(
         dc_gf,
-        _req(_GEN, _DP(request_id=101, schedule_style=_GF, handoff=ho)),
+        _req(_GEN, _DP(request_id=101, schedule_style=_GF, handoff=_ho(mac=False))),
         ho_err,
         "disagg.schedule_style",
     )
     _bad(dc_gf, _req(_GEN, gf_u, qa=10), inv, "queue_age_us")
-    _bad(dc_gf, _req(_GEN, _DP(request_id=101, handoff=gf_ho), qa=10), inv, "queue_age_us")
+    # Omitted outer schedule_style must never downgrade to GENERATION_FIRST to skip outer MAC.
+    _bad(dc_gf, _req(_GEN, _DP(request_id=101, handoff=gf_ho)), ho_err, "disagg.handoff")
+    _bad(
+        dc_gf,
+        _req(_GEN, _DP(request_id=101, handoff=_ho(mac=True, style=_GF))),
+        ho_err,
+        "disagg.handoff",
+    )
+    # Generation-first subset and rendezvous_ticket integrity checks.
+    _bad(
+        dc_gf,
+        _req(
+            _GEN,
+            _DP(
+                request_id=101,
+                schedule_style=_GF,
+                handoff=_ho(mac=False, style=_GF, ticket_mac=False),
+            ),
+        ),
+        ho_err,
+        "disagg.handoff",
+    )
+    kv_extra = pb.disagg_pb2.KvHandoff.FromString(gf_ho.handoff_bytes)
+    kv_extra.engine_state = b"extra"
+    _bad(
+        dc_gf,
+        _req(
+            _GEN,
+            _DP(
+                request_id=101,
+                schedule_style=_GF,
+                handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_extra.SerializeToString()),
+            ),
+        ),
+        ho_err,
+        "disagg.handoff",
+    )
+    kv_no_tkt = pb.disagg_pb2.KvHandoff.FromString(gf_ho.handoff_bytes)
+    kv_no_tkt.ClearField("rendezvous_ticket")
+    _bad(
+        dc_gf,
+        _req(
+            _GEN,
+            _DP(
+                request_id=101,
+                schedule_style=_GF,
+                handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_no_tkt.SerializeToString()),
+            ),
+        ),
+        ho_err,
+        "disagg.handoff",
+    )
     dc_gf_only = cap_m.CapabilityCache(_caps((_GEN,), styles=(_GF,)))
     _bad(dc_gf_only, _req(_GEN, _DP(request_id=101, handoff=ho)), da, "disagg.schedule_style")
 
-    dc_none_c = _caps((_GEN,), keys=())
+    dc_none_c = _caps((_GEN,), styles=(_CF, _GF), keys=())
     dc_none_c.disagg.integrity.scheme = _CAP.INTEGRITY_SCHEME_NONE
     dc_none = cap_m.CapabilityCache(dc_none_c)
     dc_none.validate_request(
         _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=_ho(mac=False)))
+    )
+    dc_none.validate_request(
+        _req(
+            _GEN,
+            _DP(
+                request_id=101,
+                schedule_style=_GF,
+                handoff=_ho(mac=False, style=_GF, ticket_mac=False),
+            ),
+        )
+    )
+    _bad(
+        dc_none,
+        _req(_GEN, _DP(request_id=101, schedule_style=_GF, handoff=gf_ho)),
+        ho_err,
+        "disagg.handoff",
     )
     for bad_ho in (ho, _sh(handoff_bytes=ho.handoff_bytes, key_id="k1")):
         _bad(
@@ -345,11 +420,16 @@ def test_capability_properties_and_disagg_request_validation() -> None:
         ho_err,
         "disagg.handoff",
     )
-    dc_bad_sch = _caps((_GEN,))
+    dc_bad_sch = _caps((_GEN,), styles=(_CF, _GF))
     dc_bad_sch.disagg.integrity.scheme = 99
     _bad(
         cap_m.CapabilityCache(dc_bad_sch),
         _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=ho)),
+        ho_err,
+    )
+    _bad(
+        cap_m.CapabilityCache(dc_bad_sch),
+        _req(_GEN, _DP(request_id=101, schedule_style=_GF, handoff=gf_ho)),
         ho_err,
     )
     cap_m.CapabilityCache(_caps((_GEN,), bench=True)).validate_request(_req(_GEN, _DP()))
@@ -420,6 +500,8 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
         (_mut(p, "disagg.digest_versions", [0]), "context", None),
         (_mut(p, "disagg.digest_versions", [65536]), "context", None),
         (_mut(p, "disagg.ctx_forces_single_token", False), "context", None),
+        (_mut(p, "disagg.kv_layout.layout_fingerprint", b""), "context", None),
+        (_mut(d, "disagg.kv_layout.layout_fingerprint", b""), "generation", None),
     ]
     for bc, role, sec in bad_roles:
         _startup_err(partial(cap_m.validate_server_role, bc, role), secret=sec)
@@ -473,11 +555,21 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
         ("disagg.phases", [_GEN]),
         ("disagg.benchmark_gen_only", True),
         ("disagg.supports_release", False),
+        ("disagg.ctx_forces_single_token", False),
     ]
     for path, val in [*common, *re_extra]:
         sec = "evil-tb" if val == "evil-tb" else None
         call = partial(cap_m.validate_reconnect_compatibility, p, _mut(p, path, val))
         _startup_err(call, secret=sec)
+    dual_ctx = _caps((_AGG, _CTX))
+    _startup_err(
+        partial(
+            cap_m.validate_reconnect_compatibility,
+            dual_ctx,
+            _mut(dual_ctx, "disagg.ctx_forces_single_token", False),
+            expected_role="aggregated",
+        )
+    )
     cap_m.validate_reconnect_compatibility(_caps((_GEN,), bench=True), _caps((_GEN,), bench=False))
     cap_m.validate_reconnect_compatibility(_mut(p, "disagg.supports_release", False), p)
     p_no_dig = _mut(p, "disagg.digest_versions", [])
