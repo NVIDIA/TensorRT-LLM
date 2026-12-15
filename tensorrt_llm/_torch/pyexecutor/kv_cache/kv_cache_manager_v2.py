@@ -3152,6 +3152,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # Initial GPU quota recorded before the first runtime OOM borrow so warning
     # logs can report the reduced quota alongside the pre-borrow baseline.
     _oom_borrow_baseline_quota: Optional[int] = None
+    # Recorded from kv_cache_config.enable_kv_pool_rebalance (class default for
+    # stubs built with object.__new__).
+    _enable_kv_pool_rebalance: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -3515,6 +3518,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # The engine's sequence limit, speculative padding included; `max_seq_len` can later be lowered to fit the pool.
         self._engine_max_seq_len = max_seq_len
         self.max_batch_size = max_batch_size
+        self._enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         self.max_cuda_graph_batch_size = max_cuda_graph_batch_size
         self.max_num_tokens = max_num_tokens
         self.kv_factor = 1 if kv_cache_type == CacheTypeCpp.SELFKONLY else 2
@@ -6563,6 +6567,8 @@ class KVCacheManagerV2(BaseResourceManager):
         transceiver, KV connector, or cross-process KV sharing), in estimation
         mode, subclasses that have not explicitly opted in via
         ``supports_oom_gpu_borrow = True``, sparse KV offload configurations,
+        prototype KV pool rebalance configurations (``enable_kv_pool_rebalance=True``,
+        whose ``adjust()`` re-splits quota against construction floors only),
         beam-search configurations (``max_beam_width > 1``, whose captured
         beam shared-prefix graphs bake ``num_pages - 1`` as a clamp constant),
         or members of a lockstep parallel group (TP/PP/CP without attention DP)
@@ -6586,6 +6592,8 @@ class KVCacheManagerV2(BaseResourceManager):
         if self._sharing is not None:
             return False
         if self._sparse_kv_offload is not None:
+            return False
+        if self._enable_kv_pool_rebalance:
             return False
         if int(self.max_beam_width) > 1:
             return False
