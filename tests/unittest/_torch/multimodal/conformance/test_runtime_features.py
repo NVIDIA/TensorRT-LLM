@@ -123,7 +123,6 @@ def _request(modality, items):
     return MultimodalParams(
         multimodal_data={
             modality: {"items": items},
-            "mm_processor_kwargs_hash": "processor",
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [(modality, 0), (modality, 1)],
                 encoder_token_lengths=[2, 2],
