@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import os
 import socket
+import struct
 import time
 from types import SimpleNamespace
 from typing import cast
@@ -464,7 +465,11 @@ def test_vlm_processed_inputs_preserve_nested_pod_types() -> None:
 def test_legacy_precomputed_embedding_and_flat_list_decode() -> None:
     mm = pb.request_pb2.MultimodalInput(mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED)
     mm.embeddings.add(
-        item_index=3,
+        item_index=1,
+        tensor=pb.common_pb2.TensorRef(dtype=pb.common_pb2.DTYPE_U8, shape=[2], inline_bytes=b"cd"),
+    )
+    mm.embeddings.add(
+        item_index=0,
         tensor=pb.common_pb2.TensorRef(dtype=pb.common_pb2.DTYPE_U8, shape=[2], inline_bytes=b"ab"),
     )
     mm.model_inputs.add(path="image.flags.__list__.0", bool_value=True)
@@ -472,17 +477,65 @@ def test_legacy_precomputed_embedding_and_flat_list_decode() -> None:
     msg = encode_generation_requests([_request()])
     req = msg.submit_batch.requests[0]
     req.mm.CopyFrom(mm)
-    (entry,) = decode_request_proto(req).mm["embeddings"]
-    assert entry["item_index"] == 3
+    entries = decode_request_proto(req).mm["embeddings"]
+    assert [e["item_index"] for e in entries] == [0, 1]
     queue = _Queue()
     raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
     (rebuilt,) = worker_decode_raw_frame(raw, queue.hmac_key)
     assert isinstance(rebuilt, GenerationRequest)
     _assert_payload(
         rebuilt.multimodal_params.embeddings,
-        [None, None, None, torch.tensor([97, 98], dtype=torch.uint8)],
+        [torch.tensor([97, 98], dtype=torch.uint8), torch.tensor([99, 100], dtype=torch.uint8)],
     )
     assert rebuilt.multimodal_params.multimodal_data["image"] == {"flags": [True, False]}
+
+
+@pytest.mark.parametrize(
+    ("indices", "item_count", "item_ref_count"),
+    [
+        ([3], 0, 0),  # leading gap (0, 1, 2 missing)
+        ([0, 2], 0, 0),  # interior gap (1 missing)
+        ([0], 2, 0),  # trailing gap via items (item 1 missing)
+        ([0], 0, 2),  # trailing gap via item_refs (item 1 missing)
+    ],
+)
+def test_legacy_precomputed_embedding_with_missing_items_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    indices: list[int],
+    item_count: int,
+    item_ref_count: int,
+) -> None:
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(dict(handle))),
+    )
+    mm = pb.request_pb2.MultimodalInput(mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED)
+    for idx in range(item_count):
+        mm.items.add(hash=struct.pack("<i", idx + 1), position=idx, length=1)
+    for idx in range(item_ref_count):
+        mm.item_metadata.item_refs.add(modality="image", index=idx)
+    for idx in indices:
+        mm.embeddings.add(
+            item_index=idx,
+            tensor=pb.common_pb2.TensorRef(
+                dtype=pb.common_pb2.DTYPE_U8, shape=[2], inline_bytes=b"ab"
+            ),
+        )
+    cuda_handle = _cuda_handle()
+    mm.model_inputs.add(path="image.pixel_values").handle.CopyFrom(
+        encode_external_tensor_handle(cuda_handle)
+    )
+    msg = encode_generation_requests([_request()])
+    msg.submit_batch.requests[0].mm.CopyFrom(mm)
+    queue = _Queue()
+    raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+    (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(err, ErrorResponse)
+    assert "missing items" in err.error_msg
+    assert len(released) == 1
+    assert released[0]["storage_handle"] == cuda_handle["storage_handle"]
 
 
 @pytest.mark.parametrize("value", [Image.new("RGB", (1, 1)), lambda: None, object()])

@@ -908,16 +908,25 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
         if "embeddings" in dreq.mm:
             embeddings = dreq.mm["embeddings"]
             if dreq.mm.get("legacy_embeddings"):
+                if not embeddings:
+                    raise ValueError("Legacy multimodal embedding list is empty")
+                ordered = sorted(embeddings, key=lambda entry: entry["item_index"])
                 items = dreq.mm.get("items") or []
                 item_refs = (dreq.mm.get("item_metadata") or {}).get("item_refs") or []
-                known_count = len(items) or len(item_refs)
-                count = embeddings[-1]["item_index"] + 1
+                known_count = max(len(items), len(item_refs))
+                count = ordered[-1]["item_index"] + 1
                 if count > (known_count or len(dreq.prompt_tokens)):
                     raise ValueError("Legacy multimodal embedding index exceeds prompt items")
-                sparse = [None] * (known_count or count)
-                for entry in embeddings:
-                    sparse[entry["item_index"]] = entry["tensor"]
-                embeddings = sparse
+                expected_count = known_count or count
+                indices = [entry["item_index"] for entry in ordered]
+                if indices != list(range(expected_count)) or any(
+                    entry["tensor"] is None for entry in ordered
+                ):
+                    raise ValueError(
+                        "Legacy multimodal embedding list has missing items; "
+                        f"expected contiguous indices 0..{expected_count - 1}, got {indices}"
+                    )
+                embeddings = [entry["tensor"] for entry in ordered]
             set_path("multimodal_embedding", embeddings)
 
         im_dict = dreq.mm.get("item_metadata")
