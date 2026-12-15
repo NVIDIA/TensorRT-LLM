@@ -29,6 +29,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -778,6 +779,11 @@ NCCLWindowBuffer NCCLWindowAllocator::requestBuffer(ncclComm_t comm, size_t size
     TLLM_CHECK_WITH_INFO(comm != nullptr, "NCCL communicator cannot be null");
     TLLM_CHECK_WITH_INFO(size > 0, "Buffer size must be greater than 0");
 
+    if (!NcclCommResourceManager::getInstance().isCommWindowSupported(comm))
+    {
+        return NCCLWindowBuffer();
+    }
+
     cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
     auto const captureError = cudaStreamIsCapturing(stream, &captureStatus);
     if (clearCudaErrorIfCaptureQueryFailed(captureError))
@@ -885,11 +891,6 @@ NCCLWindowBuffer NCCLWindowAllocator::requestBuffer(ncclComm_t comm, size_t size
     {
         TLLM_LOG_DEBUG("[NCCLUtil] Skipping NCCL window allocation for comm %p, size=%zu; known failure threshold=%zu",
             static_cast<void*>(comm), size, failureIt->second);
-        return NCCLWindowBuffer();
-    }
-
-    if (!NcclCommResourceManager::getInstance().isCommWindowSupported(comm))
-    {
         return NCCLWindowBuffer();
     }
 
@@ -1532,7 +1533,11 @@ bool NCCLWindowAllocator::isCommValid(ncclComm_t comm) const noexcept
     return comm != nullptr;
 }
 
-bool NCCLWindowAllocator::queryNvmlPeerAccess(char const* localPciBusId, char const* peerPciBusId) noexcept
+namespace
+{
+
+bool queryNvmlPeerAccessWithWrapper(
+    NVMLWrapper const& nvml, char const* localPciBusId, char const* peerPciBusId) noexcept
 {
     if (!localPciBusId || !peerPciBusId || localPciBusId[0] == '\0' || peerPciBusId[0] == '\0')
     {
@@ -1540,8 +1545,6 @@ bool NCCLWindowAllocator::queryNvmlPeerAccess(char const* localPciBusId, char co
     }
     try
     {
-        NvmlManager const nvmlManager;
-        auto const& nvml = nvmlManager.wrapper();
         if (!nvml.hasP2PStatus())
         {
             return false;
@@ -1567,6 +1570,8 @@ bool NCCLWindowAllocator::queryNvmlPeerAccess(char const* localPciBusId, char co
         return false;
     }
 }
+
+} // namespace
 
 NCCLWindowAllocator::PeerDeviceInfo NCCLWindowAllocator::queryLocalDeviceInfo(
     ncclComm_t comm, int commDevice) const noexcept
@@ -1608,6 +1613,7 @@ bool NCCLWindowAllocator::checkLocalPeersP2p(ncclComm_t comm, int myDevice, Peer
         canAccessFunc = mCanAccessPeerFunc;
         nvmlFunc = mNvmlPeerAccessFunc;
     }
+    std::optional<NvmlManager> nvmlManager;
     for (auto const& peer : localPeers)
     {
         if (peer.valid == 0)
@@ -1645,7 +1651,27 @@ bool NCCLWindowAllocator::checkLocalPeersP2p(ncclComm_t comm, int myDevice, Peer
         else if (byBusErr == cudaErrorInvalidDevice)
         {
             clearCudaErrorIfSymmetricAllocationFailed(false);
-            if (!nvmlFunc(myInfo.pciBusId, peer.pciBusId))
+            bool peerOk = false;
+            if (nvmlFunc != nullptr)
+            {
+                peerOk = nvmlFunc(myInfo.pciBusId, peer.pciBusId);
+            }
+            else
+            {
+                try
+                {
+                    if (!nvmlManager.has_value())
+                    {
+                        nvmlManager.emplace();
+                    }
+                    peerOk = queryNvmlPeerAccessWithWrapper(nvmlManager->wrapper(), myInfo.pciBusId, peer.pciBusId);
+                }
+                catch (...)
+                {
+                    peerOk = false;
+                }
+            }
+            if (!peerOk)
             {
                 TLLM_LOG_WARNING(
                     "[NCCLUtil] Same-host masked peer GPU %s is not P2P-accessible from %s; disabling NCCL symmetric "

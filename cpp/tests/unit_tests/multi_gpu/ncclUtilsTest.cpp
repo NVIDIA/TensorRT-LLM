@@ -253,11 +253,14 @@ cudaError_t gInjectedByBusIdError = cudaSuccess;
 bool gFakeNvmlPeerAccessResult = false;
 int gNvmlPeerAccessCallCount = 0;
 int gWindowRegisterCallCount = 0;
+int gLastPciBusIdDevice = -1;
 
 cudaError_t fakeDevicePciBusId(char* pciBusId, int len, int device)
 {
+    gLastPciBusIdDevice = device;
     if (gHookRank == gFailPciBusIdOnRank)
     {
+        (void) cudaSetDevice(-1);
         return cudaErrorInitializationError;
     }
     return cudaDeviceGetPCIBusId(pciBusId, len, device);
@@ -267,6 +270,7 @@ cudaError_t fakeDeviceByPciBusId(int* device, char const* pciBusId)
 {
     if (gInjectedByBusIdError != cudaSuccess)
     {
+        (void) cudaSetDevice(-1);
         return gInjectedByBusIdError;
     }
     return cudaDeviceGetByPCIBusId(device, pciBusId);
@@ -341,6 +345,7 @@ struct ScopedWindowCapabilityHooks
         gFakeNvmlPeerAccessResult = nvmlResult;
         gFailPciBusIdOnRank = failPciBusIdOnRank;
         gNvmlPeerAccessCallCount = 0;
+        gLastPciBusIdDevice = -1;
     }
 
     ~ScopedWindowCapabilityHooks()
@@ -354,6 +359,7 @@ struct ScopedWindowCapabilityHooks
         gInjectedByBusIdError = cudaSuccess;
         gFakeNvmlPeerAccessResult = false;
         gFailPciBusIdOnRank = -1;
+        gLastPciBusIdDevice = -1;
     }
 };
 
@@ -1040,6 +1046,21 @@ TEST_F(NCCLWindowAllocatorTest, DisablesWindowRegistrationWhenPeerAccessUnsuppor
             allocator.releaseBuffer(*noP2pComm, second.ptr);
         }
 
+        // A communicator disabled for windows must return early during graph capture without requiring an owner.
+        {
+            auto const captureStream = at::cuda::getStreamFromPool();
+            c10::cuda::CUDAStreamGuard const streamGuard{captureStream};
+            auto const stream = captureStream.stream();
+            cudaGraph_t graph = nullptr;
+            allocator.setGraphPoolOwner(-1);
+            TLLM_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            auto const capturedBuf = allocator.requestBuffer(*noP2pComm, kBufferSize, stream);
+            EXPECT_FALSE(capturedBuf.isValid());
+            EXPECT_EQ(gWindowRegisterCallCount, 0);
+            TLLM_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            TLLM_CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+
 #if BUILD_PYT
         auto [tensor, buf] = nccl_util::createNCCLWindowTensor(noP2pComm, {16, 16}, torch::kFloat32);
         EXPECT_FALSE(buf.isValid());
@@ -1076,6 +1097,9 @@ TEST_F(NCCLWindowAllocatorTest, DisablesWindowRegistrationWhenPeerAccessUnsuppor
         TLLM_CUDA_CHECK(cudaSetDevice(0));
         nccl_util::registerHostCommunicator(*borrowedComm, MPI_COMM_WORLD, ranks);
         TLLM_CUDA_CHECK(cudaSetDevice(prevDevice));
+        int commDevice = -1;
+        TLLM_NCCL_CHECK(ncclCommCuDevice(*borrowedComm, &commDevice));
+        EXPECT_EQ(gLastPciBusIdDevice, commDevice);
 
         auto const buf = allocator.requestBuffer(*borrowedComm, kBufferSize);
         EXPECT_FALSE(buf.isValid());

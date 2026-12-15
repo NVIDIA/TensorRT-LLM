@@ -223,6 +223,7 @@ def test_nccl_utils(build_google_tests, nprocs, build_dir):
         run_nccl_utils_tests(build_dir=build_dir, nprocs=nprocs, timeout=300)
 
 
+@pytest.mark.skip_less_device(4)
 @pytest.mark.parametrize("build_google_tests", ["80", "86", "89", "90"],
                          indirect=True)
 @pytest.mark.parametrize("nprocs", [4], ids=["4proc"])

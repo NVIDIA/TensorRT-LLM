@@ -78,10 +78,10 @@ namespace common::nccl_util
 // The caller must keep hostComm valid until comm is destroyed.
 void registerHostCommunicator(ncclComm_t comm, MPI_Comm hostComm, std::vector<int> const& ranks);
 
-// Associate comm with a weak reference to hostComm. Empty ranks selects the entire group.
-// Consensus fails if hostComm has expired.
+// Associate comm with a weak reference to hostComm and authoritative same-host rank membership.
+// Empty ranks selects the entire group; consensus fails if hostComm has expired.
 void registerHostCommunicator(ncclComm_t comm, c10::intrusive_ptr<c10d::ProcessGroup> const& hostComm,
-    std::vector<int> ranks = {}, std::vector<int> localRanks = {});
+    std::vector<int> ranks, std::vector<int> localRanks);
 
 // Blocking host consensus: returns true only if every participating rank votes true.
 // Votes on overlapping groups sharing a host communicator must run in matching order across ranks.
@@ -456,7 +456,6 @@ private:
     using CudaDeviceCanAccessPeerFunc = cudaError_t (*)(int*, int, int);
     using NvmlPeerAccessFunc = bool (*)(char const*, char const*);
     using WindowRegisterFunc = ncclResult_t (*)(ncclComm_t, void*, size_t, ncclWindow_t*, int);
-    static bool queryNvmlPeerAccess(char const* localPciBusId, char const* peerPciBusId) noexcept;
 
     // Drain a sticky CUDA error when capture state cannot be queried. Registration is unsafe when
     // the capture state is unknown, so the caller must use an unregistered buffer.
@@ -539,7 +538,7 @@ private:
     CudaDeviceGetPciBusIdFunc mDevicePciBusIdFunc{&cudaDeviceGetPCIBusId};
     CudaDeviceGetByPciBusIdFunc mDeviceByPciBusIdFunc{&cudaDeviceGetByPCIBusId};
     CudaDeviceCanAccessPeerFunc mCanAccessPeerFunc{&cudaDeviceCanAccessPeer};
-    NvmlPeerAccessFunc mNvmlPeerAccessFunc{&NCCLWindowAllocator::queryNvmlPeerAccess};
+    NvmlPeerAccessFunc mNvmlPeerAccessFunc{nullptr};
     WindowRegisterFunc mWindowRegisterFunc{&ncclCommWindowRegister};
     // Bitset of fallback warnings already emitted for each live communicator.
     std::unordered_map<ncclComm_t, uint8_t> mLoggedFallbackWarnings;
