@@ -843,8 +843,8 @@ class RequestParameters:
 
     * ``num_frames`` alone: ``num_frames - 1`` rows;
     * both: the rows are ``action_chunk_size`` when that is ``num_frames - 1`` or (without
-      a state row) ``num_frames``; any other ``action_chunk_size`` is replaced by
-      ``num_frames - 1`` with a warning;
+      a state row, on a checkpoint that is not a rollout one) ``num_frames``; any other
+      ``action_chunk_size`` is replaced by ``num_frames - 1`` with a warning;
     * ``action_chunk_size`` alone: ``action_chunk_size + 1`` frames;
     * neither: the rows are ``trajectory_rows`` when set, else the policy block's, else
       the embodiment preset's, and the frames one more.
@@ -1202,9 +1202,11 @@ class ParameterResolver:
                     "action row."
                 )
             if p.num_frames is not None:
-                # A state row sits on frame 0, so the action rows cannot start there.
+                # The action rows start on frame 1, or on frame 0 where nothing else
+                # does: a state row sits there, and a rollout's rows each lead into the
+                # frame after them.
                 fits = {p.num_frames - 1}
-                if not use_state:
+                if not use_state and self._config.rollout is None:
                     fits.add(p.num_frames)
                 if requested_rows is not None and requested_rows not in fits:
                     warnings.append(

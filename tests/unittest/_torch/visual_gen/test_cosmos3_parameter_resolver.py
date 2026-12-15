@@ -987,15 +987,19 @@ class TestRequest:
     @pytest.mark.parametrize(
         "length, expected",
         [
-            ({}, (901, 900)),  # the rows sent
-            ({"action_chunk_size": 60}, (61, 60)),
-            ({"num_frames": 21}, (21, 20)),
-            ({"num_frames": 21, "action_chunk_size": 60}, (21, 20)),
+            # (num_frames, action_chunk_size, generated_frames)
+            ({}, (901, 900, 901)),  # the rows sent
+            ({"action_chunk_size": 60}, (61, 60, 61)),
+            ({"num_frames": 21}, (21, 20, 21)),
+            ({"num_frames": 21, "action_chunk_size": 60}, (21, 20, 21)),
+            ({"num_frames": 22}, (22, 21, 25)),
+            ({"action_chunk_size": 3}, (4, 3, 5)),
         ],
     )
     def test_sim_action_length_follows_the_same_rule(self, tmp_path, length, expected):
         """A rollout checkpoint's forward-dynamics request takes its length as the other
-        checkpoints' do: ``num_frames``, else ``action_chunk_size``, else the rows sent."""
+        checkpoints' do: ``num_frames``, else ``action_chunk_size``, else the rows sent,
+        generated at the next length the VAE produces."""
         r = _sim_resolver(tmp_path).request(
             RequestParameters(
                 action_mode="forward_dynamics",
@@ -1004,7 +1008,21 @@ class TestRequest:
                 **length,
             )
         )
-        assert (r.num_frames, r.action_chunk_size) == expected
+        assert (r.num_frames, r.action_chunk_size, r.generated_frames) == expected
+
+    def test_sim_action_rows_cannot_start_on_frame_zero(self, tmp_path):
+        """A rollout's action rows each lead into the frame after them, so a request of
+        ``num_frames`` frames takes ``num_frames - 1`` rows and no other count."""
+        r, warnings, _ = _sim_resolver(tmp_path)._resolve(
+            RequestParameters(
+                action_mode="forward_dynamics",
+                domain_name="agibotworld",
+                num_frames=21,
+                action_chunk_size=21,
+            )
+        )
+        assert (r.num_frames, r.action_chunk_size) == (21, 20)
+        assert "does not fit num_frames=21, which takes 20 action rows" in warnings[0]
 
     def test_video_has_no_generated_length(self):
         assert _resolver().request(RequestParameters(num_frames=11)).generated_frames is None

@@ -1854,6 +1854,12 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                     f"source={action_source_w}x{action_source_h} "
                     f"(aspect {action_source_w / action_source_h:.3f})"
                 )
+                if action_extra_frames:
+                    logger.info(
+                        f"Cosmos3 action request is generated at {params.generated_frames} "
+                        f"frames, a length the video VAE produces, and returned at "
+                        f"{num_frames}."
+                    )
 
         return _ResolvedRequest(
             output_type=output_type,
@@ -2019,12 +2025,6 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 request.action_chunk_size + prepared.action_state_rows,
                 request.num_frames,
             )
-            if request.action_extra_frames and self.rank == 0:
-                logger.info(
-                    f"Cosmos3 action request is generated at "
-                    f"{request.num_frames + request.action_extra_frames} frames, a length "
-                    f"the video VAE produces, and returned at {request.num_frames}."
-                )
 
             prepare_error: Optional[Exception] = None
             try:
