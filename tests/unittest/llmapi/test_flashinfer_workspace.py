@@ -452,7 +452,7 @@ def _probe_each_worker(executor, num_workers: int, func, *args) -> list[object]:
     futures = [
         executor.submit(mpi_session._run_on_each_worker, func, *args) for _ in range(num_workers)
     ]
-    done, not_done = futures_wait(futures, timeout=30)
+    done, not_done = futures_wait(futures, timeout=mpi_session._identity_barrier_timeout())
     assert not not_done, "timed out waiting for mpi_pool_executor workers"
     return [future.result() for future in done]
 

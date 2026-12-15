@@ -41,6 +41,7 @@ from tensorrt_llm._torch.attention.backends.fmha.gqa_segmented_decode import (
     load_trtllm_gen_decode_module,
 )
 from tensorrt_llm._torch.distributed.ll_exchange import TPGroupExchange
+from tensorrt_llm.executor import mpi_session
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -290,11 +291,13 @@ def _worker(tp):
     return True
 
 
-def _preload_failure_worker(managed: bool, failing_rank: int) -> tuple[int, int, str, str]:
+def _preload_failure_worker(
+    managed_by_rank: dict[int, bool], failing_rank: int
+) -> tuple[int, int, str, str]:
     MPI.COMM_WORLD.barrier()
     rank = MPI.COMM_WORLD.Get_rank()
     prev_managed = os.environ.get("TRTLLM_FLASHINFER_WORKSPACE_MANAGED")
-    if managed:
+    if managed_by_rank[rank]:
         os.environ["TRTLLM_FLASHINFER_WORKSPACE_MANAGED"] = "1"
     else:
         os.environ.pop("TRTLLM_FLASHINFER_WORKSPACE_MANAGED", None)
@@ -322,17 +325,19 @@ def _preload_failure_worker(managed: bool, failing_rank: int) -> tuple[int, int,
 
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 def test_preload_decode_module_propagates_failure(mpi_pool_executor):
-    for managed, failing_rank, expected_calls in (
-        (True, 1, {0: 1, 1: 1}),
-        (False, 0, {0: 1, 1: 0}),
-        (False, 1, {0: 1, 1: 1}),
+    timeout = mpi_session._identity_barrier_timeout()
+    for managed_by_rank, failing_rank, expected_calls in (
+        ({0: True, 1: True}, 1, {0: 1, 1: 1}),
+        ({0: False, 1: False}, 0, {0: 1, 1: 0}),
+        ({0: False, 1: False}, 1, {0: 1, 1: 1}),
+        ({0: True, 1: False}, 1, {0: 1, 1: 1}),
     ):
         futures = [
-            mpi_pool_executor.submit(_preload_failure_worker, managed, failing_rank)
+            mpi_pool_executor.submit(_preload_failure_worker, managed_by_rank, failing_rank)
             for _ in range(2)
         ]
-        done, not_done = futures_wait(futures, timeout=30)
-        assert not not_done, f"preload consensus timed out ({managed=}, {failing_rank=})"
+        done, not_done = futures_wait(futures, timeout=timeout)
+        assert not not_done, f"preload consensus timed out ({managed_by_rank=}, {failing_rank=})"
         by_rank = {
             rank: (calls, exc_type, msg)
             for rank, calls, exc_type, msg in (future.result() for future in done)
