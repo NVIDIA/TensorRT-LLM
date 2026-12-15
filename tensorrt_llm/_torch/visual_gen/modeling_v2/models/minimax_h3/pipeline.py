@@ -375,10 +375,10 @@ class H3PipelineBase(BasePipeline):
     def _finish_stream_encoder(
         encoder: Optional[StreamingMp4Encoder],
     ) -> tuple[Optional[str], float]:
-        """Return the encoder's MP4 and the host seconds spent waiting for it.
+        """Return the encoder's MP4 and the host seconds spent waiting for it alone.
 
-        The decode is synchronized first, so its tail stays in generation time
-        and only the wait after the decode counts as encoding.
+        Those are the staging waits during the decode and the wait after it. The decode is
+        synchronized first, so its tail stays in generation time.
         """
         if encoder is None:
             return None, 0.0
@@ -386,7 +386,8 @@ class H3PipelineBase(BasePipeline):
             torch.cuda.current_stream().synchronize()
         finish_start = time.perf_counter()
         encoded_video_path = encoder.finish()
-        return encoded_video_path, time.perf_counter() - finish_start
+        finish_wait = time.perf_counter() - finish_start
+        return encoded_video_path, encoder.backpressure_seconds + finish_wait
 
     def load_weights(self, weights: dict) -> None:
         transformer_weights = weights.get(PipelineComponent.TRANSFORMER, weights)

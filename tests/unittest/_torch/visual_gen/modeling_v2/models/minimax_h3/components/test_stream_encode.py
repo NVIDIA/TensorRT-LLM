@@ -18,6 +18,7 @@
 import os
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
@@ -292,6 +293,62 @@ def test_encode_wait_counts_only_the_finish_after_the_decode(tmp_path, monkeypat
     # The probe and the decode tail stay in generation; only the finish is encoding.
     assert encode_wait == pytest.approx(2.0)
     assert H3PipelineBase._finish_stream_encoder(None) == (None, 0.0)
+
+
+def test_encode_wait_counts_the_staging_waits_during_the_decode(monkeypatch) -> None:
+    chunk = torch.zeros(1, 64, 64, 3, dtype=torch.uint8)
+    monkeypatch.setattr(stream_encode, "_STAGING_BUDGET_BYTES", chunk.numel())
+    unstage = StreamingMp4Encoder._unstage
+
+    def slow_unstage(self, host: torch.Tensor) -> None:
+        # An encoder slower than the decode.
+        threading.Event().wait(0.1)
+        unstage(self, host)
+
+    monkeypatch.setattr(StreamingMp4Encoder, "_unstage", slow_unstage)
+    encoder = StreamingMp4Encoder(4, 24.0, 24000)
+    encoder._encoder.command = lambda *args: [
+        sys.executable,
+        "-c",
+        "import sys; sys.stdin.buffer.read()",
+    ]
+    try:
+        encoder.set_audio(None)
+        push_start = time.perf_counter()
+        for _ in range(4):
+            encoder.push(chunk)
+        pushing = time.perf_counter() - push_start
+        # Every push after the first waits for the chunk before it to leave the staging.
+        assert 0.2 <= encoder.backpressure_seconds <= pushing
+        path, encode_wait = H3PipelineBase._finish_stream_encoder(encoder)
+        assert path == encoder.output_path
+        assert encode_wait >= encoder.backpressure_seconds
+    finally:
+        encoder.discard()
+
+
+def test_discard_does_not_wait_on_a_spawn_that_never_returns(monkeypatch) -> None:
+    spawning, release = threading.Event(), threading.Event()
+
+    def stuck_spawn(*args, **kwargs):
+        spawning.set()
+        release.wait(30)
+        raise OSError("spawn released by the test")
+
+    monkeypatch.setattr(stream_encode.subprocess, "Popen", stuck_spawn)
+    monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.2)
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    try:
+        encoder.set_audio(None)
+        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        assert spawning.wait(10)
+        discard_start = time.perf_counter()
+        encoder.discard()
+        assert time.perf_counter() - discard_start < 5
+        assert not os.path.exists(encoder.directory)
+    finally:
+        release.set()
+        encoder.discard()
 
 
 def test_encoder_timeout_kills_a_child_that_never_reads(monkeypatch) -> None:

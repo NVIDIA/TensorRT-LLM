@@ -78,8 +78,9 @@ class PipelineOutput:
         encoded_video_path: MP4 the pipeline encoded on its decoding rank, in
             place of ``video``. Set only by a pipeline that streams frames into
             the encoder while it decodes; the consumer takes ownership of the file.
-        encode_wait: Host seconds the pipeline waited for that encoder after the
-            decode finished. The executor leaves it out of ``generation``.
+        encode_wait: Host seconds the pipeline waited for that encoder alone: while
+            the decode was held back by the encoder's staging, and after the decode
+            finished. The executor leaves it out of ``generation``.
     """
 
     image: Optional[torch.Tensor] = None

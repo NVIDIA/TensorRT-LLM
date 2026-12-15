@@ -50,8 +50,9 @@ class StreamingMp4Encoder:
     ``push`` takes ``(T, H, W, 3)`` uint8 frames on the GPU in display order and returns once their
     device-to-host copy is queued. Once the audio is set, ``push`` first waits while the frames
     staged for ffmpeg exceed ``_STAGING_BUDGET_BYTES`` (a single larger chunk is still admitted, and
-    the writer may hold one more chunk while it waits for the next). ``set_audio`` hands over the pipeline's
-    audio output with the event that marks it complete. ``finish`` waits for ffmpeg and returns
+    the writer may hold one more chunk while it waits for the next); ``backpressure_seconds`` sums
+    those waits, each started once the device work queued before it has run. ``set_audio`` hands
+    over the pipeline's audio output with the event that marks it complete. ``finish`` waits for ffmpeg and returns
     the MP4 path, which the caller owns (its directory is removed with :meth:`discard`). Both waits
     fail after ``_STALL_TIMEOUT_SECONDS`` in which neither the bytes fed to ffmpeg nor its MP4 grow,
     nor, once its input is closed, its CPU time; and ``_FLUSH_LIMIT_SECONDS`` after its input closes.
@@ -73,6 +74,7 @@ class StreamingMp4Encoder:
         self.audio_sample_rate = audio_sample_rate
         self.frames_written = 0
         self.bytes_fed = 0
+        self.backpressure_seconds = 0.0
         self._staged_bytes = 0
         self._staged = threading.Condition()
         self._encoder = _FfmpegCliEncoder()
@@ -117,12 +119,18 @@ class StreamingMp4Encoder:
             raise ValueError(f"Expected (T, H, W, 3) uint8 frames, got {tuple(frames.shape)}")
         frames = frames.contiguous()
         nbytes = frames.numel()
-        if self._audio_set.is_set():
-            # Before the audio is set ffmpeg cannot start, so nothing would drain the staging.
-            self._wait(
-                lambda: self._staged_bytes == 0
-                or self._staged_bytes + nbytes <= _STAGING_BUDGET_BYTES
-            )
+
+        def admitted() -> bool:
+            return self._staged_bytes == 0 or self._staged_bytes + nbytes <= _STAGING_BUDGET_BYTES
+
+        # Before the audio is set ffmpeg cannot start, so nothing would drain the staging.
+        if self._audio_set.is_set() and not admitted():
+            if frames.is_cuda:
+                # Once the decode queued so far has run, the wait below is the encoder's alone.
+                torch.cuda.current_stream(frames.device).synchronize()
+            wait_start = time.perf_counter()
+            self._wait(admitted)
+            self.backpressure_seconds += time.perf_counter() - wait_start
         host = torch.empty(frames.shape, dtype=torch.uint8, pin_memory=frames.is_cuda)
         host.copy_(frames, non_blocking=frames.is_cuda)
         ready = torch.cuda.Event() if frames.is_cuda else None
@@ -154,9 +162,14 @@ class StreamingMp4Encoder:
         if self._thread is not None and self._thread.is_alive():
             self._audio_set.set()
             self._chunks.put(None)
-            with self._process_lock:
-                if self._process is not None and self._process.poll() is None:
-                    self._process.kill()
+            # The writer holds the lock only to spawn ffmpeg; a spawn that never returns must not
+            # keep the discard from removing the files.
+            if self._process_lock.acquire(timeout=_STALL_TIMEOUT_SECONDS):
+                try:
+                    if self._process is not None and self._process.poll() is None:
+                        self._process.kill()
+                finally:
+                    self._process_lock.release()
             # A writer blocked on a CUDA event cannot see the abort; it exits once the event fires.
             self._thread.join(timeout=_STALL_TIMEOUT_SECONDS)
             if self._thread.is_alive():
