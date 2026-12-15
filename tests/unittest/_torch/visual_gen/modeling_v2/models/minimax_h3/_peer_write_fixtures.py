@@ -494,12 +494,6 @@ def rank_launcher(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., No
     return launch
 
 
-def skip_without_push() -> None:
-    """Skip a case that stores Q/K/V from the QKV GEMM where that kernel does not run."""
-    if not push_module.qkv_qk_rope_push_available(torch.device("cuda", 0)):
-        pytest.skip("the PUSH kernel does not run on this GPU")
-
-
 def skip_without_ce_output() -> None:
     """Require FA4's SM100 last-head-apart path for forced copy-engine output."""
     if not torch.cuda.is_available():

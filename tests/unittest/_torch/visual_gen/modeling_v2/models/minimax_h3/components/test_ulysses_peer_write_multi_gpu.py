@@ -68,7 +68,6 @@ from .._peer_write_fixtures import (
     rank_launcher,
     released_on_success,
     skip_without_ce_output,
-    skip_without_push,
 )
 
 
@@ -365,7 +364,6 @@ def _logic_qkv_push(rank: int, world_size: int, rows: int) -> None:
     ids=lambda cell: f"{cell.spec['ranks']}gpu-{cell.spec['rows']}rows",
 )
 def test_qkv_push_stores_the_local_kernels_bits_into_the_head_owners(cell, run_ranks) -> None:
-    skip_without_push()
     run_ranks(cell.spec["ranks"], _logic_qkv_push, cell.spec["rows"])
 
 
@@ -441,7 +439,6 @@ def _logic_attention_layer_push(rank: int, world_size: int) -> None:
 def test_attention_layer_with_push_matches_the_all_to_all_exchange(
     world_size: int, run_ranks
 ) -> None:
-    skip_without_push()
     run_ranks(world_size, _logic_attention_layer_push)
 
 
@@ -582,6 +579,4 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
 )
 def test_ce_output_matches_the_store_kernel(world_size: int, push: bool, run_ranks) -> None:
     skip_without_ce_output()
-    if push:
-        skip_without_push()
     run_ranks(world_size, _logic_ce_output, push)
