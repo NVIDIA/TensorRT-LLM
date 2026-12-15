@@ -1,18 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The rehearsal: warmup forwards on dummy weights, whose builds go on while the checkpoint
-loads.
-
-Where the checkpoint can load later (``ModelLoader.load``), the model engine is built on dummy
-weights (``ModelEngine(defer_checkpoint=True)``). Inside :class:`Rehearsal`, which holds the
-rank's BuildPool pass open (``BuildPool.pass_scope``) and lets its builds wait for GPU memory
-until the load has ended (``BuildPool.overlap_scope``), :meth:`Rehearsal.rehearse` runs the
-autotuner warmup's forwards on throwaway KV cache managers in KernelBuilder's rehearsal mode and
-the autotuner's build state: the ops queue their builds on the pool's worker processes and
-threads, and go on. The checkpoint loads, and :meth:`Rehearsal.join` waits for the builds, stops
-the workers and threads, and frees the memory they held, all before the KV cache estimation
-measures free memory.
-"""
+"""The rehearsal: the warmup's forwards on dummy weights. The kernel builds that they queue run
+on the build pool's workers while the checkpoint loads."""
 
 from __future__ import annotations
 
@@ -28,7 +17,6 @@ import torch
 
 from tensorrt_llm.logger import logger
 
-from ..autotuner import AutoTuner
 from ..build_pool import BuildPool
 from ..kernel_builder import KernelBuilder
 from ..speculative import get_spec_resource_manager
@@ -72,9 +60,8 @@ def _logging_pending_builds(t0: float) -> Iterator[None]:
 
 
 class Rehearsal:
-    """The rehearsal of a model engine built on dummy weights (see the module). Every rank runs
-    it: its forwards are collective. Leaving it, on an error too, stops the workers and threads,
-    and the builds still queued are left to the warmup."""
+    """The rehearsal of a model engine on dummy weights. All ranks run it (its forwards are
+    collective). On an error, the workers stop and the warmup makes the builds still queued."""
 
     def __init__(self):
         self._scope = contextlib.ExitStack()
@@ -92,28 +79,18 @@ class Rehearsal:
         if exc_type is not None:
             # The pass's end refused the builds still queued: forget them.
             KernelBuilder.get().join(wait=False)
-            AutoTuner.get().join_builds(wait=False)
 
     def rehearse(self, model_engine: ModelEngine, kv_cache_creator: KvCacheCreator) -> None:
-        """Run the rehearsal's forwards on KV cache managers of its own, sized for them
-        (``KvCacheCreator.prepare_rehearsal``), whether or not the capacity estimation runs.
-
-        The managers are shut down and their memory freed before it returns, so that the
-        checkpoint loads with the memory it would have had. ``kv_cache_creator`` is left as it
-        was.
-
-        First it queues the FlashInfer JIT modules the model lists
-        (``flashinfer_modules_to_prebuild``), which need no forward.
-        """
+        """Queue the builds of the model's FlashInfer modules. Then run the forwards on KV cache
+        managers of their own (``KvCacheCreator.prepare_rehearsal``), and free them at the end."""
         modules = getattr(model_engine.model, "flashinfer_modules_to_prebuild", ())
         if modules:
             from ..flashinfer_utils import queue_flashinfer_module_builds
 
             with KernelBuilder.get().rehearsal():
                 queue_flashinfer_module_builds(modules)
-        # The sizing changes the creator's KV cache config and rebinds the other fields it
-        # changes: a copy with a config of its own leaves the original as it was. That config has
-        # no remote cache, so the copy starts no donation: the rank's donation is the original's.
+        # A copy with a config of its own keeps the creator as it was. That config has no remote
+        # cache, so the copy starts no donation (the original creator does).
         creator = copy.copy(kv_cache_creator)
         creator._kv_cache_config = kv_cache_creator._kv_cache_config.model_copy(
             deep=True, update={"remote_cache_config": None}
@@ -140,18 +117,15 @@ class Rehearsal:
                 torch.cuda.empty_cache()
 
     def join(self) -> None:
-        """Wait for the rehearsal's builds, stop the workers and threads, and free the GPU memory
-        they held, with its peak forgotten. While it waits, it logs the builds that have not ended
-        every minute. If waiting raises, the rehearsal ends as on an error (``__exit__``)."""
+        """Wait for the rehearsal's builds, and log the pending ones each minute. Then stop the
+        workers and free their GPU memory. If the wait raises, end as ``__exit__`` does."""
         t0 = time.perf_counter()
         try:
             with _logging_pending_builds(t0):
-                # The checkpoint load has ended: end overlapped patience so builds that still do
-                # not fit are refused rather than waiting for memory that will not appear.
+                # The checkpoint load has ended. Close the overlap, so that the pool refuses the
+                # builds that still do not fit instead of letting them wait for memory.
                 self._overlap.close()
                 KernelBuilder.get().join()
-                AutoTuner.get().join_builds()
-                BuildPool.get().join_threads()
         except BaseException:
             self.__exit__(*sys.exc_info())
             raise
