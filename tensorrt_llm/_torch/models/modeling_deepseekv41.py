@@ -3836,6 +3836,8 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
 
     model_cls = DeepseekV41Model
     weight_loader_cls = DeepseekV41WeightLoader
+    # Engram n-gram hashing has no ids for embedding rows.
+    supports_prompt_embeds = False
     target_only_extra_attrs = (*DeepseekV4ForCausalLM.target_only_extra_attrs, MOE_DECODE_OPTIONS)
 
     @property

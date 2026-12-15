@@ -3772,6 +3772,20 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
     logits_processor_cls = DeepseekV4LogitsProcessor
     weight_loader_cls = DeepseekV4WeightLoader
 
+    supports_prompt_embeds = True
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Engram hashes n-grams of token ids, which embedding rows do not have."""
+        if self.model.use_engram:
+            return "Engram n-gram hashing has no ids for embedding rows"
+        return None
+
+    def prompt_embeds_model_inputs(
+        self, input_ids: torch.Tensor, embed_rows: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Hash routing reads ids; embedding rows route on their placeholder id."""
+        return {"orig_input_ids": input_ids}
+
     @classmethod
     def supports_ragged_verification(cls, model_config: ModelConfig[PretrainedConfig]) -> bool:
         """Validated with the DSpark draft embedded in the target checkpoint."""
