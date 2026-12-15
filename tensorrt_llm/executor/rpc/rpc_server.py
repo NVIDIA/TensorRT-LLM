@@ -92,17 +92,23 @@ class RPCServer:
     def hmac_key(self) -> bytes:
         return self._hmac_key
 
-    def bind(self, address: str = "tcp://*:5555") -> None:
+    def bind(self,
+             address: str = "tcp://*:5555",
+             *,
+             force_router: bool = False) -> None:
         """
         Bind the server to the specified address.
 
         Args:
             address (str): The ZMQ address to bind the client-facing socket.
+            force_router (bool): When True, always use multi-peer ROUTER mode
+                regardless of TLLM_LLMAPI_ZMQ_PAIR.
         """
         self._address = address
 
         # Check if PAIR mode is enabled via environment variable
-        use_pair_mode = os.environ.get('TLLM_LLMAPI_ZMQ_PAIR', '0') != '0'
+        use_pair_mode = (not force_router
+                         and os.environ.get('TLLM_LLMAPI_ZMQ_PAIR', '0') != '0')
         socket_type = zmq.PAIR if use_pair_mode else zmq.ROUTER
 
         if use_pair_mode:

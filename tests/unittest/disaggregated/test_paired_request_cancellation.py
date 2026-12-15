@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import threading
 from contextlib import AsyncExitStack
 from unittest import mock
 
@@ -184,6 +185,7 @@ async def test_http_failure_reaches_paired_worker_abort(
     worker.doing_shutdown = True
     worker.engine = engine
     worker._client_id_to_request_id = {42: 101}
+    worker._results_lock = threading.RLock()
     generation_request = GenerationRequest(
         [1], SamplingParams(), streaming=stream and failed_role == ServerRole.CONTEXT
     )

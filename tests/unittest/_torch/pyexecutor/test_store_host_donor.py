@@ -2011,6 +2011,7 @@ def _shutdown_double(pe, order, donor):
         _shutdown_resource_managers=lambda managers: None,
         _torch_mem_fraction=pe.PyExecutor._torch_mem_fraction,
     )
+    executor._close_direct_postproc = lambda: pe.PyExecutor._close_direct_postproc(executor)
     executor._retire_store_host_donor = lambda: pe.PyExecutor._retire_store_host_donor(executor)
     # No model engine owns graphs here, so skip the MoE workspace release
     # (it needs the compiled custom ops).
