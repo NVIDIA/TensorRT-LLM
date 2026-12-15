@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import replace
 from typing import (
@@ -29,6 +30,7 @@ from typing import (
     Tuple,
     cast,
 )
+from typing import Mapping as MappingType
 
 import torch
 
@@ -39,6 +41,12 @@ else:
 
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.kv_cache.checkpoint import (
+    CheckpointContext,
+    CheckpointPolicy,
+    estimate_snapshots,
+    plan_checkpoints,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
     BlockReusePolicy,
@@ -47,6 +55,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     Role,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec, Sectioned
+from tensorrt_llm._torch.pyexecutor.kv_cache.regions import TensorPlane
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
@@ -68,7 +77,9 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheDesc,
     LayerId,
     PageIndexMode,
+    ReusePolicy,
     SsmLayerConfig,
+    SsmLifeCycle,
     TokenIdExt,
     _KVCache,
 )
@@ -195,6 +206,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # (`_get_recurrent_buffer_configs`) names one of them; every recurrent
     # layer declares it.
     _state_anchor_role: DataRole = MambaRole.SSM_STATE
+    _checkpoint_policies: MappingType[str, CheckpointPolicy] | None = None
+    _checkpoint_groups: dict[int, CheckpointPolicy | None] | None = None
+    _checkpoint_plans: dict[int, dict[int, list[int]]] | None = None
 
     # Mixed-precision high layers are appended like any attention layer group.
     _supports_mixed_precision_kv = True
@@ -230,6 +244,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         is_draft: bool = False,
         conv_state_layout: Literal["x_b_c", "q_k_v"] | None = None,
         conv_section_widths: Optional[List[int]] = None,
+        checkpoint_policies: MappingType[str, CheckpointPolicy] | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the hybrid V2 cache manager.
@@ -245,6 +260,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 if present; otherwise ``layer_mask`` is required.
             conv_state_layout: Convolution channel section order (``"x_b_c"`` or ``"q_k_v"``).
                 When ``None``, uses ``state_layout.conv_state_layout`` if set, else ``"x_b_c"``.
+            checkpoint_policies: Optional placement hooks by region name. Unbound groups use the configured points.
             conv_section_widths: Optional explicit global convolution section widths. Each section
                 must be positive, divide evenly over the effective TP size, and sum to the global
                 convolution width.
@@ -336,6 +352,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         ]
         num_combined_layers = sum(combined_layer_mask)
 
+        self._checkpoint_policies = dict(checkpoint_policies) if checkpoint_policies else None
         self._mamba_layer_mask = list(resolved_mamba_mask)
         self.spec_config = spec_config
         self._recurrent_evicted_blocks_total = 0
@@ -593,6 +610,27 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             self._attention_cache_layout_policy.finalize_manager(self)
 
         self._setup_state_pool()
+        if self._checkpoint_policies:
+            self._checkpoint_plans = {}
+            self._checkpoint_groups = {
+                group: None
+                for group, lifecycle in enumerate(self.group_life_cycles)
+                if isinstance(lifecycle, SsmLifeCycle)
+                and lifecycle.reuse_policy != ReusePolicy.PRIVATE
+            }
+            for name, policy in self._checkpoint_policies.items():
+                (group,) = self.get_region_group_ids(name)
+                self._checkpoint_groups[int(group)] = policy
+
+    def _declare_regions(self) -> None:
+        super()._declare_regions()
+        if self._checkpoint_policies:
+            names = {region.name for region in self.region_layout.checkpoint_regions()}
+            invalid = self._checkpoint_policies.keys() - names
+            if invalid:
+                raise ValueError(
+                    f"Checkpoint policies require declared snapshot regions, got {sorted(invalid)}"
+                )
 
     def _append_layers(
         self,
@@ -1026,9 +1064,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def _mamba_state_bytes_per_slot(self) -> int:
         """Return persistent bytes per recurrent-state slot allocated by the native pools.
 
-        A declared region that stores ``SSM_STATE`` holds the recurrent state, so
-        its slot is the recurrent-state slot. The budget is costed before the
-        regions are laid out, so the region is found by its declared planes.
+        Charge each checkpoint region once. Private replay has its own quota.
         """
         layer_bytes = sum(
             buffer.size
@@ -1036,7 +1072,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             for buffer in self._get_recurrent_buffer_configs(layer_id)
         )
         return layer_bytes + sum(
-            region.bytes_per_slot() for region in self.region_layout.storing(MambaRole.SSM_STATE)
+            region.bytes_per_slot() for region in self.region_layout.variable_checkpoints()
         )
 
     def _num_ssm_snapshots_for_capacity(
@@ -1111,7 +1147,21 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         )
         if kv_cache_config.block_reuse_config.enable_branch_snapshot and num_snapshots == 0:
             num_snapshots = 1
+        if self._checkpoint_policies:
+            # The native typical step uses one slot count for all groups.
+            # Size it for the most frequent checkpoint policy on this rank.
+            counts = self._region_snapshot_counts(capacity, 1, num_snapshots)
+            num_snapshots = max(counts.values(), default=num_snapshots)
         return 1 + num_snapshots
+
+    def _region_snapshot_counts(self, capacity: int, owners: int, default: int) -> dict[str, int]:
+        policies = self._checkpoint_policies or {}
+        return {
+            region.name: estimate_snapshots(policies[region.name], capacity, owners, default)
+            if region.name in policies
+            else default
+            for region in self.region_layout.variable_checkpoints()
+        }
 
     def _typical_request_descs(
         self,
@@ -1177,8 +1227,13 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         attention_quota = super()._get_quota_from_max_tokens(max_tokens)
         num_request_lineages = self._max_resident_sequences()
         snapshot_slots = self._num_ssm_snapshots_for_capacity(max_tokens, self.kv_cache_config)
-        state_slots = num_request_lineages + self._num_reserved_dummy_slots + snapshot_slots
-        state_quota = state_slots * self._mamba_state_bytes_per_slot()
+        live_slots = num_request_lineages + self._num_reserved_dummy_slots
+        state_quota = (live_slots + snapshot_slots) * self._mamba_state_bytes_per_slot()
+        if self._checkpoint_policies and self.kv_cache_config.enable_block_reuse and max_tokens > 0:
+            counts = self._region_snapshot_counts(max_tokens, num_request_lineages, snapshot_slots)
+            for region in self.region_layout.variable_checkpoints():
+                state_quota += (counts[region.name] - snapshot_slots) * region.bytes_per_slot()
+            snapshot_slots = max(counts.values(), default=snapshot_slots)
         # Once the plan contains any non-live SSM capacity, reserve one partial
         # attention page per request lineage. This remains conservative when
         # the plan contains fewer than one non-live slot per lineage.
@@ -1271,13 +1326,19 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         layers = list(config.layers)
         # Register pool-owned roles here, then bind their typed views in
         # _get_state_buffer. Model scratch must not participate in warmup cleanup.
-        self._recurrent_buffers: dict[tuple[int, DataRole], torch.Tensor | None] = {}
+        request_planes = self._request_planes = self.region_layout.request_planes()
+        self._recurrent_buffers: dict[tuple[int, DataRole], torch.Tensor | None] = dict.fromkeys(
+            request_planes
+        )
         for local_layer_idx, global_layer_idx in enumerate(self.pp_layers):
             if self._mamba_layer_mask[global_layer_idx]:
                 layer_id = LayerId(local_layer_idx)
                 buffers = self._get_recurrent_buffer_configs(global_layer_idx)
                 roles = [buffer.role for buffer in buffers]
-                if self._state_anchor_role not in roles:
+                if (
+                    self._state_anchor_role not in roles
+                    and (local_layer_idx, self._state_anchor_role) not in request_planes
+                ):
                     raise ValueError(
                         f"{type(self).__name__}._state_anchor_role={self._state_anchor_role!r} "
                         f"is not declared by recurrent layer {global_layer_idx} "
@@ -1289,14 +1350,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                     layer_id=layer_id,
                     buffers=buffers,
                 )
-        # The declared regions' buffers on recurrent layers are bound the same
-        # way. Regions on attention layers keep the attention layout's views.
-        for region in self.region_layout.regions:
-            for region_layer in region.layers:
-                if not self._is_local_mamba_layer(region_layer.model_layer):
-                    continue
-                for plane in region_layer.planes:
-                    self._recurrent_buffers[region_layer.model_layer, plane.role] = None
 
         dummy_requests = [
             KVCacheDesc(capacity=0, history_length=0) for _ in range(self._num_reserved_dummy_slots)
@@ -1416,6 +1469,18 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
         self._setup_model_state()
 
+    def get_region_buffer(self, name: str, local_layer: int, role: DataRole) -> torch.Tensor:
+        """Bind a typed request plane using its declared per-slot shape and element type."""
+        key = (local_layer, role)
+        owner = self.region_layout.owner(local_layer, role)
+        plane = self._request_planes.get(key)
+        if owner is None or owner.name != name or not isinstance(plane, TensorPlane):
+            raise ValueError(f"No tensor request plane {key} in region {name!r}")
+        view = self._recurrent_buffers[key]
+        if view is None:
+            view = self._get_state_buffer(local_layer, role, plane.dtype, list(plane.shape))
+        return view
+
     def _get_state_buffer(
         self, local_layer_idx: int, role, dtype: torch.dtype, state_shape: List[int]
     ) -> torch.Tensor:
@@ -1424,11 +1489,22 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             raise ValueError(
                 f"Recurrent buffer was not registered: layer={local_layer_idx}, role={role}"
             )
+        plane = self._request_planes.get(key)
+        if isinstance(plane, TensorPlane):
+            if (tuple(state_shape), dtype) != (plane.shape, plane.dtype):
+                raise ValueError(f"Request view {key} does not match its declared plane {plane}")
+            state_shape, dtype = list(plane.shape), plane.dtype
         addr = self.impl.get_mem_pool_base_address(
             LayerId(local_layer_idx), role, PageIndexMode.SHARED
         )
         num_pages = self.impl.get_page_index_upper_bound(LayerId(local_layer_idx), role)
-        raw = convert_to_torch_tensor(TensorWrapper(addr, dtype, [num_pages] + state_shape))
+        if isinstance(plane, TensorPlane):
+            # A small state can occupy a padded page. Hide the padding from the model.
+            width = plane.page_bytes // dtype.itemsize
+            pages = convert_to_torch_tensor(TensorWrapper(addr, dtype, [num_pages, width]))
+            raw = pages[:, : math.prod(state_shape)].view([num_pages] + state_shape)
+        else:
+            raw = convert_to_torch_tensor(TensorWrapper(addr, dtype, [num_pages] + state_shape))
         page_index_scale = self.impl.get_page_index_scale(LayerId(local_layer_idx), role)
         num_slots = self._num_slots(self.impl, LayerId(local_layer_idx), role)
         # V2 coalesces same-size per-layer buffers inside each slot.  Kernels
@@ -1503,7 +1579,15 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         cache_bytes = self._attention_cache_bytes_per_token()
 
         interval = self.kv_cache_config.mamba_state_config.periodic_snapshot_interval
-        if self.kv_cache_config.enable_block_reuse and interval is not None and interval > 0:
+        if self.kv_cache_config.enable_block_reuse and self._checkpoint_policies:
+            capacity = self.max_seq_len
+            default = capacity // interval if interval and interval > 0 else 0
+            counts = self._region_snapshot_counts(capacity, 1, default)
+            retained = self._mamba_state_bytes_per_slot() * default
+            for region in self.region_layout.variable_checkpoints():
+                retained += (counts[region.name] - default) * region.bytes_per_slot()
+            cache_bytes += retained // capacity
+        elif self.kv_cache_config.enable_block_reuse and interval is not None and interval > 0:
             cache_bytes += self._mamba_state_bytes_per_slot() // interval
         if cache_bytes == 0 and self.local_num_mamba_layers > 0:
             cache_bytes = self._mamba_state_bytes_per_slot()
@@ -1858,6 +1942,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._forget_state_index(request.py_request_id)
         self._request_id_to_is_dummy.pop(request.py_request_id, None)
         self._branch_snapshot_points.pop(request.py_request_id, None)
+        if self._checkpoint_plans is not None:
+            self._checkpoint_plans.pop(request.py_request_id, None)
         self._context_fork_hints.pop(request.py_request_id, None)
         super().free_resources(request, pin_on_release)
 
@@ -1939,7 +2025,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 start=kv_cache.num_committed_tokens,
                 end=commit_end,
             )
-            kv_cache.commit(tokens)
+            groups = self._snapshot_groups_at(request, commit_end)
+            if groups is None:
+                kv_cache.commit(tokens)
+            else:
+                kv_cache.commit(tokens, snapshot_groups=groups)
             if self.local_num_mamba_layers > 0:
                 self._count_snapshot_commit(request, commit_end)
         if request.context_current_position >= commit_limit:
@@ -2041,7 +2131,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def prepare_expect_snapshot_points(self, requests: List[LlmRequest]) -> None:
         super().prepare_expect_snapshot_points(requests)
         for request in requests:
-            self._align_snapshot_points(request)
+            if self._checkpoint_groups and self.enable_block_reuse and not self.is_draft:
+                self._plan_region_checkpoints(request)
+            else:
+                self._align_snapshot_points(request)
         block_reuse_config = self.kv_cache_config.block_reuse_config
         if self.enable_block_reuse and block_reuse_config.enable_branch_snapshot:
             for request in requests:
@@ -2049,6 +2142,33 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if self.enable_block_reuse and self._waiter_snapshot_points:
             for request in requests:
                 self._merge_waiter_snapshot_points(request)
+
+    def _plan_region_checkpoints(self, request: LlmRequest) -> None:
+        """Align each proposal before combining the chunk boundaries for the scheduler."""
+        assert self._checkpoint_groups is not None and self._checkpoint_plans is not None
+        context = CheckpointContext(
+            request.py_request_id, request.prompt_len, tuple(request.expect_snapshot_points)
+        )
+
+        def align(points: list[int]) -> list[int]:
+            request.expect_snapshot_points = points
+            self._align_snapshot_points(request)
+            return request.expect_snapshot_points
+
+        plan = plan_checkpoints(context, self._checkpoint_groups, align)
+        self._checkpoint_plans[context.request_id] = plan
+        request.expect_snapshot_points = sorted(plan)
+
+    def _snapshot_groups_at(self, request: LlmRequest, point: int) -> list[int] | None:
+        """A branch or a waiter needs a complete checkpoint, even at a policy boundary."""
+        if self._checkpoint_plans is None:
+            return None
+        rid = request.py_request_id
+        if self._branch_snapshot_points.get(rid) == point or point in (
+            self._waiter_snapshot_points or {}
+        ).get(rid, ()):
+            return None
+        return self._checkpoint_plans.get(rid, {}).get(point)
 
     @override
     def _can_share_inflight_prefix(self) -> bool:
@@ -2209,6 +2329,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 point = point // block * block
             if point > current_position:
                 points.add(point)
+                if self._checkpoint_plans is not None:
+                    # A branch can align to a boundary selected by only one policy.
+                    request.expect_snapshot_points = [point]
+                    self._align_snapshot_points(request)
+                    for branch in request.expect_snapshot_points:
+                        self._checkpoint_plans.get(request.py_request_id, {}).pop(branch, None)
         request.expect_snapshot_points = sorted(points)
         self._align_snapshot_points(request)
 
@@ -2237,11 +2363,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if report is None:
             return None
 
+        checkpoint_names = {region.name for region in self.region_layout.checkpoint_regions()}
         pool_group_ids = sorted(
             {
                 desc.pool_group_id
                 for desc in self._stats_life_cycle_metadata().values()
-                if desc.kind == "ssm" and desc.region is None
+                if desc.kind == "ssm" and (desc.region is None or desc.region in checkpoint_names)
             }
         )
         if not pool_group_ids:
@@ -2325,6 +2452,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if self._speculative_state is not None:
             self._speculative_state.shutdown()
         self._recurrent_buffers.clear()
+        if self._checkpoint_plans is not None:
+            self._checkpoint_plans.clear()
         self.all_ssm_states = []
         self.all_conv_states = []
         self._steady_state_index_key = None
