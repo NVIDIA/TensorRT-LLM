@@ -201,15 +201,19 @@ def _facts(source: str) -> tuple[dict[str, set[str]], dict[str, str]]:
     return graph, shared
 
 
+class PytestDependencyError(Exception):
+    """A dependency could not be inspected for shared pytest state."""
+
+
 class PytestImpactIndex:
-    """Decline only changes reaching shared pytest state, including imported helpers."""
+    """Identify changes reaching shared pytest state, including imported helpers."""
 
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root
         self.references = RepositoryReferenceIndex(repo_root)
         self._sources: dict[str, str | None] = {}
 
-    def decline_reason(
+    def shared_state_reason(
         self, path: str, source: str, changed: set[str], *, pre_source: str | None = None
     ) -> str:
         """Check both source images so removing a decorator cannot hide shared scope."""
@@ -222,7 +226,7 @@ class PytestImpactIndex:
                 continue
             reason = self._check(path, image, changed - {"<module>"}, set())
             if reason:
-                return f"shared test infrastructure change: {reason}"
+                return reason
         return ""
 
     def _check(
@@ -234,8 +238,8 @@ class PytestImpactIndex:
         visited.update((path, name) for name in fresh)
         try:
             graph, shared = _facts(source)
-        except SyntaxError:
-            return f"unparsable dependency: {path}"
+        except SyntaxError as exc:
+            raise PytestDependencyError(f"unparsable dependency: {path}") from exc
         affected = set(fresh)
         # Compute callers as well as fixture-parameter and module-alias dependencies.
         while True:
@@ -265,12 +269,12 @@ class PytestImpactIndex:
                     self._sources[consumer] = None
             consumer_source = self._sources[consumer]
             if consumer_source is None:
-                return f"unreadable dependency: {consumer}"
+                raise PytestDependencyError(f"unreadable dependency: {consumer}")
             names = {name for name, paths in external.items() if consumer in paths}
             try:
                 tree = ast.parse(consumer_source)
-            except SyntaxError:
-                return f"unparsable dependency: {consumer}"
+            except SyntaxError as exc:
+                raise PytestDependencyError(f"unparsable dependency: {consumer}") from exc
             # Preserve aliases and module-object imports conservatively; the
             # reference index already established this file references the owner.
             for node in ast.walk(tree):
