@@ -8,8 +8,12 @@ import pytest
 import torch
 from torch.profiler import ProfilerActivity, profile
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
-    linear as linear_module,
+    attention as attention_module,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+    linear_strategies as linear_strategies_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     mlp as mlp_module,
@@ -27,8 +31,13 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     u8_projection_bundle as u8_projection_module,
 )
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig
 
 U8_ROWS = (4739, 4738)
+# 20 full 256-row tiles (one 18-row band and a partial second one) and a one-row tail.
+BANDED_ROWS = ffn_swiglu_cute_u8_module.BANDED_THRESHOLD + 1
 HIDDEN = 5376
 TO_OUT_K = 7168
 DOWN_K = 14336
@@ -89,6 +98,11 @@ def _kernels(fn) -> list[str]:
     return [e.name for e in prof.events() if e.device_type.name == "CUDA"]
 
 
+def _same_bits(got: torch.Tensor, expected: torch.Tensor) -> bool:
+    """BF16 equality of encodings: ``torch.equal`` takes -0.0 and +0.0 as equal."""
+    return torch.equal(got.view(torch.int16), expected.view(torch.int16))
+
+
 def _launched(names: list[str], prefix: str) -> int:
     return sum(name.startswith(prefix) for name in names)
 
@@ -104,7 +118,7 @@ def _weight(n: int, k: int, seed: int) -> torch.Tensor:
 
 
 @requires_sm100
-@pytest.mark.parametrize("rows", U8_ROWS)
+@pytest.mark.parametrize("rows", (*U8_ROWS, BANDED_ROWS))
 def test_u8_gate_up_swiglu_launches_and_matches_default(rows):
     assert ffn_swiglu_cute_u8_module.ffn_swiglu_cute_u8_available()
     x = _activation(rows, HIDDEN, seed=rows)
@@ -113,10 +127,9 @@ def test_u8_gate_up_swiglu_launches_and_matches_default(rows):
     expected = ffn_swiglu_cute_module.ffn_swiglu_cute(x, w)
     got = ffn_swiglu_cute_u8_module.ffn_swiglu_cute_u8(x, w)
     names = _kernels(lambda: ffn_swiglu_cute_u8_module.ffn_swiglu_cute_u8(x, w))
-    assert not ffn_swiglu_cute_u8_module._compile_failed_devices
     assert _launched(names, U8_KERNEL) == 1, names
     assert _launched(names, DEFAULT_GATE_UP_KERNEL) == 0, names
-    assert torch.equal(got, expected)
+    assert _same_bits(got, expected)
 
 
 @requires_sm100
@@ -138,24 +151,65 @@ def test_u8_gate_up_swiglu_oom_propagates_and_keeps_the_kernel(monkeypatch):
         ffn_swiglu_cute_u8_module.ffn_swiglu_cute_u8(x, w)
     names = _kernels(lambda: ffn_swiglu_cute_u8_module.ffn_swiglu_cute_u8(x, w))
     assert _launched(names, U8_KERNEL) == 1, names
-    assert not ffn_swiglu_cute_u8_module._compile_failed_devices
 
 
 @requires_sm100
-def test_u8_gate_up_swiglu_compile_failure_turns_off_that_device_only(monkeypatch):
+def test_u8_gate_up_swiglu_compile_failure_takes_the_stock_kernel(monkeypatch):
     rows = U8_ROWS[0]
     x = _activation(rows, HIDDEN, seed=rows)
     w = _weight(GATE_UP_N, HIDDEN, seed=7)
-    device = torch.cuda.current_device()
 
     def no_compile(dev, banded):
         raise ffn_swiglu_cute_u8_module.DSLBaseError("does not compile")
 
-    monkeypatch.setattr(ffn_swiglu_cute_u8_module, "_compile_failed_devices", set())
     monkeypatch.setattr(ffn_swiglu_cute_u8_module, "_get_compiled", no_compile)
     got = ffn_swiglu_cute_u8_module.ffn_swiglu_cute_u8(x, w)
-    assert ffn_swiglu_cute_u8_module._compile_failed_devices == {device}
-    assert torch.equal(got, ffn_swiglu_cute_module.ffn_swiglu_cute(x, w))
+    assert _same_bits(got, ffn_swiglu_cute_module.ffn_swiglu_cute(x, w))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cute_present", (True, False), ids=["cute", "no-cute"])
+def test_u8_compile_failure_is_reported_per_variant_and_not_remembered(monkeypatch, cute_present):
+    """A failed variant is reported to the caller and not remembered; the other variant and a
+    later check still compile. Without CuTe the handler does not name a CuTe exception."""
+    if not cute_present:
+        monkeypatch.delattr(ffn_swiglu_cute_u8_module, "DSLBaseError", raising=False)
+        monkeypatch.setattr(ffn_swiglu_cute_u8_module, "_COMPILE_ERRORS", (OSError,))
+    attempts = []
+    compiled = object()
+    failing = {True}
+
+    def compile_on(device, banded):
+        attempts.append((device.index, banded))
+        if banded in failing:
+            raise OSError("does not compile")
+        return compiled
+
+    monkeypatch.setattr(ffn_swiglu_cute_u8_module, "_get_compiled", compile_on)
+    dev = torch.device("cuda", 0)
+    variants = ffn_swiglu_cute_u8_module.ffn_swiglu_cute_u8_variants
+    assert variants(dev) == frozenset({False})
+    assert ffn_swiglu_cute_u8_module._compiled_or_none(dev, U8_ROWS[0]) is compiled
+    assert ffn_swiglu_cute_u8_module._compiled_or_none(dev, BANDED_ROWS) is None
+    failing.clear()
+    assert variants(dev) == frozenset({False, True})
+    assert attempts == [(0, False), (0, True), (0, False), (0, True), (0, False), (0, True)]
+
+
+@pytest.mark.cpu_only
+def test_gate_up_route_keeps_the_variants_its_layer_compiled(monkeypatch):
+    """A layer whose banded variant did not compile at load sends only banded rows to stock."""
+    routed = []
+    monkeypatch.setattr(
+        mlp_module, "ffn_swiglu_cute_u8", lambda x, w: routed.append(("u8", x.shape[0]))
+    )
+    monkeypatch.setattr(
+        mlp_module, "h3_gate_up_swiglu", lambda x, w: routed.append(("stock", x.shape[0]))
+    )
+    mlp = _gated_mlp(True, torch.empty(0), variants=frozenset({False}))
+    for rows in (U8_ROWS[0], BANDED_ROWS, 512):
+        mlp._gate_up_swiglu(torch.empty((rows, 1)))
+    assert routed == [("u8", U8_ROWS[0]), ("stock", BANDED_ROWS), ("stock", 512)]
 
 
 @requires_sm100
@@ -168,16 +222,21 @@ def test_u8_gate_up_swiglu_misaligned_weight_takes_stock_kernel():
     misaligned.copy_(w)
     names = _kernels(lambda: ffn_swiglu_cute_u8_module.ffn_swiglu_cute_u8(x, misaligned))
     assert _launched(names, U8_KERNEL) == 0, names
-    assert torch.equal(
+    assert _same_bits(
         ffn_swiglu_cute_u8_module.ffn_swiglu_cute_u8(x, misaligned),
         ffn_swiglu_cute_module.ffn_swiglu_cute(x, w),
     )
 
 
-def _gated_mlp(bundle: bool, weight: torch.Tensor) -> mlp_module.GatedMLP:
+def _gated_mlp(
+    bundle: bool, weight: torch.Tensor, variants: frozenset[bool] | None = None
+) -> mlp_module.GatedMLP:
     mlp = mlp_module.GatedMLP.__new__(mlp_module.GatedMLP)
     torch.nn.Module.__init__(mlp)
     mlp.u8_projection_bundle = bundle
+    mlp._u8_variants = (
+        (frozenset({False, True}) if bundle else frozenset()) if variants is None else variants
+    )
     mlp.gate_up_proj = SimpleNamespace(weight=weight)
     return mlp
 
@@ -201,21 +260,67 @@ def test_gate_up_route_launches_expected_kernel(bundle, rows, u8):
     names = _kernels(lambda: mlp._gate_up_swiglu(x))
     assert _launched(names, U8_KERNEL) == int(u8), names
     assert _launched(names, DEFAULT_GATE_UP_KERNEL) == int(not u8), names
-    assert torch.equal(got, ffn_swiglu_cute_module.ffn_swiglu_cute(x, w))
+    assert _same_bits(got, ffn_swiglu_cute_module.ffn_swiglu_cute(x, w))
 
 
 @requires_sm100
-def test_to_out_stays_on_quack_with_the_bundle_on():
-    """The bundle covers GateUp only; ``to_out`` keeps the default BF16 dispatch."""
-    layer = linear_module.Linear(TO_OUT_K, HIDDEN, bias=False, dtype=torch.bfloat16).cuda()
-    assert isinstance(layer._strategy, H3Bf16LinearStrategy)
-    assert layer._strategy.use_quack_bf16_gemm
+def test_attention_forward_sends_to_out_through_quack(monkeypatch):
+    """The real H3 attention forward sends ``to_out`` (7168 to 5376) through the QuACK BF16 GEMM.
+
+    The bundle is a ``GatedMLP`` argument that the attention component never receives
+    (``test_trunk_block_passes_the_u8_bundle_to_its_gated_mlp_only``), so it cannot change
+    this dispatch. The GEMM is spied by weight identity, so a forward that bypassed
+    ``self.to_out[0]`` or sent it to another GEMM fails here.
+    """
+    model_config = DiffusionModelConfig(
+        pretrained_config=SimpleNamespace(),
+        quant_config=QuantConfig(),
+        mapping=Mapping(),
+        attention=AttentionConfig(backend="VANILLA"),
+    )
+    attention = attention_module.MiniMaxH3Attention(
+        hidden_size=HIDDEN,
+        num_attention_heads=TO_OUT_K // 128,
+        attention_head_dim=128,
+        qk_norm_eps=1e-5,
+        model_config=model_config,
+        layer_idx=0,
+        module_name="test.attn",
+    ).cuda()
+    to_out = attention.to_out[0]
+    assert isinstance(to_out._strategy, H3Bf16LinearStrategy)
+    assert to_out._strategy.use_quack_bf16_gemm
     with torch.no_grad():
-        layer.weight.copy_(_weight(HIDDEN, TO_OUT_K, seed=1))
-    x = _activation(U8_ROWS[0], TO_OUT_K, seed=3).unsqueeze(0)
+        for seed, param in enumerate(attention.parameters()):
+            if param.ndim == 2:
+                param.copy_(_weight(*param.shape, seed=seed))
+            else:
+                param.fill_(1.0)
+
+    real_quack = linear_strategies_module.bf16_gemm_quack
+    gemm_weights = []
+
+    class _SpyQuack:
+        def can_use(self, **kwargs):
+            return real_quack.can_use(**kwargs)
+
+        def __call__(self, x, weight):
+            gemm_weights.append(weight)
+            return real_quack(x, weight)
+
+    monkeypatch.setattr(linear_strategies_module, "bf16_gemm_quack", _SpyQuack())
+    seen = {}
+    to_out.register_forward_hook(
+        lambda module, args, out: seen.update(x=args[0].detach(), out=out.detach())
+    )
+    hidden_states = _activation(U8_ROWS[0], HIDDEN, seed=3).unsqueeze(0)
     with torch.inference_mode():
-        got = layer(x)
-        names = _kernels(lambda: layer(x))
-        expected = torch.ops.trtllm.visual_gen_v2_bf16_gemm_quack(x[0], layer.weight)
-    assert _launched(names, QUACK_KERNEL) == 1, names
-    assert torch.equal(got[0], expected)
+        got = attention(hidden_states)
+        calls_per_forward = len(gemm_weights)
+        names = _kernels(lambda: attention(hidden_states))
+        expected = real_quack(seen["x"].reshape(-1, TO_OUT_K), to_out.weight)
+    # One to_out GEMM per forward: the plain forward, then the profiled one.
+    assert [w is to_out.weight for w in gemm_weights].count(True) == 2, len(gemm_weights)
+    assert _launched(names, QUACK_KERNEL) == calls_per_forward, names
+    assert _same_bits(got, seen["out"])
+    assert _same_bits(got[0], expected)

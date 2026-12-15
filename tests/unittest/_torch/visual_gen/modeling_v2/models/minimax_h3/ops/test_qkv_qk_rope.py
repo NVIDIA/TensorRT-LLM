@@ -10,6 +10,9 @@ import torch
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
     qkv_qk_rope_cute as qkv_qk_rope_cute_module,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
+    qkv_qk_rope_push_cute as push_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk_rope_cute import (
     EPS,
     HEAD_DIM,
@@ -197,12 +200,20 @@ def test_qkv_qk_rope_cute_admits_sm100_sm103_and_sm107(monkeypatch, capability, 
     assert qkv_qk_rope_cute_module._is_supported_device(torch.device("cuda", 0)) is supported
 
 
+# SM103 and SM107 compile the QKV kernels with the reduction tree of the unfused path.
+EXACT_SMS = (103, 107)
+
+
+def _same_bits(got: torch.Tensor, expected: torch.Tensor) -> bool:
+    return torch.equal(got.contiguous().view(torch.int16), expected.contiguous().view(torch.int16))
+
+
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() != 107,
-    reason="the exact reduction tree is compiled for SM107",
+    not torch.cuda.is_available() or get_sm_version() not in EXACT_SMS,
+    reason="the exact reduction tree is compiled for SM103 and SM107",
 )
 @pytest.mark.parametrize("tokens", (257, 9478))
-def test_h3_qkv_qk_norm_rope_sm107_is_byte_identical_to_unfused_path(tokens, monkeypatch):
+def test_h3_qkv_qk_norm_rope_exact_kernel_is_byte_identical_to_unfused_path(tokens, monkeypatch):
     gen = torch.Generator(device="cuda").manual_seed(11)
     x = torch.randn((tokens, K_DIM), dtype=torch.bfloat16, device="cuda", generator=gen)
     w = (
@@ -233,4 +244,51 @@ def test_h3_qkv_qk_norm_rope_sm107_is_byte_identical_to_unfused_path(tokens, mon
     assert cute_calls == 1
     q_ref, k_ref, v_ref = qkv_qk_rope_cute_module._fallback_qkv_qk_epilogue(x, w, wq, wk, cos, sin)
     for out, ref in ((q, q_ref), (k, k_ref), (v, v_ref)):
-        assert torch.equal(out.contiguous().view(torch.uint8), ref.contiguous().view(torch.uint8))
+        assert _same_bits(out, ref)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() not in (100, *EXACT_SMS),
+    reason="the MiniMax-H3 PUSH kernel requires SM100, SM103 or SM107",
+)
+def test_h3_qkv_push_stores_the_local_kernel_bits_into_each_owner():
+    """The real PUSH kernel, two ranks and ordinary destination tensors: each owner's head slice
+    holds the bits of the local fused kernel (and, on SM103 and SM107, of the unfused path),
+    and nothing is stored past this rank's rows."""
+    tokens, group = 257, 2  # 257 rows: a partial last 128-row block
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    x = torch.randn((tokens, K_DIM), dtype=torch.bfloat16, device="cuda", generator=gen)
+    w = (
+        torch.randn((N_QKV, K_DIM), dtype=torch.bfloat16, device="cuda", generator=gen)
+        * K_DIM**-0.5
+    )
+    wq = (
+        1.0 + 0.25 * torch.randn((HEAD_DIM,), dtype=torch.float32, device="cuda", generator=gen)
+    ).to(torch.bfloat16)
+    wk = (
+        1.0 + 0.25 * torch.randn((HEAD_DIM,), dtype=torch.float32, device="cuda", generator=gen)
+    ).to(torch.bfloat16)
+    angles = torch.randn((tokens, ROT), dtype=torch.float32, device="cuda", generator=gen)
+    cos, sin = torch.cos(angles), torch.sin(angles)
+
+    width = NUM_HEADS // group * HEAD_DIM
+    group_rows = tokens + 64  # rows of the other rank follow this rank's rows
+    planes = [
+        torch.full((3, group_rows, width), float("nan"), dtype=torch.bfloat16, device="cuda")
+        for _ in range(group)
+    ]
+    destinations = [plane[:, :tokens].permute(1, 2, 0) for plane in planes]
+    assert push_module._push_input_error(x, w, wq, wk, cos, sin) == ""
+    assert push_module._destination_error(destinations, tokens, group) == ""
+    push_module.run_push(x, w, wq, wk, cos, sin, destinations)
+
+    assert h3_qkv_qk_norm_rope.available(x.device)
+    references = [h3_qkv_qk_norm_rope(x, w, wq, wk, cos, sin)]
+    if get_sm_version() in EXACT_SMS:
+        references.append(qkv_qk_rope_cute_module._fallback_qkv_qk_epilogue(x, w, wq, wk, cos, sin))
+    for reference in references:
+        for kind, out in enumerate(reference):
+            for rank, plane in enumerate(planes):
+                assert _same_bits(plane[kind, :tokens], out[:, rank * width : (rank + 1) * width])
+    for plane in planes:
+        assert plane[:, tokens:].isnan().all()

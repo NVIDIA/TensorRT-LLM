@@ -910,6 +910,9 @@ def get_compiled(device_index):
             cutlass.BFloat16, (m_sym, D_HALF), stride_order=(1, 0), assumed_align=256
         )
         stream = make_fake_stream(use_tvm_ffi_env_stream=True)
-        fn = cute.compile(kern, act, wgt, out, stream, options="--enable-tvm-ffi")
+        # CuTe DSL targets visible device 0 unless told otherwise; that GPU may not be an SM107.
+        fn = cute.compile(
+            kern, act, wgt, out, stream, options="--enable-tvm-ffi --gpu-arch sm_107a"
+        )
     _compiled[key] = fn
     return fn

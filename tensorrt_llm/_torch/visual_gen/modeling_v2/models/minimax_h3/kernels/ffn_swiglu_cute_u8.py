@@ -32,6 +32,7 @@ U8_MAX_ROWS = 8192
 BANDED_THRESHOLD = 5120
 
 cutlass = cute = dsl_user_op = None
+_COMPILE_ERRORS: tuple[type[BaseException], ...] = (OSError,)
 _CUTE_DSL_AVAILABLE = False
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
@@ -48,6 +49,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         from cutlass.cutlass_dsl import T, dsl_user_op
         from cutlass.utils import blackwell_helpers as sm100
 
+        _COMPILE_ERRORS = (DSLBaseError, OSError)
         _CUTE_DSL_AVAILABLE = True
     except ImportError:
         _CUTE_DSL_AVAILABLE = False
@@ -609,8 +611,6 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
 
 
 _compiled = {}
-# Devices whose kernel failed to compile; their calls take the stock CuTe-DSL kernel.
-_compile_failed_devices: set[int] = set()
 
 
 def ffn_swiglu_cute_u8_available() -> bool:
@@ -665,21 +665,33 @@ def _get_compiled(device: torch.device, banded: bool):
 def _compiled_or_none(device: torch.device, rows: int):
     """The compiled kernel for ``rows``, or None when it does not compile on ``device``.
 
-    Only a compile failure turns the kernel off, and only on that device; errors from
-    allocating or launching propagate to the caller.
+    Nothing is remembered about a failure: the caller keeps the answer (``GatedMLP`` asks
+    once, at load, through ``ffn_swiglu_cute_u8_variants``), and a later call compiles again.
+    Errors from allocating or launching propagate to the caller.
     """
-    dev_idx = _device_index(device)
-    if dev_idx in _compile_failed_devices:
-        return None
     try:
-        return _get_compiled(device, rows >= BANDED_THRESHOLD)
-    except (DSLBaseError, OSError) as exc:
-        _compile_failed_devices.add(dev_idx)
+        return _get_compiled(device, ffn_swiglu_cute_u8_banded(rows))
+    except _COMPILE_ERRORS as exc:
         logger.warning(
-            f"CuTe-DSL U8 FFN Gate+Up+SwiGLU does not compile on cuda:{dev_idx}; "
+            f"CuTe-DSL U8 FFN Gate+Up+SwiGLU does not compile on cuda:{_device_index(device)}; "
             f"using the stock CuTe-DSL FFN SwiGLU there: {exc}"
         )
         return None
+
+
+def ffn_swiglu_cute_u8_banded(rows: int) -> bool:
+    """Return True when ``rows`` take the banded variant of the kernel."""
+    return rows >= BANDED_THRESHOLD
+
+
+def ffn_swiglu_cute_u8_variants(device: torch.device | None = None) -> frozenset[bool]:
+    """The variants that compile on ``device``, by ``ffn_swiglu_cute_u8_banded`` value."""
+    device = torch.device("cuda", torch.cuda.current_device()) if device is None else device
+    return frozenset(
+        banded
+        for banded, rows in ((False, U8_MIN_ROWS), (True, BANDED_THRESHOLD))
+        if _compiled_or_none(device, rows) is not None
+    )
 
 
 @torch.library.custom_op(

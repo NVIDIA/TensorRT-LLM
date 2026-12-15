@@ -216,7 +216,10 @@ from .symm_mem_pool import (
 __all__ = ["MULTI_NODE_ENV", "UlyssesPeerWrite"]
 
 # Ranks on several hosts exchange through a multi-node NVLink fabric only when every rank opts in:
-# no test yet covers the barrier's signals across hosts.
+# no test yet covers the barrier's signals across hosts. Opting in also accepts a startup failure
+# that the all-to-all fallback cannot absorb: a driver error on one rank while the probe's
+# rendezvous exports or maps a block leaves the other ranks waiting until the store's timeout
+# (symm_mem_pool, "Allocation failures"). Restart the workers without the opt-in after one.
 MULTI_NODE_ENV = "TRTLLM_ULYSSES_PEER_WRITE_MULTI_NODE"
 
 _QKV_CHANNEL = 0
@@ -331,6 +334,8 @@ class UlyssesPeerWrite:
         self.rank = dist.get_rank(group)
         self.identifier = next(_exchange_ids)
         self.unavailable_reason: str | None = None
+        self.spans_hosts = False
+        """bool: Whether ``prepare`` found the ranks on more than one host; the same on every rank."""
         self.completed = 0
         """int: Exchanges (Q/K/V and output) this rank has finished."""
         self.pushed = 0
@@ -450,6 +455,7 @@ class UlyssesPeerWrite:
         for rank, member in enumerate(members):
             if member[3]:
                 return f"rank {rank}: {member[3]}"
+        self.spans_hosts = len({member[0] for member in members}) != 1
         archs = {member[2] for member in members}
         if len(archs) != 1 or not archs <= set(_SUPPORTED_ARCHS):
             names = ", ".join(f"SM{major * 10 + minor}" for major, minor in _SUPPORTED_ARCHS)
@@ -457,7 +463,7 @@ class UlyssesPeerWrite:
                 f"the exchange is validated on {names} only, the ranks have "
                 f"{sorted(archs, key=str)}"
             )
-        if len({member[0] for member in members}) != 1:
+        if self.spans_hosts:
             if not all(member[4] for member in members):
                 return (
                     f"ranks span hosts; the multi-node exchange is opt-in ({MULTI_NODE_ENV}=1 on "
@@ -1433,6 +1439,7 @@ class UlyssesPeerWrite:
         self._stream = None
         self._prepared = False
         self.unavailable_reason = None
+        self.spans_hosts = False
         if self._pool is not None:
             self._pool.release()
             self._pool = None

@@ -502,6 +502,8 @@ def skip_without_push() -> None:
 
 def skip_without_ce_output() -> None:
     """Require FA4's SM100 last-head-apart path for forced copy-engine output."""
+    if not torch.cuda.is_available():
+        pytest.skip("forced copy-engine output needs a CUDA GPU")
     if torch.cuda.get_device_capability(0) != (10, 0):
         pytest.skip("FA4 last-head-apart copy-engine output requires SM100")
 

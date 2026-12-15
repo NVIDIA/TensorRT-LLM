@@ -32,7 +32,8 @@ heads but the last to the peers that own its rows by copy engine, while the last
 (``_peer_write_attend_ce_output``); the output store kernel carries what is left.
 ``_select_ce_output`` decides this per layer at construction and
 ``H3FA4Attention.last_head_apart_decline`` per sequence length; a layer or a length that does
-not qualify attends all heads in one call and returns the whole output with the store kernel.
+not qualify, and every call of a group that spans hosts, attends all heads in one call and
+returns the whole output with the store kernel.
 
 Only a pipeline prepares the exchange (``H3PipelineBase.post_load_weights``), so a model built
 without one keeps the all-to-all exchange. There is no CUDA-graph check for the same reason:
@@ -68,6 +69,7 @@ _PEER_WRITE_KWARGS = frozenset({"batch_size", "seq_len", "seq_len_kv", "key_padd
 _KEEPS_ALL_TO_ALL = "keeps the all-to-all exchange"
 _KEEPS_LOCAL_QKV = "projects Q/K/V locally instead of storing them from the QKV GEMM"
 _KEEPS_OUTPUT_STORE = "returns its whole output with the store kernel"
+_CE_OUTPUT_SPANS_HOSTS = "the group spans hosts"
 # Shapes whose output-return answer stays cached. The key holds the sequence length, and a
 # server sees many of them.
 _MAX_CE_OUTPUT_SHAPES = 64
@@ -313,13 +315,17 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
         barriers either way.
         """
         exchange = self.peer_write
-        # One answer per shape: the adapter asks the device for its architecture and SM count.
-        shape = (q.shape, k.shape[1], q.device)
-        if shape not in self._ce_output_declines:
-            if len(self._ce_output_declines) >= _MAX_CE_OUTPUT_SHAPES:
-                self._ce_output_declines.clear()
-            self._ce_output_declines[shape] = self.inner.last_head_apart_decline(q, k)
-        reason = self._ce_output_declines[shape]
+        if exchange.spans_hosts:
+            # No run has shown copy-engine copies reaching the peers' mappings on other hosts.
+            reason = _CE_OUTPUT_SPANS_HOSTS
+        else:
+            # One answer per shape: the adapter asks the device for its architecture and SMs.
+            shape = (q.shape, k.shape[1], q.device)
+            if shape not in self._ce_output_declines:
+                if len(self._ce_output_declines) >= _MAX_CE_OUTPUT_SHAPES:
+                    self._ce_output_declines.clear()
+                self._ce_output_declines[shape] = self.inner.last_head_apart_decline(q, k)
+            reason = self._ce_output_declines[shape]
         if reason is not None:
             _log_decline(self.group, _KEEPS_OUTPUT_STORE, reason)
             out = self.inner.forward(q=q, k=k, v=v, **kwargs)

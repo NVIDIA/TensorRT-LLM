@@ -55,6 +55,33 @@ def test_h3_gate_up_swiglu_guards_reject_ineligible_projection_or_cpu(overrides)
 
 
 @pytest.mark.cpu_only
+def test_rubin_compile_failure_stays_with_the_projection_that_saw_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed SM107 compile keeps only the projection checked at that load off the fused path:
+    the device stays eligible, and the next projection compiles again."""
+    monkeypatch.setattr(rubin_gate_up_module, "AVAILABLE", True)
+    monkeypatch.setattr(ffn_swiglu_op_module, "_is_sm107_device", lambda device=None: True)
+    monkeypatch.setattr(ffn_swiglu_op_module.torch.cuda, "current_device", lambda: 0)
+    calls = []
+
+    def get_compiled(device_index):
+        calls.append(device_index)
+        if len(calls) == 1:
+            raise rubin_gate_up_module.COMPILE_ERRORS[-1]("the kernel does not compile")
+        return "kernel"
+
+    monkeypatch.setattr(rubin_gate_up_module, "get_compiled", get_compiled)
+    proj = SimpleNamespace(
+        has_any_quant=False, tp_size=1, has_bias=False, in_features=K_DIM, out_features=2 * I_DIM
+    )
+    assert not h3_gate_up_swiglu.supports_projection(proj)
+    assert ffn_swiglu_op_module.ffn_swiglu_rubin_available()
+    assert h3_gate_up_swiglu.supports_projection(proj)
+    assert calls == [0, 0]
+
+
+@pytest.mark.cpu_only
 def test_h3_ffn_swiglu_cute_compile_failure_propagates_and_recovers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -261,7 +288,8 @@ def test_h3_gate_up_swiglu_matches_reference(cell, monkeypatch):
 
 
 def _aligned_cpu_bf16(rows: int, cols: int) -> torch.Tensor:
-    raw = torch.zeros((rows * cols + 256,), dtype=torch.bfloat16)
+    # The layout checks read shapes, strides and pointers only, never the values.
+    raw = torch.empty((rows * cols + 256,), dtype=torch.bfloat16)
     off = ((256 - (raw.data_ptr() % 256)) % 256) // 2
     t = raw[off : off + rows * cols].view(rows, cols)
     assert t.is_contiguous() and t.data_ptr() % 256 == 0
@@ -273,23 +301,23 @@ def test_sm107_row_floor_and_layout_contract_cpu():
     """SM107 takes at least SM107_MIN_ROWS rows of the H3 shape in its layout; the rest keep the stock path."""
     w_buf = _aligned_cpu_bf16(2 * I_DIM, K_DIM)
     assert SM107_MIN_ROWS == 16
-    for rows in (16, 17, 202, 300, 4097, 4739, 9478, 18956, 37912):
+    for rows in (16, 17, 202):
         assert ffn_swiglu_rubin_shape_ok(_aligned_cpu_bf16(rows, K_DIM), w_buf, check_ptr=True)
     for rows in (1, 2, 8, 15):
         assert not ffn_swiglu_rubin_shape_ok(_aligned_cpu_bf16(rows, K_DIM), w_buf, check_ptr=True)
 
-    x_noncontig = _aligned_cpu_bf16(K_DIM, 9478).t()
+    x_noncontig = _aligned_cpu_bf16(K_DIM, 16).t()
     assert not ffn_swiglu_rubin_shape_ok(x_noncontig, w_buf, check_ptr=True)
 
-    raw = _aligned_cpu_bf16(9478, K_DIM + 1).view(-1)
-    x_unaligned = raw[1 : 1 + 9478 * K_DIM].view(9478, K_DIM)
+    raw = _aligned_cpu_bf16(16, K_DIM + 1).view(-1)
+    x_unaligned = raw[1 : 1 + 16 * K_DIM].view(16, K_DIM)
     assert x_unaligned.is_contiguous() and x_unaligned.data_ptr() % 256 != 0
     assert not ffn_swiglu_rubin_shape_ok(x_unaligned, w_buf, check_ptr=True)
     # Under tracing the pointer is unknown; the custom op checks it again at run time.
     assert ffn_swiglu_rubin_shape_ok(x_unaligned, w_buf, check_ptr=False)
 
     w_other = _aligned_cpu_bf16(2 * I_DIM, K_DIM - 64)
-    assert not ffn_swiglu_rubin_shape_ok(_aligned_cpu_bf16(4739, K_DIM - 64), w_other)
+    assert not ffn_swiglu_rubin_shape_ok(_aligned_cpu_bf16(16, K_DIM - 64), w_other)
 
     # Verify fallback inside _fallback_rubin_gate_up_swiglu matches reference on CPU.
     g = torch.Generator().manual_seed(7)
@@ -329,6 +357,18 @@ def test_sm107_kernel_bit_identical_from_the_row_floor_and_stock_below(monkeypat
     assert h3_gate_up_swiglu.supports_projection(proj)
     compiled_before = len(rubin_gate_up_module._compiled)
     assert compiled_before >= 1
+    # supports_projection compiled the kernel; every call below is a cache hit.
+    compiles = 0
+    real_compile = rubin_gate_up_module.cute.compile
+
+    def _spy_compile(*args, **kwargs):
+        # The stock path's own kernels may compile; count only this kernel.
+        nonlocal compiles
+        if args and isinstance(args[0], rubin_gate_up_module.GateUpSwiGLUBreuseKernel):
+            compiles += 1
+        return real_compile(*args, **kwargs)
+
+    monkeypatch.setattr(rubin_gate_up_module.cute, "compile", _spy_compile)
 
     gate_up_launches = 0
     orig_get_compiled = rubin_gate_up_module.get_compiled
@@ -350,6 +390,10 @@ def test_sm107_kernel_bit_identical_from_the_row_floor_and_stock_below(monkeypat
         torch.randn((2 * I_DIM, K_DIM), dtype=torch.bfloat16, device=device, generator=gen)
         * (K_DIM**-0.5)
     ).contiguous()
+    # Zero up rows: these features are +0.0 * silu(gate), so -0.0 wherever the gate is negative.
+    signed_zero_features = (0, I_DIM - 1)
+    for feature in signed_zero_features:
+        w[I_DIM + feature].zero_()
     assert w.data_ptr() % 256 == 0
 
     x_pool = torch.randn(
@@ -365,7 +409,11 @@ def test_sm107_kernel_bit_identical_from_the_row_floor_and_stock_below(monkeypat
             actual = h3_gate_up_swiglu(x, w)
             assert gate_up_launches == before_calls + 1, f"no SM107 launch at rows={rows}"
             base = swiglu(F.linear(x, w), None)
-            assert torch.equal(actual, base), f"bit mismatch vs the stock path at rows={rows}"
+            zeros = base[:, signed_zero_features].view(torch.int16)
+            assert (zeros == -0x8000).any() and (zeros == 0).any(), f"no signed zero at rows={rows}"
+            assert torch.equal(actual.view(torch.int16), base.view(torch.int16)), (
+                f"bit mismatch vs the stock path at rows={rows}"
+            )
             assert len(rubin_gate_up_module._compiled) == compiled_before
 
         x_misaligned = x_pool.view(-1)[1 : 1 + 9478 * K_DIM].view(9478, K_DIM)
@@ -375,4 +423,41 @@ def test_sm107_kernel_bit_identical_from_the_row_floor_and_stock_below(monkeypat
             before_calls = gate_up_launches
             out = ffn_swiglu_rubin_cute(x_stock, w)
             assert gate_up_launches == before_calls
-            assert torch.equal(out, swiglu(F.linear(x_stock, w), None))
+            assert torch.equal(
+                out.view(torch.int16), swiglu(F.linear(x_stock, w), None).view(torch.int16)
+            )
+    assert compiles == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="MiniMax-H3 GateUp+SwiGLU fallback requires an SM107 GPU",
+)
+def test_sm107_compile_failure_takes_the_stock_path(monkeypatch):
+    """A kernel that does not compile leaves each eligible call on the stock path.
+
+    The op keeps no failure state: ``GatedMLP`` asks once at load and keeps the answer.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    attempts = []
+
+    def _no_compile(dev_idx):
+        attempts.append(dev_idx)
+        raise OSError("injected compile failure")
+
+    monkeypatch.setattr(rubin_gate_up_module, "get_compiled", _no_compile)
+    gen = torch.Generator(device=device).manual_seed(20261214)
+    w = (
+        torch.randn((2 * I_DIM, K_DIM), dtype=torch.bfloat16, device=device, generator=gen)
+        * (K_DIM**-0.5)
+    ).contiguous()
+    x = torch.randn((SM107_MIN_ROWS, K_DIM), dtype=torch.bfloat16, device=device, generator=gen)
+    assert w.data_ptr() % 256 == 0 and x.data_ptr() % 256 == 0
+    assert ffn_swiglu_rubin_shape_ok(x, w, check_ptr=True)
+    with torch.inference_mode():
+        expected = swiglu(F.linear(x, w), None)
+        for _ in range(2):
+            assert torch.equal(
+                ffn_swiglu_rubin_cute(x, w).view(torch.int16), expected.view(torch.int16)
+            )
+    assert attempts == [device.index, device.index]

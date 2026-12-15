@@ -9,6 +9,7 @@ The kernel tests run the Triton kernels' own program text against a pure-torch s
 on real ranks are in ``test_ulysses_peer_write_multi_gpu.py``.
 """
 
+import ctypes
 import os
 import shlex
 from pathlib import Path
@@ -61,6 +62,7 @@ from .._peer_write_fixtures import (
     gathered_recovery_states,
     one_cpu_thread,
     push_wrapper,
+    skip_without_ce_output,
     words,
 )
 
@@ -803,6 +805,108 @@ def test_wrap_selects_the_peer_write_exchange_by_rule() -> None:
     assert "keeps the all-to-all exchange: H3VanillaAttention has no peer-write path" in line[1]
 
 
+class _FabricInfo(ctypes.Structure):
+    _fields_ = [
+        ("clusterUuid", ctypes.c_ubyte * 16),
+        ("status", ctypes.c_int),
+        ("cliqueId", ctypes.c_uint),
+        ("state", ctypes.c_ubyte),
+    ]
+
+
+_CLUSTER = bytes(range(1, 17))
+
+
+def _fake_fabric(
+    monkeypatch,
+    *,
+    init=0,
+    supported=1,
+    state=3,
+    status=0,
+    cluster=_CLUSTER,
+    error: Exception | None = None,
+) -> list[object]:
+    """Stand in the CUDA driver and NVML that ``_fabric_domain`` queries; returns the NVML calls."""
+    calls: list[object] = []
+
+    def fabric_info(handle, ref) -> None:
+        if error is not None:
+            raise error
+        info = ref._obj
+        info.clusterUuid[:] = cluster
+        info.cliqueId, info.state, info.status = 7, state, status
+
+    driver = SimpleNamespace(
+        cuInit=lambda flags: (init,),
+        cuDeviceGet=lambda index: (0, index),
+        cuDeviceGetAttribute=lambda attribute, device: (0, supported),
+        CUdevice_attribute=SimpleNamespace(CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED=0),
+    )
+    nvml = SimpleNamespace(
+        nvmlInit=lambda: calls.append("init"),
+        nvmlShutdown=lambda: calls.append("shutdown"),
+        nvmlDeviceGetHandleByUUID=lambda uuid: calls.append(uuid) or "handle",
+        c_nvmlGpuFabricInfo_v3_t=_FabricInfo,
+        nvmlDeviceGetGpuFabricInfoV=fabric_info,
+        NVML_GPU_FABRIC_STATE_COMPLETED=3,
+        NVML_SUCCESS=0,
+    )
+    monkeypatch.setattr(peer_write_module, "cu", driver)
+    monkeypatch.setattr(peer_write_module, "pynvml", nvml)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("fabric", "domain", "reason", "nvml_calls"),
+    [
+        ({}, f"{_CLUSTER.hex()}/7", "", ["init", b"GPU-abc", "shutdown"]),
+        ({"init": 100}, "", "cuInit failed (100)", []),
+        ({"supported": 0}, "", "the GPU does not support CUDA fabric handles", []),
+        (
+            {"state": 1},
+            "",
+            "the GPU's fabric registration is not complete (state 1)",
+            ["init", b"GPU-abc", "shutdown"],
+        ),
+        (
+            {"status": 5},
+            "",
+            "the GPU's fabric registration failed (status 5)",
+            ["init", b"GPU-abc", "shutdown"],
+        ),
+        (
+            {"cluster": bytes(16)},
+            "",
+            "the GPU is in no fabric cluster",
+            ["init", b"GPU-abc", "shutdown"],
+        ),
+        (
+            {"error": RuntimeError("no fabric manager")},
+            "",
+            "cannot query the GPU fabric: RuntimeError: no fabric manager",
+            ["init", b"GPU-abc", "shutdown"],
+        ),
+    ],
+    ids=[
+        "domain",
+        "no-cuinit",
+        "no-fabric-handles",
+        "incomplete",
+        "failed",
+        "no-cluster",
+        "raises",
+    ],
+)
+def test_fabric_domain_reads_the_driver_and_nvml(
+    monkeypatch, fabric: dict, domain: str, reason: str, nvml_calls: list
+) -> None:
+    """Every outcome of the fabric query, and NVML shut down again whenever it was started."""
+    calls = _fake_fabric(monkeypatch, **fabric)
+    assert peer_write_module._fabric_domain(torch.device("cuda", 0), "abc") == (domain, reason)
+    assert calls == nvml_calls
+
+
 def test_prepare_declines_by_rule() -> None:
     """``prepare`` admits a group of 2, 4 or 8 SM100, SM103 or SM107 ranks that is the whole
     world and can store into its peers: on one node, or on nodes of one multi-node NVLink
@@ -886,6 +990,7 @@ def test_prepare_declines_by_rule() -> None:
             result = SimpleNamespace(
                 available=exchange.available,
                 reason=exchange.unavailable_reason,
+                spans_hosts=exchange.spans_hosts,
                 collectives=len(gathers),
                 lines=[call.args for call in emitted.call_args_list],
             )
@@ -894,7 +999,7 @@ def test_prepare_declines_by_rule() -> None:
             if result.available:
                 # Released, the exchange is as it was before prepare() and can be prepared again.
                 exchange.release()
-                assert not exchange.available
+                assert not exchange.available and not exchange.spans_hosts
                 exchange.prepare()
                 assert exchange.available and len(gathers) == 2 * result.collectives
                 exchange.release()
@@ -904,6 +1009,7 @@ def test_prepare_declines_by_rule() -> None:
 
     ready = prepare()
     assert ready.available and ready.reason is None and ready.collectives == 2
+    assert not ready.spans_hosts
     assert len(ready.lines) == 1 and "is ready for ulysses: 2 ranks" in ready.lines[0]
     assert prepare(rank=1).available and not prepare(rank=1).lines
     for size in (4, 8):
@@ -914,7 +1020,7 @@ def test_prepare_declines_by_rule() -> None:
     # Two nodes of one multi-node NVLink domain, every rank opted in: one more collective, for
     # the domains.
     spanning = prepare(hosts=("node", "other"), multi_node=(True, True))
-    assert spanning.available and spanning.collectives == 3
+    assert spanning.available and spanning.collectives == 3 and spanning.spans_hosts
 
     declines = (
         # what differs from the eligible group, the reason, collectives before the verdict
@@ -969,6 +1075,41 @@ def test_prepare_declines_by_rule() -> None:
         # Another rank reaches the same verdict and leaves the line to rank 0.
         peer = prepare(rank=1, **changes)
         assert not peer.available and not peer.lines, changes
+
+
+def test_ce_output_keeps_the_store_kernel_for_a_group_on_several_hosts(monkeypatch) -> None:
+    """A group that spans hosts returns the whole output with the store kernel: no run has shown
+    copy-engine copies reaching the peers' mappings on other hosts."""
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+        ulysses_peer_write_attention as module,
+    )
+
+    layer = module.H3UlyssesPeerWriteAttention.__new__(module.H3UlyssesPeerWriteAttention)
+    layer.peer_write = SimpleNamespace(spans_hosts=True)
+    layer.inner = Mock(num_heads=2, head_dim=8)
+    layer.inner.forward.return_value = torch.zeros(1, 4, 2, 8)
+    layer.group = object()
+    layer._ce_output_declines = {}
+    declines = []
+    monkeypatch.setattr(module, "_log_decline", lambda group, keeps, why: declines.append(why))
+    monkeypatch.setattr(module, "ulysses_peer_write_output", lambda exchange, out: ("stored", out))
+    q = k = v = torch.zeros(1, 4, 2, 8)
+
+    stored, out = layer._peer_write_attend_ce_output(q, k, v, {})
+    assert stored == "stored" and out.shape == (1, 4, 2, 8)
+    layer.inner.last_head_apart_decline.assert_not_called()
+    layer.inner.forward_last_head_apart.assert_not_called()
+    assert declines == [module._CE_OUTPUT_SPANS_HOSTS]
+
+
+def test_ce_output_skip_asks_for_cuda_before_the_gpu(monkeypatch) -> None:
+    """Without a CUDA GPU the copy-engine cases skip before they query a device."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", Mock(side_effect=AssertionError("queried a GPU"))
+    )
+    with pytest.raises(pytest.skip.Exception, match="needs a CUDA GPU"):
+        skip_without_ce_output()
 
 
 def test_every_admitted_group_size_runs_on_real_ranks_in_ci() -> None:

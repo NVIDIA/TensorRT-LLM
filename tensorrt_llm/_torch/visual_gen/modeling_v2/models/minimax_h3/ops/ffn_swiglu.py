@@ -25,8 +25,6 @@ from ..kernels.ffn_swiglu_cute import (
     ffn_swiglu_cute_shape_ok,
 )
 
-_rubin_failed_devices: set[int] = set()
-
 SM107_LAYOUT = "row_major_contiguous_256b"
 SM107_ALIGNMENT_BYTES = 256
 
@@ -48,14 +46,7 @@ def _is_sm107_device(device: torch.device | None = None) -> bool:
 
 def ffn_swiglu_rubin_available(device: torch.device | None = None) -> bool:
     """Return True when the SM107 Rubin CuTe-DSL BF16 Gate+Up+SwiGLU kernel can run."""
-    if not (_rubin_gate_up_swiglu.AVAILABLE and _is_sm107_device(device)):
-        return False
-    dev_idx = (
-        device.index
-        if device is not None and device.index is not None
-        else torch.cuda.current_device()
-    )
-    return dev_idx not in _rubin_failed_devices
+    return _rubin_gate_up_swiglu.AVAILABLE and _is_sm107_device(device)
 
 
 def ffn_swiglu_rubin_projection_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
@@ -98,6 +89,11 @@ def ffn_swiglu_rubin_shape_ok(
 
 
 def _ensure_rubin_compiled(device: torch.device | None = None):
+    """The SM107 kernel for ``device``, compiled at its first call; None if it does not compile.
+
+    Nothing is remembered about a failure: the caller keeps the answer (``GatedMLP`` asks once,
+    at load, through ``H3GateUpSwiGLU.supports_projection``), and a later caller compiles again.
+    """
     dev_idx = (
         device.index
         if device is not None and device.index is not None
@@ -106,7 +102,6 @@ def _ensure_rubin_compiled(device: torch.device | None = None):
     try:
         return _rubin_gate_up_swiglu.get_compiled(dev_idx)
     except _rubin_gate_up_swiglu.COMPILE_ERRORS as exc:
-        _rubin_failed_devices.add(dev_idx)
         logger.warning(
             f"Rubin BF16 GateUpSwiGLU compile failed on cuda:{dev_idx}; "
             f"falling back to base BF16 SwiGLU: {exc}"

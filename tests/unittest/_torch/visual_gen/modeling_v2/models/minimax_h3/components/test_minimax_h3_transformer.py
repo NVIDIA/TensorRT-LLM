@@ -60,6 +60,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.uly
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_module,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
+    u8_projection_bundle as u8_projection_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.weights import (
     remap_feed_forward_weights,
 )
@@ -991,6 +994,61 @@ def test_transformer_blocks_flatten_tokens_for_trt_gated_mlp() -> None:
         torch.tensor([0, 1, 2, 3]),
         (torch.empty(0), torch.empty(0)),
     )
+
+
+@pytest.mark.parametrize(
+    ("env", "ulysses_size", "expected"),
+    [(None, 8, True), ("0", 8, False), (None, 4, False)],
+    ids=["u8-unset", "u8-off", "u4-unset"],
+)
+def test_trunk_block_passes_the_u8_bundle_to_its_gated_mlp_only(
+    monkeypatch, env: str | None, ulysses_size: int, expected: bool
+) -> None:
+    """The trunk block hands its Ulysses-8 bundle setting to a real ``GatedMLP`` only."""
+    if env is None:
+        monkeypatch.delenv(u8_projection_module.U8_PROJECTION_BUNDLE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(u8_projection_module.U8_PROJECTION_BUNDLE_ENV, env)
+    # The switch reads the device; stand in an SM100 GPU so that it runs on any host.
+    monkeypatch.setattr(
+        u8_projection_module,
+        "torch",
+        SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True)),
+    )
+    monkeypatch.setattr(u8_projection_module, "get_sm_version", lambda: 100)
+    received: dict[str, dict[str, object]] = {}
+
+    class _Attention(nn.Module):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__()
+            received["attn"] = kwargs
+
+    class _RecordingGatedMLP(h3.GatedMLP):
+        def __init__(self, **kwargs: object) -> None:
+            received["ff"] = kwargs
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(h3, "GatedMLP", _RecordingGatedMLP)
+    model_config = _make_model_config()
+    model_config.visual_gen_mapping = SimpleNamespace(
+        ulysses_size=ulysses_size, cp_size=1, ring_size=1, cfg_size=1
+    )
+    block = h3.MiniMaxH3TransformerBlock(
+        hidden_size=12,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        ffn_dim=16,
+        time_embed_dim=6,
+        norm_eps=1e-5,
+        qk_norm_eps=1e-5,
+        model_config=model_config,
+        layer_idx=0,
+        attention_cls=_Attention,
+    )
+    assert block.u8_projection_bundle is expected
+    assert isinstance(block.ff, _RecordingGatedMLP)
+    assert received["ff"]["u8_projection_bundle"] is expected
+    assert "u8_projection_bundle" not in received["attn"]
 
 
 @requires_cuda
