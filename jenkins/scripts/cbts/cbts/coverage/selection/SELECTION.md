@@ -287,11 +287,21 @@ Missing or untrusted coverage keeps cases running; empty stages are not re-added
 ### GPU deduplication of Tier-2 hits
 
 After coverage narrowing, GPU entries selected **only by Tier 2** are grouped within
-each stage family by their exact, nonempty set of changed production functions.
+each stage family by both their exact, nonempty set of changed production
+functions and their observed model implementation class set.
 Each group keeps at least `ceil(group_size * 0.2)` trusted entries (minimum one),
 chosen by test-entry string order, not YAML order or measured execution time.
 For example, a group of seven keeps two entries. The default ratio is
 `DEFAULT_DEDUP_KEEP_RATIO` in `dedup.py`.
+
+Model identities come from executed `__init__`, `forward`, and `load_weights`
+methods in model implementation files recorded by the coverage DB. Module imports,
+class-body declarations and shared model wrappers do not identify a concrete model.
+Shard observations and composite models are unioned: an entry executing both a
+language model and a vision model keeps both identities. Different model sets
+have separate 20% quotas. Entries without model evidence in every served family
+are retained and counted as `unknown_model_entries` in the dedup reason.
+These identities distinguish implementations, not checkpoint sizes or weight IDs.
 
 Tier-1 selections, including overlap with coverage hits and whole-stage rule
 selections, are excluded from the groups and retained separately. CPU,
@@ -302,7 +312,8 @@ caller, or file-level impact bounds instead of direct changed-function rows.
 For shared blocks, an entry is removed only when redundant in every served GPU
 family. Representatives are pinned across all groups before any removal, so shared
 blocks can retain more than the requested fraction. The coverage reason records
-the ratio, groups, selected representatives and duplicate removals under `dedup`.
+the ratio, model sets, groups, selected representatives and duplicate removals
+under `dedup`.
 
 This policy preserves observed coverage of changed functions, not the full
 function coverage union. A function-level signature cannot distinguish branches,

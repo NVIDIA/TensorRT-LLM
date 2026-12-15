@@ -69,7 +69,13 @@ def test_dedup_only_removes_tier2_only_hits(
         {name: block_utils.Stage(name, "gpu", "x86", 1, 1)},
         SimpleNamespace(blocks=[block_utils.Block("gpu", 0, {}, [tier1, b, a])]),
         tmp_path,
-        SimpleNamespace(known_by_family=lambda: {family: entries}),
+        SimpleNamespace(
+            known_by_family=lambda: {family: entries},
+            model_classes_by_family=lambda: {
+                (family, entry): frozenset({("tensorrt_llm/_torch/models/modeling_x.py", "Model")})
+                for entry in entries
+            },
+        ),
     )
     assert result is not None
     assert result.removed == ({("gpu", 0): {b}} if tier1_mode == "filtered" else {})

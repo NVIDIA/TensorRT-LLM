@@ -49,6 +49,20 @@ _MIN_FUNCS = 30
 _SCHEMA_VERSION = "5"
 _STORAGE_SCHEMA = "compact-v1"
 
+# These implement shared loading/execution wrappers rather than concrete models.
+_SHARED_MODEL_FILES = {
+    f"tensorrt_llm/_torch/models/{name}.py"
+    for name in (
+        "modeling_auto",
+        "modeling_multimodal_encoder",
+        "modeling_multimodal_mixin",
+        "modeling_multimodal_utils",
+        "modeling_speculative",
+        "modeling_utils",
+    )
+}
+_MODEL_RUNTIME_METHODS = {"__init__", "forward", "load_weights"}
+
 _QUALIFIED_TEST_SQL = (
     "CASE WHEN case_stage.test='' THEN '' "
     "WHEN stage.name='' THEN case_stage.test "
@@ -270,6 +284,41 @@ class TouchDB:
         return out
 
     # -- forward lookup (debug / explain-why) --
+
+    def model_classes_by_family(self) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+        """Model implementation classes executed by each (family, nodeid).
+
+        Union shard observations and composite models. Module/class-body import
+        rows do not identify a running model: require a direct constructor,
+        forward, or weight-loading method in a model implementation. This is an
+        implementation identity, not a checkpoint, model-size, or quantization ID.
+        """
+        classes: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        rows = self._conn.execute(
+            "SELECT DISTINCT stage.name, case_stage.test, file.path, symbol.qualname "
+            "FROM file JOIN symbol ON symbol.file_id=file.id "
+            "JOIN touch ON touch.symbol_id=symbol.id "
+            "JOIN case_stage ON case_stage.id=touch.case_stage_id "
+            "JOIN stage ON stage.id=case_stage.stage_id "
+            "WHERE case_stage.test!='' AND ("
+            "file.path GLOB 'tensorrt_llm/_torch/models/modeling_*.py' OR "
+            "file.path GLOB 'tensorrt_llm/_torch/modeling_v2/models/*' OR "
+            "file.path GLOB 'tensorrt_llm/models/*/model.py') "
+            "AND (symbol.qualname GLOB '*.__init__' OR "
+            "symbol.qualname GLOB '*.forward' OR symbol.qualname GLOB '*.load_weights')"
+        )
+        for stage, nodeid, path, qualname in rows:
+            owner, _, method = qualname.rpartition(".")
+            if (
+                not stage
+                or path in _SHARED_MODEL_FILES
+                or method not in _MODEL_RUNTIME_METHODS
+                or not owner
+                or "<locals>" in owner
+            ):
+                continue
+            classes.setdefault((stage_family(stage), nodeid), set()).add((path, owner))
+        return {key: frozenset(value) for key, value in classes.items()}
 
     def files_touched_by(self, test: str) -> list[tuple[str, str]]:
         """`(file, qualname)` rows for a stage-prefixed `test`."""

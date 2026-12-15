@@ -71,6 +71,9 @@ class _FakeDB:
     def untrusted_tests(self, *_args) -> set[str]:
         return set()
 
+    def model_classes_by_family(self) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+        return {}
+
 
 @pytest.mark.parametrize("kind", ["runtime", "new_function", "module_binding", "test_file"])
 def test_dedup_projection_requires_direct_production_function_rows(
