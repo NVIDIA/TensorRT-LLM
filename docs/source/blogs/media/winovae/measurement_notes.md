@@ -36,13 +36,7 @@ python tests/microbenchmarks/bench_wan_vae.py \
 
 The B300 run used a 1100 W cap. Median SM clock and power across the two orders and samples with at least 50% GPU utilization were 1882 MHz and 1042 W. The GPU reported software power limiting in 97.5% of those samples.
 
-The saved data also includes the historical B300 and H200 test sweeps. The November 1 B300 records have no source revision. The October 22 H200 run used CUDA transforms with cuBLAS GEMMs at `e4d8920cf53f`. Those sweeps used the same warmup and CUPTI graph timing protocol. Their streaming step metric covers two latent frames producing eight output frames.
-
-### H200 reproduction
-
-The same 189-frame decode benchmark on an H200 completed the BF16 Wan VAE run at 7.502 s median GPU time. WinoVAE's first warmup invoked the CuTe DSL spatial F4 input transform targeting `sm_90a`. NVVM rejected the packed `f32x2` intrinsics with `F32x2 intrinsics are not supported on this architecture`. Separate runs of 189-frame encode and 901-frame decode hit the same compilation error during WinoVAE warmup. The spatial transform at `6a14b6531a` emits the same packed intrinsics. [Spatial transform source](https://github.com/NVIDIA/TensorRT-LLM/blob/6a14b6531a4ec18652d07f670c0e8f62b17d6bfc/tensorrt_llm/_torch/visual_gen/models/wan/kernels/spatial_winograd.py#L56-L107)
-
-On Thu 22 Oct 2026, an earlier implementation at `e4d8920cf53f` used CUDA transforms and cuBLAS batched GEMMs on H200. That implementation measured 7.65 to 2.61 s for decode and 2.44 to 0.92 s for encode on the same 189-frame 720p dimensions. These results describe the earlier kernels. [Historical measurements](data.json)
+The saved data also includes the November 1 B300 sweep at an unrecorded source revision. It used the same warmup and CUPTI graph timing protocol. Its streaming step metric covers two latent frames producing eight output frames.
 
 ### Spatial convolution sweep
 

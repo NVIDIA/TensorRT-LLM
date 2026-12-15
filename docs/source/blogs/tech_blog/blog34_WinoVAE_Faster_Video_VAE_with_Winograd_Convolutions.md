@@ -386,7 +386,7 @@ cuDNN's Winograd algorithms apply within a convolution. Folding upsampling and w
 
 At 1024 channels, spatial F4 is 1.8 to 2.4× faster than cuDNN. At 512 channels the gain falls to 1.3 to 1.7×. At 256 channels, unfused F4 is slower than cuDNN from 180 × 320 upward. For a 360 × 640 feature map it takes 858.2 µs, against 654.8 µs for cuDNN. The fused width-only F2 kernel finishes in 516.7 µs despite computing more products. Across the 256-channel sizes tested, the fused kernel beats cuDNN by 1.27 to 1.35×. That gain includes both direct filtering along height and keeping intermediates on chip.
 
-WinoVAE selects among these paths using the channel count and the temporal frames available at each decoder level. The cuBLAS path runs separate input and output transforms around batched GEMMs. The H200 compiler rejected the CuTe DSL spatial input transform for the tested video workloads. [H200 reproduction](../media/winovae/measurement_notes.md#h200-reproduction)
+WinoVAE selects among these paths using the channel count and the temporal frames available at each decoder level. The cuBLAS path runs separate input and output transforms around batched GEMMs.
 
 <a id="table-kernel-selection"></a>
 
@@ -429,7 +429,7 @@ The standalone benchmark uses 189 frames at 1280 × 720 with seeded random input
 | :--- | ---: | ---: | ---: | ---: |
 | B300 | 1.427 s | 0.440 s | 4.356 s | 1.235 s |
 
-On B300, WinoVAE is **3.53× faster for decode** and **3.24× faster for encode**. On H200, both WinoVAE video encode and decode stopped during warmup when the compiler rejected packed FP32 instructions in the spatial input transform. The companion notes record that result and the earlier H200 timings from the CUDA transform implementation. [H200 reproduction](../media/winovae/measurement_notes.md#h200-reproduction)
+On B300, WinoVAE is **3.53× faster for decode** and **3.24× faster for encode**.
 
 ### End-to-end generation latency on B300
 
@@ -493,7 +493,7 @@ On the matched 189-frame 720p workload in Table 3, peak allocation on the first 
 
 ## Benchmark and measurement notes
 
-Run the standalone benchmark from the TensorRT-LLM repository root with a CUDA-enabled build. It generates random weights and inputs and compares the BF16 Wan VAE and WinoVAE without downloading a checkpoint.
+Run the standalone benchmark from the TensorRT-LLM repository root on an NVIDIA Blackwell GPU with a CUDA-enabled build. It generates random weights and inputs and compares the BF16 Wan VAE and WinoVAE without downloading a checkpoint.
 
 ```bash
 python tests/microbenchmarks/bench_wan_vae.py \
