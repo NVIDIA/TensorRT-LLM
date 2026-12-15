@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only checks for scripts/check_niql_vendor.py on a copy of the vendored NIQL directory."""
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -187,12 +188,27 @@ def test_the_index_check_refuses_a_staged_file_the_manifest_does_not_list(
 
 
 def test_the_index_check_judges_the_staged_bytes(staged: Path):
-    """An edit that is not staged is not part of the commit; once staged, it fails the check."""
+    """An edit that is not staged is not part of the commit; once staged, it fails the check.
+
+    It fails it against the staged manifest: the manifest's update for the edit, left unstaged, is
+    not part of the commit either, while the directory check, which reads both files as they
+    stand, passes. A check that read the work tree's manifest in both modes would pass the commit.
+    """
     source = staged / NIQL / "src/niql_slice.c"
     source.write_bytes(source.read_bytes() + b"/* edited */\n")
     result = _check(staged, "--index")
     assert result.returncode == 0, result.stderr
     _git(staged, "add", str(NIQL / "src/niql_slice.c"))
+    manifest = staged / NIQL / "NIQL_VERSION"
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest.write_text(
+        "".join(
+            f"{digest}  src/niql_slice.c\n" if line.split()[-1:] == ["src/niql_slice.c"] else line
+            for line in manifest.read_text().splitlines(keepends=True)
+        )
+    )
+    result = _check(staged)
+    assert result.returncode == 0, result.stderr
     result = _check(staged, "--index")
     assert result.returncode == 1
     assert "niql/src/niql_slice.c: differs from its NIQL_VERSION sha256" in result.stderr
