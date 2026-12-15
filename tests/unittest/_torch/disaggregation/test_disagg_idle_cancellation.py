@@ -21,6 +21,7 @@ import zmq
 from _torch.pyexecutor.llm_request_factory import make_llm_request
 from coordinator_harness import CoordinatorHarness
 from fake_dist import FakeDistGroup, FakeDistRank
+from profiler_test_utils import select_regions
 from test_common.interface_checks import verify_instance
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
@@ -44,6 +45,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellationVote,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+from tensorrt_llm._torch.disaggregation.profiler import _ProfiledKvCacheTransceiver
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
     PyExecutorEffects,
@@ -4639,6 +4641,40 @@ def test_fp4_reaped_receive_keeps_first_outcome(
     aux.free_slot.assert_called_once_with(0)
     executor.resource_manager.free_resources.assert_called_once_with(request)
     tc._gen_allgather.assert_not_called()
+
+
+@pytest.mark.parametrize("peer_first", [True, False], ids=["peer-first", "client-first"])
+def test_profiled_fp4_receive_waits_for_both_writers(
+    executor: PyExecutor, monkeypatch: pytest.MonkeyPatch, peer_first: bool
+) -> None:
+    """Report a peer failure or clean cancellation only after KV and AUX have both drained."""
+    req = _request(1)
+    owner = _require_v2_transceiver(executor)
+    session, aux = _published_receive(executor, req)
+    monkeypatch.setattr(owner, "request_and_receive_async", lambda req: None)
+    select_regions(monkeypatch, "kv")
+    wrapper = _ProfiledKvCacheTransceiver(owner, "NIXL", 0)
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        wrapper.request_and_receive_async(req)
+        assert session.cancel_local(by_peer=peer_first)
+        session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+        assert wrapper.check_gen_transfer_status(0).cancelled_requests == []
+        aux.free_slot.assert_not_called()
+        with torch.profiler.record_function("test::last_writer"):
+            session.process_aux_agent_result(0, AgentResult.SUCCESS)
+        status = wrapper.check_gen_transfer_status(0)
+        assert status.cancelled_requests == [req]
+        assert status.completed_request_ids == status.error_request_ids == []
+        assert status.backend_failed_request_ids == ()
+        assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        assert wrapper.check_gen_transfer_status(0).cancelled_requests == []
+        aux.free_slot.assert_called_once_with(0)
+
+    terminal = "failed" if peer_first else "cancelled"
+    assert [
+        e.name for e in profile.events() if e.name.startswith(("trtllm::kv_transfer_", "test::"))
+    ] == ["trtllm::kv_transfer_submit", "test::last_writer", f"trtllm::kv_transfer_{terminal}"]
 
 
 @pytest.mark.parametrize("source", ["fail_admission", "record_recovery_failure"])
