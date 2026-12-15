@@ -388,9 +388,11 @@ def cep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
             f"max_batch_size {max_batch_size} (cep2's Engram request-slot map holds at most "
             f"{_CEP2_MAX_REQS} requests)"
         )
+    text = _text_config(model_config)
     kv_cfg = getattr(llm_args, "kv_cache_config", None)
     if kv_cfg is not None and bool(getattr(kv_cfg, "enable_block_reuse", True)):
         from tensorrt_llm._torch.configs.deepseek_v41 import (
+            bounded_replay_tokens,
             decoder_bounded_replay_enabled,
             encoder_replay_enabled,
         )
@@ -400,13 +402,24 @@ def cep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
         # computed (`_cp_state` publishes chunk endpoints only). Encoder replay adjusts odd hits to
         # replay that partner row instead.
         max_num_tokens = getattr(llm_args, "max_num_tokens", None)
-        if not decoder_bounded_replay_enabled() or not encoder_replay_enabled(
-            max_num_tokens=max_num_tokens, replay_window=140
-        ):
+        window_size = int(getattr(text, "sliding_window", None) or TOKENS_PER_BLOCK)
+        if not decoder_bounded_replay_enabled():
+            encoder_on = False
+        else:
+            try:
+                replay_window = max(window_size, bounded_replay_tokens(window_size))
+                encoder_on = encoder_replay_enabled(
+                    max_num_tokens=max_num_tokens, replay_window=replay_window
+                )
+            except ValueError as exc:
+                refused.append(str(exc))
+                encoder_on = True
+        if not encoder_on:
             refused.append(
                 "kv_cache_config.enable_block_reuse without Encoder replay "
-                "(TRTLLM_V41_ENCODER_REPLAY=0 or TRTLLM_V41_DECODER_BOUNDED_REPLAY=0; odd "
-                "partial-prefix hits would read unpublished ratio-2 compressor state on the peer)"
+                "(TRTLLM_V41_ENCODER_REPLAY=0, TRTLLM_V41_DECODER_BOUNDED_REPLAY=0, or "
+                "max_num_tokens <= bounded replay window; odd partial-prefix hits would read "
+                "unpublished ratio-2 compressor state on the peer)"
             )
     spec_config = getattr(model_config, "spec_config", None)
     if spec_config is not None:
@@ -431,7 +444,6 @@ def cep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
         )
     # The attention block is replicated on both ranks (attention context parallelism), so every rank runs all the
     # query heads: the sparse decode and shared-bank context kernels serve 64.
-    text = _text_config(model_config)
     heads = getattr(text, "num_attention_heads", None)
     if heads is not None and heads != 64:
         refused.append(f"num_attention_heads {heads} (cep2's attention kernels run 64 query heads)")
