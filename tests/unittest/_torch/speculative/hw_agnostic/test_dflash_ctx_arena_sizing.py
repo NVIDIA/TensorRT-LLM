@@ -52,6 +52,7 @@ def _worker():
     worker._validate_draft_attention_backend = MagicMock()
     worker._ctx_buf_inited = False
     worker._ctx_kv_manager = None
+    worker._private_tail_requests = set()
     # max_draft_len is a read-only property reading spec_config, so set the
     # config and let the property answer, rather than shadowing it.
     worker.spec_config = MagicMock(max_draft_len=7, tokens_per_gen_step=8)
@@ -76,7 +77,7 @@ def _metadata(*, declares_max_seq_len):
 def _size_arena(metadata):
     """Run the sizing path and return the ``_max_ctx`` it settled on."""
     worker = _worker()
-    draft_model = MagicMock(block_size=8)
+    draft_model = MagicMock(block_size=8, kv_cache_scales=None)
     draft_model.config = MagicMock(max_position_embeddings=POSITION_TABLE)
     spec_metadata = MagicMock(max_num_requests=32, num_seq_slots=32)
 
