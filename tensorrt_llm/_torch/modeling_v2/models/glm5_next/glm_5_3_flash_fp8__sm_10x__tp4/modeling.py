@@ -30,6 +30,7 @@ mHC layers on catalog and target operations, ``weights.py`` reads the checkpoint
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Union
 
 import torch
@@ -48,7 +49,6 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
 )
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
-from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
@@ -71,6 +71,13 @@ from .layers.mla import MlaLayer, SparseAttentionScratch
 from .layers.streams import AuxStream
 from .ops.comm.mhc_ar_boundary import WORLD as _FUSED_BOUNDARY_WORLD
 from .ops.comm.mhc_ar_boundary import mhc_ar_boundary
+from .ops.comm.sp_collectives import WORLD as _SP_WORLD
+from .ops.comm.sp_collectives import (
+    SpWorkspace,
+    sp_allgather,
+    sp_gather_ffn_inputs,
+    sp_reducescatter,
+)
 from .ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
 from .ops.moe.decode_moe import MAX_ROWS as _DECODE_MOE_ROWS
 from .ops.moe.prefill_moe import PrefillMoeWorkspace
@@ -124,9 +131,10 @@ _KDA_REPLAY_FIELDS = (
 
 class _Comm:
     """This rank's TP collectives: the all-reduce (one-shot up to ``_ONESHOT_MAX_ROWS`` rows,
-    NCCL above), and the all-gather / reduce-scatter of sequence-parallel prefill."""
+    NCCL above), and the all-gather / reduce-scatter of sequence-parallel prefill (peer-store
+    kernels on the group's sequence-parallel workspace, NCCL for steps it does not hold)."""
 
-    def __init__(self, mapping: ParallelMapping) -> None:
+    def __init__(self, mapping: ParallelMapping, max_tokens: int) -> None:
         self.tp_size = mapping.tp_size
         self.tp_rank = mapping.tp_rank
         self.group = list(mapping.tp_group)
@@ -138,6 +146,15 @@ class _Comm:
         # The fused boundary stores through the workspace's peer pointers, which are null
         # without peer access (the library all-reduce then falls back to NCCL).
         self.peer_access = can_access_peer(mapping)
+        # The prefill all-gather / reduce-scatter's workspace, for steps of up to the engine's
+        # token budget; TRTLLM_GLM53_SP_PUSH=0 keeps every one on NCCL.
+        self.sp: Optional[SpWorkspace] = None
+        if (
+            self.tp_size == _SP_WORLD
+            and self.peer_access
+            and os.environ.get("TRTLLM_GLM53_SP_PUSH", "1") == "1"
+        ):
+            self.sp = SpWorkspace(mapping, max_tokens)
 
     def allreduce(self, x: torch.Tensor) -> torch.Tensor:
         args = self.small if x.shape[0] <= _ONESHOT_MAX_ROWS else self.large
@@ -155,14 +172,25 @@ class _Comm:
 
     def gather(self, local: torch.Tensor, num_rows: int) -> torch.Tensor:
         """Every rank's rows ``local`` stacked in rank order, cut to ``num_rows``."""
-        return allgather(local, None, self.group, self.process_group)[:num_rows]
+        return sp_allgather(local, num_rows, self.sp, self.group, self.process_group)
+
+    def gather_ffn(
+        self,
+        x_fp8: torch.Tensor,
+        x_scale: torch.Tensor,
+        logits: Optional[torch.Tensor],
+        num_rows: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Every rank's FP8 rows, K-block-major 1 x 128 scales and router logits (or None),
+        gathered in rank order and cut to ``num_rows``."""
+        return sp_gather_ffn_inputs(
+            x_fp8, x_scale, logits, num_rows, self.sp, self.group, self.process_group
+        )
 
     def scatter(self, partial: torch.Tensor, rows: int) -> torch.Tensor:
-        """This rank's ``rows`` rows of the sum of every rank's ``partial``."""
-        pad = rows * self.tp_size - partial.shape[0]
-        if pad:
-            partial = torch.nn.functional.pad(partial, (0, 0, 0, pad))
-        return reducescatter(partial, None, self.group, self.process_group)
+        """This rank's ``rows`` rows of the sum of every rank's ``partial`` (rows past the
+        step's, the padding of the last blocks, sum to zero)."""
+        return sp_reducescatter(partial, rows, self.sp, self.group, self.process_group)
 
     def gather_vocab(self, local: torch.Tensor) -> torch.Tensor:
         """``[rows, vocab / tp]`` shards -> ``[rows, vocab]``, rank-major along the vocabulary."""
@@ -385,25 +413,14 @@ class PrefillTarget:
         Every FFN GEMM input is the 1 x 128 block-FP8 quantization of the row, a per-row
         function: each rank quantizes its own rows (and runs the router on them), and the
         gather moves FP8 rows, their scales and the router logits instead of BF16 rows every
-        rank would quantize again. The three travel as one byte row per token, so the step
-        pays one all-gather per FFN instead of three.
+        rank would quantize again, all three in one collective that writes the layouts the
+        GEMMs read.
         """
-        comm = self.comm
-        hidden = x.shape[-1]
         x_fp8, x_scale = fp8_quantize_1x128(x)
         moe = isinstance(mlp, MoeLayer)
-        # Each token's row: its FP8 values, its FP32 1 x 128 scales (row-major), then for the
-        # MoE its FP32 router logits; every section is a multiple of 16 bytes.
-        parts = [x_fp8.view(torch.uint8), x_scale.t().contiguous().view(torch.uint8)]
+        logits = mlp.router_logits(x) if moe else None
+        x_fp8, x_scale, logits = self.comm.gather_ffn(x_fp8, x_scale, logits, num_tokens)
         if moe:
-            parts.append(mlp.router_logits(x).view(torch.uint8))
-        full = comm.gather(torch.cat(parts, dim=1), num_tokens)
-        scale_end = hidden + hidden // 128 * 4
-        x_fp8 = full[:, :hidden].contiguous().view(torch.float8_e4m3fn)
-        # Returned to the K-block-major layout the GEMMs read.
-        x_scale = full[:, hidden:scale_end].contiguous().view(torch.float32).t().contiguous()
-        if moe:
-            logits = full[:, scale_end:].contiguous().view(torch.float32)
             return mlp.prefill_partial(x_fp8, x_scale, logits, self.moe_workspace)
         return mlp.partial_from_fp8(x_fp8, x_scale)
 
@@ -681,7 +698,7 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         assert self.w is not None, "post_load_weights before load_weights"
         dims = self.dims
         mapping = self.model_config.mapping
-        self.comm = _Comm(mapping)
+        self.comm = _Comm(mapping, self.model_config.max_num_tokens)
         aux = AuxStream()
         scratch = SparseAttentionScratch(dims)
         self.layers = []

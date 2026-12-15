@@ -161,6 +161,15 @@ the first pass's generation rows, as CUDA graphs the first time it meets a reque
 count and replays them in later steps with that count, the same launches as the eager
 passes. `TRTLLM_GLM53_DRAFT_PASS_GRAPHS=0` keeps them eager.
 
+## Sequence-parallel collectives
+
+Steps with context rows all-gather and reduce-scatter their rows with peer-store kernels
+over NVLink rather than NCCL. The results are NCCL's bit for bit: the reduce-scatter adds
+in the order of the NCCL ring on four GPUs. The kernels need peer access between the four
+GPUs and a workspace on each of 16 KiB per token of the engine's token budget (512 MiB at
+`--max_num_tokens 32768`). Without peer access, and for blocks the workspace does not hold,
+the target uses NCCL. `TRTLLM_GLM53_SP_PUSH=0` keeps every step on NCCL.
+
 ## Updating the rollout policy
 
 Start with the block-FP8 checkpoint and `load_format: auto`. Set `modeling_v2: require`,
