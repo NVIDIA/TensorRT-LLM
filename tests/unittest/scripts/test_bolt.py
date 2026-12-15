@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import shutil
 import stat
 import subprocess
@@ -359,21 +360,27 @@ def test_apply_repacks_tarball_as_gzip(
 
 
 def _tar_apply_args(
-    tmp_path: Path, wheel_count: int = 1, loose: bool = False, dry_run: bool = False
+    tmp_path: Path,
+    wheel_count: int = 1,
+    loose: bool = False,
+    dry_run: bool = False,
+    version_prefix: str = "1.4.0rc",
 ) -> argparse.Namespace:
     profiles = tmp_path / "profiles"
-    profiles.mkdir()
+    profiles.mkdir(parents=True)
     (profiles / "libfoo.yaml").write_text("profile")
     (profiles / "libloose.yaml").write_text("profile")
     tree = tmp_path / "source" / "TensorRT-LLM"
     tree.mkdir(parents=True)
+    first_wheel_name = f"tensorrt_llm-{version_prefix}1-cp312-cp312-manylinux_2_39_aarch64.whl"
     for index in range(wheel_count):
-        wheel = tree / (f"tensorrt_llm-1.4.0rc{index + 1}-cp312-cp312-manylinux_2_39_aarch64.whl")
+        version = f"{version_prefix}{index + 1}"
+        wheel = tree / f"tensorrt_llm-{version}-cp312-cp312-manylinux_2_39_aarch64.whl"
         _build_wheel(
             wheel,
             {
                 "tensorrt_llm/libs/libfoo.so": (b"\x7fELF original", 0o644),
-                "tensorrt_llm-1.4.0rc1.dist-info/RECORD": (
+                f"tensorrt_llm-{version}.dist-info/RECORD": (
                     "tensorrt_llm/libs/libfoo.so,,\n",
                     0o644,
                 ),
@@ -389,9 +396,7 @@ def _tar_apply_args(
         wheel=None,
         tarball=input_tar,
         output=tmp_path / "output.tar.gz",
-        output_wheel=tmp_path
-        / "published-wheel"
-        / "tensorrt_llm-1.4.0rc1-cp312-cp312-manylinux_2_39_aarch64.whl",
+        output_wheel=tmp_path / "published-wheel" / first_wheel_name,
         strip=False,
         dry_run=dry_run,
         manifest=None,
@@ -407,8 +412,9 @@ def _fake_bolt(elf: Path, _profile: Path, _flags: list[str], _strip: bool, dry_r
 def test_tar_exports_the_already_processed_wheel(
     apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    args = _tar_apply_args(tmp_path)
-    original_tar = args.tarball.read_bytes()
+    first = _tar_apply_args(tmp_path / "run1", version_prefix="1.4.0rc")
+    second = _tar_apply_args(tmp_path / "run2", version_prefix="1.5.0rc")
+    original_tar = first.tarball.read_bytes()
     real_which = shutil.which
     monkeypatch.setattr(
         shutil,
@@ -428,36 +434,37 @@ def test_tar_exports_the_already_processed_wheel(
 
     monkeypatch.setattr(apply_bolt, "process_wheel", process_once)
     reused_workdir = tmp_path / "work"
-    # Pre-seed an older wheel in the shared workdir to verify reused --workdir isolation.
-    stale_dir = reused_workdir / "extract" / "TensorRT-LLM"
-    stale_dir.mkdir(parents=True)
-    (stale_dir / "tensorrt_llm-0.0.1-cp312-cp312-manylinux_2_39_aarch64.whl").write_bytes(b"old")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "apply_bolt.py",
-            "--tarball",
-            str(args.tarball),
-            "--profiles",
-            str(args.profiles),
-            "--output",
-            str(args.output),
-            "--output-wheel",
-            str(args.output_wheel),
-            "--workdir",
-            str(reused_workdir),
-        ],
-    )
-    assert apply_bolt.main() == 0
-    assert processed == [args.output_wheel.name]
-    assert args.tarball.read_bytes() == original_tar
-    with tarfile.open(args.output) as archive:
-        member = archive.extractfile(f"TensorRT-LLM/{args.output_wheel.name}")
-        assert member is not None
-        assert member.read() == args.output_wheel.read_bytes()
-    with zipfile.ZipFile(args.output_wheel) as archive:
-        assert archive.read("tensorrt_llm/libs/libfoo.so") == b"\x7fELF original optimized"
+    for args in (first, second):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "apply_bolt.py",
+                "--tarball",
+                str(args.tarball),
+                "--profiles",
+                str(args.profiles),
+                "--output",
+                str(args.output),
+                "--output-wheel",
+                str(args.output_wheel),
+                "--workdir",
+                str(reused_workdir),
+            ],
+        )
+        assert apply_bolt.main() == 0
+    assert processed == [first.output_wheel.name, second.output_wheel.name]
+    assert first.tarball.read_bytes() == original_tar
+    assert list(reused_workdir.glob("extract-*")) == []
+    for args in (first, second):
+        with tarfile.open(args.output) as archive:
+            wheel_members = [m.name for m in archive.getmembers() if m.name.endswith(".whl")]
+            assert wheel_members == [f"TensorRT-LLM/{args.output_wheel.name}"]
+            member = archive.extractfile(wheel_members[0])
+            assert member is not None
+            assert member.read() == args.output_wheel.read_bytes()
+        with zipfile.ZipFile(args.output_wheel) as archive:
+            assert archive.read("tensorrt_llm/libs/libfoo.so") == b"\x7fELF original optimized"
 
 
 def test_tar_export_requires_the_wheel_itself_to_be_bolted(
@@ -563,7 +570,12 @@ def test_apply_latest_optional_wheel_argument(tmp_path: Path, export_wheel: bool
     command = ["bash", str(script), "main", "aarch64-linux-gnu", str(input_tar), "out.tar.gz"]
     if export_wheel:
         command.append("published wheels/original.whl")
-    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"ARTIFACTORY_NETRC", "ARTIFACTORY_NETRC_REMOVE_AFTER_READ"}
+    }
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
     arguments = captured.read_text().splitlines()
     assert arguments[:2] == ["--tarball", str(input_tar)]
