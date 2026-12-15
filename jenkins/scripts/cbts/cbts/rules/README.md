@@ -603,7 +603,6 @@ including at the repository root or under `scripts/` and `jenkins/`.
 | `.clang-format`, `.clang-tidy`, `.clangd`, `.cmake-format.json`, `.editorconfig`, `.cursorignore` | Formatting and editor settings |
 | `.coderabbit.yaml`, `.nspect-allowlist.toml` | Review and security checks |
 | `scripts/bandit.yaml`, `jenkins/license_cpp.json` | External checks |
-| `jenkins/config/maintenance_stages.txt` | Scheduling only. To validate restored stages, follow the [maintenance recovery instructions](../../../../AGENTS.md#stage-maintenance). |
 | `legacy-files.txt`, `ruff-legacy.toml`, `ruff-legacy-baseline.json` | Legacy lint configuration |
 | `scripts/templates/precommit-legacy-files.j2`, `scripts/templates/pyproject-format-exclude.j2`, `scripts/templates/ruff-legacy.toml.j2` | Lint configuration templates |
 | `scripts/check_mock_interfaces.py`, `tests/test_common/interface_checks.py`, `tests/test_common/interface_checks.md` | Advisory mock-interface checks and documentation |
