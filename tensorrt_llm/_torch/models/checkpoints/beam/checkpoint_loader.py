@@ -7,7 +7,7 @@
 from which each rank builds one with the HF loaders, or an instance passed through the
 LLM API's `checkpoint_loader`. The native loader constructs the
 target, materializes it on the rank's device and then calls `load_weights(checkpoint_dir,
-mapping, model=...)`; this loader hands the directory to the target's `load_checkpoint`,
+mapping, model=...)`; this loader hands the directory to the target's `load_beam_checkpoint`,
 which streams bounded tiles straight into the target's own rank-local storage (packed E2M1
 codes, E4M3 block scales, FP32 scalars, BF16/FP32 dense tensors) as one all-rank transaction,
 and returns no weight dictionary. The native lifecycle continues as for any preloaded checkpoint
@@ -154,7 +154,7 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
     """Preload the Beam NVFP4 full-model target; read a drafter's weights after it.
 
     `kv_cache_scales` (`read_kv_cache_scales`) is the FP8 KV cache's scale table, handed to
-    the target's `load_checkpoint` on every rank; None for a BF16 KV cache. The registered
+    the target's `load_beam_checkpoint` on every rank; None for a BF16 KV cache. The registered
     factory resolves the configured file and optional environment override. `weight_loader`,
     `weight_mapper` and `config_loader` are the native factory's HF loaders.
     """
@@ -200,15 +200,15 @@ class BeamNvfp4CheckpointLoader(HfCheckpointLoader):
             return self._load_draft_weights(checkpoint_dir, mapping, **kwargs)
         self._preloaded = False
         self._target_dir = None
-        load_checkpoint = getattr(model, "load_checkpoint", None)
-        if not callable(load_checkpoint):
+        load_beam_checkpoint = getattr(model, "load_beam_checkpoint", None)
+        if not callable(load_beam_checkpoint):
             raise TypeError(
                 f"BeamNvfp4CheckpointLoader received {type(model).__name__}, which has no callable "
-                "load_checkpoint(checkpoint_dir, kv_cache_scales=...). Check the ModelingV2 "
+                "load_beam_checkpoint(checkpoint_dir, kv_cache_scales=...). Check the ModelingV2 "
                 "routing diagnostics for why the Beam NVFP4 target was not selected."
             )
         self._check_kv_cache_scales(model, mapping)
-        load_checkpoint(checkpoint_dir, kv_cache_scales=self.kv_cache_scales)
+        load_beam_checkpoint(checkpoint_dir, kv_cache_scales=self.kv_cache_scales)
         self._target_dir = os.path.realpath(checkpoint_dir)
         self._preloaded = True
         return {}

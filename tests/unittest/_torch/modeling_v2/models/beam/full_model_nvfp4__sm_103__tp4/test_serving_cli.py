@@ -199,7 +199,7 @@ def test_unusable_environment_table_fails_the_loader_build(tmp_path, monkeypatch
 
 def _target(algo, drafter=None):
     return SimpleNamespace(
-        kv_cache_quant_algo=algo, draft_model=drafter, load_checkpoint=mock.Mock()
+        kv_cache_quant_algo=algo, draft_model=drafter, load_beam_checkpoint=mock.Mock()
     )
 
 
@@ -223,12 +223,12 @@ def test_target_load_carries_the_agreed_table(tmp_path, gather):
     loader = weights.BeamNvfp4CheckpointLoader(kv_cache_scales=table)
     model = _target(QuantAlgo.FP8, drafter=object())
     assert _load(loader, model, str(tmp_path)) == {}
-    model.load_checkpoint.assert_called_once_with(str(tmp_path), kv_cache_scales=table)
+    model.load_beam_checkpoint.assert_called_once_with(str(tmp_path), kv_cache_scales=table)
     assert loader.is_weights_preloaded()
     gather.assert_called_once_with((table["sha256"], table["target"], table["draft"]))
     bf16 = _target(None)
     _load(weights.BeamNvfp4CheckpointLoader(), bf16)
-    bf16.load_checkpoint.assert_called_once_with("/target", kv_cache_scales=None)
+    bf16.load_beam_checkpoint.assert_called_once_with("/target", kv_cache_scales=None)
     gather.assert_called_with(None)
 
 
@@ -255,7 +255,7 @@ def test_target_load_refuses_a_table_that_does_not_match_the_kv_cache(
     loader = weights.BeamNvfp4CheckpointLoader(kv_cache_scales=tables[table])
     with pytest.raises(ValueError, match=reason):
         _load(loader, model)
-    model.load_checkpoint.assert_not_called()
+    model.load_beam_checkpoint.assert_not_called()
     assert not loader.is_weights_preloaded()
     gather.assert_called_once()
 
@@ -266,7 +266,7 @@ def test_target_load_refuses_ranks_with_different_tables(tmp_path, gather):
     model = _target(QuantAlgo.FP8, drafter=object())
     with pytest.raises(ValueError, match="ranks hold different FP8 KV-cache scale tables"):
         _load(weights.BeamNvfp4CheckpointLoader(kv_cache_scales=table), model)
-    model.load_checkpoint.assert_not_called()
+    model.load_beam_checkpoint.assert_not_called()
 
 
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
