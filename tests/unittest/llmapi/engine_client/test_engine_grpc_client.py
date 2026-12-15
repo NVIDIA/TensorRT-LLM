@@ -3471,14 +3471,22 @@ def test_grpc_proxy_frame_row_remap_preserves_all_fields(
     """Remapping handle or stop reason keeps every FrameRow field intact without mutating input."""
     import dataclasses
 
+    from tensorrt_llm.executor import GenerationRequest
     from tensorrt_llm.llmapi.engine_client import grpc_proxy as grpc_proxy_mod
+    from tensorrt_llm.sampling_params import SamplingParams
 
     proxy = _make_stub_proxy()
-    _register(proxy, 42, 7)
+    req = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(use_beam_search=True, best_of=4, n=4, max_tokens=4),
+    )
+    _register(proxy, 42, 7, req)
     proxy._stop_entries_by_client[42] = ([(99, (99,))], set())
     captured: list[wire_codec.FrameRow] = []
 
-    def _capture_decode(rows: list[wire_codec.FrameRow], **_kwargs: object) -> list[object]:
+    def _capture_decode(
+        rows: list[wire_codec.FrameRow], *_args: object, **_kwargs: object
+    ) -> list[object]:
         captured.extend(rows)
         return []
 
@@ -3505,6 +3513,8 @@ def test_grpc_proxy_frame_row_remap_preserves_all_fields(
     remapped = captured[0]
     assert remapped is not row
     assert row.handle == 7
+    assert row.finish == pb.common_pb2.FINISH_REASON_STOP_SEQUENCE
+    assert row.stop_index == 0
     assert remapped.handle == 42
     assert remapped.finish == pb.common_pb2.FINISH_REASON_END_ID
     assert remapped.stop_index == wire_codec.NO_STOP_INDEX

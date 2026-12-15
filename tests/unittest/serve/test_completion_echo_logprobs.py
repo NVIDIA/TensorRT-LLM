@@ -27,7 +27,7 @@ from unittest.mock import patch
 import pytest
 from test_common.engine_client import make_stub_proxy
 from test_common.serve.app_factory import AggConfig, ServeTestEnv
-from test_common.serve.fakes import FakeAsyncLLM, ScriptedOutput, ScriptedStep
+from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedStep
 
 from tensorrt_llm.llmapi.engine_client.result import Logprob
 from tensorrt_llm.logger import logger
@@ -523,7 +523,7 @@ def test_the_completion_route_asks_an_external_engine_for_no_prompt_logprobs(
 ) -> None:
     """Omit prompt logprobs for an external engine that does not advertise them."""
     server = serve_env.build_openai_server(AggConfig())
-    assert isinstance(server.generator, FakeAsyncLLM)
+    assert isinstance(server.generator, FakeLLM)
     monkeypatch.setattr(server.generator, "_executor", make_stub_proxy(), raising=False)
     server.generator.script(
         ScriptedOutput(

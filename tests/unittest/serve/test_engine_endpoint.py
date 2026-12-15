@@ -1761,6 +1761,7 @@ def test_llm_rejects_engine_overrides_before_mutating_env(
 )
 def test_llm_accepts_matching_engine_overrides(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     name: str,
     process_value: str,
     override_value: object,
@@ -1779,7 +1780,7 @@ def test_llm_accepts_matching_engine_overrides(
         "tensorrt_llm.llmapi.engine_client.grpc_proxy.GenerationExecutorGrpcProxy", connect
     )
     with pytest.raises(RuntimeError, match="stop at connection"):
-        LLM(model="org/model", env_overrides={name: override_value})
+        LLM(model=str(_make_minimal_model_dir(tmp_path)), env_overrides={name: override_value})
     assert connect.call_count == 1
 
 
