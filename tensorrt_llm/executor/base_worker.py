@@ -100,6 +100,45 @@ def _init_hf_modules():
 _init_hf_modules()
 
 
+def _speculative_prompt_embeds_unsupported_reason(llm_args: BaseLlmArgs,
+                                                  engine: Any) -> Optional[str]:
+    """Why this engine's speculative decoding cannot take prompt_embeds, or None.
+
+    Only one-model MTP-Eagle whose MTP layer declares ``takes_prompt_embeds_rows``
+    gives the drafter the rows; every other drafter would read placeholder ids.
+    """
+    from .._torch.pyexecutor.engine.runners.common import get_speculative_model
+    from ..llmapi.llm_args import MTPDecodingConfig
+    spec_config = llm_args.speculative_config
+    mode = spec_config.spec_dec_mode
+    if not (isinstance(spec_config, MTPDecodingConfig)
+            and mode.is_mtp_eagle_one_model()):
+        return f"decoding mode {mode.name}; only one-model MTP-Eagle is supported"
+    if spec_config.use_dynamic_tree:
+        return "MTP-Eagle with a dynamic tree"
+    if spec_config.sa_config is not None:
+        return "MTP-Eagle with the suffix automaton enhancer"
+    if spec_config.use_relaxed_acceptance_for_thinking:
+        return "MTP-Eagle with relaxed acceptance"
+    if spec_config._use_shared_kv_cache:
+        return "MTP-Eagle drafting over the target KV cache"
+    if llm_args.parallel_config.pp_size > 1:
+        return "pipeline parallelism"
+    draft_model = get_speculative_model(engine.model_engine.model).draft_model
+    draft_layer = draft_model.mtp_layers[0]
+    if not getattr(draft_layer, "takes_prompt_embeds_rows", False):
+        return f"MTP layer {type(draft_layer).__name__}"
+    target_keys_rows = getattr(engine.kv_cache_manager,
+                               "keys_prompt_embeds_rows", False)
+    draft_manager = engine.draft_kv_cache_manager
+    if (target_keys_rows and draft_manager is not None
+            and not getattr(draft_manager, "keys_prompt_embeds_rows", False)):
+        # The salt drops the row digest when the target keys blocks by rows.
+        return (f"a draft KV cache manager ({type(draft_manager).__name__}) "
+                "that keys blocks by token ids alone")
+    return None
+
+
 class BaseWorker(GenerationExecutor):
 
     class WorkerExit(GeneratorExit):
@@ -144,6 +183,8 @@ class BaseWorker(GenerationExecutor):
         self.llm_args = llm_args
 
         self.engine = None
+        # Set with the engine: why its speculative decoding refuses prompt_embeds.
+        self._speculative_prompt_embeds_reason: Optional[str] = None
         self.result_queue: Optional[IpcQueue] = None
         # Set by worker_main: its proxy holds every caller's GenerationResult (see submit).
         self.proxy_holds_results = False
@@ -231,6 +272,10 @@ class BaseWorker(GenerationExecutor):
 
         self.max_seq_len = self.llm_args.max_seq_len
         self.engine = create_py_executor(**args)
+        if self.llm_args.speculative_config is not None:
+            self._speculative_prompt_embeds_reason = (
+                _speculative_prompt_embeds_unsupported_reason(
+                    self.llm_args, self.engine))
         # Model construction may update the maximum sequence length.
         if self.engine.max_seq_len is not None:
             self.max_seq_len = self.engine.max_seq_len
@@ -480,8 +525,9 @@ class BaseWorker(GenerationExecutor):
         if self.llm_args is None:
             raise RequestError("prompt_embeds requires the PyTorch backend.")
         unsupported = []
-        if self.llm_args.speculative_config is not None:
-            unsupported.append("speculative decoding")
+        if self._speculative_prompt_embeds_reason is not None:
+            unsupported.append("speculative decoding (" +
+                               self._speculative_prompt_embeds_reason + ")")
         parallel_config = self.llm_args.parallel_config
         if parallel_config.enable_attention_dp:
             unsupported.append("attention data parallelism")

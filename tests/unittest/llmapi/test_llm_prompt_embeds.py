@@ -31,6 +31,7 @@ from tensorrt_llm.llmapi import (
     CapacitySchedulerPolicy,
     CudaGraphConfig,
     KvCacheConfig,
+    MTPDecodingConfig,
     SchedulerConfig,
     TorchCompileConfig,
 )
@@ -44,6 +45,7 @@ from .model_paths import get_model_path
 pytestmark = pytest.mark.threadleak(enabled=False)
 
 QWEN3 = "Qwen3/Qwen3-0.6B"
+QWEN3_5 = "Qwen3.5-4B"  # one MTP layer
 TINYLLAMA = "llama-models-v2/TinyLlama-1.1B-Chat-v1.0"
 
 PROMPTS = [
@@ -72,15 +74,15 @@ def _run(llm: LLM, requests: list, salt: Optional[str] = None) -> List[List[int]
     return [list(o.outputs[0].token_ids) for o in outputs]
 
 
-def _embedding_table(model_dir: str) -> torch.Tensor:
-    """Read the input embedding table from the checkpoint."""
+def _embedding_table(model_dir: str, key: str = "model.embed_tokens.weight") -> torch.Tensor:
+    """Read the input embedding table ``key`` from the checkpoint."""
     for name in sorted(os.listdir(model_dir)):
         if not name.endswith(".safetensors"):
             continue
         with safe_open(os.path.join(model_dir, name), "pt") as f:
-            if "model.embed_tokens.weight" in f.keys():
-                return f.get_tensor("model.embed_tokens.weight")
-    raise FileNotFoundError(f"no embed_tokens.weight under {model_dir}")
+            if key in f.keys():
+                return f.get_tensor(key)
+    raise FileNotFoundError(f"no {key} under {model_dir}")
 
 
 def _token_ids(llm: LLM, prompts: List[str]) -> List[List[int]]:
@@ -321,6 +323,71 @@ def test_chunked_prefill(model_dir: str, table: torch.Tensor) -> None:
             {"prompt_embeds": table[torch.tensor(ids[1])]},
         ]
         assert _run(chunked, requests) == expected
+
+
+def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The MTP layer's fc input at draft step 0, captured over the context
+    # tokens of every pass, equals the token-id run's when the rows are the
+    # embeddings of the true ids and the scheduled ids are placeholders (id 0).
+    # It covers rows at a chunk's start, a row past the chunk (read through the
+    # lookahead token), a request without rows in the same batch, and a second
+    # run that starts after a prefix-cache hit.
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextMTP
+
+    model = get_model_path(QWEN3_5)
+    if not os.path.isdir(model):
+        pytest.skip(f"{model} not found")
+    table = _embedding_table(model, "model.language_model.embed_tokens.weight")
+    # The worker runs in this process, so the capture below sees its forwards.
+    monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+    captured: List[torch.Tensor] = []
+    forward = Qwen3NextMTP.forward
+
+    def capture_step0_fc_input(self, *args, **kwargs) -> torch.Tensor:
+        attn_metadata = kwargs["attn_metadata"]
+        if attn_metadata.num_contexts == 0:
+            return forward(self, *args, **kwargs)
+        num_ctx_tokens = attn_metadata.num_ctx_tokens
+        handle = self.fc.register_forward_pre_hook(
+            lambda _, fc_args: captured.append(fc_args[0][:num_ctx_tokens].float().cpu())
+        )
+        try:
+            return forward(self, *args, **kwargs)
+        finally:
+            handle.remove()
+
+    monkeypatch.setattr(Qwen3NextMTP, "forward", capture_step0_fc_input)
+    with LLM(
+        model=model,
+        speculative_config=MTPDecodingConfig(max_draft_len=3),
+        kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.3, enable_block_reuse=True),
+        enable_chunked_prefill=True,
+        max_num_tokens=64,
+        max_batch_size=2,
+    ) as llm:
+        ids = _token_ids(llm, [LONG_PROMPT, PROMPTS[0]])
+        n = len(ids[0])
+        assert n > 2 * 64
+        mask = [(p // 7) % 2 == 1 for p in range(n)]
+        # The second chunk starts on a row and the first chunk's lookahead
+        # position (64) takes one.
+        assert mask[63] and mask[64]
+        embeds = [_placeholder_request(ids[0], mask, table), ids[1]]
+        params = SamplingParams(max_tokens=4, temperature=0.0)
+
+        def step0_fc_inputs(requests: list, salt: str) -> List[torch.Tensor]:
+            captured.clear()
+            llm.generate(requests, params, cache_salt=salt)
+            return list(captured)
+
+        for run in range(2):
+            # The second run reuses the first one's blocks, so its context
+            # starts past the cached prefix.
+            expected = step0_fc_inputs(ids, "ids")
+            actual = step0_fc_inputs(embeds, "embeds")
+            assert len(actual) == len(expected) > 1, run
+            for got, want in zip(actual, expected):
+                torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.gpu2
@@ -605,7 +672,10 @@ def test_rows_staged_in_model_dtype(model_dtype: Optional[torch.dtype]) -> None:
     # Rows of every caller dtype upload in the model dtype, so a mixed batch is
     # not promoted; float32 rows at the model dtype's limit stay finite. A
     # checkpoint that names no dtype runs in bfloat16.
-    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import DecoderInputPreparer
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
+        DecoderInputPreparer,
+        HostLists,
+    )
 
     staged_dtype = model_dtype or torch.bfloat16
     limit = torch.finfo(staged_dtype).max
@@ -616,15 +686,17 @@ def test_rows_staged_in_model_dtype(model_dtype: Optional[torch.dtype]) -> None:
     ]
     snapshots = [build_prompt_embeds(None, rows)[1] for rows in caller_rows]
     host = SimpleNamespace(
-        lists=SimpleNamespace(
+        prompt_embeds_num_rows=sum(pe.num_rows for pe in snapshots),
+        lists=HostLists(
             prompt_embeds_src_rows=[(pe, 0, pe.num_rows) for pe in snapshots],
             prompt_embeds_dst_rows=[pe.positions for pe in snapshots],
-        )
+        ),
     )
     preparer = SimpleNamespace(
         _config=SimpleNamespace(dtype=model_dtype), mapping=SimpleNamespace(tp_size=1, tp_rank=0)
     )
-    _, rows = DecoderInputPreparer._ship_prompt_embeds(preparer, host)
+    (_, rows), draft_rows = DecoderInputPreparer._ship_prompt_embeds(preparer, host)
+    assert draft_rows is None
     assert rows.dtype == staged_dtype
     assert torch.equal(rows.cpu(), torch.cat([r.to(staged_dtype) for r in caller_rows]))
     assert bool(torch.isfinite(rows).all())

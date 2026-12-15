@@ -109,8 +109,11 @@ class TokensPrompt(TypedDict):
     per-layer embeddings use the pad id instead), so their output can depend
     on the placeholder choice.
     Requires the PyTorch backend and a model class that opts in
-    (``supports_prompt_embeds``); speculative
-    decoding, attention data parallelism and context parallelism are rejected.
+    (``supports_prompt_embeds``); attention data parallelism and context
+    parallelism are rejected. Speculative decoding takes prompt_embeds only as
+    one-model MTP-Eagle whose MTP layer reads the rows (Qwen3-Next, Qwen3.5),
+    without a dynamic tree, the suffix automaton, relaxed acceptance or pipeline
+    parallelism; every other mode is rejected.
     Disaggregated serving needs the V2 manager; the generation-only request
     takes the identity from the context result's ``disaggregated_params`` and
     needs no rows (any it passes must match). With ``generation_first``

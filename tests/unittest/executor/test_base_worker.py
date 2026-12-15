@@ -3,6 +3,7 @@
 import importlib
 import importlib.util
 import pickle
+import re
 import sys
 import time
 import warnings
@@ -1323,6 +1324,7 @@ def test_generation_only_request_keeps_only_prompt_embeds_identity() -> None:
     worker.max_seq_len = 20
     worker.llm_args = stub.llm_args
     worker._cache_manager_keys_rows = stub._cache_manager_keys_rows
+    worker._speculative_prompt_embeds_reason = None
     worker.engine = SimpleNamespace(
         is_generation_model=True,
         kv_cache_transceiver=object(),
@@ -1396,6 +1398,7 @@ def _prompt_embeds_worker(torch_dtype: str,
         ),
         engine=SimpleNamespace(model_engine=SimpleNamespace(model=model)),
         _cache_manager_keys_rows=lambda: keys_rows,
+        _speculative_prompt_embeds_reason=None,
     )
 
 
@@ -1403,7 +1406,8 @@ def _prompt_embeds_worker(torch_dtype: str,
 @pytest.mark.parametrize(
     "case, match",
     [
-        ("speculative_decoding", "with speculative decoding"),
+        ("speculative_decoding",
+         r"with speculative decoding \(decoding mode NGRAM"),
         ("attention_dp", "with attention data parallelism"),
         ("context_parallel", "with context parallelism"),
         ("model_refusal", "by SimpleNamespace: it reads token ids"),
@@ -1428,7 +1432,8 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
         "bfloat16" if case.endswith("bfloat16_limit") else "float16")
     rows, prompt_len = torch.ones(2, 4), 2
     if case == "speculative_decoding":
-        worker.llm_args.speculative_config = object()
+        worker._speculative_prompt_embeds_reason = (
+            "decoding mode NGRAM; only one-model MTP-Eagle is supported")
     elif case == "attention_dp":
         worker.llm_args.parallel_config.enable_attention_dp = True
     elif case == "context_parallel":
@@ -1458,6 +1463,83 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
     else:
         with pytest.raises(RequestError, match=match):
             BaseWorker._check_prompt_embeds(worker, request)
+
+
+def _speculative_prompt_embeds_engine(
+        draft_layer_cls: type,
+        draft_manager_cls: type | None) -> SimpleNamespace:
+    """An engine whose drafter has one MTP layer of ``draft_layer_cls``.
+
+    The target manager keys blocks by rows (V2). Modules and managers are left
+    unconstructed: only their class declarations are read.
+    """
+    draft_model = SimpleNamespace(mtp_layers=[object.__new__(draft_layer_cls)])
+    model = SimpleNamespace(spec_worker=object(), draft_model=draft_model)
+    return SimpleNamespace(
+        model_engine=SimpleNamespace(model=model),
+        kv_cache_manager=object.__new__(KVCacheManagerV2),
+        draft_kv_cache_manager=(None if draft_manager_cls is None else
+                                object.__new__(draft_manager_cls)))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("case, match", [
+    ("mtp_eagle", None),
+    ("separate_v2_draft_manager", None),
+    ("ngram", "decoding mode NGRAM"),
+    ("vanilla_mtp", "decoding mode MTP;"),
+    ("dynamic_tree", "dynamic tree"),
+    ("suffix_automaton", "suffix automaton"),
+    ("relaxed_acceptance", "relaxed acceptance"),
+    ("shared_target_kv", "over the target KV cache"),
+    ("pipeline_parallel", "pipeline parallelism"),
+    ("other_mtp_layer", "MTP layer DeepseekV3MTP"),
+    ("draft_manager_keys_ids", "draft KV cache manager \\(KVCacheManager\\)"),
+])
+def test_speculative_prompt_embeds_allowlist(case: str,
+                                             match: str | None) -> None:
+    # Only one-model MTP-Eagle with a row-reading MTP layer admits
+    # prompt_embeds; each other mode is named in the reason.
+    from tensorrt_llm._torch.models.modeling_deepseekv3 import DeepseekV3MTP
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextMTP
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+    from tensorrt_llm.executor.base_worker import \
+        _speculative_prompt_embeds_unsupported_reason
+    from tensorrt_llm.llmapi.llm_args import (MTPDecodingConfig,
+                                              NGramDecodingConfig,
+                                              SAEnhancerConfig)
+
+    config = {
+        "ngram":
+        lambda: NGramDecodingConfig(max_draft_len=3),
+        "vanilla_mtp":
+        lambda: MTPDecodingConfig(max_draft_len=3, use_mtp_vanilla=True),
+        "dynamic_tree":
+        lambda: MTPDecodingConfig(
+            max_draft_len=3, use_dynamic_tree=True, dynamic_tree_max_topK=2),
+        "suffix_automaton":
+        lambda: MTPDecodingConfig(max_draft_len=3, sa_config=SAEnhancerConfig()
+                                  ),
+        "relaxed_acceptance":
+        lambda: MTPDecodingConfig(max_draft_len=3,
+                                  use_relaxed_acceptance_for_thinking=True),
+    }.get(case, lambda: MTPDecodingConfig(max_draft_len=3))()
+    if case == "shared_target_kv":
+        config._use_shared_kv_cache = True
+    llm_args = SimpleNamespace(
+        speculative_config=config,
+        parallel_config=SimpleNamespace(
+            pp_size=2 if case == "pipeline_parallel" else 1))
+    engine = _speculative_prompt_embeds_engine(
+        DeepseekV3MTP if case == "other_mtp_layer" else Qwen3NextMTP, {
+            "separate_v2_draft_manager": KVCacheManagerV2,
+            "draft_manager_keys_ids": KVCacheManager
+        }.get(case))
+    reason = _speculative_prompt_embeds_unsupported_reason(llm_args, engine)
+    if match is None:
+        assert reason is None
+    else:
+        assert re.search(match, reason), reason
 
 
 @pytest.mark.cpu_only
