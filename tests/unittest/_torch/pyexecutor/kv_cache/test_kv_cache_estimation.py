@@ -63,11 +63,13 @@ from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm_args import (
+    CapacitySchedulerPolicy,
     DeepSeekSparseAttentionConfig,
     DSparkDecodingConfig,
     KvCacheConfig,
     MTPDecodingConfig,
     MultimodalConfig,
+    SchedulerConfig,
     SkipSoftmaxAttentionConfig,
     TorchLlmArgs,
 )
@@ -3705,6 +3707,14 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         "tensorrt_llm._torch.pyexecutor._util._derive_v2_layer_type_attention_windows",
         return_value=None,
     ):
+        assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is True
+        # An explicit GUARANTEED_NO_EVICT rebuilds the serving manager, which sets up the
+        # completion ledger at construction; the policy's default value does not.
+        creator._llm_args.scheduler_config = SchedulerConfig(
+            capacity_scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
+        )
+        assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is False
+        creator._llm_args.scheduler_config = SchedulerConfig()
         assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is True
 
     # Pool generation bump invalidates cached FMHA pool views on the same manager object.

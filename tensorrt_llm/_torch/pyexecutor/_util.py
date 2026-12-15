@@ -2905,6 +2905,10 @@ class KvCacheCreator:
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
+            guaranteed_no_evict=(issubclass(kv_cache_manager_cls,
+                                            KVCacheManagerV2)
+                                 and not estimating_kv_cache
+                                 and self._target_guarantees_no_evict()),
             **self._unified_draft_cache_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
@@ -2944,6 +2948,28 @@ class KvCacheCreator:
         draft = model.draft_model
         return draft.managed_context_layer_specs(first_layer,
                                                  self._tokens_per_block)
+
+    def _target_guarantees_no_evict(self) -> bool:
+        """Whether the target KV cache manager reserves completion capacity.
+
+        GUARANTEED_NO_EVICT reserves only the target pool, so a deployment with
+        another pool that grows per request keeps MAX_UTILIZATION. Layouts the
+        target manager itself cannot reserve (recurrent or windowed layers,
+        among others) fall back in the manager.
+        """
+        if not _honours_guaranteed_no_evict(
+                getattr(self._llm_args, "scheduler_config", None)):
+            return False
+        if self._should_create_separate_draft_kv_cache():
+            unsupported = "a separate draft KV cache pool"
+        elif self._is_encoder_decoder():
+            unsupported = "a cross-attention KV cache pool"
+        else:
+            return True
+        logger.warning(
+            f"GUARANTEED_NO_EVICT is not supported with {unsupported}; "
+            "KV cache manager v2 schedules with MAX_UTILIZATION instead.")
+        return False
 
     def _should_create_separate_draft_kv_cache(self) -> bool:
         """
@@ -5028,6 +5054,12 @@ class KvCacheCreator:
         """
         if self._skip_est or not self._is_kv_cache_manager_v2:
             return False
+        if _honours_guaranteed_no_evict(
+                getattr(self._llm_args, "scheduler_config", None)):
+            # The completion ledger is set up when the serving manager is
+            # constructed; expanding the estimation build in place would keep it
+            # without one.
+            return False
         if self._llm_args.sleep_config is not None:
             # Under sleep mode, INIT_KV_CACHE runs outside virtual_memory_scope
             # ("_no_capture_init_kv_cache"), so any auxiliary torch tensors
@@ -5223,6 +5255,19 @@ def _arm_kv_cache_gil_fast_path(manager, model) -> None:
         manager.enable_gil_fast_path()
 
 
+def _honours_guaranteed_no_evict(
+        scheduler_config: Optional[SchedulerConfig]) -> bool:
+    """Whether the V2 scheduler runs GUARANTEED_NO_EVICT.
+
+    Only an explicit setting counts: GUARANTEED_NO_EVICT is also the default
+    policy, which KV cache manager V2 runs as MAX_UTILIZATION.
+    """
+    return (scheduler_config is not None
+            and "capacity_scheduler_policy" in scheduler_config.model_fields_set
+            and scheduler_config.capacity_scheduler_policy
+            == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT)
+
+
 def _create_kv_cache_manager(
         model_engine: Optional[ModelEngine],
         kv_cache_manager_cls,
@@ -5261,6 +5306,7 @@ def _create_kv_cache_manager(
         remote_donor: Optional["RemoteMemDonor"] = None,
         gen_preemption_headroom: int = 0,
         gen_completion_reservation: bool = False,
+        guaranteed_no_evict: bool = False,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5441,6 +5487,7 @@ def _create_kv_cache_manager(
         manager_extra_kwargs["remote_donor"] = remote_donor
         manager_extra_kwargs[
             "gen_completion_reservation"] = gen_completion_reservation
+        manager_extra_kwargs["guaranteed_no_evict"] = guaranteed_no_evict
         manager_extra_kwargs.update(draft_cache_kwargs)
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine
