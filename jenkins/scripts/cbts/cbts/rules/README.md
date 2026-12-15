@@ -13,7 +13,7 @@ for the overall CBTS architecture.
 |---|---|---|---|
 | `python_formatting.py` | `PythonFormattingRule` | `noop` | Python files with verified equivalent complete ASTs and unchanged comments |
 | `waives.py` | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
-| `vendor.py` | `VendorRule` | `noop` | Verified vendor lock and patch updates alongside their managed source changes |
+| `vendor.py` | `VendorRule` | `noop` | Digest-only vendor lock updates paired with patch and managed source changes |
 | `tests_def.py` | `TestsDefRule` | `testdefonly` | `tests/**/*` (any file under tests/) |
 | `test_list.py` | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), the exact VisualGen serve schema, `cpp/cmake/modules/modeling_v2.cmake` and `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version` |
@@ -27,16 +27,17 @@ for the overall CBTS architecture.
 
 ## VendorRule
 
-Recognize root and scoped `3rdparty/vendor_sources.lock.yaml` files. Only the
-tree and patch digests of existing entries may change. The vendor tool checks
-the current tree and patch, reverses the patch in an isolated temporary
-directory, then applies the previous patch and verifies the previous tree.
-No upstream checkout or network access is needed.
+Compare each root or scoped `3rdparty/vendor_sources.lock.yaml` with its
+pre-image. Each changed entry must update both `digest` and `patch_digest`
+and keep every other field unchanged. The PR must also change the named
+patch and at least one file matching that entry's `destination` and `include`.
+An incomplete lock diff, changed revision or unpaired patch leaves the
+metadata unclaimed.
 
-Every changed managed path must appear in the PR. Only the verified lock and
-patch files are claimed. The source edits still go through the usual rules
-and coverage compatibility checks. A missing diff, digest mismatch, source
-revision change or unpaired patch leaves the metadata unclaimed.
+CBTS claims only the lock and patch paths. Source edits still go through
+normal selection and coverage compatibility checks. The rule reads only the
+lock diff and current lock file. The vendor tooling remains responsible for
+checking file contents against the digests.
 
 ## ImportSanityRule
 
