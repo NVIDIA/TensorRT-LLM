@@ -43,7 +43,7 @@ def loader_environment(monkeypatch):
 
 
 def _model():
-    return SimpleNamespace(load_checkpoint=Mock(), kv_cache_quant_algo=None, draft_model=None)
+    return SimpleNamespace(load_beam_checkpoint=Mock(), kv_cache_quant_algo=None, draft_model=None)
 
 
 def test_registered_loader_delegates_without_importing_a_target(monkeypatch, tmp_path):
@@ -67,16 +67,16 @@ def test_registered_loader_delegates_without_importing_a_target(monkeypatch, tmp
     assert not loader.is_weights_preloaded()
     model = _model()
     assert loader.load_weights("checkpoint", Mapping(), model=model) == {}
-    model.load_checkpoint.assert_called_once_with("checkpoint", kv_cache_scales=None)
+    model.load_beam_checkpoint.assert_called_once_with("checkpoint", kv_cache_scales=None)
     assert loader.is_weights_preloaded()
 
     error = ValueError("checkpoint does not match selected model")
-    model.load_checkpoint.side_effect = error
+    model.load_beam_checkpoint.side_effect = error
     with pytest.raises(ValueError) as caught:
         loader.load_weights("wrong-checkpoint", Mapping(), model=model)
     assert caught.value is error
     assert not loader.is_weights_preloaded()
-    model.load_checkpoint.side_effect = None
+    model.load_beam_checkpoint.side_effect = None
     loader.load_weights("checkpoint", Mapping(), model=model)
     assert loader.is_weights_preloaded()
 
@@ -100,16 +100,16 @@ def test_auto_load_populates_beam_target_once():
         startup_metadata={},
     )
 
-    model.load_checkpoint.assert_called_once_with("checkpoint", kv_cache_scales=None)
+    model.load_beam_checkpoint.assert_called_once_with("checkpoint", kv_cache_scales=None)
     model.load_weights.assert_not_called()
 
 
-@pytest.mark.parametrize("model", [object(), SimpleNamespace(load_checkpoint=42)])
+@pytest.mark.parametrize("model", [object(), SimpleNamespace(load_beam_checkpoint=42)])
 def test_missing_preload_interface_clears_previous_success(model):
     loader = BeamNvfp4CheckpointLoader()
     loader.load_weights("checkpoint", Mapping(), model=_model())
     with pytest.raises(
-        TypeError, match=rf"{type(model).__name__}.*callable load_checkpoint.*routing"
+        TypeError, match=rf"{type(model).__name__}.*callable load_beam_checkpoint.*routing"
     ):
         loader.load_weights("checkpoint", Mapping(), model=model)
     assert not loader.is_weights_preloaded()
@@ -159,7 +159,7 @@ def test_resolved_scale_table_survives_pickle_without_reading_environment(tmp_pa
     model = _model()
     model.kv_cache_quant_algo = QuantAlgo.FP8
     loader.load_weights("checkpoint", Mapping(), model=model)
-    model.load_checkpoint.assert_called_once_with("checkpoint", kv_cache_scales=table)
+    model.load_beam_checkpoint.assert_called_once_with("checkpoint", kv_cache_scales=table)
     monkeypatch.setenv(KV_CACHE_SCALES_ENV, str(tmp_path / "missing.json"))
     restored = pickle.loads(pickle.dumps(loader))
     assert restored.kv_cache_scales == table
@@ -195,7 +195,7 @@ def test_failed_scale_validation_clears_previous_target_transaction():
         loader.load_weights("target", Mapping(), model=model)
     assert not loader.is_weights_preloaded()
     assert loader._target_dir is None
-    model.load_checkpoint.assert_called_once()
+    model.load_beam_checkpoint.assert_called_once()
     with pytest.raises(RuntimeError, match="follows the Beam target"):
         loader.load_weights("draft", Mapping())
 

@@ -61,6 +61,10 @@ def test_request_rejected_before_batch_execution(ids, end_id, lora, valid):
 
 
 def test_default_weight_loader_is_refused_explicitly():
+    # Auto loading must go through BeamNvfp4CheckpointLoader for scale validation on all ranks.
+    from tensorrt_llm._torch.pyexecutor.model_loader import _model_reads_own_checkpoint
+
+    assert not _model_reads_own_checkpoint(Target.__new__(Target))
     with pytest.raises(ValueError, match="BeamNvfp4CheckpointLoader"):
         Target.load_weights(SimpleNamespace(), {})
 
@@ -79,7 +83,7 @@ def test_checkpoint_digests_follow_diagnostic_mode(diagnostics, tmp_path) -> Non
     )
     target._check_kv_cache_scales = Target._check_kv_cache_scales.__get__(target)
     target._apply_kv_cache_scales = Target._apply_kv_cache_scales.__get__(target)
-    assert Target.load_checkpoint(target, checkpoint) is record
+    assert Target.load_beam_checkpoint(target, checkpoint) is record
     load.assert_called_once_with(checkpoint, record_digests=diagnostics)
     assert target.load_record is record
 
