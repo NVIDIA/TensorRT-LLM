@@ -282,22 +282,40 @@ def _fabric_export_reason(device: torch.device) -> str:
     if reasons:
         return reasons[0]
     block = _symm_mem().empty(1, dtype=torch.uint8, device=device)
+    return _export_fabric_handle(block)[1]
+
+
+def _export_fabric_handle(block: torch.Tensor) -> tuple[bytes, str]:
+    """The CUDA fabric handle of ``block``'s allocation and, without one, why."""
     err, handle = cu.cuMemRetainAllocationHandle(block.data_ptr())
     if int(err) != 0:
-        return f"cannot retain the symmetric-memory allocation ({err})"
+        return b"", f"cannot retain the symmetric-memory allocation ({err})"
     try:
-        err, _ = cu.cuMemExportToShareableHandle(
+        err, exported = cu.cuMemExportToShareableHandle(
             handle, cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, 0
         )
     finally:
         (released,) = cu.cuMemRelease(handle)
     if int(err) != 0:
-        return (
+        return b"", (
             f"symmetric memory cannot be exported as a CUDA fabric handle ({err}); "
             "the process may lack an IMEX channel"
         )
     if int(released) != 0:
-        return f"cannot release the retained symmetric-memory handle ({released})"
+        return b"", f"cannot release the retained symmetric-memory handle ({released})"
+    return bytes(getattr(exported, "data", exported)), ""
+
+
+def _fabric_import_error(handle: bytes) -> str:
+    """Why this process cannot import a peer's CUDA fabric ``handle``; empty if it can."""
+    err, imported = cu.cuMemImportFromShareableHandle(
+        bytearray(handle), cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    )
+    if int(err) != 0:
+        return f"cannot import the fabric handle ({err})"
+    (released,) = cu.cuMemRelease(imported)
+    if int(released) != 0:
+        return f"cannot release the imported fabric handle ({released})"
     return ""
 
 
@@ -538,6 +556,9 @@ class UlyssesPeerWrite:
                 return "ranks span hosts without a multi-node NVLink fabric: " + "; ".join(missing)
             if len({domain for domain, _ in domains}) != 1:
                 return "ranks span hosts in different multi-node NVLink domains"
+            reason = self._fabric_import_reason([member[0] for member in members])
+            if reason:
+                return reason
         # Peer stores and the barrier's peer atomics need direct access between the members on
         # this rank's host; on one host, that is every member.
         error = self._local_peer_error(
@@ -550,6 +571,43 @@ class UlyssesPeerWrite:
             return "; ".join(failures)
         ok, reason = probe_symmetric_memory(self.group, self.device, min_channels=_CHANNELS)
         return "" if ok else f"the symmetric-memory probe declined: {reason}"
+
+    def _fabric_import_reason(self, hosts: list[str]) -> str:
+        """Why a rank cannot import the fabric handle of a rank on another host; same on every rank.
+
+        The rendezvous imports every peer's handle, and a rank whose import fails raises there
+        while its peers wait for the rendezvous timeout. So each rank exports one small local
+        block, the ranks gather the handles, each rank imports and releases the handle of every
+        rank on another host, and the ranks gather the verdicts. A block stays allocated until
+        that second gather, after every peer's import of it.
+        """
+        handle, error, block = b"", "", None
+        try:
+            block = _symm_mem().empty(1, dtype=torch.uint8, device=self.device)
+            handle, error = _export_fabric_handle(block)
+        except Exception as exc:  # noqa: BLE001 - includes CUDA errors; all ranks agree on it
+            error = f"cannot export a fabric handle: {type(exc).__name__}: {exc}"
+        handles = [b""] * self.size
+        dist.all_gather_object(handles, handle, group=self.group)
+        for rank, peer in enumerate(handles):
+            # A rank without a handle reports its own export error.
+            if error or not peer or hosts[rank] == hosts[self.rank]:
+                continue
+            try:
+                why = _fabric_import_error(peer)
+            except Exception as exc:  # noqa: BLE001 - includes CUDA errors; all ranks agree on it
+                why = f"{type(exc).__name__}: {exc}"
+            if why:
+                error = f"rank {rank}'s handle: {why}"
+        verdicts = [""] * self.size
+        dist.all_gather_object(verdicts, error, group=self.group)
+        del block
+        failures = [f"rank {rank}: {why}" for rank, why in enumerate(verdicts) if why]
+        if failures:
+            return "ranks span hosts but cannot map each other's fabric memory: " + "; ".join(
+                failures
+            )
+        return ""
 
     def _local_peer_error(self, peers: list[tuple[int, str]]) -> str:
         """Why this rank cannot store into and signal ``peers`` (rank, GPU UUID) on its host."""

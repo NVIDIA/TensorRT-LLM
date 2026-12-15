@@ -11,6 +11,7 @@ on real ranks are in ``test_ulysses_peer_write_multi_gpu.py``.
 
 import ctypes
 import shlex
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1011,6 +1012,7 @@ def test_prepare_declines_by_rule() -> None:
         verdicts=None,
         domains=None,
         probe=(True, ""),
+        imports="",
     )
 
     def prepare(rank: int = 0, **changes) -> SimpleNamespace:
@@ -1061,6 +1063,9 @@ def test_prepare_declines_by_rule() -> None:
             patch.object(peer_write_module, "_peer_atomics_error", lambda uuids: facts["atomics"]),
             patch.object(
                 peer_write_module, "_fabric_domain", lambda device, uuid: ("cluster/0", "")
+            ),
+            patch.object(
+                UlyssesPeerWrite, "_fabric_import_reason", lambda self, hosts: facts["imports"]
             ),
             patch.object(
                 peer_write_module, "probe_symmetric_memory", lambda *args, **kwargs: facts["probe"]
@@ -1129,6 +1134,14 @@ def test_prepare_declines_by_rule() -> None:
             2,
         ),
         (
+            dict(
+                hosts=("node", "other"),
+                imports="ranks span hosts but cannot map each other's fabric memory: rank 1: x",
+            ),
+            "cannot map each other's fabric memory: rank 1: x",
+            2,
+        ),
+        (
             dict(archs=((9, 0), (9, 0))),
             "validated on SM100, SM103, SM107 only, the ranks have [(9, 0)]",
             1,
@@ -1149,6 +1162,75 @@ def test_prepare_declines_by_rule() -> None:
         # Another rank reaches the same verdict and leaves the line to rank 0.
         peer = prepare(rank=1, **changes)
         assert not peer.available and not peer.lines, changes
+
+
+@pytest.mark.parametrize(
+    ("imports", "peers", "reason"),
+    [
+        ({}, ("", "", ""), ""),
+        (
+            {b"h3": 1},
+            ("", "", ""),
+            "cannot map each other's fabric memory: rank 0: rank 3's handle: "
+            "cannot import the fabric handle (1)",
+        ),
+        (
+            {},
+            ("", "rank 0's handle: cannot import the fabric handle (1)", ""),
+            "cannot map each other's fabric memory: rank 2: rank 0's handle: "
+            "cannot import the fabric handle (1)",
+        ),
+    ],
+    ids=["imports", "own-import-fails", "peer-import-fails"],
+)
+def test_fabric_import_reason_declines_on_every_rank(
+    monkeypatch, imports: dict, peers: tuple, reason: str
+) -> None:
+    """Rank 0 of two hosts imports and releases the handles of the other host's ranks only, and
+    keeps its own block allocated until every rank's verdict is gathered. A failed import on any
+    rank declines on every rank before a rendezvous could strand the others."""
+    hosts = ["a", "a", "b", "b"]
+    exchange = UlyssesPeerWrite.__new__(UlyssesPeerWrite)
+    exchange.size, exchange.rank, exchange.group = 4, 0, Group()
+    exchange.device = torch.device("cuda", 0)
+    blocks: list[weakref.ref] = []
+    calls: list[object] = []
+
+    def empty(size, dtype, device):
+        block = torch.empty(size, dtype=dtype)
+        blocks.append(weakref.ref(block))
+        return block
+
+    driver = SimpleNamespace(
+        CUmemAllocationHandleType=SimpleNamespace(CU_MEM_HANDLE_TYPE_FABRIC="fabric"),
+        cuMemRetainAllocationHandle=lambda pointer: (0, "own"),
+        cuMemExportToShareableHandle=lambda handle, kind, flags: (0, b"h0"),
+        cuMemImportFromShareableHandle=lambda handle, kind: (
+            calls.append(("import", bytes(handle))) or (imports.get(bytes(handle), 0), "imported")
+        ),
+        cuMemRelease=lambda handle: calls.append(("release", handle)) or (0,),
+    )
+    gathers: list[object] = []
+
+    def gather(out, mine, group):
+        gathers.append(mine)
+        if len(gathers) == 1:
+            out[:] = [mine, b"h1", b"h2", b"h3"]
+        else:
+            assert blocks[0]() is not None, "the block outlives every peer's import"
+            out[:] = [mine, *peers]
+
+    monkeypatch.setattr(peer_write_module, "cu", driver)
+    monkeypatch.setattr(peer_write_module, "_symm_mem", lambda: SimpleNamespace(empty=empty))
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    assert exchange._fabric_import_reason(hosts) == reason
+    assert gathers[0] == b"h0" and len(gathers) == 2
+    imported = [call for call in calls if call[0] == "import"]
+    assert imported == [("import", b"h2"), ("import", b"h3")][: len(imported)]
+    assert ("import", b"h1") not in calls
+    assert calls.count(("release", "own")) == 1
+    assert calls.count(("release", "imported")) == len(imported) - len(imports)
+    assert blocks[0]() is None
 
 
 def test_ce_output_keeps_the_store_kernel_for_a_group_on_several_hosts(monkeypatch) -> None:
