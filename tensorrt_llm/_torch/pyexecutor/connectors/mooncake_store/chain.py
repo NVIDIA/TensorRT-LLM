@@ -124,7 +124,8 @@ class HostChain:
     #: The pinned ring requested from the manager, and the threads putting from it.
     _RING_BYTES = 24 << 30
     _NUM_PUT_THREADS = 6
-    #: Radix keys remembered for blocks a request computed.
+    #: Radix keys remembered for blocks a request computed. The radix-key maps are ordinary heap, under 1 GiB each
+    #: at this cap, so they come out of the node's reserve rather than any pinned budget.
     _MAX_KEYS = 4_000_000
     #: Seconds between counter logs.
     _STATS_INTERVAL_S = 60.0
@@ -157,14 +158,7 @@ class HostChain:
         self._store = worker._store
         self._rank = worker._rank
         self._tokens_per_block = int(layout.tokens_per_block)
-        self._segments = _cold_segments(manager, layout)
-        for layer_group_id, (_, cold) in self._segments.items():
-            # The offsets above assume the default cold-page codec's layout; its size is the check.
-            if cold != manager.impl.cold_page_bytes(layer_group_id):
-                raise ValueError(
-                    f"chain: layer group {layer_group_id}'s cold page is "
-                    f"{manager.impl.cold_page_bytes(layer_group_id)} B, not the {cold} B its pools add up to"
-                )
+        self._segments = self.checked_segments(manager, layout)
         self._stop = False
         # Whether the put threads were told to stop.
         self._stop_sent = False
@@ -243,6 +237,11 @@ class HostChain:
                 t for t in (self._poller, self._deleter) if t is not None
             ]:
                 thread.start()
+            logger.info(
+                f"mooncake-store chain rank {self._rank}: pool written on host-tier eviction, not on compute; "
+                f"{hand_off}, {self._num_put_threads} put threads"
+                f"{f', exclusive (remove {self._delete_delay_s:g} s after a load)' if self._exclusive else ''}"
+            )
         except BaseException as error:
             # Stop the threads that did start and hand the ring back: the worker gets no chain to shut down.
             if not self.shutdown():
@@ -252,11 +251,25 @@ class HostChain:
                     "is still registered"
                 ) from error
             raise
-        logger.info(
-            f"mooncake-store chain rank {self._rank}: pool written on host-tier eviction, not on compute; "
-            f"{hand_off}, {self._num_put_threads} put threads"
-            f"{f', exclusive (remove {self._delete_delay_s:g} s after a load)' if self._exclusive else ''}"
-        )
+
+    @staticmethod
+    def checked_segments(
+        manager: Any, layout: KvCacheLayout
+    ) -> Dict[int, Tuple[List[Tuple[int, int]], int]]:
+        """The cold-page segments the chain puts, checked against the manager's cold pages.
+
+        Raises:
+            ValueError: When a layer group's cold page is not laid out as the default codec lays it.
+        """
+        segments = _cold_segments(manager, layout)
+        for layer_group_id, (_, cold) in segments.items():
+            # The offsets assume the default cold-page codec's layout; its size is the check.
+            if cold != manager.impl.cold_page_bytes(layer_group_id):
+                raise ValueError(
+                    f"chain: layer group {layer_group_id}'s cold page is "
+                    f"{manager.impl.cold_page_bytes(layer_group_id)} B, not the {cold} B its pools add up to"
+                )
+        return segments
 
     def _set_up_ring(self, manager: Any) -> str:
         """Set up the manager's ring and register it with the store; describes it."""
@@ -584,8 +597,20 @@ class HostChain:
         return codes
 
     def _delete_loop(self) -> None:
+        errors = 0
         while not self._stop:
-            if not self._delete_step(time.monotonic()):
+            try:
+                busy = self._delete_step(time.monotonic())
+            except Exception as exc:
+                # Only this thread drains and prunes the removal bookkeeping, so a failed step must not end it.
+                errors += 1
+                if errors <= 20 or errors % 10000 == 0:
+                    logger.error(
+                        f"mooncake-store chain rank {self._rank}: a removal step failed (#{errors}): "
+                        f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+                    )
+                busy = False
+            if not busy:
                 time.sleep(0.05)
             self._maybe_log()
 
@@ -631,22 +656,28 @@ class HostChain:
                 else:
                     live.append(item)
             self._inflight_del.update(item[2] for item in live)
-            # Pruned only after the due batch was checked against its marks.
-            while self._reput:
-                key, t = next(iter(self._reput.items()))
-                # A mark outlives every removal of its key still pending or in flight.
-                if now - t <= horizon or key in self._inflight_del or key in self._pending_count:
+            # Pruned only after the due batch was checked against its marks. A mark outlives every removal of its
+            # key still pending or in flight; such a mark is stepped over, so it holds no older mark back.
+            expired = []
+            for key, t in self._reput.items():
+                if now - t <= horizon or len(expired) >= 4096:
                     break
-                self._reput.popitem(last=False)
+                if key not in self._inflight_del and key not in self._pending_count:
+                    expired.append(key)
+            for key in expired:
+                del self._reput[key]
         if canceled or kept:
             self.count(excl_delete_canceled=canceled, excl_kept_after_lost_drop=kept)
         if not live:
             return bool(due_items)
-        codes = self._remove([item[2] for item in live])
-        with self._delete_lock:
-            for item in live:
-                self._inflight_del.discard(item[2])
-            self._delete_cv.notify_all()
+        try:
+            codes = self._remove([item[2] for item in live])
+        finally:
+            # A put waits on these keys; it must not keep waiting on a removal no longer in flight.
+            with self._delete_lock:
+                for item in live:
+                    self._inflight_del.discard(item[2])
+                self._delete_cv.notify_all()
         deleted = retry = failed = 0
         leased_out = False
         again = []
@@ -776,7 +807,14 @@ class HostChain:
             if not force and now - self._last_log < self._interval:
                 return
             self._last_log = now
-            self._log_stats()
+            try:
+                self._log_stats()
+            except Exception as exc:  # noqa: BLE001 - a counter log must not end a thread or a shutdown
+                logger.warning_once(
+                    f"mooncake-store chain rank {self._rank}: logging the chain stats failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    key="mooncake-store-chain-stats-log-failed",
+                )
 
     def _log_stats(self) -> None:
         """Log the counters since start, and the manager's own."""
@@ -829,6 +867,9 @@ class HostChain:
                 if thread.ident is not None:
                     self._queue.put(None)
         for thread in threads:
+            if not self._stop_sent and thread in self._threads:
+                # A put thread stops only on its stop marker, which a later call sends once the poller is done.
+                continue
             thread.join(timeout=30)
         self._maybe_log(force=True)
         alive = [thread.name for thread in threads if thread.is_alive()]
@@ -840,7 +881,14 @@ class HostChain:
             )
             return False
         if self._ring is not None:
-            status = self._store.unregister_buffer(self._ring[0])
+            try:
+                status = self._store.unregister_buffer(self._ring[0])
+            except Exception as exc:  # noqa: BLE001 - reported as a ring still registered
+                logger.error(
+                    f"mooncake-store chain rank {self._rank}: unregistering the host-drop ring raised "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                return False
             if status != 0:
                 logger.error(
                     f"mooncake-store chain rank {self._rank}: unregistering the host-drop ring "

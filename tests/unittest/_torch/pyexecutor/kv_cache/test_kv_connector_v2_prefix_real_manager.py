@@ -77,6 +77,7 @@ class FakeConnectorManager:
     def __init__(self, num_matched: int = OFFER_TOKENS, load_async: bool = False) -> None:
         self.prefix_reservations_enabled = False
         self.capacity_only = False
+        self.accepts_cache_tiers_below_gpu = False
         self.enable_attention_dp = False
         self.reservations = {}
         self.reservation_requests = {}

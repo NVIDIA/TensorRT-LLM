@@ -25,6 +25,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorShutdownIncomplete,
 )
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import settings, validation
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.chain import HostChain
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.metadata import (
     MooncakeStoreMetadata,
     RequestTransfers,
@@ -75,8 +76,9 @@ PLAIN_LAYOUT = SimpleNamespace(page_codec=None)
 def chain_worker(saves=True, manager=None, host_tier_chain=True, loads=True, staging=False):
     worker = object.__new__(MooncakeStoreConnectorWorker)
     worker._host_tier_chain = host_tier_chain
-    worker._config = SimpleNamespace(role=SimpleNamespace(saves=saves, loads=loads))
-    worker._budgeted_staging = staging
+    worker._config = SimpleNamespace(
+        role=SimpleNamespace(saves=saves, loads=loads), stage_through_host=staging
+    )
     worker._kv_cache_manager = manager
     worker._addressing = None
     worker._rank = 0
@@ -123,10 +125,18 @@ def test_chain_mode_keeps_the_host_tier_for_a_writing_role(host_cache_size):
     ],
     ids=["host_tier", "gpu_only", "no_manager", "disk_tier", "manager_codec", "layout_codec"],
 )
-def test_the_chain_needs_a_host_tier_of_plain_pages(manager, layout, error):
+def test_the_chain_needs_a_host_tier_of_plain_pages(manager, layout, error, monkeypatch):
+    checked = []
+    monkeypatch.setattr(
+        HostChain,
+        "checked_segments",
+        staticmethod(lambda manager, layout: checked.append((manager, layout))),
+    )
     worker = chain_worker(manager=manager)
     if error is None:
         assert worker._chain_manager(layout) is manager
+        # The cold-page layout is checked here, before the worker registers anything.
+        assert checked == [(manager, layout)]
     else:
         with pytest.raises(RuntimeError, match=error):
             worker._chain_manager(layout)
@@ -226,7 +236,6 @@ def test_the_worker_reports_a_chain_that_did_not_stop():
 )
 def test_pinned_host_bytes_count_the_ring_and_each_staging_pool(loads, staging, staging_pools):
     """The automatic host tier is sized before staging is allocated, so staging is reported up front."""
-    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.chain import HostChain
     from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.staging import (
         MAX_STAGING_BUFFER_BYTES,
     )

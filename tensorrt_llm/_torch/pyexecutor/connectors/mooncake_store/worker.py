@@ -395,14 +395,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     def pinned_host_bytes(self) -> int:
         """Host memory pinned after the KV cache manager sizes its automatic host tier.
 
-        The chain's ring and, when pages pass through host staging, the most each
-        staging pool this role opens can pin. Only chain mode keeps a host tier, so
-        nothing is reported otherwise.
+        The chain's ring and, with `stage_through_host`, the most each staging pool
+        this role opens can pin; chain mode refuses a cold-page codec, so no codec
+        arena is opened. Only chain mode keeps a host tier, so nothing is reported
+        otherwise.
         """
         if not self.accepts_cache_tiers_below_gpu:
             return 0
         staging = 0
-        if self._budgeted_staging:
+        if self._config.stage_through_host:
             directions = int(self._config.role.loads) + int(self._config.role.saves)
             staging = directions * MAX_STAGING_BUFFER_BYTES
         return self._chain_ring_bytes + staging
@@ -441,6 +442,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 "mooncake_store.host_tier_chain does not support a KV cache with a cold-page codec: the chain "
                 "puts host pages to the pool as they are"
             )
+        HostChain.checked_segments(manager, layout)
         return manager
 
     def register_kv_caches(self, kv_cache_tensor: torch.Tensor):
@@ -484,6 +486,19 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # executor thread; the save thread would otherwise see device 0.
         if torch.cuda.is_available():
             self._device_index = torch.cuda.current_device()
+        try:
+            self._bind_layout(layout, chain_manager)
+        except KvCacheConnectorShutdownIncomplete:
+            raise
+        except BaseException:
+            # Nothing owns what was registered or started until the layout is bound, and an executor that fails
+            # to start may never shut this worker down: release it here. A part that cannot be released raises
+            # KvCacheConnectorShutdownIncomplete, which the executor answers by keeping the KV cache manager.
+            self.shutdown()
+            raise
+
+    def _bind_layout(self, layout: KvCacheLayout, chain_manager: Optional[object]) -> None:
+        """Register the KV pools or open staging, start the save thread and the chain."""
         codec = layout.page_codec
         if codec is not None:
             # Pages pass through the codec and pinned staging, so the store
@@ -1276,16 +1291,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 # end: the process is going down anyway, the thread is a daemon
                 # and does not hold it open, and a later call retries the join.
                 # The GPU work it already enqueued reads the pools too, so that
-                # finishes before the cache manager can free them.
+                # finishes first; the thread itself still reads them, so the
+                # executor has to keep the cache manager that owns them.
                 if self._save_stream is not None:
                     self._save_stream.synchronize()
-                logger.error(
+                raise KvCacheConnectorShutdownIncomplete(
                     f"mooncake-store rank {self._rank}: the save thread did not stop "
-                    f"within {SAVE_DRAIN_TIMEOUT:g}s, so the store handle and its "
-                    "staging buffers are left in place rather than freed under a "
-                    "transfer still reading them."
+                    f"within {SAVE_DRAIN_TIMEOUT:g}s, so the store handle, its staging "
+                    "buffers and the KV pool registrations are left in place rather "
+                    "than freed under a transfer still reading them."
                 )
-                return
             self._save_thread = None
         if self._store is not None:
             # Before the store closes and the cache manager frees the pools,

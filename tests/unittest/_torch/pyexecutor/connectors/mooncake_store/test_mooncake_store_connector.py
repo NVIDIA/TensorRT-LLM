@@ -37,6 +37,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+    KvCacheConnectorShutdownIncomplete,
     RequestData,
     SchedulerOutput,
 )
@@ -1225,6 +1226,13 @@ def test_a_save_thread_that_cannot_start_fails_registration(
         with make_worker(fake_store, layout=make_layout()):
             pytest.fail("registration should not have completed")
 
+    # The executor may never shut down a worker whose registration failed, so it releases what it registered.
+    (worker,) = fake_store.workers
+    registered = [address for address, _ in fake_store.registered]
+    assert registered and sorted(fake_store.unregistered) == sorted(registered)
+    assert fake_store.closed
+    assert worker._save_thread is None
+
 
 def test_shutdown_leaves_the_store_open_under_a_save_still_reading(
     store_config, fake_store, staged_copies, monkeypatch
@@ -1258,7 +1266,9 @@ def test_shutdown_leaves_the_store_open_under_a_save_still_reading(
         )
         assert reading.wait(30.0), "the save thread never reached the store"
 
-        worker.shutdown()
+        # Raised, so the executor keeps the KV cache manager whose pools the thread still reads.
+        with pytest.raises(KvCacheConnectorShutdownIncomplete, match="save thread did not stop"):
+            worker.shutdown()
 
         assert not fake_store.closed
         assert worker._store is fake_store

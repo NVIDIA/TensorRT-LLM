@@ -282,13 +282,22 @@ def test_shutdown_unregisters_the_ring(make_chain):
     assert store.unregistered == [store.registered[0][0]]
 
 
-def test_a_failed_ring_unregister_is_retried(make_chain):
+@pytest.mark.parametrize("raises", [False, True], ids=["status", "raises"])
+def test_a_failed_ring_unregister_is_retried(make_chain, raises):
+    """A refused unregister, returned or raised, reports the ring as still registered."""
     chain, store, _, _ = make_chain()
-    statuses = [-1, 0]
-    store.unregister_buffer = lambda address: statuses.pop(0)
+    outcomes = [-1, 0]
+
+    def unregister(address):
+        outcome = outcomes.pop(0)
+        if raises and outcome != 0:
+            raise RuntimeError("unregister refused")
+        return outcome
+
+    store.unregister_buffer = unregister
     assert chain.shutdown() is False
     assert chain.shutdown() is True
-    assert statuses == []
+    assert outcomes == []
 
 
 # ---- cold-page layout ----
@@ -551,6 +560,37 @@ def test_exclusive_pool_retries_a_failed_remove(exclusive, make_chain):
     assert len(removes(store)) == 3
     assert chain._stats["excl_delete_retry"] == 2
     assert chain._stats["excl_delete_failed"] == 0
+
+
+def test_the_deleter_outlives_a_failed_removal_step(exclusive, make_chain, monkeypatch):
+    """A step that raises frees its in-flight keys, and the deleter goes on removing."""
+    chain, store, _, _ = make_chain(**exclusive)
+    real_remove = chain._remove
+    failed = threading.Event()
+
+    def remove(keys):
+        if not failed.is_set():
+            failed.set()
+            raise RuntimeError("remove blew up")
+        return real_remove(keys)
+
+    monkeypatch.setattr(chain, "_remove", remove)
+    chain.on_loaded(["pool/k1"])
+    assert failed.wait(10)
+    assert wait_until(lambda: not chain._inflight_del)
+    chain.on_loaded(["pool/k2"])
+    assert wait_until(lambda: "pool/k2" in removes(store))
+
+
+def test_a_mark_still_in_use_does_not_hold_older_marks(exclusive, make_chain):
+    """Re-put marks are pruned past one whose key still has a removal pending, so they stay bounded."""
+    chain, _, _, _ = make_chain(**exclusive)
+    with chain._delete_lock:
+        chain._reput["pool/busy"] = 0.0
+        chain._reput["pool/stale"] = 0.0
+        chain._pending_count["pool/busy"] = 1
+    assert wait_until(lambda: "pool/stale" not in chain._reput)
+    assert "pool/busy" in chain._reput
 
 
 def test_exclusive_pool_gives_up_after_the_last_try(exclusive, make_chain):
