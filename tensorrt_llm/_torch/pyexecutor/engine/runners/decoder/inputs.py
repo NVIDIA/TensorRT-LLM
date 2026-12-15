@@ -103,6 +103,7 @@ from ..common import (
     get_position_id_offset,
     get_speculative_model,
     get_top_level_model,
+    mtp_draft_layer,
     pad_input_tokens,
     prepare_multimodal_indices,
     resolve_mrope_position_deltas_cache,
@@ -446,6 +447,8 @@ class DecoderInputPreparer:
 
     # Step-loop behaviour the model opted into (RuntimeHooks); all off unless it declares otherwise.
     runtime_hooks: RuntimeHooks = DEFAULT_RUNTIME_HOOKS
+    # Whether the drafter reads prompt-embedding rows at draft step 0.
+    _drafter_takes_prompt_embeds: bool = False
     # The model's decode prologue (RuntimeHooks.decode_prologue), set by the runner.
     decode_prologue: DecodePrologue | None = None
     _spec_overlap_staging = False
@@ -552,9 +555,10 @@ class DecoderInputPreparer:
         )
 
         spec_config = self._config.spec_config if self._config is not None else None
-        # Admission refuses prompt_embeds with every drafter but one-model
-        # MTP-Eagle, which reads the rows at draft step 0.
-        self._drafter_takes_prompt_embeds = spec_config is not None
+        # The capability admission checks.
+        self._drafter_takes_prompt_embeds = getattr(
+            mtp_draft_layer(model), "takes_prompt_embeds_rows", False
+        )
         self._dspark_context_worker = dspark_context_worker
         self._dspark_confidence_enabled = bool(
             not self._dspark_context_worker

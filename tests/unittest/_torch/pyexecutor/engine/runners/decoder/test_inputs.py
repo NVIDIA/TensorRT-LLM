@@ -186,8 +186,8 @@ def test_input_preparer_configured_confidence_flags(enabled: bool | None, fused:
     assert inputs._dspark_device_windows is bool(enabled and fused)
     assert inputs.previous_verify_lens == ([] if enabled else None)
     assert inputs.has_previous_device_draft is False
-    # Only a configured drafter gets prompt-embedding rows (and their eager passes).
-    assert inputs._drafter_takes_prompt_embeds is (spec_config is not None)
+    # A drafter without an MTP layer that reads them gets no prompt-embedding rows.
+    assert inputs._drafter_takes_prompt_embeds is False
 
 
 @pytest.mark.cpu_only
@@ -211,7 +211,6 @@ def test_input_preparer_without_config_keeps_confidence_disabled() -> None:
     assert inputs._dspark_device_windows is False
     assert inputs.previous_verify_lens is None
     assert inputs.has_previous_device_draft is False
-    assert inputs._drafter_takes_prompt_embeds is False
 
 
 @pytest.mark.cpu_only
@@ -459,7 +458,8 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
     draft input row that of the next position, against a brute-force placement;
     rows past the chunk come from the stored rows. With TP, rank 0 sends every
     row; the peers hold the requests without rows (as broadcast) and select
-    theirs from what they receive."""
+    theirs from what they receive. Each pass replaces the drafter's rows, so a
+    pass without any clears what an earlier pass left."""
     from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
     if not torch.cuda.is_available():
@@ -512,41 +512,25 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
 
     monkeypatch.setattr(inputs_module, "allgather", allgather)
     for tp_rank, host in enumerate(hosts):
-        preparer = SimpleNamespace(
-            _config=SimpleNamespace(dtype=torch.float32),
-            mapping=SimpleNamespace(tp_size=tp_size, tp_rank=tp_rank),
+        preparer = object.__new__(DecoderInputPreparer)
+        preparer._config = SimpleNamespace(dtype=torch.float32)
+        preparer.mapping = SimpleNamespace(
+            tp_size=tp_size, tp_rank=tp_rank, is_first_pp_rank=lambda: True
         )
+        preparer._drafter_takes_prompt_embeds = drafts
+        inputs = {}
+        spec_metadata = SimpleNamespace(prompt_embeds_draft_rows="stale") if drafts else None
+        preparer._attach_prompt_embeds(host, inputs, spec_metadata)
         target, draft = torch.zeros(context_start, hidden), torch.zeros(context_start, hidden)
-        if host.lists.has_prompt_embeds_rows():
-            overlay, draft_rows = DecoderInputPreparer._ship_prompt_embeds(preparer, host)
-            for out, pair in ((target, overlay), (draft, draft_rows)):
-                if pair is not None:
-                    out.index_copy_(0, pair[0].cpu(), pair[1].cpu())
+        pairs = (
+            inputs.get("prompt_embeds_overlay"),
+            spec_metadata.prompt_embeds_draft_rows if drafts else None,
+        )
+        for out, pair in zip((target, draft), pairs):
+            if pair is not None:
+                out.index_copy_(0, pair[0].cpu(), pair[1].cpu())
         assert torch.equal(target, torch.stack(expected_target)), tp_rank
         assert torch.equal(draft, torch.stack(expected_draft)), tp_rank
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("rows", [False, True], ids=["plain_pass", "pass_with_rows"])
-def test_prompt_embeds_rows_attach_to_their_pass_only(rows: bool) -> None:
-    """Each pass replaces the drafter's rows: a pass without rows clears what an
-    earlier pass left (e.g. one that ran no draft step)."""
-    preparer = object.__new__(DecoderInputPreparer)
-    preparer._drafter_takes_prompt_embeds = True
-    preparer.mapping = SimpleNamespace(is_first_pp_rank=lambda: True)
-    overlay, draft_rows = (
-        (torch.tensor([0]), torch.ones(1, 4)),
-        (torch.tensor([1]), torch.ones(1, 4)),
-    )
-    preparer._ship_prompt_embeds = lambda host: (overlay, draft_rows)
-    host = SimpleNamespace(
-        lists=HostLists(prompt_embeds_draft_tail_rows=[(object(), 0)] if rows else [])
-    )
-    spec_metadata = SimpleNamespace(prompt_embeds_draft_rows=("stale", "rows"))
-    inputs = {}
-    preparer._attach_prompt_embeds(host, inputs, spec_metadata)
-    assert spec_metadata.prompt_embeds_draft_rows is (draft_rows if rows else None)
-    assert inputs == ({"prompt_embeds_overlay": overlay} if rows else {})
 
 
 @pytest.mark.cpu_only

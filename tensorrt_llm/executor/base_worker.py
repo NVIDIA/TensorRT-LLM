@@ -107,7 +107,7 @@ def _speculative_prompt_embeds_unsupported_reason(llm_args: BaseLlmArgs,
     Only one-model MTP-Eagle whose MTP layer declares ``takes_prompt_embeds_rows``
     gives the drafter the rows; every other drafter would read placeholder ids.
     """
-    from .._torch.pyexecutor.engine.runners.common import get_speculative_model
+    from .._torch.pyexecutor.engine.runners.common import mtp_draft_layer
     from ..llmapi.llm_args import MTPDecodingConfig
     spec_config = llm_args.speculative_config
     mode = spec_config.spec_dec_mode
@@ -124,21 +124,11 @@ def _speculative_prompt_embeds_unsupported_reason(llm_args: BaseLlmArgs,
         return "MTP-Eagle drafting over the target KV cache"
     if llm_args.parallel_config.pp_size > 1:
         return "pipeline parallelism"
-    # Models build their drafters in many shapes (none at all, MTP inside the
-    # model's own forward, other layer lists); anything but an MTP layer that
-    # declares the capability is unsupported, never an error.
-    draft_model = None
-    try:
-        draft_model = getattr(get_speculative_model(engine.model_engine.model),
-                              "draft_model", None)
-        draft_layer = getattr(draft_model, "mtp_layers", None)[0]
-    except Exception:
-        draft_layer = None
+    draft_layer = mtp_draft_layer(engine.model_engine.model)
+    if draft_layer is None:
+        return "MTP without a separate MTP draft layer"
     if not getattr(draft_layer, "takes_prompt_embeds_rows", False):
-        if draft_model is None:
-            return "MTP without a separate draft model"
-        drafter = draft_layer if draft_layer is not None else draft_model
-        return f"MTP drafter {type(drafter).__name__}"
+        return f"MTP drafter {type(draft_layer).__name__}"
     target_keys_rows = getattr(getattr(engine, "kv_cache_manager", None),
                                "keys_prompt_embeds_rows", False)
     draft_manager = getattr(engine, "draft_kv_cache_manager", None)
@@ -151,6 +141,11 @@ def _speculative_prompt_embeds_unsupported_reason(llm_args: BaseLlmArgs,
 
 
 class BaseWorker(GenerationExecutor):
+
+    # Why speculative decoding refuses prompt_embeds; setup_engine replaces it
+    # with the built engine's verdict (None when it takes them).
+    _speculative_prompt_embeds_reason: Optional[
+        str] = "the engine is not set up"
 
     class WorkerExit(GeneratorExit):
         pass
@@ -194,8 +189,6 @@ class BaseWorker(GenerationExecutor):
         self.llm_args = llm_args
 
         self.engine = None
-        # Set with the engine: why its speculative decoding refuses prompt_embeds.
-        self._speculative_prompt_embeds_reason: Optional[str] = None
         self.result_queue: Optional[IpcQueue] = None
         # Set by worker_main: its proxy holds every caller's GenerationResult (see submit).
         self.proxy_holds_results = False
@@ -536,7 +529,8 @@ class BaseWorker(GenerationExecutor):
         if self.llm_args is None:
             raise RequestError("prompt_embeds requires the PyTorch backend.")
         unsupported = []
-        if self._speculative_prompt_embeds_reason is not None:
+        if (self.llm_args.speculative_config is not None
+                and self._speculative_prompt_embeds_reason is not None):
             unsupported.append("speculative decoding (" +
                                self._speculative_prompt_embeds_reason + ")")
         parallel_config = self.llm_args.parallel_config

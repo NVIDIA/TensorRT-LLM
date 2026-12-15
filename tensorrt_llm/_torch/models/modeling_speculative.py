@@ -2383,10 +2383,11 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
             embed_rows: torch.Tensor) -> dict[str, torch.Tensor]:
         """Also hand the drafter the ids (placeholders at ``embed_rows``); it
         reads the rows from ``SpecMetadata.prompt_embeds_draft_rows``."""
-        inputs = super().prompt_embeds_model_inputs(input_ids, embed_rows)
-        if self.spec_worker is not None:
-            inputs["draft_input_ids"] = input_ids
-        return inputs
+        return {
+            **super().prompt_embeds_model_inputs(input_ids, embed_rows),
+            "draft_input_ids":
+            input_ids,
+        }
 
     def forward(
         self,
