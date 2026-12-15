@@ -195,7 +195,7 @@ def cached_max_active_clusters(device_id: int, cluster_size: int) -> int | None:
 
 
 def is_force_deterministic() -> bool:
-    """Whether ``FORCE_DETERMINISTIC=1`` disables non-deterministic Split-K tactics."""
+    """Whether to keep K-order accumulation in the MXFP8 dispatch."""
     return os.environ.get("FORCE_DETERMINISTIC", "0") == "1"
 
 
@@ -310,7 +310,15 @@ def _resolve_cache(runner_cache: dict | None) -> dict:
     return _COMPILED
 
 
-def _gemm_cache_key(cfg, device_index, clusters, m_exec, n, k, defer_streamk):
+def _gemm_cache_key(
+    cfg: _CuTeGemmConfig,
+    device_index: int,
+    clusters: int,
+    m_exec: int,
+    n: int,
+    k: int,
+    defer_streamk: bool,
+) -> tuple:
     key = (
         cfg.tile,
         cfg.cluster,
@@ -333,7 +341,10 @@ def _gemm_cache_key(cfg, device_index, clusters, m_exec, n, k, defer_streamk):
     return key
 
 
-def csa2_streamk_ready(inputs: list[torch.Tensor], *, defer: bool = False, cache=None) -> bool:
+def csa2_streamk_ready(
+    inputs: list[torch.Tensor], *, defer: bool = False, cache: dict | None = None
+) -> bool:
+    """Check CSA2 Stream-K shape, launch capacity, and graph warmup."""
     act, _, weight, _ = inputs
     if (
         is_force_deterministic()
@@ -450,7 +461,6 @@ def _run_cutedsl_mxfp8_gemm(
                 cfg.tile[1] * cfg.cluster[1],
                 clusters,
                 cfg.stream_k_planes,
-                cfg.swap_ab,
             )
             masks = streamk_column_masks(layout, n, (k + 127) // 128)
             if not masks:
@@ -700,7 +710,7 @@ class MXFP8Csa2OutputGemmRunner(MXFP8DenseCuTeDSLRunner):
             key = _gemm_cache_key(
                 _CSA2_OB_CONFIG, act.device.index, active_clusters, 1536, 5120, 8192, False
             )
-            if key not in self.kernel_cache:
+            if key not in _resolve_cache(self.kernel_cache):
                 return []
         return [0]
 

@@ -43,6 +43,8 @@ class _UnwarmedStreamKBoundary(RuntimeError):
 
 @dataclass(frozen=True)
 class Csa2ObPartials:
+    """FP32 O-B fragments [planes, rows, hidden], valid where the layout marks them."""
+
     values: torch.Tensor
     layout: StreamKLayout
 
@@ -69,7 +71,7 @@ class Csa2ObMhc:
 
         cfg = _CSA2_STREAMK_CONFIG
         layout = StreamKLayout(
-            64, cfg.tile[0], cfg.tile[1], CSA2_STREAMK_CLUSTERS, cfg.stream_k_planes, cfg.swap_ab
+            64, cfg.tile[0], cfg.tile[1], CSA2_STREAMK_CLUSTERS, cfg.stream_k_planes
         )
         try:
             _compiled_streamk_boundary(
@@ -242,7 +244,9 @@ def _compiled_post_collapse_norm(
     )
 
 
-def _compiled_streamk_boundary(layout, norm_eps, residual_after_wait, quant):
+def _compiled_streamk_boundary(
+    layout: StreamKLayout, norm_eps: float, residual_after_wait: bool, quant: str | None
+) -> Callable:
     return _compiled_post_collapse_norm(
         5120,
         float(norm_eps),

@@ -315,7 +315,7 @@ def test_module_sends_whole_context_and_generation_phases(
             global_hidden[:, :128],
         )
     )
-    model._project_output = lambda output, position, inverse_rope_applied, rotated_back: (
+    model._project_output = lambda output, position, inverse_rope_applied, rotated_back, **kwargs: (
         output.flatten(1)
     )
     assert model.supports_row_split is (implementation in ("trtllm", "prims_ts"))

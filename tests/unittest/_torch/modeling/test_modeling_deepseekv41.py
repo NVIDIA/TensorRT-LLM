@@ -4558,3 +4558,51 @@ def test_private_engram_table_refit_preserves_storage_and_lookups(monkeypatch):
     )
     with torch.no_grad():
         assert torch.equal(table(indices), ref3(indices))
+
+
+@pytest.mark.cpu_only
+def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
+    from tensorrt_llm._torch.models import modeling_deepseekv41 as model
+
+    attn = model.DeepseekV41Attention.__new__(model.DeepseekV41Attention)
+    torch.nn.Module.__init__(attn)
+    attn.o_b_proj = SimpleNamespace(reduce_output=False)
+
+    def project(_, hidden_states, positions, metadata, *, hidden_states_mxfp8, streamk_mhc):
+        assert streamk_mhc == (model.Csa2ObMhc(1e-6, True, False) if len(positions) == 64 else None)
+        return hidden_states
+
+    monkeypatch.setattr(model.CSA2Attention, "forward", project)
+    monkeypatch.setattr(model, "is_in_breakable_cuda_graph", lambda: False)
+    norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
+
+    def pre_mapping(r, *args, return_coeff_event=False, **kwargs):
+        result = (None, None, None, r[:, 0])
+        return (*result, None) if return_coeff_event else result
+
+    decoder = SimpleNamespace(
+        engram=None,
+        _mhc_split=lambda *args, ffn=False, **kwargs: ffn,
+        hc_attn=SimpleNamespace(pre_mapping_lagged=pre_mapping),
+        hc_ffn=SimpleNamespace(
+            split_hc_lagged=lambda x, r, *a, **kw: (r, None, None, None, x, None)
+        ),
+        input_layernorm=norm,
+        post_attention_layernorm=norm,
+        self_attn=attn,
+        disable_attn_allreduce=False,
+        _moe_nvfp4_input=False,
+        _mhc_coeff_stream=None,
+        _mhc_ffn_events=None,
+        mlp=SimpleNamespace(),
+        _v41_defer_post_mapping=True,
+        _v41_is_last_layer=False,
+        _v41_next_consumes_folded_moe=False,
+        forward_MoE=lambda **kw: kw["hidden_states"],
+    )
+    for rows in (64, 63):
+        residual = torch.randn(rows, 4, 8)
+        state = model.DeepseekV41DecoderLayer.forward(
+            decoder, torch.arange(rows), model.HCState.resolved(residual), None
+        )
+        torch.testing.assert_close(state.x_prev, residual[:, 0])

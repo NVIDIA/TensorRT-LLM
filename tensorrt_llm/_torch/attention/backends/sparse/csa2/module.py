@@ -1668,13 +1668,13 @@ class DeepseekV41Attention(nn.Module):
 
     def _quantized_o_b(
         self,
-        activation,
-        scales,
+        activation: torch.Tensor,
+        scales: torch.Tensor,
         *,
-        streamk_mhc=None,
-        out=None,
-        cute_min_rows=None,
-        allowed_backends=None,
+        streamk_mhc: Csa2ObMhc | None = None,
+        out: torch.Tensor | None = None,
+        cute_min_rows: int | None = None,
+        allowed_backends: tuple[str, ...] | None = None,
     ) -> torch.Tensor | Csa2ObPartials:
         from .projection import mxfp8_linear_quantized
 
@@ -1685,6 +1685,8 @@ class DeepseekV41Attention(nn.Module):
             and self.mapping.tp_size == 1
             and not linear.reduce_output
             and linear.quant_method.uses_mxfp8_backend_autotune
+            and "cutedsl_sm103_ob"
+            in (linear.mxfp8_allowed_backends if allowed_backends is None else allowed_backends)
         ):
             partials = streamk_mhc.project([activation, scales, linear.weight, linear.weight_scale])
             if partials is not None:
@@ -1749,7 +1751,7 @@ class DeepseekV41Attention(nn.Module):
         positions,
         rotated_back: bool = False,
         *,
-        streamk_mhc=None,
+        streamk_mhc: Csa2ObMhc | None = None,
     ) -> torch.Tensor | Csa2ObPartials | None:
         """O-A with inverse RoPE fused (unless the output is ``rotated_back`` already), then O-B,
         for a small step; None when not applicable."""
@@ -1831,7 +1833,15 @@ class DeepseekV41Attention(nn.Module):
             and not is_torch_compiling()
         )
 
-    def _project_output_mxfp8(self, output, positions, prequantized=None, out=None, *, streamk_mhc=None):
+    def _project_output_mxfp8(
+        self,
+        output,
+        positions,
+        prequantized=None,
+        out=None,
+        *,
+        streamk_mhc: Csa2ObMhc | None = None,
+    ):
         """O-A as MXFP8 GEMMs with inverse RoPE fused into quantization, then O-B; else None.
 
         ``prequantized`` is the MXFP8 O-A input already made of ``output`` (which is then not read).
@@ -1879,7 +1889,9 @@ class DeepseekV41Attention(nn.Module):
             out=out,
         )
 
-    def _project_prequantized_output(self, data, scale, out=None, *, streamk_mhc=None):
+    def _project_prequantized_output(
+        self, data, scale, out=None, *, streamk_mhc: Csa2ObMhc | None = None
+    ):
         """O-A of block-128 E4M3 attention output emitting O-B's MXFP8 input, then O-B; else None.
 
         ``data`` ([groups, M, D] E4M3) and ``scale`` ([groups, D / 128, pad4(M)] FP32) are the
@@ -2170,8 +2182,7 @@ class DeepseekV41Attention(nn.Module):
         out: torch.Tensor | None = None,
         streamk_mhc: Csa2ObMhc | None = None,
     ) -> torch.Tensor | Csa2ObPartials:
-        """Return [tokens, hidden_size] (in ``out`` when given, which the output projection writes
-        in place where it can); all packed rows must retain source order.
+        """Return [tokens, hidden_size] (or requested Stream-K FP32 partials for mHC).
 
         ``positions`` and ``compressed_positions`` are contiguous CUDA int32
         tensors. ``compressed_positions`` contains the first token position of each

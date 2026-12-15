@@ -4,8 +4,8 @@
 """MXFP8 GEMM implementations with explicit, externally selected tactics.
 
 The CSA2-specific ``cutedsl_sm103_ob`` runner can also profile Stream-K with native MXFP8
-operands, FP32 partials and a fixed FP32 reduction. Its BF16 result follows the MXFP8 numerical
-tolerance. ``FORCE_DETERMINISTIC=1`` keeps this projection on its original K order.
+operands, FP32 partials and a fixed FP32 reduction. Regrouping the FP32 sum can change BF16
+rounding. ``FORCE_DETERMINISTIC=1`` keeps this projection on its original K order.
 
 All backends in ``MXFP8_DEFAULT_BACKENDS`` (including ``cutedsl_dense``) accumulate over K in
 FP32 without split-K and match each other bit for bit on Blackwell. The optional

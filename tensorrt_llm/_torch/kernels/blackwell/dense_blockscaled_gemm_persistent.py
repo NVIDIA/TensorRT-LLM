@@ -62,7 +62,7 @@ from .argmax_epilogue import (GREEDY_TEMPERATURE_THRESHOLD, LOG2_E,
                               argmax_red_max, i64_hi_u32, i64_lo_u32,
                               ldg_bf16x8_4rows_to_smem, ldg_bf16x8_to_smem)
 from .custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
-from .mxfp8_streamk_gemm import reduce_streamk, streamk_grid, streamk_tile
+from .mxfp8_streamk_gemm import reduce_streamk, streamk_tile
 from .ptx_helpers import _policy_evict_first, _policy_evict_last
 from .utils import (TRTLLM_ENABLE_PDL, griddepcontrol_launch_dependents,
                     griddepcontrol_wait, is_power_of_2)
@@ -1326,18 +1326,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         if cutlass.const_expr(self.stream_k):
             clusters = cute.arch.grid_dim()[2]
             cluster_m, cluster_n = self.cluster_shape_mn
-            m_tiles, full_waves, stream_iters = streamk_grid(
-                cutlass.Int32(mC_mnl.shape[0]),
-                cutlass.Int32(mC_mnl.shape[1]),
-                k_block_cnt,
-                cluster_m * self.cta_tile_shape_mnk[0],
-                cluster_n * self.cta_tile_shape_mnk[1],
-                clusters,
-            )
-            dp_iters = full_waves * k_block_cnt
+            m_tiles = cute.ceil_div(cutlass.Int32(mC_mnl.shape[0]),
+                                    cluster_m * self.cta_tile_shape_mnk[0])
+            n_tiles = cute.ceil_div(cutlass.Int32(mC_mnl.shape[1]),
+                                    cluster_n * self.cta_tile_shape_mnk[1])
+            stream_iters = m_tiles * n_tiles * k_block_cnt
             stream_start = bidz * stream_iters // clusters
             stream_end = (bidz + 1) * stream_iters // clusters
-            work_end = dp_iters + stream_end - stream_start
 
         #
         # Partition global tensor for TiledMMA_A/B/C
@@ -1459,7 +1454,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                               or self.pdl_prefetch_a > 0):
             if warp_idx == self.tma_warp_id:
                 if cutlass.const_expr(self.stream_k):
-                    pre_valid = work_end > 0
+                    pre_valid = stream_start < stream_end
                 else:
                     pre_sched = utils.StaticPersistentTileScheduler.create(
                         tile_sched_params, cute.arch.block_idx(),
@@ -1469,9 +1464,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 if pre_valid:
                     if cutlass.const_expr(self.stream_k):
                         pre_tile, pre_kb, pre_kcnt = streamk_tile(
-                            cutlass.Int32(0), k_block_cnt, m_tiles, dp_iters,
-                            stream_start, stream_end, stream_iters,
-                            *self.cluster_shape_mn)
+                            stream_start, k_block_cnt, m_tiles, stream_end,
+                            stream_iters, *self.cluster_shape_mn)
                         pre_coord = (pre_tile[0], pre_tile[1], 0)
                     else:
                         pre_coord = pre_wt.tile_idx
@@ -1529,8 +1523,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             # Persistent tile scheduling loop
             #
             if cutlass.const_expr(self.stream_k):
-                work = cutlass.Int32(0)
-                tile_valid = work < work_end
+                work = stream_start
+                tile_valid = work < stream_end
             else:
                 tile_sched = utils.StaticPersistentTileScheduler.create(
                     tile_sched_params, cute.arch.block_idx(),
@@ -1554,8 +1548,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             while tile_valid:
                 if cutlass.const_expr(self.stream_k):
                     stream_coord, k_block_begin, tile_k_block_cnt = streamk_tile(
-                        work, k_block_cnt, m_tiles, dp_iters, stream_start,
-                        stream_end, stream_iters, *self.cluster_shape_mn)
+                        work, k_block_cnt, m_tiles, stream_end, stream_iters,
+                        *self.cluster_shape_mn)
                     cur_tile_coord = (stream_coord[0], stream_coord[1], 0)
                 else:
                     cur_tile_coord = work_tile.tile_idx
@@ -1746,7 +1740,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 #
                 if cutlass.const_expr(self.stream_k):
                     work += tile_k_block_cnt
-                    tile_valid = work < work_end
+                    tile_valid = work < stream_end
                 else:
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
@@ -1825,8 +1819,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             # Persistent tile scheduling loop
             #
             if cutlass.const_expr(self.stream_k):
-                work = cutlass.Int32(0)
-                tile_valid = work < work_end
+                work = stream_start
+                tile_valid = work < stream_end
             else:
                 tile_sched = utils.StaticPersistentTileScheduler.create(
                     tile_sched_params, cute.arch.block_idx(),
@@ -1842,8 +1836,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             while tile_valid:
                 if cutlass.const_expr(self.stream_k):
                     cur_tile_coord, _, tile_k_block_cnt = streamk_tile(
-                        work, k_block_cnt, m_tiles, dp_iters, stream_start,
-                        stream_end, stream_iters, *self.cluster_shape_mn)
+                        work, k_block_cnt, m_tiles, stream_end, stream_iters,
+                        *self.cluster_shape_mn)
                 else:
                     cur_tile_coord = work_tile.tile_idx
                 mma_tile_coord_mnl = (
@@ -1992,7 +1986,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 #
                 if cutlass.const_expr(self.stream_k):
                     work += tile_k_block_cnt
-                    tile_valid = work < work_end
+                    tile_valid = work < stream_end
                 else:
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
@@ -2082,8 +2076,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             # Persistent tile scheduling loop
             #
             if cutlass.const_expr(self.stream_k):
-                work = cutlass.Int32(0)
-                tile_valid = work < work_end
+                work = stream_start
+                tile_valid = work < stream_end
             else:
                 tile_sched = utils.StaticPersistentTileScheduler.create(
                     tile_sched_params, cute.arch.block_idx(),
@@ -2154,8 +2148,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             while tile_valid:
                 if cutlass.const_expr(self.stream_k):
                     cur_tile_coord, _, tile_k_block_cnt = streamk_tile(
-                        work, k_block_cnt, m_tiles, dp_iters, stream_start,
-                        stream_end, stream_iters, *self.cluster_shape_mn)
+                        work, k_block_cnt, m_tiles, stream_end, stream_iters,
+                        *self.cluster_shape_mn)
                 else:
                     cur_tile_coord = work_tile.tile_idx
                 mma_tile_coord_mnl = (
@@ -2574,7 +2568,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 #
                 if cutlass.const_expr(self.stream_k):
                     work += tile_k_block_cnt
-                    tile_valid = work < work_end
+                    tile_valid = work < stream_end
                 else:
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
@@ -3722,7 +3716,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
              max_active_clusters, current_stream, epilogue_op)
         if cutlass.const_expr(self.stream_k and stream_k_out is not None):
             span = cute.assume(m * n, 4)
-            rows, cols = (n, m) if cutlass.const_expr(swap_ab) else (m, n)
+            rows, cols = n, m
             partials = cute.make_tensor(
                 c_ptr,
                 cute.make_layout((span, self.stream_k_planes),
