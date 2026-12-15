@@ -1630,7 +1630,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
     @field_validator("media_io_kwargs")
     @classmethod
     def _check_media_io_kwargs(cls, value):
-        _validate_media_io_kwargs(value, request=True)
+        _validate_media_io_kwargs(value)
         return value
 
     @model_validator(mode='before')

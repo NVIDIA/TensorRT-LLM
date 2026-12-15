@@ -1416,11 +1416,12 @@ def select_multimodal_inputs(
 
 def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping],
                               *,
-                              request: bool = False) -> None:
+                              from_server: bool = False) -> None:
     """Check every modality before loading media or merging overrides.
 
-    A request cannot set `video.enable_fast_seek`: only the server decides
-    whether its inputs are trusted enough to seek.
+    Only the server's own configuration (`from_server`) can set
+    `video.enable_fast_seek`: the operator decides whether the inputs are
+    trusted enough to seek, not a request or a model's input processor.
     """
     if not isinstance(media_io_kwargs, _Mapping):
         return
@@ -1433,10 +1434,11 @@ def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping],
                         "Remove this key to use the default media representation."
                     )
             if modality == "video" and "enable_fast_seek" in options:
-                if request:
+                if not from_server:
                     raise ValueError(
-                        "media_io_kwargs.video.enable_fast_seek cannot be set per "
-                        "request. Remove this key from the request.")
+                        "media_io_kwargs.video.enable_fast_seek can only be set "
+                        "by the server's --media_io_kwargs, not by a request or "
+                        "a model's input processor. Remove this key.")
                 if not isinstance(options["enable_fast_seek"], bool):
                     raise ValueError(
                         "media_io_kwargs.video.enable_fast_seek must be a boolean."
@@ -1448,7 +1450,7 @@ class MultimodalServerConfig():
     media_io_kwargs: Optional[dict] = None
 
     def __post_init__(self) -> None:
-        _validate_media_io_kwargs(self.media_io_kwargs)
+        _validate_media_io_kwargs(self.media_io_kwargs, from_server=True)
 
 
 def _update_hash(hasher, item: object) -> None:

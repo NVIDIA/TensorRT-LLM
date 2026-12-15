@@ -1328,13 +1328,21 @@ def test_media_io_rejects_representation_overrides(image_llm, monkeypatch, sourc
             request_mapping._media_io_for_model(llm, "image", media_io.ImageMediaIO)
 
 
-def test_request_cannot_enable_fast_seek(image_llm):
-    """Only the server can turn the video seek on, as on the chat route."""
+@pytest.mark.parametrize("source", ["request", "model"])
+def test_only_the_server_can_enable_fast_seek(image_llm, monkeypatch, source):
+    """A request or a model's input processor cannot turn the video seek on."""
     llm, _ = image_llm
+    options = {"video": {"enable_fast_seek": True}}
     request = generation_pb2.GenerateRequest(prompt="hello")
-    request.extra.update({"media_io_kwargs": {"video": {"enable_fast_seek": True}}})
-    with pytest.raises(ValueError, match=r"media_io_kwargs\.video\.enable_fast_seek"):
-        request_mapping._prepare_input_from_request(request, llm)
+    with pytest.raises(ValueError, match="enable_fast_seek can only be set by the server"):
+        if source == "request":
+            request.extra.update({"media_io_kwargs": options})
+            request_mapping._prepare_input_from_request(request, llm)
+        else:
+            monkeypatch.setattr(
+                llm.input_processor, "get_preferred_media_io_kwargs", lambda: options
+            )
+            request_mapping._media_io_for_model(llm, "video", media_io.VideoMediaIO)
 
 
 @pytest.mark.asyncio
