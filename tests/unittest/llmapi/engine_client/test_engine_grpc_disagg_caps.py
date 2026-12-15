@@ -346,6 +346,8 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
         (_mut(p, "disagg.integrity.key_ids", []), "context", None),
         (_mut(p, "disagg.integrity.key_ids", ["k1", ""]), "context", None),
         (_mut(p, "disagg.integrity.key_ids", ["   "]), "context", None),
+        (_mut(p, "disagg.digest_versions", [0]), "context", None),
+        (_mut(p, "disagg.digest_versions", [65536]), "context", None),
     ]
     for bc, role, sec in bad_roles:
         _startup_err(partial(cap_m.validate_server_role, bc, role), secret=sec)
@@ -376,7 +378,8 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
     common += [("disagg.integrity.scheme", _CAP.INTEGRITY_SCHEME_NONE)]
     common += [("disagg.integrity.scheme", 99), ("disagg.integrity.key_ids", ["k9"])]
     common += [("disagg.integrity.key_ids", ["k1", ""]), ("disagg.digest_versions", [2])]
-    common += [("disagg.digest_versions", [0]), ("disagg.uses_engine_state", False)]
+    common += [("disagg.digest_versions", []), ("disagg.digest_versions", [0])]
+    common += [("disagg.digest_versions", [65536]), ("disagg.uses_engine_state", False)]
     common += [("disagg.max_handoff_bytes", 1024)]
 
     re_extra: list[tuple[str, object]] = [
@@ -391,6 +394,16 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
         _startup_err(call, secret=sec)
     cap_m.validate_reconnect_compatibility(_caps((_GEN,), bench=True), _caps((_GEN,), bench=False))
     cap_m.validate_reconnect_compatibility(_mut(p, "disagg.supports_release", False), p)
+    p_no_dig = _mut(p, "disagg.digest_versions", [])
+    cap_m.validate_reconnect_compatibility(p_no_dig, p_no_dig)
+    for bad_dig in ([1], [0], [65536]):
+        _startup_err(
+            partial(
+                cap_m.validate_reconnect_compatibility,
+                p_no_dig,
+                _mut(p_no_dig, "disagg.digest_versions", bad_dig),
+            )
+        )
 
     for path, val in [*common, ("disagg.phases", [_CTX]), ("disagg.integrity.key_ids", ["k1"])]:
         sec = "evil-tb" if val == "evil-tb" else None
@@ -401,6 +414,12 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
         (("disagg.schedule_styles", [0, _CF]), ("disagg.schedule_styles", [0, _GF])),
         (("disagg.schedule_styles", []), ("disagg.schedule_styles", [])),
         (("disagg.digest_versions", [0, 1]), ("disagg.digest_versions", [0, 2])),
+        (("disagg.digest_versions", [0, 1]), ("disagg.digest_versions", [1])),
+        (("disagg.digest_versions", [1, 65536]), ("disagg.digest_versions", [1])),
+        (("disagg.digest_versions", [0]), ("disagg.digest_versions", [0])),
+        (("disagg.digest_versions", [0]), ("disagg.digest_versions", [])),
+        (("disagg.digest_versions", []), ("disagg.digest_versions", [0])),
+        (("disagg.digest_versions", [65536]), ("disagg.digest_versions", [65536])),
         (("disagg.digest_versions", []), ("disagg.digest_versions", [1])),
         (("disagg.integrity.scheme", 99), ("disagg.integrity.scheme", 99)),
         (("disagg.integrity.key_ids", [""]), ("disagg.integrity.key_ids", [""])),

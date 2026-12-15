@@ -1255,6 +1255,17 @@ def _parse_integrity(
     return scheme, raw_keys, None
 
 
+def _parse_digest_versions(
+    d: pb.capabilities_pb2.DisaggCapabilities | None,
+) -> tuple[frozenset[int], str | None]:
+    if d is None or not d.digest_versions:
+        return frozenset(), None
+    raw = [int(v) for v in d.digest_versions]
+    if any(not (1 <= v <= 65535) for v in raw):
+        return frozenset(), "disagg.digest_versions contains out-of-range value"
+    return frozenset(raw), None
+
+
 def _tok(c: pb.capabilities_pb2.Capabilities) -> tuple[int, tuple[int, ...], int | None, bytes]:
     if not c.HasField("tokenizer"):
         return (0, (), None, b"")
@@ -1312,9 +1323,12 @@ def _check_shared_caps(
         if not (ak[0] in bk if require_a_key else bool(set(ak) & set(bk))):
             err.append("disagg.integrity.key_ids incompatible")
 
-    a_dig = {int(v) for v in ad.digest_versions if 1 <= int(v) <= 65535} if ad else set()
-    b_dig = {int(v) for v in bd.digest_versions if 1 <= int(v) <= 65535} if bd else set()
-    if (a_dig or b_dig) and not (a_dig & b_dig):
+    # Request digests are optional: both peers omitting digest_versions is allowed,
+    # while any declared version must be a valid u16 in [1, 65535] and peers must overlap.
+    a_dig, a_dig_err = _parse_digest_versions(ad)
+    b_dig, b_dig_err = _parse_digest_versions(bd)
+    err.extend(m for m in (a_dig_err, b_dig_err) if m is not None)
+    if not (a_dig_err or b_dig_err) and (a_dig or b_dig) and not (a_dig & b_dig):
         err.append("disagg.digest_versions disjoint")
     if bool(ad and ad.uses_engine_state) != bool(bd and bd.uses_engine_state):
         err.append("disagg.uses_engine_state mismatch")
@@ -1344,6 +1358,8 @@ def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: st
         err.append(f"role={role_key!r} requires non-empty transfer_backend")
     if (int_err := _parse_integrity(d)[2]) is not None:
         err.append(int_err)
+    if (dig_err := _parse_digest_versions(d)[1]) is not None:
+        err.append(dig_err)
     if err:
         _fail_peer_startup(f"Server role mismatch (role={role_key!r})", err)
 
