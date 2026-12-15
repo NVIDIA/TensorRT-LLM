@@ -127,6 +127,7 @@ def _kpool_select_kernel(
     OUT_W: tl.constexpr,
     PAD_BLOCK: tl.constexpr,
     WIDTH: tl.constexpr,
+    WIDE: tl.constexpr,
 ):
     r = tl.program_id(0).to(tl.int64)
     table = r if REQUEST_IDS is None else tl.load(REQUEST_IDS + r).to(tl.int64)
@@ -134,9 +135,14 @@ def _kpool_select_kernel(
     num_cand = kv_len // KPOOL
     srow = SCORES + r * score_stride
     sel_row = SEL + r * SELECT_K
-    # Emit into SEL[r, :n_sel] on one register tile, streaming longer rows in chunks.
+    # Emit into SEL[r, :n_sel] on one register tile, streaming longer rows in chunks. With
+    # WIDE, rows of up to twice WIDTH candidates take a double-width register tile instead of
+    # two chunks; a row's cost follows the tile it runs on, so the narrow tile stays the first
+    # choice and longer rows keep WIDTH-wide chunks.
     if num_cand <= WIDTH:
         n_sel = _select_in_registers(srow, sel_row, num_cand, SELECT_K, WIDTH)
+    elif WIDE and num_cand <= 2 * WIDTH:
+        n_sel = _select_in_registers(srow, sel_row, num_cand, SELECT_K, 2 * WIDTH)
     else:
         n_sel = _select_chunked(srow, sel_row, num_cand, SELECT_K, WIDTH)
     tl.debug_barrier()
@@ -252,6 +258,7 @@ class KpoolSelect(OpWrapper):
             OUT_W=width,
             PAD_BLOCK=512,
             WIDTH=2048 if large_prefill else 4096,
+            WIDE=not large_prefill,
             num_warps=4 if large_prefill else 16,
         )
         return packed, lengths, nonempty
