@@ -30,7 +30,7 @@ from html import escape
 import click
 
 from cbts.coverage.collection.compact_db import SCHEMA_VERSION, canonicalize_path, merge_databases
-from cbts.coverage.collection.pystart import read_source_config
+from cbts.coverage.collection.pystart import is_collector_path, read_source_config
 
 
 def canon(path: str, repository_root: str | None = None) -> str:
@@ -79,6 +79,8 @@ def enumerate_defs(source_root: str) -> tuple[set[str], set[tuple[str, str]]]:
                 continue
             full = os.path.join(dirpath, nm)
             rel = canon(os.path.abspath(full), repository_root)
+            if is_collector_path(rel):
+                continue
             if patterns and not any(fnmatchcase(rel, pattern) for pattern in patterns):
                 continue
             try:

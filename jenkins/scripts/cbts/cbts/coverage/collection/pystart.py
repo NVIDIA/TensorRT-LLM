@@ -33,6 +33,18 @@ _MON = getattr(sys, "monitoring", None)
 _DEFAULT_TOOL_ID = int(os.environ.get("CBTS_PYSTART_TOOL_ID", "4"))
 REPOSITORY_ROOT = str(Path(__file__).resolve().parents[6])
 
+# The collector itself executes under every test context and is not test evidence.
+_COLLECTOR_PATHS = (
+    "jenkins/scripts/cbts/cbts/coverage/collection/",
+    "jenkins/scripts/cbts/cbts_injectors/",
+)
+
+
+def is_collector_path(path: str) -> bool:
+    """Identify repository-relative collector implementation paths."""
+    return path.startswith(_COLLECTOR_PATHS)
+
+
 # (process_uid, context, kind, reason) nobody can vouch for.
 Taint = tuple[str, str, str, str]
 
@@ -97,7 +109,9 @@ class PyStartTracker:
         if not absolute.startswith(self.source_roots):
             return False
         relative = canonicalize_path(absolute, self.repository_root)
-        return not self.include or any(fnmatchcase(relative, pattern) for pattern in self.include)
+        return not is_collector_path(relative) and (
+            not self.include or any(fnmatchcase(relative, pattern) for pattern in self.include)
+        )
 
     # Skip synthetic genexpr / lambda frames. See COLLECTION.md §5.1 for detail.
     _SKIP_QUALNAMES = frozenset(("<genexpr>", "<lambda>"))
