@@ -23,6 +23,7 @@ server is the traffic it drives and the memory it lends. `master.provision_pool`
 merges the two into the file this reads back.
 """
 
+import dataclasses
 import json
 import os
 import re
@@ -360,6 +361,44 @@ class MooncakeStoreConnectorConfig:
                 "since it cannot inherit the path."
             )
         return MooncakeStoreConnectorConfig.from_file(path)
+
+    @property
+    def uses_nvlink(self) -> bool:
+        """Whether the pool is an NVLink pool of EGM segments; see `nvlink.py`."""
+        from .nvlink import NVLINK_PROTOCOL
+
+        return self.protocol == NVLINK_PROTOCOL
+
+    def for_nvlink_pool(self) -> "MooncakeStoreConnectorConfig":
+        """This config as a client of an NVLink pool needs it.
+
+        Pages move between the pool's EGM segments and the KV cache by NVLink
+        copy, with the KV pool as a local pointer, so nothing is staged through
+        host memory and no device list applies. The connector mounts no
+        segment of its own: host memory a GPU reaches over NVLink must be EGM,
+        which only the store host donor allocates
+        (``store_host_donor.protocol: nvlink``).
+
+        Raises:
+            ValueError: When the config asks this client for a segment.
+        """
+        from tensorrt_llm.logger import logger
+
+        if not self.uses_nvlink:
+            return self
+        if self.global_segment_size > 0:
+            raise ValueError(
+                f"global_segment_size={self.global_segment_size} on an nvlink pool: the "
+                "mooncake-store connector cannot mount EGM, so set it (mooncake_store."
+                "segment_size) to 0 and lend the capacity with store_host_donor "
+                "(protocol: nvlink)."
+            )
+        if self.stage_through_host:
+            logger.warning(
+                "mooncake-store: stage_through_host is ignored on an nvlink pool; pages "
+                "move between the pool and the KV cache by NVLink copy."
+            )
+        return dataclasses.replace(self, stage_through_host=False, device_name="")
 
     def resolve_model_key(self, model: Any) -> str:
         """The model identity to namespace keys by.

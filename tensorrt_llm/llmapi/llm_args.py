@@ -3998,6 +3998,91 @@ class StoreHostDonorLateAutoConfig(StrictBaseModel):
         return hosts
 
 
+class StoreHostDonorGpuLendConfig(StrictBaseModel):
+    """GPU memory each rank lends to an NVLink Mooncake store pool.
+
+    Mounted after the final executor sized its KV cache and captured its CUDA
+    graphs, from the GPU memory that left free, as a fabric allocation on a
+    Mooncake client of its own. The mount goes through a native bridge built
+    against the Mooncake release this process imports
+    (examples/disaggregated/mooncake_gpu_lend/build_bridge.sh).
+    """
+    size_per_gpu: Union[StrictInt, str] = Field(
+        status="prototype",
+        telemetry=False,
+        description="GPU memory each rank lends, in whole GiB, as a binary "
+        "size ('96GiB') or a byte count. A target: above min_size_per_gpu it "
+        "shrinks to keep reserve and margin free.")
+    min_size_per_gpu: Optional[Union[StrictInt, str]] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Smallest lend a shrinking target may reach. Defaults to "
+        "size_per_gpu (no shrinking).")
+    reserve: Union[StrictInt, str] = Field(
+        "8GiB",
+        status="prototype",
+        telemetry=False,
+        description="GPU memory that must stay free after the lend; the lend "
+        "is refused, failing the server, when it would not.")
+    margin: Union[StrictInt, str] = Field(
+        "2GiB",
+        status="prototype",
+        telemetry=False,
+        description="GPU memory a shrinking target also tries to keep free "
+        "on top of reserve, never below min_size_per_gpu.")
+    bridge_path: str = Field(
+        status="prototype",
+        telemetry=False,
+        description="Path of the native bridge that mounts the lend. Its "
+        "build record (<bridge_path>.mooncake_store.sha256) must name the "
+        "Mooncake store library this process loads.")
+    allocator_path: Optional[str] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Path of Mooncake's nvlink_allocator.so, which makes the "
+        "fabric allocation. Defaults to the one in the mooncake package.")
+
+    @field_validator("size_per_gpu",
+                     "min_size_per_gpu",
+                     "reserve",
+                     "margin",
+                     mode="after")
+    @classmethod
+    def _check_size(cls, value, info: ValidationInfo):
+        if value is None:
+            return value
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
+            parse_size
+        try:
+            parsed = parse_size(value, strict_units=True)
+        except ValueError as exc:
+            raise ValueError(
+                f"store_host_donor.gpu_lend.{info.field_name}: {exc}")
+        if parsed < 0:
+            raise ValueError(f"store_host_donor.gpu_lend.{info.field_name}: "
+                             f"{value!r} is negative")
+        if info.field_name in ("size_per_gpu",
+                               "min_size_per_gpu") and parsed < 1 << 30:
+            raise ValueError(
+                f"store_host_donor.gpu_lend.{info.field_name} must be at "
+                f"least 1GiB, got {value!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _check_floor(self) -> "StoreHostDonorGpuLendConfig":
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
+            parse_size
+        if self.min_size_per_gpu is not None and parse_size(
+                self.min_size_per_gpu, strict_units=True) > parse_size(
+                    self.size_per_gpu, strict_units=True):
+            raise ValueError(
+                "store_host_donor.gpu_lend.min_size_per_gpu exceeds "
+                "size_per_gpu")
+        return self
+
+
 class StoreHostDonorConfig(StrictBaseModel):
     """Plain host memory this server lends to a Mooncake store pool.
 
@@ -4010,6 +4095,10 @@ class StoreHostDonorConfig(StrictBaseModel):
     on a node lends the sizes, and in a disaggregated config a top-level
     store_host_donor is copied into every server section.
     TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.
+
+    With protocol 'nvlink' the pool is an NVLink pool: every share is EGM
+    (host memory the GPUs reach over NVLink-C2C and the NVLink fabric) on a
+    Mooncake client of its own, and gpu_lend can add GPU memory.
     """
     master: Optional[str] = Field(
         None,
@@ -4018,12 +4107,15 @@ class StoreHostDonorConfig(StrictBaseModel):
         description="The pool: a master's 'host:port', or the "
         "'file://<manifest>' a master published (as mooncake_store.pool). "
         "Defaults to $MOONCAKE_MASTER, then to $MOONCAKE_CONFIG_PATH.")
-    protocol: Literal["rdma"] = Field(
+    protocol: Literal["rdma", "nvlink"] = Field(
         "rdma",
         status="prototype",
         telemetry=False,
-        description="Transport the pool reaches this memory over. Only rdma: "
-        "a tcp segment is committed only when the pool writes it, so the "
+        description="Transport the pool reaches this memory over; it must "
+        "match the pool's. 'nvlink' lends EGM segments to an NVLink pool and "
+        "needs a Mooncake wheel with the EGM store pool, a fixed "
+        "late_size_per_node and a late_mode other than 'same_client'. Not "
+        "tcp: a tcp segment is committed only when the pool writes it, so the "
         "room checks before registration could not hold.")
     device_name: Optional[str] = Field(
         None,
@@ -4094,6 +4186,12 @@ class StoreHostDonorConfig(StrictBaseModel):
         telemetry=False,
         description="Budget the late size is computed from when "
         "late_size_per_node is 'auto'.")
+    gpu_lend: Optional[StoreHostDonorGpuLendConfig] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="GPU memory each rank also lends to an NVLink pool after "
+        "warmup. Needs protocol 'nvlink'.")
 
     @field_validator("startup_size_per_node",
                      "late_size_per_node",
@@ -4133,13 +4231,26 @@ class StoreHostDonorConfig(StrictBaseModel):
             raise ValueError(
                 "store_host_donor: late_size_per_node 'auto' and late_auto go "
                 "together; set both or neither.")
-        if auto:
+        if self.protocol == "nvlink":
+            if auto:
+                raise ValueError(
+                    "store_host_donor: protocol 'nvlink' takes a fixed "
+                    "late_size_per_node, not 'auto'.")
+            if self.late_mode == "same_client":
+                raise ValueError(
+                    "store_host_donor: protocol 'nvlink' gives every EGM "
+                    "segment a client of its own; late_mode 'same_client' "
+                    "cannot apply.")
+        elif self.gpu_lend is not None:
+            raise ValueError(
+                "store_host_donor.gpu_lend needs protocol 'nvlink'.")
+        if auto or self.gpu_lend is not None:
             return self
         if (parse_size(self.startup_size_per_node, strict_units=True) == 0 and
                 parse_size(self.late_size_per_node, strict_units=True) == 0):
             raise ValueError(
-                "store_host_donor lends nothing: set startup_size_per_node "
-                "and/or late_size_per_node, or drop store_host_donor.")
+                "store_host_donor lends nothing: set startup_size_per_node, "
+                "late_size_per_node or gpu_lend, or drop store_host_donor.")
         return self
 
 

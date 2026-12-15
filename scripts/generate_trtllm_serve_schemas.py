@@ -333,6 +333,25 @@ def _cross_field_rules(definitions: dict) -> None:
             ),
         ]
     )
+    # StoreHostDonorConfig._check_lends_something(): an nvlink pool takes a
+    # fixed late size and a client per segment, and only it takes gpu_lend.
+    donor["allOf"].extend(
+        [
+            when(
+                _is_set_to("protocol", {"const": "nvlink"}),
+                {
+                    "properties": {
+                        "late_size_per_node": {"not": {"const": "auto"}},
+                        "late_mode": {"not": {"const": "same_client"}},
+                    }
+                },
+            ),
+            when(
+                _is_set_to("gpu_lend", {"type": "object"}),
+                _is_set_to("protocol", {"const": "nvlink"}),
+            ),
+        ]
+    )
     for branch in donor["properties"]["numa_nodes"]["anyOf"]:
         if branch.get("type") == "array":
             branch.update(minItems=1, uniqueItems=True)
@@ -343,6 +362,12 @@ def _cross_field_rules(definitions: dict) -> None:
             "startup_size_per_node": 0,
             "late_size_per_node": 0,
             "local_buffer_size": 1,
+        },
+        "StoreHostDonorGpuLendConfig": {
+            "size_per_gpu": 1 << 30,
+            "min_size_per_gpu": 1 << 30,
+            "reserve": 0,
+            "margin": 0,
         },
         "StoreHostDonorLateAutoConfig": {
             "host_budget_per_gpu": 1,

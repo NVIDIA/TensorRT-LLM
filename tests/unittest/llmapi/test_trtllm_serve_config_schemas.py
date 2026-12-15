@@ -1942,12 +1942,26 @@ _DONOR_LATE_AUTO = {
     "process_peak_per_gpu": "24GiB",
     "head_process_peak_per_gpu": "61GiB",
 }
+_DONOR_GPU_LEND = {
+    "size_per_gpu": "96GiB",
+    "min_size_per_gpu": "64GiB",
+    "bridge_path": "/opt/mooncake_gpu_lend_bridge.so",
+}
+_NVLINK = {"protocol": "nvlink"}
 
 
 @pytest.mark.parametrize(
     ("config", "valid"),
     [
         ({"late_size_per_node": "auto", "late_auto": _DONOR_LATE_AUTO}, True),
+        ({**_NVLINK, "startup_size_per_node": "500GiB", "late_size_per_node": "188GiB"}, True),
+        ({**_NVLINK, "late_size_per_node": "auto", "late_auto": _DONOR_LATE_AUTO}, False),
+        ({**_NVLINK, "startup_size_per_node": "64GiB", "late_mode": "same_client"}, False),
+        ({**_NVLINK, "startup_size_per_node": "64GiB", "late_mode": "new_client"}, True),
+        ({**_NVLINK, "gpu_lend": _DONOR_GPU_LEND}, True),
+        ({"startup_size_per_node": "64GiB", "gpu_lend": _DONOR_GPU_LEND}, False),
+        ({**_NVLINK, "gpu_lend": {**_DONOR_GPU_LEND, "size_per_gpu": 1024}}, False),
+        ({**_NVLINK, "gpu_lend": {"size_per_gpu": "96GiB"}}, False),
         ({"late_size_per_node": "64GiB"}, True),
         ({"startup_size_per_node": "64GiB", "numa_nodes": [0, 1]}, True),
         ({"late_size_per_node": "auto"}, False),

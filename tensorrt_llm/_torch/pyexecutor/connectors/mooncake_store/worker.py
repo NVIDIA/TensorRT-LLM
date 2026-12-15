@@ -42,6 +42,12 @@ the pool is this deployment's cold tier and holds pages in that codec's
 encoding, as the manager's own host and disk tiers would. A page is then encoded
 from its GPU slot into registered pinned staging before a put and decoded back
 after a get, so the store never touches the KV pools themselves.
+
+On an NVLink pool (client config ``protocol: nvlink``, see `nvlink.py`) the
+pages move between the pool's EGM segments and the KV cache by NVLink copy:
+nothing is registered or staged, loads ask Mooncake to group each call's
+copies by source segment, and the executor loop leaves the legacy default
+stream (`wants_private_loop_stream`).
 """
 
 import threading
@@ -71,6 +77,7 @@ from .gpudirect import PEERMEM_ENV, allocation_range, format_diagnosis, select_r
 from .keys import KeyNamespace
 from .ledger import record_segment
 from .metadata import MooncakeStoreMetadata, RequestTransfers
+from .nvlink import latch_nvlink_environment, note_nvlink_client
 from .staging import (
     MAX_STAGING_BUFFER_BYTES,
     HostStagingPool,
@@ -236,11 +243,19 @@ def _wait_event(event: Optional[torch.cuda.Event]) -> None:
 class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     """Moves KV pages between this rank's GPU cache and the Mooncake pool."""
 
+    #: Read by the executor when its loop starts: True runs the loop on a
+    #: private stream instead of the legacy default stream. Mooncake's NVLink
+    #: transport host-waits on its calling thread's per-thread default stream
+    #: before each copy, and that stream is ordered behind the legacy default
+    #: stream, so a loop on the latter would make every pool copy wait for the
+    #: forward pass in flight. Set once an NVLink pool's layout is registered.
+    wants_private_loop_stream = False
+
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
 
         validate_llm_args(llm_args)
-        self._config = MooncakeStoreConnectorConfig.resolve(llm_args)
+        self._config = MooncakeStoreConnectorConfig.resolve(llm_args).for_nvlink_pool()
         # Where this rank records the segment it mounts. `None` when the
         # deployment named no directory, which only makes the run
         # unreportable; see `ledger.record_segment`.
@@ -274,12 +289,19 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             may_encode_pages=may_encode_pages,
         )
 
+        if self._config.uses_nvlink:
+            # Mooncake reads it when the client below is set up.
+            latch_nvlink_environment()
         # Every role selects, since the first client in the process fixes the
-        # path for all of them.
+        # path for all of them. NVLink copies take the KV pages as raw local
+        # pointers, so an NVLink pool registers no device memory.
         if select_registration_path(
             self._config.protocol,
             registers_device_memory=not (
-                self._config.capacity_only or self._config.stage_through_host or may_encode_pages
+                self._config.capacity_only
+                or self._config.stage_through_host
+                or may_encode_pages
+                or self._config.uses_nvlink
             ),
         ):
             logger.warning(
@@ -289,6 +311,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
 
         self._store, self._segment_host = _open_store(self._config)
+        if self._config.uses_nvlink:
+            note_nvlink_client()
         record_segment(
             self._run_dir,
             host=self._segment_host,
@@ -327,6 +351,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._device_index: Optional[int] = None
         # Pages per store call. Staging narrows this to the slots it can afford.
         self._batch_size = self._config.transfer_batch_size
+        # Whether loads ask Mooncake to group each call's copies by source
+        # segment (an NVLink pool; see `_get_into`).
+        self._grouped_loads = False
         # Save submissions still in flight, per request.
         self._outstanding_saves: Dict[int, int] = defaultdict(int)
         # Requests the runtime has told us are done producing KV. Their pages
@@ -405,6 +432,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if torch.cuda.is_available():
             self._device_index = torch.cuda.current_device()
         codec = layout.page_codec
+        if codec is not None and self._config.uses_nvlink:
+            raise ValueError(
+                "mooncake-store: an nvlink pool copies KV pages directly and does not "
+                "support the KV cache's cold-page codec; drop kv_cache_compression_config "
+                "or use an rdma pool."
+            )
         if codec is not None:
             # Pages pass through the codec and pinned staging, so the store
             # never reaches the KV pools and they are not registered.
@@ -419,6 +452,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         elif self._config.stage_through_host:
             addressing = PageAddressing(layout)
             self._open_staging(addressing)
+        elif self._config.uses_nvlink:
+            # The pool reaches the KV pages by NVLink copy from local
+            # pointers: nothing to register, nothing to stage.
+            addressing = PageAddressing(layout)
+            self._open_nvlink_direct()
         else:
             addressing = PageAddressing(layout, allocation_lookup=allocation_range)
             self._register_pools(addressing)
@@ -516,6 +554,32 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"{format_diagnosis(ranges, self._rank)}"
                 )
             self._registered_ranges.append((start, end))
+
+    def _open_nvlink_direct(self) -> None:
+        """Arm the direct NVLink path: grouped loads and a private executor-loop stream."""
+        # A get places nothing, so grouping its copies by source segment only
+        # changes how they are submitted: one NVLink copy batch per segment
+        # instead of one per page.
+        self._grouped_loads = True
+        self.wants_private_loop_stream = True
+        logger.warning(
+            f"mooncake-store worker rank {self._rank}: nvlink pool, pages copied directly "
+            "between the pool and the KV cache (grouped loads, private executor-loop stream)"
+        )
+
+    def _get_into(self, keys: List[str], addresses: List[List[int]], sizes: List[List[int]]):
+        """One store get straight into `addresses`, grouped by source segment when armed."""
+        if self._grouped_loads:
+            try:
+                return self._store.batch_get_into_multi_buffers(keys, addresses, sizes, True)
+            except TypeError:
+                # The binding rejected the argument list before copying anything.
+                self._grouped_loads = False
+                logger.warning(
+                    "mooncake-store: this Mooncake binding cannot group a get by source "
+                    "segment; NVLink loads are submitted page by page"
+                )
+        return self._store.batch_get_into_multi_buffers(keys, addresses, sizes)
 
     def _unregister_pools(self) -> None:
         """Hand back every KV pool registration, latest first. Idempotent."""
@@ -742,9 +806,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 target_addresses, target_sizes = list(batch_addresses), list(batch_sizes)
             else:
                 target_addresses, target_sizes = describe_batch_for_get(staging, batch_sizes)
-            results = self._store.batch_get_into_multi_buffers(
-                list(batch_keys), target_addresses, target_sizes
-            )
+            results = self._get_into(list(batch_keys), target_addresses, target_sizes)
             failed = [
                 key
                 for key, result in zip(batch_keys, results)

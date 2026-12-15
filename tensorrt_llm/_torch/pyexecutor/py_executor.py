@@ -8704,7 +8704,8 @@ class PyExecutor:
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
         CUASSERT(cudart.cudaSetDevice(self.device_id))
-        with self._profiler() as profile_step, self.hang_detector:
+        with self._private_loop_stream_scope(), self._profiler() as profile_step, \
+                self.hang_detector:
             sample_state = None
             iter_start_time = time.time()
             iter_stats = None
@@ -9885,6 +9886,35 @@ class PyExecutor:
             finally:
                 self._loop_on_execution_stream = False
 
+    @contextmanager
+    def _private_loop_stream_scope(self):
+        """Run the executor loop on a private stream, when the KV connector asks.
+
+        Taken only when the connector worker sets ``wants_private_loop_stream``
+        (the Mooncake store connector on an NVLink pool). After every forward
+        _forward_step makes the current stream wait for the execution stream.
+        On the legacy default stream that wait also holds back every other
+        thread's per-thread default stream, which is implicitly ordered behind
+        the legacy one, so a transfer engine that host-waits on its caller's
+        per-thread stream before each copy waits for the forward in flight. A
+        private stream carries the same work and the same explicit waits in the
+        same order, so nothing the loop orders changes. A no-op otherwise; it
+        never applies together with _overlap_loop_stream_scope, which is not
+        taken with a KV connector.
+        """
+        worker = getattr(self.kv_connector_manager, "worker", None)
+        if getattr(worker, "wants_private_loop_stream", False) is not True:
+            yield
+            return
+        outer = torch.cuda.current_stream()
+        loop_stream = torch.cuda.Stream()
+        loop_stream.wait_stream(outer)
+        try:
+            with torch.cuda.stream(loop_stream):
+                yield
+        finally:
+            outer.wait_stream(loop_stream)
+
     def _executor_loop_overlap(self) -> None:
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
@@ -9900,8 +9930,9 @@ class PyExecutor:
         # The events' optional per-iteration call (ExecutorEvents).
         on_iteration = (getattr(self._executor_events, "on_iteration", None)
                         if self._executor_events is not None else None)
-        with self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
-                self.hang_detector, self._postlaunch_admission_scope():
+        with self._private_loop_stream_scope(), self._overlap_loop_stream_scope(), \
+                self._profiler() as profile_step, self.hang_detector, \
+                self._postlaunch_admission_scope():
             iter_start_time = time.time()
             iter_stats = None
             previous_tensors_device = None

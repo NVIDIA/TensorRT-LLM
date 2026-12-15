@@ -1778,7 +1778,9 @@ def test_fleet_vote_and_late_phase():
     donor = SimpleNamespace(
         wait_startup=lambda: calls.append("wait"),
         register_late=lambda: calls.append("late"),
+        register_gpu_lend=lambda: calls.append("gpu_lend"),
         late_delay_seconds=0.0,
+        gpu_lend_plan=None,
     )
     executor = SimpleNamespace()
     creator._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
@@ -1788,6 +1790,12 @@ def test_fleet_vote_and_late_phase():
     donor.late_delay_seconds = 5.0
     creator._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
     assert calls == ["wait"]
+
+    # A GPU lend is mounted after warmup whether or not the late size waits.
+    calls.clear()
+    donor.gpu_lend_plan = object()
+    creator._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
+    assert calls == ["wait", "gpu_lend"]
 
     with pytest.raises(RuntimeError, match="other ranks"):
         creator._fleet_vote(FakeDist(0, ["rank 3: boom"]), lambda: None)
