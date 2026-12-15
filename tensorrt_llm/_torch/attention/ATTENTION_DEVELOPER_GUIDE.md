@@ -968,8 +968,10 @@ The hybrid linear-attention model Kimi K3 keeps its MLA latent cache in
 hybrid manager's `_configure_attention_cache_layout` hook;
 `MambaHybridCacheManagerV2` composes the policy with the recurrent-state
 lifecycle and forwards the attention-layout operations to it: the policy owns
-the MLA layers' roles, HP-ring virtual layers and snapshot-point alignment, and
-the hybrid manager keeps the SSM, convolution, and KDA replay state. The layout
+the MLA roles and snapshot alignment. The hybrid manager keeps KDA state.
+The hybrid HP ring shares the real FP4 layer with its latent. Use
+`get_buffer_group_id(layer, role)` to select the group.
+See [FP4 MLA regions](../pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md#the-fp4-mla-regions). The layout
 itself is an `Fp4MlaCacheLayout` object that the manager holds as
 `fp4_mla_layout`. A manager class that takes the layout lists `Fp4MlaLayoutHooks`
 ahead of `KVCacheManagerV2` in its bases, or `configure_manager` raises

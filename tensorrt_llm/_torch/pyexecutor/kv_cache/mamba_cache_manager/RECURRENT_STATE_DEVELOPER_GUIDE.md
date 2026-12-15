@@ -18,6 +18,13 @@ that find them), `tensorrt_llm/_torch/model_config.py` (`ModelConfig.get_recurre
 hybrid manager), `pyexecutor/_util.py` (`get_kv_cache_manager_cls`, `_create_kv_cache_manager`),
 and the family modules under `tensorrt_llm/_torch/modules/`.
 
+## Region declarations
+
+A model can declare the base state in a required request region.
+Kimi K3 uses its resolved local geometry to declare the SSM and convolution tensors.
+The estimator and manager use the same provider. Each region owns its slots.
+See [the region guide](../REGIONS_DEVELOPER_GUIDE.md) for placement policies and checkpoint matching.
+
 ## The contract
 
 | Face | What it is | Owner |
@@ -248,7 +255,7 @@ Add a fixture to `test_recurrent_state_spec.py` that exercises the new dependenc
 | `get_recurrent_kv_cache_manager_cls` | The V2 manager class of the family. A staticmethod of the model class; `DecoderModelForCausalLM` returns `None`, and a VLM wrapper forwards it as it forwards the declaration. A Modeling V2 family without a built-in class declares a manager selector beside its state selector. `get_kv_cache_manager_cls` returns this class on the V2 route. A model can replace the resolved class with a subclass through `RuntimeHooks.kv_cache_manager_cls` |
 | `requires_kv_cache_manager_v2` | Whether V2 is the only route the model supports, which GLM5Next declares. Model loading and `get_kv_cache_manager_cls` then reject a setting that leads to a V1 manager |
 | The V2 manager subclass of the family | Which manager implements the cache, and what its construction needs; see "Construction" below |
-| `MambaState` and the region providers | The family's algorithm over state slots and the memory beyond the base state |
+| `MambaState` and the region providers | The family's algorithm over state slots and its persistent planes |
 | `RuntimeHooks`, `get_preferred_kv_cache_manager_version`, `get_preferred_transceiver_runtime` | Unsupported combinations and model-level runtime facts |
 
 ### Construction
@@ -338,7 +345,7 @@ The manager itself answers the rest:
 | `get_disagg_ignored_roles()` | Disaggregated transfer | The buffers the receiving worker rebuilds, replay buffers among them |
 | `get_disagg_global_layer_ids()`, `get_disagg_pool_view_partition()` | Disaggregated transfer | The transfer IDs of a layer group's layers, and which layers of one pool form separate transfer views |
 | `on_state_transfer_complete(request_ids)` | `PyExecutor`, after a disaggregated transfer completes with speculative decoding enabled | A family manager rebuilds what was not transferred; Kimi K3 and GLM5Next seed their replay slots |
-| `_state_anchor_role` | Construction, when the pools and the slot capacity are laid out | The buffer role through which the manager reads its state slots: their layer group, page index scale and count. Every recurrent layer declares it in `_get_recurrent_buffer_configs`. The default is `MambaRole.SSM_STATE` |
+| `_state_anchor_role` | Construction, when the pools and the slot capacity are laid out | The buffer role through which the manager reads its state slots: their layer group, page index scale and count. Each recurrent layer declares it in its layer buffers or a request region. The default is `MambaRole.SSM_STATE` |
 
 ### What shared runtime code asks
 
@@ -618,7 +625,7 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
    a setting that leads to a V1 manager fails at construction. For a model that returns `True`,
    `get_kv_cache_manager_cls` returns the family class after the V1 rejections and does not reach
    the later checks of the shared V2 route: block reuse with pool rebalancing, and the QSA route.
-6. Declare memory beyond the base state as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
+6. Declare persistent memory as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
 7. When a verification forward writes state beside the base state that a rejection has to undo,
 
    hold what it staged on the family's manager and commit it in an override of

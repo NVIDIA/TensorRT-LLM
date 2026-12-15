@@ -23,10 +23,10 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
     AllocationUnit,
     HandOff,
-    Plane,
     Region,
     RegionLayer,
     RegionLifeCycle,
+    TensorPlane,
 )
 from tensorrt_llm.mapping import Mapping as ParallelMapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
@@ -73,7 +73,7 @@ class KDAReplayRegion(ReplayRegion["KDAReplayState"]):
                     RegionLayer(
                         model_layer=layer_offsets[layer],
                         planes=tuple(
-                            Plane(role, dtype.itemsize * math.prod(shape))
+                            TensorPlane(role, tuple(shape), dtype)
                             for role, (dtype, shape) in layout.items()
                         ),
                     )
