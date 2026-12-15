@@ -21,7 +21,7 @@ _ROOT = Path(__file__).resolve().parents[4]
 # Packages served from their directories without running their ``__init__`` (TensorRT-LLM's
 # initialization imports MPI): the package parents of PrimTS and the CSA2 PrimTS kernels' host
 # code, which imports ``tensorrt_llm.logger`` and ``tensorrt_llm._torch.flashinfer_utils``.
-# PrimTS itself runs its ``__init__`` so ``_worktile_scope`` and public aliases initialize.
+# PrimTS runs its own ``__init__`` to register its public aliases.
 _PACKAGES = {
     "tensorrt_llm": _ROOT,
     "tensorrt_llm._torch": _ROOT / "_torch",
