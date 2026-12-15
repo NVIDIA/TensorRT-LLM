@@ -59,7 +59,8 @@ class _FakeDB:
     def tests_touching_func(self, _path: str, qualname: str) -> set[str]:
         return set(self.rows.get(qualname, set()))
 
-    def tests_touching_file(self, _path: str) -> set[str]:
+    def tests_touching_file(self, _path: str, *, exclude_qualnames: set[str]) -> set[str]:
+        assert "<module>" in exclude_qualnames
         return {
             "A10-PyTorch-1/test_caller",
             "A10-PyTorch-1/test_unrelated",
@@ -465,6 +466,34 @@ def test_selector_uses_local_caller_rows_for_no_data_import_consumer() -> None:
     assert result.skippable == {"A10-PyTorch": {"test_unrelated"}}
     assert result.no_data_funcs == ["tensorrt_llm/example.py::helper"]
     assert result.caller_bounded_funcs == ["tensorrt_llm/example.py::helper"]
+    assert not result.consumer_function_tests
+    assert result.dependency_impacted == result.impacted
+
+
+def test_class_consumer_protects_only_declaration_hits_after_shard_union(tmp_path: Path) -> None:
+    path = "tensorrt_llm/example.py"
+    old = "class Example:\n    def run(self):\n        return 1\n"
+    new = "class Example:\n    _last = 0\n    def run(self):\n        return self._last\n"
+    diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True)))
+    db = _FakeDB()
+    db.rows["Example"] = {
+        "A10-PyTorch-1/test_unrelated",
+        "A10-PyTorch-1/test_caller",
+        "H100-PyTorch-1/test_caller",
+    }
+    db.rows["Example.run"] = {"A10-PyTorch-2/test_caller"}
+    selector = CoverageSelector(db, tmp_path, read_source=lambda _path: new)
+    result = selector.decide([path], {path: diff})
+    assert result.ok, result.reason
+    assert (
+        result.consumer_function_tests
+        == result.changed_function_tests
+        == {(path, "Example.run"): db.rows["Example.run"]}
+    )
+    assert result.dependency_impacted == {
+        "A10-PyTorch": {"test_unrelated"},
+        "H100-PyTorch": {"test_caller"},
+    }
 
 
 def test_selector_resolves_closure_change_to_its_own_recorded_qualname() -> None:
@@ -881,6 +910,8 @@ def test_selector_ignores_old_binding_rows_and_uses_new_function_and_consumer_ro
 
     assert result.ok
     assert result.impacted == {"A10-PyTorch": {"test_new", "test_consumer"}}
+    assert result.dependency_impacted == {"A10-PyTorch": {"test_new"}}
+    assert result.consumer_function_tests == {(path, "consumer"): {"A10-PyTorch-1/test_consumer"}}
     assert result.skippable == {"A10-PyTorch": {"test_old", "test_unrelated"}}
     assert checked_bindings == [{"old_helper"}]
 

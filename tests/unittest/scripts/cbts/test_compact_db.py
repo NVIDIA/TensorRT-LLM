@@ -35,6 +35,46 @@ from cbts.coverage.selection.touch_db import TouchDB
 pytestmark = pytest.mark.cpu_only
 
 
+def test_file_fallback_filters_declarations_per_touch(tmp_path: Path) -> None:
+    path = "tensorrt_llm/kernel.py"
+    source = "class Kernel:\n    def run(self):\n        return 2\n"
+    diff = "@@ -3 +3 @@\n-        return 1\n+        return 2\n"
+    touches = {
+        "import_only": {(path, "<module>"), (path, "Kernel")},
+        "mixed": {(path, "Kernel"), (path, "Kernel.__init__")},
+        "compiled": {(path, "run")},
+    }
+    leaf = tmp_path / "leaf.sqlite"
+    write_leaf_database(
+        leaf,
+        stage="H100-1",
+        process_uid="worker",
+        touches=touches,
+        outcomes={test: "passed" for test in touches},
+    )
+    merged = tmp_path / "merged.sqlite"
+    merge_databases([leaf], merged).close()
+    with TouchDB.open(merged) as db:
+        assert db.tests_touching_file(path) == {f"H100-1/{test}" for test in touches}
+        for policy, expected in [
+            ("file", {"mixed", "compiled"}),
+            ("importers", {"import_only"}),
+            ("ignore", set()),
+        ]:
+            selector = CoverageSelector(
+                db, tmp_path, read_source=lambda _path: source, no_data_policy=policy, min_funcs=1
+            )
+            result = selector.decide([path], {path: diff})
+            assert result.ok, result.reason
+            assert (
+                result.impacted
+                == result.dependency_impacted
+                == ({"H100": expected} if expected else {})
+            )
+            assert result.skippable == {"H100": set(touches) - expected}
+            assert not result.changed_function_tests
+
+
 def test_model_classes_require_runtime_evidence_and_union_shards(tmp_path: Path) -> None:
     qwen = "tensorrt_llm/_torch/models/modeling_qwen3.py"
     deepseek = "tensorrt_llm/_torch/models/modeling_deepseekv3.py"

@@ -31,19 +31,22 @@ from cbts.rules.base import PRInputs, RuleResult
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize("bound", ["file", "import"])
-def test_partial_projection_keeps_dependency_hits_and_direct_hit_overlaps(
+@pytest.mark.parametrize("bound", ["file", "consumer", "consumer_only"])
+def test_projection_distinguishes_file_bounds_from_runtime_consumers(
     tmp_path: Path, bound: str
 ) -> None:
     stage, family = "H100-PyTorch-1", "H100-PyTorch"
     a, b, overlap, fallback = [f"test_x.py::test_{s}" for s in ["a", "b", "overlap", "fallback"]]
     direct_tests = {f"{stage}/{entry}" for entry in [a, b, overlap]}
-    fallback_tests = {f"{stage}/{entry}" for entry in [fallback, overlap]}
+    twin = "test_x.py::test_twin"
+    fallback_tests = {f"{stage}/{entry}" for entry in [fallback, twin, overlap]}
     path = "tensorrt_llm/direct.py"
     dependency = "tensorrt_llm/dependency.py"
     old = {path: "def load():\n    return 1\n", dependency: "def helper():\n    return 1\n"}
     new = {path: "def load():\n    return 2\n", dependency: "def helper():\n    return 2\n"}
-    if bound == "import":
+    if bound == "consumer_only":
+        del old[path], new[path]
+    if bound != "file":
         old[dependency] = "VALUE = 1\ndef consume():\n    return VALUE\n"
         new[dependency] = "VALUE = 2\ndef consume():\n    return VALUE\n"
     for file, source in new.items():
@@ -66,11 +69,12 @@ def test_partial_projection_keeps_dependency_hits_and_direct_hit_overlaps(
                 return fallback_tests.copy()
             return set()
 
-        def tests_touching_file(self, file: str) -> set[str]:
+        def tests_touching_file(self, file: str, *, exclude_qualnames: set[str]) -> set[str]:
+            assert exclude_qualnames == {"<module>"}
             return direct_tests.copy() if file == path else fallback_tests.copy()
 
         def known_by_family(self) -> dict[str, set[str]]:
-            return {family: {a, b, overlap, fallback}}
+            return {family: {a, b, overlap, fallback, twin}}
 
         def untrusted_tests(self, *_args) -> set[str]:
             return set()
@@ -78,27 +82,44 @@ def test_partial_projection_keeps_dependency_hits_and_direct_hit_overlaps(
         def model_classes_by_family(self) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
             return {
                 (family, entry): frozenset({("modeling_x.py", "Model")})
-                for entry in [a, b, overlap, fallback]
+                for entry in [a, b, overlap, fallback, twin]
             }
 
     db = MixedDB()
     cov = selector.CoverageSelector(db, tmp_path).decide(list(new), diffs)
     assert cov.ok, cov.reason
-    assert cov.changed_function_tests == {(path, "load"): direct_tests}
-    assert cov.dependency_impacted == {family: {overlap, fallback}}
+    expected_direct = {} if bound == "consumer_only" else {(path, "load"): direct_tests}
+    assert cov.changed_function_tests == expected_direct
+    if bound != "file":
+        assert cov.consumer_function_tests == {(dependency, "consume"): fallback_tests}
+        assert not cov.dependency_impacted
+    else:
+        assert not cov.consumer_function_tests
+        assert cov.dependency_impacted == {family: {overlap, fallback, twin}}
     result, _ = tier.apply_coverage_tier(
         PRInputs(list(new), diffs),
         [],
         set(),
         {stage: block_utils.Stage(stage, "gpu", "x86", 1, 1)},
-        SimpleNamespace(blocks=[block_utils.Block("gpu", 0, {}, [a, b, overlap, fallback])]),
+        SimpleNamespace(blocks=[block_utils.Block("gpu", 0, {}, [a, b, overlap, fallback, twin])]),
         tmp_path,
         db,
     )
     assert result is not None
-    assert result.removed == {("gpu", 0): {b}}
-    assert result.must_run_reasons["dependency_bound"] == 2
-    assert result.detail["dependency_protected_tests"] == 2
+    if bound == "consumer_only":
+        assert result.detail["dedup"]["groups"][0]["group_size"] == 3
+        assert result.detail["dedup"]["groups"][0]["representatives"] == [fallback]
+        assert result.removed == {("gpu", 0): {a, b, overlap, twin}}
+        return
+    # The overlap has its own two-function signature, or is pinned by the file bound.
+    if bound == "consumer":
+        assert result.removed == {("gpu", 0): {b, twin}}
+        assert result.detail["dependency_protected_tests"] == 0
+        assert result.detail["consumer_functions"] == 1
+    else:
+        assert result.removed == {("gpu", 0): {b}}
+        assert result.must_run_reasons["dependency_bound"] == 3
+        assert result.detail["dependency_protected_tests"] == 3
     assert result.detail["dedup"]["groups"][0]["group_size"] == 2
 
 
