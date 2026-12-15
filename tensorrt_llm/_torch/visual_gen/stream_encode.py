@@ -172,6 +172,7 @@ class StreamingMp4Encoder:
         A writer error or a discard is checked first on every wake, before ``ready()``.
         """
         progress, last_progress = self._progress(), time.monotonic()
+        stalled = False
         with self._staged:
             while True:
                 if self._error is not None:
@@ -182,12 +183,15 @@ class StreamingMp4Encoder:
                     raise RuntimeError("The streaming MP4 encode was discarded.")
                 if ready() or self._thread is None or not self._thread.is_alive():
                     return
+                if stalled:
+                    break
                 self._staged.wait(timeout=_PROGRESS_POLL_SECONDS)
                 now, current = time.monotonic(), self._progress()
                 if current != progress:
                     progress, last_progress = current, now
-                elif now - last_progress > _STALL_TIMEOUT_SECONDS and self._thread.is_alive():
-                    break
+                else:
+                    # Decided only after the state above is checked again.
+                    stalled = now - last_progress > _STALL_TIMEOUT_SECONDS
         self.discard()
         raise RuntimeError(
             f"Streaming MP4 encode timed out: ffmpeg made no progress for "

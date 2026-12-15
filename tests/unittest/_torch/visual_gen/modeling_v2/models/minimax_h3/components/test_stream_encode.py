@@ -18,7 +18,6 @@
 import os
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
@@ -396,33 +395,41 @@ def test_a_failed_write_reaches_a_producer_waiting_on_the_budget(monkeypatch) ->
     encoder._encoder.command = lambda *args: [
         sys.executable, "-c", "import time; time.sleep(30)"
     ]
-    waiting = threading.Event()
+    waiting, spawned = threading.Event(), threading.Event()
     wait = encoder._wait
+    popen = stream_encode.subprocess.Popen
 
     def observed_wait(ready):
         if encoder._thread is not None:
             waiting.set()
         return wait(ready)
 
+    def observe_spawn(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        spawned.set()
+        return child
+
     encoder._wait = observed_wait
+    monkeypatch.setattr(stream_encode.subprocess, "Popen", observe_spawn)
     frame = torch.zeros(1, 256, 256, 3, dtype=torch.uint8)
+    pool = ThreadPoolExecutor(max_workers=1)
     try:
         encoder.set_audio(None)
         encoder.push(frame)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            second = pool.submit(encoder.push, frame)
-            assert waiting.wait(10)
-            assert not second.done()
-            while encoder._process is None:
-                time.sleep(0.01)
-            encoder._process.kill()
-            with pytest.raises(RuntimeError, match="ffmpeg exited"):
-                second.result(timeout=10)
+        assert spawned.wait(10)
+        second = pool.submit(encoder.push, frame)
+        assert waiting.wait(10)
+        assert not second.done()
+        encoder._process.kill()
+        with pytest.raises(RuntimeError, match="ffmpeg exited"):
+            second.result(timeout=10)
         encoder.discard()
         assert not encoder._thread.is_alive()
         assert encoder._staged_bytes == 0
     finally:
+        # Ends a producer still waiting, before the pool joins it.
         encoder.discard()
+        pool.shutdown(wait=True)
 
 
 def test_discard_while_preparing_command_does_not_spawn_ffmpeg(monkeypatch) -> None:
