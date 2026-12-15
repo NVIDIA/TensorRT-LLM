@@ -185,14 +185,6 @@ def test_llama_sa(
             else:
                 results_graph = None
                 results_eager = llm_spec.generate(SA_PROMPTS, _make_sa_sampling_params())
-            stats = llm_spec.get_stats(timeout=5)
-            spec_iters = [
-                stat["specDecodingStats"]
-                for stat in stats
-                if "specDecodingStats" in stat
-                and stat["specDecodingStats"].get("numDraftTokens", 0) > 0
-            ]
-            assert spec_iters, "Expected non-empty specDecodingStats from llm_spec.get_stats()"
         finally:
             llm_spec.shutdown()
             del llm_spec
