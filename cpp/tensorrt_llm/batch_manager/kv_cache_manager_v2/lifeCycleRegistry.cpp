@@ -73,7 +73,13 @@ LifeCycleRegistry::LifeCycleRegistry(KVCacheManagerConfig const& config)
             mLifeCycleList.push_back(lc);
             mLifeCycleIdMap[lc] = id;
             if (std::holds_alternative<SsmLifeCycle>(lc))
+            {
                 mSsmLifeCycleIds.push_back(id);
+                if (requiresPrefixCoverage(lc))
+                {
+                    mRequiredSsmLifeCycleIds.push_back(id);
+                }
+            }
         }
     };
     for (auto const& layer : config.layers)
@@ -97,14 +103,6 @@ LifeCycleRegistry::LifeCycleRegistry(KVCacheManagerConfig const& config)
         TLLM_CHECK_WITH_INFO(mRegionLifeCycleIdByName.emplace(region.name, id).second,
             "Region name '%s' is declared twice", region.name.c_str());
     }
-    // Matching prunes to an endpoint where the first REQUIRED SSM life cycle has a checkpoint, and
-    // restoration expects every REQUIRED SSM life cycle to have one there. A second one's checkpoint
-    // can be missing at that endpoint, so layer buffers and regions together may have one at most.
-    auto const numRequiredSsm = std::count_if(mSsmLifeCycleIds.begin(), mSsmLifeCycleIds.end(),
-        [this](LifeCycleId id) { return requiresPrefixCoverage(mLifeCycleList[id]); });
-    TLLM_CHECK_WITH_INFO(numRequiredSsm <= 1,
-        "At most one REQUIRED SSM life cycle is supported, from SSM layer buffers or a region; got %ld",
-        static_cast<long>(numRequiredSsm));
     check();
 }
 

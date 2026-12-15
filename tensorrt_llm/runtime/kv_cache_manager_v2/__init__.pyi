@@ -1031,6 +1031,8 @@ class _KVCache:
         beam_search_indices: Sequence[int] | None = None,
         is_end: bool = False,
         ssm_from_pending: bool = False,
+        *,
+        snapshot_groups: Sequence[int] | None = None,
     ) -> None: ...
     def acquire_ssm_snapshot_slot(self) -> int | None: ...
     @property
