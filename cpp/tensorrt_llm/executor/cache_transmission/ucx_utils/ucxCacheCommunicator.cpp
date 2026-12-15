@@ -452,7 +452,7 @@ UcxConnectionManager::UcxConnectionManager()
                     std::string peerAddress = "unknown";
                     try
                     {
-                        peerAddress = message.get("Peer-Address");
+                        peerAddress = message.gets("Peer-Address");
                     }
                     catch (zmq::error_t const&)
                     {
