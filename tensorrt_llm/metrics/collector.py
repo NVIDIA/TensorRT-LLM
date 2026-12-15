@@ -831,6 +831,43 @@ class PrometheusExposure:
              "lookups and warmup. Batched work is not per-request latency."),
             buckets=_PROCESSING_TIME_BUCKETS,
             labelnames=self.labels.keys())
+        # Rank 0's encoder cache, by the multimodalEncoderStats.cache field
+        # that feeds each metric.
+        encoder_cache_name = self.metric_prefix + "multimodal_encoder_cache_"
+        self._multimodal_encoder_cache_counters = {
+            field:
+            Counter(name=encoder_cache_name + name,
+                    documentation=description,
+                    labelnames=self.labels.keys())
+            for field, name, description in (
+                ("hits", "hits_total",
+                 "Rank-0 multimodal encoder cache lookups, one per media "
+                 "item, that found a stored encoder output."),
+                ("misses", "misses_total",
+                 "Rank-0 multimodal encoder cache lookups, one per media "
+                 "item, that found no stored encoder output."),
+                ("evictions", "evictions_total",
+                 "Encoder outputs the rank-0 multimodal encoder cache "
+                 "removed to make room."),
+            )
+        }
+        self._multimodal_encoder_cache_gauges = {
+            field:
+            Gauge(name=encoder_cache_name + name,
+                  documentation=description,
+                  labelnames=self.labels.keys())
+            for field, name, description in (
+                ("currentBytes", "bytes",
+                 "Bytes of encoder outputs in the rank-0 multimodal "
+                 "encoder cache."),
+                ("itemCount", "items",
+                 "Entries in the rank-0 multimodal encoder cache, "
+                 "including outputs being encoded."),
+                ("maxBytes", "max_bytes",
+                 "Capacity of the rank-0 multimodal encoder cache in bytes."),
+            )
+        }
+        self._prev_multimodal_encoder_cache: dict[str, int] = {}
 
         # HTTP error counter
         self.labelname_http_code = "http_code"
@@ -1447,10 +1484,12 @@ class PrometheusExposure:
         Args:
             iteration_stats: Serialized iteration measurements from rank 0.
         """
-        for elapsed_ms in (iteration_stats.get("multimodalEncoderStats")
-                           or {}).get("gpuTimesMS", ()):
+        encoder_stats = iteration_stats.get("multimodalEncoderStats") or {}
+        for elapsed_ms in encoder_stats.get("gpuTimesMS", ()):
             self._log_histogram(self.histogram_multimodal_encoder_gpu_time,
                                 elapsed_ms / 1000.0)
+        if encoder_cache := encoder_stats.get("cache"):
+            self._log_multimodal_encoder_cache(encoder_cache)
 
         # Top-level queue & load metrics
         if "numActiveRequests" in iteration_stats:
@@ -1530,6 +1569,35 @@ class PrometheusExposure:
             if "draftOverhead" in spec_stats:
                 self._log_gauge(self.spec_decode_draft_overhead,
                                 spec_stats["draftOverhead"])
+
+    def _log_multimodal_encoder_cache(self, cache: dict) -> None:
+        """Export one snapshot of rank 0's multimodal encoder cache.
+
+        The counts are totals since the cache was created. Each counter
+        advances by the change since the previous snapshot, so a skipped row
+        loses nothing and a repeated one adds nothing. A cache never lowers
+        its totals, so a total that went down means a new cache reports: all
+        three counters then count it from zero.
+
+        Args:
+            cache: The ``multimodalEncoderStats.cache`` field of a rank-0 row.
+        """
+        totals = {
+            field: value
+            for field in self._multimodal_encoder_cache_counters
+            if isinstance(value := cache.get(field), int) and value >= 0
+        }
+        previous = self._prev_multimodal_encoder_cache
+        if any(value < previous.get(field, 0)
+               for field, value in totals.items()):
+            previous.clear()
+        for field, value in totals.items():
+            self._log_counter(self._multimodal_encoder_cache_counters[field],
+                              {}, self._snapshot_delta(previous, field, value))
+        for field, gauge in self._multimodal_encoder_cache_gauges.items():
+            value = cache.get(field)
+            if isinstance(value, int) and value >= 0:
+                self._log_gauge(gauge, value)
 
     def _log_iteration_timing(self, iteration_stats: dict) -> None:
         """Export rank-0 timing samples without treating lagged GPU time as CPU overhead."""

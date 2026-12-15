@@ -2322,9 +2322,14 @@ class PyExecutor:
         # torch.compile delegates encoder methods with self bound to _orig_mod.
         model = getattr(self.model_engine.model, "_orig_mod",
                         self.model_engine.model)
+        # Reported only while cross-request reuse is on: without it the same
+        # cache object just stages the encoder outputs of live requests.
+        self._mm_encoder_reuse_cache = None
         if (self.enable_iter_perf_stats and self.dist.rank == 0
                 and isinstance(model, MultimodalModelMixin)):
             model._encoder_forward_context = self.perf_manager.record_encoder_forward
+            if model.encoder_cache_active:
+                self._mm_encoder_reuse_cache = model._multimodal_encoder_cache
 
     @property
     def metrics(self) -> dict[str, float | dict[str, float]]:
@@ -5580,15 +5585,33 @@ class PyExecutor:
                                     is_queue_snapshot=True)
 
     def _take_mm_encoder_stats(self) -> Optional[dict]:
-        """Completed rank-0 encoder calls, including side-stream prefetch.
+        """Completed rank-0 encoder calls, including side-stream prefetch,
+        and rank 0's encoder reuse cache.
 
-        They can finish after the iteration that launched them, so each call
-        is taken once, for the next exported row.
+        The calls can finish after the iteration that launched them, so each
+        call is taken once, for the next exported row. The cache counts are
+        totals since the cache was created, so a consumer that misses a row
+        catches up on the next one.
         """
         encoder_gpu_times_ms = self.perf_manager.take_encoder_gpu_times_ms()
+        cache = getattr(self, "_mm_encoder_reuse_cache", None)
+        if cache is None:
+            return {
+                "gpuTimesMS": encoder_gpu_times_ms
+            } if encoder_gpu_times_ms else None
+        # One read of the cache lock per exported row.
+        cache_stats = cache.stats()
         return {
-            "gpuTimesMS": encoder_gpu_times_ms
-        } if encoder_gpu_times_ms else None
+            "gpuTimesMS": encoder_gpu_times_ms,
+            "cache": {
+                "hits": cache_stats.hits,
+                "misses": cache_stats.misses,
+                "evictions": cache_stats.evictions,
+                "currentBytes": cache_stats.current_bytes,
+                "itemCount": cache_stats.item_count,
+                "maxBytes": cache_stats.max_bytes,
+            },
+        }
 
     def _append_stats_rows(self,
                            rows: Sequence[Union[str, tuple]],

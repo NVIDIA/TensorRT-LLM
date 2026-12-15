@@ -8,10 +8,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import pytest
+import torch
 
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.pyexecutor.perf_metrics_manager import PerfMetricsManager
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.tensor_lru_cache import TensorLRUCache
+from tensorrt_llm.llmapi.llm_args import MultimodalConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -44,6 +48,48 @@ def test_encoder_timing_callback_installation(enabled, rank, compiled, multimoda
         else None
     )
     assert model._encoder_forward_context == expected
+
+
+class _ReuseCacheModel(MultimodalModelMixin):
+    supports_encoder_cache = True
+
+
+@pytest.mark.parametrize("encoder_cache_max_bytes", [64, 0])
+def test_encoder_stats_carry_the_reuse_cache_totals(encoder_cache_max_bytes):
+    # With reuse off the cache still exists (it stages encoder outputs) and is not reported.
+    cache = TensorLRUCache(64)
+    cache.put("stored", torch.zeros(4, dtype=torch.float32))
+    assert cache.get("stored") is not None and cache.get("absent") is None
+    model = _ReuseCacheModel()
+    model.model_config = ModelConfig(
+        multimodal_config=MultimodalConfig(encoder_cache_max_bytes=encoder_cache_max_bytes)
+    )
+    model._multimodal_encoder_cache = cache
+    executor = SimpleNamespace(
+        model_engine=SimpleNamespace(model=model),
+        enable_iter_perf_stats=True,
+        dist=SimpleNamespace(rank=0),
+        perf_manager=SimpleNamespace(
+            record_encoder_forward=None, take_encoder_gpu_times_ms=lambda: []
+        ),
+    )
+
+    PyExecutor._setup_encoder_perf_metrics(executor)
+
+    expected = {
+        "gpuTimesMS": [],
+        "cache": {
+            "hits": 1,
+            "misses": 1,
+            "evictions": 0,
+            "currentBytes": 16,
+            "itemCount": 1,
+            "maxBytes": 64,
+        },
+    }
+    assert PyExecutor._take_mm_encoder_stats(executor) == (
+        expected if encoder_cache_max_bytes else None
+    )
 
 
 class _FakeEvent:
