@@ -3,6 +3,8 @@
 """Fused strict acceptance and step-0 draft bookkeeping (``speculative/fused_accept.py``) must be bit-identical
 to the stock ops."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -83,6 +85,33 @@ def test_fused_accept_matches_unfused(force, num_contexts, num_gens, monkeypatch
         assert torch.equal(acc_r[num_contexts:], acc_f[num_contexts:])
         if ref_w._force_accept_rng_counter is not None:
             assert torch.equal(ref_w._force_accept_rng_counter, fused_w._force_accept_rng_counter)
+
+
+@pytest.mark.parametrize("force", [2.0, 2.5])
+def test_forced_acceptance_preserves_placeholder_matches(force):
+    """Only real drafts take the forced count, even when every draft token is zero."""
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata
+
+    worker, reference = _worker(force), _worker(force)
+    attn = SimpleNamespace(num_contexts=1, num_seqs=4)
+    spec = SpecMetadata(
+        max_num_requests=4,
+        max_draft_len=3,
+        max_total_draft_tokens=3,
+        runtime_draft_len=3,
+        draft_tokens=torch.zeros(9, dtype=torch.int32, device="cuda"),
+    )
+    target = torch.tensor([1, 1, 2, 3, 4, 0, 2, 3, 4, 1, 2, 3, 4], device="cuda")
+    logits = torch.nn.functional.one_hot(target, num_classes=5).float()
+    rows = torch.tensor([False, False, True], device="cuda")
+    for _ in range(4):
+        spec.real_draft_rows = None
+        _, forced = reference.sample_and_accept_draft_tokens(logits, attn, spec)
+        spec.real_draft_rows = rows
+        _, counts = worker.sample_and_accept_draft_tokens(logits, attn, spec)
+        real_count = forced[3].item()
+        assert real_count in ([3] if force == 2.0 else [3, 4])
+        assert counts.tolist() == [1, 1, 2, real_count]
 
 
 @pytest.mark.parametrize(

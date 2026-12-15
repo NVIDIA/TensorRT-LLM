@@ -14090,6 +14090,12 @@ class PyExecutor:
         _rebuild_disagg_imported_cache(self.resource_manager,
                                        cache_trans_complete_requests)
 
+        ctx_drafts_are_real = False
+        if self.enable_spec_decode:
+            # The drafts a context server sends are real only in modes whose
+            # context step drafts; the parallel-draft modes send placeholders.
+            spec_dec_mode = self.model_engine.spec_config.spec_dec_mode
+            ctx_drafts_are_real = spec_dec_mode.drafts_context_requests()
         for req in completed_receives:
             if getattr(req, "py_csa2_remote_tail_mode", None) == "destination":
                 raise RuntimeError(
@@ -14103,6 +14109,10 @@ class PyExecutor:
             req.py_decoding_iter = 1
             first_gen_tokens = req.context_phase_params.first_gen_tokens
             ctx_draft_tokens = req.context_phase_params.draft_tokens
+            # Forced acceptance reads it on the first step (see
+            # DecoderInputPreparer._mark_real_draft_rows).
+            req.py_has_real_drafts = ctx_drafts_are_real and bool(
+                ctx_draft_tokens)
             if self.enable_spec_decode:
                 spec_cfg = getattr(getattr(self, "model_engine", None),
                                    "spec_config", None)

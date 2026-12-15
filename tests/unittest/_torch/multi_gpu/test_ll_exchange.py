@@ -346,7 +346,7 @@ def _sample_accept(tp):
         draft[1::2, 2] += 1  # leading matches stop early on odd requests
         return full[:, rank * SHARD : (rank + 1) * SHARD].contiguous(), temps, draft
 
-    def stock(logits, temps, draft, nc, b, seed, force):
+    def stock(logits, temps, draft, nc, b, seed, force, real_rows=None):
         seed.add_(1)
         tokens = ex.argmax_logits(
             logits,
@@ -355,11 +355,21 @@ def _sample_accept(tp):
             seed=seed,
             greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD,
         )
-        return fused_strict_accept(tokens, draft, nc, b, force)
+        return fused_strict_accept(tokens, draft, nc, b, force, real_draft_rows=real_rows)
 
-    def fused(logits, temps, draft, nc, b, seed, force):
+    def fused(logits, temps, draft, nc, b, seed, force, real_rows=None):
         return sample_and_strict_accept(
-            ex, logits, rank * SHARD, temps, seed, GREEDY_TEMPERATURE_THRESHOLD, draft, nc, b, force
+            ex,
+            logits,
+            rank * SHARD,
+            temps,
+            seed,
+            GREEDY_TEMPERATURE_THRESHOLD,
+            draft,
+            nc,
+            b,
+            force,
+            real_draft_rows=real_rows,
         )
 
     def check(a, b, nc, what):
@@ -384,8 +394,11 @@ def _sample_accept(tp):
             for step, (nc, ng) in enumerate(((0, 5), (2, 3), (0, 8), (1, 0))):
                 logits, temps, draft = inputs(nc, ng, step)
                 b = nc + ng
-                ref = stock(logits, temps, draft, nc, b, seeds[0], force_of(0))
-                got = fused(logits, temps, draft, nc, b, seeds[1], force_of(1))
+                real = None
+                if nc and ng and force_kind != "natural":
+                    real = torch.arange(ng, device="cuda") % 2 == 1
+                ref = stock(logits, temps, draft, nc, b, seeds[0], force_of(0), real)
+                got = fused(logits, temps, draft, nc, b, seeds[1], force_of(1), real)
                 assert got is not None
                 torch.cuda.synchronize()
                 check(ref, got, nc, (force_kind, step))

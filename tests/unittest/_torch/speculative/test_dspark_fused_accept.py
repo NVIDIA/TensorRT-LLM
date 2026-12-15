@@ -76,9 +76,13 @@ def test_fused_accept_matches_eager_path(force):
     attn = SimpleNamespace(num_seqs=num_gens, num_contexts=0)
     eager, fused = _StubWorker(target, force), _StubWorker(target, force)
     # Later steps see the RNG counter the earlier ones advanced.
-    for _ in range(3):
+    for step in range(3):
+        if step == 1:
+            spec.real_draft_rows = torch.tensor([False, False, True, True], device="cuda")
         want = eager.sample_and_accept_draft_tokens(logits, attn, spec)
         got = fused._fused_accept(logits, attn, spec)
+        if step >= 1:
+            assert got[1][:2].tolist() == [1, 2]
         for g, w in zip(got, want):
             assert g.dtype == w.dtype and torch.equal(g, w)
 
@@ -166,11 +170,11 @@ def test_accept_prepare_replay_advances_rng() -> None:
     worker._position_initialized = torch.zeros(2, dtype=torch.bool, device="cuda")
     positions = torch.arange(hops + 1, device="cuda")
 
-    def step() -> tuple[torch.Tensor, torch.Tensor]:
-        _, counts, bonus, *_ = worker._fused_accept(
+    def step() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _, counts, bonus, main_rows, *_ = worker._fused_accept(
             logits, attn, spec, prepare=(positions, hops + 1)
         )
-        return counts, bonus
+        return counts, bonus, main_rows
 
     expected_counts = [
         eager.sample_and_accept_draft_tokens(logits, attn, spec)[1].item() for _ in range(8)
@@ -178,18 +182,25 @@ def test_accept_prepare_replay_advances_rng() -> None:
     assert set(expected_counts) == {1, 2}
 
     # Compile the forced branch eagerly, then emulate a graph-eligible verify step.
+    spec.real_draft_rows = torch.ones(1, dtype=torch.bool, device="cuda")
     step()
     spec.is_cuda_graph = True
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        counts, bonus = step()
+        counts, bonus, main_rows = step()
     counter = worker._force_accept_rng_counter
     assert counter is not None
     counter.zero_()
     for replay, want_count in enumerate(expected_counts, start=1):
+        # A masked row keeps both matching drafts. The next draw keeps its original index.
+        real = replay % 3 != 0
+        spec.real_draft_rows.fill_(real)
+        if not real:
+            want_count = hops + 1
         graph.replay()
         assert counter.item() == replay
         assert counts.item() == want_count
+        assert main_rows.item() == want_count - 1
         assert bonus.item() == target[want_count - 1].item()
 
 

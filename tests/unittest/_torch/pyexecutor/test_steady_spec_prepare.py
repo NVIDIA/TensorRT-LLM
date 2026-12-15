@@ -6,7 +6,7 @@ the model what forced full passes hand it."""
 
 import types
 from contextlib import nullcontext
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -28,6 +28,10 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, Res
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import SteadyMtpPrepare, stage_steady_inputs
+from tensorrt_llm._torch.speculative.interface import (
+    FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
+    SpecMetadata,
+)
 from tensorrt_llm._torch.speculative.spec_sampler_base import (
     SampleStateTensorsSpec,
     SpecSampler,
@@ -566,7 +570,7 @@ def _sample_stores(sampler, stored, requests):
 
 
 @pytest.mark.parametrize("mode", ["plain", "tp", "attention_dp_padded"])
-def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
+def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch):
     """Steady decode steps of DecoderInputPreparer on real TrtllmAttentionMetadata hand the model
     what forced full passes hand it; with steady_decode_prepare also with attention DP padding and
     at new requests' first steps."""
@@ -574,6 +578,12 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
     t = draft_len + 1
     attention_dp = mode == "attention_dp_padded"
     opted_in = mode != "plain"
+    if mode == "tp":
+        monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2")
+
+    class SteadyMetadata(SpecMetadata):
+        supports_steady_prepare = not attention_dp
+
     config = decoder_config(
         spec_config=MTPDecodingConfig(max_draft_len=draft_len),
         spec_decode_fast_paths=not attention_dp,
@@ -667,13 +677,12 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                 len(rows), False, draft_len
             )
             assert type(attn_metadata) is TrtllmAttentionMetadata
-            spec_metadata = Mock(
-                _force_non_greedy_for_capture=False,
-                context_prompt_lookahead_tokens=None,
-                supports_steady_prepare=not attention_dp,
+            spec_metadata = SteadyMetadata(
+                max_num_requests=len(rows),
+                max_draft_len=draft_len,
+                max_total_draft_tokens=draft_len,
                 runtime_draft_len=draft_len,
             )
-            spec_metadata.dp_num_tokens = lambda spec=spec_metadata: spec.num_tokens
             arms[arm] = (preparer, attn_metadata, spec_metadata)
         # Both arms start from the same metadata buffer contents.
         steady_fields, full_fields = (vars(arms[arm][1]) for arm in ("steady", "full"))
@@ -745,6 +754,10 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                 if joining:
                     for request in requests:
                         request.py_batch_idx = None
+                if mode == "tp" and (step == 0 or joining):
+                    # Both arms share requests. Restore the first step's mask for each arm.
+                    for request, real in zip(requests, [False, True, False]):
+                        request.py_has_real_drafts = real
                 if use_stores:
                     previous = _sample_stores(sampler, stored, requests)
                 wait_patch = (
@@ -788,6 +801,9 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                         prepared.kwargs, enable_spec_decode=True, runtime_draft_len=draft_len
                     )
                 torch.cuda.synchronize()
+                if mode == "tp":
+                    expected = [False, True, False] if step == 0 or joining else [True] * 3
+                    assert spec_metadata.real_draft_rows.tolist() == expected, (arm, step)
                 assert steady.called == (arm == "steady" and step in steady_steps), (arm, step)
                 if steady.called:
                     copied.append(copy.called)

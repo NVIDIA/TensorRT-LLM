@@ -1602,6 +1602,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         force = dict(
             force_base=force_base,
             force_frac=force_frac,
+            real_draft_rows=(
+                self._real_draft_rows(spec_metadata, num_gens) if force_base is not None else None
+            ),
             rng_pool=self._force_accept_rng_pool,
             rng_counter=self._force_accept_rng_counter,
             rng=(
