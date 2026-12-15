@@ -39,6 +39,11 @@ DEFAULT_TEST_LIST_DIR = os.path.join(_REPO_ROOT, "tests", "integration", "test_l
 # jenkins/UpdateTestDurations.groovy.
 TEST_DURATIONS_DIR = "tests/integration/defs/test_durations"
 
+CLUSTER_QUERY_PREFIXES = {
+    "computelabSC01": "computelab-sc-01",
+    "oci-ord": "cs-oci-ord",
+}
+
 # Each page is a composite aggregation over a multi-day window, which takes much
 # longer to answer than the point lookups open_search_db.QUERY_TIMEOUT_SECONDS
 # is sized for. Retries back off exponentially from RETRY_BACKOFF_SECONDS.
@@ -195,6 +200,7 @@ def query_cluster_stage_runs(since_ms, cluster):
     short SlurmConfig clusterName (e.g. "oci-hsg"), so a prefix match scopes the
     query to one cluster.
     """
+    prefix = CLUSTER_QUERY_PREFIXES.get(cluster, cluster)
     query = {
         "size": 0,
         "query": {
@@ -202,7 +208,7 @@ def query_cluster_stage_runs(since_ms, cluster):
                 "filter": [
                     {"term": {"s_stage_type": "TopParallelBranch"}},
                     {"range": {"ts_created": {"gte": since_ms}}},
-                    {"prefix": {"s_slurm_cluster": cluster}},
+                    {"prefix": {"s_slurm_cluster": prefix}},
                 ]
             }
         },
