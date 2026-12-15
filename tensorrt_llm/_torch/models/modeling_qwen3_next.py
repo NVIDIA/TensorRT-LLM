@@ -1829,6 +1829,10 @@ class Qwen3NextMTPHead(nn.Module):
 
 class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
 
+    # The fc input takes prompt-embedding rows
+    # (``SpecMetadata.prompt_embeds_draft_rows``).
+    takes_prompt_embeds_rows = True
+
     def __init__(self, model_config: ModelConfig[Qwen3NextConfig],
                  layer_idx: int, aux_stream_dict: Dict[AuxStreamType,
                                                        torch.cuda.Stream]):
@@ -1943,7 +1947,9 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
         applied before anything reads kv_lens (inside the fused input launch
         when this pass takes it). ``kept_rows``: past attention only these rows
         are computed; they come back compact or at their positions (the other
-        rows zero)."""
+        rows zero). The first pass after input preparation (draft step 0) takes
+        ``spec_metadata.prompt_embeds_draft_rows`` in place of the token
+        embeddings of those input rows, and clears it."""
         # Install this draft step's attention-DP token distribution: the draft
         # loop passes it as a kwarg and leaves attn_metadata alone, matching
         # Eagle3DraftModel.forward. The MoE below reads the per-rank counts off
@@ -1984,6 +1990,13 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
                 hidden_states = self._fc_input(input_ids, hidden_states,
                                                embed_tokens, chunked, tp_size,
                                                tp_rank)
+            if (spec_metadata is not None
+                    and spec_metadata.prompt_embeds_draft_rows is not None):
+                self._overlay_prompt_embeds(
+                    hidden_states, spec_metadata.prompt_embeds_draft_rows,
+                    tp_rank if chunked else 0)
+                # Later draft steps read sampled tokens only.
+                spec_metadata.prompt_embeds_draft_rows = None
 
             residual = None
             zero = self._fc_zero_residual
@@ -2026,6 +2039,27 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
             # too; otherwise a failed draft step corrupts every later forward.
             if all_rank_num_tokens is not None or kept_rows is not None:
                 attn_metadata.all_rank_num_tokens = previous_all_rank_num_tokens
+
+    def _overlay_prompt_embeds(self, fc_input: torch.Tensor,
+                               prompt_embeds_rows: Tuple[torch.Tensor,
+                                                         torch.Tensor],
+                               tp_rank: int) -> None:
+        """Write ``norm(rows)`` over the embedding half of ``fc_input`` rows ``dst``.
+
+        ``fc_input`` ([N, 2 * hidden / tp_size]) is this rank's column chunk of
+        ``concat([norm(embed(ids)), norm(hidden)])``; only rows that take a
+        prompt embedding are recomputed.
+        """
+        dst_rows, rows = prompt_embeds_rows
+        hidden_size = rows.shape[-1]
+        chunk_width = fc_input.shape[-1]
+        begin = tp_rank * chunk_width
+        width = min(begin + chunk_width, hidden_size) - begin
+        if width <= 0:
+            return
+        normed = self.pre_fc_norm_embedding(rows.to(fc_input.dtype))
+        fc_input[:, :width].index_copy_(0, dst_rows,
+                                        normed[:, begin:begin + width])
 
     def _fc_input(self, input_ids, hidden_states, embed_tokens, chunked,
                   tp_size, tp_rank):

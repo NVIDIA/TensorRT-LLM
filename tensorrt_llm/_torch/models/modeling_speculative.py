@@ -2378,6 +2378,16 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         )
         return logits, vocab_sharded
 
+    def prompt_embeds_model_inputs(
+            self, input_ids: torch.Tensor,
+            embed_rows: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Also hand the drafter the ids (placeholders at ``embed_rows``); it
+        reads the rows from ``SpecMetadata.prompt_embeds_draft_rows``."""
+        inputs = super().prompt_embeds_model_inputs(input_ids, embed_rows)
+        if self.spec_worker is not None:
+            inputs["draft_input_ids"] = input_ids
+        return inputs
+
     def forward(
         self,
         attn_metadata: AttentionMetadata,
@@ -2389,6 +2399,8 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         resource_manager=None,
         **kwargs,
     ) -> torch.Tensor:
+        # Ids of a pass that takes prompt embeddings, for the drafter only.
+        draft_input_ids = kwargs.pop("draft_input_ids", None)
         # A padded generation batch's (mrope) positions are a strided view; one
         # copy here instead of one per attention layer that needs them dense.
         # Not with context requests: a breakable prefill CUDA graph replays its
@@ -2442,7 +2454,7 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
             # they forward via `orig_input_ids` so MTP / Eagle drafters
             # can still access the prompt tokens.
             spec_input_ids = input_ids if input_ids is not None else kwargs.get(
-                "orig_input_ids")
+                "orig_input_ids", draft_input_ids)
             spec_position_ids = position_ids
             if attn_metadata.padded_num_tokens is not None:
                 if spec_input_ids is not None:
