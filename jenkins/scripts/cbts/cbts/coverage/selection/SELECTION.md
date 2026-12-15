@@ -306,8 +306,12 @@ These identities distinguish implementations, not checkpoint sizes or weight IDs
 Tier-1 selections, including overlap with coverage hits and whole-stage rule
 selections, are excluded from the groups and retained separately. CPU,
 PackageSanityCheck, multi-node, unknown, incomplete-capture, and empty-projection
-entries are not deduplicated. Dedup is disabled for changes requiring import,
-caller, or file-level impact bounds instead of direct changed-function rows.
+entries are not deduplicated. Direct coverage for one changed production function
+can still be used when another change needs import, caller, or file-level impact
+bounds. Every entry selected by any such dependency bound is retained separately,
+including entries that also hit a directly covered changed function. A bound in
+any served stage family protects the shared entry in every family. Only entries
+selected exclusively by direct function evidence enter the model/function groups.
 
 For shared blocks, an entry is removed only when redundant in every served GPU
 family. Representatives are pinned across all groups before any removal, so shared

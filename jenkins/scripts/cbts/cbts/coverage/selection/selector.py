@@ -64,9 +64,16 @@ class CoverageResult:
     caller_bounded_funcs: list[str] = field(default_factory=list)
     # residual file the forge API returned no patch for (binary / rename / oversized); declines
     no_diff_files: list[str] = field(default_factory=list)
-    # Direct changed-function rows used only for GPU deduplication. An empty map
-    # disables dedup when impact required import, caller, or file-level bounds.
+    # Direct changed-production-function rows available for GPU deduplication.
     changed_function_tests: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    # Tests retained by any dependency/caller/file bound, including direct-hit overlaps.
+    dependency_impacted: dict[str, set[str]] = field(default_factory=dict)
+
+
+@dataclass
+class _ImpactEvidence:
+    direct_functions: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    dependency_tests: set[str] = field(default_factory=set)
 
 
 # Fallback for a changed function with no DB rows: whole file / its importers / nothing.
@@ -133,6 +140,8 @@ class CoverageSelector:
         residual_files: list[str],
         diffs: dict[str, str],
         selection_diffs: dict[str, str] | None = None,
+        *,
+        evidence: _ImpactEvidence,
     ) -> tuple[set[str], list[str], list[str], list[str], str | None]:
         """Return impacted tests, diagnostics, and an optional decline reason."""
         impacted: set[str] = set()
@@ -224,6 +233,7 @@ class CoverageSelector:
                                 why,
                             )
                         impacted |= target_tests
+                        evidence.dependency_tests.update(target_tests)
                         # Bound new imports and functions through their targets
                         # and consumers. New class names also retain the external
                         # reference check, including reflective module consumers.
@@ -259,6 +269,7 @@ class CoverageSelector:
                                     why,
                                 )
                             impacted |= external_tests
+                            evidence.dependency_tests.update(external_tests)
                         for consumer in sorted(dependencies.binding_consumers):
                             if (
                                 not self.db.tests_touching_func(cf, consumer)
@@ -291,6 +302,7 @@ class CoverageSelector:
                                             why,
                                         )
                                     impacted |= external_tests
+                                    evidence.dependency_tests.update(external_tests)
                             tests, bounded, limitation = self._qualname_impact(
                                 cf, consumer, dependencies, allow_caller_bound=True
                             )
@@ -303,6 +315,7 @@ class CoverageSelector:
                                     limitation,
                                 )
                             impacted |= tests
+                            evidence.dependency_tests.update(tests)
                             if not self.db.tests_touching_func(cf, consumer):
                                 no_data.add(f"{cf}::{consumer}")
                                 if bounded:
@@ -318,7 +331,12 @@ class CoverageSelector:
                 if limitation:
                     return impacted, sorted(no_data), sorted(caller_bounded), no_diff, limitation
                 impacted |= tests
-                if not self.db.tests_touching_func(cf, qualname):
+                direct_tests = self.db.tests_touching_func(cf, qualname)
+                if direct_tests and path.startswith("tensorrt_llm/"):
+                    evidence.direct_functions[(cf, qualname)] = direct_tests
+                else:
+                    evidence.dependency_tests.update(tests)
+                if not direct_tests:
                     no_data.add(f"{cf}::{qualname}")
                     if bounded:
                         caller_bounded.add(f"{cf}::{qualname}")
@@ -550,28 +568,6 @@ class CoverageSelector:
         except (OSError, UnicodeDecodeError):
             return None
 
-    def _dedup_projection(
-        self, residual_files: list[str], diffs: dict[str, str]
-    ) -> dict[tuple[str, str], set[str]]:
-        """Require direct coverage for every changed production function."""
-        projection: dict[tuple[str, str], set[str]] = {}
-        for path in residual_files:
-            if not path.startswith("tensorrt_llm/"):
-                return {}
-            source = self._read_source(path)
-            if source is None:
-                return {}
-            lines = iter_diff_post_line_numbers(diffs.get(path, ""))
-            qualnames, ok = qualnames_for_lines(source, lines)
-            if not ok or qualnames & import_executed_qualnames(source):
-                return {}
-            for qualname in sorted(qualnames):
-                tests = self.db.tests_touching_func(canon(path), qualname)
-                if not tests:
-                    return {}
-                projection[(canon(path), qualname)] = tests
-        return projection
-
     def decide(
         self,
         residual_files: list[str],
@@ -589,8 +585,9 @@ class CoverageSelector:
                     ok=False, reason=f"zero-touch residual file (new/uninstrumented): {path}"
                 )
 
+        evidence = _ImpactEvidence()
         impacted_tests, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
-            self._impacted_tests(residual_files, diffs, selection_diffs)
+            self._impacted_tests(residual_files, diffs, selection_diffs, evidence=evidence)
         )
         if decline is not None:
             return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
@@ -600,6 +597,12 @@ class CoverageSelector:
             stage, nodeid = split_stage(test)
             if stage:
                 impacted.setdefault(stage_family(stage), set()).add(nodeid)
+
+        dependency_impacted: dict[str, set[str]] = {}
+        for test in evidence.dependency_tests:
+            stage, nodeid = split_stage(test)
+            if stage:
+                dependency_impacted.setdefault(stage_family(stage), set()).add(nodeid)
 
         untrusted = self.untrusted_families()
         skippable: dict[str, set[str]] = {}
@@ -622,11 +625,6 @@ class CoverageSelector:
             n_untrusted=n_untrusted,
             no_data_funcs=no_data_funcs,
             caller_bounded_funcs=caller_bounded_funcs,
-            changed_function_tests=(
-                self._dedup_projection(
-                    residual_files, selection_diffs if selection_diffs is not None else diffs
-                )
-                if not no_data_funcs
-                else {}
-            ),
+            changed_function_tests=evidence.direct_functions,
+            dependency_impacted=dependency_impacted,
         )
