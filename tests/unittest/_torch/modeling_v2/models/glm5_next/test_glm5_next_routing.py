@@ -386,6 +386,12 @@ def test_fp8_kv_cache_dtype_override_routes_to_the_fp8_target(dtype: str) -> Non
     assert _qualified(modeling_v2_resolve(config, llm_args)) == _FP8
 
 
+def test_fp8_auto_cache_declines_an_unquantized_half_precision_pool() -> None:
+    config = _fp8_config(kv_cache_quant_algo=None)
+    config.pretrained_config.torch_dtype = torch.float16
+    _fp8_declined(config, _fp8_llm_args, r"KV cache float16 \(only BF16 or FP8\)")
+
+
 def test_fp8_target_is_built_only_when_modeling_v2_is_set():
     """The built-in model's defaults are applied before routing; they do not count as setting modeling_v2."""
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextVLM
@@ -496,7 +502,6 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
                 }
             ),
             r"KDA 2FP4 replay \(only FP32 KDA states\)",
-        )
         ),
     ],
     ids=[

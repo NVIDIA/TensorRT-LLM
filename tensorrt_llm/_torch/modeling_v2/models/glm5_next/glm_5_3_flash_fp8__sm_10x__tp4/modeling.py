@@ -940,30 +940,22 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
         """One engine step. ``resource_manager`` stays inside ``**kwargs``, and ``position_ids``
         reaches the worker in the engine's ``[1, T]`` shape (the worker squeezes it itself).
 
-<<<<<<< HEAD
         A step padded for a prefill CUDA graph or attention-DP peers (``padded_num_tokens``,
         neither of which this deployment runs) is cut back to its ``num_tokens`` rows before
-        the decoder, as the built-in model cuts its output. Context logits go through the
-        shell's ``LMHead``, whose bounded context-logits plan the logits processor applies."""
+        the decoder, as the built-in model cuts its output. The breakable prefill graph runs
+        row-local work and collectives at the bucket size; only live rows advance the cache.
+        Context logits go through the shell's ``LMHead``, whose bounded context-logits plan
+        the logits processor applies."""
         multimodal = kwargs.get("multimodal_params") or []
         assert not any(
             p is not None and has_multimodal_input(p.multimodal_data) for p in multimodal
         ), "this target serves text only"
-        if attn_metadata.padded_num_tokens is not None:
-            num_tokens = attn_metadata.num_tokens
-            input_ids = input_ids[:num_tokens]
-=======
-        The breakable prefill graph runs row-local work and collectives at the bucket
-        size. Only live rows can advance the cache. The logits processor and MTP worker
-        always see the unpadded step."""
-        multimodal = kwargs.get("multimodal_params")
-        assert not multimodal, "this target serves text only"
         graph = attn_metadata.num_contexts > 0 and is_in_breakable_cuda_graph()
         if graph:
             self.model._graph_step = StepSchedule.build(attn_metadata)
         elif attn_metadata.padded_num_tokens is not None:
-            input_ids = input_ids[: attn_metadata.num_tokens]
->>>>>>> d85a3f342a ([None][perf] Capture breakable prefill graphs for GLM-5.3-Flash FP8 TP4)
+            num_tokens = attn_metadata.num_tokens
+            input_ids = input_ids[:num_tokens]
             if position_ids is not None:
                 position_ids = position_ids[..., : attn_metadata.num_tokens]
         try:

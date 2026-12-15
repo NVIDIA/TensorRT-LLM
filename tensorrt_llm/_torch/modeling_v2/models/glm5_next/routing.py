@@ -554,13 +554,16 @@ def _fp8_refused(
     moe = llm_args.moe_config
     kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
     kv_cache = (
-        "bf16"
+        str(model_config.torch_dtype).removeprefix("torch.")
         if kv_cache_quant_algo is None
         else getattr(kv_cache_quant_algo, "name", kv_cache_quant_algo)
     )
     load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
     refused = {
-        f"KV cache {kv_cache} (only BF16 or FP8)": kv_cache_quant_algo not in (None, QuantAlgo.FP8),
+        f"KV cache {kv_cache} (only BF16 or FP8)": not (
+            kv_cache_quant_algo == QuantAlgo.FP8
+            or (kv_cache_quant_algo is None and kv_cache == "bfloat16")
+        ),
         "the vision encoder (only disable_mm_encoder)": not llm_args.disable_mm_encoder,
         f"MoE backend {moe.backend} (only AUTO or TRTLLM)": moe.backend not in ("AUTO", "TRTLLM"),
         f"a MoE load balancer ({moe.load_balancer})": moe.load_balancer is not None,
