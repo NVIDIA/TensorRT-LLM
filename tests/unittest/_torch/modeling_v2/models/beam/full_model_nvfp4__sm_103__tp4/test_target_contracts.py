@@ -29,6 +29,7 @@ from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.m
     ModelingV2BeamFullModelNvfp4Sm103Tp4 as Target,
 )
 from tensorrt_llm.bindings import DataType
+from tensorrt_llm.llmapi.llm_args import CheckpointIOPolicy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -60,13 +61,50 @@ def test_request_rejected_before_batch_execution(ids, end_id, lora, valid):
             Target.validate_request(target, request)
 
 
-def test_default_weight_loader_is_refused_explicitly():
-    # Auto loading must go through BeamNvfp4CheckpointLoader for scale validation on all ranks.
-    from tensorrt_llm._torch.pyexecutor.model_loader import _model_reads_own_checkpoint
+@pytest.mark.parametrize("with_draft", [False, True])
+def test_auto_load_populates_packed_target_once(with_draft, monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.model_loader import (
+        construct_checkpoint_loader,
+        load_model_from_auto_load_format,
+    )
 
-    assert not _model_reads_own_checkpoint(Target.__new__(Target))
-    with pytest.raises(ValueError, match="BeamNvfp4CheckpointLoader"):
-        Target.load_weights(SimpleNamespace(), {})
+    target = Target.__new__(Target)
+    target.load_checkpoint = Mock()
+    target.load_draft_weights = Mock()
+    loader = construct_checkpoint_loader(None, "HF")
+    spec = SimpleNamespace(needs_separate_draft_weights=True, speculative_model="draft")
+    tensors = {"draft.weight": torch.ones(1)}
+
+    def read_draft(path, **kwargs):
+        target.load_checkpoint.assert_called_once_with("checkpoint")
+        assert path == "draft"
+        return tensors
+
+    read = Mock(side_effect=read_draft)
+    monkeypatch.setattr(loader, "load_weights", read)
+    monkeypatch.setattr(loader, "get_initialized_draft_weight_mapper", Mock(return_value=None))
+    load_model_from_auto_load_format(
+        loader,
+        "checkpoint",
+        model_config=Mock(),
+        model=target,
+        mapping=Mock(),
+        llm_args=SimpleNamespace(checkpoint_io_policy=CheckpointIOPolicy.AUTO),
+        spec_config=spec if with_draft else None,
+        source_identity=None,
+        qualification=None,
+        metrics={},
+        startup_metadata={},
+    )
+    target.load_checkpoint.assert_called_once_with("checkpoint")
+    if with_draft:
+        read.assert_called_once()
+        target.load_draft_weights.assert_called_once_with(tensors)
+    else:
+        read.assert_not_called()
+        target.load_draft_weights.assert_not_called()
+    with pytest.raises(ValueError, match="load_checkpoint"):
+        target.load_weights({})
 
 
 @pytest.mark.parametrize("diagnostics", [False, True])
@@ -76,14 +114,15 @@ def test_checkpoint_digests_follow_diagnostic_mode(diagnostics, tmp_path) -> Non
     load = Mock(return_value=record)
     target = SimpleNamespace(
         checkpoint_dir=checkpoint,
+        model_config=SimpleNamespace(extra_attrs={}, mapping=None),
         model=SimpleNamespace(diagnostics=diagnostics, load=load),
         draft_model=None,
         load_record=None,
         kv_cache_quant_algo=None,
     )
-    target._check_kv_cache_scales = Target._check_kv_cache_scales.__get__(target)
+    target._check_kv_cache_scales = Mock()
     target._apply_kv_cache_scales = Target._apply_kv_cache_scales.__get__(target)
-    assert Target.load_beam_checkpoint(target, checkpoint) is record
+    assert Target.load_checkpoint(target, checkpoint) is record
     load.assert_called_once_with(checkpoint, record_digests=diagnostics)
     assert target.load_record is record
 

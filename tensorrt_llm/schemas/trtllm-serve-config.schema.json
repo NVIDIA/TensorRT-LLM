@@ -10449,7 +10449,10 @@
         },
         "properties": {
           "checkpoint_format": {
-            "const": "beam_nvfp4"
+            "enum": [
+              "HF",
+              "beam_nvfp4"
+            ]
           },
           "kv_cache_config": {
             "properties": {
@@ -10457,6 +10460,9 @@
                 "const": "fp8"
               }
             }
+          },
+          "modeling_v2": {
+            "const": "require"
           }
         },
         "then": {
@@ -10627,7 +10633,7 @@
         }
       ],
       "default": null,
-      "description": "Path to the calibrated FP8 KV-cache scale JSON for checkpoint_format='beam_nvfp4'. Relative paths in a serving YAML are resolved beside that YAML. TRTLLM_MODELING_V2_KV_CACHE_SCALES overrides this file.",
+      "description": "Path to the calibrated FP8 KV-cache scale JSON for Beam NVFP4. Relative paths in a serving YAML are resolved beside that YAML. TRTLLM_MODELING_V2_KV_CACHE_SCALES overrides this file.",
       "status": "prototype",
       "telemetry": {
         "exclude": true

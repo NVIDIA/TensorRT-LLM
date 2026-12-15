@@ -68,10 +68,9 @@ particular response or token length.
 
 The recipes reach this target through TensorRT LLM's shared registries:
 
-- `checkpoint_format: beam_nvfp4` is registered in
-  `tensorrt_llm/_torch/models/checkpoints/beam/checkpoint_loader.py`, alongside the HF
-  weight and configuration loaders. The Beam checkpoint loader reads the FP8 scale
-  table selected by `beam_kv_cache_scale_file` in the recipe.
+- The runtime calls Beam's `load_checkpoint()` to stream packed NVFP4 target weights.
+  The standard Hugging Face loader reads the separate DFlash2 checkpoint.
+  Older recipes that set `checkpoint_format: beam_nvfp4` use the same path.
 - The standard tokenizer loader recognizes Beam through the shared config and tokenizer
   registries and loads the checkpoint's `tokenizer.json`.
 - `reasoning_parser: beam_harmony_text` is the channel parser in
@@ -124,8 +123,8 @@ timing measurements are not a production throughput claim.
 `kv_cache_config.dtype: fp8` stores both target and drafter KV caches in FP8 E4M3;
 ordinary decoding also supports it. The per-layer scales come from the JSON table
 named by `beam_kv_cache_scale_file` relative to the serving YAML. The optional
-`TRTLLM_MODELING_V2_KV_CACHE_SCALES` environment variable overrides that file. An explicitly
-constructed loader accepts `kv_cache_scales` directly. BF16 remains the default. Cache precision does not
+`TRTLLM_MODELING_V2_KV_CACHE_SCALES` environment variable overrides that file.
+BF16 remains the default. Cache precision does not
 change the NVFP4 expert weights.
 
 The scale file supplies a `target` object and, when using DFlash2, a `draft`
@@ -212,8 +211,7 @@ manual-only and must not be registered in L0, nightly or long-running CI.
 - [`_tp4/`](_tp4/) holds the shared BF16 layout, loading and component helpers.
   [`_attention.py`](_attention.py) and [`dispatch_combine.py`](dispatch_combine.py)
   provide the family-level attention and expert dispatch helpers.
-- [`checkpoint_loader.py`](../../../models/checkpoints/beam/checkpoint_loader.py)
-  registers the `beam_nvfp4` checkpoint format.
+- [`weights.py`](full_model_nvfp4__sm_103__tp4/weights.py) validates the calibration table.
   [`beam.py`](../../../configs/beam.py) defines `BeamConfig`, and
   [`reasoning_parser.py`](../../../../llmapi/reasoning_parser.py) registers `beam_harmony_text`.
 - The [TP1 components](../../../../../tests/unittest/_torch/modeling_v2/models/beam/_components/)

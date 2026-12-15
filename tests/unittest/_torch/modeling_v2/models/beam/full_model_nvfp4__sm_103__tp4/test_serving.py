@@ -12,11 +12,11 @@ import torch
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.beam import routing
+from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import weights
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.layout import (
     check_drafter_config,
 )
-from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
-    BeamNvfp4CheckpointLoader,
+from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.weights import (
     read_kv_cache_scales,
 )
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -217,6 +217,7 @@ def _resolver_config(checkpoint_kv: str | None = None, **overrides) -> SimpleNam
         moe_load_balancer=None,
         moe_tactic=None,
         modeling_v2_target=None,
+        extra_attrs={},
         pretrained_config=_beam_config(**overrides),
         mapping=_mapping(),
         spec_config=None,
@@ -236,32 +237,34 @@ def _resolver_config(checkpoint_kv: str | None = None, **overrides) -> SimpleNam
     ],
 )
 def test_engine_resolver_honors_effective_kv_format(
-    monkeypatch, mode, checkpoint_kv, runtime_kv, supported
+    monkeypatch, tmp_path, mode, checkpoint_kv, runtime_kv, supported
 ):
     """The engine's complete routing call accepts BF16 and FP8 KV and refuses other formats."""
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
 
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 3))
     config = _resolver_config(checkpoint_kv)
-    loader = None
-    if checkpoint_kv == "FP8" or runtime_kv == "fp8":
-        loader = BeamNvfp4CheckpointLoader(kv_cache_scales={"target": (1.0,) * 52})
+    fp8 = checkpoint_kv == "FP8" or runtime_kv == "fp8"
+    if fp8:
+        monkeypatch.setenv(weights.KV_CACHE_SCALES_ENV, _scale_table(tmp_path / "scales.json"))
     args = TorchLlmArgs(
         model=_FILES["target"],
         modeling_v2="require",
-        checkpoint_format="beam_nvfp4" if loader is None else None,
-        checkpoint_loader=loader,
         cuda_graph_config=None,
         disable_overlap_scheduler=True,
         max_num_tokens=8192,
         kv_cache_config=KvCacheConfig(dtype=runtime_kv, tokens_per_block=32),
     )
-    # Public Beam loading requires "require". Exercise the resolver's own AUTO path as well.
     if mode == "auto":
         args = args.model_copy(update={"modeling_v2": mode})
     if supported:
         target = _router_index.modeling_v2_resolve(config, args)
         assert target.__name__ == "ModelingV2BeamFullModelNvfp4Sm103Tp4"
+        table = config.extra_attrs["beam_kv_cache_scales"]
+        if fp8:
+            assert table["target"] == (1.0,) * 52
+        else:
+            assert table is None
     else:
         with pytest.raises(NoTarget if mode == "auto" else ValueError, match="KV cache"):
             _router_index.modeling_v2_resolve(config, args)
@@ -279,7 +282,8 @@ def test_route_rejects_scale_selection_before_checkpoint_reads(
     monkeypatch, fp8, has_draft, table, reason
 ):
     monkeypatch.setattr(routing, "checkpoint_refusal", lambda *a, **kw: pytest.fail("late refusal"))
-    args = SimpleNamespace(checkpoint_loader=BeamNvfp4CheckpointLoader(kv_cache_scales=table))
+    monkeypatch.setattr(weights, "resolve_kv_cache_scales", lambda path: table)
+    args = SimpleNamespace()
     with pytest.raises(NoTarget, match=reason):
         _route(
             _beam_config(),
@@ -296,11 +300,7 @@ def test_fp8_drafter_window_is_refused_during_routing(tmp_path):
     config["is_causal"] = True
     (tmp_path / "config.json").write_text(json.dumps(config))
     spec = _dflash(speculative_model=str(tmp_path))
-    args = SimpleNamespace(
-        checkpoint_loader=BeamNvfp4CheckpointLoader(
-            kv_cache_scales={"target": (1.0,) * 52, "draft": (1.0,) * 5}
-        )
-    )
+    args = SimpleNamespace(beam_kv_cache_scale_file=_scale_table(tmp_path / "scales.json"))
     with pytest.raises(NoTarget, match="draft layer 0 is not a non-causal windowed layer"):
         _route(_beam_config(), _mapping(), (10, 3), spec, QuantAlgo.FP8, llm_args=args)
 
@@ -318,7 +318,7 @@ def test_route_refuses_an_unsupported_token_budget_before_reading_the_checkpoint
     config = _resolver_config()
     args = SimpleNamespace(
         modeling_v2="require",
-        checkpoint_format="beam_nvfp4",
+        checkpoint_format="HF",
         kv_cache_config=SimpleNamespace(dtype="fp8"),
         max_num_tokens=max_num_tokens,
     )
@@ -490,7 +490,7 @@ def test_resolver_reports_the_checkpoint_refusal(monkeypatch, tmp_path, mode):
     config = _resolver_config(name_or_path=directory)
     args = SimpleNamespace(
         modeling_v2=mode,
-        checkpoint_format="beam_nvfp4",
+        checkpoint_format="HF",
         kv_cache_config=SimpleNamespace(dtype="auto"),
     )
     with pytest.raises(NoTarget if mode == "auto" else ValueError, match="unsupported head_dim=64"):
@@ -637,9 +637,8 @@ def test_target_kv_cache_fp8_refuses_scales_unusable_in_fp32():
     assert quant_orig.tolist() == [8.0] and orig_quant.tolist() == [0.125]
 
 
-def test_target_kv_cache_mode_and_scale_table_requirements():
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (  # noqa: E501
-        ModelingV2BeamFullModelNvfp4Sm103Tp4,
+def test_target_kv_cache_mode():
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
         kv_cache_quant_algo,
     )
 
@@ -651,31 +650,6 @@ def test_target_kv_cache_mode_and_scale_table_requirements():
     assert kv_cache_quant_algo(config("FP8")) == QuantAlgo.FP8
     with pytest.raises(ValueError, match="BF16 or FP8"):
         kv_cache_quant_algo(config(QuantAlgo.NVFP4))
-
-    def target(algo, drafter):
-        model = ModelingV2BeamFullModelNvfp4Sm103Tp4.__new__(ModelingV2BeamFullModelNvfp4Sm103Tp4)
-        model.__dict__.update(kv_cache_quant_algo=algo, draft_model=drafter)
-        return model
-
-    table = {"target": (1.0,) * 52, "draft": (2.0, 2.0, 2.0, 8.0, 4.0)}
-    target(QuantAlgo.FP8, object())._check_kv_cache_scales(table)
-    target(None, object())._check_kv_cache_scales(None)
-    target(QuantAlgo.FP8, None)._check_kv_cache_scales({"target": (1.0,) * 52, "draft": None})
-    with pytest.raises(ValueError, match="needs the FP8 KV-cache scale table"):
-        target(QuantAlgo.FP8, object())._check_kv_cache_scales(None)
-    with pytest.raises(ValueError, match="KV cache is BF16"):
-        target(None, None)._check_kv_cache_scales(table)
-    with pytest.raises(ValueError, match="draft"):
-        target(QuantAlgo.FP8, object())._check_kv_cache_scales({"target": (1.0,) * 52})
-
-
-def test_default_weight_loader_is_refused_explicitly():
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
-        ModelingV2BeamFullModelNvfp4Sm103Tp4,
-    )
-
-    with pytest.raises(ValueError, match="BeamNvfp4CheckpointLoader"):
-        ModelingV2BeamFullModelNvfp4Sm103Tp4.load_weights(SimpleNamespace(), {})
 
 
 @pytest.mark.parametrize(

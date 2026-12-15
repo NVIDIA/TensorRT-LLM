@@ -16,9 +16,6 @@ import yaml
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import (  # noqa: E501
     weights,
 )
-from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
-    BEAM_NVFP4_CHECKPOINT_FORMAT,
-)
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -76,34 +73,16 @@ def _fresh(script: str, *args: str) -> None:
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
 
 
-def test_worker_registration(tmp_path, monkeypatch):
-    """Resolve the loader before importing the CLI or the Beam target."""
-    monkeypatch.setenv(_ENV, _scale_file(tmp_path / "scales.json"))
-    _fresh("""
-import hashlib
-import os
-import sys
-from pathlib import Path
-
-from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
-from tensorrt_llm._torch.models.checkpoints.hf.config_loader import HfConfigLoader
-from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
-from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
-
-target = "tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4"
-assert "tensorrt_llm.commands.serve" not in sys.modules
-assert target + ".weights" not in sys.modules
-assert "beam_harmony_text" in ReasoningParserFactory.keys()
-loader = construct_checkpoint_loader(None, "beam_nvfp4")
-assert type(loader).__name__ == "BeamNvfp4CheckpointLoader"
-assert loader.checkpoint_format == "HF"
-assert type(loader.weight_loader) is HfWeightLoader
-assert type(loader.config_loader) is HfConfigLoader
-path = Path(os.environ.pop("TRTLLM_MODELING_V2_KV_CACHE_SCALES"))
-assert loader.kv_cache_scales["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
-assert construct_checkpoint_loader(None, "beam_nvfp4").kv_cache_scales is None
-assert target + ".modeling" not in sys.modules
-""")
+@pytest.mark.parametrize("mode", ["off", "auto", "require"])
+def test_legacy_recipe_format(mode):
+    settings = dict(
+        model="unused", skip_tokenizer_init=True, checkpoint_format="beam_nvfp4", modeling_v2=mode
+    )
+    if mode == "require":
+        assert TorchLlmArgs(**settings).checkpoint_format == "HF"
+    else:
+        with pytest.raises(ValueError, match="modeling_v2='require'"):
+            TorchLlmArgs(**settings)
 
 
 def test_server_registration_and_tokenizer_pickle(tmp_path):
@@ -132,49 +111,6 @@ assert "tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp
     )
 
 
-@pytest.fixture
-def scale_reader(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
-    from tensorrt_llm._torch.models.checkpoints.beam import checkpoint_loader
-
-    reader = mock.Mock(wraps=checkpoint_loader.read_kv_cache_scales)
-    monkeypatch.setattr(checkpoint_loader, "read_kv_cache_scales", reader)
-    return reader
-
-
-def test_environment_table_is_read_once_per_loader(tmp_path, monkeypatch, scale_reader):
-    from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
-
-    scales = _scale_file(tmp_path / "scales.json")
-    monkeypatch.setenv(_ENV, scales)
-    loader = construct_checkpoint_loader(None, BEAM_NVFP4_CHECKPOINT_FORMAT)
-    scale_reader.assert_called_once_with(scales)
-    assert loader.kv_cache_scales["target"] == (1.0,) * 52
-    assert loader.kv_cache_scales["draft"] == (2.0, 2.0, 2.0, 8.0, 4.0)
-    monkeypatch.setenv(_ENV, "")
-    assert construct_checkpoint_loader(None, BEAM_NVFP4_CHECKPOINT_FORMAT).kv_cache_scales is None
-
-
-def test_explicit_loader_instance_wins_over_the_environment(tmp_path, monkeypatch, scale_reader):
-    from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
-
-    explicit = weights.read_kv_cache_scales(_scale_file(tmp_path / "explicit.json", draft=None))
-    monkeypatch.setenv(_ENV, _scale_file(tmp_path / "environment.json"))
-    instance = weights.BeamNvfp4CheckpointLoader(kv_cache_scales=explicit)
-    assert construct_checkpoint_loader(instance, None) is instance
-    assert instance.kv_cache_scales is explicit
-    assert weights.BeamNvfp4CheckpointLoader().kv_cache_scales is None
-    scale_reader.assert_not_called()
-    # The native precedence is unchanged: a format name and an instance together drop the instance.
-    args = TorchLlmArgs(
-        model="unused",
-        skip_tokenizer_init=True,
-        checkpoint_format=BEAM_NVFP4_CHECKPOINT_FORMAT,
-        modeling_v2="require",
-        checkpoint_loader=instance,
-    )
-    assert args.checkpoint_loader is None and args.checkpoint_format == "beam_nvfp4"
-
-
 @pytest.mark.parametrize(
     "contents,reason",
     [
@@ -185,22 +121,30 @@ def test_explicit_loader_instance_wins_over_the_environment(tmp_path, monkeypatc
     ],
     ids=["missing", "malformed", "not-object", "bad-draft"],
 )
-def test_unusable_environment_table_fails_the_loader_build(tmp_path, monkeypatch, contents, reason):
-    from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
-
+def test_unusable_environment_table_fails_scale_resolution(tmp_path, monkeypatch, contents, reason):
     path = tmp_path / "scales.json"
     if contents is not None:
         path.write_text(contents)
     monkeypatch.setenv(_ENV, str(path))
     with pytest.raises(ValueError, match=reason) as raised:
-        construct_checkpoint_loader(None, BEAM_NVFP4_CHECKPOINT_FORMAT)
+        weights.resolve_kv_cache_scales(None)
     assert str(raised.value).startswith(f"{_ENV}=")
 
 
 def _target(algo, drafter=None):
-    return SimpleNamespace(
-        kv_cache_quant_algo=algo, draft_model=drafter, load_beam_checkpoint=mock.Mock()
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
+        ModelingV2BeamFullModelNvfp4Sm103Tp4 as Target,
     )
+
+    target = Target.__new__(Target)
+    target.__dict__.update(
+        checkpoint_dir="/target",
+        kv_cache_quant_algo=algo,
+        draft_model=drafter,
+        model_config=SimpleNamespace(mapping=None, extra_attrs={}),
+        model=mock.Mock(diagnostics=False, kv_cache_scales=(1.0,) * 52),
+    )
+    return target
 
 
 @pytest.fixture
@@ -214,21 +158,19 @@ def gather(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     return allgather
 
 
-def _load(loader, model, path="/target"):
-    return loader.load_weights(path, mapping=SimpleNamespace(), model=model)
-
-
 def test_target_load_carries_the_agreed_table(tmp_path, gather):
     table = weights.read_kv_cache_scales(_scale_file(tmp_path / "scales.json"))
-    loader = weights.BeamNvfp4CheckpointLoader(kv_cache_scales=table)
-    model = _target(QuantAlgo.FP8, drafter=object())
-    assert _load(loader, model, str(tmp_path)) == {}
-    model.load_beam_checkpoint.assert_called_once_with(str(tmp_path), kv_cache_scales=table)
-    assert loader.is_weights_preloaded()
+    draft = mock.Mock(kv_cache_scales=table["draft"])
+    model = _target(QuantAlgo.FP8, drafter=draft)
+    model.model_config.extra_attrs["beam_kv_cache_scales"] = table
+    model.load_checkpoint("/target")
+    model.model.load.assert_called_once_with("/target", record_digests=False)
+    model.model.set_kv_cache_fp8.assert_called_once_with(table["target"])
+    draft.set_kv_cache_scales.assert_called_once_with(table["draft"])
     gather.assert_called_once_with((table["sha256"], table["target"], table["draft"]))
     bf16 = _target(None)
-    _load(weights.BeamNvfp4CheckpointLoader(), bf16)
-    bf16.load_beam_checkpoint.assert_called_once_with("/target", kv_cache_scales=None)
+    bf16.load_checkpoint("/target")
+    bf16.model.set_kv_cache_fp8.assert_not_called()
     gather.assert_called_with(None)
 
 
@@ -252,11 +194,10 @@ def test_target_load_refuses_a_table_that_does_not_match_the_kv_cache(
         ),
     }
     model = _target(QuantAlgo.FP8 if algo else None, drafter=object() if drafter else None)
-    loader = weights.BeamNvfp4CheckpointLoader(kv_cache_scales=tables[table])
+    model.model_config.extra_attrs["beam_kv_cache_scales"] = tables[table]
     with pytest.raises(ValueError, match=reason):
-        _load(loader, model)
-    model.load_beam_checkpoint.assert_not_called()
-    assert not loader.is_weights_preloaded()
+        model.load_checkpoint("/target")
+    model.model.load.assert_not_called()
     gather.assert_called_once()
 
 
@@ -265,8 +206,9 @@ def test_target_load_refuses_ranks_with_different_tables(tmp_path, gather):
     gather.side_effect = lambda identity: [identity, None, identity, identity]
     model = _target(QuantAlgo.FP8, drafter=object())
     with pytest.raises(ValueError, match="ranks hold different FP8 KV-cache scale tables"):
-        _load(weights.BeamNvfp4CheckpointLoader(kv_cache_scales=table), model)
-    model.load_beam_checkpoint.assert_not_called()
+        model.model_config.extra_attrs["beam_kv_cache_scales"] = table
+        model.load_checkpoint("/target")
+    model.model.load.assert_not_called()
 
 
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
@@ -339,7 +281,7 @@ def cuda_shape(monkeypatch):
 
 
 def _check_settings(args: TorchLlmArgs, drafter: str) -> None:
-    assert args.modeling_v2 == "require" and args.checkpoint_format == "beam_nvfp4"
+    assert args.modeling_v2 == "require" and args.checkpoint_format == "HF"
     assert args.checkpoint_loader is None and args.cache_transceiver_config is None
     assert args.reasoning_parser == "beam_harmony_text" and args.attn_backend == "TRTLLM"
     assert (args.tensor_parallel_size, args.pipeline_parallel_size) == (4, 1)
@@ -383,27 +325,28 @@ def test_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape, mo
 
 
 def test_recipe_scale_validation_and_override(tmp_path, cuda_shape, monkeypatch):
-    from tensorrt_llm._torch.pyexecutor.model_loader import construct_checkpoint_loader
-
     config = _materialize(_RECIPES["aggregated"], tmp_path, _drafter_dir(tmp_path / "drafter"))
     kwargs = _serve_llm_kwargs(_tokenizer_dir(tmp_path / "ckpt"), config)
-    scale_file = Path(kwargs["beam_kv_cache_scale_file"])
+    args = TorchLlmArgs(**kwargs)
+    scale_file = Path(args.beam_kv_cache_scale_file)
+
+    def resolve():
+        table = weights.resolve_kv_cache_scales(args.beam_kv_cache_scale_file)
+        weights.validate_scale_selection(table, fp8=True, has_drafter=True)
+        return table
+
     scale_file.unlink()
     with pytest.raises(ValueError, match="beam_kv_cache_scale_file"):
-        TorchLlmArgs(**kwargs)
+        resolve()
     scale_file.write_text("{}")
     with pytest.raises(ValueError, match="no 'target'"):
-        TorchLlmArgs(**kwargs)
+        resolve()
     _scale_file(scale_file, draft=None)
-    with pytest.raises(ValueError, match="missing 'draft'"):
-        TorchLlmArgs(**kwargs)
+    with pytest.raises(ValueError, match="no 'draft'"):
+        resolve()
     override = _scale_file(tmp_path / "override.json")
     monkeypatch.setenv(_ENV, override)
-    args = TorchLlmArgs(**kwargs)
-    loader = construct_checkpoint_loader(
-        None, args.checkpoint_format, beam_kv_cache_scale_file=args.beam_kv_cache_scale_file
-    )
-    assert loader.kv_cache_scales["source"] == override
+    assert resolve()["source"] == override
 
 
 def test_explicit_cli_flags_win_over_the_recipe(tmp_path, cuda_shape, monkeypatch):

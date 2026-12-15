@@ -68,7 +68,9 @@ def _checkpoint(directory: Path, *, target: bool) -> dict:
 
 
 def _check_scales(path: Path, target: dict, draft: dict) -> None:
-    from tensorrt_llm._torch.models.checkpoints.beam.kv_cache_scales import scale_section
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.weights import (
+        scale_section,
+    )
 
     table = json.loads(path.read_text())
     assert isinstance(table, dict), f"Expected a scale table in {path}"

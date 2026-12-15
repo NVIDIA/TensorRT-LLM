@@ -188,7 +188,7 @@ def test_paged_context_page_size_admission(route_target, page_size, chunked, reu
     target, reads = route_target
     config = _config()
     args = NS(
-        checkpoint_format="beam_nvfp4",
+        checkpoint_format="HF",
         max_num_tokens=8192,
         enable_chunked_prefill=chunked,
         kv_cache_config=NS(tokens_per_block=page_size, enable_block_reuse=reuse),
@@ -208,23 +208,17 @@ def test_paged_context_page_size_admission(route_target, page_size, chunked, reu
 
 
 def test_loader_admission_precedes_checkpoint_access(route_target):
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.weights import (
-        BeamNvfp4CheckpointLoader,
-    )
-
     target, reads = route_target
     config = _config()
     args = NS(max_num_tokens=8192)
-    for loader, checkpoint_format in [(None, None), (object(), "beam_nvfp4")]:
+    for loader, checkpoint_format in [(None, "MX"), (object(), None)]:
         args.checkpoint_loader, args.checkpoint_format = loader, checkpoint_format
-        with pytest.raises(
-            _router_index.NoTarget, match="checkpoint_loader=BeamNvfp4CheckpointLoader"
-        ):
+        with pytest.raises(_router_index.NoTarget, match="default HF checkpoint format"):
             _route(config.pretrained_config, config.mapping, (10, 3), None, None, llm_args=args)
     reads.assert_not_called()
     for loader, checkpoint_format in [
-        (None, "beam_nvfp4"),
-        (BeamNvfp4CheckpointLoader(), None),
+        (None, "HF"),
+        (None, None),
     ]:
         args.checkpoint_loader, args.checkpoint_format = loader, checkpoint_format
         assert (
