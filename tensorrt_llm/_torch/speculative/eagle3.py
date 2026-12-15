@@ -1028,10 +1028,12 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     if kept_rows is not None:
                         inputs["kept_rows"] = kept_rows
                 # Step 0 takes the prompt-embedding rows of its input (only an
-                # MTP layer that declares takes_prompt_embeds_rows gets any).
-                if i == 0 and spec_metadata.prompt_embeds_draft_rows is not None:
-                    inputs["prompt_embeds_rows"] = (
-                        spec_metadata.prompt_embeds_draft_rows)
+                # MTP layer that declares takes_prompt_embeds_rows gets any;
+                # only SpecMetadata carries them).
+                prompt_embeds_rows = getattr(spec_metadata,
+                                             "prompt_embeds_draft_rows", None)
+                if i == 0 and prompt_embeds_rows is not None:
+                    inputs["prompt_embeds_rows"] = prompt_embeds_rows
                 try:
                     hidden_states, hidden_states_to_save = self._run_draft_forward(
                         draft_model, inputs, spec_metadata, i)
