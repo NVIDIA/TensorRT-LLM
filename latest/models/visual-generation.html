@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -819,16 +819,19 @@ actively evolving and may change in future releases.</p>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">nvidia/Cosmos3-Edge-FP8</span></code></p></td>
 <td><p>Text-to-Image, Text-to-Video, Image-to-Video (static ModelOpt FP8, W8A8/W8A16 step policy)</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">nvidia/Cosmos3-Nano-Sim-Bimanual</span></code></p></td>
+<td><p>Action-conditioned video (forward dynamics from a first frame and an action trajectory, generated chunk by chunk over a K/V cache)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v</span></code></p></td>
 <td><p>Text-to-Video</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v</span></code></p></td>
 <td><p>Text-to-Video</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MiniMaxAI/MiniMax-H3</span></code>*</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MiniMaxAI/MiniMax-H3</span></code>*</p></td>
 <td><p>Text-to-Video, First/Last-Frame-to-Video, Reference-to-Video (all with Audio)</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">zai-org/GLM-Image</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">zai-org/GLM-Image</span></code></p></td>
 <td><p>Text-to-Image</p></td>
 </tr>
 </tbody>
@@ -1146,7 +1149,7 @@ actively evolving and may change in future releases.</p>
 <td><p>No</p></td>
 <td><p>No</p></td>
 </tr>
-<tr class="row-odd"><td><p><strong>Cosmos3</strong></p></td>
+<tr class="row-odd"><td><p><strong>Cosmos3</strong>****</p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>No</p></td>
@@ -1209,6 +1212,7 @@ actively evolving and may change in future releases.</p>
 <p>* Wan 2.1 and Wan 2.2 (not VSA) also support a token-sharded TP layout (prototype), enabled with <code class="docutils literal notranslate"><span class="pre">parallel_config.tp_layout:</span> <span class="pre">token_sharded</span></code>; see <a class="reference internal" href="#multi-gpu-parallelism">Multi-GPU Parallelism</a>.</p>
 <p>** SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see <a class="reference internal" href="#seacache">SeaCache</a>.</p>
 <p>*** With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.enable</span></code> to use Cache-DiT with them. See <a class="reference internal" href="../features/visualgen-cuda-graph.html"><span class="std std-doc">VisualGen CUDA Graphs</span></a>.</p>
+<p>**** <code class="docutils literal notranslate"><span class="pre">nvidia/Cosmos3-Nano-Sim-Bimanual</span></code> generates the video chunk by chunk over a K/V cache instead of denoising the whole clip, and needs the <code class="docutils literal notranslate"><span class="pre">CUDNN</span></code> or <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention backend. For this checkpoint, Ulysses parallelism, CUDA Graph and <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> are supported. Tensor parallelism, CFG parallelism and static FP8 checkpoints are refused at load. SeaCache and torch.compile do not apply: SeaCache rejects few-step checkpoints, and torch.compile covers a forward path the chunked generation does not run. The remaining columns have not been validated on this checkpoint.</p>
 <p>† MiniMax-H3 Ulysses supports <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code>, <code class="docutils literal notranslate"><span class="pre">FA4</span></code>, unquantized <code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code>, <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> without a quantized recipe or <code class="docutils literal notranslate"><span class="pre">skip_softmax</span></code>, and <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> with DeCo-Attention (<code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code>); other recipes fail at load. On <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> sparse routes, a per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe to quantize Q/K/V. <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention on MiniMax-H3 is restricted to SM100 and SM103.</p>
 <p>‡ FastH3 runs text-to-video only on one GPU with VSA (<code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> by default, or <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> on Blackwell up to 4096 tiles) using the checkpoint’s <code class="docutils literal notranslate"><span class="pre">fastvideo_inference.json</span></code> schedule.</p>
 <p>SOL-Attn is a runtime sparse-attention feature of the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> and <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> backends (bfloat16 self-attention with <code class="docutils literal notranslate"><span class="pre">head_dim=128</span></code> on SM100/SM103); it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, <code class="docutils literal notranslate"><span class="pre">Wan</span> <span class="pre">2.1</span> <span class="pre">VSA</span></code>. See <a class="reference internal" href="../features/visualgen-sparse-attention.html"><span class="std std-doc">VisualGen Sparse Attention</span></a> for both.</p>
@@ -2071,9 +2075,9 @@ unvalidated. The checkpoint-backed regression is
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 12, 2026.</p>
+  <p>Last updated on December 15, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
   
 </div></div>
       

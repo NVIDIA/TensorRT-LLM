@@ -32,7 +32,7 @@ unset or when the safety sanitizer rejects the runtime value.
 
 ### `TorchLlmArgs`
 
-432 captured fields.
+437 captured fields.
 
 | Captured key | Capture policy | Kind | Categorical domain |
 |--------------|----------------|------|--------------------|
@@ -258,11 +258,14 @@ unset or when the safety sanitizer rejects the runtime value.
 | `moe_config.backend` | `literal` | `categorical` | `AUTO`, `CUTLASS`, `CUTEDSL`, `CUTEDSL_FC12`, `TRTLLM`, `DEEPGEMM`, `DENSEGEMM`, `VANILLA`, `TRITON`, `MARLIN`, `MEGAMOE_DEEPGEMM`, `MEGAMOE_CUTEDSL` |
 | `moe_config.disable_finalize_fusion` | `bool` | `value` |  |
 | `moe_config.load_balancer.auxiliary_sms` | `int` | `value` |  |
+| `moe_config.load_balancer.balance` | `literal` | `categorical` | `on`, `off` |
 | `moe_config.load_balancer.helper_slot_mode` | `literal` | `categorical` | `per_layer_resident`, `shared_banks` |
 | `moe_config.load_balancer.layer_updates_per_iter` | `int` | `value` |  |
-| `moe_config.load_balancer.mode` | `literal` | `categorical` | `standard`, `per_layer_dynamic` |
+| `moe_config.load_balancer.mode` | `literal` | `categorical` | `adaptive`, `standard`, `per_layer_dynamic` |
 | `moe_config.load_balancer.num_slots` | `int\|none` | `value` |  |
 | `moe_config.load_balancer.planner` | `literal` | `categorical` | `halo_q`, `halo_r` |
+| `moe_config.load_balancer.rows_per_expert` | `int` | `value` |  |
+| `moe_config.load_balancer.time_model` | `literal` | `categorical` | `auto`, `off` |
 | `moe_config.load_balancer.warmup_placement.count_every_steps` | `int` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.deadline_step` | `int\|none` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.decay` | `float` | `value` |  |
@@ -332,6 +335,8 @@ unset or when the safety sanitizer rejects the runtime value.
 | `return_perf_metrics` | `bool` | `value` |  |
 | `sampler_force_async_worker` | `bool` | `value` |  |
 | `scheduler_config.capacity_scheduler_policy` | `enum[CapacitySchedulerPolicy]` | `categorical` | `MAX_UTILIZATION`, `GUARANTEED_NO_EVICT`, `STATIC_BATCH` |
+| `scheduler_config.context_chunk_cap.max_tokens_per_request` | `int` | `value` |  |
+| `scheduler_config.context_chunk_cap.min_waiting_requests` | `int` | `value` |  |
 | `scheduler_config.context_chunking_policy` | `enum[ContextChunkingPolicy]\|none` | `categorical` | `FIRST_COME_FIRST_SERVED`, `EQUAL_PROGRESS`, `FORCE_CHUNK` |
 | `scheduler_config.context_scheduling_policy` | `enum[ContextSchedulingPolicy]` | `categorical` | `fcfs`, `shortest_uncached_first` |
 | `scheduler_config.context_starvation_iterations` | `int\|none` | `value` |  |

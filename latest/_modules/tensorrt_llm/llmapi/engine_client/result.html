@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
   
     
     <script src="../../../../_static/searchtools.js"></script>
@@ -1338,11 +1338,17 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">candidate_metrics</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">candidate_metric_records</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">PerfMetricsRecord</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">trace_headers</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="c1"># Multi-beam search does not report logprobs incrementally: each response</span>
-        <span class="c1"># carries the full list, so it is sliced against _last_logprobs_len rather</span>
-        <span class="c1"># than appended wholesale.</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_logprobs_reported_cumulatively</span> <span class="o">=</span> <span class="p">(</span><span class="n">sampling_params</span><span class="o">.</span><span class="n">use_beam_search</span>
-                                                <span class="ow">and</span> <span class="n">sampling_params</span><span class="o">.</span><span class="n">best_of</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">)</span>
+        <span class="c1"># Multi-beam search (including variable-width schedules that widen</span>
+        <span class="c1"># beyond 1 via beam_width_array, matching C++ checkBeamWidthArray)</span>
+        <span class="c1"># reports tokens/logprobs cumulatively rather than incrementally.</span>
+        <span class="n">beam_width_array</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">,</span> <span class="s2">"beam_width_array"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="n">base_beam_width</span> <span class="o">=</span> <span class="p">(</span><span class="n">sampling_params</span><span class="o">.</span><span class="n">best_of</span>
+                           <span class="k">if</span> <span class="n">sampling_params</span><span class="o">.</span><span class="n">use_beam_search</span> <span class="k">else</span> <span class="mi">1</span><span class="p">)</span>
+        <span class="n">effective_beam_width</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span>
+            <span class="n">base_beam_width</span><span class="p">,</span>
+            <span class="nb">max</span><span class="p">(</span><span class="n">beam_width_array</span><span class="p">)</span> <span class="k">if</span> <span class="n">beam_width_array</span> <span class="k">else</span> <span class="mi">1</span><span class="p">,</span>
+        <span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_logprobs_reported_cumulatively</span> <span class="o">=</span> <span class="n">effective_beam_width</span> <span class="o">&gt;</span> <span class="mi">1</span>
 
         <span class="k">if</span> <span class="n">has_event_loop</span><span class="p">():</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">aqueue</span> <span class="o">=</span> <span class="n">AsyncQueue</span><span class="p">()</span>
@@ -2329,8 +2335,8 @@ window.runMermaid = runMermaid;</script>
 
             <span class="n">can_decode_incrementally</span> <span class="o">=</span> <span class="p">(</span>
                 <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">tokenizer</span><span class="p">,</span> <span class="s1">'decode_incrementally'</span><span class="p">)</span>
-                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_streaming</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">sampling_params</span><span class="o">.</span><span class="n">use_beam_search</span><span class="p">)</span>
+                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_streaming</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">sampling_params</span><span class="o">.</span><span class="n">use_beam_search</span>
+                <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_logprobs_reported_cumulatively</span><span class="p">)</span>
             <span class="k">for</span> <span class="n">seq_idx</span><span class="p">,</span> <span class="n">beam_output</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">):</span>
                 <span class="n">output_key</span> <span class="o">=</span> <span class="nb">id</span><span class="p">(</span><span class="n">beam_output</span><span class="p">)</span>
                 <span class="k">if</span> <span class="p">(</span><span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">sampling_params</span><span class="o">.</span><span class="n">use_beam_search</span>
@@ -2834,9 +2840,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 12, 2026.</p>
+  <p>Last updated on December 15, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
   
 </div></div>
       

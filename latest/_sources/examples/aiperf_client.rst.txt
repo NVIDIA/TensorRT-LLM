@@ -2,7 +2,7 @@ Aiperf Client
 =============
 Refer to the `trtllm-serve documentation <https://nvidia.github.io/TensorRT-LLM/commands/trtllm-serve.html>`_ for starting a server.
 
-Source https://github.com/NVIDIA/TensorRT-LLM/blob/4b604a2ad76358492413c6e04c6cb436a5d03d79/examples/serve/aiperf_client.sh.
+Source https://github.com/NVIDIA/TensorRT-LLM/blob/5c3a6db54e4a4b760f4e0f9ca5f99908feceec27/examples/serve/aiperf_client.sh.
 
 .. literalinclude:: ../../../examples/serve/aiperf_client.sh
     :lines: 1-16

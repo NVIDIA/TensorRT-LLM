@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -3731,8 +3731,106 @@ window.runMermaid = runMermaid;</script>
                             <span class="n">ep_size</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_ep_size</span><span class="p">)</span>
 
 
+<span class="k">class</span><span class="w"> </span><span class="nc">MoeAdaptiveLoadBalancerConfig</span><span class="p">(</span><span class="n">_MoeLoadBalancerConfigBase</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Configure decode-time adaptive EPLB."""</span>
+
+    <span class="n">mode</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"adaptive"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="s2">"adaptive"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"EPLB mode. `adaptive` keeps one copy of every expert on its home slot and, while decoding, replicates hot experts into the remaining slots when the MoE backend's time model predicts that the replication repays its measured copy cost. Routing and statistics run inside CUDA graphs. Requires a MoE backend that supports adaptive EPLB (currently `MEGAMOE_CUTEDSL`)."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">num_slots</span><span class="p">:</span> <span class="n">PositiveInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Total number of expert slots across all EP ranks. Must be divisible by `ep_size` and at least the number of experts; the slots beyond one per expert hold replicas. A placement fills at most half of the replica slots (rounded up per rank); the other half stays empty so that every install has free slots to copy new replicas into."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">balance</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"on"</span><span class="p">,</span> <span class="s2">"off"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="s2">"on"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"`on` balances the decode steps. `off` runs every balanced MoE layer as without a load balancer, on the home slots that hold one copy of each expert: no replica, route table lookup or statistics, the backend's kernel of the expert count per rank."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">rows_per_expert</span><span class="p">:</span> <span class="n">PositiveInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">512</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Routed rows a statistics window collects per expert before the policy decides. A window lasts as many forwards as the previous window's rows per forward need to reach it, so the counting noise of the per-expert load it measures is about 1/sqrt(rows_per_expert) (4.4 </span><span class="si">% a</span><span class="s2">t the default) at any batch size or draft length. That is a lower bound: measured on GB300 (DeepSeek-V4-Pro decode, EP16/EP32), a window's per-expert load differed from the next window's by about 6-11 </span><span class="si">% f</span><span class="s2">or varied prompts, and by up to about 30 </span><span class="si">% f</span><span class="s2">or one templated prompt set at large batches. The default is derived from the counting-noise bound, not tuned per model or platform."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">time_model</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"off"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="s2">"auto"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Where the MoE backend's decode time model comes from. `auto`: the calibration of this run (GPU, EP group, slots and decode kernels) cached under `calibration_cache_dir`, else one measured during the CUDA graph warmup, before capture, and cached. `off`: none. Adaptive EPLB stays off with a warning when the time model is off or no measured bucket passes its hold-out check; a bucket that fails it has no trusted model, so no layout decision is made while the batch runs in that bucket."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">calibration_cache_dir</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Directory of the calibrations `time_model: auto` measures, one file per run identity, which rank 0 reads and writes; beside each, `&lt;file&gt;.times.json` keeps every bucket's design times to audit or replay its fit. Defaults to `adaptive_eplb` under `TRTLLM_CACHE_DIR`, where the autotuner keeps its cache; without either, or when the directory is not writable, a calibration lives in memory for the run only. After writing one, rank 0 deletes the oldest beyond the 32 newest by write time, each with its `.times.json`; only files that parse as calibrations count or are deleted, so a shared directory keeps everything else."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+
+    <span class="c1"># ``yaml.safe_load`` reads the documented unquoted ``balance: off`` / ``time_model: off`` as</span>
+    <span class="c1"># ``False`` (and ``balance: on`` as ``True``), as for ``MemoryMonitorConfig.mode``; ``bool`` is</span>
+    <span class="c1"># checked because it is an ``int``. The schema admits the booleans too, so an editor agrees.</span>
+    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"balance"</span><span class="p">,</span>
+                     <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">,</span>
+                     <span class="n">json_schema_input_type</span><span class="o">=</span><span class="n">Union</span><span class="p">[</span><span class="n">Literal</span><span class="p">[</span><span class="s2">"on"</span><span class="p">,</span> <span class="s2">"off"</span><span class="p">],</span> <span class="nb">bool</span><span class="p">])</span>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_balance_from_yaml_scalar</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="nb">object</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">object</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Read YAML's unquoted ``on`` and ``off`` as the switch."""</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">bool</span><span class="p">):</span>
+            <span class="k">return</span> <span class="s2">"on"</span> <span class="k">if</span> <span class="n">value</span> <span class="k">else</span> <span class="s2">"off"</span>
+        <span class="k">return</span> <span class="n">value</span>
+
+    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"time_model"</span><span class="p">,</span>
+                     <span class="n">mode</span><span class="o">=</span><span class="s2">"before"</span><span class="p">,</span>
+                     <span class="n">json_schema_input_type</span><span class="o">=</span><span class="n">Union</span><span class="p">[</span><span class="n">Literal</span><span class="p">[</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"off"</span><span class="p">],</span>
+                                                  <span class="n">Literal</span><span class="p">[</span><span class="kc">False</span><span class="p">]])</span>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_time_model_from_yaml_scalar</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="nb">object</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">object</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Read YAML's unquoted ``off`` as ``off``; ``on`` names no time model, so it stays an error."""</span>
+        <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">:</span>
+            <span class="k">return</span> <span class="s2">"off"</span>
+        <span class="k">return</span> <span class="n">value</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate_expert_capacity</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">num_experts</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Validate that every EP rank homes as many experts and every expert has a slot."""</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_ep_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Call setup() before validating expert capacity."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">num_experts</span> <span class="o">&lt;=</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">num_experts</span> <span class="o">%</span> <span class="bp">self</span><span class="o">.</span><span class="n">_ep_size</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"`num_experts` (</span><span class="si">{</span><span class="n">num_experts</span><span class="si">}</span><span class="s2">) must be a positive multiple of "</span>
+                <span class="sa">f</span><span class="s2">"`ep_size` (</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">_ep_size</span><span class="si">}</span><span class="s2">) for adaptive EPLB."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_slots</span> <span class="o">&lt;</span> <span class="n">num_experts</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"`num_slots` (</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">num_slots</span><span class="si">}</span><span class="s2">) must be at least `num_experts` "</span>
+                <span class="sa">f</span><span class="s2">"(</span><span class="si">{</span><span class="n">num_experts</span><span class="si">}</span><span class="s2">) for adaptive EPLB."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">balance</span> <span class="o">==</span> <span class="s2">"off"</span><span class="p">:</span>  <span class="c1"># no install copies a replica: the home slots suffice</span>
+            <span class="k">return</span>
+        <span class="n">least</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">least_slots</span><span class="p">(</span><span class="n">num_experts</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_slots</span> <span class="o">&lt;</span> <span class="n">least</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"`num_slots` (</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">num_slots</span><span class="si">}</span><span class="s2">) must be at least </span><span class="si">{</span><span class="n">least</span><span class="si">}</span><span class="s2"> for adaptive EPLB "</span>
+                <span class="sa">f</span><span class="s2">"with </span><span class="si">{</span><span class="n">num_experts</span><span class="si">}</span><span class="s2"> experts at `ep_size` </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">_ep_size</span><span class="si">}</span><span class="s2">: a layout leaves "</span>
+                <span class="s2">"half of each rank's spare slots free, and with no free slot on a rank no "</span>
+                <span class="s2">"install can copy a new replica there, so the layout freezes at its first one."</span>
+            <span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">least_slots</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">num_experts</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""The fewest slots with which every planned layout leaves each rank a free slot.</span>
+
+<span class="sd">        An install copies new replicas into free slots: the slots ``policy.active_slots`` leaves</span>
+<span class="sd">        unfilled, searched one rank's worth of slots at a time.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_ep_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Call setup() before computing the least slots."</span><span class="p">)</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+            <span class="n">ExpertGeometry</span><span class="p">,</span> <span class="n">active_slots</span><span class="p">)</span>
+        <span class="n">slots</span> <span class="o">=</span> <span class="n">num_experts</span>
+        <span class="k">while</span> <span class="n">active_slots</span><span class="p">(</span><span class="n">ExpertGeometry</span><span class="p">(</span><span class="n">num_experts</span><span class="p">,</span> <span class="n">slots</span><span class="p">,</span>
+                                          <span class="bp">self</span><span class="o">.</span><span class="n">_ep_size</span><span class="p">))</span> <span class="o">&gt;=</span> <span class="n">slots</span><span class="p">:</span>
+            <span class="n">slots</span> <span class="o">+=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_ep_size</span>
+        <span class="k">return</span> <span class="n">slots</span>
+
+
 <span class="n">MoeLoadBalancerConfigType</span> <span class="o">=</span> <span class="n">Annotated</span><span class="p">[</span>
-    <span class="n">Union</span><span class="p">[</span><span class="n">MoeLoadBalancerConfig</span><span class="p">,</span> <span class="n">MoePerLayerDynamicLoadBalancerConfig</span><span class="p">],</span>
+    <span class="n">Union</span><span class="p">[</span><span class="n">MoeLoadBalancerConfig</span><span class="p">,</span> <span class="n">MoePerLayerDynamicLoadBalancerConfig</span><span class="p">,</span>
+          <span class="n">MoeAdaptiveLoadBalancerConfig</span><span class="p">],</span>
     <span class="n">PydanticField</span><span class="p">(</span><span class="n">discriminator</span><span class="o">=</span><span class="s2">"mode"</span><span class="p">),</span>
 <span class="p">]</span>
 <span class="n">_MOE_LOAD_BALANCER_ADAPTER</span> <span class="o">=</span> <span class="n">TypeAdapter</span><span class="p">(</span><span class="n">MoeLoadBalancerConfigType</span><span class="p">)</span>
@@ -3752,9 +3850,7 @@ window.runMermaid = runMermaid;</script>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_resolve_load_balancer_config</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Resolve inline or YAML-backed EPLB input to its typed config."""</span>
-    <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="nb">isinstance</span><span class="p">(</span>
-            <span class="n">value</span><span class="p">,</span>
-        <span class="p">(</span><span class="n">MoeLoadBalancerConfig</span><span class="p">,</span> <span class="n">MoePerLayerDynamicLoadBalancerConfig</span><span class="p">)):</span>
+    <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">_MoeLoadBalancerConfigBase</span><span class="p">):</span>
         <span class="k">return</span> <span class="n">value</span>
 
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
@@ -3792,9 +3888,17 @@ window.runMermaid = runMermaid;</script>
 <span class="w">    </span><span class="sd">"""The backend an ``AUTO`` MoE selection runs under ``load_balancer``.</span>
 
 <span class="sd">    Only MegaMoE CuteDSL consumes per-layer dynamic EPLB plans, so ``AUTO``</span>
-<span class="sd">    means ``MEGAMOE_CUTEDSL`` under that mode and stays ``AUTO`` otherwise.</span>
-<span class="sd">    The target (``MoeConfig``) and drafts registered into the target's</span>
-<span class="sd">    balancer resolve ``AUTO`` through this one rule.</span>
+<span class="sd">    means ``MEGAMOE_CUTEDSL`` under that mode and stays ``AUTO`` otherwise,</span>
+<span class="sd">    adaptive EPLB included. The target (``MoeConfig``) and drafts registered</span>
+<span class="sd">    into the target's balancer resolve an ``AUTO`` of their own through this</span>
+<span class="sd">    one rule, so the promotion it makes is per-layer dynamic EPLB's alone.</span>
+<span class="sd">    Adaptive EPLB promotes the target's ``AUTO`` apart</span>
+<span class="sd">    (``MoeConfig._check_adaptive_backend``): a draft that inherits the</span>
+<span class="sd">    target's backend follows it, but an explicit draft ``AUTO``, or a draft</span>
+<span class="sd">    next to a target ``moe_config.tactic``, resolves ``AUTO`` for its own</span>
+<span class="sd">    weights and can stay plain EP outside the balancer. Set</span>
+<span class="sd">    ``speculative_config.moe_tactic: cutedsl.mega_moe`` to run a compatible</span>
+<span class="sd">    NVFP4 draft on MegaMoE.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        load_balancer: The EPLB config the MoE layers register into, or None.</span>
@@ -3888,7 +3992,8 @@ window.runMermaid = runMermaid;</script>
 
     <span class="n">load_balancer</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="n">MoeLoadBalancerConfigType</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-        <span class="n">description</span><span class="o">=</span><span class="s2">"Configuration for standard or per-layer dynamic EPLB."</span><span class="p">)</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Configuration for standard, per-layer dynamic or adaptive EPLB."</span><span class="p">)</span>
 
     <span class="n">disable_finalize_fusion</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
@@ -3950,7 +4055,12 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../llm-api/reference/MoeConfig.html#tensorrt_llm.llmapi.MoeConfig.resolve_load_balancer_compatibility">[docs]</a>
     <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">resolve_load_balancer_compatibility</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"MoeConfig"</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Resolve the backend required by per-layer dynamic EPLB."""</span>
+<span class="w">        </span><span class="sd">"""Resolve the backend required by per-layer dynamic EPLB.</span>
+
+<span class="sd">        Also refuse a backend or tactic that cannot run adaptive EPLB.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">load_balancer</span><span class="p">,</span> <span class="s2">"mode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"adaptive"</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_check_adaptive_backend</span><span class="p">()</span>
         <span class="n">required_backend</span> <span class="o">=</span> <span class="n">auto_moe_backend_for_load_balancer</span><span class="p">(</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">load_balancer</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">required_backend</span> <span class="o">==</span> <span class="s2">"AUTO"</span><span class="p">:</span>
@@ -3976,7 +4086,53 @@ window.runMermaid = runMermaid;</script>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"per-layer dynamic EPLB requires "</span>
                              <span class="sa">f</span><span class="s2">"backend=</span><span class="si">{</span><span class="n">required_backend</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span></div>
-</div>
+
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_check_adaptive_backend</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Refuse a backend or tactic under which no MoE layer can balance.</span>
+
+<span class="sd">        The target's ``AUTO`` resolves to ``MEGAMOE_CUTEDSL``, as under</span>
+<span class="sd">        per-layer dynamic EPLB: the architecture's own ``AUTO`` choice</span>
+<span class="sd">        (``ModelConfig.resolve_moe_backend``) holds no implementation that</span>
+<span class="sd">        supports adaptive EPLB. A layer MegaMoE CuteDSL cannot serve (an MTP</span>
+<span class="sd">        layer in another format, say) runs as plain EP outside the balancer.</span>
+<span class="sd">        A backend or tactic that excludes every such implementation would</span>
+<span class="sd">        leave the balancer with no layer, so it is refused here, before the</span>
+<span class="sd">        model loads.</span>
+
+<span class="sd">        A draft that inherits the target's backend follows it onto MegaMoE.</span>
+<span class="sd">        An explicit ``speculative_config.moe_backend: AUTO``, or a target</span>
+<span class="sd">        ``moe_config.tactic`` with no draft override, resolves ``AUTO`` for</span>
+<span class="sd">        the draft's own weights (``auto_moe_backend_for_load_balancer``), so</span>
+<span class="sd">        an eligible NVFP4 draft can stay plain EP outside the balancer. Set</span>
+<span class="sd">        ``speculative_config.moe_tactic: cutedsl.mega_moe`` to run it on</span>
+<span class="sd">        MegaMoE.</span>
+<span class="sd">        """</span>
+        <span class="n">supported</span> <span class="o">=</span> <span class="s2">"MEGAMOE_CUTEDSL"</span>
+        <span class="n">fix</span> <span class="o">=</span> <span class="p">(</span><span class="sa">f</span><span class="s2">"Set moe_config.backend to </span><span class="si">{</span><span class="n">supported</span><span class="si">!r}</span><span class="s2"> or 'AUTO' (AUTO "</span>
+               <span class="sa">f</span><span class="s2">"selects </span><span class="si">{</span><span class="n">supported</span><span class="si">}</span><span class="s2"> for every layer it can serve), or drop "</span>
+               <span class="s2">"moe_config.load_balancer to run without a load balancer."</span><span class="p">)</span>
+        <span class="n">why</span> <span class="o">=</span> <span class="p">(</span><span class="sa">f</span><span class="s2">"adaptive EPLB runs only on the </span><span class="si">{</span><span class="n">supported</span><span class="si">}</span><span class="s2"> MoE backend "</span>
+               <span class="s2">"(NVFP4 experts, SM100 / SM103 / SM107): the balancer installs "</span>
+               <span class="s2">"replicas into that backend's expert slots and routes through "</span>
+               <span class="s2">"its route table"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">tactic</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">request</span> <span class="o">=</span> <span class="n">_moe_tactic_request</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">tactic</span><span class="p">,</span> <span class="s2">"moe_config.tactic"</span><span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">any</span><span class="p">(</span><span class="n">impl_cls</span><span class="o">.</span><span class="n">capabilities</span><span class="o">.</span><span class="n">supports_adaptive_eplb</span>
+                       <span class="k">for</span> <span class="n">impl_cls</span> <span class="ow">in</span> <span class="n">request</span><span class="o">.</span><span class="n">impls</span><span class="p">):</span>
+                <span class="n">matched</span> <span class="o">=</span> <span class="p">[</span>
+                    <span class="n">impl_cls</span><span class="o">.</span><span class="n">descriptor</span><span class="o">.</span><span class="n">impl_id</span> <span class="k">for</span> <span class="n">impl_cls</span> <span class="ow">in</span> <span class="n">request</span><span class="o">.</span><span class="n">impls</span>
+                <span class="p">]</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"moe_config.tactic=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">tactic</span><span class="si">!r}</span><span class="s2"> matches </span><span class="si">{</span><span class="n">matched</span><span class="si">}</span><span class="s2">, none "</span>
+                    <span class="sa">f</span><span class="s2">"of which supports adaptive EPLB; </span><span class="si">{</span><span class="n">why</span><span class="si">}</span><span class="s2">. Use a tactic "</span>
+                    <span class="sa">f</span><span class="s2">"that matches </span><span class="si">{</span><span class="n">supported</span><span class="si">}</span><span class="s2"> (e.g. 'cutedsl.mega_moe'), or drop "</span>
+                    <span class="s2">"moe_config.load_balancer."</span><span class="p">)</span>
+        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">backend</span> <span class="o">==</span> <span class="s2">"AUTO"</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">backend</span> <span class="o">=</span> <span class="n">supported</span>
+        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">backend</span> <span class="o">!=</span> <span class="n">supported</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"moe_config.backend=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">backend</span><span class="si">!r}</span><span class="s2"> cannot run "</span>
+                             <span class="sa">f</span><span class="s2">"adaptive EPLB: </span><span class="si">{</span><span class="n">why</span><span class="si">}</span><span class="s2">. </span><span class="si">{</span><span class="n">fix</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span></div>
 
 
 
@@ -7474,6 +7630,20 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">tpot_budget</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">target_output_tps</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
 
 
+<span class="k">class</span><span class="w"> </span><span class="nc">ContextChunkCapConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Per-request cap on prompt tokens computed per step in KVCacheV2Scheduler."""</span>
+    <span class="n">max_tokens_per_request</span><span class="p">:</span> <span class="n">PositiveInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Prompt tokens one context request computes at most per "</span>
+        <span class="s2">"step while the cap applies. A capped chunk that ends before a forced "</span>
+        <span class="s2">"snapshot point or the prompt end is rounded down to the chunk unit."</span><span class="p">)</span>
+
+    <span class="n">min_waiting_requests</span><span class="p">:</span> <span class="n">NonNegativeInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">24</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"The cap applies only in steps where at least this many "</span>
+        <span class="s2">"context requests wait to be scheduled, so a request that runs alone "</span>
+        <span class="s2">"still gets the whole step budget. 0 applies it in every step."</span><span class="p">)</span>
+
+
 <div class="viewcode-block" id="SchedulerConfig">
 <a class="viewcode-back" href="../../../llm-api/reference/SchedulerConfig.html#tensorrt_llm.llmapi.SchedulerConfig">[docs]</a>
 <span class="nd">@PybindMirror</span><span class="o">.</span><span class="n">mirror_pybind_fields</span><span class="p">(</span><span class="n">_SchedulerConfig</span><span class="p">)</span>
@@ -7579,6 +7749,14 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"context_scheduling_policy='shortest_uncached_first'"</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
+
+    <span class="n">context_chunk_cap</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">ContextChunkCapConfig</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Cap the prompt tokens each context request computes per "</span>
+        <span class="s2">"step while enough context requests wait. KV cache manager V2 "</span>
+        <span class="s2">"scheduler with chunked prefill only; ignored otherwise. Disabled when "</span>
+        <span class="s2">"unset."</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_to_pybind</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">_SchedulerConfig</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">_SchedulerConfig</span><span class="p">(</span>
@@ -13160,9 +13338,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 12, 2026.</p>
+  <p>Last updated on December 15, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
   
 </div></div>
       

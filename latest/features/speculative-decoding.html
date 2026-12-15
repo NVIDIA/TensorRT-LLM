@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -1267,6 +1267,28 @@ are numerically equivalent to the full layer’s but not bitwise identical for
 MoE draft layers, whose kernels may round differently at another row count, so
 an occasional draft token can differ.</p>
 </section>
+<section id="native-host-loop-acceleration-opt-in">
+<h3>Native host loop acceleration (opt-in)<a class="headerlink" href="#native-host-loop-acceleration-opt-in" title="Link to this heading">#</a></h3>
+<p>The one-model speculative sampler and <code class="docutils literal notranslate"><span class="pre">PyExecutor._accumulate_spec_dec_stats</span></code>
+include optional C++20 nanobind host loops (<code class="docutils literal notranslate"><span class="pre">tensorrt_llm.bindings.internal.spec_host</span></code>)
+preserving bitwise identical behavior for standard integer or unset <code class="docutils literal notranslate"><span class="pre">py_end_id</span></code>. All
+paths default to <strong>OFF</strong>. Switches accept
+<code class="docutils literal notranslate"><span class="pre">1</span></code>/<code class="docutils literal notranslate"><span class="pre">true</span></code>/<code class="docutils literal notranslate"><span class="pre">yes</span></code>/<code class="docutils literal notranslate"><span class="pre">on</span></code> to enable and <code class="docutils literal notranslate"><span class="pre">0</span></code>/<code class="docutils literal notranslate"><span class="pre">false</span></code>/<code class="docutils literal notranslate"><span class="pre">no</span></code>/<code class="docutils literal notranslate"><span class="pre">off</span></code> to disable; empty values
+are treated as unset (inheriting <code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_HOST_ACCEL</span></code>), and unrecognized values log
+a one-time warning and are ignored:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_HOST_ACCEL</span></code>: Master opt-in switch (default <code class="docutils literal notranslate"><span class="pre">0</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_HOST_FUSED_UPDATE</span></code>: Per-loop override for <code class="docutils literal notranslate"><span class="pre">SpecSampler.update_requests</span></code>
+(<code class="docutils literal notranslate"><span class="pre">fused_update</span></code>). Declines and falls back to Python on non-CPU/non-<code class="docutils literal notranslate"><span class="pre">int32</span></code>/non-contiguous
+host snapshots, ragged <code class="docutils literal notranslate"><span class="pre">verify_lens</span></code> steps, target-logprob steps, or non-plain request subclasses
+(<code class="docutils literal notranslate"><span class="pre">__setattr__</span></code>/<code class="docutils literal notranslate"><span class="pre">__getattr__</span></code>/<code class="docutils literal notranslate"><span class="pre">__slots__</span></code>/MRO descriptors).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_HOST_SCAN_SAMPLE</span></code>: Per-loop override for <code class="docutils literal notranslate"><span class="pre">SpecSampler.sample_async</span></code>
+(<code class="docutils literal notranslate"><span class="pre">scan_sample2</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_HOST_ACCUMULATE_STATS</span></code>: Per-loop override for
+<code class="docutils literal notranslate"><span class="pre">PyExecutor._accumulate_spec_dec_stats</span></code> (a no-op on requests with no verified
+draft tokens, including non-speculative models).</p></li>
+</ul>
+</section>
 </section>
 </section>
 
@@ -1348,6 +1370,7 @@ an occasional draft token can differ.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dspark-stage-0-token-table">DSpark stage-0 token table</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#packed-fp4-mla-wave-planning">Packed FP4 MLA wave planning</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#draft-layer-row-picking">Draft layer row picking</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-host-loop-acceleration-opt-in">Native host loop acceleration (opt-in)</a></li>
 </ul>
 </li>
 </ul>
@@ -1441,9 +1464,9 @@ an occasional draft token can differ.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 12, 2026.</p>
+  <p>Last updated on December 15, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
   
 </div></div>
       

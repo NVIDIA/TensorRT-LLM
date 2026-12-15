@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -709,7 +709,9 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section class="tex2jax_ignore mathjax_ignore" id="kv-cache-system">
+  <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<section class="tex2jax_ignore mathjax_ignore" id="kv-cache-system">
 <h1>KV Cache System<a class="headerlink" href="#kv-cache-system" title="Link to this heading">#</a></h1>
 <p>The KV cache stores previously computed key-value pairs for reuse during generation in order to avoid redundant calculations. The TensorRT LLM KV cache system also supports reuse across requests and uses a suite of tools like offloading and prioritized eviction to increase reuse. It supports variable attention window sizes and Multi-Head Attention (MHA) optimization techniques such as MQA and GQA.</p>
 <section id="the-basics">
@@ -1094,8 +1096,25 @@ snapshots the recurrent state at the fork. The deprecated
 provides the routing format version and token-ID offset. The extension can accompany
 video and audio keys as well as image keys; the OpenEngine capability flag advertises
 only the currently validated image-routing support. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
 for capability requirements and consumer handling.</p>
+</section>
+<section id="deepseek-v4-1-swa-cache-dtype">
+<span id="deepseek-v41-swa-cache-dtype"></span><h3>DeepSeek v4.1 SWA Cache Dtype<a class="headerlink" href="#deepseek-v4-1-swa-cache-dtype" title="Link to this heading">#</a></h3>
+<p>DeepSeek v4.1 CSA2 selects persistent sliding-window attention (SWA) storage from
+<code class="docutils literal notranslate"><span class="pre">KvCacheConfig.dtype</span></code>. With explicit <code class="docutils literal notranslate"><span class="pre">fp8</span></code>, each 512-dimensional SWA row contains
+512 E4M3 bytes at one process-wide power-of-two scale (unit by default;
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_CSA2_SWA_FP8_AMAX</span></code> sets it) and no scale footer. With
+<code class="docutils literal notranslate"><span class="pre">fp8_ds_mla</span></code>, SWA retains the MXFP8 layout: 512 E4M3 payload bytes and 16 UE8M0
+scale bytes (one per 32 channels). Omitted / <code class="docutils literal notranslate"><span class="pre">auto</span></code> and <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> retain that
+legacy 528-byte SWA layout. The dtype also selects the default attention provider;
+see <a class="reference internal" href="sparse-attention.html#deepseek-v4-1-csa2"><span class="std std-ref">DeepSeek-V4.1 CSA2</span></a>.</p>
+<p>This choice does not change the NVFP4 MAIN cache or INDEX layout. Attention
+compute/staging precision and MXFP8 projection quantization are independent of
+the persistent SWA encoding. Disaggregated context and generation instances must
+use matching SWA layouts; transfers do not convert between them, and a peer whose
+layout differs is rejected when it registers. With <code class="docutils literal notranslate"><span class="pre">fp8</span></code>, they must also share the
+storage scale: a peer with another <code class="docutils literal notranslate"><span class="pre">TRTLLM_CSA2_SWA_FP8_AMAX</span></code> exponent is rejected too.</p>
 </section>
 <section id="enable-offloading-to-host-memory">
 <h3>Enable Offloading to Host Memory<a class="headerlink" href="#enable-offloading-to-host-memory" title="Link to this heading">#</a></h3>
@@ -1638,6 +1657,7 @@ dropped before reaching the executor.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mamba-snapshot-boundaries">Mamba Snapshot Boundaries</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#kv-cache-salting-for-secure-reuse">KV Cache Salting for Secure Reuse</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#multimodal-uuid-support-for-cache-identification">Multimodal UUID Support for Cache Identification</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deepseek-v4-1-swa-cache-dtype">DeepSeek v4.1 SWA Cache Dtype</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#enable-offloading-to-host-memory">Enable Offloading to Host Memory</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#offloading-to-disk-kv-cache-manager-v2">Offloading to Disk (KV Cache Manager V2)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#remote-cache-level-in-donated-host-memory-prototype">Remote Cache Level in Donated Host Memory (Prototype)</a></li>
@@ -1744,9 +1764,9 @@ dropped before reaching the executor.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 12, 2026.</p>
+  <p>Last updated on December 15, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
   
 </div></div>
       

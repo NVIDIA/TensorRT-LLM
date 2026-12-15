@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7.dev202612120007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612150008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7.dev202612120007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612150008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -816,7 +816,7 @@ including mixed batches.</p>
 KV-cache entry and any internal FP8 staging do not indicate raw FP8 model-input
 support.</p>
 <p>See
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/tests/unittest/_torch/attention/sparse/test_sparse_mla_forward.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mla_forward.py</span></code></a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db/tests/unittest/_torch/attention/sparse/test_sparse_mla_forward.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mla_forward.py</span></code></a>
 for executable sparse MLA examples.</p>
 </section>
 <section id="sparse-mqa-gqa">
@@ -903,7 +903,7 @@ both BF16 output with an FP8 KV cache and E4M3 FP8 output.</p>
 contract of that dedicated backend. Raw E4M3 fused QKV is not a token-sparse
 MQA/GQA input contract.</p>
 <p>Backend developers can use
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/tests/unittest/_torch/attention/sparse/test_sparse_mqa_gqa.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mqa_gqa.py</span></code></a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db/tests/unittest/_torch/attention/sparse/test_sparse_mqa_gqa.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mqa_gqa.py</span></code></a>
 as an executable integration example.</p>
 </section>
 <section id="sparse-mha">
@@ -965,7 +965,7 @@ the retained KV cache after prefill to reduce cache size and later decode work.<
 QKV input remains BF16 or FP16; raw E4M3 fused QKV is not supported by the
 page-sparse MHA path.</p>
 <p>Backend developers can use
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/tests/unittest/_torch/attention/sparse/test_sparse_mha.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mha.py</span></code></a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db/tests/unittest/_torch/attention/sparse/test_sparse_mha.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mha.py</span></code></a>
 as an executable integration example.</p>
 <p><a id="block-sparse-mha-mqa-gqa"></a></p>
 </section>
@@ -1060,7 +1060,7 @@ unsupported request raises instead of degrading to dense attention. A paged
 request needs a page that holds at least one 64-token route fragment, which is
 why page sizes below <code class="docutils literal notranslate"><span class="pre">64</span></code> are rejected.</p>
 <p>Backend developers can use
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/tests/unittest/_torch/attention/sparse/test_prims_ts_block_sparse.py"><code class="docutils literal notranslate"><span class="pre">test_prims_ts_block_sparse.py</span></code></a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db/tests/unittest/_torch/attention/sparse/test_prims_ts_block_sparse.py"><code class="docutils literal notranslate"><span class="pre">test_prims_ts_block_sparse.py</span></code></a>
 as an executable integration example; it covers MHA, GQA, and MQA head
 topologies, both model dtypes, KV block sizes <code class="docutils literal notranslate"><span class="pre">64</span></code> and <code class="docutils literal notranslate"><span class="pre">128</span></code>, page sizes <code class="docutils literal notranslate"><span class="pre">64</span></code>
 and <code class="docutils literal notranslate"><span class="pre">128</span></code>, proxy routes, token-validity masks, and CUDA Graph replay.</p>
@@ -1264,7 +1264,7 @@ TensorRT LLM load them from the model.</p>
 </pre></div>
 </div>
 <p>See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/models/core/deepseek_v3/README.md">DeepSeek V3/V3.2 example</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db/examples/models/core/deepseek_v3/README.md">DeepSeek V3/V3.2 example</a>
 for model precision, hardware, parallelism, MTP, chunked-prefill, cache-reuse,
 and disaggregated-serving support.</p>
 </section>
@@ -1291,7 +1291,7 @@ SM121, that cache layout requires 256-token blocks.</p>
 </pre></div>
 </div>
 <p>See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/models/core/deepseek_v4/README.md">DeepSeek-V4 example</a> for
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db/examples/models/core/deepseek_v4/README.md">DeepSeek-V4 example</a> for
 checkpoint-derived configuration and deployment constraints.</p>
 </section>
 <section id="deepseek-v4-1-csa2">
@@ -1311,7 +1311,7 @@ geometry intact; CSA2 is model-native rather than a switch for arbitrary MLA mod
 </thead>
 <tbody>
 <tr class="row-even"><td><p>Hardware</p></td>
-<td><p>SM100 family: native trtllm-gen. SM90 (FlashMLA BF16) and SM120/121 (FlashInfer BF16 FA2) only for checkpoints without candidate-consumer layers</p></td>
+<td><p>SM100 family: PrimTS on SM100/103/107 with <code class="docutils literal notranslate"><span class="pre">dtype:</span> <span class="pre">fp8</span></code>, native trtllm-gen otherwise (see the KV-cache dtypes below). SM90 (FlashMLA BF16) and SM120/121 (FlashInfer BF16 FA2) only for checkpoints without candidate-consumer layers</p></td>
 </tr>
 <tr class="row-odd"><td><p>Attention shape</p></td>
 <td><p>One KV head, 512-dimensional queries/values, 448 non-RoPE and 64 RoPE channels; checkpoint-defined Q heads</p></td>
@@ -1323,7 +1323,7 @@ geometry intact; CSA2 is model-native rather than a switch for arbitrary MLA mod
 <td><p><code class="docutils literal notranslate"><span class="pre">128</span></code> or <code class="docutils literal notranslate"><span class="pre">256</span></code> tokens</p></td>
 </tr>
 <tr class="row-even"><td><p>Persistent cache</p></td>
-<td><p>Fixed E4M3 SWA, NVFP4 main/index records; <code class="docutils literal notranslate"><span class="pre">dtype</span></code> selects compute staging</p></td>
+<td><p>SWA records selected by <code class="docutils literal notranslate"><span class="pre">dtype</span></code> (see the KV-cache dtypes below); NVFP4 main/index records</p></td>
 </tr>
 <tr class="row-odd"><td><p>Staging</p></td>
 <td><p>BF16; FP8 on native trtllm-gen without packed attention via <code class="docutils literal notranslate"><span class="pre">dtype:</span> <span class="pre">fp8</span></code> or <code class="docutils literal notranslate"><span class="pre">fp8_ds_mla</span></code></p></td>
@@ -1337,6 +1337,42 @@ geometry intact; CSA2 is model-native rather than a switch for arbitrary MLA mod
 </tbody>
 </table>
 </div>
+<p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype</span></code> selects the persistent SWA record and, unless
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_CSA2_COMPUTE_BACKEND</span></code> names a provider, the attention provider on
+SM100/103/107. <code class="docutils literal notranslate"><span class="pre">fp8</span></code> and <code class="docutils literal notranslate"><span class="pre">fp8_ds_mla</span></code> are different formats:</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype</span></code></p></th>
+<th class="head"><p>Persistent SWA row (512 channels)</p></th>
+<th class="head"><p>Default provider on SM100/103/107</p></th>
+<th class="head"><p>Native trtllm-gen generation</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">fp8</span></code></p></td>
+<td><p>512 E4M3 bytes at one process-wide power-of-two scale: unit by default, saturating at ±448; <code class="docutils literal notranslate"><span class="pre">TRTLLM_CSA2_SWA_FP8_AMAX</span></code> names the largest magnitude to hold</p></td>
+<td><p>PrimTS</p></td>
+<td><p>Stages every generation step</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">fp8_ds_mla</span></code></p></td>
+<td><p>528 bytes: 512 E4M3 bytes and 16 UE8M0 scales, one per 32 channels</p></td>
+<td><p>Native trtllm-gen</p></td>
+<td><p>Fused decode (64 query heads) and direct decode read the packed caches</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code></p></td>
+<td><p>528 bytes, as for <code class="docutils literal notranslate"><span class="pre">fp8_ds_mla</span></code></p></td>
+<td><p>Native trtllm-gen</p></td>
+<td><p>Fused decode (64 query heads); other tiles stage in BF16</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>To serve DeepSeek-V4.1 on the native provider with per-group SWA scales, use
+<code class="docutils literal notranslate"><span class="pre">dtype:</span> <span class="pre">fp8_ds_mla</span></code>. <code class="docutils literal notranslate"><span class="pre">TRTLLM_CSA2_COMPUTE_BACKEND=trtllm</span></code> or <code class="docutils literal notranslate"><span class="pre">prims_ts</span></code> overrides
+the default provider for any dtype; PrimTS reads both SWA records. Context and
+generation instances of a disaggregated deployment must use the same dtype, and with
+<code class="docutils literal notranslate"><span class="pre">fp8</span></code> the same <code class="docutils literal notranslate"><span class="pre">TRTLLM_CSA2_SWA_FP8_AMAX</span></code> storage scale: a peer whose SWA records differ
+is rejected when it registers.</p>
 <p>Candidate-consumer layers (index-source layers after the checkpoint’s
 <code class="docutils literal notranslate"><span class="pre">candidate_source_layer_id</span></code>; the released checkpoint has them) score their
 candidates with DeepGEMM sparse MQA logits. A checkpoint with such layers needs
@@ -1393,7 +1429,8 @@ model, at three parallel layouts:</p>
 </tbody>
 </table>
 </div>
-<p>They need an FP8 KV cache (<code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype:</span> <span class="pre">fp8</span></code>) with 128-token blocks,
+<p>They need an FP8 KV cache of 528-byte scaled SWA records
+(<code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype:</span> <span class="pre">fp8_ds_mla</span></code>) with 128-token blocks,
 and a checkpoint with a vision tower only with <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code>
 (image requests are then refused). A deployment with a setting a target does
 not implement runs the built-in model instead, with a log line naming the
@@ -1636,7 +1673,7 @@ trtllm-bench<span class="w"> </span>--model<span class="w"> </span>deepseek-ai/D
 <p>Use a local checkpoint path in place of the Hugging Face model ID when needed.
 Other sparse algorithms use the same YAML entry point with their own
 <code class="docutils literal notranslate"><span class="pre">algorithm</span></code> discriminator and settings. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2/examples/models/core/deepseek_v3/README.md">DeepSeek V3/V3.2 example</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db/examples/models/core/deepseek_v3/README.md">DeepSeek V3/V3.2 example</a>
 for model precision, hardware, parallelism, MTP, chunked-prefill, cache-reuse,
 and disaggregated-serving configurations.</p>
 </section>
@@ -1818,9 +1855,9 @@ stored KV representation or retained KV set outside the Attention kernel.</p></l
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 12, 2026.</p>
+  <p>Last updated on December 15, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/4b604a2">4b604a2</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/5c3a6db">5c3a6db</a>.</p>
   
 </div></div>
       
