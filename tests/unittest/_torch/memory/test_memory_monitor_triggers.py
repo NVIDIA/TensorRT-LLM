@@ -1660,6 +1660,7 @@ def test_oom_kv_borrow_and_monitor_interaction(armed, monkeypatch):
 
     from tensorrt_llm._torch.memory import oom_kv_borrow
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        CUDA_GRAPH_DUMMY_REQUEST_ID,
         GpuCacheTierConfig,
         KVCacheManagerV2,
     )
@@ -1674,7 +1675,7 @@ def test_oom_kv_borrow_and_monitor_interaction(armed, monkeypatch):
         def __init__(self, quota: int, min_quota: int) -> None:
             self.quota = quota
             self.min_quota = min_quota
-            self.calls: list[tuple[int, int, bool, int]] = []
+            self.calls: list[tuple[int, int, bool, list[list[tuple[int, int, int]]]]] = []
 
         def get_quota(self, level: int) -> int:
             return self.quota
@@ -1686,9 +1687,14 @@ def test_oom_kv_borrow_and_monitor_interaction(armed, monkeypatch):
             best_efforts: bool = False,
             min_batch_constraints=(),
         ) -> bool:
-            self.calls.append(
-                (int(level), int(target), bool(best_efforts), len(min_batch_constraints))
-            )
+            recorded_descs = [
+                [
+                    (int(d.capacity), int(d.history_length), int(d.beam_width))
+                    for d in batch.kv_caches
+                ]
+                for batch in min_batch_constraints
+            ]
+            self.calls.append((int(level), int(target), bool(best_efforts), recorded_descs))
             assert best_efforts is True
             if target < self.quota:
                 new_quota = max(self.min_quota, target)
@@ -1715,6 +1721,12 @@ def test_oom_kv_borrow_and_monitor_interaction(armed, monkeypatch):
         mgr._shared_draft_block_width = 0
         mgr.max_draft_len = 0
         mgr._generation_kv_capacity_headroom = 1
+        mgr.kv_cache_map = {
+            42: types.SimpleNamespace(capacity=128, history_length=64, beam_width=1),
+            CUDA_GRAPH_DUMMY_REQUEST_ID: types.SimpleNamespace(
+                capacity=16, history_length=0, beam_width=1
+            ),
+        }
         mgr.mapping = types.SimpleNamespace(
             tp_size=1, pp_size=1, cp_size=1, enable_attention_dp=False
         )
@@ -1775,7 +1787,11 @@ def test_oom_kv_borrow_and_monitor_interaction(armed, monkeypatch):
     assert result == "allocated-after-borrow"
     assert attempts[0] == 2
     expected_borrow = ((1 << 30) * 5) // 4
-    assert impl.calls == [(0, 2 * GIB - expected_borrow, True, 2)]
+    expected_descs = [
+        [(4095, 3071, 1), (16, 0, 1)],
+        [(4097, 4095, 1), (16, 0, 1)],
+    ]
+    assert impl.calls == [(0, 2 * GIB - expected_borrow, True, expected_descs)]
     assert impl.quota == 2 * GIB - expected_borrow
     assert cap_raises == [expected_borrow]
     assert kv_mgr.pool_generation == 1
@@ -1883,7 +1899,7 @@ def test_oom_kv_borrow_and_monitor_interaction(armed, monkeypatch):
         )
     assert resized is buf
     assert storage_attempts[0] == 2
-    assert impl.calls == [(0, 2 * GIB - (64 << 20), True, 2)]
+    assert impl.calls == [(0, 2 * GIB - (64 << 20), True, expected_descs)]
     assert tuple(buf.shape) == (128,)
     assert buf.untyped_storage().nbytes() >= 128
     assert orig_storage.nbytes() >= 128
