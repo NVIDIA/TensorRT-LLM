@@ -9,6 +9,7 @@ import gc
 import os
 import sys
 import unittest
+import weakref
 from collections.abc import Iterator
 from dataclasses import replace
 from functools import partial
@@ -2937,3 +2938,121 @@ def test_flashinfer_fmha_prewarm_builds_shared_decode_prefill_mla_module_once() 
     decode.assert_called_once_with()
     prefill.assert_not_called()
     mla.assert_not_called()
+
+
+class _TrackableBuffer(bytearray):
+    """Byte buffer supporting weak references to observe c10::StorageImpl release."""
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("mode", "expect_released", "expect_serving_reclaimer"),
+    [
+        ("eligible_default", True, True),
+        ("eligible_unwarmed_breakable_prefill", True, False),
+        ("ineligible_non_reclaimable_primts", False, False),
+        ("ineligible_already_captured_breakable", False, False),
+        ("ineligible_already_captured_decode", False, True),
+        ("ineligible_locality_domain", False, True),
+    ],
+)
+def test_warmup_releases_split_segment_only_for_eligible_eager_workspace(
+    mode: str,
+    expect_released: bool,
+    expect_serving_reclaimer: bool,
+) -> None:
+    """Free split eager-scratch storage before empty_cache() only when safe and uncaptured."""
+    config = decoder_config()
+    model = DummyModel(torch.half)
+    backend = Mock(
+        enabled=True,
+        is_warmup_only=False,
+        graphs={"decode": object()} if mode == "ineligible_already_captured_decode" else {},
+    )
+    backend.allow_capture.side_effect = contextlib.nullcontext
+    graphs = decoder_graphs(config, model=model, cuda_graph_runner=backend)
+    if mode == "eligible_unwarmed_breakable_prefill":
+        graphs.breakable_cuda_graph_runner = SimpleNamespace(captured_num_tokens=[])
+    elif mode == "ineligible_already_captured_breakable":
+        graphs.breakable_cuda_graph_runner = SimpleNamespace(captured_num_tokens=[128])
+    engine = decoder_warmup(config, model=model, graphs=graphs)
+    engine._eager_workspace_reclaimable = True
+
+    backing = _TrackableBuffer(48)
+    storage_ref = weakref.ref(backing)
+    with patch.object(TrtllmAttentionMetadata, "_post_init_with_buffers", lambda self, _b: None):
+        metadata = TrtllmAttentionMetadata(
+            seq_lens=None,
+            num_contexts=0,
+            max_num_requests=4,
+            max_num_tokens=16,
+            max_seq_len=16,
+            workspace=torch.frombuffer(backing, dtype=torch.int8),
+            locality_domain_enabled=(mode == "ineligible_locality_domain"),
+        )
+    del backing
+    plan_view = None
+    if mode == "ineligible_non_reclaimable_primts":
+        metadata.workspace_reclaimable = False
+        plan_view = metadata.workspace[:16]
+    engine._metadata.attn_metadata = metadata
+
+    cache_manager = _StandInMambaCacheManager(available_tokens=64)
+    resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: cache_manager})
+
+    storage_freed_at_empty_cache: list[bool] = []
+    guard_entered = 0
+    in_guard = False
+
+    @contextlib.contextmanager
+    def _fake_release_guard():
+        nonlocal guard_entered, in_guard
+        guard_entered += 1
+        in_guard = True
+        try:
+            yield
+        finally:
+            in_guard = False
+
+    def _empty_cache() -> None:
+        if in_guard:
+            raise AssertionError("empty_cache() must run after release_guard() exits")
+        gc.collect()
+        storage_freed_at_empty_cache.append(storage_ref() is None)
+
+    with (
+        patch.object(decoder_warmup_module, "warmup_sampling_module"),
+        patch.object(decoder_warmup_module, "log_mem_snapshot"),
+        patch.object(decoder_warmup_module.AutoTuner, "get"),
+        patch.object(engine, "_prewarm_fmha_libraries"),
+        patch.object(engine, "_prewarm_cute_dsl_indexer_q"),
+        patch.object(engine, "_prewarm_throwaway_topk"),
+        patch.object(engine, "_prewarm_model_decode_kernels"),
+        patch.object(engine, "_prewarm_prims_ts_sparse_mla"),
+        patch.object(engine, "_run_attention_warmup"),
+        patch.object(engine, "_run_autotuner_warmup"),
+        patch.object(engine, "_run_mamba_hybrid_warmup"),
+        patch.object(engine, "_prewarm_lowm_mma_row_buckets"),
+        patch.object(engine, "_prewarm_fp8_low_m_gemms"),
+        patch.object(graphs, "warmup_and_capture"),
+        patch.object(engine._prims_ts_dense_mla_warmup, "run"),
+        patch.object(engine, "_warmup_dg_paged_mqa_logits_metadata"),
+        patch.object(engine, "_warmup_cute_dsl_radix_topk"),
+        patch.object(graphs, "preallocate_padding_dummies"),
+        patch.object(
+            decoder_warmup_module, "release_guard", side_effect=_fake_release_guard, create=True
+        ),
+        patch.object(torch.cuda, "empty_cache", side_effect=_empty_cache),
+    ):
+        reclaimer = engine._warmup_scheduled(resource_manager, cache_manager)
+
+    assert storage_freed_at_empty_cache and storage_freed_at_empty_cache[0] is expect_released
+    assert guard_entered == (1 if expect_released else 0)
+    assert metadata.workspace is not None
+    assert metadata.workspace.numel() == 48
+    assert metadata.workspace.untyped_storage().nbytes() == 48
+    assert (reclaimer is not None) is expect_serving_reclaimer
+    if reclaimer is not None:
+        assert reclaimer.policy.floor_bytes == 48
+    if plan_view is not None:
+        assert plan_view.data_ptr() == metadata.workspace.data_ptr()
