@@ -230,6 +230,11 @@ def test_peer_memory_uses_worker_hosts(monkeypatch, world, local, visible, fabri
             limits.require_peer_memory(config)
     else:
         limits.require_peer_memory(config)
+    if world == local:
+        # Attention TP can use CUDA IPC within one host without MNNVL.
+        mapping.enable_attention_dp = False
+        monkeypatch.setattr(limits, "_no_mnnvl", lambda: True)
+        limits.require_peer_memory(config)
     if world > local and world <= visible:
         # Modeling V1 would try the same cross-host IPC open on the attention-TP path.
         mapping.enable_attention_dp = False
