@@ -383,23 +383,25 @@ public:
     //! compressed format != kNativeFormat).
     [[nodiscard]] std::vector<CacheLevel> const& readInPlaceLevels() const noexcept
     {
-        return mReadInPlaceLevelList;
+        return mTransitions.readInPlaceLevels();
     }
 
     [[nodiscard]] bool hasReadInPlaceLevels() const noexcept
     {
-        return !mReadInPlaceLevelList.empty();
+        return !mTransitions.readInPlaceLevels().empty();
     }
 
     [[nodiscard]] bool isReadInPlaceLevel(CacheLevel level) const noexcept
     {
-        return level >= CacheLevel{0} && level < mReadInPlaceLevels.size() && mReadInPlaceLevels[level];
+        return level >= CacheLevel{0} && level < mTransitions.numLevels() && mTransitions.isReadInPlace(level);
     }
 
     //! The first GPU read-in-place cache level, if any.
     [[nodiscard]] std::optional<CacheLevel> firstReadInPlaceLevel() const noexcept
     {
-        return mReadInPlaceLevelList.empty() ? std::nullopt : std::optional<CacheLevel>{mReadInPlaceLevelList.front()};
+        return mTransitions.readInPlaceLevels().empty()
+            ? std::nullopt
+            : std::optional<CacheLevel>{mTransitions.readInPlaceLevels().front()};
     }
 
     //! The level `page` is locked at, which is also where it goes when its request resumes: a read-in-place GPU
@@ -558,6 +560,13 @@ public:
     // ---- Level table (virtualLevels.h) ----------------------------------------
 
     //! Whether CacheTierConfig::codecIndex was given.
+    //! Shared pool-grouping key for cold levels (used by both StorageManager::groupColdLayout and planLayerGroups).
+    [[nodiscard]] static std::tuple<ReusePolicy, size_t, bool> coldPoolGroupKey(
+        LifeCycle const& lifeCycle, size_t pageBytes, bool readInPlaceKind) noexcept
+    {
+        return std::make_tuple(effectivePoolReusePolicy(lifeCycle), pageBytes, readInPlaceKind);
+    }
+
     [[nodiscard]] bool hasVirtualLevels() const noexcept
     {
         return mHasVirtualLevels;
@@ -567,7 +576,7 @@ public:
     //! report format 1 if a cold-page codec was given to the manager and format 0 otherwise.
     [[nodiscard]] CacheFormat cacheFormat(CacheLevel level) const
     {
-        return mLevelFormat.at(level);
+        return mTransitions.format(level);
     }
 
     //! Primary cold-page codec for external connectors (first configured compressed codec, else format 0).
@@ -606,13 +615,13 @@ public:
     //! Default eviction successor of `level`, or nullopt when there is no default successor.
     [[nodiscard]] std::optional<CacheLevel> evictionSuccessor(CacheLevel level) const
     {
-        return mEvictNext.at(level);
+        return mTransitions.pressureSuccessor(level);
     }
 
     //! Whether `level` ends its eviction chain by configuration (failed remote levels are not considered).
     [[nodiscard]] bool isEvictionChainTail(CacheLevel level) const
     {
-        return !mEvictNext.at(level).has_value();
+        return !mTransitions.pressureSuccessor(level).has_value();
     }
 
     //! Whether `level` holds pages of this pool group / layer group. False for the groups named in
@@ -1078,12 +1087,12 @@ private:
     //! The layout of a level below the first.
     [[nodiscard]] ColdLayout& coldLayout(CacheLevel level)
     {
-        return *mColdLayouts.at(static_cast<size_t>(mLevelFormat[level]));
+        return *mColdLayouts.at(static_cast<size_t>(mTransitions.format(level)));
     }
 
     [[nodiscard]] ColdLayout const& coldLayout(CacheLevel level) const
     {
-        return *mColdLayouts.at(static_cast<size_t>(mLevelFormat[level]));
+        return *mColdLayouts.at(static_cast<size_t>(mTransitions.format(level)));
     }
 
     //! Constructor steps, one cold layout at a time.
@@ -1123,7 +1132,6 @@ private:
     LifeCyclePoolGroupMapping mHotPoolGroupMapping;
     // Level table: whether a format list was given, and the storage format ID of every level.
     bool mHasVirtualLevels{false};
-    TypedVec<CacheLevel, CacheFormat> mLevelFormat;
     std::unordered_map<LayerId, std::vector<LifeCycleId>> mLayerToLifeCycleIds;
 
     // slot-to-page-index scale factors: [lcId][poolIdx]
@@ -1246,7 +1254,6 @@ private:
     bool mPressureTargetsInUse{false};
     // Per level: where its evicted pages fall (the default eviction successor of its row of mTransitions), and whether
     // some level later in that chain still takes pages (all of them, until remote levels fail).
-    LevelSuccessors mEvictNext;
     TypedVec<CacheLevel, bool> mHasLiveSuccessor;
     // Per level: the pool groups that hold no pages there (levelSkippedLayerGroups); an empty list = none.
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, bool>> mSkippedPoolGroups;
@@ -1355,8 +1362,6 @@ private:
 
     TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier
     TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk tier
-    TypedVec<CacheLevel, bool> mReadInPlaceLevels;        // isReadInPlaceLevel()
-    std::vector<CacheLevel> mReadInPlaceLevelList;        // readInPlaceLevels()
     //! Retained copies the pool group may hold ahead of pages whose only copy is at \p level.
     [[nodiscard]] SlotCount protectedCopyShare(CacheLevel level, PoolGroupIndex pgIdx) const;
     // Oldest first.

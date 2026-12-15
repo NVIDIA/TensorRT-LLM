@@ -951,16 +951,6 @@ class _KVCache:
         """Override the eviction target level for the named blocks without moving data (None restores default)."""
         ...
 
-    def resize_with_incoming_blocks(
-        self,
-        capacity: int | None,
-        history_length: int | None,
-        incoming_blocks: Sequence[Sequence[int]],
-        dst_level: CacheLevel | None = None,
-    ) -> bool:
-        """Disaggregated-decode variant of ``resize()`` reserving incoming compressed blocks at ``dst_level``."""
-        ...
-
     def get_page_info(self, layer_group_id: LayerGroupId, beam_index: int = 0) -> dict[str, Any]:
         """Placement snapshot of every block of this request for one layer group.
 
@@ -974,6 +964,8 @@ class _KVCache:
         history_length: int | None = None,
         *,
         complete_optional_recovery: bool = False,
+        incoming_blocks: Sequence[Sequence[int]] | None = None,
+        incoming_level: CacheLevel | None = None,
     ) -> bool:
         """Resize capacity and/or history, preserving OPTIONAL recovery by default.
 

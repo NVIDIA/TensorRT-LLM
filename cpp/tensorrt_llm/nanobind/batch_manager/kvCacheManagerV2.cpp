@@ -2425,14 +2425,17 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "resize",
             [](kv::KvCache& self, std::optional<int> capacity, std::optional<int> historyLength,
-                bool completeOptionalRecovery) -> bool
+                bool completeOptionalRecovery, std::optional<std::vector<std::vector<int>>> const& incomingBlocks,
+                std::optional<int> incomingLevel) -> bool
             {
-                // Only a resize that needs no new block stays on the GIL fast path: a new block may evict
-                // pages to a lower (or remote) tier, and a history change (or an optional recovery) may
-                // allocate, which must not run with the GIL held. The block check reads the current
-                // capacity, so it runs under the API lock that every resize takes.
-                auto const doResize = [&] { return self.resize(capacity, historyLength, completeOptionalRecovery); };
-                if (historyLength.has_value() || completeOptionalRecovery)
+                auto const ordinals = incomingBlocks.has_value() ? toBlockOrdinalLists(*incomingBlocks)
+                                                                 : std::vector<std::vector<kv::BlockOrdinal>>{};
+                auto const target = incomingLevel.has_value()
+                    ? std::optional<kv::CacheLevel>{kv::CacheLevel{*incomingLevel}}
+                    : std::nullopt;
+                auto const doResize
+                    = [&] { return self.resize(capacity, historyLength, completeOptionalRecovery, ordinals, target); };
+                if (historyLength.has_value() || completeOptionalRecovery || incomingBlocks.has_value())
                 {
                     nb::gil_scoped_release release;
                     return doResize();
@@ -2446,7 +2449,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     });
             },
             nb::arg("capacity") = std::nullopt, nb::arg("history_length") = std::nullopt, nb::kw_only(),
-            nb::arg("complete_optional_recovery") = false)
+            nb::arg("complete_optional_recovery") = false, nb::arg("incoming_blocks").none() = std::nullopt,
+            nb::arg("incoming_level").none() = std::nullopt)
         .def(
             "commit",
             [](kv::KvCache& self, nb::object acceptedInputTokens, nb::object beamSearchIndices, bool isEnd,
@@ -2654,24 +2658,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Override the eviction target level for the named blocks without moving data (None restores the default "
             "eviction successor). Only pages with a legal pressure edge into `level` and valid slots there are "
             "updated. Returns the number of pages changed.")
-        .def(
-            "resize_with_incoming_blocks",
-            [](kv::KvCache& self, std::optional<int> capacity, std::optional<int> historyLength,
-                std::vector<std::vector<int>> const& incomingBlocks, std::optional<int> dstLevel)
-            {
-                auto const ordinals = toBlockOrdinalLists(incomingBlocks);
-                auto const target
-                    = dstLevel.has_value() ? std::optional<kv::CacheLevel>{kv::CacheLevel{*dstLevel}} : std::nullopt;
-                nb::gil_scoped_release release;
-                return self.resizeWithIncomingBlocks(capacity, historyLength, ordinals, target);
-            },
-            nb::arg("capacity").none(), nb::arg("history_length").none(), nb::arg("incoming_blocks"),
-            nb::arg("dst_level").none() = std::nullopt,
-            "Disaggregated-decode variant of resize() that reserves incoming compressed blocks directly at "
-            "`dst_level` (default: first compressed GPU level). `incoming_blocks[layer_group_id]` lists strictly "
-            "ascending full block ordinals arriving there; unlisted blocks allocate normally at level 0. Reserved "
-            "slots appear in get_level_page_indices(dst_level) with base index -1 until commit(). Returns False "
-            "without modifying state if capacity is insufficient.")
         .def(
             "get_page_info",
             [](kv::KvCache const& self, int layerGroupId, int beamIndex)

@@ -33,7 +33,7 @@ def initialize_cuda_context() -> None:
     torch.empty(1, device="cuda")
 
 
-def _manager(tiers, layers=None) -> KVCacheManager:
+def _manager(tiers, layers=None, **kwargs) -> KVCacheManager:
     if layers is None:
         layers = [
             AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=PAGE_BYTES)])
@@ -43,6 +43,7 @@ def _manager(tiers, layers=None) -> KVCacheManager:
         cache_tiers=tiers,
         layers=layers,
         max_util_for_resume=1.0,
+        **kwargs,
     )
     sizes = {index: 2 * int(layer.buffers[0].size) for index, layer in enumerate(layers)}
     return KVCacheManager(
@@ -227,13 +228,16 @@ def test_incoming_pages_reserved_and_beam_expansion_refused() -> None:
         GpuCacheTierConfig(quota=8 << 20, transfer=[1]),
         GpuCacheTierConfig(quota=8 << 20, codec_index=0),
     ]
-    manager = _manager(tiers)
+    manager = _manager(tiers, enable_partial_commit=False)
     stream = torch.cuda.Stream()
     cache = manager.create_kv_cache(None, [])
     try:
         prompt = list(range(100, 100 + 5 * TOKENS_PER_BLOCK))
         assert cache.resume(stream.cuda_stream)
-        assert cache.resize_with_incoming_blocks(len(prompt), len(prompt), [[1, 2, 3]], 1) is True
+        assert (
+            cache.resize(len(prompt), len(prompt), incoming_blocks=[[1, 2, 3]], incoming_level=1)
+            is True
+        )
         levels_out = [0, 1, 1, 1, 0]
         info = cache.get_page_info(0)
         assert info["level"].tolist() == levels_out and not info["committed"].any()

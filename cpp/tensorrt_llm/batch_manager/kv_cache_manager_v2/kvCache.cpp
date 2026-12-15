@@ -1941,7 +1941,8 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
 // resize
 // ---------------------------------------------------------------------------
 
-bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLength, bool completeOptionalRecovery)
+bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLength, bool completeOptionalRecovery,
+    std::vector<std::vector<BlockOrdinal>> const& incomingBlocks, std::optional<CacheLevel> incomingLevel)
 {
     KVCM2_API_GUARD();
     auto const lock = mManager->lockExclusive();
@@ -1949,21 +1950,54 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     {
         throw LogicError("Cannot resize while cache memory is released");
     }
+    bool const hasIncoming
+        = std::any_of(incomingBlocks.begin(), incomingBlocks.end(), [](auto const& blocks) { return !blocks.empty(); });
+
+    auto& storage = mManager->storage();
+    auto const& lcs = mManager->lifeCycles();
+    LifeCycleId const numLc = storage.numLifeCycles();
+    std::optional<CacheLevel> inPlaceLevel;
+    if (hasIncoming)
+    {
+        if (incomingBlocks.size() > toSizeT(numLc))
+        {
+            throw std::out_of_range("resize: no layer group " + std::to_string(numLc.value()));
+        }
+        inPlaceLevel = incomingLevel.has_value() ? incomingLevel : storage.firstReadInPlaceLevel();
+        if (!inPlaceLevel.has_value() || !storage.isReadInPlaceLevel(*inPlaceLevel))
+        {
+            throw LogicError("resize: incoming_level is not a read-in-place GPU level");
+        }
+        if (mStatus != Status::ACTIVE)
+        {
+            throw LogicError("resize with incoming_blocks requires an ACTIVE KvCache");
+        }
+        if (mBatch != nullptr)
+        {
+            throw LogicError("A KvCache in a Batch cannot reserve incoming pages; remove it from the Batch first");
+        }
+        if (mBeamWidth != BeamIndex{1})
+        {
+            throw LogicError("resize: a request with more than one beam cannot reserve incoming pages");
+        }
+        if (mEnableSwaScratchReuse || hasScratchSlots())
+        {
+            throw LogicError(
+                "resize: a request with SWA scratch reuse cannot reserve incoming pages; switch it off first");
+        }
+    }
     TLLM_CHECK_DEBUG(mStatus == Status::ACTIVE);
     TLLM_CHECK_DEBUG(mBlocks.size() == BlockOrdinal{divUp(mCapacity, mTokensPerBlock)});
 
     int newCap = capacity.value_or(mCapacity);
     int newHist = historyLength.value_or(mHistoryLength);
 
-    if (capacity.has_value())
-        mAvgCapacity.update(static_cast<double>(newCap));
-    if (historyLength.has_value())
-        mAvgHistoryLength.update(static_cast<double>(newHist));
-
     if (newHist < mHistoryLength)
         throw std::invalid_argument("History length cannot be decreased");
     if (newCap < newHist)
         throw std::invalid_argument("History length cannot exceed capacity");
+    if (hasIncoming && newCap < mCapacity)
+        throw std::invalid_argument("resize with incoming_blocks cannot decrease the capacity");
 
     // A block must be in its host page before it can be selected, and selectable means
     // below the watermark. The write-back is the Batch's, so this only checks that one has
@@ -2068,19 +2102,106 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
         (void) validSwaScratchHistory;
     }
 
+    BlockOrdinal oldNumBlocks{divUp(mCapacity, mTokensPerBlock)};
+    BlockOrdinal newNumBlocks{divUp(newCap, mTokensPerBlock)};
+
+    // Validate incoming compressed blocks (disaggregated decode) before mutating any state.
+    struct IncomingExchange
+    {
+        BlockOrdinal ordinal;
+        LifeCycleId lifeCycle;
+    };
+
+    auto const isIncoming = [&](LifeCycleId lc, BlockOrdinal ord)
+    {
+        if (!hasIncoming || toSizeT(lc) >= incomingBlocks.size())
+        {
+            return false;
+        }
+        auto const& blocks = incomingBlocks[toSizeT(lc)];
+        return std::binary_search(blocks.begin(), blocks.end(), ord);
+    };
+    std::vector<IncomingExchange> exchanges;
+    TypedVec<LifeCycleId, SlotCount> inPlaceCounts(numLc, 0);
+    TypedVec<LifeCycleId, SlotCount> inPlaceNewCounts(numLc, 0);
+    if (hasIncoming)
+    {
+        for (size_t index = 0; index < incomingBlocks.size(); ++index)
+        {
+            LifeCycleId const lc{static_cast<int>(index)};
+            auto const& blocks = incomingBlocks[index];
+            if (blocks.empty())
+            {
+                continue;
+            }
+            if (lcs.isSsm(lc) || !storage.isReadInPlaceLifeCycle(*inPlaceLevel, lc))
+            {
+                throw std::invalid_argument("resize: layer group " + std::to_string(lc.value())
+                    + " is not read at cache level " + std::to_string(inPlaceLevel->value()));
+            }
+            auto const lcStale = _getStaleRange(newHist, lcs.getLifeCycle(lc));
+            for (size_t i = 0; i < blocks.size(); ++i)
+            {
+                BlockOrdinal const ordinal = blocks[i];
+                std::string const what = "resize: incoming block " + std::to_string(ordinal.value())
+                    + " of layer group " + std::to_string(lc.value());
+                if (i > 0 && ordinal <= blocks[i - 1])
+                {
+                    throw std::invalid_argument("resize: incoming blocks of a layer group must be strictly ascending");
+                }
+                if (ordinal < BlockOrdinal{0})
+                {
+                    throw std::invalid_argument(what + " does not exist");
+                }
+                if (ordinal < BlockOrdinal{mNumCommittedBlocks})
+                {
+                    throw std::invalid_argument(what + " is already committed");
+                }
+                if ((static_cast<int64_t>(ordinal.value()) + 1) * mTokensPerBlock > newHist)
+                {
+                    throw std::invalid_argument(
+                        what + " is not a full block inside history length " + std::to_string(newHist));
+                }
+                if (lcStale.contains(ordinal))
+                {
+                    throw std::invalid_argument(what + " is outside the window of its layer group");
+                }
+                if (ordinal >= oldNumBlocks)
+                {
+                    ++inPlaceCounts[lc];
+                    ++inPlaceNewCounts[lc];
+                    continue;
+                }
+                auto const& blockPage = mBlocks[ordinal].pages[kDefaultBeamIndex][lc];
+                auto const* pageLock = std::get_if<SharedPageLock>(&blockPage);
+                if (pageLock == nullptr || !pageLock->isValid() || pageLock->page()->isCommitted())
+                {
+                    throw std::invalid_argument(what + " has no uncommitted page to exchange");
+                }
+                if (pageLock->page()->cacheLevel == *inPlaceLevel)
+                {
+                    continue;
+                }
+                ++inPlaceCounts[lc];
+                exchanges.push_back({ordinal, lc});
+            }
+        }
+    }
+
+    if (capacity.has_value())
+        mAvgCapacity.update(static_cast<double>(newCap));
+    if (historyLength.has_value())
+        mAvgHistoryLength.update(static_cast<double>(newHist));
+
     bool const recordGenerationAllocStats = mGenerationAllocReady && newCap > mCapacity;
-    if (!advanceGroupHistory && !enableScratch && _canShortcutCapacity(newCap) && _canShortcutHistoryLength(newHist))
+    if (!hasIncoming && !advanceGroupHistory && !enableScratch && _canShortcutCapacity(newCap)
+        && _canShortcutHistoryLength(newHist))
     {
         mCapacity = newCap;
         _publishHistoryLength(newHist);
         _refreshGenerationAllocReady();
         return true;
     }
-
-    BlockOrdinal oldNumBlocks{divUp(mCapacity, mTokensPerBlock)};
-    BlockOrdinal newNumBlocks{divUp(newCap, mTokensPerBlock)};
-    LifeCycleId numLc = mManager->storage().numLifeCycles();
-    auto const& lcs = mManager->lifeCycles();
 
     // Blocks are only ever appended past oldNumBlocks, and every appended block is
     // allocated for all mBeamWidth beams. That is only correct while the appended
@@ -2150,42 +2271,76 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
             }
         }
 
+        // Incoming blocks reserve at *inPlaceLevel instead of level 0.
+        if (hasIncoming)
+        {
+            for (LifeCycleId lc{0}; lc < numLc; ++lc)
+            {
+                numNewSlots[lc] -= inPlaceNewCounts[lc];
+            }
+        }
+
         // Compute net allocation counts (normal + scratch delta).
         TypedVec<LifeCycleId, SlotCount> netAllocCounts(numLc, 0);
         for (LifeCycleId lc{0}; lc < numLc; ++lc)
             netAllocCounts[lc] = numNewSlots[lc] + static_cast<SlotCount>(deltaScratchSlots[lc]);
 
-        // Allocate new slots.
-        TypedVec<LifeCycleId, std::vector<Slot>> newSlots;
-        bool anyPositive = std::any_of(netAllocCounts.begin(), netAllocCounts.end(), [](SlotCount c) { return c > 0; });
-        if (anyPositive)
+        // Allocate compressed incoming slots (if any) and level-0 slots under one unified rollback path.
+        TypedVec<LifeCycleId, std::vector<Slot>> inPlaceSlots(numLc);
+        TypedVec<LifeCycleId, std::vector<Slot>> newSlots(numLc);
+        auto const releaseInPlaceSlots = [&]()
         {
-            TypedVec<LifeCycleId, SlotCount> allocCounts(numLc);
+            if (!inPlaceLevel.has_value())
+            {
+                return;
+            }
             for (LifeCycleId lc{0}; lc < numLc; ++lc)
-                allocCounts[lc] = std::max(SlotCount{0}, netAllocCounts[lc]);
+            {
+                for (auto& slot : inPlaceSlots[lc])
+                {
+                    if (slot.hasValidSlot())
+                    {
+                        storage.releaseSlot(lc, *inPlaceLevel, std::move(slot));
+                    }
+                }
+                inPlaceSlots[lc].clear();
+            }
+        };
+        bool const anyInPlace
+            = hasIncoming && std::any_of(inPlaceCounts.begin(), inPlaceCounts.end(), [](SlotCount c) { return c > 0; });
+        bool const anyPositive
+            = std::any_of(netAllocCounts.begin(), netAllocCounts.end(), [](SlotCount c) { return c > 0; });
+        if (anyInPlace || anyPositive)
+        {
             try
             {
                 auto [migrationRecorder, dropRecorder] = _migrationRecorders();
-                newSlots
-                    = mManager->storage().newGpuSlots(allocCounts, migrationRecorder, dropRecorder, localityDomainId());
+                if (anyInPlace)
+                {
+                    inPlaceSlots = storage.newSlots(*inPlaceLevel, inPlaceCounts, migrationRecorder, dropRecorder);
+                }
+                if (anyPositive)
+                {
+                    TypedVec<LifeCycleId, SlotCount> allocCounts(numLc);
+                    for (LifeCycleId lc{0}; lc < numLc; ++lc)
+                        allocCounts[lc] = std::max(SlotCount{0}, netAllocCounts[lc]);
+                    newSlots = storage.newGpuSlots(allocCounts, migrationRecorder, dropRecorder, localityDomainId());
+                }
             }
             catch (OutOfPagesError const&)
             {
+                releaseInPlaceSlots();
                 _recoverExcessScratchSlots(excessScratchSlots);
                 _lockHeldBlocks(backupHolders);
                 return false;
             }
             catch (...)
             {
-                // E.g. a RemoteMemError evicting to a remote level: the same rollback, then the error.
+                releaseInPlaceSlots();
                 _recoverExcessScratchSlots(excessScratchSlots);
                 _lockHeldBlocks(backupHolders);
                 throw;
             }
-        }
-        else
-        {
-            newSlots.resize(numLc);
         }
 
         // Wait on newly allocated slots.
@@ -2247,13 +2402,13 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
             }
         }
 
-        // Wait for all slots that will back new pages. This includes detached excess scratch slots,
-        // which are not covered by the earlier wait on newly allocated slots.
+        // Wait for all slots that will back new pages (level-0 slots, detached scratch, and incoming slots).
         {
             std::vector<CUevent> readyEvents;
-            for (auto const& lcSlots : slots)
-                for (auto const& slot : lcSlots)
-                    readyEvents.push_back(slot.readyEvent.handle());
+            for (auto const* levelSlots : {&slots, &inPlaceSlots})
+                for (auto const& lcSlots : *levelSlots)
+                    for (auto const& slot : lcSlots)
+                        readyEvents.push_back(slot.readyEvent.handle());
             if (!readyEvents.empty())
                 streamWaitEvents(reinterpret_cast<CudaStream>(cudaStream()), std::move(readyEvents));
         }
@@ -2279,6 +2434,11 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
         size_t numNewPages = 0;
         for (auto const& lcSlots : slots)
             numNewPages += lcSlots.size();
+        if (hasIncoming)
+        {
+            for (LifeCycleId lc{0}; lc < numLc; ++lc)
+                numNewPages += static_cast<size_t>(inPlaceNewCounts[lc]);
+        }
         PageSlab slab(numNewPages);
         // Geometric, so decode growth one block at a time does not move every block each time.
         if (toSizeT(newNumBlocks) > mBlocks.capacity())
@@ -2308,16 +2468,58 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                         if (staleBeg <= ord && ord < staleEnd)
                             continue;
                     }
-                    auto slot = std::move(slots[lc].back());
-                    slots[lc].pop_back();
-                    auto page = slab.makeShared<UncommittedPage>(*this, ord, lc, kHotLevel, bi);
+                    bool const incoming = isIncoming(lc, ord);
+                    auto& srcSlots = incoming ? inPlaceSlots[lc] : slots[lc];
+                    auto slot = std::move(srcSlots.back());
+                    srcSlots.pop_back();
+                    auto page
+                        = slab.makeShared<UncommittedPage>(*this, ord, lc, incoming ? *inPlaceLevel : kHotLevel, bi);
+                    page->incoming = incoming;
                     page->setSlot(slot);
                     sb.pages[bi][lc] = page->lock(*this, bi, ord, lc, /*skipWait=*/true, &slab);
                 }
             }
             mBlocks.push_back(std::move(sb));
         }
-        TLLM_CHECK_DEBUG(std::all_of(slots.begin(), slots.end(), [](auto const& vec) { return vec.empty(); }));
+
+        // Exchange existing uncommitted level-0 pages named in incomingBlocks for reserved pages at *inPlaceLevel.
+        if (!exchanges.empty())
+        {
+            std::vector<SharedPtr<UncommittedPage>> replacements;
+            replacements.reserve(exchanges.size());
+            for (auto const& ex : exchanges)
+            {
+                auto const& hotPage
+                    = *std::get<SharedPageLock>(mBlocks[ex.ordinal].pages[kDefaultBeamIndex][ex.lifeCycle]).page();
+                auto page
+                    = makeShared<UncommittedPage>(*this, ex.ordinal, ex.lifeCycle, *inPlaceLevel, kDefaultBeamIndex);
+                page->incoming = true;
+                page->inheritRetention(hotPage);
+                replacements.push_back(std::move(page));
+            }
+            auto scope = recordEventScope();
+            bool cutsPartialMatch = false;
+            for (size_t i = 0; i < exchanges.size(); ++i)
+            {
+                auto const& ex = exchanges[i];
+                auto& blockPage = mBlocks[ex.ordinal].pages[kDefaultBeamIndex][ex.lifeCycle];
+                SharedPtr<Page> hotPage = std::get<SharedPageLock>(blockPage).unlock();
+                blockPage = std::monostate{};
+                auto& page = replacements[i];
+                page->setSlot(inPlaceSlots[ex.lifeCycle].back());
+                inPlaceSlots[ex.lifeCycle].pop_back();
+                hotPage.reset();
+                blockPage = page->lock(*this, kDefaultBeamIndex, ex.ordinal, ex.lifeCycle, /*skipWait=*/true);
+                cutsPartialMatch = cutsPartialMatch || ex.ordinal == BlockOrdinal{mNumCommittedBlocks};
+            }
+            size_t const boundary = static_cast<size_t>(mNumCommittedBlocks) * static_cast<size_t>(mTokensPerBlock);
+            if (cutsPartialMatch && mCommittedTokens.size() > boundary)
+            {
+                mCommittedTokens.resize(boundary);
+            }
+        }
+        TLLM_CHECK_DEBUG(std::all_of(slots.begin(), slots.end(), [](auto const& vec) { return vec.empty(); })
+            && std::all_of(inPlaceSlots.begin(), inPlaceSlots.end(), [](auto const& vec) { return vec.empty(); }));
     }
 
     for (auto const& backup : backupHolders)
@@ -2329,6 +2531,10 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     mCapacity = newCap;
     _publishHistoryLength(newHist);
     _refreshGenerationAllocReady();
+    if (hasIncoming)
+    {
+        _onPageStorageChanged();
+    }
     TLLM_CHECK_DEBUG(_checkSanity());
     return true;
 }
@@ -4514,382 +4720,10 @@ std::vector<PageInfo> KvCache::pageInfo(LayerGroupId layerGroup, BeamIndex beamI
 }
 
 // ---------------------------------------------------------------------------
-// resizeWithIncomingBlocks: resize() for a request that receives its blocks from a peer, with the pages that arrive in
+// resize(incoming_blocks): resize() for a request that receives its blocks from a peer, with the pages that arrive in
 // the format of the read-in-place level reserved at that level. resize() itself is not touched: with nothing named it
 // is called; with something named the growth below follows its append branch (stale ranges, statistics, page-index
 // buffers, one page per block and layer group), with the level of each new page taken from `incomingBlocks`.
-// ---------------------------------------------------------------------------
-
-bool KvCache::resizeWithIncomingBlocks(std::optional<int> capacity, std::optional<int> historyLength,
-    std::vector<std::vector<BlockOrdinal>> const& incomingBlocks, std::optional<CacheLevel> dstLevel)
-{
-    KVCM2_API_GUARD();
-    auto const apiLock = mManager->lockExclusive();
-    if (mStatus == Status::UNMATERIALIZED)
-    {
-        throw LogicError("Cannot resize while cache memory is released");
-    }
-    if (std::all_of(incomingBlocks.begin(), incomingBlocks.end(), [](auto const& blocks) { return blocks.empty(); }))
-    {
-        return resize(capacity, historyLength); // nothing arrives at a read-in-place level
-    }
-
-    auto& storage = mManager->storage();
-    auto const& lcs = mManager->lifeCycles();
-    LifeCycleId const numLc = storage.numLifeCycles();
-    if (incomingBlocks.size() > toSizeT(numLc))
-    {
-        throw std::out_of_range("resizeWithIncomingBlocks: no layer group " + std::to_string(numLc.value()));
-    }
-    auto const inPlaceLevel = dstLevel.has_value() ? dstLevel : storage.firstReadInPlaceLevel();
-    if (!inPlaceLevel.has_value() || !storage.isReadInPlaceLevel(*inPlaceLevel))
-    {
-        throw LogicError("resizeWithIncomingBlocks: target level is not a read-in-place GPU level");
-    }
-    if (mStatus != Status::ACTIVE)
-    {
-        throw LogicError("resizeWithIncomingBlocks requires an ACTIVE KvCache");
-    }
-    if (mBatch != nullptr)
-    {
-        throw LogicError("A KvCache in a Batch cannot reserve incoming pages; remove it from the Batch first");
-    }
-    if (mBeamWidth != BeamIndex{1})
-    {
-        throw LogicError("resizeWithIncomingBlocks: a request with more than one beam cannot reserve incoming pages");
-    }
-    if (mEnableSwaScratchReuse || hasScratchSlots())
-    {
-        throw LogicError(
-            "resizeWithIncomingBlocks: a request with SWA scratch reuse cannot reserve incoming pages; switch it "
-            "off first (a request that receives its prompt computes no prefill chunk)");
-    }
-
-    int const newCap = capacity.value_or(mCapacity);
-    int const newHist = historyLength.value_or(mHistoryLength);
-    if (newHist < mHistoryLength)
-    {
-        throw std::invalid_argument("History length cannot be decreased");
-    }
-    if (newCap < newHist)
-    {
-        throw std::invalid_argument("History length cannot exceed capacity");
-    }
-    if (newCap < mCapacity)
-    {
-        throw std::invalid_argument("resizeWithIncomingBlocks cannot decrease the capacity");
-    }
-    if (newCap != newHist)
-    {
-        // As resize(): what is in flight above the watermark must fit the sparse cache.
-        auto const bound = maxInputLength();
-        TLLM_CHECK_WITH_INFO(!bound.has_value() || newCap - newHist <= *bound,
-            "capacity - history_length exceeds what the sparse cache can hold in flight");
-    }
-
-    TLLM_CHECK_DEBUG(mBlocks.size() == BlockOrdinal{divUp(mCapacity, mTokensPerBlock)});
-    BlockOrdinal const oldNumBlocks = mBlocks.size();
-    BlockOrdinal const newNumBlocks{divUp(newCap, mTokensPerBlock)};
-    TypedVec<LifeCycleId, HalfOpenRange<BlockOrdinal>> staleRanges(numLc);
-    for (LifeCycleId lc{0}; lc < numLc; ++lc)
-    {
-        if (!lcs.isSsm(lc))
-        {
-            staleRanges[lc] = _getStaleRange(newHist, lcs.getLifeCycle(lc));
-        }
-    }
-    auto const isNamed = [&](LifeCycleId lc, BlockOrdinal ordinal)
-    {
-        if (toSizeT(lc) >= incomingBlocks.size())
-        {
-            return false;
-        }
-        auto const& blocks = incomingBlocks[toSizeT(lc)];
-        return std::binary_search(blocks.begin(), blocks.end(), ordinal);
-    };
-
-    // 1. What is named: checked before anything changes. A named block is new (it gets a reserved page below), is
-    //    reserved already (nothing to do), or exists with an uncommitted hot page of this request (exchanged).
-    struct Exchange
-    {
-        BlockOrdinal ordinal;
-        LifeCycleId lifeCycle;
-    };
-
-    std::vector<Exchange> exchanges;
-    TypedVec<LifeCycleId, SlotCount> inPlaceCounts(numLc, 0);
-    for (size_t index = 0; index < incomingBlocks.size(); ++index)
-    {
-        LifeCycleId const lc{static_cast<int>(index)};
-        auto const& blocks = incomingBlocks[index];
-        if (blocks.empty())
-        {
-            continue;
-        }
-        if (lcs.isSsm(lc) || !storage.isReadInPlaceLifeCycle(*inPlaceLevel, lc))
-        {
-            throw std::invalid_argument("resizeWithIncomingBlocks: layer group " + std::to_string(lc.value())
-                + " is not read at cache level " + std::to_string(inPlaceLevel->value())
-                + ", so no page of it can arrive there");
-        }
-        for (size_t i = 0; i < blocks.size(); ++i)
-        {
-            BlockOrdinal const ordinal = blocks[i];
-            std::string const what = "resizeWithIncomingBlocks: block " + std::to_string(ordinal.value())
-                + " of layer group " + std::to_string(lc.value());
-            if (i > 0 && ordinal <= blocks[i - 1])
-            {
-                throw std::invalid_argument(
-                    "resizeWithIncomingBlocks: the blocks of a layer group must be strictly ascending");
-            }
-            if (ordinal < BlockOrdinal{0})
-            {
-                throw std::invalid_argument(what + " does not exist");
-            }
-            if (ordinal < BlockOrdinal{mNumCommittedBlocks})
-            {
-                throw std::invalid_argument(what + " is a block this request has committed; it is not received");
-            }
-            if ((static_cast<int64_t>(ordinal.value()) + 1) * mTokensPerBlock > newHist)
-            {
-                throw std::invalid_argument(what + " is not a full block inside the history length "
-                    + std::to_string(newHist) + "; only a full block arrives at the read-in-place level");
-            }
-            if (staleRanges[lc].contains(ordinal))
-            {
-                throw std::invalid_argument(what + " is outside the window of its layer group and has no page");
-            }
-            if (ordinal >= oldNumBlocks)
-            {
-                ++inPlaceCounts[lc];
-                continue;
-            }
-            auto const& blockPage = mBlocks[ordinal].pages[kDefaultBeamIndex][lc];
-            auto const* lock = std::get_if<SharedPageLock>(&blockPage);
-            if (lock == nullptr || !lock->isValid() || lock->page()->isCommitted())
-            {
-                throw std::invalid_argument(what + " has no uncommitted page of this request to exchange");
-            }
-            if (lock->page()->cacheLevel == *inPlaceLevel)
-            {
-                continue; // reserved by an earlier call
-            }
-            ++inPlaceCounts[lc];
-            exchanges.push_back({ordinal, lc});
-        }
-    }
-
-    // 2. What the hot level is asked for: the pages resize() would create, without the named ones.
-    TypedVec<LifeCycleId, SlotCount> hotCounts(numLc, 0);
-    for (LifeCycleId lc{0}; lc < numLc; ++lc)
-    {
-        if (lcs.isSsm(lc))
-        {
-            continue;
-        }
-        for (BlockOrdinal ordinal = oldNumBlocks; ordinal < newNumBlocks; ++ordinal)
-        {
-            if (!staleRanges[lc].contains(ordinal) && !isNamed(lc, ordinal))
-            {
-                ++hotCounts[lc];
-            }
-        }
-    }
-
-    if (capacity.has_value())
-    {
-        mAvgCapacity.update(static_cast<double>(newCap));
-    }
-    if (historyLength.has_value())
-    {
-        mAvgHistoryLength.update(static_cast<double>(newHist));
-    }
-    bool const recordGenerationAllocStats = mGenerationAllocReady && newCap > mCapacity;
-    _checkPageIndexBufferCapacity(newNumBlocks);
-
-    // 3. The slots. Each level makes its own room: its unheld pages leave along its own chain of the transition
-    //    matrix, or are dropped where the chain ends. Nothing moves between the two levels for the sake of room.
-    auto backupHolders = _unlockStaleBlocks(newHist, /*advanceGroupHistory=*/false);
-    auto [migrationRecorder, dropRecorder] = _migrationRecorders();
-    TypedVec<LifeCycleId, std::vector<Slot>> inPlaceSlots(numLc);
-    TypedVec<LifeCycleId, std::vector<Slot>> hotSlots(numLc);
-    auto const releaseUnconsumedSlots = [&]()
-    {
-        for (LifeCycleId lc{0}; lc < numLc; ++lc)
-        {
-            for (auto& slot : inPlaceSlots[lc])
-            {
-                if (slot.hasValidSlot())
-                {
-                    storage.releaseSlot(lc, *inPlaceLevel, std::move(slot));
-                }
-            }
-            inPlaceSlots[lc].clear();
-            for (auto& slot : hotSlots[lc])
-            {
-                if (slot.hasValidSlot())
-                {
-                    storage.releaseSlot(lc, kHotLevel, std::move(slot));
-                }
-            }
-            hotSlots[lc].clear();
-        }
-    };
-    auto const rollBack = [&]()
-    {
-        releaseUnconsumedSlots();
-        _lockHeldBlocks(backupHolders);
-    };
-    try
-    {
-        inPlaceSlots = storage.newSlots(*inPlaceLevel, inPlaceCounts, migrationRecorder, dropRecorder);
-        if (std::any_of(hotCounts.begin(), hotCounts.end(), [](SlotCount count) { return count > 0; }))
-        {
-            hotSlots = storage.newGpuSlots(hotCounts, migrationRecorder, dropRecorder, localityDomainId());
-        }
-    }
-    catch (OutOfPagesError const&)
-    {
-        rollBack();
-        return false;
-    }
-    catch (...)
-    {
-        rollBack();
-        throw;
-    }
-
-    // Keep all allocated slots and stale backups guarded until publication completes cleanly.
-    bool committedState = false;
-    auto postAllocGuard = FuncGuard(
-        [&]()
-        {
-            if (committedState)
-            {
-                return;
-            }
-            if (mBlocks.size() > oldNumBlocks)
-            {
-                mBlocks.resize(oldNumBlocks);
-                _resizePageIndexBuffers(oldNumBlocks);
-            }
-            rollBack();
-        });
-
-    // The request's own work, and the peer's write (which the caller orders after an event recorded on the cache
-    // stream), start after whatever used a recycled slot before.
-    size_t numNewPages = 0;
-    {
-        std::vector<CUevent> readyEvents;
-        for (auto const* levelSlots : {&hotSlots, &inPlaceSlots})
-        {
-            for (auto const& lcSlots : *levelSlots)
-            {
-                numNewPages += lcSlots.size();
-                for (auto const& slot : lcSlots)
-                {
-                    readyEvents.push_back(slot.readyEvent.handle());
-                }
-            }
-        }
-        if (!readyEvents.empty())
-        {
-            streamWaitEvents(reinterpret_cast<CudaStream>(cudaStream()), std::move(readyEvents));
-        }
-    }
-
-    // 4. The new blocks, as resize() makes them; a named page is created at the read-in-place level.
-    _recordResizePendingAllocations(oldNumBlocks, newNumBlocks, staleRanges, recordGenerationAllocStats);
-    _resizePageIndexBuffers(newNumBlocks);
-    PageSlab slab(numNewPages);
-    if (toSizeT(newNumBlocks) > mBlocks.capacity())
-    {
-        mBlocks.reserve(BlockOrdinal{std::max(newNumBlocks.value(), 2 * oldNumBlocks.value())});
-    }
-    for (BlockOrdinal ordinal = oldNumBlocks; ordinal < newNumBlocks; ++ordinal)
-    {
-        SeqBlock sb;
-        sb.pages.resize(mBeamWidth);
-        for (auto& row : sb.pages)
-        {
-            row.resize(numLc);
-        }
-        for (LifeCycleId lc{0}; lc < numLc; ++lc)
-        {
-            if (lcs.isSsm(lc) || staleRanges[lc].contains(ordinal))
-            {
-                continue; // recurrent state lives in mSsmBlocks; a stale block has no page
-            }
-            bool const incoming = isNamed(lc, ordinal);
-            auto& slots = incoming ? inPlaceSlots[lc] : hotSlots[lc];
-            auto page = slab.makeShared<UncommittedPage>(
-                *this, ordinal, lc, incoming ? *inPlaceLevel : kHotLevel, kDefaultBeamIndex);
-            page->incoming = incoming;
-            page->setSlot(slots.back());
-            slots.pop_back();
-            sb.pages[kDefaultBeamIndex][lc]
-                = page->lock(*this, kDefaultBeamIndex, ordinal, lc, /*skipWait=*/true, &slab);
-        }
-        mBlocks.push_back(std::move(sb));
-    }
-
-    // 5. The named blocks that existed: stage every replacement page before discarding any hot page.
-    if (!exchanges.empty())
-    {
-        std::vector<SharedPtr<UncommittedPage>> replacements;
-        replacements.reserve(exchanges.size());
-        for (auto const& exchange : exchanges)
-        {
-            auto const& blockPage = mBlocks[exchange.ordinal].pages[kDefaultBeamIndex][exchange.lifeCycle];
-            auto const& hotPage = *std::get<SharedPageLock>(blockPage).page();
-            auto page = makeShared<UncommittedPage>(
-                *this, exchange.ordinal, exchange.lifeCycle, *inPlaceLevel, kDefaultBeamIndex);
-            page->incoming = true;
-            page->inheritRetention(hotPage);
-            replacements.push_back(std::move(page));
-        }
-        auto scope = recordEventScope();
-        bool cutsPartialMatch = false;
-        for (size_t i = 0; i < exchanges.size(); ++i)
-        {
-            auto const& exchange = exchanges[i];
-            auto& blockPage = mBlocks[exchange.ordinal].pages[kDefaultBeamIndex][exchange.lifeCycle];
-            SharedPtr<Page> hotPage = std::get<SharedPageLock>(blockPage).unlock();
-            blockPage = std::monostate{};
-            auto& page = replacements[i];
-            page->setSlot(inPlaceSlots[exchange.lifeCycle].back());
-            inPlaceSlots[exchange.lifeCycle].pop_back();
-            hotPage.reset();
-            blockPage = page->lock(*this, kDefaultBeamIndex, exchange.ordinal, exchange.lifeCycle, /*skipWait=*/true);
-            cutsPartialMatch = cutsPartialMatch || exchange.ordinal == BlockOrdinal{mNumCommittedBlocks};
-        }
-        // The block a prefix match ended in is received whole. The tokens the match counted in it are not this
-        // request's committed tokens any more: a close before the bytes arrive must not commit the reserved page as
-        // a partial block.
-        size_t const boundary = static_cast<size_t>(mNumCommittedBlocks) * static_cast<size_t>(mTokensPerBlock);
-        if (cutsPartialMatch && mCommittedTokens.size() > boundary)
-        {
-            mCommittedTokens.resize(boundary);
-        }
-    }
-    TLLM_CHECK_DEBUG(std::all_of(hotSlots.begin(), hotSlots.end(), [](auto const& slots) { return slots.empty(); })
-        && std::all_of(inPlaceSlots.begin(), inPlaceSlots.end(), [](auto const& slots) { return slots.empty(); }));
-
-    committedState = true;
-
-    for (auto const& backup : backupHolders)
-    {
-        // Leaving the attention window ends the retention interval without changing priority.
-        backup.holder->page->claimRetention(std::nullopt, std::nullopt);
-    }
-    mCapacity = newCap;
-    _publishHistoryLength(newHist);
-    _refreshGenerationAllocReady();
-    _onPageStorageChanged();
-    TLLM_CHECK_DEBUG(_checkSanity());
-    return true;
-}
-
 void KvCache::_invalidateBasePageIndices(BlockOrdinal numBlocks)
 {
     for (auto& beamIndices : mBasePageIndices)

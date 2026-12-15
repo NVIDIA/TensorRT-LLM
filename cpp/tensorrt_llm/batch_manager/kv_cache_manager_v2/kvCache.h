@@ -345,7 +345,8 @@ public:
     //! This reclaims stale recovery pages even at unchanged history length. Returns false on page
     //! exhaustion, rolling back capacity, history, and recovery state together.
     bool resize(std::optional<int> capacity, std::optional<int> historyLength = std::nullopt,
-        bool completeOptionalRecovery = false);
+        bool completeOptionalRecovery = false, std::vector<std::vector<BlockOrdinal>> const& incomingBlocks = {},
+        std::optional<CacheLevel> incomingLevel = std::nullopt);
 
     // ---- Sparse history cache ----------------------------------------------
 
@@ -452,17 +453,6 @@ public:
 
     //! Returns per-block page state (level, slot, lock count, commit flag) for one layer group and beam.
     std::vector<PageInfo> pageInfo(LayerGroupId layerGroup, BeamIndex beamIndex = kDefaultBeamIndex) const;
-
-    //! Disaggregated-decode variant of resize() that reserves incoming compressed blocks directly at `dstLevel`.
-    //!
-    //! `incomingBlocks[lg]` lists strictly ascending full block ordinals within `historyLength` arriving directly at
-    //! `dstLevel` (default: first compressed GPU level). Reserved pages hold a locked slot at `dstLevel` with no
-    //! level-0 slot (`getBasePageIndices()` reports kBadPageIndex; `getLevelPageIndices(dstLevel)` reports the slot)
-    //! until peer transfer completes and commit() publishes them. Unlisted blocks allocate normally at level 0.
-    //! Returns false without modifying state if either level lacks capacity.
-    bool resizeWithIncomingBlocks(std::optional<int> capacity, std::optional<int> historyLength,
-        std::vector<std::vector<BlockOrdinal>> const& incomingBlocks,
-        std::optional<CacheLevel> dstLevel = std::nullopt);
 
     // Zero-copy page index buffer: copy current base indices into [buf, buf+len)
     // and arrange that future updateBasePageIndex calls write there too.

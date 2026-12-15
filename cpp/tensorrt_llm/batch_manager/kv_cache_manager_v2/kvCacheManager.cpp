@@ -176,7 +176,7 @@ std::vector<LayerGroupLayout> planLayerGroups(KVCacheManagerConfig const& config
         auto const* attn = std::get_if<AttnLifeCycle>(&lifeCycles[lifeCycle]);
         auto const sizes = storage.slotDescList[grouping[lifeCycle]].slotSizeList();
         size_t const pageBytes = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
-        auto const key = std::make_tuple(effectivePoolReusePolicy(lifeCycles[lifeCycle]), pageBytes, readKind);
+        auto const key = StorageManager::coldPoolGroupKey(lifeCycles[lifeCycle], pageBytes, readKind);
         layouts.push_back(LayerGroupLayout{
             .readInPlace = readAtAnyInPlace[toSizeT(lifeCycle)],
             .fullHistory = !lifeCycles.isSsm(lifeCycle) && attn != nullptr && !attn->windowSize.has_value(),

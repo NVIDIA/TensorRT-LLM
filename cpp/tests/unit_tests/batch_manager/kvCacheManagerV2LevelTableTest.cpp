@@ -2167,7 +2167,7 @@ TEST(KvCacheManagerV2LevelTableTest, BeamExpansionRefusesUncommittedIncomingComp
     ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
     auto cache = manager->createKvCache({}, {}, RequestIdType{1}, {}, std::nullopt);
     ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(stream)));
-    ASSERT_TRUE(cache->resizeWithIncomingBlocks(8, 8, {{BlockOrdinal{0}, BlockOrdinal{1}}}, CacheLevel{1}));
+    ASSERT_TRUE(cache->resize(8, 8, false, {{BlockOrdinal{0}, BlockOrdinal{1}}}, CacheLevel{1}));
     // Expanding beam_width while uncommitted incoming pages live at compressed GPU level 1 must be refused.
     EXPECT_THROW(cache->setBeamWidth(BeamIndex{2}), LogicError);
     cache->close();
