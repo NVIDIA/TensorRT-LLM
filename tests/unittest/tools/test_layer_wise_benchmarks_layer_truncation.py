@@ -205,3 +205,14 @@ def test_filter_and_renumber_middle_window_with_mtp():
         "vision_tower.encoder.layers.0.mlp",
         "model.layers.*.attention",
     ]
+    assert lt.renumber_layer_patterns(
+        ["model.layers.1*.mlp.experts", "model.layers.0*.mlp", r"re:model[.]layers[.]13[.]q"],
+        15,
+        20,
+        start=12,
+    ) == [
+        "model.layers.0.mlp.experts",
+        "model.layers.1.mlp.experts",
+        "model.layers.2.mlp.experts",
+        r"re:model[.]layers[.]13[.]q",
+    ]

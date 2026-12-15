@@ -24,8 +24,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import (
     EngineRunner,
+    layer_window_range,
     merge_llm_args,
-    prefix_num_layers,
     select_backend,
 )
 from tensorrt_llm.tools.layer_wise_benchmarks.mark_utils import mark_ranges
@@ -55,7 +55,7 @@ parser.add_argument(
     type=str,
     choices=["auto", "layers", "engine"],
     help='How layers are built and run. "layers": call model.model.layers[i] directly.'
-    ' "engine": build the first N layers (layer_indices must be 0..N-1) through the serving'
+    ' "engine": build a contiguous layer window [M, N) through the serving'
     " executor and replay its generation step, for models without per-layer modules"
     ' (modeling_v2 targets). Default "auto": "engine" with modeling_v2: require on a routed'
     ' architecture, or for an architecture with no built-in model; "layers" otherwise.',
@@ -265,7 +265,7 @@ if args.backend == "engine":
             "the engine backend runs the model as served: no --scaled-from, and"
             " --balance-method NotModified"
         )
-    prefix_num_layers(args.layer_indices)
+    layer_window_range(args.layer_indices)
     if not args.use_cuda_graph and args.llm_args.get("cuda_graph_config") is not None:
         parser.error(
             "llm_args.cuda_graph_config is set but use_cuda_graph is false; set use_cuda_graph"

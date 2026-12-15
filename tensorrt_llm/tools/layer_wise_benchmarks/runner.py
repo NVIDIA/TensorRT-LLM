@@ -688,6 +688,7 @@ class Runner:
             )
         width = stop - start_layer
         hidden = [0]
+        defer_config_truncation = [0]
 
         def is_target(path) -> bool:
             return path is not None and os.path.realpath(str(path)) == target
@@ -700,7 +701,7 @@ class Runner:
 
         def load_pretrained_config(model_name_or_path, *args, **kwargs):
             config = load_pretrained_config_orig(model_name_or_path, *args, **kwargs)
-            if is_target(model_name_or_path):
+            if is_target(model_name_or_path) and not defer_config_truncation[0]:
                 cut = layer_truncation.truncate_config(config, stop, start=start_layer)
                 logger.info(
                     f"Layer-wise benchmarks: cut to [{start_layer}, {stop}) ({width} layers): "
@@ -709,9 +710,24 @@ class Runner:
             return config
 
         def from_pretrained(cls, checkpoint_dir, *args, **kwargs):
-            model_config = from_pretrained_orig.__func__(cls, checkpoint_dir, *args, **kwargs)
             if not is_target(checkpoint_dir):
-                return model_config
+                return from_pretrained_orig.__func__(cls, checkpoint_dir, *args, **kwargs)
+            # Build per-layer quantization metadata (including config-derived maps such as
+            # MiniMax M3 and DeepSeek-V4 MTP filtering) in the original checkpoint namespace,
+            # then slice pretrained_config and remap quant_config_dict / exclude_modules once.
+            defer_config_truncation[0] += 1
+            try:
+                model_config = from_pretrained_orig.__func__(cls, checkpoint_dir, *args, **kwargs)
+            finally:
+                defer_config_truncation[0] -= 1
+            pretrained_config = getattr(model_config, "pretrained_config", None)
+            if pretrained_config is not None:
+                cut = layer_truncation.truncate_config(pretrained_config, stop, start=start_layer)
+                if cut:
+                    logger.info(
+                        f"Layer-wise benchmarks: cut to [{start_layer}, {stop}) ({width} layers): "
+                        f"{', '.join(cut)}"
+                    )
             if model_config.quant_config_dict:
                 layer_truncation.filter_layer_keys(
                     model_config.quant_config_dict, stop, total, start=start_layer
@@ -719,16 +735,20 @@ class Runner:
             quant_config = model_config.quant_config
             if quant_config is not None and quant_config.exclude_modules:
                 # Evaluate glob and regex selectors in the original namespace.
-                # Model adapters that read literal indexed entries still need the sliced indices.
+                # Model adapters that read literal indexed entries still need the sliced indices,
+                # and adapters that append or rewrite exclude_modules afterward are also honored.
+                checkpoint_patterns = tuple(quant_config.exclude_modules)
+                remapped = layer_truncation.renumber_layer_patterns(
+                    quant_config.exclude_modules, stop, total, start=start_layer
+                )
                 quant_config._exclusion_source = (
                     functools.partial(
                         layer_truncation.original_layer_name, n=stop, total=total, start=start_layer
                     ),
-                    tuple(quant_config.exclude_modules),
+                    checkpoint_patterns,
+                    tuple(remapped),
                 )
-                quant_config.exclude_modules = layer_truncation.renumber_layer_patterns(
-                    quant_config.exclude_modules, stop, total, start=start_layer
-                )
+                quant_config.exclude_modules = remapped
             return model_config
 
         def copy_weights(model_load_weights, weights, *args, **kwargs):

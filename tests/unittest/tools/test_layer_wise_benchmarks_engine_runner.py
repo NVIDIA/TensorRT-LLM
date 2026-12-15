@@ -15,7 +15,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import registered_routes
 from tensorrt_llm._torch.pyexecutor import model_loader
-from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 from tensorrt_llm.tools.layer_wise_benchmarks import engine_runner
 from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import (
     EngineRunner,
@@ -51,7 +51,7 @@ def test_prefix_num_layers():
 def test_layer_window_range():
     assert layer_window_range([0, 1, 2, 3]) == (0, 4)
     assert layer_window_range([4, 5, 6, 7]) == (4, 8)
-    for bad in ([], [-1, 0], [1, 3], [5, 4]):
+    for bad in ([], [-1, 0], [1, 3], [4, 6], [5, 4]):
         with pytest.raises(ValueError, match="contiguous"):
             layer_window_range(bad)
 
@@ -233,6 +233,88 @@ def test_truncate_layers_ctx_preserves_quantization_selectors(tmp_path, monkeypa
     vision_name = "vision_tower.encoder.layers.1.norm"
     assert sliced.is_module_excluded_from_quantization(vision_name)
     assert other.is_module_excluded_from_quantization("model.layers.0.norm")
+
+    # Partial-wildcard selectors remain visible in exclude_modules so adapters like Qwen3 Next
+    # do not short-circuit on an empty list before calling is_module_excluded_from_quantization.
+    assert "model.layers.0.mlp" in sliced.exclude_modules
+
+    # Exclusions appended after the snapshot (e.g., NemotronHForCausalLM appending *.mixer.conv1d)
+    # take effect without disturbing original-namespace glob and regex decisions.
+    sliced.exclude_modules.append("*.mixer.conv1d")
+    assert sliced.is_module_excluded_from_quantization("model.layers.0.mixer.conv1d")
+    assert sliced.is_module_excluded_from_quantization("model.layers.1.self_attn.q_proj")
+    assert not sliced.is_module_excluded_from_quantization("model.layers.0.norm")
+
+    # Namespace rewrites by model adapters (e.g., GLM-5.3 stripping language_model.) also apply.
+    glm_orig = QuantConfig(exclude_modules=["model.language_model.layers.12.self_attn.q_proj"])
+
+    def from_pretrained_glm(cls, path, *args, **kwargs):
+        return types.SimpleNamespace(quant_config=glm_orig.model_copy(), quant_config_dict=None)
+
+    monkeypatch.setattr(ModelConfig, "from_pretrained", classmethod(from_pretrained_glm))
+    with Runner.truncate_layers_ctx(str(tmp_path), 15, reads_checkpoint=False, start_layer=12):
+        glm_cfg: Any = ModelConfig.from_pretrained(str(tmp_path))
+    glm_quant = glm_cfg.quant_config
+    glm_quant.exclude_modules = [
+        m.replace("model.language_model.", "model.", 1) for m in glm_quant.exclude_modules
+    ]
+    assert glm_quant.is_module_excluded_from_quantization("model.layers.0.self_attn.q_proj")
+
+
+@pytest.mark.cpu_only
+def test_truncate_layers_ctx_preserves_minimax_m3_generated_quant_config(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 20}))
+    moe_layer_freq = [0] * 12 + [1, 0, 1] + [0] * 5
+    sparse_layer_freq = [0] * 12 + [0, 1, 0] + [0] * 5
+
+    def load_pretrained_config(path, *args, **kwargs):
+        return types.SimpleNamespace(
+            num_hidden_layers=20,
+            moe_layer_freq=list(moe_layer_freq),
+            sparse_attention_freq=list(sparse_layer_freq),
+            n_shared_experts=1,
+            tie_word_embeddings=False,
+            quantization_config={
+                "moe_quant_algo": "NVFP4",
+                "moe_quant_format": "nvfp4-pack-quantized",
+                "group_size": 16,
+            },
+        )
+
+    def from_pretrained(cls, path, *args, **kwargs):
+        pretrained = model_config_module.load_pretrained_config(path)
+        base_quant = QuantConfig(
+            quant_algo=QuantAlgo.MXFP8,
+            group_size=32,
+            exclude_modules=["lm_head", "model.layers.13.mlp.down_proj"],
+        )
+        quant_cfg, layer_quant = ModelConfig._build_minimax_m3_mxfp8_moe_quant_config(
+            pretrained, base_quant
+        )
+        return types.SimpleNamespace(
+            pretrained_config=pretrained,
+            quant_config=quant_cfg,
+            quant_config_dict=layer_quant,
+        )
+
+    monkeypatch.setattr(model_config_module, "load_pretrained_config", load_pretrained_config)
+    monkeypatch.setattr(ModelConfig, "from_pretrained", classmethod(from_pretrained))
+
+    with Runner.truncate_layers_ctx(str(tmp_path), 15, reads_checkpoint=False, start_layer=12):
+        mc: Any = ModelConfig.from_pretrained(str(tmp_path))
+
+    assert mc.pretrained_config.num_hidden_layers == 3
+    assert mc.pretrained_config.moe_layer_freq == [1, 0, 1]
+    qdict = mc.quant_config_dict
+    assert qdict["model.layers.0.self_attn.q_proj"].quant_algo == QuantAlgo.MXFP8
+    assert qdict["model.layers.0.block_sparse_moe.experts"].quant_algo == QuantAlgo.NVFP4
+    assert "model.layers.1.block_sparse_moe.experts" not in qdict
+    assert qdict["model.layers.1.mlp.gate_proj"].quant_algo == QuantAlgo.MXFP8
+    assert "model.layers.1.mlp.down_proj" not in qdict
+    assert qdict["model.layers.2.block_sparse_moe.experts"].quant_algo == QuantAlgo.NVFP4
+    assert all(
+        not k.startswith("model.layers.12.") and not k.startswith("model.layers.3.") for k in qdict
+    )
 
 
 @pytest.mark.cpu_only

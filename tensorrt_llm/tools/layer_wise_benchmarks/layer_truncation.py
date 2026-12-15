@@ -24,6 +24,7 @@ the rest are dropped.
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import json
 import os
 import re
@@ -35,7 +36,7 @@ _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
 _DECODER_LAYER_PREFIX = r"(?:.*\b(?:language_)?model\.)?layers\."
 _LAYER_KEY = re.compile(rf"^({_DECODER_LAYER_PREFIX})(\d+)(\..*)$")
 _LAYER_NAME = re.compile(rf"^({_DECODER_LAYER_PREFIX})(\d+)(?=\.|$)")
-_LAYER_IN_PATTERN = re.compile(rf"^(\*?{_DECODER_LAYER_PREFIX})(\d+)\b")
+_LAYER_IN_PATTERN = re.compile(rf"^(\*?{_DECODER_LAYER_PREFIX})([^.]+)(.*)$")
 _NESTED = ("text_config", "llm_config", "language_config")
 _INDEX_LIST_ATTRS = ("full_attn_layers",)
 
@@ -156,18 +157,39 @@ def renumber_layer_patterns(patterns: List[str], n: int, total: int, start: int 
     width = n - start
     remapped = []
     for pattern in patterns:
+        if pattern.startswith("re:"):
+            remapped.append(pattern)
+            continue
         match = _LAYER_IN_PATTERN.match(pattern)
         if match is None:
             remapped.append(pattern)
             continue
-        index = int(match.group(2))
-        if index >= total:
-            new_index = index - total + width
-        elif start <= index < n:
-            new_index = index - start
+        prefix, seg, rest = match.group(1), match.group(2), match.group(3)
+        if seg.isdigit():
+            index = int(seg)
+            if index >= total:
+                new_index = index - total + width
+            elif start <= index < n:
+                new_index = index - start
+            else:
+                continue
+            remapped.append(f"{prefix}{new_index}{rest}")
+        elif seg.endswith("*") and seg[:-1].isdigit() and int(seg[:-1]) >= total:
+            # ModelOpt MTP shorthand such as ``model.layers.78*`` (no dot before ``*``).
+            new_index = int(seg[:-1]) - total + width
+            remapped.append(f"{prefix}{new_index}*{rest}")
+        elif seg == "*":
+            remapped.append(pattern)
+        elif any(ch in seg for ch in "*?["):
+            # Partial wildcard over layer indices (e.g., ``model.layers.1*.mlp.experts``):
+            # expand to the retained window indices it matches so callers that check
+            # ``exclude_modules`` before loading (e.g., Qwen3 Next) still see them.
+            suffix = ".*" if (not rest and seg.endswith("*")) else rest
+            for index in range(start, n):
+                if fnmatch.fnmatchcase(str(index), seg):
+                    remapped.append(f"{prefix}{index - start}{suffix}")
         else:
-            continue
-        remapped.append(f"{match.group(1)}{new_index}{pattern[match.end() :]}")
+            remapped.append(pattern)
     return remapped
 
 
