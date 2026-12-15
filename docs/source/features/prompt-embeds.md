@@ -43,7 +43,7 @@ out = llm.generate(
 )
 ```
 
-On Qwen2-VL, Qwen2.5-VL and Qwen3-VL the same keys combine with `multi_modal_data`. The mask then indexes the ids before the image or video placeholder expands, and must not select a placeholder.
+On Qwen2-VL, Qwen2.5-VL, Qwen3-VL and Qwen3.5 the same keys combine with `multi_modal_data`. The mask then indexes the ids before the image or video placeholder expands, and must not select a placeholder.
 
 ## Precomputed image and video embeddings
 
