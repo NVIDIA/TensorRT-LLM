@@ -9018,9 +9018,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 history_len,
             )
         if in_place_blocks is not None and any(in_place_blocks):
-            # The native call beside resize: the named blocks get an unwritten page in the low-precision
-            # GPU level, locked by the request; no room there or in level 0 answers False, as resize does.
-            success = kv_cache.resize_with_incoming_blocks(capacity, history_len, in_place_blocks)
+            success = kv_cache.resize(capacity, history_len, incoming_blocks=in_place_blocks)
         else:
             success = kv_cache.resize(capacity, history_len)
         if not success:
