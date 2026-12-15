@@ -347,3 +347,57 @@ def test_sink_failure_keeps_both_decode_participants_on_the_collective_path(monk
         rank0 = pool.submit(run, 0)
         rank1 = pool.submit(run, 1)
         assert torch.equal(rank0.result(timeout=15), rank1.result(timeout=15))
+
+
+def test_audio_failure_keeps_both_decode_participants_on_the_collective_path() -> None:
+    # A barrier stands in for each tile collective. Streaming decodes the audio first, so an
+    # audio failure raised at once would leave the peer waiting in the video decode.
+    tiles = threading.Barrier(2, timeout=10)
+    latents = torch.zeros(1, 3, 2, 2, 2)
+
+    def run(rank):
+        pipeline = SimpleNamespace(
+            rank=rank,
+            _parallel_vae_enabled=True,
+            pipeline_config=SimpleNamespace(visual_gen_mapping=SimpleNamespace(vae_ranks=[0, 1])),
+            offloader=SimpleNamespace(requested_components=set),
+            _device=torch.device("cpu"),
+        )
+        calls = []
+
+        def decode_video(z):
+            calls.append("video")
+            for _ in range(2):
+                tiles.wait()
+            return z + 1
+
+        def request(fail):
+            def decode_audio(z):
+                calls.append("audio")
+                if fail:
+                    raise RuntimeError("injected audio decode failure")
+                return z + 2
+
+            return H3PipelineBase.decode_latents(
+                pipeline,
+                latents,
+                decode_video,
+                extra_latents={"audio": (latents, decode_audio)},
+                audio_first=True,
+            )
+
+        if rank == 0:
+            with pytest.raises(RuntimeError, match="injected audio decode failure"):
+                request(fail=True)
+        else:
+            request(fail=False)
+        assert calls == ["audio", "video"]
+        # The next request runs on both ranks.
+        return request(fail=False)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rank0 = pool.submit(run, 0)
+        rank1 = pool.submit(run, 1)
+        for result in (rank0.result(timeout=30), rank1.result(timeout=30)):
+            video, audio = result
+            assert torch.equal(video, latents + 1) and torch.equal(audio, latents + 2)

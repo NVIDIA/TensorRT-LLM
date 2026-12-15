@@ -880,7 +880,8 @@ class H3PipelineBase(BasePipeline):
         """Overlap Audio VAE decoding on a secondary CUDA stream behind Video VAE decoding.
 
         Where the decodes cannot overlap, ``audio_first`` decodes the audio before the video
-        rather than after it; the results are the same.
+        rather than after it; the results are the same. An audio decode failure is raised
+        after the video decode, so that every VAE rank finishes its tile collectives.
         """
         if self._parallel_vae_enabled:
             vgm = self.pipeline_config.visual_gen_mapping
@@ -908,7 +909,11 @@ class H3PipelineBase(BasePipeline):
         if not can_overlap:
             if audio_first and extra_latents is not None and list(extra_latents) == ["audio"]:
                 audio_latents, audio_fn = extra_latents["audio"]
-                audio_result = audio_fn(audio_latents)
+                try:
+                    audio_result = audio_fn(audio_latents)
+                except Exception:
+                    decode_fn(latents)
+                    raise
                 return decode_fn(latents), audio_result
             return super().decode_latents(latents, decode_fn, extra_latents)
 
@@ -1253,7 +1258,12 @@ class H3PipelineBase(BasePipeline):
 
             def decode_audio_rows(rows: torch.Tensor) -> torch.Tensor:
                 nonlocal audio_handoff_error
-                audio = self._decode_audio(rows, num_audio_latents)
+                try:
+                    audio = self._decode_audio(rows, num_audio_latents)
+                except Exception as error:
+                    # No frames are staged; decode_latents raises it after the video decode.
+                    audio_handoff_error = error
+                    raise
                 if encoder is not None:
                     try:
                         encoder.set_audio(audio)
