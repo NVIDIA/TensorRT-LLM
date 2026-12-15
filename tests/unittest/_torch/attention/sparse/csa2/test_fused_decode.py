@@ -1356,14 +1356,113 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
 
         pad_before = pad_buf.clone()
         q_before = q.clone()
-        monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _dev: False)
-        with pytest.raises(ValueError, match="packed contiguous BF16"):
-            gen_fmha.validate_gen_fmha_output(q, tokens, HEADS, pad_view, fake_meta, sinks=sinks)
-        with pytest.raises(ValueError, match="packed contiguous BF16"):
-            gen_fmha.gen_sparse_attention(q, fake_meta, sinks, pad_view)
-        assert torch.equal(pad_buf.view(torch.int16), pad_before.view(torch.int16))
-        assert torch.equal(q.view(torch.uint8), q_before.view(torch.uint8))
-        monkeypatch.undo()
+        from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla import launch_gb300
+
+        cute_calls = 0
+
+        def _forbid_cute(*_a, **_kw):
+            nonlocal cute_calls
+            cute_calls += 1
+            raise AssertionError("invalid operand must fail closed instead of falling back to CuTe")
+
+        empty_rope = torch.empty((0, 64), device="cuda", dtype=torch.float32)
+        neg_sinks = sinks._neg_view()
+        assert neg_sinks.is_neg()
+        strided_lens = torch.stack([lens, lens], dim=1)[:, 0]
+        strided_lens_meta = SimpleNamespace(
+            gen_fmha_bank=(bank, 0),
+            prepared_indices=idx,
+            prepared_lens=strided_lens,
+            mla_bmm1_scale=bmm1,
+            mla_bmm2_scale=bmm2,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(launch_gb300, "sparse_mla_attention_gb300", _forbid_cute)
+            # Invalid operands on SM103 must fail closed in C++ TORCH_CHECK without touching CuTe.
+            with pytest.raises(RuntimeError):
+                gen_fmha.gen_sparse_attention(
+                    q, fake_meta, sinks, None, (mx_out, mx_s, pos, empty_rope)
+                )
+            with pytest.raises(RuntimeError, match="negated"):
+                gen_fmha.gen_sparse_attention(q, fake_meta, neg_sinks, packed_out)
+            with pytest.raises(RuntimeError):
+                gen_fmha.gen_sparse_attention(q, fake_meta, sinks.cpu(), packed_out)
+            with pytest.raises(RuntimeError):
+                gen_fmha.gen_sparse_attention(q, fake_meta, sinks.to(torch.bfloat16), packed_out)
+            with pytest.raises(RuntimeError):
+                gen_fmha.gen_sparse_attention(q, strided_lens_meta, sinks, packed_out)
+            with pytest.raises(RuntimeError, match="alias"):
+                gen_fmha.gen_sparse_attention(
+                    q, fake_meta, sinks, None, (q.view(8, tokens, 4096), mx_s, pos, cs)
+                )
+
+            # 16B-only out_fp8 aliasing q falls back to CuTe dispatch, where fallback validation
+            # must reject it before launching CuTe.
+            q_alias_buf = torch.empty(tokens * HEADS * DIM + 32, device="cuda", dtype=torch.uint8)
+            q_alias_q = (
+                q_alias_buf[: tokens * HEADS * DIM]
+                .view(torch.float8_e4m3fn)
+                .view(tokens, HEADS, DIM)
+            )
+            out_fp8_16b_alias = (
+                q_alias_buf[16 : 16 + tokens * HEADS * DIM]
+                .view(torch.float8_e4m3fn)
+                .view(8, tokens, 4096)
+            )
+            assert out_fp8_16b_alias.data_ptr() % 32 == 16
+            with pytest.raises(ValueError, match="alias"):
+                gen_fmha.gen_sparse_attention(
+                    q_alias_q, fake_meta, sinks, None, (out_fp8_16b_alias, mx_s, pos, cs)
+                )
+
+            # Pure CuTe fallback must also reject padded BF16, empty rope_table, negated/CPU sinks,
+            # strided lens, and aliased MXFP8 outputs without launching CuTe.
+            mp.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _dev: False)
+            with pytest.raises(ValueError, match="packed contiguous BF16"):
+                gen_fmha.validate_gen_fmha_output(
+                    q, tokens, HEADS, pad_view, fake_meta, sinks=sinks
+                )
+            with pytest.raises(ValueError, match="packed contiguous BF16"):
+                gen_fmha.gen_sparse_attention(q, fake_meta, sinks, pad_view)
+            with pytest.raises(ValueError, match="rope_table"):
+                gen_fmha.gen_sparse_attention(
+                    q, fake_meta, sinks, None, (mx_out, mx_s, pos, empty_rope)
+                )
+            with pytest.raises(ValueError, match="sinks"):
+                gen_fmha.gen_sparse_attention(q, fake_meta, neg_sinks, packed_out)
+            with pytest.raises(ValueError, match="sinks"):
+                gen_fmha.gen_sparse_attention(q, fake_meta, sinks.cpu(), packed_out)
+            with pytest.raises(ValueError, match="lengths"):
+                gen_fmha.gen_sparse_attention(q, strided_lens_meta, sinks, packed_out)
+            with pytest.raises(ValueError, match="alias"):
+                gen_fmha.gen_sparse_attention(
+                    q, fake_meta, sinks, None, (q.view(8, tokens, 4096), mx_s, pos, cs)
+                )
+            assert cute_calls == 0
+            assert torch.equal(pad_buf.view(torch.int16), pad_before.view(torch.int16))
+            assert torch.equal(q.view(torch.uint8), q_before.view(torch.uint8))
+
+        # Valid 16B-only out_fp8 and 4B-only rope_table still dispatch cleanly to CuTe on SM103.
+        def _record_cute(*_a, **_kw):
+            nonlocal cute_calls
+            cute_calls += 1
+
+        with monkeypatch.context() as mp:
+            mp.setattr(launch_gb300, "sparse_mla_attention_gb300", _record_cute)
+            out_fp8_16b = (
+                torch.empty(tokens * HEADS * DIM + 32, device="cuda", dtype=torch.uint8)[
+                    16 : 16 + tokens * HEADS * DIM
+                ]
+                .view(torch.float8_e4m3fn)
+                .view(8, tokens, 4096)
+            )
+            cs_4b = torch.empty(max(cs.numel() + 1, 128), device="cuda", dtype=torch.float32)[
+                1 : 1 + cs.numel()
+            ].view_as(cs)
+            assert out_fp8_16b.data_ptr() % 32 == 16 and cs_4b.data_ptr() % 16 == 4
+            gen_fmha.gen_sparse_attention(q, fake_meta, sinks, None, (out_fp8_16b, mx_s, pos, cs))
+            gen_fmha.gen_sparse_attention(q, fake_meta, sinks, None, (mx_out, mx_s, pos, cs_4b))
+            assert cute_calls == 2
 
     # Non-writable zero-stride output, aliased output, and empty rope_cos_sin must be rejected.
     with pytest.raises(RuntimeError):

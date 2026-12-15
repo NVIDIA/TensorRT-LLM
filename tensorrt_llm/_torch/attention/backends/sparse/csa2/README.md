@@ -241,10 +241,10 @@ after staging, reads the same FP8 query, BMM scales, sink and staged E4M3 rows
 as the native generation kernel. When the precompiled SM103 (`sm_103a`) CUDA op
 `torch.ops.trtllm.csa2_sparse_gen_fmha`
 (`cpp/tensorrt_llm/kernels/csa2SparseContext`) is compiled into the binary and
-running on an SM103 GPU, `gen_fmha.py` dispatches to it when operands satisfy
-the native alignment and stride contract (requiring contiguous packed `q8` in
-the Python wrapper, while the direct C++ op also supports padded `q` and BF16
-output strides). It runs exact FP32 online softmax (`ex2.approx.ftz.f32`, E4M3
+running on an SM103 GPU, `gen_fmha.py` dispatches to it directly. The C++ op
+validates operands with `TORCH_CHECK` so invalid inputs fail closed instead of
+falling back. `gen_fmha.py` routes to CuTe only when the `sm_103a` image is
+absent or MXFP8 uses 16B-only `out_fp8` or 4B-only `rope_table`. It runs exact FP32 online softmax (`ex2.approx.ftz.f32`, E4M3
 P scaled by 448, no lazy rescaling or `f16x2` approximation) and writes
 canonical `+0.0` bytes for empty (`lens <= 0`) direct-op decode rows. In
 production one-bank staging, row 0 is the first SWA row and staging keeps all
@@ -253,12 +253,12 @@ live key so an unselected `bank[0]` cannot inject NaN); direct callers relying
 on invalid-index clamping to row 0 keep row 0 zeroed, and out-of-range RoPE
 positions clamp to row 0. Short grouped-FP8 context tiles (`maxKeys <= 128`)
 also require the compiled `sm_103a` image to select the SM103 two-epilogue-WG
-kernel. When the `sm_103a` image is absent or an operand does not meet the
-native contract, `gen_fmha.py` falls back to the CuTe DSL kernel
-(`attention/kernels/blackwell/sparse_mla/`): BF16 fallback calls require a
-packed contiguous BF16 output, while calls with `output_mxfp8` enabled invoke
-CuTe with `epi="rope_mxfp8"` directly on the grouped MXFP8 buffers without a
-BF16 output buffer. When `module.py` enables `output_mxfp8` (eight local `o_a`
+kernel. On the CuTe fallback path, `gen_fmha.py` validates all shared, BF16,
+and MXFP8 operands, including aliasing and non-empty `rope_table`. It then
+calls the CuTe DSL kernel (`attention/kernels/blackwell/sparse_mla/`). BF16
+fallback calls require a packed contiguous BF16 output. Calls with
+`output_mxfp8` enabled invoke CuTe with `epi="rope_mxfp8"` directly on the
+grouped MXFP8 buffers. When `module.py` enables `output_mxfp8` (eight local `o_a`
 groups, contiguous `int32` positions, a compatible `_o_a_mxfp8_scale`,
 non-small batch size, and non-NeoX RoPE), the core writes the grouped MXFP8
 `o_a` input directly; otherwise it writes BF16 (trading ~8–13% layer latency

@@ -252,7 +252,6 @@ void csa2SparseGenFmha(at::Tensor const& bank, at::Tensor const& q, at::Tensor c
     }
     auto const dev = q.device();
     c10::cuda::CUDAGuard const deviceGuard(dev);
-    TORCH_CHECK(csa2::isSm103EngineSupported(), "csa2_sparse_gen_fmha requires an SM103 GPU and build");
 
     bool const mxfp8Out = outputScale.has_value();
     auto onDev = [&](at::Tensor const& t) { return t.is_cuda() && t.device() == dev; };

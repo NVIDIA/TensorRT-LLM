@@ -206,11 +206,9 @@ uint64_t currentContextId(int& device)
 // The kernel needs more than the default 48 KB of dynamic shared memory; renewed automatically if the CUDA context
 // generation changes on this device.
 template <auto KernelFn>
-void ensureDynamicSmemAttribute(size_t smemBytes)
+void ensureDynamicSmemAttribute(size_t smemBytes, int device, uint64_t ctxId)
 {
     static std::array<std::atomic<uint64_t>, kMaxDevices> configuredCtx{};
-    int device = 0;
-    uint64_t const ctxId = currentContextId(device);
     if (device >= 0 && device < kMaxDevices && configuredCtx[device].load(std::memory_order_acquire) == ctxId)
     {
         return;
@@ -221,6 +219,73 @@ void ensureDynamicSmemAttribute(size_t smemBytes)
     {
         configuredCtx[device].store(ctxId, std::memory_order_release);
     }
+}
+
+template <auto KernelFn>
+void ensureDynamicSmemAttribute(size_t smemBytes)
+{
+    int device = 0;
+    uint64_t const ctxId = currentContextId(device);
+    ensureDynamicSmemAttribute<KernelFn>(smemBytes, device, ctxId);
+}
+
+bool isSm103EngineSupportedImpl(int& device, uint64_t& ctxId)
+{
+#if defined(PLACEHOLDER_KERNELS) || !defined(CSA2_SPARSE_MLA_HAS_SM103_IMAGE)
+    static_cast<void>(device);
+    static_cast<void>(ctxId);
+    return false;
+#else
+    static std::array<std::atomic<uint64_t>, kMaxDevices> supportedCtx{};
+    static std::array<std::atomic<uint64_t>, kMaxDevices> unsupportedCtx{};
+    ctxId = currentContextId(device);
+    if (device >= 0 && device < kMaxDevices)
+    {
+        if (supportedCtx[device].load(std::memory_order_acquire) == ctxId)
+        {
+            return true;
+        }
+        if (unsupportedCtx[device].load(std::memory_order_acquire) == ctxId)
+        {
+            return false;
+        }
+    }
+    bool supported = false;
+    if (common::getSMVersion() == 103)
+    {
+        size_t const maxSmem = static_cast<size_t>(common::getMaxSharedMemoryPerBlockOptin());
+        auto checkVariant = [&](auto kernelFn, size_t dynSmem) -> bool
+        {
+            cudaFuncAttributes attr{};
+            cudaError_t const status = cudaFuncGetAttributes(&attr, kernelFn);
+            if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice)
+            {
+                static_cast<void>(cudaGetLastError());
+                return false;
+            }
+            if (status != cudaSuccess)
+            {
+                // Propagate transient driver/runtime errors instead of caching false.
+                TLLM_CUDA_CHECK(status);
+            }
+            // Require a real sm_103a image (not an sm_100f family fallback whose SM103 body traps).
+            return attr.binaryVersion == 103 && attr.sharedSizeBytes + dynSmem <= maxSmem;
+        };
+        supported
+            = checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kFp8Block128, false>, sm103Detail::kSmemBytesSwaStat)
+            && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesSwaStat)
+            && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesSwaStat)
+            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, false>, sm103Detail::kSmemBytesHalfRing)
+            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesHalfRing)
+            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kMxfp8, false>, sm103Detail::kSmemBytesHalfRing)
+            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesHalfRing);
+    }
+    if (device >= 0 && device < kMaxDevices)
+    {
+        (supported ? supportedCtx : unsupportedCtx)[device].store(ctxId, std::memory_order_release);
+    }
+    return supported;
+#endif
 }
 
 KernelParams makeKernelParams(Csa2SparseContextParams const& p)
@@ -258,10 +323,11 @@ KernelParams makeKernelParams(Csa2SparseContextParams const& p)
 }
 
 template <auto KernelFn>
-void launchSm103Variant(int grid, int threads, size_t smemBytes, cudaStream_t stream, bool enablePdl,
-    CUtensorMap const& tmapBank, CUtensorMap const& tmapQ, CUtensorMap const& tmapTile, KernelParams const& kp)
+void launchSm103Variant(int grid, int threads, size_t smemBytes, cudaStream_t stream, bool enablePdl, int device,
+    uint64_t ctxId, CUtensorMap const& tmapBank, CUtensorMap const& tmapQ, CUtensorMap const& tmapTile,
+    KernelParams const& kp)
 {
-    ensureDynamicSmemAttribute<KernelFn>(smemBytes);
+    ensureDynamicSmemAttribute<KernelFn>(smemBytes, device, ctxId);
     if (enablePdl)
     {
         cudaLaunchAttribute attr[1];
@@ -278,7 +344,8 @@ void launchSm103Variant(int grid, int threads, size_t smemBytes, cudaStream_t st
 }
 
 template <OutputMode kOutputMode, bool kZeroOnEmpty>
-void launchSm103(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cudaStream_t stream)
+void launchSm103(
+    Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cudaStream_t stream, int device, uint64_t ctxId)
 {
     CUtensorMap const tmapBank = makeBankMap(p.bank, p.bankRows, 1);
     CUtensorMap const tmapTile = makeBankMap(p.bank, p.bankRows, detail::kBlockKeys);
@@ -287,20 +354,20 @@ void launchSm103(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cud
 
     if (p.maxKeys <= detail::kBlockKeys)
     {
-        launchSm103Variant<&csa2Sm103Swa2EpiKernel<kOutputMode, kZeroOnEmpty>>(
-            grid, 512, sm103Detail::kSmemBytesSwaStat, stream, p.enablePdl, tmapBank, tmapQ, tmapTile, kp);
+        launchSm103Variant<&csa2Sm103Swa2EpiKernel<kOutputMode, kZeroOnEmpty>>(grid, 512,
+            sm103Detail::kSmemBytesSwaStat, stream, p.enablePdl, device, ctxId, tmapBank, tmapQ, tmapTile, kp);
         return;
     }
     if constexpr (kZeroOnEmpty)
     {
         if (p.numTokens < p.highBatchMinTokens)
         {
-            launchSm103Variant<&csa2Sm103HalfRingKernel<kOutputMode, false>>(
-                grid, 640, sm103Detail::kSmemBytesHalfRing, stream, p.enablePdl, tmapBank, tmapQ, tmapTile, kp);
+            launchSm103Variant<&csa2Sm103HalfRingKernel<kOutputMode, false>>(grid, 640, sm103Detail::kSmemBytesHalfRing,
+                stream, p.enablePdl, device, ctxId, tmapBank, tmapQ, tmapTile, kp);
             return;
         }
-        launchSm103Variant<&csa2Sm103HalfRingKernel<kOutputMode, true>>(
-            grid, 768, sm103Detail::kSmemBytesHalfRing, stream, p.enablePdl, tmapBank, tmapQ, tmapTile, kp);
+        launchSm103Variant<&csa2Sm103HalfRingKernel<kOutputMode, true>>(grid, 768, sm103Detail::kSmemBytesHalfRing,
+            stream, p.enablePdl, device, ctxId, tmapBank, tmapQ, tmapTile, kp);
     }
 }
 
@@ -389,60 +456,9 @@ bool isSupported()
 
 bool isSm103EngineSupported()
 {
-#if defined(PLACEHOLDER_KERNELS) || !defined(CSA2_SPARSE_MLA_HAS_SM103_IMAGE)
-    return false;
-#else
-    static std::array<std::atomic<uint64_t>, kMaxDevices> supportedCtx{};
-    static std::array<std::atomic<uint64_t>, kMaxDevices> unsupportedCtx{};
     int device = 0;
-    uint64_t const ctxId = currentContextId(device);
-    if (device >= 0 && device < kMaxDevices)
-    {
-        if (supportedCtx[device].load(std::memory_order_acquire) == ctxId)
-        {
-            return true;
-        }
-        if (unsupportedCtx[device].load(std::memory_order_acquire) == ctxId)
-        {
-            return false;
-        }
-    }
-    bool supported = false;
-    if (common::getSMVersion() == 103)
-    {
-        size_t const maxSmem = static_cast<size_t>(common::getMaxSharedMemoryPerBlockOptin());
-        auto checkVariant = [&](auto kernelFn, size_t dynSmem) -> bool
-        {
-            cudaFuncAttributes attr{};
-            cudaError_t const status = cudaFuncGetAttributes(&attr, kernelFn);
-            if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice)
-            {
-                static_cast<void>(cudaGetLastError());
-                return false;
-            }
-            if (status != cudaSuccess)
-            {
-                // Propagate transient driver/runtime errors instead of caching false.
-                TLLM_CUDA_CHECK(status);
-            }
-            // Require a real sm_103a image (not an sm_100f family fallback whose SM103 body traps).
-            return attr.binaryVersion == 103 && attr.sharedSizeBytes + dynSmem <= maxSmem;
-        };
-        supported
-            = checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kFp8Block128, false>, sm103Detail::kSmemBytesSwaStat)
-            && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesSwaStat)
-            && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesSwaStat)
-            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, false>, sm103Detail::kSmemBytesHalfRing)
-            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesHalfRing)
-            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kMxfp8, false>, sm103Detail::kSmemBytesHalfRing)
-            && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesHalfRing);
-    }
-    if (device >= 0 && device < kMaxDevices)
-    {
-        (supported ? supportedCtx : unsupportedCtx)[device].store(ctxId, std::memory_order_release);
-    }
-    return supported;
-#endif
+    uint64_t ctxId = 0;
+    return isSm103EngineSupportedImpl(device, ctxId);
 }
 
 void run(Csa2SparseContextParams const& params, cudaStream_t stream)
@@ -460,7 +476,9 @@ void run(Csa2SparseContextParams const& params, cudaStream_t stream)
     // 512-thread TMA-store / overlapped-rescale kernel.
     bool const useSm103Context
         = !params.zeroOnEmpty && mode == OutputMode::kFp8Block128 && params.maxKeys <= detail::kBlockKeys;
-    if (!params.qBf16 && (params.zeroOnEmpty || useSm103Context) && isSm103EngineSupported())
+    int device = 0;
+    uint64_t ctxId = 0;
+    if (!params.qBf16 && (params.zeroOnEmpty || useSm103Context) && isSm103EngineSupportedImpl(device, ctxId))
     {
         CUtensorMap const tmapQ
             = makeTokenMap(params.q, params.numTokens, params.qTokenStride, params.qHeadStride, 1, 128, kNumHeads,
@@ -469,15 +487,15 @@ void run(Csa2SparseContextParams const& params, cudaStream_t stream)
         {
             switch (mode)
             {
-            case OutputMode::kBf16: launchSm103<OutputMode::kBf16, true>(params, tmapQ, stream); break;
-            case OutputMode::kMxfp8: launchSm103<OutputMode::kMxfp8, true>(params, tmapQ, stream); break;
+            case OutputMode::kBf16: launchSm103<OutputMode::kBf16, true>(params, tmapQ, stream, device, ctxId); break;
+            case OutputMode::kMxfp8: launchSm103<OutputMode::kMxfp8, true>(params, tmapQ, stream, device, ctxId); break;
             case OutputMode::kFp8Block128:
                 TLLM_THROW("CSA2 sparse MLA decode zero-on-empty mode does not support FP8 block-128 output");
             }
         }
         else
         {
-            launchSm103<OutputMode::kFp8Block128, false>(params, tmapQ, stream);
+            launchSm103<OutputMode::kFp8Block128, false>(params, tmapQ, stream, device, ctxId);
         }
         return;
     }
