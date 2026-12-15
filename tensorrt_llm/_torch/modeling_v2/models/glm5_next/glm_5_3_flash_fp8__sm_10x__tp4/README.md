@@ -53,6 +53,11 @@ trtllm-serve /path/to/GLM-5.3-Flash \
   --trust_remote_code --config config.yaml
 ```
 
+For expert parallelism, use `--tp_size 4 --ep_size 4`. Each rank then holds 72 complete
+routed experts and one quarter of the shared expert. The layer routes over all 288 experts,
+computes only the local contributions and reduces them across the four ranks. Both the
+decoder and MTP layer use TRTLLM-Gen for this layout. The measurements below use EP1.
+
 What differs from a standard deployment:
 
 - `--max_num_tokens 32768`: long prompts prefill in larger chunks. The measurements below use it; the default
@@ -145,7 +150,7 @@ and capture buckets used for training.
 ## Updating the rollout policy
 
 Start with the block-FP8 checkpoint and `load_format: auto`. Set `modeling_v2: require`,
-TP4, MoE EP1, FP8 KV and `disable_mm_encoder: true` on the generation workers. Use the
+TP4, MoE EP1 or EP4, FP8 KV and `disable_mm_encoder: true` on the generation workers. Use the
 checkpoint's quantization configuration. A trainer can send unquantized weights even
 though the engine uses FP8. Workers that check `supports_bf16_refit` should pass these
 tensors through to the model without applying an expert-only quantizer.
@@ -153,7 +158,8 @@ tensors through to the model without applying an expert-only quantizer.
 Each bucket contains whole, unsharded Hugging Face tensors with their checkpoint names
 (`model.language_model.*` and `lm_head.weight`). For each block-FP8 projection, send
 either a BF16 or FP32 weight, or an E4M3 weight and its FP32 `weight_scale_inv`.
-The model slices the rank's share before quantizing. Weight and scale may arrive in
+EP1 slices the intermediate before quantizing. EP4 accepts full expert tensors on the
+owning rank and skips the other ranks' expert keys. Shared projections keep their TP split. Weight and scale may arrive in
 separate buckets. Omitted projections, including a frozen MTP layer, keep their values.
 
 Use the worker's weight-update lifecycle on all ranks inside one executor control

@@ -145,7 +145,7 @@ def _args(spec: dict, stack: Callable, seed: int) -> dict:
     """The op's arguments by name, as the TRTLLM MoE backend passes them for GLM-5.3-Flash:
     router logits and bias in, routing in the kernel."""
     hidden, inter, experts = spec["hidden"], spec["inter"], spec["num_experts"]
-    w1, w1s, w2, w2s = stack(hidden, inter, experts)
+    w1, w1s, w2, w2s = stack(hidden, inter, spec["local_num_experts"])
     g = torch.Generator(device=DEV).manual_seed(seed)
     tokens = spec["tokens"]
     hs = (2.0 * torch.randn(tokens, hidden, device=DEV, generator=g)).to(torch.float8_e4m3fn)
@@ -186,6 +186,10 @@ def _seed(cell: Cell) -> int:
 # GLM-5.3-Flash at TP4 hands this op the generation steps its 4-row decode path does not take:
 # MTP-3 verifies of 4 rows per request, 2 to 64 requests, and any step of 5 rows or more.
 CELLS: tuple[Cell, ...] = op.CELLS + (
+    Cell(
+        why="EP4 rank two owns only experts 144 to 215 with their full intermediate",
+        spec=dict(GLM, tokens=4, inter=2048, local_expert_offset=144, local_num_experts=72),
+    ),
     Cell(
         why="5 rows: the smallest step past the 4-row decode path; small-token routing",
         spec=dict(tokens=5, **GLM),
@@ -250,6 +254,7 @@ def test_decode_graph_joins_shared_expert_before_adding(stack):
         swiglu_limit=GLM["gemm1_clamp_limit"],
         routed_scaling=GLM["routed_scaling_factor"],
         num_experts=experts,
+        expert_ids=range(experts),
         top_k=GLM["top_k"],
         moe_intermediate_local=inter,
         max_num_tokens=8192,

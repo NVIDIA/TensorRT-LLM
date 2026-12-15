@@ -4,22 +4,28 @@
 
 The checkpoint is the composite ``Glm5NextForConditionalGeneration`` release; the text
 model's fields sit on ``text_config``. Shares are this rank's under tensor parallelism 4:
-attention heads (KDA and MLA query heads) and FFN intermediates are split over the four
-ranks, the latent and indexer state and every norm are replicated.
+attention heads and dense intermediates are split over the four ranks. Routed experts
+are partitioned by intermediate or by expert ID.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from transformers import PretrainedConfig
 
 from tensorrt_llm.mapping import Mapping
 
-from .schedule import LayerSchedule
+from .schedule import SPARSE_MLP, LayerSchedule
 
 #: The checkpoint's key prefix of the text model.
 TEXT_PREFIX = "model.language_model."
+_EXPERT_KEY = re.compile(
+    re.escape(TEXT_PREFIX)
+    + r"layers\.(0|[1-9][0-9]*)\.mlp\.experts\.(0|[1-9][0-9]*)\."
+    + r"(?:up|gate|down)_proj\.weight(?:_scale_inv)?"
+)
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,7 @@ class Dims:
     hc_eps: float
     mtp: bool  # the MTP layer is built (one-model MTP is configured)
     max_num_tokens: int  # the engine's per-step token budget (autotuning range of the MoE runner)
+    moe_ep_size: int = 1
 
     # -- this rank's shares ------------------------------------------------------------
 
@@ -81,7 +88,30 @@ class Dims:
 
     @property
     def moe_intermediate_local(self) -> int:
-        return self.moe_intermediate // self.tp_size
+        """Routed width. Shared experts always use the attention TP group."""
+        return self.moe_intermediate // (self.tp_size // self.moe_ep_size)
+
+    @property
+    def expert_ids(self) -> range:
+        """Global expert IDs resident on this rank under TP4 or EP4."""
+        count, remainder = divmod(self.num_experts, self.moe_ep_size)
+        if remainder:
+            raise ValueError("The routed experts must divide evenly across expert ranks")
+        first = (self.tp_rank % self.moe_ep_size) * count
+        return range(first, first + count)
+
+    def is_remote_expert(self, key: str) -> bool:
+        """Skip only valid nonlocal expert operands in replicated HF checkpoints and buckets."""
+        if self.moe_ep_size == 1:
+            return False
+        match = _EXPERT_KEY.fullmatch(key)
+        if match is None:
+            return False
+        layer, expert = map(int, match.groups())
+        routed = (layer < self.num_layers and self.schedule.mlp[layer] == SPARSE_MLP) or (
+            self.mtp and layer == self.mtp_layer
+        )
+        return routed and expert < self.num_experts and expert not in self.expert_ids
 
     @property
     def vocab_local(self) -> int:
@@ -109,6 +139,7 @@ class Dims:
         return cls(
             tp_size=mapping.tp_size,
             tp_rank=mapping.tp_rank,
+            moe_ep_size=mapping.moe_ep_size,
             hidden=int(text.hidden_size),
             vocab=int(text.vocab_size),
             num_layers=int(text.num_hidden_layers),

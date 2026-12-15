@@ -516,10 +516,9 @@ def fp8_model_refused(
         f"world_size={mapping.world_size} tp={mapping.tp_size} (only tp4 over 4 ranks)": not (
             mapping.world_size == 4 and mapping.tp_size == 4
         ),
-        f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size} (only the experts split by "
-        "intermediate, moe_tp=4 moe_ep=1)": not (
-            mapping.moe_tp_size == 4 and mapping.moe_ep_size == 1
-        ),
+        f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size} "
+        "(only moe_tp=4 moe_ep=1 or moe_tp=1 moe_ep=4)": (mapping.moe_tp_size, mapping.moe_ep_size)
+        not in ((4, 1), (1, 4)),
         "attention DP": mapping.enable_attention_dp,
         f"pp={mapping.pp_size} cp={mapping.cp_size} (only one stage)": (
             mapping.pp_size != 1 or mapping.cp_size != 1
@@ -542,8 +541,8 @@ def _fp8_refused(
 
     The target serves GLM-5.3-Flash's block-FP8 release, text only, on sm_100 or sm_103 with tp4:
     tensor-parallel attention over the 4 ranks of one node and the routed experts split by
-    intermediate, a weight layout, which is why it selects a target rather than a runtime branch
-    (:func:`fp8_model_refused`). Its sparse attention reads an FP8 latent cache. Its MoE kernels
+    intermediate or by expert ID (:func:`fp8_model_refused`). Its sparse attention reads an FP8
+    latent cache. Its MoE kernels
     read the routed experts in the checkpoint's layout, which only the TRTLLM backend keeps (AUTO
     resolves to it here), run every row of a step in one call, and do no load balancing or DWDP.
     The host schedules the live rows outside the breakable prefill graph. The decoder body

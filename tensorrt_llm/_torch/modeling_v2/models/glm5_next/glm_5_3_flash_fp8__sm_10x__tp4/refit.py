@@ -89,13 +89,18 @@ class WeightRefit:
             self._derived[p + "shared_experts." + key + ".weight"] = mlp
         self._bind_gated(p + "shared_experts.", mlp.shared)
         # Routed experts store [up, gate], the reverse of a dense or shared MLP.
-        for i in range(self.dims.num_experts):
-            expert = p + f"experts.{i}."
+        split = self.dims.moe_ep_size == 1
+        for i, expert_id in enumerate(self.dims.expert_ids):
+            expert = p + f"experts.{expert_id}."
             up, gate = mlp.w31[i].chunk(2)
             up_s, gate_s = mlp.s31[i].chunk(2)
-            self._operands[expert + "up_proj.weight"] = _Operand(up, 0, up_s)
-            self._operands[expert + "gate_proj.weight"] = _Operand(gate, 0, gate_s)
-            self._operands[expert + "down_proj.weight"] = _Operand(mlp.w2[i], 1, mlp.s2[i])
+            self._operands[expert + "up_proj.weight"] = _Operand(up, 0 if split else None, up_s)
+            self._operands[expert + "gate_proj.weight"] = _Operand(
+                gate, 0 if split else None, gate_s
+            )
+            self._operands[expert + "down_proj.weight"] = _Operand(
+                mlp.w2[i], 1 if split else None, mlp.s2[i]
+            )
 
     def _bind_gated(self, p: str, w: GatedWeights) -> None:
         gate, up = w.gate_up.chunk(2)
@@ -193,6 +198,8 @@ class WeightRefit:
             name = key.removesuffix(_SCALE)
             op = self._operands.get(name)
             if op is None:
+                if self.dims.is_remote_expert(key):
+                    continue
                 raise ValueError(f"Unrecognized GLM-5.3-Flash refit key {key!r}")
             if key in self._pending:
                 raise ValueError(f"Duplicate GLM-5.3-Flash refit tensor {key!r} before pairing")

@@ -330,6 +330,12 @@ def test_fp8_rejection_sampling_routes_to_the_fp8_target(draft_len: int) -> None
     assert _qualified(modeling_v2_resolve(_fp8_config(spec), _fp8_llm_args("require"))) == _FP8
 
 
+def test_fp8_ep4_routes_with_rejection_sampling() -> None:
+    spec = MTPDecodingConfig(max_draft_len=3, use_rejection_sampling=True)
+    config = _fp8_config(spec, **_TEP4)
+    assert _qualified(modeling_v2_resolve(config, _fp8_llm_args("require"))) == _FP8
+
+
 def test_fp8_draft_projection_uses_its_local_half_and_preserves_padding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -523,7 +529,7 @@ def test_fp8_target_runs_fp32_logits():
         ),
         (dict(kv_cache_quant_algo=None), {}, r"KV cache bf16 \(only FP8\)"),
         (dict(kv_cache_quant_algo=QuantAlgo.NVFP4), {}, r"KV cache NVFP4 \(only FP8\)"),
-        (dict(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1), {}, "moe_tp=1 moe_ep=4"),
+        (dict(world_size=4, tp_size=4, moe_ep_size=2, moe_tp_size=2), {}, "moe_tp=2 moe_ep=2"),
         (
             dict(world_size=4, tp_size=4, moe_tp_size=4, enable_attention_dp=True),
             {},
@@ -609,7 +615,7 @@ def test_fp8_target_runs_fp32_logits():
         "other-shape",
         "bf16-kv",
         "nvfp4-kv",
-        "expert-parallel",
+        "hybrid-expert-parallel",
         "attention-dp",
         "tp8",
         "two-gpus-per-node",

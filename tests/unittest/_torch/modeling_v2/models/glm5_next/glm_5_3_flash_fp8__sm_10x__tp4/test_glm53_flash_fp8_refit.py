@@ -68,7 +68,7 @@ _DIMS = Dims(
 )
 
 
-def _checkpoint(seed: int) -> dict[str, torch.Tensor]:
+def _checkpoint(seed: int, num_experts: int = 1) -> dict[str, torch.Tensor]:
     generator = torch.Generator().manual_seed(seed)
     weights = {}
 
@@ -92,13 +92,14 @@ def _checkpoint(seed: int) -> dict[str, torch.Tensor]:
                 add(f"{p}hc_{site}_{suffix}", 3)
         add(p + "input_layernorm.weight", 128)
         add(p + "post_attention_layernorm.weight", 128)
-        for part in [""] if i == 0 else ["experts.0.", "shared_experts."]:
+        experts = [f"experts.{j}." for j in range(num_experts)]
+        for part in [""] if i == 0 else [*experts, "shared_experts."]:
             mlp = p + "mlp." + part
             add(mlp + "up_proj.weight", 512, 128, fp8=True)
             add(mlp + "gate_proj.weight", 512, 128, fp8=True)
             add(mlp + "down_proj.weight", 128, 512, fp8=True)
-    add(_DIMS.layer_prefix(1) + "mlp.gate.weight", 1, 128)
-    add(_DIMS.layer_prefix(1) + "mlp.gate.e_score_correction_bias", 1)
+    add(_DIMS.layer_prefix(1) + "mlp.gate.weight", num_experts, 128)
+    add(_DIMS.layer_prefix(1) + "mlp.gate.e_score_correction_bias", num_experts)
     kda = _DIMS.layer_prefix(0) + "self_attn."
     for part in "qkv":
         add(kda + part + "_proj.weight", 512, 128)
@@ -164,6 +165,52 @@ def test_refit_matches_fresh_load_and_keeps_graph_addresses() -> None:
     assert torch.equal(head, expected_head)
     for actual, want in zip(_tensors(model), _tensors(expected), strict=True):
         torch.testing.assert_close(actual.float(), want.float(), rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_ep4_load_and_refit_own_whole_experts_and_shard_the_shared_mlp() -> None:
+    dims = replace(_DIMS, moe_ep_size=4, num_experts=8)
+    assert dims.expert_ids == range(4, 6)
+    prefix = dims.layer_prefix(1) + "mlp."
+    src = _checkpoint(23, dims.num_experts)
+    head = torch.empty((4, 128), dtype=torch.bfloat16)
+    model = load_model_weights(src, dims, head, head.device)
+    mlp = model.layers[1].mlp
+    assert isinstance(mlp, MoeWeights)
+    assert mlp.w31.shape == (2, 1024, 128)
+    assert mlp.w2.shape == (2, 128, 512)
+    assert mlp.shared.gate_up.shape == (256, 128)
+    assert mlp.router.shape == (8, 128)
+    own = prefix + "experts.5.down_proj.weight"
+    remote = prefix + "experts.3.down_proj.weight"
+    assert torch.equal(mlp.w2[1].float(), src[own].float())
+    assert torch.equal(mlp.s2[1], src[own + "_scale_inv"])
+    assert torch.equal(
+        mlp.shared.down.float(), src[prefix + "shared_experts.down_proj.weight"][:, 256:384].float()
+    )
+    refit = WeightRefit(model, dims, head)
+    ptrs = [t.data_ptr() for t in _tensors(model)]
+    refit.load({remote: src[remote], remote + "_scale_inv": src[remote + "_scale_inv"]})
+    refit.finalize()
+    assert torch.equal(mlp.w2[1].float(), src[own].float())
+    refit.load({own: torch.zeros_like(src[own], dtype=torch.bfloat16)})
+    refit.finalize()
+    assert not mlp.w2[1].float().any()
+    refit.load({own + "_scale_inv": src[own + "_scale_inv"]})
+    refit.load({own: src[own]})
+    refit.finalize()
+    assert torch.equal(mlp.w2[1].float(), src[own].float())
+    assert torch.equal(mlp.s2[1], src[own + "_scale_inv"])
+    refit.load(src, partial=False)
+    refit.finalize()
+    assert [t.data_ptr() for t in _tensors(model)] == ptrs
+    for unknown in (remote + ".typo", remote.replace(".3.", ".8.")):
+        with pytest.raises(ValueError, match="Unrecognized"):
+            refit.load({unknown: src[remote]})
+    with pytest.raises(ValueError, match="were not loaded"):
+        load_model_weights({**src, remote + ".typo": src[remote]}, dims, head, head.device)
+    with pytest.raises(KeyError, match="no tensor"):
+        load_model_weights({k: v for k, v in src.items() if k != own}, dims, head, head.device)
 
 
 @pytest.mark.cpu_only
