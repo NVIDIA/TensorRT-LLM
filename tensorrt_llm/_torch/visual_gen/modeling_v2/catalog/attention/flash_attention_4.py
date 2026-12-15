@@ -241,6 +241,8 @@ def _last_head_apart_changes_bits(q: torch.Tensor, k: torch.Tensor) -> str | Non
         return "FA4's key split is known for its one-CTA forward only"
     if torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3)):
         return "FA4's key split is known for SM100 and SM103 only"
+    if q.size(0) * q.size(1) * q.size(2) == 0:
+        return "a call with no query rows or no heads has no last head to attend apart"
     num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
     if _splits_keys(q.size(0) * q.size(2), q.size(1), k.size(1), num_sms):
         return (

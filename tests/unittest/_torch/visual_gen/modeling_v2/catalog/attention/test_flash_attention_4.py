@@ -380,6 +380,21 @@ def test_last_head_apart_declines_where_it_would_add_a_round(b200, seq, heads, d
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
+@pytest.mark.parametrize(
+    "shape", [(1, 0, 7), (1, 1030, 0), (0, 1030, 7)], ids=["rows", "heads", "batch"]
+)
+def test_last_head_apart_declines_an_empty_call(b200, monkeypatch, capability, shape):
+    """A call with nothing to attend keeps the single call; the key-split count divides by its blocks."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    q = _FakeCudaTensor(*shape)
+    k = _FakeCudaTensor(1, 4 * 128 + 1, 7)
+    assert fa4.flash_attention_4.last_head_apart_decline(q, k) == (
+        "a call with no query rows or no heads has no last head to attend apart"
+    )
+
+
+@pytest.mark.cpu_only
 def test_last_head_apart_declines_with_the_2cta_forward(
     b200: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -403,8 +418,10 @@ def test_last_head_apart_matches_the_single_call_on_fa4(heads: int) -> None:
     call over all heads, for the heads a rank attends when 8, 4 or 2 ranks share 56."""
     device = torch.device("cuda", torch.cuda.current_device())
     capability = torch.cuda.get_device_capability(device)
-    if fa4._fa4_2cta_forward_enabled() or capability != (10, 0):
-        pytest.skip("the last head apart keeps the bits with FA4's one-CTA forward on SM100")
+    if fa4._fa4_2cta_forward_enabled() or capability not in ((10, 0), (10, 3)):
+        pytest.skip(
+            "the last head apart keeps the bits with FA4's one-CTA forward on SM100 and SM103"
+        )
     op = fa4.flash_attention_4
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     block = fa4._FA4_SM100_QUERY_ROWS_PER_CTA
@@ -587,6 +604,24 @@ def test_last_head_apart_runs_the_callers_work_at_the_default(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_public_forward_runs_fa4_under_the_callers_two_cta(monkeypatch):
+    """``flash_attention_4(..., two_cta=)`` reaches the policy its FA4 calls run under."""
+    _fake_fa4_utils(monkeypatch, disabled=True)
+    _policy(monkeypatch, operator=None)
+    seen = []
+
+    def fake_calls(q, k, v, softmax_scale, causal, seqused_k):
+        seen.append(fa4._fa4_2cta_forward_enabled())
+        return q, None
+
+    monkeypatch.setattr(fa4, "_run_fa4_calls", fake_calls)
+    q = torch.zeros(1, 4, 2, 8, dtype=torch.bfloat16)
+    fa4.flash_attention_4(q, q, q, softmax_scale=1.0, two_cta=True)
+    fa4.flash_attention_4(q, q, q, softmax_scale=1.0)
+    assert seen == [True, False]
+
+
+@pytest.mark.cpu_only
 def test_two_cta_hook_installs_once(monkeypatch):
     utils = _fake_fa4_utils(monkeypatch, disabled=True)
     _policy(monkeypatch, operator=None)
@@ -601,17 +636,21 @@ def _unrelated_reader_during_override(get_default):
     inside, done, seen = threading.Event(), threading.Event(), []
 
     def other_caller():
-        inside.wait()
-        seen.append(get_default(is_fwd=True))
+        if inside.wait(timeout=30):
+            seen.append(get_default(is_fwd=True))
         done.set()
 
     thread = threading.Thread(target=other_caller)
     thread.start()
-    with fa4._fa4_forward_policy(True):
-        assert get_default(is_fwd=True) is False
+    try:
+        with fa4._fa4_forward_policy(True):
+            assert get_default(is_fwd=True) is False
+            inside.set()
+            assert done.wait(timeout=5)  # not blocked: the override is per thread, no lock is held
+    finally:
         inside.set()
-        assert done.wait(timeout=5)  # not blocked: the override is per thread, no lock is held
-    thread.join()
+        thread.join(timeout=30)
+    assert not thread.is_alive()
     return seen
 
 
@@ -629,10 +668,10 @@ def test_two_cta_call_leaves_a_concurrent_unrelated_caller_alone(monkeypatch):
 @pytest.mark.cpu_only
 def test_two_cta_scope_on_installed_fa4_reaches_its_forward_and_no_other_caller(monkeypatch):
     """On the installed FA4, the getter its forward reads is wrapped and scoped to the H3 thread."""
-    fa_utils = pytest.importorskip("flash_attn.cute.utils")
-    interface = pytest.importorskip("flash_attn.cute.interface")
-    if importlib.metadata.version("flash-attn-4") not in fa4._FA4_2CTA_HOOK_VERSIONS:
-        pytest.skip("installed FA4 is not one the hook wraps")
+    # The pinned FA4 must be one the hook wraps; otherwise SM 107 loses the 2-CTA forward.
+    assert importlib.metadata.version("flash-attn-4") in fa4._FA4_2CTA_HOOK_VERSIONS
+    fa_utils = importlib.import_module("flash_attn.cute.utils")
+    interface = importlib.import_module("flash_attn.cute.interface")
     monkeypatch.setattr(fa_utils, "_get_disable_2cta_default", fa_utils._get_disable_2cta_default)
     monkeypatch.setattr(fa_utils, "_fa_disable_2cta_enabled", True)
     monkeypatch.setattr(fa_utils, "_fa_disable_2cta_cuda12", False)
@@ -648,29 +687,48 @@ def test_two_cta_scope_on_installed_fa4_reaches_its_forward_and_no_other_caller(
     assert fa_utils._get_disable_2cta_default(is_fwd=True) is True
 
 
+class _FakeDeviceTensor:
+    """A BF16 CUDA tensor on one GPU, for the adapter's per-call request."""
+
+    is_cuda = True
+    dtype = torch.bfloat16
+
+    def __init__(self, index: int) -> None:
+        self.device = torch.device("cuda", index)
+
+    def to(self, dtype: torch.dtype) -> "_FakeDeviceTensor":
+        return self
+
+
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("sm", "expected"), [(100, False), (103, False), (107, True)])
-def test_h3_fa4_passes_arch_policy_to_each_call(monkeypatch, sm, expected):
-    monkeypatch.setattr(h3_fa4, "get_sm_version", lambda: sm)
+def test_h3_fa4_asks_for_2cta_on_the_gpu_of_each_call(monkeypatch):
+    """One adapter on a host whose GPU 0 is SM100 and GPU 1 is SM107: each call's own GPU decides."""
+    capabilities = {0: (10, 0), 1: (10, 7)}
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda device=None: capabilities[torch.device(device).index],
+    )
     adapter = h3_fa4.H3FA4Attention.build(
         None, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
     )
-    assert adapter.two_cta is expected
-
-    q = torch.zeros(1, 2, 2, 64, dtype=torch.bfloat16)
-    op = Mock(return_value=(q, None))
+    op = Mock()
     monkeypatch.setattr(fa4, "flash_attention_4", op)
     between = Mock()
-    adapter.forward(q, q, q)
-    adapter.forward_last_head_apart(q, q, q, between=between)
-    adapter.last_head_apart_decline(q, q)
-    op.assert_called_once_with(
-        q, q, q, softmax_scale=adapter.scale, seqused_k=None, two_cta=expected
-    )
-    op.last_head_apart.assert_called_once_with(
-        q, q, q, softmax_scale=adapter.scale, between=between, seqused_k=None, two_cta=expected
-    )
-    op.last_head_apart_decline.assert_called_once_with(q, q, two_cta=expected)
+    cpu = torch.zeros(1, 2, 2, 64, dtype=torch.bfloat16)
+    for q, expected in ((_FakeDeviceTensor(0), False), (_FakeDeviceTensor(1), True), (cpu, False)):
+        op.reset_mock()
+        op.return_value = (q, None)
+        adapter.forward(q, q, q)
+        adapter.forward_last_head_apart(q, q, q, between=between)
+        adapter.last_head_apart_decline(q, q)
+        op.assert_called_once_with(
+            q, q, q, softmax_scale=adapter.scale, seqused_k=None, two_cta=expected
+        )
+        op.last_head_apart.assert_called_once_with(
+            q, q, q, softmax_scale=adapter.scale, between=between, seqused_k=None, two_cta=expected
+        )
+        op.last_head_apart_decline.assert_called_once_with(q, q, two_cta=expected)
 
 
 @pytest.mark.cpu_only
