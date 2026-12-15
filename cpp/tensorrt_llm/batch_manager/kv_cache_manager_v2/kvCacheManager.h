@@ -219,6 +219,19 @@ public:
     //! Restore expired, unreferenced pages to the default retention priority.
     void refreshRetention();
 
+    // ---- Layer-wise onboarding (see StorageManager::setLayerwiseOnboard). All take the exclusive API lock. ----
+
+    //! Enables deferred, layer-ordered host->GPU copies for KvCache::resume(deferOnboard=true).
+    void setLayerwiseOnboard(bool enable, int layerGroups);
+    //! Issues every deferred copy; `waiter` waits for the deferred whole-page copies. True when anything was issued.
+    bool flushOnboard(CUstream waiter);
+    //! Makes `stream` wait for the flushed copies of one layer.
+    void waitLayerOnboard(LayerId layerId, CUstream stream) const;
+    //! Flushes and makes `stream` wait for every copy; retires the per-layer events.
+    void waitAllOnboard(CUstream stream);
+    //! True while copies are pending or issued copies have events no waitAllOnboard() has retired.
+    bool hasOnboardEvents() const;
+
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
 

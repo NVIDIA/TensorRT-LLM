@@ -371,6 +371,12 @@ UniqPageLock::~UniqPageLock()
         {
             Page& p = *page();
             TLLM_CHECK_DEBUG(p.cacheLevel == kHotLevel && !p.scheduledForEviction());
+            // While layer-wise onboarding copies are outstanding, a reader may have released this page without
+            // waiting for them; the next reader then waits for them through the page's readiness.
+            if (p.manager->hasOnboardEvents())
+            {
+                p.manager->appendOnboardIssued(finishEvents);
+            }
             // Set readyEvent to the merged finish events of all readers. For committed (read-only)
             // pages, this means the next reader will wait for prior reads to complete, which is
             // unnecessary but correct. See the CommittedPage comment in page.h for rationale.
@@ -581,12 +587,30 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
     }
 
-    // Wait for all ready events on KvCache's stream (deduplicated).
+    // Wait for all ready events on KvCache's stream (deduplicated). Under an onboarding deferral the stream skips
+    // pages whose copy is still pending: their readers wait per layer instead (StorageManager::setLayerwiseOnboard).
+    // Without one, a pending page is copied first.
     {
+        bool const deferring = storeMgr->deferringOnboard();
+        if (!deferring && storeMgr->hasPendingOnboard())
+        {
+            for (auto const& t : targets)
+            {
+                if (storeMgr->isOnboardPending(*t.page))
+                {
+                    storeMgr->flushPendingOnboard(kvCache.cudaStream());
+                    break;
+                }
+            }
+        }
         std::vector<CUevent> readyEvents;
         readyEvents.reserve(targets.size());
         for (auto const& t : targets)
+        {
+            if (deferring && storeMgr->isOnboardPending(*t.page))
+                continue;
             readyEvents.push_back(t.page->readyEvent.handle());
+        }
         streamWaitEvents(reinterpret_cast<CudaStream>(kvCache.cudaStream()), std::move(readyEvents));
     }
 

@@ -621,7 +621,7 @@ void KvCache::activate()
 }
 
 bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<LifeCycleId>> optionalReuseGroups,
-    std::optional<std::map<LifeCycleId, int>> optionalReuseEndpoints)
+    std::optional<std::map<LifeCycleId, int>> optionalReuseEndpoints, bool deferOnboard)
 {
     KVCM2_API_GUARD();
     TLLM_CHECK(mStatus == Status::SUSPENDED);
@@ -674,6 +674,20 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     auto& storageMgr = mManager->storage();
 
     LifeCycleId numLc = storageMgr.numLifeCycles();
+
+    bool const deferringOnboard = deferOnboard && storageMgr.layerwiseOnboardEnabled();
+    if (deferringOnboard)
+    {
+        storageMgr.beginOnboardDeferral();
+    }
+    auto endOnboardDeferral = FuncGuard(
+        [&]()
+        {
+            if (deferringOnboard)
+            {
+                storageMgr.endOnboardDeferral();
+            }
+        });
 
     // Snapshot source levels before allocation or activation can migrate the selected pages.
     ReusedBlocksByLevelByLifeCycle optionalReusedByLevel;
@@ -954,8 +968,15 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             srcLocks.push_back(lock);
             copiedSources[lcIdx] = lock->page();
 
-            CacheLevel const sourceLevel = lock->page()->cacheLevel;
-            storageMgr.copySlotData(lcIdx, kHotLevel, sourceLevel, newSlot.slotId(), lock->page()->slotId(), cudaStr);
+            // A source whose own onboarding is deferred is copied from its host copy, by the flush.
+            std::optional<CacheLevel> const deferredSourceLevel
+                = storageMgr.deferCopyFromPendingPage(lcIdx, newSlot, *lock->page());
+            CacheLevel const sourceLevel = deferredSourceLevel.value_or(lock->page()->cacheLevel);
+            if (!deferredSourceLevel.has_value())
+            {
+                storageMgr.copySlotData(
+                    lcIdx, kHotLevel, sourceLevel, newSlot.slotId(), lock->page()->slotId(), cudaStr);
+            }
             if ((!mManager->lifeCycles().isSsm(lcIdx)) && (recordManagerStats || recordRequestStats))
             {
                 bool const changed = mPendingStats.recordAllocationRange(lcIdx, sourceOrdinal, sourceOrdinal + 1,
@@ -1138,6 +1159,14 @@ void KvCache::suspend()
     mOptionalCandidates.clear();
     TLLM_CHECK_DEBUG(_checkSanity());
     TLLM_CHECK_DEBUG(!mFinishEvent.has_value());
+
+    // Unlocking may hand pending pages, or private slots a deferred copy targets, to other owners; the readiness it
+    // leaves on them is recorded on this stream, which therefore waits for the copies first.
+    if (auto& storage = mManager->storage(); storage.hasPendingOnboard() || storage.hasOnboardEvents())
+    {
+        storage.flushPendingOnboard(cudaStream());
+        storage.waitOnboardIssued(cudaStream());
+    }
 
     // Copy data from external buffers back to internal vectors (mirrors Python's suspend).
     for (BeamIndex bi{0}; bi < mBeamWidth; ++bi)
@@ -1332,6 +1361,14 @@ void KvCache::close()
         mManager->tryUpdateTargetRatios();
     }
 
+    // Only an active cache holds locks on pending pages or on private slots a deferred copy targets. The readiness
+    // its unlocks leave on them is recorded on this stream, which therefore waits for the copies first.
+    if (auto& storage = mManager->storage();
+        mStatus == Status::ACTIVE && (storage.hasPendingOnboard() || storage.hasOnboardEvents()))
+    {
+        storage.flushPendingOnboard(cudaStream());
+        storage.waitOnboardIssued(cudaStream());
+    }
     // Record event scope — mirrors Python's `with self._record_event()`.
     // Python always enters _record_event() here; _cuda_stream is valid for both ACTIVE and SUSPENDED.
     {

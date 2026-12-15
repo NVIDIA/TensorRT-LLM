@@ -986,6 +986,41 @@ void KvCacheManager::refreshRetention()
     mStorage->refreshRetention();
 }
 
+void KvCacheManager::setLayerwiseOnboard(bool enable, int layerGroups)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    mStorage->setLayerwiseOnboard(enable, layerGroups);
+}
+
+bool KvCacheManager::flushOnboard(CUstream waiter)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return mStorage->flushPendingOnboard(waiter);
+}
+
+void KvCacheManager::waitLayerOnboard(LayerId layerId, CUstream stream) const
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    mStorage->waitLayerOnboard(layerId, stream);
+}
+
+void KvCacheManager::waitAllOnboard(CUstream stream)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    mStorage->waitAllOnboard(stream);
+}
+
+bool KvCacheManager::hasOnboardEvents() const
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return mStorage->hasOnboardEvents() || mStorage->hasPendingOnboard();
+}
+
 bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest)
 {
     KVCM2_API_GUARD();

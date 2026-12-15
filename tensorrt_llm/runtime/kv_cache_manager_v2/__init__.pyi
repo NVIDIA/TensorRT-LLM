@@ -1027,8 +1027,13 @@ class _KVCache:
         cuda_stream: CudaStream | None = None,
         optional_reuse_groups: Sequence[LayerGroupId] | None = None,
         optional_reuse_endpoints: dict[LayerGroupId, int] | None = None,
+        defer_onboard: bool = False,
     ) -> bool:
         """Lock this cache's pages at their required levels.
+
+        ``defer_onboard``: with layer-wise onboarding on (:meth:`KVCacheManager.set_layerwise_onboard`),
+        host->GPU copies wait for :meth:`KVCacheManager.flush_onboard` and the stream does not wait
+        for them; readers wait per layer (:meth:`KVCacheManager.wait_layer_onboard`).
 
         Returns ``False`` when utilisation is too high or pages cannot be had. Raises while
         it belongs to a :class:`Batch`, for the same reason as :meth:`suspend` -- locking
@@ -2043,6 +2048,24 @@ class KVCacheManager:
         """
         ...
     def refresh_retention(self) -> None: ...
+    def set_layerwise_onboard(self, enable: bool, layer_groups: int) -> None:
+        """Defer host->GPU copies of ``resume(defer_onboard=True)`` and issue them layer by layer.
+
+        ``layer_groups`` bounds the per-layer events: each life cycle's layers are split into at
+        most that many contiguous groups. Disabling raises while copies are pending.
+        """
+    def flush_onboard(self, cuda_stream: CudaStream) -> bool:
+        """Issue every deferred copy; ``cuda_stream`` waits for whole-page copies into private slots.
+
+        Returns whether anything was issued.
+        """
+    def wait_layer_onboard(self, layer_id: LayerId, cuda_stream: CudaStream) -> None:
+        """Make ``cuda_stream`` wait for the issued onboarding copies of one layer."""
+    def wait_all_onboard(self, cuda_stream: CudaStream) -> None:
+        """Flush, make ``cuda_stream`` wait for every onboarding copy, and retire the per-layer events."""
+    @property
+    def has_onboard_events(self) -> bool:
+        """Whether copies are pending or issued copies have events no wait_all_onboard retired."""
     def prefetch_reuse(
         self, reuse_scope: ReuseScope, input_tokens: Sequence[TokenIdExt], target: CacheLevel
     ) -> bool:

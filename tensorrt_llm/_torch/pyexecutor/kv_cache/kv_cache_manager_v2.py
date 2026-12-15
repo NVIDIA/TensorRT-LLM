@@ -168,6 +168,7 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
+from .kv_layerwise_onboard import LayerwiseOnboard
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
 from .sparse_offload_memory import (
@@ -7798,18 +7799,49 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache.is_active:
             return True
         stream = self._cache_stream(req_id)
+        defer_onboard = req_id == self._defer_onboard_request_id
+        if defer_onboard:
+            # Even a resume that fails may have deferred the copies of pages it migrated before failing.
+            self.layerwise_onboard.note_deferred()
         if not (
             kv_cache.resume(stream)
-            if optional_reuse_groups is None and optional_reuse_endpoints is None
+            if optional_reuse_groups is None
+            and optional_reuse_endpoints is None
+            and not defer_onboard
             else kv_cache.resume(
                 stream,
                 optional_reuse_groups=optional_reuse_groups,
                 optional_reuse_endpoints=optional_reuse_endpoints,
+                defer_onboard=defer_onboard,
             )
         ):
             return False
         self._restore_page_index_bufs(req_id, kv_cache)
         return True
+
+    def _may_defer_onboard(self, req: LlmRequest) -> bool:
+        """Whether ``req``'s context resume may leave its host->GPU copies to the step's flush.
+
+        Only a request whose pages the forward alone fills and reads: not a disaggregated
+        generation request or a connector-served one (their transfers write the pages), and not
+        one resumed on the allocation side stream.
+        """
+        return (
+            self.layerwise_onboard is not None
+            and not req.is_disagg_generation_init_state
+            and req.py_request_id not in self._on_allocation_stream
+            and not self._connector_may_serve(req)
+        )
+
+    def _resume_context_cache_for_step(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
+        """``_resume_context_cache``, deferring host->GPU copies when layer-wise onboarding allows."""
+        if not self._may_defer_onboard(req):
+            return self._resume_context_cache(req, kv_cache)
+        self._defer_onboard_request_id = req.py_request_id
+        try:
+            return self._resume_context_cache(req, kv_cache)
+        finally:
+            self._defer_onboard_request_id = None
 
     def _resume_context_cache(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
         """Resume context pages; subclasses may select model-specific reuse groups."""
@@ -8224,7 +8256,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 # Connector loads need persistent destination pages; scratch
                 # slots are reserved for local prefill.
                 kv_cache.enable_swa_scratch_reuse = False
-            if not self._resume_context_cache(req, kv_cache):
+            if not self._resume_context_cache_for_step(req, kv_cache):
                 return None
             return kv_cache.num_committed_tokens
 
@@ -8234,7 +8266,7 @@ class KVCacheManagerV2(BaseResourceManager):
         assert kv_cache is not None, (
             f"KV cache missing for non-first context chunk, request {req.py_request_id}"
         )
-        if not self._resume_context_cache(req, kv_cache):
+        if not self._resume_context_cache_for_step(req, kv_cache):
             return None
         return kv_cache.num_committed_tokens
 
@@ -8990,6 +9022,9 @@ class KVCacheManagerV2(BaseResourceManager):
     @nvtx_range("prepare_resources_kv_cache_manager_v2")
     def prepare_resources(self, scheduled_batch: ScheduledRequests):
         self.impl.refresh_retention()
+        if self.layerwise_onboard is not None:
+            # Issue the step's deferred onboarding copies, layer by layer, ahead of the forward.
+            self.layerwise_onboard.flush(self._stream.cuda_stream)
         if self.is_draft:
             # Mirror the main manager. Under one-model spec decoding the
             # scheduler may already have created the context cache.
@@ -9681,6 +9716,39 @@ class KVCacheManagerV2(BaseResourceManager):
         storage statistics) keep the GIL when its API lock is free (a model opt-in,
         RuntimeHooks.kv_cache_gil_fast_path; TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1 still wins)."""
         self.impl.set_gil_fast_path(bool(enabled))
+
+    # Layer-wise onboarding driver (enable_layerwise_onboard); None while this manager onboards whole migrations.
+    layerwise_onboard: Optional[LayerwiseOnboard] = None
+    # The request whose context resume defers its host->GPU copies (_resume_context_cache_for_step).
+    _defer_onboard_request_id: Optional[int] = None
+
+    def enable_layerwise_onboard(self) -> bool:
+        """Onboard host-tier pages layer by layer (RuntimeHooks.kv_layerwise_onboard).
+
+        A context resume then leaves its host->GPU copies to ``prepare_resources``, which issues
+        them in layer order, and :meth:`wait_layer_onboarded` orders each layer's readers after its
+        own copies. For a manager whose attention calls :meth:`wait_layer_onboarded` before it
+        reads every layer. Returns whether it was armed: a draft manager, a sizing dry run and a
+        manager without a host tier to onboard from stay on whole-migration waits.
+        """
+        if self.layerwise_onboard is not None:
+            return True
+        if self.is_draft or self.is_estimating_kv_cache or not self._can_evict:
+            return False
+        self.layerwise_onboard = LayerwiseOnboard(
+            self.impl, self.layer_offsets, self._layerwise_last_target_layer()
+        )
+        self._layer_onboard_wait = self.layerwise_onboard.wait_layer
+        return True
+
+    def _layerwise_last_target_layer(self) -> Optional[int]:
+        """The last local layer the target forward attends; its wait retires every onboarding event."""
+        draft_layers = set(self._legacy_draft_layer_ids)
+        draft_layers.update(
+            layer.global_layer_id for layer in self._appended_draft_layer_specs.values()
+        )
+        target_layers = [layer for layer in self.layer_offsets if layer not in draft_layers]
+        return max(target_layers) if target_layers else None
 
     def _get_storage_statistics(self, cache_level: CacheLevel):
         return self.impl.get_storage_statistics(cache_level)
@@ -11609,6 +11677,8 @@ class KVCacheManagerV2(BaseResourceManager):
         return None
 
     def shutdown(self):
+        if self.layerwise_onboard is not None:
+            self.layerwise_onboard.wait_all(self._stream.cuda_stream)
         try:
             self._shutdown_caches()
         finally:
@@ -12324,6 +12394,17 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._after_shrink(req.py_request_id, kv_cache)
             self._allocated_draft_lens.pop(req.py_request_id, None)
             self.try_commit_generation_blocks(req)
+
+    # Layer-wise host-tier onboarding (wait_layer_onboarded): orders a stream after one layer's onboarding copies;
+    # None while this manager onboards whole migrations, which the execution stream waits for before the forward.
+    _layer_onboard_wait: Optional[Callable[[int, Optional[int]], None]] = None
+
+    def wait_layer_onboarded(self, layer_idx: int, stream: Optional[int] = None) -> None:
+        """Order ``stream`` (a CUDA stream handle; None: the current stream) after the host-tier onboarding copies of
+        ``layer_idx``. An attention backend calls it before it reads a layer's cache; a no-op unless this manager
+        onboards layer by layer."""
+        if self._layer_onboard_wait is not None:
+            self._layer_onboard_wait(layer_idx, stream)
 
     def keep_growth_blocks(self) -> None:
         """Keep a decoding request's growth block across a draft shrink (``_kept_generation_capacity``),

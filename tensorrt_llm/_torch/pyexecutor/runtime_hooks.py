@@ -504,6 +504,14 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_cache_gil_fast_path: probe_reuse / no-alloc resize run with
     # the GIL held when the manager lock is free; the manager's locking is engine-owned.
     kv_cache_gil_fast_path: bool = False
+    # The target KV cache manager V2 onboards host-tier pages layer by layer: a context resume defers its host->GPU
+    # copies, prepare_resources issues them in layer order on a high-priority stream with one event per layer, and
+    # KVCacheManagerV2.wait_layer_onboarded(layer_idx) orders a layer's readers after that layer's copies alone, so the
+    # forward overlaps the transfer. Only for a model whose attention calls wait_layer_onboarded before it reads each
+    # layer's cache. Applied by the KV cache creator to the target manager when it has a host tier.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_layerwise_onboard: deferred, layer-ordered host->GPU
+    # onboarding; page migration and its copy streams are the manager's.
+    kv_layerwise_onboard: bool = False
     # Generation-only requests a disaggregated generation worker admits beyond max_batch_size so their KV lands while
     # the batch decodes (disagg_gen_prefetch.py; where it applies). Read by the engine before any pool is sized;
     # TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS overrides it.

@@ -2896,6 +2896,9 @@ class KvCacheCreator:
             **self._unified_draft_cache_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
+        if not estimating_kv_cache:
+            _arm_kv_layerwise_onboard(kv_cache_manager,
+                                      self._model_engine.model)
 
         if not self._skip_est:
             # When SWA is enabled, max_seq_len is updated inside kv_cache_manager.
@@ -5206,6 +5209,19 @@ def _arm_kv_cache_gil_fast_path(manager, model) -> None:
         return
     if runtime_hooks_of(model).kv_cache_gil_fast_path:
         manager.enable_gil_fast_path()
+
+
+def _arm_kv_layerwise_onboard(manager, model) -> None:
+    """Onboard the target KV cache manager V2's host-tier pages layer by layer when ``model``'s hooks
+    ask for it (RuntimeHooks.kv_layerwise_onboard); every other manager waits for whole migrations."""
+    if not isinstance(manager, KVCacheManagerV2):
+        return
+    if not runtime_hooks_of(model).kv_layerwise_onboard:
+        return
+    if not manager.enable_layerwise_onboard():
+        logger.info(
+            "kv_layerwise_onboard: the KV cache has no host tier to onboard from; "
+            "onboarding stays whole-migration.")
 
 
 def _create_kv_cache_manager(

@@ -868,6 +868,15 @@ StorageManager::~StorageManager()
 
 void StorageManager::destroy()
 {
+    // Teardown flushes like any other reader: a pending page still holds its host source.
+    if (!mLevels.empty())
+    {
+        _flushAllPendingOnboard();
+    }
+    mOnboardDoneEvents.clear();
+    mUnwaitedOnboardCopyEvents.clear();
+    mLayerOnboardEvents.clear();
+    _releaseOnboardResources();
     // A transfer that missed its deadline gets one more transfer timeout to quiesce. One that still has not may yet
     // access its staging lease, its chunks and its client's registrations: all of them are leaked rather than reused.
     bool leakStaging = false;
@@ -2300,6 +2309,47 @@ void StorageManager::recordDroppedPage(Page const& page, bool belowPriorityThres
 void StorageManager::copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, CacheLevel srcLevel, SlotId dstSlotId,
     SlotId srcSlotId, CUstream stream)
 {
+    if (srcLevel == kHotLevel && !mPendingOnboardPages.empty())
+    {
+        // The source's GPU slot holds no data until its deferred copy is issued: a pending page's, or a private slot
+        // a deferred whole-page copy targets. The flush makes `stream` wait for the whole-page copies; a pending
+        // page's readiness then covers its own copy.
+        PoolGroupIndex const srcPgIdx = getPoolGroupIndex(kHotLevel, lifeCycle);
+        int32_t const srcPageIndex = slotIdToPageIndexValue(srcSlotId);
+        SharedPtr<Page> source;
+        bool copyTarget = false;
+        for (auto const& [page, pending] : mPendingOnboardPages)
+        {
+            if (page->slotId() == srcSlotId && getPoolGroupIndex(kHotLevel, page->lifeCycle) == srcPgIdx)
+            {
+                source = pending.page;
+                break;
+            }
+        }
+        for (auto const& [key, pairs] : mPendingOnboardCopies)
+        {
+            copyTarget = copyTarget
+                || (getPoolGroupIndex(kHotLevel, key.second) == srcPgIdx
+                    && std::any_of(pairs.begin(), pairs.end(),
+                        [srcPageIndex](PageIndexPair const& pair) { return pair.dst == srcPageIndex; }));
+        }
+        if (source || copyTarget)
+        {
+            flushPendingOnboard(stream);
+        }
+        if (source)
+        {
+            source->readyEvent.waitInStream(reinterpret_cast<CudaStream>(stream));
+        }
+    }
+    if (srcLevel == kHotLevel && !mUnwaitedOnboardCopyEvents.empty())
+    {
+        // A whole-page copy an earlier flush issued with no stream to order it on may have filled this source.
+        for (auto const& event : mUnwaitedOnboardCopyEvents)
+        {
+            event.waitInStream(reinterpret_cast<CudaStream>(stream));
+        }
+    }
     LayerGroupId const batchingLayerGroupId = getMigrationBatchingLayerGroupId(dstLevel, srcLevel, lifeCycle);
     PageIndexPair const pageIndex{slotIdToPageIndexValue(dstSlotId), slotIdToPageIndexValue(srcSlotId)};
     submitMigrationBatch(dstLevel, srcLevel, batchingLayerGroupId, &pageIndex, 1, stream);
@@ -2331,6 +2381,11 @@ std::optional<CacheTier> StorageManager::sparseBackingMedium() const
 
 void StorageManager::releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot)
 {
+    if (level == kHotLevel)
+    {
+        // A private slot whose deferred whole-page copy is not issued yet must not reach another owner first.
+        _flushIfCopyTarget(lc, slot);
+    }
     PoolGroupIndex pg = getPoolGroupIndex(level, lc);
     mLevels.at(level).storage->release(pg, std::move(slot));
 }
@@ -2902,6 +2957,12 @@ void StorageManager::forceEvict(CacheLevel level, TypedVec<PoolGroupIndex, SlotC
     std::vector<SharedPtr<Page>> keepAlive;
     auto evicted = mLevels.at(level).controller.evict(minNumPages, localityDomainFilter(level, localityDomainId));
     auto rescheduleEvictedPagesOnFailure = makeEvictionRollbackGuard(evicted);
+    for (auto const& pages : evicted)
+    {
+        // A pending page is copied before it is moved or dropped: dropping it would free a GPU slot its copy is
+        // still due to write.
+        _flushIfAnyPending(pages);
+    }
 
     if (isLastLiveLevel(level))
     {
@@ -3219,6 +3280,12 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
 
     auto evicted = ctrl.evict(numToEvict, domainFilter);
     auto rescheduleEvictedPagesOnFailure = makeEvictionRollbackGuard(evicted);
+    for (auto const& pages : evicted)
+    {
+        // A pending page is copied before it is moved or dropped: dropping it would free a GPU slot its copy is
+        // still due to write.
+        _flushIfAnyPending(pages);
+    }
     TypedVec<LifeCycleId, std::vector<SharedPtr<Page>>> acceptedPages(numLifeCycles());
 
     auto acceptFallenPages = [&](PoolGroupIndex pgIdx, SlotCount count)
@@ -3479,6 +3546,13 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
     SlotCount const numSlots = slotCountValueFromSize(srcPages.size());
     LifeCycleId const firstLifeCycle = srcPages.front()->lifeCycle;
     LayerGroupId const batchingLayerGroupId = getMigrationBatchingLayerGroupId(dstLevel, srcLevel, firstLifeCycle);
+    if (_canDeferOnboard(dstLevel, srcLevel, srcPages, updateSrc, defrag))
+    {
+        _deferOnboard(srcLevel, batchingLayerGroupId, srcPages, migrationRecorder, dstLocalityDomainId);
+        return std::nullopt;
+    }
+    // A pending page's GPU slot holds no data until its copy is issued.
+    _flushIfAnyPending(srcPages);
     PoolGroupIndex const srcPgIdx = getPoolGroupIndex(srcLevel, batchingLayerGroupId);
     PoolGroupIndex const dstPgIdx = getPoolGroupIndex(dstLevel, batchingLayerGroupId);
     TLLM_CHECK_DEBUG(std::all_of(srcPages.begin(), srcPages.end(),
@@ -4162,6 +4236,7 @@ void StorageManager::_offloadForSleep()
 
 void StorageManager::releaseMemory(bool discard)
 {
+    _flushAllPendingOnboard();
     TLLM_CHECK_WITH_INFO(!mSleepingPoolSlots.has_value(), "Cache memory is already released");
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> slotCounts(numCacheLevels());
     if (!discard)
@@ -4259,6 +4334,8 @@ void StorageManager::materializeMemory(bool zero)
 void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
     std::vector<SharedPtr<Page>> const& persistentPages, LocalityDomainId localityDomainId)
 {
+    // Defragmentation moves hot pages between slots.
+    _flushAllPendingOnboard();
     refreshRetention();
     auto& pg = poolGroup(level, pgIdx);
     auto& allocator = pg.slotAllocator(localityDomainId);
@@ -4389,6 +4466,7 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     TypedVec<PoolGroupIndex, float> const& ratioList,
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages)
 {
+    _flushAllPendingOnboard();
     auto& lvlStorage = *mLevels.at(level).storage;
     size_t const granularity = lvlStorage.poolSizeGranularity(lvlStorage.cacheTier());
     int const numDomains = lvlStorage.numLocalityDomains();
@@ -4941,6 +5019,582 @@ TypedVec<PoolGroupIndex, float> StorageManager::constrainPoolGroupRatio(
     // have to be: _needAdjustment treats this as a prediction of the allocator's own output
     // and re-fires until the two agree.
     return normalizeToRatio(gpuStorage.allMediaBytes(slotCountList));
+}
+
+// ---------------------------------------------------------------------------
+// Layer-wise onboarding
+// ---------------------------------------------------------------------------
+
+void StorageManager::setLayerwiseOnboard(bool enable, int layerGroups)
+{
+    if (!enable)
+    {
+        TLLM_CHECK_WITH_INFO(!hasPendingOnboard(), "Cannot disable layer-wise onboarding with copies pending");
+        mLayerwiseOnboard = false;
+        return;
+    }
+    TLLM_CHECK_WITH_INFO(layerGroups > 0, "layerGroups must be positive");
+    TLLM_CHECK_WITH_INFO(mOnboardDeferralDepth == 0, "Cannot change layer-wise onboarding during a deferral");
+    _buildLayerCopyPlans(layerGroups);
+    mLayerwiseOnboard = true;
+}
+
+void StorageManager::_buildLayerCopyPlans(int layerGroups)
+{
+    // Per life cycle: each layer's buffers as (pool, offset, size), grouped into `layerGroups` contiguous layer runs.
+    // Coalesced buffers are laid out layer-major within each pool, so a run usually maps to one range per pool.
+    LifeCycleId const numLc = numLifeCycles();
+    TypedVec<LifeCycleId, std::map<LayerId, std::vector<LayerCopyRange>>> byLayer(numLc);
+    for (auto const& [bufferId, attr] : mBufferAttr)
+    {
+        byLayer.at(attr.lifeCycleId)[bufferId.layerId].push_back(
+            LayerCopyRange{attr.poolIndex, attr.offset, attr.size});
+    }
+    // decodeRange() validates its arguments before it looks at the pages, so a call over zero pages asks the codec
+    // whether it can restore a range on its own.
+    static PageIndexPair const kProbePair{0, 0};
+    static std::byte const kProbeByte{};
+    TypedVec<LifeCycleId, std::vector<LayerCopyStep>> plans(numLc);
+    for (LifeCycleId lc{0}; lc < numLc; ++lc)
+    {
+        auto const& layers = byLayer.at(lc);
+        if (layers.empty() || mLifeCycles.isSsm(lc))
+        {
+            continue;
+        }
+        PoolGroupIndex const pgIdx = getPoolGroupIndex(kHotLevel, lc);
+        bool hostBacked = false;
+        for (PoolIndex pool{0}; pool < numPools(kHotLevel, pgIdx); ++pool)
+        {
+            hostBacked = hostBacked || poolMedium(kHotLevel, pgIdx, pool) != CacheTier::GPU_MEM;
+        }
+        if (hostBacked)
+        {
+            continue;
+        }
+        auto const& slotSizes = slotSize(kHotLevel, pgIdx);
+        size_t const numLayers = layers.size();
+        size_t const numSteps = std::min(numLayers, static_cast<size_t>(layerGroups));
+        std::vector<LayerCopyStep> steps(numSteps);
+        size_t index = 0;
+        for (auto const& [layerId, ranges] : layers)
+        {
+            auto& step = steps.at(index * numSteps / numLayers);
+            step.layers.push_back(layerId);
+            step.ranges.insert(step.ranges.end(), ranges.begin(), ranges.end());
+            ++index;
+        }
+        TypedVec<PoolIndex, size_t> covered(slotSizes.size(), 0);
+        bool valid = true;
+        for (auto& step : steps)
+        {
+            std::sort(step.ranges.begin(), step.ranges.end(),
+                [](LayerCopyRange const& a, LayerCopyRange const& b)
+                { return std::tie(a.poolIndex, a.offset) < std::tie(b.poolIndex, b.offset); });
+            std::vector<LayerCopyRange> merged;
+            for (auto const& range : step.ranges)
+            {
+                if (range.poolIndex.value() < 0 || range.poolIndex >= slotSizes.size() || range.numBytes == 0
+                    || range.offset + range.numBytes > slotSizes.at(range.poolIndex))
+                {
+                    valid = false;
+                    break;
+                }
+                covered.at(range.poolIndex) += range.numBytes;
+                if (!merged.empty() && merged.back().poolIndex == range.poolIndex
+                    && merged.back().offset + merged.back().numBytes == range.offset)
+                {
+                    merged.back().numBytes += range.numBytes;
+                }
+                else
+                {
+                    merged.push_back(range);
+                }
+            }
+            step.ranges = std::move(merged);
+            for (auto const& range : step.ranges)
+            {
+                valid = valid
+                    && mColdPageCodec->decodeRange(lc, &kProbeByte, &kProbePair, 0, range.poolIndex, range.offset,
+                        range.numBytes, reinterpret_cast<cudaStream_t>(_onboardStream()));
+            }
+        }
+        // Every byte of the slot must belong to exactly one layer; otherwise keep whole-page copies.
+        for (PoolIndex pool{0}; valid && pool < slotSizes.size(); ++pool)
+        {
+            valid = covered.at(pool) == slotSizes.at(pool);
+        }
+        if (valid)
+        {
+            plans.at(lc) = std::move(steps);
+        }
+        else
+        {
+            TLLM_LOG_WARNING(
+                "Layer-wise onboarding disabled for life cycle %d: its slot is not tiled by layer buffers the "
+                "cold-page codec can restore one range at a time",
+                lc.value());
+        }
+    }
+    mLayerCopyPlans = std::move(plans);
+}
+
+bool StorageManager::hasLayerCopyPlan(LifeCycleId lifeCycle) const
+{
+    return lifeCycle < mLayerCopyPlans.size() && !mLayerCopyPlans.at(lifeCycle).empty();
+}
+
+void StorageManager::beginOnboardDeferral() noexcept
+{
+    ++mOnboardDeferralDepth;
+}
+
+void StorageManager::endOnboardDeferral() noexcept
+{
+    TLLM_CHECK_DEBUG(mOnboardDeferralDepth > 0);
+    --mOnboardDeferralDepth;
+}
+
+bool StorageManager::isOnboardPending(Page const& page) const
+{
+    return !mPendingOnboardPages.empty() && mPendingOnboardPages.count(&page) != 0;
+}
+
+template <typename Pages>
+void StorageManager::_flushIfAnyPending(Pages const& pages, std::optional<CUstream> waiter)
+{
+    if (mPendingOnboardPages.empty())
+    {
+        return;
+    }
+    for (auto const& page : pages)
+    {
+        if (page && isOnboardPending(*page))
+        {
+            flushPendingOnboard(waiter);
+            return;
+        }
+    }
+}
+
+void StorageManager::_flushAllPendingOnboard()
+{
+    if (!mPendingOnboardPages.empty())
+    {
+        flushPendingOnboard(std::nullopt);
+    }
+}
+
+void StorageManager::_flushIfCopyTarget(LifeCycleId lifeCycle, Slot& slot)
+{
+    if (mPendingOnboardCopies.empty() || !slot.hasValidSlot())
+    {
+        return;
+    }
+    PoolGroupIndex const pgIdx = getPoolGroupIndex(kHotLevel, lifeCycle);
+    int32_t const pageIndex = slotIdToPageIndexValue(slot.slotId());
+    bool targeted = false;
+    for (auto const& [key, pairs] : mPendingOnboardCopies)
+    {
+        if (getPoolGroupIndex(kHotLevel, key.second) == pgIdx)
+        {
+            targeted = targeted
+                || std::any_of(pairs.begin(), pairs.end(),
+                    [pageIndex](PageIndexPair const& pair) { return pair.dst == pageIndex; });
+        }
+    }
+    if (!targeted)
+    {
+        return;
+    }
+    flushPendingOnboard(std::nullopt);
+    // The copy is now issued without a waiter: the slot's next owner waits for it through the slot's readiness.
+    std::vector<CachedCudaEvent> events{slot.readyEvent};
+    events.insert(events.end(), mUnwaitedOnboardCopyEvents.begin(), mUnwaitedOnboardCopyEvents.end());
+    slot.readyEvent = mergeEvents(events);
+}
+
+bool StorageManager::_canDeferOnboard(CacheLevel dstLevel, CacheLevel srcLevel,
+    std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, bool defrag) const
+{
+    if (!deferringOnboard() || !updateSrc || defrag || dstLevel != kHotLevel || srcLevel == kHotLevel
+        || cacheTier(srcLevel) != CacheTier::HOST_MEM || remoteLevel(srcLevel) != nullptr)
+    {
+        return false;
+    }
+    return std::all_of(srcPages.begin(), srcPages.end(),
+        [this](auto const& page)
+        {
+            if (!hasLayerCopyPlan(page->lifeCycle) || page->status() == PageStatus::LOCKED
+                || page->scheduledForEviction())
+            {
+                return false;
+            }
+            // A retained copy at the hot level would be taken back instead of copied.
+            auto const retained = mRetainedByPage.find(page.get());
+            return retained == mRetainedByPage.end() || retained->second->level != kHotLevel;
+        });
+}
+
+void StorageManager::_deferOnboard(CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
+    std::vector<SharedPtr<Page>> const& srcPages, MigrationRecorder const& migrationRecorder,
+    std::optional<LocalityDomainId> dstLocalityDomainId)
+{
+    PoolGroupIndex const dstPgIdx = getPoolGroupIndex(kHotLevel, batchingLayerGroupId);
+    auto& dstPoolGroup = poolGroup(kHotLevel, dstPgIdx);
+    LocalityDomainId const dstDomain = resolveLocalityDomain(kHotLevel, dstLocalityDomainId);
+    SlotCount const numSlots = slotCountValueFromSize(srcPages.size());
+    if (allocatableSlots(kHotLevel, dstPoolGroup, dstDomain) < numSlots)
+    {
+        throw OutOfPagesError("Not enough free slots for migration");
+    }
+    auto dstSlots = allocatePreferring(kHotLevel, dstPoolGroup, numSlots, dstDomain);
+    TLLM_CHECK_DEBUG_WITH_INFO(slotCountValueFromSize(dstSlots.size()) == numSlots, "dst_slots size mismatch");
+    try
+    {
+        if (migrationRecorder)
+        {
+            migrationRecorder(srcPages, dstSlots, srcLevel, kHotLevel);
+        }
+    }
+    catch (...)
+    {
+        for (auto& slot : dstSlots)
+        {
+            dstPoolGroup.release(std::move(slot));
+        }
+        throw;
+    }
+
+    // Nothing below can fail short of a CUDA or allocation error, so the pending state is committed page by page.
+    std::set<std::pair<std::string, int>> emittedCacheLevelUpdates;
+    for (std::size_t i = 0; i < srcPages.size(); ++i)
+    {
+        auto const& page = srcPages.at(i);
+        TLLM_CHECK_DEBUG(!isOnboardPending(*page));
+        // The copy waits for the host source and for whatever last used the GPU slot (the offload that freed it).
+        mPendingOnboardPriorEvents.push_back(page->readyEvent);
+        mPendingOnboardPriorEvents.push_back(dstSlots.at(i).readyEvent);
+        mPendingOnboardMigrations[{srcLevel, page->lifeCycle}].push_back(
+            PageIndexPair{slotIdToPageIndexValue(dstSlots.at(i).slotId()), slotIdToPageIndexValue(page->slotId())});
+
+        PendingOnboardPage pending;
+        pending.page = page;
+        pending.srcLevel = srcLevel;
+        pending.hostSlot = page->exchangeSlot(std::move(dstSlots.at(i)));
+        // Readers that do not take the per-layer events see the host source's readiness until the flush, which
+        // replaces it with the copy's completion. The GPU slot's own readiness is waited for only by the copy.
+        page->readyEvent = pending.hostSlot.readyEvent;
+        pending.deferredReadyEvent = page->readyEvent;
+        page->cacheLevel = kHotLevel;
+        if (mEventSink && page->isCommitted())
+        {
+            auto const& committed = static_cast<CommittedPage const&>(*page);
+            Block const* block = committed.block;
+            if (block && !block->isOrphan())
+            {
+                std::string const blockKey(reinterpret_cast<char const*>(block->key.data()), block->key.size());
+                if (emittedCacheLevelUpdates.insert({blockKey, committed.lifeCycle.value()}).second)
+                {
+                    mEventSink->addCacheLevelUpdated(block->key, srcLevel, kHotLevel, committed.lifeCycle);
+                }
+            }
+        }
+        mPendingOnboardPages.emplace(page.get(), std::move(pending));
+    }
+    recordMigration(kHotLevel, srcLevel, batchingLayerGroupId, srcPages.size());
+}
+
+std::optional<CacheLevel> StorageManager::deferCopyFromPendingPage(
+    LifeCycleId lifeCycle, Slot const& dstSlot, Page const& src)
+{
+    auto const it = mPendingOnboardPages.find(&src);
+    if (it == mPendingOnboardPages.end())
+    {
+        return std::nullopt;
+    }
+    auto const& pending = it->second;
+    TLLM_CHECK_DEBUG(src.lifeCycle == lifeCycle);
+    mPendingOnboardCopyPriorEvents.push_back(dstSlot.readyEvent);
+    mPendingOnboardCopyPriorEvents.push_back(pending.hostSlot.readyEvent);
+    mPendingOnboardCopies[{pending.srcLevel, lifeCycle}].push_back(
+        PageIndexPair{slotIdToPageIndexValue(dstSlot.slotId()), slotIdToPageIndexValue(pending.hostSlot.slotId())});
+    recordMigration(
+        kHotLevel, pending.srcLevel, getMigrationBatchingLayerGroupId(kHotLevel, pending.srcLevel, lifeCycle), 1);
+    return pending.srcLevel;
+}
+
+CUstream StorageManager::_onboardStream()
+{
+    if (mOnboardStream == nullptr)
+    {
+        // Highest priority: the copy kernel's CTAs are dispatched ahead of the forward it overlaps.
+        int leastPriority = 0;
+        int greatestPriority = 0;
+        cuCheck(cuCtxGetStreamPriorityRange(&leastPriority, &greatestPriority));
+        cuCheck(cuStreamCreateWithPriority(&mOnboardStream, CU_STREAM_NON_BLOCKING, greatestPriority));
+    }
+    return mOnboardStream;
+}
+
+bool StorageManager::flushPendingOnboard(std::optional<CUstream> waiter)
+{
+    if (waiter.has_value() && !mUnwaitedOnboardCopyEvents.empty())
+    {
+        // Private-slot copies issued by an earlier flush that had no stream to order them on.
+        for (auto const& event : mUnwaitedOnboardCopyEvents)
+        {
+            event.waitInStream(reinterpret_cast<CudaStream>(*waiter));
+        }
+        mUnwaitedOnboardCopyEvents.clear();
+    }
+    if (mPendingOnboardPages.empty())
+    {
+        TLLM_CHECK_DEBUG(mPendingOnboardMigrations.empty() && mPendingOnboardCopies.empty());
+        return false;
+    }
+    CUstream const stream = _onboardStream();
+    auto const cudaStream = reinterpret_cast<CudaStream>(stream);
+    auto handlesOf = [](std::vector<CachedCudaEvent> const& events)
+    {
+        std::vector<CUevent> handles;
+        handles.reserve(events.size());
+        for (auto const& event : events)
+        {
+            handles.push_back(event.handle());
+        }
+        return handles;
+    };
+
+    // Whole-page copies into private slots come first and gate only on their own slots: the caller writes new tokens
+    // into those slots, so its stream waits for them before any forward work.
+    if (!mPendingOnboardCopies.empty())
+    {
+        streamWaitEvents(cudaStream, handlesOf(mPendingOnboardCopyPriorEvents));
+        for (auto const& [key, pairs] : mPendingOnboardCopies)
+        {
+            LayerGroupId const batchingLayerGroupId
+                = getMigrationBatchingLayerGroupId(kHotLevel, key.first, key.second);
+            submitMigrationBatch(kHotLevel, key.first, batchingLayerGroupId, pairs.data(), pairs.size(), stream);
+        }
+        CachedCudaEvent copied(cudaStream);
+        if (waiter.has_value())
+        {
+            copied.waitInStream(reinterpret_cast<CudaStream>(*waiter));
+        }
+        else
+        {
+            mUnwaitedOnboardCopyEvents.push_back(std::move(copied));
+        }
+        mPendingOnboardCopies.clear();
+        mPendingOnboardCopyPriorEvents.clear();
+    }
+
+    // Layer-ordered migrations. The copy waits for the host sources and the offloads that freed its GPU slots;
+    // readers wait only for the layers they read.
+    streamWaitEvents(cudaStream, handlesOf(mPendingOnboardPriorEvents));
+
+    struct Group
+    {
+        LifeCycleId lifeCycle;
+        PageIndexPair const* pairs;
+        size_t numPairs;
+        void const* coldBase;
+    };
+
+    std::vector<PageIndexPair> allPairs;
+    bool deviceIndices = false;
+    for (auto const& [key, pairs] : mPendingOnboardMigrations)
+    {
+        allPairs.insert(allPairs.end(), pairs.begin(), pairs.end());
+        deviceIndices = deviceIndices || mPageIndexLocations.at(key.second) == PageIndexLocation::kDevice;
+    }
+    PageIndexPair const* devicePairs = nullptr;
+    if (deviceIndices && !allPairs.empty())
+    {
+        size_t const bytes = allPairs.size() * sizeof(PageIndexPair);
+        if (bytes > mOnboardIndexBytes)
+        {
+            if (mOnboardIndexBuffer != 0)
+            {
+                // Every reader of the old buffer was issued on the onboarding stream. Growth is rare (the capacity
+                // doubles), so a host wait is simpler than tracking the buffer's last use.
+                cuCheck(cuStreamSynchronize(stream));
+                cuCheck(cuMemFree(mOnboardIndexBuffer));
+                mOnboardIndexBuffer = 0;
+                mOnboardIndexBytes = 0;
+            }
+            size_t const capacity = std::max<size_t>(bytes * 2, 64u << 10u);
+            cuCheck(cuMemAlloc(&mOnboardIndexBuffer, capacity));
+            mOnboardIndexBytes = capacity;
+        }
+        copyToDeviceSyncSource(mOnboardIndexBuffer, allPairs.data(), allPairs.size(), stream);
+        devicePairs = reinterpret_cast<PageIndexPair const*>(mOnboardIndexBuffer);
+    }
+    std::vector<Group> groups;
+    size_t offset = 0;
+    for (auto const& [key, pairs] : mPendingOnboardMigrations)
+    {
+        auto const [srcLevel, lifeCycle] = key;
+        LayerGroupId const batchingLayerGroupId = getMigrationBatchingLayerGroupId(kHotLevel, srcLevel, lifeCycle);
+        PoolGroupIndex const coldPgIdx = getPoolGroupIndex(srcLevel, batchingLayerGroupId);
+        MemAddress const coldBase = mLevels.at(srcLevel).storage->getBaseAddress(coldPgIdx, PoolIndex{0}, SlotId{0});
+        bool const device = mPageIndexLocations.at(lifeCycle) == PageIndexLocation::kDevice;
+        PageIndexPair const* base = device ? devicePairs : allPairs.data();
+        groups.push_back(Group{lifeCycle, base + offset, pairs.size(), reinterpret_cast<void const*>(coldBase)});
+        offset += pairs.size();
+    }
+
+    // Steps of every life cycle in order of their first layer, one event after each.
+    std::vector<std::pair<LifeCycleId, size_t>> order;
+    std::set<LifeCycleId> lifeCycles;
+    for (auto const& group : groups)
+    {
+        lifeCycles.insert(group.lifeCycle);
+    }
+    for (LifeCycleId lc : lifeCycles)
+    {
+        for (size_t step = 0; step < mLayerCopyPlans.at(lc).size(); ++step)
+        {
+            order.emplace_back(lc, step);
+        }
+    }
+    std::stable_sort(order.begin(), order.end(),
+        [this](auto const& a, auto const& b)
+        {
+            return mLayerCopyPlans.at(a.first).at(a.second).layers.front()
+                < mLayerCopyPlans.at(b.first).at(b.second).layers.front();
+        });
+    for (auto const& [lc, stepIndex] : order)
+    {
+        LayerCopyStep const& step = mLayerCopyPlans.at(lc).at(stepIndex);
+        for (auto const& group : groups)
+        {
+            if (group.lifeCycle != lc)
+            {
+                continue;
+            }
+            for (auto const& range : step.ranges)
+            {
+                TLLM_CHECK_WITH_INFO(
+                    mColdPageCodec->decodeRange(lc, group.coldBase, group.pairs, group.numPairs, range.poolIndex,
+                        range.offset, range.numBytes, reinterpret_cast<cudaStream_t>(stream)),
+                    "Cold-page codec rejected a layer-wise onboarding range");
+            }
+        }
+        CachedCudaEvent const layerReady(cudaStream);
+        for (LayerId layer : step.layers)
+        {
+            mLayerOnboardEvents[layer].push_back(layerReady);
+        }
+    }
+    CachedCudaEvent const done(cudaStream);
+    mOnboardDoneEvents.push_back(done);
+
+    for (auto& entry : mPendingOnboardPages)
+    {
+        PendingOnboardPage& pending = entry.second;
+        Page& page = *pending.page;
+        if (page.readyEvent.handle() == pending.deferredReadyEvent.handle() || page.readyEvent.isClosed())
+        {
+            page.readyEvent = done;
+        }
+        else
+        {
+            // Readers recorded while the copy was pending (a lock released during the deferral).
+            std::vector<CachedCudaEvent> events{page.readyEvent, done};
+            page.readyEvent = mergeEvents(events);
+        }
+        // The host slot is reusable once the copy has read it, and, under disk write-through, once the write that
+        // may still read it has finished.
+        pending.hostSlot.readyEvent = done;
+        if (mDiskWriteThrough)
+        {
+            if (auto write = pendingDiskWrite(page); !write.isClosed())
+            {
+                std::vector<CachedCudaEvent> events{done, std::move(write)};
+                pending.hostSlot.readyEvent = mergeEvents(events);
+            }
+        }
+        releaseSlot(page.lifeCycle, pending.srcLevel, std::move(pending.hostSlot));
+    }
+    mPendingOnboardPages.clear();
+    mPendingOnboardMigrations.clear();
+    mPendingOnboardPriorEvents.clear();
+    return true;
+}
+
+void StorageManager::waitLayerOnboard(LayerId layerId, CUstream stream) const
+{
+    std::vector<CUevent> handles = layerOnboardEvents(layerId);
+    for (auto const& event : mUnwaitedOnboardCopyEvents)
+    {
+        handles.push_back(event.handle());
+    }
+    streamWaitEvents(reinterpret_cast<CudaStream>(stream), std::move(handles));
+}
+
+std::vector<CUevent> StorageManager::layerOnboardEvents(LayerId layerId) const
+{
+    std::vector<CUevent> handles;
+    if (auto const it = mLayerOnboardEvents.find(layerId); it != mLayerOnboardEvents.end())
+    {
+        for (auto const& event : it->second)
+        {
+            handles.push_back(event.handle());
+        }
+    }
+    return handles;
+}
+
+void StorageManager::waitOnboardIssued(CUstream stream) const
+{
+    std::vector<CUevent> handles;
+    for (auto const& event : mOnboardDoneEvents)
+    {
+        handles.push_back(event.handle());
+    }
+    for (auto const& event : mUnwaitedOnboardCopyEvents)
+    {
+        handles.push_back(event.handle());
+    }
+    streamWaitEvents(reinterpret_cast<CudaStream>(stream), std::move(handles));
+}
+
+void StorageManager::waitAllOnboard(CUstream stream)
+{
+    flushPendingOnboard(stream);
+    std::vector<CUevent> handles;
+    for (auto const& event : mOnboardDoneEvents)
+    {
+        handles.push_back(event.handle());
+    }
+    for (auto const& event : mUnwaitedOnboardCopyEvents)
+    {
+        handles.push_back(event.handle());
+    }
+    streamWaitEvents(reinterpret_cast<CudaStream>(stream), std::move(handles));
+    mOnboardDoneEvents.clear();
+    mUnwaitedOnboardCopyEvents.clear();
+    mLayerOnboardEvents.clear();
+}
+
+void StorageManager::_releaseOnboardResources() noexcept
+{
+    if (mOnboardStream == nullptr)
+    {
+        return;
+    }
+    // Teardown: the stream may still be reading the index buffer.
+    cuStreamSynchronize(mOnboardStream);
+    if (mOnboardIndexBuffer != 0)
+    {
+        cuMemFree(mOnboardIndexBuffer);
+        mOnboardIndexBuffer = 0;
+        mOnboardIndexBytes = 0;
+    }
+    cuStreamDestroy(mOnboardStream);
+    mOnboardStream = nullptr;
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

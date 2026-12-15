@@ -308,9 +308,13 @@ public:
     //
     // Refused while the cache belongs to a Batch: locking pages writes through the bound
     // Span, which is the Batch's staged row, so a member is resumed before it joins.
+    //
+    // deferOnboard: with layer-wise onboarding enabled on the manager, host->GPU copies are deferred
+    // until StorageManager::flushPendingOnboard, and the stream does not wait for them; readers then
+    // wait per layer (KvCacheManager::waitLayerOnboard). For a cache whose readers take those waits.
     bool resume(std::optional<CUstream> stream = std::nullopt,
         std::optional<std::vector<LifeCycleId>> optionalReuseGroups = std::nullopt,
-        std::optional<std::map<LifeCycleId, int>> optionalReuseEndpoints = std::nullopt);
+        std::optional<std::map<LifeCycleId, int>> optionalReuseEndpoints = std::nullopt, bool deferOnboard = false);
 
     // Suspend: detach from CUDA stream, unlock pages → PageHolder.
     //

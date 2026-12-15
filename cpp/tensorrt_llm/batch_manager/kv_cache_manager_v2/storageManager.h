@@ -445,6 +445,94 @@ public:
 
     void copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, CacheLevel srcLevel, SlotId dstSlotId,
         SlotId srcSlotId, CUstream stream);
+
+    // ---- Layer-wise onboarding -------------------------------------------
+    //
+    // While a deferral is open (beginOnboardDeferral), host->GPU migrations of unlocked pages only claim their GPU
+    // slots: the pages report the GPU level and their page indices are final, but no data moves.
+    // flushPendingOnboard() then issues every deferred copy on one dedicated high-priority stream in layer order and
+    // records one event per layer group, so a reader of layer i waits for layer i alone (waitLayerOnboard) instead of
+    // the whole migration and the offloads that freed its slots.
+    //
+    // Until a flush, a pending page's readyEvent is its host source's, and its host slot stays claimed, so nothing
+    // can overwrite the source. Anything that would read, move or drop a pending page flushes first: a lock outside
+    // a deferral, an eviction, a slot copy, a defragmentation, sleep and teardown. After a flush the page's readyEvent
+    // covers the copy, so readers that skip the per-layer events stay correct at whole-migration granularity.
+
+    //! Enables deferral for host->GPU migrations. `layerGroups` bounds the number of per-layer events: each life
+    //! cycle's layers are split into at most that many contiguous groups. A life cycle whose slot is not tiled by its
+    //! layers' buffers, that holds SSM state or host-backed pools, or whose ranges the cold-page codec cannot decode
+    //! one at a time keeps whole-page copies. Disabling requires that nothing be pending.
+    void setLayerwiseOnboard(bool enable, int layerGroups);
+
+    [[nodiscard]] bool layerwiseOnboardEnabled() const noexcept
+    {
+        return mLayerwiseOnboard;
+    }
+
+    //! Nested; host->GPU migrations are deferred while any deferral is open.
+    void beginOnboardDeferral() noexcept;
+    void endOnboardDeferral() noexcept;
+
+    [[nodiscard]] bool deferringOnboard() const noexcept
+    {
+        return mLayerwiseOnboard && mOnboardDeferralDepth > 0;
+    }
+
+    //! Whether any deferred copy has not been issued yet.
+    [[nodiscard]] bool hasPendingOnboard() const noexcept
+    {
+        return !mPendingOnboardPages.empty();
+    }
+
+    [[nodiscard]] bool isOnboardPending(Page const& page) const;
+
+    //! Defers a whole-page copy of a pending page into `dstSlot` (a private GPU slot), reading from the page's host
+    //! source. Returns the source level when deferred, nullopt when `src` is not pending. The flush's waiter stream
+    //! (or, failing that, the next waitLayerOnboard / waitAllOnboard stream) waits for these copies before any
+    //! per-layer work, because the caller writes into `dstSlot`.
+    std::optional<CacheLevel> deferCopyFromPendingPage(LifeCycleId lifeCycle, Slot const& dstSlot, Page const& src);
+
+    //! Issues every deferred copy. `waiter`, when given, waits for the deferred whole-page copies, including those of
+    //! earlier flushes that had no waiter. Returns true when anything was issued.
+    bool flushPendingOnboard(std::optional<CUstream> waiter);
+
+    //! Makes `stream` wait for the flushed copies of one layer (and for every unwaited whole-page copy).
+    void waitLayerOnboard(LayerId layerId, CUstream stream) const;
+
+    //! Flushes, makes `stream` wait for every flushed copy, and forgets the per-layer events.
+    void waitAllOnboard(CUstream stream);
+
+    //! Makes `stream` wait for every issued copy, keeping the per-layer events for the readers still to come. A cache
+    //! that releases its pages calls it first, so the readiness it leaves on them covers the copies.
+    void waitOnboardIssued(CUstream stream) const;
+
+    //! Appends the completion events of every issued copy whose events are not retired yet. A released lock merges
+    //! them into the page's readiness, so a reader that skips the per-layer events still waits for the copies.
+    template <typename Events>
+    void appendOnboardIssued(Events& events) const
+    {
+        for (auto const& event : mOnboardDoneEvents)
+        {
+            events.push_back(event);
+        }
+        for (auto const& event : mUnwaitedOnboardCopyEvents)
+        {
+            events.push_back(event);
+        }
+    }
+
+    //! True while issued copies have events that no waitAllOnboard() has retired.
+    [[nodiscard]] bool hasOnboardEvents() const noexcept
+    {
+        return !mOnboardDoneEvents.empty() || !mUnwaitedOnboardCopyEvents.empty();
+    }
+
+    //! The events a reader of `layerId` waits for, in issue order (introspection and tests).
+    [[nodiscard]] std::vector<CUevent> layerOnboardEvents(LayerId layerId) const;
+
+    //! Whether `lifeCycle` onboards layer by layer (introspection and tests).
+    [[nodiscard]] bool hasLayerCopyPlan(LifeCycleId lifeCycle) const;
     // Pool group base address without per-layer offset.
     MemAddress getMemPoolBaseAddress(PoolGroupIndex pgIdx, PoolIndex poolIdx) const;
 
@@ -735,6 +823,24 @@ private:
     void submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
         PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
 
+    //! Defers a host->GPU migration of unlocked pages; see setLayerwiseOnboard().
+    void _deferOnboard(CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
+        std::vector<SharedPtr<Page>> const& srcPages, MigrationRecorder const& migrationRecorder,
+        std::optional<LocalityDomainId> dstLocalityDomainId);
+    [[nodiscard]] bool _canDeferOnboard(CacheLevel dstLevel, CacheLevel srcLevel,
+        std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, bool defrag) const;
+    //! Flushes when any of `pages` is pending.
+    template <typename Pages>
+    void _flushIfAnyPending(Pages const& pages, std::optional<CUstream> waiter = std::nullopt);
+    //! Flushes every pending copy before an operation that may move or drop any page (sleep, resize, teardown).
+    void _flushAllPendingOnboard();
+    //! Before `slot` (of `lifeCycle`, hot level) is released: when a deferred whole-page copy still targets it, issues
+    //! the copy and orders the slot's next owner after it.
+    void _flushIfCopyTarget(LifeCycleId lifeCycle, Slot& slot);
+    void _buildLayerCopyPlans(int layerGroups);
+    CUstream _onboardStream();
+    void _releaseOnboardResources() noexcept;
+
     //! The level's storage when it is a remote level (storage/remoteMem.h), else null.
     [[nodiscard]] RemoteCacheLevelStorage* remoteLevel(CacheLevel level) const;
     //! Whether `level` is a remote level whose client failed a transfer: it takes and gives up no pages.
@@ -946,6 +1052,51 @@ private:
     static constexpr size_t kIndexStagingBytes = 256u << 10u;
     // Allocated only when a codec requests device indices; protected through codec completion.
     std::unique_ptr<StagingBufferManager> mIndexStagingManager;
+
+    // ---- Layer-wise onboarding state (see setLayerwiseOnboard) ----
+    struct LayerCopyRange
+    {
+        PoolIndex poolIndex{0};
+        size_t offset = 0;
+        size_t numBytes = 0;
+    };
+
+    //! One event's worth of copying: contiguous layers and the slot ranges holding them.
+    struct LayerCopyStep
+    {
+        std::vector<LayerId> layers;
+        std::vector<LayerCopyRange> ranges;
+    };
+
+    struct PendingOnboardPage
+    {
+        SharedPtr<Page> page;
+        //! The readyEvent the page was given when deferred; anything else means a reader released it since.
+        CachedCudaEvent deferredReadyEvent = CachedCudaEvent::makeNull();
+        CacheLevel srcLevel{0};
+        //! The page's host source, held out of its pool until the copy is issued.
+        Slot hostSlot;
+    };
+
+    using PendingCopyKey = std::pair<CacheLevel, LifeCycleId>;
+
+    bool mLayerwiseOnboard = false;
+    int mOnboardDeferralDepth = 0;
+    //! Per life cycle; empty when it keeps whole-page copies.
+    TypedVec<LifeCycleId, std::vector<LayerCopyStep>> mLayerCopyPlans;
+    std::unordered_map<Page const*, PendingOnboardPage> mPendingOnboardPages;
+    std::map<PendingCopyKey, std::vector<PageIndexPair>> mPendingOnboardMigrations;
+    std::map<PendingCopyKey, std::vector<PageIndexPair>> mPendingOnboardCopies;
+    std::vector<CachedCudaEvent> mPendingOnboardPriorEvents;
+    std::vector<CachedCudaEvent> mPendingOnboardCopyPriorEvents;
+    //! Whole-page copy completions no stream has waited for yet.
+    std::vector<CachedCudaEvent> mUnwaitedOnboardCopyEvents;
+    std::map<LayerId, std::vector<CachedCudaEvent>> mLayerOnboardEvents;
+    std::vector<CachedCudaEvent> mOnboardDoneEvents;
+    CUstream mOnboardStream = nullptr;
+    //! Device copy of a flush's page-index pairs, for codecs that take device indices; read on mOnboardStream.
+    CUdeviceptr mOnboardIndexBuffer = 0;
+    size_t mOnboardIndexBytes = 0;
 
     struct RetainedCopy
     {

@@ -2233,7 +2233,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "resume",
             [](kv::KvCache& self, nb::object stream, std::optional<std::vector<int>> groups,
-                std::optional<std::map<int, int>> endpoints)
+                std::optional<std::map<int, int>> endpoints, bool deferOnboard)
             {
                 std::optional<CUstream> optStream;
                 if (!stream.is_none())
@@ -2255,10 +2255,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                         selectedEndpoints->emplace(kv::LifeCycleId{group}, endpoint);
                 }
                 nb::gil_scoped_release rel;
-                return self.resume(optStream, std::move(selected), std::move(selectedEndpoints));
+                return self.resume(optStream, std::move(selected), std::move(selectedEndpoints), deferOnboard);
             },
             nb::arg("cuda_stream") = nb::none(), nb::arg("optional_reuse_groups") = nb::none(),
-            nb::arg("optional_reuse_endpoints") = nb::none())
+            nb::arg("optional_reuse_endpoints") = nb::none(), nb::arg("defer_onboard") = false)
         .def(
             "get_page_priorities",
             [](kv::KvCache const& self, int layerGroupId, int beamIndex)
@@ -3783,6 +3783,24 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("cold_page_codec").none() = nb::none())
         .def("shutdown", &kv::KvCacheManager::shutdown, nb::call_guard<nb::gil_scoped_release>())
         .def("refresh_retention", &kv::KvCacheManager::refreshRetention, nb::call_guard<nb::gil_scoped_release>())
+        .def("set_layerwise_onboard", &kv::KvCacheManager::setLayerwiseOnboard, nb::arg("enable"),
+            nb::arg("layer_groups"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "flush_onboard",
+            [](kv::KvCacheManager& self, intptr_t stream)
+            { return self.flushOnboard(reinterpret_cast<CUstream>(stream)); },
+            nb::arg("cuda_stream"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "wait_layer_onboard",
+            [](kv::KvCacheManager const& self, int layerId, intptr_t stream)
+            { self.waitLayerOnboard(kv::LayerId{layerId}, reinterpret_cast<CUstream>(stream)); },
+            nb::arg("layer_id"), nb::arg("cuda_stream"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "wait_all_onboard",
+            [](kv::KvCacheManager& self, intptr_t stream) { self.waitAllOnboard(reinterpret_cast<CUstream>(stream)); },
+            nb::arg("cuda_stream"), nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro(
+            "has_onboard_events", &kv::KvCacheManager::hasOnboardEvents, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "prefetch_reuse",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target)
