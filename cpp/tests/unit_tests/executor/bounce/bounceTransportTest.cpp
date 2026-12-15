@@ -378,6 +378,9 @@ TEST(BounceTransport, ScatterOnRegisteredOrderStream)
     EXPECT_GT(ordered, 0u);
     transferExactWhileCapturing(f, /*seed=*/14);
     EXPECT_EQ(f.B->tx->orderedScatterCount(), ordered);
+    ASSERT_TRUE(f.B->tx->setScatterOrderStream(nullptr));
+    transferExact(f, /*seed=*/17);
+    EXPECT_EQ(f.B->tx->orderedScatterCount(), ordered);
 }
 
 namespace

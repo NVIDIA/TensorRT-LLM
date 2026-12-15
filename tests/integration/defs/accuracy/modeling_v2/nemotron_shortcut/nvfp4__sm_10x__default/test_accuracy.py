@@ -20,6 +20,16 @@ class TestShortcutNvfp4(ShortcutTextAccuracy):
     def test_gsm8k(self):
         self.evaluate_gsm8k()
 
+    @pytest.mark.skip_device_not_contain(["GB200", "GB300"])
+    def test_gsm8k_online_eplb(self) -> None:
+        # One load verifies NVFP4 online migration, attention DP (dep4), and MTP2 draft migration.
+        self.evaluate_gsm8k_online_eplb(
+            attention_dp=True,
+            speculative_config=MTPDecodingConfig(max_draft_len=2),
+            enable_iter_perf_stats=True,
+            acceptance_key="ModelingV2NemotronShortcutNvfp4::dep4_mtp2_gsm8k",
+        )
+
 
 @pytest.mark.skip_less_device(4)
 def test_mtp_greedy_matches_ordinary_decode(

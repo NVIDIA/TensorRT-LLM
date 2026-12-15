@@ -58,7 +58,14 @@ class DraftLayer:
         weights = core.mtp
         if hidden_states.shape[0] == 0:
             if peer_active:
-                core.moe(weights, hidden_states, hidden_states, sizes, core.tp_reduce)
+                core.moe(
+                    weights,
+                    hidden_states,
+                    hidden_states,
+                    sizes,
+                    core.tp_reduce,
+                    release_placement=False,
+                )
             return hidden_states
         embedding = F.embedding(input_ids.long(), embed_tokens)
         x = core.mm(
@@ -85,7 +92,9 @@ class DraftLayer:
         )
         # Both expert paths consume the post-attention state of this ordinary residual block.
         moe_input = core._norm(x, weights["pre_moe_norm"])
-        x = x + core.moe(weights, moe_input, moe_input, sizes, core.tp_reduce)
+        x = x + core.moe(
+            weights, moe_input, moe_input, sizes, core.tp_reduce, release_placement=False
+        )
         return core._norm(x, weights["final_norm"])
 
 

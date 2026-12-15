@@ -11,6 +11,7 @@ import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm.functional import AllReduceStrategy
+from tensorrt_llm.llmapi.llm_args import LoadFormat
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import (
@@ -41,6 +42,20 @@ _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
     (2, False, 2, 1),
     (2, True, 1, 2),
     (2, True, 2, 1),
+}
+# Measured (compute capability, quant) -> admitted online EPLB layouts.
+# New architectures and ModelCores opt in here after measurement.
+_ONLINE_EPLB_LAYOUTS: dict[
+    tuple[tuple[int, int], QuantAlgo], frozenset[tuple[int, bool, int, int]]
+] = {
+    ((10, 0), QuantAlgo.MIXED_PRECISION): frozenset(
+        {(4, False, 1, 4), (4, True, 1, 4), (2, False, 1, 2), (2, True, 1, 2)}
+    ),
+    ((10, 3), QuantAlgo.MIXED_PRECISION): frozenset(
+        {(4, False, 1, 4), (4, True, 1, 4), (2, False, 1, 2), (2, True, 1, 2)}
+    ),
+    ((10, 0), QuantAlgo.MXFP8): frozenset({(4, False, 1, 4)}),
+    ((10, 3), QuantAlgo.MXFP8): frozenset({(4, False, 1, 4), (2, False, 1, 2)}),
 }
 
 
@@ -173,13 +188,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                     f"allreduce_strategy={name} is not supported by the direct all-reduce path."
                 )
     lb = model_config.moe_load_balancer
-    if lb is not None and (
-        moe_eplb_mode(model_config) == "online" or getattr(lb, "layer_updates_per_iter", 0) > 0
-    ):
-        raise NoTarget(
-            "Online expert placement is not supported for Nemotron Shortcut yet; use static "
-            "placement (moe_config.load_balancer.layer_updates_per_iter: 0)."
-        )
+    online_eplb = moe_eplb_mode(model_config) == "online"
     try:
         placement_slots(
             model_config,
@@ -196,9 +205,31 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             )
         if model_config.lora_config is not None:
             raise NoTarget("FORCE_DETERMINISTIC=1 does not support LoRA adapters.")
+        if online_eplb:
+            raise NoTarget("FORCE_DETERMINISTIC=1 does not support online expert placement.")
         if lb is not None and lb.num_slots is not None and lb.num_slots > cfg.n_routed_experts:
             raise NoTarget(
                 "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
+            )
+    if online_eplb:
+        if mapping.moe_tp_size > 1:
+            raise NoTarget(
+                "Nemotron Shortcut supports online expert placement only at "
+                "moe_tensor_parallel_size=1: the node's host expert copies hold whole experts."
+            )
+        if llm_args.load_format != LoadFormat.AUTO:
+            load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
+            raise NoTarget(
+                "Online expert placement requires host copies read from the checkpoint, "
+                f"which load_format={load_format} does not provide; use load_format=AUTO "
+                "or static placement."
+            )
+        checkpoint_format = getattr(llm_args, "checkpoint_format", None)
+        if str(checkpoint_format or "").upper() == "MX":
+            raise NoTarget(
+                "Online expert placement requires host copies read from the checkpoint, "
+                "which checkpoint_format=MX skips when preloading weights; disable "
+                "ModelExpress or use static placement."
             )
     tp = 1 if mapping.enable_attention_dp else mapping.tp_size
     if (
@@ -251,6 +282,22 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             check_vision_config(cfg.get_media_config())
         except ValueError as error:
             raise NoTarget(str(error)) from error
+    if online_eplb:
+        if quant is None:
+            raise NoTarget(
+                "BF16 online expert placement exceeds single-node host shared-memory capacity; "
+                "use static placement (layer_updates_per_iter: 0) or a quantized checkpoint."
+            )
+        if quant == QuantAlgo.MXFP8 and mapping.enable_attention_dp:
+            raise NoTarget(
+                "MXFP8 online expert placement does not run with attention DP: the replicated "
+                "dense weights with the node's host expert copies exceed GPU or host memory."
+            )
+        if layout not in _ONLINE_EPLB_LAYOUTS.get((compute_capability, quant), ()):
+            raise NoTarget(
+                f"Online expert placement is not validated on SM {compute_capability} for "
+                f"quant={quant}, layout={layout}."
+            )
     if quant is None:
         if layout not in _FOUR_RANK_LAYOUTS:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")

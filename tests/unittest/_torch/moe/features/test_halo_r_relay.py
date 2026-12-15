@@ -409,10 +409,12 @@ class _Kernels:
 def _init_process_group(rank: int, world: int) -> None:
     """A gloo group over the MPI world; rank 0's host serves the store, on any node."""
     store = None
+    endpoint = None
     if rank == 0:
         host = socket.gethostbyname(socket.gethostname())
         store = dist.TCPStore(host, 0, world, is_master=True, wait_for_workers=False)
-    host, port = MPI.COMM_WORLD.bcast((host, store.port) if store is not None else None, root=0)
+        endpoint = host, store.port
+    host, port = MPI.COMM_WORLD.bcast(endpoint, root=0)
     if store is None:
         store = dist.TCPStore(host, port, world, is_master=False, wait_for_workers=False)
     dist.init_process_group(backend="gloo", store=store, rank=rank, world_size=world)
