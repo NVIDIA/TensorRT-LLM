@@ -109,15 +109,16 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
     from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
 
     rows = (torch.zeros(1, 4), torch.zeros(1, dtype=torch.int32))
-    spec_metadata = SimpleNamespace(runtime_draft_len=1,
-                                    prompt_embeds_draft_rows=rows)
-    inputs = {"position_ids": torch.tensor([0], dtype=torch.int32)}
+    inputs = {
+        "position_ids": torch.tensor([0], dtype=torch.int32),
+        "prompt_embeds_rows": rows,
+    }
     with pytest.raises(_StopAfterFirstDraftForward):
         Eagle3OneModelWorker._forward_linear_draft_loop(
             worker,
             inputs,
             metadata,
-            spec_metadata,
+            SimpleNamespace(runtime_draft_len=1),
             draft_model=object(),
             draft_kv_cache_manager=draft_manager,
             num_contexts=0,
@@ -135,10 +136,18 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
         "skip_topk": False,
         "prompt_embeds_rows": rows,
     }
-    # Step 0 took the prompt-embedding rows; neither the metadata nor the
-    # inputs keep them past the draft forward.
-    assert spec_metadata.prompt_embeds_draft_rows is None
+    # Step 0 took the prompt-embedding rows; the inputs do not keep them.
     assert "prompt_embeds_rows" not in inputs
+
+    # A pass that drafts nothing still takes the rows off the metadata, which
+    # outlives the pass.
+    spec_metadata = SimpleNamespace(runtime_draft_len=0,
+                                    prompt_embeds_draft_rows=rows)
+    skipped = SimpleNamespace(skip_drafting=lambda *args: "skipped")
+    assert Eagle3OneModelWorker._forward_impl(skipped, None, None, None, None,
+                                              metadata, spec_metadata,
+                                              None) == "skipped"
+    assert spec_metadata.prompt_embeds_draft_rows is None
 
 
 def test_dynamic_tree_metadata_forces_target_mask_prepare_each_step() -> None:
