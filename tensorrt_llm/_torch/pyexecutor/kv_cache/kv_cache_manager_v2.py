@@ -2606,6 +2606,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # ``kv_factor`` instead of the one in their own layer spec.
     appended_draft_layers_use_target_kv_factor: bool = False
 
+    def is_local_recurrent_layer(self, local_layer_idx: int) -> bool:
+        """Whether this rank's local layer stores recurrent state."""
+        return False
+
     @property
     def spec_recompute_tail(self) -> int:
         """Prompt-tail tokens recomputed on a prefix hit for a hidden-state
