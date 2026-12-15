@@ -1003,7 +1003,7 @@
       "target": "multiNodesSBSA",
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_perf_sanity_gen1_node2_gpu8",
-      "splits": 2,
+      "splits": 4,
       "gpuCount": 8,
       "nodeCount": 2
     },
