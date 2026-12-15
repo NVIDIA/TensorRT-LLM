@@ -159,8 +159,8 @@ _TRITON_STATIC_FP8_QUANT_MIN_NUMEL = 1 << 23
 def _static_quantize_e4m3_per_tensor(input: torch.Tensor,
                                      scale: torch.Tensor) -> torch.Tensor:
     """FP8 per-tensor quantization of ``input`` with the static ``scale``."""
-    if (not is_torch_compiling() and input.dtype == torch.bfloat16
-            and input.is_contiguous()
+    if (not is_torch_compiling() and not torch.compiler.is_compiling()
+            and input.dtype == torch.bfloat16 and input.is_contiguous()
             and input.numel() >= _TRITON_STATIC_FP8_QUANT_MIN_NUMEL):
         return fp8_static_quant(input, scale)
     qinput, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
