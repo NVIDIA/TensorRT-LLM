@@ -34,8 +34,8 @@ from cbts.blocks import Stage, YAMLIndex
 from ._helpers import reconstruct_diff_pre_image, resolve_affected_stages, stages_by_yaml_stem
 from .base import PRInputs, Rule, RuleResult
 
-# Exact files that affect repository metadata or external gates, but not the
-# pre-merge test stages CBTS selects. Do not widen this to `.github/`: workflow
+# Exact files with no product-test contribution. Jenkins applies the maintenance
+# list separately from CBTS. Do not widen this to `.github/`: workflow
 # changes can alter CI execution and must keep falling back.
 OUT_OF_SCOPE_EXACT_PATHS: tuple[str, ...] = (
     ".github/CODEOWNERS",
@@ -52,6 +52,7 @@ OUT_OF_SCOPE_EXACT_PATHS: tuple[str, ...] = (
     ".nspect-allowlist.toml",
     "scripts/bandit.yaml",
     "jenkins/license_cpp.json",
+    "jenkins/config/maintenance_stages.txt",
     "legacy-files.txt",
     "ruff-legacy.toml",
     "ruff-legacy-baseline.json",
