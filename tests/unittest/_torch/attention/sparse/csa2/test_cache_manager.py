@@ -233,6 +233,36 @@ def test_disagg_encoder_receive_never_republishes_during_decode(
     assert published == ([req] if expected else [])
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("encoder_replay", [True, False])
+def test_context_reuse_limit_under_a_replay_window(
+    monkeypatch: pytest.MonkeyPatch, encoder_replay: bool
+) -> None:
+    """Image requests use the text reuse limit only with a hash, position and length."""
+    manager = object.__new__(CSA2CacheManager)
+    manager._decoder_replay_window = 140
+    manager._encoder_replay_enabled = encoder_replay
+    base = CSA2CacheManager.__bases__[0]
+    monkeypatch.setattr(base, "_context_reuse_tokens", lambda self, req, limit=None: limit)
+    identity = dict(multimodal_hashes=[[1] * 8], multimodal_positions=[4], multimodal_lengths=[184])
+    image = dict(py_multimodal_data={"image": {}})
+
+    def limit(**fields: object) -> int | None:
+        fields = dict(is_disagg_generation_init_state=False, prompt_len=1000) | fields
+        fields.setdefault("py_multimodal_data", None)
+        return manager._context_reuse_tokens(SimpleNamespace(**fields))
+
+    as_text = None if encoder_replay else 1000 - 140
+    assert limit() == as_text
+    assert limit(**image, **identity) == as_text
+    for missing in identity:
+        assert limit(**image, **(identity | {missing: None})) == 0
+    assert limit(py_return_context_logits=True) == 0
+    assert limit(py_additional_outputs=["hidden_states"]) == 0
+    manager._decoder_replay_window = 0  # Full prefill uses the generic lookup.
+    assert limit(**image) is None
+
+
 @pytest.fixture(params=["fp8", "fp8_ds_mla"])
 def swa_dtype(request):
     return request.param

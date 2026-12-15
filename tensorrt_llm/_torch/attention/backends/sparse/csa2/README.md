@@ -745,11 +745,19 @@ back off the prefix to leave a local Decoder window, since the context worker
 supplies that window. CPU-resident reusable pages follow normal cache resume
 before the transceiver obtains GPU page addresses.
 
-Requests for context logits, additional outputs, or multimodal inputs retain
-their complete decoder query range. With private decoder pages, these requests
-start at zero rather than claiming an Encoder-only cached prefix. Context logits
-use the ordinary executor output layout, including mixed batches. Additional output names still follow the model's
-existing output contract; this does not add arbitrary hidden-state exports.
+Requests for context logits or additional outputs retain their complete
+decoder query range. With private decoder pages, these requests start at zero
+rather than claiming an Encoder-only cached prefix.
+Image requests without these outputs replay the final window like text requests.
+With bounded replay, prefix reuse requires a content hash, position and length
+for each image. Under attention DP, KV cache-aware routing probes raw token
+IDs. The prefix match stops at the first image keyed by content.
+To prefer the same rank, set `attention_dp_config.kv_cache_routing_conversation_affinity`
+to `true`. Supply the same `conversation_params.conversation_id` on each turn.
+
+Context logits use the ordinary executor output layout, including mixed batches.
+Additional output names still follow the model's existing output contract; this
+does not add arbitrary hidden-state exports.
 
 ## Metadata, graphs and workspace
 

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 def csa2_requires_full_decoder_prefill(request) -> bool:
-    """Whether `request`'s consumers need every context row (context logits, additional outputs, multimodal data)."""
+    """Check whether the request needs decoder outputs at every context position."""
     from tensorrt_llm._torch.pyexecutor.ced_replay import requires_full_decoder_prefill
 
     return requires_full_decoder_prefill(request)

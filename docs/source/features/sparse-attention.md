@@ -425,8 +425,12 @@ second. When Encoder replay and prefix block reuse are enabled, its window must 
 `kv_cache_config.tokens_per_block`; smaller combinations are rejected during
 cache initialization and sizing. With 256-token blocks, set
 `TRTLLM_V41_BOUNDED_REPLAY_TOKENS` to at least 256. Set these consistently for
-all workers. Replay eligibility and output
-requirements can retain full prefill, as described in the [CSA2 implementation guide](../../../tensorrt_llm/_torch/attention/backends/sparse/csa2/README.md).
+all workers.
+
+Both Modeling V2 and the built-in `DeepseekV41ForConditionalGeneration` use
+approximate final-window Decoder replay by default for eligible image prompts.
+Image KV cache reuse remains **Untested**. Requests that need all Decoder
+outputs retain full prefill. See the [CSA2 implementation guide](../../../tensorrt_llm/_torch/attention/backends/sparse/csa2/README.md).
 
 Validate task accuracy against full prefill on the intended checkpoint before
 deploying bounded replay or optional packed/approximate selector paths. Include

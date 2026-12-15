@@ -543,9 +543,20 @@ class CSA2CacheManager(KVCacheManagerV2):
             # The context worker supplies missing working pages, including the
             # private Decoder window. No local prefill/HC replay is needed.
             return super()._context_reuse_tokens(req, reuse_limit)
-        if self._decoder_replay_window and requires_full_decoder_prefill(req):
+        if self._decoder_replay_window and (
+            requires_full_decoder_prefill(req)
+            or (
+                req.py_multimodal_data is not None
+                and (
+                    req.multimodal_hashes is None
+                    or req.multimodal_positions is None
+                    or req.multimodal_lengths is None
+                )
+            )
+        ):
             # Decoder pages are private in this lifecycle. Full-row consumers
             # must run from the beginning instead of resuming only Encoder KV.
+            # Placeholder tokens alone cannot distinguish different images.
             reuse_limit = 0
         if self._decoder_replay_window and not self._encoder_replay_enabled:
             # Required Encoder state resumes without historical recomputation.
