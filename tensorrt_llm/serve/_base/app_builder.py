@@ -33,6 +33,7 @@ from fastapi.routing import APIRoute
 from starlette.types import Lifespan
 
 from tensorrt_llm.serve._telemetry import create_uvicorn_server
+from tensorrt_llm.serve._telemetry import serve_uvicorn as _serve_uvicorn_checked
 
 __all__ = ["AppInstaller", "build_http_app", "serve_uvicorn"]
 
@@ -97,6 +98,7 @@ async def serve_uvicorn(
     before_start: Optional[Callable[[], Coroutine[Any, Any, None]]] = None,
     after_start: Optional[Callable[[uvicorn.Server], Coroutine[Any, Any, None]]] = None,
     propagate_task_error: bool = True,
+    startup_failure_message: Optional[str] = None,
 ) -> None:
     """Run ``app`` on uvicorn through ``create_uvicorn_server`` (the telemetry-aware server).
 
@@ -114,6 +116,8 @@ async def serve_uvicorn(
             ``server.should_exit``. The task is cancelled and awaited at shutdown.
         propagate_task_error: Surface registration failures after serving. Disable for a
             best-effort shutdown watcher.
+        startup_failure_message: When set, raise ``RuntimeError`` with this message if
+            uvicorn fails to start (including ``SystemExit`` during startup).
     """
     options = {}
     if timeout_graceful_shutdown is not None:
@@ -129,12 +133,19 @@ async def serve_uvicorn(
     server = create_uvicorn_server(config)
     if before_start is not None:
         await before_start()
+
+    async def _run_server() -> None:
+        if startup_failure_message is not None:
+            await _serve_uvicorn_checked(server, sockets, startup_failure_message)
+        else:
+            await server.serve(sockets=sockets)
+
     if after_start is None:
-        await server.serve(sockets=sockets)
+        await _run_server()
         return
     task = asyncio.create_task(after_start(server))
     try:
-        await server.serve(sockets=sockets)
+        await _run_server()
         if propagate_task_error and task.done() and not task.cancelled():
             await task
     finally:

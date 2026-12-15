@@ -422,7 +422,9 @@ def test_no_draft_step_applies_the_edits_and_advances_the_tail():
             position_ids=None,
             hidden_states=None,
             logits=logits,
-            attn_metadata=types.SimpleNamespace(num_seqs=1, num_contexts=num_contexts),
+            attn_metadata=types.SimpleNamespace(
+                num_seqs=1, num_contexts=num_contexts, kv_cache_manager=None
+            ),
             spec_metadata=metadata,
             draft_model=None,
         )
