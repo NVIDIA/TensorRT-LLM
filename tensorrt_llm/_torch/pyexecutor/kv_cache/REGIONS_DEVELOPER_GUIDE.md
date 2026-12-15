@@ -1,7 +1,9 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # KV Cache Regions Developer Guide
 
-Model and attention-backend code declares persistent memory that the KV cache manager does not
-derive from a layer config as a **region**. A region names its planes per model layer and one life
+Model and attention-backend code can declare persistent memory, including base recurrent state, as a **region**. A region names its planes per model layer and one life
 cycle. `KVCacheManagerV2` lays each region out as a native `RegionConfig`, so the region's buffers
 get a life cycle, and a layer group, of their own. Shared code asks what a region declared, not
 what a model is.
@@ -32,7 +34,7 @@ registry and pool grouping; see that directory's `AGENTS.md`).
 | Supported life cycles | `REQUEST` allocation, handed off `NEVER` (reuse policy `PRIVATE`) or at `DECLARED_POINTS` (`REQUIRED`). `TOKEN_BLOCK` allocation, handed off at `BLOCK_BOUNDARIES` (`REQUIRED`). |
 | Request slots | One slot per living KV cache and beam, held while the cache is suspended and released when it closes. |
 | Request hand-off | A `PRIVATE` region is never published to the prefix index. A `REQUIRED` request region is an SSM life cycle like a recurrent layer's state: its slot is snapshotted at the last token of each `commit()`, and a request that matches a prefix restores the snapshot at the matched endpoint. The match backs off to the last endpoint that has both a snapshot and its attention pages. |
-| One `REQUIRED` SSM life cycle | Prefix matching gates on one recurrent checkpoint, so layer configs and regions together have at most one `REQUIRED` SSM life cycle. The native `LifeCycleRegistry` rejects a second at construction. A region that takes over a layer's recurrent state therefore takes all of it, leaving the layer config no `REQUIRED` buffer. |
+| Multiple required checkpoints | Prefix matching requires every required request group at the same exact endpoint. A partial block must have the same coverage for each group. |
 | Identity | The region index is part of the native attention or SSM life cycle, so a region never shares a layer group with a layer config's buffers or another region, even with equal parameters. |
 | Numbering | Region layer groups follow every layer-config group, in declaration order. Declaring a region never renumbers the other groups. |
 | Ownership | Each `(layer, role)` belongs to one layer config or one region. A request region sits on an `SsmLayerConfig` and a token-block region on an `AttentionLayerConfig`, which may hold no buffers of its own, and sets no reuse policy, `tokens_per_block_override` or sparsity of its own. |
@@ -78,7 +80,7 @@ Every provider follows the same contract:
 | Case | Storage |
 |---|---|
 | Own slots (Mamba2, GDN Triton / CuTe / fused verify, KDA including Kimi K3 draft records) | `replay_state` (`REQUEST`, `NEVER`) over the local recurrent layers, `fixed_slot_count = ceil(IndexMapper capacity / max_util_for_resume)` |
-| Shared slots (GDN FlashInfer ring, GLM5Next draft records, Kimi K3 SM107 replay) | `shared_buffers()` adds the replay buffers to the layer's `SsmLayerConfig`, and they follow the recurrent state's life cycle |
+| Shared slots (GDN FlashInfer ring, GLM5Next draft records, Kimi K3 SM107 and K3.1 replay) | `shared_buffers()` adds the replay buffers to the layer's `SsmLayerConfig`, and they follow the recurrent state's life cycle |
 | Disaggregated context server | The manager omits the replay provider. Kimi K3 still declares its recurrent region on ranks with local KDA layers. |
 
 The provider binds the replay views (`bind_replay_pool`) before the state's `bind()`, keeps each
@@ -127,13 +129,39 @@ construction mirrors them: `MambaHybridCacheManagerV2._estimate_fixed_region_byt
 `tests/unittest/_torch/pyexecutor/kv_cache/test_replay_decoupling.py` checks that the shared
 modules name none of this state and import none of the families' modules.
 
+## Request planes and checkpoint policies
+
+A provider receives the storage geometry for this rank. It can declare a `TensorPlane`
+with a role, a shape per slot and a dtype. The manager uses the same plane to size
+storage and bind the tensor. Tensor pages include padding for 16-byte copies.
+The model sees only the declared elements. Use `Plane` for opaque bytes. A region can have different
+planes on each local layer. Group planes that share allocation and release events.
+
+The manager accepts an optional `checkpoint_policies` mapping from region names to
+placement policies. Only request regions with `DECLARED_POINTS` accept policies.
+A policy implements `plan(context)` and returns positions within the prompt.
+The context includes the request ID, prompt length and configured positions.
+Unbound groups use the configured positions. A policy can implement
+`estimate_snapshots(capacity, num_requests)` to estimate retained copies.
+The manager reserves live slots separately.
+
+For example, attach `PeriodicCheckpoint(128)` to one region and `PeriodicCheckpoint(256)`
+to another. The scheduler uses the union of the aligned positions. At token 128 only
+the first group saves a checkpoint. Both groups save one at token 256.
+A reader can restore both at token 256 if the required attention pages remain available.
+A branch or a waiting request can request a complete checkpoint at another position.
+
+Use `get_region_buffer(name, local_layer, role)` for the typed request buffer.
+Use `get_region_state_slot(request_id, name)` for the current slot. Query it again
+after resuming a request because each group can move independently.
+
 ## The KDA recurrent region
 
 Kimi K3 declares the recurrent state of its local KDA layers as the `recurrent_state` region of
 `KDARecurrentRegion`, on every rank with local KDA layers: with or without speculative decoding,
 and on a disaggregated context server too. It declares this region before the replay region, so
-the recurrent group id does not depend on whether a replay region follows. GLM5Next and Kimi K3
-SM107 keep their recurrent state in their layer configs.
+the recurrent group id does not depend on whether a replay region follows. GLM5Next, Kimi K3
+SM107 and K3.1 keep their recurrent state in their layer configs.
 
 | Field | Value |
 |---|---|
@@ -146,8 +174,7 @@ While the region is declared, Kimi K3's `_get_recurrent_buffer_configs` returns 
 each KDA layer stays an empty `SsmLayerConfig` under the region's buffers. Shared Mamba code finds
 the recurrent state by its `SSM_STATE` plane rather than by the region's name:
 `ssm_layer_group_id` resolves through `get_buffer_group_id` to the region's group, and
-`_mamba_state_bytes_per_slot()` costs a recurrent-state slot from the declared region's
-`bytes_per_slot()`, which the budget reads before the regions are laid out.
+`_mamba_state_bytes_per_slot()` sums all checkpoint regions before allocation.
 
 Snapshots are taken at the commit boundaries `prepare_expect_snapshot_points` declares, and the
 hybrid manager stops committing at the prompt. A checkpoint is therefore always a prefill state,

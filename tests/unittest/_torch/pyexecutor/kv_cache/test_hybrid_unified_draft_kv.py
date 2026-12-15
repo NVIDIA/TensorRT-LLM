@@ -206,10 +206,18 @@ def test_hybrid_cache_size_reserves_the_draft_scratch_of_every_request(
     )
     monkeypatch.setattr(
         mamba_common,
-        "_get_local_mamba_cache_layout",
+        "_local_state_layers",
         lambda *args, **kwargs: (
-            SimpleNamespace(get_states_bytes_per_layer=lambda mapping: 1 << 20),
-            3,
+            SimpleNamespace(
+                dtype=torch.bfloat16,
+                mamba_ssm_cache_dtype=torch.float32,
+                num_heads=4,
+                head_dim=8,
+                state_size=8,
+                n_groups=4,
+                conv_kernel=4,
+            ),
+            {0: 0, 1: 1, 2: 2},
             1,
         ),
     )

@@ -1751,14 +1751,20 @@ def test_kda_affine_estimator_includes_replay_scratch(
         head_dim=4,
         conv_kernel=4,
         num_heads=2,
+        dtype=layout.conv_state_dtype,
         mamba_ssm_cache_dtype=torch.float16,
-        get_states_bytes_per_layer=lambda mapping: 416,
+        get_states_bytes_per_layer=lambda mapping: layer_bytes,
         get_layer_masks=lambda **kwargs: ([True, True], [False, False]),
     )
+
+    layer_bytes = layout.conv_bytes + math.prod(layout.ssm_state_shape) * torch.float16.itemsize
 
     def local_layout(*args, **kwargs):
         return params, 2, 0
 
+    monkeypatch.setattr(
+        common, "_local_state_layers", lambda *args, **kwargs: (params, {0: 0, 1: 1}, 0)
+    )
     monkeypatch.setattr(common, "_get_local_mamba_cache_layout", local_layout)
     monkeypatch.setattr(kda_module, "_get_local_mamba_cache_layout", local_layout)
     monkeypatch.setattr(glm_module, "_get_local_mamba_cache_layout", local_layout)
@@ -1800,7 +1806,7 @@ def test_kda_affine_estimator_includes_replay_scratch(
     # Every recurrent-state slot, snapshots included, holds the seed; the replay buffers form a fixed pool of one
     # slot per IndexMapper slot (two leases per sequence with the overlap scheduler, plus the dummies), with the
     # headroom resume needs.
-    state_bytes = 2 * 416 + seed_per_slot
+    state_bytes = 2 * layer_bytes + seed_per_slot
     living_caches = 2 * layout.max_batch_size + dummy_slots
     fixed_slots = math.ceil(living_caches / kv_config.max_util_for_resume)
     interval = kv_config.mamba_state_config.periodic_snapshot_interval

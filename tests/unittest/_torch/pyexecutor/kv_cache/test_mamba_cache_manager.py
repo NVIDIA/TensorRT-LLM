@@ -8,6 +8,7 @@ import contextlib
 import math
 import os
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, TypeVar
@@ -127,6 +128,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import has_state_layers
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.kv_cache.checkpoint import PeriodicCheckpoint
 from tensorrt_llm._torch.pyexecutor.kv_cache.dkv import Dkv
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PAGE_PRIORITY_DEFAULT,
@@ -157,6 +159,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
+    _resolve_base_geometry_from_source,
     _stack_state_views,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
@@ -167,6 +170,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
     RegionLayer,
     RegionLayout,
     RegionLifeCycle,
+    TensorPlane,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2LifeCycleDesc
 from tensorrt_llm._torch.pyexecutor.llm_request import (
@@ -852,9 +856,14 @@ def test_per_manager_cache_cost_resolves_mtp_replay_from_model(
 def test_kimi_kda_draft_records_reach_the_cost_estimate(
     monkeypatch: pytest.MonkeyPatch, backbone_asks: bool
 ) -> None:
+    from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
+
+    monkeypatch.setattr(_kda_kernels, "is_kda_mtp_verify_available", lambda: True)
+    monkeypatch.setattr(_kda_kernels, "kda_mtp_max_num_spec", lambda: 7)
     model = torch.nn.Module()
     model.model = SimpleNamespace(kda_draft_records=backbone_asks)
-    model.model_config = SimpleNamespace(pretrained_config=SimpleNamespace())
+    model.model_config = _kimi_model_config()
+    model.model_config.pretrained_config.linear_attn_config["head_dim"] = 128
     creator = object.__new__(KvCacheCreator)
     creator._model_engine = SimpleNamespace(model=model)
     creator._kv_cache_manager_cls = KimiK3HybridCacheManager
@@ -869,14 +878,23 @@ def test_kimi_kda_draft_records_reach_the_cost_estimate(
     creator._should_create_separate_draft_kv_cache = lambda: False
     creator._get_draft_cache_cost = lambda *args, **kwargs: None
 
+    manager = KimiK3HybridCacheManager
+    expected = creator._per_manager_cache_cost(
+        manager, model.model_config, kda_draft_records=backbone_asks
+    )
+    other = creator._per_manager_cache_cost(
+        manager, model.model_config, kda_draft_records=not backbone_asks
+    )
+    assert expected.intercept != other.intercept
+    assert creator._get_kv_size_per_token(include_cross=False) == expected
+    draft_cost = MagicMock(return_value=expected)
+    monkeypatch.setattr(creator, "_get_draft_cache_cost", draft_cost)
+    assert creator._get_target_and_draft_cache_costs() == (expected, expected)
+
     estimate = MagicMock(return_value=(1, 0))
-    monkeypatch.setattr(KimiK3HybridCacheManager, "get_cache_size_per_token", estimate)
-    creator._get_kv_size_per_token(include_cross=False)
-    assert creator._get_target_and_draft_cache_costs() is None
-    assert estimate.call_count == 2
-    for call in estimate.call_args_list:
-        assert call.kwargs.get("kda_draft_records", False) is backbone_asks
-    creator._per_manager_cache_cost(KimiK3HybridCacheManager, model.model_config, is_draft=True)
+    monkeypatch.setattr(manager, "get_cache_size_per_token", estimate)
+    creator._per_manager_cache_cost(manager, model.model_config, is_draft=True)
+    assert estimate.call_args.kwargs["model"] is None
     assert "kda_draft_records" not in estimate.call_args.kwargs
 
 
@@ -3155,6 +3173,12 @@ def _fp4_mla_hybrid_manager_stub(
     mgr.head_dim_per_layer = [96] * 4
     mgr.ssm_bytes = 64
     mgr.conv_bytes = 32
+    mgr._state_layout = SimpleNamespace(
+        ssm_state_shape=(1, 4, 4),
+        ssm_state_dtype=torch.float32,
+        conv_state_shape=(8, 2),
+        conv_state_dtype=torch.bfloat16,
+    )
     mgr.max_batch_size = 1
     mgr.mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
     mgr.max_seq_len = 128
@@ -3198,6 +3222,8 @@ def _configure_fp4_mla_hybrid(mgr, pretrained_config) -> KVCacheManagerConfig:
     # keep no buffers of their own) and laid out on the final layer list.
     mgr._declare_regions()
     config = MambaHybridCacheManagerV2._build_cache_config(mgr, base_config)
+    # The placeholder bypasses typical-step sizing. Only the final layout knows the pool count.
+    config = replace(config, initial_pool_ratio=None)
     return mgr._lay_out_regions(mgr._remove_zero_size_buffers(config))
 
 
@@ -4931,6 +4957,80 @@ def _make_v2_prompt_request(request_id: int, tokens: list[int]) -> LlmRequest:
         sampling_config=SamplingConfig(),
         is_streaming=False,
     )
+
+
+@skip_no_cuda
+def test_region_policies_commit_only_the_selected_request_slots() -> None:
+    """A reader must stop at token 64 when only one of two required regions retained token 96."""
+    role = DataRole("cursor")
+
+    class SplitManager(KimiK3HybridCacheManager):
+        def __init__(self, **kwargs) -> None:
+            super().__init__(
+                checkpoint_policies={
+                    RECURRENT_STATE_REGION: PeriodicCheckpoint(32),
+                    "cursor": PeriodicCheckpoint(64),
+                },
+                **kwargs,
+            )
+
+        @staticmethod
+        def _checkpoint_regions(geometry, offsets) -> tuple[Region, ...]:
+            return (
+                *KimiK3HybridCacheManager._checkpoint_regions(geometry, offsets),
+                Region(
+                    "cursor",
+                    RegionLifeCycle(AllocationUnit.REQUEST, HandOff.DECLARED_POINTS),
+                    (RegionLayer(0, (TensorPlane(role, (1,), torch.int32),)),),
+                ),
+            )
+
+    manager = _build_v2_hybrid_with_mamba_layer(
+        max_batch_size=1,
+        max_tokens=128,
+        enable_block_reuse=True,
+        enable_partial_reuse=False,
+        model_manager_cls=SplitManager,
+        conv_state_layout="q_k_v",
+    )
+    try:
+        source = _make_v2_prompt_request(1, list(range(96)))
+        manager.prepare_expect_snapshot_points([source])
+        assert source.expect_snapshot_points == [32, 64, 96]
+        assert manager.prepare_context(source)
+        cursor = manager.get_region_buffer("cursor", 0, role)
+        assert cursor.shape[1:] == (1,)
+        assert cursor.stride(0) * cursor.element_size() == 16
+        batch = ScheduledRequests()
+        batch.append_context_request(source)
+        for point in source.expect_snapshot_points:
+            assert manager.resize_context(source, num_tokens=32)
+            manager.prepare_resources(batch)
+            state_slot = manager.get_region_state_slot(1, RECURRENT_STATE_REGION)
+            cursor_slot = manager.get_region_state_slot(1, "cursor")
+            assert state_slot is not None and cursor_slot is not None
+            manager.all_ssm_states[0][state_slot].fill_(point)
+            cursor[cursor_slot].fill_(point)
+            source.context_current_position = point
+            manager.update_context_resources(batch)
+        manager.free_resources(source)
+        assert manager.get_region_state_slot(1, "cursor") is None
+        reader = _make_v2_prompt_request(2, list(range(97)))
+        manager.prepare_expect_snapshot_points([reader])
+        assert manager.prepare_context(reader)
+        assert reader.prepopulated_prompt_len == 64
+        assert manager.resize_context(reader, num_tokens=reader.context_remaining_length)
+        batch = ScheduledRequests()
+        batch.append_context_request(reader)
+        manager.prepare_resources(batch)
+        state_slot = manager.get_region_state_slot(2, RECURRENT_STATE_REGION)
+        cursor_slot = manager.get_region_state_slot(2, "cursor")
+        assert state_slot is not None and cursor_slot is not None
+        assert torch.all(manager.all_ssm_states[0][state_slot] == 64)
+        assert cursor[cursor_slot].item() == 64
+        manager.free_resources(reader)
+    finally:
+        manager.shutdown()
 
 
 @skip_no_cuda
@@ -6911,7 +7011,7 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
     mgr._mamba_layer_mask = [True, False]
     # One 2 MiB grain per state slot, so the pool's slot count follows its grains (a Kimi K3 slot holds 27 MB).
     mgr.ssm_bytes = 2 << 20
-    mgr.conv_bytes = 64 << 10
+    mgr.conv_bytes = 3 * 8 * 256 * 3 * torch.bfloat16.itemsize
     mgr.max_attention_window_vec = [128, 128]
     mgr.max_batch_size = 2
     mgr.mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
@@ -6942,6 +7042,8 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
         mamba_pp_layers=tuple(mgr.mamba_pp_layers),
         ssm_state_shape=tuple(mgr.ssm_state_shape),
         conv_state_shape=tuple(mgr.conv_state_shape),
+        ssm_state_dtype=torch.float32,
+        conv_state_dtype=torch.bfloat16,
         conv_section_dims=tuple(mgr.conv_section_dims),
     )
     mgr.kv_cache_config = KvCacheConfig(
@@ -10390,9 +10492,13 @@ def test_v2_kda_replay_estimate_reserves_the_fixed_pool(manager_cls, kwargs):
         params, local_layers, _ = _get_local_mamba_cache_layout(
             model_config, mgr.mapping, spec_config=spec_config
         )
-        estimated_state_bytes = local_layers * params.get_states_bytes_per_layer(
-            mgr.mapping
-        ) + manager_cls._extra_state_bytes_per_rank(model_config, mgr.mapping, **estimate_kwargs)
+        geometry = _resolve_base_geometry_from_source(
+            params, mgr.mapping, conv_state_layout="q_k_v"
+        )
+        estimated_state_bytes = (
+            local_layers * geometry.base_state_bytes_per_layer
+            + manager_cls._extra_state_bytes_per_rank(model_config, mgr.mapping, **estimate_kwargs)
+        )
         assert estimated_state_bytes == mgr._mamba_state_bytes_per_slot()
         assert mgr._mamba_state_bytes_per_slot() == 2 * (mgr.ssm_bytes + mgr.conv_bytes)
         ratio_sized_quota = mgr._get_quota_from_max_tokens(mgr.kv_cache_config.max_tokens)

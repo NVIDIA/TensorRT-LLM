@@ -28,10 +28,12 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheLayerSpec,
     Role,
+    _gpu_alloc_granularity,
     _max_admissible_sequences,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
+    MambaBaseGeometry,
     MambaLayerCache,
     MambaRole,
     MambaStateLayout,
@@ -52,7 +54,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_man
     MambaHybridCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
-from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
+from tensorrt_llm._torch.pyexecutor.kv_cache.regions import Region, RegionProvider, TensorPlane
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.virtual_memory import RestoreMode
@@ -70,7 +72,6 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     RemoteCacheTierConfig,
     ReusePolicy,
     SsmLayerConfig,
-    _introspection,
 )
 
 from .kimi_k3_mamba_metadata import KDAVerifyMode
@@ -229,7 +230,10 @@ def _kda_replay_bytes_per_slot(
     """Replay bytes one replay slot holds across local layers."""
     if not layout or num_local_layers == 0:
         return 0
-    layer_bytes = sum(dtype.itemsize * math.prod(shape) for dtype, shape in layout.values())
+    layer_bytes = sum(
+        TensorPlane(DataRole(name), tuple(shape), dtype).page_bytes
+        for name, (dtype, shape) in layout.items()
+    )
     return num_local_layers * layer_bytes + _KDA_REPLAY_COUNT_BYTES
 
 
@@ -2120,14 +2124,14 @@ def _split_kda_pool_weight(
 ) -> tuple[float, float]:
     """Split the KDA byte budget between the recurrent state and its fixed replay pools."""
     gpu_tier = config.cache_tiers[0]
-    grain = _introspection.tier_allocation_granularity(gpu_tier.tier, gpu_tier.quota)
+    grain = _gpu_alloc_granularity(gpu_tier.quota)
     # Native storage coalesces equal-sized buffers in the same group and rounds each pool separately.
     buffers = Counter(
         (entry.buffer.coalescing_group, entry.buffer.size) for entry in replay.buffers
     )
     slot_sizes = [size * count for (_, size), count in buffers.items()]
     assert replay.fixed_slot_count is not None
-    replay_grains = _introspection.grains_for_slots(replay.fixed_slot_count, slot_sizes, grain)
+    replay_grains = sum(ceil_div(replay.fixed_slot_count * size, grain) for size in slot_sizes)
     replay_bytes = replay_grains * grain
     quota = ceil_div(gpu_tier.quota, grain) * grain
     # Keep a positive recurrent weight even when replay exhausts the KDA budget.
@@ -2785,7 +2789,6 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
     manager after the target layers.
     """
 
-    _kda_recurrent_region: KDARecurrentRegion | None = None
     # Draft-owned attention layers kept after the target layers (layer_specs).
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
 
@@ -2864,7 +2867,6 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         self._kda_mtp_replay = kda_mtp_replay
         self._kda_2fp4 = kda_2fp4_replay
         self._kda_replay: KDAReplayState | None = None
-        self._kda_recurrent_region: KDARecurrentRegion | None = None
         self._kda_replay_region: KDAReplayRegion | KDA2Fp4LiveHistory | None = None
         pool_args.setdefault("conv_state_layout", "q_k_v")
         super().__init__(**pool_args)
@@ -2989,6 +2991,8 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         draft_scratch_tokens = kwargs.pop("draft_scratch_tokens", 0)
         if draft_layer_specs and spec_config is not None:
             draft_scratch_tokens = spec_config.max_draft_len + 1
+        if not cls._replay_shares_state_slot:
+            kwargs["checkpoint_provider"] = cls._checkpoint_regions
         slope, intercept = super().get_cache_size_per_token(
             model_config, mapping, draft_scratch_tokens=draft_scratch_tokens, **kwargs
         )
@@ -3056,6 +3060,30 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         return attention_slope, attention_intercept, attention_page_bytes
 
     @override
+    def _setup_states(self) -> None:
+        if RECURRENT_STATE_REGION not in self.region_layout:
+            super()._setup_states()
+            return
+        layers = self.region_layout.region(RECURRENT_STATE_REGION).layers
+        self.all_ssm_states = [
+            self.get_region_buffer(RECURRENT_STATE_REGION, layer.model_layer, MambaRole.SSM_STATE)
+            for layer in layers
+        ]
+        self.all_conv_states = [
+            self.get_region_buffer(RECURRENT_STATE_REGION, layer.model_layer, MambaRole.CONV_STATE)
+            for layer in layers
+        ]
+
+    @staticmethod
+    def _checkpoint_regions(
+        geometry: MambaBaseGeometry | MambaStateLayout, offsets: dict[int, int]
+    ) -> tuple[Region, ...]:
+        """Declare the same rank-local checkpoint for estimation and allocation."""
+        if not offsets:
+            return ()
+        return KDARecurrentRegion(tuple(offsets), offsets, geometry).declare_regions()
+
+    @override
     def _region_providers(self) -> Sequence[RegionProvider]:
         """Declare recurrent state before MLA and replay so its ID is stable across worker roles."""
         providers = super()._region_providers()
@@ -3069,15 +3097,13 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         ):
             raise ValueError("KDA replay state and manager must agree on the replay slot layout")
         if not self._replay_shares_state_slot:
-            self._kda_recurrent_region = KDARecurrentRegion(
-                self.mamba_pp_layers, self.layer_offsets, self.ssm_bytes, self.conv_bytes
-            )
-            providers = (self._kda_recurrent_region, *providers)
+            offsets = {layer: self.layer_offsets[layer] for layer in self.mamba_pp_layers}
+            providers = (*self._checkpoint_regions(self._state_layout, offsets), *providers)
         return providers
 
     @override
     def _get_recurrent_buffer_configs(self, global_layer_id: int) -> list[BufferConfig]:
-        if self._kda_recurrent_region is not None:
+        if RECURRENT_STATE_REGION in self.region_layout:
             return []
         return super()._get_recurrent_buffer_configs(global_layer_id)
 
