@@ -327,6 +327,57 @@ def test_encode_wait_counts_the_staging_waits_during_the_decode(monkeypatch) -> 
         encoder.discard()
 
 
+def test_writer_failure_of_any_kind_stops_the_encoder_and_is_reported(monkeypatch) -> None:
+    popen = stream_encode.subprocess.Popen
+    children = []
+
+    class RejectingStdin:
+        def __init__(self, stdin) -> None:
+            self.stdin = stdin
+            self.closed = False
+
+        def write(self, data) -> None:
+            raise TypeError("unexpected frame buffer 7c1e")
+
+        def close(self) -> None:
+            self.closed = True
+            self.stdin.close()
+
+    def spawn(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        child.stdin = RejectingStdin(child.stdin)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(stream_encode.subprocess, "Popen", spawn)
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    # Reads until its input closes, so only a kill or a closed stdin ends it.
+    encoder._encoder.command = lambda *args: [
+        sys.executable,
+        "-c",
+        "import sys; sys.stdin.buffer.read()",
+    ]
+    try:
+        encoder.set_audio(None)
+        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        with pytest.raises(RuntimeError, match="unexpected frame buffer 7c1e"):
+            encoder.finish()
+        assert len(children) == 1 and children[0].poll() is not None
+        assert children[0].stdin.closed
+    finally:
+        encoder.discard()
+
+
+def test_discard_kills_and_reaps_a_child_its_writer_left(tmp_path) -> None:
+    encoder = StreamingMp4Encoder(1, 24.0, 24000, scratch_root=str(tmp_path))
+    encoder._process = stream_encode.subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+    )
+    encoder.discard()
+    assert encoder._process.returncode is not None
+    assert not os.path.exists(encoder.directory)
+
+
 def test_discard_does_not_wait_on_a_spawn_that_never_returns(monkeypatch) -> None:
     spawning, release = threading.Event(), threading.Event()
 

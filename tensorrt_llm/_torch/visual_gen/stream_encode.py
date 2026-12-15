@@ -52,9 +52,11 @@ class StreamingMp4Encoder:
     staged for ffmpeg exceed ``_STAGING_BUDGET_BYTES`` (a single larger chunk is still admitted, and
     the writer may hold one more chunk while it waits for the next); ``backpressure_seconds`` sums
     those waits, each started once the device work queued before it has run. ``set_audio`` hands
-    over the pipeline's audio output with the event that marks it complete. ``finish`` waits for ffmpeg and returns
-    the MP4 path, which the caller owns (its directory is removed with :meth:`discard`). Both waits
-    fail after ``_STALL_TIMEOUT_SECONDS`` in which neither the bytes fed to ffmpeg nor its MP4 grow,
+    over the pipeline's audio output with the event that marks it complete. Both order their work
+    after the current stream only, so the caller makes the tensor on that stream or makes the
+    current stream wait for the producing one. ``finish`` waits for ffmpeg and returns the MP4
+    path, which the caller owns (its directory is removed with :meth:`discard`). Both waits fail
+    after ``_STALL_TIMEOUT_SECONDS`` in which neither the bytes fed to ffmpeg nor its MP4 grow,
     nor, once its input is closed, its CPU time; and ``_FLUSH_LIMIT_SECONDS`` after its input closes.
 
     ``scratch_root``: the directory to create the encoder's directory under (``None``: the system
@@ -159,17 +161,25 @@ class StreamingMp4Encoder:
     def discard(self) -> None:
         """Stop ffmpeg if it still runs and remove the encoder's directory."""
         self._aborted.set()
-        if self._thread is not None and self._thread.is_alive():
+        writer_alive = self._thread is not None and self._thread.is_alive()
+        if writer_alive:
             self._audio_set.set()
             self._chunks.put(None)
-            # The writer holds the lock only to spawn ffmpeg; a spawn that never returns must not
-            # keep the discard from removing the files.
-            if self._process_lock.acquire(timeout=_STALL_TIMEOUT_SECONDS):
-                try:
-                    if self._process is not None and self._process.poll() is None:
-                        self._process.kill()
-                finally:
-                    self._process_lock.release()
+        # The writer holds the lock only to spawn ffmpeg; a spawn that never returns must not
+        # keep the discard from removing the files.
+        if self._process_lock.acquire(timeout=_STALL_TIMEOUT_SECONDS):
+            try:
+                if self._process is not None and self._process.poll() is None:
+                    self._process.kill()
+            finally:
+                self._process_lock.release()
+        if not writer_alive and self._process is not None:
+            # No writer is left to reap the process.
+            try:
+                self._process.wait(timeout=_STALL_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                logger.warning("The killed ffmpeg process did not exit.")
+        if writer_alive:
             # A writer blocked on a CUDA event cannot see the abort; it exits once the event fires.
             self._thread.join(timeout=_STALL_TIMEOUT_SECONDS)
             if self._thread.is_alive():
@@ -325,7 +335,7 @@ class StreamingMp4Encoder:
                 f"sys {usage_after.ru_stime - usage_before.ru_stime:.3f} s "
                 f"on the worker's {len(os.sched_getaffinity(0))} cpus"
             )
-        except (OSError, RuntimeError, ValueError) as error:
+        except Exception as error:
             failure: BaseException = error
             with self._process_lock:
                 if self._process is not None and self._process.poll() is None:
@@ -349,5 +359,17 @@ class StreamingMp4Encoder:
             while not end_seen and (item := self._chunks.get()) is not None:
                 self._unstage(item[0])
         finally:
+            # Whatever ended the writer, ffmpeg does not outlive it unreaped or with its stdin open.
+            process = self._process
+            if process is not None:
+                with self._process_lock:
+                    if process.poll() is None:
+                        process.kill()
+                process.wait()
+                if process.stdin is not None and not process.stdin.closed:
+                    try:
+                        process.stdin.close()
+                    except OSError:
+                        pass
             with self._staged:
                 self._staged.notify_all()
