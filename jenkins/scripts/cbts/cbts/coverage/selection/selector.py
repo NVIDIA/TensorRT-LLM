@@ -61,6 +61,8 @@ class CoverageResult:
     n_untrusted: int = 0
     # functions with no DB rows (new/uninstrumented); bounded per `no_data_policy`
     no_data_funcs: list[str] = field(default_factory=list)
+    # Files without any test-attributed rows contribute no local runtime cases.
+    zero_touch_files: set[str] = field(default_factory=set)
     # functions with no rows whose statically complete local callers provide the bound
     caller_bounded_funcs: list[str] = field(default_factory=list)
     # residual file the forge API returned no patch for (binary / rename / oversized); declines
@@ -102,6 +104,7 @@ class CoverageSelector:
         self.repo_root = Path(repo_root)
         self._import_sanity_files = import_sanity_files
         self._sanity_fallbacks: set[str] = set()
+        self._zero_touch_files: set[str] = set()
         self._has_runtime_changes = False
         self._worker_sentinel = worker_sentinel
         self._launch_markers = launch_markers
@@ -153,16 +156,19 @@ class CoverageSelector:
         callers: set[str] = set()
         no_diff: list[str] = []
         self._sanity_fallbacks.clear()
+        self._zero_touch_files.clear()
         self._has_runtime_changes = False
         for path in residual_files:
+            if not self.db.file_has_touch_rows(canon(path)):
+                self._zero_touch_files.add(path)
             if path not in self._import_sanity_files:
                 self._has_runtime_changes = True
+            elif path in self._zero_touch_files:
+                # Keep sanity and any independently resolved import targets.
+                self._sanity_fallbacks.add(path)
             bounded = self._bounded_impacted_tests([path], diffs, selection_diffs)
-            if path in self._import_sanity_files and (
-                bounded[4] is not None or not self.db.file_has_touch_rows(canon(path))
-            ):
-                # Re-run the runtime part independently. Its missing-data and
-                # shared-state failures must still decline the entire decision.
+            if path in self._import_sanity_files and bounded[4] is not None:
+                # Recheck the runtime part independently for shared-state changes.
                 runtime = self._bounded_impacted_tests(
                     [path], diffs, selection_diffs, runtime_only=True
                 )
@@ -236,14 +242,6 @@ class CoverageSelector:
                 qualnames = phases.runtime_qualnames | (
                     set() if runtime_only else phases.import_qualnames
                 )
-                if runtime_only and qualnames and not self.db.file_has_touch_rows(cf):
-                    return (
-                        impacted,
-                        sorted(no_data),
-                        sorted(caller_bounded),
-                        no_diff,
-                        (f"zero-touch residual file (new/uninstrumented): {path}"),
-                    )
             if runtime_only:
                 dependencies = PythonChangeFacts(set(), set(), {})
             else:
@@ -380,12 +378,10 @@ class CoverageSelector:
                                             why,
                                         )
                                     impacted |= external_tests
-                                    evidence.dependency_tests.update(external_tests)
-                            tests, bounded, limitation = self._uncovered_impact(
-                                cf,
-                                consumer,
-                                dependencies,
-                                allow_caller_bound=True,
+                            if path in self._zero_touch_files:
+                                continue
+                            tests, bounded, limitation = self._qualname_impact(
+                                cf, consumer, dependencies, allow_caller_bound=True
                             )
                             if limitation:
                                 return (
@@ -402,15 +398,9 @@ class CoverageSelector:
                                 caller_bounded.add(f"{cf}::{consumer}")
                         import_resolved = True
                     continue
-                direct = self.db.tests_touching_func(cf, qualname)
-                if direct:
-                    impacted |= direct
-                    if path.startswith("tensorrt_llm/"):
-                        evidence.direct_functions[(cf, qualname)] = direct
-                    else:
-                        evidence.dependency_tests.update(direct)
+                if path in self._zero_touch_files:
                     continue
-                tests, bounded, limitation = self._uncovered_impact(
+                tests, bounded, limitation = self._qualname_impact(
                     cf,
                     qualname,
                     dependencies,
@@ -659,11 +649,6 @@ class CoverageSelector:
         for path in residual_files:
             if not path.endswith(".py"):
                 return CoverageResult(ok=False, reason=f"non-Python residual file: {path}")
-            cf = canon(path)
-            if not self.db.file_has_touch_rows(cf) and path not in self._import_sanity_files:
-                return CoverageResult(
-                    ok=False, reason=f"zero-touch residual file (new/uninstrumented): {path}"
-                )
 
         evidence = _ImpactEvidence()
         impacted_tests, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
@@ -704,6 +689,7 @@ class CoverageSelector:
             skippable=skippable,
             n_untrusted=n_untrusted,
             no_data_funcs=no_data_funcs,
+            zero_touch_files=set(self._zero_touch_files),
             caller_bounded_funcs=caller_bounded_funcs,
             import_sanity_files=set(self._sanity_fallbacks),
             has_runtime_changes=self._has_runtime_changes,
