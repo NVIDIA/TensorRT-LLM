@@ -20,12 +20,17 @@ from tensorrt_llm._torch import cute_dsl_utils
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs, ple_host_table, routing
+from tensorrt_llm._torch.speculative.utils import (
+    resolve_mtp_checkpoint_source,
+    update_spec_config_from_model_config,
+)
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     MoeConfig,
     MTPDecodingConfig,
     MultimodalConfig,
+    MultimodalEncoderCudaGraphConfig,
     NGramDecodingConfig,
     TorchLlmArgs,
 )
@@ -39,7 +44,7 @@ _DUMMY_MODEL = "/tmp/dummy_model"
 _ARCH = "Qwen4ExpForConditionalGeneration"
 _TARGET = (
     "models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.modeling."
-    "ModelingV2Qwen38FlashNextNvfp4Sm10xDefault"
+    "Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2"
 )
 
 # The four-rank layouts, as the LLM API's parallel arguments build them. tp4 leaves the
@@ -343,6 +348,18 @@ def test_unsupported_speculation_declines(spec_config):
     _declined(_model_config(spec_config, **_LAYOUTS["tep4"]))
 
 
+@pytest.mark.parametrize("draft_dir", [_DUMMY_MODEL, "/draft"], ids=["target", "separate"])
+def test_mtp_checkpoint_source(draft_dir: str) -> None:
+    spec = MTPDecodingConfig(max_draft_len=3, speculative_model=draft_dir)
+    config = _model_config(spec, **_LAYOUTS["tep4"])
+    resolve_mtp_checkpoint_source(spec, _DUMMY_MODEL)
+    update_spec_config_from_model_config(spec, config.pretrained_config)
+    if draft_dir == _DUMMY_MODEL:
+        _claimed(config)
+    else:
+        _declined(config, match="separate draft checkpoint")
+
+
 def test_another_checkpoint_shape_declines():
     config = _model_config(
         pretrained_config=_qwen4_exp_config(dict(num_hidden_layers=60)), **_LAYOUTS["tep4"]
@@ -526,7 +543,7 @@ def test_no_or_the_breakable_prefill_cuda_graph_matches(member, backend):
 
 def test_engine_choices_the_target_does_not_honor_decline(monkeypatch):
     """A strategy whose buffers only the stock `AllReduce` module sets up, under attention TP; a
-    forced attention-DP MoE round trip; GPU-side pixel normalization. MNNVL and SYMM_MEM run the
+    forced attention-DP MoE round trip. MNNVL and SYMM_MEM run the
     raw all-reduce at AUTO, and one rank has no TP sum."""
     for strategy in ("UB", "LOWPRECISION"):
         config = replace(
@@ -542,8 +559,6 @@ def test_engine_choices_the_target_does_not_honor_decline(monkeypatch):
     _claimed(_model_config(**_LAYOUTS["tep4"]))
     monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", "ALLGATHER")
     _claimed(_model_config(**_DEP2))
-    mm = MultimodalConfig(vision_gpu_normalize=True)
-    _declined(_model_config(), match="vision_gpu_normalize", multimodal_config=mm)
 
 
 def test_the_piecewise_prefill_cuda_graph_declines():
@@ -600,3 +615,47 @@ def test_the_gpus_the_family_serves_and_each_fast_path_runs_on():
     for name, capabilities in archs.FAST_PATHS.items():
         assert capabilities <= archs.SERVED, name
         assert archs.fast_path(name, archs.SM_107), name
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_explicit_encoder_parallelism_requires_a_supported_composite(disabled):
+    mm = MultimodalConfig(encoder_data_parallel_size=2)
+    config = replace(
+        _model_config(**_TWO_RANK["tp2"]), multimodal_config=mm, disable_mm_encoder=disabled
+    )
+    _declined(
+        config, match="encoder_data_parallel_size", multimodal_config=mm, tensor_parallel_size=2
+    )
+
+
+def test_encoder_cuda_graph_requires_a_supported_tower(monkeypatch):
+    graph = {"vision": MultimodalEncoderCudaGraphConfig(max_batch_size=1)}
+    mm = MultimodalConfig(encoder_cuda_graph=graph)
+    config = replace(_model_config(), multimodal_config=mm)
+    _declined(config, match="encoder_cuda_graph", multimodal_config=mm)
+    _claimed(replace(config, disable_mm_encoder=True), multimodal_config=mm)
+    target = modeling_v2_resolve(_model_config(), _llm_args("require"))
+    monkeypatch.setattr(
+        target.mm_encoder_specs["vision"].cls, "encoder_cuda_graph_modality", "vision"
+    )
+    _claimed(config, multimodal_config=mm)
+
+
+def test_route_claims_an_encoder_prefill_worker(monkeypatch):
+    # The worker runs without a local tower and serves text; admission refuses media per request.
+    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+    # The LLM arguments map the variable onto disable_mm_encoder.
+    _claimed(replace(_model_config(), disable_mm_encoder=True))
+
+
+def test_route_claims_vision_gpu_normalize() -> None:
+    mm = MultimodalConfig(vision_gpu_normalize=True)
+    _claimed(replace(_model_config(), multimodal_config=mm), multimodal_config=mm)
+
+
+def test_side_stream_prefetch_requires_tower_device_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    mm = MultimodalConfig(encoder_side_stream_max_ahead=1)
+    config = replace(_model_config(), multimodal_config=mm)
+    target = modeling_v2_resolve(config, _llm_args("require", multimodal_config=mm))
+    monkeypatch.setattr(target.mm_encoder_specs["vision"].cls, "multimodal_data_device_paths", None)
+    _declined(config, match="without multimodal_data_device_paths", multimodal_config=mm)

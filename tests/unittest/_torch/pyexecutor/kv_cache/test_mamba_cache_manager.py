@@ -4969,7 +4969,7 @@ def test_v2_hybrid_mixed_precision_appends_high_group():
     try:
         # Layer 0: recurrent state, layer 1: attention, layer 2: its mixed-precision high layer.
         assert mgr.mixed_precision_high_layers == {1: 2}
-        assert not mgr._is_local_mamba_layer(2)
+        assert not mgr.is_local_recurrent_layer(2)
         assert mgr.get_buffers(0) is None
         low = mgr.get_buffers(1, mixed_precision_pool="low")
         high = mgr.get_buffers(1, mixed_precision_pool="high")

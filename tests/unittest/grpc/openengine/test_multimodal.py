@@ -17,6 +17,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -196,6 +197,7 @@ class _ResultHandle:
 
 class _ImageLlm:
     _executor: SimpleNamespace
+    _is_remote_engine_frontend: bool
 
     def __init__(self, input_processor, config) -> None:
         self.input_processor = input_processor
@@ -474,10 +476,19 @@ async def test_prompt_validation_token_ids_are_reused_only_on_compatible_paths(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("disabled", [False, True])
-async def test_disabled_mm_encoder_agrees_between_discovery_and_generate(image_llm, disabled):
+@pytest.mark.parametrize("disabled,remote", [(False, False), (True, False), (False, True)])
+async def test_media_support_agrees_between_discovery_and_generate(
+    image_llm: tuple[SimpleNamespace, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    disabled: bool,
+    remote: bool,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
     capability_llm, _ = image_llm
     llm = _ImageLlm(capability_llm.input_processor, capability_llm._hf_model_config)
+    llm._is_remote_engine_frontend = remote
+    llm._executor = SimpleNamespace(capabilities=CapabilityCache())
     llm.args.disable_mm_encoder = disabled
     llm.args.reasoning_parser = None
     llm.args.max_seq_len = 2048
@@ -488,9 +499,14 @@ async def test_disabled_mm_encoder_agrees_between_discovery_and_generate(image_l
         model_pb2.GetModelInfoRequest(model="image-model"), FakeServicerContext()
     )
 
-    assert info.supports_multimodal is (not disabled)
-    assert list(info.extra["trtllm_supported_modalities"]) == ([] if disabled else ["image"])
-    if disabled:
+    expected = frozenset() if disabled or remote else frozenset({"image"})
+    assert request_mapping.media_capabilities_for_model(llm).modalities == expected
+    assert inference.supported_media_modalities == expected
+    assert info.supports_multimodal is bool(expected)
+    assert list(info.extra["trtllm_supported_modalities"]) == sorted(expected)
+    if not expected:
+        load = AsyncMock()
+        monkeypatch.setattr(request_mapping, "_load_media_item", load)
         context = FakeServicerContext()
         request = generation_pb2.GenerateRequest(
             request_id="disabled-encoder",
@@ -504,6 +520,7 @@ async def test_disabled_mm_encoder_agrees_between_discovery_and_generate(image_l
             async for _ in inference.Generate(request, context):
                 pass
         assert context.abort_code == grpc.StatusCode.UNIMPLEMENTED
+        load.assert_not_called()
         assert llm.generate_kwargs is None
         assert inference.active_request_count() == 0
 
@@ -941,9 +958,9 @@ def test_embedded_audio_reserves_chunks_and_concatenation(outcome, monkeypatch):
 
 
 def test_video_retained_limit_does_not_reject_1080p_conversion_peak():
-    budget = request_mapping._DecodedMediaBudget(512 * 1024 * 1024)
+    budget = request_mapping._DecodedMediaBudget(256 * 1024 * 1024)
     values = 10 * 1080 * 1920 * 3
-    reservation = budget.reserve(values * 9, values * 4)
+    reservation = budget.reserve(values * 5, values * 4)
     reservation.commit(values * 4)
 
 
@@ -953,7 +970,7 @@ def test_three_720p_videos_fit_independently_of_load_concurrency(workers):
     values = 10 * 720 * 1280 * 3
 
     def decode(_index):
-        reservation = budget.reserve(values * 9, values * 4)
+        reservation = budget.reserve(values * 5, values * 4)
         reservation.commit(values * 4)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1309,6 +1326,23 @@ def test_media_io_rejects_representation_overrides(image_llm, monkeypatch, sourc
                 llm.input_processor, "get_preferred_media_io_kwargs", lambda: options
             )
             request_mapping._media_io_for_model(llm, "image", media_io.ImageMediaIO)
+
+
+@pytest.mark.parametrize("source", ["request", "model"])
+def test_only_the_server_can_enable_fast_seek(image_llm, monkeypatch, source):
+    """A request or a model's input processor cannot turn the video seek on."""
+    llm, _ = image_llm
+    options = {"video": {"enable_fast_seek": True}}
+    request = generation_pb2.GenerateRequest(prompt="hello")
+    with pytest.raises(ValueError, match="enable_fast_seek can only be set by the server"):
+        if source == "request":
+            request.extra.update({"media_io_kwargs": options})
+            request_mapping._prepare_input_from_request(request, llm)
+        else:
+            monkeypatch.setattr(
+                llm.input_processor, "get_preferred_media_io_kwargs", lambda: options
+            )
+            request_mapping._media_io_for_model(llm, "video", media_io.VideoMediaIO)
 
 
 @pytest.mark.asyncio

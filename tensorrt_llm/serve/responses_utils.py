@@ -1958,10 +1958,9 @@ async def request_preprocess(
     reasoning_parser: Optional[str] = None,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
-    thinking_budget_processor: bool = True,
     input_processor: Optional[Any] = None,
 ) -> tuple[PromptInputs, SamplingParams]:
-
+    """Prepare prompt inputs and sampling parameters for a Responses request."""
     model_type = (None if use_harmony else
                   resolve_top_level_model_type(model_config))
     sampling_params = request.to_sampling_params(
@@ -2051,12 +2050,11 @@ async def request_preprocess(
         _responses_debug_log("======= Complete Inputs to model =======")
         _responses_debug_log(prompt_text)
         _responses_debug_log("========================================")
-    if thinking_budget_processor:
-        add_thinking_budget_logits_processor(
-            sampling_params,
-            reasoning_parser=reasoning_parser,
-            tokenizer=tokenizer,
-        )
+    add_thinking_budget_logits_processor(
+        sampling_params,
+        reasoning_parser=reasoning_parser,
+        tokenizer=tokenizer,
+    )
     return input_tokens, sampling_params
 
 
