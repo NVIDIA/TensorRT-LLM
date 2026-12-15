@@ -6,14 +6,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+    MambaBaseGeometry,
+    MambaRole,
+    MambaStateLayout,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
     AllocationUnit,
     HandOff,
-    Plane,
     Region,
     RegionLayer,
     RegionLifeCycle,
+    TensorPlane,
 )
 
 RECURRENT_STATE_REGION = "recurrent_state"
@@ -33,33 +37,38 @@ class KDARecurrentRegion:
     Args:
         mamba_pp_layers: The rank's KDA layers, as global model layer ids.
         layer_offsets: Global model layer to local manager layer mapping.
-        ssm_bytes: Bytes of one layer's ``SSM_STATE`` in one slot.
-        conv_bytes: Bytes of one layer's ``CONV_STATE`` in one slot.
+        geometry: Tensor storage dimensions and types for this rank.
     """
 
     def __init__(
         self,
         mamba_pp_layers: Sequence[int],
         layer_offsets: Mapping[int, int],
-        ssm_bytes: int,
-        conv_bytes: int,
+        geometry: MambaBaseGeometry | MambaStateLayout,
     ) -> None:
+        planes = self.planes(geometry)
         self.region = Region(
             name=RECURRENT_STATE_REGION,
             life_cycle=RegionLifeCycle(AllocationUnit.REQUEST, HandOff.DECLARED_POINTS),
             layers=tuple(
-                RegionLayer(
-                    model_layer=layer_offsets[layer],
-                    planes=(
-                        Plane(MambaRole.SSM_STATE, ssm_bytes),
-                        Plane(MambaRole.CONV_STATE, conv_bytes),
-                    ),
-                )
+                RegionLayer(model_layer=layer_offsets[layer], planes=planes)
                 for layer in mamba_pp_layers
             ),
         )
 
-    def declare_regions(self) -> Sequence[Region]:
+    @staticmethod
+    def planes(geometry: MambaBaseGeometry | MambaStateLayout) -> tuple[TensorPlane, ...]:
+        """The estimator and manager use the same checkpoint planes."""
+        return (
+            TensorPlane(MambaRole.SSM_STATE, geometry.ssm_state_shape, geometry.ssm_state_dtype),
+            TensorPlane(
+                MambaRole.CONV_STATE,
+                geometry.conv_state_shape,
+                geometry.conv_state_dtype or geometry.ssm_state_dtype,
+            ),
+        )
+
+    def declare_regions(self) -> tuple[Region, ...]:
         return (self.region,)
 
 

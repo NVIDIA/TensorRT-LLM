@@ -18,6 +18,13 @@ that find them), `tensorrt_llm/_torch/model_config.py` (`ModelConfig.get_recurre
 hybrid manager), `pyexecutor/_util.py` (`get_kv_cache_manager_cls`, `_create_kv_cache_manager`),
 and the family modules under `tensorrt_llm/_torch/modules/`.
 
+## Region declarations
+
+A model can declare the base state in a required request region.
+Kimi K3 uses its resolved local geometry to declare the SSM and convolution tensors.
+The estimator and manager use the same provider. Each region owns its slots.
+See [the region guide](../REGIONS_DEVELOPER_GUIDE.md) for placement policies and checkpoint matching.
+
 ## The contract
 
 | Face | What it is | Owner |
@@ -245,7 +252,7 @@ Add a fixture to `test_recurrent_state_spec.py` that exercises the new dependenc
 | `supports_kda_2fp4_replay` | Set this flag on managers that support packed KDA replay. `get_kv_cache_manager_cls` checks the flag and the presence of the option resolver. |
 | `kda_2fp4_replay_options` | `_create_kv_cache_manager` calls this resolver before allocation. `KDAReplayHost` validates the model, speculative configuration and state layout, then returns the constructor options. |
 | The V2 manager subclass of the family | Which manager implements the cache, and what its construction needs; see "Construction" below |
-| `MambaState` and the region providers | The family's algorithm over state slots and the memory beyond the base state |
+| `MambaState` and the region providers | The family's algorithm over state slots and its persistent planes |
 | `RuntimeHooks`, `get_preferred_kv_cache_manager_version`, `get_preferred_transceiver_runtime` | Unsupported combinations and model-level runtime facts |
 
 ### Construction
@@ -335,7 +342,7 @@ The manager itself answers the rest:
 | `get_disagg_ignored_roles()` | Disaggregated transfer | The buffers the receiving worker rebuilds, replay buffers among them |
 | `get_disagg_global_layer_ids()`, `get_disagg_pool_view_partition()` | Disaggregated transfer | The transfer IDs of a layer group's layers, and which layers of one pool form separate transfer views |
 | `on_state_transfer_complete(request_ids)` | `PyExecutor`, after a disaggregated transfer completes with speculative decoding enabled | A family manager rebuilds what was not transferred; Kimi K3 and GLM5Next seed their replay slots |
-| `_state_anchor_role` | Construction, when the pools and the slot capacity are laid out | The buffer role through which the manager reads its state slots: their layer group, page index scale and count. Every recurrent layer declares it in `_get_recurrent_buffer_configs`. The default is `MambaRole.SSM_STATE` |
+| `_state_anchor_role` | Construction, when the pools and the slot capacity are laid out | The buffer role through which the manager reads its state slots: their layer group, page index scale and count. Each recurrent layer declares it in its layer buffers or a request region. The default is `MambaRole.SSM_STATE` |
 
 ### What shared runtime code asks
 
@@ -618,7 +625,7 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
    disaggregated transceivers, and `TRTLLM_USE_PY_MAMBA` or `TLLM_MAMBA_MANAGER_PREFERENCE`. It then
    enforces `_validate_v2_mamba_block_reuse_without_rebalance` and returns the resolved V2 manager
    class.
-5. Declare memory beyond the base state as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
+5. Declare persistent memory as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
 6. When a verification forward writes state beside the base state that a rejection has to undo,
    hold what it staged on the family's manager and commit it in an override of
    `_commit_auxiliary_speculative_state()` (see Speculative acceptance for the workers that raise
