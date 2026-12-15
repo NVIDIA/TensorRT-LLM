@@ -27,9 +27,9 @@ projects Q/K/V locally and hands them to the exchange. The kernel is compiled at
 ``prepare`` has accepted the layer's group (``H3UlyssesPeerWriteExchanges.prepare``): a group
 that ``prepare`` declines compiles nothing.
 
-An FA4 layer of the wrapper with at least two heads a rank also returns the output of all its
-heads but the last to the peers that own its rows by copy engine, while the last head attends
-(``_peer_write_attend_ce_output``); the output store kernel carries what is left.
+On SM100, an FA4 layer of the wrapper with at least two heads a rank also returns the output
+of all its heads but the last to the peers that own its rows by copy engine, while the last
+head attends (``_peer_write_attend_ce_output``); the output store kernel carries what is left.
 ``_select_ce_output`` decides this per layer at construction and
 ``H3FA4Attention.last_head_apart_decline`` per sequence length; a layer or a length that does
 not qualify, and every call of a group that spans hosts, attends all heads in one call and
@@ -460,13 +460,14 @@ def _select_ce_output(inner: Any) -> bool:
     """Whether a peer-write layer returns the output of its first heads by copy engine.
 
     FA4 is the adapter that can attend its last head apart, and a rank with one head has no
-    head group to return ahead of it. How the output travels is the sending rank's business:
-    the receive buffers and the barrier are the same either way.
+    head group to return ahead of it. SM100 only: FA4's key split is known there alone, so
+    ``last_head_apart_decline`` declines every call on another GPU. How the output travels is
+    the sending rank's business: the receive buffers and the barrier are the same either way.
 
     Args:
         inner: Local-head H3 attention adapter.
     """
-    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
         return False
     return type(inner) is H3FA4Attention and inner.num_heads >= 2
 

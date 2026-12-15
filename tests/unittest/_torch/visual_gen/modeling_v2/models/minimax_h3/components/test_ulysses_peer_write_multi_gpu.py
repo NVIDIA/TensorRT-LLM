@@ -278,11 +278,11 @@ def _logic_peer_write_transformer(rank: int, world_size: int) -> None:
         layers = len(wrappers) + len(candidate.token_refiner.refiner_blocks)
         assert exchange.completed == 2 * layers, exchange.facts()
         assert unprepared.completed == 0
-        # With two heads a rank the layers would return their first head by copy engine. At
-        # these few rows the last head apart takes one more FA4 round, so every call keeps
-        # the single attention call and the store kernel.
-        sm107 = torch.cuda.get_device_capability(device) == (10, 7)
-        assert all(wrapper.ce_output == (not sm107) for wrapper in wrappers)
+        # On SM100, with two heads a rank the layers would return their first head by copy
+        # engine. At these few rows the last head apart takes one more FA4 round, so every call
+        # keeps the single attention call and the store kernel.
+        sm100 = torch.cuda.get_device_capability(device) == (10, 0)
+        assert all(wrapper.ce_output == sm100 for wrapper in wrappers)
         assert exchange.ce_outputs == 0, exchange.facts()
         dist.barrier()
 
