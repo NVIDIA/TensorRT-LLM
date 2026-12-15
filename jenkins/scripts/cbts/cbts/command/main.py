@@ -62,6 +62,7 @@ from cbts.rules.agent_flow import AgentFlowRule
 from cbts.rules.base import PRInputs, Rule, RuleResult, format_reason
 from cbts.rules.docs import DocsRule
 from cbts.rules.import_sanity import ImportSanityRule
+from cbts.rules.maintenance import MaintenanceRule
 from cbts.rules.modeling_v2 import ModelingV2Rule
 from cbts.rules.openengine import OpenEngineRule
 from cbts.rules.out_of_scope import OutOfScopeRule, is_out_of_scope
@@ -69,6 +70,7 @@ from cbts.rules.python_formatting import PythonFormattingRule, is_formatting_onl
 from cbts.rules.spec_dec import SpecDecRule
 from cbts.rules.test_list import TestListRule
 from cbts.rules.tests_def import TestsDefRule
+from cbts.rules.vendor import VendorRule
 from cbts.rules.visual_gen import VisualGenRule
 from cbts.rules.waives import WaivesRule
 
@@ -81,6 +83,8 @@ COVERAGE_NEEDS_DIFF_FOR: tuple[str, ...] = ("**/*.py",)
 RULE_CLASSES: list[type[Rule]] = [
     PythonFormattingRule,
     ImportSanityRule,
+    MaintenanceRule,
+    VendorRule,
     WaivesRule,
     TestsDefRule,
     TestListRule,
@@ -102,6 +106,8 @@ def build_rules(
     return [
         PythonFormattingRule(),
         ImportSanityRule(repo_root),
+        MaintenanceRule(stages, repo_root),
+        VendorRule(repo_root),
         WaivesRule(yaml_index, stages),
         TestsDefRule(yaml_index, stages, repo_root=repo_root),
         TestListRule(yaml_index, stages, repo_root=repo_root),
@@ -162,12 +168,14 @@ class SelectionResult:
     coverage_decline_category: str = ""
     # Residual files the forge API returned no patch for; they fall back to file level.
     coverage_no_diff_files: int = 0
+    restored_stage_patterns: set[str] = field(default_factory=set)
 
     def to_json(self) -> str:
         data = {
             "scope": self.scope,
             "scopes": list(self.scopes),
             "affected_stages": sorted(self.affected_stages),
+            "restored_stage_patterns": sorted(self.restored_stage_patterns),
             "reasons": list(self.reasons),
             "test_db_dir_override": self.test_db_dir_override,
             "affected_stage_test_counts": dict(self.affected_stage_test_counts),
@@ -339,7 +347,9 @@ class Selector:
         # empty stage set is intentional and gets preserved through to
         # Groovy Layer 2. Import sanity also needs no named stages: the
         # sanity_required gate retains PackageSanityCheck there.
-        package_sanity = any(r.import_sanity_files and r.sanity_relevant for _, r in pairs)
+        package_sanity = scope == "maintenanceonly" or any(
+            r.import_sanity_files and r.sanity_relevant for _, r in pairs
+        )
         if not affected_stages and scope != "noop" and not package_sanity:
             return SelectionResult(
                 scope=None,
@@ -365,6 +375,7 @@ class Selector:
             scope=scope,
             scopes=sorted({r.scope for _, r in pairs if r.scope}),
             affected_stages=affected_stages,
+            restored_stage_patterns={p for _, r in pairs for p in r.restored_stage_patterns},
             reasons=rule_reasons,
             block_filters=block_filters,
             sanity_required=sanity_required,

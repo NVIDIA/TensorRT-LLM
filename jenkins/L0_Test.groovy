@@ -3721,6 +3721,7 @@ def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     def autoTriggerTags = cbts.scope == "coverage" ? (testFilter[(AUTO_TRIGGER_TAG_LIST)] ?: []) : []
     def filtered = parallelJobsFiltered.findAll { key, _ ->
         return isExtraStage(key, testFilter) || autoTriggerTags.any { key.contains(it) } || affectedSet.contains(key) ||
+               (cbts.restored_stage_patterns && stageMatchesAnyPattern(key, cbts.restored_stage_patterns)) ||
                (cbts.sanity_required && key =~ /PackageSanityCheck/) ||
                (cbts.enable_multi_gpu && key =~ /\d+_GPUs/)
     }

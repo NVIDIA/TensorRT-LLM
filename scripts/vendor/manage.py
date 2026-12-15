@@ -413,19 +413,9 @@ def _validate_destination_layout(lock: LockFile) -> None:
             raise VendorError(f"Vendor {name!r} destination overlaps its patch path: {path}.")
 
 
-def _load_lock(
-    path: Path,
-    *,
-    allow_missing: bool = False,
-    allow_patch_recovery: bool = False,
-) -> LockFile:
-    resolved = path.resolve()
-    if not resolved.exists():
-        if allow_missing:
-            return LockFile(path=resolved, root=_consumer_root(resolved), vendors={})
-        raise VendorError(f"Vendor lock does not exist: {resolved}.")
+def _parse_lock(resolved: Path, content: str) -> LockFile:
+    """Validate the lock schema and layout without consulting files in the current tree."""
     try:
-        content = resolved.read_text(encoding="utf-8")
         if any(
             isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken))
             for token in yaml.scan(content)
@@ -447,7 +437,26 @@ def _load_lock(
     }
     lock = LockFile(path=resolved, root=_consumer_root(resolved), vendors=vendors)
     _validate_destination_layout(lock)
-    for vendor in vendors.values():
+    return lock
+
+
+def _load_lock(
+    path: Path,
+    *,
+    allow_missing: bool = False,
+    allow_patch_recovery: bool = False,
+) -> LockFile:
+    resolved = path.resolve()
+    if not resolved.exists():
+        if allow_missing:
+            return LockFile(path=resolved, root=_consumer_root(resolved), vendors={})
+        raise VendorError(f"Vendor lock does not exist: {resolved}.")
+    try:
+        content = resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise VendorError(f"Failed to parse vendor lock {resolved}: {error}") from error
+    lock = _parse_lock(resolved, content)
+    for vendor in lock.vendors.values():
         _checked_root_path(lock.root, vendor.destination, f"Vendor {vendor.name!r} destination")
         if vendor.patch is not None:
             patch_path = _checked_root_path(
@@ -1211,20 +1220,23 @@ def _apply_patch(
     baseline: Mapping[str, FileEntry],
     patch_path: Path,
     patterns: Sequence[str],
+    *,
+    reverse: bool = False,
 ) -> Tree:
     with tempfile.TemporaryDirectory(prefix="trtllm-vendor-apply-") as temporary_directory:
         directory = Path(temporary_directory)
         _write_tree(directory, baseline)
+        options = ["--reverse"] if reverse else []
         try:
             # Stop before Git can inspect a parent that belongs to an enclosing worktree.
             _run_git(
-                ["apply", "--check", "--binary", patch_path],
+                ["apply", "--check", "--binary", *options, patch_path],
                 cwd=directory,
                 isolated=True,
                 repository_ceiling=directory.parent,
             )
             _run_git(
-                ["apply", "--binary", patch_path],
+                ["apply", "--binary", *options, patch_path],
                 cwd=directory,
                 isolated=True,
                 repository_ceiling=directory.parent,
@@ -1232,6 +1244,49 @@ def _apply_patch(
         except VendorError as error:
             raise VendorError(f"Failed to apply vendor patch {patch_path}: {error}") from error
         return _read_all_directory_files(directory, patterns)
+
+
+def verified_patch_updates(
+    path: Path, previous_lock: str, previous_patches: Mapping[str, bytes]
+) -> set[str]:
+    """Return managed paths changed by digest-only lock updates, relative to the lock scope.
+
+    Reverse the current patch in a temporary tree, then replay its predecessor.
+    Both trees must match their locked digests without fetching upstream sources.
+    """
+    lock = _load_lock(path)
+    old = _parse_lock(lock.path, previous_lock)
+    if old.vendors.keys() != lock.vendors.keys():
+        raise VendorError("Vendor membership changed.")
+    verified = set()
+    sources = set()
+    for name, vendor in lock.vendors.items():
+        previous = old.vendors[name]
+        if previous == vendor:
+            continue
+        if (
+            dataclasses.replace(previous, digest=vendor.digest, patch_digest=vendor.patch_digest)
+            != vendor
+        ):
+            raise VendorError(f"Vendor {name!r} changed more than its digests.")
+        patch = vendor.patch
+        if not patch or patch not in previous_patches:
+            raise VendorError(f"Missing patch update for {name!r}.")
+        old_patch = previous_patches[patch]
+        if _patch_digest(old_patch) != previous.patch_digest:
+            raise VendorError(f"Previous patch digest mismatch for {name!r}.")
+        current = _current_tree(lock, vendor)
+        if _tree_digest(current) != vendor.digest:
+            raise VendorError(f"Destination digest mismatch for {name!r}.")
+        raw = _apply_patch(current, lock.root / patch, vendor.include, reverse=True)
+        baseline = _apply_patch_bytes(raw, old_patch, vendor.include)
+        if _tree_digest(baseline) != previous.digest or baseline == current:
+            raise VendorError(f"Cannot verify the source delta for {name!r}.")
+        verified.add(patch)
+        sources.update(f"{vendor.destination}/{p}" for p in _changed_paths(baseline, current))
+    if verified != previous_patches.keys():
+        raise VendorError("Patch updates do not match the lock changes.")
+    return sources
 
 
 def _normal_tree(lock: LockFile, vendor: Vendor, repo: Path | None) -> Tree:
