@@ -31,12 +31,14 @@ import threading
 import time
 from typing import Optional
 
+import psutil
 import torch
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.media.encoding import _check_ffmpeg_available, _FfmpegCliEncoder, batch_item_audio
 
 _STALL_TIMEOUT_SECONDS = 120.0
+_FLUSH_LIMIT_SECONDS = 600.0
 _PROGRESS_POLL_SECONDS = 1.0
 _STAGING_BUDGET_BYTES = 256 << 20
 _WRITE_SLICE_BYTES = 4 << 20
@@ -51,7 +53,8 @@ class StreamingMp4Encoder:
     the writer may hold one more chunk while it waits for the next). ``set_audio`` hands over the pipeline's
     audio output with the event that marks it complete. ``finish`` waits for ffmpeg and returns
     the MP4 path, which the caller owns (its directory is removed with :meth:`discard`). Both waits
-    fail after ``_STALL_TIMEOUT_SECONDS`` in which neither the bytes fed to ffmpeg nor its MP4 grow.
+    fail after ``_STALL_TIMEOUT_SECONDS`` in which neither the bytes fed to ffmpeg nor its MP4 grow,
+    nor, once its input is closed, its CPU time; and ``_FLUSH_LIMIT_SECONDS`` after its input closes.
 
     ``scratch_root``: the directory to create the encoder's directory under (``None``: the system
     temporary directory). The coordinator that owns it removes the directories no response
@@ -81,6 +84,7 @@ class StreamingMp4Encoder:
         self._error: Optional[BaseException] = None
         self._process: Optional[subprocess.Popen] = None
         self._process_lock = threading.Lock()
+        self._input_closed_at: Optional[float] = None
         self._aborted = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._created = time.monotonic()
@@ -171,21 +175,37 @@ class StreamingMp4Encoder:
             self._staged_bytes -= host.numel()
             self._staged.notify_all()
 
-    def _progress(self) -> tuple[int, int]:
-        """Bytes fed to ffmpeg and the size of its MP4; either growing is progress."""
+    def _progress(self) -> tuple[int, int, float]:
+        """Bytes fed to ffmpeg, the size of its MP4 and its CPU time; any of them growing is progress.
+
+        After its input closes, libx264 can flush buffered frames for minutes without the MP4
+        growing, so from then on ffmpeg's CPU time counts too.
+        """
         try:
             size = os.path.getsize(self.output_path)
         except OSError:
             size = -1
-        return (self.bytes_fed, size)
+        return (self.bytes_fed, size, self._flush_cpu_seconds())
+
+    def _flush_cpu_seconds(self) -> float:
+        """ffmpeg's CPU time once its input is closed (``-1.0`` before then or once it is gone)."""
+        process = self._process
+        if self._input_closed_at is None or process is None:
+            return -1.0
+        try:
+            times = psutil.Process(process.pid).cpu_times()
+        except psutil.Error:
+            return -1.0
+        return times.user + times.system
 
     def _wait(self, ready) -> None:
-        """Wait until ``ready()`` or the writer has ended; fail after a stall without progress.
+        """Wait until ``ready()`` or the writer has ended; fail after a stall without progress, or
+        once ffmpeg has flushed for ``_FLUSH_LIMIT_SECONDS``.
 
         A writer error or a discard is checked first on every wake, before ``ready()``.
         """
         progress, last_progress = self._progress(), time.monotonic()
-        stalled = False
+        timeout: Optional[str] = None
         with self._staged:
             while True:
                 if self._error is not None:
@@ -196,20 +216,23 @@ class StreamingMp4Encoder:
                     raise RuntimeError("The streaming MP4 encode was discarded.")
                 if ready() or self._thread is None or not self._thread.is_alive():
                     return
-                if stalled:
+                if timeout is not None:
                     break
                 self._staged.wait(timeout=_PROGRESS_POLL_SECONDS)
                 now, current = time.monotonic(), self._progress()
                 if current != progress:
                     progress, last_progress = current, now
-                else:
-                    # Decided only after the state above is checked again.
-                    stalled = now - last_progress > _STALL_TIMEOUT_SECONDS
+                # Decided only after the state above is checked again.
+                closed_at = self._input_closed_at
+                if closed_at is not None and now - closed_at > _FLUSH_LIMIT_SECONDS:
+                    timeout = (
+                        f"ffmpeg did not finish within {_FLUSH_LIMIT_SECONDS:g} s "
+                        "after its input closed"
+                    )
+                elif now - last_progress > _STALL_TIMEOUT_SECONDS:
+                    timeout = f"ffmpeg made no progress for {_STALL_TIMEOUT_SECONDS:g} s"
         self.discard()
-        raise RuntimeError(
-            f"Streaming MP4 encode timed out: ffmpeg made no progress for "
-            f"{_STALL_TIMEOUT_SECONDS:g} s."
-        )
+        raise RuntimeError(f"Streaming MP4 encode timed out: {timeout}.")
 
     @staticmethod
     def _read_log(path: str) -> str:
@@ -269,6 +292,7 @@ class StreamingMp4Encoder:
                 end_seen = True
                 last_write = time.monotonic()
                 self._process.stdin.close()
+                self._input_closed_at = time.monotonic()
                 returncode = self._process.wait()
                 ended = time.monotonic()
             usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)

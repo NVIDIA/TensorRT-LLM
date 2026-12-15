@@ -342,6 +342,64 @@ def test_encoder_timeout_spares_a_flush_that_keeps_writing(monkeypatch) -> None:
         encoder.discard()
 
 
+def test_encoder_timeout_spares_a_flush_that_only_computes(monkeypatch) -> None:
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
+    # Reads every frame, computes for longer than the stall timeout, then writes the output once.
+    flush = (
+        "import sys, time\n"
+        "sys.stdin.buffer.read()\n"
+        "end = time.monotonic() + 1.5\n"
+        "while time.monotonic() < end:\n"
+        "    pass\n"
+        "open(sys.argv[1], 'wb').write(b'x')\n"
+    )
+    encoder._encoder.command = lambda *args: [sys.executable, "-c", flush, args[-1]]
+    try:
+        encoder.set_audio(None)
+        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        assert encoder.finish() == encoder.output_path
+        assert os.path.getsize(encoder.output_path) == 1
+    finally:
+        encoder.discard()
+
+
+def test_encoder_flush_limit_kills_a_child_that_computes_forever(monkeypatch) -> None:
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(stream_encode, "_FLUSH_LIMIT_SECONDS", 1.0)
+    monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
+    spin = "import sys\nsys.stdin.buffer.read()\nwhile True:\n    pass\n"
+    encoder._encoder.command = lambda *args: [sys.executable, "-c", spin]
+    try:
+        encoder.set_audio(None)
+        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        with pytest.raises(RuntimeError, match="did not finish within 1 s after its input closed"):
+            encoder.finish()
+        assert encoder._process.poll() is not None
+        assert not os.path.exists(encoder.directory)
+    finally:
+        encoder.discard()
+
+
+def test_encoder_timeout_kills_an_idle_child_after_its_input_closes(monkeypatch) -> None:
+    encoder = StreamingMp4Encoder(1, 24.0, 24000)
+    monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
+    idle = "import sys, time\nsys.stdin.buffer.read()\ntime.sleep(30)\n"
+    encoder._encoder.command = lambda *args: [sys.executable, "-c", idle]
+    try:
+        encoder.set_audio(None)
+        encoder.push(torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+        with pytest.raises(RuntimeError, match="no progress"):
+            encoder.finish()
+        assert encoder._process.poll() is not None
+        assert not os.path.exists(encoder.directory)
+    finally:
+        encoder.discard()
+
+
 def test_encoder_timeout_ignores_a_stalled_child_that_keeps_logging(monkeypatch) -> None:
     encoder = StreamingMp4Encoder(1, 24.0, 24000)
     monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 0.3)
