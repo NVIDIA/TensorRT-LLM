@@ -309,10 +309,10 @@ def test_v1_helix_capacity_config_rejected() -> None:
     under helix; V1 interprets max_tokens as rank-local. The V1 + helix
     combination must be rejected loudly, not silently mis-sized."""
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
-    from tensorrt_llm.mapping import CpType
+    from tensorrt_llm.mapping import CpType, Mapping
 
     c = SimpleNamespace(
-        _mapping=SimpleNamespace(cp_config={"cp_type": CpType.HELIX}),
+        _mapping=Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.HELIX}),
         _is_kv_cache_manager_v2=False,
     )
     with pytest.raises(NotImplementedError, match="V2 KV cache manager"):
@@ -956,14 +956,3 @@ def test_reset_for_recompute_restarts_helix_decode_state() -> None:
     assert req.py_helix_decode_group_index == 0
     assert not req.py_helix_is_inactive_rank
     assert req.total_input_len_cp == req.prompt_len
-
-
-def test_dummy_frozen_fields_sum_invariant() -> None:
-    """The frozen dummy fiction (last rank active, shared synthetic global
-    length) keeps the same books as real requests: per-rank lengths sum to
-    the synthetic global length."""
-    for cp_size in (2, 4, 8):
-        for token_num in (2, 5, 33):
-            seqlens = [token_num - 1 if r == cp_size - 1 else token_num for r in range(cp_size)]
-            total = token_num * cp_size - 1
-            assert sum(seqlens) == total

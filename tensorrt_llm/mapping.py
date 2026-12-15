@@ -24,9 +24,8 @@ from tensorrt_llm._utils import mpi_disabled
 
 
 class CpType(StrEnum):
-    # CP type for ulysses parallelism: the CP ranks split the sequence for the
-    # token-wise layers and act as one replica with the TP ranks otherwise
-    # (attention heads, KV cache and MoE span tp_size * cp_size ranks).
+    # Ulysses models split token-wise work across CP ranks. Each rank holds
+    # the full sequence for its share of the attention heads.
     ULYSSES = "ULYSSES"
     # CP type for ring attention
     RING = "RING"
@@ -64,7 +63,7 @@ class MappingBase:
             dwdp_size=0,
             dwdp_rank=0,
             helix_repurposed_cp_size=1,
-            helix_adp_local_tp=False):
+            helix_adp_local_tp: bool = False):
         # Validate and store DWDP configuration
         if dwdp_size < 0 or dwdp_size == 1:
             raise ValueError(
@@ -98,6 +97,10 @@ class MappingBase:
             cp_type = cp_config.get("cp_type", CpType.ULYSSES)
 
         self._cp_type = cp_type
+        if cp_size > 1 and cp_type == CpType.ULYSSES and enable_attention_dp:
+            raise ValueError(
+                "Ulysses context parallelism does not support attention DP. "
+                "Set enable_attention_dp=False.")
         moe_world_size = tp_size * cp_size
 
         # DWDP override: when dwdp_size > 1, decouple the fused-MoE EP layout
@@ -358,13 +361,12 @@ class MappingBase:
         mapping.enable_lm_head_tp_in_adp = False
         return mapping
 
-    def has_cp_ulysses(self):
+    def has_cp_ulysses(self) -> bool:
         # cp_type defaults to ULYSSES when cp_config does not name one.
         return self.cp_size > 1 and self._cp_type == CpType.ULYSSES
 
-    def has_cp_helix(self):
-        return self.cp_size > 1 and self.cp_config.get(
-            "cp_type") == CpType.HELIX
+    def has_cp_helix(self) -> bool:
+        return self.cp_size > 1 and self._cp_type == CpType.HELIX
 
     def get_node_rank(self, rank: int):
         return rank // self.gpus_per_node
@@ -526,7 +528,12 @@ class MappingBase:
 
 
 class Mapping(MappingBase):
-    """
+    """Map process ranks to parallel groups.
+
+    With Helix and attention DP, set ``helix_adp_local_tp`` to shard recurrent
+    state across the local CP group. Cache transfer does not support this
+    layout when TP exceeds one.
+
     A node with 8 GPUs, tp_size = 4, cp_size = 1, pp_size = 2
 
     2 tp groups:
@@ -651,7 +658,7 @@ class Mapping(MappingBase):
             dwdp_size=0,
             dwdp_rank=0,
             helix_repurposed_cp_size=1,
-            helix_adp_local_tp=False):
+            helix_adp_local_tp: bool = False):
         super().__init__(world_size=world_size,
                          rank=rank,
                          gpus_per_node=gpus_per_node,
@@ -769,9 +776,9 @@ class Mapping(MappingBase):
 
 
 class MpiTopology(Mapping):
-    '''MPI-based mapping implementation'''
+    """MPI mapping. ``mpi_rank_offset`` is the MPI rank of logical rank zero."""
 
-    def __init__(self, *args, mpi_rank_offset=0, **kwargs):
+    def __init__(self, *args, mpi_rank_offset: int = 0, **kwargs):
         self._mpi_rank_offset = mpi_rank_offset
         super().__init__(*args, **kwargs)
         self._init_parallel_groups()

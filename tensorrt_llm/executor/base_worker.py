@@ -621,7 +621,8 @@ class BaseWorker(GenerationExecutor):
 
         assert request.id is not None
 
-        def _deduce_max_tokens(request: GenerationRequest) -> int:
+        def _deduce_max_tokens(request: GenerationRequest,
+                               request_type: tllm.RequestType) -> int:
             # deduce max_tokens when it's not set by user
             max_tokens = request.sampling_params.max_tokens
             output_prefix_len = len(
@@ -632,6 +633,17 @@ class BaseWorker(GenerationExecutor):
             cp_size = 1
             if hasattr(self, "mapping") and self.mapping.cp_size is not None:
                 cp_size = self.mapping.cp_size
+            # Remote clients can report the CP size without the CP type.
+            # Check the full Ulysses prompt here before scheduling prefill.
+            if (cp_size > 1 and self.mapping.has_cp_ulysses() and request_type
+                    != tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY
+                    and self.llm_args is not None
+                    and not self.llm_args.enable_chunked_prefill):
+                limit = self.llm_args.max_num_tokens
+                if limit and prompt_len > limit:
+                    raise RequestError(
+                        f"The prompt length ({prompt_len}) should not exceed "
+                        f"max_num_tokens ({limit})")
             max_seq_len = getattr(self, "max_seq_len", None)
             if max_seq_len is None:
                 logger.warning("`default_max_tokens` cannot be deduced")
@@ -735,7 +747,7 @@ class BaseWorker(GenerationExecutor):
                 else:
                     raise ValueError("Unsupported embedding bias type")
 
-            deduced_max_tokens = _deduce_max_tokens(request)
+            deduced_max_tokens = _deduce_max_tokens(request, request_type)
             request._wire_effective_max_tokens = deduced_max_tokens
             if request._decoded_from_proto_wire:
                 from .zmq_wire.worker_bridge import \

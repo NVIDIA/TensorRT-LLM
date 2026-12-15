@@ -17,12 +17,13 @@ from .modeling_utils import (DecoderModelForCausalLM, TConfig, TModel,
                              get_registered_vision_encoder)
 
 
-def check_cp_ulysses_support(model_cls: Type,
-                             mapping: Optional[Mapping]) -> None:
+def check_cp_ulysses_support(model_cls: type, mapping: Mapping | None) -> None:
     """Refuse a Ulysses CP mapping for a model class that does not implement it.
 
-    Ulysses context parallelism needs the model to split the sequence over the
-    CP ranks; no engine module does it on the model's behalf.
+    Args:
+        model_cls: Model class. Only classes that split the sequence across
+            CP ranks can set ``supports_cp_ulysses = True``.
+        mapping: Parallel layout of this model or encoder.
     """
     if mapping is None or not mapping.has_cp_ulysses():
         return

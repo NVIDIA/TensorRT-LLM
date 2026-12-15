@@ -25,7 +25,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 
 @pytest.mark.cpu_only
-def test_auto_model_checks_ulysses_support(monkeypatch) -> None:
+def test_auto_model_checks_ulysses_support(monkeypatch: pytest.MonkeyPatch) -> None:
     class Model(nn.Module):
         def __init__(self, config):
             super().__init__()
@@ -42,7 +42,6 @@ def test_auto_model_checks_ulysses_support(monkeypatch) -> None:
             tp_size=2,
             cp_size=2,
             cp_config={"cp_type": "ULYSSES"},
-            enable_attention_dp=True,
         ),
     )
     monkeypatch.setitem(modeling_utils.MODEL_CLASS_MAPPING, arch, UlyssesModel)

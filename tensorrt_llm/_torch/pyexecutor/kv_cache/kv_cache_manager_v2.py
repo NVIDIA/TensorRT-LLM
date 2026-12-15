@@ -10742,13 +10742,13 @@ class KVCacheManagerV2(BaseResourceManager):
             encoder_input_tokens = (
                 [1] * encoder_output_len if encoder_output_len is not None else None
             )
-            # Using 1 instead of 0 prevents NaN during warmup in e.g. Deepseek
             request_token_num = token_num
             if is_gen and self._has_cp_helix:
                 # The ledger reserves global tokens; the decoder's token list
                 # contains this rank's prompt history plus the generation input.
                 request_token_num = self._helix_local_len(token_num - 1) + 1
-            input_tokens = [1 for _ in range(request_token_num)]
+            # Token 1 prevents NaN values during warmup in models such as DeepSeek.
+            input_tokens = [1] * request_token_num
             request_locality_domain_id = None
             if locality_domain_ids is not None:
                 request_locality_domain_id = locality_domain_ids[i]

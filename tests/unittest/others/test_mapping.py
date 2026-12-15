@@ -28,6 +28,15 @@ def _force_mpi_topology_mapping():
         yield
 
 
+def test_ulysses_rejects_attention_dp() -> None:
+    with pytest.raises(ValueError, match="Ulysses.*attention DP"):
+        Mapping(world_size=4,
+                tp_size=2,
+                cp_size=2,
+                cp_config={"cp_type": "ULYSSES"},
+                enable_attention_dp=True)
+
+
 def test_mpi_rank_offset_survives_derived_mappings() -> None:
     mapping = MpiTopology(world_size=4,
                           rank=7,

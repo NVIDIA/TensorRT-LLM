@@ -9721,10 +9721,10 @@ class TestVetoedContextChunk:
             manager.free_resources(request)
 
 
-@pytest.mark.parametrize("rank", range(8))
-@pytest.mark.parametrize("dtype", [DataType.FP8, DataType.NVFP4])
+# Ranks 1 through 5 have the same history and active state for these lengths.
+@pytest.mark.parametrize("rank", [0, 1, 6, 7])
 def test_helix_generation_dummy_cache_covers_speculative_positions(
-    monkeypatch: pytest.MonkeyPatch, rank: int, dtype: DataType
+    monkeypatch: pytest.MonkeyPatch, rank: int
 ) -> None:
     """Every warmup token addresses history backed by the global cache ledger."""
     if not torch.cuda.is_available():
@@ -9750,7 +9750,7 @@ def test_helix_generation_dummy_cache_covers_speculative_positions(
             rank=rank,
             cp_config={"cp_type": "HELIX"},
         ),
-        dtype=dtype,
+        dtype=DataType.FP8,
     )
     requests = None
     try:

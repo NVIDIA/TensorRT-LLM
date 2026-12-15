@@ -586,7 +586,7 @@ def get_qwen3_hybrid_layer_masks(config):
 
 
 def kv_cache_tp_size(mapping: "Mapping") -> int:
-    """Number of ranks sharing the KV heads of a single request."""
+    """Return the number of ranks across which the mapping splits KV heads."""
     if mapping.enable_attention_dp:
         return 1
     if mapping.has_cp_ulysses():
@@ -596,14 +596,21 @@ def kv_cache_tp_size(mapping: "Mapping") -> int:
 
 def kv_cache_head_width(mapping: "Mapping",
                         head_dim: int,
-                        num_kv_heads: Union[int, Sequence[int]],
+                        num_kv_heads: int | Sequence[int],
                         *,
                         round_up: bool = False) -> int:
-    """Average per-layer width of the keys or values held by one rank."""
+    """Estimate the average key or value width per layer on one rank.
+
+    Args:
+        mapping: Parallel layout of the cache.
+        head_dim: Number of elements per head.
+        num_kv_heads: Global head count or one count per layer. Ulysses
+            rounds up the local head count before averaging layers.
+        round_up: Round up scalar head counts for separate draft pools.
+            Otherwise, ordinary TP uses the average width divided by TP.
+    """
     tp = kv_cache_tp_size(mapping)
     if isinstance(num_kv_heads, int):
-        # Ulysses and standalone draft pools allocate whole heads even when
-        # there are fewer KV heads than attention ranks.
         if round_up or mapping.has_cp_ulysses():
             return head_dim * ((num_kv_heads + tp - 1) // tp)
         return head_dim * num_kv_heads // tp
@@ -613,7 +620,7 @@ def kv_cache_head_width(mapping: "Mapping",
     return int(head_dim * (sum(num_kv_heads) / len(num_kv_heads)) // tp)
 
 
-def mamba_effective_tp_size(mapping) -> int:
+def mamba_effective_tp_size(mapping: "Mapping") -> int:
     """TP degree for sizing per-rank mamba/KDA state (budgeting AND allocation).
 
     Attention-DP replicates the state; helix repurposes CP ranks as plain TP
@@ -628,15 +635,14 @@ def mamba_effective_tp_size(mapping) -> int:
     """
     if mapping.has_cp_helix():
         if mapping.enable_attention_dp:
-            if mapping.tp_size == 1 or getattr(mapping, "helix_adp_local_tp",
-                                               False):
+            if mapping.tp_size == 1 or mapping.helix_adp_local_tp:
                 return mapping.cp_size
             return 1
         return mapping.tp_size * mapping.cp_size
     if mapping.enable_attention_dp:
         return 1
-    if mapping.cp_size > 1 and mapping.has_cp_ulysses():
-        return mapping.tp_size * mapping.cp_size
+    if mapping.has_cp_ulysses():
+        return mapping.attn_tp_size
     return mapping.tp_size
 
 

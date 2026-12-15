@@ -100,7 +100,7 @@ def _cp_mapping(cp_type: str) -> Mapping:
         cp_size=2,
         cp_config={"cp_type": cp_type},
         moe_ep_size=4,
-        enable_attention_dp=True,
+        enable_attention_dp=cp_type == "Helix",
     )
 
 

@@ -146,7 +146,7 @@ def _make_creator(
             disk_cache_size=disk_cache_size,
             disk_cache_path=disk_cache_path,
         ),
-        mapping=Mock(cp_config={}),
+        mapping=Mapping(),
         max_num_tokens=0,
         max_seq_len=1024,
         manager_cls=KVCacheManager,
@@ -707,16 +707,9 @@ class TestSplitGpuBudgetForDraft:
             c._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
 
 
-@pytest.mark.parametrize(
-    "heads,attention_dp,local_heads", [(8, False, 4), (1, False, 1), (8, True, 8)]
-)
-def test_ulysses_kv_budget_matches_allocated_heads(heads, attention_dp, local_heads):
-    mapping = Mapping(
-        world_size=2,
-        cp_size=2,
-        cp_config={"cp_type": CpType.ULYSSES},
-        enable_attention_dp=attention_dp,
-    )
+@pytest.mark.parametrize("heads,local_heads", [(8, 4), (1, 1)])
+def test_ulysses_kv_budget_matches_allocated_heads(heads: int, local_heads: int) -> None:
+    mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.ULYSSES})
     model_config = ModelConfig(
         mapping=mapping,
         pretrained_config=PretrainedConfig(
@@ -738,6 +731,25 @@ def test_ulysses_kv_budget_matches_allocated_heads(heads, attention_dp, local_he
         model_config, mapping, num_layers=1, tokens_per_block=32
     )
     assert cost == expected
+
+
+def test_ulysses_budget_rounds_each_layers_heads_before_averaging() -> None:
+    mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.ULYSSES})
+    model_config = ModelConfig(
+        mapping=mapping,
+        pretrained_config=PretrainedConfig(
+            num_hidden_layers=2,
+            hidden_size=1024,
+            num_attention_heads=8,
+            num_key_value_heads=[1, 8],
+            head_dim=128,
+        ),
+    )
+    # Each rank holds one head in the first layer and four in the second.
+    cost, _ = KVCacheManagerV2.get_cache_size_per_token(
+        model_config, mapping, num_layers=2, tokens_per_block=32
+    )
+    assert cost == (1 + 4) * 128 * 2 * 2  # K and V in FP16
 
 
 def test_helix_attention_dp_draft_cost_uses_the_drafter_shard(mocker):
@@ -1943,116 +1955,49 @@ class TestStandaloneDrafterPageSize:
         assert size_recorder.call_args.kwargs["tokens_per_block"] == allocated
 
 
-class TestMambaEffectiveTpSize:
-    """The sharding rule shared by the mamba pool allocator and the budget.
+@pytest.mark.parametrize(
+    "cp_type,tp,cp,attention_dp,local_tp,shards",
+    [
+        (CpType.ULYSSES, 2, 2, False, False, 4),
+        (CpType.RING, 2, 2, False, False, 2),
+        (CpType.HELIX, 2, 2, False, False, 4),
+        (CpType.HELIX, 2, 2, True, False, 1),
+        (CpType.HELIX, 1, 2, True, False, 2),
+        (CpType.HELIX, 2, 2, True, True, 2),
+        (None, 2, 1, True, False, 1),
+        (None, 2, 1, False, False, 2),
+    ],
+)
+def test_recurrent_state_budget_per_rank(
+    cp_type: CpType | None, tp: int, cp: int, attention_dp: bool, local_tp: bool, shards: int
+) -> None:
+    """The per-rank state budget must account for all shards of one request."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 
-    ``mamba_cache_manager`` and ``MambaKVCacheParams.get_states_bytes_per_layer``
-    must agree here, or the budget split withholds per-rank bytes the allocator
-    never uses.
-    """
-
-    @staticmethod
-    def _mapping(
-        *, tp_size: int, cp_size: int, helix: bool, attention_dp: bool, ulysses: bool = False
-    ) -> SimpleNamespace:
-        return SimpleNamespace(
-            tp_size=tp_size,
-            cp_size=cp_size,
-            enable_attention_dp=attention_dp,
-            has_cp_helix=lambda: helix,
-            has_cp_ulysses=lambda: ulysses,
-        )
-
-    @pytest.mark.parametrize(
-        "tp_size,cp_size,helix,attention_dp,expected",
-        [
-            # Attention-DP replicates the state on every rank, and takes
-            # precedence over both of the sharded cases below.
-            (8, 1, False, True, 1),
-            (8, 4, True, True, 1),
-            # ...except helix at tp_size 1 (Kimi K3 helix_a2a): the CP group
-            # shares every request and keeps the state head-sharded.
-            (1, 16, True, True, 16),
-            # Helix repurposes the CP ranks as plain TP for recurrent state.
-            (2, 8, True, False, 16),
-            (1, 16, True, False, 16),
-            # Standard TP: a mesh with neither helix nor Ulysses CP never shards state
-            # across CP.
-            (8, 1, False, False, 8),
-            (8, 4, False, False, 8),
-            (1, 1, False, False, 1),
-        ],
+    params = MambaKVCacheParams(
+        state_size=8,
+        conv_kernel=4,
+        num_heads=4,
+        n_groups=4,
+        head_dim=8,
+        mamba_layer_mask=[True],
+        target_full_attention_layer_mask=[False],
+        num_mamba_layers=1,
+        num_draft_layers=0,
+        dtype=torch.float16,
+        mamba_ssm_cache_dtype=None,
     )
-    def test_sharding_rule(self, tp_size, cp_size, helix, attention_dp, expected) -> None:
-        from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
-
-        mapping = self._mapping(
-            tp_size=tp_size, cp_size=cp_size, helix=helix, attention_dp=attention_dp
-        )
-
-        assert mamba_effective_tp_size(mapping) == expected
-
-    @pytest.mark.parametrize("tp_size,cp_size", [(1, 8), (1, 16), (2, 4)])
-    def test_ulysses_shards_state_over_tp_x_cp(self, tp_size, cp_size) -> None:
-        """Ulysses CP splits the recurrent heads over its TP x CP ranks, as TP would."""
-        from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
-
-        mapping = self._mapping(
-            tp_size=tp_size, cp_size=cp_size, helix=False, attention_dp=False, ulysses=True
-        )
-
-        assert mamba_effective_tp_size(mapping) == tp_size * cp_size
-
-    def test_budget_sizing_uses_the_shared_rule(self) -> None:
-        """``get_states_bytes_per_layer`` must not re-derive the TP degree."""
-        import torch
-
-        from tensorrt_llm._torch.pyexecutor.config_utils import (
-            MambaKVCacheParams,
-            mamba_effective_tp_size,
-        )
-
-        params = MambaKVCacheParams(
-            state_size=128,
-            conv_kernel=4,
-            num_heads=128,
-            n_groups=8,
-            head_dim=64,
-            mamba_layer_mask=[True],
-            target_full_attention_layer_mask=[False],
-            num_mamba_layers=1,
-            num_draft_layers=0,
-            dtype=torch.float16,
-            mamba_ssm_cache_dtype=None,
-        )
-        helix = self._mapping(tp_size=2, cp_size=8, helix=True, attention_dp=False)
-        assert mamba_effective_tp_size(helix) == 16
-        plain_tp16 = self._mapping(tp_size=16, cp_size=1, helix=False, attention_dp=False)
-        replicated = self._mapping(tp_size=2, cp_size=8, helix=True, attention_dp=True)
-
-        # Helix sizes the per-rank state as plain TP=tp*cp ...
-        assert params.get_states_bytes_per_layer(helix) == params.get_states_bytes_per_layer(
-            plain_tp16
-        )
-        # ... and attention-DP keeps the whole unsharded state per rank.
-        assert params.get_states_bytes_per_layer(
-            replicated
-        ) == 16 * params.get_states_bytes_per_layer(helix)
-
-        layout = dict(
-            world_size=8,
-            tp_size=2,
-            cp_size=4,
-            cp_config={"cp_type": "HELIX"},
-            enable_attention_dp=True,
-        )
-        replicated = Mapping(**layout)
-        local_tp = Mapping(**layout, helix_adp_local_tp=True)
-        assert mamba_effective_tp_size(replicated) == 1
-        assert mamba_effective_tp_size(local_tp) == 4
-        assert params.get_states_bytes_per_layer(
-            replicated
-        ) == 4 * params.get_states_bytes_per_layer(local_tp)
+    mapping = Mapping(
+        world_size=tp * cp,
+        tp_size=tp,
+        cp_size=cp,
+        cp_config={"cp_type": cp_type} if cp_type else None,
+        enable_attention_dp=attention_dp,
+        helix_adp_local_tp=local_tp,
+    )
+    assert params.get_states_bytes_per_layer(mapping) * shards == params.get_states_bytes_per_layer(
+        Mapping()
+    )
 
 
 class TestInt8RecurrentStatePool:
@@ -2083,12 +2028,6 @@ class TestInt8RecurrentStatePool:
 
         return type("Target", (), {"get_recurrent_state_spec": get_recurrent_state_spec})
 
-    @staticmethod
-    def _tp1() -> SimpleNamespace:
-        return SimpleNamespace(
-            tp_size=1, cp_size=1, enable_attention_dp=False, has_cp_helix=lambda: False
-        )
-
     def test_budget_counts_the_int8_pool_bytes(self) -> None:
         """Qwen3.8-27B's Gated-DeltaNet geometry: 48 value heads of 128x128, 16 key heads."""
         import torch
@@ -2113,18 +2052,19 @@ class TestInt8RecurrentStatePool:
             )
 
         conv_bytes = (48 * 128 + 2 * 16 * 128) * (4 - 1) * 2
-        int8 = params(torch.int8, (260, 128), "test").get_states_bytes_per_layer(self._tp1())
+        mapping = Mapping()
+        int8 = params(torch.int8, (260, 128), "test").get_states_bytes_per_layer(mapping)
         assert int8 == conv_bytes + 48 * 260 * 128
         # Twice the bytes of an int8 state plus 4 bytes per row: the bf16 pool's size plus
         # the scales.
-        bf16 = params(torch.bfloat16).get_states_bytes_per_layer(self._tp1())
+        bf16 = params(torch.bfloat16).get_states_bytes_per_layer(mapping)
         assert int8 - bf16 == 48 * 128 * 4
         # A generic int8 tensor does not imply the target's int16-code layout.
-        assert params(torch.int8).get_states_bytes_per_layer(self._tp1()) == (
+        assert params(torch.int8).get_states_bytes_per_layer(mapping) == (
             conv_bytes + 48 * 128 * 128
         )
         for dtype in (torch.float16, torch.float32):
-            assert params(dtype).get_states_bytes_per_layer(self._tp1()) == (
+            assert params(dtype).get_states_bytes_per_layer(mapping) == (
                 conv_bytes + 48 * 128 * 128 * dtype.itemsize
             )
 

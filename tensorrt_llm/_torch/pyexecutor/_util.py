@@ -50,7 +50,7 @@ from tensorrt_llm._torch.peft.lora.config import (
 from tensorrt_llm._torch.peft.lora.manager import (load_torch_lora,
                                                    supports_native_fp8_lora)
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import CpType, Mapping
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
@@ -169,8 +169,7 @@ def _cp_splits_kv(mapping: Mapping) -> bool:
     Ulysses CP keeps the TP layout over its TP x CP ranks (attn_tp_size), so KV
     cache sizing treats it as TP.
     """
-    cp_type = mapping.cp_config.get('cp_type')
-    return cp_type is not None and cp_type != CpType.ULYSSES
+    return mapping.cp_size > 1 and not mapping.has_cp_ulysses()
 
 
 def _cuda_tensor_attributes(obj) -> List[torch.Tensor]:
@@ -1481,8 +1480,7 @@ class KvCacheCreator:
     @property
     def _is_agg_helix(self) -> bool:
         """Whether this executor runs aggregated Helix (no cache transceiver)."""
-        return (self._mapping.cp_config.get('cp_type') == CpType.HELIX
-                and not self._is_disagg)
+        return self._mapping.has_cp_helix() and not self._is_disagg
 
     def _get_model_kv_cache_manager_cls(
         self,
@@ -2129,8 +2127,8 @@ class KvCacheCreator:
         agg_helix = self._is_agg_helix
         if _cp_splits_kv(self._mapping) and not agg_helix:
             raise ValueError(
-                "KV cache size estimation supports context parallelism only "
-                "for aggregated Helix.")
+                "KV cache size estimation supports Ulysses and aggregated Helix "
+                "context parallelism.")
         # Under aggregated helix the estimation cache is sized in global
         # tokens, and requests cannot share a ledger block (one page per CP
         # rank).
@@ -2272,10 +2270,9 @@ class KvCacheCreator:
         if _cp_splits_kv(self._mapping) and not agg_helix:
             estimating_kv_cache = False
             logger.info(
-                "KV cache size estimation supports context parallelism only "
-                "for aggregated Helix, disable it.")
-            if (self._is_kv_cache_manager_v2
-                    and self._mapping.cp_config.get('cp_type') == CpType.HELIX):
+                "Disabling KV cache size estimation. Only Ulysses and aggregated "
+                "Helix support estimation with context parallelism.")
+            if self._is_kv_cache_manager_v2 and self._mapping.has_cp_helix():
                 # Promote like the encoder-decoder case so build_managers
                 # runs configure_kv_cache_capacity(), which sets the quota
                 # KVCacheManagerV2 requires at construction (V1 stays local).
@@ -2418,8 +2415,7 @@ class KvCacheCreator:
         # executor has run. Disaggregated helix, and runs that skip estimation,
         # keep the fraction sizing.
         profiled = py_executor is not None and not self._skip_est
-        if (mapping.cp_config.get('cp_type') == CpType.HELIX
-                and (not profiled or self._is_disagg)):
+        if mapping.has_cp_helix() and (not profiled or self._is_disagg):
             if not self._is_kv_cache_manager_v2:
                 # The helix sizing below emits V2 ledger (global) quotas;
                 # V1 reads max_tokens as rank-local. Reject explicitly.
@@ -2429,8 +2425,7 @@ class KvCacheCreator:
                     "(kv_cache_config.use_kv_cache_manager_v2=True).")
             self._configure_helix_kv_cache_capacity()
             return
-        assert not _cp_splits_kv(mapping) or mapping.cp_config.get(
-            'cp_type') == CpType.HELIX
+        assert not _cp_splits_kv(mapping) or mapping.has_cp_helix()
 
         fraction = self._kv_cache_config.free_gpu_memory_fraction
 
