@@ -643,7 +643,7 @@ def _run(args: _Args) -> int:
             affected_stages=set(result.affected_stages),
             block_filters=result.block_filters,
         )
-        # Size each narrowed stage's split count to ~2h/shard from .test_durations.
+        # Size each narrowed stage's split count to ~1h/shard from .test_durations.
         durations = load_durations(repo_root / "tests/integration/defs/.test_durations")
         result.affected_stage_split_counts = compute_stage_split_counts(
             yaml_index=yaml_index,

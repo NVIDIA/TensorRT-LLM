@@ -402,14 +402,15 @@ def test_dynamic_split_sizing_from_durations(tmp_path):
         '  tests:\n  - unittest/l0_shared_ray_a.py\n')
     durations_path = tmp_path / 'tests' / 'integration' / 'defs' / '.test_durations'
     durations_path.parent.mkdir(parents=True)
-    # ~5h total for l0_solo and for the GptOss block (2 * 2h target) -> 3
-    # shards each; the Ray block is well under target -> stays at 1 shard.
+    # 9000s (2.5h) total for l0_solo and for the GptOss block (> 2 * 1h
+    # target) -> 3 shards each; the Ray block is well under target -> stays
+    # at 1 shard.
     durations_path.write_text(
         json.dumps({
-            'unittest/l0_solo_a.py': 9000.0,
-            'unittest/l0_solo_b.py': 9000.0,
-            'unittest/l0_shared_gptoss_a.py': 9000.0,
-            'unittest/l0_shared_gptoss_b.py': 9000.0,
+            'unittest/l0_solo_a.py': 4500.0,
+            'unittest/l0_solo_b.py': 4500.0,
+            'unittest/l0_shared_gptoss_a.py': 4500.0,
+            'unittest/l0_shared_gptoss_b.py': 4500.0,
             'unittest/l0_shared_ray_a.py': 100.0,
         }))
 
@@ -467,8 +468,8 @@ def test_dynamic_split_sizing_normalizes_directive_suffixes(tmp_path):
     # count than the correct one, rather than accidentally matching anyway.
     durations_path.write_text(
         json.dumps({
-            'unittest/test_directive_a.py::test_a': 9000.0,
-            'unittest/test_directive_b.py::test_b': 9000.0,
+            'unittest/test_directive_a.py::test_a': 4500.0,
+            'unittest/test_directive_b.py::test_b': 4500.0,
             'unittest/unrelated.py::test_cheap': 10.0,
         }))
 
@@ -477,9 +478,9 @@ def test_dynamic_split_sizing_normalizes_directive_suffixes(tmp_path):
         str(db_dir), str(durations_path))
     shards = sorted(s for s in query.stage_to_yaml
                     if s.startswith('Directive-PyTorch-'))
-    # 9000 + 9000 = 18000s -> ceil(18000 / 7200) = 3 shards. Without
+    # 4500 + 4500 = 9000s -> ceil(9000 / 3600) = 3 shards. Without
     # normalization both entries would miss .test_durations and fall back to
-    # the global average (~6003s each), giving only 2 shards.
+    # the global average (~3003s each), giving only 2 shards.
     assert shards == [
         'Directive-PyTorch-1', 'Directive-PyTorch-2', 'Directive-PyTorch-3'
     ]
@@ -527,15 +528,15 @@ def test_dynamic_split_sizing_sums_subtree_durations(tmp_path):
     exact node-id to the sum of the node ids under the entry's target, and
     this script must size the same way. The file-level entry below has only
     parametrized children in .test_durations: exact-only lookup would price
-    it at the global average (~3340s -> 1 shard) instead of its children.
+    it at the global average (~1670s -> 1 shard) instead of its children.
     """
     shards = _dynamic_shards(
         tmp_path, 'Subtree-PyTorch', ['unittest/test_sub.py -k "param"'], {
-            'unittest/test_sub.py::test_p[a]': 5000.0,
-            'unittest/test_sub.py::test_p[b]': 5000.0,
+            'unittest/test_sub.py::test_p[a]': 2500.0,
+            'unittest/test_sub.py::test_p[b]': 2500.0,
             'unittest/unrelated.py::test_cheap': 10.0,
         })
-    # 5000 + 5000 = 10000s -> ceil(10000 / 7200) = 2 shards.
+    # 2500 + 2500 = 5000s -> ceil(5000 / 3600) = 2 shards.
     assert shards == ['Subtree-PyTorch-1', 'Subtree-PyTorch-2']
 
 
@@ -548,11 +549,11 @@ def test_dynamic_split_sizing_prefers_exact_key_with_options(tmp_path):
     entry = 'unittest/test_k.py::test_k -k "a"'
     shards = _dynamic_shards(
         tmp_path, 'ExactK-PyTorch', [entry], {
-            entry: 9000.0,
+            entry: 4500.0,
             'unittest/test_k.py::test_k[zzz]': 100.0,
             'unittest/unrelated.py::test_cheap': 10.0,
         })
-    # 9000s -> ceil(9000 / 7200) = 2 shards (the 100s decoy would give 1).
+    # 4500s -> ceil(4500 / 3600) = 2 shards (the 100s decoy would give 1).
     assert shards == ['ExactK-PyTorch-1', 'ExactK-PyTorch-2']
 
 
@@ -569,10 +570,10 @@ def test_dynamic_split_sizing_prefers_exact_key_with_options(tmp_path):
 def test_dynamic_split_sizing_caps_family_gpus(tmp_path, gpu_count,
                                                expected_shards):
     """A family's shards * gpuCount stays within 16 GPUs (min one shard)."""
-    # 72000s of tests would otherwise be ceil(72000 / 7200) = 10 shards.
+    # 36000s of tests would otherwise be ceil(36000 / 3600) = 10 shards.
     shards = _dynamic_shards(tmp_path,
                              'Capped-PyTorch', ['unittest/test_big.py'], {
-                                 'unittest/test_big.py::test_a': 72000.0,
+                                 'unittest/test_big.py::test_a': 36000.0,
                              },
                              gpu_count=gpu_count)
     assert len(shards) == expected_shards

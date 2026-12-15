@@ -23,7 +23,7 @@ from ``jenkins/scripts/test_stage_configs.json``. Unrecognized names, and
 known names that map to no tests, are reported on stderr.
 
 For every stage family, the number of generated shards ("<name>-<k>") is
-sized from ``tests/integration/defs/.test_durations`` (~2h/shard) instead of
+sized from ``tests/integration/defs/.test_durations`` (~1h/shard) instead of
 the JSON's hardcoded ``splits`` value whenever durations are available; see
 ``_dynamic_split_counts``. Sizing reuses ``block_matches_stage`` /
 ``derive_mako_from_stage`` from ``jenkins/scripts/cbts/blocks.py`` to
