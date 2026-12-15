@@ -334,7 +334,7 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
 
     # The codec is the cache's own instance and need not be reentrant, so it is
     # offered only while no cache level below the hot level runs it for migrations.
-    runs_own_cold_tier = len(init_config.cache_tiers) > 1
+    runs_own_cold_tier = len(impl.init_config.cache_tiers) > 1
     page_codec = None
     if not runs_own_cold_tier:
         page_codec = KvCachePageCodec.from_manager(

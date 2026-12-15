@@ -57,7 +57,12 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     Mapping,
 )
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig as KvCacheConfigV2
-from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle, CacheTier, LayerId, SsmLayerConfig
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttnLifeCycle,
+    CacheTier,
+    LayerId,
+    SsmLayerConfig,
+)
 
 
 class DummyRankInfo:

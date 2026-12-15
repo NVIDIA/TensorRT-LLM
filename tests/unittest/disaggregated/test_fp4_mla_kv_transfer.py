@@ -39,6 +39,7 @@ from tensorrt_llm._torch.attention.backends.fp4_mla import (
 from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import Fp4MlaKVCacheManagerV2
 from tensorrt_llm._torch.kimi_k3_cache_policy import KIMI_K3_FP8_KV_LAYERS_ENV
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
@@ -112,15 +113,19 @@ def _create_k3_managers(
     """Kimi K3 hybrid managers, which store the MLA state in the FP4 MLA layout's regions."""
     return [
         KimiK3HybridCacheManager(
-            mamba_d_state=32,
-            mamba_d_conv=4,
-            mamba_num_heads=4,
-            mamba_n_groups=4,
-            mamba_head_dim=32,
-            mamba_num_layers=sum(K3_MAMBA_LAYER_MASK),
-            mamba_layer_mask=K3_MAMBA_LAYER_MASK,
-            mamba_cache_dtype=torch.bfloat16,
-            mamba_ssm_cache_dtype=torch.float32,
+            mamba_params=MambaKVCacheParams(
+                state_size=32,
+                conv_kernel=4,
+                num_heads=4,
+                n_groups=4,
+                head_dim=32,
+                num_mamba_layers=sum(K3_MAMBA_LAYER_MASK),
+                num_draft_layers=0,
+                mamba_layer_mask=K3_MAMBA_LAYER_MASK,
+                target_full_attention_layer_mask=[not value for value in K3_MAMBA_LAYER_MASK],
+                dtype=torch.bfloat16,
+                mamba_ssm_cache_dtype=torch.float32,
+            ),
             kv_cache_config=KvCacheConfig(
                 max_tokens=MAX_TOKENS,
                 dtype="nvfp4",
@@ -128,7 +133,6 @@ def _create_k3_managers(
                 host_cache_size=0,
             ),
             kv_cache_type=CacheTypeCpp.SELFKONLY,
-            num_layers=len(K3_MAMBA_LAYER_MASK) - sum(K3_MAMBA_LAYER_MASK),
             layer_mask=[not is_mamba for is_mamba in K3_MAMBA_LAYER_MASK],
             num_kv_heads=1,
             head_dim=HEAD_DIM,
