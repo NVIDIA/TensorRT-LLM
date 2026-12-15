@@ -188,6 +188,16 @@ def _late_tool_result_note(message: ChatCompletionMessageParam) -> ChatCompletio
     )
 
 
+def _is_synthetic_gap_placeholder(message: ChatCompletionMessageParam) -> bool:
+    """Whether ``message`` is a stored id-less empty tool placeholder."""
+    return (
+        message.get("role") == "tool"
+        and message.get("tool_call_id") is None
+        and message.get("content") == ""
+        and set(message).issubset({"role", "content", "tool_call_id"})
+    )
+
+
 def _settle_orphan_tool_results(
     messages: List[ChatCompletionMessageParam],
 ) -> List[ChatCompletionMessageParam]:
@@ -232,13 +242,34 @@ def _settle_orphan_tool_results(
             continue
 
         matched: dict[int, ChatCompletionMessageParam] = {}
+        replayed_gaps = False
         notes: list[ChatCompletionMessageParam] = []
-        for message in run:
+        max_matched_pos = max(
+            (
+                position
+                for message in run
+                if (call_id := message.get("tool_call_id")) is not None
+                and (position := positions.get(str(call_id))) is not None
+                and position >= next_pos
+            ),
+            default=-1,
+        )
+        for run_idx, message in enumerate(run):
             call_id = message.get("tool_call_id")
             position = positions.get(str(call_id)) if call_id is not None else None
             if position is None:
-                notes.append(_orphan_tool_result_note(message))
-                orphans += 1
+                slot = next_pos + run_idx
+                if (
+                    slot < max_matched_pos
+                    and call_ids[slot] is None
+                    and list(matched) == list(range(next_pos, slot))
+                    and _is_synthetic_gap_placeholder(message)
+                ):
+                    matched[slot] = {"role": "tool", "content": ""}
+                    replayed_gaps = True
+                else:
+                    notes.append(_orphan_tool_result_note(message))
+                    orphans += 1
             elif position < next_pos:
                 notes.append(_late_tool_result_note(message))
                 late_results += 1
@@ -254,6 +285,8 @@ def _settle_orphan_tool_results(
                     if call_ids[position] is not None:
                         placeholder["tool_call_id"] = call_ids[position]
                     matched[position] = placeholder
+                settled.extend(matched[position] for position in sorted(matched))
+            elif replayed_gaps:
                 settled.extend(matched[position] for position in sorted(matched))
             else:
                 settled.extend(matched.values())

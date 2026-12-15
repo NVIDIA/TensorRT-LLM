@@ -936,14 +936,122 @@ class TestExtensionHooksDirectly:
         messages = [_assistant_calls("a", "b", "a", "c"), _tool("b", "B"), _tool("c", "C")]
 
         prepared = self.extension.prepare_responses_history(messages)
-
-        assert prepared == [
+        expected = [
             messages[0],
             _tool("a", ""),
             _tool("b", "B"),
             {"role": "tool", "content": ""},
             _tool("c", "C"),
         ]
+        assert prepared == expected
+
+        # Replaying the stored history across previous_response_id follow-ups
+        # must keep the synthetic gap in place without adding orphan notes.
+        followup = [*prepared, {"role": "assistant", "content": "ok"}, USER]
+        replayed = self.extension.prepare_responses_history(followup)
+        assert replayed == followup
+        assert self.extension.prepare_responses_history(replayed) == followup
+
+    def test_synthetic_gap_replay_across_split_runs_and_explicit_null_id(self) -> None:
+        messages = [_assistant_calls("a", "b", "a", "c"), _tool("b", "B"), USER, _tool("c", "C")]
+
+        prepared = self.extension.prepare_responses_history(messages)
+        assert prepared == [
+            messages[0],
+            _tool("a", ""),
+            _tool("b", "B"),
+            USER,
+            {"role": "tool", "content": ""},
+            _tool("c", "C"),
+        ]
+        assert self.extension.prepare_responses_history(prepared) == prepared
+
+        # Also normalize stored placeholders serialized with explicit tool_call_id=None.
+        with_explicit_null = [
+            *prepared[:4],
+            {"role": "tool", "content": "", "tool_call_id": None},
+            prepared[5],
+        ]
+        assert self.extension.prepare_responses_history(with_explicit_null) == prepared
+
+    def test_idless_tool_messages_that_are_not_synthetic_gaps_stay_orphan_notes(self) -> None:
+        # Non-empty id-less tool output at a gap slot is preserved as an orphan note.
+        non_empty = [
+            _assistant_calls("a", "b", "a", "c"),
+            _tool("a", ""),
+            _tool("b", "B"),
+            {"role": "tool", "content": "REAL"},
+            _tool("c", "C"),
+        ]
+        prepared = self.extension.prepare_responses_history(non_empty)
+        assert prepared[:5] == [
+            non_empty[0],
+            _tool("a", ""),
+            _tool("b", "B"),
+            {"role": "tool", "content": ""},
+            _tool("c", "C"),
+        ]
+        assert len(prepared) == 6
+        assert prepared[5]["role"] == "user"
+        assert prepared[5]["content"][1] == {"type": "text", "text": "REAL"}
+
+        # Trailing/out-of-order empty id-less tool message after a higher-index call stays orphan.
+        trailing = [
+            _assistant_calls("a", "a", "c"),
+            _tool("c", "C"),
+            {"role": "tool", "content": ""},
+        ]
+        prepared_trailing = self.extension.prepare_responses_history(trailing)
+        assert prepared_trailing[:4] == [
+            trailing[0],
+            _tool("a", ""),
+            {"role": "tool", "content": ""},
+            _tool("c", "C"),
+        ]
+        assert len(prepared_trailing) == 5
+        assert prepared_trailing[4]["role"] == "user"
+
+        # An empty id-less tool message preceded by an orphan is not a settled prefix
+        # placeholder and stays a separate orphan note.
+        after_orphan = [
+            _assistant_calls("a", "a", "c"),
+            _tool("x", "X"),
+            {"role": "tool", "content": ""},
+            _tool("a", "A"),
+            _tool("c", "C"),
+        ]
+        prepared_after_orphan = self.extension.prepare_responses_history(after_orphan)
+        assert prepared_after_orphan[:4] == [
+            after_orphan[0],
+            _tool("a", "A"),
+            {"role": "tool", "content": ""},
+            _tool("c", "C"),
+        ]
+        assert len(prepared_after_orphan) == 6
+        assert [m["role"] for m in prepared_after_orphan[4:]] == ["user", "user"]
+        assert "'x'" in prepared_after_orphan[4]["content"][0]["text"]
+        assert "None" in prepared_after_orphan[5]["content"][0]["text"]
+
+        # An empty id-less tool message after an unsorted prefix [b, a] is not a
+        # stored sorted replay and stays an orphan note.
+        unsorted_prefix = [
+            _assistant_calls("a", "b", "a", "c"),
+            _tool("b", "B"),
+            _tool("a", "A"),
+            {"role": "tool", "content": ""},
+            _tool("c", "C"),
+        ]
+        prepared_unsorted = self.extension.prepare_responses_history(unsorted_prefix)
+        assert prepared_unsorted[:5] == [
+            unsorted_prefix[0],
+            _tool("a", "A"),
+            _tool("b", "B"),
+            {"role": "tool", "content": ""},
+            _tool("c", "C"),
+        ]
+        assert len(prepared_unsorted) == 6
+        assert prepared_unsorted[5]["role"] == "user"
+        assert "None" in prepared_unsorted[5]["content"][0]["text"]
 
     def test_the_note_follows_its_run_so_the_run_still_binds_by_id(self) -> None:
         messages = [
