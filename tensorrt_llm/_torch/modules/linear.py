@@ -5286,7 +5286,7 @@ class Linear(nn.Module):
             elif self.reduce_output:
                 if use_fused_gemm_allreduce:
                     try:
-                        output = self.apply_linear_allreduce(
+                        return self.apply_linear_allreduce(
                             input, self.bias, layer_idx)
                     except RuntimeError as exc:
                         if "GEMM+allreduce workspace slot limit (" not in str(
@@ -5296,29 +5296,27 @@ class Linear(nn.Module):
                         # reclaimed. Keep this layer on the fallback during
                         # subsequent CUDA graph capture as well as eager calls.
                         self.use_fused_gemm_allreduce = False
-                        use_fused_gemm_allreduce = False
-                if not use_fused_gemm_allreduce:
-                    fuse_bias = self._maybe_fuse_bias_into_allreduce(
-                        bias, all_reduce_params)
-                    bias = None if fuse_bias else bias
-                    # Write GEMM output directly into the NCCL window buffer when
-                    # available so allreduce reads it without a copy. apply()
-                    # derives output_buffer_kind from supports_nccl_symmetric_memory_window_output
-                    # (ClassVar); a failed window allocation falls back gracefully
-                    # inside the C++ allocate_output.
-                    use_nccl_symmetric_memory_window = (
-                        not use_locality_domain and self.all_reduce is not None
-                        and self.quant_method.
-                        supports_nccl_symmetric_memory_window_output
-                        and self.all_reduce.uses_nccl_symmetric_memory_window()
-                        and not (self.lora is not None and lora_params))
-                    if use_nccl_symmetric_memory_window:
-                        output = self.quant_method.apply(self, input, bias)
-                    else:
-                        output = self.apply_linear(input, bias, lora_params,
-                                                   layer_idx)
-                    output = self.all_reduce(
-                        output, all_reduce_params=all_reduce_params)
+                fuse_bias = self._maybe_fuse_bias_into_allreduce(
+                    bias, all_reduce_params)
+                bias = None if fuse_bias else bias
+                # Write GEMM output directly into the NCCL window buffer when
+                # available so allreduce reads it without a copy. apply()
+                # derives output_buffer_kind from supports_nccl_symmetric_memory_window_output
+                # (ClassVar); a failed window allocation falls back gracefully
+                # inside the C++ allocate_output.
+                use_nccl_symmetric_memory_window = (
+                    not use_locality_domain and self.all_reduce is not None
+                    and self.quant_method.
+                    supports_nccl_symmetric_memory_window_output
+                    and self.all_reduce.uses_nccl_symmetric_memory_window()
+                    and not (self.lora is not None and lora_params))
+                if use_nccl_symmetric_memory_window:
+                    output = self.quant_method.apply(self, input, bias)
+                else:
+                    output = self.apply_linear(input, bias, lora_params,
+                                               layer_idx)
+                output = self.all_reduce(output,
+                                         all_reduce_params=all_reduce_params)
             else:
                 output = self.apply_linear(input, bias, lora_params, layer_idx)
         elif self.tp_mode == TensorParallelMode.COLUMN:
