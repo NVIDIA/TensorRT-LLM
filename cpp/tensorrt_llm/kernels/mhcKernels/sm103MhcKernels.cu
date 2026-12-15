@@ -1704,11 +1704,12 @@ void launchMhcPostCollapseNormSm103(MhcPostCollapseNormSm103Params const& params
     bool const isBf16OrSharedFold = (params.foldMode == PostCollapseFoldMode::kBf16
         || params.foldMode == PostCollapseFoldMode::kBf16Two || params.foldMode == PostCollapseFoldMode::kSharedAdd);
 
-    bool const useCuteMath = params.M == 128;
-    bool const tmaRows
-        = params.M == 32 || (useCuteMath && !outSq && params.quantMode <= 1 && params.normEps >= 0x1p-126F);
-    bool const tmaFold = params.clusterSize == 0 && params.hiddenSize == 5120 && params.postUpdate && tmaRows
-        && params.quantMode <= 2 && isBf16OrSharedFold
+    // M=32 can stage the ready residual before the PDL wait on the MXFP8-only path.
+    bool const tma32 = params.M == 32 && params.quantMode == 2 && !params.resAfterWait && params.foldIdx == nullptr
+        && !params.foldHasScores;
+    bool const tma128 = params.M == 128 && params.quantMode <= 1 && params.normEps >= 0x1p-126F;
+    bool const tmaFold = params.clusterSize == 0 && params.hiddenSize == 5120 && params.postUpdate && !outSq
+        && (tma32 || tma128) && isBf16OrSharedFold
         && (params.foldTopk == 6 || params.foldMode == PostCollapseFoldMode::kSharedAdd);
     int clusterC = params.clusterSize;
     if (clusterC == 0)
@@ -1735,14 +1736,9 @@ void launchMhcPostCollapseNormSm103(MhcPostCollapseNormSm103Params const& params
         auto launchForPdl = [&](auto pdlTag)
         {
             constexpr bool kUsePdl = decltype(pdlTag)::value;
-            auto launch = outSq
-                ? &launchClusterPcn<&mhcPcnClusterSm103Kernel<5120, 1, 640, true, true, kUsePdl, true>, 1>
+            auto const launch = tma128
+                ? &launchClusterPcn<&mhcPcnClusterSm103Kernel<5120, 1, 640, true, false, kUsePdl, true, true>, 1>
                 : &launchClusterPcn<&mhcPcnClusterSm103Kernel<5120, 1, 640, true, false, kUsePdl, true>, 1>;
-            if (useCuteMath)
-            {
-                launch
-                    = &launchClusterPcn<&mhcPcnClusterSm103Kernel<5120, 1, 640, true, false, kUsePdl, true, true>, 1>;
-            }
             launch(args, params.M, 640, kUsePdl, stream);
         };
         params.usePdl ? launchForPdl(std::true_type{}) : launchForPdl(std::false_type{});
