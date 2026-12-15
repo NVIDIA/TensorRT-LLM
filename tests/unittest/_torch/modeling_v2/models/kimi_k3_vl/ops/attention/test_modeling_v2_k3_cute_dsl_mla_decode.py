@@ -21,9 +21,9 @@ from _validating import validating  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() != (10, 0)
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 7))
     or not cute.available(),
-    reason="certified on sm_100 with the CuTe DSL runtime",
+    reason="certified on sm_100 and sm_107 with the CuTe DSL runtime",
 )
 
 MAX_REQUESTS = 16
@@ -33,6 +33,8 @@ MAX_REQUESTS = 16
     "cell", cute.mla_split_kv_plan.CELLS, ids=[c.why[:40] for c in cute.mla_split_kv_plan.CELLS]
 )
 def test_split_plan_cells(cell):
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("mla_split_kv_plan is certified on sm_100 only")
     spec = cell.spec
     lens = torch.tensor(spec["kv_lens"], dtype=torch.int32, device="cuda")
     plan = torch.full((MAX_REQUESTS,), -7, dtype=torch.int32, device="cuda")

@@ -469,6 +469,9 @@ _NO_CI_STAGE = {
         "4, 8 or 16 ranks on sm_107 (MNNVL histogram top-k); CI has only the single-GPU GR100 "
         "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
     ),
+    "unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_107__dep16/moe/comm": (
+        "4 ranks on sm_107 in one MNNVL domain; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
+    ),
 }
 
 

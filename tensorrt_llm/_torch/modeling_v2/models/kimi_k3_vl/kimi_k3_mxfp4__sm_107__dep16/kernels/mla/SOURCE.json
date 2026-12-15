@@ -1,0 +1,34 @@
+{
+  "about": "Source and local changes of the vendored MLA kernels of the Kimi K3 MXFP4 DEP16 ModelCore, keyed by their paths under kernels/mla. Per-file copyright and license notices are in the source files.",
+  "files": {
+    "context_fmha/fmha.py": {
+      "source": "derived from FlashInfer's flashinfer/cute_dsl/attention/fmha/fmha.py (git blob 5c2866ad1647d3daf34f49a9c8f38c0825e083b4)",
+      "source_sha256": "f3c185c173b36253fd0c6b3dfe675068e0b367bf0aba0114462ca9550545e0c1",
+      "local_edits": [
+        "Constructor argument tuning: a dict of overrides of the _setup_attributes and register-split attributes (kv_stage, num_regs_*, rescale_threshold, ...) and 'persistent', which the caller reads.",
+        "The sO shared-memory buffer is allocated only for the TMA-store epilogue; the st.global epilogue keeps 64 elements, so four K/V stages of a 192-wide head fit on SM107."
+      ],
+      "sha256": "74f8f4b6de5096bebcdc39d4714be6a4fb09977fb6c57f9d7c78d8bfb09c7c01"
+    },
+    "context_fmha/helpers/fmha_helpers.py": {
+      "source": "derived from FlashInfer's flashinfer/cute_dsl/attention/fmha/helpers/fmha_helpers.py (git blob f2034556e1d8040e440252bc3088bfb96e6d3f72)",
+      "source_sha256": "83344f5f62ed2de096d11e9c1220061efe916dfb916f5eaaf0bf995dcad5459b",
+      "local_edits": [],
+      "sha256": "83344f5f62ed2de096d11e9c1220061efe916dfb916f5eaaf0bf995dcad5459b"
+    },
+    "context_fmha/helpers/static_persistent_tile_scheduler.py": {
+      "source": "derived from FlashInfer's flashinfer/cute_dsl/attention/fmha/helpers/static_persistent_tile_scheduler.py (git blob 21e80c07b5cd76148f2cf9907a2a3151d9b4ef1e)",
+      "source_sha256": "f6547bc732d517c7fb57a3211e95a4da976b15b89ed29dbf41e5f77ceb9cb024",
+      "local_edits": [],
+      "sha256": "f6547bc732d517c7fb57a3211e95a4da976b15b89ed29dbf41e5f77ceb9cb024"
+    },
+    "mla_rmsnorm.py": {
+      "source": "derived from FlashInfer's flashinfer/norm/kernels/rmsnorm.py (RMSNormKernel, single-CTA case)",
+      "local_edits": [
+        "Only rows whose H fits one CTA (no cluster).",
+        "Fine-grained-sync builds: TMA report_valid input load with re-issue (fgs_consumer), cvt.rn.pzo output with an early PDL trigger (fgs_producer), TMA output store (fgs_store='tma'). The default build is FlashInfer's kernel unchanged."
+      ],
+      "sha256": "8602a42630c7b6229d61d911eb8a939a15d7d8a21b1c7e342474d59803a945cf"
+    }
+  }
+}
