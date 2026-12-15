@@ -316,7 +316,8 @@ def test_ce_coordinator_keeps_output_producer_alive_through_handoff(client_class
         client._process_requests(max_requests=2)
         assert sent == [99]
         if client_class is StreamingDiffusionRemoteClient:
-            assert isinstance(client._request_to_send, SessionOpen)
+            assert client._request_to_send is None
+            assert isinstance(client.pending_requests.queue[0], SessionOpen)
 
         output, second_output, failed_output = PipelineOutput(), PipelineOutput(), PipelineOutput()
 
@@ -345,6 +346,54 @@ def test_ce_coordinator_keeps_output_producer_alive_through_handoff(client_class
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert stored == [1, 4]
+
+    asyncio.run(check())
+
+
+def test_ce_shutdown_waits_for_output_handoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def check() -> None:
+        client = _make_client()
+        client.args = SimpleNamespace(batching_config=SimpleNamespace(max_batch_size=2))
+        client._ce_single_flight = True
+        client._ce_pending_response_ids = set()
+        client.shutdown_event = threading.Event()
+        client._check_worker_liveness = lambda: None
+        client._init_ipc = lambda: True
+        client._cleanup_ipc = lambda: None
+        client._process_controls = lambda: None
+        client._iter_stats = SimpleNamespace(record_request_started=lambda *_: None)
+        sent, handoff, passes, waits = [], [], [], []
+        client.requests_ipc = SimpleNamespace(
+            put_nowait=lambda request: sent.append(request.request_id)
+        )
+        client._send_shutdown = lambda: sent.append("shutdown")
+        client.pending_requests.put(DiffusionRequest(7, ["prompt"]))
+        client.pending_requests.put(None)
+
+        def process_responses(max_responses: int) -> bool:
+            passes.append(max_responses)
+            assert len(passes) <= 2, "the loop spun while the CE output was pending"
+            return False
+
+        async def wait_for_traffic() -> None:
+            waits.append(None)
+            if len(waits) == 1:
+                assert sent == [7] and not client.shutdown_event.is_set()
+                assert client._ce_pending_response_ids == {7}
+                assert list(client.pending_requests.queue) == [None]
+                client._materialize_response(DiffusionResponse(7, output=PipelineOutput()))
+
+        client._process_responses = process_responses
+        client._wait_for_traffic = wait_for_traffic
+        monkeypatch.setattr(PipelineOutput, "to_tensor", lambda self: handoff.append("clone"))
+        client._synchronize_ce_output_clones = lambda output: handoff.append("sync")
+
+        await client._serve_forever()
+
+        assert handoff == ["clone", "sync"]
+        assert not client._ce_pending_response_ids
+        assert sent == [7, "shutdown"] and client.shutdown_event.is_set()
+        assert waits and client.pending_requests.empty()
 
     asyncio.run(check())
 

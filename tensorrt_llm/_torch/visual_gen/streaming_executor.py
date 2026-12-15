@@ -452,6 +452,9 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
         req = None
         try:
             for _ in range(max_requests):
+                # A shutdown signal must wait for earlier CUDA IPC output clones.
+                if getattr(self, "_ce_pending_response_ids", None):
+                    return
                 if self._request_to_send is None:
                     req = self.pending_requests.get(timeout=0)
                     if req is None:
@@ -463,10 +466,6 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                     self._request_to_send = req
 
                 req = self._request_to_send
-                # Even a later session open can retire the producer while an
-                # earlier generation output is still being cloned from CUDA IPC.
-                if getattr(self, "_ce_pending_response_ids", None):
-                    return
                 if isinstance(req, DiffusionRequest):
                     logger.info(f"DiffusionClient: Sending request {req.request_id}")
                 self.requests_ipc.put_nowait(req)
@@ -838,7 +837,11 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                 )
                 # A request still queued behind this pass's burst goes out in the
                 # next one; one the socket refused waits for the retry instead.
-                more = more or (self._request_to_send is None and not self.pending_requests.empty())
+                more = more or (
+                    not getattr(self, "_ce_pending_response_ids", None)
+                    and self._request_to_send is None
+                    and not self.pending_requests.empty()
+                )
             if more:
                 await asyncio.sleep(0)  # let other coroutines run, then go on
             else:
