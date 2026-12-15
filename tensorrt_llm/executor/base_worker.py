@@ -124,13 +124,24 @@ def _speculative_prompt_embeds_unsupported_reason(llm_args: BaseLlmArgs,
         return "MTP-Eagle drafting over the target KV cache"
     if llm_args.parallel_config.pp_size > 1:
         return "pipeline parallelism"
-    draft_model = get_speculative_model(engine.model_engine.model).draft_model
-    draft_layer = draft_model.mtp_layers[0]
+    # Models build their drafters in many shapes (none at all, MTP inside the
+    # model's own forward, other layer lists); anything but an MTP layer that
+    # declares the capability is unsupported, never an error.
+    draft_model = None
+    try:
+        draft_model = getattr(get_speculative_model(engine.model_engine.model),
+                              "draft_model", None)
+        draft_layer = getattr(draft_model, "mtp_layers", None)[0]
+    except Exception:
+        draft_layer = None
     if not getattr(draft_layer, "takes_prompt_embeds_rows", False):
-        return f"MTP layer {type(draft_layer).__name__}"
-    target_keys_rows = getattr(engine.kv_cache_manager,
+        if draft_model is None:
+            return "MTP without a separate draft model"
+        drafter = draft_layer if draft_layer is not None else draft_model
+        return f"MTP drafter {type(drafter).__name__}"
+    target_keys_rows = getattr(getattr(engine, "kv_cache_manager", None),
                                "keys_prompt_embeds_rows", False)
-    draft_manager = engine.draft_kv_cache_manager
+    draft_manager = getattr(engine, "draft_kv_cache_manager", None)
     if (target_keys_rows and draft_manager is not None
             and not getattr(draft_manager, "keys_prompt_embeds_rows", False)):
         # The salt drops the row digest when the target keys blocks by rows.

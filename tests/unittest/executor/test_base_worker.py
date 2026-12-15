@@ -14,6 +14,7 @@ from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, RLock
 from types import MethodType, ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -1466,18 +1467,17 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
 
 
 def _speculative_prompt_embeds_engine(
-        draft_layer_cls: type,
+        draft_model: Any, target_manager_cls: type,
         draft_manager_cls: type | None) -> SimpleNamespace:
-    """An engine whose drafter has one MTP layer of ``draft_layer_cls``.
+    """An engine with ``draft_model`` as its drafter.
 
-    The target manager keys blocks by rows (V2). Modules and managers are left
-    unconstructed: only their class declarations are read.
+    Modules and managers are left unconstructed: only their class
+    declarations are read.
     """
-    draft_model = SimpleNamespace(mtp_layers=[object.__new__(draft_layer_cls)])
     model = SimpleNamespace(spec_worker=object(), draft_model=draft_model)
     return SimpleNamespace(
         model_engine=SimpleNamespace(model=model),
-        kv_cache_manager=object.__new__(KVCacheManagerV2),
+        kv_cache_manager=object.__new__(target_manager_cls),
         draft_kv_cache_manager=(None if draft_manager_cls is None else
                                 object.__new__(draft_manager_cls)))
 
@@ -1493,8 +1493,13 @@ def _speculative_prompt_embeds_engine(
     ("relaxed_acceptance", "relaxed acceptance"),
     ("shared_target_kv", "over the target KV cache"),
     ("pipeline_parallel", "pipeline parallelism"),
-    ("other_mtp_layer", "MTP layer DeepseekV3MTP"),
+    ("other_mtp_layer", "MTP drafter DeepseekV3MTP"),
     ("draft_manager_keys_ids", "draft KV cache manager \\(KVCacheManager\\)"),
+    ("v1_target_and_draft", None),
+    ("mtp_inside_the_model", "MTP without a separate draft model"),
+    ("drafter_without_mtp_layers", "MTP drafter SimpleNamespace"),
+    ("empty_mtp_layers", "MTP drafter SimpleNamespace"),
+    ("drafter_lookup_raises", "MTP without a separate draft model"),
 ])
 def test_speculative_prompt_embeds_allowlist(case: str,
                                              match: str | None) -> None:
@@ -1530,11 +1535,30 @@ def test_speculative_prompt_embeds_allowlist(case: str,
         speculative_config=config,
         parallel_config=SimpleNamespace(
             pp_size=2 if case == "pipeline_parallel" else 1))
+    # Drafters come in many shapes; every one gets a verdict, never an error.
+    layer = object.__new__(DeepseekV3MTP if case ==
+                           "other_mtp_layer" else Qwen3NextMTP)
+    draft_model = {
+        "mtp_inside_the_model": None,
+        "drafter_without_mtp_layers": SimpleNamespace(),
+        "empty_mtp_layers": SimpleNamespace(mtp_layers=[]),
+    }.get(case, SimpleNamespace(mtp_layers=[layer]))
     engine = _speculative_prompt_embeds_engine(
-        DeepseekV3MTP if case == "other_mtp_layer" else Qwen3NextMTP, {
+        draft_model,
+        KVCacheManager if case == "v1_target_and_draft" else KVCacheManagerV2, {
             "separate_v2_draft_manager": KVCacheManagerV2,
-            "draft_manager_keys_ids": KVCacheManager
+            "draft_manager_keys_ids": KVCacheManager,
+            "v1_target_and_draft": KVCacheManager,
         }.get(case))
+    if case == "drafter_lookup_raises":
+
+        class _Wrapper:
+
+            @property
+            def language_model(self) -> None:
+                raise RuntimeError("not built")
+
+        engine.model_engine.model = _Wrapper()
     reason = _speculative_prompt_embeds_unsupported_reason(llm_args, engine)
     if match is None:
         assert reason is None
@@ -1543,14 +1567,22 @@ def test_speculative_prompt_embeds_allowlist(case: str,
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("drafter", ["ngram", "mtp_inside_the_model"])
 def test_setup_engine_records_speculative_prompt_embeds_reason(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    # The verdict is computed once from the built engine, and admission reads it.
+        monkeypatch: pytest.MonkeyPatch, drafter: str) -> None:
+    # The verdict is computed once from the built engine, and admission reads
+    # it. A model that runs MTP inside its own forward (no draft model) starts.
     import tensorrt_llm._torch.pyexecutor.model_loader as model_loader
     import tensorrt_llm._torch.pyexecutor.py_executor_creator as creator
-    from tensorrt_llm.llmapi.llm_args import NGramDecodingConfig
+    from tensorrt_llm.llmapi.llm_args import (MTPDecodingConfig,
+                                              NGramDecodingConfig)
 
-    engine = SimpleNamespace(max_seq_len=None)
+    engine = SimpleNamespace(
+        max_seq_len=None,
+        model_engine=SimpleNamespace(
+            model=SimpleNamespace(spec_worker=object(), draft_model=None)),
+        kv_cache_manager=None,
+        draft_kv_cache_manager=None)
     monkeypatch.setattr(BaseWorker, "_configure_device", lambda self: None)
     monkeypatch.setattr(model_loader, "construct_checkpoint_loader",
                         lambda *args, **kwargs: None)
@@ -1563,8 +1595,9 @@ def test_setup_engine_records_speculative_prompt_embeds_reason(
     worker._resource_governor_queue = None
     worker._lora_config = None
     worker.llm_args = SimpleNamespace(
-        speculative_config=NGramDecodingConfig(max_draft_len=3),
-        parallel_config=SimpleNamespace(to_mapping=lambda: None),
+        speculative_config=NGramDecodingConfig(max_draft_len=3)
+        if drafter == "ngram" else MTPDecodingConfig(max_draft_len=3),
+        parallel_config=SimpleNamespace(to_mapping=lambda: None, pp_size=1),
         checkpoint_loader=None,
         checkpoint_format=None,
         mx_config=None,
@@ -1575,8 +1608,9 @@ def test_setup_engine_records_speculative_prompt_embeds_reason(
     )
     BaseWorker.setup_engine(worker)
     assert worker.engine is engine
-    assert worker._speculative_prompt_embeds_reason.startswith(
-        "decoding mode NGRAM")
+    assert worker._speculative_prompt_embeds_reason == (
+        "decoding mode NGRAM; only one-model MTP-Eagle is supported"
+        if drafter == "ngram" else "MTP without a separate draft model")
 
 
 @pytest.mark.cpu_only
