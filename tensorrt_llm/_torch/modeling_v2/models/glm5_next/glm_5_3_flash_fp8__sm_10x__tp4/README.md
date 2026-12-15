@@ -156,10 +156,10 @@ and capture buckets used for training.
 
 The MTP worker of a step with context rows runs after the decoder, outside these
 graphs. Its first draft pass covers every row of the step; the later passes see one
-row per request. The target's worker records the later passes as CUDA graphs the
-first time it meets a request count and replays them in later steps with that count,
-the same launches as the eager passes. `TRTLLM_GLM53_DRAFT_PASS_GRAPHS=0` keeps them
-eager.
+row per request. The target's worker records the later passes, and the attention of
+the first pass's generation rows, as CUDA graphs the first time it meets a request
+count and replays them in later steps with that count, the same launches as the eager
+passes. `TRTLLM_GLM53_DRAFT_PASS_GRAPHS=0` keeps them eager.
 
 ## Updating the rollout policy
 

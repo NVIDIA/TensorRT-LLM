@@ -77,7 +77,7 @@ from .ops.moe.prefill_moe import PrefillMoeWorkspace
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
 from .refit import WeightRefit
 from .schedule import DENSE_MLP, LINEAR_ATTENTION, MixedRows, StepSchedule
-from .spec_worker import build_spec_worker
+from .spec_worker import GENERATION_GRAPHS_KEY, PassGraphs, build_spec_worker
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
@@ -350,12 +350,17 @@ class PrefillTarget:
         out[n:].zero_()
 
     def mtp_forward(
-        self, step: StepSchedule, input_ids: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        step: StepSchedule,
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        generation_graphs: Optional[PassGraphs] = None,
     ) -> torch.Tensor:
         """The MTP layer over a step with context rows, sequence parallel like the decoder:
         its row-parallel eh_proj reduce-scatters to the owned rows, the attention and the FFN
         are all-gather, sublayer, reduce-scatter, and the head-normalized output is gathered
-        back to every row."""
+        back to every row. With ``generation_graphs`` the generation rows' attention replays
+        from those graphs (``generation_partial_from_graph``)."""
         core = self.core
         comm = self.comm
         mtp = core.mtp
@@ -365,7 +370,7 @@ class PrefillTarget:
         own_cols = _mtp_own_columns(core, input_ids, hidden_states)
         residual = comm.scatter(torch.nn.functional.linear(own_cols, mtp.w.eh_proj), rows)
         full = comm.gather(flashinfer_rmsnorm(residual, mtp.w.input_norm, eps), num_tokens)
-        partial = self._mla_partial(mtp.attention, full, step, rows)
+        partial = self._mla_partial(mtp.attention, full, step, rows, generation_graphs)
         del full
         residual = residual + comm.scatter(partial, rows)
         x = flashinfer_rmsnorm(residual, mtp.w.post_norm, eps)
@@ -403,11 +408,16 @@ class PrefillTarget:
         return mlp.partial_from_fp8(x_fp8, x_scale)
 
     def _mla_partial(
-        self, attention: MlaLayer, x: torch.Tensor, step: StepSchedule, rows: int
+        self,
+        attention: MlaLayer,
+        x: torch.Tensor,
+        step: StepSchedule,
+        rows: int,
+        generation_graphs: Optional[PassGraphs] = None,
     ) -> torch.Tensor:
         """This rank's contribution to the MLA output of every row: the full value of its own
         context rows, zero for the other context rows, and the head-shard partial of the
-        generation rows."""
+        generation rows (from ``generation_graphs`` when given)."""
         out = x.new_zeros(x.shape)
         num_ctx = step.num_ctx_tokens
         if step.num_contexts:
@@ -415,8 +425,72 @@ class PrefillTarget:
             hi = min(lo + rows, num_ctx)
             attention.context_rows(x[:num_ctx], step, lo, hi, out)
         if step.num_generations:
-            out[num_ctx:] = attention.generation_partial(x[num_ctx:], step)
+            if generation_graphs is None:
+                out[num_ctx:] = attention.generation_partial(x[num_ctx:], step)
+            else:
+                out[num_ctx:] = generation_partial_from_graph(
+                    attention, x[num_ctx:], step, generation_graphs
+                )
         return out
+
+
+def generation_partial_from_graph(
+    attention: MlaLayer, x: torch.Tensor, step: StepSchedule, graphs: PassGraphs
+) -> torch.Tensor:
+    """``attention.generation_partial(x, step)`` for the generation rows of a step with
+    context rows, from a CUDA graph per request count and window: the rows, their lengths
+    and their block tables are copied into buffers the graph reads, and the graph sees them
+    as a generation-only step. The first step at a count runs eagerly, then records."""
+    num_gens, width = step.num_generations, step.gen_tokens_per_request
+    first = step.num_contexts
+    lengths = step.kv_lens[first : first + num_gens]
+    tables = step.block_tables[first : first + num_gens]
+    num_rows, hidden = x.shape
+    capacity = graphs.rows * width
+    x_in = graphs.buffer("generation_x", (hidden,), x.dtype, x.device, capacity)[:num_rows]
+    out = graphs.buffer("generation_out", (hidden,), x.dtype, x.device, capacity)[:num_rows]
+    lengths_in = graphs.buffer("generation_lengths", (), lengths.dtype, x.device)[:num_gens]
+    tables_in = graphs.buffer("generation_tables", tuple(tables.shape[1:]), tables.dtype, x.device)
+    tables_in = tables_in[:num_gens]
+    manager = step.metadata.kv_cache_manager
+    key = (
+        "generation",
+        attention.layer_idx,
+        num_gens,
+        width,
+        x.dtype,
+        hidden,
+        lengths.dtype,
+        tuple(tables.shape[1:]),
+        id(manager),
+        manager.get_latent_state_buffer(attention.layer_idx).data_ptr(),
+        manager.get_index_state_buffer(attention.layer_idx).data_ptr(),
+    )
+    graph = graphs.graphs.get(key)
+    if graph is not None:
+        x_in.copy_(x)
+        lengths_in.copy_(lengths)
+        tables_in.copy_(tables)
+        graph.replay()
+        return out
+    result = attention.generation_partial(x, step)
+    static = StepSchedule(
+        num_contexts=0,
+        num_ctx_tokens=0,
+        num_generations=num_gens,
+        gen_tokens_per_request=width,
+        ctx_cu_seqlens=[0],
+        cached_lens=[],
+        kv_lens=lengths_in,
+        block_tables=tables_in,
+        metadata=step.metadata,
+    )
+
+    def body() -> None:
+        out.copy_(attention.generation_partial(x_in, static))
+
+    graphs.capture(key, body)
+    return result
 
 
 class DecodeTarget:
@@ -699,11 +773,16 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
         attn_metadata: AttentionMetadata,
+        generation_graphs: Optional[PassGraphs] = None,
     ) -> torch.Tensor:
         """The MTP layer on the metadata of this draft call: the worker rewrites the metadata
-        in place between draft steps, so the target is chosen per call."""
+        in place between draft steps, so the target is chosen per call. ``generation_graphs``
+        (a step with context rows) replay the generation rows' attention."""
         step = StepSchedule.build(attn_metadata)
-        return self.select_target(attn_metadata).mtp_forward(step, input_ids, hidden_states)
+        target = self.select_target(attn_metadata)
+        if generation_graphs is not None and target is self._prefill:
+            return target.mtp_forward(step, input_ids, hidden_states, generation_graphs)
+        return target.mtp_forward(step, input_ids, hidden_states)
 
     def mtp_cache_state(self, attn_metadata: AttentionMetadata) -> tuple:
         """The addresses of the cache state the MTP layer's generation forward reads besides its
@@ -773,8 +852,9 @@ class MTPLayer:
         spec_metadata: Optional[SpecMetadata] = None,
         **kwargs: Any,
     ) -> torch.Tensor:
+        graphs = kwargs.get(GENERATION_GRAPHS_KEY)
         del embed_tokens, all_rank_num_tokens, position_ids, kwargs  # NoPE; own embedding
-        hidden_states = self.core.mtp_forward(input_ids, hidden_states, attn_metadata)
+        hidden_states = self.core.mtp_forward(input_ids, hidden_states, attn_metadata, graphs)
         if spec_metadata is not None:
             spec_metadata.maybe_capture_hidden_states(0, hidden_states, None)
         return hidden_states

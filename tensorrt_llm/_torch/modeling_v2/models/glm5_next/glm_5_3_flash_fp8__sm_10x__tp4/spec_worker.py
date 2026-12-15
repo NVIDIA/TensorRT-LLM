@@ -13,9 +13,13 @@ records them per request count and replays them in each later pass:
 - the draft sampling of each later pass (the vocabulary gather, the draw and the draft
   probabilities it stores for the next step's rejection sampling).
 
-The acceptance, the first pass, the LM head GEMM and the bookkeeping between passes stay the
-built-in worker's, so a replayed step launches what the eager step launches. The first step at a
-request count runs its passes eagerly, then records them.
+In the first pass the generation rows (each request's verified window) attend as in a generation
+step too; the MTP layer replays that attention from a graph per request count
+(``PrefillTarget``), the context rows' attention stays eager.
+
+The acceptance, the rest of the first pass, the LM head GEMM and the bookkeeping between passes
+stay the built-in worker's, so a replayed step launches what the eager step launches. The first
+step at a request count runs its passes eagerly, then records them.
 """
 
 from __future__ import annotations
@@ -37,6 +41,9 @@ from tensorrt_llm._torch.speculative.interface import SpecMetadata, _watermark_a
 
 #: ``TRTLLM_GLM53_DRAFT_PASS_GRAPHS=0`` keeps every draft pass of a step with context rows eager.
 PASS_GRAPHS_ENV = "TRTLLM_GLM53_DRAFT_PASS_GRAPHS"
+
+#: The first draft pass's input key that hands the MTP layer the graphs of its generation rows.
+GENERATION_GRAPHS_KEY = "generation_graphs"
 
 #: The spec metadata buffers the draft sampling reads; a replay needs each at its captured address.
 _SAMPLING_BUFFERS = (
@@ -70,13 +77,20 @@ class PassGraphs:
         self._buffers: dict[tuple, torch.Tensor] = {}
 
     def buffer(
-        self, name: str, tail: tuple[int, ...], dtype: torch.dtype, device: torch.device
+        self,
+        name: str,
+        tail: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+        rows: Optional[int] = None,
     ) -> torch.Tensor:
-        """The ``[rows, *tail]`` buffer ``name`` of ``dtype``, allocated on first use."""
-        key = (name, tail, dtype, device)
+        """The ``[rows, *tail]`` buffer ``name`` of ``dtype`` (``rows`` defaults to the request
+        capacity), allocated on first use."""
+        rows = self.rows if rows is None else rows
+        key = (name, rows, tail, dtype, device)
         buffer = self._buffers.get(key)
         if buffer is None:
-            buffer = torch.empty((self.rows, *tail), dtype=dtype, device=device)
+            buffer = torch.empty((rows, *tail), dtype=dtype, device=device)
             self._buffers[key] = buffer
         return buffer
 
@@ -209,6 +223,31 @@ class Glm53MTPEagleWorker(MTPEagleWorker):
         if graphs.rows == 0:
             graphs.rows = int(spec_metadata.max_num_requests)
         return attn_metadata.num_seqs <= graphs.rows
+
+    def prepare_1st_drafter_inputs(
+        self,
+        input_ids,
+        position_ids,
+        hidden_states,
+        accepted_tokens,
+        attn_metadata,
+        spec_metadata,
+        draft_model,
+    ):
+        inputs = super().prepare_1st_drafter_inputs(
+            input_ids,
+            position_ids,
+            hidden_states,
+            accepted_tokens,
+            attn_metadata,
+            spec_metadata,
+            draft_model,
+        )
+        if self._graph_passes:
+            # The first pass's generation rows (the verified windows) replay their attention from
+            # these graphs too (the MTP layer reads the key).
+            inputs[GENERATION_GRAPHS_KEY] = self._pass_graphs
+        return inputs
 
     def _run_draft_forward(self, draft_model, inputs, spec_metadata, step_idx: int):
         if not self._graph_passes or step_idx == 0:
