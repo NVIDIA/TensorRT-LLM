@@ -1457,16 +1457,8 @@ bool KvCacheManager::resize(
             TypedVec<PoolGroupIndex, SlotCount> extraMinSlots;
             if (level == kHotLevel && !minBatchConstraints.empty())
             {
-                extraMinSlots = TypedVec<PoolGroupIndex, SlotCount>(mStorage->numPoolGroups(kHotLevel), SlotCount{0});
-                for (auto const& batch : minBatchConstraints)
-                {
-                    auto const slots = mStorage->computePoolGroupSlotsForBatch(
-                        batch, mConfig.tokensPerBlock, mConfig.swaScratchReuse);
-                    for (PoolGroupIndex pgIdx{0}; pgIdx < slots.size(); ++pgIdx)
-                    {
-                        extraMinSlots[pgIdx] = std::max(extraMinSlots[pgIdx], slots[pgIdx]);
-                    }
-                }
+                extraMinSlots = mStorage->computePoolGroupMinSlotsFromConstraints(
+                    minBatchConstraints, mConfig.tokensPerBlock, mConfig.swaScratchReuse, mConfig.maxUtilForResume);
             }
             return mStorage->adjustCacheLevelBestEfforts(level, quota, ratioList, extraMinSlots);
         }
