@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for Python, Cpp, and V2 Mamba cache managers."""
+"""Regression tests for hybrid Mamba cache managers."""
 
 import contextlib
 import math
@@ -1310,6 +1310,26 @@ def test_hybrid_cache_manager_factory_rejects_unsupported_v2_disagg_route(
                 backend=backend, transceiver_runtime=runtime
             ),
         )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("first_layer", ["full_attention", "linear_attention"])
+def test_qwen3_next_auto_with_cpp_transceiver(first_layer):
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextForCausalLM
+
+    config = _hybrid_cache_sizing_model_config([first_layer, "full_attention"]).pretrained_config
+    config.architectures = ["Qwen3NextForCausalLM"]
+    llm_args = TorchLlmArgs(
+        model="/nonexistent/checkpoint",
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto"),
+        cache_transceiver_config=CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP"),
+    )
+    if first_layer == "linear_attention":
+        with pytest.raises(ValueError, match="Qwen3NextForCausalLM requires KV cache manager v2"):
+            _resolve_kv_cache_manager_v2_auto(llm_args, Qwen3NextForCausalLM, config)
+    else:
+        assert _resolve_kv_cache_manager_v2_auto(llm_args, Qwen3NextForCausalLM, config) is False
+        assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is False
 
 
 def test_hybrid_models_prefer_v2_and_python_transceiver(monkeypatch):

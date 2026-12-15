@@ -639,9 +639,11 @@ def test_mamba_disagg_attention_dp_dummy_with_batch_size_one():
         )
         batch = ScheduledRequests()
         batch.reset_context_requests([req])
+        assert mgr.prepare_context(req)
+        assert mgr.resize_context(req, req.context_chunk_size)
         mgr.prepare_resources(batch)
 
-        mgr.add_dummy_requests([ATTENTION_DP_DUMMY_REQUEST_ID], is_gen=True)
+        assert mgr.add_dummy_requests([ATTENTION_DP_DUMMY_REQUEST_ID], is_gen=True)
 
         assert _mamba_state_slot(mgr, 100) != _mamba_state_slot(mgr, ATTENTION_DP_DUMMY_REQUEST_ID)
     finally:

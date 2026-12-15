@@ -73,6 +73,7 @@ import sys
 import tempfile
 import time
 import traceback
+import types
 
 __extra_import_path__ = ["."]
 try:
@@ -232,8 +233,6 @@ def load_internal_apis():
     global _INTERNAL_APIS
     if _INTERNAL_APIS is not None:
         return _INTERNAL_APIS
-    import types
-
     import tensorrt_llm
     import tensorrt_llm.bindings
     import tensorrt_llm.bindings.executor as trtllm_executor
@@ -364,7 +363,12 @@ def _lookup_model_cls(model_dir):
     except (OSError, json.JSONDecodeError, TypeError):
         return None, None
     archs = hf_cfg.get("architectures") or []
-    hf_view = type("HFConfigView", (), hf_cfg)  # attribute access for the pref hook
+    # Recurrent model hooks read the language config through attributes.
+    # Keep its nested parameter maps, such as linear_attn_config, as dictionaries.
+    for name in ("text_config", "llm_config"):
+        if isinstance(hf_cfg.get(name), dict):
+            hf_cfg[name] = types.SimpleNamespace(**hf_cfg[name])
+    hf_view = types.SimpleNamespace(**hf_cfg)
     if not archs:
         return None, hf_view
     # Resolves the lazily imported provider on demand, like serving does.
@@ -374,9 +378,8 @@ def _lookup_model_cls(model_dir):
 def resolve_model_prefs(model_dir, side, cache_cfg):
     """Mirror serving's model-preference resolution (PR #15823 semantics).
 
-    - use_kv_cache_manager_v2 == "auto" (yaml absent): require the model
-      class and adopt its get_preferred_kv_cache_manager_version() value
-      (llm_utils._resolve_kv_cache_manager_v2_auto).
+    - For use_kv_cache_manager_v2 == "auto", use the serving resolver to
+      check the model preference and recurrent layers.
     - cache_cfg.transceiver_runtime == "auto": adopt
       model_cls.get_preferred_transceiver_runtime(), NIXL-gated, via the
       REAL llm_utils._resolve_transceiver_runtime_auto (mutates cache_cfg).
@@ -385,8 +388,6 @@ def resolve_model_prefs(model_dir, side, cache_cfg):
     different runtime/cache-manager combination from serving. Returns the
     effective use_v2 bool.
     """
-    import types
-
     api = load_internal_apis()
     model_cls, hf_view = _lookup_model_cls(model_dir)
     declared = side.get("architecture")

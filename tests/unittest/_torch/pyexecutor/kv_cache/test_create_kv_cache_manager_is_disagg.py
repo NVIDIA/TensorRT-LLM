@@ -106,9 +106,10 @@ def _build(monkeypatch: pytest.MonkeyPatch, branch: str, manager_cls: type, is_d
         num_key_value_heads=2,
         head_dim=16,
         num_hidden_layers=2,
-        kv_lora_rank=32,
-        qk_rope_head_dim=16,
     )
+    if branch == "mla":
+        pretrained_config.kv_lora_rank = 32
+        pretrained_config.qk_rope_head_dim = 16
     manager = _util._create_kv_cache_manager(
         model_engine=None,
         kv_cache_manager_cls=manager_cls,
