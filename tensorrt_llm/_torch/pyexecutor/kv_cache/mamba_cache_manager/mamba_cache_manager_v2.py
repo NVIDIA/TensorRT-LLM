@@ -47,7 +47,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PagePriorityCallback,
     Role,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import GPU_LO
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec, Sectioned
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -274,18 +273,21 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self, config: KVCacheManagerConfigPy
     ) -> KVCacheManagerConfigPy:
         """Record level-0 attention share for typical-step sizing; C++ StorageManager carves GPU quotas uniformly."""
-        plan = self._level_plan
-        if (
-            plan is None
-            or not self.local_num_mamba_layers
-            or len(plan.levels) != len(config.cache_tiers)
-        ):
+        if not self._cache_levels_active or not self.local_num_mamba_layers:
             return config
-        low_level = plan.index(GPU_LO)
-        if low_level is None or not isinstance(config.cache_tiers[low_level], GpuCacheTierConfig):
+        low_level = next(
+            (
+                i
+                for i, tier in enumerate(config.cache_tiers)
+                if i > 0 and isinstance(tier, GpuCacheTierConfig) and tier.codec_index is not None
+            ),
+            None,
+        )
+        if low_level is None:
             return config
-        low_fraction = next(share for hardware, share, _ in plan.shares if hardware == "gpu")
-        self._cache_levels_level0_attention_share = max(0.0, 1.0 - float(low_fraction))
+        total_gpu = int(config.cache_tiers[0].quota) + int(config.cache_tiers[low_level].quota)
+        low_fraction = int(config.cache_tiers[low_level].quota) / float(max(1, total_gpu))
+        self._cache_levels_level0_attention_share = max(0.0, 1.0 - low_fraction)
         return config
 
     # Construction and cache configuration
@@ -1461,7 +1463,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
     def _cache_levels_warn_state_in_low_gpu_level(self) -> None:
         """Cache levels: warn when the recurrent-state layer group holds slots in the low-precision GPU level."""
-        if self._level_plan is None:
+        if not self._cache_levels_active:
             return
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
             first_read_in_place_level,

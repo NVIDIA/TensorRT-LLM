@@ -11,41 +11,22 @@ that leave its first N / last N window to ``gpu.lo``) and cold-page compression
 ``choose_levels`` decides once per executor whether and how a configured feature runs on the levels, from the
 configuration and what the family's KV cache manager class declares (``cache_levels_low_formats``). The result,
 ``LevelChoice``, is kept on ``ModelConfig.cache_levels`` and handed to the manager, which plans its levels from it
-(``plan_levels``). This module imports nothing of the package at load time.
+(``build_cache_tiers``). This module imports nothing of the package at load time.
 """
 
 from __future__ import annotations
 
 import os
 from copy import copy
-from dataclasses import dataclass, replace
-from enum import Enum
+from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from tensorrt_llm.logger import logger
 
-
-class Hardware(str, Enum):
-    GPU = "gpu"
-    HOST = "host"
-    DISK = "disk"
-
-
-class Precision(str, Enum):
-    HI = "hi"
-    LO = "lo"
-
-
-HARDWARE_ORDER = tuple(Hardware)
-
-
-def level_name(hardware: Hardware, precision: Precision) -> str:
-    return f"{hardware.value}.{precision.value}"
-
-
-GPU_HI, GPU_LO = level_name(Hardware.GPU, Precision.HI), level_name(Hardware.GPU, Precision.LO)
-HOST_HI, HOST_LO = level_name(Hardware.HOST, Precision.HI), level_name(Hardware.HOST, Precision.LO)
-DISK_LO = level_name(Hardware.DISK, Precision.LO)
+TIER_KEYS = ("gpu", "host", "disk")
+GPU_HI, GPU_LO = "gpu.hi", "gpu.lo"
+HOST_HI, HOST_LO = "host.hi", "host.lo"
+DISK_LO = "disk.lo"
 
 MIXED_DTYPE = "mixed_dtype"
 COLD_PAGE = "cold_page"
@@ -342,54 +323,22 @@ def log_choice(choice: Optional[LevelChoice]) -> None:
         logger.info(f"Cache levels: {choice.describe()}")
 
 
-# ---- the plan ---------------------------------------------------------------------------------------------------
+# ---- direct CacheTierConfig builder ------------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class LevelSpec:
-    name: str
-    hardware: Hardware
-    precision: Precision
-    quota: int
-
-
-@dataclass(frozen=True)
-class LevelPlan:
-    """The levels a manager builds (in level order), the cells of the transition matrix the feature defines on top of
-    the native base default, and the share of every hardware with where it comes from."""
-
-    choice: LevelChoice
-    levels: Tuple[LevelSpec, ...]
-    cells: Tuple[
-        Tuple[str, str, str], ...
-    ] = ()  # (src level, dst level, kind) as the native manager is given them
-    shares: Tuple[
-        Tuple[str, float, str], ...
-    ] = ()  # (hardware, low share, "given" or "default of <feature>")
-    hot_window_blocks: Optional[int] = None
-
-    @property
-    def names(self) -> Tuple[str, ...]:
-        return tuple(spec.name for spec in self.levels)
-
-    @property
-    def low_format(self) -> Optional[str]:
-        return self.choice.low_format
-
-    def index(self, name: str) -> Optional[int]:
-        return next((level for level, spec in enumerate(self.levels) if spec.name == name), None)
-
-    def has(self, name: str) -> bool:
-        return self.index(name) is not None
-
-    @property
-    def uses_level_table(self) -> bool:
-        return any(spec.precision is Precision.LO for spec in self.levels)
+def _tier_key(tier_enum: object) -> str:
+    s = str(tier_enum)
+    if s.endswith("GPU_MEM"):
+        return "gpu"
+    if s.endswith("HOST_MEM"):
+        return "host"
+    if s.endswith("DISK"):
+        return "disk"
+    return s.lower()
 
 
 def _share_left_by_gpu_hi(manager: object, tokens: int) -> Tuple[Optional[float], Optional[int]]:
-    """The share of the GPU KV budget left when gpu.hi holds ``tokens`` tokens (main's sizing model, with a margin and
-    the 2 MiB granules of its pools), and the padded block target; (None, None) when the budget is not known."""
+    """Share of the GPU KV budget left after native GPU level 0 holds ``tokens`` tokens, plus padded block count."""
     quota = getattr(manager, "_cache_levels_gpu_quota", None)
     quota_for = getattr(manager, "_gpu_quota_for_max_tokens", None)
     if not quota or quota_for is None:
@@ -399,14 +348,12 @@ def _share_left_by_gpu_hi(manager: object, tokens: int) -> Tuple[Optional[float]
         getattr(manager._cache_levels_kv_cache_config, "max_util_for_resume", 1.0) or 1.0
     )
     padded = -(-(tokens + int(tokens * _GPU_HI_MARGIN)) // per_block) * per_block
-    # Every level-0 pool is a whole number of 2 MiB granules (one pool per buffer slot; at most four here).
     needed = int(quota_for(padded, utilisation)) + 4 * _POOL_GRANULE
     return max(0.0, 1.0 - needed / float(quota)), padded // per_block
 
 
 def window_blocks(window: Tuple[int, int], tokens_per_block: int, rewind: int) -> int:
-    """Blocks of one request the mixed dtype keeps in gpu.hi: the first N, the last N with the tail speculative
-    decoding may rewind, the block the window's end falls in and the block being written."""
+    """Blocks per request kept in native GPU level 0 (first N, last N + rewind, boundary + active block)."""
     first_n, last_n = window
     return (
         -(-int(first_n) // tokens_per_block)
@@ -416,11 +363,7 @@ def window_blocks(window: Tuple[int, int], tokens_per_block: int, rewind: int) -
 
 
 def _mixed_gpu_share(manager: object, choice: LevelChoice) -> Tuple[float, Optional[int]]:
-    """gpu.lo's default share under the mixed dtype: gpu.hi holds the first N / last N windows of the requests the
-    manager keeps resident (main's count for per-request windows) and one iteration's new tokens (with the overlap
-    scheduler also those of the iteration before, whose blocks move after the next one is scheduled), with a margin.
-    Without chunked prefill a request must also fit gpu.hi by itself (its whole prompt is written there in one pass).
-    gpu.lo takes the rest of the GPU KV budget, at least 0.1."""
+    """Default encoded GPU fraction under mixed precision."""
     per_block = max(1, int(manager.tokens_per_block))
     rewind = int(manager.max_draft_len or 0) + int(manager.num_extra_kv_tokens or 0)
     extra = int(getattr(manager, "_kv_alloc_extra_tokens", 0) or 0)
@@ -436,169 +379,204 @@ def _mixed_gpu_share(manager: object, choice: LevelChoice) -> Tuple[float, Optio
     left, blocks = _share_left_by_gpu_hi(manager, tokens)
     share = 0.7 if left is None else max(MIN_GPU_LO_SHARE, left)
     logger.info(
-        f"First N / last N: default share of gpu.lo {share:.4f} of the GPU KV budget: gpu.hi holds {tokens} tokens, "
-        f"the windows of {resident} requests and {iterations} x {step} new tokens"
-        + ("" if choice.chunked_prefill else f", at least the longest request ({longest} tokens)")
-        + f" (left {left}). kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')} pins another share."
+        f"Mixed-precision KV cache: default encoded GPU share {share:.4f} (native GPU holds {tokens} tokens, "
+        f"{resident} request windows + {iterations}x{step} step tokens"
+        + ("" if choice.chunked_prefill else f", >= longest request {longest}")
+        + f"; left={left}). Override with kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')}."
     )
     return share, blocks if choice.low_format == "dsv4_records" else None
 
 
 def _shares(
     manager: object, choice: LevelChoice, method: Optional[object]
-) -> Tuple[Dict[Hardware, Tuple[float, str]], Optional[int]]:
-    """Per hardware the low-precision share and its source: the user's ``kv_cache_config.cache_levels`` > the method's
-    ``level_shares(manager)`` > the feature's default."""
+) -> Tuple[Dict[str, Tuple[float, bool]], Optional[int]]:
+    """Per storage tier key ('gpu'/'host'/'disk'): ``(encoded_fraction, is_explicit)`` and optional hot window cap."""
     written = getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
     given = {
-        hardware: float(getattr(written, SHARE_FIELD.format(hardware.value)))
-        for hardware in HARDWARE_ORDER
-        if written is not None
-        and getattr(written, SHARE_FIELD.format(hardware.value), None) is not None
+        key: float(getattr(written, SHARE_FIELD.format(key)))
+        for key in TIER_KEYS
+        if written is not None and getattr(written, SHARE_FIELD.format(key), None) is not None
     }
-    if not choice.gpu_lo and given.get(Hardware.GPU):
+    if not choice.gpu_lo and given.get("gpu"):
         raise ValueError(
-            f"kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')}={given[Hardware.GPU]:g} is given, but "
-            f"{choice.configuration} "
-            "builds no low-precision GPU level. Remove it."
+            f"kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')}={given['gpu']:g} is set, "
+            f"but {choice.configuration} builds no encoded GPU level."
         )
-    method_shares = {}
-    if method is not None and not manager.is_estimating_kv_cache:
-        for hardware, value in dict(method.level_shares(manager) or {}).items():
-            if value is not None:
-                method_shares[Hardware(str(getattr(hardware, "value", hardware)))] = float(value)
-    if choice.feature == COLD_PAGE and Hardware.HOST in given and Hardware.DISK not in given:
-        method_shares[Hardware.DISK] = given[Hardware.HOST]  # the disk follows the host
-    name = "first_last_n" if choice.feature == MIXED_DTYPE else choice.mode
+    method_shares: Dict[str, float] = {}
+    if method is not None and hasattr(method, "level_shares"):
+        for k, value in (method.level_shares(manager) or {}).items():
+            method_shares[str(getattr(k, "value", k))] = float(value)
+    if choice.feature == COLD_PAGE and "host" in given and "disk" not in given:
+        method_shares["disk"] = given["host"]
+
+    shares: Dict[str, Tuple[float, bool]] = {}
     hot_window_blocks: Optional[int] = None
-    shares: Dict[Hardware, Tuple[float, str]] = {}
-    for hardware in HARDWARE_ORDER:
-        if hardware in given:
-            value, source = given[hardware], "given"
-        elif hardware in method_shares:
-            value, source = method_shares[hardware], f"default of {name}"
-        elif hardware is Hardware.GPU:
+    for idx, key in enumerate(TIER_KEYS):
+        if key in given:
+            value, explicit = given[key], True
+        elif key in method_shares:
+            value, explicit = method_shares[key], False
+        elif key == "gpu":
             if not choice.gpu_lo:
-                value = 0.0
+                value, explicit = 0.0, False
             elif choice.feature == MIXED_DTYPE:
                 value, hot_window_blocks = _mixed_gpu_share(manager, choice)
+                explicit = False
             else:
-                value = MIN_GPU_LO_SHARE  # cold_page_v2: memory pressure fills gpu.lo
-            source = f"default of {name}"
-        elif choice.feature == MIXED_DTYPE:
-            warmer = HARDWARE_ORDER[HARDWARE_ORDER.index(hardware) - 1]
-            value, source = shares[warmer][0], f"default of {name}: the share of {warmer.value}"
+                value, explicit = MIN_GPU_LO_SHARE, False
         else:
-            value, source = 1.0, f"default of {name}"
-        limit_ok = 0.0 <= value < 1.0 if hardware is Hardware.GPU else 0.0 <= value <= 1.0
+            value = 1.0 if choice.feature == COLD_PAGE else shares[TIER_KEYS[idx - 1]][0]
+            explicit = False
+        limit_ok = 0.0 <= value < 1.0 if key == "gpu" else 0.0 <= value <= 1.0
         if not limit_ok:
             raise ValueError(
-                f"the {hardware.value} low-precision share {value:g} ({source}) is out of range"
+                f"kv_cache_config.cache_levels.{SHARE_FIELD.format(key)}={value:g} is out of range"
             )
-        shares[hardware] = (value, source)
+        shares[key] = (value, explicit)
     return shares, hot_window_blocks
 
 
-def _cells(
-    choice: LevelChoice, names: Sequence[str], method: Optional[object]
-) -> Tuple[Tuple[str, str, str], ...]:
-    """The cells the feature defines (the native base default gives the rest): the cold page's own
-    (``level_transition_cells``), or the mixed dtype's one move gpu.hi -> gpu.lo, by the window move and, when no
-    high-precision level is built below the GPU but a low one is, by memory pressure too."""
-    high_below = [name for name in names[1:] if name.endswith(".hi")]
-    if choice.feature == MIXED_DTYPE:
-        low_below_gpu = any(name.endswith(".lo") and not name.startswith("gpu.") for name in names)
-        kind = "both" if low_below_gpu and not high_below else "algorithm"
-        defined = {(GPU_HI, GPU_LO): kind}
-    elif choice.gpu_lo:
-        defined = {(GPU_HI, GPU_LO): "pressure", (GPU_HI, HOST_HI): "page_pressure"}
-    else:
-        defined = {
-            (GPU_HI, HOST_LO): "pressure",
-            (HOST_LO, GPU_HI): "return",
-            (DISK_LO, GPU_HI): "return",
-        }
-        if bool(getattr(method, "has_window", False)):
-            defined[(GPU_HI, HOST_HI)] = "page_pressure"
-    cells = tuple(
-        (str(src), str(dst), str(getattr(kind, "value", kind)))
-        for (src, dst), kind in defined.items()
-        if src in names and dst in names
-    )
-    if (
-        choice.feature == COLD_PAGE
-        and high_below
-        and not any(kind == "page_pressure" for _, _, kind in cells)
-    ):
-        raise ValueError(
-            f"{choice.configuration} builds the high-precision level(s) {high_below} below the GPU "
-            f"({SHARE_FIELD.format('host')} / {SHARE_FIELD.format('disk')} below 1), which only the blocks kept by "
-            "its first N / last N window "
-            "go to; set the window or leave the two fractions unset."
+def _split_tier_configs(
+    cache_tiers: Sequence[object],
+    shares: Mapping[str, Tuple[float, bool]],
+    choice: LevelChoice,
+    hot_window_blocks: Optional[int],
+) -> list:
+    """Split each input ``CacheTierConfig`` into native (codec_index=None) and encoded (codec_index=0) tiers."""
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import GpuCacheTierConfig, HostCacheTierConfig
+
+    out = []
+    for base in cache_tiers:
+        key = _tier_key(base.tier)
+        if key not in shares:
+            continue
+        total = int(base.quota)
+        if total <= 0:
+            continue
+        low = int(round(total * shares[key][0]))
+        high = total - low
+        if key == "gpu" and choice.gpu_lo and low == 0:
+            raise ValueError(
+                f"{choice.configuration}: encoded GPU quota rounds to 0 bytes; raise "
+                f"kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')}"
+            )
+        if high > 0:
+            tier = copy(base)
+            if isinstance(tier, HostCacheTierConfig) and tier.max_quota is not None:
+                tier.max_quota = max(high, tier.max_quota * high // max(1, total))
+            if key == "gpu" and hot_window_blocks is not None:
+                tier.max_history_slots = int(hot_window_blocks)
+            tier.quota = high
+            tier.codec_index = None
+            out.append(tier)
+        if low > 0:
+            if key == "gpu":
+                tier = GpuCacheTierConfig(quota=low, codec_index=0)
+            else:
+                tier = copy(base)
+                if isinstance(tier, HostCacheTierConfig) and tier.max_quota is not None:
+                    tier.max_quota = max(low, tier.max_quota * low // max(1, total))
+                tier.quota = low
+                tier.codec_index = 0
+            out.append(tier)
+    return out
+
+
+def _populate_routes(
+    tiers: list,
+    choice: LevelChoice,
+    has_window: bool,
+    extra_restore_to_0: Sequence[int] = (),
+) -> list:
+    """Populate ``evict / transfer / restore`` directly on ``tiers`` from the active feature policy."""
+    n = len(tiers)
+    keys = [_tier_key(t.tier) for t in tiers]
+    enc = [t.codec_index is not None for t in tiers]
+
+    gpu_lo = next((i for i in range(1, n) if keys[i] == "gpu" and enc[i]), None)
+    host_hi = next((i for i in range(1, n) if keys[i] == "host" and not enc[i]), None)
+    host_lo = next((i for i in range(1, n) if keys[i] == "host" and enc[i]), None)
+    disk_lo = next((i for i in range(1, n) if keys[i] == "disk" and enc[i]), None)
+
+    for s in range(n):
+        evict = (
+            [next(d for d in range(s + 1, n) if enc[d] == enc[s])]
+            if any(enc[d] == enc[s] for d in range(s + 1, n))
+            else []
         )
-    return cells
+        restore: List[int] = []
+        transfer: List[int] = []
+        for d in range(s):
+            if d == 0 and not enc[s]:
+                restore.append(0)
+            elif enc[s] == enc[d]:
+                if keys[d] == "gpu" and enc[d]:
+                    restore.insert(0, d)
+                elif keys[s] != "gpu" and keys[d] != "gpu":
+                    transfer.append(d)
+        tiers[s].evict = evict
+        tiers[s].transfer = transfer
+        tiers[s].restore = restore
+
+    high_below = [i for i in range(1, n) if not enc[i]]
+    if choice.feature == MIXED_DTYPE:
+        if gpu_lo is not None:
+            low_below_gpu = any(enc[i] and keys[i] != "gpu" for i in range(1, n))
+            tiers[0].transfer = [gpu_lo]
+            if low_below_gpu and not high_below:
+                tiers[0].evict = [gpu_lo]
+    elif choice.gpu_lo:
+        ev = []
+        if gpu_lo is not None:
+            ev.append(gpu_lo)
+        if host_hi is not None:
+            ev.append(host_hi)
+        tiers[0].evict = ev
+    else:
+        if high_below and not has_window:
+            names_hi = [f"{keys[i]}.hi" for i in high_below]
+            raise ValueError(
+                f"{choice.configuration} builds native tier(s) {names_hi} below the GPU "
+                f"({SHARE_FIELD.format('host')} / {SHARE_FIELD.format('disk')} < 1), which require a "
+                "first-N / last-N window; configure a window or leave those fractions unset."
+            )
+        ev = []
+        if host_lo is not None:
+            ev.append(host_lo)
+        if has_window and host_hi is not None:
+            ev.append(host_hi)
+        tiers[0].evict = ev
+        for idx in (host_lo, disk_lo):
+            if idx is not None:
+                tiers[idx].restore = [0]
+
+    for idx in extra_restore_to_0:
+        if 0 < idx < n and 0 not in tiers[idx].restore:
+            tiers[idx].restore = [*tiers[idx].restore, 0]
+
+    for dst in range(1, n):
+        if enc[dst] and not any(
+            dst in tiers[src].evict or dst in tiers[src].transfer for src in range(n) if src != dst
+        ):
+            raise ValueError(
+                f"{choice.configuration}: cache level {dst} ({keys[dst]}.lo) has no incoming "
+                "evict or transfer route; check host/disk low_precision_fraction settings"
+            )
+    return tiers
 
 
-def _split_quota(hardware: Hardware, total: int, share: float) -> List[LevelSpec]:
-    low = min(total, max(0, round(total * share)))
-    return [
-        LevelSpec(level_name(hardware, precision), hardware, precision, size)
-        for precision, size in ((Precision.HI, total - low), (Precision.LO, low))
-        if size > 0
-    ]
-
-
-def plan_levels(
+def build_cache_tiers(
     manager: object,
     choice: LevelChoice,
     cache_tiers: Sequence[object],
     method: Optional[object] = None,
-    shares: Optional[Mapping[Hardware, Tuple[float, str]]] = None,
-) -> LevelPlan:
-    """The plan of a manager whose tier list main's code built (one tier per hardware)."""
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
-
-    hardware_of = {
-        CacheTier.GPU_MEM: Hardware.GPU,
-        CacheTier.HOST_MEM: Hardware.HOST,
-        CacheTier.DISK: Hardware.DISK,
-    }
-    quota: Dict[Hardware, int] = {}
-    for tier in cache_tiers:
-        hardware = hardware_of.get(tier.tier)
-        if hardware is None:
-            raise ValueError(
-                f"the cache levels take no {tier.tier.name} cache tier (remote_cache_config.level)"
-            )
-        quota[hardware] = quota.get(hardware, 0) + int(tier.quota)
-    shares, hot_window_blocks = (
-        (dict(shares), None) if shares is not None else _shares(manager, choice, method)
-    )
-    levels = [
-        spec
-        for hardware in HARDWARE_ORDER
-        if quota.get(hardware, 0) > 0
-        for spec in _split_quota(hardware, quota[hardware], shares[hardware][0])
-    ]
-    if not levels or levels[0].name != GPU_HI:
-        raise ValueError("the cache levels need a non-empty gpu.hi: new tokens are written there")
-    names = [spec.name for spec in levels]
-    if choice.gpu_lo and GPU_LO not in names:
-        raise ValueError(
-            f"{choice.configuration}: the gpu.lo share rounds to 0 bytes; raise "
-            f"kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')}"
-        )
-    return LevelPlan(
-        choice=choice,
-        levels=tuple(levels),
-        cells=_cells(choice, names, method),
-        shares=tuple(
-            (hardware.value, float(shares[hardware][0]), shares[hardware][1])
-            for hardware in HARDWARE_ORDER
-            if any(spec.hardware is hardware for spec in levels)
-        ),
-        hot_window_blocks=hot_window_blocks,
-    )
+) -> list:
+    """Build declarative ``CacheTierConfig`` list directly from ``cache_tiers`` and ``choice``."""
+    shares, hot_window_blocks = _shares(manager, choice, method)
+    manager._cache_levels_shares = shares
+    manager._cache_levels_hot_window_blocks = hot_window_blocks
+    tiers = _split_tier_configs(cache_tiers, shares, choice, hot_window_blocks)
+    return _populate_routes(tiers, choice, bool(getattr(method, "has_window", False)))
 
 
 def _tier_has_explicit_fields(tier: object) -> bool:
@@ -627,7 +605,7 @@ def has_explicit_levels(native: object) -> bool:
 
 
 def first_read_in_place_level(native: object) -> Optional[int]:
-    """Index of the first compressed GPU level on ``native``, or None."""
+    """Index of the first read-in-place encoded GPU level on ``native``, or None."""
     levels = native_levels(native)
     if not levels:
         return None
@@ -638,6 +616,7 @@ def first_read_in_place_level(native: object) -> Optional[int]:
         if (
             tiers[idx] == CacheTier.GPU_MEM
             and getattr(levels[idx], "codec_index", None) is not None
+            and getattr(levels[idx], "read_in_place", True)
         ):
             return idx
     return None
@@ -662,179 +641,16 @@ def read_in_place_layer_groups(native: object) -> frozenset:
     )
 
 
-def _apply_plan_routes(
-    tiers: Sequence[object], plan: LevelPlan, skipped: Optional[Sequence[Sequence[int]]] = None
-) -> list:
-    """Populate declarative ``codec_index / evict / transfer / restore / skip_groups`` directly on ``tiers``."""
-    n = len(plan.levels)
-    index = {name: level for level, name in enumerate(plan.names)}
-    evict_primary: List[Optional[int]] = [None] * n
-    evict_alt: List[List[int]] = [[] for _ in range(n)]
-    transfer: List[List[int]] = [[] for _ in range(n)]
-    restore: List[List[int]] = [[] for _ in range(n)]
-
-    # Base defaults: same-precision deeper eviction, native/gpu.lo restore, non-GPU same-precision prefetch.
-    for src, s_spec in enumerate(plan.levels):
-        for dst in range(src + 1, n):
-            if plan.levels[dst].precision is s_spec.precision:
-                evict_primary[src] = dst
-                break
-        for dst in range(src):
-            d_spec = plan.levels[dst]
-            if dst == 0 and s_spec.precision is Precision.HI:
-                restore[src].append(0)
-            elif s_spec.precision is d_spec.precision:
-                if d_spec.hardware is Hardware.GPU and d_spec.precision is Precision.LO:
-                    restore[src].insert(0, dst)
-                elif s_spec.hardware is not Hardware.GPU and d_spec.hardware is not Hardware.GPU:
-                    transfer[src].append(dst)
-
-    def _clear_edge(s: int, d: int) -> None:
-        if evict_primary[s] == d:
-            evict_primary[s] = None
-        if d in evict_alt[s]:
-            evict_alt[s].remove(d)
-        if d in transfer[s]:
-            transfer[s].remove(d)
-        if d in restore[s]:
-            restore[s].remove(d)
-
-    for src_name, dst_name, kind in plan.cells:
-        s, d = index[src_name], index[dst_name]
-        k = kind.lower()
-        _clear_edge(s, d)
-        if k in ("pressure", "both"):
-            evict_primary[s] = d
-            if k == "both":
-                transfer[s].append(d)
-        elif k == "page_pressure":
-            evict_alt[s].append(d)
-        elif k == "algorithm":
-            transfer[s].append(d)
-        elif k == "return":
-            if d == 0:
-                restore[s].append(0)
-            else:
-                restore[s].insert(0, d)
-
-    out = []
-    for s, (tier_obj, s_spec) in enumerate(zip(tiers, plan.levels)):
-        tier = copy(tier_obj)
-        evict = ([evict_primary[s]] if evict_primary[s] is not None else []) + [
-            d for d in evict_alt[s] if d != evict_primary[s]
-        ]
-        tier.codec_index = None if s_spec.precision is Precision.HI else 0
-        tier.evict = evict
-        tier.transfer = transfer[s]
-        tier.restore = restore[s]
-        tier.skip_groups = list(skipped[s]) if skipped is not None and s < len(skipped) else []
-        out.append(tier)
-    # Reject any compressed tier below GPU that has no incoming evict or transfer edge (e.g. unreachable disk.lo).
-    for dst in range(1, n):
-        if out[dst].codec_index is not None and not any(
-            dst in out[src].evict or dst in out[src].transfer for src in range(n) if src != dst
-        ):
-            raise ValueError(
-                f"{plan.choice.configuration}: cache level {dst} ({plan.names[dst]}) has no incoming "
-                "evict or transfer route; check host/disk low_precision_fraction settings"
-            )
-    return out
+# ---- layer-group skip resolution directly on CacheTierConfig -----------------------------------------------------
 
 
-def level_plan_tiers(cache_tiers: Sequence[object], plan: LevelPlan) -> list:
-    """Main's tier list split into the plan's tiers with embedded level routes and codec indices."""
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-        CacheTier,
-        GpuCacheTierConfig,
-        HostCacheTierConfig,
-    )
-
-    hardware_of = {
-        CacheTier.GPU_MEM: Hardware.GPU,
-        CacheTier.HOST_MEM: Hardware.HOST,
-        CacheTier.DISK: Hardware.DISK,
-    }
-    base = {hardware_of[tier.tier]: tier for tier in cache_tiers}
-    tiers = []
-    for spec in plan.levels:
-        if spec.hardware is Hardware.GPU and spec.precision is Precision.LO:
-            tiers.append(GpuCacheTierConfig(quota=int(spec.quota)))
-        else:
-            tier = copy(base[spec.hardware])
-            if isinstance(tier, HostCacheTierConfig) and tier.max_quota is not None:
-                tier.max_quota = max(spec.quota, tier.max_quota * spec.quota // max(1, tier.quota))
-            if spec.name == GPU_HI and plan.hot_window_blocks is not None:
-                tier.max_history_slots = int(plan.hot_window_blocks)
-            tier.quota = spec.quota
-            tiers.append(tier)
-    return _apply_plan_routes(tiers, plan)
-
-
-# ---- the layer groups that skip a level, from the configuration before the one build ------------------------------
-
-
-def _eviction_successors(levels: Sequence[object]) -> List[Optional[int]]:
-    return [int(lvl.evict[0]) if lvl.evict else None for lvl in levels]
-
-
-def _chain(successors: Sequence[Optional[int]], level: int) -> List[int]:
-    """The levels the pages evicted from ``level`` fall through, in order."""
-    chain, following = [], successors[level]
-    while following is not None:
-        chain.append(int(following))
-        following = successors[int(following)]
+def _eviction_chain(tiers: Sequence[object], start: int) -> List[int]:
+    chain: List[int] = []
+    cur = tiers[start].evict[0] if tiers[start].evict else None
+    while cur is not None and cur not in chain:
+        chain.append(int(cur))
+        cur = tiers[cur].evict[0] if tiers[cur].evict else None
     return chain
-
-
-def _unread_skips(
-    group_layouts: Sequence[object], levels: Sequence[object], plan: LevelPlan
-) -> Tuple[Optional[list], List[int]]:
-    level = plan.index(GPU_LO)
-    read = [bool(info.read_in_place) for info in group_layouts]
-    skip = [group for group, is_read in enumerate(read) if not is_read]
-    if not skip or not any(read):
-        return None, []
-    chain = _chain(_eviction_successors(levels), 0)
-    if level in chain and chain[-1] == level:
-        logger.warning(
-            f"Cache levels: layer group(s) {skip} are never read in gpu.lo but keep their slots there: no level is "
-            "built below it for their pages (no host or disk level)."
-        )
-        return None, []
-    skipped: list = [[] for _ in plan.levels]
-    skipped[level] = list(skip)
-    for below, spec in enumerate(plan.levels):
-        if below and spec.hardware is not Hardware.GPU and below not in chain:
-            skipped[below] = list(skip)
-    return skipped, skip
-
-
-def _marked_level_skips(
-    group_layouts: Sequence[object], levels: Sequence[object], plan: LevelPlan
-) -> Optional[list]:
-    """Without gpu.lo: a HIGH level only marked pages reach holds only full-history attention layer groups."""
-    if not any(kind == "page_pressure" for _, _, kind in plan.cells):
-        return None
-    successors = _eviction_successors(levels)
-    ordinary = set(_chain(successors, 0))
-    marked_only = set()
-    for lvl in levels:
-        for dst in lvl.evict[1:]:
-            marked_only.update(
-                level
-                for level in (int(dst), *_chain(successors, int(dst)))
-                if level not in ordinary
-            )
-    full = [group for group, info in enumerate(group_layouts) if info.full_history]
-    pools = [int(info.native_pool_group) for info in group_layouts]
-    kept = {pools[group] for group in full}
-    skipped: list = [[] for _ in plan.levels]
-    for level in sorted(marked_only):
-        if plan.levels[level].precision is Precision.HI:
-            skipped[level] = [
-                g for g in range(len(pools)) if g not in full and pools[g] not in kept
-            ]
-    return skipped if any(skipped) else None
 
 
 def _unread_host_share(
@@ -851,84 +667,113 @@ def _unread_host_share(
     return high / (high + low) if high + low > 0 else None
 
 
-def _unread_returns(levels: Sequence[object], plan: LevelPlan) -> Tuple[Tuple[str, str, str], ...]:
-    level = plan.index(GPU_LO)
-    successors = _eviction_successors(levels)
-    if level is None or successors[0] != level:
-        return ()
-    if any(
-        src == GPU_HI and dst.endswith(".hi") and kind == "page_pressure"
-        for src, dst, kind in plan.cells
-    ):
-        return ()
-    return tuple(
-        (spec.name, GPU_HI, "return")
-        for index, spec in enumerate(plan.levels)
-        if index
-        and spec.precision is Precision.LO
-        and spec.hardware is not Hardware.GPU
-        and 0 not in levels[index].restore
-    )
-
-
 def plan_layer_group_skips(manager: object, config: object, main_tiers: Sequence[object]) -> None:
-    """Before the one build: layer groups that skip a level, returns for skipped groups, and host.hi share."""
+    """Populate ``skip_groups``, unread-group restore routes, and native host split on ``config.cache_tiers``."""
     from tensorrt_llm.runtime.kv_cache_manager_v2 import plan_layer_groups
 
-    plan = manager._level_plan
+    choice = manager._cache_levels_choice
     method = manager._level_method
+    has_window = bool(getattr(method, "has_window", False))
     group_layouts = plan_layer_groups(config)
-    levels = list(config.cache_tiers)
+    tiers = list(config.cache_tiers)
+    gpu_lo = next(
+        (
+            i
+            for i in range(1, len(tiers))
+            if _tier_key(tiers[i].tier) == "gpu" and tiers[i].codec_index is not None
+        ),
+        None,
+    )
     unread: List[int] = []
-    if plan.has(GPU_LO):
-        skipped, unread = _unread_skips(group_layouts, levels, plan)
-    else:
-        skipped = _marked_level_skips(group_layouts, levels, plan)
+    skipped: Optional[List[List[int]]] = None
+
+    if gpu_lo is not None:
+        read = [bool(info.read_in_place) for info in group_layouts]
+        skip = [g for g, is_read in enumerate(read) if not is_read]
+        if skip and any(read):
+            chain = _eviction_chain(tiers, 0)
+            if gpu_lo in chain and chain[-1] == gpu_lo:
+                logger.warning(
+                    f"Cache levels: layer group(s) {skip} are not read in place at level {gpu_lo} but retain slots "
+                    "there because no host/disk tier exists below it."
+                )
+            else:
+                unread = skip
+                skipped = [[] for _ in tiers]
+                skipped[gpu_lo] = list(skip)
+                for below, t in enumerate(tiers):
+                    if below and _tier_key(t.tier) != "gpu" and below not in chain:
+                        skipped[below] = list(skip)
+    elif has_window:
+        ordinary = set(_eviction_chain(tiers, 0))
+        marked_only = set()
+        for t in tiers:
+            for dst in t.evict[1:]:
+                marked_only.update(
+                    lv for lv in (int(dst), *_eviction_chain(tiers, int(dst))) if lv not in ordinary
+                )
+        full = [g for g, info in enumerate(group_layouts) if info.full_history]
+        pools = [int(info.native_pool_group) for info in group_layouts]
+        kept = {pools[g] for g in full}
+        cand = [[] for _ in tiers]
+        for lv in sorted(marked_only):
+            if tiers[lv].codec_index is None:
+                cand[lv] = [g for g in range(len(pools)) if g not in full and pools[g] not in kept]
+        if any(cand):
+            skipped = cand
+
     if skipped is None:
         return
+
     count = len(group_layouts)
-    unquantized = (
-        bool(unread)
-        and plan.choice.feature == COLD_PAGE
-        and (plan.choice.gpu_lo or bool(getattr(method, "has_window", False)))
-    )
-    returns = _unread_returns(levels, plan) if unread else ()
+    unquantized = bool(unread) and choice.feature == COLD_PAGE and (choice.gpu_lo or has_window)
+    extra_restore: List[int] = []
+    if unread and gpu_lo is not None and tiers[0].evict and tiers[0].evict[0] == gpu_lo:
+        has_native_alt = any(tiers[d].codec_index is None for d in tiers[0].evict[1:])
+        if not has_native_alt:
+            extra_restore = [
+                i
+                for i in range(1, len(tiers))
+                if tiers[i].codec_index is not None
+                and _tier_key(tiers[i].tier) != "gpu"
+                and 0 not in tiers[i].restore
+            ]
+
     written = getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
     pinned = getattr(written, SHARE_FIELD.format("host"), None) is not None
     share = (
         _unread_host_share(manager, group_layouts, unread) if unquantized and not pinned else None
     )
     if share and getattr(method, "cold_page_v2", False):
-        new_levels = [spec for spec in plan.levels if spec.hardware is Hardware.GPU]
-        shares = []
-        for name, low, source in plan.shares:
-            hardware = Hardware(name)
-            if hardware is not Hardware.GPU:
-                if source != "given":
-                    low *= 1.0 - share
-                total = sum(spec.quota for spec in plan.levels if spec.hardware is hardware)
-                new_levels.extend(_split_quota(hardware, total, low))
-            shares.append((name, low, source))
-        plan = replace(plan, levels=tuple(new_levels), shares=tuple(shares))
-        plan = replace(plan, cells=_cells(plan.choice, plan.names, method))
-        config.cache_tiers = level_plan_tiers(main_tiers, plan)
-        if plan.has(HOST_HI):
-            returns = ()
-    if unquantized and plan.has(HOST_HI):
+        new_shares = dict(manager._cache_levels_shares)
+        for key in ("host", "disk"):
+            val, explicit = new_shares[key]
+            if not explicit:
+                new_shares[key] = (val * (1.0 - share), False)
+        manager._cache_levels_shares = new_shares
+        tiers = _split_tier_configs(
+            main_tiers, new_shares, choice, manager._cache_levels_hot_window_blocks
+        )
+        tiers = _populate_routes(tiers, choice, has_window)
+        if any(_tier_key(t.tier) == "host" and t.codec_index is None for t in tiers):
+            extra_restore = []
+
+    has_host_hi = any(_tier_key(t.tier) == "host" and t.codec_index is None for t in tiers)
+    if unquantized and has_host_hi:
         keep_read_high = bool(getattr(manager, "_has_recurrent_state", False))
-        read = [group for group in range(count) if group not in unread]
+        read_groups = [g for g in range(count) if g not in unread]
         skipped = [
             list(unread)
-            if level and spec.precision is Precision.LO
-            else (
-                read if level and spec.hardware is not Hardware.GPU and not keep_read_high else []
-            )
-            for level, spec in enumerate(plan.levels)
+            if lv and t.codec_index is not None
+            else (read_groups if lv and _tier_key(t.tier) != "gpu" and not keep_read_high else [])
+            for lv, t in enumerate(tiers)
         ]
-    if returns:
-        plan = replace(plan, cells=plan.cells + returns)
-    manager._level_plan = plan
-    config.cache_tiers = _apply_plan_routes(config.cache_tiers, plan, skipped=skipped)
+
+    if extra_restore:
+        tiers = _populate_routes(tiers, choice, has_window, extra_restore_to_0=extra_restore)
+    for lv, t in enumerate(tiers):
+        t.skip_groups = list(skipped[lv]) if lv < len(skipped) else []
+    config.cache_tiers = tiers
 
 
 # ---- the formats every manager class has, and their codec providers ---------------------------------------------

@@ -261,7 +261,7 @@ def test_default_mixed_dsv4_sets_hot_window_blocks_and_explicit_share_wins():
         plan.MIXED_DTYPE, True, "dsv4_records", "mixed", window=(256, 256), chunked_prefill=True
     )
     shares, blocks = plan._shares(manager, choice, None)
-    assert blocks == 229 and shares[plan.Hardware.GPU][1] == "default of first_last_n"
+    assert blocks == 229 and shares["gpu"][1] is False
 
     # Explicit user share takes precedence and does not install a default window cap.
     kv.cache_levels = SimpleNamespace(
@@ -270,7 +270,7 @@ def test_default_mixed_dsv4_sets_hot_window_blocks_and_explicit_share_wins():
         disk_low_precision_fraction=None,
     )
     shares_pin, blocks_pin = plan._shares(manager, choice, None)
-    assert blocks_pin is None and shares_pin[plan.Hardware.GPU] == (0.25, "given")
+    assert blocks_pin is None and shares_pin["gpu"] == (0.25, True)
 
     # Non-dsv4 formats do not attach a hot_window_blocks cap.
     kv.cache_levels = None

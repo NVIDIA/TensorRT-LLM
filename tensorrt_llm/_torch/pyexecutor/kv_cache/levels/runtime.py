@@ -8,12 +8,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tupl
 
 import numpy as np
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
-    GPU_LO,
-    MIXED_DTYPE,
-    LevelPlan,
-    window_blocks,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import GPU_LO, MIXED_DTYPE, window_blocks
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -38,9 +33,6 @@ def level_names_of(manager: "KVCacheManagerV2") -> Tuple[str, ...]:
 
     native = manager.impl
     tiers = [str(name) for name in manager._stats_cache_level_tier_names()]
-    plan = manager._level_plan
-    if plan is not None and len(plan.names) == len(tiers):
-        return tuple(plan.names)
     has_table = has_explicit_levels(native)
     return tuple(
         f"{tier}.{'lo' if (i > 0 and has_table and _is_low_level(native, i)) else 'hi'}"
@@ -103,7 +95,7 @@ def chunked_window_rule(manager: "KVCacheManagerV2") -> bool:
     """Whether only a request's window and current chunk must fit gpu.hi."""
     from .plan import read_in_place_layer_groups
 
-    choice, level1 = manager._level_plan.choice, manager._encoded_gpu_level
+    choice, level1 = manager._cache_levels_choice, manager._encoded_gpu_level
     if choice.feature != MIXED_DTYPE or not choice.chunked_prefill or level1 is None:
         return False
     # Window demotion requires committed blocks (block reuse enabled).
@@ -149,7 +141,7 @@ class CacheLevelsRuntime:
 
     def __init__(self, manager: "KVCacheManagerV2", codec_provider: Optional[object]) -> None:
         self.manager = manager
-        self.plan: LevelPlan = manager._level_plan
+        self.choice = manager._cache_levels_choice
         self.level_names = level_names_of(manager)
         self.tokens_per_block = int(manager.tokens_per_block)
         self.rewind_tail_tokens = int(manager.max_draft_len or 0) + int(
@@ -157,12 +149,12 @@ class CacheLevelsRuntime:
         )
         self.reader = None
         groups: Tuple[int, ...] = ()
-        if self.plan.has(GPU_LO):
+        if GPU_LO in self.level_names:
             self.reader = manager.attach_cache_levels_reader(codec_provider)
             if self.reader is None:
                 raise NotImplementedError(
-                    f"{self.plan.choice.configuration}: {type(manager).__name__} attached no reader for gpu.lo "
-                    f"(format {self.plan.low_format!r}). Remove the configuration to run without the levels."
+                    f"{self.choice.configuration}: {type(manager).__name__} attached no reader for gpu.lo "
+                    f"(format {self.choice.low_format!r}). Remove the configuration to run without the levels."
                 )
             groups = tuple(
                 int(g)
@@ -178,7 +170,7 @@ class CacheLevelsRuntime:
         self._level_by_name: Dict[str, Tuple[int, object]] = {
             name: (idx, CacheLevel(idx)) for idx, name in enumerate(self.level_names)
         }
-        window = self.plan.choice.window if self.plan.choice.feature == MIXED_DTYPE else None
+        window = self.choice.window if self.choice.feature == MIXED_DTYPE else None
         self.window = window
         if window is not None:
             self.first_block = -(-window[0] // self.tokens_per_block)
