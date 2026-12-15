@@ -833,21 +833,20 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 resource_manager = ResourceManager(
                     {ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager}
                 )
-                uploader = model_engine._runner._inputs._host_uploader
+                runner = model_engine._runner
+                assert isinstance(runner, DecoderRunner)
+                uploader = runner._inputs._host_uploader
                 assert uploader is not None
                 with (
                     patch.object(uploader, "upload", wraps=uploader.upload) as upload,
-                    patch.object(
-                        model_engine._runner._warmup, "_warmup_scheduled", return_value=None
-                    ),
+                    patch.object(runner._warmup, "_warmup_scheduled", return_value=None),
                 ):
                     model_engine.warmup(resource_manager)
                 torch.cuda.synchronize()
                 self.assertEqual(stage_launch.call_count, expected_launches)
                 upload.assert_not_called()
                 self.assertEqual(
-                    "speculative_input_staging"
-                    in model_engine._runner._warmup._warmup_timer.timings,
+                    "speculative_input_staging" in runner._warmup._warmup_timer.timings,
                     bool(expected_launches),
                 )
 
@@ -952,9 +951,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             preparer._staged_previous_batch_indices = None
             preparer._staged_previous_pos_indices = None
             if staging:
-                with patch.object(
-                    model_engine._runner._warmup, "_warmup_scheduled", return_value=None
-                ):
+                with patch.object(runner._warmup, "_warmup_scheduled", return_value=None):
                     model_engine.warmup(resource_manager)
                 self.assertEqual(stage_launch.call_count, 1)
             compiled = set(_stage_kernel.device_caches[torch.cuda.current_device()][0])
