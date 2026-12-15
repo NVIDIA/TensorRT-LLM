@@ -547,9 +547,10 @@ def _fp8_refused(
     read the routed experts in the checkpoint's layout, which only the TRTLLM backend keeps (AUTO
     resolves to it here), run every row of a step in one call, and do no load balancing or DWDP.
     The host schedules the live rows outside the breakable prefill graph. The decoder body
-    is not torch.compile compatible. It loads the checkpoint's weights, computes the logits in BF16 and runs its
-    collectives on the one-shot all-reduce (NCCL above the one-shot row limit). Each of these is
-    declined rather than ignored.
+    is not torch.compile compatible. It loads the checkpoint's weights, computes the logits in
+    BF16 or, with ``lm_head_output_dtype: float32``, FP32, and runs its collectives on the
+    one-shot all-reduce (NCCL above the one-shot row limit). Each of these is declined rather
+    than ignored.
     """
     moe = llm_args.moe_config
     kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
@@ -574,9 +575,6 @@ def _fp8_refused(
         ),
         "torch.compile": llm_args.torch_compile_config is not None,
         f"load_format {load_format} (only AUTO)": llm_args.load_format != LoadFormat.AUTO,
-        f"lm_head_output_dtype={llm_args.lm_head_output_dtype} (only auto)": (
-            llm_args.lm_head_output_dtype != "auto"
-        ),
         f"allreduce_strategy={llm_args.allreduce_strategy} (only AUTO or ONESHOT)": (
             llm_args.allreduce_strategy not in _FP8_ALLREDUCE
         ),

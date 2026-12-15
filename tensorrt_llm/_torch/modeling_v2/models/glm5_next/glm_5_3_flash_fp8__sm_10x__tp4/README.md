@@ -112,6 +112,11 @@ distribution. If only temperature changes, use `logprobs_mode="processed"` and a
 the same temperature when scoring on the trainer. One-model speculative decoding
 does not support processed log probabilities with top-k or top-p filtering.
 
+`lm_head_output_dtype: float32` makes the target and draft heads store the FP32 GEMM
+accumulator, so the logits that the log probabilities come from are never rounded to
+BF16. On 4x GB300 it leaves the step times unchanged within noise, and greedy outputs
+of a set of long prompts match the BF16 head token for token.
+
 ## Breakable prefill CUDA graphs
 
 The decoder captures row-local work and TP collectives at fixed token counts.

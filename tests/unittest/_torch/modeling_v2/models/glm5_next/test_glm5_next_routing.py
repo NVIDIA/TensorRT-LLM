@@ -479,7 +479,6 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
         (dict(prefill_cuda_graph_backend="piecewise"), r"prefill CUDA graphs \(piecewise\)"),
         (dict(torch_compile_config={}), "torch.compile"),
         (dict(load_format="dummy"), r"load_format DUMMY \(only AUTO\)"),
-        (dict(lm_head_output_dtype="float32"), r"lm_head_output_dtype=float32 \(only auto\)"),
         (dict(allreduce_strategy="NCCL"), r"allreduce_strategy=NCCL \(only AUTO or ONESHOT\)"),
         (dict(kv_cache_config={"dtype": "fp8_ds_mla"}), r"KV cache fp8_ds_mla \(only FP8\)"),
         (
@@ -496,7 +495,6 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
         "piecewise-prefill-graphs",
         "torch-compile",
         "dummy-weights",
-        "fp32-logits",
         "nccl-allreduce",
         "fp8-ds-mla-cache",
         "kda-2fp4",
@@ -507,6 +505,12 @@ def test_fp8_engine_settings_it_does_not_run_are_declined(llm_kwargs, missed):
         return _fp8_llm_args(mode, **llm_kwargs)
 
     _fp8_declined(_fp8_config(), llm_args_of, missed)
+
+
+def test_fp8_target_runs_fp32_logits():
+    """The vocabulary-parallel head stores the FP32 accumulator ``lm_head_output_dtype`` asks for."""
+    llm_args = _fp8_llm_args("require", lm_head_output_dtype="float32")
+    assert _qualified(modeling_v2_resolve(_fp8_config(), llm_args)) == _FP8
 
 
 @pytest.mark.parametrize(

@@ -531,6 +531,15 @@ def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return low_m_bf16_gemm(rows, weight).view(*x.shape[:-1], -1)
 
 
+def _head_logits(x: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+    """This rank's vocabulary shard of the logits of ``x`` in the head's output dtype. A BF16
+    head runs ``_linear``; with ``lm_head_output_dtype: float32`` the shell head's GEMM stores
+    the FP32 accumulator, so the logits are never rounded to BF16."""
+    if getattr(lm_head, "output_dtype", None) in (None, lm_head.weight.dtype):
+        return _linear(x, lm_head.weight)
+    return lm_head.local_logits(x)
+
+
 def _mtp_own_columns(
     core: "Glm53FlashFp8Sm10xTp4Core", input_ids: torch.Tensor, hidden_states: torch.Tensor
 ) -> torch.Tensor:
@@ -720,7 +729,7 @@ class _VocabParallelHead:
         is_spec_decoding_head: bool = False,
         **kwargs: Any,
     ) -> torch.Tensor:
-        local = _linear(hidden_states, self.lm_head.weight)
+        local = _head_logits(hidden_states, self.lm_head)
         gather = self.gather_output if gather_output is None else gather_output
         if not gather:
             return local
@@ -766,7 +775,7 @@ class MTPLayer:
         if not return_context_logits:
             last = torch.cumsum(attn_metadata.seq_lens_cuda, dim=0, dtype=torch.long) - 1
             hidden_states = hidden_states[last]
-        return _linear(hidden_states, lm_head.weight)
+        return _head_logits(hidden_states, lm_head)
 
 
 class DraftModel:
