@@ -17,6 +17,8 @@ import os
 import pickle
 import sys
 import traceback
+from collections.abc import Callable
+from concurrent.futures import wait as futures_wait
 
 import cloudpickle
 import pytest
@@ -185,7 +187,11 @@ def _decode_all(ex, q, kv, tables, seq, lens, q_len, sms, gate, enable_pdl, work
     return outs
 
 
-def _preload_decode_module(rank: int) -> None:
+def _preload_decode_module(
+    rank: int,
+    *,
+    loader: Callable[[], object] = load_trtllm_gen_decode_module,
+) -> None:
     """Load FlashInfer's trtllm-gen decode module before entering GPU collectives.
 
     Per-rank managed workspaces load in parallel; an unmanaged shared workspace
@@ -193,13 +199,15 @@ def _preload_decode_module(rank: int) -> None:
     download lock. Any load failure is shared across ranks so peers exit cleanly
     instead of spinning in a subsequent GPU exchange kernel.
     """
-    isolated = os.environ.get("TRTLLM_FLASHINFER_WORKSPACE_MANAGED") == "1"
+    isolated = all(
+        MPI.COMM_WORLD.allgather(os.environ.get("TRTLLM_FLASHINFER_WORKSPACE_MANAGED") == "1")
+    )
     phases = (True,) if isolated else (rank == 0, rank != 0)
     for run_now in phases:
         err: Exception | None = None
         if run_now:
             try:
-                load_trtllm_gen_decode_module()
+                loader()
             except Exception as exc:  # noqa: BLE001
                 err = exc
         errors = MPI.COMM_WORLD.allgather(
@@ -227,6 +235,7 @@ def _kv_replica(tp):
     workspace = torch.zeros(128 << 20, dtype=torch.uint8, device="cuda")
     counter = torch.zeros(128 * 128, dtype=torch.int32, device="cuda")
     plans = set()
+    failures: list[str] = []
     for lens, q_len in (
         ([5000, 70, 1300], 7),
         ([9000, 64, 130, 4100, 70, 12000], 1),
@@ -246,21 +255,29 @@ def _kv_replica(tp):
                 # static_quantize_e4m3_per_tensor: FP32(BF16) x (1 / s), round to nearest.
                 out_scale = torch.tensor([_OUT_SCALE], dtype=torch.float32, device="cuda")
                 expected_fp8 = (outs["fused"].float() * (1.0 / out_scale)).to(torch.float8_e4m3fn)
-                assert torch.equal(
+                if not torch.equal(
                     outs.pop("fused_fp8").view(torch.uint8), expected_fp8.view(torch.uint8)
-                ), (lens, q_len, enable_pdl)
+                ):
+                    failures.append(f"fused_fp8 mismatch: {(lens, q_len, enable_pdl)}")
             if "fused_fresh" in outs:
-                assert torch.equal(
+                if not torch.equal(
                     outs.pop("fused_fresh").view(torch.uint8), outs["fused"].view(torch.uint8)
-                ), (lens, q_len, enable_pdl)
+                ):
+                    failures.append(f"fused_fresh mismatch: {(lens, q_len, enable_pdl)}")
             for name, out in outs.items():
                 # FP8 P / partials: a few percent of the row max per element
                 err = (out.float() - ref.float()).abs().amax(dim=-1)
                 scale = ref.float().abs().amax(dim=-1).clamp_min(1e-3)
-                assert (err / scale).amax().item() < 0.08, (name, lens, q_len, enable_pdl)
-    assert {"lane", "wide", "two"} <= plans, plans
+                rel_err = (err / scale).amax().item()
+                if not (rel_err < 0.08):
+                    failures.append(
+                        f"{name} rel_err={rel_err:.4f} >= 0.08: {(lens, q_len, enable_pdl)}"
+                    )
+    if not ({"lane", "wide", "two"} <= plans):
+        failures.append(f"missing plans: {plans}")
     MPI.COMM_WORLD.barrier()
     ex.close()
+    assert not failures, "; ".join(failures)
 
 
 def _worker(tp):
@@ -271,6 +288,63 @@ def _worker(tp):
         traceback.print_exc()
         raise
     return True
+
+
+def _preload_failure_worker(managed: bool, failing_rank: int) -> tuple[int, int, str, str]:
+    MPI.COMM_WORLD.barrier()
+    rank = MPI.COMM_WORLD.Get_rank()
+    prev_managed = os.environ.get("TRTLLM_FLASHINFER_WORKSPACE_MANAGED")
+    if managed:
+        os.environ["TRTLLM_FLASHINFER_WORKSPACE_MANAGED"] = "1"
+    else:
+        os.environ.pop("TRTLLM_FLASHINFER_WORKSPACE_MANAGED", None)
+
+    calls = 0
+
+    def _stub_loader() -> None:
+        nonlocal calls
+        calls += 1
+        if rank == failing_rank:
+            raise RuntimeError(f"injected preload failure on rank {rank}")
+
+    try:
+        try:
+            _preload_decode_module(rank, loader=_stub_loader)
+        except Exception as exc:  # noqa: BLE001
+            return rank, calls, type(exc).__name__, str(exc)
+        raise AssertionError(f"rank {rank} unexpectedly succeeded preload")
+    finally:
+        if prev_managed is None:
+            os.environ.pop("TRTLLM_FLASHINFER_WORKSPACE_MANAGED", None)
+        else:
+            os.environ["TRTLLM_FLASHINFER_WORKSPACE_MANAGED"] = prev_managed
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_preload_decode_module_propagates_failure(mpi_pool_executor):
+    for managed, failing_rank, expected_calls in (
+        (True, 1, {0: 1, 1: 1}),
+        (False, 0, {0: 1, 1: 0}),
+        (False, 1, {0: 1, 1: 1}),
+    ):
+        futures = [
+            mpi_pool_executor.submit(_preload_failure_worker, managed, failing_rank)
+            for _ in range(2)
+        ]
+        done, not_done = futures_wait(futures, timeout=30)
+        assert not not_done, f"preload consensus timed out ({managed=}, {failing_rank=})"
+        by_rank = {
+            rank: (calls, exc_type, msg)
+            for rank, calls, exc_type, msg in (future.result() for future in done)
+        }
+        assert set(by_rank) == {0, 1}
+        for rank, calls in expected_calls.items():
+            got_calls, exc_type, msg = by_rank[rank]
+            assert got_calls == calls
+            assert exc_type == "RuntimeError"
+            assert f"injected preload failure on rank {failing_rank}" in msg
+            if rank != failing_rank:
+                assert "peer rank(s)" in msg
 
 
 @pytest.mark.parametrize("mpi_pool_executor", [2, 4], indirect=True)

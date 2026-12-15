@@ -489,7 +489,7 @@ def _mpi_pool_flashinfer_python_args() -> list[str] | None:
     return [
         "-c",
         mpi_session._FLASHINFER_WORKER_BOOTSTRAP,
-        os.path.expanduser(workspace_root),
+        workspace_root,
     ]
 
 

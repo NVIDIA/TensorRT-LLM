@@ -89,6 +89,9 @@ def _resolve_flashinfer_workspace_isolation(
     explicit_workspace_override: bool = False,
 ) -> Optional[str]:
     """Return the FlashInfer workspace root when workers should isolate, else None."""
+    if (explicit_workspace_override
+            or env.get("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", "1") == "0"):
+        return None
     workspace_root = _FLASHINFER_WORKSPACE_ROOT
     if cache_root := env.get("TRTLLM_CACHE_DIR"):
         workspace_root = os.path.join(os.path.expanduser(cache_root),
@@ -97,11 +100,9 @@ def _resolve_flashinfer_workspace_isolation(
             _FLASHINFER_WORKSPACE_ENV) == workspace_root
     # Every pool is isolated, a single-worker one included, so concurrent
     # instances on one node never share a FlashInfer workspace.
-    isolate_workspace = (
-        env.get("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", "1") != "0"
-        and (_FLASHINFER_WORKSPACE_ENV not in env or
-             (workspace_managed and not explicit_workspace_override)))
-    return workspace_root if isolate_workspace else None
+    if _FLASHINFER_WORKSPACE_ENV in env and not workspace_managed:
+        return None
+    return workspace_root
 
 
 _FLASHINFER_WORKER_BOOTSTRAP = """
