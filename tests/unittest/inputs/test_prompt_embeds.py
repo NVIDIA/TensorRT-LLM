@@ -15,6 +15,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _augment_tokens_with_prompt_embeds,
 )
 from tensorrt_llm.inputs.prompt_embeds import (
+    PLACEHOLDER_TOKEN_ID,
     PROMPT_EMBEDS_IDENTITY_VERSION,
     PromptEmbeds,
     build_prompt_embeds,
@@ -471,6 +472,28 @@ def test_preprocess_carries_prompt_embeds_to_generate_async() -> None:
     assert submitted.digest == expected.digest
     assert torch.equal(submitted.embeds, expected.embeds)
     assert torch.equal(submitted.positions, expected.positions)
+
+
+@pytest.mark.parametrize("request_kind", ["embeds_only", "masked"], ids=["embeds_only", "masked"])
+def test_preprocessed_submission_equals_direct_submission(request_kind: str) -> None:
+    """generate_async(preprocess(raw)) hands the executor what generate_async(raw) does."""
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    if request_kind == "embeds_only":
+        raw, ids = {"prompt_embeds": _rows(4)}, [PLACEHOLDER_TOKEN_ID] * 4
+    else:
+        raw, ids = (
+            {"prompt_token_ids": IDS, "prompt_embeds": _rows(2), "prompt_embeds_mask": MASK},
+            IDS,
+        )
+    direct_llm, prepared_llm = _preprocessing_llm(ids), _preprocessing_llm(ids)
+    direct = _submitted_prompt_embeds(direct_llm, dict(raw))
+    prepared = _submitted_prompt_embeds(prepared_llm, BaseLLM.preprocess(prepared_llm, dict(raw)))
+    assert prepared_llm._executor.generate_async.call_args.args[0] == ids
+    assert direct_llm._executor.generate_async.call_args.args[0] == ids
+    assert prepared.digest == direct.digest and prepared.row_digests == direct.row_digests
+    assert torch.equal(prepared.embeds, direct.embeds)
+    assert torch.equal(prepared.positions, direct.positions)
 
 
 @pytest.mark.parametrize("change", ["rows_written", "digest_forged"])
