@@ -85,6 +85,31 @@ def _is_hybrid_recurrent_model(pretrained_config) -> bool:
             is not None or is_hybrid_linear(pretrained_config))
 
 
+def _effective_max_seq_len(llm_args_dict: dict, params: dict,
+                           dataset_metadata: DatasetMetadata,
+                           pretrained_config) -> int:
+    """Return the ``max_seq_len`` the runtime will use for this benchmark.
+
+    The bench passes the CLI value, else the dataset's longest sequence; a
+    YAML ``max_seq_len`` overrides the latter. The runtime then uses the
+    model's context length when the value is None, and clamps a larger value
+    to it unless ``TLLM_ALLOW_LONG_MAX_MODEL_LEN`` keeps it.
+    """
+    if params.get("max_seq_len") is not None:
+        max_seq_len = params["max_seq_len"]
+    elif "max_seq_len" in llm_args_dict:
+        max_seq_len = llm_args_dict["max_seq_len"]
+    else:
+        max_seq_len = dataset_metadata.max_sequence_length
+    context_len = infer_max_seq_len_from_config(pretrained_config)
+    if max_seq_len is None:
+        return context_len
+    max_seq_len = int(max_seq_len)
+    if max_seq_len > context_len and not allow_long_max_model_len():
+        return context_len
+    return max_seq_len
+
+
 def _default_avg_seq_len(
         kv_cache_config: dict, llm_args_dict: dict, params: dict,
         dataset_metadata: DatasetMetadata, checkpoint: str,
@@ -95,11 +120,10 @@ def _default_avg_seq_len(
     pools from ``kv_cache_config.avg_seq_len``. The value is the dataset's
     average sequence length, the ISL plus every turn's OSL, and it is taken
     only when the user configures neither ``avg_seq_len`` nor
-    ``pool_ratio``. It is capped at the ``max_seq_len`` in effect (the CLI
-    value, else the YAML value) and at the model's context length, to which
-    the runtime clamps ``max_seq_len``. Mistral-native checkpoints hold no
-    hybrid model, and multimodal datasets have no known input lengths, so
-    neither gets a default.
+    ``pool_ratio``. It is capped at the ``max_seq_len`` the runtime will
+    use, since KV cache manager v2 rejects a larger value. Mistral-native
+    checkpoints hold no hybrid model, and multimodal datasets have no known
+    input lengths, so neither gets a default.
 
     Returns:
         The default ``avg_seq_len``, or None when no default applies.
@@ -122,20 +146,12 @@ def _default_avg_seq_len(
             "Leaving kv_cache_config.avg_seq_len to the runtime: the input "
             "lengths of a multimodal dataset are not known before the run.")
         return None
-    caps = []
-    max_seq_len = params.get("max_seq_len")
-    if max_seq_len is None:
-        max_seq_len = llm_args_dict.get("max_seq_len")
-    if max_seq_len is not None:
-        caps.append(("max_seq_len", int(max_seq_len)))
-    if not allow_long_max_model_len():
-        caps.append(("the model's context length",
-                     infer_max_seq_len_from_config(pretrained_config)))
-    for name, cap in caps:
-        if avg_seq_len > cap:
-            logger.info(f"Capping the default kv_cache_config.avg_seq_len "
-                        f"from {avg_seq_len} to {name}, {cap}.")
-            avg_seq_len = cap
+    max_seq_len = _effective_max_seq_len(llm_args_dict, params,
+                                         dataset_metadata, pretrained_config)
+    if avg_seq_len > max_seq_len:
+        logger.info(f"Capping the default kv_cache_config.avg_seq_len from "
+                    f"{avg_seq_len} to max_seq_len, {max_seq_len}.")
+        avg_seq_len = max_seq_len
     return avg_seq_len
 
 

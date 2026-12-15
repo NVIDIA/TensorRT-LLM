@@ -969,7 +969,9 @@ def _kv_cache_config(
         options.write_text(yaml_text)
         params["extra_llm_api_options"] = str(options)
     if metadata is None:
-        metadata = SimpleNamespace(max_isl=300, avg_isl=256, avg_osl=200, avg_sequence_length=456)
+        metadata = SimpleNamespace(
+            max_isl=300, avg_isl=256, avg_osl=200, avg_sequence_length=456, max_sequence_length=600
+        )
     with mock.patch(
         "tensorrt_llm.bench.benchmark.utils.general.load_pretrained_config",
         return_value=pretrained_config,
@@ -990,7 +992,9 @@ def test_hybrid_model_defaults_avg_seq_len_to_dataset_sequence_length(
 
 
 def test_hybrid_model_counts_every_turn_of_a_multi_turn_dataset(tmp_path: Path) -> None:
-    metadata = SimpleNamespace(max_isl=300, avg_isl=200, avg_osl=512, avg_sequence_length=2248)
+    metadata = SimpleNamespace(
+        max_isl=300, avg_isl=200, avg_osl=512, avg_sequence_length=2248, max_sequence_length=2500
+    )
     kv_cache_config = _kv_cache_config(tmp_path, _QWEN3_5_CONFIG, metadata=metadata)
     assert kv_cache_config["avg_seq_len"] == 2248
 
@@ -1077,3 +1081,14 @@ def test_allow_long_max_model_len_skips_the_model_context_cap(
     monkeypatch.setenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
     pretrained_config = SimpleNamespace(**{**vars(_QWEN3_5_CONFIG), "max_position_embeddings": 400})
     assert _kv_cache_config(tmp_path, pretrained_config)["avg_seq_len"] == 456
+
+
+def test_allow_long_max_model_len_keeps_the_context_cap_without_a_max_seq_len(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With max_seq_len null in the YAML, the runtime uses the model's context length even when
+    # TLLM_ALLOW_LONG_MAX_MODEL_LEN is set.
+    monkeypatch.setenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    pretrained_config = SimpleNamespace(**{**vars(_QWEN3_5_CONFIG), "max_position_embeddings": 400})
+    kv_cache_config = _kv_cache_config(tmp_path, pretrained_config, "max_seq_len: null\n")
+    assert kv_cache_config["avg_seq_len"] == 400
