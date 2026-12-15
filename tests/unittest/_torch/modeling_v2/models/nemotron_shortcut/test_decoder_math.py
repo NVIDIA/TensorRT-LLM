@@ -1351,3 +1351,236 @@ def test_pp2_bf16_weight_loader_rejects_unknown_extra_keys(
     bad_weights = {**full_weights, "model.language_model.unexpected_extra.weight": torch.zeros(1)}
     with pytest.raises(ValueError, match="extra"):
         load(fake_model, bad_weights)
+
+
+@pytest.mark.cpu_only
+def test_pp2_residual_handoff_rank1_load_and_eplb_mtp_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-stage PP2 load (including pp_rank=1) + wide-residual handoff matches PP1, including 0 rows."""
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import expert_placement as ep_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import indexer as idx_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.weights import (
+        load,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import build_manifest
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig, MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(
+        dec_mod,
+        "attention_step_args",
+        lambda md, n_rows, decode: {"predicted_tokens_per_seq": 1, "num_ctx_tokens": n_rows},
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def _cpu_mm(x: torch.Tensor, w: torch.Tensor, *, out_dtype: torch.dtype | None = None):
+        return (x.float() @ w.float()).to(out_dtype or x.dtype)
+
+    monkeypatch.setattr(dec_mod, "cublas_mm", _cpu_mm)
+
+    sent_buffers: list[torch.Tensor] = []
+    recv_count = 0
+
+    def _fake_send(tensors: list[torch.Tensor]) -> None:
+        sent_buffers.extend(t.detach().clone() for t in tensors)
+
+    def _fake_recv(tensors: list[torch.Tensor]) -> None:
+        nonlocal recv_count
+        assert len(sent_buffers) == len(tensors)
+        for dst, src in zip(tensors, sent_buffers, strict=True):
+            assert src.dtype == dst.dtype == torch.float32
+            dst.copy_(src)
+        sent_buffers.clear()
+        recv_count += 1
+
+    monkeypatch.setattr(dec_mod, "pp_send_tensors", _fake_send)
+    monkeypatch.setattr(dec_mod, "pp_recv_tensors", _fake_recv)
+
+    cfg = NemotronShortcutTextConfig(
+        architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
+        dtype=torch.bfloat16,
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        index_topk=None,
+        index_head_dim=32,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=16,
+        gdp_key_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        moe_shared_expert_intermediate_size=32,
+        moe_latent_size=16,
+        block_types=["mlp", "mlp", "mlp", "mlp"],
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+        num_nextn_predict_layers=1,
+        mtp_use_repeated_layer=True,
+        moe_shortcut_disable_mtp=True,
+    )
+
+    core_pp1 = dec_mod.Sm90ShortcutDecoder(
+        ModelConfig(pretrained_config=cfg, mapping=Mapping(world_size=1, rank=0, tp_size=1))
+    )
+    core_stage0 = dec_mod.Sm90ShortcutDecoder(
+        ModelConfig(
+            pretrained_config=cfg, mapping=Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)
+        )
+    )
+    core_stage1 = dec_mod.Sm90ShortcutDecoder(
+        ModelConfig(
+            pretrained_config=cfg, mapping=Mapping(world_size=2, rank=1, tp_size=1, pp_size=2)
+        )
+    )
+
+    gen = torch.Generator().manual_seed(23484)
+    full_weights: dict[str, torch.Tensor] = {
+        "lm_head.weight": (torch.randn((32, 16), generator=gen) * 0.25).bfloat16()
+    }
+    for name, entries in build_manifest(core_pp1).items():
+        target = core_pp1.w[name]
+        for key, _window, rows, _transform in entries:
+            if key not in full_weights:
+                shape = (
+                    target.shape
+                    if rows is None
+                    else (rows[0].stop - rows[0].start, *target.shape[1:])
+                )
+                full_weights[key] = (torch.randn(shape, generator=gen) * 0.25).to(target.dtype)
+
+    lm_head_pp1 = SimpleNamespace(weight=torch.empty((32, 16), dtype=torch.bfloat16))
+    lm_head_stage1 = SimpleNamespace(weight=torch.empty((32, 16), dtype=torch.bfloat16))
+    load(SimpleNamespace(model=core_pp1, lm_head=lm_head_pp1), full_weights)
+    load(SimpleNamespace(model=core_stage0, lm_head=None), full_weights)
+    load(SimpleNamespace(model=core_stage1, lm_head=lm_head_stage1), full_weights)
+    assert torch.equal(lm_head_stage1.weight, full_weights["lm_head.weight"])
+    for core in (core_pp1, core_stage0, core_stage1):
+        core.build_layer_views()
+
+    md = SimpleNamespace(num_contexts=1, all_rank_num_tokens=[3])
+    ids = torch.tensor([1, 7, 15], dtype=torch.int32)
+    ref_out = core_pp1.prefill_target.forward(
+        ids, None, core_pp1.prefill_target.prepare(md, rows=3), None
+    )
+    core_stage0.prefill_target.forward(
+        ids, None, core_stage0.prefill_target.prepare(md, rows=3), None
+    )
+    assert len(sent_buffers) == 1 and sent_buffers[0].shape == (3, core_pp1.streams, 16)
+    pp2_out = core_stage1.prefill_target.forward(
+        ids, None, core_stage1.prefill_target.prepare(md, rows=3), None
+    )
+    assert recv_count == 1
+    assert pp2_out.dtype == ref_out.dtype == torch.bfloat16
+    assert torch.equal(pp2_out, ref_out)
+
+    # 0-row step skips PP transfer cleanly on both stages and matches PP1.
+    empty_ids = torch.empty((0,), dtype=torch.int32)
+    md0 = SimpleNamespace(num_contexts=1, all_rank_num_tokens=[0])
+    ref_empty = core_pp1.prefill_target.forward(
+        empty_ids, None, core_pp1.prefill_target.prepare(md0, rows=0), None
+    )
+    s0_empty = core_stage0.prefill_target.forward(
+        empty_ids, None, core_stage0.prefill_target.prepare(md0, rows=0), None
+    )
+    s1_empty = core_stage1.prefill_target.forward(
+        empty_ids, None, core_stage1.prefill_target.prepare(md0, rows=0), None
+    )
+    assert sent_buffers == [] and recv_count == 1
+    assert ref_empty.shape == s0_empty.shape == s1_empty.shape == (0, 16)
+
+    # Non-last PP stage must not register "mtp_" placement slots even when MTP is enabled.
+    spec = MTPDecodingConfig(max_draft_len=1)
+    update_spec_config_from_model_config(spec, cfg)
+    lb = MoeLoadBalancerConfig(num_slots=4, layer_updates_per_iter=0)
+    kinds = ("shortcut_moe_attn", "shortcut_moe_gdp", "shortcut_moe_attn", "shortcut_moe_gdp")
+    mc_r0 = ModelConfig(
+        pretrained_config=cfg,
+        spec_config=spec,
+        moe_load_balancer=lb,
+        mapping=Mapping(world_size=4, rank=0, tp_size=2, pp_size=2, moe_tp_size=1, moe_ep_size=2),
+    )
+    mc_r1 = ModelConfig(
+        pretrained_config=cfg,
+        spec_config=spec,
+        moe_load_balancer=lb,
+        mapping=Mapping(world_size=4, rank=2, tp_size=2, pp_size=2, moe_tp_size=1, moe_ep_size=2),
+    )
+    assert ep_mod._mtp_enabled(mc_r0) and ep_mod._mtp_enabled(mc_r1)
+    slots_r0 = ep_mod.placement_slots(
+        mc_r0, kinds, ("shortcut_moe_attn", "shortcut_moe_gdp"), 4, layer_ids=[0, 1]
+    )
+    slots_r1 = ep_mod.placement_slots(
+        mc_r1, kinds, ("shortcut_moe_attn", "shortcut_moe_gdp"), 4, layer_ids=[2, 3]
+    )
+    slots_full = ep_mod.placement_slots(mc_r0, kinds, ("shortcut_moe_attn", "shortcut_moe_gdp"), 4)
+    assert "mtp_" not in slots_r0 and list(slots_r0) == ["l0_", "l1_"]
+    assert "mtp_" in slots_r1 and list(slots_r1) == ["l2_", "l3_", "mtp_"]
+    assert "mtp_" in slots_full
+
+    # NVFP4 QSA receives the load-time cached enable_pdl flag even if TRTLLM_ENABLE_PDL mutates later.
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+    seen_pdl: list[bool] = []
+
+    def _spy_nvfp4_gqa(*args, **kwargs):
+        seen_pdl.append(kwargs["enable_pdl"])
+        return torch.zeros_like(args[0])
+
+    state = idx_mod.IndexState(
+        topk=16,
+        layers=[0],
+        num_sms=1,
+        index_dim=32,
+        nvfp4_kv=True,
+        nvfp4_kv_store=lambda *a, **kw: None,
+        nvfp4_sparse_gqa=_spy_nvfp4_gqa,
+    )
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    layout = SimpleNamespace(
+        nvfp4_planes={
+            0: (
+                torch.zeros((2, 1, 4, 8), dtype=torch.uint8),
+                torch.zeros((2, 1, 4, 8), dtype=torch.uint8),
+                torch.zeros((2, 1, 4, 1), dtype=torch.uint8),
+                torch.zeros((2, 1, 4, 1), dtype=torch.uint8),
+            )
+        },
+        bf16_planes={},
+        slot_scale=1,
+    )
+    plan = idx_mod.IndexPlan(
+        layout,
+        torch.zeros((1, 2, 1), dtype=torch.int32),
+        torch.zeros((1,), dtype=torch.int32),
+        torch.zeros((1,), dtype=torch.int32),
+        0,
+        16,
+        [],
+        enable_pdl=state.enable_pdl,
+        nvfp4_kv_store=state.nvfp4_kv_store,
+        nvfp4_sparse_gqa=state.nvfp4_sparse_gqa,
+    )
+    plan.attend_nvfp4(
+        0,
+        torch.zeros((1, 48), dtype=torch.bfloat16),
+        torch.zeros((1, 32), dtype=torch.bfloat16),
+        torch.ones((3,), dtype=torch.float32),
+        torch.ones((3,), dtype=torch.float32),
+    )
+    assert seen_pdl == [False]

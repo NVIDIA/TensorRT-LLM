@@ -55,7 +55,7 @@ def placement_slots(
         for i in indices
         if kinds[i] in moe_kinds
     }
-    if _mtp_enabled(model_config):
+    if _mtp_enabled(model_config) and (layer_ids is None or mapping.is_last_pp_rank()):
         mtp_layer = len(kinds)
         if (
             config.initial_global_assignments is not None

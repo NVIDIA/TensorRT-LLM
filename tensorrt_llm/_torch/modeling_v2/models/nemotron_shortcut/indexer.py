@@ -254,6 +254,7 @@ class IndexPlan:
             page_size,
             head_dim**-0.5,
             batch_invariant=self.batch_invariant,
+            enable_pdl=self.enable_pdl,
         ).flatten(1)
 
     def attend_bf16(self, layer: int, qkv: torch.Tensor, index_q: torch.Tensor) -> torch.Tensor:
