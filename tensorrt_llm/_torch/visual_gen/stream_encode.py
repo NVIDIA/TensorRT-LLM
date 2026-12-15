@@ -69,8 +69,6 @@ class StreamingMp4Encoder:
         self.num_frames = num_frames
         self.frame_rate = frame_rate
         self.audio_sample_rate = audio_sample_rate
-        self.directory = tempfile.mkdtemp(prefix="trtllm-stream-encode-", dir=scratch_root)
-        self.output_path = os.path.join(self.directory, "video.mp4")
         self.frames_written = 0
         self.bytes_fed = 0
         self._staged_bytes = 0
@@ -88,6 +86,12 @@ class StreamingMp4Encoder:
         self._thread: Optional[threading.Thread] = None
         self._created = time.monotonic()
         self._first_push: Optional[float] = None
+        self.directory = tempfile.mkdtemp(prefix="trtllm-stream-encode-", dir=scratch_root)
+        try:
+            self.output_path = os.path.join(self.directory, "video.mp4")
+        except BaseException:
+            os.rmdir(self.directory)
+            raise
 
     @staticmethod
     def is_available() -> bool:

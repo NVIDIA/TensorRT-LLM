@@ -2158,6 +2158,45 @@ def test_h3_forward_decodes_only_on_vae_ranks(
     assert (output.audio is not None) == (rank < size)
 
 
+def test_parallel_encoder_start_failure_reaches_prepare_exchange(monkeypatch, tmp_path):
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    pipeline._parallel_vae_enabled = True
+    pipeline.pipeline_config.visual_gen_mapping = VisualGenMapping(
+        world_size=2, rank=0, ulysses_size=2, parallel_vae_size=2
+    )
+    pipeline.stream_encode_root = str(tmp_path)
+    encoder_type = family_pipeline.StreamingMp4Encoder
+    monkeypatch.setattr(encoder_type, "is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(torch.distributed, "get_backend_config", lambda group: "cpu:gloo")
+    failure = MemoryError("writer startup failed")
+    outcomes = []
+
+    def fail_writer(*args, **kwargs):
+        raise failure
+
+    def exchange(error, *, group):
+        outcomes.append(error)
+        raise error
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.visual_gen.stream_encode._FfmpegCliEncoder", fail_writer
+    )
+    monkeypatch.setattr(family_pipeline, "synchronize_media_prepare_status", exchange)
+    with pytest.raises(MemoryError, match="writer startup failed"):
+        pipeline.forward(
+            prompt="a synthetic prompt",
+            seed=42,
+            height=32,
+            width=32,
+            num_frames=124,
+            frame_rate=24.0,
+            num_inference_steps=2,
+            stream_encode=True,
+        )
+    assert outcomes == [failure]
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_h3_forward_hands_audio_and_frames_to_the_stream_encoder(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

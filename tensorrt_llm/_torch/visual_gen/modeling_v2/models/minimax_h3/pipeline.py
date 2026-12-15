@@ -19,7 +19,7 @@
 
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -1288,9 +1288,14 @@ class H3PipelineBase(BasePipeline):
             stream_encode = stream_encode and "cpu:gloo" in torch.distributed.get_backend_config(
                 group
             )
-        with self._stream_encoder(num_frames, stream_encode) as encoder:
+        with ExitStack() as stack:
+            encoder = None
 
             def decode_audio_rows(rows: torch.Tensor) -> torch.Tensor:
+                nonlocal encoder
+                # Startup belongs to the same subgroup outcome as early audio preparation.
+                if stream_encode:
+                    encoder = stack.enter_context(self._stream_encoder(num_frames, stream_encode))
                 audio = self._decode_audio(rows, num_audio_latents)
                 if encoder is not None:
                     encoder.set_audio(audio)
