@@ -86,7 +86,10 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
     num_tokens: int, use_partials: bool, with_mx: bool, pdl: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Check opt-in dispatch, CuTe fallback and bitwise parity after CUDA Graph replay."""
-    from tensorrt_llm._torch.custom_ops.router_logit_partials import router_logit_partials
+    from tensorrt_llm._torch.custom_ops.router_logit_partials import (
+        RouterLogitPartials,
+        router_logit_partials,
+    )
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
 
@@ -112,7 +115,9 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
     )
     count_rows = (torch.arange(num_tokens + 1, device=x.device) % 2).to(torch.int8)
 
-    def run(native: bool) -> tuple[torch.Tensor, ...]:
+    def run(
+        native: bool, override: torch.Tensor | RouterLogitPartials | None = None
+    ) -> tuple[torch.Tensor, ...]:
         staged = (
             torch.full((bucket, TOP_K), 9, dtype=torch.int64, device=x.device),
             torch.empty((bucket, TOP_K), dtype=torch.float32, device=x.device),
@@ -126,8 +131,10 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
                 torch.full((mx_scale_bytes,), 255, dtype=torch.uint8, device=x.device),
             )
         hist = torch.zeros(NUM_EXPERTS, dtype=torch.int32, device=x.device)
+        if override is None:
+            override = router_logit_partials(x, gate) if use_partials else logits
         result = rq.dsv4_route_nvfp4_quant(
-            router_logit_partials(x, gate) if use_partials else logits,
+            override,
             bias,
             x,
             scale,
@@ -170,6 +177,15 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
     present.zero_()
     graph.replay()
     assert torch.count_nonzero(actual[-1]).item() == 0
+
+    if num_tokens == 1280:
+        # Isolate the split guard from the row guard. Only the last two partials carry logits.
+        parts = torch.zeros((4, *logits.shape), device=x.device, dtype=torch.float32)
+        parts[2:].normal_()
+        four = RouterLogitPartials(parts)
+        native_calls.clear()
+        _assert_equal(run(True, four), run(False, parts[2] + parts[3]))
+        assert not native_calls
 
 
 @pytest.mark.parametrize("num_tokens", [1280, 32768])
