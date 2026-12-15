@@ -1820,12 +1820,15 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     nb::class_<kv::GpuCacheTierConfig>(m, "GpuCacheTierConfig")
         .def(
             "__init__",
-            [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains) {
-                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains};
+            [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains,
+                std::optional<size_t> granularityQuota) {
+                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains, granularityQuota};
             },
-            nb::arg("quota"), nb::arg("enable_locality_domains") = false)
+            nb::arg("quota"), nb::arg("enable_locality_domains") = false,
+            nb::arg("granularity_quota").none() = std::nullopt)
         .def_rw("quota", &kv::GpuCacheTierConfig::quota)
         .def_rw("enable_locality_domains", &kv::GpuCacheTierConfig::enableLocalityDomains)
+        .def_rw("granularity_quota", &kv::GpuCacheTierConfig::granularityQuota)
         .def_prop_ro("tier", &kv::GpuCacheTierConfig::tier)
         .def("validate", &kv::GpuCacheTierConfig::validate) DEF_COPY(kv::GpuCacheTierConfig);
 
@@ -3187,6 +3190,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         "The unit a tier of this quota allocates its pools in. Reached through _introspection "
         "because it carries no stability promise: it exists so a test can size against the rule "
         "the native tier actually applies rather than restating it.");
+    mIntrospection.def("gpu_allocation_granularity", &kv::KvCacheIntrospection::gpuAllocationGranularity,
+        nb::arg("manager"), nb::call_guard<nb::gil_scoped_release>(),
+        "Physical chunk granularity (bytes) of the shared GPU allocator backing `manager`.");
 
     // CUDA virtual-memory primitives, reached through _introspection because they carry no
     // stability promise: the native disaggregated bounce buffer reserves one contiguous fabric

@@ -79,6 +79,14 @@ std::pair<size_t, size_t> KvCacheIntrospection::livingCacheAndBatchCounts(KvCach
     return {manager.mLivingKvCaches.size(), manager.mLivingBatches.size()};
 }
 
+size_t KvCacheIntrospection::gpuAllocationGranularity(KvCacheManager const& manager)
+{
+    auto const lock = manager.lockShared();
+    TLLM_CHECK_WITH_INFO(manager.mStorage && manager.mStorage->mGpuPhysMemAllocator,
+        "gpuAllocationGranularity requires an active GPU storage allocator");
+    return manager.mStorage->mGpuPhysMemAllocator->physMemSize();
+}
+
 KvCacheIntrospection::DiscardBackingBytes KvCacheIntrospection::discardBackingBytes(KvCacheManager& manager)
 {
     auto const lock = manager.lockExclusive();
