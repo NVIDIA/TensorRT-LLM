@@ -8,7 +8,11 @@ import torch
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as csa2_indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Params
+from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+    DISABLE_SM103_INDEXER_ENV,
+)
 from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits import sparse_logits_topk_dsl
+from tensorrt_llm._utils import get_sm_version
 
 from ._utils import _paged_decode_batch, _replay_paged_decode
 
@@ -17,8 +21,16 @@ from ._utils import _paged_decode_batch, _replay_paged_decode
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="The block Top-K runs on SM100/SM103",
 )
+@pytest.mark.parametrize("native", [False, True])
 @torch.inference_mode()
-def test_consumer_block_topk_matches_radix_topk(monkeypatch):
+def test_consumer_block_topk_matches_radix_topk(monkeypatch, native):
+    if native:
+        if get_sm_version() != 103:
+            pytest.skip("Native SM103 block Top-K requires SM103")
+        monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+        assert torch.ops.trtllm.csa2_indexer_sm103_supported()
+    else:
+        monkeypatch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
     torch.manual_seed(4605)
     # Full, partial-block and short (at most 512 columns) rows.
     batch = _paged_decode_batch(4, (4100, 1000, 300))
@@ -26,12 +38,20 @@ def test_consumer_block_topk_matches_radix_topk(monkeypatch):
     options = CSA2Params(layout=batch.layout, enable_heuristic_topk=True)
     source, consumer = (CSA2Indexer(batch.layout, i, 32, 128, options) for i in (0, 1))
     launched = []
-    kernel = sparse_logits_topk_dsl.sparse_logits_topk_
-    monkeypatch.setattr(
-        sparse_logits_topk_dsl,
-        "sparse_logits_topk_",
-        lambda *a, **kw: launched.append(1) or kernel(*a, **kw),
-    )
+    if native:
+        orig_op = torch.ops.trtllm.csa2_sparse_topk_blocks_sm103
+        monkeypatch.setattr(
+            torch.ops.trtllm,
+            "csa2_sparse_topk_blocks_sm103",
+            lambda *a, **kw: launched.append(1) or orig_op(*a, **kw),
+        )
+    else:
+        kernel = sparse_logits_topk_dsl.sparse_logits_topk_
+        monkeypatch.setattr(
+            sparse_logits_topk_dsl,
+            "sparse_logits_topk_",
+            lambda *a, **kw: launched.append(1) or kernel(*a, **kw),
+        )
 
     def forward():
         metadata._csa2_forward_serial = getattr(metadata, "_csa2_forward_serial", 0) + 1

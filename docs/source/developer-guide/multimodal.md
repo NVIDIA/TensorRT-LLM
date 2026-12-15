@@ -263,6 +263,10 @@ to attach embeddings or shared-tensor handles. See
 `DisaggregatedParams` remains the transport envelope used by external
 orchestrators such as Dynamo. The prefill processor still rebuilds model-specific
 prompt layout; its local Params result does not replace the wire protocol.
+If `LLM.preprocess` or `LLM.generate_async` raises during frontend setup before
+executor submission, it releases the multimodal exports carried by
+`disaggregated_params` (or `inputs.multimodal_params`); callers must not
+resubmit or release them again.
 Custom E/P hooks must follow the tuple return contract. Review Python hook
 compatibility separately from transport fields when changing this interface.
 

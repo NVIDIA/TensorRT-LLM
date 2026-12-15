@@ -14,6 +14,10 @@
 # limitations under the License.
 """Tests for the MiniMax-H3 fused AdaLN kernels (RMSNorm + gathered modulation, gated residual)."""
 
+from collections.abc import Callable
+from contextlib import nullcontext
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -57,6 +61,92 @@ def test_fake_adaln_outputs_use_native_contiguous_layout():
     padded = _pad_mod_rows(mod_short)
     assert padded.shape == (6, 6)
     assert torch.equal(padded[:3], mod_short)
+
+
+@pytest.mark.cpu_only
+def test_adaln_cute_compile_failure_propagates_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cuda_dev = torch.device("cuda:0")
+    rows = 4
+    d_dim = adaln_cute_module.D
+    mod_d = adaln_cute_module.MOD_D
+
+    def _fake_tensor(shape: tuple[int, ...], dtype: torch.dtype) -> SimpleNamespace:
+        ns = SimpleNamespace(
+            shape=shape,
+            ndim=len(shape),
+            dtype=dtype,
+            device=cuda_dev,
+            is_cuda=True,
+            is_contiguous=lambda: True,
+        )
+        ns.reshape = lambda *new_shape: SimpleNamespace(
+            shape=(rows, d_dim),
+            ndim=2,
+            dtype=dtype,
+            device=cuda_dev,
+            is_cuda=True,
+            is_contiguous=lambda: True,
+        )
+        return ns
+
+    x = _fake_tensor((1, rows, d_dim), torch.bfloat16)
+    a = _fake_tensor((1, rows, d_dim), torch.bfloat16)
+    w = _fake_tensor((d_dim,), torch.bfloat16)
+    mod = _fake_tensor((adaln_cute_module.M_ROWS, mod_d), torch.bfloat16)
+    idx = _fake_tensor((rows,), torch.int32)
+
+    monkeypatch.setattr(adaln_cute_module, "_CUTE_AVAILABLE", True)
+    monkeypatch.setattr(adaln_cute_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        adaln_cute_module.torch.cuda, "get_device_capability", lambda _dev=None: (10, 0)
+    )
+    monkeypatch.setattr(adaln_cute_module.torch.cuda, "device", lambda _dev: nullcontext())
+    monkeypatch.setattr(adaln_cute_module, "_ensure_aligned_32", lambda t: t)
+    monkeypatch.setattr(
+        adaln_cute_module.torch,
+        "empty",
+        lambda shape, *, dtype, device: torch.zeros(shape, dtype=dtype),
+    )
+    monkeypatch.setattr(
+        adaln_cute_module.fused_adaln,
+        "h3_gate_res_norm_mod",
+        lambda *_a, **_kw: pytest.fail("compile failure must not silently fall back"),
+    )
+
+    def _boom(_device_idx: int) -> Callable[..., None]:
+        raise RuntimeError("transient adaln compile error")
+
+    monkeypatch.setattr(adaln_cute_module, "_get_compiled", _boom)
+    with pytest.raises(RuntimeError, match="transient adaln compile error"):
+        adaln_cute_module._adaln_gate_res_norm_mod_cute_op._init_fn(x, a, w, mod, idx)
+    assert adaln_cute_module.adaln_cute_available(cuda_dev) is True
+
+    compile_calls = 0
+
+    def _fake_kernel(
+        _x: object,
+        _a: object,
+        _w: object,
+        _mod: object,
+        _idx: object,
+        x1: torch.Tensor,
+        m: torch.Tensor,
+    ) -> None:
+        x1.fill_(2.0)
+        m.fill_(4.0)
+
+    def _fake_get_compiled(_device_idx: int) -> Callable[..., None]:
+        nonlocal compile_calls
+        compile_calls += 1
+        return _fake_kernel
+
+    monkeypatch.setattr(adaln_cute_module, "_get_compiled", _fake_get_compiled)
+    x1_out, m_out = adaln_cute_module._adaln_gate_res_norm_mod_cute_op._init_fn(x, a, w, mod, idx)
+    assert compile_calls == 1
+    assert x1_out.shape == (1, rows, d_dim) and m_out.shape == (1, rows, d_dim)
+    assert float(x1_out[0, 0, 0]) == 2.0 and float(m_out[0, 0, 0]) == 4.0
 
 
 def _rmsnorm_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -187,7 +277,9 @@ def test_supported_gate():
 
 
 @requires_cuda
-def test_block_dispatch_matches_separate_path_within_rounding(monkeypatch):
+def test_block_dispatch_matches_separate_path_within_rounding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Model output with the fused AdaLN kernels is close to the separate norm + modulation path.
 
     The fused kernels modulate in FP32 with one rounding where the eager path rounds after each
@@ -196,14 +288,15 @@ def test_block_dispatch_matches_separate_path_within_rounding(monkeypatch):
     """
     inputs = _model_inputs("cuda")
     outputs = {}
-    calls = []
-    op = h3.h3_norm_mod
+    calls: list[bool] = []
+    op_cls = type(h3.h3_norm_mod)
+    orig_call = op_cls.__call__
 
-    def tracked(*args, **kwargs):
+    def tracked(self: object, *args: object, **kwargs: object) -> torch.Tensor:
         calls.append(True)
-        return op(*args, **kwargs)
+        return orig_call(self, *args, **kwargs)
 
-    monkeypatch.setattr(h3, "h3_norm_mod", tracked)
+    monkeypatch.setattr(op_cls, "__call__", tracked)
     supported = h3.h3_adaln_supported
     for fuse in (True, False):
         # The block caches the support decision at construction, so patch the predicate.

@@ -22,10 +22,6 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.attention.csa2_staged_context import (  # noqa: E501
-    csa2_main_mapping,
-    csa2_staged_context,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_bf16_lowm_proj import (
     csa2_bf16_lowm_proj,
 )
@@ -64,6 +60,10 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_pr
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
     csa2_direct_decode,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_staged_context import (  # noqa: E501
+    csa2_main_mapping,
+    csa2_staged_context,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
     csa2_stock_rope_table,
     csa2_store_rows,
@@ -74,9 +74,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._utils import maybe_pin_memory
 
+from ..ops.attention.csa2_logits_schedule import csa2_logits_schedule
+from ..ops.attention.csa2_q_norm import csa2_q_norm
 from ..swa_tables import swa_table_static
-from .ops.attention.csa2_logits_schedule import csa2_logits_schedule
-from .ops.attention.csa2_q_norm import csa2_q_norm
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.
 SWA, GLOBAL, INDEX, COMP_KV, COMP_SCORE = (

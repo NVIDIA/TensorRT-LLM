@@ -26,6 +26,7 @@ _TARGETS = {
         "flash_nvfp4__sm_103__tep8_moe_tp4_ep2",
         "ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2",
     ),
+    "default": ("flash_nvfp4__sm_103__default", "ModelingV2DeepseekV41FlashNvfp4Sm103Default"),
 }
 
 

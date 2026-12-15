@@ -27,7 +27,7 @@ import torch
 from test_beam_search_util import (BeamSearchTestOutput, DummyConfig,
                                    DummyConfigLoader, DummyWeightLoader,
                                    get_expected_outputs)
-from utils.util import assert_no_cuda_sync, force_ampere
+from utils.util import assert_no_cuda_sync
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams, TorchLlmArgs
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
@@ -1951,7 +1951,6 @@ def create_default_sampler(test_params: GeneralTestParams) -> TorchSampler:
     return sampler
 
 
-@force_ampere
 def test_beam_groups_split_context_and_generation_rows() -> None:
     """A context and a generation request with the same beam widths are sampled
     in separate steps.

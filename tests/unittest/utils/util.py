@@ -16,6 +16,7 @@ import contextlib
 import faulthandler
 import math
 import os
+import shutil
 import unittest
 from contextlib import contextmanager, nullcontext
 from difflib import SequenceMatcher
@@ -183,21 +184,6 @@ def skip_num_gpus_less_than(num_gpus: int):
 
 
 skip_single_gpu = skip_num_gpus_less_than(2)
-
-
-def compose_decorator(*decorators):
-
-    def composed_decorator(f):
-        for dec in reversed(decorators):
-            f = dec(f)
-        return f
-
-    return composed_decorator
-
-
-pytest.mark.gpu2 = compose_decorator(skip_single_gpu, pytest.mark.gpu2)
-pytest.mark.gpu4 = compose_decorator(skip_num_gpus_less_than(4),
-                                     pytest.mark.gpu4)
 
 
 def skip_gpu_memory_less_than(required_memory: int):
@@ -488,3 +474,62 @@ def get_current_process_gpu_memory(include_subprocess: bool = False) -> int:
     # Find current process
     return sum(process.usedGpuMemory for process in processes
                if process.pid in targets)
+
+
+def stage_headerless_trtllm_package(
+    tmp_path: Path, ) -> tuple[Path, Path, dict[str, str]]:
+    """Create a shadow tensorrt_llm package without include/ and child env.
+
+    Stages a shadow package tree, a failing pip stub, and a child environment
+    whose LD_LIBRARY_PATH, PATH, and PYTHONPATH prefer the shadow package over
+    the installed wheel. Returns (shadow_site, shadow_pkg, child_env).
+    """
+    import tensorrt_llm
+
+    real_pkg = Path(tensorrt_llm.__file__).resolve().parent
+    real_libs = (real_pkg / "libs").resolve()
+    shadow_site = tmp_path / "shadow_site"
+    shadow_pkg = shadow_site / "tensorrt_llm"
+    shadow_pkg.mkdir(parents=True)
+    for sibling in (
+            "triton_kernels",
+            "fmha_sm100",
+            "fmha_sm100_prefill_bf16x",
+            "fmha_sm100_q8kv8",
+            "nccl",
+    ):
+        sibling_src = real_pkg.parent / sibling
+        if sibling_src.exists():
+            (shadow_site / sibling).symlink_to(sibling_src)
+    for entry in real_pkg.iterdir():
+        if entry.name == "include":
+            continue
+        if entry.name == "libs" and entry.is_dir():
+            shadow_libs = shadow_pkg / "libs"
+            shadow_libs.mkdir()
+            for lib_entry in entry.iterdir():
+                (shadow_libs / lib_entry.name).symlink_to(lib_entry)
+        elif entry.name.startswith("bindings") and entry.suffix == ".so":
+            shutil.copy2(entry, shadow_pkg / entry.name)
+        else:
+            (shadow_pkg / entry.name).symlink_to(entry)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_pip = fake_bin / "pip"
+    fake_pip.write_text("#!/bin/sh\nexit 1\n")
+    fake_pip.chmod(0o755)
+
+    child_env = os.environ.copy()
+    kept_ld_paths = [
+        entry
+        for entry in child_env.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+        if entry and Path(entry).resolve() != real_libs
+    ]
+    child_env["LD_LIBRARY_PATH"] = os.pathsep.join(
+        [str(shadow_pkg / "libs"), *kept_ld_paths])
+    child_env["PATH"] = f"{fake_bin}{os.pathsep}{child_env.get('PATH', '')}"
+    child_env["PYTHONPATH"] = os.pathsep.join(
+        entry for entry in (str(shadow_site), child_env.get("PYTHONPATH"))
+        if entry)
+    return shadow_site, shadow_pkg, child_env

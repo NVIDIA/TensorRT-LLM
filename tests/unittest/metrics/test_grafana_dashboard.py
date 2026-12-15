@@ -554,7 +554,7 @@ class CodeRabbitRegressionTests(unittest.TestCase):
                     response = urllib.response.addinfourl(
                         io.BytesIO(b"{}"), {}, request.full_url, 200
                     )
-                    response.msg = "OK"
+                    response.msg = "OK"  # pyrefly: ignore [missing-attribute]
                     return response
 
                 with (
