@@ -35,8 +35,9 @@ Unsupported pure import files are claimed with `importsanityonly`, without requi
 DB. Unsupported mixed files retain runtime coverage. If a statically supported import cannot
 be bounded during reference/coverage resolution, only its import obligation falls back to
 sanity; runtime qualnames are independently checked, including old bodies of deleted functions.
-Runtime zero-touch files, shared pytest state and other existing runtime decline gates still
-force fallback. Standalone coverage callers that do not opt into import sanity stay conservative.
+Files without test-attributed coverage contribute no local runtime cases. Shared pytest state
+and other runtime decline gates still force fallback. Standalone coverage callers that do
+not opt into import sanity still decline unresolved import effects.
 
 Sanity fallback sets `sanity_required=True`. Existing PackageSanityCheck stages run the full
 `tests/integration/test_lists/test-db/l0_sanity_check.yml`, even when another rule edits that

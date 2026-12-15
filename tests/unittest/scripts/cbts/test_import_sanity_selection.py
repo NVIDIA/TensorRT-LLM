@@ -147,23 +147,30 @@ def test_mixed_edit_keeps_runtime_function_or_file_coverage(
         assert not tier.removed  # Default no-data policy remains whole-file.
 
 
-def test_mixed_edit_without_file_coverage_still_falls_back(
-    setup_case: Case, tmp_path: Path
+@pytest.mark.parametrize("value", ["2", "external_factory()"])
+def test_mixed_edit_without_file_coverage_keeps_sanity_only(
+    setup_case: Case, tmp_path: Path, value: str
 ) -> None:
     path, source, index, stages = setup_case
     before = "VALUE = 1\ndef caller(): return 1\n"
-    source.write_text("VALUE = 2\ndef caller(): return 2\n")
+    source.write_text(f"VALUE = {value}\ndef caller(): return 2\n")
     pr = PRInputs([path], {path: _diff(before, source.read_text())})
     selector = Selector(stages)
     selector.run(pr, [ImportSanityRule(tmp_path)])
     tier, note = apply_coverage_tier(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB(file_rows=False)
     )
-    assert tier is None
-    assert "zero-touch" in note
+    assert tier is not None, note
+    assert tier.sanity_required
+    assert tier.detail["import_sanity_files"] == [path]
+    assert tier.detail["zero_touch_files"] == [path]
+    assert tier.detail["impacted"] == 0
+    assert ("l0_sanity_check", 0) not in tier.removed
+    assert tier.removed[("l0_a10", 0)] == {"test_x.py::test_caller", "test_x.py::test_unrelated"}
 
 
-def test_mixed_runtime_shared_fixture_protection_remains(tmp_path: Path) -> None:
+@pytest.mark.parametrize("file_rows", [False, True])
+def test_mixed_runtime_shared_fixture_protection_remains(tmp_path: Path, file_rows: bool) -> None:
     path = "examples/helper.py"
     before = (
         "import pytest\nVALUE = 1\ndef caller():\n    return 1\n"
@@ -171,7 +178,7 @@ def test_mixed_runtime_shared_fixture_protection_remains(tmp_path: Path) -> None
     )
     after = before.replace("VALUE = 1", "VALUE = 2").replace("return 1", "return 2")
     result = CoverageSelector(
-        _DB(), tmp_path, read_source=lambda _: after, import_sanity_files={path}
+        _DB(file_rows=file_rows), tmp_path, read_source=lambda _: after, import_sanity_files={path}
     ).decide([path], {path: _diff(before, after)})
     assert not result.ok
     assert "shared" in result.reason

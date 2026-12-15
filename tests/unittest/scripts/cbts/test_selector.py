@@ -271,11 +271,26 @@ def test_selector_does_not_borrow_core_coverage_for_nested_package_path(tmp_path
         def file_has_touch_rows(self, file: str) -> bool:
             return file == "tensorrt_llm/helper.py"
 
-    result = CoverageSelector(CoreOnlyDB(), tmp_path).decide([path], {})
+    core = "tensorrt_llm/helper.py"
+    source = "def caller():\n    return 2\n"
+    diff = "@@ -1,2 +1,2 @@\n def caller():\n-    return 1\n+    return 2\n"
+    selector = CoverageSelector(CoreOnlyDB(), tmp_path, read_source=lambda _: source)
+    result = selector.decide([path], {path: diff})
+    assert result.ok, result.reason
+    assert result.zero_touch_files == {path}
+    assert not result.impacted
+    assert not result.no_data_funcs
+    assert result.skippable == CoreOnlyDB().known_by_family()
 
-    assert not result.ok
-    assert result.reason == f"zero-touch residual file (new/uninstrumented): {path}"
-    assert not result.skippable
+    mixed = selector.decide([core, path], {core: diff, path: diff})
+    assert mixed.ok, mixed.reason
+    assert mixed.impacted == {"A10-PyTorch": {"test_caller"}}
+    assert mixed.skippable == {"A10-PyTorch": {"test_unrelated"}}
+    assert not selector.decide([core], {core: diff}).zero_touch_files
+
+    missing = selector.decide([path], {})
+    assert not missing.ok
+    assert missing.no_diff_files == [path]
 
 
 @pytest.mark.parametrize("path", ["tests/helper.cu", "examples/config.json", "setup.cfg"])
@@ -865,6 +880,25 @@ def test_selector_ignores_old_binding_rows_and_uses_new_function_and_consumer_ro
     assert result.impacted == {"A10-PyTorch": {"test_new", "test_consumer"}}
     assert result.skippable == {"A10-PyTorch": {"test_old", "test_unrelated"}}
     assert checked_bindings == [{"old_helper"}]
+
+
+def test_uncovered_consumer_keeps_import_target_coverage(tmp_path: Path) -> None:
+    path, diff = _write_import_replacement_files(tmp_path)
+
+    class TargetOnlyDB(_ImportReplacementDB):
+        def file_has_touch_rows(self, file: str) -> bool:
+            return file != path
+
+    result = CoverageSelector(
+        TargetOnlyDB(),
+        tmp_path,
+        external_references=lambda _path, _names: set(),
+        import_sanity_files={path},
+    ).decide([path], {path: diff})
+    assert result.ok, result.reason
+    assert result.import_sanity_files == {path}
+    assert result.zero_touch_files == {path}
+    assert result.impacted == {"A10-PyTorch": {"test_new"}}
 
 
 def test_selector_keeps_external_check_for_rebound_import_binding(tmp_path: Path) -> None:
