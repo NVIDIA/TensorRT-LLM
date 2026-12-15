@@ -585,6 +585,13 @@ checks availability for its own KV cache type.
 
 `update_quant_config()` replaces the manager with the same layer configuration,
 constructing fresh library instances and starting with an empty selection cache.
+Assigning a list to `FmhaManager.fmha_libs` (as CSA2's `update_quant_config()`
+does to keep only the native libraries) re-derives what selection reads from
+the list -- the step-planning libraries, the uniform-rows check and the
+libraries paired with a whole-batch context library -- and starts an empty
+selection cache. Inserting into the list in place does neither: insert only
+before the first selection, and only libraries that do not plan steps, require
+uniform generation rows or pair with a whole-batch context library.
 `TrtllmAttention` prepares the per-forward state and executes the library that
 the manager selects.
 

@@ -123,6 +123,10 @@ def test_mla_decode_split_kv_workspace_rows_cover_every_bucket(num_heads: int) -
 class _TrtllmGenStub:
     """Stands in for FlashInfer TRTLLM-Gen, the next MLA library on SM100/SM103."""
 
+    @classmethod
+    def plans_steps(cls) -> bool:
+        return False
+
     def is_supported(self, *args, **kwargs) -> bool:
         return True
 
