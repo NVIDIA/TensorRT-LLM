@@ -21,7 +21,7 @@ import pickle  # nosec B403
 import threading
 import time
 import traceback
-from queue import Queue
+from queue import Empty, Queue
 from typing import Any, Callable, NamedTuple, Optional
 
 import zmq
@@ -76,6 +76,7 @@ class ZeroMqQueue:
                  is_async: bool = False,
                  name: Optional[str] = None,
                  use_hmac_encryption: bool = True,
+                 recv_timeout: Optional[float] = None,
                  serve_engine_wire_enabled: bool = False,
                  serve_engine_wire_strict: bool = False,
                  socket_options: Optional[dict[int, int]] = None):
@@ -87,6 +88,9 @@ class ZeroMqQueue:
             is_async (bool): Whether to use asyncio for the socket. Defaults to False.
             name (str, optional): The name of the queue. Defaults to None.
             use_hmac_encryption (bool): Whether to use HMAC encryption for pickled data. Defaults to True.
+            recv_timeout (float, optional): Non-negative receive timeout in seconds,
+                rounded up to milliseconds. Zero is nonblocking. Configured once
+                on the socket, without polling before each receive.
             serve_engine_wire_enabled (bool): Whether get() returns authenticated serve_engine.v1
                 frames (magic 0x53) as RawServeEngineFrame instead of unpickling them. Defaults to False.
             serve_engine_wire_strict (bool): Whether get() rejects every message that is not a
@@ -98,6 +102,33 @@ class ZeroMqQueue:
             raise RuntimeError(
                 "use_hmac_encryption HMAC encryption is always required. Turning off HMAC encryption risks security vulnerability of unauthorized data serialization and deserialization. "
             )
+
+        recv_timeout_ms: Optional[int] = None
+        if recv_timeout is not None:
+            max_rcvtimeo_ms = (1 << 31) - 1
+            if isinstance(recv_timeout,
+                          bool) or not isinstance(recv_timeout, (int, float)):
+                raise ValueError("recv_timeout must be non-negative and finite")
+            if isinstance(recv_timeout, int):
+                if recv_timeout < 0 or recv_timeout * 1000 > max_rcvtimeo_ms:
+                    raise ValueError(
+                        "recv_timeout must be non-negative and within int32 milliseconds"
+                    )
+                recv_timeout_ms = recv_timeout * 1000
+            else:
+                if not math.isfinite(recv_timeout) or recv_timeout < 0:
+                    raise ValueError(
+                        "recv_timeout must be non-negative and finite")
+                if recv_timeout > max_rcvtimeo_ms / 1000:
+                    raise ValueError(
+                        "recv_timeout must be non-negative and within int32 milliseconds"
+                    )
+                timeout_ms = math.ceil(recv_timeout * 1000)
+                if timeout_ms > max_rcvtimeo_ms:
+                    raise ValueError(
+                        "recv_timeout must be non-negative and within int32 milliseconds"
+                    )
+                recv_timeout_ms = timeout_ms
 
         self.socket_type = socket_type
         self.address_endpoint = address[
@@ -114,6 +145,8 @@ class ZeroMqQueue:
         if socket_options:
             for option, value in socket_options.items():
                 self.socket.setsockopt(option, value)
+        if recv_timeout_ms is not None:
+            self.socket.setsockopt(zmq.RCVTIMEO, recv_timeout_ms)
 
         # For ROUTER sockets, track the last identity to enable replies. For now we assume there is only one client in our case.
         self._last_identity = None
@@ -352,9 +385,10 @@ class ZeroMqQueue:
         """Receive an object from the queue.
 
         Args:
-            timeout: If ``None`` (default), block until a message arrives.
-                If a non-negative float, wait up to that many seconds and
-                raise ``queue.Empty`` if nothing arrives in time.
+            timeout: If ``None`` (default), receive using the socket's
+                configured timeout (blocking indefinitely by default).
+                If a non-negative float, poll for up to that many seconds.
+                Raise ``queue.Empty`` if no message arrives in time.
         """
         self.setup_lazily()
         self._check_thread_safety()
@@ -363,9 +397,11 @@ class ZeroMqQueue:
             # from seconds. ``poll`` returns 0 when the timeout fires
             # without any event on the socket.
             if not self.socket.poll(timeout=int(timeout * 1000)):
-                from queue import Empty
                 raise Empty()
-        return self._recv_data()
+        try:
+            return self._recv_data()
+        except zmq.Again:
+            raise Empty() from None
 
     def drain(self) -> list[Any]:
         """Non-blocking drain: return all currently available messages without waiting."""

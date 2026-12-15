@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -665,6 +665,11 @@ class TestMoeAlltoAllFP8SingleGPU(unittest.TestCase):
         for rank in range(ep_size):
             cuda_streams_all_ranks[rank].synchronize()
 
+        assert isinstance(local_send_rank_count_cumsum, torch.Tensor)
+        assert isinstance(local_send_rank_indices, torch.Tensor)
+        assert isinstance(local_recv_rank_count_cumsum, torch.Tensor)
+        assert isinstance(local_recv_rank_indices, torch.Tensor)
+        assert isinstance(backward_local_recv_rank_indices, torch.Tensor)
         gathered_expert_statics_cpu = gathered_expert_statics.cpu()
         for rank in range(ep_size):
             for i in range(expert_count):

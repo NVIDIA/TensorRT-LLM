@@ -415,7 +415,7 @@ def test_lenders_leases_and_holds_show_only_their_protocol():
     }
     # A lease showing its view as an attribute, and a lender showing a manager hook, are found.
     leaky = _lender._StagingLease(owner, "read", 1)
-    leaky.view = None
+    vars(leaky)["view"] = None
     assert public_names(leaky) - LEASE_MEMBERS == {"view"}
     hooked = type("Hooked", (_lender.Staging,), {"on_free": _lender.Staging._on_free})
     assert public_names(hooked(ref, layout, None, (), None, ref)) - STAGING_MEMBERS == {"on_free"}
@@ -442,7 +442,7 @@ def test_the_types_keep_their_fields():
     )
     assert fields(LeaseView) == "groups"
     for cls in (StagingOptions, MemoryRegion, LayerGroupBlocks, LeaseView):
-        assert cls.__dataclass_params__.frozen, cls
+        assert vars(cls)["__dataclass_params__"].frozen, cls
     assert MemoryRegion("p", 4096, 8192, 4096, 2, (0,)) == MemoryRegion(
         "p", 4096, 8192, 4096, 2, (0,)
     )

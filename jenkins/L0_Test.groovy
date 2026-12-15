@@ -2253,7 +2253,7 @@ def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir
         prefetchBuildArtifact(pipeline, prefetched,
             "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", dir)
     }
-    def cbts = testFilter[(CBTS_RESULT)]
+    def cbts = isExtraStage(stageName, testFilter) ? null : testFilter[(CBTS_RESULT)]
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
         prefetchBuildArtifact(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", dir, 10)
     }
@@ -3621,7 +3621,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     }
 }
 
-// Explicit stage selection retains the original pytest-split assignment.
+// Preserve the original split when explicit shards can run alongside CBTS siblings.
 def preserveCbtsShardScope() {
     return testFilter[(TEST_STAGE_LIST)] != null || testFilter[(EXTRA_STAGE_LIST)] != null
 }
@@ -3639,7 +3639,7 @@ def cbtsResizeSplits(configs) {
     }
     def kByStage = cbts.affected_stage_split_counts ?: [:]
     return configs.collectEntries { key, values ->
-        if (!kByStage.containsKey(key)) {
+        if (!kByStage.containsKey(key) || isExtraStage(key, testFilter)) {
             return [(key): values]
         }
         def stageName = key + CBTS_STAGE_SUFFIX
@@ -3655,8 +3655,7 @@ def sortCbtsStageNames(List names, Map configs) {
     return names.sort { configs[it][2] as int }
 }
 
-// CBTS can only narrow the stages selected by the command. A null decision
-// leaves that same scope intact, including on selector failure.
+// CBTS narrows the command-selected scope except for stages added by --extra-stage.
 def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     def cbts = testFilter[(CBTS_RESULT)]
     if (cbts == null) {
@@ -3670,7 +3669,7 @@ def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     } as Set
     def autoTriggerTags = cbts.scope == "coverage" ? (testFilter[(AUTO_TRIGGER_TAG_LIST)] ?: []) : []
     def filtered = parallelJobsFiltered.findAll { key, _ ->
-        return autoTriggerTags.any { key.contains(it) } || affectedSet.contains(key) ||
+        return isExtraStage(key, testFilter) || autoTriggerTags.any { key.contains(it) } || affectedSet.contains(key) ||
                (cbts.sanity_required && key =~ /PackageSanityCheck/) ||
                (cbts.enable_multi_gpu && key =~ /\d+_GPUs/)
     }
@@ -3870,6 +3869,15 @@ def stageMatchesAnyPattern(String key, List patterns) {
     def originalKey = key.endsWith(CBTS_STAGE_SUFFIX) ? key - CBTS_STAGE_SUFFIX : key
     return patterns.any { pattern ->
         stageMatchesPattern(key, pattern) || stageMatchesPattern(originalKey, pattern)
+    }
+}
+
+def isExtraStage(String stageName, Map filters) {
+    def originalName = stageName.endsWith(CBTS_STAGE_SUFFIX)
+        ? stageName.substring(0, stageName.length() - CBTS_STAGE_SUFFIX.length())
+        : stageName
+    return (filters[(EXTRA_STAGE_LIST)] ?: []).any { pattern ->
+        stageMatchesPattern(originalName, pattern)
     }
 }
 
@@ -5354,7 +5362,7 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
     // directory will be absent below, the overrideYaml check will fail, and
     // renderTestDB falls back to the source test-db. An abort propagates, and
     // so does the expiry of a timeout that encloses the read.
-    def cbts = testFilter[(CBTS_RESULT)]
+    def cbts = isExtraStage(stageName, testFilter) ? null : testFilter[(CBTS_RESULT)]
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
         // Always re-fetch: a reused workspace may hold a stale cbts_test_db/ shadowing this build's YAMLs.
         def cbtsArchive = "${pipeline.pwd(tmp: true)}/cbts_test_db-${UUID.randomUUID().toString()}.tar.gz"
@@ -8216,7 +8224,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // Check --extra-stage, add the stages in extra-stage. Supports wildcard '*'.
     if (testFilter[EXTRA_STAGE_LIST] != null) {
         echo "Use EXTRA_STAGE_LIST for filtering. Stages: ${testFilter[(EXTRA_STAGE_LIST)]}."
-        parallelJobsFiltered += parallelJobs.findAll { stageMatchesAnyPattern(it.key, testFilter[(EXTRA_STAGE_LIST)]) }
+        parallelJobsFiltered += parallelJobs.findAll { isExtraStage(it.key, testFilter) }
         println parallelJobsFiltered.keySet()
     }
 
@@ -8238,9 +8246,9 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         echo "WARNING: Invalid post-merge build number '${postMergeBuildNumber}'; ignoring stage cadence."
         postMergeBuildNumber = null
     }
-    def explicitStages = (testFilter[TEST_STAGE_LIST] ?: []) + (testFilter[EXTRA_STAGE_LIST] ?: [])
+    def requestedStages = testFilter[TEST_STAGE_LIST] ?: []
     parallelJobsFiltered = parallelJobsFiltered.findAll { key, _ ->
-        if (stageMatchesAnyPattern(key, explicitStages)) {
+        if (isExtraStage(key, testFilter) || stageMatchesAnyPattern(key, requestedStages)) {
             return true
         }
         if (testFilter[SKIP_POST_MERGE_PERF_SANITY] && key.contains("PerfSanity") && key.contains("Post-Merge")) {

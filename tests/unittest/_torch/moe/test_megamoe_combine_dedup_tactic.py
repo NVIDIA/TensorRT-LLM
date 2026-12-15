@@ -83,6 +83,8 @@ class _GenericMetadata(_KernelMetadata):
 class _AdaptiveRouteMetadata(_GenericMetadata):
     """A kernel whose dispatch router has the adaptive route, as the Blackwell kernel's does."""
 
+    token_comm: types.SimpleNamespace
+
     @classmethod
     def impl_desc_require(cls) -> dict:
         return {"adaptive_route_experts": int}

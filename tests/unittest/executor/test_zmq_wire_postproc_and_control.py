@@ -12,7 +12,7 @@ import os
 import pickle
 import struct
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -80,6 +80,10 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _Worker:
+    mapping: SimpleNamespace
+    dropped_event_count: int
+    _fetch_stats_with_raw_entries: Callable[[], tuple[list[object], list[object], bool]]
+
     def __init__(self) -> None:
         self.engine = SimpleNamespace(_num_embeddings=256, enable_iter_perf_stats=True)
         self.llm_args = SimpleNamespace(max_beam_width=4, model="test")
@@ -174,6 +178,7 @@ def test_control_round_trip(
     reset_global_wire_stats()
     worker, _, _, client = live_control
     info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
+    assert isinstance(info, control_pb2.GetInfoResponse)
     stats_after = get_global_wire_stats()
     assert stats_after["control_frames_sent"] >= 2 and stats_after["control_frames_recv"] >= 2
     assert (info.server.version.major, info.server.version.minor) == (1, 2)
@@ -187,15 +192,18 @@ def test_control_round_trip(
     assert not info.capabilities.admin.sleep_wakeup
     worker.engine.enable_kv_cache_events = True
     info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
+    assert isinstance(info, control_pb2.GetInfoResponse)
     assert info.capabilities.kv.events.mode == capabilities_pb2.KV_EVENTS_MODE_NONE
     worker.llm_args.sleep_config = object()
     worker.get_kv_cache_capacity = lambda: {"maxNumBlocks": 18, "tokensPerBlock": 32}
     info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
+    assert isinstance(info, control_pb2.GetInfoResponse)
     assert info.capabilities.admin.sleep_wakeup
     assert info.capabilities.kv.events.mode == capabilities_pb2.KV_EVENTS_MODE_PULL
     worker.get_kv_cache_capacity = _Worker.get_kv_cache_capacity.__get__(worker)
 
     health = client.call(ControlMethod.HEALTH, control_pb2.HealthRequest())
+    assert isinstance(health, control_pb2.HealthResponse)
     assert health.state == control_pb2.HEALTH_STATE_SERVING
     assert {check.name: check.ok for check in health.checks} == {
         "executor_loop": True,
@@ -203,17 +211,21 @@ def test_control_round_trip(
     }
     worker.engine.kv_cache_transceiver = object()
     health = client.call(ControlMethod.HEALTH, control_pb2.HealthRequest())
+    assert isinstance(health, control_pb2.HealthResponse)
     assert {check.name: check.ok for check in health.checks}["transceiver"]
     worker.engine.execution_error = RuntimeError("backend died")
     health = client.call(ControlMethod.HEALTH, control_pb2.HealthRequest())
+    assert isinstance(health, control_pb2.HealthResponse)
     assert health.state == control_pb2.HEALTH_STATE_DEAD
     assert not health.checks[0].ok
 
     capacity = client.call(ControlMethod.GET_KV_CAPACITY, control_pb2.GetKvCapacityRequest())
+    assert isinstance(capacity, control_pb2.KvCapacityResponse)
     assert (capacity.max_blocks, capacity.tokens_per_block, capacity.max_tokens) == (18, 32, 576)
     assert capacity.kv_events_enabled
 
     load = client.call(ControlMethod.GET_LOAD, control_pb2.GetLoadRequest())
+    assert isinstance(load, control_pb2.LoadInfo)
     assert load.HasField("sampled_at_unix_nanos")
     assert load.sampled_at_unix_nanos == 11101
     assert (load.kv_blocks_used, load.kv_blocks_total, load.inflight_handles) == (7, 18, 2)
@@ -225,6 +237,7 @@ def test_control_round_trip(
     response = client.call(
         ControlMethod.GET_TRANSCEIVER_STATE, control_pb2.GetTransceiverStateRequest()
     )
+    assert isinstance(response, control_pb2.GetTransceiverStateResponse)
     assert response.state == b"\x00opaque\xff"
 
 
@@ -244,6 +257,7 @@ def test_control_stats_and_events(
         ControlMethod.GET_ITERATION_STATS,
         control_pb2.GetIterationStatsRequest(since_iter=8),
     )
+    assert isinstance(delta, control_pb2.GetIterationStatsResponse)
     assert [stat.iter for stat in delta.stats] == [9]
     assert delta.stats[0].kv.free_num_blocks == 11
     assert delta.stats[0].wall_time_unix_ms == int(
@@ -254,11 +268,14 @@ def test_control_stats_and_events(
             ControlMethod.GET_ITERATION_STATS,
             control_pb2.GetIterationStatsRequest(consume=True, max_count=1),
         )
+        assert isinstance(result, control_pb2.GetIterationStatsResponse)
         assert [stat.iter for stat in result.stats] == [expected]
-    assert not client.call(
+    empty = client.call(
         ControlMethod.GET_ITERATION_STATS,
         control_pb2.GetIterationStatsRequest(consume=True),
-    ).stats
+    )
+    assert isinstance(empty, control_pb2.GetIterationStatsResponse)
+    assert not empty.stats
 
     worker.events = [
         {
@@ -274,7 +291,9 @@ def test_control_stats_and_events(
         },
     ]
     first = client.call(ControlMethod.GET_KV_EVENTS, control_pb2.GetKvEventsRequest(max_count=1))
+    assert isinstance(first, stats_pb2.KvEventBatch)
     second = client.call(ControlMethod.GET_KV_EVENTS, control_pb2.GetKvEventsRequest())
+    assert isinstance(second, stats_pb2.KvEventBatch)
     assert first.events[0].kind == stats_pb2.KV_EVENT_KIND_CREATED
     assert list(first.events[0].created.num_blocks_per_cache_level) == [18, 3]
     assert second.events[0].event_id == 2
@@ -299,8 +318,10 @@ def test_control_stats_retention(configured_limit: int | None) -> None:
                 ControlMethod.GET_ITERATION_STATS,
                 control_pb2.GetIterationStatsRequest(consume=consume),
             )
+            assert isinstance(response, control_pb2.GetIterationStatsResponse)
             assert [stat.iter for stat in response.stats] == list(range(start, 1002))
         info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
+        assert isinstance(info, control_pb2.GetInfoResponse)
         assert info.capabilities.metrics.iteration_stats_max == (
             0 if configured_limit == -1 else 1001
         )
@@ -314,6 +335,7 @@ def test_control_stats_retention(configured_limit: int | None) -> None:
                     ControlMethod.GET_ITERATION_STATS,
                     control_pb2.GetIterationStatsRequest(consume=False),
                 )
+                assert isinstance(history, control_pb2.GetIterationStatsResponse)
                 assert len(history.stats) == 1001
             # Single-rank PyExecutor retains max_stats_len + 1 rows (checks len > max before append).
             assert len(server._unread_stats) == 1002
@@ -322,6 +344,7 @@ def test_control_stats_retention(configured_limit: int | None) -> None:
                 ControlMethod.GET_ITERATION_STATS,
                 control_pb2.GetIterationStatsRequest(consume=True),
             )
+            assert isinstance(drained, control_pb2.GetIterationStatsResponse)
             assert [stat.iter for stat in drained.stats] == list(range(2498, 3500))
     finally:
         client.close()
@@ -1068,6 +1091,7 @@ def test_control_late_reply_does_not_satisfy_next_call(
     finally:
         release.set()
     reply = fresh.result(timeout=2)
+    assert isinstance(reply, control_pb2.KvCapacityResponse)
     assert (reply.max_blocks, reply.tokens_per_block, reply.max_tokens) == (64, 64, 4096)
 
 
@@ -1162,7 +1186,9 @@ def test_control_admin_is_fifo_while_reads_remain_responsive(
             assert worker.admin_calls == ["stop started"] and not first.done()
 
             release.set()
-            assert first.result(timeout=2).message == "ok"
+            reply = first.result(timeout=2)
+            assert isinstance(reply, control_pb2.AdminResponse)
+            assert reply.message == "ok"
             for expected_admin_id in (1, 2):
                 assert socket.poll(1000)
                 method, call_id, body = control._unpack_control(socket.recv(), key)
@@ -1236,6 +1262,12 @@ class _RequestFrames:
 
     def put(self, request: object) -> None:
         self.legacy.append(request)
+
+
+def _request_frames(proxy: GenerationExecutorProxy) -> _RequestFrames:
+    queue = proxy.request_queue
+    assert isinstance(queue, _RequestFrames)
+    return queue
 
 
 def _proxy(mode: str, key: bytes) -> GenerationExecutorProxy:
@@ -1456,12 +1488,12 @@ def test_proxy_handshake_guards_v12_fields(
                 assert proxy._results == {}
             else:
                 proxy.submit(request)
-                assert proxy.request_queue.legacy[-1] is request
-        assert proxy.request_queue.frames == []
+                assert _request_frames(proxy).legacy[-1] is request
+        assert _request_frames(proxy).frames == []
         proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=8)))
         proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=8, use_beam_search=True)))
-        assert len(proxy.request_queue.frames) == 2
-        (beam,) = worker_decode_raw_frame(proxy.request_queue.frames[-1], key)
+        assert len(_request_frames(proxy).frames) == 2
+        (beam,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert beam.sampling_params.use_beam_search
     finally:
         proxy.shutdown()
@@ -1560,7 +1592,7 @@ def test_frontend_postprocessing_order_isolation_and_cancellation(
             [80, 81], SamplingParams(max_tokens=8), postproc_params=params, streaming=streaming
         )
         result = proxy.submit(req)
-        (decoded,) = worker_decode_raw_frame(proxy.request_queue.frames[-1], key)
+        (decoded,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert decoded.postproc_params is None
         assert req.postproc_params is result.postproc_params is params
         return result
@@ -1608,12 +1640,12 @@ def test_frontend_postprocessing_order_isolation_and_cancellation(
                 failed.result(timeout=2)
         assert proxy._results == {}
         cancelled = []
-        for frame in proxy.request_queue.frames[4:]:
+        for frame in _request_frames(proxy).frames[4:]:
             (request,) = worker_decode_raw_frame(frame, key)
             assert isinstance(request, CancellingRequest)
             cancelled.append(request.id)
         assert sorted(cancelled) == sorted([streaming.id, formatter_error.id, hook_error.id])
-        assert proxy.request_queue.legacy == []
+        assert _request_frames(proxy).legacy == []
     finally:
         release_stream.set()
         proxy.shutdown()
@@ -1636,7 +1668,7 @@ def test_frontend_preserves_prompt_echo_for_pickled_response_batch(
     )
     try:
         result = proxy.submit(request)
-        assert len(proxy.request_queue.frames) == 1
+        assert len(_request_frames(proxy).frames) == 1
         # A mixed batch can deliver a native response for a protobuf request.
         response = LlmResponse(
             request_id=request.id,
@@ -1665,7 +1697,7 @@ def test_frontend_snapshots_streaming_formatter_containers(
     ChunkRow = namedtuple("ChunkRow", ["ids"])
 
     class TokenHistory(list):
-        pass
+        metadata: MappingProxyType[str, list[int]]
 
     @dataclass(slots=True)
     class SlottedWrap:
@@ -2059,13 +2091,13 @@ def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
     )
     try:
         result = proxy.submit(request)
-        (initial,) = worker_decode_raw_frame(proxy.request_queue.frames[-1], key)
+        (initial,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert initial.streaming
         _dispatch(proxy, request.id, "ab")
-        (cancel,) = worker_decode_raw_frame(proxy.request_queue.frames[-1], key)
+        (cancel,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert isinstance(cancel, CancellingRequest)
         _dispatch(proxy, request.id, "", final=True, reason=FinishReason.CANCELLED)
-        (continuation,) = worker_decode_raw_frame(proxy.request_queue.frames[-1], key)
+        (continuation,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert continuation.id != request.id
         _dispatch(proxy, continuation.id, "c", final=True)
         assert result.result(timeout=2).outputs[0]._postprocess_result == [97, 30, 31, 99]
