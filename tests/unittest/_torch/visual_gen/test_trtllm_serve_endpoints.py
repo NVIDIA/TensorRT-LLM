@@ -2076,6 +2076,139 @@ class TestImageEdit:
                     finally:
                         await client.aclose()
 
+    @pytest.mark.cpu_only
+    @pytest.mark.threadleak(enabled=False)  # fake executor thread stalls until finally
+    @pytest.mark.asyncio
+    async def test_image_edit_shutdown_warns_and_cancels_stalled_waiter(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Shutdown logs a warning and cancels a task whose executor loop stopped polling."""
+        from tensorrt_llm._torch.visual_gen.executor import DiffusionResponse
+        from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+        from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
+
+        class _StallingResultExecutor:
+            def __init__(self) -> None:
+                self._event_loop = asyncio.new_event_loop()
+                self._stop = threading.Event()
+                self._ready = threading.Event()
+                self.waiting = threading.Event()
+                self.stalled = threading.Event()
+                self.release_stall = threading.Event()
+                self.result_ready = asyncio.Event()
+                self.response: DiffusionResponse | None = None
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+
+            async def _serve(self) -> None:
+                self._ready.set()
+                while not self._stop.is_set():
+                    if self.waiting.is_set() and not self.release_stall.is_set():
+                        # Block the executor loop thread directly so queued
+                        # call_soon_threadsafe cancellation callbacks cannot run.
+                        self.stalled.set()
+                        assert self.release_stall.wait(10), "stall gate was never released"
+                    await asyncio.sleep(0.001)
+
+            def _run(self) -> None:
+                asyncio.set_event_loop(self._event_loop)
+                try:
+                    self._event_loop.run_until_complete(self._serve())
+                finally:
+                    pending = asyncio.all_tasks(self._event_loop)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        self._event_loop.run_until_complete(
+                            asyncio.gather(*pending, return_exceptions=True)
+                        )
+                    self._event_loop.close()
+
+            async def await_responses(
+                self, request_id: int, timeout: float | None = None
+            ) -> DiffusionResponse:
+                self.waiting.set()
+                await self.result_ready.wait()
+                assert self.response is not None
+                return self.response
+
+            def shutdown(self) -> None:
+                self.release_stall.set()
+                self._stop.set()
+                self.thread.join(5)
+                assert not self.thread.is_alive()
+
+        gen = self._generator()
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        executor = _StallingResultExecutor()
+        client: httpx.AsyncClient | None = None
+        images = None
+        request_task: asyncio.Task[httpx.Response] | None = None
+        try:
+            assert await asyncio.to_thread(executor._ready.wait, 5)
+            warnings: list[str] = []
+            monkeypatch.setattr(
+                "tensorrt_llm.serve.api.visual_gen.serving_images.logger.warning",
+                warnings.append,
+            )
+            original = gen.generate_async
+
+            def _submit(
+                inputs: str | None = None, params: VisualGenParams | None = None
+            ) -> VisualGenResult:
+                inner = original(inputs=inputs, params=params)
+                executor.response = DiffusionResponse(
+                    request_id=inner.request_id,
+                    output=PipelineOutput(image=inner.result().image),
+                )
+                return VisualGenResult(inner.request_id, executor)
+
+            monkeypatch.setattr(gen, "generate_async", _submit)
+            server, client = _create_async_server(gen, model_name="Qwen/Qwen-Image-Layered")
+            images = server.app.state.visual_gen_serving_images
+            request_task = asyncio.create_task(
+                client.post(
+                    "/v1/images/edits",
+                    json={
+                        "prompt": "split layers",
+                        "image": _b64_white_png_1x1(),
+                        "response_format": "b64_json",
+                    },
+                )
+            )
+            assert await asyncio.to_thread(executor.waiting.wait, 5)
+            assert await asyncio.to_thread(executor.stalled.wait, 5)
+            (gen_task,) = tuple(images._image_edit_tasks)
+
+            await asyncio.wait_for(images._shutdown_image_edit_tasks(), 5)
+            await asyncio.wait_for(
+                asyncio.gather(gen_task, return_exceptions=True),
+                5,
+            )
+
+            assert any("still pending at shutdown" in message for message in warnings), warnings
+            assert gen_task.cancelled()
+            assert not images._image_edit_tasks
+        finally:
+            executor.release_stall.set()
+            try:
+                if request_task is not None:
+                    if not request_task.done():
+                        request_task.cancel()
+                    await asyncio.gather(request_task, return_exceptions=True)
+                if images is not None and (
+                    images._image_edit_submissions or images._image_edit_tasks
+                ):
+                    await asyncio.wait_for(images._shutdown_image_edit_tasks(), 5)
+            finally:
+                try:
+                    executor.shutdown()
+                finally:
+                    if client is not None:
+                        await client.aclose()
+
 
 # =========================================================================
 # _normalize_image_output helper (NVBug 6064029)
