@@ -227,7 +227,28 @@ def may_save_router_state(fleet):
                 "which is last-writer-wins if two gateways ever overlap"
             )
         return True
-    return bool(lock.held)
+    return bool(lock.held) and not bool(getattr(lock, "retired", False))
+
+
+async def save_router_state(fleet):
+    """Persist dirty router state on a worker thread when this process holds the lock."""
+    if not may_save_router_state(fleet):
+        # A gateway without the lock routes and pins exactly as usual,
+        # it just does not own the file. `dirty` is left standing
+        # rather than cleared, so everything pinned while waiting for
+        # the lock lands in the first snapshot taken after it arrives.
+        return False
+    # Snapshot on the loop, write on a thread: at 20000 pins the write
+    # is a 43 ms json.dump onto the shared filesystem, and the snapshot
+    # is what makes it safe to leave the loop.
+    state = fleet.router.snapshot()
+    if state is None:
+        return False
+    write_async = getattr(fleet.router, "write_snapshot_async", None)
+    if callable(write_async):
+        return await write_async(state)
+    await in_thread(fleet.router.write_snapshot, state)
+    return True
 
 
 async def router_state_loop(fleet):
@@ -241,18 +262,7 @@ async def router_state_loop(fleet):
     while True:
         await asyncio.sleep(30)
         try:
-            if not may_save_router_state(fleet):
-                # A gateway without the lock routes and pins exactly as usual,
-                # it just does not own the file. `dirty` is left standing
-                # rather than cleared, so everything pinned while waiting for
-                # the lock lands in the first snapshot taken after it arrives.
-                continue
-            # Snapshot on the loop, write on a thread: at 20000 pins the write
-            # is a 43 ms json.dump onto the shared filesystem, and the snapshot
-            # is what makes it safe to leave the loop.
-            state = fleet.router.snapshot()
-            if state is not None:
-                await in_thread(fleet.router.write_snapshot, state)
+            await save_router_state(fleet)
         except Exception:
             LOG.exception("router state save failed")
 

@@ -612,15 +612,32 @@ def cmd_roll(args):
                 "replacement %s did not come up within %ds; leaving the old "
                 "instance alone" % (job_id, args.timeout)
             )
+        failed_cancels = []
         for stale in old:
             print("  replacement is serving; stopping %s" % stale)
-            subprocess.run(["scancel", stale], check=False)
+            result = subprocess.run(["scancel", stale], capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip()
+                msg = "%s (rc=%d%s)" % (
+                    stale,
+                    result.returncode,
+                    ": " + detail if detail else "",
+                )
+                print("  WARNING: scancel failed for %s" % msg, file=sys.stderr)
+                failed_cancels.append(msg)
+        if failed_cancels:
+            raise FleetError(
+                "failed to cancel old job(s) for %s: %s" % (name, ", ".join(failed_cancels))
+            )
+
+
+PROBE_PATH = "/v1/models"
 
 
 def answers(url, timeout=10):
-    """True when the deployment answers its health endpoint."""
+    """True when the deployment answers the gateway's OpenAI readiness probe."""
     try:
-        with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=timeout) as resp:
+        with urllib.request.urlopen(url.rstrip("/") + PROBE_PATH, timeout=timeout) as resp:
             return resp.status == 200
     except (urllib.error.URLError, OSError):
         return False

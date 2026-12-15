@@ -48,6 +48,8 @@ STRIP_REQUEST_HEADERS = {
 
 MAX_HEAD_BYTES = 64 * 1024
 
+REQUEST_HEAD_TIMEOUT = 15.0
+
 RELAY_CHUNK = 64 * 1024
 
 PENDING_VISIBILITY_GRACE = 60
@@ -410,11 +412,18 @@ def fmt_time(ts):
 # ---------------------------------------------------------------------------
 # HTTP helpers
 # ---------------------------------------------------------------------------
-async def read_head(reader):
+async def read_head(reader, timeout=None):
     """Read up to and including the blank line ending an HTTP head."""
     buf = b""
+    deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
     while b"\r\n\r\n" not in buf:
-        chunk = await reader.read(8192)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("request head timed out after %.1fs" % timeout)
+            chunk = await asyncio.wait_for(reader.read(8192), timeout=remaining)
+        else:
+            chunk = await reader.read(8192)
         if not chunk:
             return None, b""
         buf += chunk

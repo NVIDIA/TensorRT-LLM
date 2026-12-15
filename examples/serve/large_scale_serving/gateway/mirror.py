@@ -16,6 +16,7 @@
 
 import asyncio
 
+from .health import save_router_state
 from .protocol import LOG, STRIP_REQUEST_HEADERS, close, parse_response_head, read_head
 
 
@@ -59,7 +60,7 @@ def _mirror_missed(fleet, target, why):
     """
     misses = fleet.mirror_misses[target] = fleet.mirror_misses[target] + 1
     if misses < fleet.args.mirror_max_misses:
-        return
+        return False
     host, port = target
     # Only the dead target is removed. A backend mirrored to two places where
     # one has gone must keep copying to the other -- the healthy half of an
@@ -75,7 +76,6 @@ def _mirror_missed(fleet, target, why):
     _mirror_count(fleet, target, "disabled")
     # Or a successor would pick the dead target back up from the state file.
     fleet.router.dirty = True
-    fleet.router.save()
     LOG.error(
         "mirror to %s:%d failed %d times in a row (%s); it is no longer being copied to. "
         "Backends affected: %s. POST /_gateway/mirror again once the target is back.",
@@ -85,6 +85,7 @@ def _mirror_missed(fleet, target, why):
         why,
         ", ".join(sorted(stopped)) or "none",
     )
+    return True
 
 
 async def mirror_request(fleet, target, method, path, headers, body, user):
@@ -172,7 +173,8 @@ async def mirror_request(fleet, target, method, path, headers, body, user):
                 # Connected, wrote, and got nothing back that parses as a
                 # response. Not a transport failure and not an answer either.
                 _mirror_count(fleet, target, "no_response")
-                _mirror_missed(fleet, target, "no parsable response")
+                if _mirror_missed(fleet, target, "no parsable response"):
+                    await save_router_state(fleet)
             else:
                 # A target rejecting every copy is as useless as one that is
                 # down, so it counts against the same budget. Without this the
@@ -180,13 +182,15 @@ async def mirror_request(fleet, target, method, path, headers, body, user):
                 # a mirror can run for an hour against a server that processed
                 # none of it.
                 _mirror_count(fleet, target, "rejected_%dxx" % (status // 100))
-                _mirror_missed(fleet, target, "HTTP %d" % status)
+                if _mirror_missed(fleet, target, "HTTP %d" % status):
+                    await save_router_state(fleet)
         except asyncio.CancelledError:
             _mirror_count(fleet, target, "failed")
             raise
         except (OSError, ConnectionError, TimeoutError, asyncio.TimeoutError) as exc:
             _mirror_count(fleet, target, "failed")
-            _mirror_missed(fleet, target, exc)
+            if _mirror_missed(fleet, target, exc):
+                await save_router_state(fleet)
             # One line per distinct failure would be one line per request when
             # a target is down, so this is deliberately quiet; the counters in
             # /_gateway/fleet are the place to notice.

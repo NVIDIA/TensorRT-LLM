@@ -40,6 +40,7 @@ class Backend:
         self.pool = pool
         self.url = record["url"].rstrip("/")
         self.run_dir = record.get("run_dir", "")
+        self.manual = bool(record.get("manual"))
         self.state = record.get("state", "")
         self.end_time = finite_float(record.get("end_time"), "end_time")
         self.heartbeat = finite_float(record.get("heartbeat"), "heartbeat")
@@ -78,6 +79,7 @@ class Backend:
         self.heartbeat = finite_float(record.get("heartbeat"), "heartbeat")
         self.end_time = finite_float(record.get("end_time") or self.end_time, "end_time")
         self.run_dir = record.get("run_dir", self.run_dir)
+        self.manual = bool(record.get("manual"))
         # Normalised the same way as in __init__, so a rewrite that differs
         # only by a trailing slash does not read as a move.
         url = (record.get("url") or "").rstrip("/")

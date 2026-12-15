@@ -58,7 +58,7 @@ Day-to-day:
 ./slurm/fleetctl ... roll a     # replace one instance without dropping traffic
 ./slurm/fleetctl ... down a     # stop one
 ./slurm/fleetctl ... status     # what is running against what is configured
-pytest tests/unittest/serve/large_scale_serving/  # pure stdlib CPU tests, no GPUs needed
+pytest --confcutdir=../../../tests/unittest/serve/large_scale_serving ../../../tests/unittest/serve/large_scale_serving  # pure stdlib CPU tests, no GPUs needed
 ```
 
 ## What is here

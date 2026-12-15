@@ -122,6 +122,7 @@ class FakeBackend(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    server: FakeBackend
     protocol_version = "HTTP/1.1"
     server_version = "fake-backend/1"
 

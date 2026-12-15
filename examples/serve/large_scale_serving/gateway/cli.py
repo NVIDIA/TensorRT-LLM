@@ -32,7 +32,7 @@ from .health import (
     router_state_loop,
     startup_registrations,
 )
-from .protocol import LOG
+from .protocol import LOG, REQUEST_HEAD_TIMEOUT
 from .proxy import Gateway
 from .router import POLICIES, default_policy_dir
 from .supervisor import check_recovery, load_relay_jobs, supervisor_loop
@@ -213,6 +213,13 @@ def parse_args(argv):
         default=20,
         help="consecutive probe timeouts before a backend is taken out of rotation; a refused "
         "connection is acted on immediately regardless",
+    )
+    parser.add_argument(
+        "--client-head-timeout",
+        type=float,
+        default=REQUEST_HEAD_TIMEOUT,
+        help="seconds a client has to finish sending its HTTP request headers before the "
+        "socket is closed (default %.0f; 0 disables)" % REQUEST_HEAD_TIMEOUT,
     )
     parser.add_argument(
         "--upstream-connect-timeout",

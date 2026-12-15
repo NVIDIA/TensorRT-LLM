@@ -743,12 +743,15 @@ write_fleet() {
     # would still print. At one heartbeat per 10s that would flood the job log.
     {
         (
-            printf '{"job_id":"%s","url":"%s","run_dir":"%s","state":"%s",' \
-                "${SLURM_JOB_ID}" "${FLEET_URL}" "${RUN_DIR}" "${state:-unknown}"
-            printf '"end_time":%s,"heartbeat":%s}\n' \
-                "${FLEET_END_TIME}" "$(date +%s)"
-        ) > "${FLEET_FILE}.tmp" \
-            && mv -f "${FLEET_FILE}.tmp" "${FLEET_FILE}"
+            flock -x 9 || exit 0
+            (
+                printf '{"job_id":"%s","url":"%s","run_dir":"%s","state":"%s",' \
+                    "${SLURM_JOB_ID}" "${FLEET_URL}" "${RUN_DIR}" "${state:-unknown}"
+                printf '"end_time":%s,"heartbeat":%s}\n' \
+                    "${FLEET_END_TIME}" "$(date +%s)"
+            ) > "${FLEET_FILE}.tmp" \
+                && mv -f "${FLEET_FILE}.tmp" "${FLEET_FILE}"
+        ) 9>"${FLEET_FILE}.lock" || true
     } 2>/dev/null
     return 0
 }
@@ -869,7 +872,12 @@ deregister_gateway() {
 # here, so the gateway ages entries out by heartbeat rather than trusting this.
 clear_fleet() {
     [[ -n "${FLEET_FILE}" ]] || return 0
-    rm -f "${FLEET_FILE}" "${FLEET_FILE}.tmp" 2>/dev/null || true
+    {
+        (
+            flock -x 9 || exit 0
+            rm -f "${FLEET_FILE}" "${FLEET_FILE}.tmp" 2>/dev/null || true
+        ) 9>"${FLEET_FILE}.lock" || true
+    } 2>/dev/null
     return 0
 }
 
@@ -2165,11 +2173,12 @@ it predates this check; upgrade it, or use curl -XPOST ${url}/_gateway/${action}
 ${url_file} is stale. Refusing to ${action} another deployment's serving jobs."
     fi
 
+    local api_key="${CFG_GATEWAY_API_KEY:-${USER:-$(id -un)}}"
     # Long enough for stop to walk every backend: each one is released and then
     # watched until Slurm confirms the nodes came back.
     case "${action}" in
-        start)  gateway_curl 180 --request POST "${url}/_gateway/start_server" ;;
-        stop)   gateway_curl 180 --request POST "${url}/_gateway/stop_server" ;;
+        start)  gateway_curl 180 --request POST -H "x-api-key: ${api_key}" "${url}/_gateway/start_server" ;;
+        stop)   gateway_curl 180 --request POST -H "x-api-key: ${api_key}" "${url}/_gateway/stop_server" ;;
         status) gateway_curl 30 "${url}/_gateway/health" ;;
     esac || die "cannot reach the gateway at ${url}
 check that its Slurm job is still running: squeue -u ${USER:-$(id -un)} -n ${CFG_NAME}-gateway"

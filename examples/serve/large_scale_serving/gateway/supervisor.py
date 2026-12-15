@@ -22,6 +22,35 @@ import time
 
 from .fleet import SUPERVISOR_LOCK_POLL, PoolView, instance_label, pool_tag
 from .protocol import DEFAULT_POOL, LOG, PENDING_VISIBILITY_GRACE, fmt_time, in_thread
+from .router import registration_path
+
+
+def trusted_run_dir(fleet, backend):
+    """Resolve `run_dir` from trusted fleet metadata, never from HTTP registrations."""
+    if backend is None or getattr(backend, "manual", False):
+        return ""
+    run_dir = backend.run_dir or ""
+    pdir = None
+    pool_dir_fn = getattr(fleet, "pool_dir", None)
+    if callable(pool_dir_fn):
+        try:
+            pdir = pool_dir_fn(backend.pool)
+        except KeyError:
+            pdir = None
+    elif hasattr(fleet, "args"):
+        pdir = getattr(fleet.args, "fleet_dir", None)
+    if pdir:
+        reg = registration_path(pdir, backend.job_id)
+        if reg and os.path.exists(reg):
+            try:
+                with open(reg) as handle:
+                    record = json.load(handle)
+            except (OSError, ValueError):
+                return ""
+            if not isinstance(record, dict) or record.get("manual"):
+                return ""
+            run_dir = record.get("run_dir") or ""
+    return run_dir if isinstance(run_dir, str) else ""
 
 
 async def run_serve_sh(fleet, *serve_args):
@@ -223,7 +252,11 @@ async def stop_server(fleet):
     if fleet.pending and fleet.pending[0] not in fleet.backends:
         # Submitted but never registered, so scancel is the only handle on it.
         targets.append((fleet.pending[0], ""))
-    targets.extend((job_id, b.run_dir) for job_id, b in sorted(fleet.backends.items()))
+    targets.extend(
+        (job_id, trusted_run_dir(fleet, b))
+        for job_id, b in sorted(fleet.backends.items())
+        if not getattr(b, "manual", False)
+    )
     fleet.pending = None
     # The supervisor resubmits whenever a fleet that once had a backend goes
     # empty, which is exactly what is about to happen. Recorded in its own flag
@@ -289,7 +322,11 @@ async def supervise_pending(fleet, now):
     if backend is not None:
         if not backend.healthy and attempt_failed(backend):
             LOG.warning("successor %s failed to start; restarting its retained allocation", job_id)
-            code, out = await run_serve_sh(fleet, "restart", backend.run_dir)
+            run_dir = trusted_run_dir(fleet, backend)
+            if run_dir:
+                code, out = await run_serve_sh(fleet, "restart", run_dir)
+            else:
+                code, out = 1, "no trusted run_dir for %s" % job_id
             if code == 0:
                 fleet.pending = (job_id, now)
             else:
@@ -443,6 +480,9 @@ async def revive_dead_backends(fleet, now):
             continue
         if now - backend.heartbeat > fleet.args.stale_after:
             continue  # controller is not there to act
+        run_dir = trusted_run_dir(fleet, backend)
+        if not run_dir:
+            continue
         tries, last = fleet.revived.get(job_id, (0, 0.0))
         if now - last < fleet.args.revive_cooldown:
             continue
@@ -481,7 +521,7 @@ async def revive_dead_backends(fleet, now):
             fleet.args.revive_limit,
         )
         fleet.revived[job_id] = (tries + 1, now)
-        code, out = await run_serve_sh(fleet, "restart", backend.run_dir)
+        code, out = await run_serve_sh(fleet, "restart", run_dir)
         if code != 0:
             LOG.error("%srestart %s failed (rc=%d): %s", tag, job_id, code, out)
 
@@ -1110,7 +1150,11 @@ async def _supervise_pool(fleet):
         if why is None:
             continue
         LOG.info("%sreclaiming %s (%s, inflight=%d)", tag, job_id, why, inflight)
-        code, out = await run_serve_sh(fleet, "quit", backend.run_dir)
-        if code != 0:
-            LOG.error("%squit %s failed (rc=%d): %s", tag, job_id, code, out)
+        run_dir = trusted_run_dir(fleet, backend)
+        if run_dir:
+            code, out = await run_serve_sh(fleet, "quit", run_dir)
+            if code != 0:
+                LOG.error("%squit %s failed (rc=%d): %s", tag, job_id, code, out)
+        else:
+            LOG.warning("%sskipping quit for %s: no trusted run_dir", tag, job_id)
         fleet.draining.pop(job_id, None)

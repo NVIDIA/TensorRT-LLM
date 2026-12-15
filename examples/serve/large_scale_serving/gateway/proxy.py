@@ -15,6 +15,8 @@
 """Core HTTP/SSE reverse proxy, retry loop, and /_gateway/* admin endpoints."""
 
 import asyncio
+import contextlib
+import fcntl
 import json
 import math
 import os
@@ -22,7 +24,7 @@ import time
 
 from .fleet import Backend, decode_json_object, extra_pool
 from .handover import HANDLERS, HANDOVER_REASONS, INFLIGHT, Handover, spawn
-from .health import PROBE_PATH, is_refusal, note_refusal, probe, probe_addr
+from .health import PROBE_PATH, is_refusal, note_refusal, probe, probe_addr, save_router_state
 from .mirror import mirror_request, mirror_table
 from .protocol import (
     ANONYMOUS_USER,
@@ -31,6 +33,7 @@ from .protocol import (
     HOLD_POLL_INTERVAL,
     LOG,
     RELAY_CHUNK,
+    REQUEST_HEAD_TIMEOUT,
     RETRY_STATUS_PATHS,
     RETRY_STATUSES,
     SSE_ROTATED,
@@ -45,6 +48,7 @@ from .protocol import (
     fmt_time,
     header_value,
     hold_answer,
+    in_thread,
     json_response,
     parse_request_head,
     parse_response_head,
@@ -65,6 +69,62 @@ from .sse import (
     relay_sized_sse,
 )
 from .supervisor import start_server, stop_server
+
+
+def _is_managed_registration_file(reg):
+    """True when `reg` already exists on disk as a non-manual (or unreadable) registration."""
+    if not os.path.exists(reg):
+        return False
+    try:
+        with open(reg) as handle:
+            existing_record = json.load(handle)
+    except (OSError, ValueError):
+        return True
+    return not isinstance(existing_record, dict) or not existing_record.get("manual")
+
+
+@contextlib.contextmanager
+def _registration_lock(reg):
+    """Serialize registration mutations with `serve.sh` via `<reg>.lock`."""
+    lock_path = reg + ".lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _write_manual_registration(reg, record):
+    """Write a manual registration under `<reg>.lock`, refusing to overwrite managed files."""
+    with _registration_lock(reg):
+        if _is_managed_registration_file(reg):
+            return False
+        tmp = "%s.http.%d.%d.tmp" % (reg, os.getpid(), time.time_ns())
+        try:
+            with open(tmp, "w") as handle:
+                json.dump(record, handle)
+            os.replace(tmp, reg)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return True
+
+
+def _remove_manual_registration(reg):
+    """Remove a manual registration under `<reg>.lock`, refusing to delete managed files."""
+    with _registration_lock(reg):
+        if _is_managed_registration_file(reg):
+            return False
+        if os.path.exists(reg):
+            os.remove(reg)
+        return True
 
 
 class Gateway:
@@ -103,8 +163,10 @@ class Gateway:
         started = time.time()
         trace = RequestTrace()
         try:
-            head, rest = await read_head(reader)
+            head_timeout = getattr(self.fleet.args, "client_head_timeout", REQUEST_HEAD_TIMEOUT)
+            head, rest = await read_head(reader, timeout=head_timeout)
             if head is None:
+                await close(writer)
                 return
             method, path, headers = parse_request_head(head)
         # OSError, not just ConnectionError: reader.read raises other OSError
@@ -112,7 +174,7 @@ class Gateway:
         # OSError subclass, so this only widens. Letting one escape means the
         # task dies with an unretrieved exception and close(writer) never runs,
         # leaking the connection.
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, asyncio.TimeoutError) as exc:
             # INFO, not DEBUG: the gateway runs at INFO, so an unparsable
             # client request used to leave no trace whatsoever -- and that is
             # the single failure mode a client-integration bug presents as.
@@ -385,6 +447,9 @@ class Gateway:
             await respond(writer, json_response(payload))
             return
         if path in ("/_gateway/start_server", "/_gateway/stop_server"):
+            if extract_key(headers) not in self.fleet.users:
+                await respond(writer, error_response(401))
+                return
             if method != "POST":
                 await respond(writer, error_response(405))
                 return
@@ -696,7 +761,7 @@ class Gateway:
                 # curl by hand, the dashboard -- says it this way.
                 gone = self.fleet.mirrors.pop(job_id, None)
                 router.dirty = True
-                router.save()
+                await save_router_state(self.fleet)
                 LOG.info("mirror of %s stopped (was %s)", job_id, gone)
                 return 200, {
                     "job_id": job_id,
@@ -726,7 +791,7 @@ class Gateway:
                 if not targets:
                     self.fleet.mirrors.pop(job_id, None)
                 router.dirty = True
-                router.save()
+                await save_router_state(self.fleet)
                 LOG.info(
                     "mirror of %s to %s stopped; %d target(s) remain", job_id, target, len(targets)
                 )
@@ -793,7 +858,7 @@ class Gateway:
             # window between the two is exactly when a handover would hand the
             # successor a table without this in it.
             router.dirty = True
-            router.save()
+            await save_router_state(self.fleet)
             LOG.info(
                 "mirroring %s to %s:%s (%d target(s) total, source healthy=%s, "
                 "target probe=%s%s); responses are read and discarded",
@@ -938,7 +1003,7 @@ class Gateway:
                     ],
                 }
             router.dirty = True
-            router.save()
+            await save_router_state(self.fleet)
             LOG.info("routing changed: %s", changed)
             return 200, {
                 "changed": changed,
@@ -953,7 +1018,7 @@ class Gateway:
             job_id = request.get("backend")
             if job_id in (None, "", False):
                 removed = router.unpin(key)
-                router.save()
+                await save_router_state(self.fleet)
                 LOG.info("unpinned %s (was %s)", key[:40], removed)
                 return 200, {"conversation": key, "unpinned": removed}
             job_id = str(job_id)
@@ -964,7 +1029,7 @@ class Gateway:
                     "known": sorted(self.fleet.backends),
                 }
             router.pin(key, job_id)
-            router.save()
+            await save_router_state(self.fleet)
             LOG.info("pinned %s -> %s", key[:40], job_id)
             return 200, {"conversation": key, "backend": job_id}
 
@@ -1001,10 +1066,18 @@ class Gateway:
                     "error": "job %s is already registered in pool %s" % (job_id, other.pool),
                     "job_id": job_id,
                 }
+            if (other is not None and not other.manual) or _is_managed_registration_file(reg):
+                return 409, {
+                    "error": "job %s is managed by the fleet directory and cannot be overwritten over HTTP"
+                    % job_id,
+                    "job_id": job_id,
+                }
             record = {
                 "job_id": job_id,
                 "url": url.rstrip("/"),
-                "run_dir": str(request.get("run_dir") or ""),
+                # HTTP registrations must never supply a local control directory
+                # for `serve.sh restart`/`quit`.
+                "run_dir": "",
                 "state": str(request.get("state") or "registered by hand"),
                 "end_time": 0,
                 "heartbeat": time.time(),
@@ -1030,14 +1103,31 @@ class Gateway:
                         "url": record["url"],
                         "hint": 'pass "probe": false to register it anyway',
                     }
+            # Re-check after any await so a controller registration arriving
+            # during probing is never clobbered.
+            other = self.fleet.backends.get(job_id)
+            if other is not None and other.pool != pool:
+                return 409, {
+                    "error": "job %s is already registered in pool %s" % (job_id, other.pool),
+                    "job_id": job_id,
+                }
+            if (other is not None and not other.manual) or _is_managed_registration_file(reg):
+                return 409, {
+                    "error": "job %s is managed by the fleet directory and cannot be overwritten over HTTP"
+                    % job_id,
+                    "job_id": job_id,
+                }
             existing = job_id in self.fleet.backends
             try:
-                tmp = reg + ".tmp"
-                with open(tmp, "w") as handle:
-                    json.dump(record, handle)
-                os.replace(tmp, reg)
+                wrote = await in_thread(_write_manual_registration, reg, record)
             except OSError as exc:
                 return 500, {"error": "could not write registration: %s" % exc}
+            if not wrote:
+                return 409, {
+                    "error": "job %s is managed by the fleet directory and cannot be overwritten over HTTP"
+                    % job_id,
+                    "job_id": job_id,
+                }
             # Take effect now rather than at the next sweep, so the caller can
             # send the next request to a fleet that already contains this.
             self.fleet.discover()
@@ -1081,17 +1171,35 @@ class Gateway:
                     "backend": job_id,
                     "known": sorted(self.fleet.backends),
                 }
+            if (known is not None and not known.manual) or _is_managed_registration_file(reg):
+                return 409, {
+                    "error": "job %s is managed by the fleet directory and cannot be removed over HTTP"
+                    % job_id,
+                    "job_id": job_id,
+                }
             # Held out of new placement first. Deleting the file alone works,
             # but every conversation pinned here migrates at once and rebuilds
             # a prefix cache it already had; pausing first lets the ones in
             # flight finish where their cache is. Pass "drain": false to take
             # it out immediately.
             drained = False
+            was_paused = job_id in router.paused
             if request.get("drain", True):
                 router.paused.add(job_id)
                 router.dirty = True
-                router.save()
+                await save_router_state(self.fleet)
                 drained = True
+            current = self.fleet.backends.get(job_id)
+            if (current is not None and not current.manual) or _is_managed_registration_file(reg):
+                if drained and not was_paused:
+                    router.paused.discard(job_id)
+                    router.dirty = True
+                    await save_router_state(self.fleet)
+                return 409, {
+                    "error": "job %s is managed by the fleet directory and cannot be removed over HTTP"
+                    % job_id,
+                    "job_id": job_id,
+                }
             still = router.counts([job_id]).get(job_id, 0)
             if drained and still and not request.get("force"):
                 return 202, {
@@ -1102,14 +1210,23 @@ class Gateway:
                     "these to finish",
                 }
             try:
-                if os.path.exists(reg):
-                    os.remove(reg)
+                removed = await in_thread(_remove_manual_registration, reg)
             except OSError as exc:
                 return 500, {"error": "could not remove registration: %s" % exc}
+            if not removed:
+                if drained and not was_paused:
+                    router.paused.discard(job_id)
+                    router.dirty = True
+                    await save_router_state(self.fleet)
+                return 409, {
+                    "error": "job %s is managed by the fleet directory and cannot be removed over HTTP"
+                    % job_id,
+                    "job_id": job_id,
+                }
             self.fleet.discover()
             router.paused.discard(job_id)
             router.dirty = True
-            router.save()
+            await save_router_state(self.fleet)
             LOG.info(
                 "backend deregistered by hand: %s (%d conversations were pinned)", job_id, still
             )
@@ -1137,7 +1254,7 @@ class Gateway:
         else:
             router.paused.add(job_id)
         router.dirty = True
-        router.save()
+        await save_router_state(self.fleet)
         LOG.info(
             "backend %s %s new conversations",
             job_id,

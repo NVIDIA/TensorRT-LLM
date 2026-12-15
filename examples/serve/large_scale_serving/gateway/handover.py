@@ -572,7 +572,7 @@ class Handover:
         self.server.close()
 
         # -- step 7 --------------------------------------------------------
-        self._release_lock()
+        await self._release_lock()
 
         # -- step 8 --------------------------------------------------------
         try:
@@ -720,7 +720,7 @@ class Handover:
         if written is False:
             LOG.info("handover: --router-state is disabled; nothing to flush")
 
-    def _release_lock(self):
+    async def _release_lock(self):
         """Step 7, via the SupervisorLock on the fleet."""
         lock = getattr(self.fleet, "supervisor_lock", None)
         if lock is None:
@@ -733,6 +733,13 @@ class Handover:
             if not getattr(lock, "held", True):
                 LOG.info("handover: supervisor lock was not held here; nothing to release")
                 return
+            # Stop accepting new router-state writes before dropping flock, and
+            # wait for any in-flight worker-thread snapshot to finish so this
+            # process cannot overwrite the successor's router_state.json.
+            lock.retired = True
+            wait_pending = getattr(self.fleet.router, "wait_pending_saves", None)
+            if callable(wait_pending):
+                await wait_pending()
             lock.release()
         except OSError:
             # Nothing to do about it from here, and the listener is already

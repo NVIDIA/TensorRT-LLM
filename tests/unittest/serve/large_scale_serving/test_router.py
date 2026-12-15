@@ -29,9 +29,11 @@ import shutil
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 _PARENT = os.path.abspath(
     os.path.join(
@@ -2989,6 +2991,7 @@ class PoolSupervision(PoolFixture):
     def test_stop_server_releases_only_the_default_pool(self):
         """The default pool's lifecycle endpoints must not stop jobs another pool's config owns."""
         fleet = self.fleet(k3_config=True)
+        fleet.users = {"tester"}
         glm = self.backend(fleet, "100", gateway.DEFAULT_POOL)
         self.backend(fleet, "200", K3)
         self.assertTrue(fleet.supervisor_lock.acquire())
@@ -3005,7 +3008,12 @@ class PoolSupervision(PoolFixture):
         try:
             asyncio.run(
                 gateway.Gateway(fleet).serve_introspection(
-                    "POST", "/_gateway/stop_server", [], b"", None, writer
+                    "POST",
+                    "/_gateway/stop_server",
+                    [("x-api-key", "tester")],
+                    b"",
+                    None,
+                    writer,
                 )
             )
         finally:
@@ -3122,3 +3130,628 @@ class DefaultOnlyBehaviour(PoolFixture):
         fleet.discover()
         self.assertEqual(["100"], sorted(fleet.backends))
         self.assertEqual("default", getattr(fleet.backends["100"], "pool", "default"))
+
+
+class ReviewHardeningTests(PoolFixture):
+    """Regression tests for lifecycle auth, lock-gated saves, run_dir trust, head timeout, and fleetctl."""
+
+    def _load_fleetctl(self):
+        import importlib.machinery
+        import importlib.util
+
+        path = os.path.join(_PARENT, "slurm", "fleetctl")
+        loader = importlib.machinery.SourceFileLoader("fleetctl_under_test", path)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    def test_lifecycle_endpoints_require_authorized_caller_and_keep_lock_check(self):
+        fleet = self.fleet()
+        fleet.users = {"operator"}
+        invoked = []
+
+        async def fake_start(_view):
+            invoked.append("start")
+            return 200, {"action": "adopted"}
+
+        async def fake_stop(_view):
+            invoked.append("stop")
+            return 200, {"action": "stopped"}
+
+        saved = (gateway.start_server, gateway.stop_server)
+        gateway.start_server, gateway.stop_server = fake_start, fake_stop
+        try:
+            gw = gateway.Gateway(fleet)
+            for path in ("/_gateway/start_server", "/_gateway/stop_server"):
+                for hdrs in ([], [("x-api-key", "intruder")]):
+                    writer = _CapturingWriter()
+                    asyncio.run(gw.serve_introspection("POST", path, hdrs, b"", None, writer))
+                    self.assertEqual(401, writer.status(), (path, hdrs, writer.data))
+            self.assertEqual([], invoked)
+
+            # Authorized without holding the supervisor lock -> still refused with 409.
+            writer = _CapturingWriter()
+            asyncio.run(
+                gw.serve_introspection(
+                    "POST",
+                    "/_gateway/stop_server",
+                    [("x-api-key", "operator")],
+                    b"",
+                    None,
+                    writer,
+                )
+            )
+            self.assertEqual(409, writer.status(), writer.data)
+            self.assertEqual([], invoked)
+
+            # Authorized + lock held -> succeeds.
+            self.assertTrue(fleet.supervisor_lock.acquire())
+            self.addCleanup(fleet.supervisor_lock.release)
+            writer = _CapturingWriter()
+            asyncio.run(
+                gw.serve_introspection(
+                    "POST",
+                    "/_gateway/start_server",
+                    [("x-api-key", "operator")],
+                    b"",
+                    None,
+                    writer,
+                )
+            )
+            self.assertEqual(200, writer.status(), writer.data)
+            self.assertEqual(["start"], invoked)
+        finally:
+            gateway.start_server, gateway.stop_server = saved
+
+    def test_control_and_mirror_saves_respect_supervisor_lock_and_use_worker_thread(self):
+        state_path = os.path.join(self.tmp, "router_state.json")
+        fleet = gateway.Fleet(self.args("--router-state", state_path))
+        self.backend(fleet, "100", gateway.DEFAULT_POOL)
+        thread_calls = []
+        orig_in_thread = gateway.in_thread
+
+        async def recording_in_thread(fn, *args, **kwargs):
+            thread_calls.append(fn.__name__)
+            return await orig_in_thread(fn, *args, **kwargs)
+
+        gateway.in_thread = recording_in_thread
+        try:
+            # Lock not held: control mutation leaves file unwritten and keeps dirty=True.
+            payload = json.dumps({"conversation": "c1", "backend": "100"}).encode()
+
+            async def post_pin():
+                reader = asyncio.StreamReader()
+                reader.feed_data(payload)
+                reader.feed_eof()
+                return await gateway.Gateway(fleet).control(
+                    "/_gateway/pin", b"", reader, [("content-length", str(len(payload)))]
+                )
+
+            code, _ = asyncio.run(post_pin())
+            self.assertEqual(200, code)
+            self.assertFalse(os.path.exists(state_path))
+            self.assertTrue(fleet.router.dirty)
+            self.assertEqual([], thread_calls)
+
+            # Lock held: control mutation persists via in_thread.
+            self.assertTrue(fleet.supervisor_lock.acquire())
+            self.addCleanup(fleet.supervisor_lock.release)
+            code, _ = asyncio.run(post_pin())
+            self.assertEqual(200, code)
+            self.assertTrue(os.path.exists(state_path))
+            self.assertFalse(fleet.router.dirty)
+            self.assertEqual(["write_snapshot"], thread_calls)
+        finally:
+            gateway.in_thread = orig_in_thread
+
+    def test_http_backend_registration_cannot_supply_run_dir_or_overwrite_managed_backend(self):
+        fleet = self.fleet()
+        self.register(self.fleet_dir, "100")
+        fleet.discover()
+        self.assertFalse(fleet.backends["100"].manual)
+
+        def post_backend(payload):
+            raw = json.dumps(payload).encode()
+
+            async def call():
+                reader = asyncio.StreamReader()
+                reader.feed_data(raw)
+                reader.feed_eof()
+                return await gateway.Gateway(fleet).control(
+                    "/_gateway/backend", b"", reader, [("content-length", str(len(raw)))]
+                )
+
+            return asyncio.run(call())
+
+        # Cannot overwrite a filesystem-managed backend over HTTP.
+        code, reply = post_backend(
+            {
+                "job_id": "100",
+                "url": "http://127.0.0.1:9999",
+                "run_dir": "/victim/run",
+                "probe": False,
+            }
+        )
+        self.assertEqual(409, code, reply)
+
+        # New HTTP registration strips run_dir and supervisor never calls serve.sh on it.
+        code, reply = post_backend(
+            {
+                "job_id": "250",
+                "url": "http://127.0.0.1:9998",
+                "run_dir": "/victim/run",
+                "state": "stopped; exited with status 1",
+                "probe": False,
+            }
+        )
+        self.assertEqual(200, code, reply)
+        self.assertEqual("", fleet.backends["250"].run_dir)
+        self.assertTrue(fleet.backends["250"].manual)
+        self.assertEqual("", gateway.trusted_run_dir(fleet, fleet.backends["250"]))
+
+        serve_calls = []
+
+        async def fake_serve_sh(_view, *argv):
+            serve_calls.append(argv)
+            return 0, ""
+
+        saved = gateway.run_serve_sh
+        gateway.run_serve_sh = fake_serve_sh
+        try:
+            asyncio.run(gateway.revive_dead_backends(fleet, time.time()))
+        finally:
+            gateway.run_serve_sh = saved
+        self.assertEqual([], serve_calls)
+
+    def test_client_request_head_deadline_closes_stalled_socket(self):
+        fleet = self.fleet("--client-head-timeout", "0.05")
+        fleet.users = {"tester"}
+
+        class _ClosingWriter(_CapturingWriter):
+            def __init__(self):
+                super().__init__()
+                self.closed = False
+
+            def get_extra_info(self, name, default=None):
+                return ("127.0.0.1", 0) if name == "peername" else default
+
+            def close(self):
+                self.closed = True
+
+            async def wait_closed(self):
+                return None
+
+        async def run():
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"GET /v1/models HTTP/1.1\r\nHost: x\r\n")  # never terminated
+            writer = _ClosingWriter()
+            await gateway.Gateway(fleet)._handle(reader, writer)
+            return writer
+
+        writer = asyncio.run(run())
+        self.assertTrue(writer.closed)
+        self.assertEqual(b"", writer.data)
+
+    def test_fleetctl_answers_uses_v1_models_probe_not_health(self):
+        import http.server
+        import threading
+
+        fleetctl = self._load_fleetctl()
+        self.assertEqual("/v1/models", fleetctl.PROBE_PATH)
+
+        class _HealthOnly(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                code = 200 if self.path == "/health" else 404
+                self.send_response(code)
+                self.end_headers()
+
+        class _ModelsReady(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                code = 200 if self.path == "/v1/models" else 404
+                self.send_response(code)
+                self.end_headers()
+
+        for handler, expected in ((_HealthOnly, False), (_ModelsReady, True)):
+            srv = http.server.HTTPServer(("127.0.0.1", 0), handler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = "http://127.0.0.1:%d" % srv.server_address[1]
+                self.assertEqual(expected, fleetctl.answers(url, timeout=2))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_fleetctl_roll_reports_scancel_failures_and_exits_nonzero(self):
+        import subprocess
+        from unittest import mock
+
+        fleetctl = self._load_fleetctl()
+        cfg = {"instances": [{"name": "a"}]}
+        args = argparse.Namespace(config="fleet.yaml", names=["a"], dry_run=False, timeout=10)
+        scancel_calls = []
+
+        def fake_run(cmd, **kwargs):
+            scancel_calls.append(cmd)
+            if cmd == ["scancel", "101"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "Invalid job id specified")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(fleetctl, "load", return_value=cfg),
+            mock.patch.object(fleetctl, "squeue", return_value={"101": {}, "102": {}}),
+            mock.patch.object(fleetctl, "instance_of", return_value="a"),
+            mock.patch.object(fleetctl, "submit_chain", return_value="200"),
+            mock.patch.object(fleetctl, "wait_serving", return_value=True),
+            mock.patch.object(fleetctl.subprocess, "run", side_effect=fake_run),
+        ):
+            with self.assertRaises(fleetctl.FleetError) as ctx:
+                fleetctl.cmd_roll(args)
+        self.assertEqual([["scancel", "101"], ["scancel", "102"]], scancel_calls)
+        self.assertIn("101", str(ctx.exception))
+        self.assertIn("Invalid job id specified", str(ctx.exception))
+
+    def test_http_registration_respects_undiscovered_and_concurrent_managed_files(self):
+        fleet = self.fleet()
+        # Managed file exists on disk BEFORE discover() runs -> still 409.
+        self.register(self.fleet_dir, "300")
+
+        def post_backend(payload):
+            raw = json.dumps(payload).encode()
+
+            async def call():
+                reader = asyncio.StreamReader()
+                reader.feed_data(raw)
+                reader.feed_eof()
+                return await gateway.Gateway(fleet).control(
+                    "/_gateway/backend", b"", reader, [("content-length", str(len(raw)))]
+                )
+
+            return asyncio.run(call())
+
+        code, reply = post_backend(
+            {"job_id": "300", "url": "http://127.0.0.1:9997", "probe": False}
+        )
+        self.assertEqual(409, code, reply)
+
+        # Managed file arrives DURING await probe() -> still 409 and file preserved.
+        async def probe_while_managed_arrives(_candidate, _timeout):
+            self.register(self.fleet_dir, "301")
+            return "ok"
+
+        saved_probe = gateway.probe
+        gateway.probe = probe_while_managed_arrives
+        try:
+            code, reply = post_backend(
+                {"job_id": "301", "url": "http://127.0.0.1:9996", "probe": True}
+            )
+        finally:
+            gateway.probe = saved_probe
+        self.assertEqual(409, code, reply)
+        with open(os.path.join(self.fleet_dir, "301.json")) as handle:
+            disk = json.load(handle)
+        self.assertFalse(disk.get("manual"))
+        self.assertEqual("/var/runs/301", disk["run_dir"])
+
+        # Updating an existing manual registration serializes with controller
+        # ownership via `<reg>.lock`: if the controller holds the lock and
+        # publishes a managed file first, the HTTP update gets 409.
+        import fcntl
+
+        code, reply = post_backend(
+            {"job_id": "302", "url": "http://127.0.0.1:9994", "probe": False}
+        )
+        self.assertEqual(200, code, reply)
+        reg_302 = os.path.join(self.fleet_dir, "302.json")
+        lock_fd = os.open(reg_302 + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+
+            async def run_contended_update():
+                raw = json.dumps(
+                    {"job_id": "302", "url": "http://127.0.0.1:9993", "probe": False}
+                ).encode()
+                reader = asyncio.StreamReader()
+                reader.feed_data(raw)
+                reader.feed_eof()
+                task = asyncio.create_task(
+                    gateway.Gateway(fleet).control(
+                        "/_gateway/backend", b"", reader, [("content-length", str(len(raw)))]
+                    )
+                )
+                await asyncio.sleep(0.03)
+                # Controller publishes managed file while holding `<reg>.lock`, then unlocks.
+                self.register(self.fleet_dir, "302")
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                return await task
+
+            code, reply = asyncio.run(run_contended_update())
+        finally:
+            os.close(lock_fd)
+        self.assertEqual(409, code, reply)
+        with open(reg_302) as handle:
+            disk = json.load(handle)
+        self.assertFalse(disk.get("manual"))
+        self.assertEqual("/var/runs/302", disk["run_dir"])
+
+    def test_http_backend_remove_refuses_managed_and_concurrent_takeover(self):
+        import gateway.proxy as proxy_mod
+
+        fleet = self.fleet()
+
+        def post_control(path, payload):
+            raw = json.dumps(payload).encode()
+
+            async def call():
+                reader = asyncio.StreamReader()
+                reader.feed_data(raw)
+                reader.feed_eof()
+                return await gateway.Gateway(fleet).control(
+                    path, b"", reader, [("content-length", str(len(raw)))]
+                )
+
+            return asyncio.run(call())
+
+        # Already-managed backend cannot be removed over HTTP.
+        self.register(self.fleet_dir, "303")
+        fleet.discover()
+        code, reply = post_control("/_gateway/backend/remove", {"job_id": "303", "force": True})
+        self.assertEqual(409, code, reply)
+        self.assertTrue(os.path.exists(os.path.join(self.fleet_dir, "303.json")))
+
+        # Manual backend taken over by controller while remove awaits save_router_state:
+        # remove must return 409, restore pause state, and leave the managed file intact.
+        code, reply = post_control(
+            "/_gateway/backend",
+            {"job_id": "304", "url": "http://127.0.0.1:9992", "probe": False},
+        )
+        self.assertEqual(200, code, reply)
+        reg_304 = os.path.join(self.fleet_dir, "304.json")
+
+        async def run_takeover_during_remove():
+            waiting = asyncio.Event()
+            resume = asyncio.Event()
+            calls = 0
+
+            async def slow_save(_fleet):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    waiting.set()
+                    await resume.wait()
+
+            raw = json.dumps({"job_id": "304", "force": True}).encode()
+            reader = asyncio.StreamReader()
+            reader.feed_data(raw)
+            reader.feed_eof()
+            with mock.patch.object(proxy_mod, "save_router_state", side_effect=slow_save):
+                task = asyncio.create_task(
+                    gateway.Gateway(fleet).control(
+                        "/_gateway/backend/remove",
+                        b"",
+                        reader,
+                        [("content-length", str(len(raw)))],
+                    )
+                )
+                await asyncio.wait_for(waiting.wait(), 2)
+                self.register(self.fleet_dir, "304")
+                fleet.discover()
+                self.assertFalse(fleet.backends["304"].manual)
+                resume.set()
+                return await task
+
+        code, reply = asyncio.run(run_takeover_during_remove())
+        self.assertEqual(409, code, reply)
+        self.assertTrue(os.path.exists(reg_304))
+        self.assertNotIn("304", fleet.router.paused)
+        with open(reg_304) as handle:
+            disk = json.load(handle)
+        self.assertFalse(disk.get("manual"))
+        self.assertEqual("/var/runs/304", disk["run_dir"])
+
+    def test_serve_sh_fleet_helpers_skip_mutation_and_stay_alive_when_flock_fails(self):
+        import subprocess
+
+        serve_sh = os.path.join(_PARENT, "slurm", "serve.sh")
+        with open(serve_sh) as handle:
+            text = handle.read()
+        defs = "".join(
+            text[text.index(name + "() {") :].split("\n}", 1)[0] + "\n}\n"
+            for name in ("write_fleet", "clear_fleet")
+        )
+        for action in ("write_fleet", "clear_fleet"):
+            reg = os.path.join(self.fleet_dir, "lockfail_%s.json" % action)
+            with open(reg, "w") as handle:
+                handle.write("sentinel")
+            script = (
+                "set -euo pipefail\n"
+                + defs
+                + 'FLEET_FILE="$1"\n'
+                + 'CONTROL_DIR="$2" SLURM_JOB_ID=42 FLEET_URL=http://127.0.0.1:8000 RUN_DIR="$2" FLEET_END_TIME=0\n'
+                + "flock() { return 73; }\n"
+                + action
+                + "\necho survived\n"
+            )
+            proc = subprocess.run(
+                ["bash", "-c", script, "bash", reg, self.tmp],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertEqual("survived", proc.stdout.strip())
+            self.assertTrue(os.path.exists(reg))
+            with open(reg) as handle:
+                self.assertEqual("sentinel", handle.read())
+
+    def test_stop_server_skips_manual_backends_for_quit_and_scancel(self):
+        fleet = self.fleet()
+        self.backend(fleet, "100", gateway.DEFAULT_POOL)
+        manual_backend = gateway.Backend(
+            {
+                "job_id": "999999",
+                "url": "http://127.0.0.1:9995",
+                "run_dir": "",
+                "state": "registered by hand",
+                "end_time": 0,
+                "heartbeat": time.time(),
+                "manual": True,
+            },
+            pool=gateway.DEFAULT_POOL,
+        )
+        fleet.backends["999999"] = manual_backend
+        serve_calls = []
+        slurm_calls = []
+
+        async def fake_serve_sh(_view, *argv):
+            serve_calls.append(argv)
+            return 0, ""
+
+        async def fake_slurm(*argv):
+            slurm_calls.append(argv)
+            return 0, ""
+
+        saved = (gateway.run_serve_sh, gateway.run_slurm_command)
+        gateway.run_serve_sh, gateway.run_slurm_command = fake_serve_sh, fake_slurm
+        try:
+            code, reply = asyncio.run(gateway.stop_server(fleet.lifecycle_view()))
+        finally:
+            gateway.run_serve_sh, gateway.run_slurm_command = saved
+        self.assertEqual(200, code, reply)
+        self.assertEqual(["100"], reply["released"])
+        self.assertEqual([("quit", fleet.backends["100"].run_dir)], serve_calls)
+        self.assertEqual([], slurm_calls)
+
+    def test_manual_backend_transitions_to_managed_on_controller_refresh(self):
+        fleet = self.fleet()
+        fleet.backends["400"] = gateway.Backend(
+            {
+                "job_id": "400",
+                "url": "http://127.0.0.1:9400",
+                "run_dir": "",
+                "state": "registered by hand",
+                "end_time": 0,
+                "heartbeat": time.time(),
+                "manual": True,
+            },
+            pool=gateway.DEFAULT_POOL,
+        )
+        self.assertTrue(fleet.backends["400"].manual)
+        self.assertEqual("", gateway.trusted_run_dir(fleet, fleet.backends["400"]))
+
+        # Controller writes its normal filesystem record (which omits "manual").
+        self.register(self.fleet_dir, "400")
+        fleet.discover()
+        self.assertFalse(fleet.backends["400"].manual)
+        self.assertEqual("/var/runs/400", gateway.trusted_run_dir(fleet, fleet.backends["400"]))
+
+    def test_handover_release_lock_drains_inflight_router_state_writes(self):
+        state_path = os.path.join(self.tmp, "router_state.json")
+        fleet = gateway.Fleet(self.args("--router-state", state_path))
+        self.assertTrue(fleet.supervisor_lock.acquire())
+        self.addCleanup(fleet.supervisor_lock.release)
+        handover = gateway.Handover(fleet)
+        handover.successor_pid = 12345
+
+        events = []
+        write_started = asyncio.Event()
+        allow_write_finish = asyncio.Event()
+        orig_in_thread = gateway.in_thread
+
+        async def blocking_in_thread(fn, *args, **kwargs):
+            write_started.set()
+            await allow_write_finish.wait()
+            res = await orig_in_thread(fn, *args, **kwargs)
+            events.append("write_done")
+            return res
+
+        orig_release = fleet.supervisor_lock.release
+
+        def recording_release(*args, **kwargs):
+            events.append("lock_released")
+            return orig_release(*args, **kwargs)
+
+        gateway.in_thread = blocking_in_thread
+        fleet.supervisor_lock.release = recording_release
+        try:
+
+            async def run():
+                fleet.router.dirty = True
+                save_task = asyncio.create_task(gateway.save_router_state(fleet))
+                await write_started.wait()
+                release_task = asyncio.create_task(handover._release_lock())
+                await asyncio.sleep(0.02)
+                # Lock is retired so no new saves can start, and flock is NOT released yet.
+                self.assertFalse(gateway.may_save_router_state(fleet))
+                self.assertFalse(release_task.done())
+                self.assertEqual([], events)
+                # Once the in-flight write finishes, release completes strictly after it.
+                allow_write_finish.set()
+                await asyncio.gather(save_task, release_task)
+
+            asyncio.run(run())
+        finally:
+            gateway.in_thread = orig_in_thread
+            fleet.supervisor_lock.release = orig_release
+        self.assertEqual(["write_done", "lock_released"], events)
+
+    def test_handover_release_lock_waits_for_worker_thread_even_if_caller_cancelled(self):
+        state_path = os.path.join(self.tmp, "router_state_cancel.json")
+        fleet = gateway.Fleet(self.args("--router-state", state_path))
+        self.assertTrue(fleet.supervisor_lock.acquire())
+        self.addCleanup(fleet.supervisor_lock.release)
+        handover = gateway.Handover(fleet)
+        handover.successor_pid = 12345
+
+        events = []
+        started = threading.Event()
+        allow_finish = threading.Event()
+        orig_write = fleet.router.write_snapshot
+
+        def delayed_write(state, fsync=False):
+            started.set()
+            allow_finish.wait(5)
+            orig_write(state, fsync=fsync)
+            events.append("write_done")
+
+        orig_release = fleet.supervisor_lock.release
+
+        def recording_release(*args, **kwargs):
+            events.append("lock_released")
+            return orig_release(*args, **kwargs)
+
+        fleet.router.write_snapshot = delayed_write
+        fleet.supervisor_lock.release = recording_release
+        try:
+
+            async def run():
+                fleet.router.dirty = True
+                save_task = asyncio.create_task(gateway.save_router_state(fleet))
+                await asyncio.to_thread(started.wait, 2)
+                self.assertTrue(started.is_set())
+                # Cancel the caller coroutine while the worker thread is still blocked.
+                save_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await save_task
+                release_task = asyncio.create_task(handover._release_lock())
+                await asyncio.sleep(0.03)
+                # Worker thread has not finished yet -> flock must still be held!
+                self.assertFalse(release_task.done())
+                self.assertTrue(fleet.supervisor_lock.held)
+                self.assertEqual([], events)
+                allow_finish.set()
+                await release_task
+
+            asyncio.run(run())
+        finally:
+            fleet.router.write_snapshot = orig_write
+            fleet.supervisor_lock.release = orig_release
+        self.assertEqual(["write_done", "lock_released"], events)

@@ -14,6 +14,7 @@
 # limitations under the License.
 """Conversation key extraction, pinning router, and hot-reloaded routing policies."""
 
+import asyncio
 import collections
 import glob
 import hashlib
@@ -495,6 +496,9 @@ class Router:
         self._write_lock = threading.Lock()
         self._snapshots = itertools.count(1)
         self._written_seq = 0
+        self._pending_saves = 0
+        self._saves_idle = None
+        self._save_tasks = set()
 
     # -- persistence ------------------------------------------------------
     def load(self):
@@ -736,6 +740,45 @@ class Router:
     def save(self):
         self.write_snapshot(self.snapshot())
 
+    async def write_snapshot_async(self, state, fsync=False):
+        """Write a snapshot on a worker thread while tracking actual thread completion."""
+        if state is None:
+            return False
+        self._pending_saves += 1
+        if self._saves_idle is not None:
+            self._saves_idle.clear()
+
+        def _run():
+            if fsync:
+                self.write_snapshot(state, fsync=True)
+            else:
+                self.write_snapshot(state)
+
+        _run.__name__ = "write_snapshot"
+        write_task = asyncio.create_task(in_thread(_run))
+        self._save_tasks.add(write_task)
+
+        def _on_done(fut):
+            self._save_tasks.discard(fut)
+            if not fut.cancelled():
+                exc = fut.exception()
+                if exc is not None:
+                    LOG.warning("background router state write failed: %s", exc)
+            self._pending_saves -= 1
+            if self._pending_saves == 0 and self._saves_idle is not None:
+                self._saves_idle.set()
+
+        write_task.add_done_callback(_on_done)
+        await asyncio.shield(write_task)
+        return True
+
+    async def wait_pending_saves(self):
+        """Wait until every in-flight background snapshot write finishes."""
+        while self._pending_saves > 0:
+            if self._saves_idle is None:
+                self._saves_idle = asyncio.Event()
+            await self._saves_idle.wait()
+
     async def flush_now(self):
         """Persist the pin table right now, changed or not, and wait for it.
 
@@ -763,10 +806,7 @@ class Router:
         with nothing anywhere to say so.
         """
         state = self.snapshot(force=True)
-        if state is None:
-            return False
-        await in_thread(lambda: self.write_snapshot(state, fsync=True))
-        return True
+        return await self.write_snapshot_async(state, fsync=True)
 
     # -- pin table bookkeeping --------------------------------------------
     # `pins` and `_tally` are one structure in two parts. These three are the
