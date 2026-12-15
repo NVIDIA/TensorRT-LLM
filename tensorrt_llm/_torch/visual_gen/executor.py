@@ -1408,7 +1408,18 @@ class DiffusionRemoteClient:
                         logger.info("DiffusionClient: Received READY signal")
 
                     if isinstance(response.output, PipelineOutput):
-                        response.output.to_tensor()
+                        try:
+                            response.output.to_tensor()
+                        except Exception as e:
+                            logger.error(
+                                f"DiffusionClient: Could not rebuild the output of request "
+                                f"{response.request_id}: {e}"
+                            )
+                            response.output.discard_encoded_video()
+                            response = DiffusionResponse(
+                                request_id=response.request_id,
+                                error_msg=f"Receiving the response failed: {e}",
+                            )
 
                     # Schedule the lock acquisition and event setting in the event loop
                     asyncio.run_coroutine_threadsafe(
@@ -1427,6 +1438,8 @@ class DiffusionRemoteClient:
         async with self.lock:
             if response.request_id in self._abandoned_request_ids:
                 self._abandoned_request_ids.discard(response.request_id)
+                if isinstance(response.output, PipelineOutput):
+                    response.output.discard_encoded_video()
                 # The request was abandoned — still mark it complete in the
                 # iteration-stats so ``numActiveRequests`` decrements.
                 if response.request_id != -1:
@@ -1498,8 +1511,10 @@ class DiffusionRemoteClient:
           checks the abandoned set and drops it on arrival.
         """
         async with self.lock:
-            self.completed_responses.pop(request_id, None)
+            dropped = self.completed_responses.pop(request_id, None)
             self._abandoned_request_ids.add(request_id)
+        if dropped is not None and isinstance(dropped.output, PipelineOutput):
+            dropped.output.discard_encoded_video()
 
     def _cleanup_ipc(self):
         """Cleanup IPC."""

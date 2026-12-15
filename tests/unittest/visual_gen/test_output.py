@@ -862,6 +862,63 @@ def test_store_drops_response_for_abandoned_id():
         loop.close()
 
 
+def _staged_mp4(tmp_path: Path) -> tuple[PipelineOutput, Path]:
+    directory = tmp_path / "encode"
+    directory.mkdir()
+    (directory / "video.mp4").write_bytes(b"mp4")
+    return PipelineOutput(encoded_video_path=str(directory / "video.mp4")), directory
+
+
+@pytest.mark.parametrize("abandon_first", [True, False])
+def test_an_abandoned_response_removes_its_mp4(tmp_path, abandon_first):
+    client, loop = _make_minimal_client_state()
+    output, directory = _staged_mp4(tmp_path)
+    resp = DiffusionResponse(request_id=7, output=output)
+    steps = [client.abandon_request_id(7), client._store_response(resp)]
+    try:
+        for step in steps if abandon_first else steps[::-1]:
+            loop.run_until_complete(step)
+        assert 7 not in client.completed_responses
+        assert not directory.exists()
+    finally:
+        loop.close()
+
+
+class _OneResponse:
+    def __init__(self, response):
+        self.responses = [response]
+
+    def poll(self, timeout=None):
+        return bool(self.responses)
+
+    def get(self):
+        return self.responses.pop()
+
+
+def test_a_response_that_cannot_be_rebuilt_completes_its_request_with_an_error(tmp_path):
+    client, loop = _make_minimal_client_state()
+    output, directory = _staged_mp4(tmp_path)
+    client.responses_ipc = _OneResponse(DiffusionResponse(request_id=7, output=output))
+    client._event_loop = loop
+    stored = []
+
+    async def store(response):
+        stored.append(response)
+
+    client._store_response = store
+    try:
+        run_here = lambda coro, _loop: loop.run_until_complete(coro)  # noqa: E731
+        with patch.object(PipelineOutput, "to_tensor", side_effect=RuntimeError("IPC gone")):
+            with patch("asyncio.run_coroutine_threadsafe", run_here):
+                client._process_responses()
+        (response,) = stored
+        assert response.request_id == 7 and response.output is None
+        assert "IPC gone" in response.error_msg
+        assert not directory.exists()
+    finally:
+        loop.close()
+
+
 def test_store_unrelated_response_unaffected_by_abandon():
     """An abandoned id must not block storage of responses for other ids."""
     client, loop = _make_minimal_client_state()
