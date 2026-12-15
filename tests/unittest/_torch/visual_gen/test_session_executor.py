@@ -100,6 +100,7 @@ class CountingPipeline:
     supports_sessions = True
     default_generation_params: Dict[str, Any] = {}
     extra_param_specs: Dict[str, Any] = {}
+    ulysses_ce_use_count: int
     # The worker calls the hooks through the wrapper a real pipeline has.
     run_session_call = BasePipeline.run_session_call
     _run_scoped = BasePipeline._run_scoped

@@ -667,6 +667,7 @@ def test_h3_explicit_head_plan_validated_during_construction(backend: str) -> No
             config=config,
             runtime=runtime,
         )
+        assert isinstance(wrapped, H3UlyssesAttention)
         assert wrapped.ce_exchange is exchange
         if backend == "VANILLA":
             config.parallel.ulysses_head_plan = "per_head"
