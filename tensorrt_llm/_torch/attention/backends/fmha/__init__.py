@@ -42,6 +42,17 @@ from .registry import (
     get_enabled_fmha_lib_classes,
 )
 from .sampling_shared_prefix import SamplingSharedPrefixFmha  # noqa: F401
+from .selection import (
+    FMHA_SELECTION_SCHEMA_VERSION,
+    FmhaRuleCondition,
+    FmhaSelectionContext,
+    FmhaSelectionPolicy,
+    FmhaSelectionRule,
+    FmhaSelectionTrace,
+    FmhaSelector,
+    expand_fmha_lib_names,
+    fmha_lib_name,
+)
 from .triton_custom_mask import TritonCustomMaskFmha
 from .trtllm_gen import TrtllmGenFmha
 from .unfused import UnfusedFmha
@@ -53,6 +64,7 @@ __all__ = [
     "DEFAULT_FMHA_LIBS",
     "FMHA_LIBS",
     "FMHA_LIB_GROUPS",
+    "FMHA_SELECTION_SCHEMA_VERSION",
     "FallbackFmha",
     "FlashInferSparseMlaFmha",
     "FlashInferTrtllmGenFmha",
@@ -61,6 +73,12 @@ __all__ = [
     "FmhaCls",
     "FmhaParams",
     "FmhaPhase",
+    "FmhaRuleCondition",
+    "FmhaSelectionContext",
+    "FmhaSelectionPolicy",
+    "FmhaSelectionRule",
+    "FmhaSelectionTrace",
+    "FmhaSelector",
     "FmhaV2Fmha",
     "Fp4MlaFmha",
     "GqaDecodeFmha",
@@ -75,6 +93,8 @@ __all__ = [
     "TrtllmGenFmha",
     "UnfusedFmha",
     "XqaFmha",
+    "expand_fmha_lib_names",
     "fmha_lib",
+    "fmha_lib_name",
     "get_enabled_fmha_lib_classes",
 ]

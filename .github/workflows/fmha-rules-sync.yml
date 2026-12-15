@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: FMHA Selection Rules Incremental Sync
+
+on:
+  pull_request:
+    paths:
+      - "tensorrt_llm/_torch/attention/backends/fmha/**"
+      - "cpp/tensorrt_llm/thop/*attention*"
+      - "cpp/tensorrt_llm/thop/*fmha*"
+      - "cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/**"
+      - "cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention/**"
+      - "cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention/**"
+      - "cpp/kernels/xqa/**"
+      - "tensorrt_llm/_torch/modeling_v2/models/**/fmha_rules.json"
+  push:
+    branches:
+      - main
+    paths:
+      - "tensorrt_llm/_torch/attention/backends/fmha/**"
+      - "cpp/tensorrt_llm/thop/*attention*"
+      - "cpp/tensorrt_llm/thop/*fmha*"
+      - "cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/**"
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Agent runner mode (dry-run or command)"
+        required: false
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - command
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  detect-and-sync-fmha-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate existing FMHA rule files
+        run: |
+          shopt -s globstar nullglob
+          RULE_FILES=(
+            tensorrt_llm/_torch/modeling_v2/models/**/fmha_rules.json
+            scripts/fmha_selection/examples/*fmha_rules.json
+          )
+          if [ "${#RULE_FILES[@]}" -gt 0 ]; then
+            python3 scripts/fmha_selection/validate_rules.py "${RULE_FILES[@]}" --simulate
+          fi
+
+      - name: Detect FMHA code changes and compute incremental impact
+        id: detect
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p fmha_sync_artifacts
+          set +e
+          python3 scripts/fmha_selection/detect_fmha_changes.py \
+            --include-examples \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --format json \
+            --output fmha_sync_artifacts/manifest.json
+          RC=$?
+          set -e
+          python3 scripts/fmha_selection/detect_fmha_changes.py \
+            --include-examples \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --format markdown \
+            --output fmha_sync_artifacts/report.md || true
+          cat fmha_sync_artifacts/report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RC" -eq 2 ]; then
+            echo "needs_update=true" >> "$GITHUB_OUTPUT"
+          elif [ "$RC" -eq 0 ]; then
+            echo "needs_update=false" >> "$GITHUB_OUTPUT"
+          else
+            exit "$RC"
+          fi
+
+      - name: Trigger incremental FMHA rule update agent
+        if: steps.detect.outputs.needs_update == 'true'
+        env:
+          AGENT_CMD: ${{ vars.FMHA_RULE_UPDATE_AGENT_CMD }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ -n "$AGENT_CMD" ] && [ "${{ inputs.runner || 'command' }}" = "command" ]; then
+            python3 scripts/fmha_selection/trigger_rule_update.py \
+              --include-examples \
+              --base "$BASE_SHA" \
+              --head "$HEAD_SHA" \
+              --runner command \
+              --agent-cmd "$AGENT_CMD" \
+              --artifacts-dir fmha_sync_artifacts
+          else
+            python3 scripts/fmha_selection/trigger_rule_update.py \
+              --include-examples \
+              --base "$BASE_SHA" \
+              --head "$HEAD_SHA" \
+              --runner dry-run \
+              --artifacts-dir fmha_sync_artifacts || true
+            echo "::warning::FMHA code changed and affected selection rules. Configure vars.FMHA_RULE_UPDATE_AGENT_CMD or run scripts/fmha_selection/trigger_rule_update.py locally to incrementally update."
+          fi
+
+      - name: Upload incremental update manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmha-rule-update-manifest
+          path: fmha_sync_artifacts/
