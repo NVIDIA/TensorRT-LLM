@@ -15,6 +15,7 @@
 """Tests for the trust_env decision of the benchmark client sessions."""
 
 import asyncio
+import os
 import urllib.request
 
 import pytest
@@ -24,15 +25,13 @@ from tensorrt_llm.serve.scripts.backend_request_func import env_configured
 
 pytestmark = pytest.mark.cpu_only
 
-PROXY_VARS = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
-
 
 @pytest.fixture
 def netrc_path(monkeypatch, tmp_path):
     """Clear the proxy variables and point NETRC at a file that does not exist yet."""
-    for name in PROXY_VARS:
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.upper(), raising=False)
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
     # On macOS and Windows, getproxies() also reads the system proxy.
     monkeypatch.setattr(urllib.request, "getproxies", urllib.request.getproxies_environment)
     path = tmp_path / "netrc"
