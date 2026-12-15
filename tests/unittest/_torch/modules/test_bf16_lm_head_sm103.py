@@ -129,14 +129,6 @@ def test_sm103_bf16_lm_head_short_logits(monkeypatch):
 
         weight = head.weight[start:end]
 
-        def expect_native(rows):
-            if rows == 6 and len(weight) == _TP8_VOCAB:
-                # This shape must run natively on the SM103 CI image.
-                return True
-            if rows > 6:
-                return False
-            return torch.ops.trtllm.bf16_head_logits_sm103(x[:rows], weight) is not None
-
         def check_logits(actual, inputs):
             assert actual.dtype == torch.bfloat16
             reference = inputs.float() @ weight.float().T
@@ -146,13 +138,14 @@ def test_sm103_bf16_lm_head_short_logits(monkeypatch):
             calls.clear()
             actual = project(x[:rows])
             check_logits(actual, x[:rows])
-            assert calls == [(rows, end - start, expect_native(rows))]
+            # The SM103 CI image supports all three widths for M=1..6.
+            assert calls == [(rows, end - start, rows <= 6)]
 
         graph = torch.cuda.CUDAGraph()
         calls.clear()
         with torch.cuda.graph(graph):
             logits = project(x[:6])
-        assert calls == [(6, end - start, expect_native(6))]
+        assert calls == [(6, end - start, True)]
         x.normal_()
         graph.replay()
         check_logits(logits, x[:6])

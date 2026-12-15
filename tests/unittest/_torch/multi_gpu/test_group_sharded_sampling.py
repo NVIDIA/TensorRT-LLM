@@ -453,10 +453,11 @@ def _run_sm103_dep4(world: int):
     head.weight.zero_()
     # Shard 1 wins the tie despite its larger local index. Shard 3 wins the next
     # replay with a lower score, so stale keys would select the previous token.
-    for r in range(world):
-        head.weight[shard + 17 + r, r] = 2
-        head.weight[3 * shard + r, r] = 2
-        head.weight[3 * shard + r, world + r] = 1
+    max_rows = 4
+    ids = torch.arange(world * max_rows, device="cuda")
+    head.weight[shard + 17 + ids, ids] = 2
+    head.weight[3 * shard + ids, ids] = 2
+    head.weight[3 * shard + ids, len(ids) + ids] = 1
     configure_bf16_head(head)
     worker = DSv4DSparkWorker(
         types.SimpleNamespace(
@@ -484,24 +485,25 @@ def _run_sm103_dep4(world: int):
     with patch.object(grouped, "try_bf16_head_keys", record):
         for rows in (3, 4):
             x = head.weight.new_zeros((rows, 5120))
-            x[:, rank] = 1
+            start = rank * max_rows
+            x[:, start : start + rows].fill_diagonal_(1)
             group.sample(group.logits(x))
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 tokens = group.sample(group.logits(x))
             graph.replay()
-            tied = tokens.clone()
+            results.append((tokens.clone(), (x @ head.weight.T).argmax(-1)))
             x.zero_()
-            x[:, world + rank] = 1
+            start += len(ids)
+            x[:, start : start + rows].fill_diagonal_(1)
             graph.replay()
-            results.append((tied, tokens.clone()))
+            results.append((tokens.clone(), (x @ head.weight.T).argmax(-1)))
 
     # Finish all collective rounds before checking any rank's observations.
     torch.cuda.synchronize()
     assert calls == [(12, True)] * 2 + [(16, False)] * 2
-    for tied, changed in results:
-        assert (tied == shard + 17 + rank).all()
-        assert (changed == 3 * shard + rank).all()
+    for actual, expected in results:
+        assert torch.equal(actual, expected), f"rank {rank}: {actual} != {expected}"
     return True
 
 
