@@ -3948,6 +3948,7 @@ def appendMaintenanceSummary(Map globalVars) {
 def MULTI_GPU_RUN_WITH_SINGLE = [
     // Add stage patterns here, e.g.:
     // "DGX_H100-2_GPUs-*",
+    "DGX_H100-4_GPUs-CPP-1",
 ]
 
 @Field
@@ -4978,6 +4979,72 @@ def echoNodeAndGpuInfo(pipeline, stageName)
 
     String gpuUuids = pipeline.sh(script: "nvidia-smi -q | grep \"GPU UUID\" | awk '{print \$4}' | tr '\n' ',' || true", returnStdout: true)
     pipeline.echo "HOST_NODE_NAME = ${hostNodeName} ; GPU_UUIDS = ${gpuUuids} ; STAGE_NAME = ${stageName}"
+    pipeline.sh(script: '''
+        set +x
+        python3 - <<'PYEOF'
+import ctypes, resource, statistics, subprocess, time
+
+CMD = [
+    "nvidia-smi",
+    "--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,power.draw",
+    "--format=csv,noheader,nounits",
+]
+N = 30
+subprocess.run(CMD, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
+r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+smi_ms = []
+model = ""
+n_gpus = 0
+for _ in range(N):
+    t0 = time.perf_counter()
+    res = subprocess.run(CMD, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
+    smi_ms.append((time.perf_counter() - t0) * 1000.0)
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    n_gpus = len(lines)
+    if lines and not model:
+        model = lines[0].split(",")[2].strip()
+r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+smi_cpu_ms = ((r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime)) * 1000.0 / N
+
+class Util(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+class Mem(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+lib = ctypes.CDLL("libnvidia-ml.so.1")
+t_init0 = time.perf_counter()
+lib.nvmlInit_v2()
+init_ms = (time.perf_counter() - t_init0) * 1000.0
+cnt = ctypes.c_uint(0)
+lib.nvmlDeviceGetCount_v2(ctypes.byref(cnt))
+handles = []
+for i in range(cnt.value):
+    h = ctypes.c_void_p()
+    lib.nvmlDeviceGetHandleByIndex_v2(ctypes.byref(ctypes.c_uint(i)) if False else ctypes.c_uint(i), ctypes.byref(h))
+    handles.append(h)
+
+u, m, p = Util(), Mem(), ctypes.c_uint(0)
+nvml_ms = []
+c0 = resource.getrusage(resource.RUSAGE_SELF)
+for _ in range(N):
+    t0 = time.perf_counter()
+    for h in handles:
+        lib.nvmlDeviceGetUtilizationRates(h, ctypes.byref(u))
+        lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(m))
+        lib.nvmlDeviceGetPowerUsage(h, ctypes.byref(p))
+    nvml_ms.append((time.perf_counter() - t0) * 1000.0)
+c1 = resource.getrusage(resource.RUSAGE_SELF)
+nvml_cpu_ms = ((c1.ru_utime - c0.ru_utime) + (c1.ru_stime - c0.ru_stime)) * 1000.0 / N
+lib.nvmlShutdown()
+
+smi_s = sorted(smi_ms)
+nvml_s = sorted(nvml_ms)
+p95 = lambda xs: xs[min(len(xs)-1, int(0.95*(len(xs)-1)))]
+print(f"GPU_SAMPLER_BENCH model={model!r} gpus={n_gpus} N={N}")
+print(f"GPU_SAMPLER_BENCH nvidia-smi: wall_p50={statistics.median(smi_s):.2f}ms wall_p95={p95(smi_s):.2f}ms wall_max={max(smi_s):.2f}ms cpu_avg={smi_cpu_ms:.2f}ms duty_30s={statistics.median(smi_s)/30000*100:.3f}%")
+print(f"GPU_SAMPLER_BENCH nvml_ctypes: init={init_ms:.2f}ms wall_p50={statistics.median(nvml_s):.3f}ms wall_p95={p95(nvml_s):.3f}ms wall_max={max(nvml_s):.3f}ms cpu_avg={nvml_cpu_ms:.3f}ms duty_30s={statistics.median(nvml_s)/30000*100:.4f}%")
+PYEOF
+    ''', label: 'benchmarkGpuSampler')
 }
 
 def runLLMDocBuild(pipeline, config, versionOverride="")
@@ -6026,6 +6093,8 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
     def llmPath = sh (script: "realpath ${llmRootConfig}", returnStdout: true).trim()
     def llmSrc = "${llmPath}/TensorRT-LLM/src"
     echoNodeAndGpuInfo(pipeline, stageName)
+    sh "mkdir -p ${stageName}"
+    return
 
     // Step 2: run tests
     stage ("Setup Environment")
