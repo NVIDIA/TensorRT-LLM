@@ -6607,7 +6607,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Models both the request's last full prefill chunk (so sliding-window
         groups retain their window plus the chunk) and its last decode step
-        (including beam width and generation draft headroom).
+        (including beam width and generation draft headroom), alongside any
+        resident guard-page and CUDA-graph padding dummy caches that stay
+        allocated for the executor's lifetime.
         """
         seq_len = int(self.max_seq_len)
         if seq_len <= 0:
@@ -6620,6 +6622,15 @@ class KVCacheManagerV2(BaseResourceManager):
         prefill_history = max(0, seq_len - 1 - chunk)
         decode_capacity = max(1, seq_len + gen_headroom)
         decode_history = max(0, seq_len - 1)
+        reserved_descs = [
+            KVCacheDesc(
+                capacity=int(cache.capacity),
+                history_length=int(cache.history_length),
+                beam_width=max(1, int(cache.beam_width)),
+            )
+            for req_id, cache in self.kv_cache_map.items()
+            if req_id >= _GUARD_PAGE_REQUEST_ID
+        ]
         return [
             BatchDesc(
                 [
@@ -6627,7 +6638,8 @@ class KVCacheManagerV2(BaseResourceManager):
                         capacity=prefill_capacity,
                         history_length=prefill_history,
                         beam_width=1,
-                    )
+                    ),
+                    *reserved_descs,
                 ]
             ),
             BatchDesc(
@@ -6636,7 +6648,8 @@ class KVCacheManagerV2(BaseResourceManager):
                         capacity=decode_capacity,
                         history_length=decode_history,
                         beam_width=beam_width,
-                    )
+                    ),
+                    *reserved_descs,
                 ]
             ),
         ]

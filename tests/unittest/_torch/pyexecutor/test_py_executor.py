@@ -2401,6 +2401,64 @@ def test_forward_step_updates_kv_after_model_stream_join(is_v2: bool, forward_fa
         executor._wait_for_model_engine_input_copy.assert_not_called()
 
 
+@pytest.mark.parametrize("forward_fails", [False, True])
+@pytest.mark.parametrize("pool_resized", [True, False])
+def test_forward_step_refreshes_kv_capacity_only_when_borrower_bumps_pool_generation(
+    forward_fails: bool, pool_resized: bool
+) -> None:
+    batch = ScheduledRequests()
+    logits = object()
+    kv_cache_manager = Mock()
+    kv_cache_manager.pool_generation = 0
+
+    def forward(*args: object, **kwargs: object) -> object:
+        if pool_resized:
+            kv_cache_manager.pool_generation = 1
+        if forward_fails:
+            raise RuntimeError("forward failed")
+        return logits
+
+    caller_stream = Mock()
+    executor = _forward_step_executor(types.SimpleNamespace(route_capture=None, forward=forward))
+    executor.kv_cache_manager = kv_cache_manager
+    executor._is_kv_manager_v2 = True
+    executor._oom_kv_borrower = object()
+    executor._last_kv_pool_generation = 0
+    executor._kv_cache_capacity = 100
+    executor._read_kv_cache_capacity = Mock(return_value=64)
+    executor._wait_for_model_engine_input_copy = Mock()
+    with (
+        patch("torch.cuda.current_stream", return_value=caller_stream),
+        patch("torch.cuda.stream", return_value=nullcontext()),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.py_executor.current_cuda_stream",
+            return_value=caller_stream,
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.py_executor.CudaStreamScope",
+            return_value=nullcontext(),
+        ),
+        patch("tensorrt_llm._torch.pyexecutor.py_executor.ExpertStatistic.set_iter"),
+    ):
+        result = PyExecutor._forward_step(executor, batch)
+
+    if forward_fails:
+        assert result is None
+        executor._handle_errors.assert_called_once_with("forward failed")
+    else:
+        assert result is logits
+        executor._handle_errors.assert_not_called()
+
+    if pool_resized:
+        executor._read_kv_cache_capacity.assert_called_once_with()
+        assert executor._last_kv_pool_generation == 1
+        assert executor._kv_cache_capacity == 64
+    else:
+        executor._read_kv_cache_capacity.assert_not_called()
+        assert executor._last_kv_pool_generation == 0
+        assert executor._kv_cache_capacity == 100
+
+
 class MockPyExecutor:
     """A mock PyExecutor class for testing request handling logic.
 

@@ -15196,6 +15196,8 @@ class PyExecutor:
                 enable_spec_decode=self.enable_spec_decode,
                 runtime_draft_len=self.runtime_draft_len)
 
+        oom_borrower = (getattr(self, "_oom_kv_borrower", None) if
+                        self._is_kv_manager_v2 and not self.is_warmup else None)
         try:
             # Test-only fault injection: fail the Nth non-warmup forward step
             # (1-based, comma-separated list) so the forward-error survival
@@ -15226,9 +15228,6 @@ class PyExecutor:
                 self.execution_stream.wait_event(
                     self._stream_ordering_events[0])
             self._attach_encoder_output_to_execution_stream(scheduled_requests)
-            oom_borrower = (getattr(self, "_oom_kv_borrower", None)
-                            if self._is_kv_manager_v2 and not self.is_warmup
-                            else None)
             if oom_borrower is not None:
                 borrow_scope = use_kv_cache_borrower(oom_borrower)
             else:
@@ -15320,24 +15319,11 @@ class PyExecutor:
             self._handle_errors(error_msg)
             return None
         finally:
-            if self._is_kv_manager_v2:
-                self._refresh_kv_cache_capacity_if_resized()
-
-    def _refresh_kv_cache_capacity_if_resized(self) -> None:
-        """Refresh cached KV capacity whenever an attached OOM borrower resized the pools."""
-        oom_borrower = getattr(self, "_oom_kv_borrower", None)
-        if oom_borrower is None or self.is_warmup:
-            return
-        pool_gen = getattr(self.kv_cache_manager, "pool_generation", 0)
-        last_gen = getattr(self, "_last_kv_pool_generation", None)
-        if last_gen is None:
-            self._last_kv_pool_generation = pool_gen
-            if oom_borrower.borrow_events > 0:
-                self._kv_cache_capacity = self._read_kv_cache_capacity()
-            return
-        if pool_gen != last_gen:
-            self._last_kv_pool_generation = pool_gen
-            self._kv_cache_capacity = self._read_kv_cache_capacity()
+            if oom_borrower is not None:
+                pool_gen = self.kv_cache_manager.pool_generation
+                if pool_gen != self._last_kv_pool_generation:
+                    self._last_kv_pool_generation = pool_gen
+                    self._kv_cache_capacity = self._read_kv_cache_capacity()
 
     def _update_generation_requests_that_will_complete_next_iteration(
             self, generation_requests: list[LlmRequest]):
