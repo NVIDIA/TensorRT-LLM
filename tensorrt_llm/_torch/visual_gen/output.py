@@ -20,6 +20,7 @@ without adding host syncs in the hot path; the implicit sync from
 occurs when the response is consumed.
 """
 
+import logging
 import shutil
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -120,9 +121,24 @@ class PipelineOutput:
         for f in fields(self):
             v = getattr(self, f.name)
             if isinstance(v, dict) and "method_key" in v:
-                # Rebuilding consumes the handle, even if the copy then fails.
-                setattr(self, f.name, None)
-                setattr(self, f.name, SharedTensorContainer.from_dict(v).get_local_view().clone())
+                # Clearing the field records consumption, including when subsequent
+                # view construction or cloning fails.
+                def acquired():
+                    setattr(self, f.name, None)
+
+                try:
+                    tensor = SharedTensorContainer.consume_view(v, acquired)
+                except BaseException:
+                    if getattr(self, f.name) is v:
+                        acquired()
+                        try:
+                            SharedTensorContainer.release_dict(v)
+                        except Exception:
+                            logging.getLogger(__name__).warning(
+                                "Could not release unconsumed %s handle", f.name, exc_info=True
+                            )
+                    raise
+                setattr(self, f.name, tensor.clone())
 
     def release_handles(self) -> None:
         """Consume the handle dicts that will not be rebuilt, so the producer can free them.
