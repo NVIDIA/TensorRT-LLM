@@ -130,7 +130,6 @@ def test_verify_logits_go_through_the_worker_with_the_exchange(monkeypatch, exch
     layer = SimpleNamespace(spec_metadata=None)
     shell.draft_model = SimpleNamespace(mtp_layers=[layer])
     shell.vision_tower = None
-    monkeypatch.setattr(M._vision, "multimodal_embeds", lambda tower, kwargs: None)
     spec_md = SimpleNamespace(gather_ids=torch.tensor([0, 2]))
     md = SimpleNamespace(padded_num_tokens=None)
     out = shell.forward(md, torch.zeros(3, dtype=torch.int32), None, spec_metadata=spec_md)

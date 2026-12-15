@@ -7,7 +7,8 @@ Extents that follow the engine or the step (pool pages, block-table shape and ro
 count) are `do_not_specialize` and the metadata pointers `do_not_specialize_on_alignment`;
 geometry, strides and launch tiles stay constexpr. Outputs are bitwise equal to the shared
 launchers': the bodies differ only in unsigned range compares under `tl.assume` (decode and
-store kernels) and row-major split-K partials in the 64-split bucket.
+store kernels) and row-major split-K partials in the 64-split bucket, and prefill-sized K/V
+appends store several rows a program (a move either way).
 """
 
 from __future__ import annotations
@@ -52,11 +53,17 @@ def _pdl_enabled(rows: int) -> bool:
 
 #: Warps of a K/V append program (a store is a move: the warp count cannot change the result).
 _KV_STORE_WARPS = 4
+#: Rows a program of the multi-row K/V append, and the fewest rows it takes: more than a decode
+#: step's 1024, so decode steps keep the one-row kernel.
+_KV_STORE_ROWS = 16
+_KV_STORE_ROWS_MIN = 2048
 
 
-def splitk_launch_config(rows: int, num_kv_heads: int, selected_width: int) -> tuple[int, int, int]:
-    """(BLOCK_N, splits, warps) by `rows * num_kv_heads`: the shared launcher's five buckets,
-    kept as they are so every launch reduces in the shared kernel's order."""
+def splitk_launch_config(
+    rows: int, num_kv_heads: int, selected_width: int, cache_dtype: torch.dtype
+) -> tuple[int, int, int]:
+    """(BLOCK_N, splits, warps) by `rows * num_kv_heads` and, past 512, the pool dtype: the shared
+    launcher's buckets, kept as they are so every launch reduces in the shared kernel's order."""
     base_programs = rows * num_kv_heads
     if base_programs <= 4:
         block_n, target_splits, num_warps = 16, 64, 4
@@ -66,6 +73,8 @@ def splitk_launch_config(rows: int, num_kv_heads: int, selected_width: int) -> t
         block_n, target_splits, num_warps = 64, 8, 2
     elif base_programs <= 512:
         block_n, target_splits, num_warps = 64, 4, 2
+    elif cache_dtype == torch.float8_e4m3fn:
+        block_n, target_splits, num_warps = 128, 2, 4
     else:
         block_n, target_splits, num_warps = 64, 1, 2
     num_tiles = triton.cdiv(selected_width, block_n)
@@ -172,6 +181,109 @@ def _qsa_kv_store_stable_kernel(
     )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "num_rows",
+        "num_pages",
+        "num_requests",
+        "page_table_width",
+        "block_table_stride_request",
+    ],
+    do_not_specialize_on_alignment=["request_indices", "logical_positions", "block_table"],
+)
+def _qsa_kv_store_rows_stable_kernel(
+    k,
+    v,
+    k_cache,
+    v_cache,
+    request_indices,
+    logical_positions,
+    block_table,
+    num_rows,
+    num_pages,
+    num_requests,
+    page_table_width,
+    k_stride_row: tl.constexpr,
+    k_stride_head: tl.constexpr,
+    v_stride_row: tl.constexpr,
+    v_stride_head: tl.constexpr,
+    k_cache_stride_page: tl.constexpr,
+    k_cache_stride_head: tl.constexpr,
+    k_cache_stride_token: tl.constexpr,
+    v_cache_stride_page: tl.constexpr,
+    v_cache_stride_head: tl.constexpr,
+    v_cache_stride_token: tl.constexpr,
+    block_table_stride_request,
+    HEAD_DIM: tl.constexpr,
+    TOKENS_PER_BLOCK: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """`_qsa_kv_store_stable_kernel` over `ROWS` rows of one KV head a program, for unit inner
+    strides and a power-of-two head dim."""
+    tl.assume(num_pages > 0)
+    tl.assume(num_requests > 0)
+    tl.assume(page_table_width > 0)
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    head = tl.program_id(1)
+    dims = tl.arange(0, HEAD_DIM)
+    in_range = rows < num_rows
+    request = tl.load(request_indices + rows, mask=in_range, other=-1).to(tl.int32)
+    logical = tl.load(logical_positions + rows, mask=in_range, other=-1).to(tl.int32)
+    page_column = logical // TOKENS_PER_BLOCK
+    token_in_page = logical % TOKENS_PER_BLOCK
+    valid_page_lookup = (
+        in_range
+        & (request.to(tl.uint32) < num_requests.to(tl.uint32))
+        & (logical.to(tl.uint32) < (page_table_width * TOKENS_PER_BLOCK).to(tl.uint32))
+    )
+    page32 = tl.load(
+        block_table + request * block_table_stride_request + page_column,
+        mask=valid_page_lookup,
+        other=-1,
+    )
+    valid = (valid_page_lookup & (page32.to(tl.uint32) < num_pages.to(tl.uint32)))[:, None]
+    page = page32.to(tl.int64)[:, None]
+    rows64 = rows.to(tl.int64)[:, None]
+    slot = token_in_page[:, None]
+    k_values = tl.load(
+        k + rows64 * k_stride_row + head * k_stride_head + dims[None, :], mask=valid, other=0.0
+    )
+    v_values = tl.load(
+        v + rows64 * v_stride_row + head * v_stride_head + dims[None, :], mask=valid, other=0.0
+    )
+    tl.store(
+        k_cache
+        + page * k_cache_stride_page
+        + head * k_cache_stride_head
+        + slot * k_cache_stride_token
+        + dims[None, :],
+        k_values,
+        mask=valid,
+    )
+    tl.store(
+        v_cache
+        + page * v_cache_stride_page
+        + head * v_cache_stride_head
+        + slot * v_cache_stride_token
+        + dims[None, :],
+        v_values,
+        mask=valid,
+    )
+
+
+def _kv_store_rows_layout(k, v, k_cache, v_cache, request_indices, logical_positions, block_table):
+    """Whether a checked call takes `_qsa_kv_store_rows_stable_kernel`."""
+    head_dim = k.shape[2]
+    return (
+        k.shape[0] >= _KV_STORE_ROWS_MIN
+        and head_dim & (head_dim - 1) == 0
+        and k.stride(2) == v.stride(2) == k_cache.stride(3) == v_cache.stride(3) == 1
+        and block_table.stride(1) == 1
+        and request_indices.is_contiguous()
+        and logical_positions.is_contiguous()
+    )
+
+
 def _qsa_paged_kv_store(
     *,
     k: torch.Tensor,
@@ -183,7 +295,8 @@ def _qsa_paged_kv_store(
     block_table: torch.Tensor,
     tokens_per_block: int,
 ) -> None:
-    """`triton_qsa_paged_kv_store`'s contract and checks, on `_qsa_kv_store_stable_kernel`."""
+    """`triton_qsa_paged_kv_store`'s contract and checks, on `_qsa_kv_store_stable_kernel`
+    (from `_KV_STORE_ROWS_MIN` rows `_qsa_kv_store_rows_stable_kernel`)."""
     if k.shape != v.shape or k.ndim != 3:
         raise ValueError("QSA K and V inputs must have matching [tokens, heads, dim] shapes")
     if k_cache.shape != v_cache.shape or k_cache.ndim != 4:
@@ -227,6 +340,20 @@ def _qsa_paged_kv_store(
     if k_cache.shape[0] == 0 or block_table.shape[0] == 0 or block_table.shape[1] == 0:
         raise ValueError("QSA K/V store requires non-empty cache and block-table geometry")
 
+    if _kv_store_rows_layout(
+        k, v, k_cache, v_cache, request_indices, logical_positions, block_table
+    ):
+        _qsa_kv_store_rows_stable_kernel[(triton.cdiv(rows, _KV_STORE_ROWS), num_kv_heads)](
+            k, v, k_cache, v_cache, request_indices, logical_positions, block_table,
+            rows, k_cache.shape[0], block_table.shape[0], block_table.shape[1],
+            k.stride(0), k.stride(1), v.stride(0), v.stride(1),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+            block_table.stride(0),
+            HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, ROWS=_KV_STORE_ROWS,
+            num_warps=_KV_STORE_WARPS,
+        )  # fmt: skip
+        return
     block_dim = triton.next_power_of_2(head_dim)
     _qsa_kv_store_stable_kernel[(rows, num_kv_heads)](
         k,
@@ -265,9 +392,10 @@ def _qsa_paged_kv_store(
 
 
 class QsaPagedKvStoreStable(OpWrapper):
-    """`triton_qsa_paged_kv_store` on `_qsa_kv_store_stable_kernel`: every row's K and V into
-    its request's page of the HND pool, in place. The entry `qsa_paged_kv_store` (its own
-    module) calls this and carries the cells."""
+    """`triton_qsa_paged_kv_store` on `_qsa_kv_store_stable_kernel` (from `_KV_STORE_ROWS_MIN`
+    rows `_qsa_kv_store_rows_stable_kernel`): every row's K and V into its request's page of the
+    HND pool, in place. The entry `qsa_paged_kv_store` (its own module) calls this and carries
+    the cells."""
 
     def __call__(
         self,
@@ -458,7 +586,8 @@ def _qsa_prefill_pair_stable_kernel(
         scores = tl.dot(query_values, keys) * softmax_scale * _LOG2_E
         scores = tl.where(valid[None, :], scores, -float("inf"))
         next_max = tl.maximum(running_max, tl.max(scores, axis=1))
-        correction = tl.math.exp2(running_max - next_max)
+        # Until the loop meets a valid token both maxima are -inf, and their difference is NaN.
+        correction = tl.where(next_max == -float("inf"), 1.0, tl.math.exp2(running_max - next_max))
         probabilities = tl.where(
             valid[None, :],
             tl.math.exp2(scores - next_max[:, None]),
@@ -621,7 +750,8 @@ def _qsa_splitk_stable_kernel(
         scores *= softmax_scale * _LOG2_E
         scores = tl.where(valid[None, :], scores, -float("inf"))
         next_max = tl.maximum(running_max, tl.max(scores, axis=1))
-        correction = tl.math.exp2(running_max - next_max)
+        # Until the split meets a valid token both maxima are -inf, and their difference is NaN.
+        correction = tl.where(next_max == -float("inf"), 1.0, tl.math.exp2(running_max - next_max))
         probabilities = tl.where(
             valid[None, :],
             tl.math.exp2(scores - next_max[:, None]),
@@ -770,7 +900,9 @@ def can_fuse_splitk_output_gate(
             return False
     else:
         return False
-    _, num_splits, _ = splitk_launch_config(rows, k_cache.shape[1], selected_tokens.shape[1])
+    _, num_splits, _ = splitk_launch_config(
+        rows, k_cache.shape[1], selected_tokens.shape[1], k_cache.dtype
+    )
     return num_splits > 1
 
 
@@ -855,6 +987,8 @@ def _qsa_paged_sparse_gqa(
 
     base_programs = rows * num_kv_heads
     if query_positions is not None and base_programs > 512:
+        if output_gate is not None:
+            raise ValueError("QSA causal-prefix launch cannot fuse an output gate")
         final_topk = selected_tokens.shape[1]
         token_topk = final_topk - compress_ratio + 1
         if token_topk <= 0 or token_topk % compress_ratio:
@@ -876,7 +1010,7 @@ def _qsa_paged_sparse_gqa(
         return output
 
     block_n, num_splits, num_warps = splitk_launch_config(
-        rows, num_kv_heads, selected_tokens.shape[1]
+        rows, num_kv_heads, selected_tokens.shape[1], k_cache.dtype
     )
     use_pdl = num_splits > 1 and _pdl_enabled(rows)
     # Row-major partials in the 64-split bucket (`splitk_launch_config`: rows x KV heads <= 4).
@@ -1192,11 +1326,15 @@ def _merge_constexprs(num_q_heads, head_dim, num_splits, use_pdl, row_major, out
 _BUCKET_ROWS = (1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 128, 129, 256, 257, 512, 513)
 
 
-def decode_bucket_variants(num_kv_heads: int, selected_width: int) -> list[tuple]:
+def decode_bucket_variants(
+    num_kv_heads: int, selected_width: int, cache_dtype: torch.dtype
+) -> list[tuple]:
     """`(block_n, num_splits, num_warps, use_pdl, row_major)` of every split-K launch, any rows."""
     seen = []
     for rows in _BUCKET_ROWS:
-        block_n, num_splits, num_warps = splitk_launch_config(rows, num_kv_heads, selected_width)
+        block_n, num_splits, num_warps = splitk_launch_config(
+            rows, num_kv_heads, selected_width, cache_dtype
+        )
         variant = (
             block_n,
             num_splits,
@@ -1253,7 +1391,7 @@ def _warm_decode_buckets(
     rows = q.shape[0]
     num_q_heads, head_dim = q.shape[1], q.shape[2]
     scratch = torch.empty(16, dtype=torch.float32, device=q.device)
-    variants = decode_bucket_variants(k_cache.shape[1], selected_tokens.shape[1])
+    variants = decode_bucket_variants(k_cache.shape[1], selected_tokens.shape[1], k_cache.dtype)
     splitk, merge = [], []
     for block_n, num_splits, num_warps, use_pdl, row_major in variants:
         partials = (output, output) if num_splits == 1 else (scratch, scratch)

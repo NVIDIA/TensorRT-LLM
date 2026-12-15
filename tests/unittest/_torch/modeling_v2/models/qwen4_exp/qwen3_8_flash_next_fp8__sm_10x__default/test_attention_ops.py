@@ -411,6 +411,17 @@ class _KvEnginePool:
         _check(cuda_drv.cuMemAddressFree(cuda_drv.CUdeviceptr(self.va), self.size))
 
 
+def _no_slot_rows(spec, args) -> None:
+    """Rows 100 to 103 take a negative and an out-of-table request, then a negative and an
+    out-of-table position; the pages under rows 300 and 900 go past the pool and unallocated."""
+    requests, positions = args["request_indices"], args["logical_positions"]
+    tpb = spec["tokens_per_block"]
+    requests[100], requests[101] = -1, spec["slots"]
+    positions[102], positions[103] = -3, spec["width"] * tpb
+    for row, entry in ((300, spec["pages"] + 7), (900, -1)):
+        args["block_table"][int(requests[row]), int(positions[row]) // tpb] = entry
+
+
 def _kv_store_build(spec, seed: int):
     """`(op kwargs, pool)`: a contiguous pool, or a `_KvEnginePool` for a `pool="engine"` cell."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -437,7 +448,7 @@ def _kv_store_build(spec, seed: int):
         used += cols
         allocated_cols.append(cols)
     assert used <= pages and len(segments) <= slots, "pool or table too small for the batch"
-    if spec["hole"] is not None:
+    if spec["hole"] == "unallocated_page":
         request, position = _hole(spec, table, allocated_cols)
         requests.append(request)
         positions.append(position)
@@ -467,6 +478,8 @@ def _kv_store_build(spec, seed: int):
         logical_positions=torch.tensor(positions, dtype=spec["position_dtype"], device=DEV),
         block_table=table, tokens_per_block=tpb,
     )  # fmt: skip
+    if spec["hole"] == "no_slot_rows":
+        _no_slot_rows(spec, args)
     return args, pool
 
 
@@ -1631,6 +1644,53 @@ def test_stable_kernels_are_the_shared_launchers(check, cell) -> None:
     check(cell)
 
 
+def test_stable_split_k_reads_past_an_empty_first_tile() -> None:
+    """A split whose first tile selects no valid token still attends its later tiles."""
+    # MV2-EXCEPTION(unit-test): regression test; a split that began on an empty tile dropped
+    # its later tokens in #23534
+    gen = torch.Generator(device=DEV).manual_seed(41)
+    rows, d = 300, 256
+    cache = torch.randn(2, 7, 2, 32, d, generator=gen, device=DEV).to(torch.float8_e4m3fn)
+    # 600 programs over an e4m3 pool split 448 columns into two splits of two 128-token tiles,
+    # and every other row leaves the second split's first tile empty.
+    selected = torch.randint(-1, 128, (rows, 448), generator=gen, device=DEV, dtype=torch.int32)
+    selected[::2, 256:384] = -1
+    args = dict(
+        q=torch.randn(rows, 24, d, generator=gen, device=DEV, dtype=torch.bfloat16),
+        k_cache=cache[0],
+        v_cache=cache[1],
+        block_table=torch.tensor([[5, 0, 3, 1], [2, 6, 4, 0]], dtype=torch.int32, device=DEV),
+        selected_tokens=selected,
+        request_indices=torch.arange(rows, dtype=torch.int32, device=DEV) % 2,
+        tokens_per_block=32,
+        softmax_scale=d**-0.5,
+    )
+    got = _stable.qsa_paged_sparse_gqa(**args)
+    assert torch.equal(_bits(got), _bits(_stable.qsa_paged_sparse_gqa.reference(**args)))
+
+
+def test_stable_causal_prefix_launch_refuses_an_output_gate() -> None:
+    """Past 512 programs query positions take the causal-prefix kernel, which reads no gate, so
+    the stable entry refuses one instead of returning ungated rows."""
+    rows, d = 300, 256
+    q = torch.randn(rows, 24, d, device=DEV, dtype=torch.bfloat16)
+    cache = torch.zeros(2, 2, 32, d, device=DEV).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="causal-prefix launch cannot fuse an output gate"):
+        _stable.qsa_paged_sparse_gqa(
+            q=q,
+            k_cache=cache,
+            v_cache=cache,
+            block_table=torch.zeros(1, 2, dtype=torch.int32, device=DEV),
+            selected_tokens=torch.full((rows, 259), -1, dtype=torch.int32, device=DEV),
+            request_indices=torch.zeros(rows, dtype=torch.int32, device=DEV),
+            tokens_per_block=32,
+            softmax_scale=d**-0.5,
+            query_positions=torch.zeros(rows, dtype=torch.int32, device=DEV),
+            compress_ratio=4,
+            output_gate=torch.randn_like(q),
+        )
+
+
 # `DecodeTarget._attention_block` at the checkpoint's shapes for one rank of a layout.
 
 PRL_DEV, PRL_BF, PRL_F8 = "cuda", torch.bfloat16, torch.float8_e4m3fn
@@ -2461,6 +2521,38 @@ def test_mixed_step_generation_rows_compile_nothing_after_the_decode_warmup(monk
         assert set(_sgg_mod._COMPILED) == compiled, f"{requests} ungated requests compiled"
         _gqa_compare(out, _sgg_op.reference(**ungated, rows_per_request=rpr))
         _gqa_compare(out, _sgc_op(**ungated))
+
+
+@pytest.mark.skipif(
+    not archs.fast_path("qsa_grouped_decode", torch.cuda.get_device_capability()),
+    reason="the request-grouped kernel launches on SM103 / SM107 only",
+)
+def test_warm_compiles_what_ungated_calls_of_its_geometry_launch(monkeypatch) -> None:
+    """`warm` with an unwritten selection over a pool no call has used, as the draft step warms
+    the draft-extend step's geometry: ungated calls of that geometry afterwards, at a split plan
+    and at the balanced one, compile nothing and are within the band of the reference."""
+    monkeypatch.setattr(_sgg_mod, "_COMPILED", {})
+    monkeypatch.setattr(_sgg_mod, "_PLANNED", set())
+    first = _sgg_mod._num_sms(0) + 8
+    spec = _sgg_mod._grouped(
+        dict(_sgg_mod._TEP2, slots=first), first, step=300, **_sgg_mod._TEP2_ROW
+    )
+    rpr, seed = spec["rows_per_request"], 6200
+    args = _sgc_build(spec, seed)
+    args["selected_tokens"].copy_(_sgg_selection(spec, seed + 5))
+    ungated = {k_: v for k_, v in args.items() if k_ != "output_gate"}
+    unwritten = torch.empty_like(ungated["selected_tokens"])
+    _sgg_op.warm(**dict(ungated, selected_tokens=unwritten), rows_per_request=rpr)
+    compiled = set(_sgg_mod._COMPILED)
+    assert compiled, "warm compiled nothing"
+    sliced = ("q", "selected_tokens", "request_indices")
+    # A split plan, then the balanced plan (one KV head: a unit a request).
+    for requests in (40, _sgg_mod.BALANCED_MIN_UNITS):
+        rows = requests * rpr
+        batch = {k_: (v[:rows] if k_ in sliced else v) for k_, v in ungated.items()}
+        out = _sgg_op(**batch, rows_per_request=rpr)
+        assert set(_sgg_mod._COMPILED) == compiled, f"{requests} requests compiled"
+        _gqa_compare(out, _sgg_op.reference(**batch, rows_per_request=rpr))
 
 
 # ---- the FP8 KV range probe (`TRTLLM_MODELING_V2_VALIDATE` over an fp8 pool) ----------------

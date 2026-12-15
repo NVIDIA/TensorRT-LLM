@@ -2489,10 +2489,12 @@ def sparse_gqa_grouped(
     output_gate: Optional[torch.Tensor] = None,
     min_groups: Optional[int] = None,
     packed_quads: bool = False,
+    compile_only: bool = False,
 ) -> torch.Tensor:
     """The grouped kernel (and the row merge with more than one split) over an e4m3 pool; see
     `QsaSparseGqaGroupedCute` for the contract. `min_groups`: the fewest groups the caller routes
-    here (what it passes `takes_grouped`), from which the first call of a geometry plans."""
+    here (what it passes `takes_grouped`), from which the first call of a geometry plans.
+    `compile_only` compiles what the call's geometry can launch and launches nothing."""
     rows, num_q_heads, head_dim = q.shape
     num_pages, num_kv_heads, tpb, dim = k_cache.shape
     rpr = int(rows_per_request)
@@ -2700,6 +2702,10 @@ def sparse_gqa_grouped(
             _compile_plan(pkey, plan_kw, plan_args)
         _PLANNED.add(planned_key)
     fn = _compile_grouped(key, kern_kw, compile_args)
+    if compile_only:
+        if bal:
+            _compile_plan(pkey, plan_kw, plan_args)
+        return out
     if bal:
         pfn = _compile_plan(pkey, plan_kw, plan_args)
         pfn(
@@ -2889,6 +2895,39 @@ class QsaSparseGqaGroupedCute(OpWrapper):
             output_gate=output_gate,
             min_groups=min_groups,
             packed_quads=packed_quads,
+        )
+
+    def warm(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        selected_tokens: torch.Tensor,
+        request_indices: torch.Tensor,
+        tokens_per_block: int,
+        softmax_scale: float,
+        rows_per_request: int,
+        output_gate: Optional[torch.Tensor] = None,
+        min_groups: Optional[int] = None,
+        packed_quads: bool = False,
+    ) -> None:
+        """Compiles every plan a call of this geometry can take, as its first call would, and
+        launches nothing: the operands' values are not read."""
+        sparse_gqa_grouped(
+            q,
+            k_cache,
+            v_cache,
+            block_table,
+            selected_tokens,
+            request_indices,
+            tokens_per_block,
+            softmax_scale,
+            rows_per_request,
+            output_gate=output_gate,
+            min_groups=min_groups,
+            packed_quads=packed_quads,
+            compile_only=True,
         )
 
     def reference(

@@ -2122,37 +2122,46 @@ def fp8_sparse_gqa_verify_grouped(
         part, lse = out, out
     gate_t = output_gate if gated else q
     gate_stride = output_gate.stride(0) if gated else 0
-    compile_args = (
-        # read with scalar loads: a row slice of the selection needs no copy
-        from_dlpack(selected_tokens, assumed_align=4).mark_layout_dynamic(leading_dim=1),
-        _ptr(q, cutlass.BFloat16),
-        _ptr(k_cache, cutlass.Uint8),
-        _ptr(v_cache, cutlass.Uint8),
-        _ptr(k_cache, cutlass.Uint8),
-        _ptr(v_cache, cutlass.Uint8),
-        _ptr(unit, cutlass.Float32, 4),
-        _ptr(block_table, cutlass.Int32, 4),
-        _ptr(request_indices, cutlass.Int64 if req64 else cutlass.Int32, 8 if req64 else 4),
-        _ptr(out, cutlass.BFloat16),
-        _ptr(part, cutlass.Float32),
-        _ptr(lse, cutlass.Float32),
-        _ptr(gate_t, cutlass.BFloat16),
-        cutlass.Int32(rows),
-        cutlass.Int32(gate_stride),
-        cutlass.Int32(n_whole),
-        cutlass.Int32(tail_row0),
-        cutlass.Int32(n_ctas),
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-    )
-    merge_args = (
-        from_dlpack(gate_t, assumed_align=16).mark_layout_dynamic(leading_dim=gate_t.dim() - 1),
-        _ptr(part, cutlass.Float32),
-        _ptr(lse, cutlass.Float32, 4),
-        _ptr(out, cutlass.BFloat16, 8),
-        cutlass.Int32(merged),
-        cutlass.Int32(gate_stride),
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-    )
+
+    def verify_args_of(gate_t_, gate_stride_):
+        return (
+            # read with scalar loads: a row slice of the selection needs no copy
+            from_dlpack(selected_tokens, assumed_align=4).mark_layout_dynamic(leading_dim=1),
+            _ptr(q, cutlass.BFloat16),
+            _ptr(k_cache, cutlass.Uint8),
+            _ptr(v_cache, cutlass.Uint8),
+            _ptr(k_cache, cutlass.Uint8),
+            _ptr(v_cache, cutlass.Uint8),
+            _ptr(unit, cutlass.Float32, 4),
+            _ptr(block_table, cutlass.Int32, 4),
+            _ptr(request_indices, cutlass.Int64 if req64 else cutlass.Int32, 8 if req64 else 4),
+            _ptr(out, cutlass.BFloat16),
+            _ptr(part, cutlass.Float32),
+            _ptr(lse, cutlass.Float32),
+            _ptr(gate_t_, cutlass.BFloat16),
+            cutlass.Int32(rows),
+            cutlass.Int32(gate_stride_),
+            cutlass.Int32(n_whole),
+            cutlass.Int32(tail_row0),
+            cutlass.Int32(n_ctas),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        )
+
+    def merge_args_of(gate_t_, gate_stride_):
+        return (
+            from_dlpack(gate_t_, assumed_align=16).mark_layout_dynamic(
+                leading_dim=gate_t_.dim() - 1
+            ),
+            _ptr(part, cutlass.Float32),
+            _ptr(lse, cutlass.Float32, 4),
+            _ptr(out, cutlass.BFloat16, 8),
+            cutlass.Int32(merged),
+            cutlass.Int32(gate_stride_),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        )
+
+    compile_args = verify_args_of(gate_t, gate_stride)
+    merge_args = merge_args_of(gate_t, gate_stride)
     kern_kw = dict(
         rpr=rpr,
         group=group,
@@ -2174,26 +2183,41 @@ def fp8_sparse_gqa_verify_grouped(
     )
     # A launch plan depends on the call's row count: an eager step (a mixed step's
     # generation rows) meeting a new one would compile mid-serving, for seconds. The first
-    # call of a geometry compiles every plan its row counts can reach from the floor instead.
+    # call of a geometry compiles every plan its row counts can reach from the floor instead;
+    # a gated call also compiles the ungated flavour.
     floor = _floor(min_groups)
-    plan_key = (floor, use_split_plan) + key[:5] + key[7:]
-    if splits_given is None and plan_key not in _PLANNED:
-        _PLANNED.add(plan_key)
-        # A group is one request's rows: at most a block-table row's worth of them.
+    if splits_given is None:
+        flavours = [(gated, gate_t, gate_stride)]
+        if gated:
+            flavours.append((False, q, 0))
         max_groups = block_table.shape[0]
-        for plan_splits_, plan_tail in reachable_plans(
-            max_groups, num_kv_heads, width, _num_sms(q.device.index or 0), floor
-        ):
-            if (
-                _layout(
-                    rpr, group, width, block_table.shape[1], tpb, 1 if plan_tail else plan_splits_
-                )
-                is None
-            ):
+        for f_gated, f_gate, f_stride in flavours:
+            f_key = key[:14] + (f_gated,) + key[15:]
+            plan_key = (floor, use_split_plan) + f_key[:5] + f_key[7:]
+            if plan_key in _PLANNED:
                 continue
-            _compile_verify(key[:5] + (plan_splits_, plan_tail) + key[7:], kern_kw, compile_args)
-            if plan_tail or plan_splits_ > 1:
-                _compile_merge(num_q_heads, plan_splits_, gated, use_pdl, merge_args)
+            f_kw = dict(kern_kw, gated=f_gated)
+            f_args = verify_args_of(f_gate, f_stride)
+            f_merge = merge_args_of(f_gate, f_stride)
+            for plan_splits_, plan_tail in reachable_plans(
+                max_groups, num_kv_heads, width, _num_sms(q.device.index or 0), floor
+            ):
+                if (
+                    _layout(
+                        rpr,
+                        group,
+                        width,
+                        block_table.shape[1],
+                        tpb,
+                        1 if plan_tail else plan_splits_,
+                    )
+                    is None
+                ):
+                    continue
+                _compile_verify(f_key[:5] + (plan_splits_, plan_tail) + f_key[7:], f_kw, f_args)
+                if plan_tail or plan_splits_ > 1:
+                    _compile_merge(num_q_heads, plan_splits_, f_gated, use_pdl, f_merge)
+            _PLANNED.add(plan_key)
     fn = _compile_verify(key, kern_kw, compile_args)
     fn(
         selected_tokens,

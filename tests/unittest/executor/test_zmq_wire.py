@@ -5146,6 +5146,22 @@ def test_decode_profile_control_payload_requires_matching_command_and_sub_tag() 
     assert dec_start.num_steps == 4
     assert dec_start.activities == ["cpu"]
 
+    bad_sub, bad_payload = encode_profile_control_payload(
+        StartProfileRequest(
+            with_stack=object(),  # type: ignore[arg-type]
+            record_shapes=b"no",  # type: ignore[arg-type]
+            profile_memory=object(),  # type: ignore[arg-type]
+            profile_prefix=b"x",  # type: ignore[arg-type]
+        )
+    )
+    assert bad_sub == 1
+    dec_bad = decode_profile_control_payload(bad_sub, bad_payload)
+    assert isinstance(dec_bad, StartProfileRequest)
+    assert dec_bad.with_stack == 0
+    assert dec_bad.record_shapes == 0
+    assert dec_bad.profile_memory == 0
+    assert dec_bad.profile_prefix == 0
+
     stop_sub, stop_payload = encode_profile_control_payload(StopProfileRequest())
     assert stop_sub == 2
     dec_stop = decode_profile_control_payload(stop_sub, stop_payload)

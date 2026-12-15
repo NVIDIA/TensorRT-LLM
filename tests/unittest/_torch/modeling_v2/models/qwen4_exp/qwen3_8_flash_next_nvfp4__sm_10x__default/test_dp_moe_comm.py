@@ -398,7 +398,7 @@ def test_dep_a2a_dispatch_fused_poller_timeout_and_dep16_48row_no_zc(monkeypatch
     )
     L = SimpleNamespace(router=torch.zeros((512, 8)), moe_gscale=torch.ones(1))
     x = torch.zeros((48, 8), dtype=torch.bfloat16)
-    out = M._dp_a2a_routed(core, a2a, L, x, 0, None, None)
+    out = M._dp_a2a_routed(core, a2a, x, L, 0, None, None)
     assert out.shape == (48, 8)
     assert fused_calls == [(48, 0)]
     assert ordinary_calls == []

@@ -2074,7 +2074,8 @@ def _qsa_paged_sparse_gqa_kernel(
         scores = tl.dot(query_values, keys) * softmax_scale * _LOG2_E
         scores = tl.where(valid[None, :], scores, -float("inf"))
         next_max = tl.maximum(running_max, tl.max(scores, axis=1))
-        correction = tl.math.exp2(running_max - next_max)
+        # Until the loop meets a valid token both maxima are -inf, and their difference is NaN.
+        correction = tl.where(next_max == -float("inf"), 1.0, tl.math.exp2(running_max - next_max))
         probabilities = tl.where(
             valid[None, :],
             tl.math.exp2(scores - next_max[:, None]),
@@ -2224,7 +2225,8 @@ def _qsa_paged_sparse_gqa_splitk_kernel(
         scores *= softmax_scale * _LOG2_E
         scores = tl.where(valid[None, :], scores, -float("inf"))
         next_max = tl.maximum(running_max, tl.max(scores, axis=1))
-        correction = tl.math.exp2(running_max - next_max)
+        # Until the split meets a valid token both maxima are -inf, and their difference is NaN.
+        correction = tl.where(next_max == -float("inf"), 1.0, tl.math.exp2(running_max - next_max))
         probabilities = tl.where(
             valid[None, :],
             tl.math.exp2(scores - next_max[:, None]),
@@ -2342,6 +2344,7 @@ def _qsa_splitk_launch_config(
     rows: int,
     num_kv_heads: int,
     selected_width: int,
+    cache_dtype: torch.dtype,
 ) -> tuple[int, int, int]:
     base_programs = rows * num_kv_heads
     if base_programs <= 4:
@@ -2352,6 +2355,8 @@ def _qsa_splitk_launch_config(
         block_n, target_splits, num_warps = 64, 8, 2
     elif base_programs <= 512:
         block_n, target_splits, num_warps = 64, 4, 2
+    elif cache_dtype == torch.float8_e4m3fn:
+        block_n, target_splits, num_warps = 128, 2, 4
     else:
         block_n, target_splits, num_warps = 64, 1, 2
 
@@ -2397,6 +2402,7 @@ def can_fuse_qsa_splitk_output_gate(
         rows,
         k_cache.shape[1],
         selected_tokens.shape[1],
+        k_cache.dtype,
     )
     return num_splits > 1
 
@@ -2483,6 +2489,8 @@ def triton_qsa_paged_sparse_gqa(
 
     base_programs = rows * num_kv_heads
     if query_positions is not None and base_programs > 512:
+        if output_gate is not None:
+            raise ValueError("QSA causal-prefix launch cannot fuse an output gate")
         final_topk = selected_tokens.shape[1]
         token_topk = final_topk - compress_ratio + 1
         if token_topk <= 0 or token_topk % compress_ratio:
@@ -2537,6 +2545,7 @@ def triton_qsa_paged_sparse_gqa(
         rows,
         num_kv_heads,
         selected_tokens.shape[1],
+        k_cache.dtype,
     )
     num_tiles = triton.cdiv(selected_tokens.shape[1], block_n)
     use_pdl = num_splits > 1 and _qsa_pdl_enabled(rows)

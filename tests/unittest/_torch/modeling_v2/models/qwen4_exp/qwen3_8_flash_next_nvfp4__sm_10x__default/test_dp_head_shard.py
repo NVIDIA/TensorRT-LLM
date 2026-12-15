@@ -373,7 +373,6 @@ def test_shell_hands_the_worker_the_drawn_tokens(monkeypatch):
     shell.draft_model = SimpleNamespace(mtp_layers=[SimpleNamespace(spec_metadata=None)])
     shell.vision_tower = None
     shell._dp_head_shard = _shard()
-    monkeypatch.setattr(M._vision, "multimodal_embeds", lambda tower, kwargs: None)
     monkeypatch.setattr(M, "_head_rows", lambda core, ids, final: final)
     spec_md = _spec_md(counts=(2, 2, 2, 2))
     spec_md.gather_ids = torch.arange(8)

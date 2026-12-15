@@ -1177,6 +1177,7 @@ class PyExecutor:
         self._rebalance_check_interval = kv_pool_rebalance_check_interval
         self._metrics: dict[str, float | dict[str, float]] = {}
         self.device_id = torch.cuda.current_device()
+        self.dist = dist
         self.global_rank = dist.rank
         # Store the execution stream for decoder/model forward operations.
         # This stream is used for proper synchronization with
@@ -1213,8 +1214,13 @@ class PyExecutor:
             is_warmup=lambda: self.is_warmup,
             broadcast_start=self._broadcast_profile_start,
             broadcast_stop=self._broadcast_profile_stop,
+            sync_ranks_stop=self.dist.allgather
+            if self.dist.world_size > 1 else None,
             pause_hang_detector=lambda:
             (self.hang_detector.pause()
+             if self.hang_detector is not None else nullcontext()),
+            extend_hang_detector=lambda seconds:
+            (self.hang_detector.extend(seconds)
              if self.hang_detector is not None else nullcontext()),
         )
         self._perf_metrics = PerfMetricsCollector()
@@ -1246,7 +1252,6 @@ class PyExecutor:
         # decoding. Its build runs as CUDA host functions, so the executor
         # collects its failures with _handle_capturable_guided_decoder_errors.
         self.capturable_guided_decoder = capturable_guided_decoder
-        self.dist = dist
         self._execution_config = _ExecutorExecutionConfig(
             disable_overlap_scheduler=disable_overlap_scheduler,
             enable_early_first_token_response=enable_early_first_token_response,
@@ -4549,32 +4554,22 @@ class PyExecutor:
                       output_dir: Optional[str] = None,
                       num_steps: Optional[int] = None,
                       start_step: int = 0,
-                      activities: Optional[List[str]] = None) -> None:
-        """Start iteration-scoped profiling.
-
-        Mirrors the functionality of the ``TLLM_PROFILE_START_STOP`` /
-        ``TLLM_TORCH_PROFILE_TRACE`` environment variables but is
-        triggerable at runtime (e.g. via ``trtllm-serve``'s
-        ``/start_profile`` HTTP endpoint).
-
-        Args:
-            output_dir: Directory where chrome traces are written. If
-                ``None``, falls back to the ``TLLM_TORCH_PROFILER_DIR``
-                environment variable and finally to a temporary directory.
-            num_steps: Number of iterations to profile. If ``None``,
-                profiling runs until ``stop_profile`` is called.
-            start_step: Additional iterations to skip before profiling
-                starts (relative to the current iteration counter).
-            activities: Subset of ``["CPU", "GPU", "CUDA_PROFILER"]``.
-
-        See ``ProfileController.start_profile`` for the full
-        state-machine contract.
-        """
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
+        """Schedule an iteration-scoped profile window through the controller."""
         return self._profile_controller.start_profile(
             output_dir=output_dir,
             num_steps=num_steps,
             start_step=start_step,
             activities=activities,
+            with_stack=with_stack,
+            record_shapes=record_shapes,
+            profile_memory=profile_memory,
+            profile_prefix=profile_prefix,
         )
 
     def stop_profile(self) -> None:
@@ -12776,8 +12771,10 @@ class PyExecutor:
         finally:
             if batcher is not None:
                 batcher.after_schedule()
-        # Requests whose KV pages a failed remote cache level took with it, unable to recompute them here; a
-        # wrapping scheduler (e.g. MultimodalScheduler) forwards them from the scheduler it wraps.
+        # Requests the scheduler fails alone: those whose KV pages a failed remote cache level took with it, unable
+        # to recompute them here, and under GUARANTEED_NO_EVICT those that can never fit. Neither is an executor
+        # error, so neither is charged to the error budget. A wrapping scheduler (e.g. MultimodalScheduler) forwards
+        # them from the scheduler it wraps.
         for request, error_msg in self.scheduler.take_lost_kv_requests():
             self._handle_errors(error_msg,
                                 requests=[request],

@@ -277,7 +277,6 @@ def test_attention_core_writes_each_group_into_its_rows(monkeypatch) -> None:
         gdn=(),
         ple=(),
         qsa=qsa,
-        vision=None,
         fp8_pages=53,
         fp8_groups=groups,
     )

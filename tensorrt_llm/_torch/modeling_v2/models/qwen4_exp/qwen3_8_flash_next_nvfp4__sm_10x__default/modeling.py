@@ -98,8 +98,9 @@ a bf16 or e4m3 pool with the output gate in its store (`_decode_index_scores`, `
 **KV storage.** The paged K/V pool holds the checkpoint's bf16, fp8-e4m3 under
 `kv_cache_config.dtype: fp8` (`QM_FP8_KV_CACHE`) or NVFP4 under `nvfp4` (`QM_NVFP4_KV_CACHE`,
 e2m1 pairs with e4m3 block scales in a second pool, second-level scales 1.0). The NVFP4
-attention kernels exist for the paged-context path only. The QSA index and position planes
-keep their own types under all three.
+attention kernels exist for the paged-context path only. Over an fp8 pool the rows of a verify
+or draft-extend step, several a request, take the request-grouped sparse GQA kernel
+(`_grouped_takes`). The QSA index and position planes keep their own types under all three.
 
 **Breakable prefill CUDA graph.** With `prefill_cuda_graph_backend: breakable` the engine
 captures the core's `forward` (the body, not the shell) for a step with context rows, pads
@@ -4241,7 +4242,7 @@ def _out_proj(core, x, weight_t, site: str, dense):
     """An output projection of a decode step: `DP_OUT_PROJ_BF16_ENV`'s GEMM at a row count its
     table serves for `site` (`weight_t` the `.t()` view of the checkpoint's `[N, K]` weight,
     `x` contiguous and 16-byte aligned), else `dense()` (the step's `_dense_mm`)."""
-    table = core._out_proj
+    table = getattr(core, "_out_proj", None)
     ent = None if table is None else table[site].get(x.shape[0])
     if ent is None or not x.is_contiguous() or x.data_ptr() % 16:
         return dense()
@@ -13327,6 +13328,36 @@ def _packed_q(core, qkv):
     return torch.reshape(qkv, [qkv.shape[0], heads, core.head_dim])[:, : core.heads_q]
 
 
+def _draft_decode_q(core, qkv, rows):
+    """Rows `rows` of the draft layer's packed `qkv` as q `[n, heads_q, head_dim]` with the
+    strides the draft decode step reads q with (the fused projection row's at one rank, the
+    packed row's elsewhere): `qsa_sparse_gqa_grouped_cute` compiles per q strides, so a call
+    reuses the kernels that step compiled."""
+    if not core.one_rank:
+        return _packed_q(core, qkv.index_select(0, rows))
+    q = torch.empty(
+        [rows.shape[0], core.attn_in_width // core.head_dim, core.head_dim],
+        dtype=qkv.dtype,
+        device=qkv.device,
+    )[:, : core.heads_q]
+    q.copy_(_packed_q(core, qkv).index_select(0, rows))
+    return q
+
+
+def _draft_decode_q_from_q(core, q_src):
+    """Copy `q_src` (`[n, heads_q, head_dim]`) into a view with the draft decode step's q strides."""
+    heads = (
+        core.attn_in_width // core.head_dim if core.one_rank else core.heads_q + 2 * core.heads_kv
+    )
+    q = torch.empty(
+        [q_src.shape[0], heads, core.head_dim],
+        dtype=q_src.dtype,
+        device=q_src.device,
+    )[:, : core.heads_q]
+    q.copy_(q_src)
+    return q
+
+
 def _attention_rope(core, proj, index_scratch, L: _LayerWeights, pos3, pos) -> None:
     """Both planes' Gemma norm + rope. Uses the fused persistent CuTe DSL kernel
     `qwen4_exp_qk_norm_rope` (identical table & semantics to `DecodeTarget._attention_prologue`),
@@ -14370,6 +14401,17 @@ def _sparse_gqa_rowtile(
     )
 
 
+def _grouped_takes(kv, q, selected, rows_per_request: int) -> bool:
+    """Whether `_sparse_gqa` sends decode rows `q`, `rows_per_request` consecutive rows a
+    request, to `qsa_sparse_gqa_grouped_cute`: over an e4m3 pool wherever it serves them (from
+    its `MIN_GROUPS` requests). Shapes only, so a per-capture constant."""
+    return (
+        kv.k_scale is None
+        and rows_per_request > 1
+        and qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, rows_per_request)
+    )
+
+
 def _sparse_gqa(
     core,
     kv,
@@ -14393,11 +14435,26 @@ def _sparse_gqa(
     its scan (the prefill pair with `compress_ratio`), or None for decode rows. A context
     launch of `rowtile_min_rows` (default `_ROWTILE_MIN_ROWS`) rows or more over a bf16 or fp8
     pool takes the row-tile pass (`fp8_pages`: see `_sparse_gqa_rowtile`), which writes
-    `rowtile_out` (`[rows, Hq, D]`, contiguous) when given and returns it. Over an NVFP4 pool
+    `rowtile_out` (`[rows, Hq, D]`, contiguous) when given and returns it. Decode rows
+    `rows_per_request` a request take the request-grouped kernel where `_grouped_takes`,
+    `output_gate` fused; the other calls over a bf16 or fp8 pool are ungated. Over an NVFP4 pool
     context rows take the prefill kernel and decode rows the split-K decode kernel."""
     if rowtile_min_rows is None:
         rowtile_min_rows = _ROWTILE_MIN_ROWS
     if kv.k_scale is None:
+        if query_positions is None and _grouped_takes(kv, q, selected, rows_per_request):
+            return qsa_sparse_gqa_grouped_cute(
+                q,
+                kv.k,
+                kv.v,
+                block_table,
+                selected,
+                request_indices,
+                tpb,
+                core.softmax_scale,
+                rows_per_request,
+                output_gate,
+            )
         if query_positions is not None and q.shape[0] >= rowtile_min_rows:
             _rt_kw = {}
             if fp8_plan is not None:
@@ -14705,7 +14762,7 @@ def _sparse_gqa_decode(
         # A tep4/tep8 shard the op's table leaves out names its reach, so the first call compiles
         # every plan up to it (`_tep_splitk_cap`) and no later row count compiles one.
         cap = None
-        if core.tep_fast:
+        if getattr(core, "tep_fast", False):
             cap = _tep_splitk_cap(core, q.shape[1], kv.k.shape[1], kv.k.dtype, p=p)
         return qsa_sparse_gqa_splitk_cute(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, gate,
@@ -15114,7 +15171,7 @@ class PrefillTarget:
         ) = step.qsa
         num_tokens = step.num_tokens
         proj = proj[:num_tokens]
-        _, k_dst, v_dst = _attn_in_heads(core, proj)
+        q_row, k_dst, v_dst = _attn_in_heads(core, proj)
         if self._kv_probe is not None and not self._kv_probe.observe(i, k_dst, v_dst):
             self._kv_probe = None
         # The packed `[q | k | v]`. The dense op reads it flat, as one compact copy. A sparse
@@ -15153,7 +15210,8 @@ class PrefillTarget:
             _store_kv(core, kv, k_dst, v_dst, req_idx, logical, block_table, tokens_per_block)
             q_index = _index_query(core, index_scratch[:num_tokens])
             # The step's context rows come first, consecutive rows of a request, and score as
-            # query tiles; its generation rows, one a request, score row by row. Each part
+            # query tiles; its generation rows, `predicted_tokens_per_seq` a request, score row
+            # by row. Each part
             # selects into its own rows.
             num_ctx = step.attn["num_ctx_tokens"]
             parts = [(0, num_ctx, True)]
@@ -15200,11 +15258,12 @@ class PrefillTarget:
                 )
                 parts = []
             _fp8_plans = getattr(step, "fp8_plans", None)
-            if parts and step.fp8_groups is not None:
+            _fp8_groups = getattr(step, "fp8_groups", None)
+            if parts and _fp8_groups is not None:
                 _ctx_form("fp8 context groups", num_ctx)
                 # The context rows a scratch-sized group of requests at a time.
                 assert parts[0] == (0, num_ctx, True), (parts[0], num_ctx)
-                assert step.fp8_groups[-1][1] == num_ctx, (step.fp8_groups[-1], num_ctx)
+                assert _fp8_groups[-1][1] == num_ctx, (_fp8_groups[-1], num_ctx)
                 # The step passed `_ROWTILE_MIN_ROWS`; each group then launches on its own and
                 # takes the row-tile pass from `_FP8_GROUP_ROWTILE_MIN_ROWS` rows.
                 parts = [
@@ -15216,7 +15275,7 @@ class PrefillTarget:
                         _FP8_GROUP_ROWTILE_MIN_ROWS,
                         _fp8_plans[g] if _fp8_plans else None,
                     )
-                    for g, (lo, hi, pages) in enumerate(step.fp8_groups)
+                    for g, (lo, hi, pages) in enumerate(_fp8_groups)
                 ] + [(lo, hi, context_rows, None, None, None) for lo, hi, context_rows in parts[1:]]
             else:
                 parts = [
@@ -15239,7 +15298,15 @@ class PrefillTarget:
                 self._fp8_rt_cache_step = step
                 self._fp8_rt_caches = {}
                 self._fp8_rt_scratch = {}
+            # The generation rows come `predicted_tokens_per_seq` a request. Where the grouped
+            # kernel takes them they read q as the decode step does (off the projection row at
+            # one rank): the kernel compiles per q strides, and that step's warm-up compiled it.
+            gen_p = step.attn.get("predicted_tokens_per_seq") or 1
             for lo, hi, context_rows, pages, rowtile_min_rows, fp8_plan in parts:
+                q = _packed_q(core, qkv)[lo:hi]
+                grouped = not context_rows and _grouped_takes(kv, q, selected[lo:hi], gen_p)
+                if grouped and core.one_rank:
+                    q = q_row[lo:hi]
                 # A context launch's row-tile pass writes its rows of `attn_out` itself.
                 direct = None
                 if context_rows and attn_out.is_contiguous():
@@ -15262,10 +15329,12 @@ class PrefillTarget:
                     _gqa_kw["seq_lens_q"] = seq_lens_q[lo:hi]
                 if _fcache is not None:
                     _gqa_kw["fp8_meta_cache"] = _fcache
+                if grouped:
+                    _gqa_kw["rows_per_request"] = gen_p
                 out = _sparse_gqa(
                     core,
                     kv,
-                    _packed_q(core, qkv)[lo:hi],
+                    q,
                     block_table,
                     selected[lo:hi],
                     req_idx[lo:hi],
@@ -16268,7 +16337,7 @@ class PrefillTarget:
             if getattr(core, "hot_compact_index", False)
             else None
         )
-        inf_draft = self._step.inforward if self._step is not None else None
+        inf_draft = self._step.inforward if getattr(self, "_step", None) is not None else None
         keep = None
         if core.dp_size == 1 and num_ctx > md.num_contexts:
             ctx_lens = md.seq_lens_cuda[: md.num_contexts].to(torch.long)
@@ -16284,6 +16353,7 @@ class PrefillTarget:
             and core.heads_kv >= 2
             and core.heads_q >= 2
             and _CTX_MTP_PRUNE
+            and getattr(M, "k", None) is not None
         )
         if _mtp_prune:
             _ctx_form("ctx mtp q/gate/idx_q pruned", rows)
@@ -16462,6 +16532,7 @@ class PrefillTarget:
             if share:
                 self._capture_selection(md, topk_indices, visible_blocks, compact=True)
             attn = torch.empty([q_rows, core.q_width], dtype=mixed.dtype, device=mixed.device)
+            c = md.num_contexts
             if kv.k_scale is not None and core.one_rank:
                 _sparse_gqa_nvfp4_context(
                     core,
@@ -16477,6 +16548,32 @@ class PrefillTarget:
                     attn,
                     p,
                 )
+            elif _grouped_takes(kv, q_att[c:], selected[c:], p):
+                # Over an fp8 pool: each context request's last row with its scan bound, then the
+                # generation rows, `p` a request, on the grouped kernel.
+                out = _sparse_gqa(
+                    core,
+                    kv,
+                    q_att[:c],
+                    block_table,
+                    selected[:c],
+                    q_req[:c],
+                    tokens_per_block,
+                    q_logical[:c],
+                )
+                attn[:c].copy_(torch.reshape(out, [c, core.q_width]))
+                out = _sparse_gqa(
+                    core,
+                    kv,
+                    _draft_decode_q_from_q(core, q_att[c:]),
+                    block_table,
+                    selected[c:],
+                    q_req[c:],
+                    tokens_per_block,
+                    None,
+                    rows_per_request=p,
+                )
+                attn[c:].copy_(torch.reshape(out, [q_rows - c, core.q_width]))
             else:
                 out = _sparse_gqa(
                     core, kv, q_att, block_table, selected, q_req, tokens_per_block, q_logical
@@ -16540,6 +16637,7 @@ class PrefillTarget:
                     self._capture_selection(md, topk_indices, visible_blocks, compact=True)
                 q_att = _packed_q(core, qkv)[keep]
                 attn = torch.empty([q_rows, core.q_width], dtype=qkv.dtype, device=qkv.device)
+                c = md.num_contexts
                 if kv.k_scale is not None and core.one_rank:
                     # One row per context request, then `p` per generation request: the split-K
                     # kernel for the first, the verify kernel for the rest where it serves.
@@ -16557,6 +16655,32 @@ class PrefillTarget:
                         attn,
                         p,
                     )
+                elif _grouped_takes(kv, q_att[c:], selected[c:], p):
+                    # Over an fp8 pool: each context request's last row with its scan bound, then
+                    # the generation rows, `p` a request, on the grouped kernel.
+                    out = _sparse_gqa(
+                        core,
+                        kv,
+                        q_att[:c],
+                        block_table,
+                        selected[:c],
+                        q_req[:c],
+                        tokens_per_block,
+                        q_logical[:c],
+                    )
+                    attn[:c].copy_(torch.reshape(out, [c, core.q_width]))
+                    out = _sparse_gqa(
+                        core,
+                        kv,
+                        _draft_decode_q(core, qkv, keep[c:]),
+                        block_table,
+                        selected[c:],
+                        q_req[c:],
+                        tokens_per_block,
+                        None,
+                        rows_per_request=p,
+                    )
+                    attn[c:].copy_(torch.reshape(out, [q_rows - c, core.q_width]))
                 else:
                     out = _sparse_gqa(
                         core, kv, q_att, block_table, selected, q_req, tokens_per_block, q_logical
@@ -16971,7 +17095,8 @@ class DecodeTarget:
                     topk_row_starts,
                     selected,
                 )
-            if kv.k_scale is not None:
+            # Over an fp8 pool a verify step's rows take the grouped kernel where it serves them.
+            if kv.k_scale is not None or _grouped_takes(kv, q_dst, selected, rows_per_request):
                 attn = _sparse_gqa(
                     core,
                     kv,
@@ -17053,9 +17178,10 @@ class DecodeTarget:
         main K/V append becomes this layer's own call; over a bf16 or e4m3 pool all of this up
         to the index scores is one launch (`qwen4_exp_attn_decode_prologue`), which writes the
         packed buffer and the index query itself. A verify step's rows (`stage`) come
-        `predicted_tokens_per_seq` a request, each scored and attended on its own, and their
-        index slots are staged for `SpeculativeRollback` before the store. At one rank
-        `_attention_one_rank` runs instead."""
+        `predicted_tokens_per_seq` a request, each scored on its own and attended on its own or,
+        over an e4m3 pool, request-grouped (`_grouped_takes`), and their index slots are staged
+        for `SpeculativeRollback` before the store. At one rank `_attention_one_rank` runs
+        instead."""
         core = self.core
         if core.one_rank:
             return self._attention_one_rank(
@@ -17092,7 +17218,7 @@ class DecodeTarget:
         prologue = sparse and pools.kv[i].k_scale is None
         inplace = (
             prologue
-            and core.tep_attn_inplace
+            and getattr(core, "tep_attn_inplace", False)
             and num_tokens <= _TEP_ATTN_INPLACE_MAX_ROWS
             and pools.kv[i].k.dtype == torch.float8_e4m3fn
         )
@@ -17670,6 +17796,22 @@ class DecodeTarget:
                     tokens_per_block,
                     None,
                     output_gate=gate,
+                )
+                gated = True
+            elif _grouped_takes(kv, q_dst, selected, p):
+                # Over an fp8 pool the draft-extend step's `p` rows a request take the grouped
+                # kernel where it serves them.
+                attn = _sparse_gqa(
+                    core,
+                    kv,
+                    q_dst,
+                    block_table,
+                    selected,
+                    req_idx,
+                    tokens_per_block,
+                    None,
+                    output_gate=gate,
+                    rows_per_request=p,
                 )
                 gated = True
             else:
@@ -18874,7 +19016,7 @@ class DecodeTarget:
         cont = _draft_continue(
             core, md, kwargs.get("spec_metadata"), all_rank_num_tokens, rows, gen_seqs, p, share
         )
-        if core.tep_draft_layer:
+        if getattr(core, "tep_draft_layer", False):
             return self._mtp_layer(
                 embed_tokens,
                 input_ids,
@@ -18898,7 +19040,7 @@ class DecodeTarget:
             n = gen_seqs
             pad_rows = _draft_pad_rows(core, cont.counts, n)
         x, mixed, inject = _mtp_front(core, M, embed_tokens, input_ids, hidden_states)
-        if core.dp_mtp_attn_pack and core._mtp_attn_in is not None:
+        if getattr(core, "dp_mtp_attn_pack", False) and core._mtp_attn_in is not None:
             # `DP_MTP_ATTN_PACK_ENV`: the attention input in the one-rank form, then the
             # multi-rank core past it (a rank's own row counts and collectives are unchanged).
             gemm = core.decode_mm if md.is_cuda_graph else cublas_mm
@@ -20650,8 +20792,8 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             lora_params,
             raw_input_ids,
         )
-        steps = self.model._lamport_steps
-        if steps is None:
+        steps = getattr(self.model, "_lamport_steps", None)
+        if not isinstance(steps, LamportSteps):
             return self._step(*args, **kwargs)
         with steps.region():
             return self._step(*args, **kwargs)
