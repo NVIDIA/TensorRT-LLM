@@ -488,7 +488,7 @@ def test_mhc_pre_mapping_dg_splitk_matches_reference(
     if fuse_norm:
         li = layer_input_ref.float()
         inv_rms = torch.rsqrt(li.square().mean(-1, keepdim=True) + kwargs["norm_eps"])
-        layer_input_ref = (li * inv_rms).bfloat16() * kwargs["norm_weight"]
+        layer_input_ref = (li * inv_rms * kwargs["norm_weight"].float()).bfloat16()
     torch.testing.assert_close(post_mix.view_as(post_ref), post_ref, rtol=1e-3, atol=5e-3)
     torch.testing.assert_close(comb_mix.view_as(comb_ref), comb_ref, rtol=1e-3, atol=5e-3)
     torch.testing.assert_close(layer_input, layer_input_ref, rtol=1e-2, atol=1e-2)
@@ -763,7 +763,7 @@ def test_mhc_fused_hc_fused_norm(n: int, hidden_size: int, hc_mult: int):
     norm_eps = 1e-6
     li_fp32 = layer_input_u.to(torch.float32)
     inv_rms = torch.rsqrt(li_fp32.pow(2).mean(dim=-1, keepdim=True) + norm_eps)
-    layer_input_ref = (li_fp32 * inv_rms).to(torch.bfloat16) * norm_weight
+    layer_input_ref = (li_fp32 * inv_rms * norm_weight.float()).bfloat16()
 
     # Fused: norm folded into layer_input epilogue.
     residual_f, post_mix_f, comb_mix_f, layer_input_f = cur_module.fused_hc(
@@ -782,8 +782,7 @@ def test_mhc_fused_hc_fused_norm(n: int, hidden_size: int, hc_mult: int):
     torch.testing.assert_close(residual_u, residual_f, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(post_mix_u, post_mix_f, rtol=1e-3, atol=5e-3)
     torch.testing.assert_close(comb_mix_u, comb_mix_f, rtol=1e-3, atol=5e-3)
-    # layer_input_f is bf16(rmsnorm(layer_input_u)); two-stage cast plus weight
-    # multiply has the same precision profile as a bf16 RMSNorm op.
+    # RMSNorm applies the weight in fp32 before rounding the output to bf16.
     torch.testing.assert_close(layer_input_ref, layer_input_f, rtol=1e-2, atol=1e-2)
 
 
