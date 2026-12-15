@@ -507,6 +507,13 @@ def _worker_identity() -> tuple[int, Optional[bytes]]:
     return pid, _process_start_time(pid)
 
 
+def _worker_process_identity():
+    """Capture this worker's verified local process identity."""
+    from .worker_process_monitor import capture_worker_process_identity
+
+    return capture_worker_process_identity(mpi_rank())
+
+
 class MpiPoolSession(MpiSession):
 
     def __init__(self,
@@ -542,6 +549,8 @@ class MpiPoolSession(MpiSession):
         self._env_overrides = dict(env_overrides) if env_overrides else {}
         self._mpi_info = mpi_info
         self._worker_identities: Tuple = ()
+        self._worker_identity_futures: List[Future] = []
+        self._worker_process_monitor = None
         # Keeps the copies of one submission contiguous in the pool's queue.
         self._submit_lock = threading.Lock()
         self.mpi_pool: Optional[MPIPoolExecutor] = None
@@ -593,6 +602,17 @@ class MpiPoolSession(MpiSession):
             self.mpi_pool = None
             if self._wait_shutdown:
                 self._wait_workers_exit()
+            self._worker_identity_futures = []
+            self._worker_process_monitor = None
+
+    def submit_worker_process_identities(self) -> List[Future]:
+        """Queue one identity capture per worker ahead of subsequent tasks."""
+        self._worker_identity_futures = self.submit(_worker_process_identity)
+        return self._worker_identity_futures
+
+    def attach_worker_process_monitor(self, monitor) -> None:
+        """Reuse the proxy's verified WorkerProcessMonitor handles on abort."""
+        self._worker_process_monitor = monitor
 
     def _collect_worker_identities(self) -> Tuple:
         """(pid, start_time) of every worker, recorded right after spawn.
@@ -691,7 +711,46 @@ class MpiPoolSession(MpiSession):
         self._pool_dead = True
 
     def abort(self):
-        self.get_comm().Abort(1)
+        try:
+            killed = 0
+            monitor = getattr(self, "_worker_process_monitor", None)
+            registered_keys = set()
+            if monitor is not None:
+                killed += monitor.terminate_workers()
+                registered_keys = monitor.signalable_process_keys()
+            missing_by_process = {}
+            for fut in list(getattr(self, "_worker_identity_futures", ())):
+                if not fut.done() or fut.cancelled():
+                    continue
+                try:
+                    identity = fut.result()
+                except Exception:  # noqa: BLE001 - best-effort abort cleanup
+                    continue
+                if identity is not None:
+                    key = (identity.hostname, identity.pid_namespace,
+                           identity.pid)
+                    if key not in registered_keys:
+                        missing_by_process[key] = identity
+            missing_identities = list(missing_by_process.values())
+            if missing_identities:
+                from .worker_process_monitor import WorkerProcessMonitor
+
+                fallback_monitor = WorkerProcessMonitor()
+                try:
+                    fallback_monitor.register(missing_identities)
+                    killed += fallback_monitor.terminate_workers()
+                finally:
+                    fallback_monitor.close()
+            if killed:
+                logger.warning(
+                    f"MpiPoolSession.abort: sent SIGKILL to {killed} live worker(s)"
+                )
+        except Exception as exc:  # noqa: BLE001 - never suppress MPI_Abort
+            logger.debug(
+                f"MpiPoolSession.abort: local worker termination failed "
+                f"(continuing to MPI_Abort): {exc!r}")
+        finally:
+            self.get_comm().Abort(1)
 
     def _start_mpi_pool(self):
         assert not self.mpi_pool, 'MPI session already started'

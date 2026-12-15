@@ -336,13 +336,24 @@ class _ReusableSession:
         self._cache._release(self._real)
 
     def shutdown_abort(self, *args, **kwargs):
-        if self._released:
+        if self._released or self._dead:
             # The pool went back to the cache at shutdown() and may already
             # belong to the NEXT test: never kill it from a late error path.
             return None
         self._dead = True
         self._cache._forget(self._real)
-        return self._real.shutdown_abort(*args, **kwargs)
+        # Retire via the broken-pool path instead of real.shutdown_abort() so
+        # a wedged worker is SIGKILLed without invoking MPI_Abort on pytest.
+        self._cache._retire(self._real, broken=True)
+        return None
+
+    def abandon(self):
+        if self._released or self._dead:
+            return None
+        self._dead = True
+        self._cache._forget(self._real)
+        self._cache._retire(self._real, broken=True)
+        return None
 
 
 class SessionReuseCache:

@@ -164,6 +164,9 @@ class _FakeWorkerInitStatusQueue:
     def put(self, message):
         self.acks.append(message)
 
+    def close(self):
+        pass
+
 
 class _DeadAfterRegistrationMonitor:
     """Report a worker death only after the proxy registers identities."""
@@ -1441,3 +1444,619 @@ def test_ipc_queue_rejects_non_finite_or_negative_recv_timeout_before_socket_cre
     with pytest.raises(ValueError, match="recv_timeout"):
         IpcQueue(is_server=True, recv_timeout=bad_timeout)
     assert not ctx_called
+
+
+@pytest.fixture
+def _fake_mpi_pool_factory(monkeypatch):
+    """Build controllable MPIPoolExecutor fakes for real MpiPoolSession tests."""
+    from tensorrt_llm.executor import mpi_session as mpi_session_module
+    from tensorrt_llm.llmapi.engine_client import executor as executor_module
+
+    monkeypatch.setattr(executor_module, "external_mpi_comm_available", lambda _: False)
+    monkeypatch.setattr(executor_module, "need_spawn_mpi_workers", lambda _: True)
+
+    def _install(
+        *,
+        identities=(),
+        raw_identities=(),
+        block_disconnect: _threading.Event | None = None,
+        worker_error: BaseException | None = None,
+        worker_futures=(),
+        submit_error: BaseException | None = None,
+        on_worker_submit=None,
+        manager_alive=None,
+    ):
+        created_pools = []
+
+        class _FakeMpiPool:
+            def __init__(self, **kwargs: object) -> None:
+                self._raw_idx = 0
+                self._id_idx = 0
+                self._worker_idx = 0
+                self._shutdown = False
+                self.shutdown_called = False
+                if manager_alive is not None:
+                    self._pool = _Mock()
+                    self._pool.thread = _Mock()
+                    self._pool.thread.is_alive.side_effect = manager_alive
+                created_pools.append(self)
+
+            def submit(self, fn, task, *args, **kwargs):
+                task_name = getattr(task, "__name__", "")
+                if task_name == "_worker_identity":
+                    fut = _Future()
+                    fut.set_result(raw_identities[self._raw_idx])
+                    self._raw_idx += 1
+                    return fut
+                if task_name == "_worker_process_identity":
+                    entry = identities[self._id_idx]
+                    self._id_idx += 1
+                    if isinstance(entry, _Future):
+                        return entry
+                    fut = _Future()
+                    fut.set_result(entry)
+                    return fut
+                if on_worker_submit is not None and self._worker_idx == 0:
+                    on_worker_submit()
+                if submit_error is not None:
+                    raise submit_error
+                if self._worker_idx < len(worker_futures):
+                    fut = worker_futures[self._worker_idx]
+                else:
+                    fut = _Future()
+                    if self._worker_idx == 0 and worker_error is not None:
+                        fut.set_exception(worker_error)
+                self._worker_idx += 1
+                return fut
+
+            def shutdown(self, wait: bool = True) -> None:
+                self._shutdown = True
+                self.shutdown_called = True
+                if wait and block_disconnect is not None:
+                    block_disconnect.wait(timeout=5.0)
+
+        monkeypatch.setattr(mpi_session_module, "MPIPoolExecutor", _FakeMpiPool)
+        return created_pools
+
+    return _install
+
+
+@pytest.mark.parametrize("block_stage", ["mpi_disconnect", "wait_workers_exit"])
+def test_pool_session_shutdown_abort_reaps_local_worker_through_real_shutdown(
+    monkeypatch, _fake_mpi_pool_factory, block_stage: str
+) -> None:
+    """MpiPoolSession.shutdown_abort must SIGKILL a verified local worker in both teardown phases."""
+    import signal
+    import subprocess
+    import sys
+
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession, _process_start_time
+    from tensorrt_llm.executor.worker_process_monitor import capture_worker_process_identity
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+
+    local_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    abort_done = _threading.Event()
+    session = None
+    try:
+        local_id = capture_worker_process_identity(rank=0, pid=local_proc.pid)
+        raw_identities = [(local_proc.pid, _process_start_time(local_proc.pid))]
+        _fake_mpi_pool_factory(
+            identities=[local_id],
+            raw_identities=raw_identities,
+            block_disconnect=abort_done if block_stage == "mpi_disconnect" else None,
+            worker_error=RuntimeError("early rank 0 failure"),
+        )
+
+        session = MpiPoolSession(
+            n_workers=1,
+            wait_shutdown=(block_stage == "wait_workers_exit"),
+        )
+        session.comm = _Mock()
+        local_dead_at_abort: list[bool] = []
+
+        def _record_abort(code: int) -> None:
+            try:
+                local_proc.wait(timeout=2.0)
+                local_dead_at_abort.append(local_proc.returncode == -signal.SIGKILL)
+            except subprocess.TimeoutExpired:
+                local_dead_at_abort.append(False)
+            finally:
+                abort_done.set()
+
+        session.comm.Abort.side_effect = _record_abort
+        orig_shutdown_abort = session.shutdown_abort
+        monkeypatch.setattr(
+            session,
+            "shutdown_abort",
+            lambda grace=60, reason=None: orig_shutdown_abort(grace=0.05, reason=reason),
+        )
+
+        with pytest.raises(RuntimeError, match="early rank 0 failure"):
+            GenerationExecutor.create(
+                model_world_size=1,
+                world_size=1,
+                mpi_session=session,
+                owns_mpi_session=True,
+                is_llm_executor=True,
+            )
+
+        assert local_dead_at_abort == [True]
+        session.comm.Abort.assert_called_once_with(1)
+    finally:
+        abort_done.set()
+        if session is not None:
+            session.mpi_pool = None
+        if local_proc.poll() is None:
+            local_proc.kill()
+            local_proc.wait(timeout=5)
+
+
+def test_pool_session_abort_reaps_late_worker_identities(
+    monkeypatch, _fake_mpi_pool_factory
+) -> None:
+    """Identity futures completing after worker_main submission must still be reaped on abort."""
+    import signal
+    import subprocess
+    import sys
+
+    from tensorrt_llm.executor import mpi_session as mpi_session_module
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.worker_process_monitor import capture_worker_process_identity
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+
+    procs = [
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) for _ in range(2)
+    ]
+    abort_done = _threading.Event()
+    session = None
+    try:
+        pending_identities = [_Future(), _Future()]
+        captured = [
+            capture_worker_process_identity(rank=idx, pid=proc.pid)
+            for idx, proc in enumerate(procs)
+        ]
+
+        def _resolve_late_identities() -> None:
+            for fut, identity in zip(pending_identities, captured):
+                if not fut.done():
+                    fut.set_result(identity)
+
+        monkeypatch.setattr(mpi_session_module, "_identity_barrier_timeout", lambda: 0.05)
+        _fake_mpi_pool_factory(
+            identities=pending_identities,
+            block_disconnect=abort_done,
+            worker_error=RuntimeError("late init failure"),
+            on_worker_submit=_resolve_late_identities,
+        )
+
+        session = MpiPoolSession(n_workers=len(procs))
+        session.comm = _Mock()
+        dead_at_abort: list[bool] = []
+
+        def _record_abort(code: int) -> None:
+            try:
+                for proc in procs:
+                    try:
+                        proc.wait(timeout=2.0)
+                        dead_at_abort.append(proc.returncode == -signal.SIGKILL)
+                    except subprocess.TimeoutExpired:
+                        dead_at_abort.append(False)
+            finally:
+                abort_done.set()
+
+        session.comm.Abort.side_effect = _record_abort
+        orig_shutdown_abort = session.shutdown_abort
+        monkeypatch.setattr(
+            session,
+            "shutdown_abort",
+            lambda grace=60, reason=None: orig_shutdown_abort(grace=0.05, reason=reason),
+        )
+
+        with pytest.raises(RuntimeError, match="late init failure"):
+            GenerationExecutor.create(
+                model_world_size=len(procs),
+                world_size=1,
+                mpi_session=session,
+                owns_mpi_session=True,
+                is_llm_executor=True,
+            )
+
+        assert dead_at_abort == [True, True]
+        session.comm.Abort.assert_called_once_with(1)
+    finally:
+        abort_done.set()
+        if session is not None:
+            session.mpi_pool = None
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "skip_reason",
+    [
+        "remote_host",
+        "other_pid_ns",
+        "recycled_pid",
+        "missing_start_time",
+        "unreadable_stat",
+        "unknown_namespaces",
+        "no_pidfd",
+    ],
+)
+def test_pool_session_abort_skips_unverified_and_non_local_identities(
+    monkeypatch, _fake_mpi_pool_factory, skip_reason: str
+) -> None:
+    """Control: MpiPoolSession.abort must never signal non-local, unverified, or non-pidfd workers."""
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    from tensorrt_llm.executor import worker_process_monitor as monitor_module
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.worker_process_monitor import (
+        WorkerProcessMonitor,
+        capture_worker_process_identity,
+    )
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    abort_done = _threading.Event()
+    try:
+        identity = capture_worker_process_identity(rank=0, pid=proc.pid)
+        if skip_reason == "remote_host":
+            identity = identity._replace(hostname="remote-node-not-local")
+        elif skip_reason == "other_pid_ns":
+            assert identity.pid_namespace is not None
+            identity = identity._replace(pid_namespace=identity.pid_namespace + 1)
+        elif skip_reason == "recycled_pid":
+            assert identity.start_time is not None
+            identity = identity._replace(start_time=identity.start_time + 99999)
+        elif skip_reason == "missing_start_time":
+            identity = identity._replace(start_time=None)
+        elif skip_reason == "unreadable_stat":
+            monkeypatch.setattr(
+                monitor_module,
+                "_read_process_state",
+                lambda pid: (_ for _ in ()).throw(OSError("proc unavailable")),
+            )
+        elif skip_reason == "unknown_namespaces":
+            monkeypatch.setattr(monitor_module, "_read_pid_namespace", lambda pid: None)
+            identity = identity._replace(pid_namespace=None)
+
+        if skip_reason in ("missing_start_time", "unreadable_stat", "unknown_namespaces"):
+            monitor = WorkerProcessMonitor()
+            try:
+                monitor.register([identity])
+                assert monitor.find_dead_worker() is None
+            finally:
+                monitor.close()
+
+        _fake_mpi_pool_factory(
+            identities=[identity],
+            block_disconnect=abort_done,
+            worker_error=RuntimeError("early rank 0 failure"),
+        )
+
+        mock_comm = _Mock()
+        mock_comm.Abort.side_effect = lambda code: abort_done.set()
+        monkeypatch.setenv("TRTLLM_TEST_REUSE_SESSION", "0")
+        monkeypatch.setattr(proxy_module, "MpiPoolSession", MpiPoolSession)
+        monkeypatch.setattr(MpiPoolSession, "get_comm", lambda self: mock_comm)
+        orig_shutdown_abort = MpiPoolSession.shutdown_abort
+        monkeypatch.setattr(
+            MpiPoolSession,
+            "shutdown_abort",
+            lambda self, grace=60, reason=None: orig_shutdown_abort(
+                self, grace=0.05, reason=reason
+            ),
+        )
+
+        signaled: list[tuple[int, int]] = []
+        kill_calls: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            signal,
+            "pidfd_send_signal",
+            lambda fd, sig: signaled.append((fd, sig)),
+            raising=False,
+        )
+        with monkeypatch.context() as signal_ctx:
+            if skip_reason == "no_pidfd":
+                signal_ctx.setattr(os, "pidfd_open", None, raising=False)
+                signal_ctx.setattr(os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
+            with pytest.raises(RuntimeError, match="early rank 0 failure"):
+                GenerationExecutor.create(
+                    model_world_size=1,
+                    world_size=1,
+                    mpi_session=None,
+                    is_llm_executor=True,
+                )
+
+        mock_comm.Abort.assert_called_once_with(1)
+        assert signaled == []
+        assert kill_calls == []
+        assert proc.poll() is None
+    finally:
+        abort_done.set()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("owns_session", [True, False])
+def test_failed_worker_submit_cleans_up_owned_session_without_touching_borrowed(
+    monkeypatch, _fake_mpi_pool_factory, owns_session: bool
+) -> None:
+    """Synchronous submit failure must tear down owned sessions without touching borrowed ones."""
+    import os
+    import subprocess
+    import sys
+
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.worker_process_monitor import capture_worker_process_identity
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    session = None
+    try:
+        identity = capture_worker_process_identity(rank=0, pid=proc.pid)
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_pidfd_open = getattr(os, "pidfd_open", None)
+        real_close = os.close
+
+        if real_pidfd_open is not None:
+
+            def _track_open(pid: int) -> int:
+                fd = real_pidfd_open(pid)
+                opened_fds.append(fd)
+                return fd
+
+            def _track_close(fd: int) -> None:
+                if fd in opened_fds:
+                    closed_fds.append(fd)
+                real_close(fd)
+
+            monkeypatch.setattr(os, "pidfd_open", _track_open)
+            monkeypatch.setattr(os, "close", _track_close)
+
+        pools = _fake_mpi_pool_factory(
+            identities=[identity],
+            submit_error=RuntimeError("worker submit exploded"),
+        )
+        session = MpiPoolSession(n_workers=1)
+        pool = pools[0]
+
+        with pytest.raises(RuntimeError, match="worker submit exploded"):
+            GenerationExecutor.create(
+                model_world_size=1,
+                world_size=1,
+                mpi_session=session,
+                owns_mpi_session=owns_session,
+                is_llm_executor=True,
+            )
+
+        assert set(opened_fds) == set(closed_fds)
+        if owns_session:
+            assert pool.shutdown_called is True
+            assert session.mpi_pool is None
+        else:
+            assert pool.shutdown_called is False
+            assert session.mpi_pool is pool
+            assert not getattr(session, "_pool_dead", False)
+    finally:
+        if session is not None:
+            session.mpi_pool = None
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_init_detects_dead_manager_fast_with_pending_identity_futures(
+    monkeypatch, _fake_mpi_pool_factory
+) -> None:
+    """Dead MPI manager thread must fail init fast and tear down the owned session."""
+    from tensorrt_llm.executor import mpi_session as mpi_session_module
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+
+    monkeypatch.setattr(mpi_session_module, "_identity_barrier_timeout", lambda: 5.0)
+    pending_identity = _Future()
+    pools = _fake_mpi_pool_factory(
+        identities=[pending_identity],
+        manager_alive=lambda: False,
+    )
+    session = MpiPoolSession(n_workers=1)
+    pool = pools[0]
+    try:
+        with pytest.raises(RuntimeError, match="manager thread died"):
+            GenerationExecutor.create(
+                model_world_size=1,
+                world_size=1,
+                mpi_session=session,
+                owns_mpi_session=True,
+                is_llm_executor=True,
+            )
+        assert not pending_identity.done()
+        assert pool.shutdown_called is True
+        assert session.mpi_pool is None
+    finally:
+        session.mpi_pool = None
+
+
+def test_failed_identity_future_does_not_mark_live_engine_dead(
+    monkeypatch, _fake_mpi_pool_factory
+) -> None:
+    """Failed early capture must not mark engine dead and abort must reuse proxy pidfds."""
+    import errno
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.worker_process_monitor import capture_worker_process_identity
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+
+    procs = [
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) for _ in range(2)
+    ]
+    abort_done = _threading.Event()
+    session = None
+    try:
+        captured = [
+            capture_worker_process_identity(rank=idx, pid=proc.pid)
+            for idx, proc in enumerate(procs)
+        ]
+        failed_identities = [_Future(), _Future()]
+        for fut in failed_identities:
+            fut.set_exception(OSError("identity lookup failed"))
+        worker_futures = [_Future(), _Future()]
+        _fake_mpi_pool_factory(
+            identities=failed_identities,
+            worker_futures=worker_futures,
+            block_disconnect=abort_done,
+            manager_alive=lambda: True,
+        )
+        session = MpiPoolSession(n_workers=len(procs))
+        session.comm = _Mock()
+        dead_at_abort: list[bool] = []
+
+        def _record_abort(code: int) -> None:
+            try:
+                for proc in procs:
+                    try:
+                        proc.wait(timeout=2.0)
+                        dead_at_abort.append(proc.returncode == -signal.SIGKILL)
+                    except subprocess.TimeoutExpired:
+                        dead_at_abort.append(False)
+            finally:
+                abort_done.set()
+
+        session.comm.Abort.side_effect = _record_abort
+        orig_shutdown_abort = session.shutdown_abort
+        monkeypatch.setattr(
+            session,
+            "shutdown_abort",
+            lambda grace=60, reason=None: orig_shutdown_abort(grace=0.05, reason=reason),
+        )
+
+        fake_status_queue = _FakeWorkerInitStatusQueue([])
+        orig_setup_queues = GenerationExecutorProxy._setup_queues
+
+        def _setup_queues_with_fake_status(self):
+            queues = orig_setup_queues(self)
+            self.worker_init_status_queue.close()
+            self.worker_init_status_queue = fake_status_queue
+            return queues
+
+        monkeypatch.setattr(
+            GenerationExecutorProxy, "_setup_queues", _setup_queues_with_fake_status
+        )
+
+        check_results: list[BaseException | None] = []
+        orig_check = session.check_worker_error
+
+        def _spy_check():
+            err = orig_check()
+            check_results.append(err)
+            if err is None:
+                if not fake_status_queue.acks:
+                    fake_status_queue._messages.append(
+                        (GenerationExecutorProxy.WORKER_PROCESS_IDENTITIES_SIGNAL, None, captured)
+                    )
+                elif not worker_futures[0].done():
+                    monkeypatch.setattr(
+                        os,
+                        "pidfd_open",
+                        lambda pid: (_ for _ in ()).throw(
+                            OSError(errno.EMFILE, "Too many open files")
+                        ),
+                    )
+                    worker_futures[0].set_exception(RuntimeError("real model error"))
+            return err
+
+        monkeypatch.setattr(session, "check_worker_error", _spy_check)
+
+        with pytest.raises(RuntimeError, match="real model error"):
+            GenerationExecutor.create(
+                model_world_size=len(procs),
+                world_size=1,
+                mpi_session=session,
+                owns_mpi_session=True,
+                is_llm_executor=True,
+            )
+        assert check_results == [None, None]
+        assert fake_status_queue.acks == ["ACK"]
+        assert dead_at_abort == [True, True]
+        session.comm.Abort.assert_called_once_with(1)
+    finally:
+        abort_done.set()
+        if session is not None:
+            session.mpi_pool = None
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def test_pool_session_abort_still_calls_mpi_abort_when_local_reaping_raises(
+    monkeypatch, _fake_mpi_pool_factory
+) -> None:
+    """Control: local monitor failure during abort() must never suppress MPI_Abort(1)."""
+    import subprocess
+    import sys
+
+    from tensorrt_llm.executor import worker_process_monitor as monitor_module
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.worker_process_monitor import capture_worker_process_identity
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    abort_done = _threading.Event()
+    try:
+        identity = capture_worker_process_identity(rank=0, pid=proc.pid)
+
+        def _break_hostname_before_abort() -> None:
+            monkeypatch.setattr(
+                monitor_module.socket,
+                "gethostname",
+                lambda: (_ for _ in ()).throw(OSError("hostname lookup failed")),
+            )
+
+        _fake_mpi_pool_factory(
+            identities=[identity],
+            block_disconnect=abort_done,
+            worker_error=RuntimeError("early rank 0 failure"),
+            on_worker_submit=_break_hostname_before_abort,
+        )
+        mock_comm = _Mock()
+        mock_comm.Abort.side_effect = lambda code: abort_done.set()
+        monkeypatch.setenv("TRTLLM_TEST_REUSE_SESSION", "0")
+        monkeypatch.setattr(proxy_module, "MpiPoolSession", MpiPoolSession)
+        monkeypatch.setattr(MpiPoolSession, "get_comm", lambda self: mock_comm)
+        orig_shutdown_abort = MpiPoolSession.shutdown_abort
+        monkeypatch.setattr(
+            MpiPoolSession,
+            "shutdown_abort",
+            lambda self, grace=60, reason=None: orig_shutdown_abort(
+                self, grace=0.05, reason=reason
+            ),
+        )
+
+        with pytest.raises(RuntimeError, match="early rank 0 failure"):
+            GenerationExecutor.create(
+                model_world_size=1,
+                world_size=1,
+                mpi_session=None,
+                is_llm_executor=True,
+            )
+
+        mock_comm.Abort.assert_called_once_with(1)
+    finally:
+        abort_done.set()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

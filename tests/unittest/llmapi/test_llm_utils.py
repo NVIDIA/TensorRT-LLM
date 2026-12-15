@@ -196,6 +196,126 @@ def test_multimodal_encoder_build_passes_model_dir_to_executor(
     assert create_call.kwargs["hf_model_dir"] == tmp_path
 
 
+@pytest.fixture
+def _mock_multi_gpu_init_failure_session(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    from tensorrt_llm.llmapi.engine_client import executor as executor_module
+
+    def _make(error_message: str):
+        failed_future = Future()
+        failed_future.set_exception(RuntimeError(error_message))
+        session = MagicMock()
+        session.n_workers = 2
+        session.submit.return_value = [failed_future, Future()]
+
+        monkeypatch.setattr(llm_module, "MpiPoolSession",
+                            lambda n_workers: session)
+        monkeypatch.setattr(llm_module, "check_visible_gpus",
+                            lambda *args, **kwargs: None)
+        monkeypatch.setattr(llm_module, "get_spawn_proxy_process_env",
+                            lambda: False)
+        monkeypatch.setattr(executor_module, "external_mpi_comm_available",
+                            lambda world_size: False)
+        monkeypatch.setattr(executor_module, "need_spawn_mpi_workers",
+                            lambda world_size: True)
+        monkeypatch.setattr(CachedModelLoader, "__call__",
+                            lambda self: tmp_path)
+        if not torch.cuda.is_available():
+
+            class _NoOpCudaStream:
+
+                def __init__(self, *args, **kwargs):
+                    pass
+
+            monkeypatch.setattr(torch.cuda, "Stream", _NoOpCudaStream)
+        return session
+
+    return _make
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("use_external_session", [False, True])
+def test_multi_gpu_llm_init_failure_aborts_only_owned_mpi_session(
+        monkeypatch, tmp_path, _mock_multi_gpu_init_failure_session,
+        use_external_session):
+    from tensorrt_llm import LLM
+
+    session = _mock_multi_gpu_init_failure_session("rank 1 init error")
+    monkeypatch.setattr(llm_module, "external_mpi_comm_available",
+                        lambda world_size: False)
+    monkeypatch.setattr(_TorchLLM, "_try_load_tokenizer", lambda self: None)
+    monkeypatch.setattr(_TorchLLM, "_try_load_hf_model_config",
+                        lambda self: None)
+    monkeypatch.setattr(_TorchLLM,
+                        "_reject_token_encoder_config_without_buckets",
+                        lambda self: None)
+    monkeypatch.setattr(_TorchLLM, "_try_load_generation_config",
+                        lambda self: None)
+    monkeypatch.setattr(_TorchLLM,
+                        "_try_load_generation_config_explicit_values",
+                        lambda self: {})
+    monkeypatch.setattr(llm_module, "check_quantization_compute_capability",
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(llm_module, "check_architecture_registered",
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(llm_module, "create_input_processor",
+                        lambda *args, **kwargs: SimpleNamespace(tokenizer=None))
+
+    llm_kwargs = dict(model=str(tmp_path),
+                      tensor_parallel_size=2,
+                      gpus_per_node=2)
+    if use_external_session:
+        llm_kwargs["_mpi_session"] = session
+
+    with pytest.raises(RuntimeError, match="rank 1 init error"):
+        LLM(**llm_kwargs)
+
+    if not use_external_session:
+        session.shutdown_abort.assert_called_once()
+        called = [call[0] for call in session.mock_calls]
+        assert called.index("shutdown_abort") < called.index(
+            "release_exit_joins")
+    else:
+        session.shutdown_abort.assert_not_called()
+        session.shutdown.assert_not_called()
+        session.release_exit_joins.assert_called_once_with()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("use_external_session", [False, True])
+def test_multi_gpu_multimodal_encoder_init_failure_aborts_only_owned_mpi_session(
+        monkeypatch, tmp_path, _mock_multi_gpu_init_failure_session,
+        use_external_session):
+    session = _mock_multi_gpu_init_failure_session("rank 1 mm init error")
+
+    monkeypatch.setattr(mm_encoder_module, "external_mpi_comm_available",
+                        lambda world_size: False)
+    monkeypatch.setattr(MultimodalEncoder, "_try_load_tokenizer",
+                        lambda self: None)
+    monkeypatch.setattr(mm_encoder_module, "create_input_processor",
+                        lambda *args, **kwargs: SimpleNamespace(tokenizer=None))
+
+    enc_kwargs = dict(model=str(tmp_path),
+                      tensor_parallel_size=2,
+                      gpus_per_node=2)
+    if use_external_session:
+        enc_kwargs["_mpi_session"] = session
+
+    with pytest.raises(RuntimeError, match="rank 1 mm init error"):
+        MultimodalEncoder(**enc_kwargs)
+
+    if not use_external_session:
+        session.shutdown_abort.assert_called_once()
+        called = [call[0] for call in session.mock_calls]
+        assert called.index("shutdown_abort") < called.index(
+            "release_exit_joins")
+    else:
+        session.shutdown_abort.assert_not_called()
+        session.shutdown.assert_not_called()
+        session.release_exit_joins.assert_called_once_with()
+
+
 @pytest.mark.cpu_only
 def test_LlmArgs_default_gpus_per_node():
     # default

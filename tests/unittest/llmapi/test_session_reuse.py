@@ -40,6 +40,12 @@ class _FakePool:
         self.exit_joins_released = True
 
     def shutdown_abort(self, *args, **kwargs):
+        self.aborted = True
+        self.shut = True
+
+    def abandon(self):
+        self.abandoned = True
+        self.exit_joins_released = True
         self.shut = True
 
 
@@ -313,6 +319,46 @@ def test_abort_after_release_never_kills_cached_pool(reuse_cache):
     assert not real.shut
     s2 = reuse_cache.acquire(_FakePool, 2)
     assert s2._real is real  # still reusable
+
+
+def test_shutdown_abort_retires_broken_pool_without_mpi_abort(reuse_cache, stand_in_workers):
+    pool_cls = _stand_in_worker_pool(stand_in_workers, "joins_world")
+    s1 = reuse_cache.acquire(pool_cls, 1)
+    real = s1._real
+    (worker,) = stand_in_workers.values()
+
+    s1.shutdown_abort()
+    s1.shutdown()  # must not return the aborted pool to the cache
+
+    assert _wait(lambda: worker.poll() is not None)
+    assert _wait(lambda: real.shut and real.exit_joins_released)
+    assert not getattr(real, "aborted", False)
+    s2 = reuse_cache.acquire(pool_cls, 1)
+    assert s2._real is not real
+
+
+def test_abandon_retires_broken_pool_and_prevents_subsequent_release(reuse_cache, stand_in_workers):
+    pool_cls = _stand_in_worker_pool(stand_in_workers, "joins_world")
+    s1 = reuse_cache.acquire(pool_cls, 1)
+    real = s1._real
+    (worker,) = stand_in_workers.values()
+
+    s1.abandon()
+    s1.shutdown()  # must not return the abandoned pool to the cache
+
+    assert _wait(lambda: worker.poll() is not None)
+    assert _wait(lambda: real.shut and real.exit_joins_released)
+    assert not getattr(real, "abandoned", False)
+    s2 = reuse_cache.acquire(pool_cls, 1)
+    assert s2._real is not real
+
+    # Late abandon after release must not kill a pool already returned to cache.
+    s2_real = s2._real
+    s2.shutdown()
+    s2.abandon()
+    assert not s2_real.shut
+    s3 = reuse_cache.acquire(pool_cls, 1)
+    assert s3._real is s2_real
 
 
 def test_disable_after_patch_bypasses_cache(reuse_cache, monkeypatch):

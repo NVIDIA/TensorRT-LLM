@@ -563,6 +563,7 @@ class GenerationExecutor(ABC):
         postproc_worker_config: PostprocWorkerConfig,
         is_llm_executor: bool,
         use_worker: bool = False,
+        owns_mpi_session: Optional[bool] = None,
     ):
         """Create IPC-based executor (GenerationExecutorProxy or GenerationExecutorWorker).
 
@@ -582,7 +583,8 @@ class GenerationExecutor(ABC):
                 model_world_size=model_world_size,
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
-                is_llm_executor=is_llm_executor)
+                is_llm_executor=is_llm_executor,
+                owns_mpi_session=owns_mpi_session)
 
     @staticmethod
     def create(
@@ -596,6 +598,7 @@ class GenerationExecutor(ABC):
         hf_model_dir: Optional[Path] = None,
         tokenizer: Optional[TokenizerBase] = None,
         llm_args: Optional[BaseLlmArgs] = None,
+        owns_mpi_session: Optional[bool] = None,
         **args,
     ) -> Union["GenerationExecutorProxy", "GenerationExecutorWorker",
                "GenerationExecutorGrpcProxy"]:
@@ -773,7 +776,8 @@ class GenerationExecutor(ABC):
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor,
-                use_worker=False)
+                use_worker=False,
+                owns_mpi_session=owns_mpi_session)
 
         # WAR: For the performance of gathering logits, we use single process worker
         # for TP1 to avoid the large overhead of IPC.
@@ -797,7 +801,8 @@ class GenerationExecutor(ABC):
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor,
-                use_worker=True)
+                use_worker=True,
+                owns_mpi_session=owns_mpi_session)
 
         # For single-gpu case:
         # Partition the workload to multiple processes for streaming performance.
@@ -818,7 +823,8 @@ class GenerationExecutor(ABC):
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor,
-                use_worker=False)
+                use_worker=False,
+                owns_mpi_session=owns_mpi_session)
         else:
             ctx = multiprocessing.get_context("spawn")
             # The ProcessPoolExecutorSession is used to support Windows, as mpi4py cannot.
