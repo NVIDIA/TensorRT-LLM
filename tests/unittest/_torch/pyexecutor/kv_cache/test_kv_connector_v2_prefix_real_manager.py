@@ -46,8 +46,13 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 )
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import (
+    CapacitySchedulerPolicy,
+    ContextChunkingPolicy,
+    KvCacheConfig,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, AttnLifeCycle, ReuseScope
 
@@ -350,6 +355,7 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
         prompt_len: int,
         runs: list[tuple[int, int]],
         item_ready: list[bool] | None = None,
+        item_lengths: list[int] | None = None,
     ) -> LlmRequest:
         req = make_request(request_id=request_id, prompt_len=prompt_len)
         mask = torch.zeros(prompt_len, dtype=torch.int64)
@@ -360,7 +366,11 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
             "multimodal_embed_mask_cumsum": mask.cumsum(0),
         }
         if item_ready is not None:
-            lengths = [end_pos - start_pos for start_pos, end_pos in runs]
+            lengths = (
+                list(item_lengths)
+                if item_lengths is not None
+                else [end_pos - start_pos for start_pos, end_pos in runs]
+            )
             req.py_mm_encoder_state = MultimodalEncoderRequestState(
                 item_metadata=MultimodalItemMetadata(
                     [("image", idx) for idx in range(len(lengths))],
@@ -414,6 +424,9 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
     assert is_mm_context_chunk_ready(unready_req)
     run(manager, unready_req)
     assert_valid_final_window(unready_req, unready_runs, scheduled_tokens=108)
+    unready_start = unready_req.context_current_position
+    unready_end = unready_start + unready_req.context_chunk_size
+    assert unready_end <= 130 or unready_start >= 190
     manager.free_resources(unready_req)
 
     # 4. Safe hit covering oversized run [80, 176) leaves 32-token text suffix.
@@ -428,6 +441,118 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
     assert hit_req.context_chunk_size == 32
     assert_valid_final_window(hit_req, hit_runs, scheduled_tokens=64)
     manager.free_resources(hit_req)
+
+    # 4b. Offered prefix covering oversized run [80, 176) with a following run
+    # at [224, 272): shifted [192, 256) splits the second run, so keep the
+    # 192-token hit and pick the shorter block-aligned window [192, 224).
+    aligned_runs = [(80, 176), (224, 272)]
+    aligned_req = make_mm_request(21, 320, aligned_runs, item_ready=[False, True])
+    assert schedule(manager, aligned_req, num_tokens=64)
+    aligned_req.context_chunk_size = 64
+    assert is_mm_context_chunk_ready(aligned_req)
+    run(manager, aligned_req)
+    assert aligned_req.context_current_position == 192
+    assert aligned_req.context_chunk_size == 32
+    assert connector.commits[-1] == (21, 192, False)
+    assert_valid_final_window(aligned_req, aligned_runs, scheduled_tokens=64)
+    manager.free_resources(aligned_req)
+
+    # 4c. Same oversized run [80, 176) with a following run at [200, 260): no
+    # block-aligned end sits in (192, 200], so keep the 192-token hit and pick
+    # the exact non-MM boundary [192, 200).
+    exact_runs = [(80, 176), (200, 260)]
+    exact_req = make_mm_request(22, 320, exact_runs, item_ready=[False, True])
+    assert schedule(manager, exact_req, num_tokens=64)
+    exact_req.context_chunk_size = 64
+    assert is_mm_context_chunk_ready(exact_req)
+    run(manager, exact_req)
+    assert exact_req.context_current_position == 192
+    assert exact_req.context_chunk_size == 8
+    assert connector.commits[-1] == (22, 192, False)
+    assert_valid_final_window(exact_req, exact_runs, scheduled_tokens=64)
+    manager.free_resources(exact_req)
+
+    # 4d. Sub-block 22-token first chunk with offer=192: rounding 192 + 22 = 214
+    # to 32 before searching would collapse to 192 and lose the hit; searching
+    # from the unrounded budget selects [192, 200) within the 22-token charge.
+    subblock_runs = [(22, 78), (80, 176), (200, 260)]
+    subblock_req = make_mm_request(23, 320, subblock_runs, item_ready=[True, False, True])
+    assert schedule(manager, subblock_req, num_tokens=22)
+    subblock_req.context_chunk_size = 22
+    assert is_mm_context_chunk_ready(subblock_req)
+    run(manager, subblock_req)
+    assert subblock_req.context_current_position == 192
+    assert subblock_req.context_chunk_size == 8
+    assert connector.commits[-1] == (23, 192, False)
+    assert_valid_final_window(subblock_req, subblock_runs, scheduled_tokens=22)
+    manager.free_resources(subblock_req)
+
+    # 4e. Unready middle item [200, 210) between offer=192 and [225, 280):
+    # clamp at the first unready item so the ready text window [192, 200) is
+    # selected instead of falling back to 32 tokens.
+    mid_unready_runs = [(80, 176), (200, 210), (225, 280)]
+    mid_unready_req = make_mm_request(24, 320, mid_unready_runs, item_ready=[False, False, True])
+    assert schedule(manager, mid_unready_req, num_tokens=64)
+    mid_unready_req.context_chunk_size = 64
+    assert is_mm_context_chunk_ready(mid_unready_req)
+    run(manager, mid_unready_req)
+    assert mid_unready_req.context_current_position == 192
+    assert mid_unready_req.context_chunk_size == 8
+    assert connector.commits[-1] == (24, 192, False)
+    assert_valid_final_window(mid_unready_req, mid_unready_runs, scheduled_tokens=64)
+    manager.free_resources(mid_unready_req)
+
+    # 4f. One unready item spanning two frame runs separated by a text gap
+    # (Gemma 4 video timestamps): item 0 owns [40, 88) + [96, 144) (96 rows)
+    # and unready item 1 owns [158, 188) + [200, 230) (60 rows). An offer
+    # ending in the text gap (190 or 192) must clamp at row 126 (token 200),
+    # not look backward to item 1's first frame (token 158), and allow the
+    # subsequent 32-token scheduling step(s) to make progress.
+    video_runs = [(40, 88), (96, 144), (158, 188), (200, 230)]
+    video_sched = KVCacheV2Scheduler(
+        max_batch_size=4,
+        max_num_tokens=32,
+        kv_cache_manager=manager,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+    )
+    for req_id, offer_end, expected_chunk in ((25, 192, 8), (26, 190, 2)):
+        connector.num_matched = offer_end
+        video_req = make_mm_request(
+            req_id, 256, video_runs, item_ready=[False, False], item_lengths=[96, 60]
+        )
+        assert schedule(manager, video_req, num_tokens=32)
+        video_req.context_chunk_size = 32
+        assert is_mm_context_chunk_ready(video_req)
+        run(manager, video_req)
+        assert video_req.context_current_position == offer_end
+        assert video_req.context_chunk_size == expected_chunk
+        assert connector.commits[-1] == (req_id, offer_end, False)
+        assert_valid_final_window(video_req, video_runs, scheduled_tokens=32)
+
+        # Advance past the text-only forward window and verify next-step progress
+        # once item 1's encoder output becomes ready.
+        kv_cache = manager.kv_cache_map[req_id]
+        next_pos = offer_end + expected_chunk
+        assert kv_cache.resize(next_pos, next_pos)
+        video_req.move_to_next_context_chunk()
+        assert video_req.context_current_position == next_pos
+        video_req.py_mm_encoder_state.item_ready[1] = True
+        out = video_sched.schedule_request([video_req], set())
+        assert out.context_requests == [video_req]
+        assert video_sched.take_lost_kv_requests() == []
+        assert video_req.context_current_position == next_pos
+        assert 0 < video_req.context_chunk_size <= 32
+        if next_pos < 200:
+            assert next_pos + video_req.context_chunk_size == 200
+            assert kv_cache.resize(200, 200)
+            video_req.move_to_next_context_chunk()
+            out = video_sched.schedule_request([video_req], set())
+            assert out.context_requests == [video_req]
+            assert video_sched.take_lost_kv_requests() == []
+        assert video_req.context_current_position == 200
+        assert video_req.context_current_position + video_req.context_chunk_size >= 230
+        manager.free_resources(video_req)
 
     # 5. Early connector source reservations: never expose an interior run
     # boundary; trim to a safe full block before the run, release if none exists,

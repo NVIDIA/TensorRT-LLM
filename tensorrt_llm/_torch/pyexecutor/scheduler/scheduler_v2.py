@@ -3646,18 +3646,22 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._stalled_schedules = 0
             return
 
+        queued_failed_ids = {req.py_request_id for req, _ in self._lost_kv_requests}
         num_gen_candidates = sum(
             1
             for r in active_requests
             if r.is_generation_in_progress_state
             and not r.is_generation_to_complete_state
+            and r.py_request_id not in queued_failed_ids
             and r.request_id not in inflight_request_ids
             and not self._has_pending_connector_load(r)
         )
         num_ctx_candidates = sum(
             1
             for r in pending_ctx
-            if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
+            if r.py_request_id not in preempted_ids
+            and r.py_request_id not in queued_failed_ids
+            and r.request_id not in inflight_request_ids
         )
         if num_gen_candidates == 0 and num_ctx_candidates == 0:
             # Legitimately idle: nothing to schedule.
@@ -3707,6 +3711,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                     "transfers in flight will release pages; stall cleared."
                 )
             self._stalled_schedules = 0
+            return
+
+        if any(self._holds_context_cache(req) for req, _ in self._lost_kv_requests):
+            # Queued per-request failures that still hold a cache release their
+            # pages when the executor drains `take_lost_kv_requests()`; preserve
+            # `_stalled_schedules` and wait for that cleanup before failing
+            # another holder. Fresh first-chunk failures already released their
+            # cache in `_try_schedule_context` and must not freeze the counter.
             return
 
         self._stalled_schedules += 1
@@ -3772,6 +3784,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             for req in active_requests
             if req.is_generation_in_progress_state
             and not req.is_generation_to_complete_state
+            and req.py_request_id not in queued_failed_ids
             and req.request_id not in inflight_request_ids
             and not self._has_pending_connector_load(req)
         ]
@@ -3779,6 +3792,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         for req in pending_ctx:
             if (
                 req.py_request_id not in failed_ids
+                and req.py_request_id not in queued_failed_ids
                 and req.py_request_id not in preempted_ids
                 and req.request_id not in inflight_request_ids
             ):

@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional, TypeAlias, TypeVar, cast
 
-import torch
 from strenum import StrEnum
 
 from tensorrt_llm.bindings import internal as tb_internal
@@ -30,6 +29,7 @@ from ..llm_request import (
     find_mm_aligned_boundary_below,
     get_mm_bidirectional_runs,
     get_mm_context_chunk_start,
+    get_mm_item_prompt_start,
     get_mm_items_for_chunk,
     get_mm_next_chunk_end,
     get_mm_pending_items,
@@ -1125,13 +1125,7 @@ class MultimodalScheduler(RequestScheduler):
     @staticmethod
     def _get_item_prompt_start(request: LlmRequest, item_idx: int, begin: int) -> int:
         """Return the prompt position of an item's first row, or ``begin`` if unknown."""
-        mm_data = request.py_multimodal_data
-        cumsum = mm_data.get("multimodal_embed_mask_cumsum") if isinstance(mm_data, dict) else None
-        state = request.py_mm_encoder_state
-        if cumsum is None or state is None:
-            return begin
-        row_start = sum(state.embedding_lengths[:item_idx])
-        return int(torch.searchsorted(cumsum, row_start + 1).item())
+        return get_mm_item_prompt_start(request, item_idx, begin)
 
     def _get_chunk_size_before_item(self, chunk: ContextChunk, item_idx: int) -> int:
         """Return a context chunk size ending before the given item without splitting bidirectional MM runs."""

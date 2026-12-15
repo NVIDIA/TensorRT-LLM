@@ -2047,6 +2047,25 @@ def get_mm_context_chunk_start(request: LlmRequest) -> int:
     return request.context_current_position
 
 
+def get_mm_item_prompt_start(request: LlmRequest, item_idx: int,
+                             begin: int) -> int:
+    """Return the prompt position of an item's first row at or after ``begin``,
+    or ``begin`` if unknown."""
+    mm_data = request.py_multimodal_data
+    cumsum = (mm_data.get("multimodal_embed_mask_cumsum") if isinstance(
+        mm_data, dict) else None)
+    state = request.py_mm_encoder_state
+    if cumsum is None or state is None:
+        return begin
+    num_positions = len(cumsum)
+    if num_positions == 0 or begin >= num_positions:
+        return begin
+    item_row_start = sum(state.embedding_lengths[:item_idx])
+    rows_before_begin = int(cumsum[begin - 1]) if begin > 0 else 0
+    row_start = max(item_row_start, rows_before_begin)
+    return int(torch.searchsorted(cumsum, row_start + 1).item())
+
+
 def get_mm_items_for_chunk(request: LlmRequest, chunk_start: int,
                            chunk_end: int) -> List[int]:
     """Return the MM items whose encoder rows a prompt range uses, in prompt order.

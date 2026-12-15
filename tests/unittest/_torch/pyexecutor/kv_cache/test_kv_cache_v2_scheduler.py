@@ -5619,6 +5619,74 @@ class TestMultimodalAwareChunkingV2:
         assert failed is rewound_req
         assert "96 tokens exceeds max_context_length=64" in message
 
+    def test_queued_oversized_mm_failure_defers_deadlock_victim_selection(self) -> None:
+        """A queued oversized MM failure that still holds KV pages defers
+        deadlock victim selection until executor cleanup runs, while a fresh
+        first-chunk oversized arrival whose admission was already released does
+        not freeze stall detection for an unrelated stalled holder."""
+        resumable = {1: False, 2: False}
+
+        def prepare_context(req, reuse_limit=None):
+            ok = resumable.get(req.py_request_id, True)
+            if ok and req.py_request_id not in mgr.kv_cache_map:
+                mgr._create_kv_cache(req.py_request_id)
+            return ok
+
+        mgr = make_kv_cache_manager(tokens_per_block=32, prepare_context_fn=prepare_context)
+        mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id, None)
+        mgr._create_kv_cache(1)
+        mgr._create_kv_cache(2)
+
+        sched = make_scheduler(mgr, max_num_tokens=64, ctx_chunk_config=(None, 32))
+        sched._DEADLOCK_STALL_ITERS = 3
+
+        oversized_holder = self._make_mm_req(1, context_remaining=256, mm_runs=[(80, 176)])
+        oversized_holder.context_current_position = 64
+        oversized_holder.context_remaining_length = 192
+        oversized_holder.is_first_context_chunk = False
+        healthy_holder = make_ctx_request(2, 128, prompt_len=192, is_first_context_chunk=False)
+        healthy_holder.context_current_position = 64
+
+        for expected_stall in (1, 2):
+            out = sched.schedule_request([oversized_holder, healthy_holder], set())
+            assert out.context_requests == []
+            assert out.failed_requests == []
+            assert sched._stalled_schedules == expected_stall
+
+        # Threshold pass: started req 1 still holds its cache when it queues its
+        # oversized-run failure, so stall detection waits for executor cleanup.
+        resumable[1] = True
+        out = sched.schedule_request([oversized_holder, healthy_holder], set())
+        assert out.context_requests == []
+        assert out.failed_requests == []
+        assert sched._stalled_schedules == 2
+        [(failed, _)] = sched.take_lost_kv_requests()
+        assert failed is oversized_holder
+        mgr.free_resources(oversized_holder)
+
+        # Once req 1's pages are freed, req 2 schedules and clears the stall.
+        resumable[2] = True
+        out = sched.schedule_request([healthy_holder], set())
+        assert ids(out.context_requests) == [2]
+        assert out.failed_requests == []
+        assert sched._stalled_schedules == 0
+
+        # Fresh first-chunk oversized newcomers release their cache in
+        # `_try_schedule_context` before `_detect_deadlock`, so one arrival per
+        # pass must not suppress deadlock recovery for stalled req 2.
+        resumable[2] = False
+        for pass_idx in range(3):
+            newcomer = self._make_mm_req(10 + pass_idx, context_remaining=160, mm_runs=[(16, 112)])
+            out = sched.schedule_request([healthy_holder, newcomer], set())
+            assert newcomer.py_request_id not in mgr.kv_cache_map
+            [(failed, _)] = sched.take_lost_kv_requests()
+            assert failed is newcomer
+            if pass_idx < 2:
+                assert out.failed_requests == []
+                assert sched._stalled_schedules == pass_idx + 1
+            else:
+                assert ids(out.failed_requests) == [2]
+
 
 class TestPrefixAwareSkip:
     """Prefix-aware skip — v2 port of v1's ``beneficialToSkip``.

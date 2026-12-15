@@ -154,6 +154,7 @@ from ..llm_request import (
     find_mm_aligned_boundary_below,
     get_draft_token_length,
     get_mm_bidirectional_runs,
+    get_mm_item_prompt_start,
     get_mm_items_for_chunk,
     mm_boundary_splits_run,
     rewind_context_after_cache_drop,
@@ -9374,11 +9375,31 @@ class KVCacheManagerV2(BaseResourceManager):
             # `==` belongs here, not above: an offer that reaches the chunk end
             # exactly leaves the forward pass nothing to compute unless the
             # window moves.
-            shifted_end = min(offered_end + scheduler_chunk, prompt_len)
-            if shifted_end < prompt_len:
+            limit = min(offered_end + scheduler_chunk, prompt_len)
+            state = getattr(req, "py_mm_encoder_state", None)
+            if state is not None:
+                for item_idx in get_mm_items_for_chunk(req, offered_end, limit):
+                    if not state.item_ready[item_idx]:
+                        limit = min(limit, get_mm_item_prompt_start(req, item_idx, offered_end))
+                        break
+            runs = get_mm_bidirectional_runs(req)
+            if runs:
+                if mm_boundary_splits_run(runs, offered_end):
+                    shifted_end = offered_end
+                elif limit < prompt_len:
+                    shifted_end = find_mm_aligned_boundary_below(
+                        runs, limit, offered_end, tokens_per_block
+                    )
+                    if shifted_end <= offered_end:
+                        shifted_end = find_mm_aligned_boundary_below(runs, limit, offered_end, 1)
+                else:
+                    shifted_end = limit
+            elif limit < prompt_len:
                 # A non-final chunk must end on a block boundary or the next
                 # chunk fragments the cache.
-                shifted_end = (shifted_end // tokens_per_block) * tokens_per_block
+                shifted_end = (limit // tokens_per_block) * tokens_per_block
+            else:
+                shifted_end = limit
             candidates.append((offered_end, shifted_end))
             # Fall back to the largest whole-block prefix the pages that already
             # exist can hold while still leaving a chunk to compute. Whole
