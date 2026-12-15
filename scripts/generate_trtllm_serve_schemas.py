@@ -497,7 +497,6 @@ def _serve_schema() -> dict:
         _HALO_R_DEFAULT_HELPER_SLOT_MODE,
         _HALO_R_MIN_AUXILIARY_SMS,
         _NVFP4_COLD_PAGE_OPTIONS,
-        _PER_LAYER_DYNAMIC_EPLB_BACKENDS,
         _TURBOQUANT_COLD_PAGE_OPTIONS,
         SERVE_CONFIG_ALIASES,
         MoeAdaptiveLoadBalancerConfig,
@@ -564,18 +563,6 @@ def _serve_schema() -> dict:
             "else": {"properties": {"auxiliary_sms": {"maximum": _HALO_Q_MAX_AUXILIARY_SMS}}},
         }
     )
-    # Mirror MoeConfig's per-layer dynamic EPLB backend check. MoeConfig's own if/then holds the
-    # adaptive rule above, so this one goes in allOf beside it.
-    inline_per_layer_dynamic = _required_property("mode", {"const": "per_layer_dynamic"})
-    schema["$defs"]["MoeConfig"].setdefault("allOf", []).append(
-        {
-            "if": _required_property("load_balancer", inline_per_layer_dynamic),
-            "then": {
-                "properties": {"backend": {"enum": ["AUTO", *_PER_LAYER_DYNAMIC_EPLB_BACKENDS]}}
-            },
-        }
-    )
-
     # The model validator allows at most one non-null preemption bound.
     schema["$defs"]["GenPreemptionConfig"]["anyOf"] = [
         {"properties": {name: {"type": "null"}}} for name in ("tpot_budget", "target_output_tps")

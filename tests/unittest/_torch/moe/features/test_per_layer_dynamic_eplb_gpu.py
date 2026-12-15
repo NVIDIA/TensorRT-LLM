@@ -420,7 +420,7 @@ def _run_live_planes_rank(
     num_tokens: int,
     helper_slot_mode: str,
 ) -> tuple[int, list[str], bool]:
-    """Run HALO-Q with bind_live_weight_planes + wait_for_helper_weights on one rank."""
+    """Run HALO-Q over planes bound with bind_live_weight_planes on one rank."""
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.live_planes import (
         bind_live_weight_planes,
     )
@@ -505,13 +505,13 @@ def _run_live_planes_rank(
                 plan = layer.require_replica_plan()
                 plan.wait_for_routes()
                 remapped = remapped.clone()
-                plan.wait_for_helper_weights()
-                w_snap = module.w_plane.clone()
-                s_snap = module.s_plane.clone()
-                a_snap = module.a_plane.clone()
                 layer.finish_replica_plan(plan)
-            main.synchronize()
+            # Every rank's helper copies have landed once all devices are idle.
+            torch.cuda.synchronize()
             dist.barrier()
+            w_snap = module.w_plane.clone()
+            s_snap = module.s_plane.clone()
+            a_snap = module.a_plane.clone()
             slot_stride = experts_per_rank + helper_slots
             if n_tok > 0:
                 flat_orig = sel.cpu().reshape(-1).tolist()

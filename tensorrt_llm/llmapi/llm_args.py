@@ -2634,11 +2634,6 @@ MoeLoadBalancerConfigType = Annotated[
 ]
 _MOE_LOAD_BALANCER_ADAPTER = TypeAdapter(MoeLoadBalancerConfigType)
 
-# MoE backends whose implementations consume per-layer dynamic EPLB plans.
-# CUTEDSL: modeling_v2 targets whose own CuteDSL experts take the plans (the engine's CuteDSL
-# backend does not declare the capability, so create_moe still refuses it for other models).
-_PER_LAYER_DYNAMIC_EPLB_BACKENDS = ("MEGAMOE_CUTEDSL", "CUTEDSL")
-
 
 def _normalize_load_balancer_config(value: Any) -> Any:
     """Preserve legacy standard-EPLB dictionaries that predate ``mode``."""
@@ -2691,8 +2686,8 @@ def auto_moe_backend_for_load_balancer(
 ) -> Literal["AUTO", "MEGAMOE_CUTEDSL"]:
     """The backend an ``AUTO`` MoE selection runs under ``load_balancer``.
 
-    ``AUTO`` selects MegaMoE CuteDSL under per-layer dynamic EPLB (an explicit
-    ``CUTEDSL`` consumes its plans too) and stays ``AUTO`` otherwise,
+    Only MegaMoE CuteDSL consumes per-layer dynamic EPLB plans, so ``AUTO``
+    means ``MEGAMOE_CUTEDSL`` under that mode and stays ``AUTO`` otherwise,
     adaptive EPLB included. The target (``MoeConfig``) and drafts registered
     into the target's balancer resolve an ``AUTO`` of their own through this
     one rule, so the promotion it makes is per-layer dynamic EPLB's alone.
@@ -2873,11 +2868,9 @@ class MoeConfig(StrictBaseModel):
             return self
         if self.backend == "AUTO":
             self.backend = required_backend
-        elif self.backend not in _PER_LAYER_DYNAMIC_EPLB_BACKENDS:
-            raise ValueError(
-                "per-layer dynamic EPLB requires a compatible MoE backend; "
-                f"choose one of {_PER_LAYER_DYNAMIC_EPLB_BACKENDS}, got {self.backend!r}"
-            )
+        elif self.backend != required_backend:
+            raise ValueError("per-layer dynamic EPLB requires "
+                             f"backend={required_backend!r}")
         return self
 
     def _check_adaptive_backend(self) -> None:

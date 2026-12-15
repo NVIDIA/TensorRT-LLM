@@ -106,7 +106,6 @@ class _Group:
 
     def __init__(self):
         self.wait_calls = 0
-        self.helper_wait_calls = []
         self.finish_calls = []
         self.events = []
         self.forget_calls = 0
@@ -130,9 +129,6 @@ class _Group:
 
     def wait_for_routes(self):
         self.wait_calls += 1
-
-    def wait_for_helper_weights(self, generation):
-        self.helper_wait_calls.append(generation)
 
     def finish(self, completion_event=None):
         self.finish_calls.append(completion_event)
@@ -194,8 +190,6 @@ def test_layer_produces_and_finishes_replica_plan():
     assert plan.reserved_sms == 8
     plan.wait_for_routes()
     assert group.wait_calls == 1
-    plan.wait_for_helper_weights()
-    assert group.helper_wait_calls == [7]
 
     layer.finish_replica_plan(plan)
     assert group.finish_calls == [None]
@@ -709,33 +703,6 @@ def test_k31_eligibility_scoped_to_per_layer_dynamic_and_moe_tp_unified():
         maybe_create_moe_load_balancer(mc_tp2, mapping_tp2)
 
 
-def test_wait_for_helper_weights_uses_generation_for_halo_q_and_one_for_halo_r():
-    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.planner import (
-        RebalanceSlotSchedulerGroup,
-    )
-
-    for planner_name, expected_target in (("HALO-Q", 2), ("HALO-R", 1)):
-        waits = []
-        group = object.__new__(RebalanceSlotSchedulerGroup)
-        group.is_capturing_parent_graph = False
-        group._generation = 2
-        group.planner_name = planner_name
-        group._ready_wait_generation = 0
-        group._closed = False
-        group._route_wait_generation = 2
-        group._execution_stream_handle = 12
-        group._ready_flags_ptr = 1000
-        group.ep_size = 2
-        group._wait_value_geq = 0
-        group._cuda_success = 0
-        group._check_owner = lambda: None
-        group._driver = SimpleNamespace(
-            cuStreamWaitValue64=lambda s, ptr, val, mode: waits.append((s, ptr, val)) or (0,)
-        )
-        group.wait_for_helper_weights(2)
-        assert waits == [(12, 1000, expected_target), (12, 1008, expected_target)]
-        group.wait_for_helper_weights(2)
-        assert len(waits) == 2
 
 
 def test_live_weight_bundle_alignment_and_scalar_validation():
@@ -835,51 +802,3 @@ def test_pick_rendezvous_host_ignores_caret_exclusion_and_link_local(monkeypatch
     # Link-local interfaces are skipped; explicit '=eth0' include is selected.
     monkeypatch.setenv("NCCL_SOCKET_IFNAME", "ll0,=eth0")
     assert init_mod._pick_rendezvous_host() == "10.0.0.42"
-
-
-def test_communication_factory_disallows_deepep_under_per_layer_dynamic(monkeypatch):
-    from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory as cf
-    from tensorrt_llm.mapping import Mapping
-
-    mapping = Mapping(
-        world_size=4,
-        rank=0,
-        tp_size=4,
-        moe_ep_size=4,
-        moe_tp_size=1,
-        enable_attention_dp=True,
-    )
-    mc = SimpleNamespace(
-        mapping=mapping,
-        moe_load_balancer=_Config(),
-        moe_config=SimpleNamespace(backend="CUTEDSL"),
-        torch_dtype=torch.bfloat16,
-        quant_config=None,
-        max_num_tokens=1024,
-        moe_max_num_tokens=1024,
-        use_cuda_graph=False,
-        use_low_precision_moe_combine=False,
-        pretrained_config=SimpleNamespace(hidden_size=512),
-    )
-
-    for forced in ("DEEPEP", "DEEPEPLOWLATENCY"):
-        monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", forced)
-        with pytest.raises(ValueError, match="does not support per-layer dynamic EPLB"):
-            cf.CommunicationFactory.create_strategy(
-                mc, num_experts=16, num_slots=24, top_k=2, expert_size_per_partition=4
-            )
-
-    # Auto selection skips DeepEP even when DeepEP reports platform support.
-    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
-    monkeypatch.setenv("TRTLLM_CAN_USE_DEEP_EP", "1")
-    monkeypatch.setattr(cf.NVLinkOneSided, "is_platform_supported", classmethod(lambda cls: False))
-    monkeypatch.setattr(cf.NVLinkTwoSided, "is_platform_supported", classmethod(lambda cls: False))
-    monkeypatch.setattr(cf, "is_nccl_ep_installed", lambda: False)
-    monkeypatch.setattr(cf.NcclEP, "is_platform_supported", classmethod(lambda cls: False))
-    monkeypatch.setattr(cf.DeepEP, "is_platform_supported", classmethod(lambda cls: True))
-    monkeypatch.setattr(cf.DeepEPLowLatency, "is_platform_supported", classmethod(lambda cls: True))
-    monkeypatch.setattr(cf.AllGatherReduceScatter, "__init__", lambda self, *a, **kw: None)
-    strategy = cf.CommunicationFactory.create_strategy(
-        mc, num_experts=16, num_slots=24, top_k=2, expert_size_per_partition=4
-    )
-    assert isinstance(strategy, cf.AllGatherReduceScatter)

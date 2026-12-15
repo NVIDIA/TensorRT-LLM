@@ -5624,40 +5624,6 @@
     },
     "MoeConfig": {
       "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "load_balancer": {
-                "properties": {
-                  "mode": {
-                    "const": "per_layer_dynamic"
-                  }
-                },
-                "required": [
-                  "mode"
-                ],
-                "type": "object"
-              }
-            },
-            "required": [
-              "load_balancer"
-            ],
-            "type": "object"
-          },
-          "then": {
-            "properties": {
-              "backend": {
-                "enum": [
-                  "AUTO",
-                  "MEGAMOE_CUTEDSL",
-                  "CUTEDSL"
-                ]
-              }
-            }
-          }
-        }
-      ],
       "description": "Configuration for MoE.",
       "if": {
         "properties": {
