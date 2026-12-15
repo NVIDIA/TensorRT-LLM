@@ -918,17 +918,19 @@ class CompletionRequest(OpenAIBaseModel):
             external_engine: bool = False,
             sampled_token_logprobs_only: bool = False) -> SamplingParams:
         sampling_logprobs = None
-        if self.logprobs:
+        if self.logprobs is not None:
             if backend == "pytorch" or gather_generation_logits:
                 sampling_logprobs = self.logprobs
             elif self.logprobs > 1:
                 raise ValueError(
                     "`logprobs` must be 1 or `gather_generation_logits` must be `True` to use `logprobs` > 1"
                 )
+            elif self.logprobs == 0:
+                sampling_logprobs = 0
         # Speculative decoding scores only the sampled token: `logprobs=1` then returns that logprob as a flat
         # float per token, without a top-1 alternative.
         simple_logprobs = (sampled_token_logprobs_only
-                           and sampling_logprobs == 1
+                           and sampling_logprobs in (0, 1)
                            and not self.use_beam_search)
         if simple_logprobs:
             sampling_logprobs = 0
