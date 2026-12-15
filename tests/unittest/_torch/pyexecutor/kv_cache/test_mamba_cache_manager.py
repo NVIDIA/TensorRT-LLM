@@ -4969,7 +4969,7 @@ def test_v2_hybrid_mixed_precision_appends_high_group():
     try:
         # Layer 0: recurrent state, layer 1: attention, layer 2: its mixed-precision high layer.
         assert mgr.mixed_precision_high_layers == {1: 2}
-        assert not mgr._is_local_mamba_layer(2)
+        assert not mgr.is_local_recurrent_layer(2)
         assert mgr.get_buffers(0) is None
         low = mgr.get_buffers(1, mixed_precision_pool="low")
         high = mgr.get_buffers(1, mixed_precision_pool="high")
@@ -11798,6 +11798,25 @@ def test_step_without_drafting_keeps_the_state_slots(kind: str) -> None:
         assert result["next_draft_tokens"].shape == (2, 0)
         raised.assert_not_called()
         _assert_state_slots(mgr, kept={}, empty=range(4))
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+def test_step_without_drafting_commits_only_generation_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cache that verifies single tokens keeps step zero for each generation row."""
+    mgr = _build_acceptance_manager(NemotronHybridCacheManager, num_seqs=3)
+    try:
+        monkeypatch.setattr(type(mgr), "commits_every_generation_step", True)
+        worker = _acceptance_worker("mtp", torch.ones(3, dtype=torch.int32, device="cuda"))
+        target_tokens = torch.tensor([5, 6, 7], dtype=torch.int32, device="cuda")
+        worker._sample_tokens_for_batch = lambda *args: target_tokens
+        _run_acceptance(
+            worker, mgr, num_seqs=3, num_contexts=1, state_slots=[3, 2, 1], runtime_draft_len=0
+        )
+        _assert_state_slots(mgr, kept={2: (0, 0), 1: (1, 0)}, empty=[0, 3])
     finally:
         mgr.shutdown()
 

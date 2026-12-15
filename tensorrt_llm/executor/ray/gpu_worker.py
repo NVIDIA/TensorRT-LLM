@@ -219,12 +219,13 @@ class RayWorkerWrapper:
         return id_mapping.index(phys_id)
 
     # Methods that a user-supplied WorkerExtension is explicitly allowed
-    # to override on the worker class. These are designated extension
-    # points: their BaseWorker implementations forward to the engine and
-    # the extension's override is expected to win for Ray deployments
-    # (e.g. RL workflows using torch.cuda.profiler directly). When one of
-    # these names collides, the extension's method is copied into the
-    # derived class dict so MRO resolves to it regardless of base order.
+    # to override on the worker class for ``collective_rpc`` workflows
+    # (e.g. RL workflows using torch.cuda.profiler directly). Engine-level
+    # profiling from ``LLM.start_profile`` / ``/start_profile`` routes through
+    # ``start_engine_profile`` / ``stop_engine_profile``, which extensions
+    # cannot override. When one of these names collides, the extension's method
+    # is copied into the derived class dict so MRO resolves to it regardless of
+    # base order.
     _EXTENSION_OVERRIDABLE_METHODS = frozenset({
         "start_profile",
         "stop_profile",
