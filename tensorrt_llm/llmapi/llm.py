@@ -1030,9 +1030,12 @@ class BaseLLM:
         """Generate output for the given prompts in the synchronous mode.
         Synchronous generation accepts either single prompt or batched prompts.
 
-        If guided-decoding batch preflight rejects, no request is dispatched and
-        the caller retains all multimodal exports. Once individual requests are
-        dispatched, their export ownership follows ``generate_async()``.
+        Guided-decoding batch preflight applies only to two or more prompts.
+        If it rejects, no request is dispatched and the caller retains all
+        multimodal exports. A one-prompt call follows ``generate_async()``
+        cleanup on guided-admission failure and releases its exports.
+        Do not resubmit or release those exports again. Once individual calls
+        reach ``generate_async()``, its export-ownership rules apply.
 
         Args:
             inputs (tensorrt_llm.inputs.data.GenerationInputs, Sequence[tensorrt_llm.inputs.data.GenerationInputs]): The prompt text, token ids, or prompt embeddings.

@@ -28,7 +28,11 @@ trtllm-serve nvidia/Llama-3.1-8B-Instruct-FP8 --config config.yaml
 ```{note}
 **Limitation when `guided_decoding_backend` is unset:** With a local engine, the `trtllm-serve` HTTP server (for best-effort `response_format`, `text.format`, `output_config.format`, and strict-tool requests where the tool parser builds a structural tag; mandatory named tool choices requiring a grammar are still rejected, and parsers that do not build a structural tag keep their own warning) and SMG gRPC return unconstrained output with no error, logging a warning once per server process. OpenEngine gRPC rejects the request. Set `guided_decoding_backend` to enforce structured output.
 
-With `TLLM_ENGINE_ENDPOINT`, HTTP response formats and strict-tool structural tags that reach the remote proxy are checked against the guide kinds the remote engine advertises; unadvertised kinds return HTTP 400. Named and required `tool_choice` grammars and OpenEngine gRPC still consult the frontend's `guided_decoding_backend`; those earlier gates can reject or leave a request unenforced even when the remote engine advertises the guide.
+With `TLLM_ENGINE_ENDPOINT`, HTTP response formats and strict-tool structural tags that reach the remote proxy use the engine's advertised guide kinds. Unadvertised kinds return HTTP 400.
+
+Remote OpenEngine accepts guide kinds supported by both the engine and the adapter. It does not require a frontend `guided_decoding_backend`.
+
+HTTP named and required `tool_choice` grammars still consult the frontend's `guided_decoding_backend`. Those earlier HTTP gates can reject or leave requests unenforced even when the remote engine advertises the guide.
 ```
 
 You should see a log like the following, which indicates the grammar backend is successfully enabled.
