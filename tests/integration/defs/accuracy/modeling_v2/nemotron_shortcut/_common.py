@@ -5,6 +5,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, MoeConfig, MTPDecodingConfig
 from tensorrt_llm.llmapi.engine_client.result import CompletionOutput

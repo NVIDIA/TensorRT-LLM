@@ -42,11 +42,10 @@ def placement_slots(
         raise ValueError(f"Shortcut supports standard EPLB mode only, got mode={config.mode!r}")
     if config.warmup_placement is not None:
         raise ValueError("Shortcut does not support warmup_placement")
-    slots = config.num_slots if config.num_slots is not None else num_experts
-    if slots < num_experts:
-        raise ValueError("The number of physical expert slots must cover every logical expert")
     if config.num_slots is None:
-        config = config.model_copy(update={"num_slots": slots})
+        raise ValueError("Expert placement requires an explicit moe_config.load_balancer.num_slots")
+    if config.num_slots < num_experts:
+        raise ValueError("The number of physical expert slots must cover every logical expert")
     mapping = model_config.mapping
     indices = range(len(kinds)) if layer_ids is None else layer_ids
     out = {

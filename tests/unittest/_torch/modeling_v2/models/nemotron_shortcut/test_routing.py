@@ -60,6 +60,7 @@ def _route(
     max_attention_window: list[int] | None = None,
     enable_locality_domains: bool = False,
     lm_head_output_dtype: str = "auto",
+    force_dynamic_quantization: bool = False,
     attn_dp=False,
     allreduce_strategy="AUTO",
     model_allreduce_strategy=AllReduceStrategy.AUTO,
@@ -147,6 +148,7 @@ def _route(
         orchestrator_type=orchestrator_type,
         enable_return_routed_experts=enable_return_routed_experts,
         lm_head_output_dtype=lm_head_output_dtype,
+        force_dynamic_quantization=force_dynamic_quantization,
         kv_cache_config=KvCacheConfig(
             tokens_per_block=tokens_per_block,
             mamba_ssm_cache_dtype=state,
@@ -1044,11 +1046,48 @@ def test_sm90_rejects_unsupported_indexer_dims_and_mixed_mtp_experts() -> None:
             },
         )
 
+    # SM90 NVFP4 rejects explicit force_dynamic_quantization from either model_config or llm_args.
+    with pytest.raises(NoTarget, match="force_dynamic_quantization=True"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            capability=(9, 0),
+            mutate=lambda model: setattr(model, "force_dynamic_quantization", True),
+        )
+    with pytest.raises(NoTarget, match="force_dynamic_quantization=True"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            capability=(9, 0),
+            force_dynamic_quantization=True,
+        )
+    # SM90 static EPLB rejects omitted num_slots up front while admitting explicit valid num_slots.
+    with pytest.raises(NoTarget, match="explicit moe_config.load_balancer.num_slots"):
+        _route(
+            None,
+            8,
+            2,
+            capability=(9, 0),
+            moe_load_balancer=MoeLoadBalancerConfig(layer_updates_per_iter=0),
+        )
+    cls_static = _route(
+        None,
+        8,
+        2,
+        capability=(9, 0),
+        moe_load_balancer=MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=0),
+    )
+    assert cls_static.__module__.split(".")[-2] == "bf16__sm_90__default"
+
 
 def test_rejects_non_covering_static_expert_placement():
     slots = MoeLoadBalancerConfig(num_slots=8, layer_updates_per_iter=0)
     with pytest.raises(NoTarget, match="must cover every logical expert"):
         _route(None, 4, 2, moe_load_balancer=slots)
+    with pytest.raises(NoTarget, match="explicit moe_config.load_balancer.num_slots"):
+        _route(None, 4, 2, moe_load_balancer=MoeLoadBalancerConfig(layer_updates_per_iter=0))
 
 
 def test_rejects_incompatible_vision_before_encoder_construction():

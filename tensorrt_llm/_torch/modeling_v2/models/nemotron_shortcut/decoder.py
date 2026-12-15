@@ -1254,29 +1254,6 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 use_separate_draft_kv_cache=should_use_separate_draft_kv_cache(spec),
             )
 
-    def _bind_lm_head_linear(
-        self,
-        project_2d: Callable[[torch.Tensor], torch.Tensor],
-    ) -> None:
-        """Route LMHead's local projection through the core's fixed-row policy at load."""
-        apply_rows = self.model._apply_rows
-
-        def _apply_linear(
-            input: torch.Tensor,
-            bias: torch.Tensor | None,
-            lora_params: dict[str, Any] | None = None,
-            layer_idx: int | None = None,
-        ) -> torch.Tensor:
-            del lora_params, layer_idx
-            if bias is not None:
-                raise ValueError("Nemotron Shortcut LMHead does not support bias.")
-            orig_shape = input.shape
-            x_2d = input.reshape(-1, orig_shape[-1])
-            out_2d = apply_rows(project_2d, x_2d)
-            return out_2d.reshape(*orig_shape[:-1], out_2d.shape[-1])
-
-        self.lm_head.apply_linear = _apply_linear
-
     def set_guided_decoder(self, guided_decoder: Any) -> bool:
         return self.spec_worker is not None and self.spec_worker.set_guided_decoder(guided_decoder)
 
@@ -1356,6 +1333,29 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
 
 class ShortcutSm90ForCausalLM(ShortcutForCausalLM):
     """Shared Hopper (SM90) CausalLM base reserving HBM headroom for scratch and CUDA graphs."""
+
+    def _bind_lm_head_linear(
+        self,
+        project_2d: Callable[[torch.Tensor], torch.Tensor],
+    ) -> None:
+        """Route SM90 LMHead local projection through the core's fixed-row policy at load."""
+        apply_rows = self.model._apply_rows
+
+        def _apply_linear(
+            input: torch.Tensor,
+            bias: torch.Tensor | None,
+            lora_params: dict[str, Any] | None = None,
+            layer_idx: int | None = None,
+        ) -> torch.Tensor:
+            del lora_params, layer_idx
+            if bias is not None:
+                raise ValueError("Nemotron Shortcut LMHead does not support bias.")
+            orig_shape = input.shape
+            x_2d = input.reshape(-1, orig_shape[-1])
+            out_2d = apply_rows(project_2d, x_2d)
+            return out_2d.reshape(*orig_shape[:-1], out_2d.shape[-1])
+
+        self.lm_head.apply_linear = _apply_linear
 
     @classmethod
     def get_model_defaults(cls, llm_args: Any) -> dict[str, Any]:
