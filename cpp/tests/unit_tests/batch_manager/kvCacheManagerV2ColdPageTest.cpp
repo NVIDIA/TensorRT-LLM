@@ -2126,6 +2126,27 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
         EXPECT_FALSE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
         EXPECT_EQ(manager->getQuota(coldLevel), expectedMinQuota);
     }
+
+    // Best-effort expand on a hot GPU level with a host-backed sparse pool must stay within
+    // hostSparsePoolQuota / HostMem::mVmSize instead of throwing an uncaught reservation error.
+    {
+        auto config = makeSparseTieredConfig();
+        size_t const sparseQuota = size_t{64} << 20;
+        config.hostSparsePoolQuota = sparseQuota;
+        config.cacheTiers[0] = GpuCacheTierConfig{size_t{4} << 20};
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        auto const& storage = manager->storage();
+        PoolGroupIndex const hotPg{0};
+        SlotCount const initialSlots = storage.getStatistics(kHotLevel, hotPg).total;
+        // Requesting a much larger GPU quota must cap at hostSparsePoolQuota without throwing.
+        EXPECT_NO_THROW((void) manager->resize(kHotLevel, size_t{128} << 20, /*bestEfforts=*/true));
+        SlotCount const expandedSlots = storage.getStatistics(kHotLevel, hotPg).total;
+        EXPECT_GE(expandedSlots, initialSlots);
+        EXPECT_LE(static_cast<size_t>(expandedSlots) * (size_t{2} << 20), sparseQuota);
+        // Repeating once capped makes no further progress and returns false without throwing.
+        EXPECT_FALSE(manager->resize(kHotLevel, size_t{256} << 20, /*bestEfforts=*/true));
+        EXPECT_EQ(storage.getStatistics(kHotLevel, hotPg).total, expandedSlots);
+    }
 }
 
 } // namespace
