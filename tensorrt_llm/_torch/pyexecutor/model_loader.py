@@ -498,9 +498,15 @@ def fill_rehearsal_values(tensors: Iterable[torch.Tensor],
                           low: float = -1e-3,
                           high: float = 1e-3,
                           seed: int = 0) -> None:
-    """Fill each tensor as `initialize_dummy_weights` fills a weight of its type.
+    """Fill each tensor as `initialize_dummy_weights` fills a weight of its type,
+    with two exceptions. A float32 tensor of zero or one dimensions holds scales
+    or biases: fill it with 1.0, as `initialize_dummy_weights` keeps calibration
+    scales at 1.0. Then the reciprocal of each scale is finite and positive.
     Fill the other types with zeros, so that an index stays in range."""
     for tensor in tensors:
+        if tensor.dtype == torch.float32 and tensor.dim() <= 1:
+            tensor.fill_(1.0)
+            continue
         generator = torch.Generator(device=tensor.device)
         generator.manual_seed(seed)
         if tensor.dtype in (torch.float8_e4m3fn, torch.int8, float4_e2m1x2):
@@ -1935,12 +1941,17 @@ class ModelLoader:
                 self._metrics):
             # Read from the slots after the allocation; no reference outlives
             # the fill, so what the post-load hooks release is freed.
-            fill_rehearsal_values(
-                getattr(module, name).detach()
-                for module, name in rehearsal_slots)
+            low, high, seed = -1e-3, 1e-3, 0
+            fill_rehearsal_values((getattr(module, name).detach()
+                                   for module, name in rehearsal_slots), low,
+                                  high, seed)
+            # As after initialize_dummy_weights, each module sets up the state
+            # that the dummy weights do not give.
             for module in model.modules():
-                if hasattr(module, "initialize_rehearsal_state"):
-                    module.initialize_rehearsal_state()
+                initialize_dummy_state = getattr(module,
+                                                 "initialize_dummy_state", None)
+                if initialize_dummy_state is not None:
+                    initialize_dummy_state(low=low, high=high, seed=seed)
             if loads_draft_weights:
                 model.draft_model.load_weights_from_target_model(model)
             model_hooks.walk_full_post_load(model)
@@ -2084,7 +2095,8 @@ class ModelLoader:
 
     def load_deferred_checkpoint(self, model: DecoderModelForCausalLM) -> None:
         """Load the checkpoint that `load(defer_checkpoint=True)` left out. First put the module
-        tree and the parameter layouts back as created, then run the rest of the load."""
+        tree and the parameter layouts back as created, and let each module discard the state that
+        it built from the dummy weights (``discard_dummy_state``). Then run the rest of the load."""
         deferred, self._deferred = self._deferred, None
         assert deferred is not None, "no checkpoint load was deferred"
         qualification = deferred.post_transform_qualification
@@ -2093,6 +2105,10 @@ class ModelLoader:
                 self._metrics):
             torch.cuda.synchronize()
             deferred.tree.restore()
+            for module in model.modules():
+                # The state that post-load processing does not build again.
+                if hasattr(module, "discard_dummy_state"):
+                    module.discard_dummy_state()
             for module in model.modules():
                 if hasattr(module, "pre_reload_weights") and not getattr(
                         module, "_weights_removed", False):

@@ -438,8 +438,8 @@ class DecoderWarmup:
             release_mma_staging_buffers()
 
     def rehearse(self, resource_manager: ResourceManager) -> None:
-        """Queue the sampling and MSA indexer builds. Then run the rehearsal batches eagerly in the
-        caller's KernelBuilder rehearsal, so that the ops queue their kernel builds."""
+        """Queue the sampling module build. Then run the rehearsal batches eagerly in the caller's
+        KernelBuilder rehearsal, so that the ops queue their kernel builds."""
         self._graphs.rehearsed = True
         queue_sampling_module_build()
         kv_cache_manager = resource_manager.get_resource_manager(
@@ -447,7 +447,6 @@ class DecoderWarmup:
         )
         if kv_cache_manager is None:
             return
-        _queue_minimax_m3_msa_indexer_builds(self, kv_cache_manager)
         if not self._context_warmups_supported or self.mapping.cp_size > 1:
             return
         if self._config.enable_autotuner:
@@ -2160,69 +2159,39 @@ class DecoderWarmup:
             # The model's own sparse attention classes prewarm their own kernels.
             sparse_classes.indexer_prewarm(self, kv_cache_manager)
             return
-        args = _minimax_m3_msa_indexer_prewarm_args(self, kv_cache_manager)
-        if args is None:
+        from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
+            MiniMaxM3KVCacheManagerV2,
+        )
+
+        if not isinstance(kv_cache_manager, MiniMaxM3KVCacheManagerV2):
             return
+        sparse_config = self.sparse_attention_config
+        if (
+            not isinstance(sparse_config, MiniMaxM3SparseAttentionConfig)
+            or sparse_config.implementation != "msa"
+        ):
+            return
+
         from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_indexer import (
             prewarm_split_proxy_variants,
         )
 
+        params = sparse_config.to_sparse_metadata_params(
+            pretrained_config=self.model.model_config.pretrained_config
+        )
+        index_dtype = (
+            torch.float8_e4m3fn if kv_cache_manager.indexer_kv_dtype == "fp8" else torch.bfloat16
+        )
         with torch.inference_mode():
-            prewarm_split_proxy_variants(*args)
+            prewarm_split_proxy_variants(
+                index_dtype,
+                params.sharded_index_head_count(self.mapping),
+                kv_cache_manager.tokens_per_block,
+            )
         torch.cuda.synchronize()
         if self.mapping.tp_size > 1 and self.dist is not None:
             self.dist.tp_allgather(1)
         logger.info("MiniMax-M3 MSA indexer prewarm complete")
-
-
-def _minimax_m3_msa_indexer_prewarm_args(
-    warmup: DecoderWarmup, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
-) -> tuple[torch.dtype, int, int] | None:
-    """Return the arguments of ``prewarm_split_proxy_variants`` on ``kv_cache_manager``, or None
-    for a model without the MSA indexer."""
-    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
-        MiniMaxM3KVCacheManagerV2,
-    )
-
-    if not isinstance(kv_cache_manager, MiniMaxM3KVCacheManagerV2):
-        return None
-    sparse_config = warmup.sparse_attention_config
-    if (
-        not isinstance(sparse_config, MiniMaxM3SparseAttentionConfig)
-        or sparse_config.implementation != "msa"
-    ):
-        return None
-    params = sparse_config.to_sparse_metadata_params(
-        pretrained_config=warmup.model.model_config.pretrained_config
-    )
-    index_dtype = (
-        torch.float8_e4m3fn if kv_cache_manager.indexer_kv_dtype == "fp8" else torch.bfloat16
-    )
-    return (
-        index_dtype,
-        params.sharded_index_head_count(warmup.mapping),
-        kv_cache_manager.tokens_per_block,
-    )
-
-
-def _queue_minimax_m3_msa_indexer_builds(
-    warmup: DecoderWarmup, kv_cache_manager: KVCacheManager | KVCacheManagerV2
-) -> None:
-    """In the rehearsal, queue the builds of the MSA indexer's KV-split proxy variants. Use the
-    uncached prewarm, so that the warmup's prewarm still runs and loads the built variants."""
-    args = _minimax_m3_msa_indexer_prewarm_args(warmup, kv_cache_manager)
-    if args is None:
-        return
-    sparse_classes = runtime_hooks_of(warmup.model).sparse_attention
-    if sparse_classes is not None and sparse_classes.indexer_prewarm is not None:
-        # The model's own sparse attention classes prewarm their own kernels instead.
-        return
-    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_indexer import (
-        prewarm_split_proxy_variants,
-    )
-
-    with torch.inference_mode():
-        prewarm_split_proxy_variants.__wrapped__(*args)
 
 
 def _rehearsal_configs(

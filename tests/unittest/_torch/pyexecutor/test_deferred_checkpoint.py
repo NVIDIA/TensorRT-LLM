@@ -3,7 +3,6 @@
 """A checkpoint load deferred past a KernelBuilder rehearsal ends where a direct load does."""
 
 import ast
-import functools
 import pathlib
 from types import SimpleNamespace
 
@@ -96,8 +95,22 @@ def test_a_deferred_load_matches_a_direct_one(checkpoint, monkeypatch):
     expected_logits = _forward_logits(direct, input_ids)
     del direct
 
+    hooks = []
+    monkeypatch.setattr(
+        LlamaForCausalLM,
+        "initialize_dummy_state",
+        lambda self, low, high, seed: hooks.append("initialize_dummy_state"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        LlamaForCausalLM,
+        "discard_dummy_state",
+        lambda self: hooks.append("discard_dummy_state"),
+        raising=False,
+    )
     loader, model = _load(checkpoint, defer_checkpoint=True)
     assert loader.has_deferred_checkpoint
+    assert hooks == ["initialize_dummy_state"]
     rehearsal = _state(model)
     # The model holds dummy weights until the checkpoint loads.
     assert any(not torch.equal(rehearsal[name], expected[name]) for name in expected)
@@ -107,6 +120,7 @@ def test_a_deferred_load_matches_a_direct_one(checkpoint, monkeypatch):
     assert not torch.allclose(rehearsal_logits, expected_logits)
     loader.load_deferred_checkpoint(model)
     assert not loader.has_deferred_checkpoint
+    assert hooks == ["initialize_dummy_state", "discard_dummy_state"]
     loaded = _state(model)
     assert loaded.keys() == expected.keys()
     for name, tensor in expected.items():
@@ -161,7 +175,7 @@ def test_the_checkpoint_load_defers_only_where_every_condition_holds(monkeypatch
 
 
 @pytest.mark.cpu_only
-def test_the_rehearsal_queues_the_flashinfer_modules_of_the_m3_targets(monkeypatch):
+def test_the_rehearsal_queues_the_flashinfer_modules_that_the_model_cores_list(monkeypatch):
     from tensorrt_llm._torch import flashinfer_utils
     from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as sampler_ops
 
@@ -176,18 +190,23 @@ def test_the_rehearsal_queues_the_flashinfer_modules_of_the_m3_targets(monkeypat
         lambda name, gen_spec: queued.append((name, gen_spec)),
     )
     models = pathlib.Path(flashinfer_utils.__file__).parent / "modeling_v2" / "models"
-    for target in ("tp4", "tp8"):
-        path = models / "minimax_m3" / f"minimax_m3_nvfp4__sm_103__{target}" / "modeling.py"
-        (names,) = [
-            ast.literal_eval(node.value)
-            for node in ast.walk(ast.parse(path.read_text()))
+    lists = []
+    for path in sorted(models.rglob("*.py")):
+        source = path.read_text()
+        if "flashinfer_modules_to_prebuild" not in source:
+            continue
+        lists += [
+            (path, ast.literal_eval(node.value))
+            for node in ast.walk(ast.parse(source))
             if isinstance(node, ast.Assign)
             and getattr(node.targets[0], "id", None) == "flashinfer_modules_to_prebuild"
         ]
+    assert lists
+    for path, names in lists:
         queued.clear()
         flashinfer_utils.queue_flashinfer_module_builds(names)
         # Each listed module is queued with the function that the worker process imports by name.
-        assert [name for name, _ in queued] == list(names), target
+        assert [name for name, _ in queued] == list(names), path
         for name, gen_spec in queued:
             assert gen_spec.__name__ == flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES[name][1]
     # A module that this FlashInfer does not describe and an unknown name are left to their first
@@ -318,51 +337,18 @@ def test_a_rehearsal_queues_the_listed_flashinfer_modules_before_its_forwards(mo
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("kv_cache", [False, True], ids=["no_kv_cache", "kv_cache"])
-def test_a_rehearsal_queues_the_prewarms_kernels_without_a_forward(monkeypatch, kv_cache):
+def test_a_rehearsal_queues_the_sampling_module_without_a_forward(monkeypatch):
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import warmup
 
     queued = []
     monkeypatch.setattr(warmup, "queue_sampling_module_build", lambda: queued.append("sampling"))
-    monkeypatch.setattr(
-        warmup,
-        "_queue_minimax_m3_msa_indexer_builds",
-        lambda runner, manager: queued.append(("msa_indexer", manager)),
-    )
-    manager = object() if kv_cache else None
-    resources = SimpleNamespace(get_resource_manager=lambda _: manager)
-    # No KV cache manager, or no context warmups: the rehearsal runs no forward, as the
-    # warmup's early returns do. The MSA indexer's prewarm needs the KV cache manager.
-    runner = SimpleNamespace(
-        _context_warmups_supported=False,
-        mapping=SimpleNamespace(cp_size=1),
-        _graphs=SimpleNamespace(rehearsed=False),
-    )
+    # Without a KV cache manager, the rehearsal runs no forward, as the warmup's early return does.
+    resources = SimpleNamespace(get_resource_manager=lambda _: None)
+    runner = SimpleNamespace(_graphs=SimpleNamespace(rehearsed=False))
     warmup.DecoderWarmup.rehearse(runner, resources)
-    assert queued == ["sampling"] + ([("msa_indexer", manager)] if kv_cache else [])
+    assert queued == ["sampling"]
     # The decode graphs' warmup-only pass then runs as after a rehearsal.
     assert runner._graphs.rehearsed
-
-
-@pytest.mark.cpu_only
-def test_the_rehearsal_leaves_the_msa_indexer_prewarm_to_load_its_variants(monkeypatch):
-    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_indexer
-    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import warmup
-
-    # The rehearsal calls the function under the prewarm's cache.
-    assert callable(msa_indexer.prewarm_split_proxy_variants.__wrapped__)
-    runs = []
-    prewarm = functools.lru_cache(maxsize=None)(lambda *args: runs.append(args))
-    args = (torch.float8_e4m3fn, 8, 64)
-    hooks = SimpleNamespace(sparse_attention=None)
-    monkeypatch.setattr(msa_indexer, "prewarm_split_proxy_variants", prewarm)
-    monkeypatch.setattr(warmup, "_minimax_m3_msa_indexer_prewarm_args", lambda *_: args)
-    monkeypatch.setattr(warmup, "runtime_hooks_of", lambda _: hooks)
-    warmup._queue_minimax_m3_msa_indexer_builds(SimpleNamespace(model=None), None)
-    prewarm(*args)
-    prewarm(*args)
-    # The rehearsal's run queues the builds; the warmup's first call still runs, to load them.
-    assert runs == [args, args]
 
 
 @pytest.mark.cpu_only
@@ -427,11 +413,17 @@ def test_the_module_tree_and_its_parameters_go_back_as_created():
 
 
 @pytest.mark.cpu_only
-def test_rehearsal_values_are_bounded_and_indices_zero():
+def test_rehearsal_values_are_bounded_with_unit_scales_and_zero_indices():
     floats = torch.full((64,), float("nan"), dtype=torch.bfloat16)
+    fp32_weight = torch.full((8, 8), float("nan"), dtype=torch.float32)
+    # float32 tensors of zero or one dimensions: per-tensor and per-channel scales.
+    scale, scales = (torch.zeros(shape, dtype=torch.float32) for shape in ((), (8,)))
     fp8 = torch.empty(64, dtype=torch.float8_e4m3fn)
     index = torch.full((64,), -7, dtype=torch.int32)
-    fill_rehearsal_values([floats, fp8, index])
+    fill_rehearsal_values([floats, fp32_weight, scale, scales, fp8, index])
     assert floats.abs().max().item() <= 1e-3
+    assert fp32_weight.abs().max().item() <= 1e-3
+    assert torch.equal(scale, torch.ones_like(scale))
+    assert torch.equal(scales, torch.ones_like(scales))
     assert fp8.float().abs().max().item() <= 3.0
     assert torch.equal(index, torch.zeros_like(index))

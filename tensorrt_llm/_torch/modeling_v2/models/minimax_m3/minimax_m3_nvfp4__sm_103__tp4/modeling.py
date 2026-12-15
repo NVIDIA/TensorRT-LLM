@@ -1065,11 +1065,6 @@ class _MoeScalars:
     act_clamp: torch.Tensor
 
 
-#: The per-tensor scales of every MoE layer's routed experts (weights ``l{i}_e_<name>``) that ``_MoeScalars`` are
-#: derived from.
-_EXPERT_PER_TENSOR_SCALES = ("isc1", "isc3", "isc2", "ws2_1", "ws2_3", "ws2_2")
-
-
 def _router_logits(core, i: int, h: torch.Tensor) -> torch.Tensor:
     """The fp32 router logits of MoE layer ``i``: the fp32 GEMV at one row, the tensor-core router up to 48, else the
     fp32 linear."""
@@ -1754,8 +1749,6 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         self.mega_ws: Dict[int, object] = {}
         self.c1_ws: Dict[int, object] = {}
         self._built_for: Optional[tuple] = None
-        # Set by initialize_rehearsal_state (see post_load_weights).
-        self._rehearsed = False
         self._prefill: Optional[PrefillTarget] = None
         self._decode: Optional[DecodeTarget] = None
 
@@ -1813,12 +1806,6 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
             for i in sorted(self.moe_layers)
         }
         self._build_embed_owners()
-        if self._rehearsed:
-            # The engines bind the MoE scalars, and the shared expert's tiles copy the weights. Drop those that
-            # the build on the rehearsal's dummy weights made.
-            self.moe_engines = {}
-            self.moe16_engines = {}
-            forget_pretiled()
         self.prebuild_kernels()
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
@@ -1828,14 +1815,14 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         """The staged loaders' entry to the same build (``post_load_weights``)."""
         self.post_load_weights()
 
-    def initialize_rehearsal_state(self) -> None:
-        """Set the per-tensor scales of the routed experts to 1. Then the MoE scalars that
-        ``post_load_weights`` derives from the rehearsal's dummy weights are finite. Each later
-        ``post_load_weights`` drops the engines and tiles of the build before it."""
-        self._rehearsed = True
-        for i in self.moe_layers:
-            for name in _EXPERT_PER_TENSOR_SCALES:
-                self.w[f"l{i}_e_{name}"].data.fill_(1.0)
+    def discard_dummy_state(self) -> None:
+        """Drop the state of the build on dummy weights that ``post_load_weights`` does not build again. The MoE
+        engines bind the MoE scalars of that build. The shared expert's tiled copies are keyed by the weights'
+        addresses, which the checkpoint load keeps."""
+        self.moe_engines = {}
+        self.moe16_engines = {}
+        forget_pretiled()
+        self._built_for = None
 
     def _derive_moe(self, i: int) -> _MoeScalars:
         """The routed experts' kernel scalars from the checkpoint's per-tensor scales (trtllm-gen NVFP4 layout).
@@ -4639,7 +4626,6 @@ class ModelingV2MiniMaxM3Nvfp4Sm103Tp4(
     # The FlashInfer JIT modules that the warmup builds. The rehearsal queues them before its
     # forwards (Rehearsal.rehearse).
     flashinfer_modules_to_prebuild = (
-        "sampling",
         "trtllm_gen_fmha",
         "trtllm_utils",
         "mxfp8_gemm_cutlass",

@@ -101,7 +101,6 @@ from tensorrt_llm._torch.models.modeling_utils import (
     apply_quant_config_exclude_modules,
     fused_checkpoint_names,
     get_registered_model_class,
-    remove_weights,
 )
 from tensorrt_llm._torch.modules.linear import _load_kv_cache_scales
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
@@ -3284,26 +3283,6 @@ def test_minimax_m3_fused_routing_cuda_graph_replay_tracks_inputs() -> None:
 
     torch.testing.assert_close(graph_idx, reference_idx, rtol=0, atol=0)
     torch.testing.assert_close(graph_weights, reference_weights, rtol=0, atol=0)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("stripped", [False, True], ids=["has_weights", "stripped"])
-def test_minimax_m3_gate_rehearsal_state_splits_the_weight_as_a_load_does(stripped: bool) -> None:
-    """The rehearsal's dummy weights give the router the BF16 split weight that a checkpoint
-    load gives it. A gate without weights (``remove_weights``) gets no split weight."""
-    loaded, dummy = (
-        modeling_minimaxm3.MiniMaxM3Gate(64, 8, top_k=2, routed_scaling_factor=1.0)
-        for _ in range(2)
-    )
-    weight = torch.randn(8, 64) * 0.02
-    loaded.load_weights([{"weight": weight}])
-    if stripped:
-        remove_weights(dummy)
-    else:
-        dummy.weight.data.copy_(weight)
-    dummy.initialize_rehearsal_state()
-    split_weight = getattr(dummy, "split_weight", None)
-    assert split_weight is None if stripped else torch.equal(split_weight, loaded.split_weight)
 
 
 @pytest.mark.gpu

@@ -262,18 +262,20 @@ are a small example.
 
 A ModelCore can rehearse its warmup's forwards on dummy weights, so that their
 kernel builds run while the checkpoint loads. It declares
-`rehearses_on_dummy_weights = True` in the class that `route` returns. Its
-`initialize_rehearsal_state` gives the dummy weights what a forward needs (for
-example, unit scales). After the checkpoint loads into the same parameters,
-`post_load_weights` builds again all state derived from the dummy weights,
-including cached state.
+`rehearses_on_dummy_weights = True` in the class that `route` returns. The
+rehearsal fills the weights as `initialize_dummy_weights` does, with two
+exceptions. Each float32 tensor of zero or one dimensions gets 1.0. Each integer
+tensor other than int8 gets zeros. Then the `initialize_dummy_state` hook of
+each module runs, as after `initialize_dummy_weights`. Before the checkpoint
+loads into the same parameters, the `discard_dummy_state` hook of each module
+runs. There, a module drops the state of the dummy weights that
+`post_load_weights` does not build again. After the load, `post_load_weights`
+builds all derived state again.
 
 A rehearsing ModelCore can also list the FlashInfer JIT modules of its warmup in
 `flashinfer_modules_to_prebuild`, by their names in
 `flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES`. The rehearsal queues these
-builds first. The
-[MiniMax-M3 sm_103 ModelCores](models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/modeling.py)
-are an example. Set `TLLM_KERNEL_BUILDER_REHEARSAL=0` to leave the builds to the
+builds first. Set `TLLM_KERNEL_BUILDER_REHEARSAL=0` to leave the builds to the
 warmup.
 
 ## Multimodal targets

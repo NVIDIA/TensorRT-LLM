@@ -1170,7 +1170,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         self,
         params: FmhaParams,
     ) -> None:
-        if _rehearsing(params):
+        if rehearse_trtllm_gen_fmha(params.output):
             return
         attention_input = params.qkv_input if params.qkv_input is not None else params.query_input
         if attention_input is None:
@@ -1383,7 +1383,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         self,
         params: FmhaParams,
     ) -> None:
-        if _rehearsing(params):
+        if rehearse_trtllm_gen_fmha(params.output):
             return
         attention_input = params.qkv_input if params.qkv_input is not None else params.query_input
         if attention_input is None:
@@ -1557,7 +1557,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         params: FmhaParams,
     ) -> None:
         """MLA generation decode using flashinfer MLA kernel."""
-        if _rehearsing(params):
+        if rehearse_trtllm_gen_fmha(params.output):
             return
         attn = params.attn
         meta = params.meta
@@ -1662,11 +1662,12 @@ def queue_trtllm_gen_fmha_module_build() -> None:
     queue_flashinfer_module_builds(("trtllm_gen_fmha",))
 
 
-def _rehearsing(params: FmhaParams) -> bool:
-    """In a KernelBuilder rehearsal no trtllm-gen kernel runs: the call queues the build of their
-    module on the rank's worker processes, and the output holds zeros."""
+def rehearse_trtllm_gen_fmha(output: torch.Tensor) -> bool:
+    """Return True in a KernelBuilder rehearsal, where no trtllm-gen kernel runs. Then queue the
+    build of the trtllm-gen FMHA module on the rank's worker processes, and fill ``output`` with
+    zeros."""
     if not KernelBuilder.get().rehearsing():
         return False
     queue_trtllm_gen_fmha_module_build()
-    params.output.zero_()
+    output.zero_()
     return True

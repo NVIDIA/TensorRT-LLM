@@ -36,6 +36,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.mx_gemv import (  # noqa: E501
     op as mx_gemv,
 )
+from tensorrt_llm._torch.pyexecutor.model_loader import fill_rehearsal_values
 
 dispatch = modeling
 
@@ -297,7 +298,7 @@ def _loading_core(monkeypatch, num_experts: int = 4):
     """The parts of ``MiniMaxM3Tp8ModelingV2`` its post-load processing reads: a dense layer 0 and a MoE layer 1 whose
     experts' per-tensor scales are on the GPU; the embedding owners and the targets stubbed."""
     w = {name: torch.ones(1, device="cuda") for name in ("embed", "l0_in_norm", "final_norm")}
-    for name in modeling._EXPERT_PER_TENSOR_SCALES:
+    for name in ("isc1", "isc3", "isc2", "ws2_1", "ws2_3", "ws2_2"):
         w[f"l1_e_{name}"] = torch.empty(num_experts, device="cuda")
     core = SimpleNamespace(
         w=w,
@@ -311,7 +312,7 @@ def _loading_core(monkeypatch, num_experts: int = 4):
         _built_for=None,
         _build_embed_owners=lambda: None,
     )
-    for name in ("post_load_weights", "initialize_rehearsal_state", "_derive_moe"):
+    for name in ("post_load_weights", "discard_dummy_state", "_derive_moe"):
         setattr(core, name, getattr(modeling.MiniMaxM3Tp8ModelingV2, name).__get__(core))
     monkeypatch.setattr(modeling, "PrefillTarget", lambda core: None)
     monkeypatch.setattr(modeling, "DecodeTarget", lambda core: None)
@@ -333,21 +334,18 @@ def test_the_checkpoint_after_a_rehearsal_rebuilds_what_its_dummy_weights_built(
         m3_moe_op._PRETILED["shared expert"] = "tiles"
 
     core.prebuild_kernels = prebuild_kernels
-    # Fill the dummy weights as fill_rehearsal_values does. Their expert scales disagree.
-    # Then initialize_rehearsal_state sets the expert scales.
-    for tensor in core.w.values():
-        tensor.uniform_(-1e-3, 1e-3)
-    core.initialize_rehearsal_state()
+    # Fill the weights as the rehearsal does: each scale gets 1.0.
+    fill_rehearsal_values(core.w.values())
     core.post_load_weights()
     for value in dataclasses.asdict(core.moe[1]).values():
         assert torch.isfinite(value).all()
     torch.testing.assert_close(core.moe[1].fc31_alpha, torch.ones(core.num_experts, device="cuda"))
 
-    # The checkpoint's scales in the same tensors; the load puts back what the module was created with as None.
+    # The loader calls discard_dummy_state, then loads the checkpoint's scales into the same tensors.
     scales = {"isc1": 0.25, "isc3": 0.25, "isc2": 0.5, "ws2_1": 2.0, "ws2_3": 4.0, "ws2_2": 8.0}
+    core.discard_dummy_state()
     for name, value in scales.items():
         core.w[f"l1_e_{name}"].fill_(value)
-    core._built_for = None
     core.post_load_weights()
     assert seen == [({}, {}), ({}, {})]
     # fc31_alpha = 1 / (1 / max(isc1) * (1 / ws2_1)), fc2_alpha = 1 / (1 / max(isc2) * (1 / ws2_2)).

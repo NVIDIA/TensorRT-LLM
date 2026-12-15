@@ -302,6 +302,15 @@ def prewarm_split_proxy_variants(dtype: torch.dtype, num_index_heads: int, page_
         )
 
 
+def queue_split_proxy_variant_builds(
+    dtype: torch.dtype, num_index_heads: int, page_size: int
+) -> None:
+    """In a KernelBuilder rehearsal, queue the builds of the variants that
+    ``prewarm_split_proxy_variants`` loads. Its cache stays empty, so that the warmup's prewarm
+    still runs and loads the variants."""
+    prewarm_split_proxy_variants.__wrapped__(dtype, num_index_heads, page_size)
+
+
 def _combined_topk_table(
     ctx_table: torch.Tensor,
     gen_table: torch.Tensor,

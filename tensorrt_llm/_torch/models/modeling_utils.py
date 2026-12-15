@@ -677,8 +677,9 @@ class DecoderModelForCausalLM(nn.Module,
     # The model-specific TorchLlmArgs fields this model implements; the loader
     # rejects a set one that is not listed.
     model_specific_llm_args: ClassVar[frozenset[str]] = frozenset()
-    # Set to True if dummy weights and initialize_rehearsal_state build what the
-    # checkpoint load builds. Only such a model rehearses on dummy weights.
+    # Set to True if the model builds on dummy weights what it builds on the
+    # checkpoint. Only such a model rehearses on dummy weights. A module can
+    # discard what it built from them (discard_dummy_state).
     rehearses_on_dummy_weights: ClassVar[bool] = False
     # The FlashInfer JIT modules that the warmup builds, by their names in
     # PREBUILDABLE_FLASHINFER_MODULES. The rehearsal queues them (Rehearsal.rehearse).

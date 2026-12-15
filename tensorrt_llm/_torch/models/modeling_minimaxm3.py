@@ -686,13 +686,6 @@ class MiniMaxM3Gate(nn.Module):
                 w["e_score_correction_bias"][:].to(self.e_score_correction_bias.dtype)
             )
 
-    def initialize_rehearsal_state(self) -> None:
-        """Split the rehearsal's dummy ``weight`` as ``load_weights`` splits a checkpoint weight.
-        A gate whose layer runs on another pipeline rank has no weight (``remove_weights``)."""
-        if getattr(self, "_weights_removed", False):
-            return
-        self.split_weight = split_router_weight_bf16(self.weight)
-
     @property
     def routing_method(self) -> MiniMaxM3MoeRoutingMethod:
         # Pass a callable so routing always sees the latest parameter
