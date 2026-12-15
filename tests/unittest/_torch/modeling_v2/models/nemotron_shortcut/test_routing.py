@@ -347,6 +347,23 @@ def test_sm107_parts_under_256gib_take_gb200_layouts(
             _route(quant, world, moe_tp, **options)
 
 
+@pytest.mark.parametrize(
+    "memory_gib,admitted",
+    [(255.9, False), (256.0, True)],
+    ids=["below_256gib", "at_256gib"],
+)
+def test_sm107_bf16_memory_threshold_boundary(
+    monkeypatch: pytest.MonkeyPatch, memory_gib: float, admitted: bool
+) -> None:
+    monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: memory_gib)
+    if admitted:
+        target = _route(None, 4, 2, capability=(10, 7))
+        assert target.__module__.split(".")[-2] == "bf16__sm_10x__default"
+    else:
+        with pytest.raises(NoTarget, match="BF16 Nemotron Shortcut checkpoint requires"):
+            _route(None, 4, 2, capability=(10, 7))
+
+
 @pytest.mark.parametrize("media", [False, True], ids=["causal_lm", "vlm"])
 @pytest.mark.parametrize("requested_dtype", ["auto", "nvfp4"])
 def test_sm107_retains_nvfp4_kv_cache_for_nvfp4_target(
