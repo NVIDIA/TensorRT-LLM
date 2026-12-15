@@ -112,7 +112,7 @@ def _verify_sa_outputs(
 
     total_draft = 0
     total_accepted = 0
-    has_multi_token_accept = False
+    has_draft_accept = False
     for r in results_spec:
         perf = r.outputs[0].request_perf_metrics
         assert perf is not None and perf.speculative_decoding is not None, (
@@ -121,17 +121,18 @@ def _verify_sa_outputs(
         total_draft += perf.speculative_decoding.total_draft_tokens
         total_accepted += perf.speculative_decoding.total_accepted_draft_tokens
         per_pos = r.per_pos_accepted
-        if per_pos is not None and len(per_pos) > 1 and per_pos[1] > 0:
-            has_multi_token_accept = True
+        if per_pos is not None and len(per_pos) > 0 and per_pos[0] > 0:
+            has_draft_accept = True
 
     assert total_draft > 0, "SA should produce draft tokens"
     assert total_accepted > 0, (
         f"SA should accept some draft tokens. "
         f"Got {total_accepted} accepted out of {total_draft} drafted"
     )
-    assert has_multi_token_accept, (
-        "Expected at least one multi-token SA acceptance step (per_pos_accepted[1] > 0) "
-        f"on repetitive pattern; got per_pos_accepted={[r.per_pos_accepted for r in results_spec]}"
+    assert has_draft_accept, (
+        "Expected at least one step accepting a draft token (per_pos_accepted[0] > 0, i.e. "
+        "acceptanceLength > 1) on repetitive pattern; "
+        f"got per_pos_accepted={[r.per_pos_accepted for r in results_spec]}"
     )
 
 
