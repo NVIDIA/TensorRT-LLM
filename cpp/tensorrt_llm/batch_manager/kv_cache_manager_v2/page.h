@@ -45,6 +45,7 @@ class UniqPageLock;
 class SharedPageLock;
 class Page;
 using RetentionExpiryQueue = std::multimap<std::chrono::steady_clock::time_point, WeakPtr<Page>>;
+
 using MigrationRecorder
     = std::function<void(std::vector<SharedPtr<Page>> const&, std::vector<Slot> const&, CacheLevel, CacheLevel)>;
 using DropRecorder = std::function<void(std::vector<SharedPtr<Page>> const&, CacheLevel)>;
@@ -52,9 +53,9 @@ using DropRecorder = std::function<void(std::vector<SharedPtr<Page>> const&, Cac
 //! Why a page changed level (diagnostic counters in StorageManager).
 enum class MoveCause : uint8_t
 {
-    kPressure = 0,    //!< evicted along an evict route
-    kAlgorithm = 1,   //!< moved explicitly via transferBlocks() along a transfer route
-    kReturn = 2,      //!< restored on resume/reuse along a restore route
+    kEvict = 0,       //!< evicted along an evict route
+    kTransfer = 1,    //!< moved explicitly via transferBlocks() along a transfer route
+    kRestore = 2,     //!< restored on resume/reuse along a restore route
     kPrefetch = 3,    //!< explicit prefetch
     kFallThrough = 4, //!< skipped a full or group-skipping intermediate level along the eviction chain
 };
@@ -80,7 +81,7 @@ struct PageInfo
     uint16_t numLockers = 0;     //!< requests/beams sharing its lock; 0 when not LOCKED
     int32_t slot = -1;           //!< slot id at its level
     uint32_t bytes = 0;          //!< bytes of the page at its level (diagnostic)
-    int8_t pressureTarget = -1;  //!< page's own eviction target; -1 = none (diagnostic)
+    int8_t evictionTarget = -1;  //!< page's own eviction target; -1 = none (diagnostic)
     int8_t restoreLevel = -1;    //!< legal restore destination on resume/reuse; -1 = unavailable
 };
 
@@ -122,11 +123,11 @@ public:
     void claimRetention(std::optional<Priority> priority, std::optional<std::chrono::milliseconds> duration);
 
     //! Optional per-page eviction target override (nullopt = use the level's default eviction successor).
-    //! Written by StorageManager::setPressureTarget(); preserved across same-format moves and commit, cleared when
+    //! Written by StorageManager::setEvictionTarget(); preserved across same-format moves and commit, cleared when
     //! moving to a level with a different format.
-    [[nodiscard]] std::optional<CacheLevel> pressureTarget() const noexcept
+    [[nodiscard]] std::optional<CacheLevel> evictionTarget() const noexcept
     {
-        return mPressureTarget < 0 ? std::nullopt : std::optional<CacheLevel>{CacheLevel{mPressureTarget}};
+        return mEvictionTarget < 0 ? std::nullopt : std::optional<CacheLevel>{CacheLevel{mEvictionTarget}};
     }
 
     void inheritRetention(Page const& source);
@@ -158,7 +159,7 @@ private:
     int mPartialCopyHolders = 0;
     std::optional<std::chrono::milliseconds> mRetentionDuration;
     RetentionExpiryQueue::iterator mRetentionExpiry; // end() when unscheduled
-    int8_t mPressureTarget = -1;                     // a cache level, or -1 = none
+    int8_t mEvictionTarget = -1;                     // a cache level, or -1 = none
 };
 
 // ---------------------------------------------------------------------------

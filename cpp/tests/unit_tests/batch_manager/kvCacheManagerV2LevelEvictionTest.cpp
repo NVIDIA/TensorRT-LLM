@@ -67,10 +67,10 @@ TEST_P(SinglePrecisionTest, ExplicitListEqualsNoList)
             Cells routes;
             if (withCodec)
             {
-                routes.push_back({0, 1, TransitionKind::kPressure});
+                routes.push_back({0, 1, TransitionKind::kEvict});
                 for (int level = 1; level < static_cast<int>(tiers.size()); ++level)
                 {
-                    routes.push_back({level, 0, TransitionKind::kReturn});
+                    routes.push_back({level, 0, TransitionKind::kRestore});
                 }
             }
             applyLevels(config, lvs, routes);
@@ -82,7 +82,7 @@ TEST_P(SinglePrecisionTest, ExplicitListEqualsNoList)
         f.manager = std::make_shared<KvCacheManager>(config, nullptr, std::move(codec));
         f.storage = &f.manager->storage();
         auto& storage = *f.storage;
-        EXPECT_EQ(storage.hasVirtualLevels(), withList);
+        EXPECT_EQ(storage.usesExplicitRouting(), withList);
         Outcome out;
         for (CacheLevel level{0}; level < storage.numCacheLevels(); ++level)
         {
@@ -197,11 +197,11 @@ TEST(KvCacheManagerV2LevelTableTest, SkippedLayerGroupHasNoSlotsAndItsPagesPassT
     auto const slots = [](StorageManager const& s, CacheLevel level, LifeCycleId lifeCycle)
     { return s.getStatistics(level, s.getPoolGroupIndex(level, lifeCycle)).total; };
     ASSERT_NE(storage.getPoolGroupIndex(gpuLo, kept), storage.getPoolGroupIndex(gpuLo, skippedGroup));
-    EXPECT_TRUE(storage.holdsLayerGroup(kHotLevel, skippedGroup));
-    EXPECT_FALSE(storage.holdsLayerGroup(gpuLo, skippedGroup));
-    EXPECT_TRUE(storage.holdsLayerGroup(gpuLo, kept));
-    EXPECT_TRUE(storage.holdsLayerGroup(hostLo, skippedGroup));
-    EXPECT_TRUE(plain->storage().holdsLayerGroup(gpuLo, skippedGroup));
+    EXPECT_TRUE(storage.supportsLayerGroup(kHotLevel, skippedGroup));
+    EXPECT_FALSE(storage.supportsLayerGroup(gpuLo, skippedGroup));
+    EXPECT_TRUE(storage.supportsLayerGroup(gpuLo, kept));
+    EXPECT_TRUE(storage.supportsLayerGroup(hostLo, skippedGroup));
+    EXPECT_TRUE(plain->storage().supportsLayerGroup(gpuLo, skippedGroup));
     // No slots at the low GPU level for the skipped group; the kept group has the whole level (8 MiB of 512 KiB
     // pages), more than without the option; levels 0 and 2 are sized exactly as without it.
     EXPECT_GT(slots(plain->storage(), gpuLo, skippedGroup), 0);
@@ -245,9 +245,9 @@ TEST(KvCacheManagerV2LevelTableTest, SkippedLayerGroupHasNoSlotsAndItsPagesPassT
     EXPECT_EQ(pages[2]->cacheLevel, hostLo) << "straight to the host: no hop through the low GPU level";
     EXPECT_EQ(pages[3]->cacheLevel, hostLo);
     // gpu.hi -> host.lo is not a pressure entry of the matrix: the two pages passed a level of their chain.
-    EXPECT_EQ(storage.movedPages(kHotLevel, hostLo, skippedGroup, MoveCause::kFallThrough), 2U);
-    EXPECT_EQ(storage.movedPages(kHotLevel, hostLo, skippedGroup, MoveCause::kPressure), 0U);
-    EXPECT_EQ(storage.movedPages(kHotLevel, gpuLo, kept, MoveCause::kPressure), 2U);
+    EXPECT_EQ(storage.diagnosticMovedPageCount(kHotLevel, hostLo, skippedGroup, MoveCause::kFallThrough), 2U);
+    EXPECT_EQ(storage.diagnosticMovedPageCount(kHotLevel, hostLo, skippedGroup, MoveCause::kEvict), 0U);
+    EXPECT_EQ(storage.diagnosticMovedPageCount(kHotLevel, gpuLo, kept, MoveCause::kEvict), 2U);
     EXPECT_EQ(testOpPages(storage, LevelConversion::kEncode), 4U);
     EXPECT_EQ(testOpPages(storage, LevelConversion::kRawCopy), 0U);
     EXPECT_EQ(testOpPages(storage, LevelConversion::kRawCopy, skippedGroup), 0U);
@@ -276,95 +276,6 @@ TEST(KvCacheManagerV2LevelTableTest, SkippedLayerGroupHasNoSlotsAndItsPagesPassT
     EXPECT_THROW(makeManager({{}, {1}}), std::invalid_argument);
     EXPECT_THROW(makeManager({{}, {2}, {}}), std::invalid_argument);
     EXPECT_THROW(makeManager({{}, {0, 1}, {}}), std::invalid_argument);
-}
-
-using Rows = std::vector<std::string>;
-
-//! One string per source level: "." for the level itself, "-" for a forbidden cell, else "<kind>:<conversion>"
-//! with P pressure, A algorithm, B both, R return, T pressure for a page that names the level as its target.
-Rows render(LevelTransitionMatrix const& matrix)
-{
-    static constexpr char const* kOps[] = {"copy", "enc", "dec", "xcd"};
-    Rows rows;
-    for (CacheLevel src{0}; src < matrix.numLevels(); ++src)
-    {
-        auto const succ = matrix.pressureSuccessor(src);
-        std::string row;
-        for (CacheLevel dst{0}; dst < matrix.numLevels(); ++dst)
-        {
-            auto const entry = matrix.at(src, dst);
-            row += dst == kHotLevel ? "" : " ";
-            if (src == dst)
-            {
-                row += ".";
-            }
-            else if (!entry.isAllowed())
-            {
-                row += "-";
-            }
-            else
-            {
-                char kind = '-';
-                if (entry.allowRestore)
-                {
-                    kind = 'R';
-                }
-                else if (entry.allowEvict && entry.allowTransfer)
-                {
-                    kind = 'B';
-                }
-                else if (entry.allowEvict)
-                {
-                    kind = (succ.has_value() && *succ == dst) ? 'P' : 'T';
-                }
-                else if (entry.allowTransfer)
-                {
-                    kind = 'A';
-                }
-                auto const op
-                    = testConversionBetween(src == kHotLevel, matrix.format(src), dst == kHotLevel, matrix.format(dst));
-                row += std::string(1, kind) + ":" + kOps[static_cast<int>(op)];
-            }
-        }
-        rows.push_back(std::move(row));
-    }
-    return rows;
-}
-
-LevelTransitionMatrix matrixOf(
-    std::vector<Lv> const& levels, Cells const& cells = {}, bool withPrecisions = true, CacheFormat label = kHigh)
-{
-    std::vector<CacheFormat> labels(levels.size(), label);
-    if (withPrecisions)
-    {
-        return LevelTransitionMatrix(buildTierSpecs(levels, cells), labels);
-    }
-    std::vector<TierLevelSpec> plain;
-    for (Lv level : levels)
-    {
-        plain.push_back(TierLevelSpec{.tier = tierOf(level)});
-    }
-    return LevelTransitionMatrix(plain, labels);
-}
-
-constexpr auto kForbid = TransitionKind::kForbidden;
-constexpr auto kByPressure = TransitionKind::kPressure;
-constexpr auto kByAlgorithm = TransitionKind::kAlgorithm;
-constexpr auto kByBoth = TransitionKind::kBoth;
-constexpr auto kOnReturn = TransitionKind::kReturn;
-
-//! The sentence a refused matrix fails with ("" when it is accepted).
-std::string refusalOf(std::vector<Lv> const& levels, Cells const& cells = {})
-{
-    try
-    {
-        matrixOf(levels, cells);
-    }
-    catch (std::invalid_argument const& error)
-    {
-        return error.what();
-    }
-    return "";
 }
 
 TEST(KvCacheManagerV2LevelTableTest, ALayerGroupWithoutSlotsAtTheSuccessorTakesThePagePressureDestination)
@@ -409,10 +320,10 @@ TEST(KvCacheManagerV2LevelTableTest, ALayerGroupWithoutSlotsAtTheSuccessorTakesT
     EXPECT_EQ(
         render(storage.transitionMatrix()), (Rows{". P:enc T:enc -", "- . - P:copy", "R:dec - . -", "- R:copy - ."}));
     EXPECT_EQ(storage.evictionSuccessor(kHotLevel), gpuLo);
-    EXPECT_EQ(storage.pressureTarget(kHotLevel, kept), gpuLo);
-    EXPECT_EQ(storage.pressureTarget(kHotLevel, window), hostHi) << "its layer group's own pressure target";
-    EXPECT_EQ(storage.pressureTarget(gpuLo, kept), hostLo);
-    EXPECT_FALSE(storage.pressureTarget(hostHi, window).has_value()) << "host.hi ends its chain";
+    EXPECT_EQ(storage.defaultEvictionTarget(kHotLevel, kept), gpuLo);
+    EXPECT_EQ(storage.defaultEvictionTarget(kHotLevel, window), hostHi) << "its layer group's own pressure target";
+    EXPECT_EQ(storage.defaultEvictionTarget(gpuLo, kept), hostLo);
+    EXPECT_FALSE(storage.defaultEvictionTarget(hostHi, window).has_value()) << "host.hi ends its chain";
 
     TypedVec<LifeCycleId, SlotCount> twoEach(LifeCycleId{2}, 2);
     auto hotSlots = storage.newGpuSlots(twoEach);
@@ -439,8 +350,8 @@ TEST(KvCacheManagerV2LevelTableTest, ALayerGroupWithoutSlotsAtTheSuccessorTakesT
     EXPECT_EQ(pages[1]->cacheLevel, gpuLo);
     EXPECT_EQ(pages[2]->cacheLevel, hostHi) << "unquantized, past gpu.lo, without a mark";
     EXPECT_EQ(pages[3]->cacheLevel, hostHi);
-    EXPECT_EQ(storage.movedPages(kHotLevel, hostHi, window, MoveCause::kPressure), 2U);
-    EXPECT_EQ(storage.movedPages(kHotLevel, hostLo, window, MoveCause::kFallThrough), 0U);
+    EXPECT_EQ(storage.diagnosticMovedPageCount(kHotLevel, hostHi, window, MoveCause::kEvict), 2U);
+    EXPECT_EQ(storage.diagnosticMovedPageCount(kHotLevel, hostLo, window, MoveCause::kFallThrough), 0U);
     EXPECT_EQ(testOpPages(storage, LevelConversion::kEncode, window), 2U);
     EXPECT_EQ(testOpPages(storage, LevelConversion::kEncode, kept), 2U);
     pressure(gpuLo);
@@ -454,8 +365,8 @@ TEST(KvCacheManagerV2LevelTableTest, ALayerGroupWithoutSlotsAtTheSuccessorTakesT
     EXPECT_THROW(makeManager({{}, {window.value()}, {window.value()}, {window.value()}}), std::invalid_argument);
     // Held at host.lo too: the page-pressure destination still comes first; nothing changes for the read group.
     auto both = makeManager({{}, {window.value()}, {}, {}});
-    EXPECT_EQ(both->storage().pressureTarget(kHotLevel, window), hostHi);
-    EXPECT_EQ(both->storage().pressureTarget(kHotLevel, kept), gpuLo);
+    EXPECT_EQ(both->storage().defaultEvictionTarget(kHotLevel, window), hostHi);
+    EXPECT_EQ(both->storage().defaultEvictionTarget(kHotLevel, kept), gpuLo);
 }
 
 // The base default of a level list (B1 to B4: today's engine for the built levels, never a precision change), and
@@ -492,14 +403,16 @@ TEST(KvCacheManagerV2TransitionTest, LockedFullGpuLoFallsThroughDirectlyToHost)
 
     uint64_t const encBefore = testOpPages(*f.storage, LevelConversion::kEncode);
     uint64_t const rawBefore = testOpPages(*f.storage, LevelConversion::kRawCopy);
-    uint64_t const ftBefore = f.storage->movedPages(kHotLevel, hostLo, lifeCycle, MoveCause::kFallThrough);
-    uint64_t const prBefore = f.storage->movedPages(kHotLevel, hostLo, lifeCycle, MoveCause::kPressure);
+    uint64_t const ftBefore
+        = f.storage->diagnosticMovedPageCount(kHotLevel, hostLo, lifeCycle, MoveCause::kFallThrough);
+    uint64_t const prBefore = f.storage->diagnosticMovedPageCount(kHotLevel, hostLo, lifeCycle, MoveCause::kEvict);
 
     // Pressure on gpu.hi while gpu.lo is 100% locked must encode directly 0 -> 2 as kFallThrough.
     f.pressure(kHotLevel);
     EXPECT_EQ(f.levelsOf(victimSeq), (std::vector<int>(4, hostLo.value())));
-    EXPECT_EQ(f.storage->movedPages(kHotLevel, hostLo, lifeCycle, MoveCause::kFallThrough) - ftBefore, 4U);
-    EXPECT_EQ(f.storage->movedPages(kHotLevel, hostLo, lifeCycle, MoveCause::kPressure) - prBefore, 0U);
+    EXPECT_EQ(
+        f.storage->diagnosticMovedPageCount(kHotLevel, hostLo, lifeCycle, MoveCause::kFallThrough) - ftBefore, 4U);
+    EXPECT_EQ(f.storage->diagnosticMovedPageCount(kHotLevel, hostLo, lifeCycle, MoveCause::kEvict) - prBefore, 0U);
     EXPECT_EQ(testOpPages(*f.storage, LevelConversion::kEncode) - encBefore, 4U);
     EXPECT_EQ(testOpPages(*f.storage, LevelConversion::kRawCopy) - rawBefore, 0U);
     // Active gpu.lo reader keeps its exact slots undisturbed.
@@ -520,8 +433,8 @@ TEST(KvCacheManagerV2MethodTest, ColdPageWithoutRequantizationNeverDecodes)
     CacheLevel const gpuLo = f.at(Lv::kGpuLo);
     CacheLevel const hostLo = f.at(Lv::kHostLo);
     EXPECT_EQ(render(f.storage->transitionMatrix()), (Rows{". P:enc -", "- . P:copy", "- R:copy ."}));
-    EXPECT_TRUE(f.storage->transitionMatrix().returnTargets(gpuLo).empty());
-    EXPECT_EQ(f.storage->transitionMatrix().returnTargets(hostLo), std::vector<CacheLevel>{gpuLo});
+    EXPECT_TRUE(f.storage->transitionMatrix().restoreTargets(gpuLo).empty());
+    EXPECT_EQ(f.storage->transitionMatrix().restoreTargets(hostLo), std::vector<CacheLevel>{gpuLo});
     int const tokensPerBlock = f.manager->tokensPerBlock();
     Sequence sequence;
     auto writer = f.write(sequence, 1, 4);
@@ -549,7 +462,7 @@ TEST(KvCacheManagerV2MethodTest, ColdPageWithoutRequantizationNeverDecodes)
         f.storage->prepareFreeSlots(kHotLevel, goals);
     }
     EXPECT_EQ(f.levelsOf(sequence), std::vector<int>(4, gpuLo.value()));
-    EXPECT_EQ(f.storage->movedPages(kHotLevel, gpuLo, lifeCycle, MoveCause::kPressure), 4U);
+    EXPECT_EQ(f.storage->diagnosticMovedPageCount(kHotLevel, gpuLo, lifeCycle, MoveCause::kEvict), 4U);
     EXPECT_EQ(f.codec->encodedPages, 4U);
     {
         auto const info = writer->pageInfo(lifeCycle);
@@ -560,15 +473,15 @@ TEST(KvCacheManagerV2MethodTest, ColdPageWithoutRequantizationNeverDecodes)
     }
     f.pressure(gpuLo);
     EXPECT_EQ(f.levelsOf(sequence), std::vector<int>(4, hostLo.value()));
-    EXPECT_EQ(f.storage->movedPages(gpuLo, hostLo, lifeCycle, MoveCause::kPressure), 4U);
+    EXPECT_EQ(f.storage->diagnosticMovedPageCount(gpuLo, hostLo, lifeCycle, MoveCause::kEvict), 4U);
     EXPECT_EQ(f.codec->encodedPages, 4U) << "no second quantization on the way to the host";
     // The resume: the four committed blocks come back to gpu.lo by a plain copy and are read there; the block the
     // request still writes is where it was, byte for byte. No decode, no page in gpu.hi that was low.
     ASSERT_TRUE(writer->resume(f.cuStream()));
     EXPECT_EQ(f.levelsOf(sequence), std::vector<int>(4, gpuLo.value()));
-    EXPECT_EQ(f.storage->movedPages(hostLo, gpuLo, lifeCycle, MoveCause::kReturn), 4U);
-    EXPECT_EQ(f.storage->movedPages(hostLo, kHotLevel, lifeCycle, MoveCause::kReturn), 0U);
-    EXPECT_EQ(f.storage->movedPages(gpuLo, kHotLevel, lifeCycle, MoveCause::kReturn), 0U);
+    EXPECT_EQ(f.storage->diagnosticMovedPageCount(hostLo, gpuLo, lifeCycle, MoveCause::kRestore), 4U);
+    EXPECT_EQ(f.storage->diagnosticMovedPageCount(hostLo, kHotLevel, lifeCycle, MoveCause::kRestore), 0U);
+    EXPECT_EQ(f.storage->diagnosticMovedPageCount(gpuLo, kHotLevel, lifeCycle, MoveCause::kRestore), 0U);
     EXPECT_EQ(f.codec->decodedPages, 0U);
     EXPECT_EQ(testDeviceLevelMoves(*f.storage).promotedPages, 0U);
     auto const info = writer->pageInfo(lifeCycle);
@@ -593,7 +506,7 @@ TEST(KvCacheManagerV2MethodTest, ColdPageWithoutRequantizationNeverDecodes)
     EXPECT_EQ(f.codec->decodedPages, 0U);
     EXPECT_EQ(f.codec->encodedPages, 4U);
     EXPECT_EQ(testDeviceLevelMoves(*f.storage).promotedPages, 0U);
-    EXPECT_EQ(movedBy(*f.storage, kHotLevel, gpuLo, MoveCause::kAlgorithm), 0U);
+    EXPECT_EQ(movedBy(*f.storage, kHotLevel, gpuLo, MoveCause::kTransfer), 0U);
     reader->close();
 }
 
@@ -609,9 +522,9 @@ TEST(KvCacheManagerV2LevelTableTest, NonReadInPlaceLayerGroupPreservesCompressib
     Cells const routes{
         {0, 1, TransitionKind::kBoth},
         {0, 2, TransitionKind::kPagePressure},
-        {1, 3, TransitionKind::kPressure},
-        {2, 0, TransitionKind::kReturn},
-        {3, 1, TransitionKind::kReturn},
+        {1, 3, TransitionKind::kEvict},
+        {2, 0, TransitionKind::kRestore},
+        {3, 1, TransitionKind::kRestore},
     };
     LevelTableFixture f({Lv::kGpuHi, Lv::kGpuLo, Lv::kHostHi, Lv::kHostLo}, routes,
         [](KVCacheManagerConfig& config)
@@ -640,28 +553,26 @@ TEST(KvCacheManagerV2LevelTableTest, NonReadInPlaceLayerGroupPreservesCompressib
 
 TEST(KvCacheManagerV2LevelTableTest, PartialPageAutoRoutesToHostHiAndNeverQuantizesToGpuLo)
 {
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
     // Case A: gpu.hi -> [gpu.lo, host.hi] where gpu.lo has no restore -> 0.
-    // Partial committed pages must automatically reroute to host.hi without any manual pressure_target mark.
+    // Partial committed pages automatically reroute to host.hi without any manual override.
     {
-        auto cfg = makeTieredConfig(4,
+        auto cfg = makeExplicitTieredConfig(4,
             {
                 GpuCacheTierConfig{.quota = 4 * kPageBytes, .evict = {1, 2}},
                 GpuCacheTierConfig{.quota = 8 * (kPageBytes / 2), .codecIndex = 0},
                 HostCacheTierConfig{.quota = 8 * kPageBytes, .restore = {0}},
-            },
-            kPageBytes);
-        cfg.enablePartialMatch = true;
-        cfg.maxUtilForResume = 1.0F;
+            });
+        cfg.enablePartialReuse = true;
         auto manager = std::make_shared<KvCacheManager>(cfg, nullptr, std::make_unique<HalvingColdPageCodec>(2));
         cudaStream_t stream{};
         ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
 
-        // 2 full blocks (8 tokens) + 1 partial tail block (2 tokens).
-        std::vector<TokenIdExt> const prompt{10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+        auto const prompt = makeTokenVec(10, 10); // 2 full blocks (8 tokens) + 1 partial tail block (2 tokens)
         auto first = manager->createKvCache({}, {}, RequestIdType{1}, {}, std::nullopt);
         ASSERT_TRUE(first->resume(reinterpret_cast<CUstream>(stream)));
         ASSERT_TRUE(first->resize(static_cast<int>(prompt.size()), static_cast<int>(prompt.size())));
-        first->commit(prompt);
+        first->commit(toSpan(prompt));
         first->stopCommitting();
         first->close();
 
@@ -671,12 +582,12 @@ TEST(KvCacheManagerV2LevelTableTest, PartialPageAutoRoutesToHostHiAndNeverQuanti
         ASSERT_TRUE(filler->resize(16, 16));
         filler->close();
 
-        auto probe = manager->createKvCache({}, prompt, RequestIdType{3}, {}, std::nullopt);
+        auto probe = manager->createKvCache({}, toSpan(prompt), RequestIdType{3}, {}, std::nullopt);
         auto const info = probe->pageInfo(LayerGroupId{0});
         ASSERT_EQ(info.size(), 3U);
-        EXPECT_EQ(info[0].level, 1); // full block -> gpu.lo
-        EXPECT_EQ(info[1].level, 1); // full block -> gpu.lo
-        EXPECT_EQ(info[2].level, 2); // partial block -> automatically rerouted to host.hi!
+        EXPECT_EQ(info[0].level, 1); // full block -> encoded read-in-place GPU level
+        EXPECT_EQ(info[1].level, 1);
+        EXPECT_EQ(info[2].level, 2); // partial block -> automatically rerouted to native host tier
         EXPECT_FALSE(info[2].full);
         EXPECT_EQ(info[2].restoreLevel, 0);
         ASSERT_TRUE(probe->resume(reinterpret_cast<CUstream>(stream)));
@@ -689,32 +600,30 @@ TEST(KvCacheManagerV2LevelTableTest, PartialPageAutoRoutesToHostHiAndNeverQuanti
         cudaStreamDestroy(stream);
     }
 
-    // Case B: gpu.hi -> [gpu.lo] only (no restore -> 0). Partial committed pages must NEVER enter gpu.lo:
+    // Case B: gpu.hi -> [gpu.lo] only (no restore -> 0). Partial committed pages never enter gpu.lo:
     // HELD stays resident at level 0; DROPPABLE drops cleanly rather than encoding into gpu.lo.
     {
-        auto cfg = makeTieredConfig(4,
+        auto cfg = makeExplicitTieredConfig(4,
             {
                 GpuCacheTierConfig{.quota = 4 * kPageBytes, .evict = {1}},
                 GpuCacheTierConfig{.quota = 8 * (kPageBytes / 2), .codecIndex = 0},
-            },
-            kPageBytes);
-        cfg.enablePartialMatch = true;
-        cfg.maxUtilForResume = 1.0F;
+            });
+        cfg.enablePartialReuse = true;
         auto manager = std::make_shared<KvCacheManager>(cfg, nullptr, std::make_unique<HalvingColdPageCodec>(2));
         cudaStream_t stream{};
         ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
 
-        std::vector<TokenIdExt> const prompt{20, 21, 22, 23, 24, 25, 26, 27, 28, 29};
+        auto const prompt = makeTokenVec(20, 10);
         auto first = manager->createKvCache({}, {}, RequestIdType{1}, {}, std::nullopt);
         ASSERT_TRUE(first->resume(reinterpret_cast<CUstream>(stream)));
         ASSERT_TRUE(first->resize(static_cast<int>(prompt.size()), static_cast<int>(prompt.size())));
-        first->commit(prompt);
+        first->commit(toSpan(prompt));
         first->stopCommitting();
         first->suspend(); // HELD
 
         auto filler = manager->createKvCache({}, {}, RequestIdType{2}, {}, std::nullopt);
         ASSERT_TRUE(filler->resume(reinterpret_cast<CUstream>(stream)));
-        ASSERT_TRUE(filler->resize(12, 12)); // evicts 2 full blocks to gpu.lo; held partial stays at level 0
+        ASSERT_TRUE(filler->resize(12, 12)); // evicts 2 full blocks to level 1; held partial stays at level 0
         auto const heldInfo = first->pageInfo(LayerGroupId{0});
         ASSERT_EQ(heldInfo.size(), 3U);
         EXPECT_EQ(heldInfo[0].level, 1);
@@ -725,11 +634,11 @@ TEST(KvCacheManagerV2LevelTableTest, PartialPageAutoRoutesToHostHiAndNeverQuanti
         first->close(); // now DROPPABLE
         auto filler2 = manager->createKvCache({}, {}, RequestIdType{3}, {}, std::nullopt);
         ASSERT_TRUE(filler2->resume(reinterpret_cast<CUstream>(stream)));
-        ASSERT_TRUE(filler2->resize(16, 16)); // drops partial page cleanly instead of encoding to gpu.lo
+        ASSERT_TRUE(filler2->resize(16, 16)); // drops partial page cleanly instead of encoding to level 1
         filler2->close();
 
-        auto probe = manager->createKvCache({}, prompt, RequestIdType{4}, {}, std::nullopt);
-        EXPECT_EQ(probe->numCommittedTokens(), 8); // 2 full blocks survive in gpu.lo; dropped partial recomputes
+        auto probe = manager->createKvCache({}, toSpan(prompt), RequestIdType{4}, {}, std::nullopt);
+        EXPECT_EQ(probe->numCommittedTokens(), 8); // 2 full blocks survive at level 1; dropped partial recomputes
         probe->close();
         manager->shutdown();
         cudaStreamDestroy(stream);
@@ -738,39 +647,78 @@ TEST(KvCacheManagerV2LevelTableTest, PartialPageAutoRoutesToHostHiAndNeverQuanti
 
 TEST(KvCacheManagerV2LevelTableTest, PartialSnapshotUnderFullHotPoolNeverEncodesToUnrecoverableGpuLo)
 {
-    // P0 regression: when level 0 is full during partial snapshot creation (_copyPageToTreeBlock), the partial
-    // snapshot must land in recoverable host.hi (or skip if none exists) and NEVER encode into unrecoverable gpu.lo.
-    auto cfg = makeTieredConfig(4,
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    // P0 regression: with commitMinSnapshot enabled and level 0 full, a partial snapshot created by
+    // _copyPageToTreeBlock() lands in recoverable native host (level 2) and never encodes into unrecoverable level 1.
+    auto cfg = makeExplicitTieredConfig(4,
         {
             GpuCacheTierConfig{.quota = 3 * kPageBytes, .evict = {1, 2}},
             GpuCacheTierConfig{.quota = 8 * (kPageBytes / 2), .codecIndex = 0},
             HostCacheTierConfig{.quota = 8 * kPageBytes, .restore = {0}},
-        },
-        kPageBytes);
-    cfg.enablePartialMatch = true;
-    cfg.maxUtilForResume = 1.0F;
+        });
+    cfg.enablePartialReuse = true;
+    cfg.commitMinSnapshot = true;
     auto manager = std::make_shared<KvCacheManager>(cfg, nullptr, std::make_unique<HalvingColdPageCodec>(2));
     cudaStream_t stream{};
     ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
 
-    // Occupy all 3 level-0 slots with a request whose prompt ends on a partial tail block (10 tokens = 2 full + 2).
-    std::vector<TokenIdExt> const prompt{30, 31, 32, 33, 34, 35, 36, 37, 38, 39};
+    auto const prompt = makeTokenVec(30, 10); // 2 full blocks + 2-token partial tail
     auto req = manager->createKvCache({}, {}, RequestIdType{1}, {}, std::nullopt);
     ASSERT_TRUE(req->resume(reinterpret_cast<CUstream>(stream)));
-    ASSERT_TRUE(req->resize(12, 10)); // 3 slots locked at level 0 -> level 0 is completely full
-    req->commit(prompt);
-    // Request remains active with full level 0; any partial snapshot written to the radix tree must NOT land in gpu.lo.
-    auto probe = manager->createKvCache({}, prompt, RequestIdType{2}, {}, std::nullopt);
+    ASSERT_TRUE(req->resize(12, 10)); // all 3 level-0 slots locked -> level 0 is full
+    req->commit(toSpan(prompt));
+    req->stopCommitting();
+
+    auto probe = manager->createKvCache({}, toSpan(prompt), RequestIdType{2}, {}, std::nullopt);
+    EXPECT_EQ(probe->numCommittedTokens(), 10);
     auto const info = probe->pageInfo(LayerGroupId{0});
-    for (auto const& pi : info)
-    {
-        if (!pi.full && pi.level >= 0)
-        {
-            EXPECT_NE(pi.level, 1) << "Partial snapshot must never be encoded into unrecoverable gpu.lo";
-        }
-    }
+    ASSERT_EQ(info.size(), 3U);
+    EXPECT_FALSE(info[2].full);
+    EXPECT_NE(info[2].level, 1) << "Partial snapshot must never be encoded into unrecoverable level 1";
+    EXPECT_EQ(info[2].restoreLevel, 0);
     probe->close();
     req->close();
+    manager->shutdown();
+    cudaStreamDestroy(stream);
+}
+
+TEST(KvCacheManagerV2LevelTableTest, NonReadInPlaceGpuCompressedTierDecodesToLevel0)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    // A compressed GPU tier that declares restore -> 0 is cold (not directly read by GPU kernels) and decodes back
+    // to level 0 on restore, demonstrating that GPU placement and read-in-place capability are orthogonal.
+    auto cfg = makeExplicitTieredConfig(4,
+        {
+            GpuCacheTierConfig{.quota = 2 * kPageBytes, .evict = {1}},
+            GpuCacheTierConfig{.quota = 8 * (kPageBytes / 2), .codecIndex = 0, .restore = {0}, .readInPlace = false},
+        });
+    auto manager = std::make_shared<KvCacheManager>(cfg, nullptr, std::make_unique<HalvingColdPageCodec>(2));
+    EXPECT_FALSE(manager->storage().isReadInPlaceLevel(CacheLevel{1}));
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+
+    auto const prompt = makeTokenVec(60, 8);
+    auto first = manager->createKvCache({}, {}, RequestIdType{1}, {}, std::nullopt);
+    ASSERT_TRUE(first->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(first->resize(8, 8));
+    first->commit(toSpan(prompt));
+    first->close();
+
+    auto filler = manager->createKvCache({}, {}, RequestIdType{2}, {}, std::nullopt);
+    ASSERT_TRUE(filler->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(filler->resize(8, 8));
+    filler->close();
+
+    auto reader = manager->createKvCache({}, toSpan(prompt), RequestIdType{3}, {}, std::nullopt);
+    auto const before = reader->pageInfo(LayerGroupId{0});
+    ASSERT_EQ(before.size(), 2U);
+    EXPECT_EQ(before[0].level, 1);
+    EXPECT_EQ(before[0].restoreLevel, 0);
+    ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(stream)));
+    auto const after = reader->pageInfo(LayerGroupId{0});
+    EXPECT_EQ(after[0].level, 0);
+    EXPECT_EQ(after[1].level, 0);
+    reader->close();
     manager->shutdown();
     cudaStreamDestroy(stream);
 }

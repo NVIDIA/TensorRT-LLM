@@ -1116,8 +1116,8 @@ bool KvCache::prefetch(CacheLevel target)
         // without restore -> 0).
         if (page->cacheLevel < target
             || (page->cacheLevel != target
-                && (!storageMgr.prefetchAllowed(page->cacheLevel, target) || !storageMgr.comesBackFrom(*page, target)))
-            || !storageMgr.holdsLayerGroup(target, page->lifeCycle) || !seen.insert(page.get()).second)
+                && (!storageMgr.canPrefetch(page->cacheLevel, target) || !storageMgr.canRestoreFrom(*page, target)))
+            || !storageMgr.supportsLayerGroup(target, page->lifeCycle) || !seen.insert(page.get()).second)
         {
             continue;
         }
@@ -1687,7 +1687,7 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
         {
             return;
         }
-        if (lvl != kHotLevel && !storageMgr.holdsLayerGroup(lvl, lcIdx))
+        if (lvl != kHotLevel && !storageMgr.supportsLayerGroup(lvl, lcIdx))
         {
             return;
         }
@@ -1700,7 +1700,7 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
     tryAddCandidate(srcPage->cacheLevel);
     if (isPartialSnapshot && srcPage->cacheLevel == kHotLevel)
     {
-        for (CacheLevel const alt : storageMgr.transitionMatrix().pressureTargets(kHotLevel))
+        for (CacheLevel const alt : storageMgr.transitionMatrix().evictionTargets(kHotLevel))
         {
             for (std::optional<CacheLevel> lvl = alt; lvl.has_value(); lvl = storageMgr.evictionSuccessor(*lvl))
             {
@@ -4551,7 +4551,7 @@ std::vector<BlockTransferResult> KvCache::transferBlocks(std::vector<KvCache*> c
                         continue;
                     }
                     bool const locked = std::holds_alternative<SharedPageLock>(blockPage);
-                    allowed = allowed && storage.transferAllowed(*page, dstLevel, locked);
+                    allowed = allowed && storage.canTransfer(*page, dstLevel, locked);
                     pendingTargets.push_back({page, beam, ordinal, layerGroup});
                     pendingLocked.push_back(locked ? 1 : 0);
                 }
@@ -4692,7 +4692,7 @@ int KvCache::setBlockEvictionTarget(std::vector<BlockOrdinal> const& blocks, std
     auto& storage = mManager->storage();
     if (level.has_value())
     {
-        storage.checkPressureTarget(*level, "setBlockEvictionTarget");
+        storage.validateEvictionTarget(*level, "setBlockEvictionTarget");
     }
     for (LayerGroupId const layerGroup : layerGroups)
     {
@@ -4728,7 +4728,7 @@ int KvCache::setBlockEvictionTarget(std::vector<BlockOrdinal> const& blocks, std
                     continue;
                 }
                 page->visitStamp = visit;
-                changed += storage.setPressureTarget(*page, level) ? 1 : 0;
+                changed += storage.setEvictionTarget(*page, level) ? 1 : 0;
             }
         }
     }

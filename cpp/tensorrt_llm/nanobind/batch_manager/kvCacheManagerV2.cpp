@@ -343,7 +343,7 @@ static nb::dict pageInfoDetailedDict(std::vector<kv::PageInfo> const& infos)
     result["queued"] = ownedNumpyArray<bool>(count, [&](size_t i) { return infos[i].queued; });
     result["priority"] = ownedNumpyArray<uint8_t>(count, [&](size_t i) { return infos[i].priority; });
     result["bytes"] = ownedNumpyArray<uint32_t>(count, [&](size_t i) { return infos[i].bytes; });
-    result["pressure_target"] = ownedNumpyArray<int8_t>(count, [&](size_t i) { return infos[i].pressureTarget; });
+    result["pressure_target"] = ownedNumpyArray<int8_t>(count, [&](size_t i) { return infos[i].evictionTarget; });
     return result;
 }
 
@@ -3398,7 +3398,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 {
                     for (kv::CacheLevel src{0}; src < storage.numCacheLevels(); ++src)
                     {
-                        if (uint64_t const pages = storage.droppedPages(src, layerGroup); pages != 0)
+                        if (uint64_t const pages = storage.diagnosticDroppedPageCount(src, layerGroup); pages != 0)
                         {
                             droppedSnap.emplace_back(src.value(), layerGroup.value(), pages);
                         }
@@ -3406,8 +3406,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                         {
                             for (size_t cause = 0; cause < kv::kNumMoveCauses; ++cause)
                             {
-                                uint64_t const pages
-                                    = storage.movedPages(src, dst, layerGroup, static_cast<kv::MoveCause>(cause));
+                                uint64_t const pages = storage.diagnosticMovedPageCount(
+                                    src, dst, layerGroup, static_cast<kv::MoveCause>(cause));
                                 if (pages != 0)
                                 {
                                     movedSnap.emplace_back(
@@ -4197,7 +4197,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     throw std::runtime_error("get_level_pool: cache level is not a compressed GPU level");
                 }
                 auto const group = storage.getPoolGroupIndex(lv, lg);
-                if (!storage.holdsLayerGroup(lv, lg) || storage.getStatistics(lv, group).total <= 0)
+                if (!storage.supportsLayerGroup(lv, lg) || storage.getStatistics(lv, group).total <= 0)
                 {
                     throw std::runtime_error("get_level_pool: layer group holds no slots at this cache level");
                 }

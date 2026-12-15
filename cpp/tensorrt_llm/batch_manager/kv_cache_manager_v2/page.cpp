@@ -271,8 +271,8 @@ SharedPtr<CommittedPage> UncommittedPage::convertToCommitted(
         committed->inheritRetention(retentionSource != nullptr ? *retentionSource : *this);
     }
     // The page's own pressure target stays with the page; else the block keeps the one of the page it had.
-    committed->mPressureTarget
-        = mPressureTarget >= 0 || retentionSource == nullptr ? mPressureTarget : retentionSource->mPressureTarget;
+    committed->mEvictionTarget
+        = mEvictionTarget >= 0 || retentionSource == nullptr ? mEvictionTarget : retentionSource->mEvictionTarget;
     // Move slot id to the committed page; invalidate our slot.
     committed->setSlotId(slotId()); // asserts valid
     committed->readyEvent = std::move(readyEvent);
@@ -499,8 +499,8 @@ void SharedPageLock::acquirePageIndex()
     auto& pg = *page();
     if (pg.cacheLevel != kHotLevel)
     {
-        // A page read in place has no hot slot. Its entry in the base page indices stays bad;
-        // KvCache::getFirstReadInPlacePageIndices() reports its slot at the read-in-place level.
+        // A page read in place at a compressed GPU level has no level-0 slot. Its entry in the base page indices stays
+        // bad; KvCache::getLevelPageIndices() reports its slot at the read-in-place level.
         kvc->notifyPageStorageChanged();
         return;
     }
@@ -557,7 +557,7 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     // life cycle's hot pages are host memory, but that is a property of the allocation
     // rather than of the level, so locking does not see it. The one exception is a
     // read-in-place level: a committed attention page at or below it is locked there,
-    // in the cold-page format, and is not decoded (StorageManager::lockLevel).
+    // in its encoded format, and is not decoded (StorageManager::lockLevel).
     uint64_t const visit = storeMgr->nextVisitStamp();
     std::vector<SharedPtr<Page>> pages;
     pages.reserve(targets.size());
@@ -582,7 +582,7 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
                 if (!page->scheduledForEviction() && storeMgr->isEvictable(*page))
                     storeMgr->scheduleForEviction(*page);
         });
-    // A request takes a page back only along a kReturn entry of the transition matrix (with plain tiers every
+    // A request restores a page only along a restore transition (with plain tiers every
     // deeper level returns to level 0, so the same check covers both modes).
     for (auto const& page : pages)
     {
@@ -591,7 +591,7 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         {
             throw LogicError("A page at cache level " + std::to_string(page->cacheLevel.value())
                 + " cannot be taken back at level " + std::to_string(target.value())
-                + ": the transition matrix has no return entry for that pair");
+                + ": the transition matrix has no restore transition for that pair");
         }
     }
     for (auto const& page : pages)

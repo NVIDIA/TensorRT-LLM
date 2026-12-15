@@ -160,26 +160,6 @@ TEST(KvCacheManagerV2LevelTableTest, HighPagesResumeAtLevel0AndLowPagesAtTheLowG
     reader->close();
 }
 
-//! A committed page of one block of `lifeCycle` at `level` in `slot`, as a request's commit leaves it: in the radix
-//! tree and queued for eviction.
-SharedPtr<CommittedPage> makeCommittedPage(KvCacheManager& manager, StorageManager& storage, CacheLevel level,
-    Slot& slot, LifeCycleId lifeCycle, int tokenBase)
-{
-    RootBlock& root = manager.radixTree().addOrGetExisting({});
-    std::vector<TokenIdExt> tokens;
-    for (int token = 0; token < manager.tokensPerBlock(); ++token)
-    {
-        tokens.emplace_back(TokenId{tokenBase + token});
-    }
-    auto block = addOrGetExistingBlock(&root, std::move(tokens), /*knownNoDigest=*/true);
-    auto page = makeShared<CommittedPage>(
-        &storage, block, lifeCycle, level, static_cast<int>(block->tokens.size()), kPriorityDefault);
-    page->setSlot(slot);
-    block->storage[lifeCycle] = page.get();
-    storage.scheduleForEviction(*page);
-    return page;
-}
-
 TEST(KvCacheManagerV2TransitionTest, CountersSayWhatMovedAndWhy)
 {
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -191,20 +171,20 @@ TEST(KvCacheManagerV2TransitionTest, CountersSayWhatMovedAndWhy)
     ASSERT_GE(lowSlots, 3);
     ASSERT_LE(lowSlots, 6);
     auto const moved = [&](CacheLevel src, CacheLevel dst, MoveCause cause)
-    { return f.storage->movedPages(src, dst, lifeCycle, cause); };
+    { return f.storage->diagnosticMovedPageCount(src, dst, lifeCycle, cause); };
     Sequence first;
     f.write(first, 1, 6)->close();
     // Pressure on level 0: gpu.lo takes what it has room for, the rest passes on to the host in the same call. The
     // matrix has no entry gpu.hi -> host.lo: those pages fell through a full level of their chain, encoded once.
     f.pressure(kHotLevel);
     uint64_t const intoGpuLo = static_cast<uint64_t>(std::min(lowSlots, 6));
-    EXPECT_EQ(moved(kHotLevel, gpuLo, MoveCause::kPressure), intoGpuLo);
+    EXPECT_EQ(moved(kHotLevel, gpuLo, MoveCause::kEvict), intoGpuLo);
     EXPECT_EQ(moved(kHotLevel, hostLo, MoveCause::kFallThrough), 6U - intoGpuLo);
-    EXPECT_EQ(moved(kHotLevel, hostLo, MoveCause::kPressure), 0U);
+    EXPECT_EQ(moved(kHotLevel, hostLo, MoveCause::kEvict), 0U);
     EXPECT_EQ(testOpPages(*f.storage, LevelConversion::kEncode), 6U);
     EXPECT_EQ(testOpPages(*f.storage, LevelConversion::kRawCopy), 0U);
     f.pressure(gpuLo);
-    EXPECT_EQ(moved(gpuLo, hostLo, MoveCause::kPressure), intoGpuLo);
+    EXPECT_EQ(moved(gpuLo, hostLo, MoveCause::kEvict), intoGpuLo);
     EXPECT_EQ(f.levelsOf(first), std::vector<int>(6, hostLo.value()));
     // A running request fills gpu.lo except for two slots.
     Sequence other;
@@ -220,27 +200,27 @@ TEST(KvCacheManagerV2TransitionTest, CountersSayWhatMovedAndWhy)
     std::vector<TokenIdExt> const prefix(first.tokens.begin(), first.tokens.begin() + 2 * f.manager->tokensPerBlock());
     auto reader = f.manager->createKvCache({}, toSpan(prefix), f.nextRequestId++);
     ASSERT_TRUE(reader->resume(f.cuStream()));
-    EXPECT_EQ(moved(hostLo, gpuLo, MoveCause::kReturn), 2U);
-    EXPECT_EQ(moved(hostLo, kHotLevel, MoveCause::kReturn), 0U);
+    EXPECT_EQ(moved(hostLo, gpuLo, MoveCause::kRestore), 2U);
+    EXPECT_EQ(moved(hostLo, kHotLevel, MoveCause::kRestore), 0U);
     EXPECT_EQ(f.freeSlots(gpuLo), 0);
     // A reader of the whole prompt: gpu.lo has no room for the other four and every page there is being read.
     // The resume fails; nothing is decoded into level 0 and no counter moves.
     auto whole = f.manager->createKvCache({}, toSpan(first.tokens), f.nextRequestId++);
     EXPECT_FALSE(whole->resume(f.cuStream()));
-    EXPECT_EQ(moved(hostLo, gpuLo, MoveCause::kReturn), 2U);
-    EXPECT_EQ(moved(hostLo, kHotLevel, MoveCause::kReturn), 0U);
+    EXPECT_EQ(moved(hostLo, gpuLo, MoveCause::kRestore), 2U);
+    EXPECT_EQ(moved(hostLo, kHotLevel, MoveCause::kRestore), 0U);
     EXPECT_EQ(f.codec->decodedPages, 0U);
-    EXPECT_EQ(moved(kHotLevel, gpuLo, MoveCause::kAlgorithm), static_cast<uint64_t>(lowSlots - 2));
+    EXPECT_EQ(moved(kHotLevel, gpuLo, MoveCause::kTransfer), static_cast<uint64_t>(lowSlots - 2));
     whole->close();
     reader->close();
     second->close();
     // Everything down the chain; at its end the pages nobody holds are dropped.
-    EXPECT_EQ(f.storage->droppedPages(hostLo, lifeCycle), 0U);
+    EXPECT_EQ(f.storage->diagnosticDroppedPageCount(hostLo, lifeCycle), 0U);
     f.pressure(kHotLevel);
     f.pressure(gpuLo);
     f.pressure(hostLo);
-    EXPECT_EQ(f.storage->droppedPages(hostLo, lifeCycle), static_cast<uint64_t>(6 + lowSlots - 2));
-    EXPECT_EQ(f.storage->droppedPages(kHotLevel, lifeCycle), 0U);
+    EXPECT_EQ(f.storage->diagnosticDroppedPageCount(hostLo, lifeCycle), static_cast<uint64_t>(6 + lowSlots - 2));
+    EXPECT_EQ(f.storage->diagnosticDroppedPageCount(kHotLevel, lifeCycle), 0U);
     EXPECT_EQ(f.levelsOf(first), std::vector<int>(6, -1));
 }
 
@@ -359,7 +339,7 @@ TEST(KvCacheManagerV2LevelTableTest, ThreeWayCascadingTranscodeLevel0To1To2)
 
     auto manager = std::make_shared<KvCacheManager>(config, nullptr, std::move(codecs));
     auto const& storage = manager->storage();
-    ASSERT_TRUE(storage.transitionMatrix().hasCrossFormatColdEdge());
+    ASSERT_TRUE(storage.transitionMatrix().hasCrossFormatTransition());
 
     cudaStream_t stream{};
     ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
@@ -496,7 +476,7 @@ TEST(KvCacheManagerV2LevelTableTest, CustomDirectEdgeTransferGpu1ToGpu2)
     auto& storage = manager->storage();
     // Register a direct GPU 1 -> GPU 2 function object that runs directly without touching level 0 or either codec!
     size_t customCalls = 0;
-    storage.registerEdgeTransfer(CacheLevel{1}, CacheLevel{2},
+    storage.registerTransitionTransfer(CacheLevel{1}, CacheLevel{2},
         [&storage, &customCalls](LayerGroupId lg, PageIndexPair const* pairs, size_t n, CUstream s)
         {
             customCalls += n;
@@ -558,32 +538,30 @@ TEST(KvCacheManagerV2LevelTableTest, CustomDirectEdgeTransferGpu1ToGpu2)
     cudaStreamDestroy(stream);
 }
 
-TEST(KvCacheManagerV2LevelTableTest, MultiBeamGetLevelPageIndicesResolvesSharedPrefixBeam0)
+TEST(KvCacheManagerV2LevelTableTest, SharedPrefixUsesBeamZeroPageIndices)
 {
-    // Verify getLevelPageIndices() matches pageInfo() on shared prefix blocks across non-zero beams and validates
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    // Verify getLevelPageIndices() resolves shared prefix blocks against beam 0 (matching pageInfo()) and checks
     // beamIdx < mBeamWidth.
-    auto cfg = makeTieredConfig(4,
+    auto cfg = makeExplicitTieredConfig(4,
         {
             GpuCacheTierConfig{.quota = 8 * kPageBytes, .transfer = {1}},
             GpuCacheTierConfig{.quota = 8 * (kPageBytes / 2), .codecIndex = 0},
-        },
-        kPageBytes);
+        });
     cfg.enablePartialCommit = false;
-    cfg.maxUtilForResume = 1.0F;
     auto manager = std::make_shared<KvCacheManager>(cfg, nullptr, std::make_unique<HalvingColdPageCodec>(2));
     cudaStream_t stream{};
     ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
 
-    std::vector<TokenIdExt> const prompt{1, 2, 3, 4, 5, 6, 7, 8};
+    auto const prompt = makeTokenVec(1, 8);
     auto cache = manager->createKvCache({}, {}, RequestIdType{1}, {}, std::nullopt);
     ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(stream)));
     ASSERT_TRUE(cache->resize(8, 8));
-    cache->commit(prompt);
+    cache->commit(toSpan(prompt));
     auto moved = KvCache::transferBlocks({cache.get()}, {{BlockOrdinal{0}}}, CacheLevel{1});
     ASSERT_EQ(moved.size(), 1U);
     ASSERT_EQ(moved[0].moved, std::vector<BlockOrdinal>{BlockOrdinal{0}});
 
-    // Expand to 2 beams after the shared prompt prefix is committed.
     cache->setBeamWidth(BeamIndex{2});
     ASSERT_TRUE(cache->resize(12, 8));
     auto const b0Lv1 = cache->getLevelPageIndices(CacheLevel{1}, LayerGroupId{0}, BeamIndex{0});
@@ -592,7 +570,7 @@ TEST(KvCacheManagerV2LevelTableTest, MultiBeamGetLevelPageIndicesResolvesSharedP
     ASSERT_GE(b0Lv1.size(), 2U);
     ASSERT_EQ(b0Lv1.size(), b1Lv1.size());
     EXPECT_GE(b0Lv1[0], 0);
-    EXPECT_EQ(b1Lv1[0], b0Lv1[0]) << "Shared prefix block 0 must resolve beam 0 slot for beam 1";
+    EXPECT_EQ(b1Lv1[0], b0Lv1[0]);
     EXPECT_EQ(b1Lv1[0], b1Info[0].slot);
     EXPECT_THROW((void) cache->getLevelPageIndices(CacheLevel{1}, LayerGroupId{0}, BeamIndex{2}), std::out_of_range);
 

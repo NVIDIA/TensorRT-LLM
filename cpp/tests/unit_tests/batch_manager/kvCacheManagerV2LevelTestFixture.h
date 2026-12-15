@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -40,7 +41,10 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace kvcm2_level_test
@@ -49,7 +53,8 @@ namespace kvcm2_level_test
 using namespace tensorrt_llm::batch_manager::kv_cache_manager_v2;
 using tensorrt_llm::batch_manager::kv_cache_manager_v2::test::makeTieredConfig;
 
-// Test-local move-kind classifier derived from StorageManager::movedPages() (production code uses EdgeTransferFn).
+// Test-local move-kind classifier derived from StorageManager::diagnosticMovedPageCount() (production code uses
+// TransitionTransferFn).
 enum class TestOp : size_t
 {
     kRawCopy = 0,
@@ -80,7 +85,7 @@ inline uint64_t testOpPages(StorageManager const& storage, TestOp op, std::optio
                 if (onlyLg.has_value() && lc != *onlyLg)
                     continue;
                 for (size_t c = 0; c < kNumMoveCauses; ++c)
-                    total += storage.movedPages(src, dst, lc, static_cast<MoveCause>(c));
+                    total += storage.diagnosticMovedPageCount(src, dst, lc, static_cast<MoveCause>(c));
             }
         }
     }
@@ -102,10 +107,10 @@ inline TestOp testConversionBetween(bool srcHot, CacheFormat sf, bool dstHot, Ca
 enum class TestEdge : uint8_t
 {
     kForbidden = 0,
-    kPressure = 1,
-    kAlgorithm = 2,
+    kEvict = 1,
+    kTransfer = 2,
     kBoth = 3,
-    kReturn = 4,
+    kRestore = 4,
     kPagePressure = 5,
 };
 
@@ -119,8 +124,8 @@ struct TestCell
 using Cells = std::vector<TestCell>;
 using TransitionKind = TestEdge;
 
-constexpr CacheFormat kHigh = kNativeFormat;
-constexpr CacheFormat kLow = 1;
+inline constexpr CacheFormat kHigh = kNativeFormat;
+inline constexpr CacheFormat kLow = 1;
 
 // The six levels of the design. A level list is any subset in this order that starts with kGpuHi.
 enum class Lv : int
@@ -133,7 +138,8 @@ enum class Lv : int
     kDiskLo = 5,
 };
 
-constexpr std::array<Lv, 6> kAllLevels{Lv::kGpuHi, Lv::kGpuLo, Lv::kHostHi, Lv::kHostLo, Lv::kDiskHi, Lv::kDiskLo};
+inline constexpr std::array<Lv, 6> kAllLevels{
+    Lv::kGpuHi, Lv::kGpuLo, Lv::kHostHi, Lv::kHostLo, Lv::kDiskHi, Lv::kDiskLo};
 
 inline CacheFormat precisionOf(Lv level)
 {
@@ -211,7 +217,7 @@ inline void setCell(Cells& routes, int src, int dst, TransitionKind kind)
 inline Cells noRequantColdPageCells(std::vector<Lv> const& levels)
 {
     Cells routes;
-    routes.push_back({0, indexOf(levels, Lv::kGpuLo), TransitionKind::kPressure});
+    routes.push_back({0, indexOf(levels, Lv::kGpuLo), TransitionKind::kEvict});
     return routes;
 }
 
@@ -221,12 +227,12 @@ inline Cells noRequantColdPageCells(std::vector<Lv> const& levels)
 inline Cells pressureWithDecodeReturnCells(std::vector<Lv> const& levels)
 {
     Cells routes;
-    routes.push_back({0, indexOf(levels, Lv::kGpuLo), TransitionKind::kPressure});
+    routes.push_back({0, indexOf(levels, Lv::kGpuLo), TransitionKind::kEvict});
     for (int level = 1; level < static_cast<int>(levels.size()); ++level)
     {
         if (precisionOf(levels[static_cast<size_t>(level)]) == kLow)
         {
-            routes.push_back({level, 0, TransitionKind::kReturn});
+            routes.push_back({level, 0, TransitionKind::kRestore});
         }
     }
     return routes;
@@ -236,7 +242,7 @@ inline Cells pressureWithDecodeReturnCells(std::vector<Lv> const& levels)
 inline Cells transferMethodCells(std::vector<Lv> const& levels)
 {
     Cells routes;
-    routes.push_back({0, indexOf(levels, Lv::kGpuLo), TransitionKind::kAlgorithm});
+    routes.push_back({0, indexOf(levels, Lv::kGpuLo), TransitionKind::kTransfer});
     return routes;
 }
 
@@ -284,17 +290,17 @@ inline Cells everyCell(std::vector<Lv> const& levels, bool demoteFirst = false)
                 continue;
             }
             bool const readInPlace = levels[static_cast<size_t>(dst)] == Lv::kGpuLo;
-            TransitionKind kind = TransitionKind::kAlgorithm;
+            TransitionKind kind = TransitionKind::kTransfer;
             if (dst > src)
             {
-                kind = dst != successor ? TransitionKind::kAlgorithm
+                kind = dst != successor ? TransitionKind::kTransfer
                     : ((op == LevelConversion::kEncode && precision(dst) != kHigh) || readInPlace)
                     ? TransitionKind::kBoth
-                    : TransitionKind::kPressure;
+                    : TransitionKind::kEvict;
             }
             else if (dst == 0 || (readInPlace && op == LevelConversion::kRawCopy))
             {
-                kind = TransitionKind::kReturn;
+                kind = TransitionKind::kRestore;
             }
             routes.push_back({src, dst, kind});
         }
@@ -343,7 +349,7 @@ inline std::vector<TierLevelSpec> buildTierSpecs(std::vector<Lv> const& levels, 
             {
                 if (precisionOf(levels[static_cast<size_t>(dst)]) == sf)
                 {
-                    grid[src][dst] = TestEdge::kPressure;
+                    grid[src][dst] = TestEdge::kEvict;
                     break;
                 }
             }
@@ -352,18 +358,18 @@ inline std::vector<TierLevelSpec> buildTierSpecs(std::vector<Lv> const& levels, 
                 CacheFormat const df = precisionOf(levels[static_cast<size_t>(dst)]);
                 if (dst == 0 && sf == kNativeFormat)
                 {
-                    grid[src][dst] = TestEdge::kReturn;
+                    grid[src][dst] = TestEdge::kRestore;
                 }
                 else if (sf == df)
                 {
                     if (levels[static_cast<size_t>(dst)] == Lv::kGpuLo)
                     {
-                        grid[src][dst] = TestEdge::kReturn;
+                        grid[src][dst] = TestEdge::kRestore;
                     }
                     else if (tierOf(levels[static_cast<size_t>(src)]) != CacheTier::GPU_MEM
                         && tierOf(levels[static_cast<size_t>(dst)]) != CacheTier::GPU_MEM)
                     {
-                        grid[src][dst] = TestEdge::kAlgorithm;
+                        grid[src][dst] = TestEdge::kTransfer;
                     }
                 }
             }
@@ -373,17 +379,17 @@ inline std::vector<TierLevelSpec> buildTierSpecs(std::vector<Lv> const& levels, 
     {
         if (c.src >= 0 && c.src < n && c.dst >= 0 && c.dst < n)
         {
-            if (c.kind == TestEdge::kPressure || c.kind == TestEdge::kBoth)
+            if (c.kind == TestEdge::kEvict || c.kind == TestEdge::kBoth)
             {
                 for (int d = 0; d < n; ++d)
                 {
-                    if (d != c.dst && grid[c.src][d] == TestEdge::kPressure)
+                    if (d != c.dst && grid[c.src][d] == TestEdge::kEvict)
                     {
                         grid[c.src][d] = TestEdge::kForbidden;
                     }
                     else if (d != c.dst && grid[c.src][d] == TestEdge::kBoth)
                     {
-                        grid[c.src][d] = TestEdge::kAlgorithm;
+                        grid[c.src][d] = TestEdge::kTransfer;
                     }
                 }
             }
@@ -399,7 +405,7 @@ inline std::vector<TierLevelSpec> buildTierSpecs(std::vector<Lv> const& levels, 
         auto& cfg = out[static_cast<size_t>(src)];
         for (int dst = 0; dst < n; ++dst)
         {
-            if (grid[src][dst] == TestEdge::kPressure || grid[src][dst] == TestEdge::kBoth)
+            if (grid[src][dst] == TestEdge::kEvict || grid[src][dst] == TestEdge::kBoth)
             {
                 cfg.evict.push_back(dst);
             }
@@ -410,16 +416,16 @@ inline std::vector<TierLevelSpec> buildTierSpecs(std::vector<Lv> const& levels, 
             {
                 cfg.evict.push_back(dst);
             }
-            if (grid[src][dst] == TestEdge::kAlgorithm || grid[src][dst] == TestEdge::kBoth)
+            if (grid[src][dst] == TestEdge::kTransfer || grid[src][dst] == TestEdge::kBoth)
             {
                 cfg.transfer.push_back(dst);
             }
-            if (grid[src][dst] == TestEdge::kReturn && dst != 0)
+            if (grid[src][dst] == TestEdge::kRestore && dst != 0)
             {
                 cfg.restore.push_back(dst);
             }
         }
-        if (src != 0 && grid[src][0] == TestEdge::kReturn)
+        if (src != 0 && grid[src][0] == TestEdge::kRestore)
         {
             cfg.restore.push_back(0);
         }
@@ -454,8 +460,8 @@ inline void applyLevels(KVCacheManagerConfig& config, std::vector<Lv> const& lev
     applyTierSpecs(config.cacheTiers, buildTierSpecs(levels, cells, skipped));
 }
 
-constexpr size_t kPageBytes = 1UL << 20;
-constexpr size_t kLevelQuota = 8UL << 20;
+inline constexpr size_t kPageBytes = 1UL << 20;
+inline constexpr size_t kLevelQuota = 8UL << 20;
 
 //! The LOW codec of these tests: a cold page is the first half of the hot page. A page that went through it and
 //! back holds its first half and kDecodedFill in the second half; a page that only went through HIGH levels holds
@@ -826,12 +832,182 @@ inline TestDeviceMoves testDeviceLevelMoves(StorageManager const& storage)
             uint64_t& bucket = src < dst ? res.demotedPages : res.promotedPages;
             for (LifeCycleId lc{0}; lc < storage.numLifeCycles(); ++lc)
                 for (size_t c = 0; c < kNumMoveCauses; ++c)
-                    bucket += storage.movedPages(src, dst, lc, static_cast<MoveCause>(c));
+                    bucket += storage.diagnosticMovedPageCount(src, dst, lc, static_cast<MoveCause>(c));
         }
     }
     return res;
 }
 
 using Ops = std::array<uint64_t, kNumLevelConversions>; // {raw copy, encode high, encode low, decode high, decode low}
+
+using Rows = std::vector<std::string>;
+
+//! One string per source level: "." for the level itself, "-" for a forbidden cell, else "<kind>:<conversion>"
+//! with P pressure, A algorithm, B both, R return, T pressure for a page that names the level as its target.
+inline Rows render(LevelTransitionMatrix const& matrix)
+{
+    static constexpr char const* kOps[] = {"copy", "enc", "dec", "xcd"};
+    Rows rows;
+    for (CacheLevel src{0}; src < matrix.numLevels(); ++src)
+    {
+        auto const succ = matrix.defaultEvictionTarget(src);
+        std::string row;
+        for (CacheLevel dst{0}; dst < matrix.numLevels(); ++dst)
+        {
+            auto const entry = matrix.at(src, dst);
+            row += dst == kHotLevel ? "" : " ";
+            if (src == dst)
+            {
+                row += ".";
+            }
+            else if (!entry.isAllowed())
+            {
+                row += "-";
+            }
+            else
+            {
+                char kind = '-';
+                if (entry.allowRestore)
+                {
+                    kind = 'R';
+                }
+                else if (entry.allowEvict && entry.allowTransfer)
+                {
+                    kind = 'B';
+                }
+                else if (entry.allowEvict)
+                {
+                    kind = (succ.has_value() && *succ == dst) ? 'P' : 'T';
+                }
+                else if (entry.allowTransfer)
+                {
+                    kind = 'A';
+                }
+                auto const op
+                    = testConversionBetween(src == kHotLevel, matrix.format(src), dst == kHotLevel, matrix.format(dst));
+                row += std::string(1, kind) + ":" + kOps[static_cast<int>(op)];
+            }
+        }
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+inline LevelTransitionMatrix matrixOf(
+    std::vector<Lv> const& levels, Cells const& cells = {}, bool withPrecisions = true, CacheFormat label = kHigh)
+{
+    std::vector<CacheFormat> labels(levels.size(), label);
+    if (withPrecisions)
+    {
+        return LevelTransitionMatrix(buildTierSpecs(levels, cells), labels);
+    }
+    std::vector<TierLevelSpec> plain;
+    for (Lv level : levels)
+    {
+        plain.push_back(TierLevelSpec{.tier = tierOf(level)});
+    }
+    return LevelTransitionMatrix(plain, labels);
+}
+
+inline constexpr auto kForbid = TransitionKind::kForbidden;
+inline constexpr auto kByPressure = TransitionKind::kEvict;
+inline constexpr auto kByAlgorithm = TransitionKind::kTransfer;
+inline constexpr auto kByBoth = TransitionKind::kBoth;
+inline constexpr auto kOnReturn = TransitionKind::kRestore;
+
+//! The sentence a refused matrix fails with ("" when it is accepted).
+inline std::string refusalOf(std::vector<Lv> const& levels, Cells const& cells = {})
+{
+    try
+    {
+        matrixOf(levels, cells);
+    }
+    catch (std::invalid_argument const& error)
+    {
+        return error.what();
+    }
+    return "";
+}
+
+inline std::vector<BlockTransferResult> transfer(std::vector<KvCache*> const& caches,
+    std::vector<std::vector<int>> const& blocks, CacheLevel dstLevel, bool evictDestination = true)
+{
+    std::vector<std::vector<BlockOrdinal>> ordinals(blocks.size());
+    for (size_t request = 0; request < blocks.size(); ++request)
+    {
+        for (int block : blocks[request])
+        {
+            ordinals[request].emplace_back(block);
+        }
+    }
+    return KvCache::transferBlocks(caches, ordinals, dstLevel, {}, evictDestination);
+}
+
+inline std::vector<int> movedInts(BlockTransferResult const& r)
+{
+    std::vector<int> out;
+    for (auto const b : r.moved)
+    {
+        out.push_back(b.value());
+    }
+    return out;
+}
+
+inline void makeGpuLoSmall(KVCacheManagerConfig& config)
+{
+    std::get<GpuCacheTierConfig>(config.cacheTiers[1]).quota = 2UL << 20;
+}
+
+inline uint64_t movedBy(StorageManager const& storage, CacheLevel src, CacheLevel dst, MoveCause cause)
+{
+    uint64_t pages = 0;
+    for (LifeCycleId lifeCycle{0}; lifeCycle < storage.numLifeCycles(); ++lifeCycle)
+    {
+        pages += storage.diagnosticMovedPageCount(src, dst, lifeCycle, cause);
+    }
+    return pages;
+}
+
+//! A committed page of one block of `lifeCycle` at `level` in `slot`, as a request's commit leaves it: in the radix
+//! tree and queued for eviction.
+inline SharedPtr<CommittedPage> makeCommittedPage(KvCacheManager& manager, StorageManager& storage, CacheLevel level,
+    Slot& slot, LifeCycleId lifeCycle, int tokenBase)
+{
+    RootBlock& root = manager.radixTree().addOrGetExisting({});
+    std::vector<TokenIdExt> tokens;
+    for (int token = 0; token < manager.tokensPerBlock(); ++token)
+    {
+        tokens.emplace_back(TokenId{tokenBase + token});
+    }
+    auto block = addOrGetExistingBlock(&root, std::move(tokens), /*knownNoDigest=*/true);
+    auto page = makeShared<CommittedPage>(
+        &storage, block, lifeCycle, level, static_cast<int>(block->tokens.size()), kPriorityDefault);
+    page->setSlot(slot);
+    block->storage[lifeCycle] = page.get();
+    storage.scheduleForEviction(*page);
+    return page;
+}
+
+inline KVCacheManagerConfig makeExplicitTieredConfig(
+    int tokensPerBlock, std::vector<CacheTierConfig> tiers, size_t pageBytes = kPageBytes)
+{
+    KVCacheManagerConfig cfg;
+    cfg.tokensPerBlock = tokensPerBlock;
+    cfg.cacheTiers = std::move(tiers);
+    cfg.layers = {AttentionLayerConfig{LayerId{0}, {BufferConfig{DataRole{"key"}, pageBytes}}}};
+    cfg.maxUtilForResume = 1.0F;
+    return cfg;
+}
+
+inline std::vector<TokenIdExt> makeTokenVec(int start, int count)
+{
+    std::vector<TokenIdExt> out;
+    out.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i)
+    {
+        out.emplace_back(TokenId{start + i});
+    }
+    return out;
+}
 
 } // namespace kvcm2_level_test
