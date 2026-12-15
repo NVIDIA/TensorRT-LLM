@@ -364,7 +364,7 @@ embeddings one request at a time.
 The DeepSeek-V4.1 processor supplies encoder costs and item partitions. Its
 image tower declares its largest image in `max_call_tokens`.
 Each call packs all image grids into one encoder pass. Attention stays
-within each image.
+within each image. The encoder cache is on by default.
 The tower does not support GPU vision normalization, item scheduling or
 encoder CUDA graphs.
 
@@ -374,6 +374,7 @@ Remote-tail replay supports only text prompts. Without
 You can then set `disable_mm_encoder: true` under `generation_servers`.
 Omit this setting at the top level because context servers inherit it.
 Generation servers then skip tower construction and encoder profiling.
+They reserve no memory for the encoder cache.
 They still accept generation-only requests for image prompts. With
 `conditional_disagg_config`, keep the encoder enabled because generation
 servers can prefill image prompts locally.

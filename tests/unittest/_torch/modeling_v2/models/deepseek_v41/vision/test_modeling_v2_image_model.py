@@ -37,6 +37,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
 )
+from tensorrt_llm.llmapi.llm_args import MultimodalConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -329,7 +330,13 @@ def _image_model_and_processor() -> tuple[DeepseekV41ImageModel, DeepseekV41Inpu
     tokenizer = Mock(unk_token_id=None, all_special_tokens=[], all_special_ids=[])
     tokenizer.convert_tokens_to_ids.return_value = IMAGE_TOKEN
     processor = DeepseekV41InputProcessor("unused", config, tokenizer)
-    model = Images(ModelConfig(pretrained_config=config, modeling_v2_target=Images))
+    model = Images(
+        ModelConfig(
+            pretrained_config=config,
+            modeling_v2_target=Images,
+            multimodal_config=MultimodalConfig(encoder_cache_max_bytes=4096),
+        )
+    )
     return model, processor
 
 
@@ -369,7 +376,7 @@ def _recording_image_model(
 ]:
     """Record the gray levels in each tower call and return the fused values at image positions."""
     model, raw_processor = _image_model_and_processor()
-    processor = create_input_processor_with_hash(raw_processor)
+    processor = create_input_processor_with_hash(raw_processor, encoder_cache_enabled=True)
     if budget is not None:
         model.model_config.extra_attrs["encoder_max_num_tokens"] = budget
     tower, calls = model.mm_encoders["vision"], []
@@ -431,6 +438,18 @@ def test_tower_calls_are_bounded_by_the_encoder_budget() -> None:
     calls.clear()
     assert step(request(_Y, _X, _Z), request(_X)) == [1.0] * 5 + [-1.0] * 4 + [0.0] * 5 + [-1.0] * 4
     assert calls == [[1, -1], [0, -1]]
+
+
+def test_second_turn_encodes_only_the_new_image() -> None:
+    """Encode only new images on the next turn and restore all embeddings in prompt order."""
+    model, calls, request, step = _recording_image_model()
+    assert model.encoder_cache_active
+    model._initialize_multimodal_encoder_cache(4096)
+    assert step(request(_X)) == [-1.0] * 4
+    assert step(request(_X, _Y)) == [-1.0] * 4 + [1.0] * 5
+    assert calls == [[-1], [1]]
+    assert step(request(_Y, _X)) == [1.0] * 5 + [-1.0] * 4  # both cached, in the other order
+    assert calls == [[-1], [1]]
 
 
 @pytest.mark.parametrize(

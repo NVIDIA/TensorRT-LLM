@@ -451,6 +451,9 @@ These targets require an FP8 KV cache with 528-byte scaled SWA records
 (`kv_cache_config.dtype: fp8_ds_mla`) and 128-token blocks. With a vision
 checkpoint and the encoder enabled, all three targets serve image requests.
 With `disable_mm_encoder: true`, they accept only text for prefill.
+Workers with an image encoder enable the encoder cache by default.
+The KV cache estimate reserves 128 MiB per rank for it. Set
+`multimodal_config.encoder_cache_max_bytes` to `0` to disable the encoder cache.
 
 For disaggregated image serving, leave `bounded_replay_on_generation` off.
 Remote-tail replay supports only text prompts. Without
@@ -458,6 +461,7 @@ Remote-tail replay supports only text prompts. Without
 You can then set `disable_mm_encoder: true` under `generation_servers`.
 Omit this setting at the top level because context servers inherit it.
 Generation servers then skip tower construction and encoder profiling.
+They reserve no memory for the encoder cache.
 They still accept generation-only requests for image prompts. With
 `conditional_disagg_config`, keep the encoder enabled because generation
 servers can prefill image prompts locally.

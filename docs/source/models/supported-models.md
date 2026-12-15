@@ -283,6 +283,7 @@ mutually exclusive.
 
 | Model Architecture | Multimodal Encoder Side Stream | Multimodal Embeddings Cache |
 | ------------------ | ------------------------------ | --------------------------- |
+| `DeepseekV41ForConditionalGeneration` (Modeling V2 image targets) | Untested | Untested |
 | `Gemma4ForConditionalGeneration` | Yes | Yes |
 | `Gemma4UnifiedForConditionalGeneration` | Yes | Yes |
 | `Mistral3ForConditionalGeneration` | Yes | Yes |

@@ -6,8 +6,9 @@ Each target defines a composite that names its decoder in `llm_class`.
 Routing selects that composite when the checkpoint has a vision tower and the encoder is on.
 
 * The processor replaces each image placeholder with a span of image tokens and supplies patches.
-* The base reuses embeddings from earlier chunks or runs `DeepseekV41ImageTower`.
-  It replaces the current chunk's image token embeddings with the corresponding image features.
+* The base reuses embeddings from earlier chunks or the encoder cache.
+  `DeepseekV41ImageTower` encodes the remaining images.
+  The base replaces the current chunk's image token embeddings with the corresponding image features.
 * The text target receives the raw token IDs and an image mask. Image tokens use the vision
   routing bias, skip the Engram delta and interrupt the following text's Engram n-grams.
 
@@ -86,6 +87,8 @@ class DeepseekV41ImageTower(nn.Module):
     """Encode all images of a tower call in one pass, with one attention segment per image."""
 
     multimodal_data_device_paths = ("image.pixel_values", "multimodal_embedding")
+    # The cache key includes the media hash and the image token count.
+    supports_encoder_cache = True
 
     def __init__(
         self,
