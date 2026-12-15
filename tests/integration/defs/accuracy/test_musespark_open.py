@@ -19,21 +19,36 @@ two changes that GSM8K does not need: a shorter `max_seq_len`, and no guided dec
 (the recipe sets `guided_decoding_backend: xgrammar`). The eager case also turns off CUDA
 graphs and the overlap scheduler. Thresholds live in `references/gsm8k.yaml` under
 `MODEL_NAME`.
+
+The DFlash2 case adds the drafter of `examples/musespark_open/spec_dflash.yaml` and checks
+its mean acceptance length against `references/acceptance_length.yaml`. The DFlash2 and
+breakable-prefill cases also send one image: GSM8K prompts are text only, and only a step
+with media hands the language model fused `inputs_embeds` instead of `input_ids`.
 """
 
 import pytest
+from PIL import Image
 
-from tensorrt_llm import LLM
-from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, MoeConfig, SADecodingConfig
+from tensorrt_llm import LLM, SamplingParams
+from tensorrt_llm.llmapi import (
+    CudaGraphConfig,
+    DFlashDecodingConfig,
+    KvCacheConfig,
+    MoeConfig,
+    SADecodingConfig,
+)
 
 from ..conftest import llm_models_root, skip_pre_blackwell
-from .accuracy_core import GSM8K, LlmapiAccuracyTestHarness
+from .accuracy_core import GSM8K, LlmapiAccuracyTestHarness, assert_acceptance_length_for_llm
 
 
 @pytest.mark.timeout(7200)
 class TestMuseSparkOpen(LlmapiAccuracyTestHarness):
     MODEL_NAME = "meta-models/Muse-Spark-Open-816B-A42B-NVFP4"
     MODEL_PATH = f"{llm_models_root()}/Muse-Spark-Open-816B-A42B-NVFP4"
+    # The deployment guide's drafter, `nvidia/Muse-Spark-Open-816B-A42B-DFlash2`. The model
+    # store's `Muse-Spark-Open-816B-A42B-DFlash2` is a different drafter.
+    DFLASH2_MODEL_PATH = f"{llm_models_root()}/nvidia-Muse-Spark-Open-816B-A42B-DFlash2"
 
     @staticmethod
     def _llm_kwargs(cuda_graph: bool) -> dict:
@@ -61,6 +76,28 @@ class TestMuseSparkOpen(LlmapiAccuracyTestHarness):
             disable_overlap_scheduler=not cuda_graph,
         )
 
+    @staticmethod
+    def _assert_image_answer(llm: LLM) -> None:
+        """Ask for the color of a red square on a white image; the answer has to name it."""
+        image = Image.new("RGB", (448, 448), (255, 255, 255))
+        image.paste((220, 20, 20), (112, 112, 336, 336))
+        question = "What color is the square in the middle? Answer with one word."
+        prompt = llm.tokenizer.apply_chat_template(
+            [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": question}]}],
+            tokenize=False,
+            add_generation_prompt=True,
+            # Short reasoning, and a fixed date in place of the template's current one, so the
+            # greedy output does not change from day to day.
+            reasoning_effort="low",
+            current_date="2026-10-26",
+        )
+        output = llm.generate(
+            [{"prompt": prompt, "multi_modal_data": {"image": [image]}}],
+            SamplingParams(max_tokens=768, temperature=0.0),
+        )[0]
+        text = output.outputs[0].text
+        assert "red" in text.lower(), f"the answer does not name the square's color: {text!r}"
+
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
     @pytest.mark.skip_less_device_memory(180000)
@@ -83,3 +120,41 @@ class TestMuseSparkOpen(LlmapiAccuracyTestHarness):
         with LLM(self.MODEL_PATH, **llm_kwargs) as llm:
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
+
+    @skip_pre_blackwell
+    @pytest.mark.skip_less_device(4)
+    @pytest.mark.skip_less_device_memory(180000)
+    def test_nvfp4_4gpus_dflash2(self, monkeypatch):
+        """DFlash2 speculative decoding: GSM8K, the acceptance length, then an image."""
+        # The evaluation also logs the acceptance length and rate over all requests.
+        monkeypatch.setenv("TLLM_EVAL_SPEC_STATS", "1")
+        llm_kwargs = self._llm_kwargs(cuda_graph=True)
+        llm_kwargs.update(
+            speculative_config=DFlashDecodingConfig(
+                max_draft_len=7,
+                speculative_model=self.DFLASH2_MODEL_PATH,
+                attention_backend="TRTLLM",
+            ),
+            enable_iter_perf_stats=True,
+            max_stats_len=-1,
+        )
+        with LLM(self.MODEL_PATH, **llm_kwargs) as llm:
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+            assert_acceptance_length_for_llm("TestMuseSparkOpen::test_nvfp4_4gpus_dflash2", llm)
+            self._assert_image_answer(llm)
+
+    @skip_pre_blackwell
+    @pytest.mark.skip_less_device(4)
+    @pytest.mark.skip_less_device_memory(180000)
+    def test_nvfp4_4gpus_breakable_prefill(self):
+        """Prefill steps replay breakable CUDA graphs: GSM8K, then an image."""
+        llm_kwargs = self._llm_kwargs(cuda_graph=True)
+        llm_kwargs.update(
+            prefill_cuda_graph_backend="breakable",
+            prefill_capture_num_tokens=[64, 128, 256, 512, 1024, 2048, 4096, 8192],
+        )
+        with LLM(self.MODEL_PATH, **llm_kwargs) as llm:
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+            self._assert_image_answer(llm)
