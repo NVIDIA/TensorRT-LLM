@@ -1523,12 +1523,12 @@ class IdleNotificationRuntime:
     def _setup_rdma(self, rank: int, followers: Sequence[int]) -> tuple[object, dict[int, str]]:
         """Connect an RDMA queue pair to each remote follower that can; all ranks call it together.
 
-        Each remote follower opens a receiving channel on its fabric card,
-        NIQL's choice for its GPU and NUMA node (``remote_wake.topology``):
-        its GPU's card behind a shared PCIe switch, else the first fabric
-        card on its socket (InfiniBand, RoCE in a VRF, or listed by the job),
-        never a card that carries a default route, reaches a file system's
-        server or is LNet's. It draws a MAC key. Its blob, key and card reach
+        Each remote follower draws a MAC key, then opens a receiving channel
+        on its fabric card, NIQL's choice for its GPU and NUMA node
+        (``remote_wake.topology``): its GPU's card behind a shared PCIe switch,
+        else the first fabric card on its socket (InfiniBand, RoCE in a VRF, or
+        listed by the job), never a card that carries a default route, reaches
+        a file system's server or is LNet's. Its blob, key and card reach
         the leader only through the MPI bootstrap. The leader sends to each
         from its own card on that follower's rail (:func:`_leader_card`).
         Both sides then connect and prove the path (:meth:`_link`).
@@ -1558,49 +1558,55 @@ class IdleNotificationRuntime:
                 if topology is not None:
                     logger.debug(_card_line(rank, topology))
             if rank in followers:
+                # The MAC key is drawn first, in a step of its own: a failed draw fails this
+                # follower in the vote below, as a channel that failed to open, with nothing open.
                 try:
-                    domains.append(
-                        remote_wake.RdmaDomain(
-                            self._address,
-                            receiver=True,
-                            fabric=True,
-                            gpu_pci=self._gpu_pci,
-                            devices=self._rdma_devices,
-                        )
-                    )
-                    channel = remote_wake.Channel(domains[0], receive=True)
-                except OSError as error:
-                    mine = _setup_failure(error, topology)
-                else:
                     key = remote_wake.new_key()
-                    links.append((rank, channel, key))
-                    info = channel.info()
-                    card = None
-                    if topology is not None:
-                        # The card is the port the channel opened: a device's ports can sit on
-                        # different link layers and VRFs.
-                        card = next(
-                            (
-                                c
-                                for c in topology.cards
-                                if c.device == info["device"] and c.port == info["port"]
-                            ),
-                            None,
-                        )
-                    # A failed read of the blob fails this follower in the vote below, as a
-                    # channel that failed to open; the channel closes with the unagreed links.
+                except OSError as error:
+                    mine = f"key: {_error_name(error)}"
+                else:
                     try:
-                        offer = (
-                            channel.blob(),
-                            key,
-                            info["device"],
-                            info["port"],
-                            None if card is None else card.link,
-                            None if card is None else card.vrf,
-                            info.get("fabric_tier", 0),
+                        domains.append(
+                            remote_wake.RdmaDomain(
+                                self._address,
+                                receiver=True,
+                                fabric=True,
+                                gpu_pci=self._gpu_pci,
+                                devices=self._rdma_devices,
+                            )
                         )
+                        channel = remote_wake.Channel(domains[0], receive=True)
                     except OSError as error:
-                        mine = f"blob: {_error_name(error)}"
+                        mine = _setup_failure(error, topology)
+                    else:
+                        links.append((rank, channel, key))
+                        info = channel.info()
+                        card = None
+                        if topology is not None:
+                            # The card is the port the channel opened: a device's ports can sit
+                            # on different link layers and VRFs.
+                            card = next(
+                                (
+                                    c
+                                    for c in topology.cards
+                                    if c.device == info["device"] and c.port == info["port"]
+                                ),
+                                None,
+                            )
+                        # A failed read of the blob fails this follower in the vote below, as a
+                        # channel that failed to open; the channel closes with the unagreed links.
+                        try:
+                            offer = (
+                                channel.blob(),
+                                key,
+                                info["device"],
+                                info["port"],
+                                None if card is None else card.link,
+                                None if card is None else card.vrf,
+                                info.get("fabric_tier", 0),
+                            )
+                        except OSError as error:
+                            mine = f"blob: {_error_name(error)}"
             offers = self._comm.gather(offer, root=0)
             blobs = None
             peers: dict[int, bytes] = {}
@@ -1825,22 +1831,27 @@ class IdleNotificationRuntime:
                     except (OSError, ValueError) as error:
                         choice_note = f"no verdict ({error})"
                 pin = choice.dst_bind if choice is not None and choice.pin == 1 else None
+                # The MAC key is drawn first, in a step of its own, as on RDMA (_setup_rdma).
                 try:
-                    domains.append(remote_wake.TcpDomain(self._address))
-                    # When the pair pins, both ends say so, an end in a VRF with no device.
-                    channel = remote_wake.Channel(
-                        domains[0], receive=True, bind_device=pin, pinned=pin is not None
-                    )
-                except OSError as error:
-                    mine = f"listen: {_error_name(error)}"
-                else:
                     key = remote_wake.new_key()
-                    links.append((rank, channel, key))
-                    # The leader screens its dial by the ports the listeners took.
+                except OSError as error:
+                    mine = f"key: {_error_name(error)}"
+                else:
                     try:
-                        ours = (channel.blob(), key, _listener_ports(channel))
+                        domains.append(remote_wake.TcpDomain(self._address))
+                        # When the pair pins, both ends say so, an end in a VRF with no device.
+                        channel = remote_wake.Channel(
+                            domains[0], receive=True, bind_device=pin, pinned=pin is not None
+                        )
                     except OSError as error:
                         mine = f"listen: {_error_name(error)}"
+                    else:
+                        links.append((rank, channel, key))
+                        # The leader screens its dial by the ports the listeners took.
+                        try:
+                            ours = (channel.blob(), key, _listener_ports(channel))
+                        except OSError as error:
+                            mine = f"listen: {_error_name(error)}"
             theirs = self._comm.gather(ours, root=0)
             blobs = None
             peers: dict[int, bytes] = {}
@@ -2330,6 +2341,14 @@ class IdleNotificationRuntime:
                     except zmq.ZMQError as error:
                         zmq_failure = (
                             f"remote follower {rank} cannot bind its ZeroMqQueue ({error})"
+                        )
+                    except OSError as error:
+                        # The queue draws its HMAC key (os.urandom) once it is bound: a failed
+                        # draw goes into the vote below, as a failed bind does. A queue whose
+                        # construction raised is its own to clean up (ZeroMqQueue.__del__).
+                        zmq_failure = (
+                            f"remote follower {rank} cannot open its ZeroMqQueue "
+                            f"(key: {_error_name(error)})"
                         )
                     else:
                         queues.append(receiver)
