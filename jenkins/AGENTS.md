@@ -80,9 +80,7 @@ is outside this setting's scope; a shared pod CPU limit is not a per-rank budget
   without rebasing; builds that already took their snapshot are unaffected.
 - To restore execution, remove the relevant entries in a recovery PR; dates in
   the reason do not expire them. Keep the file and header when no entries remain.
-  CBTS treats maintenance edits as `noop` and can filter out stages requested
-  with `--stage-list` alone. Before merging, run
-  `/bot run --disable-cbts --stage-list "<affected-stage-names-or-patterns>"`
+  Before merging, run `/bot run --stage-list "<affected-stage-names-or-patterns>"`
   on the recovery PR and verify every affected stage actually executes. The PR's
   deletions take effect for its own validation before merge. Regressions may have
   entered while coverage was disabled: fix failures or add tracked test
