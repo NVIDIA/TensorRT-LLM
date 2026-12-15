@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import gc
+import itertools
 import weakref
 from types import SimpleNamespace
 from typing import cast
@@ -31,6 +32,7 @@ from tensorrt_llm._torch.attention.backends.fmha.combined import (
 )
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
+from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -1471,3 +1473,237 @@ def test_fmha_cache_keys_on_plans_of_model_selected_libraries(
     assert select(True) is planning_fmha
     assert select(False) is None
     assert select(True) is planning_fmha
+
+
+class _UniformRowsFakePhasedFmha(FakePhasedFmha):
+    """A generation library that serves only uniform generation rows."""
+
+    requires_uniform_generation_rows = True
+
+
+def _reference_cache_key(
+    manager: FmhaManager,
+    q: torch.Tensor,
+    metadata: SimpleNamespace,
+    forward_args: AttentionForwardArgs,
+) -> fmha_manager._FmhaCacheKey:
+    """The selection key built field by field from the field definitions, independent of the
+    manager's derived library tuples and lookup caches."""
+    input_type = forward_args.attention_input_type
+    if (
+        forward_args.attention_mask == fmha_manager.CustomAttentionMask.CUSTOM
+        or forward_args.attention_mask_data is not None
+    ):
+        mask_type = fmha_manager.AttentionMaskType.custom_mask
+    else:
+        mask_type = fmha_manager.AttentionMaskType(forward_args.mask_type)
+    seq_len_q = 0
+    rows_uniform = True
+    if input_type != AttentionInputType.context_only and metadata.num_generations > 0:
+        gen_tokens = q.shape[0]
+        if input_type == AttentionInputType.mixed:
+            gen_tokens -= metadata.num_ctx_tokens
+        if any(getattr(f, "requires_uniform_generation_rows", False) for f in manager.fmha_libs):
+            rows_uniform = generation_rows_uniform(q, metadata, gen_tokens)
+        seq_len_q = fmha_manager._normalize_fmha_cache_grid_value(
+            gen_tokens // metadata.num_generations, fmha_manager._FMHA_CACHE_SEQ_LEN_Q_GRID
+        )
+    both_phases = (
+        input_type == AttentionInputType.mixed
+        and metadata.num_contexts > 0
+        and metadata.num_generations > 0
+    )
+    sparse = forward_args.sparse_runtime_params
+    return fmha_manager._FmhaCacheKey(
+        context_batch_size=fmha_manager._normalize_fmha_cache_grid_value(
+            metadata.num_contexts, fmha_manager._FMHA_CACHE_BATCH_SIZE_GRID
+        ),
+        generation_batch_size=fmha_manager._normalize_fmha_cache_grid_value(
+            metadata.num_generations, fmha_manager._FMHA_CACHE_BATCH_SIZE_GRID
+        ),
+        generation_seq_len_q=seq_len_q,
+        generation_rows_uniform=rows_uniform,
+        attention_mask_type=mask_type,
+        has_variable_window=forward_args.variable_window_token_starts is not None,
+        use_spec_decoding=metadata.use_spec_decoding,
+        has_block_sparse_inputs=sparse.block_sparse_inputs is not None,
+        has_skip_softmax_prefill=bool(sparse.threshold_scale_factor_prefill),
+        has_skip_softmax_decode=bool(sparse.threshold_scale_factor_decode),
+        sage_attn_smooth_v=forward_args.sage_attn_smooth_v,
+        output_dtype=None if forward_args.output is None else forward_args.output.dtype,
+        output_sf_dtype=None if forward_args.output_sf is None else forward_args.output_sf.dtype,
+        deferred_prologue=(
+            forward_args.kv_append is not None and forward_args.kv_append.fold is not None
+        ),
+        library_plans=tuple(
+            type(f).selection_cache_key(metadata)
+            for f in manager.fmha_libs
+            if type(f).plans_steps()
+        ),
+        mixed_generation_rows=tuple(
+            f.serves_mixed_generation_rows(metadata)
+            for f in manager.fmha_libs
+            if both_phases and isinstance(f, PhasedFmha) and f.pairs_with_whole_batch_context
+        ),
+    )
+
+
+def _cache_key_forward_args(
+    input_type: AttentionInputType, num_tokens: int
+) -> list[AttentionForwardArgs]:
+    """One default call and one call per selection input the key reads from the arguments."""
+    sparse_inputs = BlockSparseForwardInputs(
+        q_block_size=64,
+        kv_block_size=64,
+        exact_block_bits=torch.zeros((1, 1), dtype=torch.uint32),
+    )
+    variants: list[dict] = [
+        {},
+        {"attention_mask": PredefinedAttentionMask.FULL},
+        {"attention_mask": fmha_manager.CustomAttentionMask.CUSTOM},
+        {"attention_mask_data": torch.ones((1, 1), dtype=torch.bool)},
+        {"variable_window_token_starts": torch.zeros(1, dtype=torch.int32)},
+        {"sparse_runtime_params": SparseRuntimeParams(block_sparse_inputs=sparse_inputs)},
+        {"sparse_runtime_params": SparseRuntimeParams(threshold_scale_factor_prefill=8.0)},
+        {"sparse_runtime_params": SparseRuntimeParams(threshold_scale_factor_decode=4.0)},
+        {"sage_attn_smooth_v": True},
+        {"output": torch.empty((num_tokens, 4), dtype=torch.bfloat16)},
+        {
+            "output": torch.empty((num_tokens, 2), dtype=torch.uint8),
+            "output_sf": torch.empty(num_tokens, dtype=torch.uint8),
+        },
+        {"kv_append": SimpleNamespace(fold=None)},
+        {"kv_append": SimpleNamespace(fold=object())},
+    ]
+    return [AttentionForwardArgs(attention_input_type=input_type, **kw) for kw in variants]
+
+
+@pytest.mark.parametrize("libraries", ["plain", "uniform_rows", "planning", "paired"])
+def test_cache_key_matches_its_field_definitions(libraries: str) -> None:
+    """The key built for selection equals one built field by field, across batch shapes at and
+    around grid boundaries, every input type and every per-call input the key reads."""
+    attn, manager = _make_manager()
+    events: list[tuple] = []
+    fallback = _whole_batch_fake(attn, events)
+    extra = {
+        "plain": [],
+        "uniform_rows": [_UniformRowsFakePhasedFmha(attn, {FmhaPhase.GENERATION}, "u", events)],
+        "planning": [_PlanningFakePhasedFmha(attn)],
+        "paired": [_PairingFakePhasedFmha(attn, {FmhaPhase.GENERATION}, "p", events)],
+    }[libraries]
+    manager.fmha_libs = [*extra, fallback]
+
+    keys = set()
+    # (contexts, generations, context tokens, generation q_len)
+    shapes = [
+        (1, 0, 512, 0),
+        (4, 0, 4096, 0),
+        (0, 1, 0, 1),
+        (0, 4, 0, 4),
+        (0, 24, 0, 3),
+        (0, 25, 0, 1),
+        (2, 3, 700, 1),
+        (1, 2, 7, 4),
+        (2047, 2049, 4000, 2),
+    ]
+    for num_contexts, num_generations, num_ctx_tokens, q_len in shapes:
+        for use_spec_decoding, planned in itertools.product((False, True), (False, True)):
+            metadata = _make_metadata(
+                num_contexts=num_contexts,
+                num_generations=num_generations,
+                num_ctx_tokens=num_ctx_tokens,
+                use_spec_decoding=use_spec_decoding,
+            )
+            metadata.planned = planned
+            metadata.max_total_draft_tokens = 3
+            # One generation row shorter than the rest, so rows are uniform only for q_len 1.
+            metadata.seq_lens = torch.tensor(
+                [5] * num_contexts + [1] + [q_len] * (num_generations - 1), dtype=torch.int32
+            )
+            for input_type in AttentionInputType:
+                num_tokens = {
+                    AttentionInputType.context_only: num_ctx_tokens,
+                    AttentionInputType.generation_only: num_generations * q_len,
+                    AttentionInputType.mixed: num_ctx_tokens + num_generations * q_len,
+                }[input_type]
+                q = torch.empty((num_tokens, 4))
+                for forward_args in _cache_key_forward_args(input_type, num_tokens):
+                    key = manager._make_cache_key(q, metadata, forward_args)
+                    assert key == _reference_cache_key(manager, q, metadata, forward_args)
+                    assert type(key) is fmha_manager._FmhaCacheKey
+                    assert type(key.attention_mask_type) is fmha_manager.AttentionMaskType
+                    keys.add(key)
+    # The product reaches distinct keys rather than one repeated default.
+    assert len(keys) > 100
+
+
+def test_cache_key_grid_lookups_match_the_grid() -> None:
+    for value in range(-1, 2 * fmha_manager._FMHA_CACHE_BATCH_SIZE_GRID[-1]):
+        assert fmha_manager._batch_size_bucket(value) == (
+            fmha_manager._normalize_fmha_cache_grid_value(
+                value, fmha_manager._FMHA_CACHE_BATCH_SIZE_GRID
+            )
+        )
+    for value in range(-1, 2 * fmha_manager._FMHA_CACHE_SEQ_LEN_Q_GRID[-1]):
+        assert fmha_manager._seq_len_q_bucket(value) == (
+            fmha_manager._normalize_fmha_cache_grid_value(
+                value, fmha_manager._FMHA_CACHE_SEQ_LEN_Q_GRID
+            )
+        )
+    for mask_type in fmha_manager.AttentionMaskType:
+        for value in (mask_type, int(mask_type)):
+            resolved = fmha_manager._attention_mask_type(value)
+            assert resolved is mask_type
+
+
+def test_assigning_fmha_libs_rederives_selection_inputs() -> None:
+    """Reassigning the library list (as CSA2's update_quant_config does) recomputes the planning
+    libraries, the uniform-rows check and the paired libraries, and starts a new cache."""
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    planning = _PlanningFakePhasedFmha(attn)
+    uniform = _UniformRowsFakePhasedFmha(attn, {FmhaPhase.GENERATION}, "uniform", events)
+    paired = _PairingFakePhasedFmha(attn, {FmhaPhase.GENERATION}, "paired", events)
+    fallback = _whole_batch_fake(attn, events)
+
+    manager.fmha_libs = [planning, paired, uniform, fallback]
+    assert manager._planning_libs == (_PlanningFakePhasedFmha,)
+    assert manager._keys_rows_uniform
+    assert manager._paired_generation_libs == (paired,)
+
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        metadata = _make_metadata(num_contexts=1, num_generations=2, num_ctx_tokens=1)
+        metadata.planned = False
+        forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.mixed)
+        q = torch.empty((9, 4))
+        first = manager.select(attn, q, None, None, metadata, forward_args)
+        key = manager._make_cache_key(q, metadata, forward_args)
+        assert key.library_plans == (False,)
+        assert key.mixed_generation_rows == (True,)
+        assert manager._cache
+
+        manager.fmha_libs = [fallback]
+        assert manager._planning_libs == ()
+        assert not manager._keys_rows_uniform
+        assert manager._paired_generation_libs == ()
+        assert manager._cache == {} and manager._cache_inputs == {}
+        key = manager._make_cache_key(q, metadata, forward_args)
+        assert key.library_plans == () and key.mixed_generation_rows == ()
+        assert manager._mixed_generation_choices(metadata, forward_args) == ()
+        selected = manager.select(attn, q, None, None, metadata, forward_args)
+
+    assert isinstance(first, CombinedFmha)
+    assert selected is fallback
+
+
+def test_fmha_cache_is_disabled_only_while_tuning(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    monkeypatch.setattr(AutoTuner, "_instance", None)
+    assert fmha_manager._is_fmha_cache_enabled()
+    monkeypatch.setattr(
+        AutoTuner, "_instance", SimpleNamespace(is_tuning_mode=False), raising=False
+    )
+    assert fmha_manager._is_fmha_cache_enabled()
+    monkeypatch.setattr(AutoTuner, "_instance", SimpleNamespace(is_tuning_mode=True), raising=False)
+    assert not fmha_manager._is_fmha_cache_enabled()

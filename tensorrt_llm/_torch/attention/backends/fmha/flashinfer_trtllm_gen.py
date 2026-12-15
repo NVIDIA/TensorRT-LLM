@@ -41,7 +41,7 @@ Example:
 import math
 import re
 from functools import lru_cache
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 
@@ -385,6 +385,21 @@ def _get_generation_workspace_size(
         rotary_embedding_dim,
     )
     return int(layout["total_size"])
+
+
+class _KvCacheQuant(NamedTuple):
+    fp4: bool
+    fp8: bool
+
+
+@lru_cache(maxsize=None)
+def _kv_cache_quant(quant_mode: int) -> _KvCacheQuant:
+    """FP4 and FP8 KV-cache flags of an attention layer's ``quant_mode``."""
+    kv_cache_quant_mode = QuantMode(quant_mode)
+    return _KvCacheQuant(
+        fp4=kv_cache_quant_mode.has_fp4_kv_cache(),
+        fp8=kv_cache_quant_mode.has_fp8_kv_cache(),
+    )
 
 
 @lru_cache(maxsize=128)
@@ -1004,15 +1019,12 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         output: torch.Tensor,
         attention_input_type: AttentionInputType,
     ) -> bool:
-        kv_cache_quant_mode = QuantMode(self.attn.quant_mode)
+        kv_cache_quant = _kv_cache_quant(self.attn.quant_mode)
         return (
             output.dtype == torch.float8_e4m3fn
             or output.dtype == torch.uint8
-            or kv_cache_quant_mode.has_fp4_kv_cache()
-            or (
-                kv_cache_quant_mode.has_fp8_kv_cache()
-                and attention_input_type != AttentionInputType.generation_only
-            )
+            or kv_cache_quant.fp4
+            or (kv_cache_quant.fp8 and attention_input_type != AttentionInputType.generation_only)
         )
 
     def prepare_workspace(
@@ -1065,16 +1077,18 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
 
         workspace_max_tokens = max(num_tokens, metadata.max_context_length, max_num_sequences)
         workspace_max_gen_tokens = max(num_gen_tokens, max_num_sequences)
+        # Positional: lru_cache hashes keyword arguments much more slowly, and this runs on
+        # every layer.
         required_workspace_size = _get_workspace_size(
-            dtype=q.dtype,
-            num_tokens=workspace_max_tokens,
-            num_gen_tokens=workspace_max_gen_tokens,
-            num_heads=attn.num_heads,
-            num_kv_heads=attn.num_kv_heads,
-            head_size=attn.head_dim,
-            max_num_requests=max_num_sequences,
-            rotary_embedding_dim=attn.rope_dim,
-            fp8_context_fmha=fp8_context_fmha,
+            q.dtype,
+            workspace_max_tokens,  # num_tokens
+            workspace_max_gen_tokens,  # num_gen_tokens
+            attn.num_heads,
+            attn.num_kv_heads,
+            attn.head_dim,  # head_size
+            max_num_sequences,  # max_num_requests
+            attn.rope_dim,  # rotary_embedding_dim
+            fp8_context_fmha,
         )
 
         current_workspace_size = workspace.numel() * workspace.element_size()
@@ -1236,7 +1250,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             params.is_cross,  # is_cross
         )
 
-        has_fp4_kv = QuantMode(attn.quant_mode).has_fp4_kv_cache()
+        has_fp4_kv = _kv_cache_quant(attn.quant_mode).fp4
         if has_fp4_kv and kv_scale_pool is None:
             raise RuntimeError("trtllm-gen FP4 KV cache requires KV scale pool.")
         if has_fp4_kv or fp8_context_fmha:
@@ -1408,7 +1422,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             fp8_context_fmha,
         )
 
-        has_fp4_kv = QuantMode(attn.quant_mode).has_fp4_kv_cache()
+        has_fp4_kv = _kv_cache_quant(attn.quant_mode).fp4
         if has_fp4_kv and kv_scale_pool is None:
             raise RuntimeError("trtllm-gen FP4 KV cache requires KV scale pool.")
         if has_fp4_kv or fp8_context_fmha:
@@ -1583,7 +1597,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         mla_head_dim_qk = kv_lora_rank + qk_rope_head_dim
         q_len_per_req = params.num_tokens // batch_beam if batch_beam > 0 else 1
 
-        if QuantMode(attn.quant_mode).has_fp8_kv_cache():
+        if _kv_cache_quant(attn.quant_mode).fp8:
             quant_q_buffer = fwd.quant_q_buffer
             bmm1_scale_buffer = fwd.mla_bmm1_scale
             bmm2_scale_buffer = fwd.mla_bmm2_scale

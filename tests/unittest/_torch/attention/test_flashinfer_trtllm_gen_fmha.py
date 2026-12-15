@@ -13,14 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
 import torch
 from fmha_test_utils import FakeAttention
 
+from tensorrt_llm._torch.attention.backends.fmha import flashinfer_trtllm_gen
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
+    _get_workspace_size,
 )
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -49,6 +52,80 @@ def test_flashinfer_fp8_mode_remains_implementation_local() -> None:
     assert fmha._use_fp8_context_fmha(output, AttentionInputType.context_only)
     assert fmha._use_fp8_context_fmha(output, AttentionInputType.mixed)
     assert not fmha._use_fp8_context_fmha(output, AttentionInputType.generation_only)
+
+
+def test_fp8_context_fmha_follows_a_later_quant_mode_change() -> None:
+    """The KV-cache flags follow the layer's current quant_mode, not the one at construction."""
+    attn = FakeAttention()
+    attn.quant_mode = int(QuantMode.from_description(use_fp8_kv_cache=True))
+    fmha = FlashInferTrtllmGenFmha(attn)
+    output = torch.empty(1, dtype=torch.bfloat16)
+    assert fmha._use_fp8_context_fmha(output, AttentionInputType.mixed)
+
+    attn.quant_mode = 0
+    assert not fmha._use_fp8_context_fmha(output, AttentionInputType.mixed)
+    assert fmha._use_fp8_context_fmha(
+        torch.empty(1, dtype=torch.float8_e4m3fn), AttentionInputType.mixed
+    )
+
+    attn.quant_mode = QuantMode.NVFP4_KV_CACHE
+    assert fmha._use_fp8_context_fmha(output, AttentionInputType.generation_only)
+
+    # A QuantMode value and its int give the same flags.
+    attn.quant_mode = QuantMode.from_description(use_fp8_kv_cache=True)
+    assert fmha._use_fp8_context_fmha(output, AttentionInputType.mixed)
+    assert not fmha._use_fp8_context_fmha(output, AttentionInputType.generation_only)
+
+
+@pytest.mark.parametrize("input_type", list(AttentionInputType))
+@pytest.mark.parametrize("fp8_kv", [False, True])
+def test_prepare_workspace_sizes_the_workspace_for_the_call(
+    monkeypatch: pytest.MonkeyPatch, input_type: AttentionInputType, fp8_kv: bool
+) -> None:
+    """prepare_workspace passes each sizing input in its parameter's position."""
+    attn = FakeAttention()
+    attn.num_heads, attn.num_kv_heads, attn.head_dim, attn.rope_dim = 8, 2, 64, 32
+    attn.quant_mode = int(QuantMode.from_description(use_fp8_kv_cache=fp8_kv))
+    fmha = FlashInferTrtllmGenFmha(attn)
+    fmha._multi_processor_count = 4
+    sizes = []
+
+    def get_workspace_size(*args) -> int:
+        sizes.append(inspect.signature(_get_workspace_size.__wrapped__).bind(*args).arguments)
+        return 4096
+
+    monkeypatch.setattr(flashinfer_trtllm_gen, "_get_workspace_size", get_workspace_size)
+    num_tokens, num_ctx_tokens = 300, 290
+    metadata = SimpleNamespace(
+        max_num_sequences=12,
+        max_num_requests=6,
+        max_context_length=256,
+        num_ctx_tokens=num_ctx_tokens,
+        is_cuda_graph=False,
+    )
+    q = torch.empty((num_tokens, 4), dtype=torch.bfloat16)
+    workspace = torch.empty(0, dtype=torch.uint8)
+    forward_args = AttentionForwardArgs(
+        attention_input_type=input_type, output=torch.empty((num_tokens, 4), dtype=torch.bfloat16)
+    )
+    fmha.prepare_workspace(q, None, None, metadata, forward_args, workspace)
+
+    is_gen_only = input_type == AttentionInputType.generation_only
+    num_gen_tokens = num_tokens if is_gen_only else num_tokens - num_ctx_tokens
+    assert sizes == [
+        {
+            "dtype": torch.bfloat16,
+            "num_tokens": 300,
+            "num_gen_tokens": max(num_gen_tokens, 12),
+            "num_heads": 8,
+            "num_kv_heads": 2,
+            "head_size": 64,
+            "max_num_requests": 12,
+            "rotary_embedding_dim": 32,
+            "fp8_context_fmha": fp8_kv and not is_gen_only,
+        }
+    ]
+    assert workspace.numel() == 4096
 
 
 @pytest.mark.parametrize(
