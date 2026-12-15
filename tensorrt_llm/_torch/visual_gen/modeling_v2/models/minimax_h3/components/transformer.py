@@ -37,7 +37,8 @@ from ..ops.adaln import gate_res_norm_mod_ext as h3_gate_res_norm_mod_ext
 from ..ops.adaln import gate_res_norm_mod_final as h3_gate_res_norm_mod_final
 from ..ops.adaln import h3_adaln_supported
 from ..ops.adaln import norm_mod as h3_norm_mod
-from ..ops.u8_projection_bundle import u8_projection_bundle_enabled
+from ..ops.u8_projection_bundle import report_u8_projection_use
+from ..ops.u8_projection_bundle import u8_projection_variants as resolve_u8_projection_variants
 from ..ops.vsa import H3VSAMetadata
 from ..weights import load_transformer_weights, map_runtime_lora_names
 from .attention import (
@@ -519,12 +520,9 @@ class MiniMaxH3TransformerBlock(nn.Module):
         attention_cls: type[MiniMaxH3Attention] | None = None,
         fuse_bf16_gate_up_swiglu: bool = False,
         attention_runtime: H3AttentionRuntime | None = None,
+        u8_projection_variants: frozenset[bool] = frozenset(),
     ) -> None:
         super().__init__()
-        vgm = model_config.visual_gen_mapping
-        self.u8_projection_bundle = u8_projection_bundle_enabled(
-            vgm.ulysses_size if vgm is not None else 1
-        )
         self.norm1 = RMSNorm(
             hidden_size=hidden_size, eps=norm_eps, dtype=model_config.torch_dtype, has_weights=True
         )
@@ -552,7 +550,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             layer_idx=layer_idx,
             reduce_output=model_config.mapping.tp_size > 1,
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
-            u8_projection_bundle=self.u8_projection_bundle,
+            u8_projection_variants=u8_projection_variants,
         )
         self.adaln_proj = MiniMaxH3AdaLayerNormModulation(
             time_embed_dim=time_embed_dim,
@@ -888,6 +886,13 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
             attention_runtime=self.attention_runtime,
         )
+        # Resolved once per load: the U8 GateUp kernel variants every trunk layer uses.
+        vgm = model_config.visual_gen_mapping
+        u8_variants = (
+            resolve_u8_projection_variants(vgm.ulysses_size if vgm is not None else 1)
+            if fuse_bf16_gate_up_swiglu
+            else frozenset()
+        )
         self.transformer_blocks = nn.ModuleList(
             [
                 MiniMaxH3TransformerBlock(
@@ -903,10 +908,12 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                     layer_idx=layer_idx,
                     fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
                     attention_runtime=self.attention_runtime,
+                    u8_projection_variants=u8_variants,
                 )
                 for layer_idx in range(num_layers)
             ]
         )
+        report_u8_projection_use(u8_variants, (block.ff for block in self.transformer_blocks))
         self.norm_out = MiniMaxH3AdaLayerNormOut(
             hidden_size,
             time_embed_dim,

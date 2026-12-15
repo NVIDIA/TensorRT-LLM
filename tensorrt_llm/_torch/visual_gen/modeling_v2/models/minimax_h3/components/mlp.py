@@ -7,12 +7,8 @@ from tensorrt_llm._utils import get_sm_version
 
 from ....catalog.activation.swiglu import swiglu
 from ....catalog.activation.swiglu_block_fp8 import swiglu_block_fp8
-from ..kernels.ffn_swiglu_cute_u8 import (
-    ffn_swiglu_cute_u8,
-    ffn_swiglu_cute_u8_available,
-    ffn_swiglu_cute_u8_banded,
-    ffn_swiglu_cute_u8_variants,
-)
+from ..kernels.ffn_swiglu_cute import ffn_swiglu_cute_shape_ok
+from ..kernels.ffn_swiglu_cute_u8 import ffn_swiglu_cute_u8, ffn_swiglu_cute_u8_banded
 from ..ops.ffn_swiglu import h3_gate_up_swiglu
 from ..ops.u8_projection_bundle import u8_projection_rows_ok
 from .linear import Linear, projection_shard_bounds
@@ -30,7 +26,7 @@ class GatedMLP(nn.Module):
         reduce_output=True,
         layer_idx=None,
         fuse_bf16_gate_up_swiglu=False,
-        u8_projection_bundle=False,
+        u8_projection_variants: frozenset[bool] = frozenset(),
     ):
         super().__init__()
         mapping = config.mapping
@@ -77,12 +73,15 @@ class GatedMLP(nn.Module):
             and h3_gate_up_swiglu.supports_projection(self.gate_up_proj)
         )
         self._sm_supports_swiglu_block_fp8 = get_sm_version() != 107
-        # The U8 variants that compiled at load; rows of a variant that did not take the stock path.
+        # The U8 variants the model load resolved (u8_projection_variants), kept when this
+        # projection has the kernel's shape; rows of any other variant take the stock path.
         self._u8_variants = (
-            ffn_swiglu_cute_u8_variants()
-            if u8_projection_bundle
-            and self._fuse_gate_up_swiglu_static
-            and ffn_swiglu_cute_u8_available()
+            frozenset(u8_projection_variants)
+            if self._fuse_gate_up_swiglu_static
+            and ffn_swiglu_cute_shape_ok(
+                (self.gate_up_proj.out_features, self.gate_up_proj.in_features),
+                self.gate_up_proj.in_features,
+            )
             else frozenset()
         )
         self.u8_projection_bundle = bool(self._u8_variants)
