@@ -12,7 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Single-node Ulysses exchange in which every rank stores its shards into its peers' memory.
+"""Ulysses exchange in which every rank stores its shards into its peers' memory.
+
+The ranks share one node, or span the nodes of one multi-node NVLink domain in which every rank
+can export and import fabric memory (see Lifecycle and allocation).
 
 Mechanism
 ---------
