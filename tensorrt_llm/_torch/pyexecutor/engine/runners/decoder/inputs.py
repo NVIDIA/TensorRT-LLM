@@ -3605,16 +3605,7 @@ class DecoderInputPreparer:
             if self._config.enable_attention_dp:
                 set_spec_metadata_all_rank_num_tokens(spec_metadata, *host.spec_all_rank_counts)
 
-        # Only the first pipeline stage applies the overlay; prompt_embeds with
-        # a drafter is admitted only without pipeline parallelism.
-        if self._drafter_takes_prompt_embeds and spec_metadata is not None:
-            spec_metadata.prompt_embeds_draft_rows = None
-        if host.lists.has_prompt_embeds_rows() and self.mapping.is_first_pp_rank():
-            overlay, draft_rows = self._ship_prompt_embeds(host)
-            if overlay is not None:
-                inputs["prompt_embeds_overlay"] = overlay
-            if draft_rows is not None and spec_metadata is not None:
-                spec_metadata.prompt_embeds_draft_rows = draft_rows
+        self._attach_prompt_embeds(host, inputs, spec_metadata)
 
         if host.mm_token_indices is not None:
             ship_multimodal_indices(
@@ -3625,6 +3616,23 @@ class DecoderInputPreparer:
                 total_num_tokens=host.total_num_tokens,
             )
         return inputs
+
+    def _attach_prompt_embeds(
+        self, host: HostInputs, inputs: dict[str, Any], spec_metadata: SpecMetadata | None
+    ) -> None:
+        """Ship this pass's prompt-embedding rows: the target's as ``inputs["prompt_embeds_overlay"]``,
+        the step-0 drafter's as ``spec_metadata.prompt_embeds_draft_rows`` (None when the pass
+        has none, so rows of an earlier pass are never reused)."""
+        if self._drafter_takes_prompt_embeds and spec_metadata is not None:
+            spec_metadata.prompt_embeds_draft_rows = None
+        # Only the first pipeline stage applies the overlay; prompt_embeds with
+        # a drafter is admitted only without pipeline parallelism.
+        if host.lists.has_prompt_embeds_rows() and self.mapping.is_first_pp_rank():
+            overlay, draft_rows = self._ship_prompt_embeds(host)
+            if overlay is not None:
+                inputs["prompt_embeds_overlay"] = overlay
+            if draft_rows is not None and spec_metadata is not None:
+                spec_metadata.prompt_embeds_draft_rows = draft_rows
 
     def _ship_prompt_embeds(
         self, host: HostInputs

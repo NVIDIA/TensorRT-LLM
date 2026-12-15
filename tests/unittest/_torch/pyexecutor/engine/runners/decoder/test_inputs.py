@@ -35,6 +35,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModel
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
 from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import inputs as inputs_module
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
     _NO_EXTRA_INPUTS,
     DecoderInputBuffers,
@@ -385,6 +386,15 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
         ),
     )
     attn_metadata = SimpleNamespace(padded_num_tokens=None)
+    # Padding is forced on so the breakable eligibility alone decides replay;
+    # the padding request itself is checked separately.
+    padding_allowed = []
+
+    def pad_tokens(*args, allow_prefill_cuda_graph: bool) -> int:
+        padding_allowed.append(allow_prefill_cuda_graph)
+        return DecoderInputPreparer.pad_tokens(preparer, *args, allow_prefill_cuda_graph=True)
+
+    preparer.pad_tokens = pad_tokens
     incoming_flag = get_per_request_prefill_cuda_graph_flag()
     try:
         preparer._pad_inputs(
@@ -395,6 +405,7 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
             False,
             is_dummy=False,
         )
+        assert padding_allowed == [not draft_rows]
         replays = (stages_inputs or not multimodal) and not draft_rows
         assert host.virtual_num_tokens == (8 if replays else 5)
         assert attn_metadata.padded_num_tokens == (8 if replays else None)
@@ -415,16 +426,20 @@ _DRAFT_CHUNKS = {
 }
 
 
+@pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("drafts", [False, True], ids=["target_only", "drafts"])
 @pytest.mark.parametrize(
     "cases",
     [[name] for name in _DRAFT_CHUNKS] + [list(_DRAFT_CHUNKS)],
     ids=[*_DRAFT_CHUNKS, "mixed_batch"],
 )
-def test_prompt_embeds_rows_of_target_and_draft_inputs(cases: list[str], drafts: bool) -> None:
+def test_prompt_embeds_rows_of_target_and_draft_inputs(
+    monkeypatch: pytest.MonkeyPatch, cases: list[str], drafts: bool, tp_size: int
+) -> None:
     """Every target input row takes the row of its own position, every step-0
     draft input row that of the next position, against a brute-force placement;
-    rows past the chunk come from the stored rows."""
+    rows past the chunk come from the stored rows. With TP, rank 0 sends every
+    row and each rank selects its own from what it receives."""
     from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
     if not torch.cuda.is_available():
@@ -461,18 +476,53 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(cases: list[str], drafts:
     assert host.lists.has_prompt_embeds_rows() == any(
         bool(row.any()) for row in expected_target + expected_draft
     )
-    preparer = SimpleNamespace(
-        _config=SimpleNamespace(dtype=torch.float32),
-        mapping=SimpleNamespace(tp_size=1, tp_rank=0),
+    sent = []
+
+    def allgather(rows: torch.Tensor, mapping: SimpleNamespace, dim: int, sizes: list[int]):
+        # Rank 0 runs first and sends everything; the peers send nothing.
+        assert dim == 0 and sizes[1:] == [0] * (tp_size - 1)
+        assert rows.shape[0] == sizes[mapping.tp_rank]
+        if mapping.tp_rank == 0:
+            sent.append(rows.clone())
+        return sent[0]
+
+    monkeypatch.setattr(inputs_module, "allgather", allgather)
+    for tp_rank in range(tp_size):
+        preparer = SimpleNamespace(
+            _config=SimpleNamespace(dtype=torch.float32),
+            mapping=SimpleNamespace(tp_size=tp_size, tp_rank=tp_rank),
+        )
+        target, draft = torch.zeros(context_start, hidden), torch.zeros(context_start, hidden)
+        if host.lists.has_prompt_embeds_rows():
+            overlay, draft_rows = DecoderInputPreparer._ship_prompt_embeds(preparer, host)
+            for out, pair in ((target, overlay), (draft, draft_rows)):
+                if pair is not None:
+                    out.index_copy_(0, pair[0].cpu(), pair[1].cpu())
+        assert torch.equal(target, torch.stack(expected_target)), tp_rank
+        assert torch.equal(draft, torch.stack(expected_draft)), tp_rank
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("rows", [False, True], ids=["plain_pass", "pass_with_rows"])
+def test_prompt_embeds_rows_attach_to_their_pass_only(rows: bool) -> None:
+    """Each pass replaces the drafter's rows: a pass without rows clears what an
+    earlier pass left (e.g. one that ran no draft step)."""
+    preparer = object.__new__(DecoderInputPreparer)
+    preparer._drafter_takes_prompt_embeds = True
+    preparer.mapping = SimpleNamespace(is_first_pp_rank=lambda: True)
+    overlay, draft_rows = (
+        (torch.tensor([0]), torch.ones(1, 4)),
+        (torch.tensor([1]), torch.ones(1, 4)),
     )
-    target, draft = torch.zeros(context_start, hidden), torch.zeros(context_start, hidden)
-    if host.lists.has_prompt_embeds_rows():
-        overlay, draft_rows = DecoderInputPreparer._ship_prompt_embeds(preparer, host)
-        for out, pair in ((target, overlay), (draft, draft_rows)):
-            if pair is not None:
-                out.index_copy_(0, pair[0].cpu(), pair[1].cpu())
-    assert torch.equal(target, torch.stack(expected_target))
-    assert torch.equal(draft, torch.stack(expected_draft))
+    preparer._ship_prompt_embeds = lambda host: (overlay, draft_rows)
+    host = SimpleNamespace(
+        lists=HostLists(prompt_embeds_draft_tail_rows=[(object(), 0)] if rows else [])
+    )
+    spec_metadata = SimpleNamespace(prompt_embeds_draft_rows=("stale", "rows"))
+    inputs = {}
+    preparer._attach_prompt_embeds(host, inputs, spec_metadata)
+    assert spec_metadata.prompt_embeds_draft_rows is (draft_rows if rows else None)
+    assert inputs == ({"prompt_embeds_overlay": overlay} if rows else {})
 
 
 @pytest.mark.cpu_only
