@@ -413,8 +413,8 @@ class PreprocessedInputs:
     process is alive. You can build token-only inputs by hand.
 
     ``prompt_embeds`` holds the snapshot of a request's ``prompt_embeds`` rows,
-    placed on ``prompt_token_ids``; it must come from ``LLM.preprocess()``,
-    whose row digests key KV cache reuse.
+    placed on ``prompt_token_ids`` by ``LLM.preprocess()``; ``generate_async``
+    snapshots its rows again at submission.
     """
 
     prompt_token_ids: List[int]
@@ -473,6 +473,45 @@ def _read_config_eos_token_id(
     if not ids:
         return None
     return ids if isinstance(eos_token_id, list) else ids[0]
+
+
+def _place_prompt_embeds(
+        prompt_embeds: PromptEmbeds, inputs: TokensPrompt,
+        prompt_token_ids: List[int],
+        multimodal_params: Optional[MultimodalParams]) -> PromptEmbeds:
+    """Move the rows onto ``prompt_token_ids`` after multimodal placeholder expansion."""
+    if multimodal_params is None:
+        return prompt_embeds
+    multimodal_input = multimodal_params.multimodal_input
+    spans = ((multimodal_item_spans(multimodal_input),
+              multimodal_run_spans(multimodal_input))
+             if multimodal_input is not None else ([], []))
+    return remap_prompt_embeds(prompt_embeds, inputs["prompt_token_ids"],
+                               prompt_token_ids, *spans)
+
+
+def _resnapshot_prompt_embeds(snapshot: Any,
+                              prompt_token_ids: List[int]) -> PromptEmbeds:
+    """Snapshot again the rows a ``PreprocessedInputs`` carries, at its positions.
+
+    Its tensors stay writable after ``preprocess()``, and the digests key KV
+    cache reuse, so the rows are copied and hashed again here.
+    """
+    if not isinstance(snapshot, PromptEmbeds) or snapshot.embeds is None:
+        raise TypeError(
+            "PreprocessedInputs.prompt_embeds must be the PromptEmbeds "
+            f"LLM.preprocess() returned, got {type(snapshot).__name__}.")
+    positions = snapshot.positions
+    if (positions.dtype != torch.int64 or positions.dim() != 1
+            or positions.numel() == 0 or int(positions[0]) < 0
+            or int(positions[-1]) >= len(prompt_token_ids) or bool(
+                (positions[1:] <= positions[:-1]).any())):
+        raise ValueError("PreprocessedInputs.prompt_embeds positions do not "
+                         "fit its prompt_token_ids.")
+    mask = torch.zeros(len(prompt_token_ids), dtype=torch.bool)
+    mask[positions] = True
+    _, rebuilt = build_prompt_embeds(prompt_token_ids, snapshot.embeds, mask)
+    return rebuilt
 
 
 class BaseLLM:
@@ -1204,10 +1243,9 @@ class BaseLLM:
             if isinstance(inputs, PreprocessedInputs):
                 prompt_token_ids = inputs.prompt_token_ids
                 prompt = None
-                prompt_embeds = inputs.prompt_embeds
-                if prompt_embeds is not None:
-                    self._check_prompt_embeds_snapshot(prompt_embeds,
-                                                       prompt_token_ids)
+                if inputs.prompt_embeds is not None:
+                    prompt_embeds = _resnapshot_prompt_embeds(
+                        inputs.prompt_embeds, prompt_token_ids)
                 if multimodal_params is not None:
                     self._validate_prepared_media(multimodal_params)
                 preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids
@@ -1228,7 +1266,7 @@ class BaseLLM:
                      disaggregated_params,
                  )
                 if prompt_embeds is not None:
-                    prompt_embeds = self._place_prompt_embeds(
+                    prompt_embeds = _place_prompt_embeds(
                         prompt_embeds, inputs, prompt_token_ids,
                         multimodal_params)
             if is_gen_only and disaggregated_params.prompt_embeds is not None:
@@ -1381,9 +1419,15 @@ class BaseLLM:
             # trtllm-serve built it off its event loop and keeps no reference;
             # hashing it again would block there. Only its shape is checked.
             snapshot = inputs["prompt_embeds"]
-            if (prompt_token_ids is None
+            positions = snapshot.positions
+            if (prompt_token_ids is None or snapshot.embeds is None
                     or inputs.get("prompt_embeds_mask") is not None
-                    or not self._snapshot_fits(snapshot, prompt_token_ids)):
+                    or positions.dim() != 1 or positions.numel() == 0
+                    or tuple(snapshot.embeds.shape) != (positions.numel(),
+                                                        snapshot.hidden_size)
+                    or int(positions[0]) < 0
+                    or int(positions[-1]) >= len(prompt_token_ids) or bool(
+                        (positions[1:] <= positions[:-1]).any())):
                 raise ValueError(
                     "A PrebuiltPromptEmbeds needs the prompt_token_ids it "
                     "was built for and no prompt_embeds_mask.")
@@ -1393,48 +1437,6 @@ class BaseLLM:
             inputs.get("prompt_embeds_mask"))
         return TokensPrompt(prompt_token_ids=prompt_token_ids,
                             **multimodal), prompt_embeds
-
-    @staticmethod
-    def _place_prompt_embeds(
-            prompt_embeds: PromptEmbeds, inputs: TokensPrompt,
-            prompt_token_ids: List[int],
-            multimodal_params: Optional[MultimodalParams]) -> PromptEmbeds:
-        """Move the rows onto ``prompt_token_ids`` after multimodal placeholder expansion."""
-        if multimodal_params is None:
-            return prompt_embeds
-        multimodal_input = multimodal_params.multimodal_input
-        spans = ((multimodal_item_spans(multimodal_input),
-                  multimodal_run_spans(multimodal_input))
-                 if multimodal_input is not None else ([], []))
-        return remap_prompt_embeds(prompt_embeds, inputs["prompt_token_ids"],
-                                   prompt_token_ids, *spans)
-
-    @staticmethod
-    def _snapshot_fits(snapshot: PromptEmbeds,
-                       prompt_token_ids: List[int]) -> bool:
-        """Whether a built snapshot's rows and positions fit ``prompt_token_ids``.
-
-        Only the shape is checked; the rows are not hashed again.
-        """
-        positions = snapshot.positions
-        return not (snapshot.embeds is None or positions.dim() != 1
-                    or positions.numel() == 0 or tuple(snapshot.embeds.shape)
-                    != (positions.numel(), snapshot.hidden_size)
-                    or int(positions[0]) < 0
-                    or int(positions[-1]) >= len(prompt_token_ids) or bool(
-                        (positions[1:] <= positions[:-1]).any()))
-
-    def _check_prompt_embeds_snapshot(self, snapshot: Any,
-                                      prompt_token_ids: List[int]) -> None:
-        """Check a ``PreprocessedInputs.prompt_embeds`` against its ids."""
-        if not isinstance(snapshot, PromptEmbeds):
-            raise TypeError(
-                "PreprocessedInputs.prompt_embeds must be a PromptEmbeds from "
-                f"LLM.preprocess(), got {type(snapshot).__name__}.")
-        if not self._snapshot_fits(snapshot, prompt_token_ids):
-            raise ValueError(
-                "PreprocessedInputs.prompt_embeds does not fit its "
-                "prompt_token_ids.")
 
     def _preprocess(
         self,
@@ -1695,6 +1697,7 @@ class BaseLLM:
             If this call raises, the multimodal exports carried by
             ``disaggregated_params`` are released; do not resubmit or release them.
         """
+        multimodal_params = None
         try:
             sampling_params = self._prepare_sampling_params(sampling_params)
             prompt_embeds = None
@@ -1710,10 +1713,12 @@ class BaseLLM:
                  disaggregated_params,
              )
             if prompt_embeds is not None:
-                prompt_embeds = self._place_prompt_embeds(
-                    prompt_embeds, inputs, prompt_token_ids, multimodal_params)
+                prompt_embeds = _place_prompt_embeds(prompt_embeds, inputs,
+                                                     prompt_token_ids,
+                                                     multimodal_params)
         except BaseException:
-            _release_unsubmitted_exports(None, disaggregated_params)
+            _release_unsubmitted_exports(multimodal_params,
+                                         disaggregated_params)
             raise
 
         return PreprocessedInputs(
