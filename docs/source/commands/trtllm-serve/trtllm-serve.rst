@@ -374,12 +374,20 @@ the video's grid and timing.
 
 .. note::
    The embedding parts of one request share a byte limit,
-   ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB), checked against their
-   base64 length before anything is decoded. It applies to ``image_embeds``
+   ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB, read when the server
+   starts, so a bad value stops the launch). Like
+   ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES``, it counts decoded bytes: the base64
+   length, line breaks excluded, is checked before anything is decoded, and
+   each decoded payload is counted again. It applies to ``image_embeds``
    and ``video_embeds`` alike, and counts every embeddings part the request
    carries, resent conversation history included. Each part counts as at
    least 64 KiB, so the default limit admits at most 4,096 embeddings parts
-   per request. Both take float16, bfloat16 or float32
+   per request. For scale, take 15 seconds of video at 4 fps on a Qwen3.5
+   model with hidden size 5120. That is about 11.7k bfloat16 rows: 114 MiB
+   decoded and 152 MiB of base64. The default admits two such clips per
+   request.
+   Unlike ``prompt_embeds``, these parts need no server flag; the limit and
+   the value bound below are what protect the server from them. Both take float16, bfloat16 or float32
    tensors; cast float64 embeddings before sending them. Tensors holding NaN,
    Inf or values outside +-1024 are rejected. The bound catches malformed
    input; it does not make embeddings from untrusted clients safe. On a model
