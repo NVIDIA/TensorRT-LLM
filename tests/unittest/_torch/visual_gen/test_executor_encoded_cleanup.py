@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm._torch.visual_gen.executor import DiffusionExecutor, DiffusionRequest
@@ -158,3 +159,22 @@ def test_the_sender_drains_its_queue_when_no_response_can_be_sent(tmp_path, monk
 
     assert executor.response_queue.empty()
     assert not directory.exists()
+
+
+def test_a_response_that_cannot_be_sent_releases_its_shared_tensors(monkeypatch) -> None:
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
+
+    baseline = len(_LocalTensorStore._store)
+    output = PipelineOutput(video=torch.ones(2), audio=torch.ones(3))
+    output.to_handle(local=True)
+    executor = DiffusionExecutor.__new__(DiffusionExecutor)
+    executor.device_id = 0
+    executor.response_queue_addr, executor.resp_hmac_key = "ipc://unused", None
+    executor.response_queue = queue.Queue()
+    executor.response_queue.put(SimpleNamespace(request_id=7, output=output))
+    executor.response_queue.put(None)
+    monkeypatch.setattr(executor_module, "ZeroMqQueue", _ClosedResponseSocket)
+
+    executor._sender_loop()
+
+    assert len(_LocalTensorStore._store) == baseline

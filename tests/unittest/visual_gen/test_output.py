@@ -919,6 +919,38 @@ def test_a_response_that_cannot_be_rebuilt_completes_its_request_with_an_error(t
         loop.close()
 
 
+def test_a_partly_rebuilt_response_releases_its_remaining_handles():
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
+
+    baseline = len(_LocalTensorStore._store)
+    output = PipelineOutput(video=torch.ones(2), audio=torch.ones(3))
+    output.to_handle(local=True)
+    assert len(_LocalTensorStore._store) == baseline + 2
+    client, loop = _make_minimal_client_state()
+    client.responses_ipc = _OneResponse(DiffusionResponse(request_id=7, output=output))
+    client._event_loop = loop
+    stored = []
+
+    async def store(response):
+        stored.append(response)
+
+    def failing_clone(self, *args, **kwargs):
+        raise RuntimeError("copy failed")
+
+    client._store_response = store
+    try:
+        run_here = lambda coro, _loop: loop.run_until_complete(coro)  # noqa: E731
+        # The video handle is consumed and its copy fails; the audio handle is never opened.
+        with patch.object(torch.Tensor, "clone", failing_clone):
+            with patch("asyncio.run_coroutine_threadsafe", run_here):
+                client._process_responses()
+        (response,) = stored
+        assert response.request_id == 7 and "copy failed" in response.error_msg
+        assert len(_LocalTensorStore._store) == baseline
+    finally:
+        loop.close()
+
+
 def test_store_unrelated_response_unaffected_by_abandon():
     """An abandoned id must not block storage of responses for other ids."""
     client, loop = _make_minimal_client_state()

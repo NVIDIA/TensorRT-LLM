@@ -81,6 +81,14 @@ def _reap_worker_process(process: mp.Process) -> bool:
     return True
 
 
+def _release_output_handles(output: PipelineOutput) -> None:
+    """Release an undelivered output's shared tensors; a failure here is only logged."""
+    try:
+        output.release_handles()
+    except Exception as e:
+        logger.error(f"Could not release the shared tensors of an undelivered output: {e}")
+
+
 class _WorkerProcessSpawner:
     """Spawn workers off the signal-handling thread and reap late starts."""
 
@@ -533,6 +541,7 @@ class DiffusionExecutor:
                     if not isinstance(resp.output, dict):
                         if isinstance(resp.output, PipelineOutput):
                             resp.output.discard_encoded_video()
+                            _release_output_handles(resp.output)
                         # The waiter for this id gets an error instead of no reply.
                         responses_ipc.put(
                             DiffusionResponse(
@@ -1416,6 +1425,7 @@ class DiffusionRemoteClient:
                                 f"{response.request_id}: {e}"
                             )
                             response.output.discard_encoded_video()
+                            _release_output_handles(response.output)
                             response = DiffusionResponse(
                                 request_id=response.request_id,
                                 error_msg=f"Receiving the response failed: {e}",

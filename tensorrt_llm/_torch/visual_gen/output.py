@@ -116,7 +116,17 @@ class PipelineOutput:
         for f in fields(self):
             v = getattr(self, f.name)
             if isinstance(v, dict) and "method_key" in v:
+                # Rebuilding consumes the handle, even if the copy then fails.
+                setattr(self, f.name, None)
                 setattr(self, f.name, SharedTensorContainer.from_dict(v).get_local_view().clone())
+
+    def release_handles(self) -> None:
+        """Consume the handle dicts that will not be rebuilt, so the producer can free them."""
+        for f in fields(self):
+            v = getattr(self, f.name)
+            if isinstance(v, dict) and "method_key" in v:
+                setattr(self, f.name, None)
+                SharedTensorContainer.release_dict(v)
 
 
 class CudaPhaseTimer:
