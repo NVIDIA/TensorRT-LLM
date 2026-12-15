@@ -9,6 +9,7 @@ import pytest
 
 from tensorrt_llm.scaffolding import (Controller, ParallelProcess,
                                       ScaffoldingLlm, Task, TaskStatus, Worker)
+from tensorrt_llm.scaffolding.result import ScaffoldingOutput
 
 pytestmark = pytest.mark.cpu_only
 
@@ -162,6 +163,15 @@ class UncloneableController(DummyController):
         raise RuntimeError("clone failed")
 
 
+class NumbersController(DummyController):
+    """Returns the numbers that the worker added to the task."""
+
+    def generate(self, prompt: str, **kwargs):
+        task = DummyTask.create_from_prompt(prompt)
+        yield from self.process([task], **kwargs)
+        return ScaffoldingOutput(text="", token_ids=task.numbers)
+
+
 class GatedWorker(Worker):
     """Holds each task until the test opens the gate."""
 
@@ -187,8 +197,8 @@ def test_clone_failure_ends_the_request():
 
 def test_result_timeout_keeps_the_request_usable():
     worker = GatedWorker()
-    with ScaffoldingLlm(DummyController(),
-                        {DummyController.WorkerTag.DUMMY: worker}) as llm:
+    with ScaffoldingLlm(NumbersController(),
+                        {NumbersController.WorkerTag.DUMMY: worker}) as llm:
         result = llm.generate_async("")
         try:
             with pytest.raises(TimeoutError):
@@ -196,4 +206,5 @@ def test_result_timeout_keeps_the_request_usable():
         finally:
             worker.gate.set()
 
-        assert result.result(timeout=10) is result
+        # A failed request has an empty output.
+        assert result.result(timeout=10).outputs[0].token_ids == [0, 1]
