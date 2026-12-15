@@ -145,7 +145,9 @@ def build_opensearch_docs(
     stage = str(stage_name or "").strip()
     common: dict[str, Any] = {
         "l_count": 1,
-        "s_slurm_cluster": "" if mode == "k8s" else normalize_slurm_cluster(slurm_cluster, login_node),
+        "s_slurm_cluster": ""
+        if mode == "k8s"
+        else normalize_slurm_cluster(slurm_cluster, login_node),
         "s_slurm_job_id": "" if mode == "k8s" else str(slurm_job_id or "").strip(),
         "s_login_node": "" if mode == "k8s" else str(login_node or "").strip(),
         "s_job_name": str(job_name or "").strip(),
