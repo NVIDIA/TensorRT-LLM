@@ -116,15 +116,17 @@ def test_init_userbuffers_respects_ub_skipmc_env(monkeypatch):
     monkeypatch.setenv("UB_SKIPMC", "1")
     monkeypatch.setattr(model_setup, "mpi_disabled", lambda: False)
     monkeypatch.setattr(model_setup.ub, "ub_supported", lambda: True)
+    monkeypatch.setattr(model_setup.ub, "ub_is_initialized", lambda: False)
     monkeypatch.setattr(
         model_setup.ub,
         "initialize_userbuffers_manager",
         fake_initialize_userbuffers_manager,
     )
 
+    mapping = _make_mapping()
     assert (
         model_setup._init_userbuffers(
-            _make_mapping(),
+            mapping,
             _make_llm_args(),
             hidden_size=2048,
             max_num_tokens=128,
@@ -132,6 +134,16 @@ def test_init_userbuffers_respects_ub_skipmc_env(monkeypatch):
         is False
     )
     assert called["count"] == 0
+
+    backend = Backend(enable_inductor=False, enable_userbuffers=True, mapping=mapping)
+    assert not any(custom_pass.pass_name.startswith("ub_") for custom_pass in backend.custom_passes)
+
+    def _fail_if_provisional():
+        raise AssertionError("Backend must finalize non-UB passes when UB_SKIPMC is set")
+
+    monkeypatch.setattr(model_setup.ub, "ub_is_initialized", _fail_if_provisional)
+    monkeypatch.setattr(model_setup.ub, "ub_mc_supported", _fail_if_provisional, raising=False)
+    _assert_fused_out_fp8_quant(_optimize_ar_norm_out_fp8_graph(backend, mapping))
 
 
 @pytest.mark.parametrize("mc_ready", [True, False])
