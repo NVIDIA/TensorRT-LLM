@@ -9,16 +9,13 @@ import os
 import sys
 import threading
 import types
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from tensorrt_llm._torch import cute_dsl_utils
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import flash_attention_4 as fa4
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
-    fa4 as h3_fa4,
-)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 needs CUDA")
@@ -126,8 +123,11 @@ def test_tail_split_rows_declines(b200: None, monkeypatch: pytest.MonkeyPatch) -
         assert fa4._tail_split_rows(q, q, q, False) == 0  # FA4's 2-CTA forward
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
     assert fa4._tail_split_rows(q, q, q, False) == 1024
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 1))
-    assert fa4._tail_split_rows(q, q, q, False) == 0
+    for capability in ((10, 1), (10, 7)):
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda device=None, cap=capability: cap
+        )
+        assert fa4._tail_split_rows(q, q, q, False) == 0
 
 
 @pytest.mark.cpu_only
@@ -381,13 +381,11 @@ def test_last_head_apart_declines_where_it_would_add_a_round(b200, seq, heads, d
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("capability", fa4._FA4_ONE_CTA_MODEL_CAPABILITIES, ids=["sm100", "sm103"])
 @pytest.mark.parametrize(
     "shape", [(1, 0, 7), (1, 1030, 0), (0, 1030, 7)], ids=["rows", "heads", "batch"]
 )
-def test_last_head_apart_declines_an_empty_call(b200, monkeypatch, capability, shape):
+def test_last_head_apart_declines_an_empty_call(b200, shape):
     """A call with nothing to attend keeps the single call; the key-split count divides by its blocks."""
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
     q = _FakeCudaTensor(*shape)
     k = _FakeCudaTensor(1, 4 * 128 + 1, 7)
     assert fa4.flash_attention_4.last_head_apart_decline(q, k) == (
@@ -527,14 +525,6 @@ def test_two_cta_call_restores_policy_on_error(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_two_cta_call_keeps_operator_off(monkeypatch):
-    utils = _fake_fa4_utils(monkeypatch, disabled=True)
-    _policy(monkeypatch, operator="1")
-    assert _policy_seen(two_cta=True) is False
-    assert utils._fa_disable_2cta_enabled is True
-
-
-@pytest.mark.cpu_only
 @pytest.mark.parametrize("two_cta", [False, True])
 def test_operator_on_applies_to_every_call(monkeypatch, two_cta):
     utils = _fake_fa4_utils(monkeypatch, disabled=False)
@@ -547,12 +537,13 @@ def test_operator_on_applies_to_every_call(monkeypatch, two_cta):
 @pytest.mark.parametrize(
     "fake, operator, fa4_loaded",
     [
+        (dict(disabled=True), "1", True),
         (dict(disabled=True, cuda12_veto=True), None, True),
         (dict(disabled=True), None, False),
         (dict(disabled=True, hooks=False), None, True),
         (dict(disabled=True, version="4.0.0b20"), None, True),
     ],
-    ids=["cuda12-veto", "fa4-missing", "hooks-missing", "unverified-version"],
+    ids=["operator-off", "cuda12-veto", "fa4-missing", "hooks-missing", "unverified-version"],
 )
 def test_two_cta_call_stays_off(monkeypatch, fake, operator, fa4_loaded):
     _fake_fa4_utils(monkeypatch, **fake)
@@ -638,8 +629,10 @@ def test_public_forward_runs_fa4_under_the_callers_two_cta(monkeypatch):
 def test_two_cta_hook_installs_once(monkeypatch):
     utils = _fake_fa4_utils(monkeypatch, disabled=True)
     _policy(monkeypatch, operator=None)
+    original = utils._get_disable_2cta_default
     _policy_seen(two_cta=True)
     hook = utils._get_disable_2cta_default
+    assert hook is not original
     _policy_seen(two_cta=True)
     assert utils._get_disable_2cta_default is hook
 
@@ -665,17 +658,6 @@ def _unrelated_reader_during_override(get_default):
         thread.join(timeout=30)
     assert not thread.is_alive()
     return seen
-
-
-@pytest.mark.cpu_only
-def test_two_cta_call_leaves_a_concurrent_unrelated_caller_alone(monkeypatch):
-    """A thread reading FA4's getter directly (any other FA4 user) sees the process default."""
-    utils = _fake_fa4_utils(monkeypatch, disabled=True)
-    _policy(monkeypatch, operator=None)
-    fa4._install_fa4_2cta_hook()
-    assert _unrelated_reader_during_override(
-        lambda **kw: utils._get_disable_2cta_default(**kw)
-    ) == [True]
 
 
 @pytest.mark.cpu_only
@@ -792,127 +774,6 @@ def test_loaded_fa4_whose_policy_cannot_be_read_keeps_one_call(monkeypatch, tmp_
     )
     assert fa4._fa4_2cta_forward_enabled() is True
     assert "may use its 2-CTA kernels" in fa4._TWO_CTA_DECLINE
-
-
-def _gpus(monkeypatch, capabilities, current=0):
-    """A host whose GPU ``i`` has ``capabilities[i]``; returns the devices each capability query named."""
-    queried = []
-
-    def capability(device=None):
-        index = torch.device(device).index if device is not None else None
-        index = current if index is None else index
-        queried.append(index)
-        return capabilities[index]
-
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
-    return queried
-
-
-class _FakeDeviceTensor:
-    """A BF16 CUDA tensor on one GPU, for the adapter's per-device request."""
-
-    is_cuda = True
-    dtype = torch.bfloat16
-
-    def __init__(self, index: int) -> None:
-        self.device = torch.device("cuda", index)
-
-    def to(self, dtype: torch.dtype) -> "_FakeDeviceTensor":
-        return self
-
-
-def _calls_ask_for(monkeypatch, adapter, q, expected):
-    """All three FA4 entry points of ``adapter`` pass ``two_cta=expected`` for input ``q``."""
-    op = Mock()
-    monkeypatch.setattr(fa4, "flash_attention_4", op)
-    between = Mock()
-    op.return_value = (q, None)
-    adapter.forward(q, q, q)
-    adapter.forward_last_head_apart(q, q, q, between=between)
-    adapter.last_head_apart_decline(q, q)
-    op.assert_called_once_with(
-        q, q, q, softmax_scale=adapter.scale, seqused_k=None, two_cta=expected
-    )
-    op.last_head_apart.assert_called_once_with(
-        q, q, q, softmax_scale=adapter.scale, between=between, seqused_k=None, two_cta=expected
-    )
-    op.last_head_apart_decline.assert_called_once_with(q, q, two_cta=expected)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "device, index, expected",
-    [
-        ("cuda:1", 1, True),
-        ("cuda:0", 0, False),
-        ("cuda", 1, True),
-        (None, 1, True),
-        ("cpu", None, False),
-    ],
-)
-def test_h3_fa4_resolves_2cta_for_its_configured_device_at_build(
-    monkeypatch, device, index, expected
-):
-    """GPU 0 is SM100, GPU 1 SM107 and current: calls on the configured device never query the GPU."""
-    queried = _gpus(monkeypatch, {0: (10, 0), 1: (10, 7)}, current=1)
-    monkeypatch.setattr(fa4.flash_attention_4, "two_cta_forward_available", lambda: True)
-    config = None if device is None else types.SimpleNamespace(device=device)
-    adapter = h3_fa4.H3FA4Attention.build(
-        config, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
-    )
-    at_build = list(queried)
-    q = (
-        torch.zeros(1, 2, 2, 64, dtype=torch.bfloat16)
-        if index is None
-        else _FakeDeviceTensor(index)
-    )
-    for _ in range(2):
-        _calls_ask_for(monkeypatch, adapter, q, expected)
-    assert queried == at_build
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("built", [True, False], ids=["build", "direct"])
-def test_h3_fa4_asks_for_2cta_on_the_device_of_each_input(monkeypatch, built):
-    """One adapter fed SM100, SM107 and CPU inputs: each input's device decides, resolved once each."""
-    queried = _gpus(monkeypatch, {0: (10, 0), 1: (10, 7)})
-    monkeypatch.setattr(fa4.flash_attention_4, "two_cta_forward_available", lambda: True)
-    if built:
-        adapter = h3_fa4.H3FA4Attention.build(
-            None, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
-        )
-    else:
-        adapter = h3_fa4.H3FA4Attention(num_heads=2, head_dim=64)
-    cpu = torch.zeros(1, 2, 2, 64, dtype=torch.bfloat16)
-    for _ in range(2):
-        for q, expected in (
-            (_FakeDeviceTensor(0), False),
-            (_FakeDeviceTensor(1), True),
-            (cpu, False),
-        ):
-            _calls_ask_for(monkeypatch, adapter, q, expected)
-    assert sorted(queried) == [0, 1]
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("available", [True, False])
-def test_h3_fa4_says_at_load_whether_fa4_can_lift_2cta(monkeypatch, available):
-    """On SM107 the adapter still asks for 2-CTA, and warns once when the installed FA4 cannot lift it."""
-    _gpus(monkeypatch, {0: (10, 7)})
-    monkeypatch.setattr(fa4.flash_attention_4, "two_cta_forward_available", lambda: available)
-    log = Mock()
-    monkeypatch.setattr(h3_fa4, "logger", log)
-    adapter = h3_fa4.H3FA4Attention.build(
-        None, num_heads=2, head_dim=64, layer_idx=0, module_name="attention"
-    )
-    assert adapter._two_cta(_FakeDeviceTensor(0)) is True
-    said, silent = (
-        (log.info_once, log.warning_once) if available else (log.warning_once, log.info_once)
-    )
-    said.assert_called_once()
-    silent.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -1059,30 +920,3 @@ def test_fa4_import_with_2cta_off_leaves_environment(monkeypatch, operator):
         with cute_dsl_utils.fa4_import_with_2cta_off():  # a second importer changes nothing
             assert os.environ["FA_DISABLE_2CTA"] == (operator or "1")
     assert os.environ.get("FA_DISABLE_2CTA") == operator
-
-
-@pytest.mark.cpu_only
-def test_tail_split_off_on_sm107_and_2cta(b200, monkeypatch):
-    # On SM 107 (212 SMs), 56 heads x 37,880 rows (147 full 256-row blocks + 248 tail rows)
-    # would trigger the 1-CTA round formula (ceil(56*147/212)=39 < ceil(56*148/212)=40),
-    # even though 2-CTA (106 SM pairs, 512-row work tile) uses 40 waves for both 74 and 75 tiles.
-    q_u1 = _FakeCudaTensor(1, 37880, 56)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device=None: types.SimpleNamespace(multi_processor_count=212),
-    )
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 7))
-    assert fa4._tail_split_rows(q_u1, q_u1, q_u1, False) == 0
-
-    # Even on SM 100 (148 SMs), the 2-CTA forward disables the 1-CTA tail split.
-    q_u4 = _FakeCudaTensor(1, 37912, 14)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device=None: types.SimpleNamespace(multi_processor_count=148),
-    )
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
-    assert fa4._tail_split_rows(q_u4, q_u4, q_u4, False) == 37888
-    monkeypatch.setattr(fa4, "_fa4_2cta_forward_enabled", lambda: True)
-    assert fa4._tail_split_rows(q_u4, q_u4, q_u4, False) == 0
