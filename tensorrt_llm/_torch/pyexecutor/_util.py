@@ -3170,18 +3170,6 @@ class KvCacheCreator:
                     f"KV cache: {blocker}.",
                     key="dflash_hosting_manager_blocker")
             return False
-        if (not self._is_disagg
-                and self._kv_cache_manager_cls is KVCacheManagerV2
-                and self._speculative_config.spec_dec_mode.is_dflash()):
-            setting = os.environ.get("TRTLLM_AGG_SHARED_DRAFT_KV")
-            if setting not in (None, "0", "1"):
-                raise ValueError(
-                    f"Invalid TRTLLM_AGG_SHARED_DRAFT_KV={setting!r}: "
-                    "expected '0', '1', or an unset variable.")
-            if setting is not None:
-                return setting == "1"
-            return getattr(self._model_engine.model, "supports_shared_draft_kv",
-                           False) is True
         return not self._is_disagg or sharing_requested
 
     def _kv_cache_manager_v2_flag(self, attr: str) -> bool:
@@ -3742,15 +3730,6 @@ class KvCacheCreator:
         quant_config = getattr(effective_draft_config, "quant_config", None)
         if quant_config is None or not quant_config.quant_mode.has_kv_cache_quant(
         ):
-            return effective_draft_config
-        # A drafter that writes and reads FP8 codes with its own per-layer scales
-        # (DFlashForCausalLM.set_kv_cache_scales) keeps the fp8 algo: its pool is FP8.
-        draft_model = getattr(getattr(self._model_engine, "model", None),
-                              "draft_model", None)
-        if getattr(draft_model, "kv_cache_storage_dtype",
-                   None) == torch.float8_e4m3fn:
-            logger.info("External drafter KV pool is FP8: the drafter stores "
-                        "and reads it with its own per-layer scales.")
             return effective_draft_config
         logger.info(
             "External drafter KV pool keeps the drafter dtype; dropping "

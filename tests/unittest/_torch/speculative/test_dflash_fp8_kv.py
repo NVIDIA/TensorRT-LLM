@@ -4,7 +4,7 @@
 
 The drafter writes ``e4m3(clamp(x / s, +-448))`` through ``modeling_dflash.dflash_store_fp8_kv``
 (the worker's context writes and the block append alike) and its non-causal windowed attention
-dequantizes what it gathers once (``code * s``) before the BF16 SDPA. The DFlash 2 Beam drafter
+uses scaled TRTLLM-Gen decode plus the future-block merge. The DFlash 2 Beam drafter
 has five such layers, a 4096-token window, eight-row blocks and 10 query / 2 KV heads of 128
 per TP4 rank on 32-token pages.
 
@@ -31,22 +31,22 @@ import types
 
 import pytest
 import torch
+from _torch.speculative.test_dflash_attention import (
+    BLOCK,
+    HKV,
+    HQ,
+    PAGE,
+    SCALE,
+    WINDOW,
+    D,
+    read_window,
+)
 from torch import nn
 
-from tensorrt_llm._torch.models.modeling_dflash import (
-    DFlashForCausalLM,
-    dflash_store_fp8_kv,
-    dflash_window_gather,
-    dflash_windowed_block_attention,
-)
+from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM, dflash_store_fp8_kv
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-WINDOW = 4096
-BLOCK = 8
-PAGE = 32
-HQ, HKV, D = 10, 2, 128
-SCALE = D**-0.5
 #: Approved read-path bounds of the drafter against its FP32 oracle (F3).
 REL_RMS_BOUND = 0.00388
 WORST_ROW_BOUND = 0.0129
@@ -170,9 +170,9 @@ def _case(ctx: int, scale: float, seed: int):
     kc, vc = encode(k, scale), encode(v, scale)
     pool, tables = _fp8_pool([ctx])
     _place(pool, tables, 0, range(n), kc, vc)
-    gather = dflash_window_gather(tables, torch.tensor([ctx], device="cuda"), BLOCK, WINDOW, PAGE)
+    lengths = torch.tensor([ctx], device="cuda", dtype=torch.int32)
     ref = _fp32_attention(q[0].float(), decode(kc, scale), decode(vc, scale), ctx)
-    return q, pool, tables, gather, kc, vc, ref
+    return q, pool, tables, lengths, kc, vc, ref
 
 
 # ---------------------------------------------------------------------------------------------
@@ -194,10 +194,12 @@ def test_store_writes_the_independent_codes_at_the_addressed_slots(scale):
     pool, tables = _fp8_pool([n])
     positions = torch.randperm(n, device="cuda")
     pages = tables[0].long()[positions // PAGE]
-    dflash_store_fp8_kv(pool, pages, positions % PAGE, x, y, scale)
+    k_codes, v_codes = dflash_store_fp8_kv(pool, pages, positions % PAGE, x, y, scale)
     raw = pool.view(torch.uint8)
     got_k = raw[pages, 0, :, positions % PAGE]
     got_v = raw[pages, 1, :, positions % PAGE]
+    assert torch.equal(got_k, k_codes.view(torch.uint8))
+    assert torch.equal(got_v, v_codes.view(torch.uint8))
     assert torch.equal(got_k, encode(x, scale)), "K codes differ from the independent encoder"
     assert torch.equal(got_v, encode(y, scale)), "V codes differ from the independent encoder"
     written = torch.zeros(pool.shape[0], PAGE, dtype=torch.bool, device="cuda")
@@ -255,8 +257,8 @@ def test_worker_context_write_quantizes_each_layer_with_its_scale():
 @pytest.mark.parametrize("ctx", [4095, 4096, 4097, 300])
 @pytest.mark.parametrize("scale", [2.0, 8.0, 4.0, 0.5, 1.5])
 def test_windowed_read_matches_the_fp32_oracle(ctx, scale):
-    q, pool, _, gather, _, _, ref = _case(ctx, scale, seed=ctx + int(scale * 10))
-    out = dflash_windowed_block_attention(q, pool, gather, SCALE, kv_scale=scale)[0]
+    q, pool, tables, lengths, _, _, ref = _case(ctx, scale, seed=ctx + int(scale * 10))
+    out = read_window(q, pool, tables, lengths, kv_scale=scale)[0]
     assert out.dtype == torch.bfloat16 and bool(torch.isfinite(out).all())
     rel_rms, worst = _metrics(out, ref)
     assert rel_rms <= REL_RMS_BOUND, f"rel_rms {rel_rms:.3e} > {REL_RMS_BOUND}"
@@ -269,20 +271,34 @@ def test_windowed_read_matches_the_fp32_oracle(ctx, scale):
 )
 def test_wrong_read_scale_exceeds_the_bounds(fault, factor):
     """Fault controls at s = 2: the correct read is inside the bounds, each wrong factor is not."""
-    q, pool, _, gather, _, _, ref = _case(4096, 2.0, seed=77)
-    good = _metrics(dflash_windowed_block_attention(q, pool, gather, SCALE, kv_scale=2.0)[0], ref)
+    q, pool, tables, lengths, _, _, ref = _case(4096, 2.0, seed=77)
+    good = _metrics(read_window(q, pool, tables, lengths, kv_scale=2.0)[0], ref)
     assert good[0] <= REL_RMS_BOUND and good[1] <= WORST_ROW_BOUND
-    bad = _metrics(dflash_windowed_block_attention(q, pool, gather, SCALE, kv_scale=factor)[0], ref)
+    bad = _metrics(read_window(q, pool, tables, lengths, kv_scale=factor)[0], ref)
     assert bad[0] > REL_RMS_BOUND and bad[1] > WORST_ROW_BOUND, f"{fault}: {bad}"
 
 
 def test_reading_an_fp8_pool_without_its_scale_is_refused():
-    q, pool, _, gather, _, _, _ = _case(64, 2.0, seed=3)
-    with pytest.raises(ValueError, match="FP8 pool"):
-        bf16_pool = torch.zeros(pool.shape, dtype=torch.bfloat16, device="cuda")
-        dflash_windowed_block_attention(q, bf16_pool, gather, SCALE, kv_scale=2.0)
-    with pytest.raises(ValueError, match="reading an FP8 pool requires kv_scale"):
-        dflash_windowed_block_attention(q, pool, gather, SCALE)
+    pool, tables = _fp8_pool([0])
+    model = _stub_drafter(layers=1)
+
+    def forward(cache):
+        model.dflash_forward(
+            noise_embedding=torch.empty(1, BLOCK, HQ * D, dtype=torch.bfloat16, device="cuda"),
+            query_positions=torch.arange(BLOCK, device="cuda")[None],
+            num_ctx_per_req=torch.zeros(1, dtype=torch.int32, device="cuda"),
+            ctx_k_cache=torch.empty(0),
+            ctx_v_cache=torch.empty(0),
+            ctx_cache_batch_idx=torch.tensor([0], device="cuda"),
+            ctx_kv_cache=cache.unsqueeze(0),
+            ctx_page_table=tables,
+        )
+
+    with pytest.raises(ValueError, match="FP8 scales unset"):
+        forward(pool)
+    model.set_kv_cache_scales([2.0])
+    with pytest.raises(ValueError, match="FP8 scales configured"):
+        forward(pool.bfloat16())
 
 
 @pytest.mark.parametrize("ctx", [4095, 4096, 4097])
@@ -291,8 +307,8 @@ def test_stale_tail_and_foreign_pages_contribute_nothing(ctx):
     bitwise unchanged; a block table row that points a valid page at the foreign page is
     detected by the oracle."""
     scale = 4.0
-    q, pool, tables, gather, kc, vc, ref = _case(ctx, scale, seed=ctx)
-    clean = dflash_windowed_block_attention(q, pool, gather, SCALE, kv_scale=scale)
+    q, pool, tables, lengths, kc, vc, ref = _case(ctx, scale, seed=ctx)
+    clean = read_window(q, pool, tables, lengths, kv_scale=scale)
     # A second request owning interleaved pages, and stale codes past ctx + BLOCK.
     pool2, tables2 = _fp8_pool([ctx, ctx], poison=0x7E)
     n = ctx + BLOCK
@@ -300,19 +316,13 @@ def test_stale_tail_and_foreign_pages_contribute_nothing(ctx):
     raw = pool2.view(torch.uint8)
     last_page = int(tables2[0, (n - 1) // PAGE])
     raw[last_page, :, :, (n - 1) % PAGE + 1 :] = 0x7E  # stale tail of the row's own page
-    gather2 = dflash_window_gather(
-        tables2[:1], torch.tensor([ctx], device="cuda"), BLOCK, WINDOW, PAGE
-    )
-    poisoned = dflash_windowed_block_attention(q, pool2, gather2, SCALE, kv_scale=scale)
+    poisoned = read_window(q, pool2, tables2[:1], lengths, kv_scale=scale)
     assert torch.equal(clean, poisoned), "a stale or foreign slot reached the read"
     # Fault: the row's first valid page replaced by the other request's (poisoned) page.
     bad_tables = tables2[:1].clone()
     first = (ctx - (WINDOW - 1)) // PAGE if ctx >= WINDOW else 0
     bad_tables[0, first] = tables2[1, first]
-    gather3 = dflash_window_gather(
-        bad_tables, torch.tensor([ctx], device="cuda"), BLOCK, WINDOW, PAGE
-    )
-    wrong = dflash_windowed_block_attention(q, pool2, gather3, SCALE, kv_scale=scale)[0]
+    wrong = read_window(q, pool2, bad_tables, lengths, kv_scale=scale)[0]
     rel_rms, worst = _metrics(wrong, ref)
     assert rel_rms > REL_RMS_BOUND or worst > WORST_ROW_BOUND, "foreign page not detected"
 
@@ -340,10 +350,11 @@ def _stub_drafter(backend="TRTLLM", causal=False, window=4096, fp8_config=True, 
 
 def test_drafter_fp8_configuration_accepts_only_what_it_reads():
     model = _stub_drafter()
+    assert model.draft_kv_dtype is None
     assert model.fp8_kv_cache_unsupported_reason() is None
     model.set_kv_cache_scales(DRAFT_SCALES)
     assert model.kv_cache_scales == DRAFT_SCALES
-    assert model.kv_cache_storage_dtype == torch.float8_e4m3fn
+    assert model.draft_kv_dtype == torch.float8_e4m3fn
     model.set_kv_cache_scales(list(DRAFT_SCALES))  # identical: accepted
     with pytest.raises(ValueError, match="fixed"):
         model.set_kv_cache_scales((1.0,) * 5)
