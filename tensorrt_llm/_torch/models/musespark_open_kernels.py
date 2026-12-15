@@ -138,7 +138,7 @@ def _gated_residual_after_rmsnorm_kernel(
     residual is also rounded to the activation dtype and passed through the
     next Gemma RMSNorm, which applies `1 + w` after normalizing.
     """
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < HIDDEN
     base = token * HIDDEN + offs
