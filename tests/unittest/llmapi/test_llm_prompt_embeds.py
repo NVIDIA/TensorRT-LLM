@@ -137,9 +137,13 @@ MASKS = {
 }
 
 
-@pytest.mark.parametrize("pattern", ["whole", *MASKS])
-def test_matches_tokens(llm: LLM, table: torch.Tensor, pattern: str) -> None:
-    _check_matches_tokens(llm, table, pattern)
+@pytest.mark.parametrize(
+    "pattern, preprocess",
+    [*((pattern, False) for pattern in ["whole", *MASKS]), ("whole", True), ("interleaved", True)],
+    ids=["whole", *MASKS, "whole_preprocessed", "interleaved_preprocessed"],
+)
+def test_matches_tokens(llm: LLM, table: torch.Tensor, pattern: str, preprocess: bool) -> None:
+    _check_matches_tokens(llm, table, pattern, preprocess)
 
 
 def test_matches_tokens_llama() -> None:
@@ -154,7 +158,9 @@ def test_matches_tokens_llama() -> None:
             _check_matches_tokens(llama, table, pattern)
 
 
-def _check_matches_tokens(llm: LLM, table: torch.Tensor, pattern: str) -> None:
+def _check_matches_tokens(
+    llm: LLM, table: torch.Tensor, pattern: str, preprocess: bool = False
+) -> None:
     # The last prompt stays plain, so every batch mixes embedding and token prompts.
     ids = _token_ids(llm, PROMPTS)
     expected = _run(llm, ids)
@@ -165,24 +171,16 @@ def _check_matches_tokens(llm: LLM, table: torch.Tensor, pattern: str) -> None:
             _placeholder_request(i, [MASKS[pattern](p, len(i)) for p in range(len(i))], table)
             for i in ids[:-1]
         ]
-    assert _run(llm, requests + [ids[-1]]) == expected
-
-
-def test_preprocess_then_generate_async(llm: LLM, table: torch.Tensor) -> None:
-    # preprocess() runs on worker threads, as in a thread-parallel pipeline.
-    ids = _token_ids(llm, PROMPTS)
-    expected = _run(llm, ids)
-    mask = [MASKS["interleaved"](p, len(ids[1])) for p in range(len(ids[1]))]
-    requests = [
-        {"prompt_embeds": table[torch.tensor(ids[0])]},
-        _placeholder_request(ids[1], mask, table),
-        ids[2],
-    ]
-    with ThreadPoolExecutor(max_workers=len(requests)) as pool:
-        prepared = list(pool.map(llm.preprocess, requests))
-    salt = uuid.uuid4().hex
-    outputs = [llm.generate_async(p, _greedy(), cache_salt=salt).result() for p in prepared]
-    assert [list(o.outputs[0].token_ids) for o in outputs] == expected
+    requests.append(ids[-1])
+    if preprocess:
+        # preprocess() on worker threads, as in a thread-parallel pipeline.
+        with ThreadPoolExecutor(max_workers=len(requests)) as pool:
+            prepared = list(pool.map(llm.preprocess, requests))
+        salt = uuid.uuid4().hex
+        outputs = [llm.generate_async(p, _greedy(), cache_salt=salt).result() for p in prepared]
+        assert [list(o.outputs[0].token_ids) for o in outputs] == expected
+    else:
+        assert _run(llm, requests) == expected
 
 
 def test_reuse_scoped_to_embeddings(llm: LLM, table: torch.Tensor) -> None:
