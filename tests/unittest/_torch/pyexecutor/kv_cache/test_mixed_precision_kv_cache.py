@@ -542,6 +542,7 @@ def test_disagg_exports_both_pools_and_pairs_sink_tail(make_manager):
     from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
     from tensorrt_llm._torch.disaggregation.native.transfer import Sender
     from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
+    from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import layer_groups
     from tensorrt_llm._torch.pyexecutor.kv_cache.sharing._layout import global_layer_ids
 
     manager = make_manager()
@@ -549,7 +550,10 @@ def test_disagg_exports_both_pools_and_pairs_sink_tail(make_manager):
     table = rank.page_table
     assert [group.local_layers[0].global_layer_id for group in table.layer_groups] == [0, 1]
     # KV cache sharing names the layers the same way.
-    assert global_layer_ids(manager, [0, 1]) == [0, 1]
+    assert [
+        global_layer_ids(manager, ids, layer_group=group)
+        for group, ids in enumerate(layer_groups(manager))
+    ] == [[layer.global_layer_id for layer in group.local_layers] for group in table.layer_groups]
     assert [len(group.pool_views) for group in table.layer_groups] == [1, 1]
     registrar = PeerRegistrar(rank, KVRegionExtractorV1(table))
     peer = RankInfo.from_bytes(rank.to_bytes())
