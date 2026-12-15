@@ -813,6 +813,7 @@ def _make_minimal_client_state():
     client._abandoned_request_ids = set()
     client._iter_stats = _IterationStatsTracker()
     client.pending_requests = queue.Queue()
+    client._worker_failure = None
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
