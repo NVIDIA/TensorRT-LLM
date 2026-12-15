@@ -7617,6 +7617,7 @@ def test_hybrid_replay_buffers_size_by_tokens_per_gen_step():
         use_replay_state_update=True,
     )
     try:
+        assert isinstance(mgr, NemotronHybridCacheManager)
         replay_metadata = mgr.get_replay_state_update_metadata()
         assert replay_metadata is not None
         assert replay_metadata.replay_step_width == spec_config.tokens_per_gen_step

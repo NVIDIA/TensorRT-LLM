@@ -3884,7 +3884,7 @@ class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):
                     free_gpu_memory_fraction=0.9,
                     dtype="fp8",
                     mamba_ssm_cache_dtype="bfloat16",
-                    use_kv_cache_manager_v2=False,
+                    use_kv_cache_manager_v2=True,
                 ),
                 moe_config=MoeConfig(backend="TRTLLM"),
                 speculative_config=spec_config,

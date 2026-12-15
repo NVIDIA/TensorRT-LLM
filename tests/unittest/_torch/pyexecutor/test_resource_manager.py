@@ -1357,7 +1357,6 @@ class TestKVCacheManagerPrepreparedDummies(unittest.TestCase):
         manager.impl = MagicMock()
         manager.impl.get_kv_cache_stats.return_value = SimpleNamespace(
             free_num_blocks=8)
-        manager.is_linear_attention = False
         manager.is_vswa = False
         manager.num_extra_kv_tokens = 0
         manager.kv_cache_type = tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF
@@ -1554,7 +1553,6 @@ class TestRequestBudget(unittest.TestCase):
         mgr.tokens_per_block = cls.TOKENS_PER_BLOCK
         mgr.kv_cache_type = tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF
         mgr.is_vswa = False
-        mgr.is_linear_attention = False
         mgr.num_extra_kv_tokens = 0
         mgr.max_total_draft_tokens = 0
         mgr._kv_reserve_draft_tokens = 0
