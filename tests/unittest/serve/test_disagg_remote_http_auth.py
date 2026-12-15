@@ -67,25 +67,19 @@ def _dp(
     )
 
 
-def _gen_req(
-    encoded_opaque_state: str | None, ctx_info_endpoint: str | None = None
-) -> proto.CompletionRequest:
+def _gen_req(state: str | None, endpoint: str | None = None) -> proto.CompletionRequest:
+    dp = _dp("generation_only", state, endpoint)
     return proto.CompletionRequest(
-        model="test-model",
-        prompt="hello",
-        stream=False,
-        disaggregated_params=_dp("generation_only", encoded_opaque_state, ctx_info_endpoint),
+        model="test-model", prompt="hi", stream=False, disaggregated_params=dp
     )
 
 
 def _chat_rsp(request_type: str) -> proto.ChatCompletionResponse:
-    choice = proto.ChatCompletionResponseChoice(
-        index=0,
-        message=proto.ChatMessage(role="assistant", content="ok"),
-        finish_reason="stop",
-        disaggregated_params=_dp(request_type),
+    msg = proto.ChatMessage(role="assistant", content="ok")
+    ch = proto.ChatCompletionResponseChoice(
+        index=0, message=msg, finish_reason="stop", disaggregated_params=_dp(request_type)
     )
-    return proto.ChatCompletionResponse(model="m", usage=_USAGE, choices=[choice])
+    return proto.ChatCompletionResponse(model="m", usage=_USAGE, choices=[ch])
 
 
 def _no_handoff_leak(text: str) -> bool:
@@ -97,23 +91,16 @@ def _assert_clean_logs(mock_log: MagicMock) -> None:
 
 
 def test_serve_disagg_modules_do_not_import_grpc() -> None:
-    names = (
-        "anthropic_adapter.py",
-        "disagg_auth.py",
-        "openai_client.py",
-        "openai_disagg_server.py",
-        "openai_protocol.py",
-        "openai_server.py",
-        "postprocess_handlers.py",
-        "responses_utils.py",
-    )
-    for name in names:
-        rel_path = f"tensorrt_llm/serve/{name}"
-        tree = ast.parse((REPO_ROOT / rel_path).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
+    modules = (
+        "anthropic_adapter disagg_auth openai_client openai_disagg_server "
+        "openai_protocol openai_server postprocess_handlers responses_utils"
+    ).split()
+    for mod_name in modules:
+        rel_path = f"tensorrt_llm/serve/{mod_name}.py"
+        for node in ast.walk(ast.parse((REPO_ROOT / rel_path).read_text(encoding="utf-8"))):
             targets: list[str] = []
             if isinstance(node, ast.Import):
-                targets = [alias.name for alias in node.names]
+                targets = [a.name for a in node.names]
             elif isinstance(node, ast.ImportFrom):
                 base = node.module or ""
                 targets = [base, *(f"{base}.{a.name}" if base else a.name for a in node.names)]
@@ -123,34 +110,37 @@ def test_serve_disagg_modules_do_not_import_grpc() -> None:
 
 
 def test_signed_handoff_magic_and_auth_enforcement() -> None:
+    is_sh = disagg_auth.is_signed_handoff_opaque_state
+    build_hdrs = disagg_auth.build_internal_disagg_auth_headers
+    val_req = disagg_auth.validate_internal_disagg_request
     magic = disagg_auth.SIGNED_HANDOFF_OPAQUE_MAGIC
     assert magic == b"\x00TRTLLM_SH1\x00"
-    exact_magic = base64.b64encode(magic).decode("ascii")
+    exact = base64.b64encode(magic).decode("ascii")
     mid_eq = (
         f"{_B64_HANDOFF[0]}={_B64_HANDOFF[1:]}",
         f"{_B64_HANDOFF[:4]}={_B64_HANDOFF[4:]}",
         f"{_B64_HANDOFF[:4]}=={_B64_HANDOFF[4:]}",
         f"{_B64_HANDOFF[:8]}\n{_B64_HANDOFF[8:]}",
     )
-    pos_cases = (_B64_HANDOFF, exact_magic, f"\n{_B64_HANDOFF}", f"==={_B64_HANDOFF}", *mid_eq)
-    assert all(disagg_auth.is_signed_handoff_opaque_state(v) is True for v in pos_cases)
-    neg_cases: tuple[object, ...] = (
+    pos = (_B64_HANDOFF, exact, f"\n{_B64_HANDOFF}", f"==={_B64_HANDOFF}", *mid_eq)
+    assert all(is_sh(v) is True for v in pos)
+    neg: tuple[object, ...] = (
         None,
         "",
         "b3BhcXVl",
         _B64_ZMQ,
         f"AA=={_B64_HANDOFF}",
         "bad!@#",
-        exact_magic[:15],
+        exact[:15],
         f"\xff{_B64_HANDOFF}",
         123,
         _RAW_HANDOFF,
         ["a"],
     )
-    assert all(disagg_auth.is_signed_handoff_opaque_state(v) is False for v in neg_cases)
+    assert all(is_sh(v) is False for v in neg)
 
     req = _gen_req(_B64_HANDOFF)
-    headers = disagg_auth.build_internal_disagg_auth_headers("secret-key", req)
+    headers = build_hdrs("secret-key", req)
     payload = json.dumps(
         {"ctx_info_endpoint": None, "encoded_opaque_state": _B64_HANDOFF},
         sort_keys=True,
@@ -158,37 +148,29 @@ def test_signed_handoff_magic_and_auth_enforcement() -> None:
     ).encode("utf-8")
     expected = hmac.new(b"secret-key", payload, hashlib.sha256).hexdigest()
     assert headers == {disagg_auth.INTERNAL_DISAGG_AUTH_HEADER: f"sha256={expected}"}
-    disagg_auth.validate_internal_disagg_request("secret-key", req, headers)
+    val_req("secret-key", req, headers)
     tampered = _gen_req(base64.b64encode(magic + b"bad").decode("ascii"))
     for bad_req, bad_hdrs in ((req, {}), (tampered, headers)):
         with pytest.raises(ValueError, match="Invalid internal"):
-            disagg_auth.validate_internal_disagg_request("secret-key", bad_req, bad_hdrs)
+            val_req("secret-key", bad_req, bad_hdrs)
 
-    endpoint_req = _gen_req(None, "tcp://10.0.0.1:5000")
+    ep_req = _gen_req(None, "tcp://10.0.0.1:5000")
     for missing_key in (None, ""):
         for state in (_B64_HANDOFF, f"\n{_B64_HANDOFF}", f"==={_B64_HANDOFF}", *mid_eq):
-            bad_req = _gen_req(state)
-            for fn in (
-                lambda r=bad_req: disagg_auth.build_internal_disagg_auth_headers(missing_key, r),
-                lambda r=bad_req: disagg_auth.validate_internal_disagg_request(missing_key, r, {}),
-            ):
-                with pytest.raises(ValueError, match="internal_request_auth_key"):
-                    fn()
-        for non_magic in (_gen_req(_B64_ZMQ), endpoint_req):
+            bad = _gen_req(state)
+            with pytest.raises(ValueError, match="internal_request_auth_key"):
+                build_hdrs(missing_key, bad)
+            with pytest.raises(ValueError, match="internal_request_auth_key"):
+                val_req(missing_key, bad, {})
+        for non_magic in (_gen_req(_B64_ZMQ), ep_req):
             with pytest.warns(FutureWarning, match="internal_request_auth_key"):
-                assert disagg_auth.build_internal_disagg_auth_headers(missing_key, non_magic) == {}
+                assert build_hdrs(missing_key, non_magic) == {}
             with pytest.warns(FutureWarning, match="internal_request_auth_key"):
-                disagg_auth.validate_internal_disagg_request(missing_key, non_magic, {})
-            for fn in (
-                lambda r=non_magic: disagg_auth.build_internal_disagg_auth_headers(
-                    missing_key, r, require_key=True
-                ),
-                lambda r=non_magic: disagg_auth.validate_internal_disagg_request(
-                    missing_key, r, {}, require_key=True
-                ),
-            ):
-                with pytest.raises(ValueError, match="internal_request_auth_key"):
-                    fn()
+                val_req(missing_key, non_magic, {})
+            with pytest.raises(ValueError, match="internal_request_auth_key"):
+                build_hdrs(missing_key, non_magic, require_key=True)
+            with pytest.raises(ValueError, match="internal_request_auth_key"):
+                val_req(missing_key, non_magic, {}, require_key=True)
 
 
 def test_has_cache_transceiver_config_remote_backend(
@@ -207,17 +189,14 @@ def test_has_cache_transceiver_config_remote_backend(
         server = env.build_openai_server(AggConfig(model_name="test-model"))
         no_cfg = SimpleNamespace(cache_transceiver_config=None)
         for gen_be, exec_be, expected in cases:
-            gen1 = SimpleNamespace(
-                args=no_cfg,
-                disagg_transfer_backend=gen_be,
-                _executor=SimpleNamespace(disagg_transfer_backend=exec_be),
-            )
+            ex = SimpleNamespace(disagg_transfer_backend=exec_be)
+            gen1 = SimpleNamespace(args=no_cfg, disagg_transfer_backend=gen_be, _executor=ex)
             monkeypatch.setattr(server, "generator", gen1, raising=False)
             assert server._has_cache_transceiver_config() is expected
-        gen2 = SimpleNamespace(
-            args=no_cfg, _executor=SimpleNamespace(disagg_transfer_backend="NIXL")
+        ex_nixl = SimpleNamespace(disagg_transfer_backend="NIXL")
+        monkeypatch.setattr(
+            server, "generator", SimpleNamespace(args=no_cfg, _executor=ex_nixl), raising=False
         )
-        monkeypatch.setattr(server, "generator", gen2, raising=False)
         assert server._has_cache_transceiver_config() is True
 
 
@@ -353,46 +332,46 @@ def test_postprocess_handlers_redact_non_context_opaque_state() -> None:
 
 
 def test_openai_server_redacts_errors_validation_and_stream_errors(tmp_path: Path) -> None:
+    san = disagg_auth.sanitize_opaque_state_text
     proto_dp = _dp("generation_only")
     llm_dp = LlmDisaggregatedParams(request_type="generation_only", opaque_state=_RAW_HANDOFF)
     assert all(
         _no_handoff_leak(s) for s in (repr(proto_dp), str(proto_dp), repr(llm_dp), str(llm_dp))
     )
-    assert "secret-handoff-payload" not in repr(llm_dp)
-    assert disagg_auth.sanitize_opaque_state_text("boom") == "boom"
-    secret_samples = (
+    assert "secret-handoff-payload" not in repr(llm_dp) and san("boom") == "boom"
+    for sample in (
         f"encoded_opaque_state='{_B64_ZMQ}'",
         f"raw={_RAW_HANDOFF!r}",
         _B64_HANDOFF,
         r'{"err": "\\x00TRTLLM_SH1\\x00secret"}',
         r'{"err": "\u0000TRTLLM_SH1\u0000secret"}',
-    )
-    assert all(disagg_auth.sanitize_opaque_state_text(s) == "[REDACTED]" for s in secret_samples)
+    ):
+        assert san(sample) == "[REDACTED]"
 
     t0 = time.perf_counter()
-    assert disagg_auth.sanitize_opaque_state_text('"TRTLLM_SH1' + r"\"" * 10000) == "[REDACTED]"
-    assert (time.perf_counter() - t0) < 0.2
-
+    assert san('"TRTLLM_SH1' + r"\"" * 10000) == "[REDACTED]" and (time.perf_counter() - t0) < 0.2
     msg = f"fail encoded_opaque_state='{_B64_ZMQ}' raw={_RAW_HANDOFF!r} {_B64_HANDOFF}"
     err_body = bytes(OpenAIServer.create_error_response(msg).body).decode("utf-8")
     assert _B64_ZMQ not in err_body and _no_handoff_leak(err_body)
 
-    class _NestedValidationError(Exception):
+    class _NestedErr(Exception):
         def errors(self) -> list[dict[str, object]]:
+            inp = {
+                "encoded_opaque_state": ["RAW_SECRET_LIST"],
+                "nested": [{"opaque_state": _B64_ZMQ}],
+            }
+            ctx = {"error": ValueError(f"ctx {_B64_HANDOFF}")}
             return [
                 {
                     "type": "value_error",
                     "loc": ("body", "disaggregated_params"),
                     "msg": f"bad {_B64_HANDOFF}",
-                    "input": {
-                        "encoded_opaque_state": ["RAW_SECRET_LIST"],
-                        "nested": [{"opaque_state": _B64_ZMQ}],
-                    },
-                    "ctx": {"error": ValueError(f"ctx {_B64_HANDOFF}")},
+                    "input": inp,
+                    "ctx": ctx,
                 }
             ]
 
-    redacted_val = disagg_auth.redact_validation_error(_NestedValidationError("raw"))
+    redacted_val = disagg_auth.redact_validation_error(_NestedErr("raw"))
     assert "RAW_SECRET_LIST" not in redacted_val and _B64_ZMQ not in redacted_val
     assert _no_handoff_leak(redacted_val) and "disaggregated_params" in redacted_val
 
@@ -430,15 +409,10 @@ async def test_openai_disagg_server_redacts_responses_streams_and_errors(tmp_pat
         server = env.build_disagg_server(DisaggConfig())
         leaky = _dp("context_only")
         chat_rsp = _chat_rsp("context_only")
-        cmpl_rsp = proto.CompletionResponse(
-            model="m",
-            usage=_USAGE,
-            choices=[
-                proto.CompletionResponseChoice(
-                    index=0, text="hi", finish_reason="stop", disaggregated_params=leaky
-                )
-            ],
+        cmpl_ch = proto.CompletionResponseChoice(
+            index=0, text="hi", finish_reason="stop", disaggregated_params=leaky
         )
+        cmpl_rsp = proto.CompletionResponse(model="m", usage=_USAGE, choices=[cmpl_ch])
         resp_rsp = proto.ResponsesResponse.model_construct(
             id="resp_1", model="m", disaggregated_params=leaky
         )
@@ -447,14 +421,14 @@ async def test_openai_disagg_server_redacts_responses_streams_and_errors(tmp_pat
         )
         for rsp in (chat_rsp, cmpl_rsp, resp_rsp):
             http_rsp = server._serialize_response(req_chat, rsp)
-            assert isinstance(http_rsp, JSONResponse)
-            assert _B64_HANDOFF not in bytes(http_rsp.body).decode("utf-8")
+            assert isinstance(http_rsp, JSONResponse) and _B64_HANDOFF not in bytes(
+                http_rsp.body
+            ).decode("utf-8")
         chat_dp = chat_rsp.choices[0].disaggregated_params
         assert chat_dp is not None and chat_dp.encoded_opaque_state == _B64_HANDOFF
 
-        normal_delta = json.dumps(
-            {"choices": [{"delta": {"content": "Set opaque_state='foo' here."}}]}
-        )
+        normal_text = "Set opaque_state='foo' here."
+        normal_delta = json.dumps({"choices": [{"delta": {"content": normal_text}}]})
         closed: list[bool] = []
 
         async def _normal_stream() -> AsyncGenerator[bytes, None]:
@@ -481,7 +455,7 @@ async def test_openai_disagg_server_redacts_responses_streams_and_errors(tmp_pat
         first = chunks[0].decode("utf-8") if isinstance(chunks[0], bytes) else chunks[0]
         assert (
             json.loads(first.removeprefix("data: ").strip())["choices"][0]["delta"]["content"]
-            == "Set opaque_state='foo' here."
+            == normal_text
         )
 
         with patch("tensorrt_llm.serve.openai_disagg_server.logger.error") as mock_log:
@@ -501,12 +475,12 @@ async def test_openai_disagg_server_redacts_responses_streams_and_errors(tmp_pat
             }
             with pytest.raises(HTTPException) as exc_nested:
                 server._handle_exception(HTTPException(status_code=400, detail=nested))
-            assert exc_nested.value.status_code == 400
-            assert exc_nested.value.detail == {
+            exp_nested = {
                 "error": "bad",
                 "encoded_opaque_state": "[REDACTED]",
                 "nested": ["[REDACTED]"],
             }
+            assert exc_nested.value.status_code == 400 and exc_nested.value.detail == exp_nested
             with pytest.raises(HTTPException) as exc_ok:
                 server._handle_exception(RuntimeError("boom"))
             assert exc_ok.value.detail == "Internal server error boom"
@@ -515,17 +489,13 @@ async def test_openai_disagg_server_redacts_responses_streams_and_errors(tmp_pat
         anth_req = AnthropicMessagesRequest(
             model="m", max_tokens=16, messages=[{"role": "user", "content": "hi"}]
         )
-        val_err = ValidationError.from_exception_data(
-            "ChatCompletionRequest",
-            [
-                {
-                    "type": "value_error",
-                    "loc": ("disaggregated_params",),
-                    "input": {"encoded_opaque_state": _B64_HANDOFF},
-                    "ctx": {"error": ValueError("invalid")},
-                }
-            ],
-        )
+        val_item = {
+            "type": "value_error",
+            "loc": ("disaggregated_params",),
+            "input": {"encoded_opaque_state": _B64_HANDOFF},
+            "ctx": {"error": ValueError("invalid")},
+        }
+        val_err = ValidationError.from_exception_data("ChatCompletionRequest", [val_item])
         with patch(
             "tensorrt_llm.serve.openai_disagg_server.convert_anthropic_request", side_effect=val_err
         ):
@@ -573,14 +543,14 @@ async def test_upstream_loggers_sanitize_opaque_state() -> None:
     _assert_clean_logs(mock_anth_log)
 
     client = OpenAIHttpClient(
-        router=MagicMock(), role=ServerRole.GENERATION, max_retries=0, session=MagicMock()
+        router=MagicMock(),
+        role=ServerRole.GENERATION,
+        max_retries=0,
+        session=MagicMock(),
+        internal_disagg_auth_key="secret",
     )
-    client_err = aiohttp.ClientResponseError(
-        MagicMock(),
-        (),
-        status=400,
-        message=f"Bad Request: encoded_opaque_state={_B64_HANDOFF} {_RAW_HANDOFF!r}",
-    )
+    err_msg = f"Bad Request: encoded_opaque_state={_B64_HANDOFF} {_RAW_HANDOFF!r}"
+    client_err = aiohttp.ClientResponseError(MagicMock(), (), status=400, message=err_msg)
     mock_cm = MagicMock(
         __aenter__=AsyncMock(side_effect=client_err), __aexit__=AsyncMock(return_value=False)
     )
