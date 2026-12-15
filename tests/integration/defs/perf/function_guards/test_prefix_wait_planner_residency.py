@@ -161,9 +161,9 @@ def assert_no_fingerprint_work(before, after):
 def assert_resident_state(planner, reference):
     residents = reference.candidates | reference.owners
     assert set(planner._owners) == set(reference.owners), "prefix-state: wrong owner set"
-    assert all(
-        planner._owners[rid] is req for rid, req in reference.owners.items()
-    ), "prefix-state: owner identity changed"
+    assert all(planner._owners[rid] is req for rid, req in reference.owners.items()), (
+        "prefix-state: owner identity changed"
+    )
     assert planner._wait_passes == reference.budgets, "prefix-state: stale or wrong wait budgets"
     assert set(planner._fingerprints) == set(residents), "prefix-state: wrong fingerprint residents"
 
@@ -171,11 +171,15 @@ def assert_resident_state(planner, reference):
     for rid in reference.owners:
         for digest in planner._fingerprints[rid]:
             expected_index.setdefault(digest, set()).add(rid)
-    assert dict(planner._owners_by_digest) == expected_index, "prefix-state: wrong digest memberships"
+    assert dict(planner._owners_by_digest) == expected_index, (
+        "prefix-state: wrong digest memberships"
+    )
 
     for rid, req in residents.items():
         expected_units = (len(req.tokens) - 1) // reference.unit
-        assert len(planner._fingerprints[rid]) == expected_units, "prefix-state: wrong prefix extent"
+        assert len(planner._fingerprints[rid]) == expected_units, (
+            "prefix-state: wrong prefix extent"
+        )
     for (left_id, left), (right_id, right) in combinations(residents.items(), 2):
         shared = _shared_tokens(left, right, reference.unit)
         for depth, (a, b) in enumerate(

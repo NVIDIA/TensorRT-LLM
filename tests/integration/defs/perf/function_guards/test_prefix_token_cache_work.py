@@ -157,14 +157,33 @@ class _ObservedEntry:
 
 def _state(cache: PrefixTokenCache) -> tuple:
     entries = tuple(
-        (eid, entry.text, tuple(entry.ids), entry.split_token, entry.split_char,
-         entry.probe, tuple(entry.checkpoint_token_indices), tuple(entry.checkpoint_chars))
+        (
+            eid,
+            entry.text,
+            tuple(entry.ids),
+            entry.split_token,
+            entry.split_char,
+            entry.probe,
+            tuple(entry.checkpoint_token_indices),
+            tuple(entry.checkpoint_chars),
+        )
         for eid, entry in cache._entries.items()
     )
     buckets = {key: tuple(bucket) for key, bucket in cache._buckets.items()}
-    return (entries, buckets, cache._total_chars, cache._next_id, cache.hits,
-            cache.misses, cache.divergent_hits, cache.resync_failures, cache.disabled,
-            cache.requests, cache.routed, cache.route_failures)
+    return (
+        entries,
+        buckets,
+        cache._total_chars,
+        cache._next_id,
+        cache.hits,
+        cache.misses,
+        cache.divergent_hits,
+        cache.resync_failures,
+        cache.disabled,
+        cache.requests,
+        cache.routed,
+        cache.route_failures,
+    )
 
 
 @contextmanager
@@ -238,9 +257,7 @@ class _Run:
         else:
             assert self.reference.scan("ﬀ")[1] == [(0, 1), (0, 1)]
 
-    def encode(
-        self, text: str, bound: int | None = None, divergent: bool = False
-    ) -> _Work:
+    def encode(self, text: str, bound: int | None = None, divergent: bool = False) -> _Work:
         assert _state(self.cache) == _state(self.plain)
         relevant = set(self.cache._buckets.get(self.cache._bucket_key(text), {}))
         hits, divergent_hits = self.cache.hits, self.cache.divergent_hits
@@ -266,7 +283,9 @@ class _Run:
                 for token in range(0, len(offsets), self.config.checkpoint_tokens)
             ]
             assert list(entry.checkpoint_token_indices) == checkpoint_tokens
-            assert list(entry.checkpoint_chars) == [offsets[token][0] for token in checkpoint_tokens]
+            assert list(entry.checkpoint_chars) == [
+                offsets[token][0] for token in checkpoint_tokens
+            ]
         if bound is not None:
             assert bound < len(text)
             assert self.cache.hits == hits + 1
@@ -300,21 +319,24 @@ def _history(config: PrefixTokenCacheConfig, tokenizer: _Tokenizer) -> str:
     return (atom * (size // len(atom) + 1))[:size]
 
 
-def _extension_bound(tokenizer: _Tokenizer, config: PrefixTokenCacheConfig,
-                     previous: str, query: str) -> int:
+def _extension_bound(
+    tokenizer: _Tokenizer, config: PrefixTokenCacheConfig, previous: str, query: str
+) -> int:
     ids, offsets = tokenizer.scan(previous)
     assert query.startswith(previous) and len(ids) > config.overlap
     return len(query) - offsets[len(ids) - config.overlap][0]
 
 
-def _divergence(tokenizer: _Tokenizer, config: PrefixTokenCacheConfig,
-                history: str, phase: int) -> tuple[str, int]:
+def _divergence(
+    tokenizer: _Tokenizer, config: PrefixTokenCacheConfig, history: str, phase: int
+) -> tuple[str, int]:
     _, offsets = tokenizer.scan(history)
     backoff = tokenizer.width * (2 * config.checkpoint_tokens + tokenizer.expansion + 1)
     checkpoints = [offsets[i][0] for i in range(0, len(offsets), config.checkpoint_tokens)]
     # Choose a checkpoint in ordinary content, with room on both sides.
     point = next(
-        char for char in checkpoints
+        char
+        for char in checkpoints
         if char > max(config.min_chars, backoff) + backoff
         and char + backoff < len(history) - config.overlap * tokenizer.width
     )

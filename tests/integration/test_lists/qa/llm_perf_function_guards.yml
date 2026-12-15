@@ -12,3 +12,4 @@ llm_perf_function_guards:
   - perf/function_guards/test_prefix_wait_planner_residency.py
   - perf/function_guards/test_deferred_router_gemm.py
   - perf/function_guards/test_prefix_token_cache_work.py
+  - perf/function_guards/test_inkling_suffix_work.py

@@ -14,13 +14,13 @@
 # limitations under the License.
 """Shared pytest configuration and opt-in daily reporter for function guard tests."""
 
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -59,9 +59,7 @@ def _card_identity(item: pytest.Item) -> tuple[str, int, str]:
     marker = item.get_closest_marker("function_guard")
     if marker is not None:
         card = marker.kwargs.get("card") or (marker.args[0] if marker.args else None)
-        revision = marker.kwargs.get("revision") or (
-            marker.args[1] if len(marker.args) > 1 else 1
-        )
+        revision = marker.kwargs.get("revision") or (marker.args[1] if len(marker.args) > 1 else 1)
         if isinstance(card, str) and card.strip():
             return card.strip(), int(revision), rel_path
     return Path(rel_path).stem, 1, rel_path
