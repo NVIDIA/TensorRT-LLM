@@ -1316,9 +1316,6 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
         raw_input_ids: Optional[torch.Tensor],
         position_ids: Optional[torch.Tensor],
         mm_inputs: PreparedLlmInputs,
-        lora_params=None,
-        spec_metadata=None,
-        resource_manager=None,
         **forward_kwargs,
     ) -> Dict:
         """Build Gemma4-specific language-model forward arguments.
@@ -1351,10 +1348,6 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
         return {
             "mm_token_type_ids": mm_token_type_ids,
             "ple_input_ids": ple_input_ids,
-            "lora_params": lora_params,
-            "spec_metadata": spec_metadata,
-            "resource_manager": resource_manager,
-            "orig_input_ids": raw_input_ids,
         }
 
     @property

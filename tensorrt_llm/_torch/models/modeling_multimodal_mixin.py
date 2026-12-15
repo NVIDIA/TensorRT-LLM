@@ -1704,7 +1704,9 @@ class MultimodalModelMixin:
     ) -> dict[str, Any]:
         """Return model-specific arguments for the inner language-model forward.
 
-        The attention metadata identifies context and generation requests in this batch.
+        `get_language_model_forward_kwargs` already passes the common, speculative-decoding and
+        LoRA arguments; an entry returned here replaces the one it built. The attention metadata
+        identifies context and generation requests in this batch.
         """
         return {}
 
@@ -1720,14 +1722,26 @@ class MultimodalModelMixin:
         return_context_logits: bool,
         **forward_kwargs: Any,
     ) -> dict[str, Any]:
-        """Build common and model-specific inner language-model forward arguments."""
+        """Build common and model-specific inner language-model forward arguments.
+
+        Besides the inputs, the language model gets what speculative decoding and LoRA need:
+        `spec_metadata`; `resource_manager`, through which a one-engine drafter finds the KV cache
+        manager it shares with the target; `orig_input_ids`, the prompt's token IDs, which the
+        drafter reads when fused `inputs_embeds` replace `input_ids` on a step with media; and
+        `lora_params`, which the engine passes only while LoRA is active.
+        """
         llm_kwargs = {
             "attn_metadata": attn_metadata,
             "input_ids": input_ids,
             "position_ids": position_ids,
             "inputs_embeds": inputs_embeds,
             "return_context_logits": return_context_logits,
+            "spec_metadata": forward_kwargs.get("spec_metadata"),
+            "resource_manager": forward_kwargs.get("resource_manager"),
+            "orig_input_ids": raw_input_ids,
         }
+        if forward_kwargs.get("lora_params") is not None:
+            llm_kwargs["lora_params"] = forward_kwargs["lora_params"]
         llm_kwargs.update(
             self.get_language_model_extra_forward_kwargs(
                 attn_metadata=attn_metadata,

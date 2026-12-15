@@ -1341,7 +1341,7 @@ def test_the_merge_hooks_are_the_raw_embedding_and_the_embed_carrying_ids():
 
 
 def test_speculative_decoding_and_lora_arguments_reach_the_decoder():
-    """The mixin's default `get_language_model_extra_forward_kwargs` returns `{}`.
+    """The mixin hands the decoder what speculative decoding and LoRA need.
 
     The decoder's `forward` defaults these arguments to None rather than
     complaining, so dropping them would be silent. A one-engine drafter needs
@@ -1356,22 +1356,24 @@ def test_speculative_decoding_and_lora_arguments_reach_the_decoder():
     lora = {"whatever": 1}
     resource_manager = object()
     raw_input_ids = torch.arange(3, dtype=torch.int32)
-    extra = wrapper.get_language_model_extra_forward_kwargs(
+    kwargs = wrapper.get_language_model_forward_kwargs(
+        attn_metadata=_attn(num_contexts=1),
+        input_ids=None,
         raw_input_ids=raw_input_ids,
         position_ids=None,
+        inputs_embeds=None,
         mm_inputs=None,
+        return_context_logits=False,
         spec_metadata=spec,
         lora_params=lora,
         resource_manager=resource_manager,
         text_token_indices=None,
     )
 
-    assert extra == {
-        "spec_metadata": spec,
-        "lora_params": lora,
-        "resource_manager": resource_manager,
-        "orig_input_ids": raw_input_ids,
-    }
+    assert kwargs["spec_metadata"] is spec
+    assert kwargs["lora_params"] is lora
+    assert kwargs["resource_manager"] is resource_manager
+    assert kwargs["orig_input_ids"] is raw_input_ids
 
     # And end to end through the mixin's forward: the decoder stub records them.
     input_ids = torch.arange(3, dtype=torch.int32)
