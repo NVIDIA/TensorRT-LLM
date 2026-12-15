@@ -52,6 +52,7 @@ struct GpuCacheTierConfig
     std::vector<int> transfer;     //!< destinations permitted for explicit transferBlocks() / prefetch()
     std::vector<int> restore;      //!< ordered destinations permitted on resume() / prefix reuse
     std::vector<int> skipGroups;   //!< layer groups that allocate no slots at this tier
+    bool readInPlace = true;       //!< whether GPU kernels read compressed pages directly (false = decode to level 0)
 
     [[nodiscard]] CacheTier tier() const noexcept
     {
@@ -221,6 +222,11 @@ inline CacheTier cacheTierOf(CacheTierConfig const& cfg)
             }
             else
             {
+                bool readInPlace = false;
+                if constexpr (std::is_same_v<T, GpuCacheTierConfig>)
+                {
+                    readInPlace = c.readInPlace;
+                }
                 return TierLevelSpec{
                     .tier = c.tier(),
                     .codecIndex = c.codecIndex,
@@ -228,6 +234,7 @@ inline CacheTier cacheTierOf(CacheTierConfig const& cfg)
                     .transfer = c.transfer,
                     .restore = c.restore,
                     .skipGroups = c.skipGroups,
+                    .readInPlace = readInPlace,
                 };
             }
         },

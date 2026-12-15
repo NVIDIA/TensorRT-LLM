@@ -1345,12 +1345,12 @@ void StorageManager::bindDefaultTransitionTransfers()
             bool const srcIsLevel0 = src == kHotLevel;
             bool const dstIsLevel0 = dst == kHotLevel;
             TransitionTransferFn fn;
-            if (srcIsHot != dstIsHot)
+            if (srcIsLevel0 != dstIsLevel0)
             {
                 fn = [this, dst, src](LayerGroupId lg, PageIndexPair const* pairs, size_t count, CUstream s)
                 { submitNativeEncodedTransfer(dst, src, lg, pairs, count, s); };
             }
-            else if (srcIsHot || cacheFormat(src) == cacheFormat(dst))
+            else if (srcIsLevel0 || cacheFormat(src) == cacheFormat(dst))
             {
                 fn = [this, dst, src](LayerGroupId lg, PageIndexPair const* pairs, size_t count, CUstream s)
                 { submitRawCopyTransfer(dst, src, lg, pairs, count, s); };
@@ -2739,7 +2739,7 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
     TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
     bool const srcIsHot = srcLevel == kHotLevel;
     CacheLevel const coldLevel = srcIsHot ? dstLevel : srcLevel;
-    PoolGroupIndex const encodedPgIdx = getPoolGroupIndex(encodedLevel, batchingLayerGroupId);
+    PoolGroupIndex const coldPgIdx = getPoolGroupIndex(coldLevel, batchingLayerGroupId);
     size_t const coldPageBytes = slotSize(coldLevel, coldPgIdx).at(PoolIndex{0});
     FormatLayout& layout = formatLayout(coldLevel);
     auto encodeBatch = [this, &layout, batchingLayerGroupId](
