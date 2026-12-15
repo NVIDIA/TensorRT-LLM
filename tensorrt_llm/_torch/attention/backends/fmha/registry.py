@@ -49,6 +49,7 @@ DEFAULT_FMHA_LIBS = (
     "gqa_split_kv",
     "gqa_segmented",
     "gqa_decode",
+    "deterministic",
     "flashinfer_trtllm_gen",
     *FMHA_LIB_GROUPS["fallback"],
 )

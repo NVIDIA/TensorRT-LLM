@@ -62,6 +62,18 @@ def test_prims_ts_precedes_trtllm_gen_in_default_order() -> None:
     assert names.index(PRIMS_TS_SPARSE_MLA) < names.index("trtllm_gen")
 
 
+def test_deterministic_precedes_flashinfer_and_can_be_overridden(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    names = _enabled_names()
+    assert names.index("deterministic") < names.index("flashinfer_trtllm_gen")
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "deterministic,fallback")
+    assert _enabled_names() == ("deterministic", *NATIVE_LIBS)
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "-deterministic")
+    assert "deterministic" not in _enabled_names()
+
+
 def test_default_fmha_libs_include_prims_ts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
 

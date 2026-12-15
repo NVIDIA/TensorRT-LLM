@@ -39,6 +39,7 @@ Example:
 """
 
 import math
+import os
 import re
 from functools import lru_cache
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
@@ -63,6 +64,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantMode
 
 from .interface import FmhaPhase, FmhaPrewarmConfig
+from .native import NativeFmha
 from .phased import FmhaParams, PhasedFmha
 from .registry import fmha_lib
 from .utils import (
@@ -218,6 +220,14 @@ def _install_flashinfer_mla_decode_tuning_config_cache() -> None:
 
 if IS_FLASHINFER_AVAILABLE:
     _install_flashinfer_mla_decode_tuning_config_cache()
+
+
+def deterministic_attention_requested() -> bool:
+    """Whether the environment asks for attention with a fixed reduction order."""
+    return (
+        os.getenv("FORCE_DETERMINISTIC") == "1"
+        or os.getenv("FORCE_ATTENTION_KERNEL_DETERMINISTIC") == "1"
+    )
 
 
 def _get_bmm1_scale_log2(bmm1_scale: torch.Tensor) -> torch.Tensor:
@@ -426,6 +436,13 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
     An attention backend using pure trtllm-gen kernels from flashinfer.
     """
 
+    # This API cannot request a fixed KV reduction. When deterministic attention is
+    # requested, a library registered on top of this one for its own kernels is left
+    # out unless it sets ``_supports_deterministic``, and this library itself takes
+    # only the requests the fallback FMHA does not serve (``_defers_to_fallback``).
+    _supports_deterministic = False
+    _defers_to_fallback = False
+
     # Default KV layout for flashinfer
     # HND = [max_num_pages, kv_factor, num_kv_heads, page_size, head_dim]
     DEFAULT_KV_LAYOUT = "HND"
@@ -491,6 +508,9 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         self._layout = self.DEFAULT_KV_LAYOUT
         # Read once so the hot path is not sensitive to later environment changes.
         self._enable_pdl = get_env_enable_pdl()
+        self._defers_to_fallback = (
+            type(self) is FlashInferTrtllmGenFmha and deterministic_attention_requested()
+        )
 
         # Lazily set on the first forward() call from the query device.
         self._multi_processor_count: Optional[int] = None
@@ -599,6 +619,16 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
+        if (
+            cls is not FlashInferTrtllmGenFmha
+            and not cls._supports_deterministic
+            and deterministic_attention_requested()
+        ):
+            # Leave the layer to the deterministic FMHA library, then to the
+            # fallback, and last to the plain TRTLLM-Gen library.
+            logger.debug(f"{cls.__name__} is unavailable: deterministic attention is enabled.")
+            return False
+
         if not cls.is_environment_available():
             return False
 
@@ -738,6 +768,14 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         *,
         phase: Optional[FmhaPhase] = None,
     ) -> bool:
+        if self._defers_to_fallback and self._fallback_serves(
+            q, k, v, metadata, forward_args, phase
+        ):
+            logger.debug(
+                "FlashInfer trtllm-gen fmha library does not support request: deterministic "
+                "attention is enabled and the fallback FMHA serves it."
+            )
+            return False
         supported, reason = self._is_supported_with_reason(
             q,
             k,
@@ -750,6 +788,35 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         if not supported:
             logger.debug(f"FlashInfer trtllm-gen fmha library does not support request: {reason}")
         return supported
+
+    def _fallback_serves(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+        phase: Optional[FmhaPhase],
+    ) -> bool:
+        """Whether enabled native libraries can cover every requested phase."""
+        manager = getattr(self.attn, "_fmha_manager", None)
+        native_libs = tuple(
+            lib for lib in getattr(manager, "fmha_libs", ()) if isinstance(lib, NativeFmha)
+        )
+        if not native_libs:
+            return False
+        phases: tuple[FmhaPhase | None, ...] = (phase,)
+        if (
+            phase is None
+            and forward_args.attention_input_type == AttentionInputType.mixed
+            and metadata.num_contexts
+            and metadata.num_generations
+        ):
+            phases = (FmhaPhase.CONTEXT, FmhaPhase.GENERATION)
+        return all(
+            any(lib.is_supported(q, k, v, metadata, forward_args, phase=p) for lib in native_libs)
+            for p in phases
+        )
 
     def _is_supported_with_reason(
         self,
@@ -797,7 +864,8 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         has_low_precision_kv_cache = kv_cache_dtype in (DataType.FP8, DataType.NVFP4)
 
         if (
-            phase in (None, FmhaPhase.CONTEXT)
+            not self._supports_deterministic
+            and phase in (None, FmhaPhase.CONTEXT)
             and not has_low_precision_kv_cache
             and q.dtype == torch.bfloat16
             and 0 < meta.num_contexts <= 4
@@ -1284,7 +1352,8 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
                 attn.context_fmha_head_dim_per_stage_kv,
             ):
                 return
-            flashinfer.prefill.trtllm_batch_context_with_kv_cache(
+            self._run_attention(
+                FmhaPhase.CONTEXT,
                 query=query,
                 kv_cache=(kv_pool, kv_pool),
                 workspace_buffer=fmha_workspace,
@@ -1517,7 +1586,8 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
     ) -> None:
         """Generation attention over the cache the preprocess wrote: q_len_per_req tokens per request, or for
         non-uniform q lengths (q_len_per_req None) max_q_len and cu_seqlens."""
-        flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+        self._run_attention(
+            FmhaPhase.GENERATION,
             query=q,
             kv_cache=(kv_pool, kv_pool),
             workspace_buffer=fmha_workspace,
@@ -1542,6 +1612,12 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             ),
             multi_ctas_kv_counter_buffer=self._get_multi_ctas_kv_counter_buffer(),
         )
+
+    def _run_attention(self, phase: FmhaPhase, **kwargs) -> None:
+        if phase == FmhaPhase.CONTEXT:
+            flashinfer.prefill.trtllm_batch_context_with_kv_cache(**kwargs)
+        else:
+            flashinfer.decode.trtllm_batch_decode_with_kv_cache(**kwargs)
 
     def run_mla_generation(
         self,

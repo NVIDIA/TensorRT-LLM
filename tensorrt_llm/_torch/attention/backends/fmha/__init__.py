@@ -16,6 +16,7 @@
 from .beam_shared_prefix import BeamSharedPrefixFmha  # noqa: F401
 from .combined import CombinedFmha
 from .cute_dsl_mla import CuteDslMlaFmha
+from .deterministic import DeterministicFmha
 from .fallback import NATIVE_FMHA_LIBS, FallbackFmha
 from .flash_attn4_generation import FlashAttn4GenerationFmha  # noqa: F401
 from .flash_mla import FlashMlaFmha
@@ -51,6 +52,7 @@ __all__ = [
     "CombinedFmha",
     "CuteDslMlaFmha",
     "DEFAULT_FMHA_LIBS",
+    "DeterministicFmha",
     "FMHA_LIBS",
     "FMHA_LIB_GROUPS",
     "FallbackFmha",
