@@ -23,6 +23,7 @@ capabilities (`compute.py`: each helper, or `NATIVE_COMPUTE`), not its name.
 | SM100/103/107, `kv_cache_config.dtype="fp8"` | `CSA2PrimsTS` | PrimTS sparse MLA reading packed FP8 SWA / NVFP4 MAIN |
 | SM100 family, eager context tiles with 64 query heads whose phase shares one converted-KV bank: native provider on FP8 KV caches, PrimTS on the `fp8` one | `CSA2TrtllmAttention.forward_fused_context` | Fused sparse context kernel (`csa2_sparse_context`) over the shared E4M3 bank |
 | SM100 family, native provider | `CSA2TrtllmAttention.forward` | Native trtllm-gen dynamic sparse MLA |
+| SM103, native provider, scaled SWA generation tiles with 8 query heads (128 SWA, 0 or 512 main, up to 64 rows) | `CSA2TrtllmAttention._forward_direct` | CuTe DSL (`<= 12` Full / `<= 16` SWA BF16) or SM103 CUDA H8 (`csa2Sm103Kernels`, optional MXFP8 O-A input epilogue) |
 | SM100 family, native provider, generation tiles with 64 query heads | `CSA2TrtllmAttention.forward_fused_decode` | Fused sparse decode kernel |
 | SM103, native provider, E4M3-staged generation tiles of ratio-2 layers with 64 query heads and at least 1024 rows per rank | `CSA2TrtllmAttention._forward_gen_fmha` | `gen_fmha` sparse MLA core |
 | SM120/121, checkpoints without candidate consumers | `CSA2FlashInfer` | FlashInfer BF16 FA2 |
@@ -203,7 +204,14 @@ resolved to, which its Reuse layers attend unmapped; on SM100/SM103 a keys-as-M
 source also exports its decoded main rows, which those Reuse layers copy in
 instead of decoding them again. On SM100/SM103, when the small-M O-A follows,
 the launch writes its output rotated back by the query's RoPE angle, so the O-A
-runs without inverse RoPE.
+runs without inverse RoPE. On SM103, scaled-SWA native-provider TP8 8-head
+`(128, 0|512)` tiles extend direct decode up to 64 rows via `csa2Sm103Kernels`:
+BF16 calls stay on CuTe DSL for `<= 12` rows (Full) / `<= 16` rows (SWA) and use
+`csa2_h8_sparse_decode` above that crossover; when O-A takes grouped MXFP8 input
+(`groups == 1`), its epilogue writes the O-A projection's inverse-RoPE MXFP8
+input directly for `1..64` rows. Low-M (`<= 64` rows) `rms_norm_mxfp8`
+(`N=1280`) and `inverse_rope_mxfp8` (`N=4096`) also dispatch to SM103 PDL CUDA
+kernels in `csa2Sm103Kernels`.
 
 Other generation tiles with 64 query heads per rank over 528-byte scaled SWA
 records, except the `gen_fmha` tiles below, do not stage either:
@@ -412,8 +420,9 @@ and multi-query verification invalidate unsafe hints. Emission state resets
 before replay when row ownership changes and on target/draft transitions. Candidate-restricted Reindex does not consume temporal hints from
 an incompatible selection domain.
 
-On SM103 (GB300), bitwise-exact native CUDA and CuTe DSL fast paths accelerate
-decode while retaining the upstream CuTe DSL / DeepGEMM paths as fallbacks:
+On SM103 (GB300), native CUDA and CuTe DSL fast paths accelerate decode,
+context staging, and bounded replay while retaining the upstream CuTe DSL /
+DeepGEMM / PyTorch paths as fallbacks:
 block-mapped Top-K (`csa2_sparse_topk_blocks_sm103`, width 16384 -> 512),
 single-CTA mapped radix Top-K (`csa2_mapped_radix_topk_sm103`, width <= 16384 -> 512),
 1-wave multi-CTA/SM ReindexSelect (`csa2_reindex_select_sm103` for batches above
@@ -421,10 +430,26 @@ one 8-CTA CuTe DSL wave, `num_sms // 8 < rows <= 48`, while `1..num_sms // 8`
 stay on the CuTe DSL cluster kernel), fused Pre-MQA metadata + DeepGEMM schedule
 (`csa2_pre_mqa_metadata_sm103`), fused FP8 staging compaction/dedup and
 dynamic-scale dequantization (`csa2_stage_compact_dedup_sm103`,
-`csa2_stage_dequant_sm103`), and work-balanced multi-request paged MQA full
-logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512). Setting
-`TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` disables all six SM103 fast paths at
-runtime and restores the upstream CuTe DSL / DeepGEMM implementations.
+`csa2_stage_dequant_sm103`), work-balanced multi-request paged MQA full
+logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512),
+the SM103 TP8 8-head direct decode (`csa2_h8_sparse_decode`) and low-M MXFP8
+projection kernels (`csa2_rms_norm_mxfp8_1280`, `csa2_invrope_mxfp8_4096`),
+prefill prefix-key gather (`csa2_prefix_gather_sm103`, `total_keys <= 65536`,
+bitwise-exact), context worklist FP8 shared-bank staging
+(`csa2_shared_compact_worklist_sm103`, `csa2_shared_decode_worklist_sm103`,
+`plan.main_rows >= 32768`, 528-byte scaled SWA format, bitwise-exact with
+cross-group MAIN reuse), and
+ratio-1 bounded-replay BF16 D=512 gather-RMSNorm
+(`csa2_gather_rmsnorm_bf16_d512_sm103`, selected rows `> 64` and `>= 65%` of
+packed rows, single FP32 rounding matching `flashinfer_rmsnorm` within 1 BF16
+ULP). Setting `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` before worker startup
+disables these SM103 CSA2 fast paths at runtime and restores the upstream
+implementations (CuTe DSL / DeepGEMM indexer, CuTe DSL direct decode `<= 16`
+rows and FP8 staging + native FMHA for `17..64` rows, Triton RMSNorm/InvRoPE
+MXFP8, and the upstream prefix/staging/RMSNorm paths; changing the flag after
+startup neither replaces already-captured CUDA graph nodes nor recomputes the
+startup workspace reserve; switching kernels changes summation order / up to 1
+BF16 ULP; restart the worker when toggling it).
 
 ## Cache lifecycle and speculation
 
@@ -488,7 +513,9 @@ Native staged attention uses CuTe DSL gather/dequantization on SM100
 to read selected packed rows directly into the BF16 or FP8 staging pools,
 including strided main/index views; the staging kernels resolve logical main
 selections through the owner's live page table. Invalid read slots produce
-zero rows. The packing and
+zero rows. On SM103, large FP8 shared-bank context plans (`main_rows >= 32768`)
+use the worklist staging kernels to decode only selected MAIN rows and reuse
+unchanged MAIN rows across index-source groups of the same KV owner. The packing and
 unpacking helpers in `quantization.py` remain the reference fallback for
 unsupported gather layouts or hardware.
 

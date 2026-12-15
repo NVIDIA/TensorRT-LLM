@@ -23,6 +23,7 @@ import ast
 import collections
 import inspect
 import threading
+from collections.abc import Callable
 from unittest.mock import Mock, patch
 
 import pytest
@@ -267,6 +268,18 @@ def test_fill_gate_wiring():
 
     def gate(*, can_forward=False, complete=False, progress=False, warmup=False):
         class Stub:
+            _benchmark_sweep: bool
+            _benchmark_gate_rearm_pending: bool
+            is_warmup: bool
+            _gpu_keepalive: Mock
+            _benchmark_gen_transfer_made_progress: Callable[[], bool]
+            _benchmark_transfer_progress_global: bool
+            _is_benchmark_disagg_fill_complete: Callable[[object, bool], bool]
+            _fail_if_fill_gate_stalled: Mock
+            _benchmark_fill_phase_active: bool
+            _fill_admit_cap: int
+            _benchmark_fill_stall_since: float | None
+            _benchmark_completed_gen_transfer_ids: set[int]
             _check_benchmark_disagg_gate = pe.PyExecutor._check_benchmark_disagg_gate
 
         stub = Stub()

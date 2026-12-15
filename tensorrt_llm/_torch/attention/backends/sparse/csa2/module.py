@@ -1236,13 +1236,91 @@ class DeepseekV41Attention(nn.Module):
         )
         return x
 
+    # GB300 crossover where projecting M rows + fused gather-RMSNorm beats index_select + GEMM.
+    _SM103_GATHER_RMSNORM_MIN_PCT = 65
+
+    def _select_global_inputs(
+        self,
+        x: torch.Tensor,
+        metadata: CSA2TrtllmMetadata,
+        global_hidden_states: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        cand = metadata.global_source_gather_indices(self.layer.layer_idx, x, global_hidden_states)
+        comp = self.compressor
+        if (
+            cand is not None
+            and comp is not None
+            and comp.ratio == 1
+            and comp.head_dim == 512
+            and not self.rotary_emb.is_neox
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+        ):
+            from tensorrt_llm._torch.modules.rms_norm import IS_FLASHINFER_AVAILABLE
+
+            from .compressor import COMPRESS_DECODE_MAX_ROWS
+            from .sm103_support import sm103_aux_supported
+
+            norm = comp.norm
+            ok = (
+                IS_FLASHINFER_AVAILABLE
+                and isinstance(norm, RMSNorm)
+                and not norm.use_gemma
+                and not norm.use_cuda_tile
+                and not norm.return_hp_output
+                and not (norm.is_nvfp4 and norm.nvfp4_scale is not None)
+                and not norm.fp8_per_token_out
+                and norm.fp8_scale is None
+            )
+            w = norm.weight if ok else None
+            ok = (
+                w is not None
+                and w.is_cuda
+                and w.device == x.device
+                and w.is_contiguous()
+                and w.dtype == torch.bfloat16
+                and w.numel() == 512
+                and w.data_ptr() % 16 == 0
+                and cand.is_cuda
+                and cand.device == x.device
+                and cand.is_contiguous()
+                and cand.dim() == 1
+                and cand.dtype in (torch.int32, torch.int64)
+            )
+            n_sel = cand.numel() if ok else 0
+            if (
+                n_sel > COMPRESS_DECODE_MAX_ROWS
+                and 100 * n_sel >= self._SM103_GATHER_RMSNORM_MIN_PCT * x.shape[0]
+            ):
+                if sm103_aux_supported(x.device.index):
+                    return None, cand
+        return metadata.select_global_source(self.layer.layer_idx, x, global_hidden_states), None
+
     def _prepare_global(
-        self, hidden_states, global_hidden_states, compression, compressed_positions
+        self,
+        hidden_states,
+        global_hidden_states,
+        compression,
+        compressed_positions,
+        *,
+        global_source_indices=None,
     ):
         main_kv = index_k = None
         if self.compressor is not None:
             if compressed_positions is None:
                 raise ValueError("Full CSA2 mode requires compressed positions")
+            if global_source_indices is not None:
+                proj = bf16_projection(self.compressor.wkv, hidden_states)
+                w, eps = self.compressor.norm.weight, float(self.compressor.norm.variance_epsilon)
+                ok = proj.is_cuda and proj.dtype == torch.bfloat16
+                ok = ok and proj.shape == (hidden_states.shape[0], 512) and proj.stride(1) == 1
+                if ok and proj.stride(0) % 16 == 0 and proj.data_ptr() % 32 == 0:
+                    op = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512_sm103
+                    main_kv = op(proj, global_source_indices, w, eps)
+                else:
+                    main_kv = self.compressor.norm(proj.index_select(0, global_source_indices))
+                return main_kv, bf16_projection(self.index_wk, main_kv)
             global_input = hidden_states if global_hidden_states is None else global_hidden_states
             if global_input.shape[0] == 0:
                 if compressed_positions.numel() != 0:
@@ -1286,12 +1364,13 @@ class DeepseekV41Attention(nn.Module):
             raise ValueError("Only a Full CSA2 layer can precompute global KV")
         if layer_idx in metadata.csa2_precomputed_kv_layers:
             raise ValueError("CSA2 global KV was already precomputed for this forward")
-        source = metadata.select_global_source(layer_idx, hidden_states, None)
+        source, gather_idx = self._select_global_inputs(hidden_states, metadata)
         main_kv, index_k = self._prepare_global(
             hidden_states,
             source,
             metadata.get_compression_batch(layer_idx),
             metadata.get_compressed_positions(layer_idx),
+            global_source_indices=gather_idx,
         )
         metadata.kv_cache_manager.write_global(
             self.layer.kv_source,
@@ -1311,12 +1390,17 @@ class DeepseekV41Attention(nn.Module):
         *,
         skip_global: bool = False,
         skip_weights: bool = False,
+        global_source_indices: torch.Tensor | None = None,
     ):
         main_kv, index_k = (
             (None, None)
             if skip_global
             else self._prepare_global(
-                hidden_states, global_hidden_states, compression, compressed_positions
+                hidden_states,
+                global_hidden_states,
+                compression,
+                compressed_positions,
+                global_source_indices=global_source_indices,
             )
         )
         index_weights = None
@@ -1588,6 +1672,17 @@ class DeepseekV41Attention(nn.Module):
         )
         return self._reduce_o_b(projected)
 
+    def _o_b_quantizes_mxfp8(self) -> bool:
+        linear = self.o_b_proj
+        return (
+            isinstance(linear.quant_method, MXFP8LinearMethod)
+            and linear.quant_method.use_cutlass
+            and not linear.reduce_output
+            and linear.bias is None
+            and getattr(linear, "lora", None) is None
+            and not is_torch_compiling()
+        )
+
     def _project_output_mxfp8(self, output, positions, prequantized=None, out=None):
         """O-A as MXFP8 GEMMs with inverse RoPE fused into quantization, then O-B; else None.
 
@@ -1611,14 +1706,7 @@ class DeepseekV41Attention(nn.Module):
 
         # Without a TP reduction, O-B consumes the latent quantized in the O-A epilogue.
         linear = self.o_b_proj
-        quantize = (
-            isinstance(linear.quant_method, MXFP8LinearMethod)
-            and linear.quant_method.use_cutlass
-            and not linear.reduce_output
-            and linear.bias is None
-            and getattr(linear, "lora", None) is None
-            and not is_torch_compiling()
-        )
+        quantize = self._o_b_quantizes_mxfp8()
         o_lora = grouped_output_mxfp8(
             output.reshape(rows, -1),
             positions.contiguous(),
@@ -1949,12 +2037,10 @@ class DeepseekV41Attention(nn.Module):
             if self.layer.mode == CSA2Mode.FULL
             else None
         )
-        global_source = (
-            attn_metadata.select_global_source(
-                self.layer.layer_idx, hidden_states, global_hidden_states
-            )
+        global_source, gi = (
+            self._select_global_inputs(hidden_states, attn_metadata, global_hidden_states)
             if self.compressor is not None and not precomputed
-            else None
+            else (None, None)
         )
         overlap = (
             self.aux_stream is not None
@@ -2000,7 +2086,7 @@ class DeepseekV41Attention(nn.Module):
                 index_ready = self._descriptors_done
             if (
                 self.layer.mode == CSA2Mode.FULL
-                and global_source is not None
+                and (global_source is not None or gi is not None)
                 and attn_metadata.num_ctx_tokens == 0
             ):
                 # The index weights and the paged indexer descriptors need neither each other
@@ -2024,9 +2110,9 @@ class DeepseekV41Attention(nn.Module):
                     self._weights_done.record()
             with torch.cuda.stream(self.aux_stream):
                 self._prepare_start.wait()
-                for tensor in (hidden_states, global_source, compressed_positions):
-                    if tensor is not None:
-                        tensor.record_stream(self.aux_stream)
+                for t in (hidden_states, global_source, gi, compressed_positions):
+                    if t is not None:
+                        t.record_stream(self.aux_stream)
                 auxiliary = self._prepare_auxiliary(
                     hidden_states,
                     global_source,
@@ -2034,6 +2120,7 @@ class DeepseekV41Attention(nn.Module):
                     compressed_positions,
                     skip_global=precomputed,
                     skip_weights=weights_stream is not None,
+                    global_source_indices=gi,
                 )
                 self._prepare_done.record()
             if weights_stream is not None:
@@ -2262,6 +2349,7 @@ class DeepseekV41Attention(nn.Module):
                 compression,
                 compressed_positions,
                 skip_global=precomputed,
+                global_source_indices=gi,
             )
         index_weights, main_kv, index_k = auxiliary
         from tensorrt_llm._torch.attention.backends.interface import (
@@ -2350,6 +2438,51 @@ class DeepseekV41Attention(nn.Module):
         if prefetch_ctas and self._prefetch_events is None:
             self._prefetch_events = (torch.cuda.Event(), torch.cuda.Event())
         rotated_back = direct and self._o_a_takes_rotated_back(q, positions)
+        direct_h8_mxfp8 = None
+        o_a_mxfp8_scale = getattr(self, "_o_a_mxfp8_scale", None)
+        fp8_alpha = getattr(self, "_fp8_alpha", None)
+        if (
+            direct
+            and self._compute_helper is None
+            and getattr(self.backend, "swa_cache_format", None) == "swa"
+            and getattr(self.backend, "compute_backend", "trtllm") != "prims_ts"
+            and not rotated_back
+            and attn_metadata.num_ctx_tokens == 0
+            and q.dtype == torch.bfloat16
+            and extra_width in (0, 512)
+            and o_a_mxfp8_scale is not None
+            and fp8_alpha is not None
+            and (
+                self.num_heads_tp,
+                self.n_local_groups,
+                self.qk_head_dim,
+                self.qk_nope_head_dim,
+                self.qk_rope_head_dim,
+                *self.o_a_proj.shape[::2],
+                self.layout.window_size,
+            )
+            == (8, 1, 512, 448, 64, 1, 4096, 128)
+            and not self.inverse_rotary_emb.is_neox
+            and self._rope_tables_match()
+            and positions.dtype == torch.int32
+            and positions.reshape(-1).is_contiguous()
+            and not self._small_m_o_a_fits(q, positions)
+        ):
+            from .direct_decode import h8_sm103_enabled
+            from .projection import grouped_output_mxfp8_ready
+
+            if h8_sm103_enabled(q.get_device()) and grouped_output_mxfp8_ready(
+                q.device,
+                q.shape[0],
+                self.o_a_proj,
+                o_a_mxfp8_scale,
+                fp8_alpha,
+                self._o_b_quantizes_mxfp8(),
+            ):
+                direct_h8_mxfp8 = (
+                    q.new_empty((1, q.shape[0], 4096), dtype=torch.float8_e4m3fn),
+                    q.new_empty(pad_up(q.shape[0], 128) * 128, dtype=torch.uint8),
+                )
         state = CSA2ForwardState(
             metadata=attn_metadata,
             swa_kv=swa,
@@ -2368,17 +2501,20 @@ class DeepseekV41Attention(nn.Module):
             else None,
             output_fp8=output_fp8,
             output_mxfp8=output_mxfp8,
+            direct_h8_mxfp8=direct_h8_mxfp8,
             query_rope=(positions.reshape(-1), self.rotary_emb.rotary_cos_sin) if direct else None,
             output_rope=rotated_back,
             decode_start=self._prefetch_events[0] if prefetch_ctas else None,
             rows_published=publish_rows or swa_fused_done,
         )
-        if output_fp8 is not None or (
-            output_mxfp8 is not None and 0 < attn_metadata.num_ctx_tokens == q.shape[0]
+        if (
+            output_fp8 is not None
+            or (output_mxfp8 is not None and 0 < attn_metadata.num_ctx_tokens == q.shape[0])
+            or direct_h8_mxfp8 is not None
         ):
-            # The fused context kernel, or a PrimTS context plan offered the grouped MXFP8 O-A
-            # input (only plans that write it are), writes the O-A input instead of the BF16
-            # output.
+            # The fused context kernel, a PrimTS context plan offered the grouped MXFP8 O-A
+            # input (only plans that write it are), or the H8 MXFP8 kernel writes the O-A input
+            # instead of the BF16 output.
             output = _unwritten_rows(q.device, q.shape[0], q[0].numel()).view(q.shape)
         else:
             output = torch.empty_like(q, memory_format=torch.contiguous_format)
@@ -2407,7 +2543,7 @@ class DeepseekV41Attention(nn.Module):
                     else AttentionInputType.generation_only
                 ),
                 attention_sinks=self.attn_sink,
-                output=output[start:end].flatten(1),
+                output=None if direct_h8_mxfp8 is not None else output[start:end].flatten(1),
                 sparse_backend_args=CSA2BackendForwardArgs(
                     swa_cache_format=self.backend.swa_cache_format,
                     state=state,
@@ -2453,10 +2589,11 @@ class DeepseekV41Attention(nn.Module):
                 output, positions, prequantized=output_fp8[:2], out=out
             )
         # Every writer of the MXFP8 input says so; otherwise the attention wrote the BF16 output.
-        elif output_mxfp8 is not None and state.output_mxfp8_written:
-            projected = self._project_output_mxfp8(
-                output, positions, prequantized=output_mxfp8[:2], out=out
-            )
+        elif (output_mxfp8 is not None and state.output_mxfp8_written) or (
+            direct_h8_mxfp8 is not None
+        ):
+            preq = direct_h8_mxfp8 if direct_h8_mxfp8 is not None else output_mxfp8[:2]
+            projected = self._project_output_mxfp8(output, positions, prequantized=preq, out=out)
             if projected is None:
                 raise RuntimeError(
                     "Warm up the CSA2 grouped o_a projection before CUDA Graph capture"

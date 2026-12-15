@@ -19,7 +19,7 @@ from enum import IntEnum
 from queue import Queue
 from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
                     Literal, NoReturn, Optional, Sequence, Set, Tuple, Union,
-                    cast)
+                    cast, overload)
 
 import torch
 from strenum import StrEnum
@@ -58,6 +58,7 @@ from tensorrt_llm.executor.request import TruncateKVCacheRequest
 from tensorrt_llm.inputs.multimodal import (get_multimodal_item_metadata,
                                             strip_mm_data_for_generation)
 from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
+                                          DSparkDecodingConfig,
                                           ExecutorMemoryType,
                                           GenPreemptionConfig, PeftCacheConfig,
                                           PrefillCudaGraphBackend,
@@ -106,6 +107,7 @@ from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_restart as moe_warmup_placement_restart
 from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_step as moe_warmup_placement_step
+from ..speculative import spec_host
 from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
@@ -121,10 +123,12 @@ from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
                                          has_state_layers)
 from .context_logits_plan import FULL_CONTEXT_LOGITS_KEY, context_logits_rows
 from .conversation_activity import ConversationActivityTracker
-from .cuda_graph_runner import ADPShapeAgreement, CUDAGraphRunner
+from .cuda_graph_runner import (ADPShapeAgreement, CUDAGraphRunner,
+                                DSparkCUDAGraphRunner)
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
 from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
+from .engine.multimodal import _validate_multimodal_input
 from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
@@ -187,6 +191,7 @@ from .scheduler.gen_admission_queue import (GenAdmissionConfig,
 from .scheduler.gen_preemption import create_gen_preemption
 from .scheduler.scheduler import RemoteTailPhase
 from .scheduler.scheduler_v2 import KVCacheV2Scheduler
+from .scheduler.waiting_queue import AgingPriorityWaitingQueue
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -891,6 +896,14 @@ def _request_flag(request, name: str) -> bool:
     return bool(value)
 
 
+def _queued_mm_encoder_data(item: RequestQueueItem) -> Optional[dict]:
+    """Only a queued request that runs prefill here can use the encoder."""
+    if getattr(item.request, "request_type",
+               None) == RequestType.REQUEST_TYPE_GENERATION_ONLY:
+        return None
+    return getattr(item.request, "py_multimodal_data", None)
+
+
 def _single_rank_adp_skips_padding(executor: "PyExecutor") -> bool:
     """Whether a single-rank attention-DP group can skip ADP dummy padding.
 
@@ -1099,8 +1112,8 @@ class PyExecutor:
     client_io_during_gpu_wait = False
     _stage_responses = False
     # (request id, response, result queue) entries.
-    _staged_responses: Sequence[Tuple[int, LlmResponse,
-                                      Optional["ActorHandle"]]] = ()
+    _staged_responses: list[tuple[int, LlmResponse,
+                                  Optional["ActorHandle"]]] | None = None
     # Ended-group keys retired once the staged responses ahead of them are out.
     _staged_retirements: Sequence[int] = ()
     _loop_iteration = 0
@@ -1396,8 +1409,7 @@ class PyExecutor:
         self.print_log = self.llm_args.print_iter_log
         self.client_io_during_gpu_wait = self.llm_args.enable_client_io_during_gpu_wait
         # Responses held for the next GPU wait.
-        self._staged_responses: List[Tuple[int, LlmResponse,
-                                           Optional["ActorHandle"]]] = []
+        self._staged_responses = []
         self._staged_retirements: List[int] = []
         # Set while the overlap loop waits on the GPU, and for good at shutdown:
         # the request-intake thread parses then (wait_for_intake_window).
@@ -1725,8 +1737,9 @@ class PyExecutor:
         )
         # The router publishes the uncached-prefill estimate only when the
         # scheduler's long-prefill demotion consumes it.
-        if hasattr(self.adp_router, "set_publish_uncached_estimate"):
-            self.adp_router.set_publish_uncached_estimate(
+        router = self.adp_router
+        if hasattr(router, "set_publish_uncached_estimate"):
+            router.set_publish_uncached_estimate(
                 getattr(self.scheduler, "ctx_demote_uncached_tokens", 0) > 0)
 
         self.previous_batch: Optional[BatchState] = None
@@ -1996,14 +2009,15 @@ class PyExecutor:
                                     and not self.request_broadcaster.sync_clock)
 
         # Waiting queue for requests that have been fetched but not yet scheduled
-        self.waiting_queue: WaitingQueue = create_waiting_queue(
+        waiting_queue = create_waiting_queue(
             waiting_queue_policy,
             gen_admission=self._gen_admission,
             max_wait_s=waiting_queue_max_wait_s)
+        self.waiting_queue: WaitingQueue = waiting_queue
         self._first_token_timer = None
-        if self.dist.rank == 0 and isinstance(self.waiting_queue,
+        if self.dist.rank == 0 and isinstance(waiting_queue,
                                               GenAdmissionWaitingQueue):
-            self._first_token_timer = self.waiting_queue.enable_rank0()
+            self._first_token_timer = waiting_queue.enable_rank0()
         # GEN slot preemption (scheduler_config.gen_preemption).
         self._gen_preemption = create_gen_preemption(
             self, getattr(self, "_gen_preemption_settings", None))
@@ -3396,6 +3410,22 @@ class PyExecutor:
 
         diagnostics.record(phase, self.iter_counter, details, **record_kwargs)
 
+    @overload
+    def await_responses(
+        self,
+        id: Optional[int] = None,
+        timeout: Optional[datetime.timedelta] = None,
+    ) -> List[LlmResponse]:
+        ...
+
+    @overload
+    def await_responses(
+        self,
+        id: List[int],
+        timeout: Optional[datetime.timedelta] = None,
+    ) -> List[List[LlmResponse]]:
+        ...
+
     def await_responses(
         self,
         id: Optional[Union[List[int], int]] = None,
@@ -4601,11 +4631,10 @@ class PyExecutor:
 
         if spec_resource_manager is not None or has_spec_config:
             stats.specdec_stats = SpecDecodingStats()
-            # Reset draft latency at the start of each iteration to prevent stale values
-            # from previous iterations when speculation is disabled
+            # User-provided drafters may report latency only on some iterations.
             if self.drafter is not None and hasattr(self.drafter,
-                                                    'last_draft_latency_ms'):
-                self.drafter.last_draft_latency_ms = 0.0
+                                                    "last_draft_latency_ms"):
+                setattr(self.drafter, "last_draft_latency_ms", 0.0)
 
         return stats
 
@@ -4952,19 +4981,14 @@ class PyExecutor:
             else:
                 stats.specdec_stats.acceptance_length = 0.0
 
-            # Get draft latency from the drafter if it reports one
-            # Only use draft latency if there were actually draft tokens in this iteration
             draft_latency_ms = 0.0
-            if total_draft_tokens > 0 and self.drafter is not None and hasattr(
-                    self.drafter, 'last_draft_latency_ms'):
-                draft_latency_ms = getattr(self.drafter,
-                                           'last_draft_latency_ms', 0.0)
-
+            if total_draft_tokens > 0:
+                draft_latency_ms = float(
+                    getattr(self.drafter, "last_draft_latency_ms", 0.0))
             stats.specdec_stats.iter_latency_ms = draft_latency_ms
-
-            # Calculate draft overhead
-            stats.specdec_stats.draft_overhead = 0.0 if iter_latency_ms <= 0.0 else float(
-                draft_latency_ms) / float(iter_latency_ms)
+            stats.specdec_stats.draft_overhead = (
+                draft_latency_ms /
+                iter_latency_ms if iter_latency_ms > 0.0 else 0.0)
 
         # Extra per-iteration request-aggregate counters attached to
         # inflight_batching_stats. These complement the existing
@@ -5571,17 +5595,18 @@ class PyExecutor:
     def _pp_schedule_and_propagate(self, microbatch_id: int):
         """The first PP rank schedules the requests and propagates the result to all other PP ranks."""
 
-        scheduled_batch = None
+        local_schedule = None
         serializable_schedule = None
-        wait_for_disagg_gen_transfer_progress = False
         if self._pp_rank_schedules():
             scheduled_batch, fitting_disagg_gen_init_requests, num_fitting_reqs = self._schedule(
             )
             fitting_disagg_gen_init_requests, wait_for_disagg_gen_transfer_progress = (
                 self.disagg.admit(fitting_disagg_gen_init_requests))
+            local_schedule = (scheduled_batch, fitting_disagg_gen_init_requests,
+                              num_fitting_reqs,
+                              wait_for_disagg_gen_transfer_progress)
             serializable_schedule = SerializableSchedulerOutput.from_scheduler_result(
-                scheduled_batch, fitting_disagg_gen_init_requests,
-                num_fitting_reqs, wait_for_disagg_gen_transfer_progress)
+                *local_schedule)
 
         # Broadcast within first tp+cp group before send/recv chain to other tp+cp groups
         if self.dist.is_first_pp_rank:
@@ -5610,13 +5635,11 @@ class PyExecutor:
                         serializable_schedule, self.dist.next_pp_rank,
                         PPCommTag.SCHEDULE_RESULT)
 
-        if scheduled_batch is None:
-            scheduled_batch, fitting_disagg_gen_init_requests, num_fitting_reqs = serializable_schedule.to_scheduler_result(
-                self.active_requests)
-            wait_for_disagg_gen_transfer_progress = (
+        if local_schedule is not None:
+            return local_schedule
+        return (*serializable_schedule.to_scheduler_result(
+            self.active_requests),
                 serializable_schedule.wait_for_disagg_gen_transfer_progress)
-        return (scheduled_batch, fitting_disagg_gen_init_requests,
-                num_fitting_reqs, wait_for_disagg_gen_transfer_progress)
 
     def _pp_retry_until_can_schedule(self, scheduled_batch):
         """
@@ -5784,7 +5807,7 @@ class PyExecutor:
                     logger.debug(
                         f"microbatch {microbatch_id} cannot be queued, skipping"
                     )
-                    self.micro_batches[microbatch_id] = None
+                    batch_state = None
                 else:
                     logger.debug(f"microbatch {microbatch_id} can be queued")
 
@@ -5925,14 +5948,14 @@ class PyExecutor:
                         or [],
                     )
 
-                    self.micro_batches[microbatch_id] = batch_state
+                self.micro_batches[microbatch_id] = batch_state
 
                 # Stage 1.2: Sync sampler for previous microbatch to start new sample state comm chain.
                 # For last PP rank, we must synchronize the previous batch
                 # since we need to broadcast its sample state soon afterwards in the same iteration.
                 # For other PP ranks, we can delay the synchronization if the current batch cannot be queued.
                 previous_batch = self.previous_batch
-                if can_queue:
+                if batch_state is not None:
                     self.previous_batch = batch_state
                 if (self.dist.is_last_pp_rank
                         or can_queue) and previous_batch is not None:
@@ -6669,7 +6692,8 @@ class PyExecutor:
             num_cells=len(exact_cells),
             yield_scale=exact_yield_scale,
         )
-        runner = self.model_engine.cuda_graph_runner
+        runner = cast(DSparkCUDAGraphRunner,
+                      self.model_engine.cuda_graph_runner)
         local_payload = [
             1 if exact_local is not None else 0,
             int(exact_local.num_requests) if exact_local is not None else 0,
@@ -6919,8 +6943,9 @@ class PyExecutor:
                 speculation_permanently_disabled)
             return
 
-        self.model_engine.cuda_graph_runner.set_policy_iteration(
-            self.iter_counter)
+        runner = cast(DSparkCUDAGraphRunner,
+                      self.model_engine.cuda_graph_runner)
+        runner.set_policy_iteration(self.iter_counter)
         signature = (
             int(self.iter_counter),
             id(scheduled_batch),
@@ -6932,7 +6957,7 @@ class PyExecutor:
                    None) == signature:
             return
         runtime_draft_len = self._dspark_confidence_draft_len(scheduled_batch)
-        agreement = self.model_engine.cuda_graph_runner.adp_shape_agreement
+        agreement = runner.adp_shape_agreement
         if (agreement is not None and agreement.matches(
                 scheduled_batch, self.iter_counter, padded=False)
                 and not agreement.can_queue):
@@ -6965,8 +6990,8 @@ class PyExecutor:
         runner = self.model_engine.cuda_graph_runner
         spec_config = self.model_engine.spec_config
         supports_speculation = spec_config is None or (
-            spec_config.spec_dec_mode.is_dspark()
-            and spec_config.draft_is_embedded_in_target)
+            spec_config.spec_dec_mode.is_dspark() and cast(
+                DSparkDecodingConfig, spec_config).draft_is_embedded_in_target)
         if (not isinstance(self.scheduler, KVCacheV2Scheduler)
                 or self.dist.pp_size != 1 or self.dist.cp_size != 1
                 or not supports_speculation or self.max_beam_width != 1
@@ -7023,7 +7048,8 @@ class PyExecutor:
         else:
             phase = RemoteTailPhase.NONE
         self._remote_tail_phase = phase
-        self.scheduler.set_remote_tail_phase(phase, context_ids, generation_ids)
+        scheduler = cast(KVCacheV2Scheduler, self.scheduler)
+        scheduler.set_remote_tail_phase(phase, context_ids, generation_ids)
 
     @nvtx_range("_can_queue")
     def _can_queue(self, scheduled_batch):
@@ -7115,8 +7141,7 @@ class PyExecutor:
         Every rank sees the same new requests, so all ranks agree.
         """
         if any(
-                needs_multimodal_item_encoding(
-                    getattr(item.request, "py_multimodal_data", None))
+                needs_multimodal_item_encoding(_queued_mm_encoder_data(item))
                 for item in new_requests):
             self._mm_encoder_work_possible = True
 
@@ -8850,6 +8875,8 @@ class PyExecutor:
                     # trtllm-serve /start_profile expose per-iteration
                     # boundaries with a consistent category and label
                     # format.
+                    sample_timing = None
+                    guided_decoder_failed_requests = None
                     with self._step_scope(scheduled_batch):
                         if scheduled_batch.encoder_requests:
                             self._submit_encoder_step(
@@ -8870,7 +8897,6 @@ class PyExecutor:
                             self._maybe_prefetch_next_iter_mm_encoders(
                                 scheduled_batch)
 
-                            guided_decoder_failed_requests = None
                             if self.guided_decoder is not None:
                                 guided_decoder_failed_requests = self.guided_decoder.execute(
                                     batch_outputs['logits'])
@@ -8882,6 +8908,7 @@ class PyExecutor:
 
                     if batch_outputs is not None:
                         if self.perf_manager.enabled:
+                            assert sample_timing is not None
                             self.perf_manager.save_timing_to_requests(
                                 scheduled_batch.all_requests(),
                                 gpu_forward_start, gpu_forward_end,
@@ -9089,8 +9116,6 @@ class PyExecutor:
                 self._enqueue_responses([])
         self._flush_pending_transfer_responses()
         if batch is not None:
-            if self.drafter is not None and self.use_spec_decode:
-                self.drafter.cleanup_previous_draft_resources()
             self._commit_kv_cache_stats(batch.scheduled_requests)
             self._wait_for_model_engine_input_copy()
             self._process_previous_batch()
@@ -10031,6 +10056,10 @@ class PyExecutor:
                 # we need to delay the update of the previous batch's sample state,
                 # and let the later iteration to update it.
                 should_process_previous_batch = can_queue or not can_queue_this_rank
+                batch_outputs = None
+                scheduled_batch_stats = None
+                gpu_forward_start = gpu_forward_end = gpu_sample_end = None
+                fwd_timing = None
                 if can_queue:
                     if self.kv_cache_transceiver:
                         # Return the first token to the client. This
@@ -10165,7 +10194,9 @@ class PyExecutor:
                 else:
                     self._pause_requests(scheduled_batch.paused_requests)
 
-                if can_queue:
+                sample_state = None
+                sample_timing = None
+                if batch_outputs is not None:
                     guided_decoder_failed_requests = None
                     # The one-model speculative sampler only moves the forward's
                     # outputs into its stores, and the next forward reads those
@@ -10268,8 +10299,9 @@ class PyExecutor:
                     self._update_generation_requests_that_will_complete_next_iteration(
                         scheduled_batch.generation_requests)
 
-                if can_queue:
+                if sample_state is not None:
                     if self.perf_manager.enabled:
+                        assert fwd_timing is not None and sample_timing is not None
                         self.perf_manager.save_timing_to_requests(
                             scheduled_batch.all_requests(), gpu_forward_start,
                             gpu_forward_end, gpu_sample_end,
@@ -10836,7 +10868,8 @@ class PyExecutor:
         # only this request; the same condition raised inside forward is
         # handled batch-wide.
         mm_data = getattr(request, 'py_multimodal_data', None)
-        if mm_data:
+        if mm_data and not _request_flag(request, "is_generation_only_request"):
+            _validate_multimodal_input(model, mm_data)
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
             if validate_mm is not None:
@@ -11179,7 +11212,8 @@ class PyExecutor:
             else:
                 waiting_queue.set_now(time.monotonic())
         elif self._waiting_queue_needs_clock:
-            waiting_queue.set_now(self.request_broadcaster.rank0_now)
+            cast(AgingPriorityWaitingQueue,
+                 waiting_queue).set_now(self.request_broadcaster.rank0_now)
 
         # Validate and filter requests
         new_requests = self._handle_special_queue_items(new_requests)
@@ -11946,8 +11980,9 @@ class PyExecutor:
                 active_requests, self.request_broadcaster.rank0_now,
                 self._get_request_admission_capacity(),
                 total_num_active_requests, waiting_queue)
-            self.scheduler.set_gen_paused_ids(preemption.paused_ids,
-                                              preemption.resumed_ids)
+            scheduler = cast(KVCacheV2Scheduler, self.scheduler)
+            scheduler.set_gen_paused_ids(preemption.paused_ids,
+                                         preemption.resumed_ids)
             if self.dist.rank == 0:
                 preemption.maybe_log()
 
@@ -11967,7 +12002,7 @@ class PyExecutor:
             if getattr(self, "_mm_encoder_collective", False):
                 self._open_mm_encoder_step_for(new_requests)
             # Symmetric skip — after _pop_from_waiting_queue all ranks see identical new_requests.
-            if self.adp_router.needs_prefix_matches and new_requests:
+            if new_requests:
                 self.adp_router.gather_prefix_matches(new_requests)
 
             all_ranks_new_requests, self.expected_num_active_requests = \
@@ -12178,7 +12213,8 @@ class PyExecutor:
             return True
         try:
             self._validate_request(request)
-            if self._mm_encoder_item_scheduling_enabled:
+            if (self._mm_encoder_item_scheduling_enabled
+                    and not request.is_generation_only_request):
                 initialize_multimodal_encoder_request(
                     request,
                     max_num_tokens=self.model_engine.encoder_max_num_tokens,
@@ -13907,7 +13943,7 @@ class PyExecutor:
         logits_snapshot = (req.py_result.get_latest_logits_unexcluded()
                            if self._has_prepended_logits(req) else None)
         response = self._create_request_response(req, {})
-        if logits_snapshot is not None and response is not None:
+        if logits_snapshot is not None and response is not None and response.result is not None:
             response.result.generation_logits = logits_snapshot
         return response
 
@@ -14727,8 +14763,16 @@ class PyExecutor:
         requests = sample_state.requests
         if not requests:
             return
-        # Per-request hot loop: bound-type attribute reads are hoisted.
         max_draft_len = self.max_draft_len
+        acc_mod = spec_host.get(spec_host.SPEC_HOST_ACCUMULATE_STATS_ENV_VAR)
+        if acc_mod is not None:
+            spec_host.log_engaged(
+                "fast_accumulate_spec_stats",
+                "PyExecutor._accumulate_spec_dec_stats",
+            )
+            acc_mod.fast_accumulate_spec_stats(requests, max_draft_len)
+            return
+        # Per-request hot loop: bound-type attribute reads are hoisted.
         for request in requests:
             drafted_step = request.py_num_draft_tokens_verified
             if drafted_step <= 0:
@@ -15893,9 +15937,11 @@ class PyExecutor:
             # its request may have terminated, which drops the request's queue.
             routed = self._response_channel.route(responses)
             if self._stage_responses:
-                if not self._staged_responses:
+                if self._staged_responses:
+                    self._staged_responses.extend(routed)
+                else:
                     self._staged_at = self._loop_iteration
-                self._staged_responses.extend(routed)
+                    self._staged_responses = routed
                 self._maybe_record_hang_diagnostic_phase("responses_staged")
                 return
             self._response_channel.deliver(routed)

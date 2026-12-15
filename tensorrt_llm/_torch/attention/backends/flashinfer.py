@@ -1363,6 +1363,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 cache_name="workspace_buffer",
                 capture_graph=capture_graph,
             )
+            from tensorrt_llm._torch.memory.monitor.claims import \
+                claim_attention_metadata
+            claim_attention_metadata(self)
 
         self.paged_kv_indptr_decode = torch.empty((self.max_num_requests + 1, ),
                                                   device='cuda',
