@@ -406,6 +406,75 @@ def test_specdec_one_engine_hands_prompt_embeds_ids_to_the_drafter(drafter: bool
     assert drafted["input_ids"] is ids
 
 
+class _Scale(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * 2 + 1
+
+
+@pytest.mark.cpu_only
+@torch.no_grad()
+@pytest.mark.parametrize("tp_size", [1, 3])
+def test_mtp_step0_reads_prompt_embeds_rows(monkeypatch: pytest.MonkeyPatch, tp_size: int) -> None:
+    # Draft step 0 takes norm(rows) for the listed fc-input rows in the
+    # embedding-half columns this rank holds, then clears the rows so later
+    # draft steps embed their sampled tokens.
+    from tensorrt_llm._torch.models.modeling_qwen3_next import (
+        Qwen3NextFullAttentionDecoderLayer,
+        Qwen3NextMTP,
+    )
+    from tensorrt_llm._torch.utils import EventType
+
+    monkeypatch.setattr(
+        Qwen3NextFullAttentionDecoderLayer,
+        "forward",
+        lambda self, **kwargs: (kwargs["hidden_states"], None),
+    )
+    num_tokens, hidden_size = 4, 6
+    embed_tokens = nn.Embedding(8, hidden_size)
+    input_ids = torch.tensor([1, 0, 2, 0])
+    hidden_states = torch.randn(num_tokens, hidden_size)
+    dst = torch.tensor([1, 3])
+    rows = torch.randn(2, hidden_size)
+    embeds = embed_tokens(input_ids) * 2 + 1
+    embeds[dst] = rows * 2 + 1
+    expected = torch.cat([embeds, hidden_states], dim=-1).chunk(tp_size, dim=-1)
+    for tp_rank in range(tp_size):
+        # Only the fc-input path is real: the projection, the decoder layer
+        # and the head norm pass their input through.
+        model = Qwen3NextMTP.__new__(Qwen3NextMTP)
+        nn.Module.__init__(model)
+        model.pre_fc_norm_embedding = _Scale()
+        model.pre_fc_norm_hidden = nn.Identity()
+        model.fc = nn.Identity()
+        model.shared_head = nn.Module()
+        model.shared_head.norm = lambda hidden_states, residual: (hidden_states, None)
+        model.event_dict = {EventType.Main: None, EventType.MoeShared: None}
+        model.aux_stream = None
+        model.model_config = SimpleNamespace(
+            mapping=SimpleNamespace(tp_size=tp_size, tp_rank=tp_rank, enable_attention_dp=False)
+        )
+        model.decode_kernels = False
+        model._fc_zero_residual = None
+        spec_metadata = SimpleNamespace(
+            prompt_embeds_draft_rows=(dst, rows), maybe_capture_hidden_states=lambda *args: None
+        )
+
+        def step() -> torch.Tensor:
+            return model(
+                input_ids=input_ids,
+                position_ids=torch.arange(num_tokens),
+                hidden_states=hidden_states,
+                embed_tokens=embed_tokens,
+                attn_metadata=SimpleNamespace(all_rank_num_tokens=None),
+                spec_metadata=spec_metadata,
+            )
+
+        torch.testing.assert_close(step(), expected[tp_rank])
+        assert spec_metadata.prompt_embeds_draft_rows is None
+        unchanged = torch.cat([embed_tokens(input_ids) * 2 + 1, hidden_states], dim=-1)
+        torch.testing.assert_close(step(), unchanged.chunk(tp_size, dim=-1)[tp_rank])
+
+
 def test_specdec_one_engine_reads_from_pretrained_config() -> None:
     """Default path: hidden_size/vocab_size come from pretrained_config."""
     hidden_size = 4096

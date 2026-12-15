@@ -439,13 +439,16 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
     """Every target input row takes the row of its own position, every step-0
     draft input row that of the next position, against a brute-force placement;
     rows past the chunk come from the stored rows. With TP, rank 0 sends every
-    row and each rank selects its own from what it receives."""
+    row; the peers hold the requests without rows (as broadcast) and select
+    theirs from what they receive."""
     from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
     if not torch.cuda.is_available():
         pytest.skip("rows ship to the GPU")
     hidden = 4
-    host = SimpleNamespace(lists=HostLists(), prompt_embeds_num_rows=0)
+    # One host per TP rank: rank 0 packs the requests' rows, the peers their
+    # broadcast copies without them.
+    hosts = [SimpleNamespace(lists=HostLists(), prompt_embeds_num_rows=0) for _ in range(tp_size)]
     expected_target, expected_draft, context_start = [], [], 0
     for name in cases:
         prompt_len, positions, begin, num_tokens = _DRAFT_CHUNKS[name]
@@ -454,14 +457,17 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
             rows = rows.reshape(-1, hidden) + 100 * context_start
             mask = [p in positions for p in range(prompt_len)]
             _, prompt_embeds = build_prompt_embeds([7] * prompt_len, rows, mask)
-            DecoderInputPreparer._pack_context_prompt_embeds(
-                host,
-                SimpleNamespace(py_prompt_embeds=prompt_embeds),
-                begin,
-                num_tokens,
-                context_start,
-                drafts,
-            )
+            for tp_rank, host in enumerate(hosts):
+                snapshot = prompt_embeds if tp_rank == 0 else prompt_embeds.for_peer_ranks()
+                assert (snapshot.embeds is None) == (tp_rank > 0)
+                DecoderInputPreparer._pack_context_prompt_embeds(
+                    host,
+                    SimpleNamespace(py_prompt_embeds=snapshot),
+                    begin,
+                    num_tokens,
+                    context_start,
+                    drafts,
+                )
         else:
             rows = torch.empty(0, hidden)
         row_of = {p: rows[i] for i, p in enumerate(positions)}
@@ -473,9 +479,8 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
 
     # A pass with any row on either input runs eager (prefill graphs replay
     # the embedding lookup from ids), the tail-only chunk included.
-    assert host.lists.has_prompt_embeds_rows() == any(
-        bool(row.any()) for row in expected_target + expected_draft
-    )
+    has_rows = any(bool(row.any()) for row in expected_target + expected_draft)
+    assert [host.lists.has_prompt_embeds_rows() for host in hosts] == [has_rows] * tp_size
     sent = []
 
     def allgather(rows: torch.Tensor, mapping: SimpleNamespace, dim: int, sizes: list[int]):
@@ -487,7 +492,7 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
         return sent[0]
 
     monkeypatch.setattr(inputs_module, "allgather", allgather)
-    for tp_rank in range(tp_size):
+    for tp_rank, host in enumerate(hosts):
         preparer = SimpleNamespace(
             _config=SimpleNamespace(dtype=torch.float32),
             mapping=SimpleNamespace(tp_size=tp_size, tp_rank=tp_rank),
