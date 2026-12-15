@@ -348,3 +348,21 @@ def test_a_turn_through_the_reasoning_parser_and_then_this_parser(
     assert reasoning == "The user wants the weather."
     assert content == expected_content
     assert calls == [WEATHER_CALL, SEARCH_CALL]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_reasoning_marker_in_an_argument_stays_in_the_call(tools, streaming) -> None:
+    """The reasoning parser leaves a `<ctrl1>` between `<ctrl3>` and `<ctrl4>` in the call."""
+    turn = "plan<ctrl2>" + _call("get_weather", city="a<ctrl1>b") + SEARCH + "<ctrl100>"
+    reasoning_parser = ReasoningParserFactory.create_reasoning_parser("ergo")
+    if streaming:
+        parsed = [reasoning_parser.parse_delta(delta) for delta in _pieces(turn, 7)]
+        parsed.append(reasoning_parser.finish())
+        reasoning = "".join(result.reasoning_content for result in parsed)
+        content, calls = _streamed([result.content for result in parsed], tools)
+    else:
+        result = reasoning_parser.parse(turn)
+        reasoning = result.reasoning_content
+        content, calls = _whole(result.content, tools)
+    assert (reasoning, content) == ("plan", "")
+    assert calls == [("get_weather", {"city": "a<ctrl1>b"}), SEARCH_CALL]

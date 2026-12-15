@@ -15,6 +15,7 @@
 """Tests for the Ergo control-token reasoning format."""
 
 import json
+import time
 
 import pytest
 
@@ -29,6 +30,8 @@ pytestmark = pytest.mark.cpu_only
 
 OPEN, CLOSE, END, EOS = "<ctrl1>", "<ctrl2>", "<ctrl100>", "<eos>"
 CALL = '<ctrl3>{"name":"get_weather","arguments":{"city":"Paris"}}<ctrl4>'
+# A call whose argument holds the text of the reasoning opener.
+ARG_CALL = '<ctrl3>{"name":"get_weather","arguments":{"city":"a<ctrl1>b"}}<ctrl4>'
 
 # (model output, content, reasoning_content) with the reasoning block open in the prompt.
 THINKING_CASES = [
@@ -57,6 +60,11 @@ THINKING_CASES = [
     (f"plan{CALL}{CLOSE}Sure.{END}", f"{CALL}Sure.", "plan"),
     # A block that opens again after content.
     (f"a{CLOSE}b{OPEN}c{CLOSE}d{END}", "bd", "ac"),
+    # Inside a frame a `<ctrl1>` is the call's text: both calls reach the tool parser whole.
+    (f"r{CLOSE}c{ARG_CALL}{CALL}{END}", f"c{ARG_CALL}{CALL}", "r"),
+    (f"plan{ARG_CALL}{CLOSE}Sure.{END}", f"{ARG_CALL}Sure.", "plan"),
+    # A `<ctrl2>` or a turn end inside a frame is dropped and the frame goes on.
+    (f'r{CLOSE}<ctrl3>{{"a":{CLOSE}1{END}}}<ctrl4>{OPEN}t{CLOSE}x', '<ctrl3>{"a":1}<ctrl4>x', "rt"),
     # Text that only looks like the start of a marker is text.
     (f"x <ctrl y < z{CLOSE}1 < 2{END}", "1 < 2", "x <ctrl y < z"),
 ]
@@ -122,6 +130,14 @@ def test_the_thinking_key_alone_does_not_close_the_block() -> None:
     """The chat template reads `enable_thinking` only, so `thinking` leaves the block open."""
     result = _make_parser({"thinking": False}).parse(f"thought{CLOSE}answer{END}")
     assert (result.content, result.reasoning_content) == ("answer", "thought")
+
+
+def test_parse_time_is_linear_in_the_turn_ends() -> None:
+    """A reply under `ignore_eos` can be one turn end after another."""
+    start = time.perf_counter()
+    result = _make_parser().parse(f"t{CLOSE}a" + EOS * 50_000)
+    assert (result.content, result.reasoning_content) == ("a", "t")
+    assert time.perf_counter() - start < 1.0
 
 
 def test_stream_holds_a_marker_split_over_two_deltas() -> None:

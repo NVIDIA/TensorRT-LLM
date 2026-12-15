@@ -14,6 +14,7 @@
 # limitations under the License.
 """Reasoning parser for the Ergo control-token chat format."""
 
+import re
 from typing import Any, Optional
 
 from tensorrt_llm.llmapi.reasoning_parser import (
@@ -42,7 +43,8 @@ class ErgoReasoningParser(BaseReasoningParser):
     included, for the `ergo` tool parser. A `<ctrl3>` inside the reasoning
     block also ends it: the model started a call without closing the block,
     so the frame and everything after it are content, and a `<ctrl2>` that
-    follows is dropped.
+    follows is dropped. From `<ctrl3>` to its `<ctrl4>` a `<ctrl1>` is part
+    of the call's text and does not open a reasoning block.
 
     The engine ends the turn: it compares each new token id with the end
     ids. This parser only hides the text of `<ctrl100>` and `<eos>`, which
@@ -56,16 +58,17 @@ class ErgoReasoningParser(BaseReasoningParser):
     Limits. The parser gets text, not token ids, so it cannot tell a control
     token from the same characters written as ordinary text. `<ctrl100>` or
     `<eos>` written as text is removed. A `<ctrl2>` written as text in the
-    reasoning ends the block there, and a `<ctrl3>` written as text in the
-    reasoning starts the content.
+    reasoning ends the block there, and a `<ctrl3>` written as text starts
+    the content and a frame that lasts until the next `<ctrl4>`.
     """
 
     needs_raw_special_tokens = True
     resolves_thinking_from_prompt = True
     reasoning_start = "<ctrl1>"
     reasoning_end = "<ctrl2>"
-    #: Opens a tool-call frame.
+    #: Open and close a tool-call frame.
     tool_call_start = "<ctrl3>"
+    tool_call_end = "<ctrl4>"
     #: Either one closes the turn (`generation_config.json`: eos ids 248 and 1).
     turn_ends = ("<ctrl100>", "<eos>")
 
@@ -82,9 +85,16 @@ class ErgoReasoningParser(BaseReasoningParser):
         "<ctrl1><ctrl0>",
     )
 
-    _CONTENT_MARKERS = (reasoning_start, reasoning_end) + turn_ends
-    #: A frame opened inside the block ends it. In content the frame is text.
-    _REASONING_MARKERS = _CONTENT_MARKERS + (tool_call_start,)
+    #: The markers each state acts on. Inside a frame a `<ctrl1>` is text.
+    _MARKERS = {
+        "reasoning": (reasoning_start, reasoning_end, tool_call_start) + turn_ends,
+        "content": (reasoning_start, reasoning_end, tool_call_start) + turn_ends,
+        "frame": (tool_call_end, reasoning_end) + turn_ends,
+    }
+    _PATTERNS = {
+        state: re.compile("|".join(re.escape(marker) for marker in markers))
+        for state, markers in _MARKERS.items()
+    }
 
     def __init__(self, *, chat_template_kwargs: Optional[dict[str, Any]] = None) -> None:
         super().__init__(chat_template_kwargs=chat_template_kwargs)
@@ -95,39 +105,44 @@ class ErgoReasoningParser(BaseReasoningParser):
         self._reset()
 
     def _reset(self) -> None:
-        self._in_reasoning = self._starts_in_reasoning
+        self._state = "reasoning" if self._starts_in_reasoning else "content"
         self._buffer = ""
 
     def _consume(self, data: str, *, final: bool) -> ReasoningParserResult:
-        """Split `data` at the markers.
+        """Split `data` at the markers, in one pass from left to right.
 
         Without `final`, a tail that may still grow into a marker stays in
         the buffer.
         """
         reasoning: list[str] = []
         content: list[str] = []
-        while data:
-            markers = self._REASONING_MARKERS if self._in_reasoning else self._CONTENT_MARKERS
-            found = [(data.find(marker), marker) for marker in markers]
-            found = [hit for hit in found if hit[0] != -1]
-            out = reasoning if self._in_reasoning else content
-            if not found:
-                held = 0 if final else _trailing_partial_marker(data, *markers)
-                out.append(data[: len(data) - held])
-                self._buffer = data[len(data) - held :]
+        position = 0
+        while True:
+            out = reasoning if self._state == "reasoning" else content
+            hit = self._PATTERNS[self._state].search(data, position)
+            if hit is None:
+                tail = data[position:]
+                held = 0 if final else _trailing_partial_marker(tail, *self._MARKERS[self._state])
+                out.append(tail[: len(tail) - held])
+                self._buffer = tail[len(tail) - held :]
                 break
-            position, marker = min(found)
-            out.append(data[:position])
+            out.append(data[position : hit.start()])
+            position = hit.end()
+            marker = hit.group()
             if marker == self.tool_call_start:
                 # The tool parser reads the frame from the content.
-                self._in_reasoning = False
-                data = data[position:]
+                content.append(marker)
+                self._state = "frame"
+            elif marker == self.tool_call_end:
+                content.append(marker)
+                self._state = "content"
+            elif self._state == "frame":
+                # A `<ctrl2>` or a turn end inside a frame is dropped.
                 continue
-            data = data[position + len(marker) :]
-            if marker == self.reasoning_start:
-                self._in_reasoning = True
+            elif marker == self.reasoning_start:
+                self._state = "reasoning"
             elif marker == self.reasoning_end:
-                self._in_reasoning = False
+                self._state = "content"
             # A turn end is hidden and changes nothing else.
         return ReasoningParserResult(content="".join(content), reasoning_content="".join(reasoning))
 
