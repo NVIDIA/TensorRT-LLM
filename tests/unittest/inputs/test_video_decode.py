@@ -231,6 +231,7 @@ def _sample_sparse_video(
     enable_fast_seek: bool = False,
     capture_options: str = "",
     raw_bytes_hash: str | None = None,
+    select_video_frames: media_io.VideoFrameSelector | None = None,
     **index: Any,
 ) -> tuple[VideoData, list[_SparseVideoCapture]]:
     frame_count = 1024
@@ -252,6 +253,7 @@ def _sample_sparse_video(
         cv2_backend=cv2.CAP_FFMPEG,
         raw_bytes_hash=raw_bytes_hash,
         decoded_memory_reserver=decoded_memory_reserver,
+        select_video_frames=select_video_frames,
         # Leave the option out to test the loader's default.
         **({"enable_fast_seek": True} if enable_fast_seek else {}),
     )
@@ -273,6 +275,22 @@ def test_sparse_seek_is_opt_in_and_matches_sequential_frames(
     assert (
         actual.metadata["frames_indices"] == expected.metadata["frames_indices"] == [0, 511, 1023]
     )
+    np.testing.assert_array_equal(actual.frames, expected.frames)
+
+
+def test_sparse_seek_decodes_the_frames_of_the_frame_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A model's plan can start after frame 0 and name one frame twice.
+    plan = [300, 300, 900]
+    expected, [sequential] = _sample_sparse_video(monkeypatch, select_video_frames=lambda *_: plan)
+    actual, [capture] = _sample_sparse_video(
+        monkeypatch, select_video_frames=lambda *_: plan, enable_fast_seek=True
+    )
+
+    assert sequential.seeks == []
+    assert capture.seeks == [300, 900]
+    assert capture.grabbed == [0, 1, 300, 900]
+    assert actual.metadata == expected.metadata
+    assert actual.metadata["frames_indices"] == plan
     np.testing.assert_array_equal(actual.frames, expected.frames)
 
 
