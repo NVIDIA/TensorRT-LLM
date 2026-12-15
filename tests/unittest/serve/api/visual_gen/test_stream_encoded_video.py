@@ -294,6 +294,61 @@ def test_a_store_failure_after_the_move_removes_the_file(tmp_path, monkeypatch) 
     assert not directory.exists()
 
 
+class _RecordingStore:
+    """A video store that keeps one job and every status written to it."""
+
+    def __init__(self) -> None:
+        self.job = SimpleNamespace(status="queued", request_started=None)
+        self.statuses = []
+
+    async def get(self, video_id):
+        return self.job
+
+    async def upsert(self, video_id, job) -> None:
+        self.statuses.append(job.status)
+
+
+def test_the_async_job_is_postprocessing_while_the_mp4_is_copied(tmp_path, monkeypatch) -> None:
+    """A poll during the copy of a pipeline-encoded MP4 sees ``postprocessing``, not ``generating``."""
+    output, directory = _encoded_output(tmp_path)
+    output.video, output.metrics = None, None
+    storage = tmp_path / "media"
+    storage.mkdir()
+    store = _RecordingStore()
+    monkeypatch.setattr(routes, "VIDEO_STORE", store)
+    server = SimpleNamespace(media_storage_path=storage)
+    entered, release = threading.Event(), threading.Event()
+    copy = routes.shutil.copyfileobj
+
+    def paused_copy(source, target):
+        entered.set()
+        assert release.wait(_TIMEOUT)
+        return copy(source, target)
+
+    monkeypatch.setattr(routes.shutil, "copyfileobj", paused_copy)
+
+    async def scenario() -> str:
+        handle = _OneShotHandle(output)
+        handle.delivered.set()
+        task = asyncio.create_task(
+            routes._VideoRoutesMixin._generate_video_background(
+                server, "video_x", None, None, "mp4", routes._VideoResult(handle, owns_file=False)
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, _TIMEOUT)
+            polled = (await routes.VIDEO_STORE.get("video_x")).status
+        finally:
+            release.set()
+        await asyncio.wait_for(task, timeout=_TIMEOUT)
+        return polled
+
+    assert asyncio.run(scenario()) == "postprocessing"
+    assert store.statuses == ["generating", "postprocessing", "completed"]
+    assert (storage / "video_x_0.mp4").read_bytes() == b"mp4"
+    assert not directory.exists()
+
+
 def test_cancel_while_the_move_is_queued_removes_both(tmp_path) -> None:
     output, directory = _encoded_output(tmp_path)
     storage = tmp_path / "media"

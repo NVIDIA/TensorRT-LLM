@@ -703,12 +703,7 @@ class _VideoRoutesMixin:
                 job.status = "generating"
                 await VIDEO_STORE.upsert(video_id, job)
             output = await result.get()
-            stream_encoded = await _move_stream_encoded_video(
-                output, self.media_storage_path, video_id, request_format
-            )
-            unrecorded = stream_encoded
-
-            if output.video is None and stream_encoded is None:
+            if output.video is None and getattr(output, "_encoded_video_path", None) is None:
                 # Update job status to failed since we're in a background task
                 job = await VIDEO_STORE.get(video_id)
                 if job:
@@ -719,12 +714,17 @@ class _VideoRoutesMixin:
                 return
 
             # Generation finished, postprocessing starts: expose the transition
-            # so clients can measure pure generation time on their side.
+            # so clients can measure pure generation time on their side. It comes
+            # before the copy of a pipeline-encoded MP4, which is persistence too.
             job = await VIDEO_STORE.get(video_id)
             if job:
                 job.status = "postprocessing"
                 await VIDEO_STORE.upsert(video_id, job)
 
+            stream_encoded = await _move_stream_encoded_video(
+                output, self.media_storage_path, video_id, request_format
+            )
+            unrecorded = stream_encoded
             if stream_encoded is not None:
                 saved_paths = stream_encoded
             elif is_tensor_format(request_format):
