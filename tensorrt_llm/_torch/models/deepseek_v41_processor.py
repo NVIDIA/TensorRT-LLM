@@ -31,6 +31,11 @@ from tensorrt_llm.inputs import (
     ExtraProcessedInputs,
     TextPrompt,
 )
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalItemPartition,
+)
 from tensorrt_llm.inputs.shared_prompt_store import SharedPromptStore
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
@@ -39,7 +44,7 @@ from tensorrt_llm.tokenizer.deepseek_v41.tokenizer import ASSISTANT_TOKEN
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import PromptTokenCacheConfig
 
-__all__ = ["DeepseekV41InputProcessor", "IMAGE_PLACEHOLDER"]
+__all__ = ["DeepseekV41InputProcessor", "IMAGE_PLACEHOLDER", "image_item_record"]
 
 IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 _IMAGE_START, _IMAGE, _IMAGE_NEW_LINE, _IMAGE_END = range(4)
@@ -178,6 +183,21 @@ def _image_token_types(height: int, width: int) -> torch.Tensor:
         [_IMAGE_START] + ([_IMAGE] * width + [_IMAGE_NEW_LINE]) * height + [_IMAGE_END],
         dtype=torch.int64,
     )
+
+
+def image_item_record(image: dict[str, list]) -> MultimodalItemMetadata:
+    """Describe each image in payload order. Each patch costs one encoder token."""
+    return MultimodalItemMetadata(
+        [("image", index) for index in range(len(image["num_tokens"]))],
+        encoder_token_lengths=[height * width for height, width in image["image_grid_hw"]],
+        output_embedding_lengths=image["num_tokens"],
+        input_partitions={"image": dict.fromkeys(image, MultimodalItemPartition.batched())},
+    )
+
+
+def _image_payload(image: dict[str, list]) -> dict[str, Any]:
+    """Pair the per-image lists with their item record."""
+    return {MULTIMODAL_ENCODER_ITEM_METADATA_KEY: image_item_record(image), "image": image}
 
 
 class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
@@ -338,8 +358,9 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             math.ceil(width / self._downsample_ratio),
         )
         length = _num_image_tokens(rows, columns)
-        return {
-            "image": {
+        # The KV-capacity profiler encodes this payload as it encodes a request's.
+        return _image_payload(
+            {
                 "pixel_values": [
                     torch.zeros(
                         height * width,
@@ -356,7 +377,7 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
                 "token_types": [_image_token_types(rows, columns) for _ in range(count)],
                 "positions": [index * length for index in range(count)],
             }
-        }
+        )
 
     def _plan_grid(self, width: int, height: int) -> tuple[int, int, int, int]:
         return _plan_image_grid(
@@ -493,8 +514,8 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             num_tokens.append(types.numel())
         expanded_ids, updates = self.expand_prompt_token_ids_for_mm(token_ids, num_tokens)
         return expanded_ids, {
-            "multimodal_data": {
-                "image": {
+            "multimodal_data": _image_payload(
+                {
                     "pixel_values": pixels,
                     "image_grid_hw": image_grids,
                     "llm_grid_hw": llm_grids,
@@ -502,5 +523,5 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
                     "num_tokens": num_tokens,
                     "positions": updates["image"]["positions"],
                 }
-            }
+            )
         }
