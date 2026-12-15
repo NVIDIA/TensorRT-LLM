@@ -626,6 +626,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         # is safe even when __init__ raises early.
         self._closing = False
         self._shutdown_lock = threading.Lock()
+        self._retry_shutdown_sweep = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._channel: grpc.aio.Channel | None = None
@@ -2734,8 +2735,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     def shutdown(self) -> None:
         """Idempotently close session/channel, stop the event loop thread, and fail pending results."""
         with self._shutdown_lock:
-            if self._closing and self._loop is None and self._thread is None:
+            if (
+                self._closing
+                and self._loop is None
+                and self._thread is None
+                and not self._retry_shutdown_sweep
+            ):
                 return
+            self._retry_shutdown_sweep = False
             self._closing = True
             self.doing_shutdown = True
             self._healthy = False
@@ -2830,8 +2837,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         try:
             sweeper.start()
         except RuntimeError:
-            # Python can reject new threads during shutdown. Never wait on the caller's locks.
-            self._fail_all_pending_results(error, blocking=False)
+            # Never wait on a lock the finalizer may hold. If thread creation
+            # failed at runtime, let the caller retry after releasing the lock.
+            if not self._fail_all_pending_results(error, blocking=False):
+                with self._shutdown_lock:
+                    self._retry_shutdown_sweep = True
+                raise
 
     def __del__(self) -> None:
         try:

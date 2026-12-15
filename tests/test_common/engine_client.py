@@ -42,6 +42,7 @@ def make_stub_proxy(
     proxy.endpoint = endpoint
     proxy._closing = False
     proxy._shutdown_lock = threading.Lock()
+    proxy._retry_shutdown_sweep = False
     proxy.doing_shutdown = False
     proxy._engine_dead = False
     proxy._engine_lost_notified = False

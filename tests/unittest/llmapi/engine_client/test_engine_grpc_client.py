@@ -2699,6 +2699,57 @@ def test_grpc_proxy_edge_cases_and_contracts(
     monkeypatch.setattr(grpc_proxy_mod, "_decode_frame_rows", real_decode_frame_rows)
 
 
+@pytest.mark.parametrize("simple, first_lp", [(True, -0.5), (False, -0.5), (False, -1600.0)])
+def test_prompt_perplexity_with_hidden_first_token(simple: bool, first_lp: float) -> None:
+    """Score the trimmed stop token and isolate unrepresentable perplexity."""
+    from datetime import timedelta
+
+    from tensorrt_llm.executor import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.codec import encode_prompt_logprobs
+    from tensorrt_llm.metrics import MetricNames
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    proxy = _make_stub_proxy()
+    req = GenerationRequest(
+        prompt_token_ids=[10, 20],
+        sampling_params=SamplingParams(
+            max_tokens=4,
+            end_id=2,
+            pad_id=0,
+            stop_token_ids=[7],
+            prompt_logprobs=0,
+            prompt_logprobs_simple_format=simple,
+        ),
+        arrival_time=timedelta(seconds=1),
+    )
+    pending = _register(proxy, 1, 11, req)
+    proxy._stop_entries_by_client[1] = ([(7, (7,))], {7})
+    plp = encode_prompt_logprobs([first_lp, -0.25], [20, 7], start=0, has_more=False)
+    row = wire_codec.FrameRow(
+        handle=11,
+        seq=0,
+        tokens=[7],
+        finish=pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
+        stop_index=0,
+        row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+        | wire_codec.ROW_FLAG_SEQ_FINAL
+        | wire_codec.ROW_FLAG_REQUEST_DONE
+        | wire_codec.ROW_FLAG_HAS_EXTRA,
+        extra=pb.output_pb2.RowExtra(
+            prompt_info=pb.output_pb2.PromptInfo(prompt_len=2, prompt_logprobs=plp)
+        ),
+    )
+    proxy._on_frame_rows(1, [row])
+    result = pending.result(timeout=5.0)
+    assert result.outputs[0].token_ids == []
+    assert result.outputs[0].stop_reason == 7
+    assert result.metrics_dict[MetricNames.PROMPT_TOKENS] == 2
+    if first_lp == -0.5:
+        assert result.metrics_dict[MetricNames.PREFILL_PERPLEXITY] == pytest.approx(math.exp(0.375))
+    else:
+        assert MetricNames.PREFILL_PERPLEXITY not in result.metrics_dict
+
+
 def test_grpc_proxy_inline_refs_cancel_reason_and_prompt_logprobs_span() -> None:
     import enum
 
@@ -3353,6 +3404,29 @@ def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
     sweeper.join(timeout=2.0)
     assert sweeper.daemon and not sweeper.is_alive()
     assert sweeper is not caller
+    assert not proxy._results
+
+
+def test_grpc_proxy_shutdown_can_retry_after_thread_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused sweep must not turn a later shutdown into a no-op."""
+    from tensorrt_llm.executor.utils import EngineDeadError
+
+    proxy = _make_stub_proxy()
+    pending = _register(proxy, 1, 101)
+
+    def _reject_start(thread: threading.Thread) -> None:
+        assert thread.name == "grpc_proxy_shutdown_sweep"
+        raise RuntimeError("cannot create thread")
+
+    with monkeypatch.context() as patch, proxy._results_lock:
+        patch.setattr(threading.Thread, "start", _reject_start)
+        with pytest.raises(RuntimeError, match="cannot create thread"):
+            proxy.shutdown()
+    proxy.shutdown()
+    with pytest.raises(EngineDeadError):
+        pending.result(timeout=0)
     assert not proxy._results
 
 
