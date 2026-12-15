@@ -410,7 +410,7 @@ def is_nvfp4_cute_moe_compiled(
         is_compiled,
         num_sms,
         nvfp4_fc1_streamk_enabled,
-        verify_grid_sms,
+        verify_plans,
     )
 
     fused_fc2 = bool(finalize) and bool(fuse_finalize)
@@ -437,8 +437,14 @@ def is_nvfp4_cute_moe_compiled(
     elif torch.cuda.is_available():
         sms = num_sms()
     sk_env = nvfp4_fc1_streamk_enabled()
-    fc1_streamk = fc1_sk == 1 and _effective_streamk_fc1(
-        True, sk_env, fc1_sk, inter_lean, n_tile, hidden
+    eff_rows = None if finalize else (finalize_rows or rows)
+    plans = verify_plans(
+        sms, hidden, inter_lean, inter_padded, n_tile, eff_rows, local_num_experts, finalize
+    )
+    fc1_streamk = (
+        any(not plan.whole_k_stages for plan in plans)
+        and fc1_sk == 1
+        and _effective_streamk_fc1(True, sk_env, fc1_sk, inter_lean, n_tile, hidden)
     )
     if fc1_streamk and device is not None:
         if device.type == "cuda" and sms > 0:
@@ -446,31 +452,9 @@ def is_nvfp4_cute_moe_compiled(
                 return False
         else:
             fc1_streamk = False
-    eff_rows = None if finalize else (finalize_rows or rows)
-    grids = {
-        verify_grid_sms(
-            sms,
-            hidden,
-            inter_lean,
-            inter_padded,
-            n_tile,
-            eff_rows,
-            local_num_experts,
-        )
-    }
-    if not finalize and (eff_rows is None or local_num_experts is None):
-        grids.add(
-            verify_grid_sms(
-                sms,
-                hidden,
-                inter_lean,
-                inter_padded,
-                n_tile,
-                8 if eff_rows is None else eff_rows,
-                448 if local_num_experts is None else local_num_experts,
-            )
-        )
-    for fc1_sms, fc2_sms in sorted(grids):
+    for plan in sorted(plans):
+        fc1_sms, fc2_sms, whole_k_stages = plan
+        use_streamk = fc1_streamk and not whole_k_stages
         fc2_const_grid = (
             _grid_mult_for(
                 False,
@@ -483,8 +467,12 @@ def is_nvfp4_cute_moe_compiled(
             )
             * fc2_sms
         )
-        for limit in _fc1_stage_limits(
-            hidden, n_tile, finalize_rows or rows, use_dense_w2 and fc1_streamk and not finalize
+        for limit in (
+            (whole_k_stages,)
+            if whole_k_stages
+            else _fc1_stage_limits(
+                hidden, n_tile, finalize_rows or rows, use_dense_w2 and use_streamk and not finalize
+            )
         ):
             if not is_compiled(
                 n_tile,
@@ -498,9 +486,9 @@ def is_nvfp4_cute_moe_compiled(
                 max_stages=limit,
                 early_release=early_release,
                 split_k=fc1_sk,
-                streamk_fc1=fc1_streamk,
+                streamk_fc1=use_streamk,
                 const_grid=fc1_sms,
-                pdl_coresident=fc1_streamk,
+                pdl_coresident=use_streamk,
             ):
                 return False
         if not is_compiled(
@@ -582,7 +570,7 @@ def prewarm_nvfp4_cute_moe(
         get_fc1_streamk_workspace,
         num_sms,
         nvfp4_fc1_streamk_enabled,
-        verify_grid_sms,
+        verify_plans,
     )
 
     fused_fc2 = bool(finalize) and bool(fuse_finalize)
@@ -603,36 +591,19 @@ def prewarm_nvfp4_cute_moe(
             fc1_sk = 1
     sms = torch.cuda.get_device_properties(dev).multi_processor_count or num_sms()
     sk_env = nvfp4_fc1_streamk_enabled()
-    fc1_streamk = fc1_sk == 1 and _effective_streamk_fc1(
-        True, sk_env, fc1_sk, inter_lean, n_tile, hidden
+    plans = verify_plans(
+        sms, hidden, inter_lean, inter_padded, n_tile, rows, local_num_experts, finalize
+    )
+    fc1_streamk = (
+        any(not plan.whole_k_stages for plan in plans)
+        and fc1_sk == 1
+        and _effective_streamk_fc1(True, sk_env, fc1_sk, inter_lean, n_tile, hidden)
     )
     if fc1_streamk and get_fc1_streamk_workspace(dev, sms, n_tile) is None:
         fc1_streamk = False
-    grids = {
-        verify_grid_sms(
-            sms,
-            hidden,
-            inter_lean,
-            inter_padded,
-            n_tile,
-            None if finalize else rows,
-            local_num_experts,
-        )
-    }
-    if not finalize and (rows is None or local_num_experts is None):
-        # A shape-independent prewarm also covers the eight-row TP8/EP2 specialization.
-        grids.add(
-            verify_grid_sms(
-                sms,
-                hidden,
-                inter_lean,
-                inter_padded,
-                n_tile,
-                8 if rows is None else rows,
-                448 if local_num_experts is None else local_num_experts,
-            )
-        )
-    for fc1_sms, fc2_sms in sorted(grids):
+    for plan in sorted(plans):
+        fc1_sms, fc2_sms, whole_k_stages = plan
+        use_streamk = fc1_streamk and not whole_k_stages
         fc2_const_grid = (
             _grid_mult_for(
                 False,
@@ -646,8 +617,12 @@ def prewarm_nvfp4_cute_moe(
             * fc2_sms
         )
         # A separately finalized dense FC2 also serves unfinalized calls after this prewarm.
-        for limit in _fc1_stage_limits(
-            hidden, n_tile, None if finalize else rows, use_dense_w2 and fc1_streamk
+        for limit in (
+            (whole_k_stages,)
+            if whole_k_stages
+            else _fc1_stage_limits(
+                hidden, n_tile, None if finalize else rows, use_dense_w2 and use_streamk
+            )
         ):
             fc1_key = _cache_key(
                 int(n_tile),
@@ -662,9 +637,9 @@ def prewarm_nvfp4_cute_moe(
                 bool(early_release),
                 False,
                 fc1_sk,
-                fc1_streamk,
+                use_streamk,
                 fc1_sms,
-                fc1_streamk,
+                use_streamk,
                 False,
             )
             _compiled(*fc1_key)

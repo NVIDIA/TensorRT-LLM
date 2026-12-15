@@ -45,6 +45,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+from tensorrt_llm._torch.speculative import interface as _spec_interface
 from tensorrt_llm._torch.speculative.dflash import (
     DFlashSpecMetadata,
     dflash_allocated_ctx_limit,
@@ -1924,23 +1925,31 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
             slots = spec_metadata.batch_slot_ids[:num_gens]
             temperatures = spec_metadata.request_temperatures[:num_gens]
             local_draft_probs = spec_metadata.draft_probs[:, :, col_base : col_base + shard_width]
-            single = (
-                num_gens == 1
-                and K == 7
-                and self.mapping.tp_size == 16
+            single = num_gens == 1 and K == 7 and self.mapping.tp_size == 16
+            batched = (
+                3 <= num_gens <= 8
+                and K in (5, 7)
+                and self.mapping.tp_size in (8, 16)
+                and _k31_dspark_fused_bookkeeping_enabled()
+                and get_env_enable_pdl()
+                and not _spec_interface._CHEAP_PADDING_ROWS
+                and _spec_interface._PADDING_FILL_OVERRIDE is None
+            )
+            fused = (
+                (single or batched)
                 and draft_tokens.is_contiguous()
                 and spec_metadata.request_offsets.dtype == torch.int64
                 and self.force_num_accepted_tokens >= 0.0
             )
-            if single:
-                seed = spec_metadata.request_seeds[:1]
+            if fused:
+                seed = spec_metadata.request_seeds[:num_gens]
                 from ....kernels.spec.pdl_verify_bookkeeping import prepare
 
                 gen_local_logits, draft_tokens_i32, offset = prepare(
                     local,
                     draft_tokens,
                     slots,
-                    spec_metadata.request_offsets,
+                    spec_metadata.request_offsets[:num_gens],
                     getattr(spec_metadata, "dummy_slot_row", 0),
                     spec_metadata.rng_accept_slot * _RNG_SLOT_SPAN,
                 )
@@ -1968,7 +1977,7 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
                 mapping=self.mapping,
                 all_reduce=self._pair_allreduce,
             )
-            if single:
+            if fused:
                 if self.force_num_accepted_tokens != 0.0:
                     from ....kernels.spec.pdl_verify_bookkeeping import finish
 
@@ -2145,8 +2154,6 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         self._k31_can_join_finish = (
             defer_accept is not None
             and use_sharded_verify
-            and batch_size == 1
-            and K == 7
             and (
                 self._accept_stats is None
                 or spec_metadata.is_cuda_graph
@@ -2688,10 +2695,10 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
                 if registered is not None and registered[1].data_ptr() == saved_num_acc.data_ptr():
                     self._kv_rewind_amount = self._k31_finish_pending(
                         record=(
-                            state_indices[:1],
-                            is_dummy[:1],
+                            state_indices[:num_gens],
+                            is_dummy[:num_gens],
                             prev_num_acc,
-                            attn_metadata.kv_lens_cuda[:1],
+                            attn_metadata.kv_lens_cuda[:num_gens],
                         )
                     )
                 else:

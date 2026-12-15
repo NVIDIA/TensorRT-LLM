@@ -16,7 +16,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_prefill_conv im
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="SM103 KDA prefill",
 )
-@pytest.mark.parametrize("length,points,heads", [(20480, (16384, 19456), 96), (227, (1, 129), 4)])
+@pytest.mark.parametrize(
+    "length,points,heads",
+    [(20480, (16384, 19456), 96), (227, (1, 129), 4), (12281, (4096, 11257), 12)],
+)
 def test_midchunk_matches_stopped_prefill_bitwise(length, points, heads):
     torch.manual_seed(12017)
     device = torch.device("cuda")
@@ -64,7 +67,19 @@ def test_midchunk_matches_stopped_prefill_bitwise(length, points, heads):
             None,
         )
 
+    if heads == 12:
+        from tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_custom_ops import (
+            _compile_prefill as compile_tail,
+        )
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.rubin_kda_prefill_ops import (
+            _compile_prefill,
+        )
+
+        KdaCheckpointPlan.prewarm(ssm.device, -5.0)
+        misses = _compile_prefill.cache_info().misses, compile_tail.cache_info().misses
     result = run(0, length, ssm, conv, plan)
+    if heads == 12:
+        assert misses == (_compile_prefill.cache_info().misses, compile_tail.cache_info().misses)
     for dest, point in enumerate((*points, length), 1):
         stopped_ssm, stopped_conv = ref_ssm.clone(), ref_conv.clone()
         ref = run(0, point, stopped_ssm, stopped_conv)

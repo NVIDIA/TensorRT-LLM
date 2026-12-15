@@ -2774,7 +2774,7 @@ def kda_verify_rec(
         and specialized is None
         and H == 12
         and num_spec == 5
-        and N in (2, 3)
+        and N in (2, 3, 4)
         and num_sms == 152
         and not _wide_split_env()
         and kda_verify_8w_enabled()
@@ -2809,12 +2809,14 @@ def kda_verify_rec(
         (ssm_state_indices, 4),
         (num_accepted_tokens, 4),
     ]
-    ws_nthr = WS8_THREADS if (ws and use_specialized_8w(C, H * N, num_sms)) else WS_THREADS
+    # Only the eight-key-warp kernel can reduce two original norm groups per CTA.
+    use_8w = ws and (C != norm_c or use_specialized_8w(C, H * N, num_sms))
+    ws_nthr = WS8_THREADS if use_8w else WS_THREADS
     if (
         ws_nthr == WS8_THREADS
         and cluster is None
         and specialized is None
-        and N == 1
+        and N in (1, 2)
         and H == 6
         and num_spec == 7
         and C == norm_c == 4

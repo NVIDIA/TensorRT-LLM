@@ -14,6 +14,80 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.decode_page_c
 from tensorrt_llm._torch.pyexecutor import device_copy
 
 
+@pytest.mark.cpu_only
+def test_decode_copy_plan_bounds_sampler_uploads():
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.decode_page_copies import (
+        decode_copy_plan,
+    )
+
+    assert decode_copy_plan(4, 5) is DECODE_COPIES
+    assert decode_copy_plan(128, 7) is DECODE_COPIES
+    for batch, drafts in ((129, 7), (None, 7), (4, None)):
+        plan = decode_copy_plan(batch, drafts)
+        assert DECODE_COPIES.merge - plan.merge == {
+            device_copy.CopySite.SPEC_RNG_REQUEST_SEEDS,
+            device_copy.CopySite.SPEC_RNG_REQUEST_OFFSETS,
+            device_copy.CopySite.SPEC_RNG_SEEDS,
+            device_copy.CopySite.SPEC_RNG_OFFSETS,
+        }
+        assert plan.final_flush is DECODE_COPIES.final_flush
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("remaining", [0, 48])
+def test_long_page_prefix_graph_replay(remaining):
+    md = SimpleNamespace(
+        cuda_graph_buffers=SimpleNamespace(),
+        is_cuda_graph=True,
+        num_contexts=0,
+        num_seqs=1,
+        _k31_perf=True,
+        _indexer_block_offsets_host_clamped=True,
+    )
+    tables = torch.full((2, 16_384), -1, device="cuda", dtype=torch.int32)
+    expected = tables.cpu()
+    observed = torch.empty_like(tables)
+    copier = device_copy.DeviceCopier(DECODE_COPIES, tables.device)
+    pack = copier._pack
+    assert pack is not None and pack.early_copy
+    # If staged, INDEX would leave this exact tail. LATENT would then force
+    # a barrier with no room for the empty final segment's descriptor area.
+    width = (pack.CAPACITY - pack.data_start - remaining) // tables.element_size()
+    assert pack.data_start + width * tables.element_size() == pack.CAPACITY - remaining
+    graph = torch.cuda.CUDAGraph()
+    with device_copy.active(copier):
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            assert device_copy.capture_prologue() is copier
+            observed.copy_(tables)
+
+        # Exercise both transitions across the staging limit, a full relocation,
+        # an unchanged long row, and 750K through 1M tokens at 64 tokens per page.
+        for cols, base in (
+            (1024, 1),
+            (width, 2),
+            (width, 3),
+            (width, 3),
+            (11_719, 4),
+            (15_625, 5),
+            (16_384, 6),
+            (1025, 7),
+            (1024, 1),
+        ):
+            device_copy.begin()
+            for row, site in enumerate((DecodePage.INDEX, DecodePage.LATENT)):
+                host = torch.arange(cols, dtype=torch.int32, pin_memory=True).view(1, -1)
+                host.add_(base + row * 100)
+                expected[row, :cols].copy_(host[0])
+                upload_page_prefix(md, site, tables[row : row + 1], host)
+                host.fill_(-2)  # The metadata owner can immediately reuse its host storage.
+            device_copy.flush(in_graph=True)
+            graph.replay()
+            copier.on_graph_replay()
+            assert torch.equal(observed.cpu(), expected)
+            assert pack.seg == 0
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_physical_page_upload_relocation_and_graph_buffer_reuse(monkeypatch):
     owner = SimpleNamespace()

@@ -344,6 +344,24 @@ K31_LOW_M_PLAN_TEP16_SHARED: LowMPlan = {
     ),
 }
 
+
+def _tep16e2_verify_projection(columns: int) -> tuple:
+    # Both projections occupy 48 column tiles. Two 24-row tiles cover a
+    # 33..48-row verify in one wave, with one CTA accumulating the entire K.
+    plan = K31_LOW_M_PLAN_TEP16[(columns, 7168)]
+    return (
+        *(entry for entry in plan if entry[0] <= 32),
+        (48, _sc(64, 24, 1, 9)),
+        *(entry for entry in plan if entry[0] > 48),
+    )
+
+
+K31_LOW_M_PLAN_NVFP4_TEP16E2: LowMPlan = {
+    **K31_LOW_M_PLAN_TEP16,
+    (3072, 7168): _tep16e2_verify_projection(3072),
+    (3040, 7168): _tep16e2_verify_projection(3040),
+}
+
 # At MoE TP8 x EP2 the shared MLP runs beside the routed experts. From 17 through 32
 # rows the gate/up projection uses four K partitions and the down projection uses one.
 K31_LOW_M_PLAN_TEP16E2_SHARED: LowMPlan = {

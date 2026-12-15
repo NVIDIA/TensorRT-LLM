@@ -81,24 +81,23 @@ _FINALIZE_TOP_K = 16
 # two-shot collective (each row reduced on one owner rank, then multicast: two
 # trips, ingress ~ 2 * M * latent).
 _ONESHOT_MAX_NUM_TOKENS = {4: 32, 8: 32, 16: 16, 32: 32}
-# Opt-in TP16 one-shot row limit (unset: 16 above). Both collectives take the rank-sum chunking and the RMSNorm
+# TP16 one-shot row override. Both collectives take the rank-sum chunking and the RMSNorm
 # order from the MNNVL norm plan by row count, not from their transport, so the limit moves the transport only.
 ENV_TEP16_TAIL_ONESHOT_MAX_ROWS = "TRTLLM_K31_NV_TEP16_TAIL_ONESHOT_MAX_ROWS"
 
 
-def fused_tail_oneshot_max_tokens(tp_size: int) -> int:
+def fused_tail_oneshot_max_tokens(tp_size: int, *, tep16e2: bool = False) -> int:
     """Calls up to this many tokens take the one-shot collective at ``tp_size`` (before the capacity cap)."""
     default = _ONESHOT_MAX_NUM_TOKENS.get(tp_size, 16)
     if tp_size != 16:
         return default
     raw = os.environ.get(ENV_TEP16_TAIL_ONESHOT_MAX_ROWS, "").strip()
     if not raw:
-        return default
+        return 48 if tep16e2 else default
     rows = int(raw)
-    # 1..32: the one-shot collective needs one MNNVL-norm geometry over 1..its rows (38+ rows change it at TP16)
-    if not 1 <= rows <= 32:
+    if not 1 <= rows <= 48:
         raise ValueError(
-            f"{ENV_TEP16_TAIL_ONESHOT_MAX_ROWS}={raw!r}: expected a row limit in 1..32"
+            f"{ENV_TEP16_TAIL_ONESHOT_MAX_ROWS}={raw!r}: expected a row limit in 1..48"
         )
     return rows
 
@@ -137,6 +136,7 @@ class LatentMoETailKey:
     rms_eps: float
     mnnvl_norm: bool = False
     twoshot_only: bool = False
+    tep16e2: bool = False
 
 
 # TP sizes whose unfused path reduces and normalizes the routed latent in the MNNVL all-reduce
@@ -176,7 +176,9 @@ class FusedTailRows(NamedTuple):
     oneshot_max: int  # calls up to here take the one-shot collective, larger ones the two-shot
 
 
-def fused_tail_rows(tp_size: int, max_num_tokens: int, twoshot_only: bool = False) -> FusedTailRows:
+def fused_tail_rows(
+    tp_size: int, max_num_tokens: int, twoshot_only: bool = False, *, tep16e2: bool = False
+) -> FusedTailRows:
     """The token counts of the instance a ``LatentMoETailKey`` builds."""
     if twoshot_only:
         rows = fused_tail_twoshot_only_rows(tp_size)
@@ -189,7 +191,7 @@ def fused_tail_rows(tp_size: int, max_num_tokens: int, twoshot_only: bool = Fals
         1,
         capacity,
         min(fused_tail_dispatch_max_tokens(tp_size), capacity),
-        min(fused_tail_oneshot_max_tokens(tp_size), capacity),
+        min(fused_tail_oneshot_max_tokens(tp_size, tep16e2=tep16e2), capacity),
     )
 
 
@@ -215,6 +217,7 @@ class KimiK3LatentMoETail:
         max_num_tokens: Optional[int] = None,
         mnnvl_norm: Optional[bool] = None,
         twoshot_only: bool = False,
+        tep16e2: bool = False,
     ) -> "KimiK3LatentMoETail":
         """Collective on the TP group the first time a key is seen.
 
@@ -232,6 +235,7 @@ class KimiK3LatentMoETail:
             rms_eps=float(rms_eps),
             mnnvl_norm=bool(mnnvl_norm),
             twoshot_only=bool(twoshot_only),
+            tep16e2=tep16e2,
         )
         with cls._lock:
             op = cls._instances.get(key)
@@ -267,7 +271,7 @@ class KimiK3LatentMoETail:
         self.latent_size = latent = key.latent_size
         self.shard_size = hidden // tp
         # The two-shot-only instance (above a one-shot-only tail's rows) has no one-shot regions or kernels.
-        rows = fused_tail_rows(tp, key.max_num_tokens, key.twoshot_only)
+        rows = fused_tail_rows(tp, key.max_num_tokens, key.twoshot_only, tep16e2=key.tep16e2)
         self.min_num_tokens = rows.min_tokens
         self.max_num_tokens = max_m = rows.capacity
         self.dispatch_max_tokens = rows.dispatch_max

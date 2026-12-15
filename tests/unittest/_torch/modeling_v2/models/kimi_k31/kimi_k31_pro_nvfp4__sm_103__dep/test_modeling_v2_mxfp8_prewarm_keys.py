@@ -17,12 +17,18 @@ from _k31_attn_res_inputs import assert_mix_close  # noqa: E402
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("panels", [False, True])
-def test_qkvg_row_owner_prewarm_matches_direct_stores(monkeypatch, panels: bool) -> None:
+@pytest.mark.parametrize("batch_size", [3, 5, 12])
+def test_qkvg_row_owner_prewarm_matches_direct_stores(monkeypatch, batch_size: int) -> None:
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep import (
         modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.kernels import (
+        kda_verify_exchange as exchange,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.gemm import (
+        kda_verify_group,
     )
     from tensorrt_llm.mapping import Mapping
 
@@ -36,6 +42,8 @@ def test_qkvg_row_owner_prewarm_matches_direct_stores(monkeypatch, panels: bool)
         return value
 
     monkeypatch.setattr(mx, "_compiled_mid_kernel", compiled)
+    monkeypatch.setattr(exchange, "_compiled_projection_publication", lambda *_a: None)
+    monkeypatch.setattr(exchange, "_compiled_quantized_broadcast", lambda *_a: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(modeling, "disagg_role", lambda: "generation")
@@ -48,21 +56,39 @@ def test_qkvg_row_owner_prewarm_matches_direct_stores(monkeypatch, panels: bool)
     target.llm = SimpleNamespace(spec_worker=worker, draft_model=None)
     target.model_config = SimpleNamespace(
         mapping=Mapping(world_size=40, tp_size=40, gpus_per_node=4, enable_attention_dp=True),
-        max_batch_size=5 if panels else 12,
-        max_num_tokens=30 if panels else 72,
+        max_batch_size=batch_size,
+        max_num_tokens=6 * batch_size,
         extra_attrs={"k31_fp32_router_pad64": object()},
     )
     layer = module(modeling.K31Nvfp4DepKDALinearAttention)
-    layer._verify_group = SimpleNamespace(max_rows=64, qkvg_owner_ptrs=object())
+    group = object.__new__(kda_verify_group.KdaVerifyProjectionGroup)
+    group.tp_size = 40
+    group.max_rows = 64
+    group.qkvg_owner_ptrs = object()
+    group.gathered = torch.empty(0)
+    group.input_handle = SimpleNamespace(multicast_ptr=1)
+    layer._verify_group = group
     layer._verify_group_min_rows = 6
+    panels = batch_size <= 8
     weight = torch.empty(0)
     weight._k31_weight_panels = panels
     layer.q_proj = SimpleNamespace(weight=weight)
     target.add_module("attention", layer)
     target.post_load_weights()
-    rows_per_rank = range(24, 31 if panels else 61, 6)
+    rows_per_rank = range(18, min(60, 6 * batch_size) + 1, 6)
     assert compiled.cache_info().misses == len(rows_per_rank)
     for rows in rows_per_rank:
+        if group.quantized_qkvg(rows, panels):
+            exchange._compiled_tray_projection(
+                4 * rows,
+                12288,
+                7168,
+                1,
+                kda_verify_group.QKVG_BROADCAST_TILE,
+                panels,
+                rows,
+            )
+            continue
         tactic = mx.select_lowm_tactic(4 * rows, 12288, 7168)
         if panels:
             tactic = mx.panel_tactic(tactic, 12288, 7168)

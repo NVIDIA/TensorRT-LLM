@@ -378,6 +378,27 @@ def _budgeted_prefill_rows(rows: int, keys: int) -> int:
     return max(1, min(rows, _INDEXER_MQA_LOGITS_ELEM_BUDGET // max(1, keys)))
 
 
+def shard_query_tiles(
+    tiles: Iterator[tuple[int, int, Optional[int]]], keys: int
+) -> Iterator[tuple[int, int, Optional[int]]]:
+    """Bound FP32 MQA scratch on query-sharded prefill without changing GVR tie order."""
+    # Long contexts can exhaust the allocator's contiguous free blocks while the full
+    # workspace budget still fits in aggregate. Keep one logits allocation within 1 GiB,
+    # allowing for DeepGEMM's key padding and four-query blocks.
+    stride = (keys + 511) // 256 * 256
+    limit = max(4, (1 << 28) // (4 * stride) * 4)
+    for lo, hi, tier_rows in tiles:
+        if hi - lo <= limit:
+            yield lo, hi, tier_rows
+            continue
+        # Each original slab chooses its own Top-K plan, including a short last slab.
+        for start in range(lo, hi, _PREFILL_ROW_SLAB):
+            stop = min(start + _PREFILL_ROW_SLAB, hi)
+            owner = stop - start if tier_rows is None else tier_rows
+            for row in range(start, stop, limit):
+                yield row, min(row + limit, stop), owner
+
+
 class _KeyNormWeights(nn.Module):
     """The index-key LayerNorm's ``weight``, ``bias`` and ``variance_epsilon``; the family ``index_key_norm`` op
     runs the norm."""
@@ -1592,6 +1613,14 @@ class K31Indexer(nn.Module):
                             tile_iter = local_prefill_query_tiles(
                                 local_q_len, num_k_tokens, q_tile, self.index_topk, wave_rows
                             )
+                        if (
+                            batch_q_split is not None
+                            and metadata.mapping.tp_size == 8
+                            and self._k31_perf
+                            and not self.use_fp4
+                            and (self.n_heads, self.head_dim, self.index_topk) == (32, 128, 2048)
+                        ):
+                            tile_iter = shard_query_tiles(tile_iter, num_k_tokens)
                         for lo, hi, tier_rows in tile_iter:
                             c0, c1 = chunk_q_start + lo, chunk_q_start + hi
                             g0 = chunk.token_start + c0

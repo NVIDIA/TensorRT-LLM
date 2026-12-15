@@ -1897,7 +1897,7 @@ def k31_kda_mtp_verify_impl(
     beta_cache_assumed_align = _beta_cache_assumed_align(beta_cache)
     # A full 96-head verify can commit each produced half-state directly from
     # its two warpgroups. Keep the caller's load cache policy independent of this store.
-    grouped_k5 = pipelined_group and 4 <= N <= 10
+    grouped_k5 = pipelined_group and 2 <= N <= 10
     wide_verify = mx_out is None and 11 <= N <= 32
     auto_pipelined_store = (
         kernel is None
@@ -1918,6 +1918,19 @@ def k31_kda_mtp_verify_impl(
         and beta.dtype == torch.bfloat16
         and _vec4_rows(beta)
         and state_sector_aligned(h0_arg)
+        and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+    )
+    # The eight-token verify needs more registers per thread. Use two warpgroups
+    # with the regular state store and only replay accepted tokens.
+    small_k7 = (
+        kernel is None
+        and num_spec == 7
+        and HV == 96
+        and 2 <= N <= 4
+        and state_evict_last
+        and mx_out is None
+        and beta.dtype == torch.bfloat16
+        and _vec4_rows(beta)
         and torch.cuda.get_device_capability(x_q.device) == (10, 3)
     )
     if auto_pipelined_store:
@@ -1941,7 +1954,7 @@ def k31_kda_mtp_verify_impl(
             ):
                 raise ValueError("Unsupported two-warpgroup KDA verify batch or head layout")
             variant["CTA_THREADS"] = 256
-        elif (
+        elif small_k7 or (
             not use_flat_layout
             and state_evict_last
             and num_spec == 5
@@ -1957,7 +1970,7 @@ def k31_kda_mtp_verify_impl(
             if (
                 HV == 96
                 and 4 <= num_spec <= 7
-                and (4 <= N <= 32 or wide_stream_batch)
+                and (small_k7 or auto_pipelined_store or 4 <= N <= 32 or wide_stream_batch)
                 and torch.cuda.get_device_capability(x_q.device) == (10, 3)
             ):
                 variant["ACCEPTED_REPLAY_ONLY"] = True

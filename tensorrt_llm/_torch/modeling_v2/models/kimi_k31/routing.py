@@ -140,9 +140,9 @@ _SM103_TEP_LAYOUTS = frozenset(
 _SM103_MEGAMOE_DEP_LAYOUTS = frozenset((True, ep, 1, ep) for ep in (20, 24, 28))
 _SM103_DEP_LAYOUTS = _SM103_MEGAMOE_DEP_LAYOUTS | {(True, 16, 1, 16)}
 _SM103_NVFP4_TRAY_LAYOUTS = _SM103_MEGAMOE_DEP_LAYOUTS
-# EP4 and EP8 already route with either index-key dtype in every supported PP layout.
+# EP2, EP4 and EP8 already route with either index-key dtype in every supported PP layout.
 _SM103_NVFP4_PP4_CONTEXT_LAYOUTS = frozenset(
-    (True, ep, 1, ep) for ep in FROZEN_PP4_MOE_EP_SIZES if ep not in (4, 8)
+    (True, ep, 1, ep) for ep in FROZEN_PP4_MOE_EP_SIZES if ep not in (2, 4, 8)
 )
 _SM103_NVFP4_DEP_LAYOUTS = frozenset(
     {

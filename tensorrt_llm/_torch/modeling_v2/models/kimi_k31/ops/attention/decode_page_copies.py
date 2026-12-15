@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-owned physical page tables used by a Kimi decode graph."""
 
+from dataclasses import replace
+
 import torch
 
 from tensorrt_llm._torch.pyexecutor import device_copy
@@ -22,27 +24,46 @@ class DecodePage(CopySiteEnum):
     BOUNDS = ("kimi_k31.native_page_counts", Direction.H2D)
     INDEX = ("kimi_k31.index_pages", Direction.H2D)
     LATENT = ("kimi_k31.latent_pages", Direction.H2D)
+    EAGER_PREFIX = ("kimi_k31.eager_page_prefix", Direction.H2D)
 
+
+# The 16 KiB replay window reserves 6,160 bytes for descriptors. Two 4 KiB
+# prefixes leave room for the small decode inputs without filling the staging slot.
+_MAX_MERGED_PREFIX_BYTES = 4 * 1024
+_RNG_SITES = frozenset(
+    {
+        CopySite.SPEC_RNG_REQUEST_SEEDS,
+        CopySite.SPEC_RNG_REQUEST_OFFSETS,
+        CopySite.SPEC_RNG_SEEDS,
+        CopySite.SPEC_RNG_OFFSETS,
+    }
+)
 
 DECODE_COPIES = CopyPlan(
-    merge=frozenset(
-        {
-            CopySite.GRAPH_INPUT_IDS,
-            CopySite.GRAPH_POSITION_IDS,
-            CopySite.SPEC_RNG_REQUEST_SEEDS,
-            CopySite.SPEC_RNG_REQUEST_OFFSETS,
-            CopySite.SPEC_RNG_SEEDS,
-            CopySite.SPEC_RNG_OFFSETS,
-            DecodePage.BOUNDS,
-            DecodePage.DRAFT_STORE_SLOT,
-            DecodePage.INDEX,
-            DecodePage.LATENT,
-        }
-    ),
+    merge=_RNG_SITES
+    | {
+        CopySite.GRAPH_INPUT_IDS,
+        CopySite.GRAPH_POSITION_IDS,
+        DecodePage.BOUNDS,
+        DecodePage.DRAFT_STORE_SLOT,
+        DecodePage.INDEX,
+        DecodePage.LATENT,
+    },
     changed_span=frozenset({DecodePage.INDEX, DecodePage.LATENT}),
     parallel_scatter=True,
     final_flush=InGraph(early_copy=True, prologue_op=scatter_decode_window),
 )
+
+
+def decode_copy_plan(max_batch_size: int | None, max_draft_len: int | None) -> CopyPlan:
+    """Keep each int64 sampler upload within 8 KiB, including the expanded verify rows."""
+    if (
+        max_batch_size is None
+        or max_draft_len is None
+        or max_batch_size * (1 + max_draft_len) > 1024
+    ):
+        return replace(DECODE_COPIES, merge=DECODE_COPIES.merge - _RNG_SITES)
+    return DECODE_COPIES
 
 
 def forget_page_uploads(metadata):
@@ -75,14 +96,18 @@ def upload_page_prefix(metadata, site, tensor, host):
     if records is None:
         records = {}
         owner._k31_page_uploads = records
+    # Oversized rows bypass the pack even on a first upload or a full relocation.
+    # Keep one record per table so crossing the size boundary cannot reuse stale values.
+    upload_site = DecodePage.EAGER_PREFIX if dst.nbytes > _MAX_MERGED_PREFIX_BYTES else site
     record = records.get(site)
     if (
         record is None
+        or record.site is not upload_site
         or record.tensor.data_ptr() != tensor.data_ptr()
         or record.tensor.shape != tensor.shape
         or record.tensor.stride() != tensor.stride()
     ):
-        record = device_copy.DeviceCopyBuffer(tensor, site=site, pin_memory=prefer_pinned())
+        record = device_copy.DeviceCopyBuffer(tensor, site=upload_site, pin_memory=prefer_pinned())
         records[site] = record
     record.update(host, view=dst, changed_span=True)
 

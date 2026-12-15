@@ -58,6 +58,16 @@ def test_row_owned_wide_projection_returns_local_rank_planes(
     assert kda_verify_group.replicated_row_limits(m40, 40, 12, 5) == (6, 72)
 
 
+def test_small_k5_verify_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(kda_verify_group.ENV_GROUP_MIN_ROWS, raising=False)
+    monkeypatch.delenv(kda_verify_group.ENV_GROUP_WIDE_ROWS, raising=False)
+    mapping = Mapping(world_size=40, tp_size=40, gpus_per_node=4, enable_attention_dp=True)
+    assert kda_verify_group.replicated_row_limits(mapping, 40, 3, 5) == (6, 64)
+    assert not kda_verify_group.narrow_k5_profile(mapping, 40, 2, 5)
+    assert not kda_verify_group.narrow_k5_profile(mapping, 40, 3, 7)
+    assert not kda_verify_group.narrow_k5_profile(mapping, 32, 3, 5)
+
+
 def test_eight_way_vocab_head_uses_eight_column_groups(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
@@ -83,3 +93,62 @@ def test_eight_way_vocab_head_uses_eight_column_groups(monkeypatch: pytest.Monke
     assert calls == [8]
     assert (padded, shard, ws) == (72, 16, fake_ws)
     assert local.shape == (8 * 72, 16)
+
+
+def test_dep40_quantized_row_owners(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.kernels import (
+        kda_verify_exchange as exchange,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        jit_prewarm,
+    )
+
+    group = object.__new__(kda_verify_group.KdaVerifyProjectionGroup)
+    group.tp_size = 40
+    group.max_rows = 64
+    group.input_handle = SimpleNamespace(multicast_ptr=1)
+    group.gathered = torch.empty(0)
+    group.qkvg_owner_ptrs = torch.empty(4, dtype=torch.int64)
+    group.output = torch.arange(4 * group.max_rows).view(-1, 1).expand(-1, 12288)
+    broadcast, gemm, project, publish = Mock(), Mock(), Mock(), Mock()
+    monkeypatch.setattr(exchange, "_compiled_projection_publication", Mock())
+    monkeypatch.setattr(exchange, "_compiled_quantized_broadcast", broadcast)
+    monkeypatch.setattr(exchange, "_compiled_tray_projection", gemm)
+    monkeypatch.setattr(exchange, "project_tray_rows", project)
+    monkeypatch.setattr(exchange, "publish_projection", publish)
+    jit_prewarm.prewarm_qkvg_row_owners(6, 18, panels=True, group=group)
+    x = torch.empty((18, 7168), dtype=torch.bfloat16)
+    w = torch.empty((12288, 7168), device="meta")
+    w._k31_weight_panels = True
+    planes = group.project(x, w, torch.empty(0, device="meta"))
+    args, kwargs = project.call_args
+    assert args[3].shape == (72, 12288)
+    assert kwargs["owner_ptrs"] is group.qkvg_owner_ptrs
+    assert kwargs["split_k"] == 1 and kwargs["blocks"] <= 32
+    broadcast.assert_called_once_with(x.device, 7168, kwargs["blocks"], True)
+    gemm.assert_called_once_with(72, 12288, 7168, 1, kwargs["tile"], True, 18)
+    publish.assert_called_once_with(group)
+    for rank, plane in enumerate(planes):
+        torch.testing.assert_close(plane[:, 0], torch.arange(18) + rank * 64)
+    assert not group.quantized_qkvg(18, False)
+    assert not group.quantized_qkvg(24, True)
+    group.tp_size = 32
+    assert not group.quantized_qkvg(18, True)
+
+
+def test_tray_projection_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.kernels import (
+        kda_verify_exchange as exchange,
+    )
+
+    compile_mid = Mock()
+    monkeypatch.setattr(exchange.mx, "_compiled_mid_kernel", compile_mid)
+    exchange._compiled_tray_projection(72, 12288, 7168, 1, 96, True, 18)
+    _, _, tactic, pdl, prequantized, rows = compile_mid.call_args.args
+    assert (tactic.a_stages, tactic.b_stages) == (8, 6)
+    assert tactic.weight_panels and tactic.split_k == 1
+    assert pdl and prequantized and rows == 18
+    exchange._compiled_tray_projection(288, 12288, 7168, 1, 128, False, 72)
+    assert compile_mid.call_args.args[2].b_stages == 4

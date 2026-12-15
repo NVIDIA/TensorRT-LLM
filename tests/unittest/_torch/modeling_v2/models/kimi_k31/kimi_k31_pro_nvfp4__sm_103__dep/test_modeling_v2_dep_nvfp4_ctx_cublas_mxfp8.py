@@ -20,7 +20,7 @@ def _sm103():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("ep", [4, 5])
+@pytest.mark.parametrize("ep", [2, 4, 5])
 def test_frozen_context_attention_scope(monkeypatch: pytest.MonkeyPatch, ep: int) -> None:
     pp_prefill = nvm.pp_prefill
     config = dict(
@@ -161,6 +161,34 @@ def test_pp4_ep5_context_post_load_prewarms_all_stage_kernels(
     m_topk.assert_called_once()
     m_situ.assert_called_once_with(situ._situ_table, warm_bf16=True)
     assert m_ctx.call_args.kwargs["pp4_prefill_max_rows"] == 8192
+
+
+@pytest.mark.parametrize(("draft_len", "forced", "base"), [(5, 2.81, 3), (7, 3.16, 4)])
+def test_pp_dspark_fractional_accept_prewarm(
+    monkeypatch: pytest.MonkeyPatch, draft_len: int, forced: float, base: int
+) -> None:
+    if not _sm103():
+        pytest.skip("requires SM103")
+    from tensorrt_llm._torch.speculative import fused_accept
+
+    strict_accept = fused_accept.fused_strict_accept
+    dtypes = []
+
+    def check(target, draft, num_contexts, batch_size, force):
+        dtypes.append(target.dtype)
+        assert draft.shape == (0, draft_len)
+        assert force[:2] == (base, draft_len + 1)
+        assert force[2] == pytest.approx(forced - (base - 1))
+        tokens, counts = strict_accept(target, draft, num_contexts, batch_size, force)
+        assert counts.item() == 1 and tokens[0, 0].item() == target.item()
+        return tokens, counts
+
+    monkeypatch.setattr(fused_accept, "fused_strict_accept", check)
+    rng = torch.cuda.get_rng_state()
+    for value in (None, 0.0, float(base), float(draft_len), forced):
+        nvm.jit_prewarm.prewarm_pp_dspark_accept(draft_len, value)
+    assert dtypes == [torch.int32, torch.int64]
+    assert torch.equal(rng, torch.cuda.get_rng_state())
 
 
 def test_bf16_situ_table_matches_direct_quantization() -> None:

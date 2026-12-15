@@ -80,3 +80,54 @@ def test_verify_commit_keeps_dummies_and_advances_fractional_counter_once():
         rb = pdl.finish(b, bc, ids, params(cb), (slots, dummy, bv, bk))
         for x, y in zip((a, ac, ca, av, ak, ra), (b, bc, cb, bv, bk, rb)):
             torch.testing.assert_close(x, y, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires SM103",
+)
+@pytest.mark.parametrize(("batch", "k"), [(3, 5), (8, 7)])
+def test_batched_verify_replay(batch: int, k: int) -> None:
+    device = torch.device("cuda")
+    index = torch.arange(batch, device=device)
+    drafts = torch.arange(batch * k, device=device).reshape(batch, k)
+    logits = torch.arange(batch * (k + 1) * 12, device=device, dtype=torch.float32).view(-1, 12)
+    logits = logits[:, :9]
+    offsets = 2**33 + index
+    slots = (index + 1) % batch
+    is_dummy = slots == 0
+    # Padding may have non-finite logits. The state index and sampler slot are independent.
+    logits.view(batch, k + 1, -1)[is_dummy] = float("nan")
+    state_indices = index.flip(0).int()
+    previous = torch.full((batch, 3), -1, device=device, dtype=torch.int32)[:, 1]
+    lengths = (index + 200_000).int()
+    tokens = torch.full((batch, k + 1), -1, device=device, dtype=torch.int32)
+    counts = torch.ones(batch, device=device, dtype=torch.int32)
+    counter = torch.zeros(1, device=device, dtype=torch.int64)
+    pool = torch.arange(16, device=device, dtype=torch.float32) / 16
+    params = (3, k + 1, 0.81, pool, counter, 6007, 1009, 16)
+    record = (state_indices, is_dummy, previous, lengths)
+
+    def step() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        target, ids, rng = pdl.prepare(logits, drafts, slots + 1, offsets, 1, 513)
+        rewind = pdl.finish(tokens, counts, ids, params, record)
+        return target, rng, rewind
+
+    step()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        target, rng, rewind = step()
+    for iteration in range(2, 6):
+        drafts.add_(7)
+        offsets.add_(11)
+        graph.replay()
+        expected = 3 + (pool[(iteration * 6007 + index * 1009) & 15] < 0.81).int()
+        assert counter.item() == iteration
+        assert torch.equal(counts, expected)
+        assert torch.equal(tokens[:, 1:], drafts.int())
+        assert (tokens[:, 0] == -1).all()
+        assert torch.equal(rng, offsets + 513)
+        assert torch.equal(target, logits.view_as(target).nan_to_num())
+        assert torch.equal(previous[state_indices], (expected - 1).masked_fill(is_dummy, -1))
+        assert torch.equal(lengths, index + 200_000 + iteration)
+        assert torch.equal(rewind, 1 - expected)

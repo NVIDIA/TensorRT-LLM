@@ -461,6 +461,91 @@ def test_tep_expert_route_tables_coverage_and_reference():
             tep_expert_route_tables.is_valid(dup_ids, offset, local_experts, tile)
 
 
+@pytest.mark.cpu_only
+def test_tep16e2_wide_lamport_launch(monkeypatch) -> None:
+    from inspect import signature
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.norm import attn_res
+
+    params = signature(attn_res._compiled)
+    compile_mix = Mock()
+    monkeypatch.setattr(attn_res, "_compiled", compile_mix)
+    monkeypatch.setattr(attn_res, "_is_sm103", lambda device: True)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=0))
+    monkeypatch.setenv("TRTLLM_K31_ATTN_RES_PRE_POLL_TRIGGER", "1")
+    monkeypatch.setenv("TRTLLM_K31_ATTN_RES_LAMPORT_MULTIGROUP", "1")
+
+    def schedule(rows, *, tep16e2=True, pdl=True):
+        # Only the launch arguments are inspected. All tensor addresses are placeholders.
+        x = torch.empty(1).expand(rows, 7168)
+        attn_res.run_attn_res(
+            x,
+            (),
+            x.unsqueeze(0),
+            x,
+            x,
+            x,
+            1e-6,
+            1e-6,
+            x,
+            x,
+            use_pdl=pdl,
+            lamport_addend=(0, 0),
+            lamport_finish=(16, 16, True, 0, 0),
+            tep16e2=tep16e2,
+        )
+        launch = params.bind(*compile_mix.call_args.args).arguments
+        return launch["pre_poll_trigger"], launch["helper_clear"]
+
+    assert schedule(30) == (True, True)
+    assert schedule(36) == (True, True)
+    assert schedule(42) == schedule(48) == (True, False)
+    assert schedule(42, tep16e2=False) == schedule(54) == (False, True)
+    assert schedule(42, pdl=False) == (False, False)
+    monkeypatch.setenv("TRTLLM_K31_ATTN_RES_PRE_POLL_TRIGGER", "0")
+    assert schedule(42) == (False, False)
+
+
+@pytest.mark.cpu_only
+def test_tep16e2_verify_schedule(monkeypatch) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe import moe_tail_latent as tail
+
+    model = tep_nvfp4_modeling
+    monkeypatch.delenv(tail.ENV_TEP16_TAIL_ONESHOT_MAX_ROWS, raising=False)
+    monkeypatch.delenv(model.ENV_TEP16_FAB_NO_PDL_ROWS, raising=False)
+    mapping = Mapping(world_size=16, rank=0, tp_size=16, moe_tp_size=8, moe_ep_size=2)
+    assert model._is_tep16e2(mapping)
+    assert not model._is_tep16e2(Mapping(world_size=16, rank=0, tp_size=16))
+    assert tail.fused_tail_rows(16, 48).oneshot_max == 16
+    assert tail.fused_tail_rows(16, 48, tep16e2=True).oneshot_max == 48
+    assert tail.fused_tail_rows(16, 36, tep16e2=True).oneshot_max == 36
+    assert model._k31_tep16_fab_no_pdl_rows(tep16e2=True) == (18, 24, 30)
+    assert 36 in model._k31_tep16_fab_no_pdl_rows()
+    monkeypatch.setenv(tail.ENV_TEP16_TAIL_ONESHOT_MAX_ROWS, "16")
+    monkeypatch.setenv(model.ENV_TEP16_FAB_NO_PDL_ROWS, "24,36")
+    assert tail.fused_tail_rows(16, 48, tep16e2=True).oneshot_max == 16
+    assert model._k31_tep16_fab_no_pdl_rows(tep16e2=True) == (24, 36)
+
+
+@pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
+@pytest.mark.parametrize(("rows", "columns"), [(36, 3072), (42, 3040)])
+def test_tep16e2_verify_projection_preserves_whole_k(rows: int, columns: int) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import (
+        K31_LOW_M_PLAN_TEP16,
+    )
+
+    mapping = Mapping(world_size=16, rank=0, tp_size=16, moe_tp_size=8, moe_ep_size=2)
+    plan = tep_nvfp4_modeling._k31_decode_plan(mapping)
+    generator = torch.Generator(device="cuda").manual_seed(41)
+    x = torch.randn(rows, 7168, device="cuda", dtype=torch.bfloat16, generator=generator)
+    weight = torch.randn(columns, 7168, device="cuda", dtype=torch.bfloat16, generator=generator)
+    linear = tep_nvfp4_modeling.k31_low_m_linear
+    expected = linear(x, weight, K31_LOW_M_PLAN_TEP16, True)
+    actual = linear(x, weight, plan, True)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 @pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
 def test_nvfp4_prologue_small_grid_capture(monkeypatch):
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.kernels.moe import (
@@ -503,16 +588,36 @@ def test_nvfp4_prologue_small_grid_capture(monkeypatch):
         x.neg_()
 
 
-@pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
-def test_tp8_verify_streamk_tiles(monkeypatch):
-    """Compare the local TMEM cut and the two-CTA cut across changing graph replay sizes."""
+@pytest.mark.cpu_only
+def test_tep8_verify_plans_cover_prewarm():
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.kernels.moe import (
         nvfp4_moe_gemm as kern,
     )
 
-    # Keep the logical partition without allocating 448 expert weights.
-    monkeypatch.setattr(kern, "num_sms", lambda: 120)
-    tile, lean, tiles = 8, 384, 128
+    shape = (152, 3584, 384, 384, 16)
+    default = kern.VerifyPlan(152, 152)
+    verify = kern.verify_plan(*shape, 24, 896)
+    assert verify.whole_k_stages == 8
+    assert kern.verify_plans(*shape, None, None, False) == {default, verify}
+    assert kern.verify_plans(*shape, 24, 896, False) == {verify}
+    assert kern.verify_plans(*shape, 24, 896, True) == {default}
+    assert kern.verify_plan(*shape, 18, 896) == kern.verify_plan(*shape, 24, 448) == default
+    assert kern.verify_plan(148, *shape[1:], 24, 896) == kern.VerifyPlan(148, 148)
+
+
+@pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
+@pytest.mark.parametrize("tile", [8, 16])
+def test_tp8_verify_streamk_tiles(monkeypatch, tile):
+    """Check split and whole-K FC1 against the two-CTA reference across graph replay sizes."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.kernels.moe import (
+        nvfp4_moe_gemm as kern,
+    )
+
+    # Reuse two expert weights for all work units in the logical grid.
+    lean, tiles = 384, 128 if tile == 8 else 192
+    rows, experts = (8, 448) if tile == 8 else (24, 896)
+    plan = kern.verify_plan(152, _HIDDEN, lean, lean, tile, rows, experts)
+    monkeypatch.setattr(kern, "num_sms", lambda: plan.fc1_sms)
     dev = torch.device("cuda")
     gen = torch.Generator(device=dev).manual_seed(1841)
     idx = torch.arange(tiles, device=dev, dtype=torch.int32)
@@ -537,6 +642,7 @@ def test_tp8_verify_streamk_tiles(monkeypatch):
     alpha = torch.ones(2, device=dev)
 
     def run(stages: int):
+        whole_k_stages = plan.whole_k_stages if stages == 16 else 0
         kern.run_nvfp4_moe(
             w,
             ws,
@@ -556,8 +662,8 @@ def test_tp8_verify_streamk_tiles(monkeypatch):
             tile,
             inter_lean=lean,
             early_release=True,
-            streamk_fc1=True,
-            max_stages=stages,
+            streamk_fc1=not whole_k_stages,
+            max_stages=whole_k_stages or stages,
             zero_out=y,
         )
 
@@ -574,7 +680,10 @@ def test_tp8_verify_streamk_tiles(monkeypatch):
             ws.random_(3, 7, generator=gen).mul_(8)
         # Cover every change in CTA count, logical cut, and release phase.
         # Shrink the live range again to check stores after a full graph replay.
-        for n in (*range(tiles + 1), 23, 0):
+        counts = (
+            (*range(tiles + 1), 23, 0) if tile == 8 else (0, 1, 25, 26, 50, 51, 179, 192, 18, 0)
+        )
+        for n in counts:
             count.fill_(n)
             h.fill_(67)
             hs.fill_(79)
@@ -1163,6 +1272,30 @@ def test_mxfp8_kda_and_shared_experts_gpu_parity_and_cudagraph(monkeypatch, tp_s
     qkvg_pre, _ = kda._prefill_qkvg(x_ver.reshape(1, 8, hidden), x_ver.reshape(8, hidden))
     assert torch.equal(qkvg_pre, qkvg_ver)
     x_mid = torch.randn((12, 8, hidden), device=dev, dtype=torch.bfloat16, generator=gen) * 0.5
+    if tp_size == 8:
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm import kda_fab
+        from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+
+        # Compare the 24-row tile with the full-K 32-row tile and one row tile per gate warp.
+        sample = x_mid[:3].view(4, 6, hidden)
+        with with_multi_stream(True):
+            projected = kda._project_verify_inputs(sample, 24)
+            with monkeypatch.context() as baseline:
+                plan = dict(kda._k31_low_m_plan)
+                shape = (4 * local_d, hidden)
+                plan[shape] = tuple(item for item in plan[shape] if item[0] not in (23, 24))
+                config = kda_fab.default_config(3, local_d, full_tiles=False)
+                assert config.mt == 1 and kda_fab.default_config(3, local_d).mt == 3
+                choice = tep_nvfp4_modeling.low_m_choice
+                partial = sample.view(24, hidden)[:18]
+                weight = kda._qkvg_bf16_weight
+                assert choice(kda._k31_low_m_plan, partial, weight) == choice(plan, partial, weight)
+                baseline.setattr(kda_fab, "default_config", lambda *args, **kwargs: config)
+                baseline.setattr(kda, "_k31_low_m_plan", plan)
+                expected = kda._project_verify_inputs(sample, 24)
+        for actual, reference in zip(projected, expected, strict=True):
+            assert torch.equal(actual, reference)
+
     qm, km, vm, _, _, ogm = kda._project_verify_inputs(x_mid, 96)
     qkvg_mid = torch.cat([qm, km, vm, ogm], dim=-1).reshape(96, 4 * local_d)
     qkvg_mid_ref = (x_mid.reshape(96, hidden).float() @ qkvg_dq.t()).to(torch.bfloat16)
@@ -1860,6 +1993,80 @@ def test_mxfp8_prefill_flashinfer_and_kda_bf16_gpu_parity_and_cg(monkeypatch):
             assert torch.equal(fg_cg, fg)
             del qkvg_cg, onorm_g_cg, beta_cg, fg_cg
             del g
+
+
+@pytest.mark.cpu_only
+def test_tep_sp_moe_collective_order(monkeypatch):
+    """Shared collectives must finish before the routed reduction reuses their workspace."""
+    events = []
+
+    def parallel(fn0, fn1, *args, **kwargs):
+        assert kwargs["allow_eager"]
+        events.append("fork")
+        result = fn0(), fn1()
+        events.append("join")
+        return result
+
+    def gather(parts):
+        events.append(("gather", len(parts)))
+        return [torch.cat((x, x + 1)) for x in parts]
+
+    def reduce_scatter(parts):
+        events.append(("reduce", len(parts)))
+        return [sum(x.chunk(2)) for x in parts]
+
+    monkeypatch.setattr(tep_nvfp4_modeling, "maybe_execute_in_parallel", parallel)
+    monkeypatch.setattr(tep_nvfp4_modeling, "flashinfer_rmsnorm", lambda x, *args: x)
+    sp = SimpleNamespace(gather=gather, reduce_scatter=reduce_scatter)
+    layer = SimpleNamespace(
+        _overlap_sp_shared=False,
+        _router_logits=lambda x: x + 4,
+        _routed_projection=lambda x, weight: x * weight,
+        routed_expert_down_proj=2,
+        routed_expert_up_proj=3,
+        routed_expert_norm=SimpleNamespace(weight=None, variance_epsilon=1e-6),
+        routed_experts=lambda x, logits: x * logits,
+        shared_experts=lambda x, reduce: x.square(),
+        moe_main_event=None,
+        moe_shared_event=None,
+        shared_expert_stream=None,
+    )
+    forward = tep_nvfp4_modeling.K31Nvfp4MoE.forward_seq_parallel
+    hidden = torch.arange(6).reshape(3, 2)
+    expected = forward(layer, hidden, sp)
+    events.clear()
+    layer._overlap_sp_shared = True
+    actual = forward(layer, hidden, sp)
+    assert events == [("gather", 2), "fork", ("gather", 1), ("reduce", 1), "join", ("reduce", 1)]
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got, want)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("interval", [0, 16384])
+def test_tep_periodic_kda_snapshots(monkeypatch, interval):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_metadata import (
+        KdaMidchunkMetadata,
+    )
+
+    target = tep_nvfp4_modeling.ModelingV2KimiK31ProNvfp4Sm103Tep
+    assert target.supports_periodic_conversation_snapshots
+    assert target.mamba_metadata_cls is KdaMidchunkMetadata
+
+    options = {}
+
+    def record_options(self, **kwargs):
+        options.update(kwargs)
+
+    monkeypatch.setattr(tep_nvfp4_modeling.KimiK3DSAHybridCacheManager, "__init__", record_options)
+    tep_nvfp4_modeling.K31TepHybridCacheManager(
+        kv_cache_config=SimpleNamespace(
+            mamba_state_config=SimpleNamespace(periodic_snapshot_interval=interval)
+        ),
+        mapping=Mapping(),
+        cold_page_codec_provider=object(),
+    )
+    assert options["kda_midchunk_snapshots"] is bool(interval)
 
 
 @pytest.mark.cpu_only

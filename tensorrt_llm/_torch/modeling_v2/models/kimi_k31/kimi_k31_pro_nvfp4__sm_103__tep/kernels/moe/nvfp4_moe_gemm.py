@@ -33,6 +33,8 @@ K-tile, else 128 -> ``SWIZZLE_64B`` / 2 MMAs, else 64 -> ``SWIZZLE_32B`` / 1 MMA
   warp at the final ``4`` (``n_tile <= 8``) or ``6`` (``n_tile == 16``) K-tiles so FC1 and FC2
   co-reside per SM under PDL. At TP8 with 16 token columns the contributing CTA computes
   the lower K prefix. The owner resumes from that FP32 accumulator in TMEM.
+  At 24 rows on TP8 EP1 each CTA instead accumulates the complete K dimension in
+  that same order, with eight pipeline stages and round-robin output tiles.
   For the TP8/EP2 eight-row verify grid, a CTA can own both fragments of its tiles.
   Two passes through seven stages feed the same 120-way arithmetic partition, with
   the split results added in FP32 after the TMEM loads. FC2 can launch with 7 or 10 K-tiles left.
@@ -79,7 +81,7 @@ from __future__ import annotations
 
 import functools
 import os
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, NamedTuple, Optional, Set, Tuple
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -1299,7 +1301,16 @@ class Nvfp4MoeKernel:
                 else:
                     fc1_cap = (
                         _MAX_FC1_STAGES
-                        if (n_tile <= 8 or inter_lean <= 192)
+                        if (
+                            n_tile <= 8
+                            or inter_lean <= 192
+                            or (
+                                self.round_robin
+                                and n_tile == 16
+                                and inter_lean == _TP8_INTER
+                                and max_stages == _MAX_FC1_STAGES
+                            )
+                        )
                         else _MAX_FC1_WIDE_STAGES
                     )
                 stage_cap = min(max_stages, fc1_cap)
@@ -4721,7 +4732,13 @@ def num_sms() -> int:
     return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
-def verify_grid_sms(
+class VerifyPlan(NamedTuple):
+    fc1_sms: int
+    fc2_sms: int
+    whole_k_stages: int = 0
+
+
+def verify_plan(
     sms: int,
     hidden: int,
     inter_lean: int,
@@ -4729,19 +4746,40 @@ def verify_grid_sms(
     n_tile: int,
     rows: Optional[int],
     local_experts: Optional[int],
-) -> tuple[int, int]:
-    """SM counts for the FC1 and FC2 persistent grids alongside the shared expert."""
-    if (sms, hidden, inter_lean, inter_padded, n_tile, rows, local_experts) == (
-        152,
-        HIDDEN,
-        384,
-        384,
-        8,
-        8,
-        448,
-    ):
-        return 120, 144
-    return sms, sms
+) -> VerifyPlan:
+    """Persistent grid widths and optional whole-K FC1 for unfinalized verify calls."""
+    if (sms, hidden, inter_lean, inter_padded) == (152, HIDDEN, 384, 384):
+        if (n_tile, rows, local_experts) == (8, 8, 448):
+            return VerifyPlan(120, 144)
+        if (n_tile, rows, local_experts) == (16, 24, 896):
+            # Ordered Stream-K resumes from an FP32 prefix. One CTA per tile
+            # keeps that order and avoids the inter-CTA handoff.
+            return VerifyPlan(sms, sms, whole_k_stages=_MAX_FC1_STAGES)
+    return VerifyPlan(sms, sms)
+
+
+def verify_plans(
+    sms: int,
+    hidden: int,
+    inter_lean: int,
+    inter_padded: int,
+    n_tile: int,
+    rows: Optional[int],
+    local_experts: Optional[int],
+    finalize: bool,
+) -> set[VerifyPlan]:
+    """Cover the same launch keys in prewarm and capture, including unspecified shapes."""
+    if finalize:
+        return {VerifyPlan(sms, sms)}
+    shapes = [(rows, local_experts)]
+    if rows is None or local_experts is None:
+        for m, experts in ((8, 448), (24, 896)):
+            if rows in (None, m) and local_experts in (None, experts):
+                shapes.append((m, experts))
+    return {
+        verify_plan(sms, hidden, inter_lean, inter_padded, n_tile, m, experts)
+        for m, experts in shapes
+    }
 
 
 def _i32_arg(t: torch.Tensor):
@@ -5087,6 +5125,10 @@ def run_nvfp4_moe(
         )
     eff_split_k = _effective_split_k(fc1, int(split_k), int(n_tile), int(hidden))
     sms = num_sms()
+    plan = verify_plan(sms, hidden, lean, inter_padded, n_tile, verify_rows, num_experts)
+    if fc1 and plan.whole_k_stages:
+        streamk_fc1 = False
+        max_stages = plan.whole_k_stages
     sk_env = nvfp4_fc1_streamk_enabled()
     want_streamk = sk_env if streamk_fc1 is None else bool(streamk_fc1)
     eff_streamk = _effective_streamk_fc1(
@@ -5116,10 +5158,7 @@ def run_nvfp4_moe(
         fuse_finalize=fused,
         dense_w2=eff_dense_w2,
     )
-    fc1_sms, fc2_sms = verify_grid_sms(
-        sms, hidden, lean, inter_padded, n_tile, verify_rows, num_experts
-    )
-    sms = fc1_sms if fc1 else fc2_sms
+    sms = plan.fc1_sms if fc1 else plan.fc2_sms
     est_grid = est_grid_mult * sms
     eff_const_grid = est_grid if const_grid is None else max(0, int(const_grid))
     history_ptr = 0

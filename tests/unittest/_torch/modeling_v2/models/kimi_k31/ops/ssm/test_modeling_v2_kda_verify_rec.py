@@ -47,8 +47,9 @@ def test_certified_cells(cell) -> None:
 
 
 @torch.no_grad()
-def test_tp8_verify_cluster_keeps_norm_and_replay_bits(monkeypatch) -> None:
-    requests, num_spec, slots = 2, 5, 5
+@pytest.mark.parametrize("requests", [2, 4])
+def test_tp8_verify_cluster_keeps_norm_and_replay_bits(monkeypatch, requests: int) -> None:
+    num_spec, slots = 5, 5
     baseline, candidate = (RecLayer(12, requests, num_spec, slots, seed=410) for _ in range(2))
     for rnd in range(3):
         slot_idx, accepted = metadata(requests, slots, num_spec, rnd, seed=17 + rnd)
@@ -68,8 +69,10 @@ def test_tp8_verify_cluster_keeps_norm_and_replay_bits(monkeypatch) -> None:
 
 @torch.no_grad()
 @pytest.mark.skipif(torch.cuda.get_device_capability() != (10, 3), reason="requires SM103")
-@pytest.mark.parametrize("rotate_slots", [False, True])
-def test_tp16_replay_warps_match_four_cta_verify(monkeypatch, rotate_slots: bool) -> None:
+@pytest.mark.parametrize(("requests", "rotate_slots"), [(1, False), (1, True), (2, True)])
+def test_tp16_replay_warps_match_four_cta_verify(
+    monkeypatch, requests: int, rotate_slots: bool
+) -> None:
     """Vary the accepted count in one graph and check every state and cache bit."""
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.kda_verify_rec import (
         kda_verify_rec,
@@ -77,8 +80,8 @@ def test_tp16_replay_warps_match_four_cta_verify(monkeypatch, rotate_slots: bool
 
     monkeypatch.setenv("TRTLLM_K31_KDA_VERIFY_WIDE_SPLIT", "4")
     monkeypatch.setenv("TRTLLM_K31_KDA_VERIFY_8W", "1")
-    regular, split = (RecLayer(6, 1, 7, 4, seed=113) for _ in range(2))
-    slot = torch.tensor([2], device="cuda", dtype=torch.int32)
+    regular, split = (RecLayer(6, requests, 7, 4, seed=113) for _ in range(2))
+    slot = torch.arange(2, 2 + requests, device="cuda", dtype=torch.int32)
     accepted = torch.zeros(4, device="cuda", dtype=torch.int32)
     for layer in (regular, split):
         layer.new_tokens(seed=19)
@@ -94,8 +97,12 @@ def test_tp16_replay_warps_match_four_cta_verify(monkeypatch, rotate_slots: bool
     # with a busy replay warp before switching back to a short prefix.
     for step, count in enumerate((7, 0, 1, 6, 2, 5, 3, 4, 7, 7, 7, 0, 7, 1)):
         active = 1 + step % 3 if rotate_slots else 2
-        slot.fill_(active)
+        slot[0] = active
         accepted[active] = count
+        if requests == 2:
+            other = 1 + active % 3
+            slot[1] = other
+            accepted[other] = 7 - count
         regular.new_tokens(seed=77 + step)
         split.qkvg.copy_(regular.qkvg)
         split.bfa.copy_(regular.bfa)

@@ -109,3 +109,57 @@ def test_prerouted_verify_slot_order():
         torch.testing.assert_close(
             out.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
         )
+
+
+def test_one_shot_preserves_mnnvl_order_across_verify_sizes(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe import (
+        moe_tail_collective as col,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe import moe_tail_latent as tail
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe.moe_tail_mnnvl_norm import (
+        norm_geometry,
+    )
+
+    monkeypatch.delenv(tail.ENV_TEP16_TAIL_ONESHOT_MAX_ROWS, raising=False)
+    assert tail.fused_tail_rows(16, 48).oneshot_max == 16
+    monkeypatch.setenv(tail.ENV_TEP16_TAIL_ONESHOT_MAX_ROWS, "48")
+    limit = tail.fused_tail_rows(16, 48).oneshot_max
+    assert limit == 48
+    plan = col.MnnvlNormPlan(3584, 9, 8, 16, ((38, 112, 4), (limit, 224, 2)))
+    compiled = set()
+
+    def compile_kernel(**kwargs):
+        compiled.add((kwargs["max_m"], kwargs["role_mode"], kwargs["norm_plan"]))
+
+    def launch(latent, *args, **kwargs):
+        rows = latent.shape[0]
+        key = kwargs["max_m"], kwargs["role_mode"], kwargs["norm_plan"]
+        assert key in compiled
+        assert kwargs["norm_plan"].geometries == (
+            (kwargs["max_m"], *norm_geometry(rows, 3584, 152)),
+        )
+
+    monkeypatch.setattr(col, "compile_kernel", compile_kernel)
+    monkeypatch.setattr(col, "launch", launch)
+    buf = torch.empty(1)
+    collective = col.CollectiveKernel(
+        rank=0,
+        tp_size=16,
+        latent_dim=3584,
+        hidden_dim=7168,
+        max_m=limit,
+        rms_eps=1e-5,
+        routed_workspace=buf,
+        routed_flags=buf,
+        routed_multicast_ptr=0,
+        shared_workspace=buf,
+        shared_flags=buf,
+        shared_peer_ptrs=buf,
+        norm_plan=plan,
+    )
+    x = torch.empty(limit, 3584, dtype=torch.bfloat16)
+    shared = torch.empty(limit, 7168, dtype=torch.bfloat16)
+    for rows in (38, 39, 42, 48, 36, 8):
+        collective(x[:rows], shared[:rows], x[0])
+    collective.reduce_shared(shared[:8])
+    collective.routed_after_shared(x[:8], shared[:8], x[0])

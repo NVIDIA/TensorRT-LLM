@@ -27,9 +27,9 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 KIMI_K3_COMPOSITE_MODEL_TYPES = ("kimi_k3", "kimi_k31")
 
 # SM103 NVFP4 PP4 shares the prefill fast path across EP6 through EP12.
-# Frozen MoE also supports EP4 and EP5, which have separate attention checks.
+# The smaller frozen MoE groups have separate attention checks.
 PP4_PREFILL_EP_SIZES = range(6, 13)
-FROZEN_PP4_MOE_EP_SIZES = (4, 5, *PP4_PREFILL_EP_SIZES)
+FROZEN_PP4_MOE_EP_SIZES = (2, 4, 5, *PP4_PREFILL_EP_SIZES)
 
 
 def text_config_of(pretrained_config: PretrainedConfig) -> PretrainedConfig:

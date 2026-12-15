@@ -87,7 +87,7 @@ def uses_pp4_attention(model_config: ModelConfig) -> bool:
     return is_pp4_context(mapping) or (
         mapping.pp_size == 4
         and (
-            mapping.tp_size == 4
+            mapping.tp_size in (2, 4)
             or (mapping.tp_size == 5 and os.environ.get("TRTLLM_K31_PP_EP5_ATTENTION") == "1")
         )
         and mapping.cp_size == 1

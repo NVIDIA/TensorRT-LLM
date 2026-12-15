@@ -19,12 +19,16 @@ from ....ops.gemm.mxfp8_linear import MXFP8_LOWM_MAX_M
 GROUP_SIZE = 4
 MIN_ROWS = 48
 MAX_ROWS = 64
-QKVG_OWNER_ROWS = range(24, 61, 6)
+QKVG_OWNER_ROWS = range(18, 61, 6)
 #: Override the row floor of the verify group with replicated weights. The QKVG
 #: projection is split-K one on both the local and the grouped path, so any floor is bit-exact.
 ENV_GROUP_MIN_ROWS = "TRTLLM_K31_NV_KDA_GROUP_MIN_ROWS"
 #: The smallest verify: one request at draft length four.
 LOWEST_ROWS = 5
+# Eighteen 7168-wide rows contain 4032 quantization groups of 32 elements.
+# Sixteen 256-thread CTAs cover each source once, within the narrow flag allocation.
+QKVG_BROADCAST_BLOCKS = 16
+QKVG_BROADCAST_TILE = 96
 _GATHER_BLOCKS = 32
 _WIDE_BLOCKS = 128
 
@@ -100,7 +104,7 @@ def narrow_k5_profile(
     max_batch_size: int | None,
     num_drafts: int | None,
 ) -> bool:
-    """Whether a replicated verify runs the small-batch DEP32 k5 profile."""
+    """Whether a replicated verify uses the four-peer k5 projection pipeline."""
     return (
         mapping is not None
         and mapping.world_size == mapping.tp_size == frozen_ep
@@ -109,7 +113,7 @@ def narrow_k5_profile(
         and mapping.gpus_per_node == GROUP_SIZE
         and num_drafts == 5
         and max_batch_size is not None
-        and 5 <= max_batch_size <= 16
+        and (3 if frozen_ep == 40 else 5) <= max_batch_size <= 16
     )
 
 
@@ -170,6 +174,7 @@ class KdaVerifyProjectionGroup:
         self.wide_tile = wide_tile
         self.wide_from = MIN_ROWS if wide_tile is None else MAX_ROWS + 1
         self.first_rank = mapping.tp_rank - self.rank
+        self.tp_size = mapping.tp_size
         self.verify_metadata_width = 40 if mapping.tp_size == 40 else 32
         input_width = (
             max(hidden_size, proj_size)
@@ -230,6 +235,10 @@ class KdaVerifyProjectionGroup:
         torch.cuda.current_stream(device).synchronize()
         dist.barrier(group=group)
 
+    def quantized_qkvg(self, rows: int, panels: bool) -> bool:
+        """The DEP40 B3 k5 contraction fits all four peers in a single 96-row tile."""
+        return self.tp_size == 40 and rows == 18 and panels
+
     def gather(self, x: torch.Tensor, counts, columns: int):
         """Broadcast live rows into rank slots with a common pitch."""
         from ...kernels.kda_verify_exchange import exchange
@@ -284,13 +293,30 @@ class KdaVerifyProjectionGroup:
             and all(n == rows for n in counts)
         ):
             from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.mxfp8_lowm_gemm import (
+                is_weight_panels,
                 project_qkvg_to_row_owners,
             )
 
-            from ...kernels.kda_verify_exchange import publish_projection
+            from ...kernels.kda_verify_exchange import project_tray_rows, publish_projection
 
-            inputs, _ = self.gather(x, counts, weight.shape[0])
-            project_qkvg_to_row_owners(inputs, weight, scale, self.qkvg_owner_ptrs)
+            if self.quantized_qkvg(rows, is_weight_panels(weight)):
+                aligned = x.contiguous()
+                if aligned.data_ptr() % 16:
+                    aligned = aligned.clone()
+                project_tray_rows(
+                    aligned,
+                    weight,
+                    scale,
+                    self.output[: GROUP_SIZE * rows],
+                    self,
+                    split_k=1,
+                    blocks=QKVG_BROADCAST_BLOCKS,
+                    tile=QKVG_BROADCAST_TILE,
+                    owner_ptrs=self.qkvg_owner_ptrs,
+                )
+            else:
+                inputs, _ = self.gather(x, counts, weight.shape[0])
+                project_qkvg_to_row_owners(inputs, weight, scale, self.qkvg_owner_ptrs)
             publish_projection(self)
             return (
                 self.output[: GROUP_SIZE * self.max_rows]

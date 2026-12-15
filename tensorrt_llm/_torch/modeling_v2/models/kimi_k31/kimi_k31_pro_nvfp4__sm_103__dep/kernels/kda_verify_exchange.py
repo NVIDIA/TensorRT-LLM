@@ -174,9 +174,22 @@ def _compiled_quantized_broadcast(device, width, blocks, multicast):
     )
 
 
+def _compiled_tray_projection(total, columns, width, split_k, tile, panels, rows_per_owner):
+    tiles = (total + tile - 1) // tile
+    # DEP40 k5 broadcasts 72 rows into one tile. Six activation stages
+    # leave space for eight weight stages with the same full-K reduction.
+    narrow = panels and rows_per_owner == 18 and tile == 96
+    tactic = mx._build_mid_tactic(
+        total, columns, width, split_k, mma_n=tile, m_tiles=tiles, bs=6 if narrow else 4
+    )
+    if panels:
+        tactic = mx.panel_tactic(tactic, columns, width)
+    return mx._compiled_mid_kernel(columns, width, tactic, True, True, rows_per_owner)
+
+
 def project_tray_rows(x, weight, scale, out, group, split_k, blocks, tile=None, owner_ptrs=None):
     """Quantize each row once and run the owner's full-K contraction for all four batches
-    (``tile``: the GEMM's token tile, 128 or 256; None: the tray's choice)."""
+    (``tile``: the GEMM's token tile, 96, 128 or 256; None: the tray's choice)."""
     rows, width = x.shape
     total, columns = out.shape
     multicast = group.input_handle.multicast_ptr
@@ -193,12 +206,12 @@ def project_tray_rows(x, weight, scale, out, group, split_k, blocks, tile=None, 
     )
     if tile is None:
         tile = 128 if (width == 12288 and rows <= 160) or (width == 7168 and rows == 96) else 256
-    tiles = (total + tile - 1) // tile
-    tactic = mx._build_mid_tactic(total, columns, width, split_k, mma_n=tile, m_tiles=tiles)
     storage = group.gathered.view(torch.uint8)
     end = total * width
     rows_per_owner = rows if (owner_ptrs is not None and split_k == 1) else 0
-    mx._compiled_mid_kernel(columns, width, tactic, True, True, rows_per_owner)(
+    _compiled_tray_projection(
+        total, columns, width, split_k, tile, mx.is_weight_panels(weight), rows_per_owner
+    )(
         mx._gmem_ptr(cutlass.Float8E4M3FN, weight),
         mx._gmem_ptr(cutlass.Float8E4M3FN, storage),
         mx._gmem_ptr(cutlass.Uint8, storage[end:]),

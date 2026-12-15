@@ -34,6 +34,29 @@ def _indexer(key_dtype: str):
     return indexer
 
 
+@pytest.mark.cpu_only
+def test_shard_query_tiles_preserve_owners() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_indexer import (
+        shard_query_tiles,
+    )
+
+    # A 256-query limit, two full tiles, a partial tile and a separate short owner.
+    keys = (1 << 20) - 256
+    tiles = [(0, 513, None), (513, 814, 500), (814, 819, None)]
+    assert list(shard_query_tiles(iter(tiles), keys)) == [
+        (0, 256, 513),
+        (256, 512, 513),
+        (512, 513, 513),
+        (513, 769, 500),
+        (769, 814, 500),
+        (814, 819, None),
+    ]
+    assert list(shard_query_tiles(iter(tiles), 8192)) == tiles
+    # GVR plans the last slab independently of the first 32K rows.
+    large = list(shard_query_tiles(iter([(0, 32_775, None)]), keys))
+    assert large[-2:] == [(32_512, 32_768, 32_768), (32_768, 32_775, 7)]
+
+
 def _scale_words(count: int, gen: torch.Generator) -> torch.Tensor:
     """int32 [count]: four packed UE8M0 exponents (2^-9 .. 2^3) per word."""
     e = torch.randint(118, 131, (count, 4), generator=gen, dtype=torch.int64)

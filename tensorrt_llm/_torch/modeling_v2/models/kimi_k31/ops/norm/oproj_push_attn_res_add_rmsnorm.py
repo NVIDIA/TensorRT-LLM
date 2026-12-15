@@ -233,6 +233,7 @@ class K31OprojPushAttnResAddRmsnorm(OpWrapper):
             ws.rank,
             True,
             two_shot_bits,
+            tep16e2=world == 16 and all_reduce.mapping.moe_ep_size == 2,
         )
 
     def reference(

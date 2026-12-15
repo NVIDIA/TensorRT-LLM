@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from typing import Any
 
 import cuda.bindings.driver as cuda
@@ -345,6 +346,14 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
         self.hidden_dim = hidden_dim
         self.early_pdl = bool(early_pdl)
         self.shard_dim, mapped_cluster, mapped_threads = _mapping(tp_size, latent_dim, hidden_dim)
+        # Match the two-CTA MNNVL reduction above the four-CTA row limit.
+        # Each CTA then covers four complete 448-element shared shards.
+        if (
+            (tp_size, latent_dim, hidden_dim) == (16, 3584, 7168)
+            and norm_plan is not None
+            and norm_plan.geometries[0][1:] == (224, 2)
+        ):
+            mapped_cluster, mapped_threads = 2, 224
         seven_cta_geometry = max_m <= _SEVEN_CTA_MAX_M and (
             (tp_size, latent_dim, hidden_dim) == (8, 3584, 7168)
         )
@@ -1517,7 +1526,15 @@ class CollectiveKernel:
         self.max_m = max_m
         self.rms_eps = float(rms_eps)
         self.top_k = top_k
-        self.norm_plan = norm_plan
+        # The workspace spans the whole batch range. Each compiled collective
+        # must keep the rank sum and square-sum order for its own row range.
+        self._norm_layouts: dict[int, MnnvlNormPlan] = {}
+        if norm_plan is not None and len(norm_plan.geometries) > 1:
+            self._norm_layouts = {
+                geometry[0]: replace(norm_plan, geometries=(geometry,))
+                for geometry in norm_plan.geometries
+            }
+        self.norm_plan = next(iter(self._norm_layouts.values()), norm_plan)
         device = routed_workspace.device
 
         self._dummy_expert_weights = torch.empty(
@@ -1546,7 +1563,7 @@ class CollectiveKernel:
         shard_start = rank * self.shard_dim
         self._shared_shard = self._shared_output[:, shard_start : shard_start + self.shard_dim]
 
-        specializations = [max_m]
+        specializations = list(self._norm_layouts) or [max_m]
         if self._seven_cta_max_m:
             specializations += [1, self._seven_cta_max_m]
         for compile_max_m in specializations:
@@ -1554,11 +1571,7 @@ class CollectiveKernel:
         if tp_size == 16 and max_m >= 8:
             # Precompile the TP16 verification split-role kernels under the tail's all-rank
             # init check so CUDA-graph capture never compiles mid-capture.
-            split_max_m = (
-                self._seven_cta_max_m
-                if self._seven_cta_max_m and 8 <= self._seven_cta_max_m
-                else max_m
-            )
+            split_max_m = specializations[0]
             if not top_k:
                 self._compile(split_max_m, role_mode=_SHARED_ONLY)
             self._compile(split_max_m, role_mode=_ROUTED_ONLY)
@@ -1566,9 +1579,9 @@ class CollectiveKernel:
         if (
             top_k == 16
             and max_m >= 8
-            and _supports_prerouted_verify(tp_size, hidden_dim, norm_plan)
+            and _supports_prerouted_verify(tp_size, hidden_dim, self.norm_plan)
         ):
-            self._compile(max_m, role_mode=_PREROUTED_VERIFY)
+            self._compile(specializations[0], role_mode=_PREROUTED_VERIFY)
 
     @staticmethod
     def routed_bytes_per_buffer(*, max_m: int, tp_size: int, latent_dim: int) -> int:
@@ -1619,7 +1632,7 @@ class CollectiveKernel:
             shared_peer_ptrs=self._shared_peer_ptrs,
             rms_eps=self.rms_eps,
             top_k=self.top_k,
-            norm_plan=self.norm_plan,
+            norm_plan=self._norm_layouts.get(max_m, self.norm_plan),
             role_mode=role_mode,
         )
 
@@ -1673,7 +1686,9 @@ class CollectiveKernel:
             raise ValueError(f"runtime M={m} must be in [1, {self.max_m}]")
 
         launch_max_m = self.max_m
-        if self._seven_cta_max_m and m <= self._seven_cta_max_m:
+        if self._norm_layouts:
+            launch_max_m = next(limit for limit in self._norm_layouts if m <= limit)
+        elif self._seven_cta_max_m and m <= self._seven_cta_max_m:
             launch_max_m = 1 if m == 1 else self._seven_cta_max_m
         launch(
             gemm2_permuted,
@@ -1696,7 +1711,7 @@ class CollectiveKernel:
             top_k=self.top_k,
             expert_weights=expert_weights,
             expanded_idx_to_permuted_idx=expanded_idx,
-            norm_plan=self.norm_plan,
+            norm_plan=self._norm_layouts.get(launch_max_m, self.norm_plan),
             role_mode=role_mode,
         )
         return self._latent_output[:m], self._shared_shard

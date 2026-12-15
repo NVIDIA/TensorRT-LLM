@@ -2092,7 +2092,7 @@ class K31Nvfp4DepKDALinearAttention(K31KDALinearAttention):
         core = self._k31_verify_kernel(
             self._verify_kwargs(projections, rows, steps, cache, cache.temporal, slots),
             self._k31_verify_pdl,
-            pipelined_group=self._pipelined_group_verify and steps == 6 and 4 <= batch <= 10,
+            pipelined_group=self._pipelined_group_verify and steps == 6 and 2 <= batch <= 10,
         )
         return self._store_core(core, None)
 
@@ -9684,9 +9684,13 @@ class ModelingV2KimiK31ProNvfp4Sm103Dep(PreTrainedModel):
             worker = self.spec_worker
             if (
                 isinstance(worker, K31Nvfp4DepDSparkWorker)
-                and worker.spec_config.max_draft_len == 5
                 and self.model_config.max_batch_size is not None
-                and 5 <= self.model_config.max_batch_size <= 16
+                and kda_verify_group.narrow_k5_profile(
+                    mapping,
+                    mapping.tp_size,
+                    self.model_config.max_batch_size,
+                    worker.spec_config.max_draft_len,
+                )
             ):
                 if jit_prewarm.prewarm_enabled():
                     from ..kernels.gemm.mxfp8_lowm_gemm import is_weight_panels
@@ -9700,6 +9704,7 @@ class ModelingV2KimiK31ProNvfp4Sm103Dep(PreTrainedModel):
                                 layer._verify_group_min_rows,
                                 min(group.max_rows, self.model_config.max_batch_size * 6),
                                 panels=is_weight_panels(layer.q_proj.weight),
+                                group=group,
                             )
                             break
                 for page_size in dict.fromkeys(

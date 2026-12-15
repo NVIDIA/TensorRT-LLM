@@ -2018,6 +2018,7 @@ def run_attn_res(
     wide_out: torch.Tensor | None = None,
     mx_out: tuple[torch.Tensor, torch.Tensor, int] | None = None,
     projection_is_prefix: bool = False,
+    tep16e2: bool = False,
 ) -> None:
     """Launch on the current stream (inputs are not validated).
 
@@ -2072,6 +2073,7 @@ def run_attn_res(
             residual), each vector polled after ``griddepcontrol.wait`` and re-armed once read,
             as the tail's copy kernel does. The next tail call on the mailbox must not start
             before this kernel completed (its producers wait before they trigger).
+        tep16e2: use the TP16 EP2 projection schedule for multi-request verify.
         two_shot_bits: (with a one-shot ``lamport_finish``) round the summed addend as the
             two-shot transport's owner does before it broadcasts the row (``-0`` halves become
             ``+0``), so the results are those of the two-shot transport with the same ``chunk``;
@@ -2125,9 +2127,19 @@ def run_attn_res(
 
     if mx_out is not None and (lamport or write_pre_norm):
         raise ValueError("mx_out excludes the Lamport addend and pre_norm_out")
+    # Four CTAs per row fit in a single wave at 36 rows. At 42 and 48 rows the
+    # next wave starts sooner when group zero also clears the dirty buffer.
+    wide_verify = (
+        tep16e2
+        and finish_world == 16
+        and finish_two_shot
+        and cluster == 4
+        and layer.shape[0] in (36, 42, 48)
+        and _is_sm103(layer.get_device())
+    )
     pre_poll_trigger = (
         use_pdl
-        and layer.shape[0] <= _PRE_POLL_TRIGGER_MAX_M
+        and (layer.shape[0] <= _PRE_POLL_TRIGGER_MAX_M or wide_verify)
         and (
             (finish_world > 0 and attn_res_pre_poll_trigger_enabled())
             or (mailbox and attn_res_post_moe_pre_poll_enabled())
@@ -2146,7 +2158,7 @@ def run_attn_res(
                 and _is_sm103(layer.get_device())
             ),
         )
-        if finish_world > 0 and use_pdl
+        if finish_world > 0 and use_pdl and not (wide_verify and layer.shape[0] > 36)
         else (1, False)
     )
     local_device = (
@@ -2407,6 +2419,8 @@ def k31_attn_res_lamport_add_rmsnorm(
     rank: int,
     add_rn: bool,
     two_shot_bits: bool = False,
+    *,
+    tep16e2: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(bf16(prefix + addend), output)``: the mix and RMSNorm of
     :func:`k31_attn_res_add_rmsnorm` with the ``[M, 7168]`` addend read from the MNNVL Lamport
@@ -2448,6 +2462,7 @@ def k31_attn_res_lamport_add_rmsnorm(
         add_rn=add_rn,
         two_shot_bits=two_shot_bits and bool(finish_world),
         projection_is_prefix=prefix is None,
+        tep16e2=tep16e2,
     )
     return updated, output
 

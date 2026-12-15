@@ -878,8 +878,11 @@ def prewarm_flashinfer_ctx(shapes: Set[Tuple[int, int]]) -> int:
 
 
 def prewarm_pp_dspark_accept(draft_len: int, forced: float | None) -> None:
-    """Load both token dtypes for five-draft DSpark with fractional forced acceptance."""
-    if draft_len != 5 or forced is None or not 2.0 < forced < 3.0:
+    """Load both token dtypes for PP context DSpark with fractional forced acceptance."""
+    if draft_len not in (5, 7) or forced is None or not 0.0 < forced < draft_len:
+        return
+    whole = int(forced)
+    if forced == whole:
         return
 
     import torch
@@ -897,9 +900,9 @@ def prewarm_pp_dspark_accept(draft_len: int, forced: float | None) -> None:
     pool = torch.zeros(_FORCE_ACCEPT_RNG_POOL_SIZE, dtype=torch.float32, device=device)
     counter = torch.zeros(1, dtype=torch.int64, device=device)
     force = (
-        3,
+        whole + 1,
         draft_len + 1,
-        forced - 2.0,
+        forced - whole,
         pool,
         counter,
         _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
@@ -1073,14 +1076,34 @@ def _record_builders() -> None:
         _RECORDERS.append((module, name, recorder, complete))
 
 
-def prewarm_qkvg_row_owners(min_rows: int, max_rows: int, *, panels: bool) -> None:
+def prewarm_qkvg_row_owners(min_rows: int, max_rows: int, *, panels: bool, group) -> None:
     """Precompile the direct four-peer stores, whose output pitch is part of the key."""
     from ....kernels.gemm import mxfp8_lowm_gemm as mx
-    from ..gemm.kda_verify_group import GROUP_SIZE, QKVG_OWNER_ROWS
+    from ...kernels.kda_verify_exchange import (
+        _compiled_projection_publication,
+        _compiled_quantized_broadcast,
+        _compiled_tray_projection,
+    )
+    from ..gemm.kda_verify_group import (
+        GROUP_SIZE,
+        QKVG_BROADCAST_BLOCKS,
+        QKVG_BROADCAST_TILE,
+        QKVG_OWNER_ROWS,
+    )
 
     n, k = 12288, 7168
     for rows in QKVG_OWNER_ROWS:
         if not min_rows <= rows <= max_rows:
+            continue
+        if group.quantized_qkvg(rows, panels):
+            _compiled_projection_publication(group.gathered.device)
+            _compiled_quantized_broadcast(
+                group.gathered.device,
+                k,
+                QKVG_BROADCAST_BLOCKS,
+                bool(group.input_handle.multicast_ptr),
+            )
+            _compiled_tray_projection(GROUP_SIZE * rows, n, k, 1, QKVG_BROADCAST_TILE, panels, rows)
             continue
         tactic = mx.select_lowm_tactic(GROUP_SIZE * rows, n, k)
         if panels:

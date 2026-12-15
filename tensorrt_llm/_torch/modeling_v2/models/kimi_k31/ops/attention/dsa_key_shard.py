@@ -1165,6 +1165,19 @@ class K31KeyShardTopk(OpWrapper):
         rows = row_lens.shape[0]
         logits = merge.local_logits[:rows, :max_local_len]
         remap_in_merge = _merge_remaps(merge, pool_remap, rows, q.shape[1], q_scale is not None)
+        # The compact rank-major receiver stages one independent row per CTA.
+        # Only the eight-row verify can shorten the producer's key stripes.
+        stage_fp8 = (
+            q_scale is None
+            and q.shape[2:] == (32, 128)
+            and (
+                (merge.world == 8 and q.shape[1] == 6 and q.shape[0] in (3, 4))
+                or (
+                    merge.world == 16
+                    and (q.shape[:2] == (1, 8) or (q.shape[1] == 6 and 5 <= q.shape[0] <= 8))
+                )
+            )
+        )
         stage_winners = (
             remap_in_merge
             and k_cache.shape[1] == 64
@@ -1179,7 +1192,7 @@ class K31KeyShardTopk(OpWrapper):
                         or (q.shape[1] == 8 and merge.world == 16 and rows in (8, 16, 24))
                     )
                 )
-                or (q_scale is None and q.shape == (1, 8, 32, 128) and merge.world == 16)
+                or stage_fp8
             )
             and merge.world * merge.local_k == 4096
             and bool(merge.mc)
@@ -1292,13 +1305,7 @@ class K31KeyShardTopk(OpWrapper):
                 pre_pushed=True,
                 ordered_before=ordered_threshold - q.shape[1] if order_stripes else 0,
                 vote_on_arrival=order_stripes,
-                rank_tile=(
-                    stage_winners
-                    and q_scale is None
-                    and q.shape == (1, 8, 32, 128)
-                    and merge.world == 16
-                    and merge.local_k == 256
-                ),
+                rank_tile=stage_winners and stage_fp8 and merge.world == 16,
                 stage_winners=stage_winners,
             )
             return out

@@ -299,7 +299,7 @@ def test_nvfp4_experts_reject_static_placement(updates, assignments):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("ep_size", range(4, 13))
+@pytest.mark.parametrize("ep_size", [2, *range(4, 13)])
 def test_pp4_frozen_expert_ownership(ep_size, monkeypatch):
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
         pp_prefill,

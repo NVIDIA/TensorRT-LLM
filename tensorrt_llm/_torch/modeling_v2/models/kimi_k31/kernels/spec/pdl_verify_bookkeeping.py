@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Single-request verification input preparation and fused acceptance/KV bookkeeping on SM103."""
+"""Batched verification input preparation and fused acceptance/KV bookkeeping on SM103."""
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -40,17 +40,19 @@ class K31VerifyInputKernel:
         thread, _, _ = cute.arch.thread_idx()
         cute.arch.griddepcontrol_launch_dependents()
         cute.arch.griddepcontrol_wait()
-        padding = (dummy > 0) & (Int64(slots[0]) == dummy)
+        steps = drafts.shape[1] + 1
+        request = row // steps
+        padding = (dummy > 0) & (Int64(slots[request]) == dummy)
         for j in cutlass.range_constexpr(4):
             c = tile * 512 + thread + j * 128
             if c < logits.shape[1]:
                 x = logits[row, c]
                 result[row, c] = cutlass.select_(padding, result.element_type(0.0), x)
-        if (row == 0) & (tile == 0):
+        if (row % steps == 0) & (tile == 0):
             if thread < drafts.shape[1]:
-                ids[0, thread] = Int32(drafts[0, thread])
+                ids[request, thread] = Int32(drafts[request, thread])
             if thread == 0:
-                offset_out[0] = Int64(offsets[0]) + delta
+                offset_out[request] = Int64(offsets[request]) + delta
 
 
 class K31VerifyCommitKernel:
@@ -71,6 +73,7 @@ class K31VerifyCommitKernel:
         maximum: Int32,
         fraction: Float32,
         advance: Int64,
+        slot_stride: Int64,
         mask: Int64,
         slots,
         dummy,
@@ -79,6 +82,7 @@ class K31VerifyCommitKernel:
         rewind,
         stream: cuda.CUstream,
     ):
+        threads = cute.ceil_div(drafts.shape[0] * drafts.shape[1], 32) * 32
         self.kernel(
             tokens,
             counts,
@@ -89,13 +93,14 @@ class K31VerifyCommitKernel:
             maximum,
             fraction,
             advance,
+            slot_stride,
             mask,
             slots,
             dummy,
             previous,
             length,
             rewind,
-        ).launch(grid=(1, 1, 1), block=(32, 1, 1), use_pdl=True, stream=stream)
+        ).launch(grid=(1, 1, 1), block=(threads, 1, 1), use_pdl=True, stream=stream)
 
     @cute.kernel
     def kernel(
@@ -109,6 +114,7 @@ class K31VerifyCommitKernel:
         maximum: Int32,
         fraction: Float32,
         advance: Int64,
+        slot_stride: Int64,
         mask: Int64,
         slots,
         dummy,
@@ -119,25 +125,32 @@ class K31VerifyCommitKernel:
         t, _, _ = cute.arch.thread_idx()
         cute.arch.griddepcontrol_launch_dependents()
         cute.arch.griddepcontrol_wait()
-        if t < drafts.shape[1]:
-            tokens[0, 1 + t] = drafts[0, t]
-        if t == 0:
-            total = Int32(counts[0])
+        batch, k = drafts.shape
+        if t < batch * k:
+            tokens[t // k, 1 + t % k] = drafts[t // k, t % k]
+        if cutlass.const_expr(self.draw):
+            # The reference advances once per batch, including padded rows. Read
+            # the same step on every lane before the leader publishes it.
+            step = Int64(counter[0]) + Int64(1)
+            if cutlass.const_expr(batch > 1):
+                cute.arch.barrier()
+            if t == 0:
+                counter[0] = step
+        if t < batch:
+            total = Int32(counts[t])
             if cutlass.const_expr(self.force):
                 total = base
                 if cutlass.const_expr(self.draw):
-                    step = Int64(counter[0]) + Int64(1)
-                    counter[0] = step
-                    index = (step * advance) & mask
+                    index = (step * advance + Int64(t) * slot_stride) & mask
                     total += Int32(Float32(pool[index]) < fraction)
                 total = cutlass.min(total, maximum)
-                counts[0] = total
+                counts[t] = total
             if cutlass.const_expr(self.record):
-                slot = Int32(slots[0])
-                if Int32(dummy[0]) == 0:
+                slot = Int32(slots[t])
+                if Int32(dummy[t]) == 0:
                     previous[slot] = cutlass.max(total - 1, 0)
-                rewind[0] = 1 - total
-                length[0] = Int32(length[0]) + 1
+                rewind[t] = 1 - total
+                length[t] = Int32(length[t]) + 1
 
 
 K31VerifyInputKernel.kernel.set_name_prefix(
@@ -169,12 +182,12 @@ _commit = {}
 
 
 def prepare(logits, drafts, slots, offsets, dummy, rng_delta):
-    k = drafts.shape[1]
+    batch, k = drafts.shape
     width = logits.shape[1]
-    src = logits[: k + 1]
-    result = logits.new_empty((k + 1, width))
+    src = logits[: batch * (k + 1)]
+    result = logits.new_empty((batch * (k + 1), width))
     ids = torch.empty_like(drafts, dtype=torch.int32, memory_format=torch.contiguous_format)
-    offset = offsets.new_empty((1,))
+    offset = offsets.new_empty((batch,))
     raw = (src, slots, drafts, offsets, result, ids, offset)
     args = (*[_operand(x) for x in raw], Int64(dummy), Int64(rng_delta))
     key = (logits.device, _geometry(*raw))
@@ -184,14 +197,15 @@ def prepare(logits, drafts, slots, offsets, dummy, rng_delta):
         fn = cute.compile(K31VerifyInputKernel(), *args, stream)
         _input[key] = fn
     fn(*args, stream)
-    return result.view(1, k + 1, width), ids, offset
+    return result.view(batch, k + 1, width), ids, offset
 
 
 def finish(tokens, counts, drafts, params, record=None):
-    if params is not None:
-        base, maximum, fraction, pool, counter, advance, _, size = params
+    if params is None:
+        base = maximum = advance = slot_stride = 0
+        fraction, pool, counter, size = 0.0, None, None, 1
     else:
-        base, maximum, fraction, pool, counter, advance, size = 0, 0, 0.0, None, None, 0, 1
+        base, maximum, fraction, pool, counter, advance, slot_stride, size = params
     if record is None:
         slots = dummy = previous = length = rewind = None
     else:
@@ -208,6 +222,7 @@ def finish(tokens, counts, drafts, params, record=None):
         Int32(maximum),
         Float32(fraction),
         Int64(advance),
+        Int64(slot_stride),
         Int64(size - 1),
         *map(_operand, outputs),
     )

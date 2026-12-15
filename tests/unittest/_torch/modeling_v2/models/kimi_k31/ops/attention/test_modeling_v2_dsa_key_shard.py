@@ -451,14 +451,18 @@ def test_exact_rescue_on_both_sides_of_the_shared_candidate_capacity(vote_on_arr
         assert exchange.state.tolist()[2:] == [rows, 0]
 
 
-@pytest.mark.parametrize("ordered_before", [0, 196600])
-def test_tp16_crossing_tile_keeps_winner_order_and_rescue(ordered_before, monkeypatch):
-    """Compare register tiles to a scalar receiver sharing exactly the same packet stream."""
-    world, local_k, width = 16, 256, 1024
+@pytest.mark.parametrize(
+    ("world", "ordered_before", "next_n"),
+    [(16, 0, 1), (16, 196600, 1), (16, 0, 6), (8, 0, 6)],
+)
+def test_crossing_tile_keeps_winner_order_and_rescue(world, ordered_before, next_n, monkeypatch):
+    """Compare staged winners to a scalar receiver sharing exactly the same packet stream."""
+    local_k, width = 4096 // world, 1024
     tile_sizes = (16, 17, 32, 33, 64, 65, 257)
-    rows = len(tile_sizes) + 1
-    lengths = torch.full((rows,), world * width, device="cuda", dtype=torch.int32)
-    table = torch.arange(27, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    batch = len(tile_sizes) + 1 if next_n == 1 else (6 if world == 16 else 3)
+    rows = batch * next_n
+    lengths = torch.full((batch,), world * width, device="cuda", dtype=torch.int32)
+    table = torch.arange(batch * 27, device="cuda", dtype=torch.int32).view(batch, 27)
     table[:, 2::5] = -1
     size = KeyShardPrunedExchange.bytes_needed(rows, world, local_k, width)
     buffers = [torch.empty(size, device="cuda", dtype=torch.uint8) for _ in range(world)]
@@ -476,11 +480,11 @@ def test_tp16_crossing_tile_keeps_winner_order_and_rescue(ordered_before, monkey
             # Exactly 16 more entries are needed from the crossing score.
             scores[row, order < 2032 + count] = 3.0
             scores[row, order < 2032] = 4.0
-        scores[-1].copy_(-order.float())
+        scores[len(tile_sizes) :].copy_(-order.float())
         if rank == 3:
-            scores[-1, :320] += 2 * world * width
+            scores[-1, : local_k + 64] += 2 * world * width
         selected = scores.argsort(dim=-1, descending=True, stable=True)[:, :local_k]
-        peer.publish(selected.to(torch.int32).contiguous(), lengths, 1)
+        peer.publish(selected.to(torch.int32).contiguous(), lengths, next_n)
     expected = torch.empty((rows, 2048), device="cuda", dtype=torch.int32)
     actual = torch.empty_like(expected)
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
@@ -492,7 +496,7 @@ def test_tp16_crossing_tile_keeps_winner_order_and_rescue(ordered_before, monkey
     def multicast_receiver(world, local_k, mcast, **options):
         # All writes are complete. With pre_pushed, the receive kernel never
         # uses a multicast address, even for its multicast specialization.
-        assert options["pre_pushed"] and options["rank_tile"]
+        assert options["pre_pushed"] and options["stage_winners"]
         return compile_receiver(world, local_k, True, **options)
 
     for rank, peer in enumerate(peers):
@@ -502,7 +506,7 @@ def test_tp16_crossing_tile_keeps_winner_order_and_rescue(ordered_before, monkey
             None,
             None,
             lengths,
-            1,
+            next_n,
             actual if rank else expected,
             table,
             PAGE,
@@ -510,10 +514,10 @@ def test_tp16_crossing_tile_keeps_winner_order_and_rescue(ordered_before, monkey
             POOL_SCALE * PAGE,
             pre_pushed=True,
             ordered=False,
-            stage_winners=True,
+            stage_winners=next_n == 1 or rank != 0,
             ordered_before=ordered_before,
             vote_on_arrival=bool(ordered_before),
-            rank_tile=rank != 0,
+            rank_tile=world == 16 and rank != 0,
         )
         if rank:
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)

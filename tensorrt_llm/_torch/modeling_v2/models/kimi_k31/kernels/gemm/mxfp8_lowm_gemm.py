@@ -3630,7 +3630,7 @@ def project_qkvg_to_row_owners(
         (n, k) != (12288, 7168)
         or w.shape[1] != k
         or m % 24
-        or not 96 <= m <= 240
+        or not 72 <= m <= 240
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
         or x.data_ptr() % 16

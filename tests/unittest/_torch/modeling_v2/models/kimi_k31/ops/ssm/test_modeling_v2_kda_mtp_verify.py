@@ -83,6 +83,61 @@ def test_certified_cells(cell) -> None:
     check_writes(op_args, ref_args, untouched, before)
 
 
+@pytest.mark.skipif(not _IS_SM103, reason="SM103 full-head verify")
+@pytest.mark.parametrize("batch", [2, 3, 4])
+def test_small_k7_verify(batch: int, monkeypatch: pytest.MonkeyPatch):
+    """Check partial and full replay, including every committed and pending state slot."""
+    monkeypatch.setattr(kda_mtp_decode_v2, "_compiled_cache", {})
+
+    def run(kernel):
+        args = kda_verify_args(batch, 96, 7, seed=749, state_layer_view=True)
+        slots = args["ssm_state_indices"].long()
+        args["num_accepted_tokens"][slots[0]] = 0
+        args["num_accepted_tokens"][slots[-1]] = 7
+        core = kda_mtp_decode_v2.k31_kda_mtp_verify_impl(
+            **args, kernel=kernel, use_pdl=True, state_evict_last=True
+        )
+        return core, *(args[name] for name in MUTATED)
+
+    actual = run(None)
+    (key,) = kda_mtp_decode_v2._compiled_cache
+    variant = dict(key[2])
+    assert variant["CTA_THREADS"] == 256
+    assert variant["ACCEPTED_REPLAY_ONLY"]
+    assert not variant.get("PIPELINED_STATE_STORE")
+    for got, want in zip(actual, run("two_cta"), strict=True):
+        assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
+
+
+@pytest.mark.skipif(not _IS_SM103, reason="SM103 grouped verify")
+@pytest.mark.parametrize("batch", [2, 3])
+def test_grouped_k5_small_batch(batch: int, monkeypatch: pytest.MonkeyPatch):
+    """Check both state halves, pending tokens and the fused MXFP8 o_proj input."""
+    monkeypatch.setattr(kda_mtp_decode_v2, "_compiled_cache", {})
+    rows, width = batch * 6, 96 * 128
+
+    def run(grouped):
+        args = kda_verify_args(batch, 96, 5, seed=438, state_layer_view=True)
+        # Include a complete acceptance alongside the zero-acceptance request.
+        args["num_accepted_tokens"][args["ssm_state_indices"][-1].long()] = 5
+        codes = torch.empty(rows, width, device="cuda", dtype=torch.float8_e4m3fn)
+        scales = torch.zeros(width // 128 * 512, device="cuda", dtype=torch.uint8)
+        core = kda_mtp_decode_v2.k31_kda_mtp_verify_impl(
+            **args,
+            use_pdl=True,
+            state_evict_last=True,
+            mx_out=(codes, scales, 1),
+            pipelined_group=grouped,
+        )
+        return core, codes, scales, *(args[name] for name in MUTATED)
+
+    actual = run(True)
+    (key,) = kda_mtp_decode_v2._compiled_cache
+    assert dict(key[2])["PIPELINED_STATE_STORE"]
+    for got, want in zip(actual, run(False), strict=True):
+        assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
+
+
 @pytest.mark.skipif(not _IS_SM103, reason="SM103 DEP24 verify")
 @pytest.mark.parametrize(
     ("batch", "use_pdl", "state_offset"),

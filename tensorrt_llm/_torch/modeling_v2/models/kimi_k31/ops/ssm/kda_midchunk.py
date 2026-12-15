@@ -511,6 +511,19 @@ class KdaCheckpointPlan:
 
     _physical_rows: dict[int, torch.Tensor] = field(default_factory=dict)
 
+    @staticmethod
+    def prewarm(device: torch.device, lower_bound: float) -> None:
+        """Prepare indexed BT16 and the two tail modes before the first interior checkpoint."""
+        from tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_custom_ops import (
+            _compile_prefill as compile_tail,
+        )
+
+        from ...kernels.ssm.rubin_kda_prefill_ops import _compile_prefill
+
+        _compile_prefill(device, torch.float32, lower_bound, indexed_checkpoints=True)
+        for mode in ("auto", "engine"):
+            compile_tail(device, torch.float32, lower_bound, mode)
+
     @classmethod
     def build(cls, snapshots, lengths, device):
         if not snapshots:

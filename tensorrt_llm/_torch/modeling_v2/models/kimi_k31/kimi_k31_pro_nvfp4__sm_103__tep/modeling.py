@@ -160,6 +160,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear impor
     low_m_choice,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import (
+    K31_LOW_M_PLAN_NVFP4_TEP16E2,
     K31_LOW_M_PLAN_TEP16E2_SHARED,
     k31_low_m_draft_plan,
     k31_low_m_plan,
@@ -289,7 +290,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_graph_ops impor
     maybe_bcg_kda_core_inplace,
     register_kda_layer,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_metadata import KdaMetadata
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_metadata import KdaMidchunkMetadata
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_mtp_verify import kda_mtp_verify
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_prefill_conv import (
     kda_prefill_conv,
@@ -361,7 +362,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as Cac
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
 from ..kernels.activation.situ_and_mul_mxfp8 import prepare_bf16_situ_table, situ_and_mul_mxfp8
 from ..kernels.gemm.splitk_chunked import run_chunked_splitk_gate_up
-from ..ops.attention.decode_page_copies import DECODE_COPIES
+from ..ops.attention.decode_page_copies import DECODE_COPIES, decode_copy_plan
 from ..ops.attention.index_front import (
     index_front_available,
     is_sm103_device,
@@ -568,10 +569,16 @@ _REC_FAB_MAX_REQUESTS = 10
 _REC_FAB_NO_PDL_TP = (8,)
 
 
+def _is_tep16e2(mapping: Mapping) -> bool:
+    return mapping.tp_size == 16 and not mapping.enable_attention_dp and mapping.moe_ep_size == 2
+
+
 def _k31_decode_plan(mapping) -> Optional[dict]:
     """The measured low-M GEMM plan of this generation layout (``ops/gemm/low_m_plans``); None without a mapping."""
     if mapping is None:
         return None
+    if _is_tep16e2(mapping):
+        return K31_LOW_M_PLAN_NVFP4_TEP16E2
     return k31_low_m_plan(mapping.tp_size, mapping.enable_attention_dp)
 
 
@@ -588,6 +595,8 @@ def _k31_kda_low_m_plan(mapping) -> Optional[dict]:
                 (5, plan[qkvg_shape][0][1]),
                 (8, ("splitkc", 64, 8, 1, 11)),
                 (16, ("splitkc", 64, 16, 1, 11)),
+                (23, ("splitkc", 64, 32, 1, 7)),
+                (24, ("splitkc", 64, 24, 1, 9)),
                 (32, ("splitkc", 64, 32, 1, 7)),
                 (64, ("splitkc", 64, 64, 1, 7)),
                 (72, ("splitkc", 64, 72, 1, 6)),
@@ -977,6 +986,10 @@ class K31KDALinearAttention(nn.Module):
         packed_conv, onorm_g = self._prefill_qkvg(x, x2d)
         # Fresh requests start from zero recurrent state; the packed convolution clears their conv rows itself.
         reset_recurrent_state_rows(ssm_pool, slot_indices, has_init)
+        checkpoint = getattr(mamba_metadata, "kda_checkpoint", None)
+        if checkpoint is not None:
+            # The convolution advances the live history in place.
+            checkpoint.store_conv(packed_conv, conv_pool, slot_indices, has_init)
         q, k, v = kda_prefill_conv(
             packed_conv,
             self._packed_conv_weight,
@@ -987,7 +1000,9 @@ class K31KDALinearAttention(nn.Module):
             mamba_metadata.kda_max_seqlen,
         )
         beta, g = self._project_gate_inputs(x)
-        o = self._prefill_kernel(
+        # Interior states must follow the same BT16 recurrence as an independently stopped prefix.
+        prefill = self._prefill_kernel if checkpoint is None else checkpoint.prefill
+        o = prefill(
             q,
             k,
             v,
@@ -1397,10 +1412,10 @@ def _k31_tep16_oproj_bf16_max_rows() -> int:
     )
 
 
-def _k31_tep16_fab_no_pdl_rows() -> Tuple[int, ...]:
+def _k31_tep16_fab_no_pdl_rows(*, tep16e2: bool = False) -> Tuple[int, ...]:
     raw = os.environ.get(ENV_TEP16_FAB_NO_PDL_ROWS, "").strip().lower()
     if not raw:
-        return _K31_TP16_KDA_FAB_NO_PDL_ROWS
+        return (18, 24, 30) if tep16e2 else _K31_TP16_KDA_FAB_NO_PDL_ROWS
     if raw == "none":
         return ()
     rows = tuple(int(r) for r in raw.split(","))
@@ -1663,7 +1678,7 @@ class K31Nvfp4KDALinearAttention(K31KDALinearAttention):
         )
         # Attention-TP16 row-bound overrides, read once per layer: unset = the default bounds.
         self._tep16_fab_no_pdl_rows = (
-            _k31_tep16_fab_no_pdl_rows()
+            _k31_tep16_fab_no_pdl_rows(tep16e2=_is_tep16e2(mapping))
             if self._kda_tp_size == 16
             else _K31_TP16_KDA_FAB_NO_PDL_ROWS
         )
@@ -4409,6 +4424,10 @@ class K31Nvfp4MoE(nn.Module):
             allreduce_strategy=model_config.allreduce_strategy,
         )
         self.shared_expert_stream = aux_stream_dict[AuxStreamType.MoeShared]
+        self._overlap_sp_shared = (
+            model_config.mapping.tp_size == model_config.mapping.moe_ep_size == 8
+            and disagg_role() == "context"
+        )
         self.moe_main_event = torch.cuda.Event()
         self.moe_shared_event = torch.cuda.Event()
         self.latent_down_stream = aux_stream_dict[AuxStreamType.MoeOutputMemset]
@@ -4786,6 +4805,7 @@ class K31Nvfp4MoE(nn.Module):
             hidden_size=self.hidden_size,
             latent_size=self.moe_hidden_size,
             rms_eps=float(self.routed_expert_norm.variance_epsilon),
+            tep16e2=_is_tep16e2(self._front_mapping),
         )
         if fused_tail_twoshot_only_rows(self._front_tp) is not None:
             self._tail_wide = KimiK3LatentMoETail.get(
@@ -5372,17 +5392,38 @@ class K31Nvfp4MoE(nn.Module):
         """Sequence-parallel MoE block: ``hidden_states`` and the routed and shared outputs it returns (the layer adds
         both to its residual) are this rank's ``[sp.rows, hidden]`` rows.
 
-        The router and the latent down projection run on the local rows; one grouped all-gather brings every rank
-        the full normed input (for the TP-sharded shared expert), latent and router logits (for its routed experts),
-        and one grouped reduce-scatter sums the routed latent and shared partials back onto the local rows, where
-        the latent norm and the up projection run.
+        The router and latent projections run on local rows. Each expert path gathers its inputs and
+        reduces its partials back onto the local rows.
         """
         router_logits = self._router_logits(hidden_states)
         latent = self._routed_projection(hidden_states, self.routed_expert_down_proj)
-        hidden_full, latent_full, logits_full = sp.gather([hidden_states, latent, router_logits])
-        routed_partial = self.routed_experts(latent_full, logits_full)
-        shared_partial = self.shared_experts(hidden_full, reduce=False)
-        routed_latent, shared_out = sp.reduce_scatter([routed_partial, shared_partial])
+        if self._overlap_sp_shared:
+            latent_full, logits_full = sp.gather([latent, router_logits])
+
+            def shared():
+                hidden_full = sp.gather([hidden_states])[0]
+                partial = self.shared_experts(hidden_full, reduce=False)
+                return sp.reduce_scatter([partial])[0]
+
+            # The routed GEMMs are rank-local. Keep both shared collectives between the
+            # fork and join so only one stream ever owns the sequence-parallel workspace.
+            routed_partial, shared_out = maybe_execute_in_parallel(
+                lambda: self.routed_experts(latent_full, logits_full),
+                shared,
+                self.moe_main_event,
+                self.moe_shared_event,
+                self.shared_expert_stream,
+                allow_eager=True,
+                disable_on_compile=True,
+            )
+            routed_latent = sp.reduce_scatter([routed_partial])[0]
+        else:
+            hidden_full, latent_full, logits_full = sp.gather(
+                [hidden_states, latent, router_logits]
+            )
+            routed_partial = self.routed_experts(latent_full, logits_full)
+            shared_partial = self.shared_experts(hidden_full, reduce=False)
+            routed_latent, shared_out = sp.reduce_scatter([routed_partial, shared_partial])
         routed_latent = flashinfer_rmsnorm(
             routed_latent,
             self.routed_expert_norm.weight,
@@ -6180,7 +6221,7 @@ K31TextModel = K31Nvfp4TextModel
 class K31Nvfp4ForCausalLM(DecoderModelForCausalLM[K31Nvfp4TextModel, Any]):
     """Kimi K3.1 causal LM with NVFP4 routed experts, native BF16 trunk, and DFlash2 / DSpark."""
 
-    mamba_metadata_cls = KdaMetadata
+    mamba_metadata_cls = KdaMidchunkMetadata
 
     def __init__(self, model_config: ModelConfig):
         cfg = text_config_of(model_config.pretrained_config)
@@ -9439,12 +9480,22 @@ class K31TepHybridCacheManager(KimiK3DSAHybridCacheManager):
 
             cold_page_codec_provider = create_shard_cold_page_provider(mapping, kv_cache_config)
             self._shard_cold_page_provider = cold_page_codec_provider
+        # Keep endpoint-only conversations on their original reuse policy.
+        state = kv_cache_config.mamba_state_config
+        pool_args.setdefault("kda_midchunk_snapshots", bool(state.periodic_snapshot_interval))
         super().__init__(
             kv_cache_config=kv_cache_config,
             mapping=mapping,
             cold_page_codec_provider=cold_page_codec_provider,
             **pool_args,
         )
+        if self._midchunk_enabled:
+            from ..ops.ssm.kda_midchunk import KdaCheckpointPlan
+
+            cfg = text_config_of(pool_args["model_config"].pretrained_config)
+            KdaCheckpointPlan.prewarm(
+                self._stream.device, cfg.linear_attn_config["gate_lower_bound"]
+            )
         if getattr(self, "_k31_layer_latents", False):
             self._validate_k31_layer_latents_layout()
 
@@ -10151,6 +10202,7 @@ class ModelingV2KimiK31ProNvfp4Sm103Tep(PreTrainedModel):
 
     _LANG_PREFIX = "language_model."
     mamba_metadata_cls = K31ForCausalLM.mamba_metadata_cls
+    supports_periodic_conversation_snapshots = True
     copy_plan = DECODE_COPIES
 
     runtime_hooks = replace(
@@ -10223,6 +10275,9 @@ class ModelingV2KimiK31ProNvfp4Sm103Tep(PreTrainedModel):
         self.llm = K31ForCausalLM(text_model_config)
         from ..ops.spec.dspark_step_fold import K31DrafterStepFold
 
+        self.copy_plan = decode_copy_plan(
+            model_config.max_batch_size, getattr(model_config.spec_config, "max_draft_len", 0)
+        )
         if isinstance(self.llm.spec_worker, K31DSparkWorker) and K31DrafterStepFold.supports(
             model_config
         ):

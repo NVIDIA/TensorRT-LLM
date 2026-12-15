@@ -1865,6 +1865,20 @@ def run_chunked_splitk(
         ):
             release_ahead = 6
             stage_weights = out.shape[1] == 3040
+        elif (
+            pdl
+            and a.shape[1] == 7168
+            and a.dtype == torch.bfloat16
+            and (
+                (a.shape[0] == 24 and out.shape[1] == 6144)
+                or (33 <= a.shape[0] <= 48 and out.shape[1] in (3040, 3072))
+            )
+            and cfg_tuple == (64, 24, 1, 9)
+            and _is_sm103(device_index)
+        ):
+            # The next grid can become resident during the last 18 K tiles.
+            # Its grid dependency still protects the completed BF16 output.
+            release_ahead = 18
         if release_ahead:
             from ..moe.route_weight_lookahead import projection_history
 

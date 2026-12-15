@@ -1292,8 +1292,11 @@ def _base_config(n_tiles: int, splits: int = _DEFAULT_FAB_SPLITS) -> FabConfig:
 
 
 @functools.cache
-def _default_config_for(n_tiles: int, n2: int, k: int, splits: int) -> FabConfig:
+def _default_config_for(n_tiles: int, n2: int, k: int, splits: int, full_tiles: bool) -> FabConfig:
     cfg = _base_config(n_tiles, splits)
+    if full_tiles and (n_tiles, n2, k) == (3, 1536, 7168):
+        # At 24 TP8 rows each warp owns all three row tiles of its group.
+        cfg = dataclasses.replace(cfg, mt=3)
     cfg = dataclasses.replace(cfg, s=min(cfg.s, k // _K_CHUNK))
     geo = _geometry(cfg, n_tiles, n2, k)
     row_blocks = max(1, geo["num_ctas"] // geo["token_blocks"])
@@ -1304,7 +1307,9 @@ def _default_config_for(n_tiles: int, n2: int, k: int, splits: int) -> FabConfig
     return dataclasses.replace(cfg, mtb=mtb)
 
 
-def default_config(n_tiles: int, n2: int = 768, k: int = 7168) -> FabConfig:
+def default_config(
+    n_tiles: int, n2: int = 768, k: int = 7168, *, full_tiles: bool = True
+) -> FabConfig:
     """Tiling for ``ceil(M / 8) = n_tiles``, tuned on GB300 next to the concurrent ``qkvg`` GEMM.
 
     Uses ``s = 14`` K-splits x ``r1 = 3`` row groups = 42 CTAs (``8`` exact 64-wide K-chunks per CTA
@@ -1324,7 +1329,7 @@ def default_config(n_tiles: int, n2: int = 768, k: int = 7168) -> FabConfig:
         splits = _COMPACT_FAB_SPLITS
     else:
         splits = _DEFAULT_FAB_SPLITS
-    return _default_config_for(n_tiles, n2, k, splits)
+    return _default_config_for(n_tiles, n2, k, splits, full_tiles)
 
 
 @functools.cache
@@ -1410,7 +1415,7 @@ def run_k3_kda_fab(
     """Launch into ``beta`` (``bf16 [M, H]``) and ``forget_gate`` (``bf16 [M, N2]``)."""
     m, k = x.shape
     n_tiles = _ceil_div(m, _N_TILE)
-    cfg = default_config(n_tiles, w_fb.shape[0], k)
+    cfg = default_config(n_tiles, w_fb.shape[0], k, full_tiles=m % _N_TILE == 0)
     compiled = _compiled(cfg, n_tiles, w_bfa.shape[0], w_fb.shape[0], k, num_heads, use_pdl)
     words, ws = _device_state(x.device)
     compiled(
@@ -1466,7 +1471,8 @@ def can_use_k3_kda_fab(
         _check_inputs(x, w_bfa, w_fb, num_heads)
         n_tiles = _ceil_div(x.shape[0], _N_TILE)
         n2, k = w_fb.shape[0], x.shape[1]
-        validate_config(default_config(n_tiles, n2, k), n_tiles, w_bfa.shape[0], n2, k, num_heads)
+        cfg = default_config(n_tiles, n2, k, full_tiles=x.shape[0] % _N_TILE == 0)
+        validate_config(cfg, n_tiles, w_bfa.shape[0], n2, k, num_heads)
     except ValueError:
         return False
     return True

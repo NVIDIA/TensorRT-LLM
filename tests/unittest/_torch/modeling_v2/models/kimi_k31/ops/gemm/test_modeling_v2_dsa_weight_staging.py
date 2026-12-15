@@ -48,3 +48,31 @@ def test_dsa_projection_waits_for_mutable_graph_inputs(row_stride):
     for buf, ref in zip(buffers, expected, strict=True):
         assert torch.equal(buf[:, :3040].view(torch.int16), ref.view(torch.int16))
         assert torch.all(buf[:, 3040:] == 37)
+
+
+def test_verify_projection_releases_only_independent_work():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires the SM103 verification projection")
+    generator = torch.Generator(device="cuda").manual_seed(97)
+    x = torch.randn(24, 7168, generator=generator, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(6144, 7168, generator=generator, device="cuda", dtype=torch.bfloat16)
+    w2 = torch.randn(64, 6144, generator=generator, device="cuda", dtype=torch.bfloat16)
+    config = (64, 24, 1, 9)
+    intermediate = x.new_empty((24, 6144))
+    output = x.new_empty((24, 64))
+
+    def chain(pdl: bool) -> None:
+        run_chunked_splitk(x, w.T, intermediate, pdl, config)
+        run_chunked_splitk(intermediate, w2.T, output, pdl, config)
+
+    chain(True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        chain(True)
+    for _ in range(2):
+        x.neg_()
+        chain(False)
+        expected = output.clone()
+        intermediate.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(output.view(torch.int16), expected.view(torch.int16))
