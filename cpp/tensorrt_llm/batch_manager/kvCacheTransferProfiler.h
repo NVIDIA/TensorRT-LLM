@@ -22,8 +22,8 @@
 
 #if defined(TORCH_CUDA)
 #include "tensorrt_llm/common/profiler.h"
+#include <cstdint>
 #include <cuda.h>
-#include <limits>
 #endif
 
 namespace tensorrt_llm::batch_manager::detail
@@ -50,20 +50,9 @@ inline void addKvTransferMetadata(common::ProfilerMetadata& metadata, KvTransfer
     metadata.add("kv.source_tier", offload ? "gpu" : "host");
     metadata.add("kv.destination_tier", offload ? "host" : "gpu");
     metadata.add("kv.manager_version", managerVersion == KvManagerVersion::kV1 ? "v1" : "v2");
-    // Sizes and CUDA stream IDs are unsigned; omit values that cannot be represented by int64 metadata.
-    constexpr auto kMax = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
-    if (copyCount <= kMax)
-    {
-        metadata.add("kv.copy_count", static_cast<std::int64_t>(copyCount));
-    }
-    if (bytesPerCopy <= kMax)
-    {
-        metadata.add("kv.bytes_per_copy", static_cast<std::int64_t>(bytesPerCopy));
-    }
-    if (copyCount != 0 && bytesPerCopy <= kMax / copyCount)
-    {
-        metadata.add("kv.payload_bytes", static_cast<std::int64_t>(bytesPerCopy * copyCount));
-    }
+    metadata.add("kv.copy_count", static_cast<std::int64_t>(copyCount));
+    metadata.add("kv.bytes_per_copy", static_cast<std::int64_t>(bytesPerCopy));
+    metadata.add("kv.payload_bytes", static_cast<std::int64_t>(bytesPerCopy * copyCount));
     // Optional metadata must not consume or overwrite an already pending CUDA error.
     if (cudaPeekAtLastError() != cudaSuccess)
     {
@@ -77,9 +66,7 @@ inline void addKvTransferMetadata(common::ProfilerMetadata& metadata, KvTransfer
         return;
     }
     unsigned long long streamId{};
-    auto const streamError = cuStreamGetId(stream, &streamId);
-    if (streamError == CUDA_SUCCESS
-        && streamId <= static_cast<unsigned long long>(std::numeric_limits<std::int64_t>::max()))
+    if (cuStreamGetId(stream, &streamId) == CUDA_SUCCESS)
     {
         metadata.add("kv.cuda_stream_id", static_cast<std::int64_t>(streamId));
     }
