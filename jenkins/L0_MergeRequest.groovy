@@ -1779,6 +1779,7 @@ def _cbtsParseSelectionResult(String text)
     return [
         scope: data.scope,
         affected_stages: data.affected_stages ?: [],
+        restored_stage_patterns: data.restored_stage_patterns ?: [],
         reasons: data.reasons ?: [],
         test_db_dir_override: data.test_db_dir_override,
         affected_stage_test_counts: data.affected_stage_test_counts ?: [:],
