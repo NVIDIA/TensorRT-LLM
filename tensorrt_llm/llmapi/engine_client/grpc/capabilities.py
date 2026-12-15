@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import logging
 import math
 import os
 from collections.abc import Mapping, Sized
@@ -17,7 +18,12 @@ from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 
-from .errors import EngineStartupError, EngineValidationError
+from .errors import (
+    EngineRequestError,
+    EngineStartupError,
+    EngineValidationError,
+    error_code_to_public_message,
+)
 
 __all__ = [
     "CapabilityCache",
@@ -34,6 +40,8 @@ __all__ = [
     "validate_reconnect_compatibility",
     "validate_server_role",
 ]
+
+logger = logging.getLogger(__name__)
 
 # Standard tokenizer files included in CAP-02 TokenizerFingerprint.
 FINGERPRINT_FILES: tuple[str, ...] = (
@@ -357,6 +365,12 @@ _DISAGG_PHASES: frozenset[int] = frozenset(
     (pb.common_pb2.PHASE_CONTEXT_ONLY, pb.common_pb2.PHASE_GENERATION_ONLY)
 )
 _VALID_PHASES: frozenset[int] = _DISAGG_PHASES | frozenset((pb.common_pb2.PHASE_AGGREGATED,))
+_VALID_SCHEDULE_STYLES: frozenset[int] = frozenset(
+    (pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST, pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
+)
+_VALID_INTEGRITY_SCHEMES: frozenset[int] = frozenset(
+    (pb.capabilities_pb2.INTEGRITY_SCHEME_NONE, pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256)
+)
 _ROLE_TO_REQUIRED_PHASE: dict[str, int] = {
     "context": pb.common_pb2.PHASE_CONTEXT_ONLY,
     "context_only": pb.common_pb2.PHASE_CONTEXT_ONLY,
@@ -459,11 +473,13 @@ class CapabilityCache:
 
     @property
     def disagg_transfer_backend(self) -> str:
-        return str(self._caps.disagg.transfer_backend)
+        return str(self._caps.disagg.transfer_backend).strip()
 
     @property
     def disagg_schedule_styles(self) -> frozenset[int]:
-        return frozenset(int(s) for s in self._caps.disagg.schedule_styles)
+        return frozenset(
+            int(s) for s in self._caps.disagg.schedule_styles if int(s) in _VALID_SCHEDULE_STYLES
+        )
 
     @property
     def supports_disagg(self) -> bool:
@@ -821,7 +837,12 @@ class CapabilityCache:
         if req_phase not in self.disagg_phases:
             _fail_validation("phase", f"phase={req_phase} is not supported", err_ph)
         if not self.disagg_transfer_backend:
-            _fail_validation("phase", "empty transfer_backend", c.ERROR_CODE_DISAGG_UNAVAILABLE)
+            logger.error("Disaggregated request rejected: engine advertised empty transfer_backend")
+            raise EngineRequestError(
+                code=c.ERROR_CODE_DISAGG_UNAVAILABLE,
+                message=error_code_to_public_message(c.ERROR_CODE_DISAGG_UNAVAILABLE),
+                field="phase",
+            )
         if not req.HasField("disagg"):
             _fail_validation("disagg", f"disagg is required for phase={req_phase}")
 
@@ -843,11 +864,31 @@ class CapabilityCache:
         if not disagg.HasField("handoff"):
             if not self._caps.disagg.benchmark_gen_only:
                 _fail_validation("disagg.handoff", "handoff required", c.ERROR_CODE_HANDOFF_INVALID)
-        elif not disagg.handoff.handoff_bytes:
+            return req_phase
+        handoff = disagg.handoff
+        if not handoff.handoff_bytes:
             _fail_validation("disagg.handoff", "empty handoff_bytes", c.ERROR_CODE_HANDOFF_INVALID)
-        elif (max_hb := self.disagg_max_handoff_bytes) > 0 and disagg.handoff.ByteSize() > max_hb:
+        if (max_hb := self.disagg_max_handoff_bytes) > 0 and handoff.ByteSize() > max_hb:
             _fail_validation("disagg.handoff", f"handoff > max_handoff_bytes={max_hb}", err_da)
+        self._validate_handoff_envelope(handoff, style)
         return req_phase
+
+    def _validate_handoff_envelope(self, handoff: pb.disagg_pb2.SignedHandoff, style: int) -> None:
+        c, cap_pb = pb.common_pb2, pb.capabilities_pb2
+        err_ho = c.ERROR_CODE_HANDOFF_INVALID
+        scheme = int(self._caps.disagg.integrity.scheme) if self._caps.HasField("disagg") else 0
+        if style == c.SCHEDULE_STYLE_GENERATION_FIRST or scheme == cap_pb.INTEGRITY_SCHEME_NONE:
+            if handoff.mac or handoff.key_id:
+                _fail_validation("disagg.handoff", "handoff mac and key_id must be empty", err_ho)
+            return
+        if scheme != cap_pb.INTEGRITY_SCHEME_HMAC_SHA256:
+            _fail_validation("disagg.handoff", "unsupported handoff integrity scheme", err_ho)
+        if len(handoff.mac) != 32 or not handoff.key_id.strip():
+            _fail_validation("disagg.handoff", "handoff needs 32B mac and key_id", err_ho)
+        if raw_keys := self._caps.disagg.integrity.key_ids:
+            valid_keys = {str(k) for k in raw_keys if str(k).strip()}
+            if handoff.key_id not in valid_keys:
+                _fail_validation("disagg.handoff", "handoff key_id is not accepted", err_ho)
 
     def _validate_sampling(
         self, req: ProtoMessage, *, req_phase: int = pb.common_pb2.PHASE_AGGREGATED
@@ -1070,15 +1111,12 @@ class CapabilityCache:
             c = pb.common_pb2
             if sc is None or not sc.queue_age:
                 _fail_validation("queue_age_us", "unsupported", c.ERROR_CODE_UNSUPPORTED)
-            if req_phase != c.PHASE_AGGREGATED:
-                if not self.supports_disagg_queue_age:
-                    _fail_validation("queue_age_us", "disagg", c.ERROR_CODE_UNSUPPORTED_IN_DISAGG)
-                if (
-                    req_phase == c.PHASE_GENERATION_ONLY
-                    and req.HasField("disagg")
-                    and int(req.disagg.schedule_style) == c.SCHEDULE_STYLE_GENERATION_FIRST
-                ):
-                    _fail_validation("queue_age_us", "forbidden on GENERATION_ONLY + GEN_FIRST")
+            if (
+                req_phase == c.PHASE_GENERATION_ONLY
+                and req.HasField("disagg")
+                and int(req.disagg.schedule_style) == c.SCHEDULE_STYLE_GENERATION_FIRST
+            ):
+                _fail_validation("queue_age_us", "forbidden on GENERATION_ONLY + GENERATION_FIRST")
         if not req.HasField("sched"):
             return
         sched = req.sched
@@ -1198,8 +1236,23 @@ def _disagg_view(
         return agg, "", frozenset(), 0, None
     d = caps.disagg
     ph = frozenset(int(p) for p in d.phases) if d.phases else agg
-    st = frozenset(int(s) for s in d.schedule_styles)
-    return ph, str(d.transfer_backend), st, int(d.max_handoff_bytes), d
+    st = frozenset(int(s) for s in d.schedule_styles if int(s) in _VALID_SCHEDULE_STYLES)
+    return ph, str(d.transfer_backend).strip(), st, int(d.max_handoff_bytes), d
+
+
+def _parse_integrity(
+    d: pb.capabilities_pb2.DisaggCapabilities | None,
+) -> tuple[int, list[str], str | None]:
+    cap_pb = pb.capabilities_pb2
+    scheme = int(d.integrity.scheme) if d is not None else int(cap_pb.INTEGRITY_SCHEME_NONE)
+    if scheme not in _VALID_INTEGRITY_SCHEMES:
+        return scheme, [], f"disagg.integrity.scheme unsupported ({scheme})"
+    if scheme == cap_pb.INTEGRITY_SCHEME_NONE:
+        return scheme, [], None
+    raw_keys = [str(k) for k in d.integrity.key_ids] if d is not None else []
+    if not raw_keys or any(not k.strip() for k in raw_keys):
+        return scheme, [], "disagg.integrity.key_ids missing or contains blank key_id"
+    return scheme, raw_keys, None
 
 
 def _tok(c: pb.capabilities_pb2.Capabilities) -> tuple[int, tuple[int, ...], int | None, bytes]:
@@ -1215,58 +1268,65 @@ def _check_shared_caps(
     a: pb.capabilities_pb2.Capabilities,
     b: pb.capabilities_pb2.Capabilities,
     *,
-    strict_tok: bool,
+    strict_files_sha256: bool,
     require_a_key: bool,
+    require_digest: bool = False,
 ) -> list[str]:
     err: list[str] = []
-    if a.HasField("model") and b.HasField("model"):
-        am, bm = a.model, b.model
-        if am.name and bm.name and am.name != bm.name:
-            err.append("model.name mismatch")
-        if am.architecture and bm.architecture and am.architecture != bm.architecture:
-            err.append("model.architecture mismatch")
-        if am.vocab_size and bm.vocab_size and am.vocab_size != bm.vocab_size:
-            err.append("model.vocab_size mismatch")
-        if bool(am.is_encoder_decoder) != bool(bm.is_encoder_decoder):
-            err.append("model.is_encoder_decoder mismatch")
-        if am.max_seq_len and bm.max_seq_len and int(bm.max_seq_len) < int(am.max_seq_len):
-            err.append(f"model.max_seq_len ({bm.max_seq_len} < {am.max_seq_len})")
+    am = a.model if a.HasField("model") else None
+    bm = b.model if b.HasField("model") else None
+    if (am is None) != (bm is None):
+        err.append("model presence mismatch")
+    elif am is not None and bm is not None:
+        for attr in ("name", "architecture", "vocab_size", "is_encoder_decoder"):
+            if getattr(am, attr) != getattr(bm, attr):
+                err.append(f"model.{attr} mismatch")
+        a_msl, b_msl = int(am.max_seq_len), int(bm.max_seq_len)
+        if (a_msl == 0) != (b_msl == 0) or (a_msl > 0 and b_msl < a_msl):
+            err.append(f"model.max_seq_len ({b_msl} vs {a_msl})")
 
     for name, av, bv in zip(("vocab_size", "eos", "bos", "files_sha256"), _tok(a), _tok(b)):
-        a_on, b_on = (av is not None, bv is not None) if name == "bos" else (bool(av), bool(bv))
-        if ((strict_tok and (a_on or b_on)) or (a_on and b_on)) and av != bv:
+        if name == "files_sha256" and not strict_files_sha256:
+            if av and bv and av != bv:
+                err.append("tokenizer.files_sha256 mismatch")
+        elif av != bv:
             err.append(f"tokenizer.{name} mismatch")
 
     a_tpb = int(a.kv.tokens_per_block) if a.HasField("kv") else 0
     b_tpb = int(b.kv.tokens_per_block) if b.HasField("kv") else 0
-    if a_tpb and b_tpb and a_tpb != b_tpb:
+    if a_tpb != b_tpb:
         err.append(f"kv.tokens_per_block ({a_tpb} != {b_tpb})")
 
     ad = a.disagg if a.HasField("disagg") else None
     bd = b.disagg if b.HasField("disagg") else None
     al = (int(ad.kv_layout.dtype), bytes(ad.kv_layout.layout_fingerprint)) if ad else (0, b"")
     bl = (int(bd.kv_layout.dtype), bytes(bd.kv_layout.layout_fingerprint)) if bd else (0, b"")
-    if ((al[0] or bl[0]) and al[0] != bl[0]) or ((al[1] or bl[1]) and al[1] != bl[1]):
+    if al != bl:
         err.append("disagg.kv_layout mismatch")
 
-    none_sch = int(pb.capabilities_pb2.INTEGRITY_SCHEME_NONE)
-    a_sch = int(ad.integrity.scheme) if ad else none_sch
-    b_sch = int(bd.integrity.scheme) if bd else none_sch
+    a_sch, ak, a_int_err = _parse_integrity(ad)
+    b_sch, bk, b_int_err = _parse_integrity(bd)
+    err.extend(m for m in (a_int_err, b_int_err) if m is not None)
     if a_sch != b_sch:
         err.append(f"disagg.integrity.scheme ({a_sch} != {b_sch})")
-    elif a_sch != none_sch:
-        ak = [str(k) for k in ad.integrity.key_ids] if ad is not None else []
-        bk = [str(k) for k in bd.integrity.key_ids] if bd is not None else []
-        if not (ak and bk and (ak[0] in bk if require_a_key else bool(set(ak) & set(bk)))):
+    elif a_sch == pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256 and not (a_int_err or b_int_err):
+        if not (ak[0] in bk if require_a_key else bool(set(ak) & set(bk))):
             err.append("disagg.integrity.key_ids incompatible")
 
-    a_dig = {int(v) for v in ad.digest_versions} if ad is not None else set()
-    b_dig = {int(v) for v in bd.digest_versions} if bd is not None else set()
-    if (a_dig or b_dig) and not (a_dig & b_dig):
+    a_dig = {int(v) for v in ad.digest_versions if 1 <= int(v) <= 65535} if ad else set()
+    b_dig = {int(v) for v in bd.digest_versions if 1 <= int(v) <= 65535} if bd else set()
+    if (require_digest or a_dig or b_dig) and not (a_dig & b_dig):
         err.append("disagg.digest_versions disjoint")
     if bool(ad and ad.uses_engine_state) != bool(bd and bd.uses_engine_state):
         err.append("disagg.uses_engine_state mismatch")
     return err
+
+
+def _fail_peer_startup(prefix: str, err: list[str]) -> NoReturn:
+    logger.error("%s: %s", prefix, "; ".join(err))
+    raise EngineStartupError(
+        error_code_to_public_message(pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE), fatal=True
+    )
 
 
 def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: str) -> None:
@@ -1277,12 +1337,16 @@ def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: st
     req_phase = _ROLE_TO_REQUIRED_PHASE.get(role_key)
     if req_phase is None:
         _fail_validation(None, f"Unsupported expected_role {expected_role!r}")
-    phases, tb, _, _, _ = _disagg_view(_unwrap_caps(caps))
-    peer = pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE
+    phases, tb, _, _, d = _disagg_view(_unwrap_caps(caps))
+    err: list[str] = []
     if req_phase not in phases:
-        _fail_validation("phase", f"phases {sorted(phases)} mismatch role={role_key!r}", peer)
+        err.append(f"phases {sorted(phases)} mismatch role={role_key!r}")
     if req_phase != pb.common_pb2.PHASE_AGGREGATED and not tb:
-        _fail_validation("disagg", f"role={role_key!r} requires non-empty backend", peer)
+        err.append(f"role={role_key!r} requires non-empty transfer_backend")
+    if (int_err := _parse_integrity(d)[2]) is not None:
+        err.append(int_err)
+    if err:
+        _fail_peer_startup(f"Server role mismatch (role={role_key!r})", err)
 
 
 def validate_reconnect_compatibility(
@@ -1291,11 +1355,11 @@ def validate_reconnect_compatibility(
     *,
     expected_role: str | None = None,
 ) -> None:
-    """Raise ``EngineValidationError(ERROR_CODE_PEER_INCOMPATIBLE)`` on incompatible drift."""
+    """Raise ``EngineStartupError(fatal=True)`` on incompatible capability drift."""
     prev, new = _unwrap_caps(prev_caps), _unwrap_caps(new_caps)
     if expected_role is not None:
         validate_server_role(new, expected_role)
-    err = _check_shared_caps(prev, new, strict_tok=True, require_a_key=False)
+    err = _check_shared_caps(prev, new, strict_files_sha256=True, require_a_key=False)
     p_ph, p_tb, p_st, p_max, p_d = _disagg_view(prev)
     n_ph, n_tb, n_st, n_max, n_d = _disagg_view(new)
     if p_ph != n_ph:
@@ -1307,9 +1371,12 @@ def validate_reconnect_compatibility(
             err.append("disagg.schedule_styles lost")
         if n_max > 0 and (p_max == 0 or n_max < p_max):
             err.append(f"disagg.max_handoff_bytes tightened ({p_max} -> {n_max})")
+        if not bool(p_d and p_d.benchmark_gen_only) and bool(n_d and n_d.benchmark_gen_only):
+            err.append("disagg.benchmark_gen_only enabled on reconnect")
+        if bool(p_d and p_d.supports_release) and not bool(n_d and n_d.supports_release):
+            err.append("disagg.supports_release lost on reconnect")
     if err:
-        msg = "Incompatible capabilities after reconnect: " + "; ".join(err)
-        _fail_validation(None, msg, pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE)
+        _fail_peer_startup("Incompatible capabilities after reconnect", err)
 
 
 def validate_pd_peer_pair(
@@ -1327,11 +1394,18 @@ def validate_pd_peer_pair(
         err.append("D peer missing PHASE_GENERATION_ONLY")
     if not p_tb or not d_tb or p_tb != d_tb:
         err.append(f"disagg.transfer_backend (P={p_tb!r} vs D={d_tb!r})")
-    if (p_st or d_st) and not (p_st & d_st):
-        err.append("disagg.schedule_styles disjoint")
-    err.extend(_check_shared_caps(p, d, strict_tok=False, require_a_key=True))
-    if p_max > 0 and d_max > 0 and d_max < p_max:
+    shared_styles = p_st & d_st
+    if not shared_styles:
+        err.append("disagg.schedule_styles disjoint or empty")
+    req_dig = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST in shared_styles
+    err.extend(
+        _check_shared_caps(
+            p, d, strict_files_sha256=False, require_a_key=True, require_digest=req_dig
+        )
+    )
+    if d_max > 0 and (p_max == 0 or d_max < p_max):
         err.append(f"disagg.max_handoff_bytes (D={d_max} < P={p_max})")
     if err:
-        msg = "Incompatible P/D peers: " + "; ".join(err)
-        _fail_validation(None, msg, pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE)
+        logger.error("Incompatible P/D peers: %s", "; ".join(err))
+        code = pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE
+        raise EngineRequestError(code=code, message=error_code_to_public_message(code))

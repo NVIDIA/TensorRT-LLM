@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 from http import HTTPStatus
@@ -199,11 +200,17 @@ def test_capability_properties_and_disagg_request_validation() -> None:
     _bad(agg, _req(_GEN, _DP()), _C.ERROR_CODE_PHASE_NOT_SUPPORTED, "phase")
 
     cf = _DP(schedule_style=_CF)
-    no_tb = cap_m.CapabilityCache(_caps((_CTX,), tb=""))
-    assert not no_tb.supports_disagg
-    _bad(no_tb, _req(_CTX, cf), _C.ERROR_CODE_DISAGG_UNAVAILABLE, "phase")
+    for blank_tb in ("", "   "):
+        no_tb = cap_m.CapabilityCache(_caps((_CTX,), tb=blank_tb))
+        assert not no_tb.supports_disagg and no_tb.disagg_transfer_backend == ""
+        with pytest.raises(err_m.EngineRequestError) as exc_unavail:
+            no_tb.validate_request(_req(_CTX, cf))
+        assert not isinstance(exc_unavail.value, ValueError)
+        assert exc_unavail.value.code == _C.ERROR_CODE_DISAGG_UNAVAILABLE
+        assert exc_unavail.value.http_status == HTTPStatus.SERVICE_UNAVAILABLE
+        assert exc_unavail.value.field == "phase"
 
-    pc = cap_m.CapabilityCache(_caps(styles=(_CF, _GF)))
+    pc = cap_m.CapabilityCache(_caps(tb=" nixl ", styles=(0, _CF, _GF)))
     assert all(getattr(pc, a) for a in props) and pc.disagg_instance_id == "ctx-0"
     assert pc.disagg_phases == frozenset({_CTX}) and pc.disagg_transfer_backend == "nixl"
     assert pc.disagg_schedule_styles == frozenset({_CF, _GF})
@@ -212,6 +219,7 @@ def test_capability_properties_and_disagg_request_validation() -> None:
     pc.validate_request(_req(_CTX, cf, min_t=10))
     pc.validate_request(_req(_CTX, cf, min_t=10, max_t=128, qa=500))
     ho, inv, da = _ho(), _C.ERROR_CODE_INVALID_ARGUMENT, _C.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+    ho_err = _C.ERROR_CODE_HANDOFF_INVALID
     _bad(pc, _req(_AGG), _C.ERROR_CODE_PHASE_NOT_SUPPORTED, "phase")
     _bad(pc, _req(_CTX), inv, "disagg")
     _bad(pc, _req(_CTX, cf, min_t=10, max_t=4), inv, "stop.min_tokens")
@@ -223,71 +231,183 @@ def test_capability_properties_and_disagg_request_validation() -> None:
     _bad(pc, _req(_CTX, cf, beam=2), da, "sampling.beam_width")
 
     no_dqa = cap_m.CapabilityCache(_caps((_AGG, _CTX), d_qa=False))
+    assert not no_dqa.supports_disagg_queue_age
     no_dqa.validate_request(_req(_AGG, qa=10))
-    _bad(no_dqa, _req(_CTX, cf, qa=10), da, "queue_age_us")
+    no_dqa.validate_request(_req(_CTX, cf, qa=10))
+    no_qa_caps = _caps((_AGG, _CTX))
+    no_qa_caps.sched.queue_age = False
+    no_qa = cap_m.CapabilityCache(no_qa_caps)
+    _bad(no_qa, _req(_AGG, qa=10), _C.ERROR_CODE_UNSUPPORTED, "queue_age_us")
+    _bad(no_qa, _req(_CTX, cf, qa=10), _C.ERROR_CODE_UNSUPPORTED, "queue_age_us")
 
     dc = cap_m.CapabilityCache(_caps((_GEN,), max_ho=256))
     dc.validate_request(_req(_GEN, _DP(schedule_style=_CF, handoff=ho), prompt=tuple(range(20))))
-    _bad(dc, _req(_GEN, _DP()), _C.ERROR_CODE_HANDOFF_INVALID, "disagg.handoff")
-    _bad(dc, _req(_GEN, _DP(handoff=pb.disagg_pb2.SignedHandoff())), _C.ERROR_CODE_HANDOFF_INVALID)
+    _bad(dc, _req(_GEN, _DP()), ho_err, "disagg.handoff")
+    _bad(dc, _req(_GEN, _DP(handoff=pb.disagg_pb2.SignedHandoff())), ho_err)
     _bad(dc, _req(_GEN, _DP(handoff=_ho(es=b"\xbb" * 300))), da, "disagg.handoff")
     _bad(dc, _req(_GEN, _DP(schedule_style=_GF, handoff=ho)), da, "disagg.schedule_style")
+    _sh = pb.disagg_pb2.SignedHandoff
+    for bad_ho in (
+        _ho(mac=False),
+        _sh(handoff_bytes=ho.handoff_bytes, mac=b"\x01" * 16, key_id="k1"),
+        _sh(handoff_bytes=ho.handoff_bytes, mac=b"\x01" * 32, key_id="  "),
+        _sh(handoff_bytes=ho.handoff_bytes, mac=b"\x01" * 32, key_id="bad"),
+    ):
+        _bad(dc, _req(_GEN, _DP(schedule_style=_CF, handoff=bad_ho)), ho_err, "disagg.handoff")
     tail_req = _req(_GEN, _DP(handoff=ho, prompt_tail_omitted_tokens=126))
     _bad(dc, tail_req, _C.ERROR_CODE_CONTEXT_TOO_LONG)
+
     dc_gf = cap_m.CapabilityCache(_caps((_GEN,), styles=(_CF, _GF)))
-    _bad(dc_gf, _req(_GEN, _DP(schedule_style=_GF, handoff=ho), qa=10), inv, "queue_age_us")
+    gf_u = _DP(schedule_style=_GF, handoff=_ho(mac=False))
+    dc_gf.validate_request(_req(_GEN, gf_u))
+    _bad(dc_gf, _req(_GEN, _DP(schedule_style=_GF, handoff=ho)), ho_err, "disagg.handoff")
+    _bad(dc_gf, _req(_GEN, gf_u, qa=10), inv, "queue_age_us")
+
+    dc_none_c = _caps((_GEN,), keys=())
+    dc_none_c.disagg.integrity.scheme = _CAP.INTEGRITY_SCHEME_NONE
+    dc_none = cap_m.CapabilityCache(dc_none_c)
+    dc_none.validate_request(_req(_GEN, _DP(schedule_style=_CF, handoff=_ho(mac=False))))
+    for bad_ho in (ho, _sh(handoff_bytes=ho.handoff_bytes, key_id="k1")):
+        _bad(dc_none, _req(_GEN, _DP(schedule_style=_CF, handoff=bad_ho)), ho_err, "disagg.handoff")
+    cap_m.CapabilityCache(_caps((_GEN,), keys=())).validate_request(
+        _req(_GEN, _DP(schedule_style=_CF, handoff=ho))
+    )
+    _bad(
+        cap_m.CapabilityCache(_caps((_GEN,), keys=("",))),
+        _req(_GEN, _DP(schedule_style=_CF, handoff=ho)),
+        ho_err,
+        "disagg.handoff",
+    )
+    dc_bad_sch = _caps((_GEN,))
+    dc_bad_sch.disagg.integrity.scheme = 99
+    _bad(cap_m.CapabilityCache(dc_bad_sch), _req(_GEN, _DP(schedule_style=_CF, handoff=ho)), ho_err)
     cap_m.CapabilityCache(_caps((_GEN,), bench=True)).validate_request(_req(_GEN, _DP()))
 
 
-def test_role_reconnect_and_pd_peer_validation() -> None:
+def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture) -> None:
     p = _caps((_CTX,), keys=("k2", "k1"))
     d = _caps((_GEN,), keys=("k1", "k2"), max_seq=256, max_ho=8192)
     cap_m.CapabilityCache(p).validate_server_role("context")
     cap_m.validate_server_role(d, "GENERATION")
     cap_m.validate_server_role(_CAP.Capabilities(), "aggregated")
+    pub_msg = err_m.error_code_to_public_message(_C.ERROR_CODE_PEER_INCOMPATIBLE)
 
-    def _peer_err(call: Callable[[], None]) -> None:
-        with pytest.raises(err_m.EngineRequestError) as exc:
-            call()
-        assert exc.value.code == _C.ERROR_CODE_PEER_INCOMPATIBLE
-        assert exc.value.http_status == HTTPStatus.INTERNAL_SERVER_ERROR
+    def _chk_err(
+        call: Callable[[], None],
+        exc_cls: type[err_m.EngineClientError],
+        secret: str | None = None,
+    ) -> None:
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger=cap_m.__name__):
+            with pytest.raises(exc_cls) as exc:
+                call()
+        err = exc.value
+        assert not isinstance(err, ValueError)
+        if isinstance(err, err_m.EngineStartupError):
+            assert err.fatal and str(err) == pub_msg
+        else:
+            assert isinstance(err, err_m.EngineRequestError)
+            assert err.code == _C.ERROR_CODE_PEER_INCOMPATIBLE
+            assert err.http_status == HTTPStatus.INTERNAL_SERVER_ERROR
+            assert err.engine_message == pub_msg
+        if secret is not None:
+            assert secret not in str(err) and secret in caplog.text
+
+    _startup_err = partial(_chk_err, exc_cls=err_m.EngineStartupError)
+    _peer_err = partial(_chk_err, exc_cls=err_m.EngineRequestError)
 
     with pytest.raises(err_m.EngineValidationError) as e_arg:
         cap_m.validate_server_role(p, "bogus")
     assert e_arg.value.code == _C.ERROR_CODE_INVALID_ARGUMENT
-    for bc, role in ((p, "generation"), (_caps(tb=""), "context"), (p, "aggregated")):
-        _peer_err(partial(cap_m.validate_server_role, bc, role))
 
-    re_p = _caps(keys=("k2", "k3"), max_ho=8192)
-    cap_m.validate_reconnect_compatibility(p, re_p, expected_role="context")
-    cap_m.validate_pd_peer_pair(cap_m.CapabilityCache(p), cap_m.CapabilityCache(d))
-
-    def _mut(base: pb.capabilities_pb2.Capabilities, path: str, val: object) -> ProtoMessage:
+    def _mut(
+        base: pb.capabilities_pb2.Capabilities, path: str, val: object
+    ) -> pb.capabilities_pb2.Capabilities:
         out = _CAP.Capabilities()
         out.CopyFrom(base)
         *parents, leaf = path.split(".")
         tgt: object = out
         for part in parents:
             tgt = getattr(tgt, part)
-        if isinstance(val, list):
+        if val is None:
+            cast(ProtoMessage, tgt).ClearField(leaf)
+        elif isinstance(val, list):
             getattr(tgt, leaf)[:] = val
         else:
             setattr(tgt, leaf, val)
         return out
 
-    common: list[tuple[str, object]] = [("model.name", "x"), ("model.architecture", "X")]
-    common += [("model.vocab_size", 200), ("model.is_encoder_decoder", True)]
-    common += [("model.max_seq_len", 64), ("tokenizer.files_sha256", b"\x22" * 32)]
-    common += [("kv.tokens_per_block", 64), ("disagg.transfer_backend", "ucx")]
-    common += [("disagg.schedule_styles", [_GF]), ("disagg.kv_layout.dtype", _C.DTYPE_FP8_E4M3)]
+    bad_roles: list[tuple[ProtoMessage, str, str | None]] = [
+        (p, "generation", None),
+        (_caps(tb=""), "context", None),
+        (_caps(tb="   "), "context", None),
+        (p, "aggregated", None),
+        (_mut(p, "disagg.integrity.scheme", 99), "context", "99"),
+        (_mut(p, "disagg.integrity.key_ids", []), "context", None),
+        (_mut(p, "disagg.integrity.key_ids", ["k1", ""]), "context", None),
+        (_mut(p, "disagg.integrity.key_ids", ["   "]), "context", None),
+    ]
+    for bc, role, sec in bad_roles:
+        _startup_err(partial(cap_m.validate_server_role, bc, role), secret=sec)
+
+    re_p = _caps(keys=("k2", "k3"), max_ho=8192)
+    cap_m.validate_reconnect_compatibility(p, re_p, expected_role="context")
+    cap_m.validate_pd_peer_pair(cap_m.CapabilityCache(p), cap_m.CapabilityCache(d))
+    cap_m.validate_pd_peer_pair(p, _mut(d, "tokenizer.files_sha256", b""))
+    cap_m.validate_pd_peer_pair(p, _mut(d, "disagg.max_handoff_bytes", 0))
+    gf_p = _mut(_mut(p, "disagg.schedule_styles", [_GF]), "disagg.digest_versions", [])
+    gf_d = _mut(_mut(d, "disagg.schedule_styles", [_GF]), "disagg.digest_versions", [])
+    cap_m.validate_pd_peer_pair(gf_p, gf_d)
+
+    common: list[tuple[str, object]] = [("model", None), ("model.name", "x"), ("model.name", "")]
+    common += [("model.architecture", "X"), ("model.architecture", "")]
+    common += [("model.vocab_size", 200), ("model.vocab_size", 0)]
+    common += [("model.is_encoder_decoder", True), ("model.max_seq_len", 64)]
+    common += [("model.max_seq_len", 0), ("tokenizer", None), ("tokenizer.vocab_size", 0)]
+    common += [("tokenizer.eos_token_ids", []), ("tokenizer.bos_token_id", None)]
+    common += [("tokenizer.files_sha256", b"\x22" * 32), ("kv", None), ("kv.tokens_per_block", 64)]
+    common += [("kv.tokens_per_block", 0), ("disagg.transfer_backend", "evil-tb")]
+    common += [("disagg.transfer_backend", "   "), ("disagg.schedule_styles", [_GF])]
+    common += [("disagg.schedule_styles", [0]), ("disagg.kv_layout.dtype", _C.DTYPE_FP8_E4M3)]
     common += [("disagg.kv_layout.layout_fingerprint", b"v2")]
     common += [("disagg.integrity.scheme", _CAP.INTEGRITY_SCHEME_NONE)]
-    common += [("disagg.integrity.key_ids", ["k9"]), ("disagg.digest_versions", [2])]
-    common += [("disagg.uses_engine_state", False), ("disagg.max_handoff_bytes", 1024)]
-    for path, val in [*common, ("tokenizer.files_sha256", b""), ("disagg.phases", [_GEN])]:
-        _peer_err(partial(cap_m.validate_reconnect_compatibility, p, _mut(p, path, val)))
+    common += [("disagg.integrity.scheme", 99), ("disagg.integrity.key_ids", ["k9"])]
+    common += [("disagg.integrity.key_ids", ["k1", ""]), ("disagg.digest_versions", [2])]
+    common += [("disagg.digest_versions", [0]), ("disagg.uses_engine_state", False)]
+    common += [("disagg.max_handoff_bytes", 1024)]
+
+    re_extra: list[tuple[str, object]] = [
+        ("tokenizer.files_sha256", b""),
+        ("disagg.phases", [_GEN]),
+        ("disagg.benchmark_gen_only", True),
+        ("disagg.supports_release", False),
+    ]
+    for path, val in [*common, *re_extra]:
+        sec = "evil-tb" if val == "evil-tb" else None
+        call = partial(cap_m.validate_reconnect_compatibility, p, _mut(p, path, val))
+        _startup_err(call, secret=sec)
+    cap_m.validate_reconnect_compatibility(_caps((_GEN,), bench=True), _caps((_GEN,), bench=False))
+    cap_m.validate_reconnect_compatibility(_mut(p, "disagg.supports_release", False), p)
+
     for path, val in [*common, ("disagg.phases", [_CTX]), ("disagg.integrity.key_ids", ["k1"])]:
-        _peer_err(partial(cap_m.validate_pd_peer_pair, p, _mut(d, path, val)))
+        sec = "evil-tb" if val == "evil-tb" else None
+        _peer_err(partial(cap_m.validate_pd_peer_pair, p, _mut(d, path, val)), secret=sec)
+    pd_pairs: list[tuple[tuple[str, object] | None, tuple[str, object] | None]] = [
+        (("model.max_seq_len", 0), None),
+        (("disagg.max_handoff_bytes", 0), None),
+        (("disagg.schedule_styles", [0, _CF]), ("disagg.schedule_styles", [0, _GF])),
+        (("disagg.schedule_styles", []), ("disagg.schedule_styles", [])),
+        (("disagg.digest_versions", [0, 1]), ("disagg.digest_versions", [0, 2])),
+        (("disagg.digest_versions", []), ("disagg.digest_versions", [])),
+        (("disagg.integrity.scheme", 99), ("disagg.integrity.scheme", 99)),
+        (("disagg.integrity.key_ids", [""]), ("disagg.integrity.key_ids", [""])),
+    ]
+    for pm, dm in pd_pairs:
+        _peer_err(
+            partial(
+                cap_m.validate_pd_peer_pair, _mut(p, *pm) if pm else p, _mut(d, *dm) if dm else d
+            )
+        )
 
 
 def test_frame_decoder_preserves_signed_handoff_bytes_and_mac() -> None:
@@ -295,7 +415,7 @@ def test_frame_decoder_preserves_signed_handoff_bytes_and_mac() -> None:
     fl = wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA
     fl |= wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE
 
-    def _row(h: int, ex: ProtoMessage | bytes | None, rf: int = fl) -> wire_codec.FrameRow:
+    def _row(h: int, ex: ProtoMessage | None, rf: int = fl) -> wire_codec.FrameRow:
         return wire_codec.FrameRow(
             handle=h, tokens=[], finish=_C.FINISH_REASON_CONTEXT_DONE, row_flags=rf, extra=ex
         )
@@ -308,14 +428,30 @@ def test_frame_decoder_preserves_signed_handoff_bytes_and_mac() -> None:
     assert r1.finish == _C.FINISH_REASON_CONTEXT_DONE and not r1.tokens and not r1.all_token_ids
     assert r1.handoff is not None and r1.handoff.mac == signed.mac
     assert r1.raw_handoff_bytes == signed.SerializeToString() and dec.get_state(11, 0) is None
+    r1_repr = repr(r1)
+    assert "handoff" not in r1_repr and "raw_handoff_bytes" not in r1_repr
+    assert "k1" not in r1_repr and repr(signed.mac) not in r1_repr
 
     raw_ho = signed.SerializeToString() + b"\x9a\x06\x03xyz"
-    assert len(raw_ho) < 128
-    row_raw = _row(12, b"\x22" + bytes([len(raw_ho)]) + raw_ho)
-    r2 = dec.decode(wire_codec.DecodedFrame(2, 1, 1, 0, [row_raw], [], [], []))[0]
+    ho_unknown = pb.disagg_pb2.SignedHandoff.FromString(raw_ho)
+    wire_frame = wire_codec.encode_frame_bytes(
+        [_row(12, pb.output_pb2.RowExtra(handoff=ho_unknown))], frame_seq=2
+    )
+    r2 = dec.decode(wire_codec.decode_frame_bytes(wire_frame))[0]
     assert r2.raw_handoff_bytes == raw_ho and r2.handoff is not None and r2.handoff.key_id == "k1"
+    srv_msg = wire_codec.encode_frame_bytes(
+        [_row(13, pb.output_pb2.RowExtra(handoff=ho_unknown))], frame_seq=3, server_message=True
+    )
+    kind, payload = wire_codec.parse_server_message(srv_msg)
+    assert kind == "frame" and isinstance(payload, wire_codec.DecodedFrame)
+    r2_srv = dec.decode(payload)[0]
+    assert r2_srv.raw_handoff_bytes is not None and r2_srv.raw_handoff_bytes == raw_ho
+    unpacked = wire_codec.verify_and_unpack_handoff(
+        pb.disagg_pb2.SignedHandoff.FromString(r2_srv.raw_handoff_bytes), {"k1": b"secret"}
+    )
+    assert unpacked.disagg_request_id == 101
 
-    r3 = _dec(13, pb.output_pb2.RowExtra(handoff=unsigned), 3)
+    r3 = _dec(14, pb.output_pb2.RowExtra(handoff=unsigned), 4)
     assert r3.raw_handoff_bytes == unsigned.SerializeToString()
     bad_rows = [
         (None, wire_codec.ROW_FLAG_REQUEST_DONE),
@@ -323,4 +459,4 @@ def test_frame_decoder_preserves_signed_handoff_bytes_and_mac() -> None:
     ]
     for bad_ex, rf in bad_rows:
         with pytest.raises(err_m.EngineProtocolError):
-            _dec(14, bad_ex, 4, rf)
+            _dec(15, bad_ex, 5, rf)

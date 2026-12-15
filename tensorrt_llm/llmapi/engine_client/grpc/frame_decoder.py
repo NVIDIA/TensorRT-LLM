@@ -44,47 +44,6 @@ _INTERRUPTED_FINISHES = (pb.common_pb2.FINISH_REASON_ERROR, pb.common_pb2.FINISH
 _MAX_CONTINUATION_ENTRIES = 1_000_000
 _MAX_CONTINUATION_FRAGMENTS = 10_000
 _MAX_PROMPT_LOGPROBS_TOPK_ENTRIES = 10_000_000
-_ROW_EXTRA_HANDOFF_FIELD_NUM = 4
-
-
-def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
-    result = shift = 0
-    while shift < 64:
-        byte = buf[pos]
-        pos += 1
-        result |= (byte & 0x7F) << shift
-        if not (byte & 0x80):
-            return result, pos
-        shift += 7
-    raise ValueError("varint overflow")
-
-
-def _extract_raw_handoff_bytes(raw_extra: bytes) -> bytes | None:
-    """Slice raw serialized ``SignedHandoff`` wire bytes (field 4) from ``RowExtra`` bytes."""
-    chunks: list[bytes] = []
-    pos, end = 0, len(raw_extra)
-    try:
-        while pos < end:
-            tag, pos = _read_varint(raw_extra, pos)
-            field_num, wtype = tag >> 3, tag & 0x07
-            if field_num == 0:
-                return None
-            if wtype == 0:
-                _, pos = _read_varint(raw_extra, pos)
-            elif wtype in (1, 5):
-                pos += 8 if wtype == 1 else 4
-            elif wtype == 2:
-                length, pos = _read_varint(raw_extra, pos)
-                if pos + length > end:
-                    return None
-                if field_num == _ROW_EXTRA_HANDOFF_FIELD_NUM:
-                    chunks.append(raw_extra[pos : pos + length])
-                pos += length
-            else:
-                return None
-    except (IndexError, ValueError):
-        return None
-    return None if not chunks or pos > end else b"".join(chunks)
 
 
 def finish_reason_to_str(finish: int) -> str | None:
@@ -309,8 +268,8 @@ class DecodedRow:
     time_breakdown: DecodedTimeBreakdown | None = None
     step_metrics: ProtoMessage | None = None
     error: ProtoMessage | None = None
-    handoff: pb.disagg_pb2.SignedHandoff | None = None
-    raw_handoff_bytes: bytes | None = None
+    handoff: pb.disagg_pb2.SignedHandoff | None = dataclasses.field(default=None, repr=False)
+    raw_handoff_bytes: bytes | None = dataclasses.field(default=None, repr=False)
 
     @property
     def is_first_row(self) -> bool:
@@ -507,9 +466,6 @@ class FrameDecoder:
         handoff: pb.disagg_pb2.SignedHandoff | None = None
         raw_handoff_bytes: bytes | None = None
 
-        raw_extra_bytes: bytes | None = (
-            bytes(row.extra) if isinstance(row.extra, (bytes, bytearray, memoryview)) else None
-        )
         try:
             extra = row.parsed_extra()
         except DecodeError as exc:
@@ -541,8 +497,7 @@ class FrameDecoder:
                 error_info = extra.error
             if extra.HasField("handoff"):
                 handoff = extra.handoff
-                raw = _extract_raw_handoff_bytes(raw_extra_bytes) if raw_extra_bytes else None
-                raw_handoff_bytes = raw if raw is not None else extra.handoff.SerializeToString()
+                raw_handoff_bytes = extra.handoff.SerializeToString()
 
         if finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE:
             if handoff is None and row.seq == 0:
