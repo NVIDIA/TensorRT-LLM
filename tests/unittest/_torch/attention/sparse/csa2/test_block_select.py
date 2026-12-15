@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm import deep_gemm
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import block_select, sm103_support
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as csa2_indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import metadata as csa2_metadata
@@ -50,11 +51,15 @@ def _block_scores(logits, valid, visible):
     or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="CSA2 block selection requires SM100, SM103 or SM107",
 )
-@pytest.mark.parametrize("next_n, graph_width", [(4, 0), (6, 0), (4, 1 << 17), (4, 1 << 20)])
+@pytest.mark.parametrize("next_n, graph_width", [(2, 0), (3, 0), (4, 0), (6, 0), (4, 1 << 17), (4, 1 << 20)])
 @torch.inference_mode()
 def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
     if graph_width and torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("SM103 mid-batch graph dispatch requires SM103")
+    if next_n < 4:
+        if torch.cuda.get_device_capability() != (10, 3):
+            pytest.skip("Two or three queries require SM103 for split rows")
+        monkeypatch.setattr(_utils, "_DECODE_REQUESTS", 64 // next_n + 1)
     torch.manual_seed(4401 + next_n)
     # The 128K graph hits the native 64-row boundary. At 1M, use a batch above the CuTe minimum.
     if graph_width:
@@ -89,6 +94,8 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
 
     def keep_logits(*args, **kwargs):
         scored["split_heads"] = metadata.csa2_indexer_split_heads
+        scored["context"] = metadata.csa2_indexer_request_context
+        scored["schedule"] = metadata.csa2_indexer_scheduler_metadata
         logits = paged(*args, **kwargs)
         scored["logits"] = logits[:, :width].clone()
         return logits
@@ -136,6 +143,8 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
         assert torch.equal(
             logits[:, :width][seen].view(torch.int32), old[6][:, :width][seen].view(torch.int32)
         )
+        left, right = selected[:, :-1], selected[:, 1:]
+        assert ((right == -1) | ((left >= 0) & (right > left))).all()
         _tie_only(old[0], selected, logits)
         _tie_only(old[2], full, logits)
         # Publications agree up to ties of the last selected block's score; consumers of rows
@@ -160,7 +169,13 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
         # Eager forwards publish into new tensors: keep the graph's own.
         captured = (*forward(), *outputs_of_metadata(), scored["logits"])
 
+    context, schedule = scored["context"], scored["schedule"]
+
     def check_replay():
+        last = visible.view(-1, next_n)[:, -1:].contiguous()
+        sms = torch.cuda.get_device_properties(last.device).multi_processor_count
+        assert torch.equal(context, last.flatten())
+        assert torch.equal(schedule, deep_gemm.get_paged_mqa_logits_metadata(last, 64, sms))
         replayed = [t.clone() for t in captured]
         check(run(False), replayed)
 

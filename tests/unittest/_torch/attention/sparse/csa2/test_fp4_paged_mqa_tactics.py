@@ -45,12 +45,7 @@ def _inputs(next_n: int, batch: int, width: int) -> list[torch.Tensor]:
 )
 @pytest.mark.parametrize("next_n", [2, 3, 4, 6])
 def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
-    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
-        CSA2TrtllmMetadata,
-        split_row_logits_heads,
-    )
-    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import split_row_logits_heads
     from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
         DISABLE_SM103_INDEXER_ENV,
     )
@@ -61,7 +56,7 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
     batch, width = 40, 4160 if next_n == 3 else 4096
     inputs = _inputs(next_n, batch, width)
-    q, scales, kv, weights, lengths, table, schedule, maxima, visible = inputs
+    q, scales, kv, weights, lengths, table, _, maxima, visible = inputs
     # A dot product of 128 ones with two 2**60 scales gives 2**127.
     # Doubling overflows on head 23 but must stay finite on head 24.
     q[0].fill_(0x22)
@@ -85,17 +80,17 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
         width,
     ).clone()
     assert ref[1, 0] == 2.0**126
-    live = torch.arange(width, device="cuda")[None, :] < visible[:, None]
-    ref.masked_fill_(~live, -torch.inf)
-    top = ref.topk(2048).indices
-    blocks = ref.view(batch * next_n, -1, 32).amax(-1)
-    valid_blocks = live.view(batch * next_n, -1, 32).any(-1)
+    columns = torch.arange(width, device=q.device)
 
     def check(logits: torch.Tensor) -> None:
         assert logits.dtype == torch.float32
+        live = columns[None, :] < visible[:, None]
+        expected = ref.masked_fill(~live, -torch.inf)
+        blocks = expected.view(batch * next_n, -1, 32).amax(-1)
+        valid_blocks = live.view(batch * next_n, -1, 32).any(-1)
         got = logits.masked_fill(~live, -torch.inf)
-        assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
-        assert torch.equal(got.topk(2048).indices, top)
+        assert torch.equal(got.view(torch.int32), expected.view(torch.int32))
+        assert torch.equal(got.topk(2048).indices, expected.topk(2048).indices)
         assert torch.equal(maxima[:, : blocks.size(1)][valid_blocks], blocks[valid_blocks])
         # The next tactic reuses this arena. Poison both outputs to catch missing tiles.
         logits.fill_(torch.nan)
@@ -105,45 +100,43 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
     assert len(valid) == {2: 3, 3: 5, 4: 4, 6: 4}[next_n]
     if next_n in (2, 3):
         args = next_n, 32, batch, width, 512, 2048
+        assert split_row_logits_heads(*args, device=q.device) == 32
         assert split_row_logits_heads(*args) == 0
         assert split_row_logits_heads(*args, device=torch.device("cpu")) == 0
         with monkeypatch.context() as patch:
             patch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
             assert runner.get_valid_tactics(inputs, None) == []
             assert split_row_logits_heads(*args, device=q.device) == 0
+    if next_n == 3:
+        from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
+
+        limit = Fp4PagedMqaLogitsRunner(32, 3, 256, sms, False)
+        small = _inputs(3, 1025, 256)[:7]
+        assert limit.get_valid_tactics(_inputs(3, 1024, 256)[:7], None) == valid
+        assert limit.get_valid_tactics(small, None) == [0, 1, 2]
+        with pytest.raises(ValueError, match="schedule capacity"):
+            ops.CuteDSLFP4PagedMQALogitsRunner.forward(
+                *small, 256, row_heads=32, tactic=limit.configs()[3]
+            )
     for tactic in valid:
         check(runner(inputs, tactic=tactic))
         if runner.configs()[tactic].v4_dws != "0":
-            # Replay must reset the dynamic tail ticket even if tuning
-            # ultimately selects a static schedule.
+            # Grow the last request by one split after capture. Each replay must reset the ticket.
+            lengths[-1] -= 256
+            causal[-1] -= 256
             dynamic = torch.cuda.CUDAGraph()
             with torch.cuda.graph(dynamic):
                 replayed = runner(inputs, tactic=tactic)
-            for _ in range(2):
-                dynamic.replay()
-                check(replayed)
-
-    metadata = CSA2TrtllmMetadata(max_num_requests=batch, max_num_tokens=batch * next_n)
-    metadata.csa2_indexer_next_n = next_n
-    metadata.csa2_indexer_split_heads = split_row_logits_heads(
-        next_n, 32, batch, width, 512, 2048, device=q.device
-    )
-    assert metadata.csa2_indexer_split_heads == 32
-    metadata.csa2_indexer_k_cache = kv
-    metadata.csa2_indexer_request_context = lengths
-    metadata.csa2_indexer_block_table = table.repeat_interleave(next_n, dim=0)
-    metadata.csa2_indexer_scheduler_metadata = schedule
-    metadata.csa2_indexer_max_seq_len = width
-    metadata.csa2_indexer_visible_lengths = visible
-    indexer = CSA2Indexer(CSA2Layout((1,), (0,), (0,)), 0, 32, 128)
+            dynamic.replay()
+            check(replayed)
+            lengths[-1] += 256
+            causal[-1] += 256
+            dynamic.replay()
+            check(replayed)
 
     def production() -> torch.Tensor:
-        return indexer._paged_mqa_logits(
-            metadata,
-            q.view(-1, 1, 32, 64),
-            weights.view(-1, 32),
-            scales.view(-1, 1, 32),
-            block_max=maxima,
+        return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+            *inputs[:7], width, row_heads=32, block_max32_out=maxima, row_visible=visible
         )
 
     check(production())

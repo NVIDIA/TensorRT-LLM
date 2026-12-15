@@ -13354,7 +13354,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
     @functools.cache
     def _fp4_mqa_num_sms(device: torch.device) -> int:
-        return torch.cuda.get_device_properties(device).multi_processor_count
+        props = torch.cuda.get_device_properties(device)
+        if props.major != 10:
+            raise ValueError("FP4 paged MQA logits require an SM100 family GPU")
+        return props.multi_processor_count
 
     class CuteDSLFP4PagedMQALogitsRunner:
         """Runner for CuTe DSL FP4 Paged MQA Logits kernel (SM100 family).
@@ -14016,10 +14019,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if not is_sm_100f():
-            raise ValueError(
-                f"CuteDSL: SM version {get_sm_version()} is not supported. "
-                f"CuteDSL FP4 Paged MQA Logits only supports SM 100 family.")
+        num_sms = _fp4_mqa_num_sms(q.device)
         if num_epi_subtiles not in (1, 2, 4):
             raise ValueError(
                 f"num_epi_subtiles must be one of (1, 2, 4), got {num_epi_subtiles}"
@@ -14054,10 +14054,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
             if block_max32_out is not None:
                 inputs.extend((block_max32_out, row_visible))
             runner = Fp4PagedMqaLogitsRunner(q.shape[2], q.shape[1],
-                                             max_context_len,
-                                             _fp4_mqa_num_sms(q.device),
+                                             max_context_len, num_sms,
                                              block_max32_out is not None)
-            return runner.run(inputs)
+            with torch.cuda.device(q.device):
+                return runner.run(inputs)
         ret = CuteDSLFP4PagedMQALogitsRunner.forward(
             q,
             sf_q,

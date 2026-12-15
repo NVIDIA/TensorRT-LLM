@@ -59,6 +59,8 @@ BLOCK_SELECT_FULL_MIN_ROWS = 256
 def _indexer_sm_version(device: torch.device | None) -> int:
     if device is None:
         return get_sm_version()
+    if device.type != "cuda":
+        return -1
     major, minor = torch.cuda.get_device_capability(device)
     return 10 * major + minor
 
@@ -700,6 +702,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             metadata._bind_context_tile(context_lengths)
         return metadata
 
+    @property
+    def indexer_sm(self) -> int:
+        return _indexer_sm_version(self.csa2_token_requests.device)
+
     def _prepare_indexer_plans(self, copy) -> None:
         """Packed indexer groups and prefix-gather descriptors, uploaded with the metadata.
 
@@ -719,7 +725,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         ranges = self.csa2_request_query_ranges
         contexts = self.csa2_num_context_requests
         starts = self.csa2_request_start_positions
-        sm = get_sm_version()
+        sm = self.indexer_sm if contexts < len(ranges) else get_sm_version()
         decoded = layout.index_head_dim != 128 or sm < 100
         native_decode = 100 <= sm < 110 and 1 <= layout.index_heads <= 64 and not decoded
         requests = contexts if native_decode else len(ranges)

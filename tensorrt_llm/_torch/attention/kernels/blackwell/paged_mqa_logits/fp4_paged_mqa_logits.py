@@ -586,13 +586,7 @@ _MAX_DWS_BATCH = 1024
 # an accumulator >= 2**127 overflows, so this cannot depend on register pressure.
 _RELU_FMA_HEADS = 24
 
-
-def _tactics(heads: int, rows: int) -> tuple[Fp4MqaTactic, ...]:
-    if heads == 32 and rows == 3:
-        return _K2
-    if heads == 64 and rows in (1, 2, 3):
-        return _PACKED[:2] if rows == 1 else _PACKED
-    return ()
+_TACTICS = {(32, 3): _K2, (64, 1): _PACKED[:2], (64, 2): _PACKED, (64, 3): _PACKED}
 
 
 class Fp4PagedMqaLogitsRunner(TunableRunner):
@@ -614,21 +608,18 @@ class Fp4PagedMqaLogitsRunner(TunableRunner):
     def supports(q: torch.Tensor) -> bool:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import is_sm103_device
 
-        return bool(_tactics(q.shape[2], q.shape[1])) and is_sm103_device(q.device)
+        return (q.shape[2], q.shape[1]) in _TACTICS and is_sm103_device(q.device)
 
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
     ) -> list[int]:
         if not self.supports(inputs[0]):
             return []
-        return [
-            i
-            for i, config in enumerate(self.configs())
-            if config.supports_batch(inputs[0].shape[0])
-        ]
+        batch = inputs[0].shape[0]
+        return [i for i, config in enumerate(self.configs()) if config.supports_batch(batch)]
 
     def configs(self) -> tuple[Fp4MqaTactic, ...]:
-        return (_STATIC, *_tactics(self.heads, self.rows))
+        return (_STATIC, *_TACTICS.get((self.heads, self.rows), ()))
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1, **kwargs) -> torch.Tensor:
         from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
@@ -636,8 +627,8 @@ class Fp4PagedMqaLogitsRunner(TunableRunner):
         )
 
         valid = self.get_valid_tactics(inputs, None)
-        if not valid:
-            raise ValueError("FP4 MQA scheduling requires SM103")
+        if not valid or inputs[0].device.index != torch.cuda.current_device():
+            raise ValueError("FP4 MQA scheduling requires the current SM103 device")
         if tactic == -1:
             # The 4-WG tile trades register capacity for parallelism. Keep
             # the wider packed tiles on the static path for long contexts.
@@ -949,7 +940,7 @@ class FP4MQALogitsKernel:
         tactic = tactic or _STATIC
         self.fast_rows = tactic != _STATIC
         if self.fast_rows and (
-            tactic not in _tactics(num_heads, next_n)
+            tactic not in _TACTICS.get((num_heads, next_n), ())
             or row_heads != 32
             or num_next_n_atoms != 1
             or self.uneven
@@ -1390,31 +1381,12 @@ class FP4MQALogitsKernel:
         return (x0 + x1) + (y0 + y1)
 
     @cute.jit
-    def _math_rows(
-        self,
-        first,
-        count,
-        group,
-        barriers,
-        acc_base,
-        tile,
-        copy_atom,
-        q_pipe,
-        weights,
-        logits,
-        maxima,
-        visible,
-        lengths,
-        batch,
-        start_q,
-        start_kv,
-        end_q,
-        end_kv,
-        prefix,
-        ticket,
-        counter,
-    ):
+    def _math_rows(self, first, count, mma, outputs, work, tail):
         """Each math WG owns complete 32-head rows of one of the two KV tiles."""
+        group, barriers, acc_base, tile, copy_atom, q_pipe, weights = mma
+        logits, maxima, visible = outputs
+        lengths, batch, start_q, start_kv, end_q, end_kv = work
+        prefix, ticket, counter = tail
         ref = acc_base[(None, None, None, 0)][((None, None), 0, 0)]
         ref_epi = cute.flat_divide(ref, tile)
         copy = tcgen05.make_tmem_copy(copy_atom, ref_epi[(None, None, 0, 0)])
@@ -3302,25 +3274,10 @@ class FP4MQALogitsKernel:
                     tmem_ptr + group * cols_per_group, tCtAcc_fake_staged.layout
                 )
                 args = (
-                    group,
-                    barriers,
-                    acc_base,
-                    epi_sub_mn,
-                    copy_atom_t2r,
-                    q_pipeline,
-                    sW,
-                    mLogits,
-                    mBlockMax32,
-                    mRowVisible,
-                    mContextLens,
-                    batch_size,
-                    start_q,
-                    start_kv_half,
-                    end_q_idx,
-                    end_kv_half,
-                    prefix,
-                    ticket,
-                    mScheduleMeta,
+                    (group, barriers, acc_base, epi_sub_mn, copy_atom_t2r, q_pipeline, sW),
+                    (mLogits, mBlockMax32, mRowVisible),
+                    (mContextLens, batch_size, start_q, start_kv_half, end_q_idx, end_kv_half),
+                    (prefix, ticket, mScheduleMeta),
                 )
                 if cutlass.const_expr(self.four_wg):
                     # K2 splits three rows 2+1. Packed queries split evenly.

@@ -1627,7 +1627,7 @@ class CSA2Indexer(Indexer):
         decode_start = ranges[num_contexts][0] if num_contexts < len(ranges) else count
         native = (
             decode_start < count
-            and 100 <= get_sm_version() < 110
+            and 100 <= metadata.indexer_sm < 110
             and 1 <= self.n_heads <= 64
             and self.head_dim == 128
         )
