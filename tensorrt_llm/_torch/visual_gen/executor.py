@@ -529,9 +529,17 @@ class DiffusionExecutor:
                     break
                 try:
                     responses_ipc.put(resp)
-                except Exception:
-                    if isinstance(resp.output, PipelineOutput):
-                        resp.output.discard_encoded_video()
+                except Exception as e:
+                    if not isinstance(resp.output, dict):
+                        if isinstance(resp.output, PipelineOutput):
+                            resp.output.discard_encoded_video()
+                        # The waiter for this id gets an error instead of no reply.
+                        responses_ipc.put(
+                            DiffusionResponse(
+                                request_id=resp.request_id,
+                                error_msg=f"Sending the response failed: {e}",
+                            )
+                        )
                     raise
             except Exception as e:
                 logger.error(f"Worker {self.device_id}: Sender error: {e}")

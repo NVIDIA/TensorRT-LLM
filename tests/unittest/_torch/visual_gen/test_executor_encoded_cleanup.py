@@ -130,6 +130,31 @@ def test_a_response_that_cannot_be_sent_removes_the_mp4_and_the_sender_continues
     executor._sender_loop()
 
     (sender,) = _FakeResponseSocket.instances
-    assert [resp.request_id for resp in sender.sent] == [9]
+    assert [resp.request_id for resp in sender.sent] == [7, 9]
+    failed, delivered = sender.sent
+    assert failed.output is None and "send failed" in failed.error_msg
+    assert delivered.output is second
     assert not first_directory.exists()
     assert second_directory.exists()
+
+
+class _ClosedResponseSocket(_FakeResponseSocket):
+    def put(self, resp) -> None:
+        raise RuntimeError("socket closed")
+
+
+def test_the_sender_drains_its_queue_when_no_response_can_be_sent(tmp_path, monkeypatch) -> None:
+    output, directory = _encoded_output(tmp_path, "only")
+    executor = DiffusionExecutor.__new__(DiffusionExecutor)
+    executor.device_id = 0
+    executor.response_queue_addr, executor.resp_hmac_key = "ipc://unused", None
+    executor.response_queue = queue.Queue()
+    executor.response_queue.put(SimpleNamespace(request_id=7, output=output))
+    executor.response_queue.put(None)
+    _FakeResponseSocket.instances.clear()
+    monkeypatch.setattr(executor_module, "ZeroMqQueue", _ClosedResponseSocket)
+
+    executor._sender_loop()
+
+    assert executor.response_queue.empty()
+    assert not directory.exists()
