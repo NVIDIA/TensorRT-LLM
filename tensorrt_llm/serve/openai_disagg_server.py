@@ -57,10 +57,10 @@ from tensorrt_llm.serve.cluster_storage import (
 from tensorrt_llm.serve.conversation_id import (extract_subagent_parent_id,
                                                 resolve_request_conversation_id)
 from tensorrt_llm.serve.coordinator_server import SHUTDOWN_POLL_S
-from tensorrt_llm.serve.disagg_auth import (redact_dumped_response_opaque_state,
-                                            redact_opaque_state_chunk,
-                                            redact_opaque_state_text,
-                                            redact_validation_error)
+from tensorrt_llm.serve.disagg_auth import (redact_opaque_state_detail,
+                                            redact_response_opaque_state,
+                                            redact_validation_error,
+                                            sanitize_opaque_state_text)
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
 from tensorrt_llm.serve.kv_hints import KvHintsRoute
@@ -215,56 +215,6 @@ class RawRequestResponseHooks(ResponseHooks):
             ))
 
 
-def _redacted_stream_error_event(cause: str, detail: str,
-                                 events_sent: int) -> list[bytes]:
-    return stream_error_event(cause, redact_opaque_state_text(detail),
-                              events_sent)
-
-
-async def _prime_redacted_sse_stream(
-    stream: AsyncGenerator[str | bytes, None],
-) -> AsyncGenerator[str | bytes, None]:
-    """Redact opaque-state leaks from an SSE stream, primed for early close."""
-
-    async def _redact() -> AsyncGenerator[str | bytes, None]:
-        pending_b, pending_s = b"", ""
-        async with aclosing(stream):
-            yield b""  # Consumed below to enter the cleanup scope.
-            async for chunk in stream:
-                if isinstance(chunk, bytes):
-                    if not pending_b and chunk.endswith(b"\n"):
-                        yield redact_opaque_state_chunk(chunk)
-                        continue
-                    buf = pending_b + chunk
-                    idx = buf.rfind(b"\n")
-                    if idx != -1:
-                        yield redact_opaque_state_chunk(buf[:idx + 1])
-                        pending_b = buf[idx + 1:]
-                    else:
-                        pending_b = buf
-                elif isinstance(chunk, str):
-                    if not pending_s and chunk.endswith("\n"):
-                        yield redact_opaque_state_chunk(chunk)
-                        continue
-                    sbuf = pending_s + chunk
-                    idx = sbuf.rfind("\n")
-                    if idx != -1:
-                        yield redact_opaque_state_chunk(sbuf[:idx + 1])
-                        pending_s = sbuf[idx + 1:]
-                    else:
-                        pending_s = sbuf
-                else:
-                    yield chunk
-            if pending_b:
-                yield redact_opaque_state_chunk(pending_b)
-            if pending_s:
-                yield redact_opaque_state_chunk(pending_s)
-
-    redacted = _redact()
-    await anext(redacted)
-    return redacted
-
-
 def _upstream_error_message(error: aiohttp.ClientResponseError) -> str:
     """Recover the worker's own error text without leaking the worker.
 
@@ -284,9 +234,9 @@ def _upstream_error_message(error: aiohttp.ClientResponseError) -> str:
         if isinstance(payload, dict):
             inner = payload.get("error")
             if isinstance(inner, dict) and inner.get("message"):
-                return redact_opaque_state_text(str(inner["message"]))
+                return sanitize_opaque_state_text(str(inner["message"]))
             if payload.get("message"):
-                return redact_opaque_state_text(str(payload["message"]))
+                return sanitize_opaque_state_text(str(payload["message"]))
     # Not a body this server recognises. Report the status only: anything else
     # in `raw` may still carry the upstream URL.
     return f"context worker rejected the request with status {error.status}"
@@ -425,7 +375,7 @@ class OpenAIDisaggServer:
                     brief = [{
                         "loc": e.get("loc"),
                         "type": e.get("type"),
-                        "msg": redact_opaque_state_text(str(e.get("msg", "")))
+                        "msg": sanitize_opaque_state_text(str(e.get("msg", "")))
                     } for e in errs][:8]
                 except Exception:  # noqa: BLE001
                     brief = sanitized_detail[:500]
@@ -631,9 +581,7 @@ class OpenAIDisaggServer:
             if isinstance(req, ResponsesRequest):
                 # A relayed Responses stream that fails ends with an
                 # `error` event, even before its first frame.
-                stream = guard_responses_stream(stream,
-                                                _redacted_stream_error_event)
-            stream = await _prime_redacted_sse_stream(stream)
+                stream = guard_responses_stream(stream, stream_error_event)
             # Hold the headers until the first chunk: a chat or completion
             # stream that fails before it becomes an HTTP error, not a 200
             # whose body is cut off. Anthropic streams ping instead.
@@ -671,10 +619,8 @@ class OpenAIDisaggServer:
             raise TypeError(
                 "Unexpected async generator for non-streaming response")
         # by_alias: e.g. text.format.schema goes out under its wire name.
-        content = response_or_generator.model_dump(by_alias=True)
-        if isinstance(content, dict):
-            redact_dumped_response_opaque_state(content)
-        return JSONResponse(content=content)
+        response = redact_response_opaque_state(response_or_generator)
+        return JSONResponse(content=response.model_dump(by_alias=True))
 
     @staticmethod
     async def _start_stream(
@@ -750,9 +696,12 @@ class OpenAIDisaggServer:
         """Serve Anthropic Messages through the disaggregated chat pipeline."""
         try:
             chat_request = convert_anthropic_request(request)
-        except (AnthropicRequestError, ValidationError) as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
+        except AnthropicRequestError as e:
+            return anthropic_error_response(sanitize_opaque_state_text(str(e)),
+                                            "invalid_request_error", 400)
+        except ValidationError as e:
+            return anthropic_error_response(redact_validation_error(e),
+                                            "invalid_request_error", 400)
 
         try:
             # The reframed stream pings until the first chunk, so its headers go
@@ -762,8 +711,7 @@ class OpenAIDisaggServer:
                 hold_headers_until_first_chunk=False)(chat_request,
                                                       raw_request)
         except HTTPException as e:
-            return anthropic_chat_error_response(
-                redact_opaque_state_text(str(e.detail)), e.status_code)
+            return anthropic_chat_error_response(str(e.detail), e.status_code)
 
         # The reply is named after the disaggregated request rather than the
         # worker's own id for it (see anthropic_message_id).
@@ -788,8 +736,7 @@ class OpenAIDisaggServer:
             # The context phase never streams, so a context worker's over-length
             # rejection arrives here, before any stream, for a streamed request
             # too.
-            return anthropic_chat_error_response(
-                redact_opaque_state_text(str(message)), status)
+            return anthropic_chat_error_response(str(message), status)
 
         try:
             chat_response = ChatCompletionResponse(
@@ -799,7 +746,7 @@ class OpenAIDisaggServer:
         except (AnthropicResponseError, ValidationError, json.JSONDecodeError):
             logger.error(
                 "Invalid response from OpenAI chat pipeline:\n"
-                f"{redact_opaque_state_text(traceback.format_exc())}")
+                f"{traceback.format_exc()}")
             return anthropic_error_response("Internal server error",
                                             "api_error", 500)
         return JSONResponse(content=anthropic_response.model_dump(
@@ -843,8 +790,7 @@ class OpenAIDisaggServer:
 
     def _handle_exception(self, exception):
         if isinstance(exception, CppExecutorError):
-            logger.error("CppExecutorError: ",
-                         redact_opaque_state_text(traceback.format_exc()))
+            logger.error("CppExecutorError: ", traceback.format_exc())
             record_termination_observation(
                 TerminalOutcome(
                     termination_kind="worker_failure",
@@ -858,8 +804,8 @@ class OpenAIDisaggServer:
             status = exception.status or 502
             logger.error(
                 f"Upstream HTTP error {status} "
-                f"{redact_opaque_state_text(str(exception.message))}: ",
-                redact_opaque_state_text(traceback.format_exc()))
+                f"{sanitize_opaque_state_text(str(exception.message))}: ",
+                sanitize_opaque_state_text(traceback.format_exc()))
             # exception.message is the worker's raw response body (up to 2048
             # chars, built in openai_client.post_json/_send_request). Forwarding
             # it verbatim publishes the worker's URL and internals to every
@@ -885,12 +831,11 @@ class OpenAIDisaggServer:
                                 detail=message) from exception
         elif isinstance(exception, HTTPException):
             self._perf_metrics_collector.http_exceptions.inc()
-            redacted_detail = redact_opaque_state_text(str(exception.detail))
+            redacted_detail = redact_opaque_state_detail(exception.detail)
             logger.error(
                 f"HTTPException {exception.status_code} {redacted_detail}: ",
-                redact_opaque_state_text(traceback.format_exc()))
-            if isinstance(exception.detail,
-                          str) and redacted_detail != exception.detail:
+                sanitize_opaque_state_text(traceback.format_exc()))
+            if redacted_detail is not exception.detail:
                 raise HTTPException(status_code=exception.status_code,
                                     detail=redacted_detail,
                                     headers=exception.headers) from exception
@@ -899,27 +844,23 @@ class OpenAIDisaggServer:
             # Overload (no generation seat in time, or shutdown): the client
             # should retry, so 503 without a traceback.
             self._perf_metrics_collector.http_exceptions.inc()
-            safe_detail = redact_opaque_state_text(str(exception))
-            logger.warning(f"Generation request rejected: {safe_detail}")
-            raise HTTPException(status_code=503,
-                                detail=safe_detail) from exception
+            logger.warning(f"Generation request rejected: {exception}")
+            raise HTTPException(status_code=503, detail=str(exception)) from exception
         elif isinstance(exception, UnusedChatTemplateKwargsError):
             # Raised while this server tokenizes a chat request for routing.
             # It is a client mistake (a chat_template_kwargs key the template
             # never reads), not a server fault, so it must not fall through to
             # the generic 500 below.
             self._perf_metrics_collector.http_exceptions.inc()
-            raise HTTPException(
-                status_code=400,
-                detail=redact_opaque_state_text(str(exception))) from exception
+            raise HTTPException(status_code=400, detail=str(exception)) from exception
         else:
             self._perf_metrics_collector.internal_errors.inc()
             logger.error("Internal server error: ",
-                         redact_opaque_state_text(traceback.format_exc()))
+                         sanitize_opaque_state_text(traceback.format_exc()))
             raise HTTPException(
                 status_code=500,
                 detail="Internal server error "
-                f"{redact_opaque_state_text(str(exception))}")
+                f"{sanitize_opaque_state_text(str(exception))}")
 
 
     async def health(self) -> Response:

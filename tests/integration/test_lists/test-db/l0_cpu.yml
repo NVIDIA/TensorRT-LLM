@@ -374,6 +374,7 @@ l0_cpu:
   - unittest/scaffolding
   - unittest/scripts
   - unittest/serve --ignore=unittest/serve/api/visual_gen
+  - unittest/serve/test_disagg_remote_http_auth.py
   # Keep VisualGen serve tests separate for VisualGen-only CBTS selection.
   - unittest/serve/api/visual_gen/
   - unittest/tools
