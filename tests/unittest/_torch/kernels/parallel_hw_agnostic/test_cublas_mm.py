@@ -198,5 +198,30 @@ def test_cublas_mm_tuned_tunes_m1_from_large_m():
     assert hit, "M = 1 was not tuned"
 
 
+def test_cublas_mm_tuned_runs_chosen_tactic(monkeypatch):
+    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import CublasLtBF16GemmRunner
+
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("BF16 tactic tuning requires SM121")
+    forward = CublasLtBF16GemmRunner.forward
+    tactics = []
+
+    def recording_forward(self, inputs, tactic=-1, **kwargs):
+        tactics.append(tactic)
+        return forward(self, inputs, tactic=tactic, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "choose_one", lambda self, *args, **kwargs: (None, 1))
+    monkeypatch.setattr(CublasLtBF16GemmRunner, "forward", recording_forward)
+    w = torch.randn(384, 256, device="cuda", dtype=torch.bfloat16)
+    x1 = torch.randn(1, 256, device="cuda", dtype=torch.bfloat16)
+    x64 = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
+    torch.ops.trtllm.cublas_mm_tuned(x1, w.t(), None, None)
+    with autotune():
+        torch.ops.trtllm.cublas_mm_tuned(x64, w.t(), None, None)
+    # M = 1 runs the chosen tactic, and a larger M while tuning runs cublas_mm's choice.
+    assert tactics == [1, -1]
+
+
 if __name__ == "__main__":
     test_cublas_mm(torch.float16, 12, (8192, 10240))

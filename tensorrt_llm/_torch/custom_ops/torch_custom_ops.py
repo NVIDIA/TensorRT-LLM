@@ -43,6 +43,7 @@ from ..cublaslt_utils import IS_CUBLASLT_AVAILABLE
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from ..nccl_window_graph import nccl_window_allocation_suppressed
 from . import mxfp8_cute_pinned_tactics as _mxfp8_cute_pinned
 from .fast_custom_op import fast_custom_op
 from .mxfp8_gemm import MXFP8_DEFAULT_BACKENDS, MXFP8GemmUnifiedRunner
@@ -1123,9 +1124,13 @@ def cublas_mm_tuned(
         return torch.ops.trtllm.cublas_mm(mat_a, mat_b, bias, out_dtype,
                                           output_buffer_kind, group)
     runner = CublasLtBF16GemmRunner(output_buffer_kind, group, bias is not None)
-    _, tactic = tuner.choose_one("trtllm::cublas_mm_tuned::bf16", [runner],
-                                 runner.tuning_config, [mat_a, mat_b],
-                                 bias=bias)
+    # Ranks can tune different keys (only rank 0 adds a ROW bias), so profiling
+    # must not request NCCL windows, which are registered collectively.
+    with (nccl_window_allocation_suppressed()
+          if tuner.is_tuning_mode else nullcontext()):
+        _, tactic = tuner.choose_one("trtllm::cublas_mm_tuned::bf16", [runner],
+                                     runner.tuning_config, [mat_a, mat_b],
+                                     bias=bias)
     # The tactic is an index into the M = 1 candidates, so a larger M (only
     # while tuning) runs cublas_mm's choice.
     return runner([mat_a, mat_b],
