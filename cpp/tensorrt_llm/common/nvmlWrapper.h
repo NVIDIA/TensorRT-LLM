@@ -69,7 +69,6 @@ public:
     // Runtime availability checks
     bool hasGpuFabricInfoV() const;
     bool hasGpuFabricInfo() const;
-    bool hasP2PStatus() const;
 
 private:
     void* mHandle;

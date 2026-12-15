@@ -74,12 +74,15 @@ TRTLLM_NAMESPACE_BEGIN
 namespace common::nccl_util
 {
 
-// Associate comm with ranks in an existing host communicator without taking ownership.
+// Blocking collective over ranks: every member of comm must call this together to associate comm with
+// hostComm (without taking ownership) and collectively vote on NCCL symmetric window capability.
 // The caller must keep hostComm valid until comm is destroyed.
 void registerHostCommunicator(ncclComm_t comm, MPI_Comm hostComm, std::vector<int> const& ranks);
 
-// Associate comm with a weak reference to hostComm and authoritative same-host rank membership.
-// Empty ranks selects the entire group; consensus fails if hostComm has expired.
+// Blocking collective over ranks: every member of comm must call this together to associate comm with
+// a weak reference to hostComm and collectively vote on NCCL symmetric window capability.
+// Empty ranks selects the entire group; localRanks provides authoritative same-host world ranks
+// (required for multi-rank communicators). Consensus fails if hostComm has expired.
 void registerHostCommunicator(ncclComm_t comm, c10::intrusive_ptr<c10d::ProcessGroup> const& hostComm,
     std::vector<int> ranks, std::vector<int> localRanks);
 

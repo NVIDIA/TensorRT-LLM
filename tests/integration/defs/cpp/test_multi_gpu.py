@@ -17,6 +17,7 @@ import os as _os
 import pathlib as _pl
 import platform
 from enum import Enum, auto
+from typing import Optional
 
 import defs.cpp.cpp_common as _cpp
 import pytest
@@ -143,9 +144,9 @@ def run_kv_cache_manager_v2_numa_tests(build_dir, timeout=600):
 
 
 def run_nccl_utils_tests(build_dir: _pl.Path,
-                         nprocs=2,
-                         timeout=300,
-                         gtest_filter=None):
+                         nprocs: int = 2,
+                         timeout: int = 300,
+                         gtest_filter: Optional[str] = None) -> None:
     tests_dir = build_dir / "tests" / "unit_tests" / "multi_gpu"
     mgpu_env = get_multi_gpu_env()
 
@@ -227,7 +228,8 @@ def test_nccl_utils(build_google_tests, nprocs, build_dir):
 @pytest.mark.parametrize("build_google_tests", ["80", "86", "89", "90"],
                          indirect=True)
 @pytest.mark.parametrize("nprocs", [4], ids=["4proc"])
-def test_nccl_utils_subgroup(build_google_tests, nprocs, build_dir):
+def test_nccl_utils_subgroup(build_google_tests, nprocs: int,
+                             build_dir: _pl.Path) -> None:
 
     if platform.system() != "Windows":
         run_nccl_utils_tests(

@@ -221,11 +221,6 @@ nvmlReturn_t NVMLWrapper::nvmlDeviceGetP2PStatus(
     return (*_nvmlDeviceGetP2PStatus)(device1, device2, p2pIndex, p2pStatus);
 }
 
-bool NVMLWrapper::hasP2PStatus() const
-{
-    return _nvmlDeviceGetP2PStatus != nullptr;
-}
-
 } // namespace common
 
 TRTLLM_NAMESPACE_END

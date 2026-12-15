@@ -22,7 +22,7 @@ namespace tensorrt_llm::pg_utils
 
 c10::intrusive_ptr<c10d::ProcessGroup> pg_world;
 c10::intrusive_ptr<c10d::ProcessGroup> pg_local;
-std::unordered_set<int> local_world_ranks;
+std::unordered_set<int> pg_local_world_ranks;
 
 c10::intrusive_ptr<c10d::ProcessGroup> get_world_pg()
 {
@@ -36,33 +36,33 @@ c10::intrusive_ptr<c10d::ProcessGroup> get_local_pg()
 
 std::unordered_set<int> const& get_local_world_ranks()
 {
-    return local_world_ranks;
+    return pg_local_world_ranks;
 }
 
 void init_pg(c10::intrusive_ptr<c10d::ProcessGroup> const& process_group_world,
-    c10::intrusive_ptr<c10d::ProcessGroup> const& process_group_local, std::vector<int> local_ranks)
+    c10::intrusive_ptr<c10d::ProcessGroup> const& process_group_local, std::vector<int> local_world_ranks)
 {
     TLLM_CHECK_WITH_INFO(process_group_world != nullptr, "World process group cannot be null");
     int const worldRank = process_group_world->getRank();
-    TLLM_CHECK_WITH_INFO(process_group_local == nullptr || !local_ranks.empty(),
+    TLLM_CHECK_WITH_INFO(process_group_local == nullptr || !local_world_ranks.empty(),
         "init_pg requires non-empty local_world_ranks when a local process group is supplied");
-    std::unordered_set<int> new_local_world_ranks(local_ranks.begin(), local_ranks.end());
-    TLLM_CHECK_WITH_INFO(new_local_world_ranks.empty() || new_local_world_ranks.count(worldRank) > 0,
+    std::unordered_set<int> newLocalWorldRanks(local_world_ranks.begin(), local_world_ranks.end());
+    TLLM_CHECK_WITH_INFO(newLocalWorldRanks.empty() || newLocalWorldRanks.count(worldRank) > 0,
         "local_world_ranks must contain the current world rank");
     TLLM_CHECK_WITH_INFO(process_group_local == nullptr
-            || new_local_world_ranks.size() == static_cast<size_t>(process_group_local->getSize()),
+            || newLocalWorldRanks.size() == static_cast<size_t>(process_group_local->getSize()),
         "local_world_ranks size must match local process group size");
     TLLM_LOG_DEBUG(worldRank, "Init process group on rank %d", worldRank);
     pg_world = process_group_world;
     pg_local = process_group_local;
-    local_world_ranks = std::move(new_local_world_ranks);
+    pg_local_world_ranks = std::move(newLocalWorldRanks);
 }
 
 void shutdown_pg()
 {
     pg_world.reset();
     pg_local.reset();
-    local_world_ranks.clear();
+    pg_local_world_ranks.clear();
 }
 
 } // namespace tensorrt_llm::pg_utils

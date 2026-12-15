@@ -25,10 +25,14 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <dlfcn.h>
 #include <future>
 #include <gtest/gtest.h>
 #include <mutex>
 #include <nccl.h>
+#include <nvml.h>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -301,14 +305,22 @@ ncclResult_t countingWindowRegister(ncclComm_t comm, void* ptr, size_t size, ncc
     return ncclCommWindowRegister(comm, ptr, size, win, winFlags);
 }
 
-struct ScopedWindowRegisterCounter
+ncclResult_t probeOnlyWindowRegister(ncclComm_t, void*, size_t, ncclWindow_t* win, int)
 {
-    nccl_util::NCCLWindowAllocator& allocator;
-    nccl_util::NCCLWindowAllocatorTestAccess::WindowRegisterFunc prevWindowRegister;
+    ++gWindowRegisterCallCount;
+    if (win)
+    {
+        *win = nullptr;
+    }
+    return ncclInvalidUsage;
+}
 
+class ScopedWindowRegisterCounter
+{
+public:
     explicit ScopedWindowRegisterCounter(nccl_util::NCCLWindowAllocator& alloc)
-        : allocator(alloc)
-        , prevWindowRegister(
+        : mAllocator(alloc)
+        , mPrevWindowRegister(
               nccl_util::NCCLWindowAllocatorTestAccess::exchangeWindowRegisterFunc(alloc, &countingWindowRegister))
     {
         gWindowRegisterCallCount = 0;
@@ -316,28 +328,29 @@ struct ScopedWindowRegisterCounter
 
     ~ScopedWindowRegisterCounter()
     {
-        nccl_util::NCCLWindowAllocatorTestAccess::exchangeWindowRegisterFunc(allocator, prevWindowRegister);
+        nccl_util::NCCLWindowAllocatorTestAccess::exchangeWindowRegisterFunc(mAllocator, mPrevWindowRegister);
     }
+
+private:
+    nccl_util::NCCLWindowAllocator& mAllocator;
+    nccl_util::NCCLWindowAllocatorTestAccess::WindowRegisterFunc mPrevWindowRegister;
 };
 
-struct ScopedWindowCapabilityHooks
+class ScopedWindowCapabilityHooks
 {
-    nccl_util::NCCLWindowAllocator& allocator;
-    nccl_util::NCCLWindowAllocatorTestAccess::CudaDeviceGetPciBusIdFunc prevPciBusId;
-    nccl_util::NCCLWindowAllocatorTestAccess::CudaDeviceGetByPciBusIdFunc prevByBusId;
-    nccl_util::NCCLWindowAllocatorTestAccess::CudaDeviceCanAccessPeerFunc prevCanAccess;
-    nccl_util::NCCLWindowAllocatorTestAccess::NvmlPeerAccessFunc prevNvml;
-    ScopedWindowRegisterCounter registerCounter;
-
+public:
     ScopedWindowCapabilityHooks(nccl_util::NCCLWindowAllocator& alloc, int rank, int disableP2pOnRank,
-        cudaError_t byBusIdError = cudaSuccess, bool nvmlResult = false, int failPciBusIdOnRank = -1)
-        : allocator(alloc)
-        , prevPciBusId(nccl_util::NCCLWindowAllocatorTestAccess::exchangeDevicePciBusIdFunc(alloc, &fakeDevicePciBusId))
-        , prevByBusId(
+        cudaError_t byBusIdError = cudaSuccess, bool nvmlResult = false, int failPciBusIdOnRank = -1,
+        bool useRealNvml = false)
+        : mAllocator(alloc)
+        , mPrevPciBusId(
+              nccl_util::NCCLWindowAllocatorTestAccess::exchangeDevicePciBusIdFunc(alloc, &fakeDevicePciBusId))
+        , mPrevByBusId(
               nccl_util::NCCLWindowAllocatorTestAccess::exchangeDeviceByPciBusIdFunc(alloc, &fakeDeviceByPciBusId))
-        , prevCanAccess(nccl_util::NCCLWindowAllocatorTestAccess::exchangeCanAccessPeerFunc(alloc, &fakeCanAccessPeer))
-        , prevNvml(nccl_util::NCCLWindowAllocatorTestAccess::exchangeNvmlPeerAccessFunc(alloc, &fakeNvmlPeerAccess))
-        , registerCounter(alloc)
+        , mPrevCanAccess(nccl_util::NCCLWindowAllocatorTestAccess::exchangeCanAccessPeerFunc(alloc, &fakeCanAccessPeer))
+        , mPrevNvml(nccl_util::NCCLWindowAllocatorTestAccess::exchangeNvmlPeerAccessFunc(
+              alloc, useRealNvml ? nullptr : &fakeNvmlPeerAccess))
+        , mRegisterCounter(alloc)
     {
         gHookRank = rank;
         gDisableP2pOnRank = disableP2pOnRank;
@@ -350,10 +363,10 @@ struct ScopedWindowCapabilityHooks
 
     ~ScopedWindowCapabilityHooks()
     {
-        nccl_util::NCCLWindowAllocatorTestAccess::exchangeNvmlPeerAccessFunc(allocator, prevNvml);
-        nccl_util::NCCLWindowAllocatorTestAccess::exchangeCanAccessPeerFunc(allocator, prevCanAccess);
-        nccl_util::NCCLWindowAllocatorTestAccess::exchangeDeviceByPciBusIdFunc(allocator, prevByBusId);
-        nccl_util::NCCLWindowAllocatorTestAccess::exchangeDevicePciBusIdFunc(allocator, prevPciBusId);
+        nccl_util::NCCLWindowAllocatorTestAccess::exchangeNvmlPeerAccessFunc(mAllocator, mPrevNvml);
+        nccl_util::NCCLWindowAllocatorTestAccess::exchangeCanAccessPeerFunc(mAllocator, mPrevCanAccess);
+        nccl_util::NCCLWindowAllocatorTestAccess::exchangeDeviceByPciBusIdFunc(mAllocator, mPrevByBusId);
+        nccl_util::NCCLWindowAllocatorTestAccess::exchangeDevicePciBusIdFunc(mAllocator, mPrevPciBusId);
         gHookRank = -1;
         gDisableP2pOnRank = -1;
         gInjectedByBusIdError = cudaSuccess;
@@ -361,31 +374,177 @@ struct ScopedWindowCapabilityHooks
         gFailPciBusIdOnRank = -1;
         gLastPciBusIdDevice = -1;
     }
+
+private:
+    nccl_util::NCCLWindowAllocator& mAllocator;
+    nccl_util::NCCLWindowAllocatorTestAccess::CudaDeviceGetPciBusIdFunc mPrevPciBusId;
+    nccl_util::NCCLWindowAllocatorTestAccess::CudaDeviceGetByPciBusIdFunc mPrevByBusId;
+    nccl_util::NCCLWindowAllocatorTestAccess::CudaDeviceCanAccessPeerFunc mPrevCanAccess;
+    nccl_util::NCCLWindowAllocatorTestAccess::NvmlPeerAccessFunc mPrevNvml;
+    ScopedWindowRegisterCounter mRegisterCounter;
 };
 
-bool allRanksHaveVisibleHardwareP2p(ncclComm_t comm, int worldSize)
+class RestoreRequested
 {
-    int myDevice = -1;
-    int deviceCount = 0;
-    bool localOk = (cudaGetDevice(&myDevice) == cudaSuccess && cudaGetDeviceCount(&deviceCount) == cudaSuccess
-        && deviceCount >= worldSize);
+public:
+    explicit RestoreRequested(nccl_util::NCCLWindowAllocator& alloc, bool newValue = false)
+        : mAllocator(alloc)
+        , mPrevRequested(nccl_util::NCCLWindowAllocatorTestAccess::exchangeBufferRequested(alloc, newValue))
+    {
+    }
+
+    ~RestoreRequested()
+    {
+        nccl_util::NCCLWindowAllocatorTestAccess::exchangeBufferRequested(mAllocator, mPrevRequested);
+    }
+
+private:
+    nccl_util::NCCLWindowAllocator& mAllocator;
+    bool mPrevRequested;
+};
+
+int gatherLocalCommPciBusIds(
+    ncclComm_t comm, MPI_Comm mpiComm, std::string& myBusId, std::vector<std::string>& localPeerBusIds)
+{
+    int commDevice = -1;
+    char busIdBuf[64]{};
+    if (ncclCommCuDevice(comm, &commDevice) != ncclSuccess || commDevice < 0
+        || cudaDeviceGetPCIBusId(busIdBuf, static_cast<int>(sizeof(busIdBuf)), commDevice) != cudaSuccess)
+    {
+        static_cast<void>(cudaGetLastError());
+        commDevice = -1;
+        busIdBuf[0] = '\0';
+    }
+    busIdBuf[sizeof(busIdBuf) - 1] = '\0';
+    myBusId = busIdBuf;
+
+    int mpiRank = 0;
+    MPICHECK(MPI_Comm_rank(mpiComm, &mpiRank));
+    MPI_Comm localComm = MPI_COMM_NULL;
+    MPICHECK(MPI_Comm_split_type(mpiComm, MPI_COMM_TYPE_SHARED, mpiRank, MPI_INFO_NULL, &localComm));
+    int localSize = 1;
+    MPICHECK(MPI_Comm_size(localComm, &localSize));
+    std::vector<char> allBusIds(static_cast<size_t>(localSize) * sizeof(busIdBuf), '\0');
+    MPICHECK(MPI_Allgather(busIdBuf, static_cast<int>(sizeof(busIdBuf)), MPI_BYTE, allBusIds.data(),
+        static_cast<int>(sizeof(busIdBuf)), MPI_BYTE, localComm));
+    MPICHECK(MPI_Comm_free(&localComm));
+
+    localPeerBusIds.clear();
+    localPeerBusIds.reserve(static_cast<size_t>(localSize));
+    for (int idx = 0; idx < localSize; ++idx)
+    {
+        char const* entry = allBusIds.data() + static_cast<size_t>(idx) * sizeof(busIdBuf);
+        localPeerBusIds.emplace_back(entry, strnlen(entry, sizeof(busIdBuf)));
+    }
+    return commDevice;
+}
+
+bool allRanksHaveVisibleHardwareP2p(ncclComm_t comm, MPI_Comm mpiComm)
+{
+    std::string myBusId;
+    std::vector<std::string> peerBusIds;
+    int const commDevice = gatherLocalCommPciBusIds(comm, mpiComm, myBusId, peerBusIds);
+    bool localOk = (commDevice >= 0 && !myBusId.empty());
     if (localOk)
     {
-        for (int dev = 0; dev < worldSize; ++dev)
+        for (auto const& peerBusId : peerBusIds)
         {
-            if (dev == myDevice)
+            if (peerBusId.empty())
+            {
+                localOk = false;
+                break;
+            }
+            if (peerBusId == myBusId)
             {
                 continue;
             }
+            int peerDevice = -1;
             int canAccess = 0;
-            if (cudaDeviceCanAccessPeer(&canAccess, myDevice, dev) != cudaSuccess || canAccess == 0)
+            if (cudaDeviceGetByPCIBusId(&peerDevice, peerBusId.c_str()) != cudaSuccess || peerDevice < 0
+                || cudaDeviceCanAccessPeer(&canAccess, commDevice, peerDevice) != cudaSuccess || canAccess == 0)
             {
+                static_cast<void>(cudaGetLastError());
                 localOk = false;
                 break;
             }
         }
     }
     return nccl_util::hostAllTrue(comm, localOk);
+}
+
+bool nativeNvmlConfirmsSameHostPeersP2p(ncclComm_t comm, MPI_Comm mpiComm)
+{
+    std::string myBusId;
+    std::vector<std::string> peerBusIds;
+    int const commDevice = gatherLocalCommPciBusIds(comm, mpiComm, myBusId, peerBusIds);
+    bool hasOtherLocalPeer = false;
+    bool localOk = (commDevice >= 0 && !myBusId.empty());
+    if (localOk)
+    {
+        for (auto const& peerBusId : peerBusIds)
+        {
+            if (peerBusId.empty())
+            {
+                localOk = false;
+                break;
+            }
+            if (peerBusId != myBusId)
+            {
+                hasOtherLocalPeer = true;
+            }
+        }
+    }
+    if (!localOk || !hasOtherLocalPeer)
+    {
+        return nccl_util::hostAllTrue(comm, false);
+    }
+
+    // Query libnvidia-ml directly (independent of NVMLWrapper) so this preflight fails if NVMLWrapper breaks.
+    void* nvmlHandle = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (nvmlHandle == nullptr)
+    {
+        return nccl_util::hostAllTrue(comm, false);
+    }
+    using NvmlInitFn = nvmlReturn_t (*)();
+    using NvmlShutdownFn = nvmlReturn_t (*)();
+    using NvmlByBusFn = nvmlReturn_t (*)(char const*, nvmlDevice_t*);
+    using NvmlP2pFn = nvmlReturn_t (*)(nvmlDevice_t, nvmlDevice_t, nvmlGpuP2PCapsIndex_t, nvmlGpuP2PStatus_t*);
+    auto const initFn = reinterpret_cast<NvmlInitFn>(dlsym(nvmlHandle, "nvmlInit_v2"));
+    auto const shutdownFn = reinterpret_cast<NvmlShutdownFn>(dlsym(nvmlHandle, "nvmlShutdown"));
+    auto const byBusFn = reinterpret_cast<NvmlByBusFn>(dlsym(nvmlHandle, "nvmlDeviceGetHandleByPciBusId_v2"));
+    auto const p2pFn = reinterpret_cast<NvmlP2pFn>(dlsym(nvmlHandle, "nvmlDeviceGetP2PStatus"));
+
+    bool confirmed = false;
+    if (initFn != nullptr && shutdownFn != nullptr && byBusFn != nullptr && p2pFn != nullptr
+        && initFn() == NVML_SUCCESS)
+    {
+        nvmlDevice_t localDev{};
+        confirmed = (byBusFn(myBusId.c_str(), &localDev) == NVML_SUCCESS);
+        for (auto const& peerBusId : peerBusIds)
+        {
+            if (!confirmed)
+            {
+                break;
+            }
+            if (peerBusId == myBusId)
+            {
+                continue;
+            }
+            nvmlDevice_t peerDev{};
+            nvmlGpuP2PStatus_t readStatus = NVML_P2P_STATUS_UNKNOWN;
+            nvmlGpuP2PStatus_t writeStatus = NVML_P2P_STATUS_UNKNOWN;
+            if (byBusFn(peerBusId.c_str(), &peerDev) != NVML_SUCCESS
+                || p2pFn(localDev, peerDev, NVML_P2P_CAPS_INDEX_READ, &readStatus) != NVML_SUCCESS
+                || p2pFn(localDev, peerDev, NVML_P2P_CAPS_INDEX_WRITE, &writeStatus) != NVML_SUCCESS
+                || readStatus != NVML_P2P_STATUS_OK || writeStatus != NVML_P2P_STATUS_OK)
+            {
+                confirmed = false;
+            }
+        }
+        static_cast<void>(shutdownFn());
+    }
+    dlclose(nvmlHandle);
+    return nccl_util::hostAllTrue(comm, confirmed);
 }
 
 cudaError_t fakeCudaGetLastError()
@@ -749,16 +908,7 @@ TEST_F(NCCLWindowAllocatorTest, RequestedBuffersFollowUnsuppressedRequests)
     size_t constexpr kBufferSize = 4 * 1024;
 
     // The flag is process-wide: start from an unrequested state and restore it on every exit.
-    struct RestoreRequested
-    {
-        nccl_util::NCCLWindowAllocator& allocator;
-        bool requested;
-
-        ~RestoreRequested()
-        {
-            Access::exchangeBufferRequested(allocator, requested);
-        }
-    } const restore{allocator, Access::exchangeBufferRequested(allocator, false)};
+    RestoreRequested const restore{allocator, false};
 
     // Suppressed sections are not SPMD, so their requests are not recorded.
     bool const previouslySuppressed = allocator.setWindowAllocationSuppressed(true);
@@ -1027,11 +1177,14 @@ TEST_F(NCCLWindowAllocatorTest, DisablesWindowRegistrationWhenPeerAccessUnsuppor
     constexpr size_t kBufferSize = 256 * 1024;
 
     {
+        RestoreRequested const restoreRequested{allocator, false};
+
         ScopedWindowCapabilityHooks const hooks{allocator, mRank, /*disableP2pOnRank=*/1};
         auto noP2pComm = createWindowComm(*mComm, 0, mRank);
 
         auto const first = allocator.requestBuffer(*noP2pComm, kBufferSize);
         EXPECT_FALSE(first.isValid());
+        EXPECT_FALSE(allocator.hasRequestedBuffers());
         EXPECT_EQ(gWindowRegisterCallCount, 0);
         if (first.isValid())
         {
@@ -1081,22 +1234,10 @@ TEST_F(NCCLWindowAllocatorTest, DisablesWindowRegistrationWhenPeerAccessUnsuppor
         auto borrowedComm = createSplitComm(*mComm, 0, mRank);
         std::vector<int> ranks(static_cast<size_t>(mWorldSize));
         std::iota(ranks.begin(), ranks.end(), 0);
-        int prevDevice = mRank;
-        TLLM_CUDA_CHECK(cudaGetDevice(&prevDevice));
-
-        struct RestoreDevice
         {
-            int device;
-
-            ~RestoreDevice()
-            {
-                cudaSetDevice(device);
-            }
-        } const restoreDevice{prevDevice};
-
-        TLLM_CUDA_CHECK(cudaSetDevice(0));
-        nccl_util::registerHostCommunicator(*borrowedComm, MPI_COMM_WORLD, ranks);
-        TLLM_CUDA_CHECK(cudaSetDevice(prevDevice));
+            c10::cuda::CUDAGuard const deviceGuard(0);
+            nccl_util::registerHostCommunicator(*borrowedComm, MPI_COMM_WORLD, ranks);
+        }
         int commDevice = -1;
         TLLM_NCCL_CHECK(ncclCommCuDevice(*borrowedComm, &commDevice));
         EXPECT_EQ(gLastPciBusIdDevice, commDevice);
@@ -1112,7 +1253,7 @@ TEST_F(NCCLWindowAllocatorTest, DisablesWindowRegistrationWhenPeerAccessUnsuppor
 
     {
         auto p2pComm = createWindowComm(*mComm, 0, mRank);
-        if (allRanksHaveVisibleHardwareP2p(*p2pComm, mWorldSize))
+        if (allRanksHaveVisibleHardwareP2p(*p2pComm, MPI_COMM_WORLD))
         {
             ScopedWindowRegisterCounter const counter{allocator};
             auto const buf = allocator.requestBuffer(*p2pComm, kBufferSize);
@@ -1142,6 +1283,24 @@ TEST_F(NCCLWindowAllocatorTest, MaskedPeerDiscoveryAndUnrelatedErrorHandling)
         {
             allocator.releaseBuffer(*maskedNoP2pComm, buf.ptr);
         }
+    }
+
+    if (nativeNvmlConfirmsSameHostPeersP2p(*mComm, MPI_COMM_WORLD))
+    {
+        // On a natively NVML-P2P-capable same-host pair, exercise the real NVMLWrapper::nvmlDeviceGetP2PStatus
+        // fallback path and assert that the eligibility gate permits the registration attempt.
+        ScopedWindowCapabilityHooks const hooks{allocator, mRank, /*disableP2pOnRank=*/-1, cudaErrorInvalidDevice,
+            /*nvmlResult=*/false, /*failPciBusIdOnRank=*/-1, /*useRealNvml=*/true};
+        auto const prevRegister
+            = nccl_util::NCCLWindowAllocatorTestAccess::exchangeWindowRegisterFunc(allocator, &probeOnlyWindowRegister);
+        auto realNvmlComm = createWindowComm(*mComm, 0, mRank);
+
+        auto const buf = allocator.requestBuffer(*realNvmlComm, kBufferSize);
+        nccl_util::NCCLWindowAllocatorTestAccess::exchangeWindowRegisterFunc(allocator, prevRegister);
+        EXPECT_EQ(gNvmlPeerAccessCallCount, 0);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+        EXPECT_EQ(gWindowRegisterCallCount, 1);
+        EXPECT_FALSE(buf.isValid());
     }
 
     {
@@ -1206,35 +1365,38 @@ TEST_F(NCCLWindowAllocatorTest, MaskedPeerDiscoveryAndUnrelatedErrorHandling)
         EXPECT_ANY_THROW(nccl_util::registerHostCommunicator(*failedSetupComm, MPI_COMM_WORLD, candidateRanks));
         EXPECT_TRUE(nccl_util::hostAllTrue(*failedSetupComm, true));
     }
+}
 
 #if BUILD_PYT
+TEST(PgUtilsTest, InitPgValidatesAndPreservesLocalWorldRanksAtomically)
+{
+    class PgCleanup
     {
-        struct PgCleanup
+    public:
+        ~PgCleanup()
         {
-            ~PgCleanup()
-            {
-                tensorrt_llm::pg_utils::shutdown_pg();
-            }
-        } const pgCleanup{};
+            tensorrt_llm::pg_utils::shutdown_pg();
+        }
+    } const pgCleanup{};
 
-        auto world1 = c10::make_intrusive<c10d::ProcessGroup>(mRank, mWorldSize);
-        auto local1 = c10::make_intrusive<c10d::ProcessGroup>(mRank, mWorldSize);
-        auto world2 = c10::make_intrusive<c10d::ProcessGroup>(mRank, mWorldSize);
-        auto local2 = c10::make_intrusive<c10d::ProcessGroup>(mRank, mWorldSize);
-        std::vector<int> ranks(static_cast<size_t>(mWorldSize));
-        std::iota(ranks.begin(), ranks.end(), 0);
-        tensorrt_llm::pg_utils::init_pg(world1, local1, ranks);
-        EXPECT_ANY_THROW(tensorrt_llm::pg_utils::init_pg(world2, local2, {}));
-        EXPECT_EQ(tensorrt_llm::pg_utils::get_world_pg(), world1);
-        EXPECT_EQ(tensorrt_llm::pg_utils::get_local_pg(), local1);
-        EXPECT_EQ(tensorrt_llm::pg_utils::get_local_world_ranks().size(), ranks.size());
-        EXPECT_NO_THROW(tensorrt_llm::pg_utils::init_pg(world2, nullptr, {}));
-        EXPECT_EQ(tensorrt_llm::pg_utils::get_world_pg(), world2);
-        EXPECT_EQ(tensorrt_llm::pg_utils::get_local_pg(), nullptr);
-        EXPECT_TRUE(tensorrt_llm::pg_utils::get_local_world_ranks().empty());
-    }
-#endif
+    constexpr int kRank = 0;
+    constexpr int kWorldSize = 2;
+    auto world1 = c10::make_intrusive<c10d::ProcessGroup>(kRank, kWorldSize);
+    auto local1 = c10::make_intrusive<c10d::ProcessGroup>(kRank, kWorldSize);
+    auto world2 = c10::make_intrusive<c10d::ProcessGroup>(kRank, kWorldSize);
+    auto local2 = c10::make_intrusive<c10d::ProcessGroup>(kRank, kWorldSize);
+    std::vector<int> const ranks{0, 1};
+    tensorrt_llm::pg_utils::init_pg(world1, local1, ranks);
+    EXPECT_ANY_THROW(tensorrt_llm::pg_utils::init_pg(world2, local2, {}));
+    EXPECT_EQ(tensorrt_llm::pg_utils::get_world_pg(), world1);
+    EXPECT_EQ(tensorrt_llm::pg_utils::get_local_pg(), local1);
+    EXPECT_EQ(tensorrt_llm::pg_utils::get_local_world_ranks().size(), ranks.size());
+    EXPECT_NO_THROW(tensorrt_llm::pg_utils::init_pg(world2, nullptr, {}));
+    EXPECT_EQ(tensorrt_llm::pg_utils::get_world_pg(), world2);
+    EXPECT_EQ(tensorrt_llm::pg_utils::get_local_pg(), nullptr);
+    EXPECT_TRUE(tensorrt_llm::pg_utils::get_local_world_ranks().empty());
 }
+#endif
 
 TEST_F(NCCLWindowAllocatorTest, SubgroupWindowCapabilityUsesCommunicatorMembersOnly)
 {

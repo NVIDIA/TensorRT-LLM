@@ -36,11 +36,11 @@ void initBindings(nb::module_& m)
             using Pg = c10d::ProcessGroup;
             using E = nb::python_error;
 
-            auto dist = nb::module_::import_("torch.distributed");
-            auto py_ranks = dist.attr("get_process_group_ranks")(local_pg_obj);
-            auto local_world_ranks = nb::cast<std::vector<int>>(py_ranks);
+            auto const dist = nb::module_::import_("torch.distributed");
+            auto const pyRanks = dist.attr("get_process_group_ranks")(local_pg_obj);
+            auto localWorldRanks = nb::cast<std::vector<int>>(pyRanks);
             pg_utils::init_pg(common::get_intrusive_ptr<Pg, E>(world_pg_obj.ptr(), pybind11_abi),
-                common::get_intrusive_ptr<Pg, E>(local_pg_obj.ptr(), pybind11_abi), std::move(local_world_ranks));
+                common::get_intrusive_ptr<Pg, E>(local_pg_obj.ptr(), pybind11_abi), std::move(localWorldRanks));
         });
 
     m.def("shutdown_pg", []() { pg_utils::shutdown_pg(); });
