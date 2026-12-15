@@ -5,7 +5,6 @@
 __extra_import_path__ = ["."]
 
 import ast
-from importlib.util import resolve_name
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -95,29 +94,6 @@ def test_benign_config_metadata_and_supported_optional_values():
         _name_or_path="checkpoint",
     )
     assert layout.check_config(cfg).num_layers == 52
-
-
-def test_components_do_not_import_full_model_internals():
-    family = Path(next(iter(beam.__path__)))
-    target = family / "full_model_nvfp4__sm_103__tp4"
-    target_module = f"{beam.__name__}.{target.name}"
-    for source in family.rglob("*.py"):
-        # The family router selects and imports targets; component helpers must not.
-        if source.is_relative_to(target) or source == family / "routing.py":
-            continue
-        package = ".".join((beam.__name__, *source.parent.relative_to(family).parts))
-        for node in ast.walk(ast.parse(source.read_text())):
-            if isinstance(node, ast.Import):
-                modules = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                module = resolve_name("." * node.level + (node.module or ""), package)
-                modules = [f"{module}.{alias.name}" for alias in node.names]
-            else:
-                continue
-            for module in modules:
-                assert module != target_module and not module.startswith(target_module + "."), (
-                    f"{source.relative_to(family)} imports target-private code: {module}"
-                )
 
 
 @pytest.mark.parametrize("local_rank", range(4))

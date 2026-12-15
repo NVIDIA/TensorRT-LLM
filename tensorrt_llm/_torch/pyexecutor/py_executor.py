@@ -979,6 +979,10 @@ def _rebuild_disagg_imported_cache(resource_manager: ResourceManager,
         ])
 
 
+def _root_request_id(request: LlmRequest) -> int:
+    return request.parent_request_id if request.is_child else request.py_request_id
+
+
 def _import_first_gen_tokens(req: LlmRequest, beam_width: int) -> None:
     """Append the context server's first token of each live beam to ``req``."""
     first_gen_tokens = req.context_phase_params.first_gen_tokens
@@ -16053,10 +16057,14 @@ class PyExecutor:
         self._prefetched_request_ids.discard(request.py_request_id)
         self.disagg.forget_request(request)
         for engine in (self.model_engine, self.draft_model_engine):
-            release = getattr(getattr(engine, "model", None),
-                              "release_request_state", None)
+            model = getattr(engine, "model", None)
+            release = getattr(model, "release_request_state", None)
             if release is not None:
                 release(request.py_request_id)
+            worker = getattr(model, "spec_worker", None)
+            release_tail = getattr(worker, "release_private_tail", None)
+            if release_tail is not None:
+                release_tail(request.py_request_id)
         if route_capture is not None:
             if for_recompute:
                 route_capture.prepare_recompute(request.py_request_id)
@@ -16884,7 +16892,7 @@ class PyExecutor:
                     req, include_latest_logits=self._has_prepended_logits(req))
                 if response is None:
                     continue
-                new_responses.append((req.py_request_id, response))
+                new_responses.append((_root_request_id(req), response))
 
         if (ride_transfer_flush and self.enable_attention_dp
                 and self.dist.world_size != 1):
@@ -16932,7 +16940,7 @@ class PyExecutor:
             )
             if response is None:
                 continue
-            new_responses.append((request.py_request_id, response))
+            new_responses.append((_root_request_id(request), response))
 
         self._enqueue_responses(new_responses)
         self._flush_staged_responses()
@@ -17010,7 +17018,6 @@ class PyExecutor:
         perf_metrics_enabled = self.perf_manager.enabled
 
         for request in self.active_requests:
-            req_id = request.py_request_id
             # no responses for dummy request, and finish it
             if request.is_attention_dp_dummy:
                 requests_to_terminate.append(request)
@@ -17122,7 +17129,7 @@ class PyExecutor:
                     if first_gen_emit:
                         request.py_gen_first_emitted = True
                     request_done = is_finished
-                    new_responses.append((req_id, response))
+                    new_responses.append((_root_request_id(request), response))
 
             if request_done:
                 # PP=1-only early termination; release_transfer completes it

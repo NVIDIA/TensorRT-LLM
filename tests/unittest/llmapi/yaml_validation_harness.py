@@ -53,13 +53,16 @@ def load_yaml_dict(path: Path) -> dict[str, Any]:
     return loaded
 
 
-def validate_torch_llm_args_config(cfg: dict[str, Any]) -> llm_args_module.TorchLlmArgs:
+def validate_torch_llm_args_config(
+    cfg: dict[str, Any], config_path: Path | None = None
+) -> llm_args_module.TorchLlmArgs:
     base_args = llm_args_module.TorchLlmArgs(model="dummy/model", skip_tokenizer_init=True)
     merged = llm_args_module.update_llm_args_with_extra_dict(
         # NOTE: using model_dump with mode='python' so enums (e.g. load_format) stay as enum,
         # not int.
         copy.deepcopy(base_args.model_dump()),
         copy.deepcopy(cfg),
+        extra_llm_api_options=str(config_path) if config_path else None,
     )
     return llm_args_module.TorchLlmArgs(**merged)
 
