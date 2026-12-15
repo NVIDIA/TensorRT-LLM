@@ -15,7 +15,7 @@ How the touch DB is turned into a decision about which cases to run. Collection 
 Tier 1  rules      every changed file claimed by a rule → narrow per the rule
    │               some file left unclaimed (residual)
    ▼
-Tier 2  coverage   residual is all Python with test-attributed DB rows → scope=coverage
+Tier 2  coverage   Python residual passes analysis and DB compatibility → scope=coverage
    │               any condition unmet → decline
    ▼
         full fallback                                                     scope=null
@@ -54,7 +54,7 @@ of:
 | Gate | Condition |
 |---|---|
 | Non-Python file | `path` is not a `.py`; the selector requires Python source to map changed lines to qualnames |
-| Shared pytest state | changed symbols reach non-function/unknown-scope fixtures, session/collection hooks, cached helpers, unresolved decorators, or explicit persistent-state mutations; local and imported dependencies are followed |
+| Pytest dependency analysis failed | a dependency could not be read or parsed, or a standalone caller cannot schedule sanity for shared state |
 | **Import-executed change without validated sanity** | a changed line lands on a class body, signature / decorator, or unsupported module statement; the conservative exceptions are below |
 | No usable patch | the forge API omitted the diff (binary / rename / oversized), so the changed scope is unknown |
 | Unparsable source | the AST walk failed, so lines cannot be mapped to qualnames |
@@ -70,15 +70,20 @@ Independent import targets, package sanity and tests selected by other files or 
 retained. A missing function in a file with attributed rows still uses the configured
 no-data policy.
 
-AST checks distinguish ordinary helper/function-fixture body edits from changes that reach
-shared fixtures, session/collection hooks, or cached/stateful helpers. Only the latter decline,
-because execution rows omit cached consumers (COLLECTION.md §5.4). Fixture scope is resolved
-from its decorator; nonliteral/unknown scopes and unrecognized decorators decline. Local dependencies,
-fixture parameters, and repository-visible imported helpers propagate this restriction.
+Tier 2 keeps the full package sanity list for changes reaching shared fixtures, session or
+collection hooks, cached helpers, or persistent state. Unknown fixture scopes and unresolved
+decorators receive the same treatment. The decision records each affected path and the
+detected dependency in `shared_state_sanity`. Direct coverage and explicit test rules still apply.
+For example, if only the first consumer executed a session fixture, its row keeps that test.
+Reusing the fixture alone does not select later consumers. Each worker or parameter may have
+its own execution, and teardown can have a separate row (COLLECTION.md §5.4). The selector
+keeps all recorded hits regardless of YAML order. Sanity cannot verify every consumer.
+
+The analysis follows local dependencies, fixture parameters and repository-visible imports.
 Class method references include qualified dependencies; aliases, inherited methods, and
 unresolved attribute dispatch conservatively include same-named local methods.
 Module/class initialization assignments are shared bindings: a helper body change reaching
-one declines even if the imports occur inside individual tests. Function-local assignments
+one requests sanity even if the imports occur inside individual tests. Function-local assignments
 remain per-call. Both source images are checked, including removed shared dependencies.
 Unrelated shared fixtures in the same file do not block ordinary helper edits.
 Coverage explicitly requests diffs for all Python files, as DocsRule already does.
@@ -101,13 +106,13 @@ Statically unsupported pure import edits use PackageSanityCheck without needing 
 Supported edits remain residual until coverage validates their bound. If import impact cannot
 be bounded, the selector retries that file's runtime qualnames independently and requests
 package sanity for the import portion. Mixed runtime edits retain direct symbol coverage,
-whole-file fallback for partially covered files and shared-pytest-state protections.
+whole-file fallback for partially covered files and any shared-state sanity requirement.
 All explicit rule contributions and added/modified tests remain additive. Without a usable
 coverage DB, supported residual edits retain the normal full-run fallback.
 
-Unresolved import obligations set `sanity_required=True`; Groovy retains baseline-eligible
+Unresolved imports and shared pytest state set `sanity_required=True`. Groovy retains baseline-eligible
 PackageSanityCheck stages and their complete existing `l0_sanity_check.yml`. Other rules and
-coverage cannot narrow this shared suite while an import fallback requires it. No separate
+coverage cannot narrow this shared suite while either condition requires it. No separate
 inventory or registration matching is maintained. Pure import sanity needs no named stage
 and does not itself require performance sanity.
 

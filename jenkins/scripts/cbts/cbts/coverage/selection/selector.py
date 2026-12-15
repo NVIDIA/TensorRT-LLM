@@ -21,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cbts.coverage.selection.pytest_change_analysis import PytestImpactIndex
+from cbts.coverage.selection.pytest_change_analysis import PytestDependencyError, PytestImpactIndex
 from cbts.coverage.selection.python_change_analysis import (
     ImportTarget,
     PythonChangeFacts,
@@ -68,6 +68,7 @@ class CoverageResult:
     # residual file the forge API returned no patch for (binary / rename / oversized); declines
     no_diff_files: list[str] = field(default_factory=list)
     import_sanity_files: set[str] = field(default_factory=set)
+    shared_state_sanity: dict[str, str] = field(default_factory=dict)
     has_runtime_changes: bool = True
 
 
@@ -91,10 +92,13 @@ class CoverageSelector:
         external_references: Callable[[str, set[str]], set[str]] | None = None,
         external_reference_paths: Callable[[str, set[str]], dict[str, set[str]]] | None = None,
         import_sanity_files: set[str] | frozenset[str] = frozenset(),
+        allow_shared_state_sanity: bool = False,
     ) -> None:
         self.db = db
         self.repo_root = Path(repo_root)
         self._import_sanity_files = import_sanity_files
+        self._allow_shared_state_sanity = allow_shared_state_sanity
+        self._shared_state_sanity: dict[str, str] = {}
         self._sanity_fallbacks: set[str] = set()
         self._zero_touch_files: set[str] = set()
         self._has_runtime_changes = False
@@ -147,6 +151,7 @@ class CoverageSelector:
         callers: set[str] = set()
         no_diff: list[str] = []
         self._sanity_fallbacks.clear()
+        self._shared_state_sanity.clear()
         self._zero_touch_files.clear()
         self._has_runtime_changes = False
         for path in residual_files:
@@ -242,14 +247,18 @@ class CoverageSelector:
                     iter_diff_deleted_post_lines(selection_diff),
                     pre_source=reconstruct_diff_pre_image(source, diff),
                 )
-            pytest_reason = self._pytest_impact.decline_reason(
+            pytest_reason = self._pytest_impact.shared_state_reason(
                 path,
                 source,
                 qualnames | dependencies.changed_bindings,
                 pre_source=reconstruct_diff_pre_image(source, diff),
             )
             if pytest_reason:
-                return impacted, sorted(no_data), sorted(caller_bounded), no_diff, pytest_reason
+                if not self._allow_shared_state_sanity:
+                    why = f"shared test infrastructure change: {pytest_reason}"
+                    return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
+                # Cached consumers can lack rows. Add sanity and still select direct hits.
+                self._shared_state_sanity[path] = pytest_reason
             if dependencies.new_class_bindings:
                 # Every method of an added data class is reached through a
                 # consumer of that new class binding. Its declaration has no
@@ -633,9 +642,12 @@ class CoverageSelector:
             if not path.endswith(".py"):
                 return CoverageResult(ok=False, reason=f"non-Python residual file: {path}")
 
-        impacted_tests, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
-            self._impacted_tests(residual_files, diffs, selection_diffs)
-        )
+        try:
+            impacted_tests, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
+                self._impacted_tests(residual_files, diffs, selection_diffs)
+            )
+        except PytestDependencyError as exc:
+            return CoverageResult(ok=False, reason=f"shared test infrastructure change: {exc}")
         if decline is not None:
             return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
 
@@ -668,5 +680,6 @@ class CoverageSelector:
             zero_touch_files=set(self._zero_touch_files),
             caller_bounded_funcs=caller_bounded_funcs,
             import_sanity_files=set(self._sanity_fallbacks),
+            shared_state_sanity=dict(self._shared_state_sanity),
             has_runtime_changes=self._has_runtime_changes,
         )

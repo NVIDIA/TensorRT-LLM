@@ -204,10 +204,10 @@ def test_coverage_tier_uses_attributed_python_coverage_in_any_directory(
         "tests/plugins/shared.py",
     ],
 )
-def test_shared_session_fixture_declines_even_with_first_consumer_rows(
+def test_shared_session_fixture_requires_sanity_with_first_consumer_rows(
     tmp_path: Path, path: str
 ) -> None:
-    """The second consumer of a cached session fixture must not be pruned."""
+    """Only the CI tier can schedule sanity for consumers missing from coverage."""
     source = tmp_path / path
     source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text(
@@ -234,11 +234,16 @@ def test_shared_session_fixture_declines_even_with_first_consumer_rows(
     assert "shared test infrastructure" in result.reason
     assert not result.skippable
     assert _coverage_decline_category(result.reason) == "shared_test_infrastructure"
-    tier, tier_note = apply_coverage_tier(
-        pr, [], set(), {}, YAMLIndex(), tmp_path, SharedFixtureDB()
-    )
-    assert tier is None
-    assert "shared test infrastructure" in tier_note
+    # The fixture ran for test_first. YAML order does not identify that consumer.
+    index = YAMLIndex()
+    index.blocks = [Block("l0_a10", 0, {}, ["test_second", "test_first"])]
+    stages = {"A10-PyTorch-1": Stage("A10-PyTorch-1", "l0_a10", "x86", 1, 1)}
+    tier, tier_note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, SharedFixtureDB())
+    assert tier is not None, tier_note
+    assert tier.sanity_required
+    assert tier.detail["shared_state_sanity"] == {path: f"{path}::shared (shared fixture)"}
+    assert tier.detail["impacted"] == 1
+    assert tier.removed == {("l0_a10", 0): {"test_second"}}
 
 
 @pytest.mark.parametrize(
@@ -1330,7 +1335,7 @@ def test_unrelated_shared_fixture_does_not_block_conftest_helper(tmp_path: Path)
         ("import test_common.helper as helpers", "helpers.caller()"),
     ],
 )
-def test_shared_fixture_imported_helper_change_declines(
+def test_shared_fixture_imported_helper_requires_sanity(
     tmp_path: Path, import_line: str, expression: str
 ) -> None:
     """Shared fixture dependency checks cross the harness's test_common import root."""
@@ -1351,6 +1356,35 @@ def test_shared_fixture_imported_helper_change_declines(
     assert "shared fixture" in result.reason
     assert "tests/conftest.py::shared" in result.reason
     assert not result.skippable
+
+    selector = CoverageSelector(_FakeDB(), tmp_path, allow_shared_state_sanity=True)
+    diff = "@@ -1,2 +1,2 @@\n def caller():\n-    return 1\n+    return 2\n"
+    with_sanity = selector.decide([path], {path: diff})
+    assert with_sanity.ok, with_sanity.reason
+    assert with_sanity.shared_state_sanity == {path: "tests/conftest.py::shared (shared fixture)"}
+    assert with_sanity.impacted == {"A10-PyTorch": {"test_caller"}}
+    assert not selector.decide([], {}).shared_state_sanity
+
+
+def test_unparsable_pytest_dependency_cannot_use_sanity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = "tests/helper.py"
+    (tmp_path / "tests").mkdir()
+    (tmp_path / path).write_text("def caller():\n    return 2\n")
+    (tmp_path / "tests/conftest.py").write_text("def invalid(")
+    selector = CoverageSelector(
+        _FakeDB(), tmp_path, import_sanity_files={path}, allow_shared_state_sanity=True
+    )
+    monkeypatch.setattr(
+        selector._pytest_impact.references,
+        "external_reference_paths",
+        lambda *_: {"caller": {"tests/conftest.py"}},
+    )
+    diff = "@@ -1,2 +1,2 @@\n def caller():\n-    return 1\n+    return 2\n"
+    result = selector.decide([path], {path: diff})
+    assert not result.ok
+    assert "unparsable dependency: tests/conftest.py" in result.reason
 
 
 @pytest.mark.parametrize("decorator", ["cache", "lru_cache(maxsize=1)"])
@@ -1452,7 +1486,7 @@ def test_unresolved_or_aliased_fixture_decorator_declines(tmp_path: Path, declar
         ("alias", "@classmethod\n    "),
     ],
 )
-def test_shared_class_fixture_method_dependency_keeps_both_consumers(
+def test_shared_class_fixture_method_dependency_requires_sanity(
     tmp_path: Path, receiver: str, declaration: str
 ) -> None:
     """A shared fixture's later consumer has no execution row for its method."""
@@ -1465,10 +1499,12 @@ def test_shared_class_fixture_method_dependency_keeps_both_consumers(
         f"    def shared({parameter}):\n        alias = {parameter}\n"
         f"        return {receiver}.build()\n"
     )
-    _assert_shared_dependency_declines(tmp_path, source, "FixtureMixin.build", "shared fixture")
+    _assert_shared_dependency_requires_sanity(
+        tmp_path, source, "FixtureMixin.build", "shared fixture"
+    )
 
 
-def _assert_shared_dependency_declines(
+def _assert_shared_dependency_requires_sanity(
     tmp_path: Path, source: str, changed: str, reason: str
 ) -> None:
     path = "tests/test_common/helper.py"
@@ -1496,8 +1532,10 @@ def _assert_shared_dependency_declines(
     assert not result.skippable
     pr = PRInputs(changed_files=[path], diffs={path: diff})
     tier, note = apply_coverage_tier(pr, [], set(), {}, YAMLIndex(), tmp_path, FirstConsumerDB())
-    assert tier is None
-    assert reason in note
+    assert tier is not None, note
+    assert tier.sanity_required
+    assert reason in tier.detail["shared_state_sanity"][path]
+    assert tier.detail["impacted"] == 1
 
 
 @pytest.mark.parametrize(
@@ -1513,7 +1551,7 @@ def _assert_shared_dependency_declines(
         "VALUE = caller()\nALIAS = VALUE",
     ],
 )
-def test_initialized_helper_result_keeps_both_consumers(tmp_path: Path, assignment: str) -> None:
+def test_initialized_helper_result_requires_sanity(tmp_path: Path, assignment: str) -> None:
     """Module/class initialization is reused even when imports occur inside tests."""
     source = f"def caller():\n    return 2\n{assignment}\n"
     reason = (
@@ -1521,10 +1559,10 @@ def test_initialized_helper_result_keeps_both_consumers(tmp_path: Path, assignme
         if assignment.startswith("class")
         else "module initialization result"
     )
-    _assert_shared_dependency_declines(tmp_path, source, "caller", reason)
+    _assert_shared_dependency_requires_sanity(tmp_path, source, "caller", reason)
 
 
-def test_imported_helper_initialization_keeps_both_consumers(tmp_path: Path) -> None:
+def test_imported_helper_initialization_requires_sanity(tmp_path: Path) -> None:
     path = "tests/test_common/helper.py"
     helper = tmp_path / path
     helper.parent.mkdir(parents=True)
@@ -1533,7 +1571,9 @@ def test_imported_helper_initialization_keeps_both_consumers(tmp_path: Path) -> 
     consumer.write_text("from test_common.helper import caller as make\nVALUE = make()\n")
     source = helper.read_text()
     # The changed function has rows only for the first test importing values.
-    _assert_shared_dependency_declines(tmp_path, source, "caller", "module initialization result")
+    _assert_shared_dependency_requires_sanity(
+        tmp_path, source, "caller", "module initialization result"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1573,9 +1613,7 @@ def test_unrelated_initialization_and_per_test_method_calls_remain_eligible(
 
 
 @pytest.mark.parametrize("receiver", ["self", "type(self)", "super()"])
-def test_inherited_shared_fixture_method_keeps_both_consumers(
-    tmp_path: Path, receiver: str
-) -> None:
+def test_inherited_shared_fixture_method_requires_sanity(tmp_path: Path, receiver: str) -> None:
     source = (
         "import pytest\nclass Base:\n"
         "    @classmethod\n    def build(cls):\n        return 2\n"
@@ -1583,7 +1621,7 @@ def test_inherited_shared_fixture_method_keeps_both_consumers(
         '    @pytest.fixture(scope="class")\n'
         f"    def shared(self):\n        return {receiver}.build()\n"
     )
-    _assert_shared_dependency_declines(tmp_path, source, "Base.build", "shared fixture")
+    _assert_shared_dependency_requires_sanity(tmp_path, source, "Base.build", "shared fixture")
 
 
 def test_shared_base_fixture_dispatches_to_changed_override(tmp_path: Path) -> None:
@@ -1594,10 +1632,10 @@ def test_shared_base_fixture_dispatches_to_changed_override(tmp_path: Path) -> N
         "    def shared(self):\n        return self.build()\n"
         "class Derived(Base):\n    def build(self):\n        return 2\n"
     )
-    _assert_shared_dependency_declines(tmp_path, source, "Derived.build", "shared fixture")
+    _assert_shared_dependency_requires_sanity(tmp_path, source, "Derived.build", "shared fixture")
 
 
-def test_shared_fixture_using_imported_base_keeps_both_consumers(tmp_path: Path) -> None:
+def test_shared_fixture_using_imported_base_requires_sanity(tmp_path: Path) -> None:
     consumer = tmp_path / "tests/conftest.py"
     consumer.parent.mkdir(parents=True)
     consumer.write_text(
@@ -1607,4 +1645,4 @@ def test_shared_fixture_using_imported_base_keeps_both_consumers(tmp_path: Path)
         "    def shared(self):\n        return self.build()\n"
     )
     source = "class Base:\n    def build(self):\n        return 2\n"
-    _assert_shared_dependency_declines(tmp_path, source, "Base.build", "shared fixture")
+    _assert_shared_dependency_requires_sanity(tmp_path, source, "Base.build", "shared fixture")

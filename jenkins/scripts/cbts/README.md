@@ -14,7 +14,7 @@ run, based on what the PR changed. New rules are added in Python only.
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
 | **Import sanity** | `cbts/rules/import_sanity.py` | Bounded import/definition edits retain AST/coverage selection; unresolved import effects use the existing `l0_sanity_check` suite. Mixed runtime edits retain coverage. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python and its runtime impact has test-attributed records in the touch DB, subject to AST checks for shared pytest state. Unresolved pure import impact can use package sanity. Maps changed lines to qualnames and removes entries no changed function reaches. Declines to the full run otherwise. See `cbts/coverage/selection/SELECTION.md`. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps residual Python changes to tests using the touch DB. Files without attributed rows contribute no local runtime cases. Shared pytest state and unresolved imports retain full package sanity alongside known hits. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -401,10 +401,9 @@ CBTS defers to the existing filter chain when:
   but cannot decide; e.g. testdef blast-radius cap, testlist structural
   YAML edit)
 - Combined scope is `None` (incompatible mix)
-- Tier 2 declines: a residual edit reaches shared pytest state, a file is not Python, lacks test-attributed records in the
-  touch DB, has an unbounded import-executed change (class body, signature,
-  decorator, or unsupported module statement), has no usable patch, has
-  unparsable source, or has a closure change with no wider row set. A small AST
+- Tier 2 declines for non-Python residual files, unreadable or unparsable pytest
+  dependencies, import effects without a bound or sanity fallback, missing patches,
+  unparsable source, or closure changes with no wider row set. A small AST
   allowlist maps literal bindings, newly added builtin imports, and plain
   declarations to consumers/callers after a repository reference check (see
   `cbts/coverage/selection/SELECTION.md` §3-4).

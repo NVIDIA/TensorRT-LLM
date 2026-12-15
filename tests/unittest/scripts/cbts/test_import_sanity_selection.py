@@ -170,7 +170,7 @@ def test_mixed_edit_without_file_coverage_keeps_sanity_only(
 
 
 @pytest.mark.parametrize("file_rows", [False, True])
-def test_mixed_runtime_shared_fixture_protection_remains(tmp_path: Path, file_rows: bool) -> None:
+def test_mixed_runtime_shared_fixture_requires_sanity(tmp_path: Path, file_rows: bool) -> None:
     path = "examples/helper.py"
     before = (
         "import pytest\nVALUE = 1\ndef caller():\n    return 1\n"
@@ -182,6 +182,40 @@ def test_mixed_runtime_shared_fixture_protection_remains(tmp_path: Path, file_ro
     ).decide([path], {path: _diff(before, after)})
     assert not result.ok
     assert "shared" in result.reason
+    with_sanity = CoverageSelector(
+        _DB(file_rows=file_rows),
+        tmp_path,
+        read_source=lambda _: after,
+        import_sanity_files={path},
+        allow_shared_state_sanity=True,
+    ).decide([path], {path: _diff(before, after)})
+    assert with_sanity.ok, with_sanity.reason
+    assert with_sanity.shared_state_sanity == {path: f"{path}::shared (shared fixture)"}
+    assert bool(with_sanity.impacted) == file_rows
+
+
+@pytest.mark.parametrize("mutation", ["self.value = 2", "os.environ['KEY'] = '2'"])
+def test_shared_state_keeps_full_sanity_and_direct_hits_without_import_rule(
+    setup_case: Case, tmp_path: Path, mutation: str
+) -> None:
+    path, source, index, stages = setup_case
+    after = f"def caller(self):\n    {mutation}\n"
+    source.write_text(after)
+    pr = PRInputs([path], {path: _diff(after.replace("2", "1"), after)})
+    assert ImportSanityRule(tmp_path).apply(pr) is None
+    stages["Sanity-1"] = Stage("Sanity-1", "l0_sanity_check", "x86", 1, 1)
+
+    class SanityDB(_DB):
+        def known_by_family(self) -> dict[str, set[str]]:
+            return {**super().known_by_family(), "Sanity": set(index.blocks[0].tests)}
+
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, SanityDB())
+    assert tier is not None, note
+    assert tier.sanity_required
+    assert tier.detail["shared_state_sanity"] == {path: f"{path}::caller (stateful helper)"}
+    assert "import_sanity_files" not in tier.detail
+    assert "Sanity-1" in tier.affected_stages
+    assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
 
 
 def test_body_only_does_not_request_package_sanity(setup_case: Case, tmp_path: Path) -> None:
