@@ -45,7 +45,6 @@ _PROMPT_TOKEN_IDS = (
 _MAX_NEW_TOKENS = 32
 # Engine limits fit each prompt plus generated tokens in `_MAX_SEQ_LEN`
 # and bound each iteration's token budget with `_MAX_NUM_TOKENS`.
-# Request arrival can still split the probe across executor batches.
 _MAX_SEQ_LEN = 128
 _MAX_NUM_TOKENS = 256
 # The image probe asks each question about each `--image`, so vision-language
@@ -80,7 +79,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--exact-token-comparison",
         action="store_true",
-        help="Use deterministic attention for exact token comparisons",
+        help="Use deterministic attention and single-request batches for exact token comparisons",
     )
     parser.add_argument(
         "--probe",
@@ -372,7 +371,14 @@ def main() -> None:
         )
         prompts = _probe_prompts(llm, args)
         generate_started = time.perf_counter()
-        results = list(llm.generate(prompts, sampling_params=sampling_params))
+        if args.exact_token_comparison:
+            results = [
+                result
+                for prompt in prompts
+                for result in llm.generate([prompt], sampling_params=sampling_params)
+            ]
+        else:
+            results = list(llm.generate(prompts, sampling_params=sampling_params))
         generate_seconds = time.perf_counter() - generate_started
         payload: dict[str, object] = {
             "role": args.role,
