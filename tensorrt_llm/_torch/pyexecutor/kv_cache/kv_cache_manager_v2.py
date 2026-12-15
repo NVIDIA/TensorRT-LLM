@@ -10995,6 +10995,73 @@ class KVCacheManagerV2(BaseResourceManager):
         else:
             self.index_mapper.remove_sequence(request_id)
 
+    def create_split_copy_cache(self, req: LlmRequest, num_tokens: int) -> bool:
+        """Create or grow the cache of this rank's copy of another attention-DP rank's context request.
+
+        A context chunk split over the attention-DP ranks (``pyexecutor/ctx_split_prefill.py``) has every rank hold
+        the request's KV while its prompt runs. The copy never takes part in reuse: no prefix lookup, nothing
+        committed, no conversation, connector or external-pool bookkeeping, and no per-request stats. Returns False
+        when the cache cannot be created or grown to ``num_tokens``.
+        """
+        request_id = req.py_request_id
+        kv_cache = self.kv_cache_map.get(request_id)
+        if kv_cache is None:
+            kv_cache = self._create_kv_cache(
+                request_id,
+                req.lora_task_id,
+                None,
+                is_dummy=True,
+                expected_prompt_length=req.prompt_len,
+            )
+            if kv_cache is None:
+                return False
+            if not self._resume_and_restore(request_id, kv_cache):
+                self.free_split_copy_cache(request_id)
+                return False
+        if kv_cache.capacity >= num_tokens:
+            return True
+        if not kv_cache.resize(num_tokens):
+            return False
+        self._fill_fresh_kv_pages(request_id)
+        return True
+
+    def free_split_copy_cache(self, request_id: int) -> None:
+        """Release a cache made by :meth:`create_split_copy_cache` (its pages go back to the pool unpublished)."""
+        if request_id not in self.kv_cache_map:
+            return
+        self._fresh_pages_filled.pop(request_id, None)
+        self._on_allocation_stream.discard(request_id)
+        self._allocation_ready.pop(request_id, None)
+        self._remove_kv_cache(request_id)
+
+    def split_cache_holds(self, request_id: int, num_tokens: int) -> bool:
+        """Whether ``request_id``'s active cache has a page for every one of its first ``num_tokens`` tokens in KV
+        pool group 0 (the pages a split context chunk's exchange addresses)."""
+        kv_cache = self.kv_cache_map.get(request_id)
+        if kv_cache is None or not kv_cache.is_active:
+            return False
+        need = (int(num_tokens) + self.tokens_per_block - 1) // self.tokens_per_block
+        if int(kv_cache.num_blocks) < need:
+            return False
+        pages = np.frombuffer(kv_cache.get_base_page_indices(0), dtype=np.int32, count=need)
+        return not bool(np.any(pages == BAD_PAGE_INDEX)) and not bool(np.any(pages < 0))
+
+    def split_copy_headroom(self, max_util: float) -> int:
+        """Pages a split copy (:meth:`create_split_copy_cache`) can still take while every GPU pool group stays at or
+        below ``max_util`` of its slots in use. Negative when some pool group is already past it. A page takes one
+        slot per life cycle mapped to the pool group."""
+        counts: dict[int, int] = defaultdict(int)
+        for pool_id in self.impl.get_life_cycle_pool_group_indices(GPU_LEVEL):
+            counts[int(pool_id)] += 1
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        room = None
+        for pool_id, count in counts.items():
+            total = int(stats[pool_id].total)
+            used = total - int(stats[pool_id].available)
+            pages = (int(max_util * total) - used) // count
+            room = pages if room is None else min(room, pages)
+        return 0 if room is None else room
+
     def _add_remote_level(self, remote_config: RemoteCacheConfig, cache_tiers: list) -> None:
         """Start this rank's donation, unless it was started before, and append the remote cache level to
         `cache_tiers`.

@@ -123,6 +123,7 @@ from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
                                          has_state_layers)
 from .context_logits_plan import FULL_CONTEXT_LOGITS_KEY, context_logits_rows
 from .conversation_activity import ConversationActivityTracker
+from .ctx_split_prefill import CtxSplitPrefill
 from .cuda_graph_runner import (ADPShapeAgreement, CUDAGraphRunner,
                                 DSparkCUDAGraphRunner)
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
@@ -173,7 +174,8 @@ from .resource_manager import (BaseResourceManager, KVCacheManager,
                                ResourceManagerType, is_context_only_kv_cache,
                                request_context)
 from .response_utils import prepare_response, publish_execution_metadata
-from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
+from .runtime_hooks import (CtxSplitPrefillPolicy, ExecutorEvents, RuntimeHooks,
+                            runtime_hooks_of)
 from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
                       SamplerEvent, SampleState, SampleStateTensors)
 from .sampler.sampler_common import SampleType
@@ -1037,6 +1039,11 @@ class PyExecutor:
     # The model's executor events (RuntimeHooks.executor_events); read once at
     # construction.
     _executor_events: Optional[ExecutorEvents] = None
+    # The model's split of long context chunks over the attention-DP ranks
+    # (RuntimeHooks.ctx_split_prefill), read at construction; the split itself
+    # is set up after warmup (None where it cannot run).
+    _ctx_split_policy: Optional[CtxSplitPrefillPolicy] = None
+    _ctx_split: Optional[CtxSplitPrefill] = None
     # Generation-only requests admitted beyond max_num_active_requests; set at
     # construction.
     disagg_gen_prefetch_requests = 0
@@ -1454,6 +1461,8 @@ class PyExecutor:
                 model_hooks)
         if model_hooks.postlaunch_admission:
             self._postlaunch_admission_opted_in = True
+        if model_hooks.ctx_split_prefill is not None:
+            self._ctx_split_policy = model_hooks.ctx_split_prefill
         if model_hooks.gpu_timestamps:
             arm_gpu_timestamps()
         timing_side_stream = False
@@ -1864,6 +1873,9 @@ class PyExecutor:
                         self._warmup_encoder_cuda_graphs_enc_dec).result()
 
         self._arm_kv_transfer_order_stream()
+        if self._ctx_split_policy is not None:
+            self._ctx_split = CtxSplitPrefill.create(self,
+                                                     self._ctx_split_policy)
         if self._late_compile_detect:
             from tensorrt_llm._torch.late_compile import mark_server_ready
             mark_server_ready()
@@ -11997,6 +12009,8 @@ class PyExecutor:
                     self.max_num_active_requests, placement=placement)
             self.request_broadcaster.deliver_prompts(all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
+            if self._ctx_split is not None:
+                self._ctx_split.stash_routed(all_ranks_new_requests)
 
             all_new_flat = [
                 req for reqs in all_ranks_new_requests.values() for req in reqs
@@ -14427,23 +14441,36 @@ class PyExecutor:
                     self._stream_ordering_events[0])
             self._attach_encoder_output_to_execution_stream(scheduled_requests)
             with CudaStreamScope(self.execution_stream):
-                if custom_region_enabled(
-                        "workflow") and torch.autograd._profiler_enabled():
-                    # The enclosing forward scope owns batch metadata; the
-                    # nested phase only marks the measured model interval.
-                    with record_function_metadata_scope(
-                            _forward_phase_scope_name(
-                                num_ctx_tokens,
-                                scheduled_requests.num_generation_requests),
-                            "workflow"):
+                # A long context chunk split over the attention-DP ranks: the
+                # copies' slices join the batch and the owners' chunks narrow
+                # for this forward only (RuntimeHooks.ctx_split_prefill).
+                split_step = None
+                if self._ctx_split is not None and not self.is_warmup:
+                    split_step = self._ctx_split.begin_step(scheduled_requests)
+                try:
+                    if custom_region_enabled(
+                            "workflow") and torch.autograd._profiler_enabled():
+                        # The enclosing forward scope owns batch metadata; the
+                        # nested phase only marks the measured model interval.
+                        with record_function_metadata_scope(
+                                _forward_phase_scope_name(
+                                    num_ctx_tokens,
+                                    scheduled_requests.num_generation_requests),
+                                "workflow"):
+                            outputs = forward(scheduled_requests,
+                                              self.resource_manager,
+                                              new_tensors_device,
+                                              cache_indirection_buffer)
+                    else:
                         outputs = forward(scheduled_requests,
                                           self.resource_manager,
                                           new_tensors_device,
                                           cache_indirection_buffer)
-                else:
-                    outputs = forward(scheduled_requests, self.resource_manager,
-                                      new_tensors_device,
-                                      cache_indirection_buffer)
+                finally:
+                    if split_step is not None:
+                        self._ctx_split.end_step(split_step, scheduled_requests)
+                if split_step is not None:
+                    outputs = self._ctx_split.trim_outputs(split_step, outputs)
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)

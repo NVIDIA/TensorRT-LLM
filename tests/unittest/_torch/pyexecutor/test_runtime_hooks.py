@@ -167,6 +167,8 @@ def test_engine_classes_declare_the_hooks_off():
     assert PyExecutor._execution_stream_loop_armed is False
     assert PyExecutor._loop_on_execution_stream is False
     assert PyExecutor._executor_events is None
+    assert PyExecutor._ctx_split_policy is None
+    assert PyExecutor._ctx_split is None
 
 
 # Per hook protocol: the local names and attribute names a call site holds the hook in, and

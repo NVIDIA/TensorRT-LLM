@@ -274,6 +274,86 @@ class ExecutorEvents(Protocol):
 
 
 @dataclass(frozen=True)
+class CtxSplitPageMove:
+    """One KV page gather over the attention-DP (tensor-parallel) group for a split context chunk.
+
+    ``runs[r]`` are the pages rank ``r`` contributes, in order, as ``(request_id, first_page, end_page)`` runs of page
+    ordinals of that request (a run is ``end_page - first_page`` pages). Every rank holds a cache under each listed
+    request id (the owner its request, the other ranks their copies) and receives every other rank's runs into its own
+    pages of the same request and ordinals. ``ragged``: few ranks contribute (the prefix sync), so the gather goes by
+    each rank's size instead of padding every rank to the largest.
+    """
+
+    runs: Tuple[Tuple[Tuple[int, int, int], ...], ...]
+    ragged: bool = False
+
+    def sizes(self) -> List[int]:
+        """Pages each rank contributes, rank order."""
+        return [sum(end - first for _, first, end in rank_runs) for rank_runs in self.runs]
+
+
+class CtxSplitExchange(Protocol):
+    """The model's half of a context chunk split over the attention-DP ranks (``CtxSplitPrefillPolicy``).
+
+    The engine decides each step which ranks compute which slice of a long context chunk; each rank then writes only
+    its slice's rows of every layer's caches. The model makes every rank hold the whole chunk before a layer's
+    attention reads it: between the layer's cache write and its attention, it gathers the pages the step's slices
+    wrote (``CtxSplitPageMove``) over the attention-DP group into every rank's pages of the same requests. All calls
+    are made on every rank in the same order; the gathers are collectives.
+    """
+
+    def setup(self, kv_cache_manager: Any, mapping: "Mapping") -> int:
+        """Once, after warmup: check that this model and cache can exchange pages and prepare the exchange (views,
+        kernels). Returns the bytes one page of a request takes over every exchanged layer. Raises ``ValueError`` with
+        the reason when the split cannot run; the engine then runs without it."""
+
+    def prepare(
+        self, layer: Optional[CtxSplitPageMove], sync: Optional[CtxSplitPageMove]
+    ) -> object:
+        """Before a split forward, on this rank only (no collective): turn the step's moves into the exchange's own
+        form (device page slots). ``layer``: the pages the forward writes, gathered after each layer's cache write;
+        ``sync``: earlier pages copied once, for every layer, before the forward. Raises ``ValueError`` when this rank
+        cannot (the step then runs unsplit on every rank)."""
+
+    def begin(self, prepared: object) -> None:
+        """Right before the forward: copy the ``sync`` pages of every layer, then arm the per-layer gather."""
+
+    def end(self) -> None:
+        """After the forward was issued (or failed): disarm the per-layer gather."""
+
+
+@dataclass(frozen=True)
+class CtxSplitPrefillPolicy:
+    """Split long context chunks over the attention-DP ranks of a context worker (``ctx_split_prefill.py``).
+
+    Under attention DP every rank steps in lockstep, so a rank running one long prompt's chunk sets the step's time
+    while the others idle. With this policy the ranks that are light in a step compute page-aligned slices of such a
+    chunk as chunks of their own copy of the request, and the model's ``exchange`` gathers the pages so every copy
+    holds the whole chunk before attention reads it. The owner computes the tail slice and samples as before.
+    """
+
+    exchange: CtxSplitExchange
+    # A request is a candidate while at least this many of its prompt tokens are left to compute.
+    min_tokens: int = 8192
+    # At most this many earlier positions (cached or computed) are copied to the other ranks before a first split,
+    # and a registration ends when an unsplit chunk leaves its copies further behind.
+    max_sync_tokens: int = 131072
+    # A helper slice is at least this many tokens; a candidate chunk at least twice this.
+    min_slice: int = 1024
+    # Requests registered (held as copies on every rank) at once.
+    max_requests: int = 2
+    # Queue items of requests routed to other ranks kept to make copies from.
+    stash: int = 512
+    # KV of other ranks' requests a rank holds, in GiB (0: no bound).
+    max_copy_gib: float = 12.0
+    # Each rank reports the pages its copies may still take before one of its GPU pool groups passes
+    # ``kv_pressure_util`` of its slots in use (None: ``max_util_for_resume`` - 0.03). Copies then never grow past a
+    # rank's room, and a rank past it frees the copies it holds at its next step.
+    kv_pressure: bool = False
+    kv_pressure_util: Optional[float] = None
+
+
+@dataclass(frozen=True)
 class RuntimeHooks:
     """The step-loop hooks a model opts into. All off by default."""
 
@@ -562,6 +642,11 @@ class RuntimeHooks:
     # (resolve_attention_backend rejects a class that is not a subclass). None keeps the resolved class.
     attention_backend_cls: Optional[type] = None
     dflash_policy: DFlashRuntimePolicy = DFlashRuntimePolicy()
+    # Split long context chunks over the attention-DP ranks of a context worker; the model gathers the slices' KV
+    # pages between each layer's cache write and its attention (CtxSplitPrefillPolicy). Read after warmup.
+    # MV2-EXCEPTION(modelcore): engine executor loop - ctx_split_prefill: the executor plans the split over the ranks,
+    # makes the copies' caches and edits the batch around the forward; scheduling and KV allocation are the engine's.
+    ctx_split_prefill: Optional[CtxSplitPrefillPolicy] = None
 
     @property
     def skips_unchanged_metadata_uploads(self) -> bool:
