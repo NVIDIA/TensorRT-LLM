@@ -61,6 +61,7 @@ def _make_stub_executor(rank=0, queued_items=None):
     stub.async_transfer_manager = SimpleNamespace(requests_in_transfer=lambda: {})
     stub.enable_attention_dp = False
     stub._idle_kv_transfer_poll_timeout = lambda: PyExecutor._idle_kv_transfer_poll_timeout(stub)
+    stub._idle_direct_postproc_poll_timeout = lambda: None
     # No KV connector attached.
     stub.kv_connector_manager = None
     stub._has_pending_connector_transfers = lambda: False

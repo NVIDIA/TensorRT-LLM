@@ -666,6 +666,30 @@ Two prototype options of a generation server's configuration:
   drafters, KV cache manager V1, or a cache transceiver runtime other than
   `PYTHON`.
 
+### Offloaded generation frontends and direct per-ADP postproc push (opt-in)
+
+Setting `offload_generation_frontend: true` (default `false`) in the top-level disaggregated config relocates attached generation HTTP frontends (`frontend_id >= 1`) and `PostprocWorker` processes onto the coordinator node, letting each attention-DP (ADP) rank push attached-frontend responses directly over TCP instead of gathering through Rank 0. Requests from the launcher frontend (`frontend_id == 0`) continue to route back to Rank 0's response channel.
+
+```yaml
+internal_request_auth_key: "<shared-cluster-secret>"
+offload_generation_frontend: true
+offload_generation_frontend_bind_interface: "eth0"  # optional; resolves from hostname if omitted
+offload_generation_frontend_port: 18677             # optional coordinator loopback base port
+generation_servers:
+  num_instances: 1
+  urls: ["gen-node-0:8003"]
+  num_serve_frontends: 8
+  num_postprocess_workers: 8
+```
+
+Requirements, security boundary, and prerequisites:
+
+* **Config & launch prerequisites**: Static `generation_servers` with `num_serve_frontends > 1` and `num_postprocess_workers > 0`. Incompatible with dynamic `disagg_cluster` discovery, external `disagg_coordinator_url`, `ray`/`rpc` orchestrators, and `serve_frontend_affinity_port_stride`. Generation workers may be launched either via `trtllm-serve disaggregated_mpi_worker -c <disagg_config.yaml>` or via standalone `trtllm-serve MODEL --config <gen_config.yaml>` by setting `offload_generation_frontend_disagg_config: <disagg_config.yaml>` (and optional `offload_generation_frontend_instance_idx` when `(host, port)` cannot uniquely identify the generation instance) in `<gen_config.yaml>` on the shared filesystem. When generation workers stage checkpoints on node-local storage (such as `/raid/...`) that is unreachable on the coordinator node, specify a coordinator-reachable `model` or `tokenizer` path in `<disagg_config.yaml>` so offloaded `PostprocWorker` and frontend processes automatically fall back to it.
+* **Authentication & secret-free rendezvous manifests**: Requires `internal_request_auth_key`. Each launch generates a fresh `session_nonce` and derives domain-separated HMAC-SHA256 keys in memory for every channel (`manifest:attach`, `manifest:direct_ppw`, `frontend`, `rpc`, `direct_ppw`, `ppw_meta`, `ppw_feedin:<i>`). Rendezvous manifests (`.offnode_gen_attach.json`, `.offnode_ppw_direct.json`) live in a validated non-symlink `0700` per-instance directory beside the disagg YAML, contain **no secret keys**, and are verified via HMAC-SHA256 (`manifest_mac`), TCP endpoint liveness probing (`probe_tcp_endpoint`), and optional shared `TRTLLM_DISAGG_DEPLOYMENT_ID`. Because the shared disagg YAML itself holds `internal_request_auth_key`, restrict permissions (for example `0600` on the YAML file and `0700` on its parent directory when both launchers run as the same UID).
+* **Threat model & zero-pickle direct push**: The per-ADP direct TCP push channel and intra-GEN Rank-0 retirement/fallback channel use HMAC-SHA256 + `msgpack` frames and never invoke `pickle.loads`. Request ingress, stats RPC, and legacy fallback channels use `ZeroMqQueue` HMAC-SHA256 authentication over pickle. HMAC-SHA256 provides authentication/integrity, not encryption; deploy only on a trusted private cluster network and protect `internal_request_auth_key`.
+* **Network binding & ports**: Offload TCP sockets never bind `0.0.0.0:*`; every endpoint binds exclusively to the IPv4 address resolved from `offload_generation_frontend_bind_interface` (or node hostname) on ephemeral ports. Coordinator-local attached frontends bind `127.0.0.1:(offload_generation_frontend_port + i)` and serve internal coordinator generation traffic only (standalone stateful batch APIs such as `/v1/batches` are not routed across offloaded GEN frontends).
+* **Shared filesystem**: Generation launcher and coordinator nodes must share the directory containing the disaggregated YAML config.
+
 ## Environment Variables
 
 TRT-LLM uses some environment variables to control the behavior of disaggregated service.

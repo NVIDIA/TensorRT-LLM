@@ -484,6 +484,24 @@ def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
 def generate_serve_schema() -> dict:
     """Describe the YAML fragment merged with ordinary serving CLI arguments."""
     schema = _serve_schema()
+    schema["properties"].update(
+        offload_generation_frontend_disagg_config=_nullable({"type": "string", "minLength": 1}),
+        offload_generation_frontend_instance_idx=_nullable({"type": "integer", "minimum": 0}),
+    )
+    schema.setdefault("allOf", []).append(
+        {
+            "if": _is_set_to("offload_generation_frontend_instance_idx", {"type": "integer"}),
+            "then": {
+                "properties": {
+                    "offload_generation_frontend_disagg_config": {
+                        "type": "string",
+                        "minLength": 1,
+                    }
+                },
+                "required": ["offload_generation_frontend_disagg_config"],
+            },
+        }
+    )
     _cross_field_rules(schema["$defs"])
     return schema
 
@@ -833,12 +851,34 @@ def generate_disagg_schema() -> dict:
         "minimum": 0,
         "maximum": (1 << DISAGG_NODE_ID_BITS) - 1,
     }
+    orchestrator["offload_generation_frontend_bind_interface"] = _nullable(
+        {"type": "string", "minLength": 1}
+    )
+    orchestrator["offload_generation_frontend_port"] = {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535,
+        "default": 18677,
+    }
     properties.update(orchestrator)
     # Mirror extract_disagg_cfg(): output-length prediction needs the context-first schedule.
     schema.setdefault("allOf", []).append(
         {
             "if": _is_set_to("output_length_prediction", {"type": "object"}),
             "then": {"properties": {"schedule_style": {"not": {"const": "generation_first"}}}},
+        }
+    )
+    schema["allOf"].append(
+        {
+            "if": _is_set_to("offload_generation_frontend", {"const": True}),
+            "then": {
+                "properties": {
+                    "internal_request_auth_key": {"type": "string", "minLength": 1},
+                    "disagg_coordinator_url": {"type": "null"},
+                    "disagg_cluster": {"type": "null"},
+                },
+                "required": ["internal_request_auth_key"],
+            },
         }
     )
     _cross_field_rules(schema["$defs"])

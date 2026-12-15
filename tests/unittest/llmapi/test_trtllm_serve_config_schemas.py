@@ -150,6 +150,45 @@ _COLD_PAGE_FORMAT_CASES = [
             True,
         ),
         (
+            generator.DISAGG_SCHEMA,
+            {"offload_generation_frontend": True, "internal_request_auth_key": "k"},
+            True,
+        ),
+        (generator.DISAGG_SCHEMA, {"offload_generation_frontend": True}, False),
+        (generator.DISAGG_SCHEMA, {"offload_generation_frontend": "yes"}, False),
+        (generator.DISAGG_SCHEMA, {"offload_generation_frontend_port": 0}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {"offload_generation_frontend_disagg_config": "/shared/disagg.yaml"},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "offload_generation_frontend_disagg_config": "/shared/disagg.yaml",
+                "offload_generation_frontend_instance_idx": 0,
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"offload_generation_frontend_disagg_config": ""},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"offload_generation_frontend_instance_idx": 0},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "offload_generation_frontend_disagg_config": "/shared/disagg.yaml",
+                "offload_generation_frontend_instance_idx": -1,
+            },
+            False,
+        ),
+        (
             generator.SERVE_SCHEMA,
             {"multimodal_config": {"vision_gpu_normalize": "invalid"}},
             False,
