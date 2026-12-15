@@ -1361,7 +1361,7 @@ TEST_F(NCCLWindowAllocatorTest, MaskedPeerDiscoveryAndUnrelatedErrorHandling)
         // Verify a failed asymmetric re-registration with wrong rank order preserves a prior valid registration.
         nccl_util::registerHostCommunicator(*failedSetupComm, MPI_COMM_WORLD, ranks);
         std::vector<int> wrongOrderRanks(ranks.rbegin(), ranks.rend());
-        auto const& candidateRanks = (mRank == 1) ? wrongOrderRanks : ranks;
+        auto const& candidateRanks = (mRank == mWorldSize - 1) ? wrongOrderRanks : ranks;
         EXPECT_ANY_THROW(nccl_util::registerHostCommunicator(*failedSetupComm, MPI_COMM_WORLD, candidateRanks));
         EXPECT_TRUE(nccl_util::hostAllTrue(*failedSetupComm, true));
     }
@@ -1386,11 +1386,13 @@ TEST(PgUtilsTest, InitPgValidatesAndPreservesLocalWorldRanksAtomically)
     auto world2 = c10::make_intrusive<c10d::ProcessGroup>(kRank, kWorldSize);
     auto local2 = c10::make_intrusive<c10d::ProcessGroup>(kRank, kWorldSize);
     std::vector<int> const ranks{0, 1};
+    std::unordered_set<int> const expectedRanks(ranks.begin(), ranks.end());
     tensorrt_llm::pg_utils::init_pg(world1, local1, ranks);
+    EXPECT_EQ(tensorrt_llm::pg_utils::get_local_world_ranks(), expectedRanks);
     EXPECT_ANY_THROW(tensorrt_llm::pg_utils::init_pg(world2, local2, {}));
     EXPECT_EQ(tensorrt_llm::pg_utils::get_world_pg(), world1);
     EXPECT_EQ(tensorrt_llm::pg_utils::get_local_pg(), local1);
-    EXPECT_EQ(tensorrt_llm::pg_utils::get_local_world_ranks().size(), ranks.size());
+    EXPECT_EQ(tensorrt_llm::pg_utils::get_local_world_ranks(), expectedRanks);
     EXPECT_NO_THROW(tensorrt_llm::pg_utils::init_pg(world2, nullptr, {}));
     EXPECT_EQ(tensorrt_llm::pg_utils::get_world_pg(), world2);
     EXPECT_EQ(tensorrt_llm::pg_utils::get_local_pg(), nullptr);
