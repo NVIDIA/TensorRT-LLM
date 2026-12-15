@@ -71,5 +71,5 @@ if __name__ == "__main__":
 ```
 
 The NVFP4 experts run FlashInfer's CuTe DSL fused MoE with SiTU and per-token 4/6 activations. The
-MXFP8 experts run a grouped Triton MoE that expands the E4M3 weights to bf16 in registers (exactly)
-and accumulates in fp32.
+MXFP8 experts run a grouped Triton MoE whose two GEMMs are block-scaled MXFP8 MMAs (`tl.dot_scaled`
+on the E4M3 values and UE8M0 scales) with fp32 accumulation.
