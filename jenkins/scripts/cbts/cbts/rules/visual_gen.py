@@ -151,12 +151,14 @@ _SHARED_SERVING_PREFIXES = (
     "unittest/llmapi",
     "unittest/disaggregated",
 )
+_API_STABILITY_CHECK = "unittest/api_stability"
 _PUBLIC_CPU_CHECKS = (
-    "unittest/api_stability",
+    _API_STABILITY_CHECK,
     _SCHEMA_TEST_TARGET,
     "unittest/llmapi/apps/test_serve_lazy_import.py",
     "unittest/others/test_lazy_model_zoo.py",
 )
+_SPLITTABLE_PUBLIC_CPU_CHECKS = frozenset({_API_STABILITY_CHECK})
 _PUBLIC_SERVING_CHECKS = (
     "test_e2e.py::test_openai_chat_example",
     "test_e2e.py::test_openai_completions_example",
@@ -199,12 +201,14 @@ def _covers_check(entry: str, check: str) -> bool:
 def _covering_entries_for_check(entries: list[str], check: str) -> list[str]:
     """Return entries in one block that together cover ``check``.
 
-    Accepts either a single unfiltered entry covering ``check`` or a parent
-    entry that narrows only via ``--ignore=<path>`` when every ignored subtree
-    under ``check`` is covered by an unfiltered sibling entry in ``entries``.
+    Accepts a single unfiltered entry covering ``check``. Only checks in
+    ``_SPLITTABLE_PUBLIC_CPU_CHECKS`` may additionally be satisfied by a parent
+    entry that narrows via ``--ignore=<path>`` when every ignored path is a
+    subtree of ``check`` and covered by an unfiltered sibling entry in
+    ``entries``.
     """
     covered: list[str] = [entry for entry in entries if _covers_check(entry, check)]
-    if covered:
+    if covered or check not in _SPLITTABLE_PUBLIC_CPU_CHECKS:
         return covered
     for entry in entries:
         options = entry.split()[1:]
@@ -240,10 +244,9 @@ def _covering_entries_for_check(entries: list[str], check: str) -> list[str]:
         siblings: list[str] = []
         all_ignored_covered = True
         for ignored in ignored_paths:
-            if not _target_in_filter_subtree(ignored, check) and not _target_in_filter_subtree(
-                check, ignored
-            ):
-                continue
+            if not _target_in_filter_subtree(ignored, check):
+                all_ignored_covered = False
+                break
             matches = [other for other in entries if _covers_check(other, ignored)]
             if not matches:
                 all_ignored_covered = False

@@ -213,3 +213,33 @@ def test_disallowed_selector_option_allows_non_selector_short_options(option: st
     from cbts.rules.visual_gen import _is_disallowed_selector_option
 
     assert not _is_disallowed_selector_option(option)
+
+
+def test_covering_entries_limits_split_coverage_to_api_stability() -> None:
+    """Non-api_stability checks and unrelated --ignore paths must fail closed."""
+    from cbts.rules.visual_gen import _SCHEMA_TEST_TARGET, _covering_entries_for_check
+
+    assert (
+        _covering_entries_for_check(
+            [f"{_SCHEMA_TEST_TARGET} --ignore=anything"],
+            _SCHEMA_TEST_TARGET,
+        )
+        == []
+    )
+    assert _covering_entries_for_check(
+        [
+            f"{_SCHEMA_TEST_TARGET} --ignore={_SCHEMA_TEST_TARGET}",
+            _SCHEMA_TEST_TARGET,
+        ],
+        _SCHEMA_TEST_TARGET,
+    ) == [_SCHEMA_TEST_TARGET]
+    assert (
+        _covering_entries_for_check(
+            [
+                "unittest/api_stability --ignore=anything --ignore=unittest/api_stability/visual_gen",
+                "unittest/api_stability/visual_gen/",
+            ],
+            "unittest/api_stability",
+        )
+        == []
+    )
