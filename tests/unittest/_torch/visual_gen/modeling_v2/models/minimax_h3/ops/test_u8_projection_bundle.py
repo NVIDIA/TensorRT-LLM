@@ -14,6 +14,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components imp
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     mlp as mlp_module,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.linear_strategies import (
+    H3Bf16LinearStrategy,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
     ffn_swiglu_cute as ffn_swiglu_cute_module,
 )
@@ -205,6 +208,7 @@ def test_gate_up_route_launches_expected_kernel(bundle, rows, u8):
 def test_to_out_stays_on_quack_with_the_bundle_on():
     """The bundle covers GateUp only; ``to_out`` keeps the default BF16 dispatch."""
     layer = linear_module.Linear(TO_OUT_K, HIDDEN, bias=False, dtype=torch.bfloat16).cuda()
+    assert isinstance(layer._strategy, H3Bf16LinearStrategy)
     assert layer._strategy.use_quack_bf16_gemm
     with torch.no_grad():
         layer.weight.copy_(_weight(HIDDEN, TO_OUT_K, seed=1))

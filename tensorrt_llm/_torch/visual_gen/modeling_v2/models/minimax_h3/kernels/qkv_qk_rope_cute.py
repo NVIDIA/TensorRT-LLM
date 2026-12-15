@@ -51,6 +51,7 @@ GROUP_M = 16
 _CUTE_DSL_AVAILABLE = False
 cutlass = None
 cute = None
+dsl_user_op = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -71,7 +72,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
+if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user_op is not None:
     BF16 = cutlass.BFloat16
     F32 = cutlass.Float32
 
@@ -794,8 +795,9 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None:
                                     )
                                     v = rOwn.load().to(BF16).to(F32)
                                     ss = ss + (v * v).reduce(cute.ReductionOp.ADD, F32(0.0), 0)
+                                # CuTe generates the rsqrt wrapper at module load.
                                 rstd.append(
-                                    cute.math.rsqrt(
+                                    cute.math.rsqrt(  # pyrefly: ignore[missing-attribute]
                                         ss * F32(1.0 / HEAD_DIM) + F32(EPS), fastmath=True
                                     )
                                 )

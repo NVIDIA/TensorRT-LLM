@@ -31,6 +31,7 @@ U8_MIN_ROWS = 1024
 U8_MAX_ROWS = 8192
 BANDED_THRESHOLD = 5120
 
+cutlass = cute = dsl_user_op = None
 _CUTE_DSL_AVAILABLE = False
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
@@ -52,7 +53,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 
-if _CUTE_DSL_AVAILABLE:
+if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user_op is not None:
     BF16 = cutlass.BFloat16
     F32 = cutlass.Float32
     K = K_DIM

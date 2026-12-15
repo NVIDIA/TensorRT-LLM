@@ -704,8 +704,9 @@ if _CUTE_DSL_AVAILABLE:
                                     )
                                     v = rOwn.load().to(BF16).to(F32)
                                     ss = ss + (v * v).reduce(cute.ReductionOp.ADD, F32(0.0), 0)
+                                # CuTe generates the rsqrt wrapper at module load.
                                 rstd.append(
-                                    cute.math.rsqrt(
+                                    cute.math.rsqrt(  # pyrefly: ignore[missing-attribute]
                                         ss * F32(1.0 / HEAD_DIM) + F32(EPS), fastmath=True
                                     )
                                 )

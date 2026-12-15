@@ -8,6 +8,8 @@ import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 
+cute = dsl_user_op = CollectorOp = None
+COMPILE_ERRORS: tuple[type[BaseException], ...] = (RuntimeError,)
 AVAILABLE = False
 if IS_CUTLASS_DSL_RUBIN_AVAILABLE:
     try:
@@ -26,14 +28,10 @@ if IS_CUTLASS_DSL_RUBIN_AVAILABLE:
         from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
         from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+        COMPILE_ERRORS = (DSLBaseError, OSError)
         AVAILABLE = True
     except ImportError:
         AVAILABLE = False
-
-# Errors that mean the kernel does not compile here; its caller then takes the stock kernel.
-COMPILE_ERRORS: tuple[type[BaseException], ...] = (
-    (DSLBaseError, OSError) if AVAILABLE else (RuntimeError,)
-)
 
 K_DIM = 5376
 D_HALF = 14336
@@ -41,7 +39,7 @@ N_TOT = 2 * D_HALF
 HALF_TILE_N = 128  # gate (or up) columns per 256-wide MMA N tile
 
 
-if AVAILABLE:
+if AVAILABLE and cute is not None and dsl_user_op is not None and CollectorOp is not None:
 
     @dsl_user_op
     def _scale_to_bf16x2(a0, a1, s_ab, *, loc=None, ip=None):
