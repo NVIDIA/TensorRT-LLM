@@ -954,9 +954,6 @@ class SpecMetadata:
     # Shape: [max_num_requests]. Final-chunk rows contain
     # INVALID_PROMPT_LOOKAHEAD_TOKEN.
     context_prompt_lookahead_tokens: Optional[torch.Tensor] = None
-    # Host: whether each context request's current chunk is its last, in batch
-    # order. Shape: (num_contexts).
-    context_last_chunk: Optional[List[bool]] = None
     # The request ID of each sequence in the batch.
     # The shape is (batch_size).
     request_ids: Optional[List[int]] = None
@@ -2526,6 +2523,10 @@ class SpecWorkerBase(nn.Module, ABC):
         for handler in self._auxiliary_state_handlers:
             handler.commit_speculative_states(num_accepted_tokens,
                                               state_indices, num_contexts)
+
+    def prepare_capture(self, draft_model: object,
+                        spec_metadata: SpecMetadata) -> None:
+        """Bind any drafter projection before the target captures this step's hidden states."""
 
     def prepare_managed_draft_cache(self, draft_model, spec_metadata,
                                     attn_metadata, resource_manager) -> None:

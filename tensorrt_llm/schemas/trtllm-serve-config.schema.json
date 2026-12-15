@@ -1556,13 +1556,15 @@
         "context_kv_dtype": {
           "const": "auto",
           "default": "auto",
-          "description": "Use the standalone DSpark drafter's native context KV storage dtype.",
+          "description": "Use the standalone DSpark drafter's native context KV storage dtype. Only 'auto' is supported.",
+          "status": "prototype",
           "title": "Context Kv Dtype",
           "type": "string"
         },
         "context_kv_only": {
           "default": false,
-          "description": "On a disaggregated context server with a supported standalone DSpark drafter, load only the projections needed to build the draft KV pages during prefill. The generation server loads the full drafter. Requires a target that transfers draft pages with the V2 KV cache.",
+          "description": "On a disaggregated context server, fold the standalone DSpark drafter's projection into target hidden-state capture during prefill. Requires a target that declares support for projected capture and draft KV transfer. Leave disabled on generation servers.",
+          "status": "prototype",
           "title": "Context Kv Only",
           "type": "boolean"
         },

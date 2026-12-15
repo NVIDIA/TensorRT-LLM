@@ -1100,12 +1100,6 @@ def _model_reads_own_checkpoint(model: Any) -> bool:
     return getattr(type(model), "load_checkpoint", None) is not None
 
 
-def _loader_reads_draft_checkpoint(model: DecoderModelForCausalLM,
-                                   spec_config: DecodingBaseConfig) -> bool:
-    return (spec_config.needs_separate_draft_weights
-            and not getattr(model, "loads_draft_weights_internally", False))
-
-
 def load_model_from_auto_load_format(
     checkpoint_loader: BaseCheckpointLoader,
     checkpoint_dir: str,
@@ -1189,8 +1183,8 @@ def load_model_from_auto_load_format(
             checkpoint_loader)
 
     # load separate draft weights
-    if spec_config is not None and _loader_reads_draft_checkpoint(
-            model, spec_config):
+    if (spec_config is not None and spec_config.needs_separate_draft_weights
+            and not getattr(model, "loads_draft_weights_internally", False)):
         draft_weight_mapper = checkpoint_loader.get_initialized_draft_weight_mapper(
             model, weight_mapper)
         draft_load_kwargs = model_hooks.draft_checkpoint_load_kwargs(model)
@@ -1691,9 +1685,8 @@ class ModelLoader:
         # raise error when the built model cannot load the checkpoint as is
         _check_post_init_model_compat(model, load_format, checkpoint_loader)
 
-        loads_draft_weights = (self.spec_config is not None
-                               and _loader_reads_draft_checkpoint(
-                                   model, self.spec_config))
+        loads_draft_weights = (self.spec_config is not None and
+                               self.spec_config.needs_separate_draft_weights)
         speculative_mode = mx_loading.get_speculative_mode_name(
             self.spec_config)
         post_transform_qualification = mx_loading.qualify_post_transform_profile(

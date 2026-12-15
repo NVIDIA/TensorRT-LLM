@@ -69,6 +69,7 @@ def _engine(vocab_size=None, attention_dp=False):
     engine._mapping = SimpleNamespace(
         is_last_pp_rank=lambda: True,
         enable_attention_dp=attention_dp,
+        tp_rank=3,
         has_cp_helix=lambda: False,
         tp_group_shares_requests=not attention_dp,
     )
@@ -100,25 +101,28 @@ def test_sharded_logits_are_gathered_for_post_processors(
     from tensorrt_llm.mapping import CpType, Mapping
 
     calls = _recording_allgather(monkeypatch, vocab=32)
-    seen = []
-    request = _generation_request(
-        [lambda req_id, rows, tokens, s, c: seen.append(tuple(rows.shape))]
-    )
+
+    def penalize(req_id: int, rows: torch.Tensor, tokens: list, s: object, c: object) -> None:
+        assert rows.shape == (1, 1, 32)
+        rows[..., 26] = -42
+
+    request = _generation_request([penalize])
     shard = torch.ones(1, 8, dtype=torch.bfloat16)
     engine = _engine()
     if helix:
         engine._mapping = Mapping(
             world_size=4,
-            rank=0,
+            rank=3,
             tp_size=1,
             cp_size=4,
             cp_config={"cp_type": CpType.HELIX},
             enable_attention_dp=True,
         )
 
-    engine._execute_logit_post_processors(
-        _scheduled(request), {"logits": shard, "logits_vocab_shard": True}
-    )
+    outputs = {"logits": shard, "logits_vocab_shard": True}
+    engine._execute_logit_post_processors(_scheduled(request), outputs)
+    assert outputs["logits_vocab_shard"] and outputs["logits"] is shard
+    assert shard[0, 2].item() == -42
 
     ((tensor, group, dim),) = calls
     assert tensor is shard and dim == -1
@@ -126,7 +130,6 @@ def test_sharded_logits_are_gathered_for_post_processors(
         assert group.tp_size == 4 and group.cp_size == 1 and group.tp_group_shares_requests
     else:
         assert group is engine._mapping
-    assert seen == [(1, 1, 32)]  # the post-processor sees the whole vocabulary
 
 
 def test_sharded_logits_without_post_processors_are_not_gathered(monkeypatch):
@@ -161,12 +164,13 @@ def test_sharded_logits_drop_the_vocab_padding(monkeypatch):
         [lambda req_id, rows, tokens, s, c: seen.append(tuple(rows.shape))]
     )
 
+    shard = torch.ones(1, 8, dtype=torch.bfloat16)
     _engine(vocab_size=30)._execute_logit_post_processors(
-        _scheduled(request),
-        {"logits": torch.ones(1, 8, dtype=torch.bfloat16), "logits_vocab_shard": True},
+        _scheduled(request), {"logits": shard, "logits_vocab_shard": True}
     )
 
     assert seen == [(1, 1, 30)]
+    assert shard[0, -2:].tolist() == [1, 1]
 
 
 def test_sharded_logits_under_attention_dp_raise(monkeypatch):

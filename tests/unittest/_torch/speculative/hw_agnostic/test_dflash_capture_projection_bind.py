@@ -41,7 +41,7 @@ def _metadata(*, project: bool = True) -> DFlashSpecMetadata:
     metadata.hidden_size = HIDDEN
     metadata.max_num_tokens = 8
     metadata._capture_projection = None
-    metadata._projected_captures_by_width = {}
+    metadata._capture_buffers = {}
     metadata.batch_indices_cuda = torch.empty(2, dtype=torch.int)
     return metadata
 
@@ -51,6 +51,10 @@ class _Drafter:
 
     def __init__(self) -> None:
         self.weight = torch.arange(OUT * HIDDEN * len(LAYERS), dtype=torch.float32).view(OUT, -1)
+
+    @staticmethod
+    def finish_capture_projection(projected: torch.Tensor) -> torch.Tensor:
+        return projected + 1
 
     def capture_projection_blocks(self, num_captures: int) -> list[torch.Tensor]:
         return list(self.weight.chunk(num_captures, dim=1))
@@ -73,7 +77,7 @@ def test_capture_uses_current_weights_and_reuses_the_accumulator() -> None:
     residual = torch.ones_like(hidden)
     buffer = None
     for _ in range(2):
-        worker.prepare_managed_draft_cache(draft, metadata, SimpleNamespace(), None)
+        worker.prepare_capture(draft, metadata)
         if buffer is not None:
             assert metadata.projected_captures is buffer
         buffer = metadata.projected_captures
@@ -101,14 +105,20 @@ def test_rank_local_and_full_captures_reuse_distinct_buffers() -> None:
     assert metadata.projected_captures is whole
 
 
-@pytest.mark.parametrize("context_only", [False, True], ids=["full_drafter", "missing_blocks"])
-def test_projection_requires_a_supported_context_drafter(context_only: bool) -> None:
-    draft = SimpleNamespace(context_kv_only=context_only)
-    if not context_only:
-        draft.capture_projection_blocks = _Drafter().capture_projection_blocks
+@pytest.mark.parametrize(
+    "missing", ["context_kv_only", "capture_projection_blocks", "finish_capture_projection"]
+)
+def test_projection_requires_a_supported_context_drafter(missing: str) -> None:
+    hooks = _Drafter()
+    draft = SimpleNamespace(
+        context_kv_only=True,
+        capture_projection_blocks=hooks.capture_projection_blocks,
+        finish_capture_projection=hooks.finish_capture_projection,
+    )
+    delattr(draft, missing)
     metadata = _metadata()
     with pytest.raises(ValueError, match="context_kv_only"):
-        _worker().prepare_managed_draft_cache(draft, metadata, SimpleNamespace(), None)
+        _worker().prepare_capture(draft, metadata)
     assert metadata.get_projected_captures(1) is None
     assert metadata.captured_hidden_states is None and metadata.projected_captures is None
 
@@ -140,7 +150,7 @@ def test_projection_and_plain_capture_store_the_same_context() -> None:
         worker._ctx_v_buf = None
         metadata.request_ids = [10, 11]
         metadata.host_position_ids = positions
-        worker.prepare_managed_draft_cache(draft, metadata, attn, None)
+        worker.prepare_capture(draft, metadata)
         store = SimpleNamespace(
             precompute_context_kv=lambda proj, pos: ((proj + pos[:, None])[:, None, None, :], None)
         )
@@ -168,6 +178,11 @@ def test_retained_prefill_writes_each_row_once(fused: bool) -> None:
     worker._ctx_block_tables = torch.tensor([[2, 0], [1, -1]], dtype=torch.int32)
     worker._ctx_page_size = 4
     worker._ctx_block_counts_host = [2, 1]
+    # Request 101 continues a prompt whose first two tokens are already stored.
+    worker._req_to_slot[101] = worker._free_slots.popleft()
+    worker._req_ctx_pos[101] = 2
+    worker._ctx_len_host[1] = 2
+    worker._ctx_len[1] = 2
     worker._ctx_kv_manager = SimpleNamespace(draft_retention_window_size=4)
     attempts = []
     generic_positions = []
@@ -197,7 +212,7 @@ def test_retained_prefill_writes_each_row_once(fused: bool) -> None:
         project_target_hidden=lambda hidden: hidden, precompute_context_kv=precompute
     )
     hidden = torch.arange(9, dtype=torch.float32).view(9, 1)
-    positions = torch.tensor([0, 1, 2, 3, 4, 5, 0, 1, 2])
+    positions = torch.tensor([2, 3, 4, 5, 6, 7, 0, 1, 2])
     metadata = SimpleNamespace(
         request_ids=[101, 102], host_position_ids=positions, get_hidden_states=lambda n: hidden[:n]
     )
@@ -205,7 +220,7 @@ def test_retained_prefill_writes_each_row_once(fused: bool) -> None:
     worker._store_prefill_context(draft, metadata, attn, positions, len(positions))
 
     assert attempts == ([0, 1] if fused else [])
-    assert generic_positions == ([[0, 1, 2]] if fused else [[2, 3, 4, 5], [0, 1, 2]])
-    # Row 0 retains positions 2..5 across pages 2 and 0. Row 1 fits on page 1.
-    assert pages.view(3, 4).tolist() == [[4, 5, -1, -1], [6, 7, 8, -1], [-1, -1, 2, 3]]
-    assert worker._ctx_len_host == worker._ctx_len.tolist() == [3, 6]
+    assert generic_positions == ([[0, 1, 2]] if fused else [[4, 5, 6, 7], [0, 1, 2]])
+    # Row 0 retains positions 4..7 on page 0. Row 1 fits on page 1.
+    assert pages.view(3, 4).tolist() == [[2, 3, 4, 5], [6, 7, 8, -1], [-1, -1, -1, -1]]
+    assert worker._ctx_len_host == worker._ctx_len.tolist() == [3, 8]

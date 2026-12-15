@@ -5341,16 +5341,19 @@ class DSparkDecodingConfig(DecodingBaseConfig):
 
     context_kv_only: bool = Field(
         default=False,
+        status="prototype",
         description=
-        "On a disaggregated context server with a supported standalone DSpark "
-        "drafter, load only the projections needed to build the draft KV "
-        "pages during prefill. The generation server loads the full drafter. "
-        "Requires a target that transfers draft pages with the V2 KV cache.")
+        "On a disaggregated context server, fold the standalone DSpark "
+        "drafter's projection into target hidden-state capture during prefill. "
+        "Requires a target that declares support for projected capture and "
+        "draft KV transfer. Leave disabled on generation servers.")
 
     context_kv_dtype: Literal["auto"] = Field(
         default="auto",
+        status="prototype",
         description=
-        "Use the standalone DSpark drafter's native context KV storage dtype.")
+        "Use the standalone DSpark drafter's native context KV storage dtype. "
+        "Only 'auto' is supported.")
 
     # Checkpoint adapters own the model-specific draft metadata. These runtime
     # attributes travel with the resolved config but are not public arguments.
@@ -10680,28 +10683,32 @@ class TorchLlmArgs(BaseLlmArgs):
         from tensorrt_llm._torch.pyexecutor.runtime_hooks import \
             runtime_hooks_of
 
-        dspark = isinstance(spec, DSparkDecodingConfig)
-        if dspark:
-            if spec.context_kv_only and not getattr(
-                    config.modeling_v2_target,
-                    "supports_dspark_context_kv_only", False):
-                raise ValueError(
-                    "The resolved target does not support DSpark context_kv_only."
-                )
+        target = config.modeling_v2_target
+        dflash_policy = runtime_hooks_of(target).dflash_policy
+        if isinstance(spec, DSparkDecodingConfig):
+            if spec.context_kv_only:
+                from tensorrt_llm._torch.pyexecutor._util import _disagg_role
+
+                if not dflash_policy.supports_context_kv_only:
+                    name = target.__name__ if target is not None else "the default target"
+                    raise ValueError(
+                        f"DSpark context_kv_only is not supported by {name}. "
+                        "Unset speculative_config.context_kv_only.")
+                if _disagg_role(self) != "context":
+                    raise ValueError(
+                        "DSpark context_kv_only requires a disaggregated context server. "
+                        "Unset speculative_config.context_kv_only on generation servers."
+                    )
             if self.context_parallel_size <= 1 or not spec.use_rejection_sampling:
                 return
-
-        draft_config = None if dspark else _draft_checkpoint_config(
-            spec.speculative_model)
-        mla = _is_mla_dflash_drafter(draft_config)
-        standalone_mla = mla and not spec._use_shared_kv_cache
-        dflash_policy = runtime_hooks_of(
-            config.modeling_v2_target).dflash_policy
-        if dspark:
+            mla = standalone_mla = False
             sampled_helix = (self.cp_config is not None
                              and self.cp_config.cp_type == CpType.HELIX
                              and not spec.draft_is_embedded_in_target)
         else:
+            mla = _is_mla_dflash_drafter(
+                _draft_checkpoint_config(spec.speculative_model))
+            standalone_mla = mla and not spec._use_shared_kv_cache
             sampled_helix = standalone_mla and self._dflash_helix_sampling_layout(
             )
 
@@ -10922,7 +10929,8 @@ class TorchLlmArgs(BaseLlmArgs):
                     draft = _draft_checkpoint_config(
                         self.speculative_config.speculative_model)
                     defer_helix = draft is None or _is_mla_dflash_drafter(draft)
-                elif (spec_mode.is_dspark() and self.modeling_v2 != "off"
+                elif (isinstance(self.speculative_config, DSparkDecodingConfig)
+                      and self.modeling_v2 != "off"
                       and self.context_parallel_size > 1
                       and self.cp_config is not None
                       and self.cp_config.cp_type == CpType.HELIX):

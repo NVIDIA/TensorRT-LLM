@@ -16,8 +16,8 @@
 import os
 import weakref
 from collections import deque
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Callable, List, Optional, Protocol, Tuple, runtime_checkable
 
 import torch
 from torch import nn
@@ -655,16 +655,29 @@ def dflash_rebased_ctx_view(
     return dflash_rebased_ctx_rows(rows, rebase_pages), num_ctx
 
 
-@dataclass
-class _CaptureWindowPlan:
-    total_ctx_tokens: int
-    total_kept: int
-    single_slice: Optional[tuple[int, int]]
-    row_indices_cuda: Optional[torch.Tensor]
-    req_slices: list[tuple[int, int]]
-    # The kept rows of the step as ascending [lo, hi) ranges, one per request that keeps rows: a
-    # tap given exactly these rows, in order, is not sliced again.
-    row_ranges: tuple[tuple[int, int], ...] = ()
+def _release_draft_slot(worker: "DFlashWorker", req_id: int, updates: dict[int, int]) -> None:
+    """Free a request's slot and any managed binding on workers using DFlash metadata."""
+    slot = worker._req_to_slot.pop(req_id)
+    worker._req_ctx_pos.pop(req_id, None)
+    bindings = getattr(worker, "_managed_cache_bindings", None)
+    if bindings is not None:
+        bindings.pop(req_id, None)
+    updates[slot] = 0
+    worker._free_slots.append(slot)
+
+
+@runtime_checkable
+class _CaptureDrafter(Protocol):
+    """A context-only drafter supplies the FC blocks and finishes their accumulated projection."""
+
+    context_kv_only: bool
+
+    def capture_projection_blocks(self, num_captures: int) -> list[torch.Tensor]: ...
+
+    def finish_capture_projection(self, projected: torch.Tensor) -> torch.Tensor: ...
+
+
+_CaptureTap = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, bool], None]
 
 
 @dataclass
@@ -685,17 +698,17 @@ class DFlashSpecMetadata(SpecMetadata):
     max_num_tokens: int = 0
     dtype: torch.dtype = torch.bfloat16
     captured_hidden_states: Optional[torch.Tensor] = None
-    # Fold the drafter's capture projection (fc) into the capture: each captured
-    # layer adds its fc column block's product to one FP32 [max_num_tokens,
-    # fc out_features] accumulator (projected_captures) instead of keeping
-    # [max_num_tokens, hidden_size] per layer. For a drafter that reads the
-    # captures only through fc, such as a context-KV-only drafter. The
-    # projection is bound before every forward (bind_capture_projection); a
-    # drafter that cannot provide one gets the plain capture buffer.
+    # Each captured layer adds its FC contribution to one FP32 accumulator.
+    # Only a target with a context-only drafter can request this layout.
     project_captures: bool = False
     projected_captures: Optional[torch.Tensor] = None
+    # Shallow graph copies share the full capture buffer and projection buffers by shape.
+    _capture_buffers: dict[tuple[int, int, torch.dtype], torch.Tensor] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self):
+        # Graph buckets narrow max_num_requests but still address the full slot pool.
         self.num_seq_slots = self.num_seq_slots or self.max_num_requests
         self._batch_indices_buffer = DeviceCopyBuffer(
             torch.empty([self.max_num_requests], dtype=torch.int, device="cuda"),
@@ -710,13 +723,7 @@ class DFlashSpecMetadata(SpecMetadata):
         self._warned_capture_dtype = False
         # Per captured layer, the fc column block project_captures multiplies by.
         self._capture_projection: Optional[List[torch.Tensor]] = None
-        self._capture_window_plan: Optional[_CaptureWindowPlan] = None
-        # projected_captures by width (and rows, when not max_num_tokens), shared
-        # with the shallow copies that create_cuda_graph_metadata makes, so every
-        # graph bucket accumulates into one buffer whichever metadata binds the
-        # projection first.
-        if getattr(self, "_projected_captures_by_width", None) is None:
-            self._projected_captures_by_width: dict = {}
+        self._project_capture_tap: _CaptureTap | None = None
 
         # Set up hidden state capture buffer
         if self.layers_to_capture is not None and len(self.layers_to_capture) > 0:
@@ -732,30 +739,32 @@ class DFlashSpecMetadata(SpecMetadata):
             self._capture_layer_set = frozenset()
             self._layer_to_idx = {}
 
-    def _allocate_capture_buffer(self) -> None:
-        # Graph metadata is shallow-copied and initialized for each bucket.
-        # Keep the full token-budget scratch buffer shared: model forwards
-        # and their consumers are ordered on the same execution stream.
-        expected_shape = (self.max_num_tokens, self.hidden_size * self.num_capture_layers)
-        if (
-            self.captured_hidden_states is None
-            or self.captured_hidden_states.shape != expected_shape
-            or self.captured_hidden_states.dtype != self.dtype
-            or self.captured_hidden_states.device != self.batch_indices_cuda.device
-        ):
-            self.captured_hidden_states = torch.empty(
-                expected_shape, dtype=self.dtype, device=self.batch_indices_cuda.device
+    def _capture_buffer(self, rows: int, width: int, dtype: torch.dtype) -> torch.Tensor:
+        key = (rows, width, dtype)
+        if key not in self._capture_buffers:
+            self._capture_buffers[key] = torch.empty(
+                (rows, width), dtype=dtype, device=self.batch_indices_cuda.device
             )
-            logger.info(
-                f"DFlash: capturing hidden states from layers {self.layers_to_capture}, "
-                f"buffer shape {self.captured_hidden_states.shape}"
-            )
+        return self._capture_buffers[key]
 
-    # A model may own the per-tap projection while metadata owns its retained rows.
-    _project_capture_tap = None
+    def _allocate_capture_buffer(self) -> None:
+        width = self.hidden_size * self.num_capture_layers
+        existing = self.captured_hidden_states
+        if (
+            existing is not None
+            and existing.shape == (self.max_num_tokens, width)
+            and existing.dtype == self.dtype
+            and existing.device == self.batch_indices_cuda.device
+        ):
+            return
+        self.captured_hidden_states = self._capture_buffer(self.max_num_tokens, width, self.dtype)
 
     def bind_capture_projection(
-        self, blocks: Optional[List[torch.Tensor]], rows: Optional[int] = None, *, project_tap=None
+        self,
+        blocks: list[torch.Tensor] | None,
+        rows: int | None = None,
+        *,
+        project_tap: _CaptureTap | None = None,
     ) -> None:
         """Set the fc column blocks ``project_captures`` accumulates with.
 
@@ -778,10 +787,12 @@ class DFlashSpecMetadata(SpecMetadata):
         self._project_capture_tap = project_tap
         if blocks is None:
             self._capture_projection = None
+            self.projected_captures = None
             self._allocate_capture_buffer()
             return
         if len(blocks) != self.num_capture_layers or any(
-            block.shape[1] != self.hidden_size for block in blocks
+            block.ndim != 2 or block.shape != (blocks[0].shape[0], self.hidden_size)
+            for block in blocks
         ):
             raise ValueError(
                 f"DFlash: the capture projection has {len(blocks)} blocks of "
@@ -790,20 +801,7 @@ class DFlashSpecMetadata(SpecMetadata):
             )
         out_features = blocks[0].shape[0]
         rows = self.max_num_tokens if rows is None else rows
-        key = out_features if rows == self.max_num_tokens else (out_features, rows)
-        projected = self._projected_captures_by_width.get(key)
-        if projected is None:
-            projected = torch.empty(
-                (rows, out_features),
-                dtype=torch.float32,
-                device=self.batch_indices_cuda.device,
-            )
-            self._projected_captures_by_width[key] = projected
-            logger.info(
-                f"DFlash: projecting the captures of layers {self.layers_to_capture} "
-                f"into an FP32 buffer of shape {tuple(projected.shape)}"
-            )
-        self.projected_captures = projected
+        self.projected_captures = self._capture_buffer(rows, out_features, torch.float32)
         self._capture_projection = list(blocks)
 
     def get_projected_captures(self, num_tokens: int) -> Optional[torch.Tensor]:
@@ -814,9 +812,6 @@ class DFlashSpecMetadata(SpecMetadata):
         """
         if self._capture_projection is None:
             return None
-        plan = getattr(self, "_capture_window_plan", None)
-        if plan is not None and num_tokens == plan.total_ctx_tokens:
-            return self.projected_captures[: plan.total_kept]
         return self.projected_captures[:num_tokens]
 
     def prepare(self):
@@ -833,16 +828,9 @@ class DFlashSpecMetadata(SpecMetadata):
             # Slot lengths (and bases) written in one batch: evicted slots are
             # emptied, newly assigned ones seeded below.
             updates, bases = {}, {}
-            bindings = getattr(worker, "_managed_cache_bindings", None)
-            for rid in list(worker._req_to_slot.keys()):
+            for rid in list(worker._req_to_slot):
                 if rid not in current:
-                    slot = worker._req_to_slot.pop(rid)
-                    updates[slot] = 0
-                    worker._req_ctx_pos.pop(rid, None)
-                    # Managed history only revisits requests that still own a slot.
-                    if bindings is not None:
-                        bindings.pop(rid, None)
-                    worker._free_slots.append(slot)
+                    _release_draft_slot(worker, rid, updates)
 
             # A disagg generation worker receives prompt KV instead of
             # prefilling, so _store_prefill_context -- the only other assigner --
@@ -923,23 +911,12 @@ class DFlashSpecMetadata(SpecMetadata):
             i = self._layer_to_idx.get(layer_id)
             if i is None:
                 return
-            plan = getattr(self, "_capture_window_plan", None)
-            if plan is not None and hidden_states.shape[0] == plan.total_ctx_tokens:
-                if plan.total_kept == 0:
-                    return
-                to_save = hidden_states + residual if residual is not None else hidden_states
-                if plan.total_kept < to_save.shape[0]:
-                    if plan.single_slice is not None:
-                        s0, s1 = plan.single_slice
-                        to_save = to_save[s0:s1]
-                    elif plan.row_indices_cuda is not None:
-                        to_save = to_save.index_select(0, plan.row_indices_cuda)
-            else:
-                to_save = hidden_states + residual if residual is not None else hidden_states
+            to_save = hidden_states + residual if residual is not None else hidden_states
+            first = i == 0
             block = self._capture_projection[i]
             out = self.projected_captures[: to_save.shape[0]]
             if self._project_capture_tap is not None:
-                self._project_capture_tap(to_save, block, out, i == 0)
+                self._project_capture_tap(to_save, block, out, first)
                 return
             to_save = to_save.to(block.dtype)
             # FP32 output of the BF16 GEMM, summed in FP32 across the captured
@@ -950,7 +927,7 @@ class DFlashSpecMetadata(SpecMetadata):
                 to_save,
                 block.t(),
                 out_dtype=torch.float32,
-                beta=0 if i == 0 else 1,
+                beta=0 if first else 1,
                 out=out,
             )
             return
@@ -1069,6 +1046,9 @@ class DFlashWorker(SpecWorkerBase):
     # Whether the context store builds its per-row allocation on the host where the host knows it
     # (enable_host_ctx_alloc, called by the model that owns the worker). Off, it is read back from the device.
     _host_ctx_alloc_enabled = False
+    # A worker that binds managed pages may publish their per-row counts on the host.
+    _ctx_block_counts_host: list[int] | None = None
+    _managed_cache_bindings: dict[int, object] | None = None
     # Whether the bound draft pool releases pages behind a sliding window, and
     # how many tokens it keeps below each window (kv_cache_manager_v2's
     # draft_slot_trail_tokens). Set in _lazy_init_ctx_buffers.
@@ -1924,9 +1904,8 @@ class DFlashWorker(SpecWorkerBase):
                 self._ctx_kv_ptrs = torch.tensor(
                     [layer.data_ptr() for layer in pool], dtype=torch.int64, device="cuda"
                 )
-                self._paged_latent_prepare = (
-                    self._uses_fused_paged_latent_prepare(draft_model, kv_factor)
-                    and pool[0].dtype == dtype
+                self._paged_latent_prepare = self._uses_fused_paged_latent_prepare(
+                    draft_model, kv_factor
                 )
                 # Only a manager that publishes and matches its own blocks can
                 # hand back a reused prefix's drafter K/V; the private arena and
@@ -2661,15 +2640,10 @@ class DFlashWorker(SpecWorkerBase):
     def _ctx_alloc_tokens(self, attn_metadata, num_contexts: int) -> List[int]:
         """Tokens addressable through each context row of the block table.
 
-        That is ``_ctx_block_counts[:num_contexts] * page_size``, read back from the
-        device: a device sync once per context chunk, so the host waits for the
-        target's whole chunk forward. With ``enable_host_ctx_alloc`` the list is
-        built on the host when the host can tell what the refresh counted: every
-        row counts full (``_block_counts_are_full_rows``), or the draft block
-        table comes from the manager's shared-page-table copy
-        (``host_counted_block_width``).
+        Prefer block counts published on the host by a managed worker. Otherwise
+        use full-row or shared-table counts when enabled, then read back device counts.
         """
-        counts_host = getattr(self, "_ctx_block_counts_host", None)
+        counts_host = self._ctx_block_counts_host
         if counts_host is not None and len(counts_host) >= num_contexts:
             return [count * self._ctx_page_size for count in counts_host[:num_contexts]]
         if self._host_ctx_alloc_enabled:
@@ -2684,37 +2658,20 @@ class DFlashWorker(SpecWorkerBase):
                 return [width * self._ctx_page_size] * num_contexts
         return (self._ctx_block_counts[:num_contexts] * self._ctx_page_size).tolist()
 
-    def _bind_capture_projection(self, draft_model, spec_metadata) -> None:
-        """Bind fc's per-capture blocks for ``speculative_config.context_kv_only``.
-
-        The target's capture hooks then project the captures; this runs before every
-        target forward, so a reloaded fc is picked up. A drafter that is not
-        context-KV-only (no ``capture_projection_blocks``) is refused: it would draft on
-        the context server.
-        """
+    def prepare_capture(self, draft_model: object, spec_metadata: SpecMetadata) -> None:
+        """Bind the current FC weights independently of model-specific cache preparation."""
         if not isinstance(spec_metadata, DFlashSpecMetadata) or not spec_metadata.project_captures:
             return
-        if getattr(draft_model, "context_kv_only", False) is not True or not callable(
-            getattr(draft_model, "capture_projection_blocks", None)
-        ):
+        if not isinstance(draft_model, _CaptureDrafter) or not draft_model.context_kv_only:
             raise ValueError(
-                f"DFlash: speculative_config.context_kv_only is set, but "
-                f"{type(draft_model).__name__} is not a context-KV-only drafter (no "
-                "capture_projection_blocks): it would run the full drafter on the context "
-                "server. Unset context_kv_only or use a drafter that supports it."
+                f"DFlash: {type(draft_model).__name__} does not support context_kv_only. "
+                "The context drafter must supply capture_projection_blocks and "
+                "finish_capture_projection."
             )
         spec_metadata.bind_capture_projection(
             draft_model.capture_projection_blocks(spec_metadata.num_capture_layers),
             project_tap=getattr(draft_model, "project_capture_tap", None),
         )
-
-    def prepare_managed_draft_cache(
-        self, draft_model, spec_metadata, attn_metadata, resource_manager
-    ) -> None:
-        """Bind the current projection weights before the target forward."""
-        if isinstance(spec_metadata, DFlashSpecMetadata):
-            spec_metadata._capture_window_plan = None
-        self._bind_capture_projection(draft_model, spec_metadata)
 
     def _store_prefill_context(
         self,
@@ -2735,24 +2692,14 @@ class DFlashWorker(SpecWorkerBase):
         if num_ctx_tokens == 0:
             return
 
-        plan = (
-            getattr(spec_metadata, "_capture_window_plan", None)
-            if isinstance(spec_metadata, DFlashSpecMetadata)
-            else None
-        )
         projected = (
             spec_metadata.get_projected_captures(num_ctx_tokens)
             if isinstance(spec_metadata, DFlashSpecMetadata)
             else None
         )
         if projected is not None:
-            # A context-KV-only drafter: the capture already summed fc over the
-            # captured layers (_bind_capture_projection); finish with hidden_norm.
             ctx_proj = draft_model.finish_capture_projection(projected)
-            if plan is not None and ctx_proj.shape[0] != plan.total_kept:
-                plan = None
         else:
-            plan = None
             if not callable(getattr(draft_model, "project_target_hidden", None)):
                 return
             captured_hs = spec_metadata.get_hidden_states(total_target_tokens)
@@ -2789,13 +2736,7 @@ class DFlashWorker(SpecWorkerBase):
         for i in range(num_contexts):
             req_id = spec_metadata.request_ids[i]
             slen = int(attn_metadata._seq_lens[i])
-            if plan is not None:
-                c_off, c_len = plan.req_slices[i]
-                compact_proj = ctx_proj[c_off : c_off + c_len].detach()
-                chunk_proj = None
-            else:
-                compact_proj = None
-                chunk_proj = ctx_proj[offset : offset + slen].detach()
+            chunk_proj = ctx_proj[offset : offset + slen].detach()
             chunk_pos = (
                 None
                 if fused_prefill is not None
@@ -2842,13 +2783,7 @@ class DFlashWorker(SpecWorkerBase):
                     f"the context chunk at position {first_pos} of request {req_id} on a "
                     "sliding-window draft KV pool; skipping its context store."
                 )
-                self._req_to_slot.pop(req_id, None)
-                bindings = getattr(self, "_managed_cache_bindings", None)
-                if bindings is not None:
-                    bindings.pop(req_id, None)
-                self._req_ctx_pos.pop(req_id, None)
-                ctx_len_updates[slot] = 0
-                self._free_slots.append(slot)
+                _release_draft_slot(self, req_id, ctx_len_updates)
                 offset += slen
                 continue
             base = self._ctx_base_for_store(cur, start)
@@ -2867,13 +2802,7 @@ class DFlashWorker(SpecWorkerBase):
                     f"({cur} + {slen} > {cap}); skipping its context "
                     "store, so this request drafts nothing."
                 )
-                self._req_to_slot.pop(req_id, None)
-                bindings = getattr(self, "_managed_cache_bindings", None)
-                if bindings is not None:
-                    bindings.pop(req_id, None)
-                self._req_ctx_pos.pop(req_id, None)
-                ctx_len_updates[slot] = 0
-                self._free_slots.append(slot)
+                _release_draft_slot(self, req_id, ctx_len_updates)
                 offset += slen
                 continue
             end = cur + slen
@@ -2889,10 +2818,7 @@ class DFlashWorker(SpecWorkerBase):
                 start = cur
                 if self._ctx_paged and retention is not None:
                     start = max(cur, end - retention)
-                if compact_proj is not None:
-                    kept_proj = compact_proj.to(cache_dtype)
-                else:
-                    kept_proj = chunk_proj[start - cur : actual].to(cache_dtype)
+                kept_proj = chunk_proj[start - cur : actual].to(cache_dtype)
                 ctx_len_updates[slot] = end
                 # Manager block tables are keyed by batch position, the
                 # private arena's by slot. See _ctx_paged_index_args.

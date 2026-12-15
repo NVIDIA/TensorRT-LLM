@@ -211,6 +211,8 @@ class DFlashRuntimePolicy:
     # reads this off the routed target class before the model is built, so it takes effect only where
     # ``runtime_hooks`` is a class attribute.
     standalone_dspark_owns_context: bool = False
+    # A standalone DSpark context drafter projects captures and transfers its draft pages.
+    supports_context_kv_only: bool = False
 
 
 class KvBalancedAdmissionPlanner(Protocol):

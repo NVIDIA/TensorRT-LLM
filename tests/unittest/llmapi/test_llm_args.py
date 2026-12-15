@@ -1716,6 +1716,73 @@ def test_dspark_context_kv_only_requires_standalone_checkpoint(tmp_path):
 
 
 @pytest.mark.cpu_only
+def test_dspark_context_projection_requires_target_and_server_support(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
+        DFlashRuntimePolicy, RuntimeHooks)
+
+    class SupportedTarget:
+        runtime_hooks = RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_context_kv_only=True))
+
+    class UnsupportedTarget:
+        pass
+
+    (tmp_path / "config.json").write_text('{"dspark_block_size": 3}')
+    spec = DSparkDecodingConfig(max_draft_len=3, speculative_model=tmp_path)
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        skip_tokenizer_init=True,
+                        speculative_config=spec)
+    config = SimpleNamespace(spec_config=args.speculative_config,
+                             modeling_v2_target=UnsupportedTarget)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    args._validate_dflash_target(config)
+    config.spec_config.context_kv_only = True
+    with pytest.raises(ValueError, match="UnsupportedTarget.*Unset"):
+        args._validate_dflash_target(config)
+    config.modeling_v2_target = SupportedTarget
+    args._validate_dflash_target(config)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    with pytest.raises(ValueError, match="requires a disaggregated context"):
+        args._validate_dflash_target(config)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("supported,explicit", [(True, True), (False, True),
+                                                (False, False)])
+def test_dspark_helix_sampling_follows_resolved_target(tmp_path: Path,
+                                                       supported: bool,
+                                                       explicit: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
+        DFlashRuntimePolicy, RuntimeHooks)
+
+    class Target:
+        runtime_hooks = RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_helix_rejection_sampling=supported))
+
+    (tmp_path / "config.json").write_text('{"dspark_block_size": 3}')
+    spec = DSparkDecodingConfig(max_draft_len=3,
+                                speculative_model=tmp_path,
+                                use_rejection_sampling=True)
+    if not explicit:
+        spec.model_fields_set.discard("use_rejection_sampling")
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        skip_tokenizer_init=True,
+                        context_parallel_size=2,
+                        cp_config=CpConfig(cp_type="HELIX"),
+                        speculative_config=spec)
+    config = SimpleNamespace(spec_config=args.speculative_config,
+                             modeling_v2_target=Target)
+    assert config.spec_config.use_rejection_sampling
+    if explicit and not supported:
+        with pytest.raises(ValueError, match="sampled DSpark"):
+            args._validate_dflash_target(config)
+    else:
+        args._validate_dflash_target(config)
+        assert config.spec_config.use_rejection_sampling is supported
+
+
+@pytest.mark.cpu_only
 def test_dspark_target_layer_ids_resolved_from_checkpoint(tmp_path):
     # When the user leaves target_layer_ids unset, the checkpoint's ordered
     # dspark_target_layer_ids must be adopted verbatim.

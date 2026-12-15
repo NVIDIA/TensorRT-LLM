@@ -1031,8 +1031,10 @@ class DecoderRunner(ScheduledModelRunner):
                 speculative_model = get_speculative_model(self._model)
                 spec_worker = getattr(speculative_model, "spec_worker", None)
                 if spec_worker is not None:
+                    draft_model = getattr(speculative_model, "draft_model", None)
+                    spec_worker.prepare_capture(draft_model, spec_metadata)
                     spec_worker.prepare_managed_draft_cache(
-                        getattr(speculative_model, "draft_model", None),
+                        draft_model,
                         spec_metadata,
                         attn_metadata,
                         resource_manager,
@@ -1443,8 +1445,8 @@ class DecoderRunner(ScheduledModelRunner):
         if vocab_shard:
             # The spec worker kept the logits vocabulary-sharded (this TP
             # rank's columns). A post-processor sees the whole vocabulary, so
-            # gather them first, only when a request has one. Every TP rank
-            # schedules the same requests, so all of them take the gather.
+            # gather them only for requests with processors. The ranks in
+            # gather_mapping's TP group schedule the same requests.
             from tensorrt_llm._torch.distributed import allgather
 
             gathered = allgather(logits_tensor, gather_mapping, dim=-1)
@@ -1526,6 +1528,14 @@ class DecoderRunner(ScheduledModelRunner):
                         else logits_row_offset,
                     )
                 logits_row_offset += row_stride
+
+        if vocab_shard:
+            # Graph replay reuses the output buffers. Preserve the shard and its
+            # padding, copying back only this rank's processed vocabulary columns.
+            shard = outputs["logits"]
+            start = gather_mapping.tp_rank * shard.shape[-1]
+            local = logits_tensor[..., start : start + shard.shape[-1]]
+            shard[..., : local.shape[-1]].copy_(local)
 
     def _cuda_graph_metadata_prepare_scope(
         self,

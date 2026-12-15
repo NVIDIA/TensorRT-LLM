@@ -971,7 +971,7 @@ def test_auto_load_reads_model_owned_draft_checkpoint_once() -> None:
     class Target:
         loads_draft_weights_internally = True
 
-        def load_weights(self, weights):
+        def load_weights(self, weights: object) -> None:
             checkpoint_loader.load_weights("/draft", mapping)
 
     load_model_from_auto_load_format(
