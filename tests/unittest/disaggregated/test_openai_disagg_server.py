@@ -123,7 +123,7 @@ async def test_fleet_worker_whose_startup_fails_raises(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_http_cluster_storage_request_is_proxied_to_coordinator(tmp_path):
+async def test_http_cluster_storage_request_is_proxied_to_coordinator(tmp_path, monkeypatch):
     from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
 
     payload = b'{"key":"worker","value":"ready"}'
@@ -148,7 +148,7 @@ async def test_http_cluster_storage_request_is_proxied_to_coordinator(tmp_path):
     with isolated_serve_env(tmp_path) as env:
         server = env.build_disagg_server(DisaggConfig(fleet=True, http_cluster_storage=True))
         relay = AsyncMock(return_value=(b'{"result":true}', 200, "application/json"))
-        server._coordinator.proxy_cluster_storage_request = relay
+        monkeypatch.setattr(server._coordinator, "proxy_cluster_storage_request", relay)
 
         response = await server._proxy_cluster_storage_request(request)
 
