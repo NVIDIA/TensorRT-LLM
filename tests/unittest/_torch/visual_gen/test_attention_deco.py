@@ -1984,7 +1984,7 @@ def test_deco_key_padding_mask_attends_the_tokens(
     assert torch.equal(out, attn.forward(q, k, v, key_padding_mask=inference_mask.clone()))
 
     # Keys of another length: a key mask, key tags (such as a text prefix ahead of the keys of the
-    # generated tokens), and both, the last one with Q/K smoothing.
+    # generated tokens), query and key tags, and all three with Q/K smoothing.
     seq_len_kv = 1536
     q, k, v = _random_qkv(
         batch_size, seq_len, num_heads, device, q_scale=4.0, seq_len_kv=seq_len_kv
@@ -1992,13 +1992,16 @@ def test_deco_key_padding_mask_attends_the_tokens(
     lengths = torch.tensor([seq_len_kv, 900], dtype=torch.int32, device=device)
     key_mask = torch.arange(seq_len_kv, device=device) < lengths[:, None]
     key_tags = (torch.arange(seq_len_kv, device=device) < 128).int()
+    query_tags = (torch.arange(seq_len, device=device) % 7 == 0).int()
     # New layers: the delegated call above set the note of attn.
     attn = _backend(num_heads, deco_recipe(v_dtype))
     smoothing = _backend(num_heads, deco_recipe(v_dtype, qk_smoothing=True))
+    both_tags = {"token_tags": query_tags, "kv_token_tags": key_tags}
     for layer, kwargs in (
         (attn, {"key_padding_mask": key_mask}),
         (attn, {"kv_token_tags": key_tags}),
-        (smoothing, {"key_padding_mask": key_mask, "kv_token_tags": key_tags}),
+        (attn, both_tags),
+        (smoothing, {"key_padding_mask": key_mask, **both_tags}),
     ):
         out = layer.forward(q, k, v, **kwargs)
         assert not layer._noted_unquantized
@@ -2010,7 +2013,7 @@ def test_deco_key_padding_mask_attends_the_tokens(
             expected = deco_attention.modality_grams(
                 q,
                 k,
-                None,
+                kwargs.get("token_tags"),
                 mask,
                 q_rows=_grams_budget(layer, seq_len, "q"),
                 k_rows=_grams_budget(layer, seq_len_kv, "k"),
@@ -2024,6 +2027,18 @@ def test_deco_key_padding_mask_attends_the_tokens(
             _assert_follows_the_scores(out[one], q[one], k[one, :n], v[one, :n])
     with pytest.raises(ValueError, match="key token tags"):
         attn.forward(q, k, v, kv_token_tags=key_tags[1:])
+
+    # With kv_token_tags the mask marks the keys alone, also when the keys have the length of the
+    # queries: every query row of a sample attends its valid keys.
+    q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
+    lengths = torch.tensor([seq_len, 300], dtype=torch.int32, device=device)
+    key_mask = torch.arange(seq_len, device=device) < lengths[:, None]
+    key_tags = (torch.arange(seq_len, device=device) < 128).int()
+    out = attn.forward(q, k, v, key_padding_mask=key_mask, kv_token_tags=key_tags)
+    assert torch.equal(kernel_inputs[-1][1], lengths)
+    for sample, n in enumerate(lengths.tolist()):
+        one = slice(sample, sample + 1)
+        _assert_follows_the_scores(out[one], q[one], k[one, :n], v[one, :n])
 
 
 def _all_rows_modality_grams(
