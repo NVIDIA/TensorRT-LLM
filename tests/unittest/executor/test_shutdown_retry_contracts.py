@@ -872,6 +872,7 @@ def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_gr
             raise RuntimeError("cutedsl release failed")
 
     fake_cutedsl = types.ModuleType(cutedsl_module_name)
+    fake_cutedsl.IS_MEGAMOE_OP_AVAILABLE = True
     fake_cutedsl.release_megamoe_caches = release_megamoe_caches
     fake_py_exec = types.ModuleType(py_executor_module_name)
     fake_py_exec.has_live_py_executors = lambda: other_executor_live[0]
@@ -992,15 +993,53 @@ def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_gr
         "background",
     ]
 
-    # 4. Verify the live PyExecutor helper tracks open vs closed executors.
+    # 4. When CuteDSL MegaMoE is loaded with IS_MEGAMOE_OP_AVAILABLE=False (no release hook
+    #    defined), both collective and rank-local shutdown complete cleanly.
+    other_executor_live[0] = False
+    unavailable_cutedsl = types.ModuleType(cutedsl_module_name)
+    unavailable_cutedsl.IS_MEGAMOE_OP_AVAILABLE = False
+    monkeypatch.setitem(sys.modules, cutedsl_module_name, unavailable_cutedsl)
+    for per_layer_dynamic, expected_cleanup in (
+        (True, ("terminal_cleanup", True)),
+        (False, "local_cleanup"),
+    ):
+        events.clear()
+        w = worker_cls()
+        w.doing_shutdown = False
+        w.rpc_server = None
+        w.engine = SimpleNamespace(
+            shutdown_all_ranks=per_layer_dynamic,
+            can_enqueue_requests=lambda: False,
+            shutdown=lambda: events.append("engine_shutdown"),
+            terminal_cleanup=lambda *, local_safe: events.append(("terminal_cleanup", local_safe)),
+            local_cleanup=lambda: events.append("local_cleanup"),
+        )
+        w.llm_args = _llm_args(per_layer_dynamic=per_layer_dynamic, backend="pytorch")
+        w._handle_background_error = lambda: events.append("background")
+        w.shutdown()
+        assert events == [
+            "engine_shutdown",
+            expected_cleanup,
+            "destroy_pg",
+            "gc",
+            "empty_cache",
+            "background",
+        ]
+        assert w.engine is None
+
+    # 5. Verify the live PyExecutor helper tracks open vs closed executors.
+    class _FakeExecutor:
+        def __init__(self, closed: bool) -> None:
+            self._closed = closed
+
     live_set: weakref.WeakSet[object] = weakref.WeakSet()
     has_live = _extract_function(
         _ROOT / "tensorrt_llm/_torch/pyexecutor/py_executor.py",
         "has_live_py_executors",
         {"_LIVE_EXECUTORS": live_set},
     )
-    open_ex = SimpleNamespace(_closed=False)
-    closed_ex = SimpleNamespace(_closed=True)
+    open_ex = _FakeExecutor(closed=False)
+    closed_ex = _FakeExecutor(closed=True)
     live_set.add(closed_ex)
     assert not has_live()
     live_set.add(open_ex)

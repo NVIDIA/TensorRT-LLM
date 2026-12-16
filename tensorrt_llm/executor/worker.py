@@ -247,7 +247,8 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 except BaseException as error:
                     symm_release_error = error
             cutedsl_megamoe = sys.modules.get(_MEGA_MOE_CUTEDSL_MODULE)
-            if cutedsl_megamoe is not None:
+            if (cutedsl_megamoe is not None
+                    and cutedsl_megamoe.IS_MEGAMOE_OP_AVAILABLE):
                 try:
                     py_executor_mod = sys.modules.get(_PY_EXECUTOR_MODULE)
                     if not (py_executor_mod is not None
@@ -354,7 +355,8 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 logger.error(
                     f"Failed to release MegaMoE symm buffers on shutdown: {e}")
         cutedsl_megamoe = sys.modules.get(_MEGA_MOE_CUTEDSL_MODULE)
-        if cutedsl_megamoe is not None:
+        if (cutedsl_megamoe is not None
+                and cutedsl_megamoe.IS_MEGAMOE_OP_AVAILABLE):
             try:
                 py_executor_mod = sys.modules.get(_PY_EXECUTOR_MODULE)
                 if not (py_executor_mod is not None
