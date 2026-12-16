@@ -383,8 +383,8 @@ The attended-KV admission cap applies to the prefix gather, independently of
 the fixed graph arena. The attention-DP minimum-KV-split scratch of
 `fmha/gqa_decode.py` needs no declaration: it is sized by the largest
 generation CUDA-graph batch, which graph warmup runs before KV-cache sizing,
-and larger eager batches keep FlashInfer's split heuristic. Projection and
-native/provider scratch still require representative peak-memory profiling.
+and larger eager batches use the native TRTLLM-Gen split heuristic. Projection
+and native/provider scratch still require representative peak-memory profiling.
 
 ### 2.4 Capability reference
 
@@ -587,17 +587,6 @@ checks availability for its own KV cache type.
 constructing fresh library instances and starting with an empty selection cache.
 `TrtllmAttention` prepares the per-forward state and executes the library that
 the manager selects.
-
-Libraries with a shared JIT module can implement `Fmha.can_prewarm()` and
-`Fmha.prewarm()`. The first checks static layer, dtype and page-size eligibility
-from `FmhaPrewarmConfig`; it does not replace request-level selection.
-Under pipeline parallelism, decoder warmup finds backend attributes on modules
-with retained projection weights, including MLA's `mqa`/`mha` and cross-attention,
-and asks each manager to prewarm its eligible libraries. A shared set limits
-each library to one attempt across the rank's layers. Failures are logged and
-deferred to first use, and all TP peers synchronize before the first forward.
-FlashInfer's decode, prefill and MLA getters load the same `fmha_gen` JIT spec,
-so its prewarm invokes one getter to build the shared library.
 
 The native attention op exposes each of its kernel libraries as its own FMHA
 library: `TrtllmGenFmha`, `FlashMlaFmha`, `XqaFmha`, `FmhaV2Fmha`, `MmhaFmha`

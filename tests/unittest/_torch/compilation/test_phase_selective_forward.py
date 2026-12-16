@@ -298,11 +298,6 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
     monkeypatch.setattr(
         warmup, "_prewarm_prims_ts_sparse_mla", lambda *args: observed.append(("prims_ts", None))
     )
-    monkeypatch.setattr(
-        warmup,
-        "_prewarm_fmha_libraries",
-        lambda _: observed.append(("_prewarm_fmha_libraries", None)),
-    )
     for method in (
         "_run_attention_warmup",
         "_run_autotuner_warmup",
@@ -338,7 +333,6 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
         assert observed == []
         return
     assert observed == [
-        ("_prewarm_fmha_libraries", None),
         ("prims_ts", None),
         ("_run_attention_warmup", not enabled),
         ("_general_warmup", True),

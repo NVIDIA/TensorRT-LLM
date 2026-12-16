@@ -149,7 +149,6 @@ l0_cpu:
   - unittest/_torch/moe
   - unittest/_torch/multimodal
   - unittest/_torch/speculative
-  - unittest/_torch/flashinfer/test_flashinfer_cubin_pool.py
   - unittest/_torch/test_custom_config_registration.py
   - unittest/_torch/test_hf_quant_config.py
   - unittest/_torch/test_jit_share_default_dir.py
