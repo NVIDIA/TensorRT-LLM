@@ -3,11 +3,14 @@
 """Per-rank sharding of the Qwen3.6-27B-FP8 weight loader.
 
 Layers 0 (Gated-DeltaNet), 3 (full attention), the MTP layer and the global tensors are
-loaded for all four ranks; the ranks' slices must tile the checkpoint tensors exactly.
-Set ``QWEN36_FP8_FULL_LOAD=1`` to also load every layer for rank 0 (about 9 GB on the GPU).
+reconstructed for all four ranks, each test loading only the layer or the globals it inspects (the
+replicated 2.5 GiB embedding is read once, not per rank and per case); the ranks' slices must tile the
+checkpoint tensors exactly. Set ``QWEN36_FP8_FULL_LOAD=1`` (with a CUDA device) to also load every
+layer for rank 0 (about 9 GB on the GPU).
 """
 
 import dataclasses
+import itertools
 import json
 import os
 
@@ -23,21 +26,19 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4
 )
 
 CKPT = os.environ.get("QWEN36_FP8_PATH", "/models/Qwen3.6-27B-FP8")
-pytestmark = pytest.mark.skipif(
-    not os.path.isfile(os.path.join(CKPT, "model.safetensors.index.json")),
-    reason="Qwen3.6-27B-FP8 checkpoint not found",
-)
 TP = 4
 _LM = "model.language_model"
 
 
 @pytest.fixture(scope="module")
 def reader():
+    if not os.path.isfile(os.path.join(CKPT, "model.safetensors.index.json")):
+        pytest.skip("Qwen3.6-27B-FP8 checkpoint not found")
     return W.CheckpointReader(CKPT)
 
 
 @pytest.fixture(scope="module")
-def dims():
+def dims(reader):
     with open(os.path.join(CKPT, "config.json")) as f:
         cfg = json.load(f)
     return W.Qwen35Dims.from_config(cfg, TP)
@@ -49,11 +50,28 @@ def _small(dims):
     return dataclasses.replace(dims, num_layers=4, is_attn=dims.is_attn[:4])
 
 
-def _all_ranks(reader, dims, options, finalize, device):
+def _layer_ranks(reader, dims, layer, options, finalize=False, mtp=False):
+    """The weights of one layer (or the MTP layer) for all four ranks: nothing else is read."""
+    ckpt = "mtp.layers.0" if mtp else f"{_LM}.layers.{layer}"
+    out = "mtp.layers.0" if mtp else f"layers.{layer}"
+    is_attn = True if mtp else dims.is_attn[layer]
     return [
-        dict(W.iter_rank_weights(reader, _small(dims), r, options, device, True, finalize))
+        dict(
+            W._layer_weights(
+                W._Tracked(reader), dims, ckpt, out, is_attn, r, options, DEV, finalize
+            )
+        )
         for r in range(TP)
     ]
+
+
+def _globals(reader, dims, rank):
+    """``embed_tokens``, ``norm`` and ``lm_head`` of ``rank``: the first three tensors the loader yields."""
+    return dict(
+        itertools.islice(
+            W.iter_rank_weights(reader, _small(dims), rank, Sm120Tp4Options(), DEV, True, False), 3
+        )
+    )
 
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -84,17 +102,22 @@ def _fp8_tiles(reader, ranks, name, ckpt_keys, dim):
 
 
 def test_global_tensors(reader, dims):
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
-    _same(ranks[0]["embed_tokens.weight"].cpu(), _full(reader, f"{_LM}.embed_tokens.weight"))
-    _same(ranks[3]["norm.weight"].cpu(), _full(reader, f"{_LM}.norm.weight"))
-    _same(_cat(ranks, "lm_head.weight"), _full(reader, "lm_head.weight"))
-    for r in ranks:
-        assert r["lm_head.weight"].shape == (dims.vocab // TP, dims.hidden)
+    heads = []
+    for rank in range(TP):
+        g = _globals(reader, dims, rank)
+        if rank == 0:  # replicated: one rank's embedding is compared, the others are not kept
+            _same(g["embed_tokens.weight"].cpu(), _full(reader, f"{_LM}.embed_tokens.weight"))
+        if rank == 3:
+            _same(g["norm.weight"].cpu(), _full(reader, f"{_LM}.norm.weight"))
+        assert g["lm_head.weight"].shape == (dims.vocab // TP, dims.hidden)
+        heads.append(g["lm_head.weight"].cpu())
+        del g
+    _same(torch.cat(heads), _full(reader, "lm_head.weight"))
 
 
 @pytest.mark.parametrize("layer", [0, 3])
 def test_mlp_tiles_checkpoint(reader, dims, layer):
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
+    ranks = _layer_ranks(reader, dims, layer, Sm120Tp4Options())
     p, n = f"{_LM}.layers.{layer}.mlp", dims.inter_r
     # Each rank holds [gate_r ; up_r]; collect the gate and up halves across ranks.
     gate = torch.cat([r[f"layers.{layer}.mlp.gate_up.weight"][:n].cpu() for r in ranks])
@@ -115,7 +138,7 @@ def test_mlp_tiles_checkpoint(reader, dims, layer):
 def test_gdn_layer_tiles_checkpoint(reader, dims):
     d = dims
     # keep_fp8_qkvz: the FP8 bytes and fp32 block scales of [q ; k ; v ; z] tile the checkpoint.
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(keep_fp8_qkvz=True), False, DEV)
+    ranks = _layer_ranks(reader, dims, 0, Sm120Tp4Options(keep_fp8_qkvz=True))
     la = f"{_LM}.layers.0.linear_attn"
     base = "layers.0.linear_attn"
     parts = {"q": (0, d.lk), "k": (d.lk, d.lk), "v": (2 * d.lk, d.lv), "z": (2 * d.lk + d.lv, d.lv)}
@@ -167,23 +190,33 @@ def test_gdn_layer_tiles_checkpoint(reader, dims):
 
 
 def test_default_qkvz_is_bf16_dequant(reader, dims):
+    """Rank 1's default (bf16) in_proj_qkvz is [q; k; v; z], each the dequantized checkpoint slice."""
     d = dims
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
-    w = ranks[1]["layers.0.linear_attn.in_proj_qkvz.weight"]
+    rank1 = _layer_ranks(reader, dims, 0, Sm120Tp4Options())[1]
+    w = rank1["layers.0.linear_attn.in_proj_qkvz.weight"]
     assert w.dtype == torch.bfloat16 and w.shape == (2 * d.lk + 2 * d.lv, d.hidden)
-    assert "layers.0.linear_attn.in_proj_qkvz.weight_scale" not in ranks[1]
+    assert "layers.0.linear_attn.in_proj_qkvz.weight_scale" not in rank1
     la = f"{_LM}.layers.0.linear_attn"
-    z = reader.read(f"{la}.in_proj_z.weight", slice(1 * d.lv, 2 * d.lv))
-    zs = reader.read(
-        f"{la}.in_proj_z.weight_scale_inv", slice(1 * d.lv // 128, 2 * d.lv // 128)
-    ).float()
-    ref = fp8mm.dequantize_weight(z.to(DEV), zs.to(DEV)).to(torch.bfloat16)
-    assert torch.equal(w[2 * d.lk + d.lv :].cpu(), ref.cpu())
+    fk = d.lin_k_heads * d.lin_k_dim
+    # (checkpoint tensor, first row of the tensor this rank takes, rows, offset in the rank's [q; k; v; z])
+    parts = (
+        ("in_proj_qkv", 1 * d.lk, d.lk, 0),
+        ("in_proj_qkv", fk + 1 * d.lk, d.lk, d.lk),
+        ("in_proj_qkv", 2 * fk + 1 * d.lv, d.lv, 2 * d.lk),
+        ("in_proj_z", 1 * d.lv, d.lv, 2 * d.lk + d.lv),
+    )
+    for name, row, n, off in parts:
+        ck = reader.read(f"{la}.{name}.weight", slice(row, row + n))
+        sc = reader.read(
+            f"{la}.{name}.weight_scale_inv", slice(row // 128, (row + n) // 128)
+        ).float()
+        ref = fp8mm.dequantize_weight(ck.to(DEV), sc.to(DEV)).to(torch.bfloat16)
+        assert torch.equal(w[off : off + n].cpu(), ref.cpu()), (name, row)
 
 
 def test_attention_layer_tiles_checkpoint(reader, dims):
     d = dims
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
+    ranks = _layer_ranks(reader, dims, 3, Sm120Tp4Options())
     a, base = f"{_LM}.layers.3.self_attn", "layers.3.self_attn"
     name = f"{base}.qkv_proj.weight"
     for key, o, n in (
@@ -205,10 +238,17 @@ def test_attention_layer_tiles_checkpoint(reader, dims):
 
 
 def test_mtp_tiles_checkpoint(reader, dims):
-    ranks = _all_ranks(reader, dims, Sm120Tp4Options(), False, DEV)
-    _same(ranks[1]["mtp.fc.weight"].cpu(), _full(reader, "mtp.fc.weight"))
+    ranks = _layer_ranks(reader, dims, 0, Sm120Tp4Options(), mtp=True)
+    # The replicated MTP tensors follow the layers in the loader's order: no layers, one rank.
+    only_mtp = dataclasses.replace(dims, num_layers=0, is_attn=())
+    tail = dict(
+        itertools.islice(
+            W.iter_rank_weights(reader, only_mtp, 1, Sm120Tp4Options(), DEV, True, False), 3, None
+        )
+    )
+    _same(tail["mtp.fc.weight"].cpu(), _full(reader, "mtp.fc.weight"))
     for nm in ("pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"):
-        _same(ranks[2][f"mtp.{nm}.weight"].cpu(), _full(reader, f"mtp.{nm}.weight"))
+        _same(tail[f"mtp.{nm}.weight"].cpu(), _full(reader, f"mtp.{nm}.weight"))
     a = "mtp.layers.0.self_attn"
     _same(
         _cat(ranks, "mtp.layers.0.self_attn.o_proj.weight", 1), _full(reader, f"{a}.o_proj.weight")
@@ -237,26 +277,86 @@ def test_manifest_matches_loaded(reader, dims, keep):
 def test_resmoothed_weights_stay_close(reader, dims):
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("SM120 only")
-    raw = dict(W.iter_rank_weights(reader, _small(dims), 3, Sm120Tp4Options(), "cuda", True, False))
-    fin = dict(W.iter_rank_weights(reader, _small(dims), 3, Sm120Tp4Options(), "cuda", True, True))
     from tensorrt_llm.quantization.utils.fp8_utils import inverse_transform_sf
 
-    for name in ("layers.3.self_attn.qkv_proj", "layers.0.mlp.down", "layers.3.mlp.gate_up"):
-        w0, s0 = raw[f"{name}.weight"], raw[f"{name}.weight_scale"]
-        w1 = fin[f"{name}.weight"]
-        s1 = inverse_transform_sf(fin[f"{name}.weight_scale"], *w1.shape)
-        # Power-of-two scales.
-        assert torch.equal(torch.log2(s1).round().exp2(), s1), name
-        a, b = fp8mm.dequantize_weight(w0, s0), fp8mm.dequantize_weight(w1, s1)
-        rel = ((a - b).pow(2).mean() / a.pow(2).mean()).sqrt().item()
-        assert rel < 0.05, (name, rel)
+    # Resmoothing writes in place, so the raw and the finalized tensors are loaded separately, and only the
+    # layers holding the three projections compared (rank 3): no embedding, no other layer.
+    def load(layer, finalize):
+        return dict(
+            W._layer_weights(
+                W._Tracked(reader),
+                dims,
+                f"{_LM}.layers.{layer}",
+                f"layers.{layer}",
+                dims.is_attn[layer],
+                3,
+                Sm120Tp4Options(),
+                "cuda",
+                finalize,
+            )
+        )
+
+    for layer, names in ((3, ("layers.3.self_attn.qkv_proj", "layers.3.mlp.gate_up")), (0, ("layers.0.mlp.down",))):
+        raw, fin = load(layer, False), load(layer, True)
+        for name in names:
+            w0, s0 = raw[f"{name}.weight"], raw[f"{name}.weight_scale"]
+            w1 = fin[f"{name}.weight"]
+            s1 = inverse_transform_sf(fin[f"{name}.weight_scale"], *w1.shape)
+            # Power-of-two scales.
+            assert torch.equal(torch.log2(s1).round().exp2(), s1), name
+            a, b = fp8mm.dequantize_weight(w0, s0), fp8mm.dequantize_weight(w1, s1)
+            rel = ((a - b).pow(2).mean() / a.pow(2).mean()).sqrt().item()
+            assert rel < 0.05, (name, rel)
 
 
 @pytest.mark.skipif(
-    os.environ.get("QWEN36_FP8_FULL_LOAD") != "1", reason="set QWEN36_FP8_FULL_LOAD=1"
+    os.environ.get("QWEN36_FP8_FULL_LOAD") != "1" or not torch.cuda.is_available(),
+    reason="set QWEN36_FP8_FULL_LOAD=1 and provide a CUDA device",
 )
 @pytest.mark.parametrize("keep", [False, True])
 def test_full_load_rank0(reader, dims, keep):
     out = W.load_rank_weights(reader, dims, 0, Sm120Tp4Options(keep_fp8_qkvz=keep), "cuda")
     assert len(out) == len(W.weight_manifest(dims, Sm120Tp4Options(keep_fp8_qkvz=keep)))
     print("GiB", sum(t.numel() * t.element_size() for t in out.values()) / 2**30)
+
+
+def _tiny_dims_and_checkpoint():
+    """One rank, no layers: the globals only. Needs no checkpoint and no GPU."""
+    dims = W.Qwen35Dims(
+        hidden=16,
+        inter=128,
+        vocab=8,
+        num_layers=0,
+        is_attn=(),
+        q_heads=1,
+        kv_heads=1,
+        head_dim=128,
+        lin_k_heads=1,
+        lin_v_heads=1,
+        lin_k_dim=128,
+        lin_v_dim=128,
+        conv_kernel=4,
+        tp=1,
+        has_mtp=False,
+    )
+    g = torch.Generator().manual_seed(0)
+
+    def rnd(*shape):
+        return torch.randn(*shape, generator=g).to(torch.bfloat16)
+
+    ckpt = {
+        f"{_LM}.embed_tokens.weight": rnd(8, 16),
+        f"{_LM}.norm.weight": rnd(16),
+        "lm_head.weight": rnd(8, 16),
+    }
+    return dims, ckpt
+
+
+def test_unread_language_model_key_is_refused_and_vision_keys_are_not():
+    dims, ckpt = _tiny_dims_and_checkpoint()
+    ckpt["model.visual.blocks.0.attn.qkv.weight"] = torch.zeros(2, 2, dtype=torch.bfloat16)
+    out = W.load_rank_weights(W.DictReader(ckpt), dims, 0, device="cpu")  # the control: accepted
+    assert set(out) == {"embed_tokens.weight", "norm.weight", "lm_head.weight"}
+    ckpt[f"{_LM}.layers.0.mlp.unknown_proj.weight"] = torch.zeros(2, 2, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="unknown_proj"):
+        W.load_rank_weights(W.DictReader(ckpt), dims, 0, device="cpu")

@@ -8,7 +8,6 @@ Runs on a small synthetic checkpoint (CPU) and, when the Qwen3.6-27B DFlash chec
 
 import json
 import os
-import sys
 
 import pytest
 import torch
@@ -20,8 +19,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4
     weights as W,
 )
 
-sys.path.insert(0, os.path.dirname(__file__))
-from _synthetic import HF_CONFIG, checkpoint  # noqa: E402
+from ._synthetic import HF_CONFIG, checkpoint
 
 CKPT = os.environ.get("QWEN36_DFLASH_PATH", "/models/Qwen3.6-27B-DFlash")
 TP = 4
@@ -77,6 +75,33 @@ def test_synthetic_tiles_the_checkpoint():
             assert torch.equal(r[name], full[name])
 
 
+def test_indexed_shards_load_like_the_in_memory_checkpoint(tmp_path):
+    """Two safetensors shards and an index: every rank's slices equal those read from memory. A row-sliced
+    (q_proj) and a column-sliced (o_proj) tensor sit in different files, so a wrong shard mapping or a wrong
+    slice of either kind shows."""
+    from safetensors.torch import save_file
+
+    full = checkpoint()
+    dims = C.DrafterDims.from_config(HF_CONFIG, TP)
+    first = {k: v for k, v in full.items() if not k.endswith("o_proj.weight") and "mlp" not in k}
+    second = {k: v for k, v in full.items() if k not in first}
+    assert any(k.endswith("q_proj.weight") for k in first)
+    assert any(k.endswith("o_proj.weight") for k in second)
+    save_file(first, str(tmp_path / "model-00001-of-00002.safetensors"))
+    save_file(second, str(tmp_path / "model-00002-of-00002.safetensors"))
+    weight_map = {k: "model-00001-of-00002.safetensors" for k in first}
+    weight_map.update({k: "model-00002-of-00002.safetensors" for k in second})
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    reader = W.CheckpointReader(str(tmp_path))
+    assert set(reader.keys()) == set(full)
+    for rank in range(TP):
+        want = W.load_rank_weights(W.DictReader(full), dims, rank)
+        got = W.load_rank_weights(reader, dims, rank)
+        assert got.keys() == want.keys()
+        for name in want:
+            assert torch.equal(got[name], want[name]), (rank, name)
+
+
 def test_manifest_matches_loaded_shapes():
     dims = C.DrafterDims.from_config(HF_CONFIG, 2)
     got = W.load_rank_weights(W.DictReader(checkpoint()), dims, 1)
@@ -102,10 +127,14 @@ def test_layer_masks():
     assert dims.layer_causal == (True, True, False)
 
 
-@pytest.mark.skipif(
-    not os.path.isfile(os.path.join(CKPT, "model.safetensors")),
-    reason="DFlash checkpoint not found",
-)
+def _has_checkpoint() -> bool:
+    """Either supported layout: one ``model.safetensors``, or an index with its shards."""
+    return os.path.isfile(os.path.join(CKPT, "model.safetensors")) or os.path.isfile(
+        os.path.join(CKPT, "model.safetensors.index.json")
+    )
+
+
+@pytest.mark.skipif(not _has_checkpoint(), reason="DFlash checkpoint not found")
 def test_real_checkpoint_dims_and_tiles():
     with open(os.path.join(CKPT, "config.json")) as f:
         cfg = json.load(f)

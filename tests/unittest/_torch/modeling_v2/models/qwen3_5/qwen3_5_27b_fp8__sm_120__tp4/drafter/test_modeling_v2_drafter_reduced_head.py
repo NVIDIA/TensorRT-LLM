@@ -96,3 +96,32 @@ def test_steps_the_head_does_not_serve_take_the_stock_path(advanced, rows):
         )
         is None
     )
+
+
+@pytest.mark.parametrize("advanced, max_rows", [(True, 64), (False, NUM_GENS * K - 1)])
+def test_unserved_steps_sample_through_the_stock_sampler(advanced, max_rows):
+    """Past the row limit, or with advanced draft sampling, the worker hands the full-vocabulary logits and the
+    original sampling metadata to the stock sampler: a full-vocabulary winner outside the subset is kept."""
+    head, weight, ids = _head()
+    worker = _worker(head, max_rows=max_rows)
+    hidden = _hidden()
+    spec = _spec(advanced)
+    calls = []
+
+    def stock_sample(logits, metadata, batch_size, num_contexts=0):
+        calls.append((logits, metadata, batch_size))
+        return logits.argmax(dim=-1).to(torch.int32)
+
+    worker._refine_block_logits = lambda draft_model, logits, inputs, metadata: logits
+    worker.sample_draft_tokens = stock_sample
+    draft_model = SimpleNamespace(config=SimpleNamespace(vocab_size=VOCAB))
+    fused = worker._try_fused_draft_head_and_refine(draft_model, hidden, None, {}, spec, NUM_GENS, K)
+    assert fused is None  # the head does not serve this step
+    logits = (hidden.float() @ weight.float().t()).view(NUM_GENS, K, VOCAB)
+    tokens, vocab = worker._sample_block_draft_tokens(
+        draft_model, logits, hidden.view(NUM_GENS, K, -1), {}, spec, 0, NUM_GENS
+    )
+    assert len(calls) == 1 and calls[0][1] is spec and calls[0][2] == NUM_GENS
+    assert vocab == VOCAB
+    assert torch.equal(tokens.long(), logits.argmax(dim=-1))
+    assert not set(tokens.flatten().tolist()) <= set(ids), "a winner outside the subset must survive"

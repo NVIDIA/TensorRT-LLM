@@ -141,7 +141,14 @@ class RankEnv:
         )
 
 
-def _services(w, env_holder, tp, rank, cos_sin, allreduce):
+def _head_only_weights(rank, shared):
+    """The replicated tensors and this rank's LM-head shard: all the attach and head tests read, without
+    generating and packing the FP8 projections of the layer."""
+    g = torch.Generator(device="cuda").manual_seed(100 + rank)
+    return {**shared, "lm_head.weight": _bf16((V // 4, H), g, 0.05)}
+
+
+def _services(w, env_holder, tp, rank, cos_sin, allreduce, attention_step=None):
     return M.MtpHostServices(
         weights=w,
         eps=EPS,
@@ -157,7 +164,7 @@ def _services(w, env_holder, tp, rank, cos_sin, allreduce):
             x, w[f"{name}.weight"], w[f"{name}.weight_scale"]
         ),
         allreduce=allreduce,
-        attention_step=lambda md: md["step"],
+        attention_step=attention_step or (lambda md: md["step"]),
         pool_row=lambda md: 0,
     )
 
@@ -276,7 +283,7 @@ def test_attach_slices_fc_and_validates_layer_index():
     shared = _replicated()
     full = shared["mtp.fc.weight"].clone()
     for rank in range(tp):
-        w = dict(_rank_weights(rank, shared))
+        w = _head_only_weights(rank, shared)
         w["mtp.fc.weight"] = full
         layer = _layer(_services(w, None, tp, rank, cs, lambda x: x))
         cols = 2 * H // tp
@@ -298,9 +305,14 @@ def test_attach_slices_fc_and_validates_layer_index():
 def test_positions_layouts():
     t = torch.arange(5, dtype=torch.int32, device="cuda")
     want = t.expand(3, -1)
-    for given in (t, t.reshape(1, -1), want.reshape(3, 1, 5).contiguous(), want.contiguous()):
+    for given in (t, t.reshape(1, -1)):  # text only: all three sections equal
         got = M.Qwen3527BMtpLayer._positions(given)
         assert got.shape == (3, 5) and torch.equal(got, want)
+    # Three distinct axes (temporal, height, width) must survive as they are in both 3-axis layouts.
+    axes = torch.stack([t, t + 100, t * 2 + 7]).contiguous()
+    for given in (axes, axes.reshape(3, 1, 5).contiguous()):
+        got = M.Qwen3527BMtpLayer._positions(given)
+        assert got.shape == (3, 5) and torch.equal(got, axes)
 
 
 def test_tp4_passes_match_reference_over_context_verify_decode():
@@ -362,7 +374,7 @@ def test_forward_matches_reference_tp1():
 
 def test_head_returns_last_row_shard_logits():
     shared = _replicated()
-    w = _rank_weights(1, shared)
+    w = _head_only_weights(1, shared)
     cs = _cos_sin(4)
     layer = _layer(_services(dict(w), None, 4, 1, cs, lambda x: x))
     g = torch.Generator(device="cuda").manual_seed(3)
@@ -374,6 +386,10 @@ def test_head_returns_last_row_shard_logits():
     torch.testing.assert_close(got.float(), want, rtol=2e-2, atol=2e-2)
     allrows = layer.shared_head(hidden, None, md, True)
     assert allrows.shape == (7, V // 4)
+    # Every row, not the last row broadcast: the logits of all seven rows against the reference projection.
+    torch.testing.assert_close(
+        allrows.float(), hidden.float() @ w["lm_head.weight"].float().t(), rtol=2e-2, atol=2e-2
+    )
 
 
 def test_embed_tokens_reads_the_target_table():
@@ -382,3 +398,57 @@ def test_embed_tokens_reads_the_target_table():
     ids = torch.tensor([0, 5, V - 1], dtype=torch.int32, device="cuda")
     assert torch.equal(emb(ids), table[ids.long()])
     assert emb.weight is table
+    # The wrapper reads the target's table at every call: a replaced table (the target loads weights
+    # after the drafter is built) is what the next gather and `.weight` return.
+    other = table + 1
+    holder = {"t": table}
+    live = M.MtpEmbedTokens(lambda: holder["t"])
+    assert live.weight is table
+    holder["t"] = other
+    assert live.weight is other
+    assert torch.equal(live(ids), other[ids.long()])
+    assert not torch.equal(live(ids), table[ids.long()])
+
+
+def test_forward_applies_kv_lens_increment_before_attention_reads_the_lengths():
+    """The draft loop's deferred `kv_lens += 1` is done before the attention step is built: a pass that starts at
+    length N_CTX with kv_lens_increment=1 attends over N_CTX + 1, and a row outside the count is unchanged."""
+    cs = _cos_sin(N_ALL)
+    w = _rank_weights(0, _replicated())
+    env = RankEnv()
+    seen = []
+
+    def step_builder(md):
+        if md.kv_lens_cuda is not None:
+            seen.append(md.kv_lens_cuda.clone())  # what the step builder reads at attention time
+        return md.step
+
+    layer = _layer(_services(w, env, 1, 0, cs, lambda x: x, attention_step=step_builder))
+    g = torch.Generator(device="cuda").manual_seed(8)
+    ids = torch.randint(0, V, (N_ALL,), generator=g, device="cuda", dtype=torch.int32)
+    hidden = _bf16((N_ALL, H), g, 1.0)
+
+    def pos(start, new):
+        return (
+            torch.arange(start, start + new, dtype=torch.int32, device="cuda")
+            .expand(3, -1)
+            .reshape(3, 1, new)
+            .contiguous()
+        )
+
+    ctx = SimpleNamespace(step=env.step(0, N_CTX, True), kv_lens_cuda=None)
+    layer(ids[:N_CTX].contiguous(), pos(0, N_CTX), hidden[:N_CTX].contiguous(), None, ctx)
+    kv_lens = torch.tensor([N_CTX, 5], dtype=torch.int32, device="cuda")
+    dec = SimpleNamespace(step=env.step(N_CTX, 1, False), kv_lens_cuda=kv_lens)
+    seen.clear()
+    layer(
+        ids[N_CTX : N_CTX + 1].contiguous(),
+        pos(N_CTX, 1),
+        hidden[N_CTX : N_CTX + 1].contiguous(),
+        None,
+        dec,
+        kv_lens_increment=1,
+    )
+    torch.cuda.synchronize()
+    assert seen[0].tolist() == [N_CTX + 1, 5]
+    assert kv_lens.tolist() == [N_CTX + 1, 5]

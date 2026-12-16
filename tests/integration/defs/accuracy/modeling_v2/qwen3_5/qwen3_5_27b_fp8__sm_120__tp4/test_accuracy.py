@@ -187,12 +187,14 @@ class TestModelingV2Qwen3527BFp8Sm120Tp4(LlmapiAccuracyTestHarness):
             failures.append(f"{len(missed)} of {len(prompts)} codes not retrieved: {missed[:4]}")
         return failures
 
-    def test_gsm8k_and_shared_prefix_retrieval(self):
+    def test_gsm8k_and_shared_prefix_retrieval(self, mocker):
         """GSM8K, then shared-prefix retrieval, in one load of the served engine.
 
         The engine takes a recurrent-state snapshot where the shared prefix ends, which no
         GSM8K prompt reaches. Every failure is reported at the end.
         """
+        # The references are flexible-extract scores; the default would average it with strict-match.
+        mocker.patch.dict(GSM8K.EVALUATE_KWARGS, {"scores_filter": "exact_match,flexible-extract"})
         failures = []
         with (
             scoped_env_overrides(_VALIDATE) as rank_env,
@@ -213,7 +215,7 @@ class TestModelingV2Qwen3527BFp8Sm120Tp4(LlmapiAccuracyTestHarness):
             failures += self._shared_prefix_retrieval(llm)
         assert not failures, "\n".join(failures)
 
-    def test_mtp3_gsm8k_and_acceptance(self):
+    def test_mtp3_gsm8k_and_acceptance(self, mocker):
         """GSM8K and acceptance length at three drafts.
 
         Each step runs the one MTP layer three times, every pass reading the hidden state
@@ -221,6 +223,8 @@ class TestModelingV2Qwen3527BFp8Sm120Tp4(LlmapiAccuracyTestHarness):
         the acceptance length shows: the drafts are rejected, the text stays correct and
         GSM8K stays green, so the acceptance anchor is the gate for it.
         """
+        # The references are flexible-extract scores; the default would average it with strict-match.
+        mocker.patch.dict(GSM8K.EVALUATE_KWARGS, {"scores_filter": "exact_match,flexible-extract"})
         with (
             scoped_env_overrides(_VALIDATE) as rank_env,
             LLM(
@@ -239,13 +243,15 @@ class TestModelingV2Qwen3527BFp8Sm120Tp4(LlmapiAccuracyTestHarness):
         assert_acceptance_length(self.MTP3_ACCEPTANCE_KEY, acceptance_length)
 
     @pytest.mark.skip(reason="enabled when the DFlash drafter is wired into the target")
-    def test_dflash7_gsm8k_and_acceptance(self):
+    def test_dflash7_gsm8k_and_acceptance(self, mocker):
         """GSM8K and acceptance length with the DFlash drafter at seven drafts.
 
         DFlash is lossless, so the GSM8K reference is the one of the run without it; the
         acceptance anchor is the gate on the drafter and on the target's hidden-state
         capture.
         """
+        # The references are flexible-extract scores; the default would average it with strict-match.
+        mocker.patch.dict(GSM8K.EVALUATE_KWARGS, {"scores_filter": "exact_match,flexible-extract"})
         speculative_config = DFlashDecodingConfig(
             max_draft_len=7,
             speculative_model=self.DFLASH_MODEL_PATH,

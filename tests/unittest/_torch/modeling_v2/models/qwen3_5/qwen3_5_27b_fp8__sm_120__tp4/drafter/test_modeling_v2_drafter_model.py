@@ -8,8 +8,6 @@ sliding-window, one full). Then the four-rank split (ranks in threads, the all-r
 single-rank drafter, and the engine worker's checks of the drafter.
 """
 
-import os
-import sys
 import threading
 from types import SimpleNamespace
 
@@ -25,8 +23,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4
 )
 from tensorrt_llm._utils import get_sm_version
 
-sys.path.insert(0, os.path.dirname(__file__))
-from _synthetic import HF_CONFIG, checkpoint  # noqa: E402
+from ._synthetic import HF_CONFIG, checkpoint
 
 pytestmark = pytest.mark.skipif(get_sm_version() != 120, reason="certified on sm_120")
 
@@ -170,7 +167,12 @@ def test_block_forward_matches_reference(full, inputs):
     m = _drafter(full)
     slots = [2, 0, 1]
     kc, vc = _fill_cache(m, caps, slots)
+    ctx_k = [kc[slot, :, :n].clone() for slot, n in zip(slots, CTX)]
+    ctx_v = [vc[slot, :, :n].clone() for slot, n in zip(slots, CTX)]
     out = _block(m, noise, kc, vc, slots)
+    # The context K and V of every request and layer are exactly as the context pass left them.
+    for slot, n, k0, v0 in zip(slots, CTX, ctx_k, ctx_v):
+        assert torch.equal(kc[slot, :, :n], k0) and torch.equal(vc[slot, :, :n], v0), slot
     assert out.shape == (len(CTX) * BLOCK, HF_CONFIG["hidden_size"]) and out.dtype == torch.bfloat16
     dims = m.dims
     for b, cap in enumerate(caps):

@@ -120,12 +120,14 @@ class Env:
         v = torch.cat([torch.cat(self.v_hist[s]) for s in seq_ids]).reshape(-1, self.hkv * self.d)
         want = op.reference(q, k, v, list(new_lens), kv_lens, self.h, self.hkv, self.d)
         torch.testing.assert_close(out, want, rtol=2e-2, atol=2e-2)
-        # The pool holds the appended K of every sequence (bit copies).
+        # The pool holds the appended K and V of every sequence, the cached prefix included (bit copies).
         for s in seq_ids:
             kk = torch.cat(self.k_hist[s])  # [L, hkv, d]
+            vv = torch.cat(self.v_hist[s])
             for pos in range(kk.shape[0]):
                 pg = self.pages[s][pos // TPB]
-                assert torch.equal(self.pool[pg, 0, :, pos % TPB], kk[pos]), (s, pos)
+                assert torch.equal(self.pool[pg, 0, :, pos % TPB], kk[pos]), ("K", s, pos)
+                assert torch.equal(self.pool[pg, 1, :, pos % TPB], vv[pos]), ("V", s, pos)
 
 
 def _rand_qkv(rows, h, hkv, d, seed):
