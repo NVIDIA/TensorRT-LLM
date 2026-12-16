@@ -580,6 +580,7 @@ def test_the_deleter_outlives_a_failed_removal_step(exclusive, make_chain, monke
     assert wait_until(lambda: not chain._inflight_del)
     chain.on_loaded(["pool/k2"])
     assert wait_until(lambda: "pool/k2" in removes(store))
+    make_chain.stop_all()
 
 
 def test_a_mark_still_in_use_does_not_hold_older_marks(exclusive, make_chain):
@@ -591,6 +592,7 @@ def test_a_mark_still_in_use_does_not_hold_older_marks(exclusive, make_chain):
         chain._pending_count["pool/busy"] = 1
     assert wait_until(lambda: "pool/stale" not in chain._reput)
     assert "pool/busy" in chain._reput
+    make_chain.stop_all()
 
 
 def test_exclusive_pool_gives_up_after_the_last_try(exclusive, make_chain):
