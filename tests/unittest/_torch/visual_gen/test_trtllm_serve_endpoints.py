@@ -3473,14 +3473,18 @@ class TestVideoRequestX264:
             ("mp4", *expected)
         ]
 
-    def test_async_route_passes_the_request_settings_to_save(self, video_client, saves):
-        resp = video_client.post(
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    async def test_async_route_passes_the_request_settings_to_save(self, async_video_client, saves):
+        # The background job needs a live loop; see async_video_client.
+        resp = await async_video_client.post(
             "/v1/videos",
             json=self._body(format="mp4", x264_preset="veryfast", x264_crf=30),
             headers={"content-type": "application/json"},
         )
         assert resp.status_code == 202, resp.text
-        assert _drive_job_to_completion(video_client, resp.json()["id"]) == "completed"
+        status = await _adrive_job_to_completion(async_video_client, resp.json()["id"])
+        assert status == "completed"
         assert [(c["format"], c["x264_preset"], c["x264_crf"]) for c in saves] == [
             ("mp4", "veryfast", 30)
         ]
