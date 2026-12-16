@@ -1129,15 +1129,52 @@ def test_warmup_phases_pass_configured_speculation_state(phase: str) -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("draft_len", "budget", "extra", "budget_votes"),
+    ("draft_len", "budget", "mixed", "extra", "budget_votes", "peer_votes"),
     [
-        (0, 32, [(17, 1), (28, 1), (18, 2), (27, 16), (2, 1), (3, 2), (17, 16)], [1] * 7),
-        (3, 96, [(84, 1), (95, 1), (88, 2), (5, 1), (9, 2)], [1, 1, 1, 0, 1, 1, 1]),
-        (7, 32, [(24, 1), (9, 1), (25, 3)], [1, 0, 0, 0, 1, 1, 0]),
+        (
+            0,
+            32,
+            [(32, 16)],
+            [(17, 1), (28, 1), (18, 2), (27, 16), (2, 1), (3, 2), (17, 16)],
+            [1] * 8,
+            [],
+        ),
+        # The peer's 32 tokens rule out the 16-request batches that fit locally.
+        (
+            3,
+            96,
+            [],
+            [(84, 1), (95, 1), (88, 2), (5, 1), (9, 2)],
+            [1, 1, 1, 1, 0, 1, 1, 1],
+            [0, 1, 1, 1, 0, 1, 1, 0],
+        ),
+        (7, 32, [], [(24, 1), (9, 1), (25, 3)], [0, 1, 0, 0, 0, 1, 1, 0], []),
+        # Both sides of a 144/128 split must agree on the same passes.
+        (
+            7,
+            144,
+            [],
+            [(136, 1), (9, 1), (25, 3)],
+            [1, 1, 0, 0, 0, 1, 1, 1],
+            [0, 1, 0, 0, 0, 1, 1, 0],
+        ),
+        (
+            7,
+            128,
+            [],
+            [(120, 1), (9, 1), (25, 3)],
+            [0, 1, 0, 0, 0, 1, 1, 0],
+            [1, 1, 0, 0, 0, 1, 1, 1],
+        ),
     ],
 )
 def test_gdn_warmup_proposes_shapes_in_order_across_ranks(
-    draft_len: int, budget: int, extra: list[tuple[int, int]], budget_votes: list[int]
+    draft_len: int,
+    budget: int,
+    mixed: list[tuple[int, int]],
+    extra: list[tuple[int, int]],
+    budget_votes: list[int],
+    peer_votes: list[int],
 ) -> None:
     """A pipeline stage with no local state still participates in the model's warmup."""
     engine, resources = _mamba_engine(world_size=2, budget=budget, draft_len=draft_len)
@@ -1149,24 +1186,32 @@ def test_gdn_warmup_proposes_shapes_in_order_across_ranks(
     engine._forward_warmup = lambda *a, **kw: initial_states.append(
         GDNMambaMetadata._warmup_force_initial_states
     )
-    # The peer has just 32 tokens, so it vetoes the 65-token shape at draft length 3.
-    peer_votes = iter([1, 1, 1, 1, 1, 0, 1, 1, 0] if draft_len == 3 else [])
-    gather = engine.dist.allgather = Mock(
-        side_effect=lambda value: [value, next(peer_votes, value)]
-    )
+    peer = iter([1, 1, *peer_votes])
+    gather = engine.dist.allgather = Mock(side_effect=lambda value: [value, next(peer, value)])
     with _no_cuda_side_effects():
         _run_mamba_warmup(engine, resources)
 
-    shapes = [(budget, 0)] * 2 + [(budget - 4, 0), (budget, 16), (budget - 4, 2), (1, 0), *extra]
+    shapes = [(budget, 0)] * 2 + [(budget - 4, 0), *mixed, (budget - 4, 2), (1, 0), *extra]
     assert [c.args[1:] for c in create.call_args_list] == shapes
     assert initial_states == [False, True] + [False] * (len(shapes) - 2)
     assert [c.args[0] for c in gather.call_args_list] == [1, 1, *budget_votes] + [1] * len(shapes)
 
 
 @pytest.mark.cpu_only
-def test_gdn_warmup_builds_mixed_batch_with_seven_drafts() -> None:
+@pytest.mark.parametrize(("budget", "prefill_tokens"), [(129, 1), (144, 16)])
+def test_gdn_warmup_builds_mixed_batch_with_seven_drafts(budget: int, prefill_tokens: int) -> None:
+    engine, resources = _mamba_engine(budget=budget, draft_len=7)
+    engine.model = SimpleNamespace(mamba_metadata_cls=GDNMambaMetadata)
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    engine._forward_warmup = Mock()
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+    mixed = [c.args[1] for c in create.call_args_list if c.args[2] == 16]
+    # The (1, 16) cross term also fits, even when the two candidates coincide.
+    assert mixed == [budget, 129]
+
     config = decoder_config(
-        max_batch_size=32, max_num_tokens=144, spec_config=MTPDecodingConfig(max_draft_len=7)
+        max_batch_size=32, max_num_tokens=budget, spec_config=MTPDecodingConfig(max_draft_len=7)
     )
     factory = decoder_warmup(config)._dummy_requests
     cache = SimpleNamespace(
@@ -1179,18 +1224,12 @@ def test_gdn_warmup_builds_mixed_batch_with_seven_drafts() -> None:
         ],
     )
     resources = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: cache})
-    shapes = GDNMambaMetadata.extra_warmup_shapes(
-        config.max_num_tokens, config.max_total_draft_tokens
-    )
-    mixed = next(shape for shape in shapes if shape.num_gen_requests == 16)
-    batch = factory.create_warmup_request(
-        resources, mixed.num_tokens, mixed.num_gen_requests, least_requests=False
-    )
+    batch = factory.create_warmup_request(resources, mixed[0], 16, least_requests=False)
 
     assert batch is not None
     assert len(batch.generation_requests) == 16
     assert all(len(req.py_draft_tokens) == 7 for req in batch.generation_requests)
-    assert sum(req.py_prompt_len for req in batch.context_requests) == 16
+    assert sum(req.py_prompt_len for req in batch.context_requests) == prefill_tokens
 
 
 @pytest.mark.cpu_only

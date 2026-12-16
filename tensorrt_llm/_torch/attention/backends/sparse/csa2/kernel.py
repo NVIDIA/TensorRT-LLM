@@ -477,12 +477,13 @@ def _glue_kernels():
         table) of an int64 ``[tables, 6]`` descriptor table of (source, destination,
         rows, columns, source row stride, destination row stride), at most
         ``max_columns`` columns of each, and with ``with_row_columns`` at most
-        ``row_columns[row]`` columns of row ``row``."""
+        ``row_columns[i]`` columns of row ``row_indices[i]`` (default ``i``)."""
 
         threads = 128
 
-        def __init__(self, with_row_columns: bool = False):
+        def __init__(self, with_row_columns: bool = False, with_row_indices: bool = False) -> None:
             self.with_row_columns = with_row_columns
+            self.with_row_indices = with_row_indices
 
         @cute.jit
         def __call__(
@@ -492,11 +493,12 @@ def _glue_kernels():
             max_rows: Int32,
             max_columns: Int32,
             row_columns: cute.Pointer,  # int32 [max_rows]
+            row_indices: cute.Pointer,  # int32 [max_rows]
             stream: cuda.CUstream,
         ):
-            self.kernel(descriptors, tables, max_rows, max_columns, row_columns).launch(
-                grid=[max_rows, tables, 1], block=[self.threads, 1, 1], stream=stream
-            )
+            self.kernel(
+                descriptors, tables, max_rows, max_columns, row_columns, row_indices
+            ).launch(grid=[max_rows, tables, 1], block=[self.threads, 1, 1], stream=stream)
 
         @cute.kernel
         def kernel(
@@ -506,16 +508,20 @@ def _glue_kernels():
             max_rows: Int32,
             max_columns: Int32,
             row_columns: cute.Pointer,
+            row_indices: cute.Pointer,
         ):
             tid, _, _ = cute.arch.thread_idx()
-            row, table, _ = cute.arch.block_idx()
+            index, table, _ = cute.arch.block_idx()
+            row = index
+            if cutlass.const_expr(self.with_row_indices):
+                row = Int32(tensor1d(row_indices, Int64(max_rows))[index])
             desc = tensor2d(descriptors, Int64(tables), Int64(6), Int64(6))
-            if Int64(row) < Int64(desc[table, 2]):
+            if 0 <= row and Int64(row) < Int64(desc[table, 2]):
                 columns = Int32(desc[table, 3])
                 if max_columns < columns:
                     columns = max_columns
                 if cutlass.const_expr(self.with_row_columns):
-                    bound = Int32(tensor1d(row_columns, Int64(max_rows))[row])
+                    bound = Int32(tensor1d(row_columns, Int64(max_rows))[index])
                     if bound < columns:
                         columns = bound
                 src = tensor1d(_int32_ptr(desc[table, 0]), Int64(2**62))
@@ -524,6 +530,10 @@ def _glue_kernels():
                 dst_base = Int64(row) * Int64(desc[table, 5])
                 for column in cutlass.range(tid, columns, self.threads):
                     dst[dst_base + Int64(column)] = src[src_base + Int64(column)]
+
+    TableCopyKernel.kernel.set_name_prefix(
+        TableCopyKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     # ------------------------------------------------------ K2: owner slots
 
@@ -2596,10 +2606,12 @@ def copy_tables_(
     max_rows: int,
     max_columns: int,
     row_columns: torch.Tensor | None = None,
+    row_indices: torch.Tensor | None = None,
 ) -> None:
     """Copy the leading ``max_columns`` columns (at most) of every table of the device int64
-    ``[tables, 6]`` ``table_copy_descriptor`` rows, none of them taller than ``max_rows``, in
-    one launch; ``row_columns`` (int32 ``[max_rows]``) caps row ``r`` at ``row_columns[r]``."""
+    ``[tables, 6]`` descriptors in one launch. For each of ``max_rows`` entries, copy the
+    corresponding ``row_indices`` row (default sequential), capped by ``row_columns``.
+    Both optional vectors are contiguous int32 ``[max_rows]``."""
     tables = int(descriptors.shape[0])
     if tables == 0 or max_rows == 0 or max_columns == 0:
         return
@@ -2617,15 +2629,25 @@ def copy_tables_(
             and row_columns.is_contiguous(),
             "CSA2 table copy row columns",
         )
+    with_row_indices = row_indices is not None
+    if with_row_indices:
+        _check(
+            row_indices.dtype == torch.int32
+            and row_indices.shape == (max_rows,)
+            and row_indices.device == descriptors.device
+            and row_indices.is_contiguous(),
+            "CSA2 table copy row indices",
+        )
     ns = _glue_kernels()
     _launch(
-        ("table_copy", with_row_columns, descriptors.device.index),
-        lambda: ns.TableCopyKernel(with_row_columns),
+        ("table_copy", with_row_columns, with_row_indices, descriptors.device.index),
+        lambda: ns.TableCopyKernel(with_row_columns, with_row_indices),
         _ptr(descriptors, align=8),
         tables,
         int(max_rows),
         int(max_columns),
         _ptr(row_columns if with_row_columns else descriptors, dtype=torch.int32),
+        _ptr(row_indices if with_row_indices else descriptors, dtype=torch.int32),
         _stream(descriptors.device),
     )
 
