@@ -3589,7 +3589,11 @@ class PeftCacheManager(BaseResourceManager):
         self.impl.mark_request_done(request)
 
     def shutdown(self):
-        pass
+        self._batch_peft_table = None
+        if getattr(self, "_lora_manager", None) is not None:
+            self._lora_manager._cpp_peft_cache_manager = None
+            self._lora_manager = None
+        self.impl = None
 
     def get_and_reset_batch_peft_table(
             self) -> Dict[int, list[TaskLayerModuleConfig]]:

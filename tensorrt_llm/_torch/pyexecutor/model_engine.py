@@ -1205,6 +1205,12 @@ class ModelEngine:
         self._release_cuda_graphs()
         if isinstance(self._runner, DecoderRunner):
             self._runner.attn_metadata = None
+            self._runner.spec_metadata = None
+            if release_model_owned_graphs and getattr(self._runner, "_model", None) is not None:
+                spec_worker = self._get_spec_worker()
+                release_ctx = getattr(spec_worker, "release_ctx_buffers", None)
+                if callable(release_ctx):
+                    release_ctx()
 
     def unwrap_compiled_model_for_refit(self) -> None:
         """Release compiled state before refit.
