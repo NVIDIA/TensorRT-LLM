@@ -1603,16 +1603,18 @@ def test_merge_requests_agg_helix_keeps_full_prompt():
 
 @pytest.mark.parametrize("is_disagg", [False, True], ids=["agg", "disagg"])
 @pytest.mark.parametrize(
-    "cp_config",
+    "cp_config,cp_size,cp_rank",
     [
-        CpConfig().model_dump(exclude_none=True),
-        {"cp_type": CpType.ULYSSES},
-        {"cp_type": CpType.RING},
+        (CpConfig().model_dump(exclude_none=True), 1, 0),
+        ({"cp_type": CpType.ULYSSES}, 1, 0),
+        ({"cp_type": CpType.RING}, 1, 0),
+        ({"cp_type": CpType.ULYSSES}, 2, 0),
+        ({"cp_type": CpType.ULYSSES}, 2, 1),
     ],
-    ids=["default", "ulysses", "ring"],
+    ids=["default", "ulysses", "ring", "ulysses_rank0", "ulysses_rank1"],
 )
-def test_merge_requests_single_cp_rank_merges_as_without_cp(cp_config, is_disagg):
-    """With one CP rank, a cp_type other than HELIX merges like no cp_config."""
+def test_merge_requests_preserves_full_prompt(cp_config, cp_size, cp_rank, is_disagg):
+    """Single-rank layouts and every Ulysses rank receive the complete prompt."""
     input_tokens = [1, 2, 3, 4, 5, 6, 7]
 
     def merged(config):
@@ -1626,8 +1628,8 @@ def test_merge_requests_single_cp_rank_merges_as_without_cp(cp_config, is_disagg
         return merge_requests(
             [RequestQueueItem(id=1, request=executor_request)],
             cp_config=config,
-            cp_rank=0,
-            cp_size=1,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
             exclude_last_generation_logits=False,
             is_disagg=is_disagg,
         )
@@ -1641,12 +1643,11 @@ def test_merge_requests_single_cp_rank_merges_as_without_cp(cp_config, is_disagg
     assert result[0].prompt_len == expected[0].prompt_len == len(input_tokens)
 
 
-@pytest.mark.parametrize("cp_type", [CpType.ULYSSES, CpType.RING])
-def test_merge_requests_rejects_unsupported_cp_type_with_context_parallelism(cp_type):
-    with pytest.raises(NotImplementedError, match=f"Unsupported cp type {cp_type.name}"):
+def test_merge_requests_rejects_unsupported_cp_type_with_context_parallelism():
+    with pytest.raises(NotImplementedError, match="Unsupported cp type RING"):
         merge_requests(
             [RequestQueueItem(1, Mock())],
-            cp_config={"cp_type": cp_type},
+            cp_config={"cp_type": CpType.RING},
             cp_rank=0,
             cp_size=2,
             exclude_last_generation_logits=False,
