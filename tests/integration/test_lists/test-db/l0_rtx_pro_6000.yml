@@ -117,6 +117,7 @@ l0_rtx_pro_6000:
   - accuracy/test_glm53_flash.py::TestGLM53FlashNVFP4::test_tep[tp_size=4-ep_size=4]
   - accuracy/modeling_v2/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/test_accuracy.py::TestModelingV2Qwen3527BFp8Sm120Tp4::test_gsm8k_and_shared_prefix_retrieval
   - accuracy/modeling_v2/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/test_accuracy.py::TestModelingV2Qwen3527BFp8Sm120Tp4::test_mtp3_gsm8k_and_acceptance
+  - accuracy/modeling_v2/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/test_accuracy.py::TestModelingV2Qwen3527BFp8Sm120Tp4::test_dflash7_gsm8k_and_acceptance
   # The four-rank collectives (host-mailbox and tp all-reduce): they skip below four GPUs in the one-GPU stage above.
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/comm
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_cutlass_ple_offload

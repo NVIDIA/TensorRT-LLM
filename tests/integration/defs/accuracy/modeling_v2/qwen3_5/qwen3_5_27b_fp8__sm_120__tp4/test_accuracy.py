@@ -242,7 +242,6 @@ class TestModelingV2Qwen3527BFp8Sm120Tp4(LlmapiAccuracyTestHarness):
         print(f"[AL] mtp3 acceptance_length = {acceptance_length:.3f}")
         assert_acceptance_length(self.MTP3_ACCEPTANCE_KEY, acceptance_length)
 
-    @pytest.mark.skip(reason="enabled when the DFlash drafter is wired into the target")
     def test_dflash7_gsm8k_and_acceptance(self, mocker):
         """GSM8K and acceptance length with the DFlash drafter at seven drafts.
 
