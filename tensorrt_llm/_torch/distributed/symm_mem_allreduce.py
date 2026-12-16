@@ -7,7 +7,7 @@ This module provides PyTorch Symmetric Memory-based allreduce operations,
 leveraging MULTIMEM hardware instructions.
 """
 
-from typing import Optional
+from typing import Optional, cast
 
 import torch
 import torch.distributed as dist
@@ -230,7 +230,7 @@ class SymmetricMemoryAllReduce(nn.Module):
 
         # Perform MULTIMEM allreduce
         # Pass group name string (matching vLLM's implementation)
-        group_name_str = str(self.group.group_name)
+        group_name_str = str(cast(dist.ProcessGroup, self.group).group_name)
         torch.ops.symm_mem.multimem_all_reduce_(
             self.buffer[: inp.numel()],
             "sum",
