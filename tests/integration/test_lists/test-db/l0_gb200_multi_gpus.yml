@@ -54,7 +54,7 @@ l0_gb200_multi_gpus:
   # MegaMoE serving path, online expert placement and combine tactics on four ranks.
   - unittest/_torch/moe/models/deepseek_v41/test_megamoe_layer.py
   - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_megamoe_placement[mid]
-  - unittest/_torch/moe/impls/test_trtllm_cutedsl_mega_moe.py::test_megamoe_quantized_combine_tactics_bitwise
+  - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py::test_megamoe_quantized_combine_tactics_bitwise
   # DSpark Markov chain, forked draft prep and peer buffers over IPC and MNNVL.
   - unittest/_torch/speculative/test_dspark_markov_chain.py
   - unittest/_torch/multi_gpu/test_dspark_group_draft_head.py
