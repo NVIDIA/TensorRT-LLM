@@ -53,13 +53,15 @@ def _cell_inputs(spec, rows=64, kv_rows=4096, seed=0):
 _CELLS = list(helix_sparse_prefill_mla.CELLS)
 # More heads than one 64-head call: the 128-head FlashMLA path.
 _WIDE = dict(_CELLS[0].spec, heads=96)
+# A user index_topk off FlashMLA's Top-K block: the indices are padded.
+_UNALIGNED_TOPK = dict(_CELLS[0].spec, topk=2052)
 
 
 @on_sm(103)
 @pytest.mark.parametrize(
     "spec, seed",
-    [(c.spec, zlib.crc32(c.why.encode())) for c in _CELLS] + [(_WIDE, 0)],
-    ids=[c.why[-12:] for c in _CELLS] + ["96 heads"],
+    [(c.spec, zlib.crc32(c.why.encode())) for c in _CELLS] + [(_WIDE, 0), (_UNALIGNED_TOPK, 0)],
+    ids=[c.why[-12:] for c in _CELLS] + ["96 heads", "topk 2052"],
 )
 def test_sparse_prefill_matches_reference(spec, seed):
     q_heads, w_uk, w_uv, kv, indices, scale = _cell_inputs(spec, seed=seed)

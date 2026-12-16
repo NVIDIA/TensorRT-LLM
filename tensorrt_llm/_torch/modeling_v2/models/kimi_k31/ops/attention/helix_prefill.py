@@ -49,6 +49,9 @@ if TYPE_CHECKING:
 
 #: Query head counts FlashMLA sparse prefill runs, smallest first.
 FLASH_MLA_HEADS = (64, 128)
+#: The Top-K width FlashMLA sparse prefill takes must be a multiple of its kernel's Top-K block: 64 for the 64-head
+#: kernel, 128 for the 128-head one. A multiple of 128 suits both.
+FLASH_MLA_TOPK_BLOCK = 128
 
 
 def _flash_mla_heads(heads: int) -> int:
@@ -105,6 +108,11 @@ class HelixSparsePrefillMLA(OpWrapper):
             q_concat[:, :heads, :kv_lora].transpose(0, 1),
         )
         copy_head_rows(q_pe, q_concat[:, :heads, kv_lora:])
+        # A Top-K width off the block (a user index_topk) is padded with unused (-1) indices.
+        topk = indices.shape[-1]
+        padded_topk = -(-topk // FLASH_MLA_TOPK_BLOCK) * FLASH_MLA_TOPK_BLOCK
+        if padded_topk != topk:
+            indices = torch.nn.functional.pad(indices, (0, padded_topk - topk), value=-1)
         latent = flash_mla_sparse_fwd(q_concat, kv, indices, softmax_scale)[0]
         bmm_out(latent[:, :heads].transpose(0, 1), w_uv.transpose(1, 2), out.transpose(0, 1))
         return out
