@@ -84,6 +84,7 @@ from .ops.comm.sp_collectives import (
 from .ops.gemm.fp8_head_gemm import MAX_ROWS as _FP8_HEAD_MAX_ROWS
 from .ops.gemm.fp8_head_gemm import fp8_head_gemm
 from .ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
+from .ops.moe.decode_moe_wide import new_workspace as new_decode_moe_wide_workspace
 from .ops.moe.prefill_moe import PrefillMoeWorkspace
 from .ops.quantization.fp8_head import empty_head_copy, quantize_head_into
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
@@ -769,6 +770,12 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         self.comm = _Comm(mapping, self.model_config.max_num_tokens)
         aux = AuxStream()
         scratch = SparseAttentionScratch(dims)
+        # decode_moe_wide's scratch for every MoE layer; expert parallelism does not run the kernel.
+        wide_workspace = (
+            None
+            if len(dims.expert_ids) != dims.num_experts
+            else new_decode_moe_wide_workspace(torch.device("cuda", torch.cuda.current_device()))
+        )
         self.layers = []
         for i, w in enumerate(self.w.layers):
             if w.attention_kind == LINEAR_ATTENTION:
@@ -779,7 +786,12 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
                 DenseMlp(w.mlp, dims, i)
                 if w.mlp_kind == DENSE_MLP
                 else MoeLayer(
-                    w.mlp, dims, i, aux, use_rejection_sampling=self.use_rejection_sampling
+                    w.mlp,
+                    dims,
+                    i,
+                    aux,
+                    wide_workspace=wide_workspace,
+                    use_rejection_sampling=self.use_rejection_sampling,
                 )
             )
             self.layers.append(
@@ -801,7 +813,12 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
                 m,
                 MlaLayer(m.attention, dims, layer, aux, scratch),
                 MoeLayer(
-                    m.mlp, dims, layer, aux, use_rejection_sampling=self.use_rejection_sampling
+                    m.mlp,
+                    dims,
+                    layer,
+                    aux,
+                    wide_workspace=wide_workspace,
+                    use_rejection_sampling=self.use_rejection_sampling,
                 ),
             )
         self._prefill = PrefillTarget(self)

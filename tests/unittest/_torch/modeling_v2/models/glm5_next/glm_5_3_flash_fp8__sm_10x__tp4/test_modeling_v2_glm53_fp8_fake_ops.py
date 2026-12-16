@@ -4,8 +4,8 @@
 
 Every op the target's library defines has a fake, ``fake_<op>``, that takes the op's schema
 arguments by name and in order, so an argument added to a schema without its fake fails here
-rather than at the first trace. Both ops then run under ``FakeTensorMode``, directly and through
-their op wrappers, and the wrappers' outputs have the shapes and dtypes the real ops write.
+rather than at the first trace. Every op then runs under ``FakeTensorMode``, directly and through
+its op wrapper, and the wrappers' outputs have the shapes and dtypes the real ops write.
 
 Nothing runs on a device: the tensors are fake. The target's library must be installed, though;
 without it the module is skipped.
@@ -31,9 +31,10 @@ except NoTarget as error:
 native_ops = _target.native_ops
 fake_ops = importlib.import_module(f"{_TARGET}.fake_ops")
 decode_moe_module = importlib.import_module(f"{_TARGET}.ops.moe.decode_moe")
+decode_moe_wide_module = importlib.import_module(f"{_TARGET}.ops.moe.decode_moe_wide")
 boundary_module = importlib.import_module(f"{_TARGET}.ops.comm.mhc_ar_boundary")
 
-# The shapes the kernels are compiled for (csrc/decodeMoe.h, csrc/mhcArBoundary.h).
+# The shapes the kernels are compiled for (csrc/decodeMoe.h, csrc/decodeMoeWide.h, csrc/mhcArBoundary.h).
 HIDDEN, INTER, EXPERTS, BLOCK = 4096, 512, 288, 128
 MULT, MIX = boundary_module.MULT, (2 + boundary_module.MULT) * boundary_module.MULT
 WORKSPACE_POINTERS = 3 * boundary_module.WORLD + 2
@@ -51,7 +52,12 @@ def _target_schemas() -> dict:
 
 def test_every_op_has_a_fake_taking_its_schema_arguments():
     schemas = _target_schemas()
-    assert {"decode_moe", "mhc_ar_boundary"} <= set(schemas), sorted(schemas)
+    assert {
+        "decode_moe",
+        "decode_moe_wide",
+        "decode_moe_wide_workspace_bytes",
+        "mhc_ar_boundary",
+    } <= set(schemas), sorted(schemas)
     for name, schema in schemas.items():
         fake = getattr(fake_ops, f"fake_{name}", None)
         assert fake is not None, f"fake_ops.py has no fake_{name} for {schema}"
@@ -124,6 +130,25 @@ def test_decode_moe_under_fake_tensor_mode(rows):
         wrapped = decode_moe_module.decode_moe(*inputs)
     _assert_like(out, (rows, HIDDEN), torch.bfloat16)
     _assert_like(wrapped, (rows, HIDDEN), torch.bfloat16)
+
+
+@pytest.mark.parametrize("rows", [1, decode_moe_wide_module.MAX_ROWS])
+def test_decode_moe_wide_under_fake_tensor_mode(rows):
+    with FakeTensorMode():
+        inputs = _decode_moe_inputs(rows)
+        workspace = _empty(native_ops.decode_moe_wide_workspace_bytes(), dtype=torch.uint8)
+        out = _empty(rows, HIDDEN, dtype=torch.bfloat16)
+        assert native_ops.decode_moe_wide(*inputs, out, workspace, False) is None
+        wrapped = decode_moe_wide_module.decode_moe_wide(*inputs, workspace)
+    _assert_like(out, (rows, HIDDEN), torch.bfloat16)
+    _assert_like(wrapped, (rows, HIDDEN), torch.bfloat16)
+
+
+def test_decode_moe_wide_workspace_bytes_fake_is_the_library_value():
+    """The fake reports the kernel's workspace size, which only the library knows."""
+    assert native_ops.decode_moe_wide_workspace_bytes() == (
+        fake_ops.fake_decode_moe_wide_workspace_bytes()
+    )
 
 
 @pytest.mark.parametrize("rows", [1, boundary_module.MAX_ROWS])

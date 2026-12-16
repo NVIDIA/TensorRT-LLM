@@ -225,7 +225,8 @@ def test_certified_cells(cell, certifying, stack):  # noqa: F811 — pytest reso
 
 
 def test_decode_graph_joins_shared_expert_before_adding(stack):
-    """Replaying different rows through both branches must reproduce eager execution."""
+    """Replaying different rows through both branches must reproduce eager execution. 40 rows:
+    past decode_moe_wide's 32, the step runs this op beside the shared expert's GEMMs."""
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.layers import (
@@ -259,8 +260,8 @@ def test_decode_graph_joins_shared_expert_before_adding(stack):
         moe_intermediate_local=inter,
         max_num_tokens=8192,
     )
-    layer = ffn.MoeLayer(weights, dims, 3, AuxStream())
-    x = torch.randn(8, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+    layer = ffn.MoeLayer(weights, dims, 3, AuxStream(), wide_workspace=None)
+    x = torch.randn(40, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
     layer.partial(x)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

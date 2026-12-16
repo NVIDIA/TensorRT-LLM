@@ -16,10 +16,12 @@ TRTLLM-gen FP8 block-scale runner, ``decode_moe`` and ``prefill_moe`` all read; 
 kernel also takes the shared expert in that layout, so the shared expert is kept in both.
 
 EP4 uses the grouped runner with a local expert window for every step. TP4 takes
-one of three paths by row count:
+one of four paths by row count:
 
-* up to four rows, or twelve with MTP rejection sampling: ``decode_moe``, routing,
-  the routed experts and the shared expert in persistent launches of up to four rows.
+* up to four rows, or eight with MTP rejection sampling: ``decode_moe``, routing, the routed
+  experts and the shared expert in persistent launches of up to four rows.
+* up to 32 rows: ``decode_moe_wide``, the same in one persistent launch whose experts run
+  on only the rows that select them, from the rows' 1 x 128 FP8 quantization.
 * more rows in a generation step: the router GEMM, the TRTLLM-gen runner (routing in the
   kernel) and the shared expert's two GEMMs, summed after the two branches join.
 * sequence-parallel prefill: ``prefill_moe`` on rows the caller quantized and gathered, with
@@ -31,6 +33,7 @@ The caller reduces the routed and shared partials once over the TP group.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 
@@ -42,7 +45,9 @@ from ..ops.activation.silu_and_mul import silu_and_mul
 from ..ops.gemm.dsv3_router_gemm import dsv3_router_gemm
 from ..ops.gemm.fp8_blockwise_gemm import fp8_blockwise_gemm
 from ..ops.moe.decode_moe import MAX_ROWS as DECODE_MOE_ROWS
-from ..ops.moe.decode_moe import MAX_SPLIT_ROWS, decode_moe
+from ..ops.moe.decode_moe import decode_moe
+from ..ops.moe.decode_moe_wide import MAX_ROWS as DECODE_MOE_WIDE_ROWS
+from ..ops.moe.decode_moe_wide import decode_moe_wide
 from ..ops.moe.fp8_block_scale_moe_runner import ROUTING_DEEPSEEK_V3, fp8_block_scale_moe_runner
 from ..ops.moe.prefill_moe import PrefillMoeWorkspace, prefill_moe
 from ..ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
@@ -192,12 +197,17 @@ class MoeLayer:
         layer_idx: int,
         aux: AuxStream,
         *,
+        wide_workspace: Optional[torch.Tensor],
         use_rejection_sampling: bool = False,
     ) -> None:
         self.expert_ids = dims.expert_ids
         self._expert_parallel = len(self.expert_ids) != dims.num_experts
-        # The persistent decode kernel assumes 288 experts of local width 512.
-        self._decode_rows = MAX_SPLIT_ROWS if use_rejection_sampling else DECODE_MOE_ROWS
+        # decode_moe_wide's scratch, one for every MoE layer of the model (its calls run in stream
+        # order); None under expert parallelism, which does not run it.
+        self.wide_workspace = wide_workspace
+        # Rows for decode_moe's launches of four (BF16 rows, the most accurate path): two launches
+        # with rejection sampling, where they take as long as one decode_moe_wide launch.
+        self._decode_rows = 2 * DECODE_MOE_ROWS if use_rejection_sampling else DECODE_MOE_ROWS
         self.aux = aux
         self.w = w
         self.hidden = dims.hidden
@@ -218,8 +228,10 @@ class MoeLayer:
         w = self.w
         flat = x.reshape(-1, self.hidden)
         logits = self.router_logits(flat)
-        if not self._expert_parallel and flat.shape[0] <= self._decode_rows:
-            out = decode_moe(
+        rows = flat.shape[0]
+        # The persistent decode kernels assume 288 experts of local width 512.
+        if not self._expert_parallel and rows <= DECODE_MOE_WIDE_ROWS:
+            operands = (
                 flat.contiguous(),
                 logits,
                 w.bias,
@@ -231,9 +243,13 @@ class MoeLayer:
                 w.s2,
                 *w.shared_decode,
             )
+            if rows <= self._decode_rows:
+                out = decode_moe(*operands)
+            else:
+                out = decode_moe_wide(*operands, self.wide_workspace)
             return out.view_as(x)
         x_fp8, x_scale = fp8_quantize_1x128(flat)
-        if flat.shape[0] <= _OVERLAP_MAX_ROWS:
+        if rows <= _OVERLAP_MAX_ROWS:
             routed, shared = self.aux.fork_join(
                 lambda: self._runner(logits, x_fp8, x_scale),
                 lambda: _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit),

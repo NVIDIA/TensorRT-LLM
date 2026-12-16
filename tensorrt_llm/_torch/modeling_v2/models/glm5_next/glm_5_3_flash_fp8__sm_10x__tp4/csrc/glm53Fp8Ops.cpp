@@ -19,6 +19,7 @@
 // or 16-byte accesses), so every operand's device, dtype, sizes, contiguity and, where it matters, alignment is
 // checked on the host before the launch.
 #include "glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/csrc/decodeMoe.h"
+#include "glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/csrc/decodeMoeWide.h"
 #include "glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/csrc/mhcArBoundary.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
 #include "tensorrt_llm/modeling_v2/common/torchLibrary.h"
@@ -27,6 +28,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 
+#include <algorithm>
 #include <cstdint>
 
 TRTLLM_MV2_NAMESPACE_BEGIN
@@ -57,13 +59,14 @@ void checkOperand(char const* op, char const* name, at::Tensor const& tensor, at
         op, ": ", name, " must start on a 16-byte boundary");
 }
 
-void decodeMoe(at::Tensor const& x, at::Tensor const& logits, at::Tensor const& bias, double scaling, double limit,
-    at::Tensor const& w31, at::Tensor const& s31, at::Tensor const& w2, at::Tensor const& s2, at::Tensor const& sw31,
-    at::Tensor const& ss31, at::Tensor const& sw2, at::Tensor const& ss2, at::Tensor& out, bool pdl)
+//! The operands of decode_moe and decode_moe_wide (op `op`, at most `maxRows` rows), checked, as kernel arguments.
+kernels::DecodeMoeArgs decodeMoeArgs(char const* op, int64_t maxRows, at::Tensor const& x, at::Tensor const& logits,
+    at::Tensor const& bias, double scaling, double limit, at::Tensor const& w31, at::Tensor const& s31,
+    at::Tensor const& w2, at::Tensor const& s2, at::Tensor const& sw31, at::Tensor const& ss31, at::Tensor const& sw2,
+    at::Tensor const& ss2, at::Tensor& out, bool pdl)
 {
-    char const* const op = "decode_moe";
-    TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 1 && x.size(0) <= kernels::kDecodeMoeMaxRows,
-        "decode_moe: x must be a CUDA [rows, hidden] tensor of 1 to ", kernels::kDecodeMoeMaxRows, " rows");
+    TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 1 && x.size(0) <= maxRows, op,
+        ": x must be a CUDA [rows, hidden] tensor of 1 to ", maxRows, " rows");
     int64_t const rows = x.size(0);
     int64_t const hidden = kernels::kDecodeMoeHidden;
     int64_t const inter = kernels::kDecodeMoeInter;
@@ -84,7 +87,6 @@ void decodeMoe(at::Tensor const& x, at::Tensor const& logits, at::Tensor const& 
     checkOperand(op, "ss2", ss2, device, at::kFloat, {hidden / block, inter / block}, Alignment::k16Bytes);
     checkOperand(op, "out", out, device, at::kBFloat16, {rows, hidden}, Alignment::kAny);
 
-    c10::cuda::CUDAGuard const deviceGuard{device};
     kernels::DecodeMoeArgs args{};
     args.x = x.data_ptr();
     args.logits = logits.data_ptr<float>();
@@ -102,11 +104,54 @@ void decodeMoe(at::Tensor const& x, at::Tensor const& logits, at::Tensor const& 
     args.limit = static_cast<float>(limit);
     args.rows = static_cast<int>(rows);
     args.pdl = pdl;
-    cudaError_t const err = kernels::decodeMoe(args, at::cuda::getCurrentCUDAStream(device.index()));
-    TORCH_CHECK(err != cudaErrorCooperativeLaunchTooLarge,
-        "decode_moe: the kernel needs all of its CTAs resident at once (one per SM), and this device cannot hold its "
-        "grid; it would hang rather than fail");
-    TORCH_CHECK(err == cudaSuccess, "decode_moe launch failed: ", cudaGetErrorString(err));
+    return args;
+}
+
+//! The launch result of decode_moe or decode_moe_wide (op `op`) as a Torch error.
+void checkDecodeMoeLaunch(char const* op, cudaError_t err)
+{
+    TORCH_CHECK(err != cudaErrorCooperativeLaunchTooLarge, op,
+        ": the kernel needs all of its CTAs resident at once (one per SM), and this device cannot hold its grid; it "
+        "would hang rather than fail");
+    TORCH_CHECK(err == cudaSuccess, op, " launch failed: ", cudaGetErrorString(err));
+}
+
+void decodeMoe(at::Tensor const& x, at::Tensor const& logits, at::Tensor const& bias, double scaling, double limit,
+    at::Tensor const& w31, at::Tensor const& s31, at::Tensor const& w2, at::Tensor const& s2, at::Tensor const& sw31,
+    at::Tensor const& ss31, at::Tensor const& sw2, at::Tensor const& ss2, at::Tensor& out, bool pdl)
+{
+    char const* const op = "decode_moe";
+    kernels::DecodeMoeArgs const args = decodeMoeArgs(op, kernels::kDecodeMoeMaxRows, x, logits, bias, scaling, limit,
+        w31, s31, w2, s2, sw31, ss31, sw2, ss2, out, pdl);
+    c10::cuda::CUDAGuard const deviceGuard{x.device()};
+    checkDecodeMoeLaunch(op, kernels::decodeMoe(args, at::cuda::getCurrentCUDAStream(x.device().index())));
+}
+
+void decodeMoeWide(at::Tensor const& x, at::Tensor const& logits, at::Tensor const& bias, double scaling, double limit,
+    at::Tensor const& w31, at::Tensor const& s31, at::Tensor const& w2, at::Tensor const& s2, at::Tensor const& sw31,
+    at::Tensor const& ss31, at::Tensor const& sw2, at::Tensor const& ss2, at::Tensor& out, at::Tensor& workspace,
+    bool pdl)
+{
+    char const* const op = "decode_moe_wide";
+    // The activation, the clamped SwiGLU times the routing weight (at most limit^2 max(1, scaling) in magnitude),
+    // travels as e4m3.
+    TORCH_CHECK(limit > 0. && limit * limit * std::max(1., scaling) <= kernels::kDecodeMoeWideMaxActivation, op,
+        ": limit^2 max(1, scaling) must be in (0, ", kernels::kDecodeMoeWideMaxActivation, "], got limit ", limit,
+        " and scaling ", scaling);
+    kernels::DecodeMoeArgs const args = decodeMoeArgs(op, kernels::kDecodeMoeWideMaxRows, x, logits, bias, scaling,
+        limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2, out, pdl);
+    checkOperand(
+        op, "workspace", workspace, x.device(), at::kByte, {kernels::kDecodeMoeWideWorkspaceBytes}, Alignment::kAny);
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(workspace.data_ptr()) % kernels::kDecodeMoeWideWorkspaceAlignment == 0, op,
+        ": workspace must start on a ", kernels::kDecodeMoeWideWorkspaceAlignment, "-byte boundary");
+    c10::cuda::CUDAGuard const deviceGuard{x.device()};
+    checkDecodeMoeLaunch(
+        op, kernels::decodeMoeWide(args, workspace.data_ptr(), at::cuda::getCurrentCUDAStream(x.device().index())));
+}
+
+int64_t decodeMoeWideWorkspaceBytes()
+{
+    return kernels::kDecodeMoeWideWorkspaceBytes;
 }
 
 void mhcArBoundary(at::Tensor const& partial, at::Tensor const& workspace, int64_t rank, at::Tensor const& residual,
@@ -198,6 +243,11 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         "decode_moe(Tensor x, Tensor logits, Tensor bias, float scaling, float limit, Tensor w31, Tensor s31, "
         "Tensor w2, Tensor s2, Tensor sw31, Tensor ss31, Tensor sw2, Tensor ss2, Tensor(a!) out, bool pdl) -> ()");
     m.def(
+        "decode_moe_wide(Tensor x, Tensor logits, Tensor bias, float scaling, float limit, Tensor w31, Tensor s31, "
+        "Tensor w2, Tensor s2, Tensor sw31, Tensor ss31, Tensor sw2, Tensor ss2, Tensor(a!) out, Tensor(b!) workspace, "
+        "bool pdl) -> ()");
+    m.def("decode_moe_wide_workspace_bytes() -> int");
+    m.def(
         "mhc_ar_boundary(Tensor partial, Tensor workspace, int rank, Tensor residual, Tensor post, Tensor comb, "
         "Tensor fn, Tensor scale, Tensor base, Tensor norm_weight, int sinkhorn_iters, float norm_eps, "
         "float hc_eps, float sinkhorn_eps, float post_mult, float layer_input_eps, Tensor(a!) residual_out, "
@@ -209,10 +259,12 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl("decode_moe", &TRTLLM_MV2_NS::decodeMoe);
+    m.impl("decode_moe_wide", &TRTLLM_MV2_NS::decodeMoeWide);
     m.impl("mhc_ar_boundary", &TRTLLM_MV2_NS::mhcArBoundary);
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CompositeExplicitAutograd, m)
 {
+    m.impl("decode_moe_wide_workspace_bytes", &TRTLLM_MV2_NS::decodeMoeWideWorkspaceBytes);
     m.impl("mhc_ar_boundary_max_rows", &TRTLLM_MV2_NS::mhcArBoundaryMaxRows);
 }

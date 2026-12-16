@@ -4,8 +4,8 @@
 
 The loader imports this module right after the target is found in the family
 library, so a fake for an op the library does not define fails the load. The kernel
-ops write their outputs in place and return nothing; ``mhc_ar_boundary_max_rows`` is a
-device query. Each fake is named ``fake_<op>``
+ops write their outputs in place and return nothing; ``decode_moe_wide_workspace_bytes``
+and ``mhc_ar_boundary_max_rows`` are queries. Each fake is named ``fake_<op>``
 and takes the op's schema arguments by their schema names, in schema order; the
 target's fake-op test checks both against the library.
 """
@@ -22,6 +22,19 @@ def fake_decode_moe(
     x, logits, bias, scaling, limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2, out, pdl
 ):
     return None
+
+
+@torch.library.register_fake(f"{_NS}::decode_moe_wide")
+def fake_decode_moe_wide(
+    x, logits, bias, scaling, limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2, out, workspace, pdl
+):
+    return None
+
+
+@torch.library.register_fake(f"{_NS}::decode_moe_wide_workspace_bytes")
+def fake_decode_moe_wide_workspace_bytes():
+    # The kernel's workspace size (kDecodeMoeWideWorkspaceBytes); the fake-op test checks it.
+    return 1439744
 
 
 @torch.library.register_fake(f"{_NS}::mhc_ar_boundary")
