@@ -25,19 +25,19 @@ Workspace:
 
 Kernels:
     * Family of the current GPU (target.kernel_family()): "tcgen05" on B200, GB300 and Rubin, "sm120" on RTX PRO 6000.
-    * pv: None or "fp8" selects NVFP4 QK and FP8 PV on all supported families.
-      On sm120, "nvfp4" selects NVFP4 for both products.
+    * pv: None or "fp8" selects FP8 PV on all supported families. On sm120, "nvfp4" selects NVFP4 PV.
+    * qk: None or "nvfp4" selects NVFP4 QK on all supported families. On tcgen05, "mxfp8" selects MXFP8 QK.
     * Sequences of at least min_seq_len(pv) tokens: one token, or one key tile of 128 for "fp8" on sm120.
-    * A family package deco_attention/<family> exports DEFAULT_PV, pv_formats, max_comp_channels, min_seq_len,
-      workspace_size, prepare, attention and basis; the functions here check the caller's arguments (ValueError),
-      resolve the defaults and forward resolved values to it: the compensation of a call as inputs.Compensation, a
-      basis as the tuple of its tensors (runtime.Basis).
+    * A family package deco_attention/<family> exports DEFAULT_PV, DEFAULT_QK, pv_formats, qk_formats,
+      max_comp_channels, min_seq_len, workspace_size, prepare, attention and basis; the functions here check the
+      caller's arguments (ValueError), resolve the defaults and forward resolved values to it: the compensation of a
+      call as inputs.Compensation, a basis as the tuple of its tensors (runtime.Basis).
 
-Compensation (the switches of prepare; workspace_size takes rank and bases):
+Compensation (the switches of prepare; workspace_size takes rank, bases, qk and qk_smoothing):
     * rank: the channels (r_q, r_k) of the two compensation terms, multiples of 16 with r_q + r_k at most
-      max_comp_channels(): 64, or 128 on a target with the 256-channel QK. An int r is (r, r); None is half of
-      max_comp_channels() each. The Q-residual term compensates the rounding residual of Q on r_q directions, the
-      K-residual term that of K on r_k directions; 0 drops a term.
+      max_comp_channels(qk) (NVFP4: 128 on tcgen05, 64 on sm120; MXFP8: 64 on tcgen05). An int r is (r, r); None
+      selects target.default_rank(qk) for each term. The Q-residual term compensates the rounding residual of Q on r_q
+      directions, the K-residual term that of K on r_k directions; 0 drops a term.
     * bases: "shared" uses the leading eigenvectors of the sum of the trace-normalized Q and K Gram matrices.
       "separate" projects the Q residual onto the leading eigenvectors of Gk and the K residual onto those of Gq.
       With a single separate term only the other operand supplies its basis.
@@ -60,25 +60,23 @@ from typing import NamedTuple
 import torch
 
 from . import target
-from .constants import BASES, HEAD_DIM, RESCALE_THRESHOLDS
+from .constants import BASES, DEFAULT_QK, HEAD_DIM, RESCALE_THRESHOLDS
 from .inputs import Compensation, rank_pair, sample_rows
 from .runtime import Basis
 
 
 class Operands(NamedTuple):
-    """What prepare returns and attention takes: the kernel (PV format, rank), the shape (batch, seq_len, heads)
-    and the buffers of the call, name -> view into the workspace (the operands and the scratch of the attention)."""
+    """What prepare returns and attention takes: the kernel (PV format, rank, QK format), the shape (batch, seq_len,
+    heads) and the buffers of the call, name -> view into the workspace (the operands and the scratch of the
+    attention)."""
 
     pv: str
     rank: tuple[int, int]
     shape: tuple[int, int, int]
     buffers: dict[str, torch.Tensor]
-    # the caller's valid prefix lengths (int32 [B], read in place by the attention), or None
     valid_seq_lens: torch.Tensor | None = None
-    # the compensation basis of the call: FP32 [B, H, directions, 128] in the rotated frame, the leading direction
-    # last; a pair (basis of the Q-residual term, basis of the K-residual term) with two terms on bases "separate";
-    # None without compensation channels. The basis the caller passed, or views into the workspace (prepare: basis)
     basis: torch.Tensor | Basis | None = None
+    qk: str = DEFAULT_QK
 
 
 def pv_formats() -> tuple[str, ...]:
@@ -86,9 +84,15 @@ def pv_formats() -> tuple[str, ...]:
     return target.family().pv_formats()
 
 
-def max_comp_channels() -> int:
-    """Return the most compensation channels r_q + r_k of the current target: 64, or 128 with the 256-channel QK."""
-    return target.family().max_comp_channels()
+def qk_formats() -> tuple[str, ...]:
+    """Return the QK formats of the kernels of the current target, among "nvfp4" and "mxfp8"."""
+    return target.family().qk_formats()
+
+
+def max_comp_channels(qk: str | None = None) -> int:
+    """Return the most compensation channels r_q + r_k of the current target for QK format `qk` (None: default)."""
+    resolved = target.resolve_qk(qk)
+    return target.family().max_comp_channels(resolved)
 
 
 def rescale_thresholds(pv: str | None = None) -> tuple[float, ...]:
@@ -97,26 +101,27 @@ def rescale_thresholds(pv: str | None = None) -> tuple[float, ...]:
     return RESCALE_THRESHOLDS[_family(pv)[1]]
 
 
-def _family(pv: str | None) -> tuple[ModuleType, str]:
-    """Check pv; return the target's family and the PV format of its kernel: pv, or the family's default."""
+def _family(pv: str | None, qk: str | None = None) -> tuple[ModuleType, str, str]:
+    """Check pv and qk; return (family, resolved_pv, resolved_qk)."""
     family = target.family()
     if pv is None:
-        return family, family.DEFAULT_PV
-    if pv not in family.pv_formats():
+        pv = family.DEFAULT_PV
+    elif pv not in family.pv_formats():
         raise ValueError(
             f"pv {pv!r} is not offered on {target.arch()}: the PV formats of this target are "
             f"{family.pv_formats()}"
         )
-    return family, pv
+    resolved_qk = target.resolve_qk(qk)
+    return family, pv, resolved_qk
 
 
 def _terms(
-    rank: int | tuple[int, int] | list[int] | None, bases: str
+    rank: int | tuple[int, int] | list[int] | None, bases: str, qk: str = DEFAULT_QK
 ) -> tuple[tuple[int, int], str, float]:
     """Resolve the rank, eigensolver variant and Q contribution for shared and single-operand bases."""
     if bases not in BASES:
         raise ValueError(f"bases {bases!r} is not one of {BASES}")
-    rank = rank_pair(rank)
+    rank = rank_pair(rank, qk)
     if bases == "separate" and not all(rank):
         return rank, "shared", 0.0 if rank[1] == 0 else 1.0
     return rank, bases, 0.5
@@ -124,7 +129,7 @@ def _terms(
 
 def min_seq_len(pv: str | None = None) -> int:
     """Return the shortest sequence that the kernel of PV format pv (None: the family's default) takes."""
-    family, pv = _family(pv)
+    family, pv, _ = _family(pv)
     return family.min_seq_len(pv)
 
 
@@ -259,13 +264,16 @@ def workspace_size(
     rank: int | tuple[int, int] | None = None,
     *,
     bases: str = "shared",
+    qk: str | None = None,
+    qk_smoothing: bool = False,
 ) -> int:
-    """Return the bytes of workspace that one call of this shape, rank and bases needs on `device`, whose SM count
-    sets the launch plans: the operands, the scratch of the preparation and the scratch of the attention."""
-    family, pv = _family(pv)
-    rank, bases, _ = _terms(rank, bases)
+    """Return the bytes of workspace that one call of this shape, PV/QK format, rank, bases and smoothing needs."""
+    family, pv, qk = _family(pv, qk)
+    if not isinstance(qk_smoothing, bool):
+        raise ValueError(f"qk_smoothing must be a bool, got {qk_smoothing!r}")
+    rank, bases, _ = _terms(rank, bases, qk)
     _check_seq_len(family, pv, seq_len)
-    return family.workspace_size(batch, seq_len, heads, device, pv, rank, bases)
+    return family.workspace_size(batch, seq_len, heads, device, pv, rank, bases, qk, qk_smoothing)
 
 
 def prepare(
@@ -281,6 +289,9 @@ def prepare(
     bases: str = "shared",
     grams: torch.Tensor | None = None,
     basis: torch.Tensor | Basis | None = None,
+    qk: str | None = None,
+    qk_smoothing: bool = False,
+    k_mean: torch.Tensor | None = None,
 ) -> Operands:
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
@@ -288,8 +299,9 @@ def prepare(
         q, k, v: BF16 [B, S, H, 128] on one device, at 256-byte aligned addresses (as every allocation and every view
             at an offset of a multiple of 128 elements is): contiguous, or the slices of a fused projection
             [B, S, Hq + 2 Hkv, 128], whose tokens the kernels read in place at the projection's pitch.
-        workspace: uint8 [>= workspace_size(B, S, H, device, pv, rank, bases=bases)] on that device, 256-byte aligned,
-            any content.
+        workspace: uint8 [>= workspace_size(B, S, H, device, pv, rank, bases=bases, qk=qk, qk_smoothing=qk_smoothing)]
+            on that device, 256-byte aligned, any content.
+        pv: PV format ("fp8" or "nvfp4", None selects the GPU default).
         rank, bases: the compensation channels and their bases (module docstring).
         rows: int32 [m] on that device at a 16-byte aligned address, not empty: the tokens the Gram matrices of Q and
             of K are estimated on; a pair (rows of Q, rows of K) gives each operand its own.
@@ -297,8 +309,9 @@ def prepare(
             * A caller's draw should hold at least twice the channels of the larger term where the sequence has that
               many tokens, as the default draw does; the kernels clamp a row outside [0, S) to the sequence.
         grams: FP32 [2, B, H, 128, 128] on the input device. The matrices of Q and K, in that order, are read in
-            place before trace normalization and must lie outside the workspace. A packed sequence can pass
-            modality_grams(...). Mutually exclusive with rows and basis.
+            place before trace normalization and must lie outside the workspace. When qk_smoothing is True, grams must
+            be mean outer products matching the sample weights of k_mean (as modality_grams and modality_k_mean
+            produce). Mutually exclusive with rows and basis.
         basis: None, or Operands.basis of an earlier call of this batch, heads, rank and bases: the preparation then
             runs no eigensolver and reads the tensors in place, and rows is not used.
             * Operands.basis of a call that computed its basis is a view into the workspace. A later call on that
@@ -307,6 +320,12 @@ def prepare(
               Nothing detects an overwritten view, so a basis that is to outlive other calls is cloned first.
             * A basis that overlaps the bytes of this call in the workspace must be the view of such a call
               (ValueError otherwise); a clone lies anywhere else.
+        qk: QK format ("nvfp4" or "mxfp8", None selects the GPU default).
+        qk_smoothing: True selects the fused Q/K smoothing of the preparation (constants.py). K is centered by its
+            sampled channel mean, then each channel of Q is multiplied and that of K divided by a factor in
+            [1/32, 32] that equalizes their RMS, before rotation and quantization. Mutually exclusive with basis.
+        k_mean: required when both qk_smoothing and grams are given: contiguous FP32 [B, H, 128] weighted mean of K
+            on the input device, outside the workspace, matching the sample weights of grams (e.g. modality_k_mean).
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
             * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, S) positions: it attends
               only its valid keys, its output rows from n on are zero, and q, k and v from n on have no influence.
@@ -319,8 +338,10 @@ def prepare(
               [B, seq_len] of the valid prefixes, arange(seq_len) < valid_seq_lens[:, None]. Eager calls can reuse
               the draw for the same mask while its version counter matches. Inference tensors are sampled each time.
     """
-    family, pv = _family(pv)
-    rank, bases, q_weight = _terms(rank, bases)
+    family, pv, qk = _family(pv, qk)
+    if not isinstance(qk_smoothing, bool):
+        raise ValueError(f"qk_smoothing must be a bool, got {qk_smoothing!r}")
+    rank, bases, q_weight = _terms(rank, bases, qk)
     shape, device = _check(None, None, token_views=True, q=q, k=k, v=v)
     _check_seq_len(family, pv, shape[1])
     if (
@@ -341,10 +362,13 @@ def prepare(
         )
     rows_q = rows_k = None
     compensated = rank != (0, 0)
+    needs_stats = compensated or qk_smoothing
+    if k_mean is not None and (not qk_smoothing or grams is None):
+        raise ValueError("k_mean is only used when both qk_smoothing and grams are given")
     if grams is not None:
-        if not compensated or rows is not None or basis is not None:
+        if not needs_stats or rows is not None or basis is not None:
             raise ValueError(
-                "grams requires compensation channels and cannot be combined with rows or basis"
+                "grams requires compensation channels or qk_smoothing and cannot be combined with rows or basis"
             )
         gram_shape = (2, shape[0], shape[2], HEAD_DIM, HEAD_DIM)
         if not _read_in_place(grams, torch.float32, device) or tuple(grams.shape) != gram_shape:
@@ -358,11 +382,30 @@ def prepare(
             and workspace_start < gram_start + grams.nbytes
         ):
             raise ValueError("grams overlaps the preparation workspace")
+        if qk_smoothing:
+            km_shape = (shape[0], shape[2], HEAD_DIM)
+            if (
+                k_mean is None
+                or not _read_in_place(k_mean, torch.float32, device)
+                or tuple(k_mean.shape) != km_shape
+            ):
+                raise ValueError(
+                    f"qk_smoothing with grams requires k_mean as a contiguous FP32 tensor {km_shape} "
+                    f"on {device} at a 16-byte aligned address"
+                )
+            k_mean_start = k_mean.data_ptr()
+            if (
+                k_mean_start < workspace_start + workspace.numel()
+                and workspace_start < k_mean_start + k_mean.nbytes
+            ):
+                raise ValueError("k_mean overlaps the preparation workspace")
     elif basis is not None:
         if not compensated:
             raise ValueError(f"rank {rank} has no compensation channels and takes no basis")
+        if qk_smoothing:
+            raise ValueError("qk_smoothing cannot be combined with a caller-supplied basis")
         basis = _basis_tensors(basis, bases, shape, device)
-    elif compensated:
+    elif needs_stats:
         if rows is None:
             rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
         elif isinstance(rows, (tuple, list)):
@@ -381,13 +424,15 @@ def prepare(
     elif rows is not None:
         raise ValueError(f"rank {rank} has no compensation channels and takes no rows")
     map_rows = rows_q is not None and rows is None and lens is not None
-    comp = Compensation(rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams)
-    buffers = family.prepare(q, k, v, workspace, pv, lens, comp)
+    comp = Compensation(
+        rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams, qk_smoothing, k_mean
+    )
+    buffers = family.prepare(q, k, v, workspace, pv, lens, comp, qk)
     if compensated and basis is None:
         basis = family.basis(buffers, pv, bases)
     if basis is not None and len(basis) == 1:
         basis = basis[0]
-    return Operands(pv, rank, shape[:3], buffers, lens, basis)
+    return Operands(pv, rank, shape[:3], buffers, lens, basis, qk)
 
 
 def attention(
@@ -415,5 +460,6 @@ def attention(
         operands.rank,
         operands.valid_seq_lens,
         float(rescale_threshold),
+        operands.qk,
     )
     return out

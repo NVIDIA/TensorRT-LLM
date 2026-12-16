@@ -135,11 +135,26 @@ slurm_install_setup() {
         fi
 
         nvidia-smi && nvidia-smi -q && nvidia-smi topo -m
+        local _fat_root=""
+        local _fat_sqsh_dir="${FAT_SQSH_DIR:-/opt/trtllm-fat}"
         if [[ "${SKIP_INSTALL:-0}" == "1" ]]; then
-            # Fat sqsh: source tree and packages are already in the container at /tmp/TensorRT-LLM/.
-            echo "SKIP_INSTALL=1: using the source and wheel pre-baked in fat sqsh at /tmp/TensorRT-LLM/"
+            if [ -f "$_fat_sqsh_dir/trtllm_installed.txt" ] && [ -d "$_fat_sqsh_dir/TensorRT-LLM/src" ]; then
+                _fat_root="$_fat_sqsh_dir"
+            elif [ -f "$resourcePathNode/trtllm_installed.txt" ] && [ -d "$resourcePathNode/TensorRT-LLM/src" ]; then
+                _fat_root="$resourcePathNode"
+            else
+                echo "WARNING: SKIP_INSTALL=1 but pre-baked TensorRT-LLM tree was not found under $_fat_sqsh_dir or $resourcePathNode; falling back to full install."
+            fi
+        fi
+        if [[ -n "$_fat_root" ]]; then
+            # Fat sqsh: source tree and packages are already in the container.
+            echo "SKIP_INSTALL=1: using the source and wheel pre-baked in fat sqsh at ${_fat_root}/TensorRT-LLM/"
             _fat_sqsh_hit=true
             resourcePathNode=/tmp
+            if [[ "$_fat_root" != "$resourcePathNode" ]]; then
+                rm -rf "$resourcePathNode/TensorRT-LLM"
+                ln -sfn "$_fat_root/TensorRT-LLM" "$resourcePathNode/TensorRT-LLM"
+            fi
             download_cpp_tests
             remove_artifactory_netrc
         else

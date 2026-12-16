@@ -35,17 +35,16 @@ from ...runtime import Layout
 from . import launch, prep
 
 
-def layout(b: int, s: int, h: int, nsm: int, rank: tuple[int, int], bases: str) -> Layout:
-    """Return the buffers of one call in their order in the workspace, name -> (dtype, shape), with T key tiles.
-    The operands, which the preparation writes and the attention reads, then the scratch of both (that of the
-    preparation follows the rank (r_q, r_k) of the compensation terms and the bases kind):
-        q4, k4                  the QK channels as E2M1 in the first bytes of a token row
-        q_sf, k_sf              UE4M3 per token and 16 channels, in the scale atoms of the QK MMA
-        v8                      E4M3 V minus its means of every 128 keys
-        v_mean                  BF16, one row per 16 keys (a tile's mean in all 8 of its rows), divided by v8_scale
-        score_scale, v8_scale   one float32 each
-        v_flags                 one int32 per key tile: a NaN in v8 or a non-finite v_mean
-    """
+def layout(
+    b: int,
+    s: int,
+    h: int,
+    nsm: int,
+    rank: tuple[int, int],
+    bases: str,
+    qk_smoothing: bool = False,
+) -> Layout:
+    """Return the buffers of one call in their order in the workspace, name -> (dtype, shape), with T key tiles."""
     tiles = key_tiles(s)
     return {
         "q4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
@@ -57,7 +56,7 @@ def layout(b: int, s: int, h: int, nsm: int, rank: tuple[int, int], bases: str) 
         "score_scale": (torch.float32, (1,)),
         "v8_scale": (torch.float32, (1,)),
         "v_flags": (torch.int32, (b, h, tiles)),
-        **prep.scratch(b, s, h, nsm, rank, bases),
+        **prep.scratch(b, s, h, nsm, rank, bases, qk_smoothing),
         **launch.scratch(b, s, h, nsm),
     }
 

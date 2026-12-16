@@ -252,9 +252,11 @@ def basis_kernel(
     *,
     rank: cutlass.Constexpr,
     separate: cutlass.Constexpr,
+    qk_smoothing: cutlass.Constexpr = False,
+    tr_p=None,
+    k_mean_p=None,
 ):
-    """Run the basis launch of the FP8-PV kernel: basis_cta with the scan and the pass of the smoothed V. ut_q_p,
-    ut_k_p, those from rows_q_p to weight_k, rows_mode, rank and separate: the arguments of its eigenproblems."""
+    """Run the basis launch of the FP8-PV kernel: basis_cta with the scan and the pass of the smoothed V."""
     basis_cta(
         q_p,
         k_p,
@@ -281,6 +283,7 @@ def basis_kernel(
         lens_p,
         rank,
         separate,
+        (tr_p, k_mean_p) if cutlass.const_expr(qk_smoothing) else None,
     )
 
 

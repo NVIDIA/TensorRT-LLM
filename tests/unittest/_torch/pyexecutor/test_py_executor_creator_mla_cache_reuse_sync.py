@@ -127,6 +127,7 @@ class _DummyPyExecutor:
         self.execution_stream = execution_stream
         self.started = False
         self.closed = False
+        self._resources_released = False
         self.device_id = 0
 
     def shutdown(self):
@@ -155,6 +156,10 @@ class _DummyKvCacheCreator:
 
     def try_prepare_estimation(self, encoder_profile_scope=None):
         """Skip estimation phase (no-op)."""
+        return False
+
+    def can_reuse_kv_cache_manager_after_estimation(self, resources, final_max_seq_len):
+        """Default test double does not use in-place expansion."""
         return False
 
     def release_encoder_profile_output(self):
@@ -201,6 +206,7 @@ class _DummyModelEngine:
             max_seq_len: Effective sequence length reported by the model engine.
         """
         self.warmup_purpose = None
+        self.moe_load_balancer = None
         self.attn_runtime_features = attn_runtime_features
         self.metrics = {}
         self.max_seq_len = max_seq_len
@@ -335,6 +341,7 @@ def _run_create_py_executor(
     llm_args.enable_chunked_prefill = enable_chunked_prefill
     fake_mapping = SimpleNamespace(
         rank=0,
+        world_size=1,
         tp_size=1,
         pp_size=1,
         has_pp=lambda: False,
@@ -651,6 +658,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(
             attn_runtime_features=kwargs["attn_runtime_features"],
             mm_encoder_cache=None,
             metrics={},
+            moe_load_balancer=None,
             set_warmup_purpose=lambda purpose: None,
             spec_config=None,
         )
@@ -1070,9 +1078,13 @@ def test_mla_sm121_fallback_preserves_cache_reuse_and_disables_chunked_prefill(
     assert runtime_chunked_prefill is False
 
 
-@pytest.mark.parametrize("estimate", [False, True])
-def test_startup_allocation_phases(monkeypatch, estimate):
-    """Verify real creator timing across direct and profiling-based allocation."""
+@pytest.mark.parametrize(
+    "estimate, reuse_in_place",
+    [(False, False), (True, False), (True, True)],
+    ids=["direct", "estimated_rebuild", "estimated_in_place"],
+)
+def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
+    """Verify real creator timing across direct, rebuild, and in-place expansion allocation."""
     from tensorrt_llm._startup import _StartupTimer
 
     timers = []
@@ -1091,12 +1103,21 @@ def test_startup_allocation_phases(monkeypatch, estimate):
         def try_prepare_estimation(self, encoder_profile_scope=None):
             return estimate
 
+        def can_reuse_kv_cache_manager_after_estimation(self, resources, final_max_seq_len):
+            return reuse_in_place
+
         def build_managers(self, resources, estimating_kv_cache):
             events.append(("allocate", estimating_kv_cache))
             super().build_managers(resources, estimating_kv_cache)
 
-        def configure_kv_cache_capacity(self, executor):
-            events.append(("profile", executor.model_engine.warmup_purpose))
+        def configure_kv_cache_capacity(self, executor, *, preserve_kv_cache_managers=False):
+            events.append(
+                ("profile", executor.model_engine.warmup_purpose, preserve_kv_cache_managers)
+            )
+
+        def expand_managers(self, resources, final_max_seq_len):
+            events.append(("expand", final_max_seq_len))
+            return True
 
         def teardown_managers(self, resources):
             events.append(("teardown", None))
@@ -1124,10 +1145,24 @@ def test_startup_allocation_phases(monkeypatch, estimate):
             "final_executor_creation",
         }
     ]
-    if estimate:
+    if estimate and reuse_in_place:
         assert events == [
             ("allocate", True),
-            ("profile", "memory_profiling"),
+            ("profile", "memory_profiling", True),
+            ("expand", 128),
+        ]
+        assert allocation_phases == [
+            "profiling_kv_cache_allocation",
+            "profiling_executor_creation",
+            "memory_profiling_and_capacity",
+            "profiling_resource_teardown",
+            "final_kv_cache_allocation",
+            "final_executor_creation",
+        ]
+    elif estimate:
+        assert events == [
+            ("allocate", True),
+            ("profile", "memory_profiling", False),
             ("teardown", None),
             ("allocate", False),
         ]
@@ -1177,26 +1212,40 @@ def test_decode_only_worker_skips_kv_cache_estimation(monkeypatch, decode_only):
     assert skip_est_args == [decode_only]
 
 
-@pytest.mark.parametrize("failure_stage", ["profiling", "allocation", "rebind"])
+@pytest.mark.parametrize("failure_stage", ["profiling", "allocation", "rebind", "expand_preserved"])
 def test_failed_resource_transition_closes_executor(monkeypatch, failure_stage):
     executors = []
+    torn_down = []
+    preserved_resources_ref = []
 
     class FailingCacheCreator(_DummyKvCacheCreator):
         def try_prepare_estimation(self, encoder_profile_scope=None):
             return True
 
-        def configure_kv_cache_capacity(self, executor):
+        def can_reuse_kv_cache_manager_after_estimation(self, resources, final_max_seq_len):
+            return failure_stage == "expand_preserved"
+
+        def configure_kv_cache_capacity(self, executor, *, preserve_kv_cache_managers=False):
             executors.append(executor)
             if failure_stage == "profiling":
                 raise RuntimeError("startup failure")
+            if preserve_kv_cache_managers:
+                executor.resource_manager = None
+                executor._resources_released = True
 
         def teardown_managers(self, resources):
-            resources.pop(ResourceManagerType.KV_CACHE_MANAGER)
+            torn_down.append(ResourceManagerType.KV_CACHE_MANAGER in resources)
+            resources.pop(ResourceManagerType.KV_CACHE_MANAGER, None)
 
         def build_managers(self, resources, estimating_kv_cache):
             if not estimating_kv_cache and failure_stage == "allocation":
                 raise RuntimeError("startup failure")
             super().build_managers(resources, estimating_kv_cache)
+            if estimating_kv_cache:
+                preserved_resources_ref.append(resources)
+
+        def expand_managers(self, resources, final_max_seq_len):
+            raise RuntimeError("startup failure")
 
     if failure_stage == "rebind":
 
@@ -1215,3 +1264,6 @@ def test_failed_resource_transition_closes_executor(monkeypatch, failure_stage):
     assert len(executors) == 1
     assert executors[0].closed
     assert not executors[0].started
+    if failure_stage == "expand_preserved":
+        assert torn_down == [True]
+        assert ResourceManagerType.KV_CACHE_MANAGER not in preserved_resources_ref[0]

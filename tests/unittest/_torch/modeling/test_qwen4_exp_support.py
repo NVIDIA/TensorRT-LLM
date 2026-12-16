@@ -208,7 +208,8 @@ def test_qwen4_moe_release_config_loads_as_qwen4_exp(tmp_path, language_model_on
 
 @pytest.mark.cpu_only
 def test_qwen4_moe_model_type_resolves_the_multimodal_placeholders() -> None:
-    """Resolve qwen4_moe to the same multimodal placeholders as qwen4_exp."""
+    """Resolve qwen4_moe to the same multimodal placeholders and STRING format as qwen4_exp."""
+    from tensorrt_llm.inputs import ContentFormat
     from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY as registry
 
     for modality in ("image", "video"):
@@ -219,6 +220,149 @@ def test_qwen4_moe_model_type_resolves_the_multimodal_placeholders() -> None:
     assert registry.get_registered_modalities("qwen4_moe") == registry.get_registered_modalities(
         "qwen4_exp"
     )
+    assert registry.get_content_format("qwen4_exp") == ContentFormat.STRING
+    assert registry.get_content_format("qwen4_moe") == ContentFormat.STRING
+
+
+@pytest.mark.cpu_only
+def test_qwen4_exp_input_processor_expands_native_token_ids(monkeypatch) -> None:
+    """Detect input_ids support in __init__, expand native IDs, and keep embedding detokenization."""
+    from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
+    from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLInputProcessorBase
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import (
+        Qwen4ExpInputProcessor,
+        _processor_process_videos,
+    )
+
+    vision_start, image_pad, vision_end = 248053, 248056, 248054
+    captured: dict[str, object] = {}
+
+    class _FakeProcessor:
+        def __call__(self, images=None, text=None, videos=None, input_ids=None, **kwargs):
+            captured.update(text=text, input_ids=input_ids)
+            expanded = [
+                tok for t in input_ids[0] for tok in ([image_pad] * 4 if t == image_pad else [t])
+            ]
+            ids = torch.tensor([expanded], dtype=torch.long)
+            return {
+                "input_ids": ids,
+                "attention_mask": torch.ones_like(ids),
+                "pixel_values": torch.zeros((16, 8)),
+                "image_grid_thw": torch.tensor([[1, 4, 4]]),
+            }
+
+    class _TextOnlyProcessor:
+        def __call__(self, images=None, text=None, videos=None, **kwargs):
+            return {"text": text}
+
+    def _build_processor(hf_processor):
+        def _fake_super_init(self, *args, **kwargs):
+            self._config = SimpleNamespace(
+                image_token_id=image_pad,
+                video_token_id=248057,
+                vision_start_token_id=vision_start,
+                vision_end_token_id=vision_end,
+                vision_config=SimpleNamespace(spatial_merge_size=2),
+            )
+            self._dtype = torch.bfloat16
+            self._processor = hf_processor
+            self._vision_gpu_normalize = False
+
+        monkeypatch.setattr(Qwen3VLInputProcessorBase, "__init__", _fake_super_init)
+        return Qwen4ExpInputProcessor("unused", None, None)
+
+    proc = _build_processor(_FakeProcessor())
+    assert proc.supports_token_id_mm_expansion is True
+    assert proc.prefers_native_mm_token_ids is True
+    proc.get_mrope_config = lambda ids, *_: {
+        "mrope_position_ids": torch.zeros((3, 1, ids.shape[1]))
+    }
+
+    prompt_ids = [10, 11, vision_start, image_pad, vision_end, 12, 13]
+    expected_ids = [10, 11, vision_start, *([image_pad] * 4), vision_end, 12, 13]
+    for image_payload, proc_kwargs in (
+        ([torch.zeros((3, 16, 16))], {}),
+        # Single CHW tensor payload must not fail with ambiguous tensor truthiness.
+        (torch.zeros((3, 16, 16)), {"do_rescale": False}),
+    ):
+        expanded_ids, extra = proc(
+            {
+                "prompt_token_ids": prompt_ids,
+                "multi_modal_data": {"image": image_payload},
+                "mm_processor_kwargs": proc_kwargs,
+            },
+            sampling_params=None,
+        )
+        assert captured == {"text": None, "input_ids": [prompt_ids]}
+        assert expanded_ids == expected_ids
+        assert extra is not None and "image" in extra["multimodal_data"]
+
+    # Caller-supplied mm_processor_kwargs must not smuggle reserved prompt keys.
+    for bad_key in ("text", "input_ids"):
+        with pytest.raises(ValueError, match="reserved key"):
+            proc(
+                {
+                    "prompt_token_ids": prompt_ids,
+                    "multi_modal_data": {"image": [torch.zeros((3, 16, 16))]},
+                    "mm_processor_kwargs": {bad_key: "injected"},
+                },
+                sampling_params=None,
+            )
+
+    # Empty media: returns prompt_token_ids (honoring truncation), rejects stray media pads.
+    assert proc({"prompt_token_ids": [10, 11, 12], "multi_modal_data": {}}, None) == (
+        [10, 11, 12],
+        None,
+    )
+    assert proc(
+        {"prompt_token_ids": [10, 11, 12], "multi_modal_data": {}},
+        SimpleNamespace(truncate_prompt_tokens=2),
+    ) == ([11, 12], None)
+    with pytest.raises(ValueError, match="got 0 image"):
+        proc({"prompt_token_ids": prompt_ids, "multi_modal_data": {"image": []}}, None)
+
+    # Processors without an input_ids parameter stay on the detokenization text path.
+    unsupported = _build_processor(_TextOnlyProcessor())
+    assert unsupported.supports_token_id_mm_expansion is False
+    assert unsupported.prefers_native_mm_token_ids is False
+    seen_text: list[str] = []
+    unsupported._detokenize_to_text_prompt = lambda inp, sp: {**inp, "prompt": "decoded"}
+    unsupported.call_with_text_prompt = lambda inp, sp: (
+        seen_text.append(inp["prompt"]) or [1],
+        None,
+    )
+    assert unsupported(
+        {"prompt_token_ids": [1], "multi_modal_data": {"image": [object()]}}, None
+    ) == ([1], None)
+    assert seen_text == ["decoded"]
+
+    # Public attach_multimodal_embeddings wrapper detokenizes prompt_token_ids before Qwen2VL base.
+    seen_embed_prompts: list[str | None] = []
+    proc._detokenize_to_text_prompt = lambda inp, sp: {**inp, "prompt": "decoded_embed"}
+    monkeypatch.setattr(
+        Qwen2VLInputProcessorBase,
+        "_attach_multimodal_embeddings_impl",
+        lambda self, inp, emb, sp: (seen_embed_prompts.append(inp.get("prompt")) or [1], None),
+    )
+    proc.attach_multimodal_embeddings({"prompt_token_ids": [1]}, {"image": []}, None)
+    assert seen_embed_prompts == ["decoded_embed"]
+
+    seen: dict[str, object] = {}
+
+    class _FakeVideoProcessor:
+        video_token = "<|video_pad|>"
+
+        def video_processor(self, videos, **kwargs):
+            seen.update(kwargs)
+            return {"video_metadata": [{"fps": 2.0}] * len(videos)}
+
+        def replace_video_token(self, processed, *, video_idx, **kwargs):
+            return f"v{video_idx}:{processed['video_metadata'][video_idx]['fps']}"
+
+    _, replacements = _processor_process_videos(
+        _FakeVideoProcessor(), [torch.zeros((2, 3, 4, 4))], return_metadata=False
+    )
+    assert seen["return_metadata"] is True and replacements == ["v0:2.0"]
 
 
 @pytest.mark.cpu_only

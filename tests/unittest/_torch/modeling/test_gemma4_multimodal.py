@@ -2702,9 +2702,9 @@ class TestGemma4MultimodalE2E(unittest.TestCase):
                 num_blocks,
             ):
                 del dtype, max_seq_len
-                from test_modeling_gemma4 import _build_gemma4_kv_cache_manager
+                from _gemma_test_utils import build_gemma4_kv_cache_manager
 
-                return _build_gemma4_kv_cache_manager(
+                return build_gemma4_kv_cache_manager(
                     config.text_config,
                     num_blocks=num_blocks,
                     tokens_per_block=tokens_per_block,

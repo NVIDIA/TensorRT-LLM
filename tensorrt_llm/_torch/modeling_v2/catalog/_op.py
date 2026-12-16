@@ -132,8 +132,8 @@ class OpWrapper(ABC):
     exactly what the kernel receives.
 
     What that keeps true: what an entry computes is a pure function of its
-    arguments, so `CELLS` covers the entry's whole input space, and `reference`
-    and `is_valid` mirror `__call__` directly.
+    arguments. `CELLS` covers the entry's input configurations, `is_valid`
+    mirrors `__call__`, and `reference` normally takes the same operands.
 
     Instances carry no state, so one module-level instance per entry is the
     normal way to reach it; a target may also construct its own.
@@ -163,10 +163,9 @@ class OpWrapper(ABC):
         call site that passes it by keyword. Say which ones are ignored in the
         docstring; nothing in this repo's lint objects to an unused parameter.
 
-        Collectives are the one documented exception to mirroring at all. A
-        collective's output is not a function of what the calling rank holds, so
-        a reference given only the local `input` could state nothing; those take
-        the group's inputs in rank order and say so in their own docstring.
+        Collective references take the group's inputs in rank order. Packed
+        NVFP4 MoE references take the original expert operands and quantization
+        scales so the numerical comparison can detect weight-layout errors.
 
         Accumulate in fp32 and round once at the end: the reference has to be
         the more accurate side, or the test's band measures the reference

@@ -672,7 +672,7 @@ def test_prefetch_files_emits_progress_heartbeat(tmp_path, monkeypatch):
     assert len(progress_logs) >= 12
 
 
-@pytest.mark.parametrize("model_type", ["kimi_k3", "glm5_next", "glm5_next_text"])
+@pytest.mark.parametrize("model_type", ["kimi_k3", "glm5_next", "glm5_next_text", "inkling2"])
 def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type):
     """A model that re-opens shards itself needs the directory back.
 

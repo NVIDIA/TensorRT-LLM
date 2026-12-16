@@ -75,6 +75,7 @@ from .sampler_features import (
     check_stop_words_length,
     fast_greedy_sample_kernel,
     meet_stop_token_criteria,
+    nonfinite_logit_rows,
     scatter_new_tokens,
 )
 from .sampling_resolution import SamplingMode, SlotSamplingParams, request_row_params
@@ -116,6 +117,37 @@ class SampleState(Generic[GenericSampleStateTensorsHost, GenericSampleStateTenso
     host: Optional[GenericSampleStateTensorsHost] = None
     sampler_event: Optional[SamplerEvent] = None
     runtime_draft_len: Optional[int] = None
+    nonfinite_requests: list[LlmRequest] = field(default_factory=list)
+    """Requests ``update_requests`` stopped because their logits held NaN or
+    +inf; the executor fails them with ``NONFINITE_LOGITS_ERROR``."""
+
+
+NONFINITE_LOGITS_ERROR = (
+    "The model produced non-finite (NaN or +inf) logits for this request, or every token was "
+    "masked, so it was stopped. This usually means the request's inputs, such as "
+    "client-supplied embeddings, overflowed the model's dtype."
+)
+
+
+@dataclass(kw_only=True)
+class NonfiniteLogitRows:
+    """Host copy of the per-row non-finite logits flags of one sampling step."""
+
+    flags: torch.Tensor
+    """One bool per logits row, in request order."""
+    rows_per_request: torch.Tensor | None = None
+    """Logits rows of each request; ``None`` when every request has one row."""
+
+    def request_indices(self) -> list[int]:
+        """Indices of the requests with a flagged row; read after the step's sampler event."""
+        if not bool(self.flags.any()):
+            return []
+        if self.rows_per_request is None:
+            return self.flags.nonzero().flatten().tolist()
+        owners = torch.repeat_interleave(
+            torch.arange(self.rows_per_request.numel()), self.rows_per_request
+        )
+        return owners[self.flags[: owners.numel()]].unique().tolist()
 
 
 # Generic bounds not supported, https://github.com/python/typing/issues/548
@@ -163,6 +195,8 @@ class _FusedRowParamsBuffers:
     top_k: torch.Tensor
     seed: torch.Tensor
     offset: torch.Tensor
+    nonfinite: torch.Tensor
+    """Rows whose logits held NaN or +inf, written by the in-graph sampling."""
 
     @classmethod
     def allocate(cls, capacity: int, device: torch.device) -> "_FusedRowParamsBuffers":
@@ -176,6 +210,7 @@ class _FusedRowParamsBuffers:
             top_k=torch.zeros(capacity, dtype=torch.int32, device=device),
             seed=torch.zeros(capacity, dtype=torch.int64, device=device),
             offset=torch.zeros(capacity, dtype=torch.int64, device=device),
+            nonfinite=torch.zeros(capacity, dtype=torch.bool, device=device),
         )
 
     @property
@@ -229,6 +264,11 @@ class _SamplingGroup:
 
 
 class Sampler(ABC, Generic[GenericSampleState]):
+    # Whether requests whose logits hold NaN or +inf are failed. Off while the
+    # model runs on load_format="dummy" weights, whose logits say nothing about
+    # a request's inputs.
+    fail_nonfinite_logits: bool = True
+
     def setup_sampler_step(self, scheduled_requests: ScheduledRequests) -> None:
         pass
 
@@ -325,6 +365,7 @@ class SampleStateTensorsHostTorch(SampleStateTensors):
     finish_reasons: torch.Tensor | None
     first_finish_reasons: torch.Tensor | None
     logprobs_state: LogProbsState | None = None
+    nonfinite_rows: NonfiniteLogitRows | None = None
     single_step_greedy: bool = False
     """Whether `new_tokens` uses the compact `(num_requests,)` layout instead of
     `[step, slot, beam]`. Describes these host tensors, so it must live here rather
@@ -1066,6 +1107,11 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         # Rows staged for this batch, padding included; the buffers are wider.
         num_rows = dest_indices.shape[0]
         logits_cuda = logits_cuda[:num_rows]
+        # Flag the NaN / +inf rows for update_requests to stop, and zero them so
+        # the kernel still draws an in-range token.
+        nonfinite = params.nonfinite[:num_rows]
+        nonfinite.copy_(nonfinite_logit_rows(logits_cuda))
+        logits_cuda.masked_fill_(nonfinite.unsqueeze(-1), 0.0)
         sampling_args = (
             logits_cuda,
             params.temperature[:num_rows],
@@ -1397,6 +1443,18 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 if slot is not None and self._pending_steps[slot] > 0:
                     self._pending_steps[slot] -= 1
 
+        # Flagged requests read as complete only while this step is applied, so
+        # the update skips their tokens; the executor's failure of them then
+        # decides their state (it may park the failure behind a KV transfer).
+        held_states = self._hold_nonfinite_requests(state)
+        try:
+            self._apply_sampled_step(state)
+        finally:
+            for request, prior_state in held_states:
+                request.state = prior_state
+
+    def _apply_sampled_step(self, state: SampleStateTorch) -> None:
+        """Apply one synchronized step's tokens, finish reasons and logprobs."""
         assert state.host is not None
         # Reuse sample_async's qualification instead of rechecking every
         # request after the asynchronous sample completes.
@@ -1622,6 +1680,60 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
         self._penalty_handler.update_token_counts(finalized_token_updates)
 
+    def _hold_nonfinite_requests(
+        self,
+        state: SampleStateTorch,
+    ) -> list[tuple[LlmRequest, LlmRequestState]]:
+        """List the requests whose logits held NaN or +inf in ``state.nonfinite_requests``.
+
+        Marks them complete and returns their prior states for the caller to
+        restore. Dummy requests are padding with no client and are left alone.
+        """
+        assert state.host is not None
+        nonfinite_rows = state.host.nonfinite_rows
+        if nonfinite_rows is None or not self.fail_nonfinite_logits:
+            return []
+        held_states = []
+        for req_idx in nonfinite_rows.request_indices():
+            request = state.requests[req_idx]
+            if request.is_dummy or request.state == LlmRequestState.GENERATION_COMPLETE:
+                continue
+            held_states.append((request, request.state))
+            request.state = LlmRequestState.GENERATION_COMPLETE
+            state.nonfinite_requests.append(request)
+        return held_states
+
+    @staticmethod
+    def _live_beam_rows(
+        requests: list[LlmRequest], req_num_beams: torch.Tensor, req_num_steps: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Host mask of the logits rows holding a beam this iteration scores.
+
+        Rows are laid out at each request's static beam width; under a variable
+        beam width only the first ``get_beam_width_by_iter`` beams of each step
+        are scored, and the rows above them are padding. ``None`` when every
+        row is live.
+        """
+        static_widths = req_num_beams.tolist()
+        live_widths = [
+            request.get_beam_width_by_iter(for_next_iteration=False) if num_beams > 1 else 1
+            for request, num_beams in zip(requests, static_widths)
+        ]
+        if live_widths == static_widths:
+            return None
+        return torch.tensor(
+            [
+                beam < live_width
+                for live_width, num_beams, num_steps in zip(
+                    live_widths, static_widths, req_num_steps.tolist()
+                )
+                for _ in range(num_steps)
+                for beam in range(num_beams)
+            ],
+            dtype=torch.bool,
+            pin_memory=prefer_pinned(),
+        )
+
     @nvtx_range("_update_requests_single_beam_single_step")
     def _update_requests_single_beam_single_step(self, state: SampleStateTorch) -> None:
         """Update the common greedy, single-token case without draft machinery."""
@@ -1701,6 +1813,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             seq_lens_cuda,
             new_tokens_host,
             single_step_greedy,
+            nonfinite_rows,
         ) = self._process_requests(
             scheduled_requests,
             model_outputs,
@@ -1783,6 +1896,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 finish_reasons=finish_reasons_host,
                 first_finish_reasons=first_finish_reasons_host,
                 logprobs_state=logprobs_state,
+                nonfinite_rows=nonfinite_rows,
                 single_step_greedy=single_step_greedy,
             ),
             sampler_event=sampler_event,
@@ -1842,9 +1956,6 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         )
         temperature, top_k, top_p, min_p = self._slot_params.gather(slots_cuda)
         top_p = self._top_p_decay.override_top_p(top_p, slots_cuda)
-        # A device-side assert rather than a host-side check, which would force a
-        # device sync on every call.
-        torch._assert_async(~torch.any(torch.isnan(logits_cuda)))
         params = (logits_cuda, temperature, top_k, top_p, min_p)
         watermark = self._watermark
         step = watermark.step_inputs(slots_per_row) if watermark is not None else None
@@ -2391,7 +2502,14 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         Optional[torch.Tensor],
         torch.Tensor,
         bool,
+        NonfiniteLogitRows | None,
     ]:
+        """Sample the scheduled requests into ``new_tokens_cuda``.
+
+        The last element flags the logits rows holding NaN or +inf. It is
+        ``None`` for a forward that sampled greedily in place of its LM head,
+        which returns no logits to check.
+        """
         # A forward that sampled greedy tokens in place of the logits (GREEDY_TOKENS_KEY) may return no logits.
         raw_logits_cuda: Optional[torch.Tensor] = model_outputs.get("logits")
         greedy_tokens: Optional[torch.Tensor] = model_outputs.get(GREEDY_TOKENS_KEY)
@@ -2527,6 +2645,12 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     if single_step_greedy
                     else new_tokens_cuda
                 )
+                assert self._fast_params is not None
+                nonfinite_rows = NonfiniteLogitRows(
+                    flags=self._copy_to_host(
+                        self._fast_params.nonfinite[: self._in_graph_live_rows]
+                    )
+                )
                 # Consumption is one-shot; the next forward restages.
                 self._consume_in_graph_staging()
                 return (
@@ -2537,6 +2661,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     seq_lens_cuda,
                     new_tokens_host,
                     single_step_greedy,
+                    nonfinite_rows,
                 )
             # Staged for a different batch: fall through and sample eagerly.
             self.invalidate_in_graph_sampling()
@@ -2561,6 +2686,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 self._stable_greedy_seq_slots_host = seq_slots_host
                 self._stable_greedy_seq_slots_cuda = seq_slots_cuda
 
+            nonfinite_rows: NonfiniteLogitRows | None = None
             if greedy_tokens is not None:
                 next_tokens = greedy_tokens[: len(generation_requests)].to(new_tokens_cuda.dtype)
                 scatter_new_tokens(
@@ -2569,12 +2695,13 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             else:
                 # Without greedy tokens, rows_cuda is the logits.
                 assert raw_logits_cuda is not None
-                next_tokens = fast_greedy_sample_kernel(
+                next_tokens, nonfinite_flags = fast_greedy_sample_kernel(
                     raw_logits_cuda[: len(generation_requests)],
                     new_tokens_cuda,
                     seq_slots_cuda,
                     self.max_beam_width,
                 )
+                nonfinite_rows = NonfiniteLogitRows(flags=self._copy_to_host(nonfinite_flags))
             new_tokens_host = self._copy_to_host(next_tokens)
             return (
                 generation_requests,
@@ -2584,6 +2711,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 None,
                 new_tokens_host,
                 True,
+                nonfinite_rows,
             )
 
         self._stable_greedy_request_ids = []
@@ -2735,7 +2863,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             )
 
             # Run compiled kernel for argmax and scatter
-            fast_greedy_sample_kernel(
+            _, nonfinite_flags = fast_greedy_sample_kernel(
                 logits_cuda,
                 new_tokens_cuda,
                 batch_dest_indices_cuda,
@@ -2751,6 +2879,10 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 seq_lens_cuda,
                 new_tokens_host,
                 False,
+                NonfiniteLogitRows(
+                    flags=self._copy_to_host(nonfinite_flags),
+                    rows_per_request=sampling_requests_metadata.req_num_generated_tokens,
+                ),
             )
 
         # Indexer for accessing tokens in 'logits_cuda', corresponding to the
@@ -2760,6 +2892,25 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             num_steps=sampling_requests_metadata.req_num_generated_tokens,
             max_steps=steps_dim_size * self.max_beam_width,
             req_offsets=sampling_requests_metadata.req_offsets,
+        )
+
+        # Checked after the bias, penalties and bans, which rewrite the rows the
+        # groups below sample from. Flagged rows belong to requests
+        # update_requests stops; zeroing them lets every group, beam search
+        # included, still draw in-range tokens.
+        nonfinite_cuda = nonfinite_logit_rows(logits_cuda)
+        if self._use_beam_search:
+            live_rows = self._live_beam_rows(
+                sampling_requests,
+                sampling_requests_metadata.req_num_beams,
+                sampling_requests_metadata.req_num_steps,
+            )
+            if live_rows is not None:
+                nonfinite_cuda &= live_rows.to(device=nonfinite_cuda.device, non_blocking=True)
+        logits_cuda.masked_fill_(nonfinite_cuda.unsqueeze(-1), 0.0)
+        nonfinite_rows = NonfiniteLogitRows(
+            flags=self._copy_to_host(nonfinite_cuda),
+            rows_per_request=sampling_requests_metadata.req_num_generated_tokens,
         )
 
         # Perform sampling in batches
@@ -2813,4 +2964,5 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             seq_lens_cuda,
             new_tokens_host,
             False,
+            nonfinite_rows,
         )

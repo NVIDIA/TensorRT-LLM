@@ -6,9 +6,9 @@ import weakref
 from types import SimpleNamespace
 
 import pytest
-import test_modeling_qwen3vl as _qwen3vl
 import torch
-from test_modeling_qwen3vl import TestQwen3VLScenario as _TestQwen3VLScenario
+from _cosmos3_test_utils import Cosmos3MropeTestBase, Cosmos3Scenario
+from test_modeling_multimodal import MultimodalForwardInputs
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm._torch.attention.backends.interface import RopeParams
@@ -30,6 +30,7 @@ from tensorrt_llm._torch.models.modeling_cosmos3_edge import (
     resize_positional_embeddings_packed,
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLVisionPatchMerger
+from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
@@ -272,7 +273,9 @@ def test_edge_to_device_keeps_grids_on_cpu():
             },
         }
     )
-    params.to_device("multimodal_data", device="cuda", pin_memory=True, target_keywords=paths)
+    params.to_device(
+        "multimodal_data", device="cuda", pin_memory=prefer_pinned(), target_keywords=paths
+    )
     data = params.multimodal_data
     assert data["image"]["pixel_values"].device.type == "cuda"
     assert data["video"]["pixel_values_videos"].device.type == "cuda"
@@ -397,9 +400,7 @@ def test_patch_merger_intermediate_width_is_optional():
     assert Qwen3VLVisionPatchMerger.__init__.__defaults__[-2:] == (None, None)
 
 
-# TestQwen3VL is a unittest.TestCase. Reference it through the module so pytest
-# does not collect it again from this file.
-class TestCosmos3Edge(_qwen3vl.TestQwen3VL):
+class TestCosmos3Edge(Cosmos3MropeTestBase):
     def setUp(self):
         checkpoint = cosmos3_edge_checkpoint()
         if not os.path.isdir(os.path.join(checkpoint, "transformer")):
@@ -422,10 +423,8 @@ class TestCosmos3Edge(_qwen3vl.TestQwen3VL):
             ):
                 module.post_load_weights()
 
-    def setup_scenario(self, scenario: _TestQwen3VLScenario):
-        # Bypass TestQwen3VL.setup_scenario: with skip_hf_inference the dummy
-        # HF module has no weights, so disable_fuse_rope must not reload them.
-        super(_qwen3vl.TestQwen3VL, self).setup_scenario(scenario)
+    def setup_scenario(self, scenario: Cosmos3Scenario):
+        super().setup_scenario(scenario)
         if scenario.disable_fuse_rope:
             self.trtllm_model, self.model_config = self.create_trtllm_model(
                 load_weights=False,
@@ -522,7 +521,9 @@ class TestCosmos3Edge(_qwen3vl.TestQwen3VL):
             first.to(dtype=prepared.inputs_embeds.dtype),
         )
 
-    def run_trtllm_forward(self, trtllm_inputs, use_cuda_graph: bool = False):
+    def run_trtllm_forward(
+        self, trtllm_inputs: MultimodalForwardInputs, use_cuda_graph: bool = False
+    ) -> torch.Tensor:
         logits = super().run_trtllm_forward(trtllm_inputs, use_cuda_graph=use_cuda_graph)
         self.assert_outputs_finite(logits)
         return logits

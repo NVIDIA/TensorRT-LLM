@@ -27,6 +27,10 @@ class TransferRequest(SimpleNamespace):
     def __init__(self, rid: int, **overrides) -> None:
         defaults = dict(
             py_request_id=rid,
+            py_request_termination_requested=False,
+            py_request_terminated=False,
+            py_request_resources_released=False,
+            py_request_pp_termination_agreed=False,
             request_id=rid,
             parent_request_id=None,
             is_child=False,

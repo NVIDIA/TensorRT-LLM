@@ -62,6 +62,19 @@ tests:
   - case: accuracy/modeling_v2/kimi_k31/kimi_k31_pro_nvfp4__sm_107__dep16/test_accuracy.py::TestModelingV2KimiK31ProNvfp4Sm107Dep16::test_gsm8k_dep16 TIMEOUT (90)
     launch:
       nodes: 4
+  # Kimi K3.1 Pro, ModelOpt NVFP4 export, sm_107 dep16 target with adaptive EPLB: 16 Rubin GPUs over four trays.
+  - case: accuracy/modeling_v2/kimi_k31/kimi_k31_pro_nvfp4__sm_107__dep16/test_accuracy.py::TestModelingV2KimiK31ProNvfp4Sm107Dep16::test_gsm8k_dep16_adaptive_eplb TIMEOUT (120)
+    launch:
+      nodes: 4
+  # DeepSeek-V4-Pro NVFP4, MegaMoE CuTe DSL with adaptive EPLB on Blackwell (GB200 / GB300, four GPUs per node):
+  # DEP16 on four nodes, DEP32 on eight.
+  - case: accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_megamoe_cutedsl_mtp_adaptive_eplb_multinode[dep16] TIMEOUT (180)
+    launch:
+      nodes: 4
+  - case: accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_megamoe_cutedsl_mtp_adaptive_eplb_multinode[dep32] TIMEOUT (180)
+    launch:
+      nodes: 8
+      world_size: 32
   # ModelingV2 Kimi K3: 16 GB200 GPUs on four nodes in one NVLink domain (SM100).
   - case: accuracy/modeling_v2/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/test_accuracy.py::TestModelingV2KimiK3Mxfp4Sm100Tp16Moetp16ep1::test_gsm8k
     launch:

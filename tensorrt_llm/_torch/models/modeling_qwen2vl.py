@@ -1781,7 +1781,12 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
 
         processed_inputs = self._preprocess(text_prompt, mm_data,
                                             mm_processor_kwargs)
+        return self._package_processed_inputs(processed_inputs)
 
+    def _package_processed_inputs(
+        self,
+        processed_inputs: Dict[str, Any],
+    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
         multimodal_data = {}
         pixel_values = processed_inputs.get('pixel_values', None)
         if pixel_values is not None:
@@ -1809,7 +1814,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             multimodal_data[modality]["vision_normalization"] = normalization
 
         # Computed from the fused ids so the vision spans get their per-axis
-        # coordinates; the text-only path above returns before reaching here.
+        # coordinates.
         mrope_config = self.get_mrope_config(
             processed_inputs['input_ids'],
             processed_inputs.get('image_grid_thw', None),
@@ -1818,9 +1823,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             processed_inputs.get('second_per_grid_ts', None))
         multimodal_data["mrope_config"] = mrope_config
 
-        fused_input_ids = processed_inputs['input_ids'][0]
-        if mm_data:
-            fused_input_ids = self._postprocess(fused_input_ids)
+        fused_input_ids = self._postprocess(processed_inputs['input_ids'][0])
 
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,

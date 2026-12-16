@@ -157,7 +157,10 @@ class _FfmpegCliEncoder(_VideoEncoder):
     ) -> str:
         self._validate_video_tensor(video)
 
-        video_np = video.cpu().numpy()
+        # Pipeline frames are channels-last in shape but planar in memory. Make them contiguous in
+        # torch (on the tensor's device; a CPU copy uses torch's intra-op threads), otherwise the
+        # reshape that feeds ffmpeg below is a single-threaded NumPy strided copy of the whole clip.
+        video_np = video.contiguous().cpu().numpy()
         num_frames, height, width, channels = video_np.shape
         if channels != 3:
             raise ValueError(f"Expected 3-channel RGB video, got {channels} channels")

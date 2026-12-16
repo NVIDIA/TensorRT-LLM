@@ -31,6 +31,8 @@ H3-specific deviations from catalog defaults:
 - `vanilla.py` calls PyTorch SDPA directly with no catalog entry, and `sol.py` falls back to `cute_fmha` or SDPA when `sol_attention` is ineligible for the runtime shape.
 - Unquantized TRTLLM context and TRTLLM SOL provide `KeyPadding.PREFIX` by trimming trailing padding via a host `valid_seq_len` prefix inside the H3 adapter, whereas their catalog ops declare `KeyPadding.NONE`.
 
+With the FA4 backend on B200-class GPUs, when a request's packed sequence length leaves a partial last 256-row block that costs FA4 one more scheduling round, [flash_attention_4.py](../../catalog/attention/flash_attention_4.py) runs that block as a second FA4 call. The default warmup request's length does not select that call, so its kernels compile on first use in a server process, inside a live request, which then takes a few seconds longer. Shorter and longer partial blocks use separate kernels, so this can happen on two requests. Results match the single call up to rounding.
+
 ```text
 TP       project local heads -> attention on those heads -> output projection and sum
 Ulysses  local tokens -> exchange Q/K/V -> attention on all tokens for local heads -> return exchange

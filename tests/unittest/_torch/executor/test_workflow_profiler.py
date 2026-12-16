@@ -1146,7 +1146,9 @@ def test_executor_owner_scope_preserves_body_exception(
     select_regions(monkeypatch, "workflow")
     error = KeyboardInterrupt("owner body")
     fail = Mock(side_effect=error)
-    owner = SimpleNamespace(dist=SimpleNamespace(rank=0), active_requests=[])
+    owner = SimpleNamespace(
+        dist=SimpleNamespace(rank=0), active_requests=[], _ended_sequence_groups=dict
+    )
     if dependency == "sampler":
         owner.sampler = SimpleNamespace(update_requests=fail)
     elif dependency == "perf_manager":

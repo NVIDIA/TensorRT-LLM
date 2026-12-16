@@ -499,6 +499,7 @@ def _serve_schema() -> dict:
         _NVFP4_COLD_PAGE_OPTIONS,
         _TURBOQUANT_COLD_PAGE_OPTIONS,
         SERVE_CONFIG_ALIASES,
+        MoeAdaptiveLoadBalancerConfig,
         MoeLoadBalancerConfig,
         MoePerLayerDynamicLoadBalancerConfig,
         TorchLlmArgs,
@@ -520,17 +521,31 @@ def _serve_schema() -> dict:
     # Serving treats null as unset before constructing the non-optional telemetry model.
     properties["telemetry_config"] = _nullable(properties["telemetry_config"])
     # Keep accepted forms aligned with TorchLlmArgs.validate_load_balancer(): a mapping
-    # without mode is standard EPLB, so only the per-layer dynamic form requires it.
-    standard, per_layer_dynamic = (
+    # without mode is standard EPLB, so only the other forms require it.
+    standard, per_layer_dynamic, adaptive = (
         {"$ref": f"#/$defs/{model.__name__}"}
-        for model in (MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig)
+        for model in (
+            MoeLoadBalancerConfig,
+            MoePerLayerDynamicLoadBalancerConfig,
+            MoeAdaptiveLoadBalancerConfig,
+        )
     )
     inline_dynamic = {**per_layer_dynamic, "required": ["mode"]}
     schema["$defs"]["MoeConfig"]["properties"]["load_balancer"]["anyOf"] = [
         standard,
         inline_dynamic,
+        {**adaptive, "required": ["mode"]},
         {"type": ["string", "null"]},
     ]
+    # Mirror MoeConfig._check_adaptive_backend(): an inline adaptive balancer needs the backend that
+    # supports it, or AUTO (which selects it); a tactic is left to the runtime.
+    inline_adaptive = _required_property("mode", {"const": "adaptive"})
+    schema["$defs"]["MoeConfig"].update(
+        {
+            "if": _required_property("load_balancer", inline_adaptive),
+            "then": {"properties": {"backend": {"enum": ["AUTO", "MEGAMOE_CUTEDSL"]}}},
+        }
+    )
     # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(), including
     # the defaults that an unset auxiliary_sms and helper_slot_mode resolve to with halo_r.
     schema["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__].update(

@@ -782,6 +782,95 @@ def test_disaggregated_spec_dec_batch_slot_limit(model, spec_dec_model_path,
             print("All workers terminated.")
 
 
+@pytest.mark.parametrize("model", ["Qwen3-8B"])
+@pytest.mark.parametrize("spec_dec_model_path", ["Qwen3-8B-eagle3"])
+def test_disaggregated_spec_dec_logprobs(model, spec_dec_model_path):
+    """One-model speculative decoding scores every emitted token across the context/generation split.
+
+    The context side scores the first token and hands it over in DisaggregatedParams; the generation side scores
+    the rest. The result must equal an aggregated run of the same request: same tokens, the first logprob carried
+    over unchanged, and the others within BF16 noise.
+
+    The context and generation engines are separate processes (TP1 each, one-model Eagle3, KV transfer through the
+    default cache transceiver) that share one GPU, as in the other tests of this file.
+    """
+    spec_dec_config = Eagle3DecodingConfig(
+        speculative_model=model_path(spec_dec_model_path), max_draft_len=3)
+    worker_pytorch_configs = [
+        dict(disable_overlap_scheduler=True,
+             speculative_config=spec_dec_config),
+        dict(disable_overlap_scheduler=False,
+             speculative_config=spec_dec_config),
+    ]
+    kv_cache_configs = [
+        KvCacheConfig(max_tokens=512,
+                      enable_block_reuse=False,
+                      free_gpu_memory_fraction=0.4) for _ in range(2)
+    ]
+    cache_transceiver_configs = [
+        CacheTransceiverConfig(backend="DEFAULT") for _ in range(2)
+    ]
+    model_names = [model_path(model) for _ in range(2)]
+    worker_args = list(
+        zip(kv_cache_configs, cache_transceiver_configs, worker_pytorch_configs,
+            model_names, [0, 1]))
+
+    port_name = mpi_publish_name()
+    prompt = "What is the capital of Germany? Answer in one long sentence."
+    max_tokens = 24
+    sampling_params = SamplingParams(max_tokens=max_tokens,
+                                     ignore_eos=True,
+                                     top_k=1,
+                                     logprobs=0,
+                                     logprobs_simple_format=True)
+    mpi_info = MPI.Info.Create()
+    mpi_info.Set("oversubscribe", "true")
+    worker_env = {
+        **single_host_ucx_env(),
+        "UCX_MM_ERROR_HANDLING": "y",
+        "OMPI_MCA_rmaps_base_oversubscribe": "1",
+    }
+    with mpi_worker_pool(env=worker_env, mpi_info=mpi_info) as executor:
+        futures = [
+            executor.submit(worker_entry_point, *worker_arg)
+            for worker_arg in worker_args
+        ]
+        intercomm = None
+        try:
+            intercomm = mpi_initialize_intercomm(port_name)
+            mpi_wait_for_workers_ready(intercomm)
+
+            reference = send_requests_to_worker(
+                [(prompt, sampling_params, None)], 0, intercomm)[0][0]
+            assert len(reference.logprobs) == len(reference.token_ids)
+
+            ctx = send_requests_to_worker(
+                [(prompt, sampling_params,
+                  DisaggregatedParams(request_type="context_only"))], 0,
+                intercomm)[0][0]
+            params = ctx.disaggregated_params
+            assert len(ctx.token_ids) == 1
+            # The first token's logprob travels with it.
+            assert params.first_gen_log_probs is not None
+            first = float(params.first_gen_log_probs[0])
+            assert first <= 0.0
+
+            params.request_type = "generation_only"
+            gen = send_requests_to_worker([(prompt, sampling_params, params)],
+                                          1, intercomm)[0][0]
+            assert gen.token_ids == reference.token_ids
+            assert len(gen.logprobs) == len(gen.token_ids)
+            assert gen.logprobs[0] == first
+            diffs = [
+                abs(a - b) for a, b in zip(gen.logprobs, reference.logprobs)
+            ]
+            assert max(diffs) < 0.5 and sum(diffs) / len(diffs) < 0.1, diffs
+        finally:
+            mpi_send_termination_request(intercomm)
+            for future in futures:
+                future.result()
+
+
 @pytest.mark.parametrize("model", ["Qwen3-0.6B"])
 @pytest.mark.parametrize("generation_overlap", [False, True])
 def test_disaggregated_logprobs(model, generation_overlap):

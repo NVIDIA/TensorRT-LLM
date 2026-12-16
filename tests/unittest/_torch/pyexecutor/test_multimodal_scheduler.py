@@ -1411,18 +1411,26 @@ def test_mrope_storage_is_retained_for_generation_and_released_at_termination() 
     request.py_mrope_position_delta = delta
     del delta
 
+    resource_manager = Mock(spec=["free_resources"])
+    sampler = Mock(spec=["release_request"])
     executor = make_partial_executor(
-        _free_request_resources=Mock(),
+        resource_manager=resource_manager,
+        sampler=sampler,
         previous_batch=SimpleNamespace(requests=[request]),
     )
-    executor._response_channel.register([request.py_request_id], Mock())
+    result_queue = Mock()
+    executor._response_channel.register([request.py_request_id], result_queue)
 
     executor._release_multimodal_resources(request)
     assert tensor_ref() is request.py_mrope_position_delta
     assert not storage_ref.expired()
     assert set(request.py_multimodal_data) == {"mrope_config"}
 
-    executor._do_terminate_request(request)
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor._free_request_resources(request)
+    assert request.py_request_resources_released
+    assert not request.py_request_terminated
+    assert executor._response_channel.result_wait_queues[request.py_request_id] is result_queue
     assert tensor_ref() is request.py_mrope_position_delta
     assert not storage_ref.expired()
     assert set(request.py_multimodal_data) == {"mrope_config"}
@@ -1436,8 +1444,11 @@ def test_mrope_storage_is_retained_for_generation_and_released_at_termination() 
     assert executor.previous_batch is not None
     assert executor.previous_batch.requests == [request]
     assert not executor._response_channel.result_wait_queues
+    assert request.py_request_terminated
 
     executor._do_terminate_request(request)
+    resource_manager.free_resources.assert_called_once_with(request)
+    sampler.release_request.assert_called_once_with(request)
     assert storage_ref.expired()
 
 

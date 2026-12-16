@@ -17,7 +17,6 @@ from types import ModuleType
 from typing import Any
 
 _BACKENDS = "tensorrt_llm._torch.attention.backends"
-_VENDOR = f"{_BACKENDS}.prims_ts"
 
 
 class _VendorPackages:
@@ -26,11 +25,9 @@ class _VendorPackages:
     def find_spec(
         self, fullname: str, path: Sequence[str] | None = None, target: ModuleType | None = None
     ) -> ModuleSpec | None:
-        if fullname == _VENDOR:
-            locations = [str(Path(__file__).resolve().parents[1] / "prims_ts")]
-        elif fullname == _BACKENDS:
+        if fullname == _BACKENDS:
             locations = [str(Path(__file__).resolve().parents[1])]
-        elif _VENDOR.startswith(fullname + "."):
+        elif _BACKENDS.startswith(fullname + "."):
             # Empty namespace parents bypass TensorRT-LLM's MPI initialization.
             locations = []
         else:

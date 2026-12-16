@@ -835,6 +835,8 @@ class Attention(nn.Module):
             logger.info_once(f"Using sparse attention: {algo} {cfg_dump}",
                              key="sparse_attention_config")
 
+        self._lora_enabled = register_to_config and getattr(
+            config, "lora_config", None) is not None
         if self.sparse_attn_hooks is not None:
             self.sparse_attn_hooks.initialize(self)
 

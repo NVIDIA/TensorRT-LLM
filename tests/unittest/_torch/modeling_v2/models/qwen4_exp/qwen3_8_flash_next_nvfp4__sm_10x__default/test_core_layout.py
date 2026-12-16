@@ -30,6 +30,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
     modeling as M,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (
+    weights as WT,
+)
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi import QSASparseAttentionConfig
 from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
@@ -140,6 +143,7 @@ def _core(
     world: int = WORLD,
     text=None,
     gpu=archs.SM_103,
+    moe_backend: str = "TRTLLM",
     **config,
 ):
     """The core of rank `rank` of a `world`-rank engine at `layout` on `gpu`, every parameter on
@@ -148,8 +152,8 @@ def _core(
         pretrained_config=Qwen4ExpTextConfig(**{**_TEXT, **(text or {})}),
         mapping=Mapping(world_size=world, tp_size=world, rank=rank, **layout),
         quant_config=QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION),
-        moe_backend="TRTLLM",
-        moe_backend_requested="TRTLLM",
+        moe_backend=moe_backend,
+        moe_backend_requested=moe_backend,
         sparse_attention_config=QSASparseAttentionConfig(),
         spec_config=spec_config,
         **config,
@@ -163,6 +167,30 @@ def _core(
         torch.device("meta"),
     ):
         return M.Qwen4ExpDefaultModelingV2(model_config, composite)
+
+
+def test_rubin_cutedsl_loader_packs_gate_rows_first() -> None:
+    core = _core(
+        0,
+        {},
+        world=1,
+        gpu=archs.SM_107,
+        moe_backend="CUTEDSL",
+        text=dict(
+            num_hidden_layers=2, layer_types=_TEXT["layer_types"][:2], moe_intermediate_size=128
+        ),
+    )
+    dims = WT.MODEL_WEIGHTS.dims(core)
+    (up_key, gate_key), _, cut, transform = WT.MODEL_WEIGHTS.manifest(dims)["l0_fc1_w"][0]
+
+    up = torch.arange(128, dtype=torch.uint8).view(-1, 1)
+    gate = up + 128
+    packed = WT.MODEL_WEIGHTS.read(
+        {up_key: up, gate_key: gate}, (up_key, gate_key), cut, transform, dims
+    )
+    expected = torch.stack((gate.reshape(-1, 16), up.reshape(-1, 16)), dim=1).reshape(-1, 1)
+
+    assert torch.equal(packed, expected)
 
 
 @pytest.mark.parametrize("rank", range(WORLD))

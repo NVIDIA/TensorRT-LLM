@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """rubin_megamoe on the CPU: the stateless staging (a replay after any size, the tail a larger one
-left reset).
+left reset), and the references of both entries reading expert ids under adaptive EPLB.
 
 The family launcher runs with the engine's MegaMoE op and symmetric-buffer provider replaced by
 fakes that record what the kernel reads at each launch. The cells of the EP entries
@@ -22,7 +22,11 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.kernels.moe import (
     rubin_megamoe as K,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.ops.moe import (
+    rubin_megamoe_in_bucket as in_bucket,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.ops.moe.rubin_megamoe import (
+    rubin_megamoe,
     rubin_megamoe_workspace,
 )
 
@@ -68,6 +72,8 @@ class _Engine:
         return types.SimpleNamespace(
             shared_workspace_bytes=64,
             supports_direct_inputs=capacity in self.direct,
+            masks_invalid_routes=False,
+            routes_adaptive=False,
         )
 
     def provider(self, **kw):
@@ -243,3 +249,104 @@ def test_replay_after_any_size(engine, order):
 
 
 # --- rubin_megamoe_in_bucket: the launch on a bucket its producers filled ---
+
+
+# ---- the references under adaptive EPLB: expert ids, home weights -----------------------------------------------
+
+_REF_RANKS, _REF_HOME, _REF_SLOTS, _REF_H, _REF_I, _REF_K = 2, 4, 6, 128, 64, 2
+
+
+def _reference_inputs():
+    """Two ranks of 4 home experts and 2 replica slots each, whose replica slots hold other values than
+    any home slot (an install has not copied a replica yet); rank 1's 5 rows pick experts on both ranks."""
+    g = torch.Generator().manual_seed(7)
+
+    def codes(*shape):
+        return torch.randint(0, 256, shape, generator=g, dtype=torch.uint8)
+
+    def scales(*shape):  # finite E4M3 bytes between 0.5 and 1.4
+        return torch.randint(0x30, 0x3C, shape, generator=g, dtype=torch.uint8)
+
+    def per_rank(make):
+        return [make() for _ in range(_REF_RANKS)]
+
+    s, h, i = _REF_SLOTS, _REF_H, _REF_I
+    weights = dict(
+        fc1_w=per_rank(lambda: codes(s, 2 * i, h // 2)),
+        fc1_s=per_rank(lambda: scales(s, 2 * i, h // 16)),
+        fc2_w=per_rank(lambda: codes(s, h, i // 2)),
+        fc2_s=per_rank(lambda: scales(s, h, i // 16)),
+        fc31_alpha=per_rank(lambda: torch.rand(s, generator=g) + 0.5),
+        fc2_alpha=per_rank(lambda: torch.rand(s, generator=g) + 0.5),
+        fc1_norm_const=per_rank(lambda: torch.ones(s)),
+    )
+    rows = 5
+    x4 = {1: codes(rows, h // 2)}
+    sf = {1: scales(rows, h // 16)}
+    experts = torch.tensor([[4, 0], [5, 7], [0, 3], [6, -1], [4, 1]], dtype=torch.int32)
+    gates = {1: torch.rand(rows, _REF_K, generator=g)}
+    return weights, x4, sf, experts, gates, rows
+
+
+def _slots_of(experts):
+    """The home slot of every expert id: rank ``e // 4``, slot ``e % 4`` of its 6."""
+    home = torch.div(experts, _REF_HOME, rounding_mode="floor") * _REF_SLOTS + experts % _REF_HOME
+    return torch.where(experts < 0, experts, home)
+
+
+def _ref_ws():
+    return types.SimpleNamespace(ep_rank=1, top_k=_REF_K)
+
+
+def _planes(weights):
+    return [weights[p] for p in ("fc1_w", "fc1_s", "fc2_w", "fc2_s")] + [
+        weights[p] for p in ("fc31_alpha", "fc2_alpha", "fc1_norm_const")
+    ]
+
+
+def test_the_reference_reads_expert_ids_under_adaptive_eplb_from_the_home_slots():
+    """With the launch's adaptive arguments the ids are expert ids: expert 4 is rank 1's home slot 0,
+    not rank 0's replica slot 4. The reference equals the one over the same experts' home slot ids."""
+    weights, x4, sf, experts, gates, rows = _reference_inputs()
+    planes = _planes(weights)
+    adaptive = dict(adaptive_route_experts=_REF_RANKS * _REF_HOME, adaptive_route_tables="unread")
+    by_expert = rubin_megamoe.reference(
+        x4, sf, {1: experts}, gates, *planes, _ref_ws(), rows, rows, adaptive
+    )
+    by_slot = rubin_megamoe.reference(
+        x4, sf, {1: _slots_of(experts)}, gates, *planes, _ref_ws(), rows, rows
+    )
+    assert torch.allclose(by_expert, by_slot, rtol=0, atol=0)
+    # Read as slot ids, the same ids land on replica slots (expert 4 on rank 0's slot 4): another result.
+    as_slots = rubin_megamoe.reference(x4, sf, {1: experts}, gates, *planes, _ref_ws(), rows, rows)
+    assert not torch.allclose(by_expert, as_slots)
+
+
+def test_the_bucket_reference_forwards_the_adaptive_arguments():
+    weights, x4, sf, experts, gates, rows = _reference_inputs()
+    planes = _planes(weights)
+    adaptive = dict(adaptive_route_experts=_REF_RANKS * _REF_HOME)
+    bucket = types.SimpleNamespace(
+        activation=x4[1], activation_sf=sf[1], topk_idx=experts, topk_weights=gates[1]
+    )
+    got = in_bucket.rubin_megamoe_in_bucket.reference(bucket, *planes, _ref_ws(), rows, adaptive)
+    want = rubin_megamoe.reference(
+        x4, sf, {1: experts}, gates, *planes, _ref_ws(), rows, rows, adaptive
+    )
+    assert torch.allclose(got, want, rtol=0, atol=0)
+
+
+def test_the_reference_refuses_an_expert_count_the_ranks_do_not_divide():
+    weights, x4, sf, experts, gates, rows = _reference_inputs()
+    with pytest.raises(AssertionError):
+        rubin_megamoe.reference(
+            x4,
+            sf,
+            {1: experts},
+            gates,
+            *_planes(weights),
+            _ref_ws(),
+            rows,
+            rows,
+            {"adaptive_route_experts": 7},
+        )

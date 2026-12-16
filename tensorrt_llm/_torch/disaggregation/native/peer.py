@@ -432,7 +432,7 @@ class PeerRegistrar:
                         for peer_pv in peer_lg.pool_views
                         if self_layer_set & set(get_pool_view_global_layer_ids(peer_pv, peer_lg))
                     ]
-                    if unmatched and self_lg.kind == CacheKind.PAGED:
+                    if unmatched:
                         raise ValueError(
                             "PeerRegistrar.get_pool_mapping: pool view "
                             f"(lg={self_lg_idx}, pool={self_pi}, role={sorted(self_pv.pool_role)}) "

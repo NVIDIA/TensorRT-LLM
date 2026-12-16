@@ -78,6 +78,7 @@ class CppExecutorError(RuntimeError):
 
 
 class GenerationExecutor(ABC):
+    is_external_grpc_engine: bool = False
 
     def __init__(self,
                  num_postprocess_workers: int = 0,

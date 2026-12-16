@@ -27,6 +27,7 @@ unittest/attention/test_sage_attention.py unittest/llmapi/test_llm_download.py u
 "unittest/llmapi/test_llm_models.py -m ""part1""",NVIDIA A30,1,
 "unittest/llmapi/test_llm_models.py -m ""not (part0 or part1)""",NVIDIA A30,1,
 unittest/attention/test_sage_attention.py unittest/llmapi/test_llm_download.py unittest/llmapi/test_llm_kv_cache_events.py unittest/llmapi/test_mpi_session.py unittest/trt/model/redrafter unittest/trt/model/test_phi.py unittest/trt/model/test_unet.py unittest/python_plugin unittest/tools unittest/utils unittest/others,NVIDIA A100X,4,
+unittest/kv_cache_manager_v2_tests,NVIDIA A100-SXM4-80GB,8,
 llmapi-tp-2gpu,NVIDIA H100 80GB HBM3,1,
 unittest/llmapi/test_llm_models_multi_gpu.py,NVIDIA H100 80GB HBM3,1,
 unittest/trt/model/test_gptneox.py,NVIDIA H100 80GB HBM3,7,

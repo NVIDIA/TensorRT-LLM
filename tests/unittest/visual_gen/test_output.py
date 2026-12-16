@@ -10,6 +10,7 @@ from dataclasses import fields, is_dataclass
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -396,6 +397,29 @@ def test_save_video_preserves_frames_and_raw_audio(
     assert output.video is video
     torch.testing.assert_close(output.audio, raw_audio, rtol=0, atol=0)
     torch.testing.assert_close(output.video, raw_video, rtol=0, atol=0)
+
+
+def test_ffmpeg_encoder_pipes_noncontiguous_video_without_numpy_copy(tmp_path: Path) -> None:
+    """A non-contiguous video reaches ffmpeg in frame order without a NumPy copy."""
+    num_frames, height, width = 5, 6, 8
+    planar = torch.arange(3 * num_frames * height * width).remainder(251).to(torch.uint8)
+    video = planar.reshape(3, num_frames, height, width).permute(1, 2, 3, 0)
+    assert not video.is_contiguous()
+    encoder = encoding._FfmpegCliEncoder()
+    process = MagicMock(returncode=0)
+    process.communicate.return_value = (b"", b"")
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"))
+        stack.enter_context(patch.object(encoding.subprocess, "Popen", return_value=process))
+        encoder.encode_video(video, str(tmp_path / "strided.mp4"), frame_rate=24.0)
+    frames = process.communicate.call_args.kwargs["input"]
+    assert bytes(frames) == video.numpy().tobytes()
+    # Flattening a non-contiguous array copies the whole clip on one thread, so the bytes handed to
+    # ffmpeg must still live in tensor-owned memory rather than in an array NumPy allocated.
+    owner = frames.obj
+    while isinstance(owner.base, np.ndarray):
+        owner = owner.base
+    assert isinstance(owner.base, torch.Tensor)
 
 
 def test_save_errored_output_raises(tmp_path):

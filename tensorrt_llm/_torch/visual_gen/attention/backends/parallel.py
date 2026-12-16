@@ -443,6 +443,14 @@ class UlyssesAttention(AttentionBackend):
             if process_group is not None:
                 self._pg_boxed = process_group.boxed()
 
+    @property
+    def local_kv_heads(self) -> slice:
+        """The K/V heads this rank holds after the all-to-all, as a slice of the heads
+        before it. K/V that every rank computes whole (a prompt's, read from a cache or
+        passed replicated) are cut to this slice."""
+        start = self._ulysses_rank * self.sharded_num_kv_heads
+        return slice(start, start + self.sharded_num_kv_heads)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -615,15 +623,14 @@ class UlyssesAttention(AttentionBackend):
         kv_seq_len_full = k.shape[1]
 
         if replicated_k is not None:
-            head_start = self._ulysses_rank * self.sharded_num_kv_heads
-            head_end = head_start + self.sharded_num_kv_heads
+            heads = self.local_kv_heads
             if replicated_k.shape[2] != self.num_kv_heads:
                 raise ValueError(
                     "Replicated K/V head count must match the pre-Ulysses head count, got "
                     f"{replicated_k.shape[2]} and {self.num_kv_heads}."
                 )
-            replicated_k = replicated_k[:, :, head_start:head_end]
-            replicated_v = replicated_v[:, :, head_start:head_end]
+            replicated_k = replicated_k[:, :, heads]
+            replicated_v = replicated_v[:, :, heads]
 
             if isinstance(self.inner_backend, Attention2DAttention):
                 kwargs.update(

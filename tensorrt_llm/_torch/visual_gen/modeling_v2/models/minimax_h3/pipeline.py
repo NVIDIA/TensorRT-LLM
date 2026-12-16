@@ -38,6 +38,7 @@ from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
 
 from .components.attention_adapters import resolve_h3_attention_cls
+from .components.attention_adapters.runtime import H3AttentionRuntime
 from .components.text_encoder import encode_text_tokens
 from .components.tiled_vae import TiledAutoencoderKLMiniMaxH3
 from .components.vae import (
@@ -59,10 +60,11 @@ from .packing import (
     MINIMAX_H3_PIXEL_STD,
     MINIMAX_H3_TEXT_TAG,
     MINIMAX_H3_VIDEO_TAG,
+    MiniMaxH3PackedSequence,
     align_num_frames,
     audio_latent_num_frames,
     build_packed_sequence,
-    build_row_timesteps,
+    build_row_timestep_plan,
     keyframe_condition_noise,
     patchify_video_latents,
     prepare_keyframe_image,
@@ -100,6 +102,46 @@ def _check_denoise_step(velocity: torch.Tensor, name: str, step: int) -> None:
             f"MiniMax-H3 {name} velocity is all zeros at denoising step {step}; "
             "this decodes to a blank output, so the result is rejected."
         )
+
+
+def _build_row_timestep_plans(
+    layout: MiniMaxH3PackedSequence,
+    video_timesteps: torch.Tensor,
+    audio_timesteps: torch.Tensor,
+    device: torch.device,
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[torch.Tensor, torch.Tensor]]]:
+    """Build the row-timestep plan of a request on the host and its copy on ``device``.
+
+    Args:
+        layout: Packed sequence of the request.
+        video_timesteps: ``[num_steps]`` video schedule in H3 time (1 is clean).
+        audio_timesteps: ``[num_steps]`` audio schedule in H3 time.
+        device: Device the transformer runs on.
+
+    Returns:
+        ``(host_plan, device_plan)``. Entry ``i`` of each is the ``(values, indices)`` pair
+        ``build_row_timesteps`` yields for step ``i``: float32 ``[num_values]`` and int64
+        ``[sequence_length]``.
+    """
+    # The schedules live on the device: read each back once instead of once per step.
+    video_times = video_timesteps.tolist()
+    audio_times = audio_timesteps.tolist()
+    host_plan = build_row_timestep_plan(
+        layout,
+        video_times,
+        audio_times,
+        [max(video_time, MINIMAX_H3_KEYFRAME_NOISE_AUG) for video_time in video_times],
+        1.0,
+    )
+    # Steps that share a host index tensor share its device copy as well.
+    device_indices: dict[int, torch.Tensor] = {}
+    device_plan = []
+    for values, indices in host_plan:
+        indices_device = device_indices.get(id(indices))
+        if indices_device is None:
+            indices_device = device_indices[id(indices)] = indices.to(device)
+        device_plan.append((values.to(device), indices_device))
+    return host_plan, device_plan
 
 
 class H3PipelineBase(BasePipeline):
@@ -149,6 +191,7 @@ class H3PipelineBase(BasePipeline):
         self.processor = None
         self._sleep_manager: Optional["PipelineSleepManager"] = None
         self._sleep_loading: bool = False
+        self.attention_runtime = H3AttentionRuntime()
         super().__init__(pipeline_config)
 
     def default_offload_stages(self) -> tuple[tuple[str, ...], ...]:
@@ -215,7 +258,7 @@ class H3PipelineBase(BasePipeline):
         if self._sleep_manager is None:
             raise RuntimeError("Pipeline sleep was not enabled during loading")
         self._check_sleep_world_size()
-        self._sleep_manager.sleep()
+        self._sleep_manager.sleep(on_drained=self._release_attention_runtimes)
 
     def wake_up(self) -> None:
         """Restore managed GPU memory before admitting more inference."""
@@ -751,8 +794,35 @@ class H3PipelineBase(BasePipeline):
             self._audio_decode_stream = stream
         return stream
 
+    def _iter_attention_runtimes(self) -> Iterator[H3AttentionRuntime]:
+        seen: set[int] = set()
+        runtime = getattr(self, "attention_runtime", None)
+        if runtime is not None:
+            seen.add(id(runtime))
+            yield runtime
+        if getattr(self, "transformer", None) is not None:
+            for _, model in self.transformer_quant_models():
+                model_runtime = getattr(model, "attention_runtime", None)
+                if model_runtime is not None and id(model_runtime) not in seen:
+                    seen.add(id(model_runtime))
+                    yield model_runtime
+
+    def _publish_denoise_step(self, denoise_step: tuple[int, int] | None) -> None:
+        super()._publish_denoise_step(denoise_step)
+        for runtime in self._iter_attention_runtimes():
+            runtime.denoise_step = denoise_step
+
+    def _release_attention_runtimes(self) -> None:
+        for runtime in self._iter_attention_runtimes():
+            runtime.cleanup()
+
     def cleanup(self) -> None:
+        super().cleanup()
+        device = getattr(self, "_device", None)
+        if device is not None and device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(device)
         self._audio_decode_stream = None
+        self._release_attention_runtimes()
         vae = getattr(self, "vae", None)
         decoder = getattr(vae, "decoder", None) if vae is not None else None
         if decoder is not None:
@@ -760,7 +830,6 @@ class H3PipelineBase(BasePipeline):
                 cache = getattr(decoder, attr, None)
                 if isinstance(cache, dict):
                     cache.clear()
-        super().cleanup()
 
     def decode_latents(
         self,
@@ -941,23 +1010,12 @@ class H3PipelineBase(BasePipeline):
                 f"{len(self.scheduler.timesteps)} vs "
                 f"{len(self.audio_scheduler.timesteps)} steps."
             )
-        row_timestep_plan_cpu = [
-            build_row_timesteps(
-                layout,
-                float(video_timestep),
-                float(audio_timestep),
-                max(float(video_timestep), MINIMAX_H3_KEYFRAME_NOISE_AUG),
-                1.0,
-            )
-            for video_timestep, audio_timestep in zip(
-                self.scheduler.timesteps,
-                self.audio_scheduler.timesteps,
-            )
-        ]
-        row_timestep_plan = [
-            (unique_ts.to(self.device), ts_idx.to(self.device))
-            for unique_ts, ts_idx in row_timestep_plan_cpu
-        ]
+        row_timestep_plan_cpu, row_timestep_plan = _build_row_timestep_plans(
+            layout,
+            self.scheduler.timesteps,
+            self.audio_scheduler.timesteps,
+            self.device,
+        )
         attach_layout_info = getattr(self.transformer, "attach_layout_info", None)
         adaln_plan = None
         prepare_adaln_plan = getattr(self.transformer, "prepare_adaln_plan", None)

@@ -411,16 +411,16 @@ def test_vc_attention_eager_runs_keep_only_the_current_shape(monkeypatch) -> Non
     with resolved_extra_keys_scope({"vc_smooth_phase": 2}):
         operands(512)
         operands(256)
-    captured = dict(runner._groupings)
+    captured = dict(runner.groupings)
     assert list(captured) == [(1, 512, 2, None), (1, 256, 2, None)]
     operands(256)
-    assert list(attention._vc_eager_preprocessor._groupings) == [(1, 384, 2, None)]
+    assert list(attention._vc_eager_preprocessor.groupings) == [(1, 384, 2, None)]
     operands(640)
     operands(768)
     assert attention._vc_preprocessor is runner
-    assert list(runner._groupings) == list(captured)
-    assert all(runner._groupings[shape] is entry for shape, entry in captured.items())
-    assert list(attention._vc_eager_preprocessor._groupings) == [(1, 768, 2, None)]
+    assert list(runner.groupings) == list(captured)
+    assert all(runner.groupings[shape] is entry for shape, entry in captured.items())
+    assert list(attention._vc_eager_preprocessor.groupings) == [(1, 768, 2, None)]
     # The grouped token range of a forward call reaches the preprocessor. A call
     # without one groups the whole sequence. Under the runner the resolved phase
     # names the preprocessor path in place of a step.

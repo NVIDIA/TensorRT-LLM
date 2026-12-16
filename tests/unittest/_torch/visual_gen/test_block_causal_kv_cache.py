@@ -15,6 +15,9 @@
 """BlockCausalKVCacheManager: pages, the fixed region, the rolling window, and the
 causal block page lists attention reads."""
 
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -830,6 +833,50 @@ def test_each_spec_keeps_its_device_state(cache):
         cache.commit(cache.max_staged_tokens)
     assert cache.cached_tokens(size) == cached_a
     assert len(set(cache.page_table())) == cache.num_pages
+
+
+def test_drop_spec_metadata_frees_what_a_closed_spec_kept(cache):
+    """``drop_spec_metadata`` frees the device state of one closed spec and leaves the
+    others' where they are; that spec opens again on new state and holds a rollout as
+    before. An open cache refuses, and a spec the cache keeps nothing for is left
+    alone."""
+    tpb = cache.tokens_per_page
+    narrow = RolloutSpec(
+        window_tokens=tpb,
+        max_staged_tokens=tpb,
+        causal_blocks={tpb: 1, tpb // 2: 2},
+        max_pin_tokens=5,
+    )
+    open_cache(cache, pin_tokens=9)
+    size = min(cache.test_spec.causal_block_sizes)
+    pages_ptr = cache.causal_block_pages(size).data_ptr()
+    with pytest.raises(RuntimeError, match="close"):
+        cache.drop_spec_metadata(cache.test_spec)
+    cache.close()
+    cache.drop_spec_metadata(narrow)  # never opened
+
+    cache.open(narrow, pin_tokens=5)
+    cache.commit(5)
+    cache.commit(tpb)
+    cache.close()
+    state = weakref.ref(cache._states[narrow].packed_i32)
+    assert state() is not None
+    cache.drop_spec_metadata(narrow)
+    gc.collect()
+    assert narrow not in cache._states and state() is None, "the spec's tensors are still held"
+
+    open_cache(cache, pin_tokens=9)
+    assert cache.causal_block_pages(size).data_ptr() == pages_ptr
+    cache.close()
+    cache.open(narrow, pin_tokens=5)
+    k, v = rand_kv(5)
+    cache.write_range(0, 0, k, v)
+    cache.commit(5)
+    k_back, v_back = read_kv(cache, 0, torch.arange(5, device=DEVICE))
+    torch.testing.assert_close(k_back, k)
+    torch.testing.assert_close(v_back, v)
+    cache.commit(tpb)
+    assert cache.history_tokens == tpb
 
 
 def test_commit_takes_the_tokens_actually_written(cache):

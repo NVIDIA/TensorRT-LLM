@@ -41,7 +41,17 @@ from cutlass.utils import SmemAllocator
 
 from ...common.expmath import bf16x2, f2u, round_m3, warp_max
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
-from ...constants import COMP_CHANNELS, E2M1_MAX, QK_CHANNELS, QK_SCALE_ATOMS, QPRE
+from ...constants import (
+    COMP_CHANNELS,
+    E2M1_MAX,
+    QK_CHANNELS,
+    QK_SCALE_ATOMS,
+    QPRE,
+    TRANSFORM_BYTES,
+    TRANSFORM_CENTER,
+    TRANSFORM_D,
+    TRANSFORM_INV_D,
+)
 from ..ptx.shared import (
     e2m1x2_to_f32x2,
     f32x4_to_e2m1x4,
@@ -85,6 +95,31 @@ def _hd_fragment(hdt, stage_row, j, s, t):
     return load_vector(
         sptr(Uint32, hdt + stage_row * 256 + ((4 * s + t) ^ ((j & 3) << 2)) * 8, 8), 2
     )
+
+
+def _stage_rotation(hdt, had_p, c, j0, row0, fac):
+    """Store Hd[c][j0 .. j0 + 7] * fac in the Hd^T stage (row j - row0 holds output channel j). Because Hd entries
+    are exact +-1.0 in BF16 and fac is a positive BF16 bit pattern in the low 16 bits, combining sign bits is exact."""
+    w = load_invariant(Uint32, had_p + Int64(c * 128 + j0) * 2, 4)
+    fac_pair = fac | (fac << Uint32(16))
+    for i in range(4):
+        pair = (w[i] & Uint32(0x80008000)) | fac_pair
+        for e in range(2):
+            j = j0 + 2 * i + e
+            cute.arch.store(_hd_slot(hdt, j - row0, c, j), (pair >> Uint32(16 * e)).to(Uint16))
+
+
+def _centered(x, cen, bo, t, on_row):
+    """Return x[0..7] of head block bo minus the rotated K center FP32 [128] at `cen` on live rows."""
+    out = []
+    for n in range(2):
+        c2 = load_vector(sptr(Float32, cen + (16 * bo + 8 * n + 2 * t) * 4, 8), 2)
+        out += [
+            x[4 * n + 2 * hh + e] - Float32(cutlass.select_(on_row[hh], c2[e], Float32(0.0)))
+            for hh in range(2)
+            for e in range(2)
+        ]
+    return out
 
 
 @cute.jit
@@ -278,18 +313,10 @@ def qk_kernel(
     tile_pitch: cutlass.Constexpr = None,
     rank: cutlass.Constexpr,
     separate: cutlass.Constexpr,
+    qk_smoothing: cutlass.Constexpr = False,
+    tr_p=None,
 ):
-    """Run the Q'/K' pass of the CTA's share of the nitems items (side, batch, head, tile).
-
-    * QP, KP: the bytes between consecutive tokens of q and of k.
-    * lens_p: None, or the global address of the valid prefix lengths: the tokens from the length of their batch
-      element on are then read as zeros (zero codes and block scales, outside the group maxima), and a tile
-      without a valid token is left as it is.
-    * tile_pitch: None, or K' goes to tile images.
-    * rank, separate: the channels of the two compensation terms and whether each has a basis of its own.
-    * ut_q_p, ut_k_p: the basis of the Q-residual term and that of the K-residual term, FP32
-      [B H][directions][128] with the leading direction last; with bases "shared" the one address, twice.
-    """
+    """Run the Q'/K' pass of the CTA's share of the nitems items (side, batch, head, tile)."""
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
     lane = tid & 31
@@ -300,7 +327,10 @@ def qk_kernel(
     both, wide = min(rank), int(rank[1] > rank[0])
     hd_rows, sq_uts, sq_stg, sq_red, sq_bytes = _smem_map(stage_rows)
     smem = SmemAllocator()
-    buf = smem.allocate_array(Uint32, sq_bytes // 4, byte_alignment=128)
+    # With qk_smoothing the rotated K center (FP32 [128]) sits right behind the standard SMEM map.
+    buf = smem.allocate_array(
+        Uint32, (sq_bytes + (512 if qk_smoothing else 0)) // 4, byte_alignment=128
+    )
     sb = Int32(buf.toint())
     hdt = sb
     uts = sb + sq_uts
@@ -308,6 +338,7 @@ def qk_kernel(
     sst = stg + 16 * 144
     red = sb + sq_red
     flag = red + 256
+    cen = sb + sq_bytes
 
     if tid == 0:
         cute.arch.store(sptr(Uint32, flag), Uint32(1))
@@ -349,6 +380,8 @@ def qk_kernel(
     BH = B * H
     af = cute.make_rmem_tensor((32,), Uint32)
     afn = cute.make_rmem_tensor((32,), Uint32)
+    if cutlass.const_expr(qk_smoothing):
+        fac = Uint32(0x3F80)
 
     if item_lo < item_hi:
         _, tile0, side0, _, bb0, hh0 = _item_coords(item_lo, T, BH, H)
@@ -406,12 +439,35 @@ def qk_kernel(
                         sptr(Uint32, uts + r * 272 + cc * 8, 8),
                         (bf16x2(u4[0], u4[1]), bf16x2(u4[2], u4[3])),
                     )
+                if cutlass.const_expr(qk_smoothing):
+                    rec = tr_p + Int64(bh) * TRANSFORM_BYTES
+                    factors = rec + Int64(
+                        cutlass.select_(side != 0, Int32(TRANSFORM_INV_D), Int32(TRANSFORM_D))
+                    )
+                    fac = Uint32(load_invariant(Uint16, factors + Int64(tid >> 1) * 2))
+                    if cutlass.const_expr(hd_rows < 128) or fast != 0:
+                        _stage_rotation(hdt, had_p, tid >> 1, (tid & 1) * 8, 0, fac)
+                    else:
+                        for it in cutlass.range_constexpr(8):
+                            idx = it * QK_THREADS + tid
+                            c = idx >> 4
+                            fc = Uint32(load_invariant(Uint16, factors + Int64(c) * 2))
+                            _stage_rotation(hdt, had_p, c, (idx & 15) * 8, 0, fc)
+                    if tid < 128:
+                        cv = load_invariant(Float32, rec + Int64(TRANSFORM_CENTER + tid * 4))
+                        cute.arch.store(
+                            sptr(Float32, cen + tid * 4),
+                            Float32(cutlass.select_(side != 0, cv, Float32(0.0))),
+                        )
                 cute.arch.sync_threads()
                 cur = bhs
             if cutlass.const_expr(tile_pitch is None):
                 dst = Int64(cutlass.select_(side != 0, k4_p, q4_p))
             pre = Float32(cutlass.select_(side != 0, Float32(1.0), Float32(QPRE)))
             tok0 = tile * 128 + warp * 16
+            if cutlass.const_expr(qk_smoothing):
+                held = valid_len(lens_p, bb, S)
+                on_row = [tok0 + g + 8 * hh < held for hh in range(2)]
             # the projections (module docstring), 4 accumulators per 8 directions: the body and the residual on the
             # directions both terms have, and the wider term's further directions, from their rows of the stage
             pb = cute.make_rmem_tensor((COMP_CHANNELS // 2,), Float32)
@@ -446,6 +502,11 @@ def qk_kernel(
                                 u1 = yv[(a + hstep) * 8 + pos]
                                 yv[a * 8 + pos] = u0 + u1
                                 yv[(a + hstep) * 8 + pos] = u0 - u1
+                if cutlass.const_expr(qk_smoothing):
+                    for bo in cutlass.range_constexpr(8):
+                        xc = _centered([yv[bo * 8 + i] for i in range(8)], cen, bo, t, on_row)
+                        for i in cutlass.range_constexpr(8):
+                            yv[bo * 8 + i] = xc[i]
                 for bo in cutlass.range_constexpr(8):
                     x = [yv[bo * 8 + i] * pre for i in range(8)]
                     gb = cute.arch.fmax(gb, _body_block(bo, x, side, proj, uts, stg, sst, g, t))
@@ -457,14 +518,17 @@ def qk_kernel(
                         cute.arch.sync_threads()
                         hc = tid >> 1
                         hj = 16 * bo + (tid & 1) * 8
-                        hw = load_invariant(Uint32, had_p + Int64(hc * 128 + hj) * 2, 4)
-                        for e in cutlass.range_constexpr(8):
-                            hv = (hw[e // 2] if e % 2 == 0 else hw[e // 2] >> Uint32(16)) & Uint32(
-                                0xFFFF
-                            )
-                            cute.arch.store(
-                                _hd_slot(hdt, hj + e - 16 * bo, hc, hj + e), hv.to(Uint16)
-                            )
+                        if cutlass.const_expr(qk_smoothing):
+                            _stage_rotation(hdt, had_p, hc, hj, 16 * bo, fac)
+                        else:
+                            hw = load_invariant(Uint32, had_p + Int64(hc * 128 + hj) * 2, 4)
+                            for e in cutlass.range_constexpr(8):
+                                hv = (
+                                    hw[e // 2] if e % 2 == 0 else hw[e // 2] >> Uint32(16)
+                                ) & Uint32(0xFFFF)
+                                cute.arch.store(
+                                    _hd_slot(hdt, hj + e - 16 * bo, hc, hj + e), hv.to(Uint16)
+                                )
                         cute.arch.sync_threads()
                     acc = [Float32(0.0)] * 8
                     for s in cutlass.range_constexpr(8):
@@ -480,6 +544,8 @@ def qk_kernel(
                             for e in cutlass.range_constexpr(4):
                                 acc[4 * n + e] = r[e]
                     x = [acc[i] * pre for i in range(8)]
+                    if cutlass.const_expr(qk_smoothing):
+                        x = _centered(x, cen, bo, t, on_row)
                     gb = cute.arch.fmax(gb, _body_block(bo, x, side, proj, uts, stg, sst, g, t))
             # the projections of the two terms: the Q-residual term has the residual of a Q tile and the body of a K
             # tile, the K-residual term the other one; then the further directions of the wider term

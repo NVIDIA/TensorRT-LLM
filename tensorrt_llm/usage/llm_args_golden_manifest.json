@@ -1329,6 +1329,15 @@
     },
     {
       "allowed_values": [
+        "on",
+        "off"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "moe_config.load_balancer.balance"
+    },
+    {
+      "allowed_values": [
         "per_layer_resident",
         "shared_banks"
       ],
@@ -1343,6 +1352,7 @@
     },
     {
       "allowed_values": [
+        "adaptive",
         "standard",
         "per_layer_dynamic"
       ],
@@ -1363,6 +1373,20 @@
       "capture_policy": "literal",
       "kind": "categorical",
       "path": "moe_config.load_balancer.planner"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "moe_config.load_balancer.rows_per_expert"
+    },
+    {
+      "allowed_values": [
+        "auto",
+        "off"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "moe_config.load_balancer.time_model"
     },
     {
       "capture_policy": "int",
@@ -1759,6 +1783,16 @@
       "capture_policy": "enum[CapacitySchedulerPolicy]",
       "kind": "categorical",
       "path": "scheduler_config.capacity_scheduler_policy"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "scheduler_config.context_chunk_cap.max_tokens_per_request"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "scheduler_config.context_chunk_cap.min_waiting_requests"
     },
     {
       "allowed_values": [

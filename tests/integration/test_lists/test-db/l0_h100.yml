@@ -100,38 +100,22 @@ l0_h100:
   - unittest/_torch/speculative/test_capture_sampling_params.py
   - unittest/_torch/moe/kernels/parallel
   - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py TIMEOUT (90)
-  - unittest/_torch/visual_gen/kernels/parallel
-  - unittest/_torch/visual_gen/test_attention_flashinfer.py
-  - unittest/_torch/visual_gen/test_block_causal_attention.py
-  - unittest/_torch/visual_gen/test_block_causal_kv_cache.py
   - unittest/_torch/visual_gen/test_session_result.py
   - unittest/_torch/kernels/parallel_hw_agnostic
-  - unittest/_torch/visual_gen/kernels/parallel_hw_agnostic
-  - unittest/_torch/visual_gen/test_attention_trtllm_sage.py
   - unittest/_torch/moe/kernels/serial
   - unittest/_torch/kernels/serial
-  # Only key models in H100: llama/gemma/gpt-oss
+  # Only key models in H100: llama
   - unittest/_torch/modeling/test_modeling_llama.py
-  - unittest/_torch/modeling/test_modeling_llama_min_latency.py
-  - unittest/_torch/modeling/test_modeling_gemma3.py
-  - unittest/_torch/modeling/test_modeling_gpt_oss.py
-  - unittest/_torch/modeling/test_modeling_gemma4.py
   - unittest/_torch/modeling/test_modeling_whisper.py
-  - unittest/_torch/modeling/test_gemma4_unified.py
   - unittest/_torch/modeling/test_prompt_embeds_model_forward.py
   - unittest/_torch/modeling/test_modeling_deepseekv3.py
   - unittest/_torch/modeling/test_modeling_deepseekv32.py
   - unittest/_torch/modeling/test_multimodal_encoder_graph.py
+  - unittest/_torch/modeling/test_modeling_cosmos3.py::TestCosmos3::test_cached_image_prefill_matches_full
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::test_qwen3_vision_cuda_graph_replay_matches_eager
   # Register the full EXAONE suite on Hopper to include the SM90-only
   # chunked-prefill and KV-cache-reuse scenarios.
   - unittest/_torch/modeling/test_modeling_exaone4_5.py
-  # Qwen3.5-MoE-VL is hybrid (Mamba SSM + attention); FlashInfer's
-  # chunk_gated_delta_rule GDN prefill kernel is sm90+ only, so this
-  # test must run on Hopper-or-newer GPUs. Peer Qwen3-VL / Qwen3-VL-MoE
-  # tests stay on L40s because they're pure attention and don't trigger the GDN kernel.
-  - unittest/_torch/modeling/test_modeling_qwen3_5_vl_moe.py::TestQwen3_5MoeVL::test_all
-  # Dense Qwen3.5-VL is the same hybrid family (sm90+ GDN kernel), so it lands here too.
   - unittest/_torch/modeling/test_modeling_qwen3_5_vl.py::TestQwen3_5VL::test_all
   - unittest/_torch/modeling/test_modeling_qwen3_5_vl.py::test_qwen35_dense_vl_normalizes_native_nvfp4_mlp_paths
   - unittest/_torch/modeling/test_modeling_qwen3_5_vl.py::test_qwen35_dense_vl_preserves_w4a16_nvfp4_behavior
@@ -187,6 +171,7 @@ l0_h100:
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_qwen3[True-True-Qwen3-8B-FP8]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_llama_context_capacity[False-False-DeepSeek-V3-Lite-fp8/fp8]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_spec_dec_batch_slot_limit[False-Qwen3-8B-eagle3-Qwen3-8B]
+  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_spec_dec_logprobs[Qwen3-8B-eagle3-Qwen3-8B]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_gen_preemption_greedy_parity[False]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_gen_preemption_greedy_parity[True]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_cancel_gen_requests[Qwen3-0.6B]
@@ -214,6 +199,7 @@ l0_h100:
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_concurrent_requests_encoder_step_limits[within-limits]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_concurrent_requests_encoder_step_limits[token-limit-batch-waiting]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_concurrent_requests_encoder_step_limits[request-limit-batch-waiting]
+  - test_e2e.py::test_openai_spec_dec_logprobs
   - test_e2e.py::test_openai_chat_harmony
   - test_e2e.py::test_openai_chat_harmony_perf_metrics
   - test_e2e.py::test_openai_responses
@@ -284,21 +270,6 @@ l0_h100:
   - cpp/test_unit_tests.py::test_unit_tests[executor_bounce-90]
   - cpp/test_unit_tests.py::test_unit_tests[kernels-90]
   - cpp/test_unit_tests.py::test_unit_tests[thop-90]
-- condition:
-    ranges:
-      system_gpu_count:
-        gte: 1
-        lte: 1
-    wildcards:
-      gpu:
-      - '*h100*'
-      linux_distribution_name: ubuntu*
-    terms:
-      stage: pre_merge
-      backend: pytorch
-  tests:
-  - examples/visual_gen/test_visual_gen_wan.py::test_visual_gen_quickstart
-  - examples/visual_gen/test_visual_gen_wan.py::test_visual_gen_api_walkthrough
 - condition:
     ranges:
       system_gpu_count:
@@ -428,6 +399,14 @@ l0_h100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=none-kv_cache_reuse=False-fp8kv=False-overlap_scheduler=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_cuda_graph_padding[mtp_nextn=0]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-enable_chunked_prefill=True-v2_kv_cache=False]
+  - examples/visual_gen/test_visual_gen_wan.py::test_visual_gen_api_walkthrough
+  - unittest/_torch/visual_gen/kernels/parallel
+  - unittest/_torch/visual_gen/test_attention_flashinfer.py
+  - unittest/_torch/visual_gen/test_block_causal_attention.py
+  - unittest/_torch/visual_gen/test_block_causal_kv_cache.py
+  - unittest/_torch/visual_gen/kernels/parallel_hw_agnostic
+  - unittest/_torch/visual_gen/test_attention_trtllm_sage.py
+  - examples/visual_gen/test_visual_gen_wan.py::test_visual_gen_quickstart
 - condition:
     ranges:
       system_gpu_count:

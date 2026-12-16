@@ -304,7 +304,7 @@ Pass it to `trtllm-bench` or `trtllm-serve` with `--config`, as in the examples 
 Per-layer dynamic EPLB has the following constraints:
 
 * **Backend**: `MEGAMOE_CUTEDSL` only. `AUTO`, the default, resolves to it; any other explicit backend is rejected.
-* **Models**: an architecture listed in `moe_model_arch_list` (see [`load_balancer`](../README.md#load_balancer)) with NVFP4 MoE weights, as `MEGAMOE_CUTEDSL` requires. The model can have at most 384 routed experts, and the expert count must be divisible by the EP size.
+* **Models**: an architecture listed in `moe_model_arch_list` (see [`load_balancer`](../README.md#load_balancer)) with NVFP4 MoE weights, as `MEGAMOE_CUTEDSL` requires. A Modeling V2 target serves `mode: adaptive` only if it declares it (`@MoeLoadBalancer.supported`), as the Kimi K3.1 SM107 dep16 target does. The model can have at most 384 routed experts, and the expert count must be divisible by the EP size.
 * **GPUs**: SM100, SM103 or SM107, with all EP ranks in one NVLink domain that supports multicast. The helper slots are CUDA fabric-handle allocations; with `halo_q` they are bound to NVLink multicast objects, with `halo_r` they are not (see below).
 * **Parallelism**: attention DP (`enable_attention_dp: true`) with pure expert parallelism: `moe_expert_parallel_size` equals the number of GPUs, with no MoE tensor parallelism and no pipeline parallelism. The EP size must be even and between 2 and 32, and the MoE smart router (`moe_cluster_size` greater than 1) is not supported. Unlike `standard` mode, an unsupported model, an EP size of 1, or the smart router raises an error instead of silently disabling the load balancer.
 * **CUDA graphs**: not supported for decode. A non-null `cuda_graph_config` is replaced with `null` and a warning is logged. `prefill_cuda_graph_backend: piecewise` is rejected. `breakable` requires `prefill_capture_num_tokens: [8192]` and `enable_attention_dp: true` with `planner: halo_q`, and neither with `planner: halo_r` (see below).
@@ -344,15 +344,79 @@ moe_config:
 * **Prefill CUDA graphs**: `prefill_cuda_graph_backend: breakable` is supported. The MoE layers are captured, including the HALO-R kernel; the graph breaks only where the breakable runner already breaks (attention). Every layer call hands the device the same READY value and route target: every launch publishes READY 1, and the next launch of the layer waits for every rank's READY and resets the row before its count exchange; the route wait waits for the kernel's launch completion event, then for `auxiliary_sms`, and then resets its counter. A replay therefore needs no host bookkeeping, and eager calls and replays can be mixed. The capture pass runs each bucket for the first time under the serving MoE communication timeouts, so a layer's first eager launch at each bucket size waits up to the warmup timeout (`TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC`, 1800 s by default) for its peers; the captured launches keep the serving timeout.
 * **Failures**: a HALO-R kernel that cannot plan or route (a timeout waiting for a peer, an invalid route) stops the process with a CUDA error before any routes or helper weights it computed are used.
 
+## Adaptive EP Load Balancer
+
+Adaptive EPLB (`mode: adaptive`, prototype, off unless configured) balances the decode steps of a run. Offline and online EPLB place experts for a load averaged over a long period; adaptive EPLB follows the load of individual decode windows. Every expert keeps one copy on its home rank, and the slots beyond one per expert hold replicas of hot experts:
+
+1. Every MoE layer counts its routed tokens per expert on the GPU, in the launch that maps them to slots, so CUDA graphs capture the counting. A statistics window ends when about `rows_per_expert` rows per expert are counted (a few decode steps at large batches, a few dozen at small ones); a window sized on a light batch, such as the tail of a burst, closes early once the ranks agree that the rows counted so far suffice.
+2. At the end of a window, the ranks gather the statistics, and a decision process on every rank plans a new placement per layer and prices it with a time model of the MoE backend's kernels. All ranks reach the same decision.
+3. A layer is installed only when its predicted gain, counted over the decode steps the running requests still have, repays the measured cost of copying its experts, and the new placement also gains on the latest earlier window it was not planned on. The copies go over MNNVL memory into free slots, so tokens always route to valid weights; ranks can switch to the new routing a forward apart.
+4. After an install, the runtime compares the step times of the same steady batch before and after it, and returns layers that got slower, or fell short of the predicted gain without being clearly faster, to their previous layouts without copying (window reason `rollback`). A later decision of the same bucket and kind must first overcome the shortfall.
+
+An example configuration for a model with 384 routed experts on 32 GPUs:
+
+```bash
+cat > ./config_adaptive.yaml <<EOF
+tensor_parallel_size: 32
+moe_expert_parallel_size: 32
+enable_attention_dp: true
+moe_config:
+    backend: MEGAMOE_CUTEDSL
+    load_balancer:
+      mode: adaptive
+      num_slots: 512    # 384 experts + 4 replica slots on each of 32 EP ranks, at most half of them filled
+EOF
+```
+
+The fields (`mode`, `num_slots`, `balance`, `rows_per_expert`, `time_model`, `calibration_cache_dir`) and their defaults are described in `MoeAdaptiveLoadBalancerConfig` (`tensorrt_llm/llmapi/llm_args.py`) and in the generated [serve config schema](../../../tensorrt_llm/schemas/trtllm-serve-config.schema.json). Beyond those descriptions:
+
+* **`num_slots`**: required and divisible by the EP size. With `balance: on` it must leave every EP rank at least two replica slots, so at least the expert count plus `2 * ep_size` (448 for 384 experts at EP32); `balance: off` needs only the expert count. A placement fills at most half of the replica slots (rounded up per rank), so in the example at most 64 of the 128 replica slots hold replicas at any time.
+* **`balance`**: `off` keeps the replica slots configured but runs every balanced MoE layer as without a load balancer: no route table lookup, statistics or runtime. The Kimi K3.1 SM107 dep16 target (see [Modeling V2 targets](#modeling-v2-targets)) then allocates only its home slots (56 per rank), so the replica slots take no memory.
+* **`rows_per_expert`**: an average per expert, not a minimum for each, so under skewed routing a cold expert can have few. At a low load per expert (many experts, such as the 896 of Kimi K3.1, at a modest batch) windows are long and decisions come late; lowering it shortens them but makes the measured load noisier (about 1/sqrt(`rows_per_expert`), 4.4 % at the default 512).
+* **`time_model`**: `auto` reads the calibration of this run from `calibration_cache_dir` (default `adaptive_eplb` under `TRTLLM_CACHE_DIR`), which must match the GPU, EP group, slots, kernels and every decode bucket of the deployment; otherwise it is measured on a live MoE layer in the CUDA graph warmup, before capture (seconds per decode bucket), and cached. `off` keeps adaptive EPLB off.
+
+Adaptive EPLB has the following constraints:
+
+* **Backend**: a MoE backend that declares `supports_adaptive_eplb`, currently `MEGAMOE_CUTEDSL`, which means NVFP4 experts. A model whose MoE layers all run on other backends (MXFP8 or MXFP4 experts) is refused at start-up; a single such layer, such as a draft layer, runs as plain EP outside the balancer. A draft with `speculative_config.moe_backend` and `moe_tactic` unset inherits `MEGAMOE_CUTEDSL`; with an explicit `moe_backend: AUTO`, or a `moe_config.tactic` on the target and no draft override, an eligible NVFP4 draft can stay plain EP. Set `speculative_config.moe_tactic: cutedsl.mega_moe` to run it inside the balancer.
+* **Parallelism and GPUs**: expert parallelism (`moe_expert_parallel_size` greater than 1) without the MoE smart router, and an expert count divisible by the EP size. `MEGAMOE_CUTEDSL` needs MoE tensor parallelism 1 and, with attention DP, an EP size equal to the attention parallel size (as in the example). All EP ranks must be in one NVLink domain (one node, or the nodes of one MNNVL domain), because the expert weights live in MNNVL memory that every rank maps; otherwise adaptive EPLB logs why and stays off.
+* **Workload**: it balances the generation steps. The intended deployment is the generation server of disaggregated serving, where it balances every step (a step with context requests runs on the installed placement and counts only its generation rows). An aggregated server may turn it on, mostly for benchmarking: it then balances only the steps without context tokens, and a step in which any rank runs context tokens counts nothing. A context server of disaggregated serving refuses `mode: adaptive` at start-up. On a generation server that replays each new request's last prompt tokens (DeepSeek-V4.1's `bounded_replay_on_generation`, a prototype option off by default), a window that includes a replay step can decide nothing (reason `mixed_buckets`).
+* **Calibration failures**: a bucket whose held-out loads disagree with the fit has no trusted time model: no layout decision is made while the batch runs in that bucket, and the other buckets keep balancing. When no bucket holds, adaptive EPLB logs why and stays off, and the layers serve their home layouts.
+* **Batch sizes**: a window is priced on the calibrated bucket its forwards ran in, calibrated on the MoE kernel they launched: an eager forward between two calibrated buckets is priced on the bucket whose kernel it launched, and decides nothing when no bucket was calibrated on that kernel (reason `untrusted_calibration`). A window whose forwards ran in different buckets, or beyond the largest calibrated one (a forward that takes more than one launch, when `moe_config.max_num_tokens` is below its tokens), decides nothing (reasons `mixed_buckets` and `beyond_calibration`), and the placements in use stay.
+* **Failures**: an error of the runtime, including EP ranks that reach different decisions and a rank whose decision process fails, is logged and turns adaptive EPLB off on every EP rank for the rest of the run; the placements in use keep serving. An idle server does not turn it off: the statistics all-gathers wait for the peers' next forwards. A stop that only one rank sees leaves its peers deciding nothing further until shutdown, with the placements in use and `enabled` still 1: a failed or unanswered `copied` ask after the copies of an update, an error in that rank's main-thread boundary (which that rank logs), or a decision process that hangs, rather than fails, at an ask.
+* **Decision records**: the runtime keeps one record per decision at any log level (window, reason, predicted gain in ms per step, moved layers, replicas, imbalance, step check), at most 4,096, and the iteration stats gain the keys of the last decision.
+* **Router paths**: `MEGAMOE_TACTIC_AUTOTUNE=1` keeps the in-kernel router path off. For a multi-replica expert the router picks the replica by token row and the separate route op by the order inside the block, so the per-slot load can differ slightly between the two. The counting paths are in the [MoE Developer Guide](../../../tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md).
+* **Memory**: a replica slot holds one expert of every balanced layer, so each costs `layers * expert bytes` on every GPU: about 1.6 GiB for Kimi K3.1 Pro NVFP4 (92 layers of 17.7 MiB) and 2.1 GiB for DeepSeek-V4-Pro NVFP4 (61 layers of 35.4 MiB). The replica slots, route tables and statistics are allocated before the KV cache is sized, so the KV cache gets that much less memory (`free_gpu_memory_fraction` needs no change); choose `num_slots` by the KV-cache capacity the deployment needs. The decision process runs on the CPU. A calibration measured in the CUDA graph warmup uses transient device memory and returns it before the capture; when the KV-cache estimation is skipped, the KV cache does not account for it.
+* **MegaMoE workspaces**: an existing limitation of the MegaMoE backend, with or without a load balancer: it allocates a launch bucket's local workspace at the bucket's first launch, and its warmup frees them. The KV-cache estimate counts only the buckets launched again afterwards (the decode buckets and the largest); a bucket between them is allocated while serving, from the memory that `free_gpu_memory_fraction` leaves. Keep the largest bucket (the smaller of `moe_config.max_num_tokens` and `max_num_tokens`) at 1024 tokens per rank or below, or lower `free_gpu_memory_fraction` by those workspaces.
+
+### When to turn it on
+
+Turn adaptive EPLB on or off per deployment, by the rows each expert receives per decode step, which the requests per GPU alone do not give. The runtime has no row-count threshold: `rows_per_expert` only sizes the statistics window, and the calibrated time model decides whether a placement is installed. Balancing still has a fixed cost per step (the route table lookup and the kernel over the wider slot axis) that a step with few rows per expert may not earn back, so use `balance: off`, or leave the load balancer out, where no gain was measured. MegaMoE with top-k 16 is still marked experimental in the backend.
+
+```text
+rows per expert  =  EP * b * (1 + draft) * topk / E
+   b = concurrent requests per rank   draft = draft tokens per request per step (speculative decoding)
+   DeepSeek-V4: E = 384, topk = 6, draft = 3 (MTP with 3 draft tokens)
+   Kimi K3.1:   E = 896, topk = 16, draft = 4 (DFlash2 k4; the Kimi NVFP4 targets always run DFlash2)
+```
+
+For any other deployment, `b = rows * E / (EP * (1 + draft) * topk)`. The entries below are measured points, not switches or fitted boundaries: "off" is where adaptive EPLB cost step time or did not pay, "on" is the range where it paid at every measured point, and nothing was measured between them. Each point is one run or a few (on Rubin, two runs at 146 rows per expert and one at the others), so read an entry as a direction, not a guarantee. The Rubin points ran with the routing launch's slot map (`route_slot_map`, above 256 rows per launch), the GB300 and VR200 points on earlier revisions.
+
+| Platform, model, speculative decoding | Off (rows per expert) | On (rows per expert) | Setting |
+|---|---|---|---|
+| GB300 (SM103) DeepSeek-V4, EP16 or EP32, MTP 3 | 16 (+0.3 % at EP16); 32 (-2.0 % to -3.5 %, not consistent across rounds) | 64 to 256 (-7.9 % to -25.4 % step time) | off at 32 or below; on from 64 |
+| VR200 DeepSeek-V4, EP16 or EP32, MTP 3 | 16 (+0.3 % at EP16); 32 (-0.6 % at EP16, -2.7 % at EP32) | 64 to 256 (-6.4 % to -17.1 %) | off at 32 or below; on from 64 |
+| Rubin (SM107) Kimi K3.1, EP16, DFlash2 k4, overlap scheduler on | 31 (b = 22 per rank; +0.1 %) | 46 to 146 (b = 32 to 102; -2.5 % to -4.2 %) | gains measured from 46 rows per expert. With the overlap scheduler off, 46 to 146 stayed within the run-to-run variation of about ±2 % |
+
 ## Modeling V2 targets
 
-A [Modeling V2](../../../tensorrt_llm/_torch/modeling_v2/README.md) target runs only the EPLB modes it implements. When a deployment sets `modeling_v2` (`auto` or `require`) together with `moe_config.load_balancer`, the engine builds a target only if the target implements the deployment's EPLB mode. Otherwise `auto` builds the built-in model, which implements every mode above, and `require` fails with the reason.
+A [Modeling V2](../../../tensorrt_llm/_torch/modeling_v2/README.md) target runs only the EPLB modes it implements. When a deployment sets `modeling_v2` (`auto` or `require`) together with `moe_config.load_balancer`, the engine builds a target only if the target implements the deployment's EPLB mode. Otherwise `auto` builds the built-in model, which implements every mode above, and `require` fails with the reason. Kimi K3.1 Pro has no built-in model to fall back to, so `auto` fails with the reason too and `off` is not available: run it with `modeling_v2: auto` or `require`.
 
 | Target | EPLB modes | Layouts |
 |---|---|---|
 | DeepSeek-R1-0528 NVFP4 (`deepseek_v3/r1_0528_nvfp4__sm_10x__default`, SM100 and SM103) | static, online | attention DP with pure expert parallelism over 4 or 8 GPUs (dep4, dep8) |
+| Kimi K3.1 Pro NVFP4 (`kimi_k31/kimi_k31_pro_nvfp4__sm_107__dep16`, SM107) | adaptive | the dep16 generation (or aggregated) server; a context server refuses `mode: adaptive` |
 
-Every other target declines EPLB, so those deployments run the built-in model.
+Every other target declines EPLB, so those deployments run the built-in model. A Kimi K3.1 deployment with `mode: adaptive` off the SM107 dep16 target fails: on SM100 and SM103 routing refuses `mode: adaptive`, and `moe_config.backend: MEGAMOE_CUTEDSL` for the NVFP4 export, with "adaptive EPLB for Kimi K3.1 is available on SM107 (dep16) only".
 
 ### Run EPLB on the Modeling V2 target
 

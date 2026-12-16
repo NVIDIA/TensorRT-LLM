@@ -305,14 +305,14 @@ def test_route_offsets_follow_layout_changes_without_replanning(
     ]
     assert route_builder.call_count == 2
     prepares = 0
-    original = fi_metadata._prepare_q_token_kv_block_sparse_attention
+    original = fi_metadata.prepare_q_token_kv_block_sparse_attention
 
     def counted(*args, **kw):
         nonlocal prepares
         prepares += 1
         return original(*args, **kw)
 
-    fi_metadata._prepare_q_token_kv_block_sparse_attention = counted
+    fi_metadata.prepare_q_token_kv_block_sparse_attention = counted
     try:
         outputs = [run(case, lens).clone() for case, lens in zip(cases, layouts)]
         assert route_builder.call_count == 2
@@ -329,7 +329,7 @@ def test_route_offsets_follow_layout_changes_without_replanning(
         control = _make_case([38, 92], seed=50)
         run(control, [38, 92])
     finally:
-        fi_metadata._prepare_q_token_kv_block_sparse_attention = original
+        fi_metadata.prepare_q_token_kv_block_sparse_attention = original
     torch.cuda.synchronize()
     assert prepares == 1
     assert route_builder.call_count == 5
@@ -618,8 +618,8 @@ def test_eager_workspace_growth_records_the_launch_stream(monkeypatch: pytest.Mo
     )
     expected = _sparse_gqa(*case[:7], **kwargs)
     workspace = core._workspace
-    prepared = next(iter(core._plans.values())).wrapper._prepared_plan
-    offsets = prepared._attention_plan._qo_indptr
+    prepared = next(iter(core._plans.values())).wrapper.prepared_plan
+    offsets = prepared.attention_plan.qo_indptr
     assert workspace is not None and offsets is not None
     workspace_ptr, offsets_ptr = workspace.data_ptr(), offsets.data_ptr()
     workspace_size, device = workspace.numel(), workspace.device
@@ -669,7 +669,7 @@ def test_decode_graph_replay_survives_prefill_workspace_growth(
     core = prims_ts_core._PrimsTSSparseCore()
     monkeypatch.setattr(prims_ts_core, "_CORE", core)
     _sparse_gqa(*small_prefill[:7], is_decode=False, **kwargs)
-    eager_plan = weakref.ref(next(iter(core._plans.values())).wrapper._prepared_plan)
+    eager_plan = weakref.ref(next(iter(core._plans.values())).wrapper.prepared_plan)
     out = torch.empty_like(q)
 
     def forward(_inputs: dict[str, object]) -> torch.Tensor:
@@ -714,13 +714,13 @@ def test_decode_graph_replay_survives_prefill_workspace_growth(
     assert core._workspace is not None
     workspace = weakref.ref(core._workspace)
     wrapper = next(reversed(core._plans.values())).wrapper
-    prepared = weakref.ref(wrapper._prepared_plan)
+    prepared = weakref.ref(wrapper.prepared_plan)
     # A later eager ABI can replace the wrapper's prepared state before growth.
     _sparse_gqa(
         q, k_cache, v_cache, block_table, block_ids, request_indices, positions.to(torch.int64),
         out=out, is_decode=True, **kwargs,
     )  # fmt: skip
-    assert wrapper._prepared_plan is not prepared()
+    assert wrapper.prepared_plan is not prepared()
     del wrapper
     drops = prims_ts_core.plan_drops()
     _sparse_gqa(*large_prefill[:7], is_decode=False, **kwargs)
@@ -850,7 +850,9 @@ def _metadata_module_raising(message: str, error_type: type[Exception]):
 
 
 def test_metadata_module_probe_reports_mismatch(monkeypatch) -> None:
-    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        metadata as fi_metadata,
+    )
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
 
     cases = (
@@ -862,7 +864,7 @@ def test_metadata_module_probe_reports_mismatch(monkeypatch) -> None:
         for message, error_type, expected in cases:
             monkeypatch.setattr(
                 fi_metadata,
-                "_get_prims_ts_q_token_kv_block_sparse_metadata_module",
+                "get_metadata_module",
                 _metadata_module_raising(message, error_type),
             )
             prims_ts_core._metadata_module_reason.cache_clear()
@@ -876,15 +878,15 @@ def test_metadata_module_probe_reports_mismatch(monkeypatch) -> None:
 
 
 def test_metadata_module_build_failure_reports_unavailable(monkeypatch) -> None:
-    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        metadata as fi_metadata,
+    )
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
 
     def build_and_load():
         raise OSError("nvcc not found")
 
-    monkeypatch.setattr(
-        fi_metadata, "_get_prims_ts_q_token_kv_block_sparse_metadata_module", build_and_load
-    )
+    monkeypatch.setattr(fi_metadata, "get_metadata_module", build_and_load)
     prims_ts_core._metadata_module_reason.cache_clear()
     try:
         reason = prims_ts_core._metadata_module_reason()
@@ -895,7 +897,9 @@ def test_metadata_module_build_failure_reports_unavailable(monkeypatch) -> None:
 
 def test_metadata_module_mismatch_falls_back_to_triton(monkeypatch) -> None:
     _requires_prims_ts()
-    import tensorrt_llm._torch.attention.backends.prims_ts.q_token_kv_block_sparse_metadata as fi_metadata
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        metadata as fi_metadata,
+    )
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core
 
     warnings = []
@@ -906,7 +910,7 @@ def test_metadata_module_mismatch_falls_back_to_triton(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         fi_metadata,
-        "_get_prims_ts_q_token_kv_block_sparse_metadata_module",
+        "get_metadata_module",
         _metadata_module_raising(_ARITY_ERROR.format(13), TypeError),
     )
     device = torch.device("cuda")

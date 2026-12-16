@@ -64,12 +64,12 @@ from tensorrt_llm.visual_gen.args import TorchCompileConfig, VisualGenArgs
 
 pytestmark = [pytest.mark.cosmos3, pytest.mark.usefixtures("disable_cosmos3_guardrails")]
 
-QWEN3_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["video"]
-QWEN3_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["image"]
-EDGE_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["nemotron_dense"]["video"]
-EDGE_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["nemotron_dense"]["image"]
-ACTION_GENERATION_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["action"]["common"]
-DROID_POLICY_DEFAULTS = COSMOS3_DEFAULTS["nemotron_dense"]["policy"]["droid_lerobot"]
+QWEN3_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["base"]["video"]
+QWEN3_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["base"]["image"]
+EDGE_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["edge"]["video"]
+EDGE_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["edge"]["image"]
+ACTION_GENERATION_DEFAULTS = COSMOS3_DEFAULTS["base"]["action"]["common"]
+DROID_POLICY_DEFAULTS = COSMOS3_DEFAULTS["edge"]["policy"]["droid_lerobot"]
 
 DEVICE = "cuda"
 
@@ -868,7 +868,7 @@ class TestEdgePolicyReferenceInput:
 
 class TestEdgeDefaults:
     def test_generation_defaults_matrix(self):
-        edge_video = COSMOS3_DEFAULTS[NEMOTRON_DENSE_RECIPE.name]["video"]
+        edge_video = COSMOS3_DEFAULTS["edge"]["video"]
         assert edge_video is EDGE_VIDEO_DEFAULTS
         assert (edge_video["height"], edge_video["width"]) == (480, 832)
         assert edge_video["num_frames"] == 121
@@ -876,19 +876,21 @@ class TestEdgeDefaults:
         assert edge_video["guidance_scale"] == 5.0
         assert "flow_shift" not in edge_video  # the checkpoint scheduler's shift applies
 
-        edge_t2i = COSMOS3_DEFAULTS[NEMOTRON_DENSE_RECIPE.name]["image"]
+        edge_t2i = COSMOS3_DEFAULTS["edge"]["image"]
         assert edge_t2i is EDGE_IMAGE_DEFAULTS
         assert (edge_t2i["height"], edge_t2i["width"]) == (640, 640)
         assert edge_t2i["guidance_scale"] == 4.0
         assert edge_t2i["guidance_interval"] is None
 
-        assert COSMOS3_DEFAULTS[QWEN3_RECIPE.name]["video"] is QWEN3_VIDEO_DEFAULTS
+        assert COSMOS3_DEFAULTS["base"]["video"] is QWEN3_VIDEO_DEFAULTS
 
     def test_executor_defaults_are_edge_shaped(self):
         params = _bare_pipeline(NEMOTRON_DENSE_RECIPE.name).default_generation_params
         assert params["num_frames"] == 121
         assert params["max_sequence_length"] == 4096
         assert "flow_shift" not in params
+        # Extra parameters of the table are not request fields the executor merges.
+        assert not {"use_duration_template", "use_resolution_template"} & set(params)
         # Concrete Edge video-mode values, not Nano/Super's 720p: this is what
         # ``VisualGen.default_params`` reports for an Edge checkpoint.
         assert (params["height"], params["width"]) == (480, 832)
@@ -917,15 +919,12 @@ class TestEdgeDefaults:
         policy = pipeline.resolver.request(RequestParameters(action_mode=ACTION_MODE_POLICY))
         assert (policy.num_inference_steps, policy.guidance_scale) == (4, 3.0)
         assert policy.guidance_interval == DROID_POLICY_DEFAULTS["guidance_interval"]
-        assert (
-            COSMOS3_DEFAULTS[NEMOTRON_DENSE_RECIPE.name]["action"]["common"]
-            is ACTION_GENERATION_DEFAULTS
-        )
+        assert COSMOS3_DEFAULTS["edge"]["action"]["common"] is ACTION_GENERATION_DEFAULTS
         for action_mode in (ACTION_MODE_FORWARD_DYNAMICS, ACTION_MODE_INVERSE_DYNAMICS):
             resolved = pipeline.resolver.request(RequestParameters(action_mode=action_mode))
             assert (resolved.num_inference_steps, resolved.guidance_scale) == (30, 1.0)
             assert resolved.guidance_interval is None
-        assert COSMOS3_DEFAULTS[NEMOTRON_DENSE_RECIPE.name]["video"] is EDGE_VIDEO_DEFAULTS
+        assert COSMOS3_DEFAULTS["edge"]["video"] is EDGE_VIDEO_DEFAULTS
 
     @pytest.mark.parametrize(
         "action_mode",
@@ -954,13 +953,7 @@ class TestEdgeDefaults:
             use_system_prompt=False,
         )
 
-        pipeline._tokenize_request_prompts(
-            request,
-            ["move the robot"],
-            None,
-            use_duration_template=False,
-            use_resolution_template=False,
-        )
+        pipeline._tokenize_request_prompts(request, ["move the robot"], None)
 
         expected_negative_prompt = (
             ""
@@ -986,6 +979,8 @@ class TestEdgeDefaults:
             max_sequence_length=None,
             frame_rate=None,
             use_system_prompt=None,
+            use_duration_template=None,
+            use_resolution_template=None,
             enable_audio=False,
             output_type="video",
             video=None,
@@ -1160,6 +1155,7 @@ class TestSchedulerCacheBounds:
         pipeline = object.__new__(pipeline_module.Cosmos3OmniMoTPipeline)
         pipeline._device = torch.device("cpu")
         pipeline.family = family
+        pipeline.resolver = bare_resolver(family)
         pipeline.sampling = SimpleNamespace(
             checkpoint_flow_shift=checkpoint_shift,
             set_flow_shift=lambda base, shift, **kw: SimpleNamespace(shift=shift, **kw),
@@ -1172,18 +1168,17 @@ class TestSchedulerCacheBounds:
 
     def test_every_cacheable_shift_source_contributes(self) -> None:
         """The checkpoint's shift, every transfer default and every override; nothing else."""
-        family = "nemotron_dense"
         hint_shifts = {
             float(defaults["flow_shift"])
-            for defaults in COSMOS3_DEFAULTS[family]["transfer"].values()
+            for defaults in COSMOS3_DEFAULTS["edge"]["transfer"].values()
             if "flow_shift" in defaults
         }
         override_shifts = {
             float(row["flow_shift"].value)
-            for row in COSMOS3_OVERRIDES[family].values()
+            for row in COSMOS3_OVERRIDES["edge"].values()
             if "flow_shift" in row
         }
-        pipeline = self._pipeline(family, checkpoint_shift=2.75)
+        pipeline = self._pipeline("nemotron_dense", checkpoint_shift=2.75)
         assert pipeline._cacheable_flow_shifts() == frozenset(
             {2.75} | hint_shifts | override_shifts
         )

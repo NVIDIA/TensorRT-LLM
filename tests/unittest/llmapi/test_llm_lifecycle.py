@@ -19,8 +19,8 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 
 def test_executor_results_cleanup():
     llm = LLM(model=llama_model_path, kv_cache_config=global_kvcache_config)
-    sampling_params = SamplingParams(max_tokens=6)
-    for i in range(20):
+    sampling_params = SamplingParams(max_tokens=2, ignore_eos=True)
+    for _ in range(20):
         llm.generate(prompts, sampling_params=sampling_params)
 
     num_remaining_results = len(llm._executor._results)
@@ -76,14 +76,14 @@ def test_llm_api_jupyter_scenario():
         model=llama_model_path,
         kv_cache_config=global_kvcache_config,
     ) as llm:
-        sampling_params = SamplingParams(temperature=0.8, top_p=0.95)
+        sampling_params = SamplingParams(temperature=0.8, top_p=0.95, max_tokens=2, ignore_eos=True)
 
         async def task():
             return llm.generate(["A", "B", "C", "D"], sampling_params)
 
         output = asyncio.run(task())
-        for token in output:
-            print(token)
+        assert len(output) == 4
+        assert all(len(item.outputs[0].token_ids) == 2 for item in output)
 
 
 def test_llm_dynamic_batch_config():

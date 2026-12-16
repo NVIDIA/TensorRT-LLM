@@ -30,6 +30,7 @@ from tensorrt_llm._torch.utils import (ActType_TrtllmGen, Fp4QuantizedTensor,
 from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
                          DynamicTensorSpec, OptimizationProfile, TunableRunner,
                          TuningConfig)
+from .fast_custom_op import fast_custom_op
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod
@@ -1231,15 +1232,17 @@ def _run_fp4_block_scale_moe(routing_logits: Optional[torch.Tensor],
         if rows_in_lamport(result[0], lamport_fc2_out):
             return [result[0].new_empty(0), *result[1:]]
     # When output is provided and do_finalize=True, the result is written in-place to output.
-    # Return empty tensor to avoid aliasing constraint violation in PyTorch 2.9.1+
-    # (custom op output cannot be the same tensor as input).
+    # The schema declares no output that aliases an input, so return an empty
+    # placeholder rather than output itself.
     # Callers should use output directly when they provide it.
     if output is not None and do_finalize:
         return [torch.empty(0, device=output.device, dtype=output.dtype)]
     return result
 
 
-@torch.library.custom_op("trtllm::fp4_block_scale_moe_runner", mutates_args=())
+@fast_custom_op("trtllm::fp4_block_scale_moe_runner",
+                mutates_args=(),
+                device_types=None)
 def fp4_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                routing_bias: Optional[torch.Tensor],
                                hidden_states: torch.Tensor,
@@ -1512,6 +1515,8 @@ def _fp4_block_scale_moe_fake(
         # Whether the rows come back in the buffer depends on the kernel the
         # host picks per call; the model hands the buffer in eager calls only.
         raise NotImplementedError("the Lamport FC2 output is eager-only")
+    if output is not None and do_finalize:
+        return [hidden_states.new_empty(0, dtype=output.dtype)]
     if do_finalize:
         num_tokens = hidden_states.shape[0]
         hidden_size = hidden_states.shape[1] * 2
@@ -1764,7 +1769,9 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
         return tuning_config
 
 
-@torch.library.custom_op("trtllm::fp8_block_scale_moe_runner", mutates_args=())
+@fast_custom_op("trtllm::fp8_block_scale_moe_runner",
+                mutates_args=("output", ),
+                device_types=None)
 def fp8_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                routing_bias: torch.Tensor,
                                hidden_states: torch.Tensor,
@@ -1860,8 +1867,8 @@ def fp8_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
     input_tensors[-1] = topk_ids  # replace dummy topk_ids with actual
     result = kernel_runner(input_tensors, tactic=best_tactic, output=output)
     # When output is provided, the result is written in-place to output.
-    # Return empty tensor to avoid aliasing constraint violation in PyTorch 2.9.1+
-    # (custom op output cannot be the same tensor as input).
+    # The schema declares no output that aliases an input, so return an empty
+    # placeholder rather than output itself.
     # Callers should use output directly when they provide it.
     if output is not None:
         return torch.empty(0, device=result.device, dtype=result.dtype)
@@ -1894,9 +1901,10 @@ def _(routing_logits: torch.Tensor,
       output: Optional[torch.Tensor] = None,
       tune_max_num_tokens: int = 8192,
       use_dp: bool = False) -> torch.Tensor:
-    num_tokens = hidden_states.shape[0]
-    hidden_size = hidden_states.shape[1] * 2
-
+    if output is not None:
+        return hidden_states.new_empty(0, dtype=output.dtype)
+    # FP8 hidden states are not packed, so the row width is the hidden size.
+    num_tokens, hidden_size = hidden_states.shape
     return hidden_states.new_empty((num_tokens, hidden_size),
                                    dtype=torch.bfloat16)
 
@@ -2194,8 +2202,9 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         return tuning_config
 
 
-@torch.library.custom_op("trtllm::mxe4m3_mxe2m1_block_scale_moe_runner",
-                         mutates_args=())
+@fast_custom_op("trtllm::mxe4m3_mxe2m1_block_scale_moe_runner",
+                mutates_args=("output", ),
+                device_types=None)
 def mxe4m3_mxe2m1_block_scale_moe_runner(
         routing_logits: Optional[torch.Tensor],
         routing_bias: Optional[torch.Tensor],
@@ -2301,8 +2310,8 @@ def mxe4m3_mxe2m1_block_scale_moe_runner(
         tactic=[-1, -1] if best_tactic == -1 else best_tactic,
         output=output)
     # When output is provided, the result is written in-place to output.
-    # Return empty tensor to avoid aliasing constraint violation in PyTorch 2.9.1+
-    # (custom op output cannot be the same tensor as input).
+    # The schema declares no output that aliases an input, so return an empty
+    # placeholder rather than output itself.
     # Callers should use output directly when they provide it.
     if output is not None:
         return torch.empty(0, device=result.device, dtype=result.dtype)

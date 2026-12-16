@@ -73,7 +73,7 @@ Integration tests are listed under `tests/integration/test_lists/test-db/`. Most
 - `stage`: either `pre_merge` or `post_merge`.
 - `backend`: for example `pytorch`, `cpp`, or `fmha`. Grep the YAML files for `backend:` to see the values currently in use.
 
-Example from `l0_a30.yml`:
+Example from `l0_a100.yml`:
 
 ```yaml
       terms:
@@ -85,20 +85,20 @@ Example from `l0_a30.yml`:
 
 ## Unit tests
 
-Unit tests live under `tests/unittest/`. They are listed in the same test-db YAML files as integration tests, as entries starting with `unittest/` (see the `l0_a30.yml` example above), and run in the `jenkins/L0_Test.groovy` stages mapped to those files, like any other test.
+Unit tests live under `tests/unittest/`. They are listed in the same test-db YAML files as integration tests, as entries starting with `unittest/` (see the `l0_a100.yml` example above), and run in the `jenkins/L0_Test.groovy` stages mapped to those files, like any other test.
 
 ## Jenkins stage names
 
 `jenkins/L0_Test.groovy` maps stage names to these YAML files.  For A100 the mapping includes:
 
 ```groovy
-    "A100X-PyTorch-1": ["a100x", "l0_a100", 1, 1],
-    "A100X-PyTorch-Post-Merge-1": ["a100x", "l0_a100", 1, 1],
+    "DGX_A100-PyTorch-1": ["auto:dgx-a100-x1", "l0_a100", 1, 6, 1, 1, true],
+    "DGX_A100-PyTorch-Post-Merge-1": ["auto:dgx-a100-x1", "l0_a100", 1, 2, 1, 1, true],
 ```
 
-The array elements are: GPU type, test list (here the YAML file name without extension), shard index, and total number of shards. Only tests with `stage: post_merge` from that YAML file are selected when a `Post-Merge` stage runs.
+The array elements are: GPU type, test list (here the YAML file name without extension), shard index, and total number of shards (with optional GPU count, node count, and `runWithSbatch` flag for SLURM stages). Only tests with `stage: post_merge` from that YAML file are selected when a `Post-Merge` stage runs.
 
-Stage names are unbracketed, with `Post-Merge` embedded directly in the name. Copy the name exactly as it appears in the Groovy map. Jenkins `stage_list` matches names without a `*` wildcard exactly, so a stale spelling such as `A100X-Triton-[Post-Merge]-1` silently selects nothing. The mapping script's `--stages` option is stricter: it reports unknown names and near-match suggestions on stderr.
+Stage names are unbracketed, with `Post-Merge` embedded directly in the name. Copy the name exactly as it appears in the Groovy map. Jenkins `stage_list` matches names without a `*` wildcard exactly, so a stale spelling such as `DGX_A100-Triton-[Post-Merge]-1` silently selects nothing. The mapping script's `--stages` option is stricter: it reports unknown names and near-match suggestions on stderr.
 
 ## Finding the stage for a test
 
@@ -114,7 +114,7 @@ Manually searching YAML and Groovy files can be tedious.  The helper script
 ```bash
 python scripts/test_to_stage_mapping.py --tests "unittest/_torch/sampler/test_beam_search.py"
 python scripts/test_to_stage_mapping.py --tests test_beam_search
-python scripts/test_to_stage_mapping.py --stages A100X-PyTorch-Post-Merge-1
+python scripts/test_to_stage_mapping.py --stages DGX_A100-PyTorch-Post-Merge-1
 python scripts/test_to_stage_mapping.py --test-list my_tests.txt
 python scripts/test_to_stage_mapping.py --test-list my_tests.yml
 ```
@@ -131,7 +131,7 @@ tests in a newline‑separated text file or a YAML list and supply it with
 To run the same tests on your pull request, comment:
 
 ```bash
-/bot run --stage-list "A100X-PyTorch-Post-Merge-1"
+/bot run --stage-list "DGX_A100-PyTorch-Post-Merge-1"
 ```
 
 This executes the same tests that run post-merge for this hardware/backend.
