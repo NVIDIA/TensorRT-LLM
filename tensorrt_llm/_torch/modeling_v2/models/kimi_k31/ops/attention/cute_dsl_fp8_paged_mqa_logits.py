@@ -308,10 +308,18 @@ _NATIVE_KERNELS: dict = {}
 
 
 def compile_native_logits(
-    page: int, num_heads: int, head_dim: int, next_n: int, num_sms: int, kernel_type, *, pdl: bool
+    page: int,
+    num_heads: int,
+    head_dim: int,
+    next_n: int,
+    num_sms: int,
+    kernel_type,
+    *,
+    pdl: bool,
+    two_stage_kv: bool = False,
 ):
     """Compile the native, unsplit FP8 score tile for a caller-owned, row-pitched output."""
-    key = (page, num_heads, head_dim, next_n, num_sms, kernel_type, pdl)
+    key = (page, num_heads, head_dim, next_n, num_sms, kernel_type, pdl, two_stage_kv)
     compiled = _NATIVE_KERNELS.get(key)
     if compiled is not None:
         return compiled
@@ -355,6 +363,9 @@ def compile_native_logits(
         output_dtype=cutlass.Float32,
         pdl=pdl,
     )
+    if two_stage_kv:
+        # The two KV buffers leave room for the local selector during the score epilogue.
+        kernel.num_kv_stages = 2
     compiled = cute.compile(
         kernel,
         kv_fake,
@@ -380,6 +391,7 @@ def _compiled_pdl(
     next_n: int,
     num_sms: int,
     release_for_key_shard: bool = False,
+    two_stage_kv: bool = False,
 ):
     """Compile the FP8 score pipeline and its dependent-grid release schedule."""
     if release_for_key_shard:
@@ -392,7 +404,9 @@ def _compiled_pdl(
         )
 
         kernel_type = FP8MQALogitsKernel
-    return compile_native_logits(page, num_heads, head_dim, next_n, num_sms, kernel_type, pdl=True)
+    return compile_native_logits(
+        page, num_heads, head_dim, next_n, num_sms, kernel_type, pdl=True, two_stage_kv=two_stage_kv
+    )
 
 
 class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):
@@ -430,6 +444,7 @@ class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):
         out: torch.Tensor,
         *,
         release_for_key_shard: bool = False,
+        two_stage_kv: bool = False,
     ) -> torch.Tensor:
         batch, next_n, num_heads, head_dim = q.shape
         n_tile = next_n * num_heads
@@ -437,7 +452,13 @@ class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):
         w_2d = weights.reshape(-1).as_strided((n_tile, batch), (1, n_tile))
         num_pages, page = kv_cache.shape[0], kv_cache.shape[1]
         compiled = _compiled_pdl(
-            page, num_heads, head_dim, next_n, _dsl_ops._get_num_sms(), release_for_key_shard
+            page,
+            num_heads,
+            head_dim,
+            next_n,
+            _dsl_ops._get_num_sms(),
+            release_for_key_shard,
+            two_stage_kv,
         )
         compiled(
             kv_cache.reshape(num_pages, -1),
@@ -466,6 +487,7 @@ class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):
         out: torch.Tensor,
         *,
         release_for_key_shard: bool = False,
+        two_stage_kv: bool = False,
     ) -> None:
         assert num_next_n_atoms == 1 and atom is None, "native tiles only"
         assert q.shape[1] * q.shape[2] <= MAX_N_TILE, "the N tile is at most 256"

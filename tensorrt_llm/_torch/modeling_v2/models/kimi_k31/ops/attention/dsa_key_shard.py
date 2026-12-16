@@ -1171,7 +1171,7 @@ class K31KeyShardTopk(OpWrapper):
             q_scale is None
             and q.shape[2:] == (32, 128)
             and (
-                (merge.world == 8 and q.shape[1] == 6 and q.shape[0] in (3, 4))
+                (merge.world == 8 and q.shape[1] == 6 and q.shape[0] in (3, 4, 5))
                 or (
                     merge.world == 16
                     and (q.shape[:2] == (1, 8) or (q.shape[1] == 6 and 5 <= q.shape[0] <= 8))
@@ -1199,6 +1199,7 @@ class K31KeyShardTopk(OpWrapper):
             and not key_shard_oneshot_ordered()
             and _gvr_device_profile(logits.device.index) == (152, 103)
         )
+        rank_tile = stage_winners and stage_fp8 and merge.world == 8 and rows in (24, 30)
         if q_scale is not None:
             if (
                 num_next_n_atoms == 1
@@ -1253,6 +1254,7 @@ class K31KeyShardTopk(OpWrapper):
                 None,
                 logits,
                 release_for_key_shard=stage_winners,
+                two_stage_kv=rank_tile,
             )
         separate_publish = remap_in_merge and rows > ONESHOT_MAX_ROWS
         regclus_tpl = (
@@ -1317,6 +1319,7 @@ class K31KeyShardTopk(OpWrapper):
                 next_n=1,
                 compress_ratio=1,
                 max_seq_len=max_local_len,
+                score_pdl=rank_tile and get_env_enable_pdl(),
             )
         else:
             torch.ops.trtllm.cute_dsl_indexer_topk_decode(
@@ -1338,6 +1341,7 @@ class K31KeyShardTopk(OpWrapper):
                     remap_layer_id,
                     remap_stride_factor,
                     stage_winners=stage_winners,
+                    rank_tile=rank_tile,
                     **({"pre_pushed": True, "ordered": True} if separate_publish else {}),
                 )
             else:

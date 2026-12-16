@@ -747,6 +747,7 @@ def _varlen_launcher(
     wide_main: bool = False,
     balance_page_samples: bool = False,
     main_kernel: type | None = None,
+    score_pdl: bool = False,
 ) -> tuple:
     """Capture-time varlen plan + compiled launcher.  The gvr_main port is
     the universally correct fallback; specialist family tiers below.  Every
@@ -764,6 +765,8 @@ def _varlen_launcher(
         key += ("balance_page_samples",)
     if main_kernel is not None:
         key += (main_kernel,)
+    if score_pdl:
+        key += ("score_pdl",)
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -865,6 +868,7 @@ def _varlen_launcher(
             cr_shift=cr_shift,
             hint_free=True,
             det=True,
+            score_pdl=score_pdl,
         )
         lc = (
             "clus",
@@ -1123,10 +1127,13 @@ def run_varlen(
     wide_main: bool = False,
     balance_page_samples: bool = False,
     split_workspace: torch.Tensor | None = None,
+    score_pdl: bool = False,
 ) -> bool:
     """Run hint-free self-sampling Top-K with per-request device KV lengths.
 
     With split_long_rows, the SM103 main kernel can divide a long row across spare CTAs.
+    Use score_pdl only when the step prepares the row lengths before the score grid.
+    The cluster kernel can calculate sampling offsets while the score grid writes logits.
 
     ``remap = (block_table, block_size, stride_factor, layer_offset)`` (``compress_ratio`` 1): where the main family
     serves the launch, its writer CTAs also map every selected index to its paged-pool index in place, the integers
@@ -1258,6 +1265,8 @@ def run_varlen(
         key += ("wide_main",)
     if balance_page_samples:
         key += ("balance_page_samples",)
+    if score_pdl:
+        key += ("score_pdl",)
     lc = _VARLEN_CACHE.get(key)
     if lc is None:
         if _is_capturing():
@@ -1278,6 +1287,7 @@ def run_varlen(
             split_long_rows=split_long_rows,
             wide_main=wide_main,
             balance_page_samples=balance_page_samples,
+            score_pdl=score_pdl,
         )
     if split_workspace is not None and lc[0] == "main_row_split":
         if (

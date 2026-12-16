@@ -60,3 +60,23 @@ def test_certified_cells(cell) -> None:
     err = (fg.float() - ref_fg.float()).abs()
     assert bool((err <= bound + ref_fg.float().abs() * 2**-7 + 1e-4).all()), err.max()
     assert (err <= ref_fg.float().abs() * 2**-7 + 1e-4).float().mean().item() > 0.99
+
+
+def test_tep8_verify_gate_preserves_projection_bits(monkeypatch) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm import kda_fab
+
+    monkeypatch.delenv(kda_fab._FAB_SPLITS_ENV, raising=False)
+    for rows in (24, 30):
+        args = _build(dict(heads=12, rows=rows, hidden=7168), seed=144)
+        actual = op(*args)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                kda_fab,
+                "_config_for_rows",
+                lambda m, n, k, device: kda_fab.default_config(
+                    (m + 7) // 8, n, k, full_tiles=m % 8 == 0
+                ),
+            )
+            expected = op(*args)
+        for result, reference in zip(actual, expected, strict=True):
+            assert torch.equal(result.view(torch.int16), reference.view(torch.int16))

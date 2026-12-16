@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Exact expert order and local runner tables for the eight-row SM103 MoE front."""
+"""Test expert order and local runner tables for the SM103 MoE front."""
 
 import pytest
 import torch
@@ -170,7 +170,160 @@ def test_eight_row_runner_permutation():
         assert e2p == expected
 
 
-def test_full_verify_front_cache(monkeypatch):
+def test_tp8_verify_quantization() -> None:
+    """Compare the seven quantization warps with the full CTA on the same latent row."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe import moe_front as front
+
+    @cute.kernel
+    def quantize(
+        slots: cutlass.Array, words: cutlass.Array, scales: cutlass.Array, factor: cutlass.Array
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        front._quant_token(tid, slots, Int32(0), words, scales, factor, Int32(0), 56, 336, True)
+        if tid >= 224:
+            front._quant_tp8_token(
+                tid - 224, slots, Int32(8 * 336), words, scales, factor, Int32(1), 56, 336
+            )
+
+    @cute.jit
+    def launch(
+        slots: cute.Tensor,
+        words: cute.Tensor,
+        scales: cute.Tensor,
+        factor: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        quantize(slots, words, scales, factor).launch(
+            grid=(1, 1, 1), block=(448, 1, 1), stream=stream
+        )
+
+    # Each rank publishes 56 latent vectors and 112 router logits per token.
+    row = torch.arange(8 * 336 * 2, dtype=torch.float32).remainder(509).sub_(254)
+    slots = row.bfloat16().view(torch.int32).repeat(2).cuda()
+    words = torch.zeros((2, 448), dtype=torch.int32, device="cuda")
+    scales = torch.zeros((2, 224), dtype=torch.uint8, device="cuda")
+    factor = torch.ones(1, device="cuda").view(torch.int32)
+    launch(
+        *(cute.runtime.from_dlpack(t.flatten()) for t in (slots, words, scales, factor)),
+        cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+    )
+    assert torch.equal(words[0], words[1])
+    assert torch.equal(scales[0], scales[1])
+    published = slots.view(2, 8, 336)
+    assert torch.all(published[:, :, :224] == front.EMPTY_WORD)
+    assert torch.all(published[:, :, 224:] != front.EMPTY_WORD)
+
+
+def test_tp8_verify_tile_bounds() -> None:
+    """Check tile owners and exclusive limits at expert counts below, at, and above 16."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe import moe_front as front
+
+    @cute.kernel
+    def permute(
+        ids: cutlass.Array,
+        e2p: cutlass.Array,
+        p2t: cutlass.Array,
+        total: cutlass.Array,
+        owner: cutlass.Array,
+        limit: cutlass.Array,
+        count: cutlass.Array,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        masks = cutlass.Array(Int32, 896, space=cutlass.AddressSpace.smem, alignment=16)
+        tiles = cutlass.Array(Int32, 896, space=cutlass.AddressSpace.smem, alignment=16)
+        active = cutlass.Array(Int32, 32, space=cutlass.AddressSpace.smem, alignment=16)
+        base = cutlass.Array(Int32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+        ready = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
+        for i in cutlass.range_constexpr(4):
+            masks.store(Int32(0), idx=tid + 224 * i)
+        if tid < 32:
+            active.store(Int32(0), idx=tid)
+        cute.arch.barrier()
+        front._runner_sort(
+            tid,
+            total,
+            ids,
+            masks,
+            tiles,
+            active,
+            base,
+            e2p,
+            p2t,
+            total,
+            owner,
+            limit,
+            count,
+            Int32(30),
+            Int32(30),
+            Int32(0),
+            Int32(896),
+            Int32(4),
+            cutlass.Boolean(False),
+            ids,
+            ready,
+            ids,
+            Int32(0),
+            False,
+            False,
+            True,
+        )
+
+    @cute.jit
+    def launch(
+        ids: cute.Tensor,
+        e2p: cute.Tensor,
+        p2t: cute.Tensor,
+        total: cute.Tensor,
+        owner: cute.Tensor,
+        limit: cute.Tensor,
+        count: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        permute(ids, e2p, p2t, total, owner, limit, count).launch(
+            grid=(1, 1, 1), block=(224, 1, 1), stream=stream
+        )
+
+    data = torch.arange(30 * 16, dtype=torch.int32).reshape(30, 16)
+    for column, rows in enumerate((15, 16, 17, 30)):
+        data[:rows, column] = 895 - column
+    inputs = data.flatten().cuda()
+    outputs = [
+        torch.full((n,), -1, dtype=torch.int32, device="cuda")
+        for n in (480, 480 * 16, 1, 480, 480, 1)
+    ]
+    launch(
+        cute.runtime.from_dlpack(inputs),
+        *(cute.runtime.from_dlpack(v) for v in outputs),
+        cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+    )
+    e2p, p2t, total, owner, limit, count = [v.tolist() for v in outputs]
+    expected = [-1] * 480
+    tile = 0
+    for expert in data.unique(sorted=True).tolist():
+        positions = (data.flatten() == expert).nonzero().flatten().tolist()
+        for first in range(0, len(positions), 16):
+            group = positions[first : first + 16]
+            assert owner[tile] == expert
+            assert limit[tile] == tile * 16 + len(group)
+            for row, pos in enumerate(group):
+                expected[pos] = tile * 16 + row
+                assert p2t[expected[pos]] == pos // 16
+            tile += 1
+    assert count == [tile] and total == [tile * 16]
+    assert e2p == expected
+
+
+def test_full_verify_front_cache(monkeypatch) -> None:
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe import moe_front as front
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -186,6 +339,18 @@ def test_full_verify_front_cache(monkeypatch):
     cache[cfg, 4.0, 25.0, True, True, True] = object()
     assert ready(8) and not ready(7)
     assert not front.is_compiled(8, 7168, 16, 384, device, 4.0, 25.0, do_sort=True)
+
+    args = (24, 7168, 8, 0, front.DEFAULT_RING, device)
+    cfg = front._launch_config(*args, full_verify=True)
+    assert cfg[6] == 5
+    assert front._launch_config(*args)[6] == front.DEFAULT_RING
+    assert front._launch_config(24, 7168, 8, 0, 3, device, full_verify=True)[6] == 3
+    cache.clear()
+    cache[cfg, 4.0, 25.0, True, True, True] = object()
+    for rows in (23, 24, 25, 29, 30, 31):
+        assert front.is_compiled(rows, 7168, 8, 0, device, 4.0, 25.0, do_sort=True, nvfp4=True) == (
+            rows in (24, 30)
+        )
 
 
 def test_verify_front_token_halves():

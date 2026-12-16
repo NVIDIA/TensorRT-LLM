@@ -138,6 +138,8 @@ class K31OprojPushAttnResAddRmsnorm(OpWrapper):
         rms_eps: float,
         out_eps: float,
         weight_scale: Optional[torch.Tensor] = None,
+        *,
+        is_kda: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         rows, hidden = input.shape[0], weight.shape[0]
         world = all_reduce.mapping.tp_size
@@ -212,6 +214,7 @@ class K31OprojPushAttnResAddRmsnorm(OpWrapper):
                 one_shot,
                 block[0] if prefix is None else prefix,
                 use_pdl=use_pdl,
+                is_kda=is_kda,
                 fused_attn_res=prefix is not None
                 and world == 8
                 and torch.cuda.get_device_capability(input.device) == (10, 3),
@@ -268,6 +271,8 @@ class K31OprojPushAttnResAddRmsnorm(OpWrapper):
         rms_eps: float,
         out_eps: float,
         weight_scale: Optional[torch.Tensor] = None,
+        *,
+        is_kda: bool = False,
     ) -> None:
         oproj_allreduce_push.is_valid(input, weight, all_reduce, weight_scale)
         assert weight.shape[0] == _c.HIDDEN, "o_proj output features must be 7168"

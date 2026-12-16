@@ -455,11 +455,13 @@ def test_exact_rescue_on_both_sides_of_the_shared_candidate_capacity(vote_on_arr
     ("world", "ordered_before", "next_n"),
     [(16, 0, 1), (16, 196600, 1), (16, 0, 6), (8, 0, 6)],
 )
-def test_crossing_tile_keeps_winner_order_and_rescue(world, ordered_before, next_n, monkeypatch):
+def test_crossing_tile_keeps_winner_order_and_rescue(
+    world, ordered_before, next_n, monkeypatch
+) -> None:
     """Compare staged winners to a scalar receiver sharing exactly the same packet stream."""
     local_k, width = 4096 // world, 1024
     tile_sizes = (16, 17, 32, 33, 64, 65, 257)
-    batch = len(tile_sizes) + 1 if next_n == 1 else (6 if world == 16 else 3)
+    batch = len(tile_sizes) + 1 if next_n == 1 else (6 if world == 16 else 5)
     rows = batch * next_n
     lengths = torch.full((batch,), world * width, device="cuda", dtype=torch.int32)
     table = torch.arange(batch * 27, device="cuda", dtype=torch.int32).view(batch, 27)
@@ -517,7 +519,7 @@ def test_crossing_tile_keeps_winner_order_and_rescue(world, ordered_before, next
             stage_winners=next_n == 1 or rank != 0,
             ordered_before=ordered_before,
             vote_on_arrival=bool(ordered_before),
-            rank_tile=world == 16 and rank != 0,
+            rank_tile=rank != 0,
         )
         if rank:
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)

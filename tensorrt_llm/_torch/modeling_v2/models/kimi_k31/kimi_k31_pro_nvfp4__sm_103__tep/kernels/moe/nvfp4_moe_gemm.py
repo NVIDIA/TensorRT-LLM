@@ -189,7 +189,24 @@ _MBAR_WAIT_LABEL_ID = [0]
 _FC1_STREAMK_WORKSPACES: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
 
 _CacheKey = Tuple[
-    int, int, int, int, bool, float, float, bool, int, bool, bool, int, bool, int, bool, bool, bool
+    int,
+    int,
+    int,
+    int,
+    bool,
+    float,
+    float,
+    bool,
+    int,
+    bool,
+    bool,
+    int,
+    bool,
+    int,
+    bool,
+    bool,
+    bool,
+    bool,
 ]
 _COMPILED_KEYS: Set[_CacheKey] = set()
 _COMPILED_GRID_MULT: Dict[_CacheKey, int] = {}
@@ -1125,6 +1142,7 @@ class Nvfp4MoeKernel:
         self.hidden = hidden
         self.fc1 = fc1
         self.publish_history = False
+        self.frontload_fc2 = False
         self.gate_cap = float(gate_cap)
         self.linear_cap = float(linear_cap)
         self.early_weights = early_weights and not fc1
@@ -2393,8 +2411,20 @@ class Nvfp4MoeKernel:
         total = nt * Int32(self.mt_units)
         if cutlass.const_expr(self.const_grid > 0):
             G = self.const_grid
-            u_start = (bid * total) // Int32(G)
-            u_end = ((bid + Int32(1)) * total) // Int32(G)
+            if cutlass.const_expr(self.frontload_fc2):
+                # Assign the remainder to the first CTAs. For a full grid, move one tile per SM
+                # from the last group to the first group, which starts loading weights beside FC1.
+                tiles = total // Int32(G)
+                rem = total - tiles * Int32(G)
+                shift = cutlass.min(tiles, Int32(1))
+                nxt = bid + Int32(1)
+                u_start = bid * tiles + cutlass.min(bid, rem)
+                u_end = nxt * tiles + cutlass.min(nxt, rem)
+                u_start += shift * cutlass.min(cutlass.min(bid, Int32(G) - bid), Int32(G // 3))
+                u_end += shift * cutlass.min(cutlass.min(nxt, Int32(G) - nxt), Int32(G // 3))
+            else:
+                u_start = (bid * total) // Int32(G)
+                u_end = ((bid + Int32(1)) * total) // Int32(G)
         else:
             u_start = (bid * total) // nctas
             u_end = ((bid + Int32(1)) * total) // nctas
@@ -4736,6 +4766,7 @@ class VerifyPlan(NamedTuple):
     fc1_sms: int
     fc2_sms: int
     whole_k_stages: int = 0
+    frontload_fc2: bool = False
 
 
 def verify_plan(
@@ -4751,10 +4782,10 @@ def verify_plan(
     if (sms, hidden, inter_lean, inter_padded) == (152, HIDDEN, 384, 384):
         if (n_tile, rows, local_experts) == (8, 8, 448):
             return VerifyPlan(120, 144)
-        if (n_tile, rows, local_experts) == (16, 24, 896):
+        if n_tile == 16 and local_experts == 896 and rows in (24, 30):
             # Ordered Stream-K resumes from an FP32 prefix. One CTA per tile
             # keeps that order and avoids the inter-CTA handoff.
-            return VerifyPlan(sms, sms, whole_k_stages=_MAX_FC1_STAGES)
+            return VerifyPlan(sms, sms, whole_k_stages=_MAX_FC1_STAGES, frontload_fc2=True)
     return VerifyPlan(sms, sms)
 
 
@@ -4773,7 +4804,7 @@ def verify_plans(
         return {VerifyPlan(sms, sms)}
     shapes = [(rows, local_experts)]
     if rows is None or local_experts is None:
-        for m, experts in ((8, 448), (24, 896)):
+        for m, experts in ((8, 448), (24, 896), (30, 896)):
             if rows in (None, m) and local_experts in (None, experts):
                 shapes.append((m, experts))
     return {
@@ -4816,6 +4847,7 @@ def _cache_key(
     pdl_coresident: bool = False,
     dense_w2: bool = False,
     publish_history: bool = False,
+    frontload_fc2: bool = False,
 ) -> _CacheKey:
     ew = bool(early_weights) and not bool(fc1)
     er = bool(early_release) and not ew
@@ -4847,6 +4879,7 @@ def _cache_key(
         cores,
         dense,
         pub,
+        bool(frontload_fc2) and not fc1 and not fused,
     )
 
 
@@ -4868,6 +4901,7 @@ def is_compiled(
     pdl_coresident: bool = False,
     dense_w2: bool = False,
     publish_history: bool = False,
+    frontload_fc2: bool = False,
 ) -> bool:
     """Whether this ``Nvfp4MoeKernel`` specialization is already compiled in process."""
     return (
@@ -4889,6 +4923,7 @@ def is_compiled(
             pdl_coresident,
             dense_w2,
             publish_history,
+            frontload_fc2,
         )
         in _COMPILED_KEYS
     )
@@ -4947,6 +4982,7 @@ def _compiled(
     pdl_coresident: bool = False,
     dense_w2: bool = False,
     publish_history: bool = False,
+    frontload_fc2: bool = False,
 ):
     kernel = Nvfp4MoeKernel(
         n_tile,
@@ -4967,6 +5003,7 @@ def _compiled(
         dense_w2=dense_w2,
     )
     kernel.publish_history = publish_history
+    kernel.frontload_fc2 = frontload_fc2
     dev = torch.device("cuda")
     i32 = torch.zeros(64, dtype=torch.int32, device=dev)
     f32 = torch.ones(64, dtype=torch.float32, device=dev)
@@ -5023,6 +5060,7 @@ def _compiled(
         pdl_coresident,
         dense_w2,
         publish_history,
+        frontload_fc2,
     )
     _COMPILED_KEYS.add(ck)
     _COMPILED_GRID_MULT[ck] = kernel.grid_mult
@@ -5188,6 +5226,7 @@ def run_nvfp4_moe(
         eff_cores,
         eff_dense_w2,
         bool(history_ptr),
+        plan.frontload_fc2,
     )
     compiled = _compiled(*key)
     grid_mult = _COMPILED_GRID_MULT.get(key, est_grid_mult)

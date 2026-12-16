@@ -589,7 +589,164 @@ def test_nvfp4_prologue_small_grid_capture(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_tep8_verify_plans_cover_prewarm():
+def test_tep8_verify_output_projection(monkeypatch) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.comm import (
+        bf16_ar_push_gemm as push,
+    )
+
+    monkeypatch.delenv(push._SPLITK_ENV, raising=False)
+    for rows, tile in ((24, 24), (30, 32)):
+        assert push.tactic_for(
+            rows, 7168, 1536, fused_attn_res=True, is_kda=True
+        ) == push.SplitKTactic(128, tile, 2, 5, prefetch_last=True)
+        mla = push.tactic_for(rows, 7168, 1536, fused_attn_res=True)
+        assert mla == (
+            push.SplitKTactic(64, 24, 2, 3) if rows == 24 else push.SplitKTactic(128, 32, 2, 5)
+        )
+        assert push.tactic_for(rows, 7168, 1536) == push.SplitKTactic(128, 32, 2, 3)
+    assert push.tactic_for(18, 7168, 1536, fused_attn_res=True) == push.SplitKTactic(64, 24, 2, 3)
+    assert push.tactic_for(25, 7168, 1536, fused_attn_res=True) == push.SplitKTactic(128, 32, 2, 3)
+
+
+@pytest.mark.cpu_only
+def test_tp8_packed_and_shared_projection_tiles() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear import plan_choice
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import (
+        K31_LOW_M_PLAN_TEP8,
+    )
+
+    mapping = Mapping(world_size=8, rank=0, tp_size=8)
+    packed = tep_nvfp4_modeling._k31_decode_plan(mapping)
+    shared = tep_nvfp4_modeling._k31_shared_expert_plan(mapping)
+    for plan, n, k, splits, stages in (
+        (packed, 3808, 7168, 2, 9),
+        (shared, 1536, 7168, 3, 3),
+        (shared, 7168, 768, 1, 4),
+    ):
+        for m in range(1, 65):
+            choice = plan_choice(plan, m, n, k)
+            if m in (24, 30):
+                assert choice == ("splitkc", 64, 24 if m == 24 else 32, splits, stages)
+            else:
+                assert choice == plan_choice(K31_LOW_M_PLAN_TEP8, m, n, k)
+
+
+@pytest.mark.cpu_only
+def test_tep8_dspark_projection_tiles() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.ops.spec import (
+        dspark_worker,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear import plan_choice
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import (
+        K31_LOW_M_DRAFT_PLAN_TEP8,
+    )
+
+    plan = dspark_worker._k31_draft_plan(Mapping(world_size=8, rank=0, tp_size=8))
+    for rows in range(1, 33):
+        selected = plan_choice(plan, rows, 1024, 7168)
+        if rows in (20, 25):
+            assert selected == ("splitkc", 64, 24 if rows == 20 else 32, 4, 8)
+        else:
+            assert selected == plan_choice(K31_LOW_M_DRAFT_PLAN_TEP8, rows, 1024, 7168)
+
+
+@pytest.mark.cpu_only
+def test_tep8_target_logprob_dependencies(monkeypatch) -> None:
+    """Score after acceptance and join after scoring. Order failures after the complete step."""
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.ops.spec import (
+        dspark_worker as dspark,
+    )
+
+    events = []
+    caller = object()
+    scorer = object()
+
+    def event():
+        return SimpleNamespace(
+            record=lambda stream: events.append(("record", stream)),
+            wait=lambda stream: events.append(("wait", stream)),
+        )
+
+    worker = dspark.K31DSparkWorker.__new__(dspark.K31DSparkWorker)
+    torch.nn.Module.__init__(worker)
+    worker.mapping = SimpleNamespace(tp_size=8)
+    worker._score_side = SimpleNamespace(stream=scorer, fork=event(), join=event())
+    worker._k31_pending_finish = None
+    attn = SimpleNamespace(num_seqs=4, has_spec_dec_saved_state=False, num_contexts=0)
+    spec = SimpleNamespace(
+        runtime_draft_len=5,
+        is_cuda_graph=True,
+        can_hold_logprob_request=True,
+        request_logprob_divisors=torch.ones(4),
+        sharded_target_logits=True,
+    )
+    step = dict(attn_metadata=attn, spec_metadata=spec, logits=None)
+    monkeypatch.setattr(dspark, "do_multi_stream", lambda: True)
+    monkeypatch.setattr(dspark, "is_in_breakable_cuda_graph", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: caller)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(torch.cuda, "stream", nullcontext)
+    monkeypatch.setattr(worker, "_can_use_tp_dspark_block_verify", lambda *args: True)
+    monkeypatch.setattr(
+        dspark._spec_interface, "publish_target_logprobs", lambda *args: events.append("score")
+    )
+
+    def verify(**kwargs):
+        worker._record_verified_tokens()
+        events.append("draft")
+        return {}
+
+    monkeypatch.setattr(worker, "_verify_and_draft", verify)
+    worker.run_with_logprobs(**step)
+    join = [("wait", scorer), "score", ("record", scorer), ("wait", caller)]
+    assert events == [("record", caller), "draft", *join]
+
+    events.clear()
+    worker._k31_pending_finish = object()
+    worker.run_with_logprobs(**step)
+    assert events == ["draft", ("record", caller), *join]
+
+    events.clear()
+    spec.can_hold_logprob_request = False
+    worker.run_with_logprobs(**step)
+    assert events == ["draft", "score"]
+
+    def fail(**kwargs):
+        verify(**kwargs)
+        raise RuntimeError("draft failure")
+
+    events.clear()
+    spec.can_hold_logprob_request = True
+    worker._k31_pending_finish = None
+    monkeypatch.setattr(worker, "_verify_and_draft", fail)
+    with pytest.raises(RuntimeError, match="draft failure"):
+        worker.run_with_logprobs(**step)
+    assert events == [
+        ("record", caller),
+        "draft",
+        ("record", caller),
+        ("wait", scorer),
+        ("record", scorer),
+        ("wait", caller),
+    ]
+    assert worker._step_stream is None
+
+
+@pytest.mark.cpu_only
+def test_tp8_kda_verify_projection_tiles() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear import plan_choice
+
+    plan = tep_nvfp4_modeling._k31_kda_low_m_plan(Mapping(world_size=8, rank=0, tp_size=8))
+    assert plan_choice(plan, 24, 6144, 7168) == ("splitkc", 64, 24, 1, 9)
+    assert plan_choice(plan, 30, 6144, 7168) == ("splitkc", 64, 32, 1, 8)
+    for rows in (23, 25, 29, 31, 32):
+        assert plan_choice(plan, rows, 6144, 7168) == ("splitkc", 64, 32, 1, 7)
+
+
+@pytest.mark.cpu_only
+def test_tep8_verify_plans_cover_prewarm() -> None:
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.kernels.moe import (
         nvfp4_moe_gemm as kern,
     )
@@ -598,11 +755,67 @@ def test_tep8_verify_plans_cover_prewarm():
     default = kern.VerifyPlan(152, 152)
     verify = kern.verify_plan(*shape, 24, 896)
     assert verify.whole_k_stages == 8
+    assert verify.frontload_fc2 and not default.frontload_fc2
     assert kern.verify_plans(*shape, None, None, False) == {default, verify}
-    assert kern.verify_plans(*shape, 24, 896, False) == {verify}
-    assert kern.verify_plans(*shape, 24, 896, True) == {default}
-    assert kern.verify_plan(*shape, 18, 896) == kern.verify_plan(*shape, 24, 448) == default
+    for rows in (24, 30):
+        assert kern.verify_plans(*shape, rows, 896, False) == {verify}
+        assert kern.verify_plans(*shape, rows, None, False) == {default, verify}
+        assert kern.verify_plans(*shape, rows, 896, True) == {default}
+        assert kern.verify_plan(*shape, rows, 448) == default
+    for rows in (18, 29, 31):
+        assert kern.verify_plan(*shape, rows, 896) == default
     assert kern.verify_plan(148, *shape[1:], 24, 896) == kern.VerifyPlan(148, 148)
+
+
+@pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
+def test_tp8_paged_topk_pdl_order() -> None:
+    """Keep the local winner order for short rows, ties and long rows across capture."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
+        gvr_topk_decode_host as topk,
+    )
+
+    rows, width = 24, 131328
+    generator = torch.Generator(device="cuda").manual_seed(367)
+    logits = torch.randn(rows, width, generator=generator, device="cuda")
+    logits[3].zero_()
+    lengths = torch.tensor([1, 512, 513, 4096, 62500, width] * 4, device="cuda", dtype=torch.int32)
+    expected = torch.empty((rows, 512), device="cuda", dtype=torch.int32)
+    actual = torch.empty_like(expected)
+    topk.run_varlen(logits, lengths, expected, width)
+    topk.run_varlen(logits, lengths, actual, width, score_pdl=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        topk.run_varlen(logits, lengths, actual, width, score_pdl=True)
+    actual.fill_(-2)
+    graph.replay()
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
+def test_tep8_dspark_projection_bits() -> None:
+    """Compare one output tile of each draft projection at both token widths."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm import splitk_chunked as sc
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.ops.spec import (
+        dspark_worker,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear import plan_choice
+
+    plan = dspark_worker._k31_draft_plan(Mapping(world_size=8, rank=0, tp_size=8))
+    gen = torch.Generator(device="cuda").manual_seed(207)
+    args = dict(device="cuda", dtype=torch.bfloat16, generator=gen)
+    weight = torch.randn(64, 7168, **args).t()
+    for rows in (20, 25):
+        inputs = torch.randn(rows, 7168, **args)
+        qkv = plan_choice(plan, rows, 1024, 7168)
+        for project, columns, original, selected in (
+            (sc.run_chunked_splitk, 64, (64, 32, 4, 7), qkv[1:]),
+            (sc.run_chunked_splitk_swiglu, 32, (64, 32, 2, 8), (64, qkv[2], 2, 9)),
+        ):
+            expected = inputs.new_empty((rows, columns))
+            actual = torch.empty_like(expected)
+            project(inputs, weight, expected, True, original)
+            project(inputs, weight, actual, True, selected)
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
@@ -696,6 +909,73 @@ def test_tp8_verify_streamk_tiles(monkeypatch, tile):
             assert torch.equal(h, expected[0])
             assert torch.equal(hs, expected[1])
             assert torch.count_nonzero(y) == 0
+
+
+@pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")
+def test_tp8_fc2_grid_boundaries(monkeypatch) -> None:
+    """Compare FC2 partitions before and after each CTA can take one more output tile."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.kernels.moe import (
+        nvfp4_moe_gemm as kern,
+    )
+
+    dev = torch.device("cuda")
+    lean, tile, tiles = 384, 16, 50
+    generator = torch.Generator(device=dev).manual_seed(718)
+    plan = kern.verify_plan(152, _HIDDEN, lean, lean, tile, 24, 896)
+    # Two distinct weights suffice to distinguish adjacent expert tiles.
+    monkeypatch.setattr(kern, "verify_plan", lambda *_: plan)
+    w = torch.randint(
+        256, (2, _HIDDEN, lean // 2), device=dev, dtype=torch.uint8, generator=generator
+    )
+    ws = torch.full((2, _HIDDEN, lean // 16), 0x38, device=dev, dtype=torch.uint8)
+    h = torch.randint(
+        256, (tiles * tile, lean // 2), device=dev, dtype=torch.uint8, generator=generator
+    )
+    hs = torch.full((tiles * tile, lean // 16), 0x38, device=dev, dtype=torch.uint8)
+    alpha = torch.ones(2, device=dev)
+    ids = torch.arange(tiles, device=dev, dtype=torch.int32)
+    expert = ids % 2
+    p2t = torch.arange(tiles * tile, device=dev, dtype=torch.int32) % tile
+    limit = ids * tile + 1 + ids % tile
+    count = torch.zeros(1, device=dev, dtype=torch.int32)
+    y = torch.empty((tiles * tile, _HIDDEN), dtype=torch.bfloat16, device=dev)
+
+    def run():
+        kern.run_nvfp4_moe(
+            None,
+            None,
+            w,
+            ws,
+            alpha,
+            None,
+            None,
+            None,
+            h,
+            hs,
+            y,
+            expert,
+            limit,
+            p2t,
+            count,
+            tile,
+            inter_lean=lean,
+            early_weights=True,
+            verify_rows=24,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    plan = kern.VerifyPlan(152, 152)
+    for n in (0, 1, 16, 17, 32, 33, 48, 49, 50, 15, 0):
+        count.fill_(n)
+        y.fill_(13)
+        run()
+        expected = y.clone()
+        y.fill_(13)
+        graph.replay()
+        assert torch.equal(y.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.skipif(not _is_sm103(), reason="requires SM103 GPU")

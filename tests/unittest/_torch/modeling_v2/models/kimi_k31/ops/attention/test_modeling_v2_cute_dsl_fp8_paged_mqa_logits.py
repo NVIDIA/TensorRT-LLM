@@ -133,25 +133,30 @@ def test_native_tile_scores_every_row_over_all_the_request_keys(next_n, certifyi
     assert torch.equal(out[covered], ref[covered])
 
 
-def test_sharded_score_release_preserves_all_eight_rows():
+@pytest.mark.parametrize(("batch", "next_n"), [(1, 8), (4, 6)])
+def test_sharded_score_release_preserves_all_rows(batch, next_n):
     if torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103")
     spec = dict(
-        pdl_op.CELLS[0].spec, batch=1, next_n=8, context_lens=(4097, 4097), max_context_len=4224
+        pdl_op.CELLS[0].spec,
+        batch=batch,
+        next_n=next_n,
+        context_lens=(4097, 4097),
+        max_context_len=4224,
     )
     args = _build(spec, 17818)
-    output = _out(8, spec["max_context_len"])
+    output = _out(batch * next_n, spec["max_context_len"])
     pdl_op(**args)
     baseline = args["out"].clone()
     candidate = {**args, "out": output}
     with validating(pdl_op):
-        pdl_op(**candidate, release_for_key_shard=True)
+        pdl_op(**candidate, release_for_key_shard=True, two_stage_kv=next_n == 6)
     valid = torch.isfinite(pdl_op.reference(**args))
     assert torch.equal(output[valid], baseline[valid])
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        pdl_op(**candidate, release_for_key_shard=True)
+        pdl_op(**candidate, release_for_key_shard=True, two_stage_kv=next_n == 6)
     args["q"].view(torch.uint8).bitwise_xor_(128)
     pdl_op(**args)
     graph.replay()

@@ -598,6 +598,7 @@ class KimiK3LatentMoETail:
         rms_weight: torch.Tensor,
         up_weight: torch.Tensor,
         shared_pushed: bool = False,
+        next_weight: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``__call__`` without the copy kernel: returns the mailbox (``[1, capacity, hidden]``)
         whose first ``M`` rows receive the reduced MoE output on every rank. The caller must
@@ -611,6 +612,7 @@ class KimiK3LatentMoETail:
             up_weight,
             stages=2,
             shared_pushed=shared_pushed,
+            next_weight=next_weight,
         )
 
     def copy_out(self, mailbox: torch.Tensor, m: int) -> torch.Tensor:
@@ -627,6 +629,7 @@ class KimiK3LatentMoETail:
         *,
         stages: int,
         shared_pushed: bool = False,
+        next_weight: torch.Tensor | None = None,
     ):
         """Run the first ``stages`` kernels (2: collective and up-projection, 3: + Lamport
         copy)."""
@@ -669,6 +672,7 @@ class KimiK3LatentMoETail:
                 latent,
                 shared_shard,
                 self._mailbox_shard_mc,
+                next_weight=next_weight,
             )
             mailbox = self._mailbox
         else:

@@ -36,6 +36,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.comm.lamport_ar imp
     mbarrier_test_wait_acquire_cluster,
 )
 
+from ..gemm.splitk_chunked import prefetch_l2_64k
 from .moe_tail_primitives import stmc_bf16x8
 
 #: Per-CTA SMEM capacity reported by CuTeDSL on SM100/SM103.
@@ -356,6 +357,7 @@ class SplitKDenseGemmKernel:
         b: cute.Tensor,
         c: cute.Tensor,
         bias: cute.Tensor,
+        next_ptr: Int64,
         stream: _cuda.CUstream,
     ):
         ab_dtype = a.element_type
@@ -382,7 +384,9 @@ class SplitKDenseGemmKernel:
             (1, 1, 1, 1),
         )
         # Grid-y packs output-N tile and cluster rank.
-        self.kernel(tiled_mma, tma_atom_a, tma_tensor_a, b, c, bias, a_smem_layout_staged).launch(
+        self.kernel(
+            tiled_mma, tma_atom_a, tma_tensor_a, b, c, bias, a_smem_layout_staged, next_ptr
+        ).launch(
             grid=(
                 cute.ceil_div(c.layout.shape[0], self.cta_m),
                 cute.ceil_div(c.layout.shape[1], self.cta_n) * self.split_k,
@@ -407,6 +411,7 @@ class SplitKDenseGemmKernel:
         mC: cute.Tensor,  # (Gemm_M, Gemm_N, Gemm_L), M-major
         mBias: cute.Tensor,  # Broadcast bias
         a_smem_layout_staged: cute.ComposedLayout,
+        next_ptr: Int64,
     ):
         """Allocate storage and dispatch the specialized warps."""
         stages = self.num_ab_stage
@@ -529,7 +534,7 @@ class SplitKDenseGemmKernel:
         if cutlass.const_expr(self.split_k > 1):
             cute.arch.cluster_wait()
 
-        # Warp 3 is idle; warps 4-7 run the epilogue.
+        # Warp 3 can prefetch independent weights. Warps 4 through 7 run the epilogue.
         if warp_idx == 0:
             cpasync.prefetch_descriptor(tma_atom_a)
             gA = cute.local_tile(
@@ -584,6 +589,15 @@ class SplitKDenseGemmKernel:
                 self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]),
                 k_tile_count,
             )
+        elif warp_idx == 3:
+            if cutlass.const_expr(self.cta_m == 64 and self.cta_n == 16 and self.split_k == 4):
+                # TP8 uses 14 output tiles, four K splits and two token tiles.
+                # The first 80 CTAs prefetch 15 MiB while the activation warp waits for the collective.
+                worker = bidx + block_idx[1] * Int32(14)
+                if (next_ptr != Int64(0)) & (worker < Int32(80)):
+                    for i in cutlass.range_constexpr(3):
+                        with cute.arch.elect_one():
+                            prefetch_l2_64k(next_ptr + Int64(worker + 80 * i) * 65536)
         elif warp_idx >= 4:
             self.epilog_warp(
                 bar_tma_epilog,
@@ -931,6 +945,11 @@ class SplitKDenseGemmKernel:
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
 
 
+SplitKDenseGemmKernel.kernel.set_name_prefix(
+    SplitKDenseGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 @cute.experimental.jit
 def _launch(
     gemm_op: cutlass.Constexpr,
@@ -939,6 +958,7 @@ def _launch(
     shared: cute.Tensor,
     rows: Int32,
     output_multicast: cutlass.Int64,
+    next_ptr: Int64,
     hidden_dim: cutlass.Constexpr,
     shard_dim: cutlass.Constexpr,
     max_m: cutlass.Constexpr,
@@ -958,7 +978,7 @@ def _launch(
     m_s = cute.make_tensor(
         shared.iterator, cute.make_layout((shard_dim, max_m, 1), stride=(1, hidden_dim, 0))
     )
-    gemm_op(m_a, m_b, m_c, m_s, stream)
+    gemm_op(m_a, m_b, m_c, m_s, next_ptr, stream)
 
 
 def tactic_for_m(m: int, shard_dim: int, latent_dim: int = 3584) -> SplitKTactic:
@@ -1044,6 +1064,7 @@ class SplitKMulticastUpProjection:
                 from_dlpack(shared[:, : self.shard_dim], assumed_align=32),
                 Int32(self.max_m),
                 cutlass.Int64(0),
+                Int64(0),
                 self.hidden_dim,
                 self.shard_dim,
                 self.max_m,
@@ -1051,7 +1072,31 @@ class SplitKMulticastUpProjection:
             )
         return _COMPILED[key]
 
-    def __call__(self, compiled, weight, tokens, shared_shard, output_multicast: int) -> None:
+    def _prefetch_ptr(self, weight: _torch.Tensor | None, tokens: _torch.Tensor) -> int:
+        """Select a contiguous BF16 KDA or packed MLA input weight for TP8 verification."""
+        if (
+            weight is not None
+            and self.shard_dim == 896
+            and tokens.shape[0] in (24, 30)
+            and weight.shape in ((6144, 7168), (3808, 7168))
+            and weight.device == tokens.device
+            and weight.dtype == _torch.bfloat16
+            and weight.is_contiguous()
+            and weight.data_ptr() % 16 == 0
+        ):
+            return weight.data_ptr()
+        return 0
+
+    def __call__(
+        self,
+        compiled,
+        weight,
+        tokens,
+        shared_shard,
+        output_multicast: int,
+        *,
+        next_weight: _torch.Tensor | None = None,
+    ) -> None:
         compiled(
             from_dlpack(weight.detach(), assumed_align=32),
             from_dlpack(tokens, assumed_align=32).mark_compact_shape_dynamic(
@@ -1060,5 +1105,6 @@ class SplitKMulticastUpProjection:
             from_dlpack(shared_shard, assumed_align=32),
             Int32(tokens.shape[0]),
             cutlass.Int64(output_multicast),
+            Int64(self._prefetch_ptr(next_weight, tokens)),
             _cuda.CUstream(_torch.cuda.current_stream(tokens.device).cuda_stream),
         )

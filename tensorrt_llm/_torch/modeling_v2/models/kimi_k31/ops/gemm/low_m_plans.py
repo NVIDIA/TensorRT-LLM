@@ -454,7 +454,33 @@ K31_LOW_M_PLAN_TEP8: LowMPlan = {
     ),
 }
 
-# The DFlash2 / DSpark drafter's plan at TEP8. The target's lookups read K31_LOW_M_PLAN_TEP8 only.
+
+def _tep8_verify_projection(shape: tuple[int, int], splits: int, stages: int) -> tuple:
+    """Keep the original K partitions. Change the token tile and pipeline only for 24 and 30 rows."""
+    plan = K31_LOW_M_PLAN_TEP8[shape]
+    default = next(choice for bound, choice in plan if bound == 32)
+    return (
+        *(entry for entry in plan if entry[0] <= 16),
+        (23, default),
+        (24, _sc(64, 24, splits, stages)),
+        (29, default),
+        (30, _sc(64, 32, splits, stages)),
+        *(entry for entry in plan if entry[0] >= 32),
+    )
+
+
+K31_LOW_M_PLAN_NVFP4_TEP8: LowMPlan = {
+    **K31_LOW_M_PLAN_TEP8,
+    (3808, 7168): _tep8_verify_projection((3808, 7168), 2, 9),
+}
+
+K31_LOW_M_PLAN_NVFP4_TEP8_SHARED: LowMPlan = {
+    **K31_LOW_M_PLAN_TEP8,
+    (1536, 7168): _tep8_verify_projection((1536, 7168), 3, 3),
+    (7168, 768): _tep8_verify_projection((7168, 768), 1, 4),
+}
+
+# The DFlash2 / DSpark drafter has its own plan at TEP8.
 K31_LOW_M_DRAFT_PLAN_TEP8: LowMPlan = {
     # block-convolution kernel projection (2 sides x 2 taps x 448 groups)
     (1792, 7168): (

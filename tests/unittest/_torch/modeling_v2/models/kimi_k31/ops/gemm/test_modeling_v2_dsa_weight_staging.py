@@ -50,16 +50,19 @@ def test_dsa_projection_waits_for_mutable_graph_inputs(row_stride):
         assert torch.all(buf[:, 3040:] == 37)
 
 
-def test_verify_projection_releases_only_independent_work():
+@pytest.mark.parametrize(("rows", "tile", "stages"), [(24, 24, 9), (30, 32, 8)])
+def test_verify_projection_releases_only_independent_work(
+    rows: int, tile: int, stages: int
+) -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires the SM103 verification projection")
     generator = torch.Generator(device="cuda").manual_seed(97)
-    x = torch.randn(24, 7168, generator=generator, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(rows, 7168, generator=generator, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(6144, 7168, generator=generator, device="cuda", dtype=torch.bfloat16)
     w2 = torch.randn(64, 6144, generator=generator, device="cuda", dtype=torch.bfloat16)
-    config = (64, 24, 1, 9)
-    intermediate = x.new_empty((24, 6144))
-    output = x.new_empty((24, 64))
+    config = (64, tile, 1, stages)
+    intermediate = x.new_empty((rows, 6144))
+    output = x.new_empty((rows, 64))
 
     def chain(pdl: bool) -> None:
         run_chunked_splitk(x, w.T, intermediate, pdl, config)
@@ -72,7 +75,39 @@ def test_verify_projection_releases_only_independent_work():
     for _ in range(2):
         x.neg_()
         chain(False)
+        expected_projection = intermediate.clone()
         expected = output.clone()
         intermediate.fill_(float("nan"))
         graph.replay()
+        assert torch.equal(intermediate.view(torch.int16), expected_projection.view(torch.int16))
         assert torch.equal(output.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("rows", [24, 30])
+def test_tp8_packed_and_shared_projection_order(rows: int) -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.low_m_gemm import (
+        encode_choice,
+        k31_low_m_gemm,
+        plan_choice,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import (
+        K31_LOW_M_PLAN_NVFP4_TEP8,
+        K31_LOW_M_PLAN_NVFP4_TEP8_SHARED,
+        K31_LOW_M_PLAN_TEP8,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(71)
+    for plan, n, k in (
+        (K31_LOW_M_PLAN_NVFP4_TEP8, 3808, 7168),
+        (K31_LOW_M_PLAN_NVFP4_TEP8_SHARED, 1536, 7168),
+        (K31_LOW_M_PLAN_NVFP4_TEP8_SHARED, 7168, 768),
+    ):
+        x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16, generator=gen)
+        w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16, generator=gen)
+        before = encode_choice(plan_choice(K31_LOW_M_PLAN_TEP8, rows, n, k))
+        after = encode_choice(plan_choice(plan, rows, n, k))
+        expected = k31_low_m_gemm(x, w, *before, False)
+        actual = k31_low_m_gemm(x, w, *after, True)
+        assert torch.equal(expected.view(torch.int16), actual.view(torch.int16))

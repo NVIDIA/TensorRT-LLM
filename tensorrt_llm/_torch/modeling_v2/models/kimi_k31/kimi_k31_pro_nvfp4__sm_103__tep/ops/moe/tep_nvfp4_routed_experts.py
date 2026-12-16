@@ -831,9 +831,11 @@ class K31TepNvfp4RoutedExperts(K31RoutedExperts):
                     capturing
                     and allow_fused_finalize
                     and isinstance(cute_prerouted, torch.Tensor)
-                    and rows == cute_tile == 8
                     and self.tp_size == 8
-                    and self.ep_size == 2
+                    and (
+                        (self.ep_size == 2 and rows == cute_tile == 8)
+                        or (self.ep_size == 1 and rows in (24, 30) and cute_tile == 16)
+                    )
                     and self.intermediate_size_lean == 384
                     and weights_c is weights
                     and weights.data_ptr() % 16 == e2p.data_ptr() % 16 == 0

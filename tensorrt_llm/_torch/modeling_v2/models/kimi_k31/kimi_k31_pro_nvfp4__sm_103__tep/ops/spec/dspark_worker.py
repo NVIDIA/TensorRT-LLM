@@ -155,7 +155,22 @@ def _k31_draft_plan(mapping) -> Optional[dict]:
     """The DFlash2 drafter low-M GEMM plan for this generation layout."""
     if mapping is None:
         return None
-    return k31_low_m_draft_plan(mapping.tp_size, mapping.enable_attention_dp)
+    plan = k31_low_m_draft_plan(mapping.tp_size, mapping.enable_attention_dp)
+    if mapping.tp_size == 8 and not mapping.enable_attention_dp and plan is not None:
+        # The drafter processes five rows per request. Preserve the four K partitions.
+        qkv = (1024, 7168)
+        plan = {
+            **plan,
+            qkv: (
+                *plan[qkv][:2],
+                (19, ("splitkc", 64, 32, 4, 7)),
+                (20, ("splitkc", 64, 24, 4, 8)),
+                (24, ("splitkc", 64, 32, 4, 7)),
+                (25, ("splitkc", 64, 32, 4, 8)),
+                (32, ("splitkc", 64, 32, 4, 7)),
+            ),
+        }
+    return plan
 
 
 def _k31_planned_linear(x: torch.Tensor, weight: torch.Tensor, plan) -> Optional[torch.Tensor]:
@@ -471,6 +486,8 @@ def _k31_dspark_push_add_rmsnorm(
         two_shot_bits=two_shot_bits,
         res_out=updated_res,
         write_residual=write_residual,
+        # The next BF16 projection can load weights while the reduction reads peer slots.
+        early_trigger=True if world == 8 and rows in (20, 25) and not one_shot else None,
     )
     return out, updated_res
 
@@ -1279,6 +1296,8 @@ class K31GqaDSparkForCausalLM(GQADSparkForCausalLM):
                 swiglu_cfg = dspark_gate_up_swiglu_config(
                     mlp_in.shape[0], gu_w.shape[0], gu_w.shape[1]
                 )
+                if num_tokens in (20, 25) and gu_w.shape == (3584, 7168):
+                    swiglu_cfg = (64, 24 if num_tokens == 20 else 32, 2, 9)
                 if swiglu_cfg is not None:
                     w_perm = self._resolve_k31_gate_up_perm_weight(layer_idx, gu_w, swiglu_cfg[0])
                     if w_perm is not None:
@@ -2061,7 +2080,81 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
             return None
         return manager, replay, is_dummy
 
-    def _forward_impl(
+    _score_side: Optional[_K31SideStream] = None
+    _step_stream: Optional[torch.cuda.Stream] = None
+    _tokens_ready = False
+
+    def run_with_logprobs(self, **kwargs):
+        """Capture target log probabilities on a side stream while the next draft runs.
+
+        The engine worker publishes the scores after its speculative step returns. The scorer reads
+        the target shard and accepted tokens. It can start as soon as verification commits them.
+        """
+        spec = kwargs["spec_metadata"]
+        attn = kwargs["attn_metadata"]
+        logits = kwargs["logits"]
+        if not (
+            spec is not None
+            and attn is not None
+            and attn.num_seqs in (4, 5)
+            and self.mapping is not None
+            and spec.runtime_draft_len == 5
+            and self.mapping.tp_size == 8
+            and spec.is_cuda_graph
+            and not torch.compiler.is_compiling()
+            and spec.can_hold_logprob_request
+            and spec.request_logprob_divisors is not None
+            and do_multi_stream()
+            and not is_in_breakable_cuda_graph()
+            and self._can_use_tp_dspark_block_verify(logits, attn, spec)
+        ):
+            return self(**kwargs)
+        if self._score_side is None:
+            self._score_side = _K31SideStream()
+        if not torch.cuda.is_current_stream_capturing():
+            return self(**kwargs)
+
+        side = self._score_side
+        caller = torch.cuda.current_stream()
+        self._step_stream = caller
+        self._tokens_ready = False
+        try:
+            with torch.cuda.stream(side.stream):
+                return self(**kwargs)
+        finally:
+            self._step_stream = None
+            self._tokens_ready = False
+            side.join.record(side.stream)
+            side.join.wait(caller)
+
+    def _record_verified_tokens(self) -> None:
+        """Record the dependency after the last write to the accepted IDs and counts."""
+        if self._step_stream is not None and self._k31_pending_finish is None:
+            assert self._score_side is not None
+            self._score_side.fork.record(self._step_stream)
+            self._tokens_ready = True
+
+    def _forward_impl(self, *args, **kwargs):
+        caller = self._step_stream
+        if caller is None:
+            return self._verify_and_draft(*args, **kwargs)
+
+        # Keep verification and drafting on the caller stream. The engine scores on the side stream.
+        side = self._score_side
+        assert side is not None
+        with torch.cuda.stream(caller):
+            completed = False
+            try:
+                outputs = self._verify_and_draft(*args, **kwargs)
+                completed = True
+                return outputs
+            finally:
+                # Order fallback scoring and failure cleanup after the complete step.
+                if not completed or not self._tokens_ready:
+                    side.fork.record(caller)
+                side.fork.wait(side.stream)
+
+    def _verify_and_draft(
         self,
         input_ids,
         position_ids,
@@ -2247,6 +2340,7 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         draft_model: nn.Module,
         total_target_tokens: int = 0,
     ):
+        self._record_verified_tokens()
         early_context = self._k31_take_verified_context(
             attn_metadata, spec_metadata, draft_model, accepted_tokens, total_target_tokens
         )

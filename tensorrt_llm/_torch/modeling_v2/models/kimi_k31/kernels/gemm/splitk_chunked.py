@@ -479,7 +479,8 @@ def _route_max(v, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _hint_slice(addr, *, loc=None, ip=None):
+def prefetch_l2_64k(addr, *, loc=None, ip=None):
+    """Prefetch 64 KiB from a 16-byte aligned global address into L2."""
     llvm.inline_asm(
         None,
         [Int64(addr).ir_value(loc=loc, ip=ip)],
@@ -575,6 +576,7 @@ class ChunkedSplitKGemmKernel:
         arch: str = "sm_100",
         release_ahead: int = 0,
         stage_weights: bool = False,
+        prefetch_qkvg: bool = False,
     ) -> None:
         if release_ahead < 0:
             raise ValueError(f"release_ahead must be non-negative, got {release_ahead}")
@@ -588,6 +590,7 @@ class ChunkedSplitKGemmKernel:
             and tactic == SplitKTactic(128, 8, 4, 6)
         )
         self.stage_weights = stage_weights
+        self.prefetch_qkvg = prefetch_qkvg
         self.acc_dtype = cutlass.Float32
         self.arch = arch
         self.cta_m = tactic.mma_m
@@ -947,7 +950,7 @@ class ChunkedSplitKGemmKernel:
                                 chunk = (worker & 3) + 4 * segment
                                 if chunk < 21:
                                     with cute.arch.elect_one():
-                                        _hint_slice(hint_address + Int64(chunk) * 65536)
+                                        prefetch_l2_64k(hint_address + Int64(chunk) * 65536)
         elif warp_idx == 2:
             self.mma_warp(
                 weight_full,
@@ -965,13 +968,21 @@ class ChunkedSplitKGemmKernel:
                 k_tile_count,
             )
         elif warp_idx >= 4:
+            if cutlass.const_expr(self.prefetch_qkvg):
+                # The four epilogue warps prefetch K tiles 39 through 50 of the
+                # 56-tile TP8 projection while the main loop reads the first tiles.
+                for section in cutlass.range_constexpr(3):
+                    tile = Int32(39) + warp_idx - 4 + Int32(section * 4)
+                    if tile < k_tile_count:
+                        with cute.arch.elect_one():
+                            cute.prefetch(tma_atom_a, tAgA[(None, bidx, tile, l_idx)])
             if cutlass.const_expr(self.verify_qkvg):
                 # While the first six K tiles fill shared memory, each epilogue
                 # warp warms a disjoint weight stripe in L2 without taking a slot.
+                verify_tile = k_tile_start + stages + (warp_idx - 4)
                 if k_tile_count >= stages + self.epilog_threads // 32:
-                    tile = k_tile_start + stages + (warp_idx - 4)
                     with cute.arch.elect_one():
-                        cute.prefetch(tma_atom_a, tAgA[(None, bidx, tile, l_idx)])
+                        cute.prefetch(tma_atom_a, tAgA[(None, bidx, verify_tile, l_idx)])
             if cutlass.const_expr(self.fuse_gate):
                 self.epilog_warp_gated(
                     bar_mma_epilog,
@@ -1648,6 +1659,7 @@ def _compiled(
     forecast: int = 0,
     stage_weights: bool = False,
     prefetch_frequent_at_long_context: bool = False,
+    prefetch_qkvg: bool = False,
 ):
     """The kernel compiled for ``config`` on ``device`` (one JIT per key; before CUDA-graph capture)."""
     key = (
@@ -1662,6 +1674,7 @@ def _compiled(
         forecast,
         stage_weights,
         prefetch_frequent_at_long_context,
+        prefetch_qkvg,
     )
     hit = _compiled_tactics.get(key)
     if hit is not None:
@@ -1680,6 +1693,7 @@ def _compiled(
                 forecast,
                 stage_weights,
                 prefetch_frequent_at_long_context,
+                prefetch_qkvg,
             )
         return _compiled_tactics[key]
 
@@ -1696,6 +1710,7 @@ def _compile_tactic(
     forecast: int = 0,
     stage_weights: bool = False,
     prefetch_frequent_at_long_context: bool = False,
+    prefetch_qkvg: bool = False,
 ):
     """The kernel compiled for ``config`` on ``device`` (one JIT per key; before CUDA-graph capture)."""
     cuda_device = torch.device("cuda", device)
@@ -1709,6 +1724,7 @@ def _compile_tactic(
             arch=_arch_for_device(device),
             release_ahead=release_ahead,
             stage_weights=stage_weights,
+            prefetch_qkvg=prefetch_qkvg,
         )
         compile_tensors = _make_compile_repr_tensors(
             dtype, *leading_dims, cuda_device, fuse_swiglu=fuse_swiglu or fuse_situ
@@ -1853,6 +1869,7 @@ def run_chunked_splitk(
         cfg_tuple = tuple(config)
         release_ahead = 0
         stage_weights = False
+        prefetch_qkvg = False
         if (
             pdl
             and a.shape == (8, 7168)
@@ -1869,16 +1886,40 @@ def run_chunked_splitk(
             pdl
             and a.shape[1] == 7168
             and a.dtype == torch.bfloat16
-            and (
-                (a.shape[0] == 24 and out.shape[1] == 6144)
-                or (33 <= a.shape[0] <= 48 and out.shape[1] in (3040, 3072))
-            )
+            and 33 <= a.shape[0] <= 48
+            and out.shape[1] in (3040, 3072)
             and cfg_tuple == (64, 24, 1, 9)
             and _is_sm103(device_index)
         ):
             # The next grid can become resident during the last 18 K tiles.
             # Its grid dependency still protects the completed BF16 output.
             release_ahead = 18
+        elif (
+            pdl
+            and a.shape[1] == 7168
+            and a.dtype == torch.bfloat16
+            and out.shape[1] == 3808
+            and (
+                (a.shape[0] == 24 and cfg_tuple == (64, 24, 2, 9))
+                or (a.shape[0] == 30 and cfg_tuple == (64, 32, 2, 9))
+            )
+            and _is_sm103(device_index)
+        ):
+            # Start the query normalization grid halfway through each 28-tile K partition.
+            release_ahead = 14
+        elif (
+            pdl
+            and a.shape[1] == 7168
+            and a.dtype == torch.bfloat16
+            and out.shape[1] == 6144
+            and (
+                (a.shape[0] == 24 and cfg_tuple == (64, 24, 1, 9))
+                or (a.shape[0] == 30 and cfg_tuple == (64, 32, 1, 8))
+            )
+            and _is_sm103(device_index)
+        ):
+            release_ahead = 10
+            prefetch_qkvg = True
         if release_ahead:
             from ..moe.route_weight_lookahead import projection_history
 
@@ -1893,6 +1934,7 @@ def run_chunked_splitk(
                     release_ahead=release_ahead,
                     forecast=4,
                     stage_weights=stage_weights,
+                    prefetch_qkvg=prefetch_qkvg,
                     prefetch_frequent_at_long_context=history.long_kda_capture,
                 )
                 compiled(
@@ -1913,6 +1955,7 @@ def run_chunked_splitk(
                 a.dtype,
                 release_ahead=release_ahead,
                 stage_weights=stage_weights,
+                prefetch_qkvg=prefetch_qkvg,
             )
         else:
             compiled = _compiled(cfg_tuple, bool(pdl), leading_dims, device_index, a.dtype)

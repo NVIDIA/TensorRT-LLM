@@ -1003,6 +1003,7 @@ def moe_front_kernel(
     halves: cutlass.Constexpr[int],
     nvfp4: cutlass.Constexpr[bool],
     half_mail: cutlass.Constexpr[bool],
+    tp8_verify: cutlass.Constexpr[bool],
 ):
     WL = HIDDEN_SIZE // world
     # The first router row: WL unless WL is not a multiple of 32 rows (32 ranks: 112 -> 128).
@@ -1033,15 +1034,24 @@ def moe_front_kernel(
     warp_id = cute.arch.warp_idx()
     lane = tx % 32
     crank = cute.arch.block_idx_in_cluster()
-    # The role clusters come first, so they are resident before any GEMV cluster (they spin; the GEMV CTAs never
-    # wait on them).
     role_or_gemv = bx // cutlass.Int32(SPLIT)
+    if cutlass.const_expr(tp8_verify and halves == 2 and gemv_clusters == n_head_tiles):
+        # The TP8 head fits in one wave. Start both halves of three weight tiles
+        # before the role clusters. The first two tiles contain the router logits.
+        if role_or_gemv < cutlass.Int32(6):
+            role_or_gemv = role_or_gemv + cutlass.Int32(role_clusters)
+        elif role_or_gemv < cutlass.Int32(6 + role_clusters):
+            role_or_gemv = role_or_gemv - cutlass.Int32(6)
     is_gemv = role_or_gemv >= cutlass.Int32(role_clusters)
     cluster = role_or_gemv - cutlass.Int32(role_clusters)
-    # halves = 2: GEMV clusters [0, gemv_clusters) serve rows [0, mma_n), the next gemv_clusters rows [mma_n, 2 mma_n)
-    # (the same weight tiles, the second set reading them from L2).
     tok0 = cutlass.Int32(0)
-    if cutlass.const_expr(halves > 1):
+    if cutlass.const_expr(tp8_verify and halves == 2 and gemv_clusters == n_head_tiles):
+        # Pair both token halves on the same weight tile. Start with the tiles that contain router logits.
+        tok0 = (cluster % cutlass.Int32(2)) * cutlass.Int32(mma_n)
+        cluster = (cluster // cutlass.Int32(2) + cutlass.Int32(RB // CTA_M)) % cutlass.Int32(
+            gemv_clusters
+        )
+    elif cutlass.const_expr(halves > 1):
         tok0 = (cluster // cutlass.Int32(gemv_clusters)) * cutlass.Int32(mma_n)
         cluster = cluster % cutlass.Int32(gemv_clusters)
     tma_ptr_w = tma_desc_w.get_ptr()
@@ -1110,7 +1120,7 @@ def moe_front_kernel(
     # of the sort in this launch, the route CTAs st.async their top-16 into token 0's route CTA's s_sort_ids, which
     # waits on sort_bar for the bytes instead of polling a global count and reloading the top-16.
     cluster_sort = do_sort and mma_n * halves == SPLIT
-    paired = cluster_sort and nvfp4 and world == 16 and mma_n == 8 and halves == 1
+    paired = tp8_verify or (cluster_sort and nvfp4 and world == 16 and mma_n == 8 and halves == 1)
     s_sort_ids = cutlass.Array(
         cutlass.Int32, M_MAX * TOP_K, space=cutlass.AddressSpace.smem, alignment=16
     )
@@ -1120,7 +1130,11 @@ def moe_front_kernel(
         sort_in_smem = sort_tokens == num_tokens
 
     if not is_gemv:
-        if bx == cutlass.Int32(0) and tx == cutlass.Int32(0):
+        if (
+            role_or_gemv == cutlass.Int32(0)
+            and crank == cutlass.Int32(0)
+            and tx == cutlass.Int32(0)
+        ):
             if cutlass.const_expr(do_sort):
                 prims.mbarrier_init(tok0_wt_bar, 1)
             if cutlass.const_expr(cluster_sort):
@@ -1671,7 +1685,7 @@ def moe_front_kernel(
         # every rank's pushed slot.
         # =====================================================================
         role = role_or_gemv * cutlass.Int32(SPLIT) + crank
-        # halves = 2 (fused roles): CTA t routes token t, then quantizes it (fewer clusters next to the GEMV ones).
+        # A fused CTA routes and quantizes one token.
         fused_roles = halves > 1
         n_roles = num_tokens * cutlass.Int32(1 if fused_roles else 2)
         if role < n_roles:
@@ -1691,12 +1705,12 @@ def moe_front_kernel(
             empty = cutlass.Int32(EMPTY_WORD)
             if routes:
                 if polls_logits:
-                    # Pass 0 runs on synthetic logits before griddepcontrol.wait to warm the SM
-                    # instruction cache of tanh, _top16_thresh_7w, and _routing_weight during PDL
-                    # overlap; pass 1 waits on griddepcontrol, polls the real logits, and writes outputs.
+                    # Pass 0 warms the instruction cache with synthetic logits.
+                    # TP8 verification starts directly with the real logits in pass 1.
                     b = cutlass.Int32(0)
                     tok_base = cutlass.Int32(0)
-                    for p in cutlass.range(2, unroll=1):
+                    first_pass = 1 if tp8_verify else 0
+                    for p in cutlass.range(first_pass, 2, 1, unroll=1):
                         real = p == cutlass.Int32(1)
                         if real:
                             prims.griddepcontrol(prims.GridDepAction.WAIT)
@@ -1874,6 +1888,7 @@ def moe_front_kernel(
                                         sort_tile_limit, sort_num_tiles, num_tokens, sort_tokens,
                                         local_offset, local_num, tile_log2, sort_in_smem, s_sort_ids,
                                         sort_bar, sort_poll, b, cluster_sort, single_tile_only,
+                                        tp8_verify,
                                     )  # fmt: skip
                 else:
                     # Warps 7..13: sync on griddepcontrol and s_flags, then re-arm router slots once
@@ -1910,6 +1925,11 @@ def moe_front_kernel(
                                 idx=raddr + cutlass.Int32(q * WE),
                                 alignment=16,
                             )
+                    if cutlass.const_expr(tp8_verify):
+                        # Warps 7 through 13 quantize the latent while warps 0 through 6 route it.
+                        _quant_tp8_token(
+                            rx, buf_uc, tok_base, quant_words, scales, sf_scale_words, tok, LV, SLOT
+                        )
                     if cutlass.const_expr(do_sort):
                         if role == cutlass.Int32(0) and warp_id == cutlass.Int32(7):
                             _wait_mbar_cta(tok0_wt_bar.subview(0), 0)
@@ -1919,7 +1939,7 @@ def moe_front_kernel(
                             wb0 = _rq._routing_weight(s_sigmoid, exp0, lane, routed_scaling_factor)
                             if lane < cutlass.Int32(TOP_K):
                                 topk_weight_bits.store(wb0, idx=lane)
-                if cutlass.const_expr(fused_roles):
+                if cutlass.const_expr(fused_roles and not tp8_verify):
                     cute.arch.barrier()
                     b_f = s_flags.load(idx=0)
                     tok_base_f = b_f * cutlass.Int32(BUF) + tok * cutlass.Int32(world * SLOT)
@@ -2008,6 +2028,19 @@ def _quant_token(
     buf_uc.store((empty, empty, empty, empty), idx=addr, alignment=16)
 
 
+@cute.jit
+def _quant_tp8_token(
+    rx, buf_uc, tok_base, quant_words, scales, sf_scale_words, tok,
+    vectors: cutlass.Constexpr[int], slot: cutlass.Constexpr[int],
+):  # fmt: skip
+    """Each thread processes two vectors. Each warp owns complete NVFP4 scale groups."""
+    for group in cutlass.range_constexpr(2):
+        tx = rx + cutlass.Int32(group * (THREADS // 2))
+        _quant_token(
+            tx, buf_uc, tok_base, quant_words, scales, sf_scale_words, tok, vectors, slot, True
+        )
+
+
 @dsl_user_op
 def _red_or_shared(smem_ptr, value, *, loc=None, ip=None):
     """red.shared.or.b32 at a shared-memory location."""
@@ -2094,7 +2127,7 @@ def _runner_sort(
     tx, flags, topk_ids, s_masks, s_tiles, s_active, s_wbase, e2p, p2t, total, tile_expert,
     tile_limit, num_tiles_out, num_tokens, sort_tokens, local_offset, local_num, tile_log2,
     in_smem, s_ids, ids_bar, poll, buf, cluster: cutlass.Constexpr[bool],
-    single_tile_only: cutlass.Constexpr[bool],
+    single_tile_only: cutlass.Constexpr[bool], publish_by_token: cutlass.Constexpr[bool],
 ):  # fmt: skip
     """The TRTLLM-Gen runner's routing of this rank's local experts ``[local_offset, local_offset +
     local_num)`` (up to ``SORT_MAX_LOCAL = 896``) from the top-16 of all ``sort_tokens <= 32`` rows in
@@ -2106,6 +2139,7 @@ def _runner_sort(
     ``s_active`` lets each warp find its experts' tile offsets without scanning inactive experts or
     writing ``s_tiles``. Otherwise, all active warps run a vectorized prefix sum over ``s_masks``.
     """
+    single_tile = sort_tokens <= (cutlass.Int32(1) << tile_log2)
     n_threads = 128 if single_tile_only else 224
     n_e = sort_tokens * cutlass.Int32(TOP_K)
     if in_smem:
@@ -2148,14 +2182,14 @@ def _runner_sort(
                 _red_or_shared(
                     s_masks.subview(v).data_ptr(), cutlass.Int32(1) << (e >> cutlass.Int32(4))
                 )
-                _red_or_shared(
-                    s_active.subview(v >> cutlass.Int32(5)).data_ptr(),
-                    cutlass.Int32(1) << (v & cutlass.Int32(31)),
-                )
+                if cutlass.const_expr(not publish_by_token) or single_tile:
+                    _red_or_shared(
+                        s_active.subview(v >> cutlass.Int32(5)).data_ptr(),
+                        cutlass.Int32(1) << (v & cutlass.Int32(31)),
+                    )
         lx.append(v)
     prims.barrier_cta_sync(3, thread_count=n_threads)
 
-    single_tile = sort_tokens <= (cutlass.Int32(1) << tile_log2)
     if single_tile:
         # Each warp scans the 28-word expert bitmap so its lanes can pick a tile
         # offset directly from the lane that owns their expert's word.
@@ -2272,7 +2306,7 @@ def _runner_sort(
             tile3 = tile2 + t2
             s_tiles.store((tile0, tile1, tile2, tile3), idx=e_base, alignment=16)
             prims.barrier_cta_sync(3, thread_count=224)
-            if quad_tiles > cutlass.Int32(0):
+            if cutlass.const_expr(not publish_by_token) and quad_tiles > cutlass.Int32(0):
                 for j, (tj, cj, tile_j) in enumerate(
                     ((t0, c0, tile0), (t1, c1, tile1), (t2, c2, tile2), (t3, c3, tile3))
                 ):
@@ -2295,9 +2329,18 @@ def _runner_sort(
                 if v >= cutlass.Int32(0):
                     tok = e >> cutlass.Int32(4)
                     below = (cutlass.Int32(1) << tok) - cutlass.Int32(1)
-                    perm = (cutlass.Int32(s_tiles.load(idx=v)) << tile_log2) + _popc(
-                        cutlass.Int32(s_masks.load(idx=v)) & below
-                    )
+                    start = cutlass.Int32(s_tiles.load(idx=v)) << tile_log2
+                    mask = cutlass.Int32(s_masks.load(idx=v))
+                    perm = start + _popc(mask & below)
+                    if cutlass.const_expr(publish_by_token):
+                        # The first token of each tile publishes its bounds during permutation.
+                        if (perm & round_up) == cutlass.Int32(0):
+                            tile = perm >> tile_log2
+                            end = cutlass.min(
+                                start + _popc(mask), perm + round_up + cutlass.Int32(1)
+                            )
+                            tile_expert.store(v, idx=tile)
+                            tile_limit.store(end, idx=tile)
                     p2t.store(tok, idx=perm)
                 e2p.store(perm, idx=e)
         if tx == cutlass.Int32(0):
@@ -2446,7 +2489,7 @@ def moe_front_jit(
         sort_tile_expert, sort_tile_limit, sort_num_tiles, num_tokens, tp_rank, routed_scaling_factor,
         local_offset, local_num, tile_log2, sort_tokens, sort_poll, world,
         shared_cols, n_head_tiles, n_tiles, gemv_clusters, k_in, ring, gate_cap, linear_cap, head_half,
-        do_sort, mma_n, halves, nvfp4, half_mail,
+        do_sort, mma_n, halves, nvfp4, half_mail, full_verify and world == 8,
     ).launch(
         grid=((gemv_clusters * halves + role_clusters_of(mma_n * halves)) * SPLIT, 1, 1),
         block=(THREADS, 1, 1),
@@ -2577,7 +2620,14 @@ def head_workspace(mapping) -> dict:
 
 
 def _launch_config(
-    num_tokens: int, k_in: int, world: int, shared_cols: int, ring: int, device: torch.device
+    num_tokens: int,
+    k_in: int,
+    world: int,
+    shared_cols: int,
+    ring: int,
+    device: torch.device,
+    *,
+    full_verify: bool = False,
 ):
     """The launch of ``num_tokens <= _chunk_rows(...)`` rows: (world, shared_cols, head tiles, tiles, GEMV clusters per
     token half, k_in, ring, PDL, head_half, MMA token slots, token halves)."""
@@ -2600,6 +2650,18 @@ def _launch_config(
         )
         else ring
     )
+    if (
+        full_verify
+        and world == 8
+        and k_in == 7168
+        and ring == DEFAULT_RING
+        and halves == 2
+        and not head_half
+        and clusters == ht
+        and shared_cols == 0
+    ):
+        # The TP8 head has one round. Stage five of each split's seven weight tiles before the activation wait.
+        eff_ring = 5
     use_pdl = get_env_enable_pdl()
     return (
         world,
@@ -2633,7 +2695,11 @@ def _chunks(num_tokens: int, rows: int = M_CHUNK):
 
 
 def _full_verify(m: int, world: int, cols: int, sort: bool, nvfp4: bool) -> bool:
-    return m == 8 and world == 16 and cols == 384 and sort and bool(nvfp4)
+    if not sort or not nvfp4:
+        return False
+    if world == 8 and cols == 0:
+        return m in (24, 30)
+    return world == 16 and cols == 384 and m == 8
 
 
 def is_compiled(num_tokens: int, k_in: int, world: int, shared_cols: int, device: torch.device,
@@ -2643,18 +2709,13 @@ def is_compiled(num_tokens: int, k_in: int, world: int, shared_cols: int, device
     index = device.index if device.index is not None else torch.cuda.current_device()
     chunks = _chunks(num_tokens, _chunk_rows(world, shared_cols, k_in, ring, index))
     need = [(r1 - r0, do_sort and i == len(chunks) - 1) for i, (r0, r1) in enumerate(chunks)]
-    return all(
-        (
-            _launch_config(n, k_in, world, shared_cols, ring, device),
-            float(gate_cap),
-            float(linear_cap),
-            d,
-            bool(nvfp4),
-            n == num_tokens and _full_verify(n, world, shared_cols, d, nvfp4),
-        )
-        in _compiled
-        for n, d in need
-    )
+    for n, sort in need:
+        full_verify = n == num_tokens and _full_verify(n, world, shared_cols, sort, nvfp4)
+        cfg = _launch_config(n, k_in, world, shared_cols, ring, device, full_verify=full_verify)
+        key = (cfg, float(gate_cap), float(linear_cap), sort, bool(nvfp4), full_verify)
+        if key not in _compiled:
+            return False
+    return True
 
 
 def runner_sort_fits(num_tokens: int, local_num: int, tile: int) -> bool:
@@ -2820,13 +2881,15 @@ def _launch(x, w_front, bias, routed_scaling_factor, ws, shared_cols, gate_cap, 
         *(arg(t.reshape(-1), align=4) for t in sort_out_args),
     )
     poll = arg(ws["sort_poll"])
-    cfg = _launch_config(num_tokens, k_in, world, shared_cols, ring, device)
-    _, _, ht, n_tiles, clusters, _, eff_ring, use_pdl, head_half, mma_n, halves = cfg
     stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
     do_sort = sort is not None
     full_verify = num_tokens == sort_tokens and _full_verify(
         num_tokens, world, shared_cols, do_sort, nvfp4
     )
+    cfg = _launch_config(
+        num_tokens, k_in, world, shared_cols, ring, device, full_verify=full_verify
+    )
+    _, _, ht, n_tiles, clusters, _, eff_ring, use_pdl, head_half, mma_n, halves = cfg
     key = (cfg, float(gate_cap), float(linear_cap), do_sort, nvfp4, full_verify)
     fn = _compiled.get(key)
     if fn is None:

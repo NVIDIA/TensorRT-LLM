@@ -1172,6 +1172,11 @@ class K3KdaFabKernel(_FabTail):
                         )
 
 
+K3KdaFabKernel.kernel.set_name_prefix(
+    K3KdaFabKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # ---------------------------------------------------------------------------
 # Host side
 # ---------------------------------------------------------------------------
@@ -1332,6 +1337,21 @@ def default_config(
     return _default_config_for(n_tiles, n2, k, splits, full_tiles)
 
 
+def _config_for_rows(rows: int, n2: int, k: int, device: torch.device) -> FabConfig:
+    """Choose the gate projection and its tail without changing the K partitions."""
+    cfg = default_config(_ceil_div(rows, _N_TILE), n2, k, full_tiles=rows % _N_TILE == 0)
+    if (
+        rows in (24, 30)
+        and (n2, k) == (1536, 7168)
+        and cfg.s == 9
+        and not os.environ.get(_FAB_SPLITS_ENV, "").strip()
+        and torch.cuda.get_device_capability(device) == (10, 3)
+    ):
+        # Each tail worker handles eight tokens and 256 output rows.
+        return dataclasses.replace(cfg, mt=3, ntb=1, mtb=16)
+    return cfg
+
+
 @functools.cache
 def _compiled(
     cfg: FabConfig,
@@ -1415,7 +1435,7 @@ def run_k3_kda_fab(
     """Launch into ``beta`` (``bf16 [M, H]``) and ``forget_gate`` (``bf16 [M, N2]``)."""
     m, k = x.shape
     n_tiles = _ceil_div(m, _N_TILE)
-    cfg = default_config(n_tiles, w_fb.shape[0], k, full_tiles=m % _N_TILE == 0)
+    cfg = _config_for_rows(m, w_fb.shape[0], k, x.device)
     compiled = _compiled(cfg, n_tiles, w_bfa.shape[0], w_fb.shape[0], k, num_heads, use_pdl)
     words, ws = _device_state(x.device)
     compiled(
@@ -1471,7 +1491,7 @@ def can_use_k3_kda_fab(
         _check_inputs(x, w_bfa, w_fb, num_heads)
         n_tiles = _ceil_div(x.shape[0], _N_TILE)
         n2, k = w_fb.shape[0], x.shape[1]
-        cfg = default_config(n_tiles, n2, k, full_tiles=x.shape[0] % _N_TILE == 0)
+        cfg = _config_for_rows(x.shape[0], n2, k, x.device)
         validate_config(cfg, n_tiles, w_bfa.shape[0], n2, k, num_heads)
     except ValueError:
         return False

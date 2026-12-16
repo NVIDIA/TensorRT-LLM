@@ -160,6 +160,8 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear impor
     low_m_choice,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import (
+    K31_LOW_M_PLAN_NVFP4_TEP8,
+    K31_LOW_M_PLAN_NVFP4_TEP8_SHARED,
     K31_LOW_M_PLAN_NVFP4_TEP16E2,
     K31_LOW_M_PLAN_TEP16E2_SHARED,
     k31_low_m_draft_plan,
@@ -577,6 +579,8 @@ def _k31_decode_plan(mapping) -> Optional[dict]:
     """The measured low-M GEMM plan of this generation layout (``ops/gemm/low_m_plans``); None without a mapping."""
     if mapping is None:
         return None
+    if mapping.tp_size == 8 and not mapping.enable_attention_dp:
+        return K31_LOW_M_PLAN_NVFP4_TEP8
     if _is_tep16e2(mapping):
         return K31_LOW_M_PLAN_NVFP4_TEP16E2
     return k31_low_m_plan(mapping.tp_size, mapping.enable_attention_dp)
@@ -597,6 +601,8 @@ def _k31_kda_low_m_plan(mapping) -> Optional[dict]:
                 (16, ("splitkc", 64, 16, 1, 11)),
                 (23, ("splitkc", 64, 32, 1, 7)),
                 (24, ("splitkc", 64, 24, 1, 9)),
+                (29, ("splitkc", 64, 32, 1, 7)),
+                (30, ("splitkc", 64, 32, 1, 8)),
                 (32, ("splitkc", 64, 32, 1, 7)),
                 (64, ("splitkc", 64, 64, 1, 7)),
                 (72, ("splitkc", 64, 72, 1, 6)),
@@ -619,6 +625,8 @@ def _k31_shared_expert_plan(mapping) -> Optional[dict]:
         and not mapping.enable_attention_dp
     ):
         return K31_LOW_M_PLAN_TEP16E2_SHARED
+    if mapping.tp_size == 8 and not mapping.enable_attention_dp:
+        return K31_LOW_M_PLAN_NVFP4_TEP8_SHARED
     return k31_low_m_shared_expert_plan(mapping.tp_size, mapping.enable_attention_dp)
 
 
@@ -4423,6 +4431,8 @@ class K31Nvfp4MoE(nn.Module):
             reduce_output=use_shared_tp,
             allreduce_strategy=model_config.allreduce_strategy,
         )
+        if use_shared_tp and model_config.mapping.tp_size == 8 and disagg_role() != "context":
+            self.shared_experts._k31_low_m_plan = _k31_shared_expert_plan(model_config.mapping)
         self.shared_expert_stream = aux_stream_dict[AuxStreamType.MoeShared]
         self._overlap_sp_shared = (
             model_config.mapping.tp_size == model_config.mapping.moe_ep_size == 8
@@ -5204,8 +5214,23 @@ class K31Nvfp4MoE(nn.Module):
         if not use_front and not shard:
             router_logits, routed_in = self._replicated_head(hidden_states)
 
+        # The multicast projection can fetch the next weight after FC2 has issued its last load.
+        tail_weight = (
+            self._next_attn_weight
+            if (
+                to_mailbox
+                and self._front_tp == 8
+                and m in (24, 30)
+                and nvfp4_l2_prefetch_bytes() > 0
+            )
+            else None
+        )
+
         def _routed_output():
-            prefetch_ptr, prefetch_bytes = self._resolve_fc2_l2_prefetch(m)
+            if tail_weight is None:
+                prefetch_ptr, prefetch_bytes = self._resolve_fc2_l2_prefetch(m)
+            else:
+                prefetch_ptr, prefetch_bytes = 0, 0
             if head_rq is not None:
                 ids, weights, x_fp4, x_sf = self._sharded_head_route_quant(hidden_states, head_rq)
                 return experts.run_for_tail(
@@ -5298,8 +5323,17 @@ class K31Nvfp4MoE(nn.Module):
         if critical is not None:
             torch.cuda.set_stream(caller)
             caller.wait_stream(critical)
-        tail = k31_latent_moe_tail_to_mailbox if to_mailbox else k31_latent_moe_tail
-        return tail(
+        if to_mailbox:
+            return k31_latent_moe_tail_to_mailbox(
+                routed_partial,
+                shared_partial,
+                self.routed_expert_norm.weight,
+                self.routed_expert_up_proj.weight,
+                fused_tail,
+                shared_pushed=push_shared or reduce_shared,
+                next_weight=tail_weight,
+            )
+        return k31_latent_moe_tail(
             routed_partial,
             shared_partial,
             self.routed_expert_norm.weight,
@@ -6373,7 +6407,8 @@ class K31Nvfp4ForCausalLM(DecoderModelForCausalLM[K31Nvfp4TextModel, Any]):
             if position_ids is not None:
                 spec_position_ids = position_ids[..., : attn_metadata.num_tokens]
         # The accepted tokens and the next draft tokens.
-        return self.spec_worker(
+        return _run_spec_worker(
+            self.spec_worker,
             input_ids=spec_input_ids,
             position_ids=spec_position_ids,
             hidden_states=hidden_states,
@@ -9795,6 +9830,7 @@ def _run_tep_layer(
                     prefix_sum,
                     valid_block_residual,
                     *operands,
+                    is_kda=layer.is_kda,
                 )
         else:
             reduced = (
@@ -10017,6 +10053,13 @@ def _run_tep_backbone(
     )
 
 
+def _run_spec_worker(worker: nn.Module, **kwargs):
+    """Keep module hooks on the caller stream."""
+    if isinstance(worker, K31DSparkWorker) and not _needs_module_call(worker):
+        return worker.run_with_logprobs(**kwargs)
+    return worker(**kwargs)
+
+
 def _run_tep_head_and_spec(
     llm: K31Nvfp4ForCausalLM,
     hidden_states: torch.Tensor,
@@ -10057,7 +10100,8 @@ def _run_tep_head_and_spec(
             spec_input_ids = spec_input_ids[: attn_metadata.num_tokens]
         if position_ids is not None:
             spec_position_ids = position_ids[..., : attn_metadata.num_tokens]
-    return llm.spec_worker(
+    return _run_spec_worker(
+        llm.spec_worker,
         input_ids=spec_input_ids,
         position_ids=spec_position_ids,
         hidden_states=hidden_states,

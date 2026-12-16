@@ -101,6 +101,7 @@ class SplitKTactic:
     mma_n: int
     split_k: int
     ab_stages: int
+    prefetch_last: bool = False
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -329,6 +330,7 @@ class Bf16ArPushGemmKernel:
         self.cta_k = _CTA_K
         self.num_tmem_cols = max(32, 1 << (tactic.mma_n - 1).bit_length())
         self.num_ab_stage = tactic.ab_stages
+        self.prefetch_last = tactic.prefetch_last
         self.split_k = tactic.split_k
         self.use_pdl = use_pdl
         self.has_bias = False
@@ -546,22 +548,21 @@ class Bf16ArPushGemmKernel:
         if cutlass.const_expr(self.split_k > 1):
             cute.arch.cluster_wait()
 
-        # Warp 3 is idle; warps 4-7 run the epilogue.
+        gA = cute.local_tile(
+            mA,
+            cute.slice_(mnk_tiler, (None, 0, None)),
+            (None, None, None),
+        )
+        tCgA = tiled_mma.get_slice(0).partition_A(gA)
+        tAsA, tAgA = cpasync.tma_partition(
+            tma_atom_a,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(sA, 0, 3),
+            cute.group_modes(tCgA, 0, 3),
+        )
         if warp_idx == 0:
             cpasync.prefetch_descriptor(tma_atom_a)
-            gA = cute.local_tile(
-                mA,
-                cute.slice_(mnk_tiler, (None, 0, None)),
-                (None, None, None),
-            )
-            tCgA = tiled_mma.get_slice(0).partition_A(gA)
-            tAsA, tAgA = cpasync.tma_partition(
-                tma_atom_a,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(sA, 0, 3),
-                cute.group_modes(tCgA, 0, 3),
-            )
             self.dma_warp_a(
                 bar_full,
                 bar_empty,
@@ -601,6 +602,12 @@ class Bf16ArPushGemmKernel:
                 self.cta_k // cute.size(tiled_mma.shape_mnk, mode=[2]),
                 k_tile_count,
             )
+        elif warp_idx == 3:
+            if cutlass.const_expr(self.prefetch_last):
+                # Each split stages five weight tiles. Prefetch the sixth while KDA produces the activation.
+                last = k_tile_start + k_tile_count - Int32(1)
+                with cute.arch.elect_one():
+                    cute.prefetch(tma_atom_a, tAgA[(None, bidx, last, l_idx)])
         elif warp_idx >= 4:
             self.epilog_warp(
                 bar_tma_epilog,
@@ -1116,7 +1123,9 @@ _SPLITK_TACTICS = {
 }
 
 
-def tactic_for(m: int, n: int, k: int, *, fused_attn_res: bool = False) -> Optional[SplitKTactic]:
+def tactic_for(
+    m: int, n: int, k: int, *, fused_attn_res: bool = False, is_kda: bool = False
+) -> Optional[SplitKTactic]:
     """The tactic for ``m`` rows of an ``[N, K]`` weight, or ``None`` where the kernel is not tuned."""
     split_k = _splitk_enabled()
     rows = (_SPLITK_TACTICS.get((n, k)) if split_k else None) or _TACTICS.get((n, k))
@@ -1127,8 +1136,12 @@ def tactic_for(m: int, n: int, k: int, *, fused_attn_res: bool = False) -> Optio
         # The 64-column weight tiles publish smaller pieces to the AttnRes consumer.
         if m == 12:
             tactic = SplitKTactic(64, 16, 2, 3)
-        elif m in (17, 18, 24):
+        elif m in (17, 18):
             tactic = SplitKTactic(64, 24, 2, 3)
+        elif m == 24 and not is_kda:
+            tactic = SplitKTactic(64, 24, 2, 3)
+        elif m in (24, 30):
+            tactic = SplitKTactic(128, 24 if m == 24 else 32, 2, 5, prefetch_last=is_kda)
     if k % 8:
         return None
     # A K tail (zero-filled last tile) only without a K split.
@@ -1259,11 +1272,12 @@ def run_bf16_gemm_ar_push(
     use_pdl: bool = True,
     *,
     fused_attn_res: bool = False,
+    is_kda: bool = False,
 ) -> None:
     """Push ``x @ weight^T`` (BF16 ``[M, N]``) into the Lamport slots of the next all-reduce on
     ``workspace`` (two-shot or ``one_shot`` transport); ``out`` (``[M, N]`` BF16, not written) is the
     all-reduce's output tensor, whose shape the kernel tiles. Check :func:`can_push` first."""
-    _run_bf16_projection(x, weight, out, workspace, one_shot, use_pdl, fused_attn_res)
+    _run_bf16_projection(x, weight, out, workspace, one_shot, use_pdl, fused_attn_res, is_kda)
 
 
 def run_bf16_gemm_local(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
@@ -1281,10 +1295,14 @@ def run_bf16_gemm_local(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
     _run_bf16_projection(x, weight, out, None, False, False, False)
 
 
-def _run_bf16_projection(x, weight, out, workspace, one_shot, use_pdl, fused_attn_res):
+def _run_bf16_projection(
+    x, weight, out, workspace, one_shot, use_pdl, fused_attn_res, is_kda=False
+):
     m, k = x.shape
     n = weight.shape[0]
-    tactic = tactic_for(m, n, k, fused_attn_res=fused_attn_res and use_pdl and x.is_contiguous())
+    tactic = tactic_for(
+        m, n, k, fused_attn_res=fused_attn_res and use_pdl and x.is_contiguous(), is_kda=is_kda
+    )
     if tactic is None or not 1 <= m <= MAX_M:
         raise ValueError(f"no tactic for M={m} N={n} K={k}")
     if workspace is not None:

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM103 coverage for the K31 eight-row routed FC2 consumer."""
+"""SM103 coverage for the K31 routed FC2 consumer."""
 
 from dataclasses import replace
 
@@ -13,7 +13,31 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_prerouted_verify_dispatch(monkeypatch):
+def test_tp8_multicast_prefetch_window() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe.moe_tail_splitk_multicast_gemm import (
+        SplitKMulticastUpProjection,
+    )
+
+    projection = SplitKMulticastUpProjection(
+        latent_dim=3584, hidden_dim=7168, shard_dim=896, max_m=32
+    )
+    tokens = torch.empty((32, 3584), device="cuda", dtype=torch.bfloat16)
+    storage = tokens.new_empty(6144 * 7168 + 1)
+    weight = storage[:-1].view(6144, 7168)
+    for m in (24, 30):
+        x = tokens[:m]
+        assert projection._prefetch_ptr(weight, x) == weight.data_ptr()
+        assert projection._prefetch_ptr(weight[:3808], x) == weight.data_ptr()
+        assert projection._prefetch_ptr(weight, tokens[: m - 1]) == 0
+        assert projection._prefetch_ptr(weight, tokens[: m + 1]) == 0
+        assert projection._prefetch_ptr(None, x) == 0
+        assert projection._prefetch_ptr(storage[1:].view_as(weight), x) == 0
+        assert projection._prefetch_ptr(weight.view(7168, 6144).T, x) == 0
+        assert projection._prefetch_ptr(weight.view(torch.int16), x) == 0
+        assert projection._prefetch_ptr(weight[:3072], x) == 0
+
+
+def test_prerouted_verify_dispatch(monkeypatch) -> None:
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe import (
         moe_tail_collective as col,
     )
@@ -39,7 +63,18 @@ def test_prerouted_verify_dispatch(monkeypatch):
     assert not use(marked, 8, 16, 7168, replace(plan, oneshot_max_rows=7))
     assert not use(marked, 8, 16, 7168, replace(plan, oneshot_rank_chunk=16))
     assert not use(marked, 8, 16, 7168, replace(plan, geometries=((16, 64, 7),)))
+    tp8 = col.MnnvlNormPlan(3584, 18, 8, 8, ((32, 112, 4),))
+    weights8 = rows.new_empty((30, 16))
+    slots8 = rows.new_empty((30, 16), dtype=torch.int32)
+    for m in (18, 24, 29, 30):
+        source = PreroutedFC2Output(rows, weights8[:m], slots8[:m])
+        assert use(source, m, 8, 7168, tp8) == (m in (24, 30))
+        assert not use(UnfinalizedRoutedOutput(*source), m, 8, 7168, tp8)
+        assert not use(source, m, 16, 7168, tp8)
+        assert not use(source, m, 8, 7168, replace(tp8, twoshot_rank_chunk=4))
+    assert not use(source, 30, 8, 7168, replace(tp8, geometries=((24, 112, 4),)))
     monkeypatch.setenv("TRTLLM_K31_MOE_TAIL_EARLY_PDL", "0")
+    assert not use(source, 30, 8, 7168, tp8)
     assert not use(marked, 8, 16, 7168, plan)
 
 

@@ -267,19 +267,21 @@ _BOTH_ROLES = 0
 _ROUTED_ONLY = 1
 _SHARED_ONLY = 2
 _PREROUTED_VERIFY = 3
+_PREROUTED_BOTH = 4
 
 
 def _supports_prerouted_verify(tp_size: int, hidden_dim: int, plan: MnnvlNormPlan | None) -> bool:
     return (
-        tp_size == 16
+        tp_size in (8, 16)
         and hidden_dim == 7168
         and plan is not None
         and plan.dim == 3584
         and plan.oneshot_max_rows >= 8
         and plan.oneshot_rank_chunk == 8
         and len(plan.geometries) == 1
-        and plan.geometries[0][0] >= 8
+        and plan.geometries[0][0] >= (24 if tp_size == 8 else 8)
         and plan.geometries[0][1:] == (112, 4)
+        and (tp_size == 16 or plan.twoshot_rank_chunk == 8)
         and moe_tail_early_pdl_enabled()
     )
 
@@ -291,13 +293,15 @@ def _use_prerouted_verify(
     hidden_dim: int,
     plan: MnnvlNormPlan | None,
 ) -> bool:
-    """Only the eight-row TP16 caller with pre-FC1 routing may overlap the metadata loads."""
+    """Only a marked FC2 output can supply the row map and weights before the grid wait."""
     return (
         isinstance(source, PreroutedFC2Output)
-        and shared_rows == 8
-        and source.expanded_idx_to_permuted_idx.shape == (8, 16)
-        and source.expert_weights.shape == (8, 16)
+        and (shared_rows in (24, 30) if tp_size == 8 else shared_rows == 8)
+        and source.expanded_idx_to_permuted_idx.shape == (shared_rows, 16)
+        and source.expert_weights.shape == (shared_rows, 16)
+        and plan is not None
         and _supports_prerouted_verify(tp_size, hidden_dim, plan)
+        and shared_rows <= plan.geometries[0][0]
     )
 
 
@@ -379,10 +383,10 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
             self.tp_size + self.shared_destination_stride - 1
         ) // self.shared_destination_stride
         self.role_mode = role_mode
-        self.prerouted_verify = role_mode == _PREROUTED_VERIFY
+        self.prerouted_verify = role_mode in (_PREROUTED_VERIFY, _PREROUTED_BOTH)
         self.roles = (
             1 + self.shared_roles
-            if role_mode == _BOTH_ROLES
+            if role_mode in (_BOTH_ROLES, _PREROUTED_BOTH)
             else self.shared_roles
             if role_mode == _SHARED_ONLY
             else 1
@@ -492,7 +496,7 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
 
         if cutlass.const_expr(self.role_mode == _SHARED_ONLY):
             role = role + Int32(1)
-        elif cutlass.const_expr(self.prerouted_verify):
+        elif cutlass.const_expr(self.role_mode == _PREROUTED_VERIFY):
             role = Int32(0)
         if role == 0:
             self._routed_role(
@@ -672,9 +676,9 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
         gamma_addr = Int64((gamma.iterator + Int64(packed_idx) * VEC_BF16).toint())
         gamma_values = packed_u32x4_to_bf16x8(_ld_v4_u32_ssa(gamma_addr))
         if cutlass.const_expr(self.prerouted_verify):
-            # FC1 waits for the front before releasing FC2. The concurrent shared
-            # reduction has its own flags. Only the permuted FC2 rows depend on FC2.
-            m = Int32(8)
+            # FC1 waits for the front before it releases FC2. Only the permuted rows depend on FC2.
+            if cutlass.const_expr(self.role_mode == _PREROUTED_VERIFY):
+                m = Int32(8)
             routes = _load_top16_routes(expanded_idx_to_permuted_idx, expert_weights, token_cta)
         else:
             cute.arch.griddepcontrol_wait()
@@ -756,7 +760,7 @@ class AllReduceRMSNormWithReduceScatterEarlyExit:
         token = token_cta
         parity = Int32(0)
         mbar_phase = Int32(0)
-        # The verify grid has exactly one cluster for each of the eight tokens.
+        # The verification grid has one routed cluster per token.
         has_token = (
             cutlass.Boolean(True) if cutlass.const_expr(self.prerouted_verify) else token < m
         )
@@ -1581,7 +1585,8 @@ class CollectiveKernel:
             and max_m >= 8
             and _supports_prerouted_verify(tp_size, hidden_dim, self.norm_plan)
         ):
-            self._compile(specializations[0], role_mode=_PREROUTED_VERIFY)
+            mode = _PREROUTED_BOTH if tp_size == 8 else _PREROUTED_VERIFY
+            self._compile(specializations[0], role_mode=mode)
 
     @staticmethod
     def routed_bytes_per_buffer(*, max_m: int, tp_size: int, latent_dim: int) -> int:
@@ -1648,7 +1653,7 @@ class CollectiveKernel:
     ) -> torch.Tensor:
         """Reduce and normalize only the routed rows after the streams have joined."""
         mode = _ROUTED_ONLY
-        if _use_prerouted_verify(
+        if self.tp_size == 16 and _use_prerouted_verify(
             routed_source, shared_source.shape[0], self.tp_size, self.hidden_dim, self.norm_plan
         ):
             mode = _PREROUTED_VERIFY
@@ -1684,6 +1689,15 @@ class CollectiveKernel:
             expanded_idx = self._dummy_expanded_idx
         if not 1 <= m <= self.max_m:
             raise ValueError(f"runtime M={m} must be in [1, {self.max_m}]")
+
+        if (
+            self.tp_size == 8
+            and role_mode == _BOTH_ROLES
+            and _use_prerouted_verify(
+                latent_source, shared_source.shape[0], self.tp_size, self.hidden_dim, self.norm_plan
+            )
+        ):
+            role_mode = _PREROUTED_BOTH
 
         launch_max_m = self.max_m
         if self._norm_layouts:

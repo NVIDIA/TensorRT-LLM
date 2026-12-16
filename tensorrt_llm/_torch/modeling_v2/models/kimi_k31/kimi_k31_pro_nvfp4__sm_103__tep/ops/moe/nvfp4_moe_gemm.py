@@ -453,7 +453,7 @@ def is_nvfp4_cute_moe_compiled(
         else:
             fc1_streamk = False
     for plan in sorted(plans):
-        fc1_sms, fc2_sms, whole_k_stages = plan
+        fc1_sms, fc2_sms, whole_k_stages, frontload_fc2 = plan
         use_streamk = fc1_streamk and not whole_k_stages
         fc2_const_grid = (
             _grid_mult_for(
@@ -505,6 +505,7 @@ def is_nvfp4_cute_moe_compiled(
             const_grid=fc2_const_grid,
             pdl_coresident=sk_env,
             dense_w2=use_dense_w2,
+            frontload_fc2=frontload_fc2,
         ):
             return False
         if not fused_fc2 and int(n_tile) == 8 and int(inter_lean) == 384:
@@ -602,7 +603,7 @@ def prewarm_nvfp4_cute_moe(
     if fc1_streamk and get_fc1_streamk_workspace(dev, sms, n_tile) is None:
         fc1_streamk = False
     for plan in sorted(plans):
-        fc1_sms, fc2_sms, whole_k_stages = plan
+        fc1_sms, fc2_sms, whole_k_stages, frontload_fc2 = plan
         use_streamk = fc1_streamk and not whole_k_stages
         fc2_const_grid = (
             _grid_mult_for(
@@ -660,6 +661,7 @@ def prewarm_nvfp4_cute_moe(
             fc2_const_grid,
             sk_env,
             use_dense_w2,
+            frontload_fc2=frontload_fc2,
         )
         _compiled(*fc2_key)
         if not fused_fc2 and int(n_tile) == 8 and int(inter_lean) == 384:

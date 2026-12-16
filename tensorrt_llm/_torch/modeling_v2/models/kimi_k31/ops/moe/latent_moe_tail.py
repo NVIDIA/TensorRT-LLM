@@ -221,6 +221,7 @@ class K31LatentMoeTailToMailbox(OpWrapper):
     """:data:`k31_latent_moe_tail` without its copy kernel: the tail's mailbox ``[1, capacity, 7168]`` BF16, whose
     first ``M`` rows receive the MoE output on every rank of the group.
 
+    The optional next attention weight supplies a read-only L2 prefetch hint.
     The same arguments and kernels as :data:`k31_latent_moe_tail` up to the up projection, whose multicast store fills
     the mailbox, so those rows are that entry's output bit for bit. They must be consumed exactly once before the
     group's next tail call: :data:`k31_latent_moe_tail_copy_out`, or a kernel that polls them and re-arms the mailbox
@@ -253,9 +254,15 @@ class K31LatentMoeTailToMailbox(OpWrapper):
         up_weight: torch.Tensor,
         tail,
         shared_pushed: bool = False,
+        next_weight: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return tail.forward_to_mailbox(
-            routed_partial, shared_partial, rms_weight, up_weight, shared_pushed=shared_pushed
+            routed_partial,
+            shared_partial,
+            rms_weight,
+            up_weight,
+            shared_pushed=shared_pushed,
+            next_weight=next_weight,
         )
 
     def reference(
@@ -279,6 +286,7 @@ class K31LatentMoeTailToMailbox(OpWrapper):
         up_weight: torch.Tensor,
         tail,
         shared_pushed: bool = False,
+        next_weight: torch.Tensor | None = None,
     ) -> None:
         k31_latent_moe_tail.is_valid(
             routed_partial, shared_partial, rms_weight, up_weight, tail, shared_pushed

@@ -3038,13 +3038,15 @@ class OneShotKeyShardMergeRemapKernel:
         self.ordered_before = ordered_before
         self.ordered = bool(ordered)
         self.stage_winners = bool(stage_winners)
+        # Both layouts give 16 warps eight keys per thread. TP8 assigns two warps to each rank.
         self.rank_tile = (
             rank_tile
-            and world == 16
-            and local_k == 256
-            and pre_pushed
             and stage_winners
             and not ordered
+            and (
+                (world == 16 and local_k == 256 and pre_pushed)
+                or (world == 8 and local_k == 512 and mcast)
+            )
         )
         self.vote_on_arrival = vote_on_arrival and pre_pushed and world == 16 and local_k == 256
         layout = oneshot_smem_layout(world, local_k)
@@ -4123,13 +4125,13 @@ class OneShotKeyShardMergeRemapKernel:
                 if cutlass.const_expr(self.rank_tile):
                     if need_wmin != 0:
                         source_min = Int32(_INT32_MAX)
-                        if lane < 16:
+                        if lane < nw_cta:
                             source_min = _lds32(wmin + lane * 4)
                         kmin_hi = _warp_min_u32(source_min ^ Int32(-2147483648)) ^ Int32(
                             -2147483648
                         )
                     failed = Int32(0)
-                    if lane < 16:
+                    if lane < W:
                         incomplete = _lds32(hincs + lane * 4)
                         bound = _lds32(hbs + lane * 4)
                         failed = Int32((incomplete == 1) & (bound >= kmin_hi))
@@ -4305,7 +4307,7 @@ class OneShotKeyShardMergeRemapKernel:
                     if t == 0:
                         _sts32(ctr, Int32(0))
                         _lam.atom_add_relaxed_u32(state + Int64(8), Int32(1))
-                    if cutlass.const_expr(self.rank_tile and self.mcast):
+                    if cutlass.const_expr(self.rank_tile and self.mcast and W == 16):
                         if t < 11:
                             _sts32(wcnt + t * 4, Int32(0))
                     cute.arch.barrier()
@@ -4536,7 +4538,7 @@ class OneShotKeyShardMergeRemapKernel:
                     warp,
                     self.bitmap_words_per_thread,
                 )
-            if cutlass.const_expr(self.rank_tile and self.mcast):
+            if cutlass.const_expr(self.rank_tile and self.mcast and W == 16):
                 if (fail_mask != 0) & (n_row <= (1 << 21)) & (_lds32(ctr) == TOPK):
                     emitted_bitmap = _compressed_order(
                         keys,
