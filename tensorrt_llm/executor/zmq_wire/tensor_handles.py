@@ -447,7 +447,7 @@ def decode_external_tensor_handle(
             if msg.shm_or_blob.digest:
                 result["digest"] = msg.shm_or_blob.digest
         return result
-    if desc.HasField("host_id") and not msg.inferred_host_id:
+    if desc.HasField("host_id"):
         result["host_id"] = desc.host_id
     return result
 

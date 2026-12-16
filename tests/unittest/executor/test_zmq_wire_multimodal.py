@@ -192,6 +192,12 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
+def _with_host(handle: dict, host_id: str | None = None) -> dict:
+    if "method_key" not in handle:
+        return dict(handle)
+    return {**handle, "host_id": socket.gethostname() if host_id is None else host_id}
+
+
 def _cuda_handle() -> dict:
     return SharedTensorContainer(
         method_key=1,
@@ -288,9 +294,12 @@ def test_disagg_request_round_trip(kind: str) -> None:
         "cuda_ipc" if kind == "cuda" else "nixl"
     )
     decoded = decode_request_proto(wire)
-    assert decoded.disagg["multimodal_embedding_handles"] == [embed_handle]
-    assert decoded.disagg["mrope_position_ids_handle"] == ids_handle
-    assert decoded.disagg["mrope_position_deltas_handle"] == deltas_handle
+    expected_embed = _with_host(embed_handle)
+    expected_ids = _with_host(ids_handle)
+    expected_deltas = _with_host(deltas_handle)
+    assert decoded.disagg["multimodal_embedding_handles"] == [expected_embed]
+    assert decoded.disagg["mrope_position_ids_handle"] == expected_ids
+    assert decoded.disagg["mrope_position_deltas_handle"] == expected_deltas
     if kind == "cuda":
         descriptor = wire.mm.disagg_embedding_handles[0].cuda_ipc
         assert descriptor.storage_handle == bytes([10]) + bytes(range(1, 66))
@@ -305,8 +314,18 @@ def test_disagg_request_round_trip(kind: str) -> None:
         )
         rebuilt, admitted_wire = _round_trip(_request(mm=mm, dp=dp))
         assert admitted_wire.mm.disagg_embedding_handles[0].WhichOneof("transport") == "cuda_ipc"
-        assert rebuilt.multimodal_params.embeddings == [embed_handle]
-        assert rebuilt.disaggregated_params == dp
+        assert rebuilt.multimodal_params.embeddings == [expected_embed]
+        expected_dp = DisaggregatedParams(
+            request_type=dp.request_type,
+            multimodal_embedding_handles=[expected_embed],
+            multimodal_hashes=dp.multimodal_hashes,
+            mrope_position_ids_handle=expected_ids,
+            mrope_position_deltas_handle=expected_deltas,
+            multimodal_input_layout=dp.multimodal_input_layout,
+            multimodal_positions=dp.multimodal_positions,
+            multimodal_lengths=dp.multimodal_lengths,
+        )
+        assert rebuilt.disaggregated_params == expected_dp
         assert (
             rebuilt.multimodal_params.embeddings[0]
             is rebuilt.disaggregated_params.multimodal_embedding_handles[0]
@@ -357,9 +376,9 @@ def test_encoder_only_result_publishes_all_external_tensors() -> None:
     (response,) = proxy_decode_raw_frame(raw, queue.hmac_key)
     assert isinstance(response, ZmqStepResponse)
     assert response.result.is_final and response.result.is_request_done
-    assert response.result.mm_embedding_handles == handles
-    assert response.result.mrope_position_ids_handle == ids
-    assert response.result.mrope_position_deltas_handle == deltas
+    assert response.result.mm_embedding_handles == [_with_host(h) for h in handles]
+    assert response.result.mrope_position_ids_handle == _with_host(ids)
+    assert response.result.mrope_position_deltas_handle == _with_host(deltas)
 
 
 def test_cpu_handle_is_forwarded_without_consuming_the_export_twice() -> None:
@@ -374,8 +393,9 @@ def test_cpu_handle_is_forwarded_without_consuming_the_export_twice() -> None:
     )
     rebuilt, wire = _round_trip(_request(mm, dp))
     assert wire.mm.embedding_items[0].handle.shm_or_blob.HasField("torch_shm")
-    assert rebuilt.disaggregated_params.multimodal_embedding_handles == [handle]
-    assert rebuilt.multimodal_params.embeddings == [handle]
+    expected_handle = _with_host(handle)
+    assert rebuilt.disaggregated_params.multimodal_embedding_handles == [expected_handle]
+    assert rebuilt.multimodal_params.embeddings == [expected_handle]
     assert (
         rebuilt.multimodal_params.embeddings[0]
         is (rebuilt.disaggregated_params.multimodal_embedding_handles[0])
@@ -393,7 +413,7 @@ def test_process_local_descriptor_round_trip() -> None:
     wire = encode_external_tensor_handle(handle)
     assert wire.WhichOneof("transport") == "local"
     restored = decode_external_tensor_handle(wire)
-    assert restored == handle
+    assert restored == _with_host(handle)
     assert SharedTensorContainer.from_dict(restored).get_local_view() is tensor
 
 
@@ -579,7 +599,16 @@ def test_generation_only_request_preserves_mrope_handles_alongside_handoff() -> 
     )
     rebuilt, wire = _round_trip(_request(mm=mm, dp=dp))
     assert wire.disagg.HasField("handoff")
-    assert rebuilt.disaggregated_params == dp
+    expected_dp = DisaggregatedParams(
+        request_type=dp.request_type,
+        disagg_request_id=dp.disagg_request_id,
+        ctx_info_endpoint=dp.ctx_info_endpoint,
+        opaque_state=dp.opaque_state,
+        first_gen_tokens=dp.first_gen_tokens,
+        mrope_position_ids_handle=_with_host(ids_handle),
+        mrope_position_deltas_handle=_with_host(deltas_handle),
+    )
+    assert rebuilt.disaggregated_params == expected_dp
     mrope_cfg = rebuilt.multimodal_params.multimodal_data["mrope_config"]
     assert mrope_cfg["mrope_position_ids"] is rebuilt.disaggregated_params.mrope_position_ids_handle
     assert (
@@ -666,7 +695,7 @@ def test_result_requires_frontend_opt_in_and_releases_rejected_export(
     assert "frontend did not opt in" in rejected.error_msg
     assert isinstance(sibling, ZmqStepResponse)
     assert sibling.result.output_token_ids == [[41]]
-    assert released == [handle]
+    assert released == [_with_host(handle)]
 
 
 def test_strict_send_reclaims_exports_on_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -681,7 +710,7 @@ def test_strict_send_reclaims_exports_on_rejection(monkeypatch: pytest.MonkeyPat
     with pytest.raises(StrictProtoWireError, match="require protocol v1.3"):
         proxy_send_request(queue, req, mode="strict", peer_protocol_minor=2)
     assert queue.sent == []
-    assert released == [handle]
+    assert released == [_with_host(handle)]
 
 
 def test_auto_downgrade_preserves_exports_for_pickle(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -858,7 +887,7 @@ def test_malformed_multimodal_request_does_not_abort_batch(
     assert isinstance(rejected, ErrorResponse)
     assert error in rejected.error_msg
     assert isinstance(sibling, GenerationRequest) and sibling.id == good.id
-    assert released == [handle]
+    assert released == [_with_host(handle)]
 
 
 def test_expired_result_is_isolated_and_reclaims_exports(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -882,7 +911,7 @@ def test_expired_result_is_isolated_and_reclaims_exports(monkeypatch: pytest.Mon
     rejected, sibling = decode_step_frame(frame)
     assert rejected.has_error() and "has expired" in rejected.error_msg
     assert sibling.result.output_token_ids == [[41]]
-    assert released == [handle]
+    assert released == [_with_host(handle)]
 
 
 def test_repeated_embedding_index_materializes_once_even_in_tuples() -> None:
@@ -1196,7 +1225,7 @@ def test_base_worker_submit_failure_releases_unopened_multimodal_handles(
     )
     with pytest.raises(ValueError, match="max_seq_len"):
         worker.submit(dp_req)
-    assert released == [dp_handle]
+    assert released == [_with_host(dp_handle)]
 
     # Aliased handle in both multimodal_params and disaggregated_params is released exactly once.
     released.clear()
@@ -2847,3 +2876,135 @@ def test_worker_publish_responses_pre_encode_abort_error_releases_sibling_export
 
     assert queue.sent == []
     assert sorted(handle["ref_counter_offset"] for handle in released) == [99, 100]
+
+
+@pytest.mark.parametrize(
+    "bad_embeddings",
+    [
+        [torch.ones((2, 4)), None],
+        (torch.ones((2, 4)), None),
+        [None],
+        [torch.ones((2, 4)), (torch.ones((1, 4)), None)],
+        {"image": [torch.ones((2, 4)), None]},
+        [{"mm_embeddings": None, "fps": None}],
+        {"image": [{"mm_embeddings": None, "fps": None}]},
+        [{"fps": None}],
+        {"image": [{"fps": None}]},
+        {"image": {"fps": None}},
+        {"image": None},
+    ],
+)
+def test_v1_3_flat_embedding_list_with_missing_entries_is_rejected(
+    bad_embeddings: object,
+) -> None:
+    queue = _Queue()
+    mm = MultimodalParams(multimodal_data={"multimodal_embedding": bad_embeddings})
+    assert proxy_send_request(queue, _request(mm), mode="strict")
+    (raw,) = queue.sent
+    (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(err, ErrorResponse)
+    assert "missing items" in err.error_msg
+
+
+def test_v1_3_flat_embedding_none_entry_releases_sibling_handle_and_preserves_nested_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released = _record_releases(monkeypatch)
+    cuda_handle = _cuda_handle()
+    queue = _Queue()
+    mm = MultimodalParams(multimodal_data={"multimodal_embedding": [cuda_handle, None]})
+    assert proxy_send_request(queue, _request(mm), mode="strict")
+    (raw,) = queue.sent
+    (err,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    assert isinstance(err, ErrorResponse)
+    assert "missing items" in err.error_msg
+    assert released == [_with_host(cuda_handle)]
+
+    tensor = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    nested_list = [{"mm_embeddings": tensor, "fps": None, "extra": [1, None]}]
+    rebuilt_list, _ = _round_trip(
+        _request(MultimodalParams(multimodal_data={"multimodal_embedding": nested_list}))
+    )
+    _assert_payload(rebuilt_list.multimodal_params.embeddings, nested_list)
+
+    modality_map = {
+        "audio": tensor[:1],
+        "image": [{"mm_embeddings": tensor, "item_size": torch.tensor([2]), "fps": None}],
+    }
+    rebuilt_map, _ = _round_trip(
+        _request(MultimodalParams(multimodal_data={"multimodal_embedding": modality_map}))
+    )
+    _assert_payload(rebuilt_map.multimodal_params.embeddings, modality_map)
+
+    handle_with_nullable_meta = _cuda_handle()
+    handle_with_nullable_meta["metadata"] = {"options": (True, None, b"")}
+    rebuilt_handle, _ = _round_trip(
+        _request(
+            MultimodalParams(multimodal_data={"multimodal_embedding": [handle_with_nullable_meta]})
+        )
+    )
+    assert rebuilt_handle.multimodal_params.embeddings == [_with_host(handle_with_nullable_meta)]
+
+
+def test_two_hop_torch_shm_preserves_inferred_host_across_distinct_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current_host = ["encoder-host"]
+    monkeypatch.setattr(socket, "gethostname", lambda: current_host[0])
+
+    tensor = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    handle = SharedTensorContainer.from_tensor(tensor).dump_to_dict()
+    assert "host_id" not in handle
+
+    # Hop 1: encoder worker publishes Torch SHM handle to encoder frontend on encoder-host.
+    enc_queue = _Queue()
+    worker = _publishing_worker(enc_queue, {89})
+    rsp = ZmqStepResponse(
+        89,
+        89,
+        result=ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=True,
+            is_request_done=True,
+            mm_embedding_handles=[handle],
+        ),
+    )
+    assert worker_publish_responses(worker, [rsp], mode="strict")
+    (enc_raw,) = enc_queue.sent
+    (enc_rsp,) = proxy_decode_raw_frame(enc_raw, enc_queue.hmac_key)
+    assert isinstance(enc_rsp, ZmqStepResponse)
+    (forwarded_handle,) = enc_rsp.result.mm_embedding_handles
+    assert forwarded_handle["host_id"] == "encoder-host"
+
+    # Simulate JSON/HTTP forwarding as a plain dict to a prefill frontend on another host.
+    forwarded_dict = dict(forwarded_handle)
+    current_host[0] = "prefill-host"
+    with pytest.raises(ValueError, match="another host"):
+        encode_external_tensor_handle(forwarded_dict)
+    with pytest.raises(ValueError, match="another host"):
+        SharedTensorContainer.from_dict(forwarded_dict)
+    prefill_queue = _Queue()
+    mm_remote = MultimodalParams(multimodal_data={"multimodal_embedding": [forwarded_dict]})
+    dp_remote = DisaggregatedParams(
+        request_type="context_only",
+        multimodal_embedding_handles=[forwarded_dict],
+        multimodal_hashes=[[1] * 8],
+    )
+    with pytest.raises(StrictProtoWireError, match="another host"):
+        proxy_send_request(prefill_queue, _request(mm_remote, dp_remote), mode="strict")
+    assert prefill_queue.sent == []
+
+    # Hop 2 on the same host succeeds, preserves host_id, and materializes the original tensor.
+    current_host[0] = "encoder-host"
+    mm_local = MultimodalParams(multimodal_data={"multimodal_embedding": [forwarded_dict]})
+    dp_local = DisaggregatedParams(
+        request_type="context_only",
+        multimodal_embedding_handles=[forwarded_dict],
+        multimodal_hashes=[[1] * 8],
+    )
+    rebuilt, wire = _round_trip(_request(mm_local, dp_local))
+    assert wire.mm.embedding_items[0].handle.shm_or_blob.torch_shm.host_id == "encoder-host"
+    assert rebuilt.multimodal_params.embeddings[0]["host_id"] == "encoder-host"
+    rebuilt.multimodal_params.to_tensor("multimodal_data")
+    (restored,) = rebuilt.multimodal_params.embeddings
+    torch.testing.assert_close(restored, tensor)

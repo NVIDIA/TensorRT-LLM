@@ -62,7 +62,12 @@ from .codec import (
     unsupported_result_tensor_reason,
 )
 from .disagg_codec import DisaggNotSupportedError, unsupported_result_reason
-from .tensor_handles import iter_verified_tensor_handles, release_external_tensor_handle
+from .tensor_handles import (
+    VerifiedTensorHandle,
+    is_external_tensor_handle,
+    iter_verified_tensor_handles,
+    release_external_tensor_handle,
+)
 from .transport import (
     ChannelTag,
     FrameFormatError,
@@ -733,6 +738,29 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
 _WIRE_WORD_PLACEHOLDER = "<serve_engine.v1 token sequence>"
 
 
+def _has_missing_embedding_entry(value: object, *, in_sequence: bool = False) -> bool:
+    if isinstance(value, (list, tuple)):
+        return any(
+            entry is None or _has_missing_embedding_entry(entry, in_sequence=True)
+            for entry in value
+        )
+    if isinstance(value, Mapping):
+        if isinstance(value, VerifiedTensorHandle) or is_external_tensor_handle(value):
+            return False
+        if "mm_embeddings" in value:
+            mm_embeddings = value["mm_embeddings"]
+            return mm_embeddings is None or _has_missing_embedding_entry(
+                mm_embeddings, in_sequence=True
+            )
+        if in_sequence:
+            return True
+        return any(
+            entry is None or _has_missing_embedding_entry(entry, in_sequence=True)
+            for entry in value.values()
+        )
+    return False
+
+
 def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None) -> object:
     """Rebuild a native GenerationRequest on rank0 from a decoded request."""
     from tensorrt_llm.conversation_params import ConversationParams
@@ -931,7 +959,11 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                         f"expected contiguous indices 0..{expected_count - 1}, got {indices}"
                     )
                 embeddings = [entry["tensor"] for entry in ordered]
+            elif embeddings is None:
+                raise ValueError("Multimodal embedding list has missing items")
             set_path("multimodal_embedding", embeddings)
+        if _has_missing_embedding_entry(nested_mm.get("multimodal_embedding")):
+            raise ValueError("Multimodal embedding list has missing items")
 
         im_dict = dreq.mm.get("item_metadata")
         if im_dict:
