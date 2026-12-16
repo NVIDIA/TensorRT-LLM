@@ -186,7 +186,7 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         if isinstance(recipe, QuantAttentionConfig) and not self.fmha.has("prims_ts_block_sparse"):
             raise RuntimeError(
                 "The per-tensor FP8 routed recipe requires an available PrimTS block-sparse "
-                "provider (TLLM_FMHA_LIBS=+prims_ts_block_sparse)."
+                "provider (prims_ts_block_sparse)."
             )
         inputs: set[str] = set()
         if sol_params is not None:
@@ -244,9 +244,8 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
                 if out is not None:
                     return out
             raise RuntimeError(
-                "SageAttention V smoothing needs the PrimTS FMHA library "
-                "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not enabled or does not "
-                "support this request."
+                "SageAttention V smoothing needs the PrimTS block-sparse FMHA library "
+                "(prims_ts_block_sparse). The library is disabled or does not support this request."
             )
         raise RuntimeError(
             "H3 block-sparse attention requires explicit routes or Sage V smoothing."

@@ -31,6 +31,7 @@ from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.rms_norm import RMSNorm
 from ..speculative import SpecMetadata
+from .modeling_qwen3 import qwen_eagle3_draft_fmha_libs, qwen_fmha_libs
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
                              register_auto_model)
@@ -72,6 +73,7 @@ class QwenAttention(Attention):
             dtype=config.torch_dtype,
             dense_bias=False,
             config=model_config,
+            fmha_libs=qwen_fmha_libs(model_config),
         )
 
 
@@ -122,6 +124,7 @@ class QwenYarnAttention(QKNormRoPEAttention):
             config=model_config,
             disable_deep_gemm=disable_deep_gemm,
             is_qk_norm=False,
+            fmha_libs=qwen_fmha_libs(model_config),
         )
 
 
@@ -203,6 +206,8 @@ class QwenDecoderLayer(DecoderLayer):
 
 
 class QwenModel(DecoderModel):
+
+    get_eagle3_draft_fmha_libs = staticmethod(qwen_eagle3_draft_fmha_libs)
 
     def __init__(self, model_config: ModelConfig[Qwen2Config]):
         super().__init__(model_config)

@@ -5,17 +5,17 @@
 
 from __future__ import annotations
 
-import os
 from types import SimpleNamespace
 
 
 class H3FmhaRegistry:
-    """Inspect enabled and available FMHA providers under ``TLLM_FMHA_LIBS``."""
+    """Check FMHA provider selection and availability for H3 attention."""
 
     def __init__(self) -> None:
         from tensorrt_llm._torch.attention.backends.fmha.registry import (
             FMHA_LIB_GROUPS,
             FMHA_LIBS,
+            dense_prims_ts_requested,
             get_enabled_fmha_lib_classes,
         )
 
@@ -25,9 +25,8 @@ class H3FmhaRegistry:
         self.fallback_enabled = any(
             FMHA_LIBS[name] in enabled for name in FMHA_LIB_GROUPS["fallback"]
         )
-        self.prims_ts_explicitly_enabled = FMHA_LIBS["prims_ts"] in enabled and any(
-            token.strip().removeprefix("+").strip() == "prims_ts"
-            for token in os.environ.get("TLLM_FMHA_LIBS", "").split(",")
+        self.prims_ts_explicitly_enabled = (
+            FMHA_LIBS["prims_ts"] in enabled and dense_prims_ts_requested()
         )
 
     def has(self, name: str) -> bool:

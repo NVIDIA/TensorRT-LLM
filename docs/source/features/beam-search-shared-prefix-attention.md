@@ -42,10 +42,10 @@ This feature is a prototype: its settings may change.
 
 ## Usage
 
-Set the environment variables before starting `trtllm-serve` or creating the `LLM`. They are read once per engine, not per step:
+For a dense Qwen text decoder, set the environment variable before starting `trtllm-serve` or creating the `LLM`. The model reads it when building its attention layers.
 
 ```bash
-export TLLM_FMHA_LIBS=+beam_shared_prefix
+export TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX=1
 ```
 
 No per-request setting is needed.

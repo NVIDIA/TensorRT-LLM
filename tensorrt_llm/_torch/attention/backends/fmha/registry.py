@@ -94,21 +94,31 @@ def _parse_fmha_libs_env() -> tuple[tuple[str, str], ...]:
 def _parse_fmha_libs_value(value: str) -> tuple[tuple[str, str], ...]:
     """Cache the syntax of environment overrides independently of registration."""
     tokens = [token.strip() for token in value.split(",") if token.strip()]
-    has_delta = any(token[0] in "+-" for token in tokens)
-    if has_delta and not all(token[0] in "+-" for token in tokens):
+    if any(token.startswith("+") for token in tokens):
         raise ValueError(
-            "TLLM_FMHA_LIBS must use either an exact comma-separated list "
-            "or only +/- delta entries."
+            "TLLM_FMHA_LIBS no longer accepts +name entries. "
+            "TensorRT-LLM plans to retire this environment variable in stages. "
+            "Use the feature-specific opt-in flag or an ordered per-layer fmha_libs list."
+        )
+    exclusions = any(token.startswith("-") for token in tokens)
+    if exclusions and not all(token.startswith("-") for token in tokens):
+        raise ValueError(
+            "TLLM_FMHA_LIBS must use either an exact comma-separated list or only -name exclusions."
         )
 
     entries = []
     for token in tokens:
-        sign = token[0] if has_delta else ""
-        name = token[1:].strip() if has_delta else token
+        name = token[1:].strip() if exclusions else token
         if not name:
             raise ValueError(f"Invalid empty FMHA library entry in {value!r}.")
-        entries.append((sign, name))
+        entries.append(("-" if exclusions else "", name))
     return tuple(entries)
+
+
+def dense_prims_ts_requested() -> bool:
+    """Whether to try dense PrimTS beyond the default SM107 MLA decode policy."""
+    entries = _parse_fmha_libs_env()
+    return os.environ.get("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA") == "1" or ("", "prims_ts") in entries
 
 
 def get_enabled_fmha_lib_classes(
@@ -120,7 +130,7 @@ def get_enabled_fmha_lib_classes(
 
     Args:
         fmha_libs: Registered names and classes. None selects the default list.
-        use_fmha_libs_env: Apply deltas or an exact list from TLLM_FMHA_LIBS.
+        use_fmha_libs_env: Apply exclusions or an exact list from TLLM_FMHA_LIBS.
         prepended_fmha_lib_classes: Legacy model classes to try before the resolved base list.
     """
     entries = _parse_fmha_libs_env() if use_fmha_libs_env else ()
@@ -150,17 +160,8 @@ def _resolve_fmha_lib_classes(
                 )
             else:
                 classes.append(lib)
-        additions: dict[FmhaCls, None] = {}
-        excluded: set[FmhaCls] = set()
-        for sign, cls in entries:
-            if sign == "+":
-                excluded.discard(cls)
-                additions[cls] = None
-            else:
-                additions.pop(cls, None)
-                excluded.add(cls)
-
-        resolved = [cls for cls in (*additions, *classes) if cls not in excluded]
+        excluded = {cls for _, cls in entries}
+        resolved = [cls for cls in classes if cls not in excluded]
 
     return list(dict.fromkeys((*prepended_fmha_lib_classes, *resolved)))
 
@@ -217,6 +218,7 @@ __all__ = [
     "FMHA_LIB_GROUPS",
     "FmhaCls",
     "INITIALIZED_FMHA_LIBS",
+    "dense_prims_ts_requested",
     "fmha_lib",
     "fmha_step_stats",
     "get_enabled_fmha_lib_classes",

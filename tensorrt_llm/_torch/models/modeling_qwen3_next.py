@@ -90,7 +90,8 @@ from ..speculative import SpecMetadata
 from ..speculative.kept_rows import DraftKeptRows, gather_rows2
 from ..utils import (AuxStreamType, EventType, Fp4QuantizedTensor,
                      create_lm_head_tp_mapping)
-from .modeling_qwen3 import Qwen3Attention
+from .modeling_qwen3 import (Qwen3Attention, qwen_eagle3_draft_fmha_libs,
+                             qwen_fmha_libs)
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, EagerFusionConfig,
                              moe_experts_quant_config, register_auto_model)
@@ -1680,7 +1681,8 @@ class Qwen3NextAttention(Qwen3Attention):
                          use_gqa_decode_fmha=decode_kernels,
                          fp8_output_gate=prefill_kernels,
                          context_fmha_head_dim_per_stage_kv=stage_kv_head_dim,
-                         context_last_rows_only=context_last_rows_only)
+                         context_last_rows_only=context_last_rows_only,
+                         fmha_libs=qwen_fmha_libs(model_config))
         self._fuse_qk_norm_rope_gate = True
 
     # Issues the layer's expert prefetch right before o_proj, after the
@@ -2056,6 +2058,8 @@ ALL_DECODER_LAYER_TYPES = {
 
 
 class Qwen3NextModel(DecoderModel):
+
+    get_eagle3_draft_fmha_libs = staticmethod(qwen_eagle3_draft_fmha_libs)
 
     # TP decode kernels: the Lamport FC2 buffer its MoE layers share.
     lamport_fc2: Optional[LamportFc2Buffer] = None

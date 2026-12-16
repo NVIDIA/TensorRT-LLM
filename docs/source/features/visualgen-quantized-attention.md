@@ -33,11 +33,11 @@ A recipe names its algorithm and its Q/K and V formats. The Fields column lists 
 | `TRTLLM` | `int8` | `fp8` | `(q_block_size, k_block_size)`: `(2, 16)` | SageAttention (INT8 QK) for Hopper (`algorithm: sage_attention`) |
 | `TRTLLM` | `int8` | `fp8` | `(q_block_size, k_block_size)`: `(1, 1)`, `(1, 4)`, `(1, 16)` | SageAttention (INT8 QK) for B200/GB200 (`algorithm: sage_attention`) |
 | `TRTLLM` | `fp8` | `fp8` | `(q_block_size, k_block_size)`: `(1, 1)`, `(1, 4)`, `(1, 16)` | SageAttention (FP8 QK) for Blackwell (`algorithm: sage_attention`) |
-| `TRTLLM` | `bf16` | `fp8` | — | PrimTS QK16PV8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
-| `TRTLLM` | `fp8` | `fp8` | — | PrimTS FP8 for Blackwell (`TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `bf16` | `fp8` | — | PrimTS QK16PV8 for Blackwell (`TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1`) |
+| `TRTLLM` | `fp8` | `fp8` | — | PrimTS FP8 for Blackwell (`TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1`) |
 | `TRTLLM` | `fp8` | `fp8` | — | trtllm-gen dense FP8 for Rubin (SM107), no environment variable needed |
-| `TRTLLM` | `bf16` | `fp8` | `repair_budget`: `[0, 1)` | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
-| `TRTLLM` | `fp8` | `fp8` | `repair_budget`: `[0, 1)` | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`algorithm: vc_attention`, `TLLM_FMHA_LIBS=+prims_ts`) |
+| `TRTLLM` | `bf16` | `fp8` | `repair_budget`: `[0, 1)` | VC-Attention-QK16 for Blackwell, V as E4M3 tile residuals with per-channel scales (`algorithm: vc_attention`, `TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1`) |
+| `TRTLLM` | `fp8` | `fp8` | `repair_budget`: `[0, 1)` | VC-Attention-QK8 for Blackwell, Hadamard-rotated E4M3 Q/K scaled per 128 tokens and the same V treatment (`algorithm: vc_attention`, `TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1`) |
 | `CUDNN` | `fp8` | `fp8` | — | cuDNN FP8 |
 | `CUDNN` | `mxfp8` | `mxfp8` | — | cuDNN MXFP8 |
 | `CUTEDSL` | `bf16` | `fp8` | — | QK16PV8 |
@@ -48,7 +48,11 @@ A recipe names its algorithm and its Q/K and V formats. The Fields column lists 
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |
 
-A dash marks a recipe that takes nothing beyond `algorithm`, `qk_dtype` and `v_dtype`. On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block, and the per-tensor recipes run on the PrimTS FMHA library, which `TLLM_FMHA_LIBS=+prims_ts` enables. On SM107, the per-tensor FP8 recipe's self-attention runs on the trtllm-gen dense FP8 kernels instead, with no FMHA library to enable. Those kernels serve self-attention only and return no LSE, so the cross-attention layers and context-parallel (Attention2D, Ring) layers run the same recipe on the `CUDNN` backend, and cross-attention calls that pass a key padding mask run unquantized on `VANILLA`. Sparse attention (for example SkipSoftmax) is not supported with this recipe on SM107. VC-Attention (`algorithm: vc_attention`) fixes its scaling granularities as part of the recipe, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
+A dash marks a recipe that takes nothing beyond `algorithm`, `qk_dtype` and `v_dtype`. On the `TRTLLM` backend, SageAttention (`algorithm: sage_attention`) quantizes per block.
+For dense per-tensor recipes on Blackwell, set `TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1` to enable dense PrimTS.
+Block-sparse calls use `prims_ts_block_sparse` independently of this flag.
+
+On SM107, the per-tensor FP8 recipe's self-attention runs on the trtllm-gen dense FP8 kernels instead, with no FMHA library to enable. Those kernels serve self-attention only and return no LSE, so the cross-attention layers and context-parallel (Attention2D, Ring) layers run the same recipe on the `CUDNN` backend, and cross-attention calls that pass a key padding mask run unquantized on `VANILLA`. Sparse attention (for example SkipSoftmax) is not supported with this recipe on SM107. VC-Attention (`algorithm: vc_attention`) fixes its scaling granularities as part of the recipe, see [VC-Attention in the `TRTLLM` backend](#vc-attention-in-the-trtllm-backend).
 
 ### Choosing and Tuning a Recipe
 
@@ -212,7 +216,8 @@ For Hopper SageAttention, set `q_block_size` to `2`.
 
 **Requirements and behavior.**
 
-- B200/GB200 and B300/GB300 with `TLLM_FMHA_LIBS=+prims_ts`; other GPUs and backends reject the recipe.
+- The `TRTLLM` backend supports this recipe on B200/GB200 and B300/GB300 only.
+  With the default FMHA list, set `TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1`.
 - Separate Q, K and V, equal head counts, head dimension 128, dense mask. Not composable with `sparse_attention_config`.
 - With CUDA graphs the V-Smooth phase is a graph key, so regrouping, smoothing and plain steps replay separate graphs.
 

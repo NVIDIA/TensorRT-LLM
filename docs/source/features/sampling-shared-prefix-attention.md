@@ -31,14 +31,15 @@ This feature is a prototype: its settings and metrics may change.
 
 ## Usage
 
-Set the environment variable before starting `trtllm-serve` or creating the `LLM`:
+For a dense Qwen text decoder, set the environment variables before starting `trtllm-serve` or creating the `LLM`:
 
 ```bash
-export TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation
+export TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX=1
+export TLLM_QWEN_ENABLE_FLASH_ATTN4_GENERATION=1
 ```
 
-`+sampling_shared_prefix` enables shared-prefix attention. `+flash_attn4_generation` runs
-the remaining decode batches through FlashAttention-4.
+The first flag enables shared-prefix attention. The second enables FlashAttention-4
+for eligible decode batches that shared-prefix attention declines.
 
 No per-request setting is needed: the samples of each `n > 1` request are grouped
 automatically. Samples without a group to share with, including `n = 1` requests, are

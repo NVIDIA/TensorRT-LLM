@@ -2129,7 +2129,8 @@ def test_prims_ts_cache_free_fp8_recipes(
 
     monkeypatch.setattr(BatchPrefillTSWrapper, "plan", recording_plan)
     monkeypatch.setattr(BatchPrefillTSWrapper, "run", recording_run)
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     case = BackendCase(**{**_CACHE_FREE_CASE, "seq_lens": [seq_len, seq_len]})
     inputs = generate_inputs(case, seed=0)
     second = slice(case.seq_lens[0], None)
@@ -2240,6 +2241,7 @@ def test_prims_ts_recipe_requires_prims_ts_library(monkeypatch: pytest.MonkeyPat
     recipe = QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
     _forward_with_recipe(monkeypatch, recipe)
     monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.delenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", raising=False)
     case = BackendCase(**_CACHE_FREE_CASE)
 
     with pytest.raises(RuntimeError, match="needs the PrimTS FMHA library"):

@@ -28,7 +28,7 @@ Usage::
     TLLM_WORKER_USE_SINGLE_PROCESS=1 python beam_search_lrm_perf.py run \
         --model-dir /tmp/lrm_model --beam-width 96 --min-history 500 --max-history 700 \
         --out base.json
-    TLLM_WORKER_USE_SINGLE_PROCESS=1 TLLM_FMHA_LIBS=+beam_shared_prefix \
+    TLLM_WORKER_USE_SINGLE_PROCESS=1 TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX=1 \
         python beam_search_lrm_perf.py run --model-dir /tmp/lrm_model --beam-width 96 \
         --min-history 500 --max-history 700 --out cascade.json
 
@@ -313,7 +313,12 @@ def run(args) -> None:
     result = {
         "config": {k: v for k, v in vars(args).items() if k != "func"},
         "env": {
-            k: os.environ.get(k) for k in ("TLLM_FMHA_LIBS", "TLLM_BEAM_SHARED_PREFIX_MAX_TAIL")
+            k: os.environ.get(k)
+            for k in (
+                "TLLM_FMHA_LIBS",
+                "TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX",
+                "TLLM_BEAM_SHARED_PREFIX_MAX_TAIL",
+            )
         },
         "prompt_tokens_mean": statistics.mean(len(p) for p in prompts),
         "batch_seconds": batch_seconds,

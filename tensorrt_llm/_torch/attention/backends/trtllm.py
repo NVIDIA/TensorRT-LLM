@@ -306,7 +306,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     fmha_plan_caches: Dict[str, Any] = field(default_factory=dict,
                                              init=False,
                                              repr=False)
-    # Whether TLLM_FMHA_LIBS enables beam_shared_prefix, read once per metadata so that
+    # Whether a manager initialized beam_shared_prefix, read once per metadata so that
     # prepare() does no per-step work for it when the library is off.
     beam_shared_prefix_enabled: bool = field(default=False,
                                              init=False,
@@ -5119,15 +5119,21 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                     if fmha is None:
                         if (getattr(part_args, "qk_fp8_per_tensor", False) or
                                 getattr(part_args, "v_fp8_per_tensor", False)):
+                            if part_args.sparse_runtime_params.block_sparse_inputs is not None:
+                                raise RuntimeError(
+                                    "Block-sparse per-tensor FP8 attention requires "
+                                    "prims_ts_block_sparse. Check the layer's FMHA "
+                                    "candidates and request support.")
                             raise RuntimeError(
                                 "The per-tensor FP8 attention recipe needs the PrimTS "
-                                "FMHA library (TLLM_FMHA_LIBS=+prims_ts), which is not "
-                                "enabled or does not support this request.")
+                                "FMHA library. Set TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1 "
+                                "and check that prims_ts can serve this request."
+                            )
                         if part_args.sage_attn_smooth_v:
                             raise RuntimeError(
-                                "SageAttention V smoothing needs the PrimTS FMHA library "
-                                "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not "
-                                "enabled or does not support this request.")
+                                "SageAttention V smoothing needs the PrimTS block-sparse "
+                                "FMHA library. Check that prims_ts_block_sparse is "
+                                "enabled and supports this request.")
                         if (metadata.num_contexts > 0
                                 and metadata.use_paged_context_fmha
                                 and metadata.uses_trtllm_gen_only_page_size):

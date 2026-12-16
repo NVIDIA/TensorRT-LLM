@@ -25,17 +25,20 @@ pytestmark = pytest.mark.cpu_only
 
 @pytest.fixture
 def prims_available(monkeypatch):
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.delenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", raising=False)
     for name in ("prims_ts", "prims_ts_block_sparse"):
         monkeypatch.setattr(FMHA_LIBS[name], "is_available", staticmethod(lambda layer: True))
 
 
 def test_h3_rejects_unknown_fmha_provider(monkeypatch):
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+unknown")
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "unknown")
     with pytest.raises(ValueError, match="Unknown FMHA library"):
         H3FmhaRegistry()
 
 
 def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
+    monkeypatch.delenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", raising=False)
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse")
     probes = []
 
@@ -81,7 +84,7 @@ def test_sparse_only_admission_for_fp8_and_vc(monkeypatch):
 
 
 def test_dense_prims_rejects_skip_softmax_at_load(monkeypatch, prims_available):
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     for recipe, expected in (
         (QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"), "Per-tensor FP8"),
         (VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8"), "VC"),
@@ -97,19 +100,20 @@ def test_dense_prims_rejects_skip_softmax_at_load(monkeypatch, prims_available):
 
 
 @pytest.mark.parametrize(
-    ("value", "explicit_dense"),
+    ("value", "flag", "explicit_dense"),
     [
-        (None, False),
-        ("fallback,prims_ts_block_sparse", False),
-        ("fallback,prims_ts,prims_ts_block_sparse", True),
-        ("-prims_ts", False),
-        ("+prims_ts,-fallback", True),
+        (None, None, False),
+        (None, "1", True),
+        ("fallback,prims_ts_block_sparse", "1", False),
+        ("fallback,prims_ts,prims_ts_block_sparse", "0", True),
+        ("-prims_ts", "1", False),
+        ("-fallback", "1", True),
     ],
 )
-def test_h3_dense_prims_policy(monkeypatch, prims_available, value, explicit_dense):
-    if value is None:
-        monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
-    else:
+def test_h3_dense_prims_policy(monkeypatch, prims_available, value, flag, explicit_dense):
+    if flag is not None:
+        monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", flag)
+    if value is not None:
         monkeypatch.setenv("TLLM_FMHA_LIBS", value)
     recipe = QuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
     vc_recipe = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
@@ -198,7 +202,7 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
         quantization as provider,
     )
 
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     recipe = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
     state = {}
     impl = prims_dense.H3PrimsDenseAttention(
@@ -234,7 +238,7 @@ def test_vc_denoising_schedule_prefers_runtime_step_over_legacy_metadata(
         quantization as provider,
     )
 
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     recipe = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
     runtime = H3AttentionRuntime()
     legacy_state: dict = {}

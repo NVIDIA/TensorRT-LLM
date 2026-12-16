@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import copy
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -15,6 +16,10 @@ from tensorrt_llm.mapping import Mapping
 from ..attention.attention import (maybe_allgather_for_helix_cp,
                                    maybe_slice_for_helix_cp)
 from ..attention.backends import AttentionMetadata
+from ..attention.backends.fmha.flash_attn4_generation import \
+    draft_enabled as fa4_draft_enabled
+from ..attention.backends.fmha.registry import (DEFAULT_FMHA_LIBS,
+                                                FMHA_LIB_GROUPS, FmhaCls)
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.qk_norm_attention import QKNormRoPEAttention
 from ..distributed import AllReduceParams
@@ -28,6 +33,74 @@ from ..speculative import SpecMetadata
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
                              register_auto_model)
+
+
+def qwen_fmha_libs(
+    model_config: ModelConfig,
+    base: list[str | FmhaCls] | None = None,
+) -> list[str | FmhaCls] | None:
+    """Enable optional dense Qwen decode libraries at their model priorities."""
+    before_gqa = []
+    if os.environ.get("TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX") == "1":
+        before_gqa.append("sampling_shared_prefix")
+    if os.environ.get("TLLM_QWEN_ENABLE_FLASH_ATTN4_GENERATION") == "1":
+        before_gqa.append("flash_attn4_generation")
+    beam = (os.environ.get("TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX") == "1" and
+            not (model_config.spec_config and
+                 model_config.spec_config.spec_dec_mode.is_eagle3_one_model()))
+    return _dense_qwen_fmha_libs(model_config, base, before_gqa, beam)
+
+
+def qwen_eagle3_draft_fmha_libs(
+    target_config: ModelConfig,
+    draft_config: ModelConfig,
+) -> list[str | FmhaCls] | None:
+    """Select FA4 for a dense EAGLE-3 draft with its own KV-cache manager."""
+    if os.environ.get("TLLM_QWEN_ENABLE_FLASH_ATTN4_GENERATION") != "1":
+        return None
+    if (not fa4_draft_enabled() or draft_config.attn_backend.upper() != "TRTLLM"
+            or draft_config.sparse_attention_config is not None
+            or getattr(draft_config.pretrained_config, "kv_lora_rank", None)):
+        return None
+    return _dense_qwen_fmha_libs(target_config, None,
+                                 ["flash_attn4_generation"], False)
+
+
+def _dense_qwen_fmha_libs(
+    model_config: ModelConfig,
+    base: list[str | FmhaCls] | None,
+    before_gqa: list[str],
+    beam: bool,
+) -> list[str | FmhaCls] | None:
+    if not before_gqa and not beam:
+        return base
+
+    config = model_config.pretrained_config
+    # The normalized dense Qwen3.5 text tower can also carry a Qwen3Next config.
+    architectures = getattr(config, "architectures", None) or ()
+    if (getattr(config, "model_type",
+                None) not in ("qwen2", "qwen3", "qwen3_5", "qwen3_5_text")
+            and "Qwen3_5ForCausalLM" not in architectures):
+        return base
+    if (model_config.attn_backend.upper() != "TRTLLM"
+            or model_config.sparse_attention_config is not None
+            or (getattr(config, "num_experts", 0) or 0) > 0):
+        return base
+    candidates = list(DEFAULT_FMHA_LIBS if base is None else base)
+    native = ("fallback", *FMHA_LIB_GROUPS["fallback"])
+    native_start = next((i
+                         for i, lib in enumerate(candidates) if lib in native),
+                        len(candidates))
+    if beam:
+        candidates.insert(native_start, "beam_shared_prefix")
+    if before_gqa:
+        decode_start = next(
+            (i for i, lib in enumerate(candidates[:native_start])
+             if isinstance(lib, str) and (
+                 lib.startswith("gqa_") or lib == "flashinfer_trtllm_gen")),
+            native_start)
+        candidates[decode_start:decode_start] = before_gqa
+    return candidates
 
 
 class Qwen3Attention(QKNormRoPEAttention):
@@ -46,6 +119,7 @@ class Qwen3Attention(QKNormRoPEAttention):
         fp8_output_gate: bool = False,
         context_fmha_head_dim_per_stage_kv: int = 0,
         context_last_rows_only: bool = False,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ):
         config = model_config.pretrained_config
         self.pretrained_config = config
@@ -96,6 +170,7 @@ class Qwen3Attention(QKNormRoPEAttention):
             context_fmha_head_dim_per_stage_kv=
             context_fmha_head_dim_per_stage_kv,
             context_last_rows_only=context_last_rows_only,
+            fmha_libs=fmha_libs,
         )
 
 
@@ -126,6 +201,7 @@ class Qwen3DecoderLayer(DecoderLayer):
             layer_idx=layer_idx,
             mapping_with_cp=mapping_with_cp,
             reduce_output=needs_tp_reduce or needs_cp_reduce,
+            fmha_libs=qwen_fmha_libs(model_config),
         )
 
         self.mlp = GatedMLP(
@@ -213,6 +289,8 @@ class Qwen3DecoderLayer(DecoderLayer):
 
 
 class Qwen3Model(DecoderModel):
+
+    get_eagle3_draft_fmha_libs = staticmethod(qwen_eagle3_draft_fmha_libs)
 
     def __init__(self,
                  model_config: ModelConfig[Qwen3Config],

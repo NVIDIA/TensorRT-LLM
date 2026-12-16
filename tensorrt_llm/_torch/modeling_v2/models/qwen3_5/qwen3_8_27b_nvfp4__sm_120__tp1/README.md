@@ -20,6 +20,10 @@ the SwiGLU + NVFP4 epilogue, and the attention op: the engine's KV-cache append,
 SM120 e4m3 head-256 context FMHA (`fmha/`) and the XQA decode kernel compiled ahead of time
 (`xqa/`, with the one-wave multi-block cap and the shared-prefix (cascade) pass).
 
+The SM120 target runs its own FP8-KV attention. The three optional FMHA libraries
+selected by `TLLM_QWEN_ENABLE_*` require unquantized KV and apply to the built-in dense
+text decoder when `modeling_v2='auto'` falls back to it.
+
 Where it differs from the built-in `Qwen3_5VLModel` at the same settings:
 
 | | built-in | this target |

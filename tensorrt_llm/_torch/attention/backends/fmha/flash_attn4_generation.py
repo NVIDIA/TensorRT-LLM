@@ -34,7 +34,7 @@ In a mixed context+generation batch the library serves the generation rows while
 the context phase (``CombinedFmha``), so continuous request arrival keeps the generation rows on FA4.
 The kernels are in ``flash_attn4_kernels``, shared with the shared-prefix libraries.
 
-Opt in with ``TLLM_FMHA_LIBS=+flash_attn4_generation``.
+Dense Qwen text decoders opt in with ``TLLM_QWEN_ENABLE_FLASH_ATTN4_GENERATION=1``.
 """
 
 from __future__ import annotations
@@ -111,7 +111,8 @@ def _mixed_min_kv(value: Optional[str]) -> int:
     return int(value) if value else 2048
 
 
-def _draft_enabled() -> bool:
+def draft_enabled() -> bool:
+    """Return whether FA4 can serve generation on a draft KV cache."""
     return os.environ.get(DRAFT_ENV, "1") != "0"
 
 
@@ -210,7 +211,7 @@ class FlashAttn4GenerationFmha(PhasedFmha):
         if (
             manager is None
             or not hasattr(manager, "index_mapper")
-            or (getattr(manager, "is_draft", False) and not _draft_enabled())
+            or (getattr(manager, "is_draft", False) and not draft_enabled())
             or metadata.kv_cache_block_offsets is None
             # Per-layer page tables are indexed by local layer, and two layers of one lifecycle
             # group can map different pages; ``_page_table`` reads (and shares) the table of the
@@ -434,6 +435,7 @@ class FlashAttn4GenerationFmha(PhasedFmha):
 __all__ = [
     "FlashAttn4GenerationFmha",
     "LIB_NAME",
+    "draft_enabled",
     "fa4_paged_generation",
     "fa4_paged_generation_split",
     "generation_splits",

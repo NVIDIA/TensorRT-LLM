@@ -45,7 +45,7 @@ from tensorrt_llm.quantization.mode import QuantMode
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
 from .prims_ts_mla_warmup import _MlaContextPlan, _MlaDecodePlan, _scale_profile
-from .registry import fmha_lib
+from .registry import dense_prims_ts_requested, fmha_lib
 from .utils import get_kv_page_offset, get_multi_processor_count_for_device
 
 if TYPE_CHECKING:
@@ -360,10 +360,7 @@ class PrimsTSFmha(PhasedFmha):
     def __init__(self, attn: "TrtllmAttention") -> None:
         super().__init__(attn)
         # Library selection is fixed when the attention instance is created.
-        self._explicitly_enabled = any(
-            entry.strip().removeprefix("+").strip() == "prims_ts"
-            for entry in os.environ.get("TLLM_FMHA_LIBS", "").split(",")
-        )
+        self._explicitly_enabled = dense_prims_ts_requested()
         # Cache each manager/pool's K-to-V page displacement without retaining
         # the manager itself.
         self._kv_page_offset_cache: dict[tuple[int, int], int] = {}
@@ -488,14 +485,13 @@ class PrimsTSFmha(PhasedFmha):
             return False, "standard attention is not enabled by the performance policy."
         if forward_args.attention_input_type != AttentionInputType.generation_only:
             return False, "only MLA generation is enabled by the performance policy."
-        # On SM100 and SM103, MLA generation is opt-in (TLLM_FMHA_LIBS=+prims_ts):
-        # its decode kernels compile at startup for every new configuration,
-        # which costs minutes on a cold cache (TRTLLM-18200).
+        # MLA generation requires an opt-in on SM100 and SM103. Compiling decode
+        # kernels for a new configuration can take minutes on a cold cache.
         if get_sm_version() != 107:
             return (
                 False,
-                "MLA generation is enabled by the performance policy only on SM107; "
-                "set TLLM_FMHA_LIBS=+prims_ts to select it on SM100/SM103.",
+                "Only SM107 enables MLA generation by default. "
+                "Set TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1 to select it on SM100/SM103.",
             )
         return True, ""
 

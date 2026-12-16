@@ -1136,7 +1136,7 @@ def _eagle3_models(*models):
 
 
 _LIBRARY_ENV = {
-    "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME}",
+    "TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX": "1",
     lib.MIN_SHARED_ENV: "0",
     lib.MIN_GROUP_ENV: "2",
 }
@@ -1144,7 +1144,15 @@ _LIBRARY_ENV = {
 
 @contextlib.contextmanager
 def _env(values):
-    values = {"TLLM_WORKER_USE_SINGLE_PROCESS": "1", **values}
+    values = {
+        "TLLM_WORKER_USE_SINGLE_PROCESS": "1",
+        "TLLM_FMHA_LIBS": "",
+        "TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA": "0",
+        "TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX": "0",
+        "TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX": "0",
+        "TLLM_QWEN_ENABLE_FLASH_ATTN4_GENERATION": "0",
+        **values,
+    }
     previous = {key: os.environ.get(key) for key in values}
     previous_fmha_libs = registry.INITIALIZED_FMHA_LIBS
     os.environ.update(values)
@@ -1202,6 +1210,9 @@ def test_eagle3_n_sampling_with_library_keeps_acceptance_e2e(model):
                     n=n, temperature=1.0, max_tokens=max_tokens, ignore_eos=True, end_id=-1
                 )
                 outputs = llm.generate(prompts, sampling_params=sampling)
+                assert registry.is_fmha_lib_enabled(lib.LIB_NAME) == (
+                    env.get("TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX") == "1"
+                )
         assert all(len(c.token_ids) == max_tokens for o in outputs for c in o.outputs)
         accepted, requests = counts["accepted"], counts["requests"]
         return (accepted + requests) / requests if requests else None
@@ -1240,10 +1251,15 @@ def test_eagle3_greedy_n_sampling_matches_fa4_e2e(model):
                     n=n, top_k=1, max_tokens=max_tokens, ignore_eos=True, end_id=-1
                 )
                 outputs = llm.generate(prompts, sampling_params=sampling)
+                assert registry.is_fmha_lib_enabled("flash_attn4_generation")
+                assert registry.is_fmha_lib_enabled(lib.LIB_NAME) == (
+                    env.get("TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX") == "1"
+                )
         return [[tuple(c.token_ids) for c in out.outputs] for out in outputs]
 
-    reference = run({"TLLM_FMHA_LIBS": "+flash_attn4_generation"})
-    candidate = run({**_LIBRARY_ENV, "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME},+flash_attn4_generation"})
+    fa4_env = {"TLLM_QWEN_ENABLE_FLASH_ATTN4_GENERATION": "1"}
+    reference = run(fa4_env)
+    candidate = run({**fa4_env, **_LIBRARY_ENV})
     for ref_samples, cand_samples in zip(reference, candidate):
         assert len(cand_samples) == n
         for ref_tokens, cand_tokens in zip(ref_samples, cand_samples):

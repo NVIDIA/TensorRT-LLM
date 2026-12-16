@@ -407,7 +407,8 @@ def test_h3_attention_resolver_rejects_unknown_and_overlapping_claims(monkeypatc
 def test_create_h3_attention_builds_skip_softmax_and_scheduled_sparse_wrappers(monkeypatch):
     for name in ("prims_ts", "prims_ts_block_sparse"):
         monkeypatch.setattr(FMHA_LIBS[name], "is_available", staticmethod(lambda layer: True))
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
 
     skip = SkipSoftmaxAttentionConfig(threshold_scale_factor=6.0, disabled_until_timestep=0.5)
     for backend, expected_cls in (
@@ -567,6 +568,7 @@ def test_trtllm_sol_skips_unreachable_child_when_not_needed(monkeypatch):
     monkeypatch.setattr(
         FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(lambda layer: True)
     )
+    monkeypatch.delenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", raising=False)
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse")
 
     fp8 = QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
@@ -617,7 +619,8 @@ def test_trtllm_sol_skips_unreachable_child_when_not_needed(monkeypatch):
     monkeypatch.setattr(
         FMHA_LIBS["prims_ts_block_sparse"], "is_available", staticmethod(lambda layer: False)
     )
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts,-prims_ts_block_sparse")
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "-prims_ts_block_sparse")
     dense_only_runtime = H3AttentionRuntime()
     dense_only_sol = create_h3_attention(
         _cpu_model_config(
@@ -686,7 +689,8 @@ def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch):
 def test_layer_boundary_and_adapter_signatures_reject_unaccepted_inputs(monkeypatch):
     for name in ("prims_ts", "prims_ts_block_sparse"):
         monkeypatch.setattr(FMHA_LIBS[name], "is_available", staticmethod(lambda layer: True))
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
     routes = {"q_block_size": 64, "kv_block_size": 64}
     mask = torch.ones(1, 8, dtype=torch.bool)

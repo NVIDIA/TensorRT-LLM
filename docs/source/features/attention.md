@@ -34,6 +34,45 @@ The TRT-LLM backend, `TrtllmAttention`, serves as the default backend and suppor
 1. **Fused QKV Input**: It can accept a single QKV tensor as input, which is more efficient compared to using separate Q, K, and V tensors.
 2. **FP8 Output**: It supports outputting the attention result in FP8 format, fusing quantization into the attention computation process.
 
+### Migrating from `TLLM_FMHA_LIBS`
+
+**TensorRT-LLM plans to retire the process-wide `TLLM_FMHA_LIBS` environment
+variable in stages.** For a custom kernel order, pass the complete
+`fmha_libs` list to `create_attention()` or `TrtllmAttention` for each layer.
+For example, `fmha_libs=["flashinfer_trtllm_gen", "fallback"]` tries FlashInfer
+TRTLLM-Gen before the six native libraries. Include every fallback the layer needs.
+
+The first stage removes the `+name` syntax. A setting containing a `+name`
+entry raises `ValueError`. For the optional kernels below, remove the
+`+name` entries and set the corresponding feature flags before startup.
+
+| Feature | Environment setting |
+| --- | --- |
+| Shared-prefix attention for sampling on dense Qwen | `TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX=1` |
+| FlashAttention-4 generation on dense Qwen | `TLLM_QWEN_ENABLE_FLASH_ATTN4_GENERATION=1` |
+| Shared-prefix attention for beam search on dense Qwen | `TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX=1` |
+| Dense PrimTS outside its default SM107 MLA generation policy | `TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1` |
+
+All four flags default to off. The Qwen flags apply to built-in dense Qwen2,
+Qwen3 and Qwen3.5 text decoders with the TRTLLM backend. These three libraries
+require an unquantized KV cache. Sampling and FA4, in that order, precede
+the GQA decode kernels and `flashinfer_trtllm_gen`. Beam follows
+`flashinfer_trtllm_gen` and precedes the native fallback libraries.
+The PrimTS flag expands request eligibility at the existing priority of `prims_ts`.
+It does not add a missing or excluded candidate.
+All candidates still go through hardware, layer, and request checks.
+
+With one-engine EAGLE-3, shared-prefix sampling can serve target verification.
+FA4 can serve both target verification and dense draft generation. Set
+`TLLM_FLASH_ATTN4_GENERATION_DRAFT=0` to limit FA4 to the target.
+
+Exact lists and `-name` exclusions remain supported for now, including overrides set
+only on context or generation workers in disaggregated serving. An exact list
+replaces the layer's base candidates, including the Qwen choices above.
+An exact list that includes `prims_ts` also enables the extra dense PrimTS paths.
+Exclusions preserve the order of the remaining candidates.
+Use one form per setting. For example, `TLLM_FMHA_LIBS=-fallback` removes all six native libraries.
+
 ## Implement a New Attention Backend
 
 You can implement a new attention backend to integrate other attention libraries.

@@ -31,9 +31,9 @@ context requests, the context phase runs on the regular library. Per-step planni
 driven from ``TrtllmAttentionMetadata.prepare``, which keeps captured CUDA graphs free of host
 synchronization.
 
-Opt in with ``TLLM_FMHA_LIBS=+beam_shared_prefix``. ``TLLM_BEAM_SHARED_PREFIX_MAX_TAIL``
-(default 8) bounds the generated positions per beam under CUDA graphs; longer generations are
-rejected at planning time.
+Dense Qwen text decoders opt in with ``TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX=1``.
+``TLLM_BEAM_SHARED_PREFIX_MAX_TAIL`` (default 8) bounds the generated positions per beam
+under CUDA graphs. The planner rejects longer generations.
 """
 
 from __future__ import annotations
@@ -76,6 +76,11 @@ if TYPE_CHECKING:
 LIB_NAME = "beam_shared_prefix"
 """Registry name; also the key of the per-metadata plan state in
 ``TrtllmAttentionMetadata.fmha_plan_caches``."""
+
+_DISABLE_HINT = (
+    "To disable this feature on Qwen, unset TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX. "
+    f"If an explicit FMHA list includes {LIB_NAME}, remove that entry."
+)
 
 MAX_TAIL_ENV = "TLLM_BEAM_SHARED_PREFIX_MAX_TAIL"
 DEFAULT_MAX_TAIL = 8
@@ -443,8 +448,8 @@ def plan_step(metadata: "TrtllmAttentionMetadata") -> None:
         return
     if metadata.kv_cache_manager is not None and not _is_kv_manager_v2(metadata.kv_cache_manager):
         raise NotImplementedError(
-            f"{LIB_NAME} requires KV cache manager V2. Set kv_cache_config.use_kv_cache_manager_v2=True "
-            f"or remove +{LIB_NAME} from TLLM_FMHA_LIBS."
+            f"{LIB_NAME} requires KV cache manager V2. "
+            f"To use it, set kv_cache_config.use_kv_cache_manager_v2=True. {_DISABLE_HINT}"
         )
     if not metadata_eligible(metadata):
         return
@@ -457,8 +462,8 @@ def plan_step(metadata: "TrtllmAttentionMetadata") -> None:
         pool_index, page_scale, page_stride = _pool_layout(metadata, first_layer)
         if page_scale % page_stride:
             raise RuntimeError(
-                f"{LIB_NAME}: page-index scale {page_scale} is not a multiple of kv_factor "
-                f"{page_stride}; remove {LIB_NAME} from TLLM_FMHA_LIBS."
+                f"The {LIB_NAME} page-index scale {page_scale} is not a multiple of kv_factor "
+                f"{page_stride}. {_DISABLE_HINT}"
             )
         pool = kv_cache_manager.get_buffers(first_layer, kv_layout="HND")
         state = _BeamStepState(
@@ -506,9 +511,10 @@ def plan_step(metadata: "TrtllmAttentionMetadata") -> None:
             worst = num_ctx + int(tail_lens.argmax()) // beam_width
             who = f" (request {ids[worst]})" if ids is not None and worst < len(ids) else ""
             raise RuntimeError(
-                f"{LIB_NAME}: a beam has generated {max_tail} tokens{who} but CUDA graphs cover "
-                f"at most {state.config.max_tail}. Set {MAX_TAIL_ENV} to the largest max_tokens "
-                f"served, or remove {LIB_NAME} from TLLM_FMHA_LIBS."
+                f"A beam in {LIB_NAME} has generated {max_tail} tokens{who}. "
+                f"CUDA graphs cover at most {state.config.max_tail} tokens. "
+                f"Set {MAX_TAIL_ENV} to the largest max_tokens value that the server accepts. "
+                f"{_DISABLE_HINT}"
             )
         tail_len = state.config.max_tail
     else:

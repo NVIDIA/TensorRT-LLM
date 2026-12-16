@@ -222,8 +222,8 @@ class VCQuantAttentionConfig(BaseQuantAttentionConfig):
 
     V is stored as E4M3 residuals around 128-token tile means with one scale per channel;
     fp8 Q/K are Hadamard-rotated with one scale per 128 tokens. The recipe fixes these
-    granularities, so the config names only the element formats. Requires
-    TLLM_FMHA_LIBS=+prims_ts.
+    granularities, so the config names only the element formats.
+    With the default FMHA list, set TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1.
     """
 
     algorithm: Literal["vc_attention"] = Field(
@@ -499,7 +499,7 @@ class AttentionConfig(StrictBaseModel):
             100: ("int8", (1, 16)),
             103: ("fp8", (1, 16)),
         }
-        # PrimTS serves the per-tensor FP8 recipes on Blackwell (TLLM_FMHA_LIBS=+prims_ts).
+        # PrimTS serves the per-tensor FP8 recipes on Blackwell (TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1).
         PRIMSTS_RECIPES = {
             100: {
                 ("bf16", "fp8", "per_tensor"),

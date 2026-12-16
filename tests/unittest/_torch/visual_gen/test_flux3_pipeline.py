@@ -1467,7 +1467,8 @@ def test_sol_pipeline_keeps_the_dense_prefix_and_graphs_match_eager(
 @pytest.mark.parametrize("flow_map", FLOW_MAP)
 def test_vc_attention_follows_the_denoise_schedule(tmp_path, monkeypatch, flow_map):
     """Every attention call of every step prepares VC operands at that step."""
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     quant = VCQuantAttentionConfig(qk_dtype="bf16", v_dtype="fp8")
     write_gpu_checkpoint(tmp_path, flow_map, **HEAD_DIM_128)
     pipeline = load_gpu_pipeline(

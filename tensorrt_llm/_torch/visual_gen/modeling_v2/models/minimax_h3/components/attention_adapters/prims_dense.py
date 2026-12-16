@@ -152,7 +152,8 @@ class H3PrimsDenseAttention(H3TrtllmAttentionBase):
                 else "The per-tensor FP8 recipe"
             )
             raise RuntimeError(
-                f"{label} requires an available dense PrimTS provider (TLLM_FMHA_LIBS=+prims_ts)."
+                f"{label} requires an available dense PrimTS provider. "
+                "Set TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1. Check that the FMHA list includes prims_ts."
             )
         self.plan_cache = self.runtime.get_resource(H3PrimsDensePlanCache)
         self.dense_plans = self.plan_cache.plans
