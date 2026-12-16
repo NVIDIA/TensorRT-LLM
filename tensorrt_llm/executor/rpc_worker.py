@@ -97,12 +97,35 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         if mpi_comm().Get_size() > 1:
             mpi_comm().barrier()
 
-        super().setup_engine()
+        setup_error: Optional[BaseException] = None
+        try:
+            super().setup_engine()
+        except BaseException as error:
+            setup_error = error
         collective = self._engine_uses_collective_shutdown()
         if mpi_comm().Get_size() > 1:
-            collective = any(mpi_comm().allgather(collective))
+            try:
+                gathered = mpi_comm().allgather((setup_error
+                                                 is None, collective))
+            except BaseException:
+                self._collective_shutdown = collective
+                self._rpc_collective_shutdown = collective
+                if setup_error is not None:
+                    raise setup_error
+                raise
+            collective = any(flag for _, flag in gathered)
+            failed_ranks = [
+                idx for idx, (ok, _) in enumerate(gathered) if not ok
+            ]
+        else:
+            failed_ranks = [] if setup_error is None else [0]
         self._collective_shutdown = collective
         self._rpc_collective_shutdown = collective
+        if setup_error is not None:
+            raise setup_error
+        if failed_ranks:
+            raise RuntimeError(
+                f"Worker setup_engine failed on peer rank(s): {failed_ranks}")
         return collective
 
     def shutdown(self):

@@ -1784,8 +1784,10 @@ class BaseWorker(GenerationExecutor):
         if self.doing_shutdown:
             return
         agreed = getattr(self, "_collective_shutdown", None)
-        if not (bool(agreed) if agreed is not None else
-                uses_collective_shutdown(getattr(self, "llm_args", None))):
+        if not (bool(agreed) if agreed is not None else bool(
+                uses_collective_shutdown(getattr(self, "llm_args", None))
+                or getattr(getattr(self, "engine", None),
+                           "_peer_offload_session", None) is not None)):
             self._shutdown_rank_local()
             return
         self.doing_shutdown = True

@@ -119,7 +119,7 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
         {"uses_collective_shutdown": _uses_collective_shutdown, "_FakeBase": _FakeBase},
         bases=("_FakeBase",),
     )
-    comm_calls: list[bool] = []
+    comm_calls: list[tuple[bool, bool]] = []
     fake_comm = SimpleNamespace(
         Get_size=lambda: 2,
         barrier=lambda: None,
@@ -129,7 +129,7 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
         _ROOT / "tensorrt_llm/executor/rpc_worker.py",
         "RpcWorker",
         {"setup_engine"},
-        {"mpi_comm": lambda: fake_comm, "_BaseWorker": base_cls},
+        {"mpi_comm": lambda: fake_comm, "_BaseWorker": base_cls, "Optional": object},
         bases=("_BaseWorker",),
     )
     rpc_w = rpc_cls()
@@ -138,13 +138,66 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     agreed_on = rpc_w.setup_engine()
     assert agreed_on is True
     assert rpc_w._collective_shutdown is True and rpc_w._rpc_collective_shutdown is True
-    assert comm_calls == [True]
+    assert comm_calls == [(True, True)]
 
     rpc_w.llm_args = args_csa2
     rpc_w.engine = SimpleNamespace(_peer_offload_session=None)
     agreed_off = rpc_w.setup_engine()
     assert agreed_off is False
     assert rpc_w._collective_shutdown is False and rpc_w._rpc_collective_shutdown is False
+
+    # 1b) Tail setup_engine() failure on one rank participates in the gather and raises on both
+    #     ranks instead of hanging the surviving peer or RPC client.
+    peer_fail_comm = SimpleNamespace(
+        Get_size=lambda: 2,
+        barrier=lambda: None,
+        allgather=lambda v: [v, (False, True)],
+    )
+    rpc_peer_fail_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/rpc_worker.py",
+        "RpcWorker",
+        {"setup_engine"},
+        {"mpi_comm": lambda: peer_fail_comm, "_BaseWorker": base_cls, "Optional": object},
+        bases=("_BaseWorker",),
+    )
+    rpc_pf = rpc_peer_fail_cls()
+    rpc_pf.llm_args = args_no_sparse
+    rpc_pf.engine = SimpleNamespace(_peer_offload_session=None)
+    with pytest.raises(RuntimeError, match="peer rank.*\\[1\\]"):
+        rpc_pf.setup_engine()
+    assert rpc_pf._collective_shutdown is True and rpc_pf._rpc_collective_shutdown is True
+
+    class _FailingBase:
+        def setup_engine(self):
+            raise RuntimeError("tail lora failure")
+
+    fail_base_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/base_worker.py",
+        "BaseWorker",
+        {"_engine_uses_collective_shutdown"},
+        {"uses_collective_shutdown": _uses_collective_shutdown, "_FailingBase": _FailingBase},
+        bases=("_FailingBase",),
+    )
+    local_fail_votes: list[tuple[bool, bool]] = []
+    local_fail_comm = SimpleNamespace(
+        Get_size=lambda: 2,
+        barrier=lambda: None,
+        allgather=lambda v: (local_fail_votes.append(v), [v, (True, False)])[1],
+    )
+    mpi_w_fail_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/worker.py",
+        "GenerationExecutorWorker",
+        {"setup_engine"},
+        {"mpi_comm": lambda: local_fail_comm, "_BaseWorker": fail_base_cls, "Optional": object},
+        bases=("_BaseWorker",),
+    )
+    mpi_wf = mpi_w_fail_cls()
+    mpi_wf.llm_args = args_no_sparse
+    mpi_wf.engine = SimpleNamespace(_peer_offload_session=object())
+    with pytest.raises(RuntimeError, match="tail lora failure"):
+        mpi_wf.setup_engine()
+    assert local_fail_votes == [(False, True)]
+    assert mpi_wf._collective_shutdown is True
 
     # 2) GenerationExecutorRpcProxy records the startup-agreed bool from setup_engine_remote().
     proxy_cls = _extract_class(
@@ -162,7 +215,9 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     assert proxy.setup_engine_remote() is True
     assert proxy._uses_collective_shutdown() is True
 
-    # 3) RayGPUWorker agrees across torch.distributed and RayExecutor records the bool list.
+    # 3) RayGPUWorker agrees across torch.distributed, propagates peer failure without hang,
+    #    uses _peer_offload_session in its shutdown() fallback if _collective_shutdown is None,
+    #    and RayExecutor records the bool list.
     fake_dist = SimpleNamespace(
         is_initialized=lambda: True,
         get_world_size=lambda: 2,
@@ -172,8 +227,21 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     ray_w_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/ray/gpu_worker.py",
         "RayGPUWorker",
-        {"setup_engine"},
-        {"torch": SimpleNamespace(distributed=fake_dist), "_BaseWorker": base_cls},
+        {"setup_engine", "shutdown"},
+        {
+            "Any": object,
+            "Optional": object,
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "torch": SimpleNamespace(
+                distributed=fake_dist, cuda=SimpleNamespace(empty_cache=lambda: None)
+            ),
+            "logger": SimpleNamespace(debug=lambda *_a, **_kw: None, info=lambda *_a, **_kw: None),
+            "logger_debug": lambda *_a, **_kw: None,
+            "gc": SimpleNamespace(collect=lambda: None),
+            "sys": sys,
+            "_MEGA_MOE_DEEPGEMM_MODULE": "missing_ray_megamoe",
+            "_BaseWorker": base_cls,
+        },
         bases=("_BaseWorker",),
     )
     ray_w = ray_w_cls()
@@ -181,6 +249,30 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     ray_w.engine = SimpleNamespace(_peer_offload_session=object())
     assert ray_w.setup_engine() is True
     assert ray_w._collective_shutdown is True
+
+    # Shutdown fallback when _collective_shutdown is None (e.g. gather raised) must still
+    # route a session-owning RayGPUWorker through collective teardown instead of rank-local.
+    rank_local_called: list[bool] = []
+    terminal_called: list[bool] = []
+    ray_w_fb = ray_w_cls()
+    ray_w_fb.doing_shutdown = False
+    ray_w_fb._collective_shutdown = None
+    ray_w_fb.rank = 0
+    ray_w_fb.global_rank = 0
+    ray_w_fb.rpc_server = None
+    ray_w_fb.llm_args = args_no_sparse
+    ray_w_fb._shutdown_rank_local = lambda: rank_local_called.append(True)
+    ray_w_fb._handle_background_error = lambda: None
+    ray_w_fb.engine = SimpleNamespace(
+        _peer_offload_session=object(),
+        shutdown_all_ranks=True,
+        can_enqueue_requests=lambda: False,
+        shutdown=lambda: None,
+        terminal_cleanup=lambda *, local_safe: terminal_called.append(local_safe),
+    )
+    ray_w_fb.shutdown()
+    assert not rank_local_called
+    assert terminal_called == [True]
 
     ray_exec_cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
@@ -212,6 +304,30 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     ray_exec._shutdown_workers_collectively = lambda: collective_called.append(True)
     ray_exec.shutdown()
     assert collective_called == [True]
+
+
+def test_py_executor_local_cleanup_quarantines_peer_offload_session():
+    cls = _extract_class(
+        _ROOT / "tensorrt_llm/_torch/pyexecutor/py_executor.py",
+        "PyExecutor",
+        {"local_cleanup"},
+        {},
+    )
+    closed: list[bool] = []
+    released: list[bool] = []
+    executor = cls()
+    executor._peer_offload_session = SimpleNamespace(
+        close_collective=lambda *, collective_safe=True: closed.append(collective_safe)
+    )
+    executor._terminal_model_engines = (object(),)
+    executor.release_rank_local_caches = lambda: released.append(True)
+
+    executor.local_cleanup()
+
+    assert closed == [False]
+    assert executor._peer_offload_session is None
+    assert released == [True]
+    assert executor._terminal_model_engines == ()
 
 
 class _Timeout(Exception):
