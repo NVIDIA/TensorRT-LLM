@@ -53,7 +53,9 @@ def _make_executor() -> PyExecutor:
 def _phase_request(
     request_id: int, state: LlmRequestState, *, dummy: bool = False
 ) -> SimpleNamespace:
-    return SimpleNamespace(request_id=request_id, state=state, is_dummy=dummy)
+    return SimpleNamespace(
+        request_id=request_id, py_request_id=request_id, state=state, is_dummy=dummy
+    )
 
 
 def _make_generation_request(request_id: int) -> LlmRequest:
@@ -296,6 +298,7 @@ def test_phase_consensus_admits_busy_categories_including_idle_ranks() -> None:
         for executor, (context_ids, generation_ids) in zip(executors, local_ids):
             executor._select_remote_tail_phase(states, context_ids, generation_ids)
             assert executor._remote_tail_phase is RemoteTailPhase.MIXED
+            assert isinstance(executor.scheduler, Mock)
             executor.scheduler.set_remote_tail_phase.assert_called_with(
                 RemoteTailPhase.MIXED, context_ids, generation_ids
             )
@@ -580,7 +583,11 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
     )
     scheduler = make_scheduler(make_kv_cache_manager())
     transceiver = (
-        SimpleNamespace(get_status_dump=Mock(), reads_unique_tokens=False)
+        SimpleNamespace(
+            get_status_dump=Mock(),
+            reads_unique_tokens=False,
+            set_execution_stream=lambda stream: False,
+        )
         if has_transceiver
         else None
     )
@@ -593,6 +600,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         cp_size=1,
         mapping=object(),
         barrier=Mock(),
+        allgather=Mock(return_value=[None] * 4),
     )
     dummy = object()
     runner = SimpleNamespace(enabled=False, padding_enabled=True, padding_dummy_requests={})
@@ -619,6 +627,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         mm_encoder_item_scheduling_enabled=False,
         spec_decode_fast_paths=False,
         uses_torch_compile=False,
+        moe_load_balancer=None,
         cuda_graph_runner=runner,
         model=SimpleNamespace(
             model=SimpleNamespace(

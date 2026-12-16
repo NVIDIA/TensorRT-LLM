@@ -75,7 +75,7 @@ _MTP_LAYOUTS = frozenset(
     }
 )
 
-# The layouts at which static EPLB was measured. EPLB balances attention DP over
+# The layouts at which static and online EPLB were measured. EPLB balances attention DP over
 # expert-parallel ranks that each hold whole experts, which is the built-in
 # model's requirement too, so only attention-DP layouts with moe_tp 1 qualify.
 _EPLB_LAYOUTS = frozenset(
@@ -173,7 +173,7 @@ def route(
         )
 
     # Under EPLB the target loads its experts by slot and routes ids to slots. Which EPLB
-    # modes it implements is the resolver's check (`EPLB_MODES`); where it was measured
+    # modes it implements is the resolver's check (`MoeLoadBalancer`); where it was measured
     # is this one.
     eplb = moe_eplb_mode(model_config)
     if eplb is not None and layout not in _EPLB_LAYOUTS:

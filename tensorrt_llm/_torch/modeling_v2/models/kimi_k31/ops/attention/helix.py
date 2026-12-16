@@ -8,7 +8,9 @@ causal LM's mapping swap (:func:`setup_helix_mappings`), the engine attention ba
 combine and its zero-KV masks are the engine's Kimi K3 / MLA code, copied here; the attention backend is the engine's.
 The engine's DSA metadata runs Helix through ``HelixDSAMetadataMixin`` (:class:`K31HelixDSAMetadata`, declared by
 :class:`K31HelixDSABackend`), and the engine indexer's decode Top-K takes the Helix merge of the CP ranks' selections
-(:func:`_take_helix_decode_top_k`). Only a deployment with Helix CP (``mapping.has_cp_helix()``) imports this module.
+(:func:`_take_helix_decode_top_k`): the key-sharded merge where the deployment and the step allow it
+(:func:`_helix_key_shard_top_k`), else an all-gather of the ranks' candidate scores. Only a deployment with Helix CP
+(``mapping.has_cp_helix()``) imports this module.
 """
 
 from __future__ import annotations
@@ -29,8 +31,15 @@ from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.distributed import HelixAllToAllNative, alltoall_helix
 from tensorrt_llm._torch.distributed.ops import cp_allgather
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.rubin_dsa_key_shard import (
+    KEY_SHARD_TOKENS_PER_BLOCK,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention._rubin_dsa_indexer_plan import (
     compute_slot_mappings,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.cute_dsl_fp8_paged_mqa_logits import (
+    MAX_N_TILE,
+    cute_dsl_fp8_paged_mqa_logits,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_attention import (
     _write_identity_rope_values,
@@ -42,14 +51,24 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.get_paged_mqa
     SCHEDULE_BLOCK_KV,
     get_paged_mqa_logits_metadata,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_dsa_key_shard import (
+    rubin_dsa_key_shard_merge,
+    rubin_dsa_key_shard_pack,
+    rubin_dsa_key_shard_sync,
+    rubin_dsa_key_shard_ws,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_merge_helix_topk import (
     rubin_merge_helix_topk,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_topk_decode_cute import (
+    rubin_topk_decode_cute,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.helix_draft_shard import (
     HelixDraftShard,
     combine_helix_partials,
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
+from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -552,18 +571,32 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
     engine attention backend of the Helix MLA layers reads, with Helix CP (``HelixDSAMetadataMixin``) and, by
     lifecycle point:
 
+    * init: whether the deployment's decode Top-K can be the key-sharded merge (``_helix_key_shard_served``);
     * prepare input: ``_helix_prepare_step``, the step preparation on the rank-local KV lengths, and
       ``_helix_plan_verify_rows``, a verify step's per-token rows;
     * every KV-length refresh (after the input preparation's corrections and before each draft step):
-      ``_apply_helix_gen_ownership``, the generation rows' indexer-K slots on the owning rank only.
+      ``_apply_helix_gen_ownership``, the generation rows' indexer-K slots on the owning rank only, and
+      ``helix_key_shard_next_n``, which merge the step's decode Top-K takes (``_helix_key_shard_next_n``).
 
-    The engine methods it overrides only adapt to those methods, and are the engine's without Helix: ``prepare``,
-    ``prepare_for_spec_decode`` (with ``use_cute_dsl_paged_mqa_logits``) and ``on_update_kv_lens``.
+    The engine methods it overrides only adapt to those methods, and are the engine's without Helix:
+    ``__post_init__``, ``prepare``, ``prepare_for_spec_decode`` (with ``use_cute_dsl_paged_mqa_logits``) and
+    ``on_update_kv_lens``.
     """
 
     #: Set while ``prepare_for_spec_decode`` plans a Helix verify step, whose rows the CuTe DSL paged logits cannot
     #: score.
     _dsl_logits_off = False
+    #: Whether the deployment's decode Top-K can be the key-sharded merge: fixed at init.
+    _helix_key_shard_served = False
+    #: The rows per request of the step under way where the key-sharded merge serves its decode Top-K, else 0 (the
+    #: all-gather merge): set on every KV-length refresh.
+    helix_key_shard_next_n = 0
+
+    # --- init ---
+
+    def __post_init__(self):
+        super().__post_init__()
+        self._helix_key_shard_served = _helix_key_shard_served(self)
 
     # --- prepare input ---
 
@@ -667,6 +700,7 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
         super().on_update_kv_lens(skip_indexer_schedule=skip_indexer_schedule)
         if self.enable_helix and self.kv_cache_manager is not None and self.num_generations > 0:
             self._apply_helix_gen_ownership()
+        self.helix_key_shard_next_n = _helix_key_shard_next_n(self)
 
     def _apply_helix_gen_ownership(self) -> None:
         """Give generation rows this CP rank's indexer-K slot, or -1 (skipped) for tokens another rank owns; verify
@@ -853,12 +887,21 @@ def _take_helix_decode_top_k(indexer) -> None:
     A Helix verify step's rows carry per-token bounds the CuTe DSL paged logits cannot take, so those calls score
     with DeepGEMM's paged logits on the per-token schedule. Prefill calls are the engine's. ``forward_from_projected``
     hands each call's metadata to the Top-K and sets the logits kernel for the call.
+
+    Where the deployment and the step allow it (``K31HelixDSAMetadata.helix_key_shard_next_n``), the key-sharded merge
+    fills the generation rows ahead of that path, through the indexer's ``_fill_decode_topk``
+    (:func:`_helix_key_shard_top_k`): the same rows, with no all-gather. It scores a request's rows as one tile of the
+    CuTe DSL paged logits (query rows x index heads, at most ``MAX_N_TILE``), so it takes steps of up to
+    ``MAX_N_TILE // n_heads`` rows per request, a boundary fixed here.
     """
     top_k = indexer.top_k
     select = top_k.forward
     predict = indexer.forward_from_projected
     dsl_logits = indexer.use_cute_dsl_paged_mqa_logits
     call = {"metadata": None}
+    indexer._fill_decode_topk = functools.partial(
+        _helix_key_shard_top_k, indexer, MAX_N_TILE // indexer.n_heads
+    )
 
     def forward_from_projected(metadata, hidden_states, indexer_intermediates, is_generation=None):
         num_gen_tokens = metadata.num_tokens - metadata.num_ctx_tokens
@@ -919,6 +962,178 @@ def _helix_decode_top_k(
         rubin_merge_helix_topk(gathered, output_indices, mapping.cp_rank)
         metadata.set_helix_sparse_row_lens(output_indices)
     return result
+
+
+#: The key-sharded decode Top-K state of this process's Helix CP groups (:class:`_HelixKeyShard`), by this rank's
+#: place in the group and the workspace's size (:func:`_helix_key_shard`).
+_KEY_SHARDS: dict = {}
+
+
+class _HelixKeyShard:
+    """The key-sharded decode Top-K of one Helix CP group: the merge workspace (``rubin_dsa_key_shard_ws``), which
+    every DSA layer's call reuses, and the step shapes every rank has pushed once (``synced``)."""
+
+    __slots__ = ("ws", "synced")
+
+    def __init__(self, ws) -> None:
+        self.ws = ws
+        self.synced: set = set()
+
+
+def _helix_key_shard_served(metadata) -> bool:
+    """Whether ``metadata``'s deployment takes the key-sharded decode Top-K (:func:`_helix_key_shard_top_k`).
+
+    It needs what the merge and its workspace assume: Helix over a power-of-two CP group with tp 1 and no attention
+    DP (the CP group is then one TP group of the repurposed mapping), the CP exchange over MNNVL (the workspace is
+    symmetric memory over the same group), FP8 uncompressed index keys on 64-token pages, and the CuTe DSL paged
+    logits. None of this differs between CP ranks. A deployment without it keeps the all-gather merge on every step.
+    """
+    if not metadata.enable_helix or metadata.kv_cache_manager is None:
+        return False
+    mapping = metadata.mapping
+    cp = mapping.cp_size
+    return bool(
+        cp & (cp - 1) == 0
+        and mapping.tp_size == 1
+        and not mapping.enable_attention_dp
+        and not mapping.cp_config.get("use_nccl_for_alltoall", True)
+        and metadata.use_cute_dsl_paged_mqa_logits
+        and not getattr(metadata.kv_cache_manager, "use_fp4", False)
+        and metadata._indexer_compress_ratio <= 1
+        and metadata._tokens_per_block == KEY_SHARD_TOKENS_PER_BLOCK
+    )
+
+
+def _helix_key_shard_next_n(metadata) -> int:
+    """The rows per request of ``metadata``'s step where the key-sharded merge serves the step's decode Top-K, else 0
+    (the all-gather merge serves it).
+
+    The merge serves generation rows that divide evenly among the requests: one row each, or verify windows with
+    per-token bounds (``helix_spec_row_kv_lens``). A ragged verify step and a window without the bounds keep the
+    all-gather merge; so does a step whose indexer schedule was not rebuilt, which computes no Top-K. A host function
+    of the step's shape, the same on every CP rank: the ranks' pushes and merges pair up, and each CUDA graph
+    captures one path.
+    """
+    num_gen = metadata.num_generations
+    rows = metadata.num_tokens - metadata.num_ctx_tokens
+    if (
+        not metadata._helix_key_shard_served
+        or num_gen <= 0
+        or metadata.is_ragged_verify
+        or rows % num_gen
+        or metadata.indexer_schedule_stale
+    ):
+        return 0
+    next_n = rows // num_gen
+    if next_n > 1 and metadata.helix_spec_row_kv_lens(rows) is None:
+        return 0
+    return next_n
+
+
+def _helix_key_shard(metadata, top_k: int) -> Optional[_HelixKeyShard]:
+    """The key-sharded decode Top-K state of ``metadata``'s CP group; None inside a CUDA graph capture that no eager
+    step of the group preceded.
+
+    The workspace holds the server's largest decode step (max requests x (1 + max draft) rows) over this rank's
+    pages of a sequence, so every metadata of an engine shares one. Collective: the group's first decode step that
+    takes the merge builds it on every CP rank, in the engine's warmup and outside CUDA graph capture (the eager runs
+    ahead of a capture reach it first).
+    """
+    mapping = metadata.mapping
+    manager = metadata.kv_cache_manager
+    # The cap the engine sizes its own decode buffers by; a cache manager that knows the server's draft length
+    # gives it ahead of the first step with draft tokens.
+    draft = max(
+        metadata._draft_sizing_cap,
+        int(getattr(manager, "max_draft_len", 0) or 0),
+        int(getattr(manager, "max_total_draft_tokens", 0) or 0),
+    )
+    size = (
+        metadata.max_num_sequences * (1 + draft),
+        top_k,
+        manager.max_blocks_per_seq * KEY_SHARD_TOKENS_PER_BLOCK,
+    )
+    key = (mapping.cp_size, mapping.cp_rank, mapping.pp_rank, *size)
+    shard = _KEY_SHARDS.get(key)
+    if shard is None and not torch.cuda.is_current_stream_capturing():
+        shard = _HelixKeyShard(rubin_dsa_key_shard_ws(mapping.repurpose_helix_cp_to_tp(), *size))
+        _KEY_SHARDS[key] = shard
+        logger.info_once(
+            f"Helix DSA indexer: key-sharded decode Top-K over {mapping.cp_size} CP ranks "
+            f"({size[0]} rows x {size[2]} local keys)",
+            key=f"k31_helix_key_shard_{size}",
+        )
+    return shard
+
+
+def _helix_key_shard_top_k(
+    indexer,
+    max_next_n: int,
+    metadata,
+    q_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    topk_indices_buffer: torch.Tensor,
+    token_offset: int,
+    num_gen_tokens: int,
+) -> bool:
+    """The engine indexer's ``_fill_decode_topk`` under Helix: fill the generation rows of ``topk_indices_buffer``
+    with this rank's share of each row's global Top-K by the key-sharded merge, and return True; or return False,
+    and the decode branch fills them (:func:`_helix_decode_top_k`).
+
+    Four launches and no all-gather: this rank's logits over its own pages, written into the merge workspace, one
+    tile per request (the verify rows of a request read its keys once); each row's local Top-``local_k`` within its
+    rank-local bound; the push of those candidates to every CP rank; and the merge, which keeps this rank's entries
+    of each row's global Top-K (kept entries first, in ascending local position, the rest -1) and writes their count
+    as the row's token-sparse MLA length. The merge orders candidates by score, then by global token index, so the
+    kept set is the one :func:`_helix_decode_top_k` keeps wherever a row's scores at the Top-K boundary differ.
+
+    A step takes it when its metadata says so (``helix_key_shard_next_n``, decided on the host before the step) and
+    a request's rows score as one tile (``max_next_n``, fixed with the hook). Every CP rank decides the same way, so
+    the pushes and merges pair up. The first eager step of a shape waits for every rank's push before its merge
+    (``rubin_dsa_key_shard_sync``): a kernel a rank compiles on first use is then waited for there, not inside its
+    peers' merge, whose wait is bounded.
+    """
+    next_n = metadata.helix_key_shard_next_n
+    if not 0 < next_n <= max_next_n:
+        return False
+    shard = _helix_key_shard(metadata, topk_indices_buffer.shape[1])
+    if shard is None:
+        return False
+    ws = shard.ws
+    num_gen = metadata.num_generations
+    rows = slice(token_offset, token_offset + num_gen_tokens)
+    # Rank-local: each request's keys on this rank, and each row's bound among them.
+    context_lens = metadata.gen_indexer_kv_lens_cuda_runtime
+    bounds = metadata.helix_spec_row_kv_lens(num_gen_tokens)
+    row_lens = context_lens if bounds is None else bounds
+    logits = cute_dsl_fp8_paged_mqa_logits(
+        q_fp8[rows].view(num_gen, next_n, *q_fp8.shape[1:]),
+        metadata.kv_cache_manager.get_indexer_k_cache_buffers(indexer.layer_idx),
+        weights[rows],
+        context_lens,
+        metadata.indexer_k_cache_block_offsets[metadata.num_contexts : metadata.num_seqs],
+        metadata.scheduler_metadata_buffer,
+        ws.local_width,
+        1,
+        None,
+        ws.local_logits[:num_gen_tokens],
+    )
+    local = ws.local_topk[:num_gen_tokens]
+    rubin_topk_decode_cute(logits, row_lens, local, ws.local_k, 1)
+    rubin_dsa_key_shard_pack(local, row_lens, ws)
+    shape = (num_gen, next_n, metadata.num_contexts)
+    if shape not in shard.synced and not torch.cuda.is_current_stream_capturing():
+        rubin_dsa_key_shard_sync(ws)
+        shard.synced.add(shape)
+    rubin_dsa_key_shard_merge(
+        topk_indices_buffer[rows],
+        metadata.helix_sparse_row_lens_dest(num_gen_tokens),
+        None,
+        None,
+        ws,
+        failing_only=True,
+    )
+    return True
 
 
 def helix_mla_attention(mla, q: torch.Tensor, metadata, **kwargs) -> torch.Tensor:

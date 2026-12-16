@@ -33,13 +33,17 @@
 #include "kv_cache_manager_v2/stats.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
+#include "kv_cache_manager_v2/storageManager.h"
 #include "kv_cache_manager_v2/streamingEventSink.h"
 #include "kv_cache_manager_v2/utils/copyUtils.h"
+#include "kv_cache_manager_v2/utils/cudaContextScope.h"
 #include "kv_cache_manager_v2/utils/optionalGilRelease.h"
+#include "tensorrt_llm/common/envUtils.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <nanobind/nanobind.h>
@@ -299,6 +303,51 @@ static auto withTokens(nb::handle tokens, Fn&& fn)
     return fn(kv::toSpan(vec), knownNoDigest);
 }
 
+// GIL fast path for short, frequent calls (probe_reuse, KvCache.resize, get_storage_statistics), on a
+// manager a model opted in (KvCacheManager::setGilFastPath; off by default). Releasing the GIL around
+// such a call costs a GIL handoff whenever another Python thread is runnable: the caller then
+// waits up to the interpreter switch interval to run again, far longer than the call itself. So
+// when the manager's API lock is free right now, take it without waiting and run the call with
+// the GIL held; the core's own lock acquisitions nest inside. When the lock is busy, release the
+// GIL and block as usual. The GIL is never held while waiting for the API lock, so the deadlock
+// rule in kv_cache_manager_v2/AGENTS.md (a lock holder may need the GIL) still holds.
+// TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1 always releases first.
+//
+// A probe hashes and walks its prompt block by block, so its cost grows with the prompt. Up to
+// kGilFastPathMaxProbeTokens it stays well under one switch interval (a few hundred microseconds);
+// a longer probe releases the GIL and takes the shared lock, so other threads keep running and may
+// probe concurrently.
+constexpr size_t kGilFastPathMaxProbeTokens = size_t{1} << 18;
+
+static bool gilFastPathEnabled()
+{
+    static bool const enabled = !tensorrt_llm::common::getBoolEnv("TRTLLM_KVCM2_DISABLE_GIL_FASTPATH");
+    return enabled;
+}
+
+// canRunFast is checked while the lock is held, so it may read state that other API calls write
+// with the GIL released; when it says no, the lock is dropped before the GIL is released.
+template <class Fn, class CanRunFast>
+static auto callWithGilFastPath(kv::KvCacheManager const& manager, Fn&& fn, CanRunFast&& canRunFast)
+{
+    if (manager.gilFastPath() && gilFastPathEnabled())
+    {
+        auto const fast = manager.tryLockExclusive();
+        if (fast.acquired() && canRunFast())
+        {
+            return fn();
+        }
+    }
+    nb::gil_scoped_release release;
+    return fn();
+}
+
+template <class Fn>
+static auto callWithGilFastPath(kv::KvCacheManager const& manager, Fn&& fn)
+{
+    return callWithGilFastPath(manager, std::forward<Fn>(fn), [] { return true; });
+}
+
 static kv::TypedVec<kv::PoolIndex, size_t> typedPoolSizeList(std::vector<size_t> const& slotSizeList)
 {
     return kv::TypedVec<kv::PoolIndex, size_t>{slotSizeList};
@@ -465,7 +514,7 @@ static nb::list tokenList(std::vector<kv::TokenIdExt> const& tokens)
         else
         {
             auto const& context = tok.mmItemContext();
-            if (context.uuid.has_value())
+            if (context.uuid.has_value() || context.promptEmbed)
             {
                 result.append(nb::cast(context));
             }
@@ -1019,7 +1068,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     nb::class_<kv::MmItemContext>(m, "MmItemContext")
         .def(
             "__init__",
-            [](kv::MmItemContext* self, nb::bytes digestBytes, std::optional<std::string> uuid)
+            [](kv::MmItemContext* self, nb::bytes digestBytes, std::optional<std::string> uuid, bool promptEmbed)
             {
                 if (nb::len(digestBytes) != kv::kDIGEST_LEN)
                 {
@@ -1027,13 +1076,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 }
                 kv::Digest digest;
                 std::memcpy(digest.data(), digestBytes.c_str(), kv::kDIGEST_LEN);
-                new (self) kv::MmItemContext{digest, std::move(uuid)};
+                new (self) kv::MmItemContext{digest, std::move(uuid), promptEmbed};
             },
-            nb::arg("digest"), nb::arg("uuid") = std::nullopt)
+            nb::arg("digest"), nb::arg("uuid") = std::nullopt, nb::arg("prompt_embed") = false)
         .def_prop_ro("digest",
             [](kv::MmItemContext const& self)
             { return nb::bytes(reinterpret_cast<char const*>(self.digest.data()), self.digest.size()); })
         .def_ro("uuid", &kv::MmItemContext::uuid)
+        .def_ro("prompt_embed", &kv::MmItemContext::promptEmbed)
         .def(
             "__eq__",
             [](kv::MmItemContext const& self, nb::handle other)
@@ -1060,7 +1110,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             [](kv::MmItemContext const& self)
             {
                 auto digest = nb::bytes(reinterpret_cast<char const*>(self.digest.data()), self.digest.size());
-                return nb::make_tuple(nb::type<kv::MmItemContext>(), nb::make_tuple(std::move(digest), self.uuid));
+                return nb::make_tuple(
+                    nb::type<kv::MmItemContext>(), nb::make_tuple(std::move(digest), self.uuid, self.promptEmbed));
             });
 
     // ---- KV cache events ----------------------------------------------------
@@ -2200,9 +2251,31 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "per step, because fetch_sparse_pages resolves one selection per request while an "
             "attention kernel indexes its selection per query token. Prefill and speculative "
             "decoding give a request several and are out of scope; this is the guard.")
-        .def("resize", &kv::KvCache::resize, nb::arg("capacity") = std::nullopt,
-            nb::arg("history_length") = std::nullopt, nb::kw_only(), nb::arg("complete_optional_recovery") = false,
-            nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "resize",
+            [](kv::KvCache& self, std::optional<int> capacity, std::optional<int> historyLength,
+                bool completeOptionalRecovery) -> bool
+            {
+                // Only a resize that needs no new block stays on the GIL fast path: a new block may evict
+                // pages to a lower (or remote) tier, and a history change (or an optional recovery) may
+                // allocate, which must not run with the GIL held. The block check reads the current
+                // capacity, so it runs under the API lock that every resize takes.
+                auto const doResize = [&] { return self.resize(capacity, historyLength, completeOptionalRecovery); };
+                if (historyLength.has_value() || completeOptionalRecovery)
+                {
+                    nb::gil_scoped_release release;
+                    return doResize();
+                }
+                return callWithGilFastPath(self.manager(), doResize,
+                    [&]
+                    {
+                        std::int64_t const tpb = self.tokensPerBlock();
+                        return !capacity.has_value()
+                            || (*capacity + tpb - 1) / tpb <= (self.capacity() + tpb - 1) / tpb;
+                    });
+            },
+            nb::arg("capacity") = std::nullopt, nb::arg("history_length") = std::nullopt, nb::kw_only(),
+            nb::arg("complete_optional_recovery") = false)
         .def(
             "commit",
             [](kv::KvCache& self, nb::object acceptedInputTokens, nb::object beamSearchIndices, bool isEnd,
@@ -3749,14 +3822,20 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 kv::ReuseScope reuseScope = castReuseScope(std::move(reuseScopeObj));
                 if (inputTokens.is_none())
                 {
-                    nb::gil_scoped_release release;
-                    return self->probeReuse(std::move(reuseScope), kv::TokenSpan{}, /*knownNoDigest=*/true);
+                    return callWithGilFastPath(*self,
+                        [&]
+                        { return self->probeReuse(std::move(reuseScope), kv::TokenSpan{}, /*knownNoDigest=*/true); });
                 }
                 return withTokens(inputTokens,
                     [&](kv::TokenSpan view, bool knownNoDigest)
                     {
-                        nb::gil_scoped_release release;
-                        return self->probeReuse(std::move(reuseScope), view, knownNoDigest);
+                        if (static_cast<size_t>(view.size()) > kGilFastPathMaxProbeTokens)
+                        {
+                            nb::gil_scoped_release release;
+                            return self->probeReuse(std::move(reuseScope), view, knownNoDigest);
+                        }
+                        return callWithGilFastPath(
+                            *self, [&] { return self->probeReuse(std::move(reuseScope), view, knownNoDigest); });
                     });
             },
             nb::arg("reuse_scope") = nb::none(), nb::arg("input_tokens") = nb::none())
@@ -3869,9 +3948,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             &kv::KvCacheManager::getAndResetIterationSuspendResumeStats, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "get_storage_statistics",
-            [](kv::KvCacheManager const& self, int cacheLevel)
-            { return self.getStorageStatistics(kv::CacheLevel{cacheLevel}).raw(); },
-            nb::arg("cache_level") = kv::kHotLevel.value(), nb::call_guard<nb::gil_scoped_release>())
+            [](kv::KvCacheManager const& self, int cacheLevel) {
+                return callWithGilFastPath(
+                    self, [&] { return self.getStorageStatistics(kv::CacheLevel{cacheLevel}).raw(); });
+            },
+            nb::arg("cache_level") = kv::kHotLevel.value())
+        .def("set_gil_fast_path", &kv::KvCacheManager::setGilFastPath, nb::arg("enabled"),
+            "Run short calls with the GIL held when the API lock is free (off by default).")
+        .def_prop_ro("gil_fast_path", &kv::KvCacheManager::gilFastPath)
         .def("get_and_reset_iteration_disk_prefetch_blocks",
             &kv::KvCacheManager::getAndResetIterationDiskPrefetchBlocks, nb::call_guard<nb::gil_scoped_release>())
         .def(
@@ -3990,6 +4074,115 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 nb::gil_scoped_release release;
                 return self.poolGroupDescs().raw();
             })
+        .def(
+            "host_drop_ring",
+            [](kv::KvCacheManager& self, size_t ringBytes)
+            {
+                kv::HostDropRingInfo info{};
+                {
+                    // Setup shares the storage with eviction and shutdown, so it takes the exclusive API lock (after
+                    // the GIL is released) and runs in the manager's CUDA context.
+                    KVCM2_REJECT_IF_POISONED();
+                    nb::gil_scoped_release release;
+                    kv::CudaContextScope const context(self.cudaContext());
+                    TLLM_CHECK_WITH_INFO(context.usable(), "host_drop_ring: the manager's CUDA context is unusable");
+                    auto const apiLock = self.lockExclusive();
+                    TLLM_CHECK_WITH_INFO(
+                        apiLock.owns(), "host_drop_ring cannot be called from inside a KVCacheManager callback");
+                    info = self.storage().setUpHostDropRing(ringBytes);
+                }
+                return nb::make_tuple(info.address, info.slotBytes, info.numSlots, info.kernelCopy);
+            },
+            nb::arg("ring_bytes"))
+        .def(
+            "drain_host_drops",
+            [](kv::KvCacheManager& self, size_t maxRecords)
+            {
+                std::vector<kv::HostDropRingRecord> records;
+                {
+                    nb::gil_scoped_release release;
+                    records = self.storage().drainHostDrops(maxRecords);
+                }
+                // The slots are drained, so only these records can release them: if converting one fails, the
+                // slots go back to the ring rather than leave it for good.
+                try
+                {
+                    nb::list items;
+                    for (auto const& r : records)
+                    {
+                        items.append(nb::make_tuple(
+                            nb::bytes(r.key.data(), r.key.size()), r.lifeCycle, r.numTokens, r.slot, r.bytes));
+                    }
+                    return items;
+                }
+                catch (...)
+                {
+                    self.storage().returnUndeliveredHostDrops(records);
+                    throw;
+                }
+            },
+            nb::arg("max_records") = 4096)
+        .def(
+            "release_host_drop_slots",
+            [](kv::KvCacheManager& self, std::vector<int32_t> const& slots)
+            {
+                nb::gil_scoped_release release;
+                self.storage().releaseHostDropSlots(slots);
+            },
+            nb::arg("slots"))
+        .def("host_drop_stats",
+            [](kv::KvCacheManager& self)
+            {
+                auto& c = self.storage().hostDropStats();
+                nb::dict out;
+                out["handed"] = c.handed.load();
+                out["ring_full"] = c.ringFull.load();
+                out["errors"] = c.errors.load();
+                return out;
+            })
+        // The cold-page codec, run against caller-owned memory for a KV connector's store; see
+        // KvCacheManager::coldPageCodec() for when it may be called.
+        .def(
+            "cold_page_bytes",
+            [](kv::KvCacheManager& self, int layerGroupId)
+            { return self.coldPageCodec().queryColdPageBytes(kv::LayerGroupId{layerGroupId}); },
+            nb::arg("layer_group_id"),
+            "Bytes of one page of the layer group as the cold-page codec encodes it; 0 for an unknown layer group.")
+        .def(
+            "cold_page_index_location",
+            [](kv::KvCacheManager& self, int layerGroupId)
+            { return static_cast<int>(self.coldPageCodec().queryPageIndexLocation(kv::LayerGroupId{layerGroupId})); },
+            nb::arg("layer_group_id"),
+            "Where encode_cold_pages and decode_cold_pages read the page-index pairs of the layer group: 0 host "
+            "memory, 1 device memory, -1 an unknown layer group.")
+        .def(
+            "encode_cold_pages",
+            [](kv::KvCacheManager& self, int layerGroupId, std::uintptr_t dstBase, std::uintptr_t pageIndices,
+                std::size_t numPages, std::uintptr_t stream)
+            {
+                return self.coldPageCodec().encode(kv::LayerGroupId{layerGroupId}, reinterpret_cast<void*>(dstBase),
+                    reinterpret_cast<kv::PageIndexPair const*>(pageIndices), numPages,
+                    reinterpret_cast<cudaStream_t>(stream));
+            },
+            nb::arg("layer_group_id"), nb::arg("dst_base"), nb::arg("page_indices"), nb::arg("num_pages"),
+            nb::arg("cuda_stream"), nb::call_guard<nb::gil_scoped_release>(),
+            "Encode hot pages of the layer group with this manager's cold-page codec into caller-owned memory.\n\n"
+            "page_indices addresses num_pages (dst, src) int32 pairs in the memory cold_page_index_location names: src "
+            "is a hot page slot, dst a page slot at dst_base, which is GPU-accessible and cold_page_bytes wide per "
+            "slot. Work is enqueued on cuda_stream. Returns False for an unknown layer group or a rejected batch. "
+            "Touches no cache level of the manager, so it serves storage outside it, such as a KV connector's store.")
+        .def(
+            "decode_cold_pages",
+            [](kv::KvCacheManager& self, int layerGroupId, std::uintptr_t srcBase, std::uintptr_t pageIndices,
+                std::size_t numPages, std::uintptr_t stream)
+            {
+                return self.coldPageCodec().decode(kv::LayerGroupId{layerGroupId},
+                    reinterpret_cast<void const*>(srcBase), reinterpret_cast<kv::PageIndexPair const*>(pageIndices),
+                    numPages, reinterpret_cast<cudaStream_t>(stream));
+            },
+            nb::arg("layer_group_id"), nb::arg("src_base"), nb::arg("page_indices"), nb::arg("num_pages"),
+            nb::arg("cuda_stream"), nb::call_guard<nb::gil_scoped_release>(),
+            "The reverse of encode_cold_pages: decode pages at src_base (src slots) into hot page slots (dst).")
         .def("clamp_max_seq_len_for_mem", &kv::KvCacheManager::clampMaxSeqLenForMem, nb::arg("batch_size"),
             nb::arg("token_num_upper_bound"), nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("allow_seq_rebasing", &kv::KvCacheManager::allowSeqRebasing)

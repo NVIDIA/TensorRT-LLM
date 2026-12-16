@@ -37,6 +37,7 @@ from cutlass.utils.distributed import atomicAdd
 from cutlass.utils.hardware_info import HardwareInfo
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from ....cute_dsl_utils import ensure_cuda_context
 from ....kernels.blackwell.utils import (
     TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
@@ -58,31 +59,32 @@ def _query_max_cluster_size() -> int:
 @functools.cache
 def _query_max_cluster_size_for_device(device: int) -> int:
     """Use a lightweight CuTE kernel to query the cluster limit of this device's GPCs."""
-    hw = HardwareInfo(device_id=device)
-    func = hw._get_device_function()
+    with ensure_cuda_context(device):
+        hw = HardwareInfo(device_id=device)
+        func = hw._get_device_function()
 
-    # Allow non-portable cluster sizes for accurate detection.
-    hw._checkCudaErrors(
-        driver.cuFuncSetAttribute(
-            func,
-            driver.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
-            1,
+        # Allow non-portable cluster sizes for accurate detection.
+        hw._checkCudaErrors(
+            driver.cuFuncSetAttribute(
+                func,
+                driver.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+                1,
+            )
         )
-    )
 
-    config = driver.CUlaunchConfig()
-    config.blockDimX = 1
-    config.blockDimY = 1
-    config.blockDimZ = 1
-    config.gridDimX = 1
-    config.gridDimY = 1
-    config.gridDimZ = 1
-    config.sharedMemBytes = 0
-    config.numAttrs = 0
-    config.attrs = []
+        config = driver.CUlaunchConfig()
+        config.blockDimX = 1
+        config.blockDimY = 1
+        config.blockDimZ = 1
+        config.gridDimX = 1
+        config.gridDimY = 1
+        config.gridDimZ = 1
+        config.sharedMemBytes = 0
+        config.numAttrs = 0
+        config.attrs = []
 
-    cluster_size = hw._checkCudaErrors(driver.cuOccupancyMaxPotentialClusterSize(func, config))
-    return cluster_size
+        cluster_size = hw._checkCudaErrors(driver.cuOccupancyMaxPotentialClusterSize(func, config))
+        return cluster_size
 
 
 # ---------------------------------------------------------------------------

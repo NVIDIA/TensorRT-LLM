@@ -14,10 +14,10 @@
 # limitations under the License.
 """The LLM API's client of the engine host.
 
-Starts with the classic IPC proxy (``GenerationExecutorProxy`` and
-``GenerationExecutorFrontendProxy``) that talks to the rank-0 engine worker
-over ZeroMQ IPC queues. It uses the requests, responses and queues defined by
-``tensorrt_llm.executor``; the remaining engine-to-frontend imports are
-tracked explicitly in ``tests/unittest/executor/test_layering.py``. Import the
-submodules directly.
+This package contains the execution clients and result processing helpers.
+They include ``GenerationExecutor``, ``GenerationExecutorProxy``, ``GenerationExecutorGrpcProxy``,
+``GenerationExecutorRpcProxy``, ``RayExecutor``, ``GenerationResult``, ``PostprocWorker``, and
+``postprocessor_hook``. The clients use requests, responses, and queues from
+``tensorrt_llm.executor``. The tests in ``tests/unittest/executor/test_layering.py`` track
+the remaining engine imports from the frontend. Import the submodules directly.
 """

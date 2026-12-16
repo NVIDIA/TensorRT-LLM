@@ -34,6 +34,8 @@ from transformers.image_processing_backends import TorchvisionBackend
 
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
+                                                 has_multimodal_input)
 from tensorrt_llm.logger import logger
 
 
@@ -160,7 +162,50 @@ def normalize_vision_pixels(
             BLOCK=1024,
             num_warps=4,
         )
+        # The LRU may evict a table created on another stream while this lookup is in flight.
+        table.record_stream(torch.cuda.current_stream(pixel_values.device))
     return output
+
+
+def _qwen_vision_batch(
+    multimodal_params: List[MultimodalParams],
+    prepare_pixels: Optional[Callable] = None,
+) -> Dict[str, torch.Tensor]:
+    pixels = []
+    grids = []
+    for modality, pixel_key in (("image", "pixel_values"),
+                                ("video", "pixel_values_videos")):
+        for param in multimodal_params:
+            assert param.multimodal_data is not None
+            bucket = param.multimodal_data.get(modality)
+            if bucket is None:
+                continue
+            value = bucket[pixel_key]
+            if prepare_pixels is not None:
+                value = prepare_pixels(value, bucket)
+            pixels.append(value)
+            grids.append(bucket[f"{modality}_grid_thw"])
+    return {
+        "pixel_values": pixels[0] if len(pixels) == 1 else torch.cat(pixels),
+        "grid_thw": grids[0] if len(grids) == 1 else torch.cat(grids),
+    }
+
+
+def _qwen3vl_prepare_pixels(value: torch.Tensor,
+                            bucket: dict[str, Any]) -> torch.Tensor:
+    if value.dtype == torch.uint8:
+        shape = value.shape
+        return normalize_vision_pixels(value.view(
+            -1, 3, shape[-1] // 3), bucket["vision_normalization"]).view(shape)
+    if value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"Unsupported pixel dtype: {value.dtype}")
+    return value
+
+
+def _qwen3vl_build_batched_input(
+    multimodal_params: list[MultimodalParams], ) -> dict[str, Any]:
+    """Pack image patches and grids first, followed by video."""
+    return _qwen_vision_batch(multimodal_params, _qwen3vl_prepare_pixels)
 
 
 _MULTIMODAL_ENV_NAME = "TLLM_MULTIMODAL_DISAGGREGATED"
@@ -173,9 +218,7 @@ def _is_mm_disagg() -> bool:
 
 
 def has_raw_multimodal_payload(param: MultimodalParams) -> bool:
-    multimodal_data = param.multimodal_data or {}
-    return any(
-        multimodal_data.get(m) is not None for m in ("image", "video", "audio"))
+    return has_multimodal_input(param.multimodal_data, MEDIA_MODALITIES)
 
 
 # Processor *output* keys that transformers 5.x's
@@ -538,7 +581,8 @@ def get_attached_multimodal_embeddings(
             else:
                 embeds = embeds[start:end]
         elif isinstance(embeds, list):
-            # Legacy paths can attach a list of full-request output pieces.
+            # A list holds full-request output pieces from legacy paths, or a
+            # chunk-local attachment's per-item views, joined here on the device.
             embeds = _concat_embeddings(embeds)
             param.multimodal_data["multimodal_embedding"] = embeds
         if not isinstance(embeds, torch.Tensor):
@@ -687,6 +731,23 @@ def _as_copy_index(index: torch.Tensor,
     return index.to(device=destination.device,
                     dtype=torch.long,
                     non_blocking=True)
+
+
+def apply_prompt_embeds_overlay(
+    embedding_layer: Embedding,
+    input_ids: torch.Tensor,
+    inputs_embeds: Optional[torch.Tensor],
+    prompt_embeds_overlay: Tuple[torch.Tensor, torch.Tensor],
+) -> torch.Tensor:
+    """Write ``(dst_rows [K], src_rows [K, H])`` into ``inputs_embeds`` ([N, H], in place).
+
+    ``inputs_embeds`` is None for a text-only pass; it is then looked up from ``input_ids``.
+    """
+    dst_rows, src_rows = prompt_embeds_overlay
+    if inputs_embeds is None:
+        inputs_embeds = embedding_layer(input_ids)
+    inputs_embeds.index_copy_(0, dst_rows, src_rows.to(inputs_embeds.dtype))
+    return inputs_embeds
 
 
 def fuse_input_embeds(
@@ -1268,6 +1329,7 @@ def multiscale_forward(model,
         s2_batched_forward(model, x, b) if split_forward else model(x)
         for x in input_multiscale
     ]
+    outs_prefix_multiscale = []
     if num_prefix_token > 0:
         outs_prefix_multiscale = [
             out[:, :num_prefix_token] for out in outs_multiscale

@@ -35,7 +35,7 @@ from tensorrt_llm.inputs.registry import (
     DefaultInputProcessor,
     create_input_processor,
 )
-from tensorrt_llm.llmapi.llm import BaseLLM
+from tensorrt_llm.llmapi.llm import LLM
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -164,10 +164,12 @@ def test_full_request_encoder_accepts_preprocessed_refs_without_output_lengths(
         _FakeVisionLanguageModel,
         RefsOnlyProcessor,
     )
-    llm = object.__new__(BaseLLM)
+    llm = object.__new__(LLM)
     llm.shutdown = Mock()
-    llm.input_processor = create_input_processor("/ckpt", None)
-    llm.input_processor.multimodal_hashing_supported = False
+    processor = create_input_processor("/ckpt", None)
+    assert isinstance(processor, RefsOnlyProcessor)
+    processor.multimodal_hashing_supported = False
+    llm.input_processor = processor
     llm._encode_only = False
     llm._hf_model_config = llm._post_processor_hook = None
     llm.args = SimpleNamespace(
@@ -258,6 +260,7 @@ def test_vision_gpu_normalize_requires_model_opt_in(
         )
     options = {} if enabled is None else {"vision_gpu_normalize": enabled}
     processor = create_input_processor("/ckpt", object(), **options)
+    assert isinstance(processor, _RecordingInputProcessor)
     if enabled is None:
         assert "vision_gpu_normalize" not in processor.kwargs
     else:

@@ -90,6 +90,7 @@ def test_model_loader_snapshots_final_policy_before_draft_reset(
     requested = "native" if outcome == "native" else "auto"
     checkpoint_loader = construct_checkpoint_loader(None, "HF", checkpoint_io_policy=requested)
     weight_loader = checkpoint_loader.weight_loader
+    assert isinstance(weight_loader, HfWeightLoader)
     weights = {"model.weight": object()}
     monkeypatch.setattr(weight_loader, "_load_weights_native", MagicMock(return_value=weights))
     monkeypatch.setattr(weight_loader, "_active_communicator", lambda: None)
@@ -171,6 +172,7 @@ def test_hf_subclass_disk_loads_report_final_native_policy(
         None, checkpoint_format, checkpoint_io_policy=requested
     )
     weight_loader = checkpoint_loader.weight_loader
+    assert isinstance(weight_loader, HfWeightLoader)
     native_load = MagicMock(return_value={})
     assert checkpoint_io_policy_metadata(checkpoint_loader, weights_preloaded=False) is None
     monkeypatch.setattr(weight_loader, "_load_weights_native", native_load)
@@ -212,6 +214,7 @@ def test_unobserved_checkpoint_policy_is_not_reported_as_native(loader_kind: str
         checkpoint_loader = HfCheckpointLoader()
     weights_preloaded = loader_kind in ("mx", "preloaded")
     if weights_preloaded:
+        assert isinstance(checkpoint_loader.weight_loader, HfWeightLoader)
         checkpoint_loader.weight_loader._last_checkpoint_io_status.effective = "native"
 
     assert (
@@ -231,7 +234,7 @@ def test_hf_subclasses_keep_polymorphic_load_weights(
     )
     weights = {"subclass.weight": object()}
     checkpoint_loader.load_weights = MagicMock(return_value=weights)
-    if loader_cls is MXCheckpointLoader:
+    if isinstance(checkpoint_loader, MXCheckpointLoader):
         # `__new__` skips MXCheckpointLoader.__init__, which clears this flag.
         checkpoint_loader._p2p_succeeded = False
     reader_session = MagicMock(side_effect=AssertionError("subclasses must not read ahead"))
@@ -266,14 +269,15 @@ def test_hf_subclasses_keep_polymorphic_load_weights(
 def test_context_only_loading_keeps_unused_checkpoint_tensors_lazy(
     monkeypatch: pytest.MonkeyPatch, policy: str, via_model_loader: bool
 ) -> None:
-    loader = HfCheckpointLoader(weight_loader=HfWeightLoader(checkpoint_io_policy=policy))
+    weight_loader = HfWeightLoader(checkpoint_io_policy=policy)
+    loader = HfCheckpointLoader(weight_loader=weight_loader)
     lazy_weights = {"layers.0.weight": object(), "layers.39.weight": object()}
     lazy_load = MagicMock(return_value=lazy_weights)
     eager_load = MagicMock(side_effect=AssertionError("must not read unused decoder tensors"))
     reader_session = MagicMock(side_effect=AssertionError("must not prefetch decoder tensors"))
-    monkeypatch.setattr(loader.weight_loader, "_load_lazy_safetensors", lazy_load)
-    monkeypatch.setattr(loader.weight_loader, "_load_weights_native", eager_load)
-    monkeypatch.setattr(loader.weight_loader, "open_weight_session", reader_session)
+    monkeypatch.setattr(weight_loader, "_load_lazy_safetensors", lazy_load)
+    monkeypatch.setattr(weight_loader, "_load_weights_native", eager_load)
+    monkeypatch.setattr(weight_loader, "open_weight_session", reader_session)
     model = SimpleNamespace(model=SimpleNamespace(disagg_context_only=True), load_weights=object())
     options = dict(mapping=Mapping(), model=model, use_consolidated=True)
 
@@ -297,7 +301,7 @@ def test_context_only_loading_keeps_unused_checkpoint_tensors_lazy(
     lazy_load.assert_called_once_with("/checkpoint", True)
     eager_load.assert_not_called()
     reader_session.assert_not_called()
-    status = loader.weight_loader.last_checkpoint_io_status
+    status = weight_loader.last_checkpoint_io_status
     assert status.requested == policy
     assert status.selected == status.effective == "native"
     assert not status.activated
@@ -641,15 +645,15 @@ def test_ranks_exchange_tensor_names_only_within_their_node(
     [
         # Ranks on other nodes reach rank 0 through its routable address.
         ("10.0.0.7", None),
-        # A hostname label longer than 63 characters cannot be encoded, so rank 0
-        # hosts the store on loopback, which the ranks of its own node can reach.
-        (UnicodeError("label too long"), None),
+        # A hostname can resolve to loopback (Debian maps it to 127.0.1.1), which
+        # the ranks of rank 0's own node can reach.
+        ("127.0.1.1", None),
         # When rank 0 cannot host the store, it broadcasts the reason.
         ("10.0.0.7", "address already in use"),
     ],
 )
 def test_rank_zero_hosts_the_rendezvous_store(
-    monkeypatch: pytest.MonkeyPatch, host_address: str | Exception, error: str | None
+    monkeypatch: pytest.MonkeyPatch, host_address: str, error: str | None
 ) -> None:
     import torch.distributed as dist
 
@@ -660,13 +664,7 @@ def test_rank_zero_hosts_the_rendezvous_store(
     monkeypatch.setattr(_utils, "mpi_rank", lambda: 0)
     monkeypatch.setattr(_utils, "mpi_world_size", lambda: 2)
     monkeypatch.setattr(socket, "gethostname", lambda: "node0")
-
-    def gethostbyname(name: str) -> str:
-        if isinstance(host_address, Exception):
-            raise host_address
-        return host_address
-
-    monkeypatch.setattr(socket, "gethostbyname", gethostbyname)
+    monkeypatch.setattr(socket, "gethostbyname", lambda name: host_address)
     broadcast = []
 
     class Comm:
@@ -707,11 +705,10 @@ def test_rank_zero_hosts_the_rendezvous_store(
 
     with distributed_initialization.model_streamer_torch_distributed(0, 2):
         pass
-    address = "127.0.0.1" if isinstance(host_address, Exception) else host_address
     tcp_store.assert_called_once_with(
-        address, 0, 2, is_master=True, timeout=ANY, wait_for_workers=False
+        host_address, 0, 2, is_master=True, timeout=ANY, wait_for_workers=False
     )
-    assert broadcast == [(address, 41234, address == "127.0.0.1", None)]
+    assert broadcast == [(host_address, 41234, host_address == "127.0.1.1", None)]
     assert initialized == [{"backend": "nccl", "rank": 0, "world_size": 2, "store": store}]
     assert os.environ["MASTER_ADDR"] == "10.9.9.9"
     assert os.environ["MASTER_PORT"] == "1"
@@ -885,6 +882,7 @@ def test_construct_checkpoint_loader_falls_back_before_incompatible_request(
         **options,
     )
 
+    assert isinstance(loader.weight_loader, HfWeightLoader)
     assert loader.weight_loader.checkpoint_io_policy == "native"
     status = loader.weight_loader.last_checkpoint_io_status
     assert status.requested == "rank_striped_read_ahead"
@@ -910,6 +908,7 @@ def test_construct_checkpoint_loader_preserves_explicit_loader_on_fallback(
     )
 
     assert loader is provided_loader
+    assert isinstance(provided_loader.weight_loader, HfWeightLoader)
     assert provided_loader.weight_loader.checkpoint_io_policy == "native"
     status = provided_loader.weight_loader.last_checkpoint_io_status
     assert status.requested == "rank_striped_read_ahead"
@@ -952,6 +951,7 @@ def test_auto_selects_native_for_incompatible_config_without_warning(
         checkpoint_io_policy=CheckpointIOPolicy.AUTO,
     )
 
+    assert isinstance(loader.weight_loader, HfWeightLoader)
     status = loader.weight_loader.last_checkpoint_io_status
     assert status.requested == "auto"
     assert status.selected == "native"
@@ -1031,6 +1031,7 @@ def test_construct_checkpoint_loader_detects_custom_hf_wrapper(
     )
 
     assert isinstance(loader, _CustomCheckpointLoader)
+    assert isinstance(loader.weight_loader, HfWeightLoader)
     assert loader.weight_loader.checkpoint_io_policy == "native"
     warning.assert_called_once()
     assert "checkpoint loader is not the built-in" in warning.call_args.args[0]
@@ -1177,10 +1178,8 @@ def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events = []
-    checkpoint_loader = HfCheckpointLoader(
-        weight_loader=HfWeightLoader(checkpoint_io_policy="rank_striped_read_ahead")
-    )
-    weight_loader = checkpoint_loader.weight_loader
+    weight_loader = HfWeightLoader(checkpoint_io_policy="rank_striped_read_ahead")
+    checkpoint_loader = HfCheckpointLoader(weight_loader=weight_loader)
     weights = {"model.weight": object()}
     session_kwargs = {}
 

@@ -8,23 +8,27 @@ import binascii
 import pickletools  # nosec B403
 import struct
 import sys
+import threading
+import weakref
 import zipfile
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import (Any, Collection, Coroutine, Dict, List, NamedTuple,
-                    Optional, Tuple, TypedDict, Union)
+from typing import (Any, Callable, Collection, Coroutine, Dict, Iterable, List,
+                    NamedTuple, Optional, Tuple, TypedDict, Union)
 from urllib.parse import urlparse
 
 import numpy as np
 import soundfile
 import torch
+from jinja2.exceptions import TemplateError
 from PIL import Image
 from torchvision.transforms import ToTensor
 from transformers import AutoProcessor, PreTrainedTokenizerBase, ProcessorMixin
 from transformers.utils import logging
+from transformers.utils.chat_template_utils import render_jinja_template
 
 from tensorrt_llm.inputs.chat_template_guard import \
     validate_chat_template_kwargs
@@ -43,6 +47,8 @@ from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
 from tensorrt_llm.inputs.multimodal_data import VideoData as VideoData
+from tensorrt_llm.inputs.qwen4_thinking import (
+    is_qwen4_tokenizer, normalize_qwen4_chat_template_kwargs)
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
                                           MultimodalPlaceholderPlacement)
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
@@ -66,15 +72,6 @@ def load_base64_image(parsed_url: str) -> Image.Image:
     content = base64.b64decode(data)
     image = _load_and_convert_image(BytesIO(content))
     return image
-
-
-def load_base64_image_embeds(str_content: str) -> torch.Tensor:
-    content_bytes = base64.b64decode(str_content)
-    with BytesIO(content_bytes) as buf:
-        image_data: torch.Tensor = torch.load(buf,
-                                              weights_only=True,
-                                              map_location="cpu")
-    return image_data
 
 
 # A ``torch.save`` pickle of one tensor is a single call
@@ -489,7 +486,36 @@ def _b64decode_strict(text: str, strip_whitespace: bool = False) -> bytes:
     return b"".join(parts)
 
 
-def load_base64_tensor(data: str, *, max_bytes: int) -> torch.Tensor:
+def _check_values(tensor: torch.Tensor, max_abs: float) -> None:
+    """Reject NaN, Inf and values outside ``[-max_abs, max_abs]``."""
+    if tensor.numel():
+        # amin/amax propagate NaN and read a strided view in place; Python
+        # floats avoid rounding the bound to the tensor's dtype.
+        dims = tuple(range(tensor.dim()))
+        low = float(torch.amin(tensor, dim=dims))
+        high = float(torch.amax(tensor, dim=dims))
+        if not (-max_abs <= low and high <= max_abs):
+            raise ValueError(f"Tensor payload holds NaN, Inf or values "
+                             f"outside +-{max_abs}.")
+
+
+def load_base64_tensor(data: str,
+                       *,
+                       max_bytes: int,
+                       max_abs: Optional[float] = None) -> torch.Tensor:
+    """Decode one tensor from base64-encoded ``torch.save`` bytes.
+
+    See :func:`load_base64_tensor_sized`, which also returns the decoded size.
+    """
+    return load_base64_tensor_sized(data, max_bytes=max_bytes,
+                                    max_abs=max_abs)[0]
+
+
+def load_base64_tensor_sized(
+        data: str,
+        *,
+        max_bytes: int,
+        max_abs: Optional[float] = None) -> tuple[torch.Tensor, int]:
     """Decode one tensor from base64-encoded ``torch.save`` bytes.
 
     The payload is never unpickled: its archive and pickle are checked and the
@@ -509,9 +535,12 @@ def load_base64_tensor(data: str, *, max_bytes: int) -> torch.Tensor:
         max_bytes: Upper bound on the decoded ``torch.save`` file, which
             holds about 1.5 KB of records besides the tensor's storage; a
             positive int of at most ``sys.maxsize``.
+        max_abs: If set, NaN, Inf and values whose magnitude exceeds it are
+            refused.
 
     Returns:
-        The decoded tensor on CPU.
+        The decoded tensor on CPU, and the size of the decoded ``torch.save``
+        file in bytes.
 
     Raises:
         TypeError: ``data`` is not a string.
@@ -565,20 +594,28 @@ def load_base64_tensor(data: str, *, max_bytes: int) -> torch.Tensor:
         raise ValueError(f"Tensor payload is {len(content)} bytes, over the "
                          f"{max_bytes}-byte limit.")
     spec, storage = _read_tensor_archive(content, max_bytes)
-    return storage.view(spec.dtype).as_strided(spec.size, spec.stride,
-                                               spec.offset)
+    tensor = storage.view(spec.dtype).as_strided(spec.size, spec.stride,
+                                                 spec.offset)
+    if max_abs is not None:
+        _check_values(tensor, max_abs)
+    return tensor, len(content)
 
 
-async def async_load_base64_tensor(data: str, *,
-                                   max_bytes: int) -> torch.Tensor:
+async def async_load_base64_tensor(
+        data: str,
+        *,
+        max_bytes: int,
+        max_abs: Optional[float] = None) -> torch.Tensor:
     """Run :func:`load_base64_tensor` off the event loop.
 
     It runs on the media decode executor ``BaseMediaIO`` publishes, else on
     the loop's default executor.
     """
+    kwargs = {} if max_abs is None else {"max_abs": max_abs}
     return await BaseMediaIO._run_in_executor(load_base64_tensor,
                                               data,
-                                              max_bytes=max_bytes)
+                                              max_bytes=max_bytes,
+                                              **kwargs)
 
 
 def load_image(image: Union[str, Image.Image],
@@ -866,6 +903,25 @@ class ConversationMessage(TypedDict, total=False):
     tools: List[Dict[str, Any]]
 
 
+async def gather_or_cancel(*aws: Any) -> List[Any]:
+    """`asyncio.gather` that cancels the others when one fails, then raises."""
+    tasks = [asyncio.ensure_future(aw) for aw in aws]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+def close_pending_loads(items: Iterable[Any]) -> None:
+    """Close the never-started load coroutines among `items`."""
+    for item in items:
+        if asyncio.iscoroutine(item):
+            item.close()
+
+
 class MultimodalDataTracker:
     """Tracks and manages multimodal data for both sync and async processing."""
 
@@ -874,6 +930,7 @@ class MultimodalDataTracker:
         model_type: str,
         multimodal_server_config: Optional[MultimodalServerConfig] = None,
         request_media_io_kwargs: Optional[Dict[str, Dict[str, Any]]] = None,
+        charge_embeddings: bool = True,
     ):
         self._model_type = model_type
         self._data = defaultdict[str, list](list)
@@ -888,6 +945,16 @@ class MultimodalDataTracker:
         # `add_data` (skipping `is_embedding=True` items — the interleave
         # manifest addresses raw payload only).
         self._item_order: list[dict[str, Union[str, int]]] = []
+        # The same entries for every item, embeddings included, in send
+        # order; `index` counts both kinds. Placeholder insertion follows it.
+        self._placeholder_order: list[dict[str, Union[str, int]]] = []
+        # Base64 characters charged for the request's embeddings parts so far.
+        self._embedding_payload_chars = 0
+        # Embeddings parts of this request that may decode at once, so one
+        # request cannot queue thousands of jobs on the shared media pool.
+        self.embedding_decode_slots = asyncio.Semaphore(8)
+        # Off when the request's media is discarded, not decoded.
+        self._charge_embeddings = charge_embeddings
         self._multimodal_server_config = multimodal_server_config if multimodal_server_config is not None else MultimodalServerConfig(
         )
         # Per-request override merged with the server default at media-load
@@ -905,8 +972,9 @@ class MultimodalDataTracker:
         """Retrieve all collected multimodal data and embeddings.
 
         All coroutines across all modalities (and across _data/_embeddings) are
-        gathered concurrently in a single asyncio.gather call, so e.g. image
-        downloads and video downloads overlap instead of running sequentially.
+        gathered concurrently, so e.g. image downloads and video downloads
+        overlap instead of running sequentially. The first failure cancels the
+        loads still running and is raised once they have stopped.
         """
 
         async def _retrieve(
@@ -919,7 +987,7 @@ class MultimodalDataTracker:
             if not pairs:
                 return None
             modality_keys, coroutines = zip(*pairs)
-            results = await asyncio.gather(*coroutines)
+            results = await gather_or_cancel(*coroutines)
             out: dict[str, list] = defaultdict(list)
             for modality, result in zip(modality_keys, results):
                 out[modality].append(result)
@@ -929,7 +997,7 @@ class MultimodalDataTracker:
             return None, None
         # _data and _embeddings also gathered concurrently
         with _time_input_processing("media_load"):
-            data_result, embed_result = await asyncio.gather(
+            data_result, embed_result = await gather_or_cancel(
                 _retrieve(self._data), _retrieve(self._embeddings))
         return data_result, embed_result
 
@@ -946,13 +1014,15 @@ class MultimodalDataTracker:
         Placeholder counts and `item_order` are unaffected; `add_data` builds
         both synchronously.
         """
+        self.close_pending()
+        return None, None
+
+    def close_pending(self) -> None:
+        """Close the parked loads without running them; see `discard_all_async`."""
         for pending in (self._data, self._embeddings):
             for items in pending.values():
-                for item in items:
-                    if asyncio.iscoroutine(item):
-                        item.close()
+                close_pending_loads(items)
             pending.clear()
-        return None, None
 
     def retrieve_all_sync(
         self
@@ -971,6 +1041,32 @@ class MultimodalDataTracker:
 
         return _retrieve(self._data), _retrieve(self._embeddings)
 
+    def charge_embedding_payload(self,
+                                 num_chars: int,
+                                 max_bytes: int,
+                                 *,
+                                 setting: Optional[str] = None,
+                                 min_part_bytes: int = 0) -> None:
+        """Charge a base64 embeddings payload against the request's byte limit.
+
+        Each payload counts as at least `min_part_bytes` decoded bytes, so the
+        limit also bounds how many parts a request carries. Raises
+        `ValueError` once the request's payloads together could decode to more
+        than `max_bytes`, before any of them is decoded. `setting` names where
+        the limit is configured, for the error message.
+        """
+        if not self._charge_embeddings:
+            return
+        self._embedding_payload_chars += max(num_chars, min_part_bytes * 4 // 3)
+        max_chars = 4 * ((max_bytes + 2) // 3)
+        if self._embedding_payload_chars > max_chars:
+            source = f" set by {setting}" if setting else ""
+            floor = (f"; each part counts as at least {min_part_bytes} bytes"
+                     if min_part_bytes else "")
+            raise ValueError(
+                f"Embedding payloads in this request exceed the {max_bytes}-"
+                f"byte limit{source}{floor}.")
+
     def add_data(self,
                  media_type: str,
                  data: Union[Coroutine, Any],
@@ -986,6 +1082,11 @@ class MultimodalDataTracker:
                 "index": len(self._data[media_type]),
                 "placeholder": placeholder,
             })
+        self._placeholder_order.append({
+            "modality": media_type,
+            "index": current_count - 1,
+            "placeholder": placeholder,
+        })
         (self._embeddings
          if is_embedding else self._data)[media_type].append(data)
         if placeholder:
@@ -1016,13 +1117,33 @@ class MultimodalDataTracker:
         actually emits — preserving per-modality send order as the tie
         break.
         """
+        return self._in_prompt_order(self._item_order)
+
+    def placeholder_order(self,
+                          start: int = 0) -> List[Dict[str, Union[str, int]]]:
+        """`item_order`'s entries for every item, embeddings included.
+
+        Here `index` counts the item's modality across raw media and
+        embeddings alike. `start` drops the items added before it, so a
+        message can order only its own items.
+        """
+        return self._in_prompt_order(self._placeholder_order[start:])
+
+    def num_items(self) -> int:
+        """Number of items added so far, embeddings included."""
+        return len(self._placeholder_order)
+
+    def _in_prompt_order(
+        self, entries: List[Dict[str, Union[str, int]]]
+    ) -> List[Dict[str, Union[str, int]]]:
+        """Sort entries by the template's modality order, if it declares one."""
         prompt_order = MULTIMODAL_PLACEHOLDER_REGISTRY.get_prompt_modality_order(
             self._model_type)
         if not prompt_order:
-            return list(self._item_order)
+            return list(entries)
         rank = {m: i for i, m in enumerate(prompt_order)}
         return sorted(
-            self._item_order,
+            entries,
             key=lambda e:
             (rank.get(e["modality"], len(prompt_order)), e["index"]),
         )
@@ -1319,13 +1440,62 @@ def _resolve_content_format(model_type: str,
     return ContentFormat.STRING
 
 
+def _infer_mm_modality(placeholder: str) -> str:
+    """Infer OpenAI content modality from a multimodal placeholder string."""
+    lower = placeholder.lower()
+    if "video" in lower:
+        return "video"
+    if "audio" in lower or "so_embedding" in lower:
+        return "audio"
+    return "image"
+
+
+def _split_text_and_mm_placeholders(
+    text: str,
+    mm_placeholder_count: dict[str, int],
+) -> list[tuple[str, str]]:
+    """Split inline placeholders out of ``text`` and append remaining media modalities."""
+    segments: list[tuple[str, str]] = []
+    remaining = {
+        ph: count
+        for ph, count in mm_placeholder_count.items() if count > 0
+    }
+    placeholders = sorted(remaining, key=len, reverse=True)
+    pos = 0
+    while text and any(remaining.values()):
+        best_idx = -1
+        best_ph = None
+        for ph in placeholders:
+            if not remaining[ph]:
+                continue
+            idx = text.find(ph, pos)
+            if idx != -1 and (best_idx == -1 or idx < best_idx):
+                best_idx = idx
+                best_ph = ph
+        if best_ph is None:
+            break
+        if best_idx > pos:
+            segments.append(("text", text[pos:best_idx]))
+        segments.append(("media", _infer_mm_modality(best_ph)))
+        remaining[best_ph] -= 1
+        pos = best_idx + len(best_ph)
+    if text[pos:]:
+        segments.append(("text", text[pos:]))
+    for ph, count in remaining.items():
+        modality = _infer_mm_modality(ph)
+        for _ in range(count):
+            segments.append(("media", modality))
+    return segments
+
+
 def _build_openai_content(
         conv: ConversationMessage,
         mm_placeholder_count: dict[str, int]) -> list[dict[str, Any]]:
     """Reconstruct OpenAI-style content list from a ConversationMessage.
 
-    Uses `content_parts` (preserving media position) when available, otherwise falls back to placing
-    text first then media items.
+    Uses `content_parts` (preserving media position) when available. Otherwise,
+    splits any placeholders already present in `content` in place and appends
+    remaining media items after the text.
     """
     content_list: list[dict[str, Any]] = []
     content_parts = conv.get("content_parts")
@@ -1337,21 +1507,15 @@ def _build_openai_content(
             elif isinstance(part, dict):
                 media_type = part.get("type", "image")
                 content_list.append({"type": media_type})
-    else:
-        # Fallback: text first, then media placeholders
-        text = conv.get("content", "")
-        if text:
-            content_list.append({"type": "text", "text": text})
-        for placeholder, count in mm_placeholder_count.items():
-            # Infer modality from placeholder (e.g. "<image>" -> "image")
-            modality = "image"
-            if "video" in placeholder.lower():
-                modality = "video"
-            elif "audio" in placeholder.lower(
-            ) or "so_embedding" in placeholder.lower():
-                modality = "audio"
-            for _ in range(count):
-                content_list.append({"type": modality})
+        return content_list
+
+    text = conv.get("content", "")
+    for kind, value in _split_text_and_mm_placeholders(text,
+                                                       mm_placeholder_count):
+        if kind == "text":
+            content_list.append({"type": "text", "text": value})
+        else:
+            content_list.append({"type": value})
 
     return content_list
 
@@ -1374,6 +1538,1145 @@ def _openai_chat_messages(
     return messages
 
 
+_ROLE_PROBE = "trtllm-chat-template-role-probe"
+_SECOND_ROLE_PROBE = "trtllm-chat-template-second-role-probe"
+# What a renderer may raise for a conversation it does not accept. One written
+# in Python may also assert, or leave a role unimplemented.
+_RENDER_ERRORS = (TemplateError, TypeError, KeyError, IndexError, ValueError,
+                  AttributeError, AssertionError, NotImplementedError)
+
+
+class _DeveloperRolePolicy(NamedTuple):
+    drops_developer: bool
+    accepts_multiple_system: bool
+    drops_nonleading_developer: bool = False
+    drops_late_developer: bool = False
+
+
+_CACHE_MISS = object()
+_UNHASHABLE = object()
+_JINJA_CACHE_MAXSIZE = 256
+_NATIVE_PER_TOKENIZER_CACHE_MAXSIZE = 128
+
+_JINJA_ROLE_BLOCKS_CACHE: "OrderedDict[tuple[Any, ...], bool]" = OrderedDict()
+_JINJA_DEVELOPER_POLICY_CACHE: "OrderedDict[tuple[Any, ...], _DeveloperRolePolicy]" = (
+    OrderedDict())
+_JINJA_LATE_SYSTEM_CACHE: "OrderedDict[tuple[Any, ...], bool]" = OrderedDict()
+_JINJA_CACHE_LOCK = threading.Lock()
+
+# Per tokenizer that renders in Python: developer-role and late-system policy.
+_NATIVE_ROLE_BLOCKS_CACHE: "weakref.WeakKeyDictionary[Any, OrderedDict[tuple[Any, ...], bool]]" = (
+    weakref.WeakKeyDictionary())
+_NATIVE_DEVELOPER_POLICY: "weakref.WeakKeyDictionary[Any, OrderedDict[tuple[Any, ...], _DeveloperRolePolicy]]" = (
+    weakref.WeakKeyDictionary())
+_NATIVE_ACCEPTS_LATE_SYSTEM: "weakref.WeakKeyDictionary[Any, OrderedDict[tuple[Any, ...], bool]]" = (
+    weakref.WeakKeyDictionary())
+_NATIVE_RENDERER_DROPS_DEVELOPER_LOCK = threading.Lock()
+
+
+def _freeze_probe_option(value: Any) -> Any:
+    """Convert nested JSON/Python rendering options into a hashable cache key."""
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return (type(value), value)
+    if isinstance(value, dict):
+        items = []
+        for k, v in value.items():
+            fk = _freeze_probe_option(k)
+            fv = _freeze_probe_option(v)
+            if fk is _UNHASHABLE or fv is _UNHASHABLE:
+                return _UNHASHABLE
+            items.append((fk, fv))
+        return ("dict", tuple(items))
+    if isinstance(value, (list, tuple)):
+        frozen = []
+        for v in value:
+            fv = _freeze_probe_option(v)
+            if fv is _UNHASHABLE:
+                return _UNHASHABLE
+            frozen.append(fv)
+        return (type(value).__name__, tuple(frozen))
+    if isinstance(value, (set, frozenset)):
+        frozen = []
+        for v in value:
+            fv = _freeze_probe_option(v)
+            if fv is _UNHASHABLE:
+                return _UNHASHABLE
+            frozen.append(fv)
+        return (type(value).__name__, frozenset(frozen))
+    return _UNHASHABLE
+
+
+def _contains_substring(value: Any, needle: str) -> bool:
+    if isinstance(value, str):
+        return needle in value
+    if isinstance(value, dict):
+        return any(
+            _contains_substring(k, needle) or _contains_substring(v, needle)
+            for k, v in value.items())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_substring(item, needle) for item in value)
+    return False
+
+
+_PROBE_BASE = "trtllm-chat-template-"
+
+
+def _pick_probe_prefix(*option_values: Any) -> str:
+    """Return a probe prefix that cannot collide with real render options."""
+    if not any(_contains_substring(v, _PROBE_BASE) for v in option_values):
+        return _ROLE_PROBE
+    counter = 1
+    while True:
+        candidate = f"{_PROBE_BASE}c{counter}-"
+        if not any(_contains_substring(v, candidate) for v in option_values):
+            return candidate
+        counter += 1
+
+
+def _probe_marker(prefix: str, index: int) -> str:
+    """Return a prefix-free, collision-free probe marker for ``index``."""
+    if prefix == _ROLE_PROBE:
+        if index == 0:
+            return _ROLE_PROBE
+        if index == 1:
+            return _SECOND_ROLE_PROBE
+        return f"{_PROBE_BASE}role-m{index + 1}-probe"
+    return f"{prefix}m{index + 1}-probe"
+
+
+def _probe_options_cache_key(
+    tools: Optional[list[dict[str, Any]]],
+    documents: Optional[list[dict[str, str]]],
+    add_generation_prompt: bool,
+    chat_template_kwargs: Optional[dict[str, Any]],
+) -> Any:
+    frozen = _freeze_probe_option(
+        (tools, documents, add_generation_prompt, chat_template_kwargs or None))
+    return None if frozen is _UNHASHABLE else frozen
+
+
+def _lru_get(cache: "OrderedDict[Any, Any]", key: Any) -> Any:
+    if key in cache:
+        cache.move_to_end(key)
+        return cache[key]
+    return _CACHE_MISS
+
+
+def _lru_put(cache: "OrderedDict[Any, Any]", key: Any, value: Any,
+             maxsize: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
+
+
+def _jinja_cached_probe(
+    cache: "OrderedDict[Any, Any]",
+    key: Any,
+    compute: Callable[[], Any],
+) -> Any:
+    if key is None:
+        return compute()
+    with _JINJA_CACHE_LOCK:
+        cached = _lru_get(cache, key)
+        if cached is not _CACHE_MISS:
+            return cached
+    value = compute()
+    with _JINJA_CACHE_LOCK:
+        _lru_put(cache, key, value, _JINJA_CACHE_MAXSIZE)
+    return value
+
+
+def _native_cached_probe(
+    store: "weakref.WeakKeyDictionary[Any, OrderedDict[Any, Any]]",
+    tokenizer: Any,
+    key: Any,
+    compute: Callable[[], Any],
+) -> Any:
+    if key is None:
+        return compute()
+    with _NATIVE_RENDERER_DROPS_DEVELOPER_LOCK:
+        try:
+            cache = store.get(tokenizer)
+        except TypeError:
+            cacheable = False
+        else:
+            cacheable = True
+            if cache is not None:
+                cached = _lru_get(cache, key)
+                if cached is not _CACHE_MISS:
+                    return cached
+    value = compute()
+    if not cacheable:
+        return value
+    with _NATIVE_RENDERER_DROPS_DEVELOPER_LOCK:
+        try:
+            cache = store.get(tokenizer)
+            if cache is None:
+                cache = OrderedDict()
+                store[tokenizer] = cache
+            _lru_put(cache, key, value, _NATIVE_PER_TOKENIZER_CACHE_MAXSIZE)
+        except TypeError:
+            pass
+    return value
+
+
+def _probe_msg(role: str,
+               text: str,
+               *,
+               as_blocks: bool = False) -> dict[str, Any]:
+    if as_blocks:
+        return {"role": role, "content": [{"type": "text", "text": text}]}
+    return {"role": role, "content": text}
+
+
+def _renders_conversation(render: Callable[[list[dict[str, Any]]], Any],
+                          conversation: list[dict[str, Any]],
+                          expected_tokens: tuple[str, ...], label: str) -> bool:
+    try:
+        rendered = render(conversation)
+    except _RENDER_ERRORS as error:
+        logger.debug("A chat renderer rejects %s: %r", label, error)
+        return False
+    return isinstance(rendered, str) and all(token in rendered
+                                             for token in expected_tokens)
+
+
+def _renders_role(
+    render: Callable[[list[dict[str, Any]]], Any],
+    role: str,
+    *,
+    role_as_blocks: Optional[Callable[[str], bool]] = None,
+    probe_prefix: str = _ROLE_PROBE,
+) -> bool:
+    """Whether ``render`` shows the content of a ``role`` message.
+
+    Decided by rendering one such message, followed by a user message, rather
+    than by reading the template or the renderer's code: a template may name a
+    role only to reject it. A renderer that raises shows nothing.
+    """
+    is_blocks = role_as_blocks or (lambda _role: False)
+    marker = _probe_marker(probe_prefix, 0)
+    return _renders_conversation(
+        render,
+        [
+            _probe_msg(role, marker, as_blocks=is_blocks(role)),
+            _probe_msg("user", "hi", as_blocks=is_blocks("user")),
+        ],
+        (marker, ),
+        f"a {role} message",
+    )
+
+
+def _probe_developer_policy(
+    render: Callable[[list[dict[str, Any]]], Any],
+    renderer: str,
+    *,
+    role_as_blocks: Optional[Callable[[str], bool]] = None,
+    probe_prefix: str = _ROLE_PROBE,
+) -> _DeveloperRolePolicy:
+    """Probe whether ``render`` drops developer messages and accepts >1 system message.
+
+    When developer messages are dropped, probes two leading system messages
+    first so renderers that accept multiple system messages pay only two probes
+    total. Strict templates that reject or drop a second system message fall
+    back to a single-system probe and record ``accepts_multiple_system=False``
+    so rewritten developer messages are merged into a single leading system
+    message instead of triggering template errors.
+    """
+    is_blocks = role_as_blocks or (lambda _role: False)
+    m0 = _probe_marker(probe_prefix, 0)
+    m1 = _probe_marker(probe_prefix, 1)
+    if _renders_role(render,
+                     "developer",
+                     role_as_blocks=is_blocks,
+                     probe_prefix=probe_prefix):
+        nonleading_ok = _renders_conversation(
+            render,
+            [
+                _probe_msg("system", m0, as_blocks=is_blocks("system")),
+                _probe_msg("developer", m1, as_blocks=is_blocks("developer")),
+                _probe_msg("user", "hi", as_blocks=is_blocks("user")),
+            ],
+            (m0, m1),
+            "a non-leading developer message",
+        )
+        late_ok = nonleading_ok and _renders_conversation(
+            render,
+            [
+                _probe_msg("user", "hi", as_blocks=is_blocks("user")),
+                _probe_msg("assistant", "ok", as_blocks=is_blocks("assistant")),
+                _probe_msg("developer", m0, as_blocks=is_blocks("developer")),
+                _probe_msg("user", "next", as_blocks=is_blocks("user")),
+            ],
+            (m0, ),
+            "a late developer message",
+        )
+        if nonleading_ok and late_ok:
+            return _DeveloperRolePolicy(drops_developer=False,
+                                        accepts_multiple_system=True,
+                                        drops_nonleading_developer=False,
+                                        drops_late_developer=False)
+        accepts_multi_sys = _renders_conversation(
+            render,
+            [
+                _probe_msg("system", m0, as_blocks=is_blocks("system")),
+                _probe_msg("system", m1, as_blocks=is_blocks("system")),
+                _probe_msg("user", "hi", as_blocks=is_blocks("user")),
+            ],
+            (m0, m1),
+            "multiple system messages",
+        )
+        can_use_sys = accepts_multi_sys or _renders_role(
+            render,
+            "system",
+            role_as_blocks=is_blocks,
+            probe_prefix=probe_prefix)
+        return _DeveloperRolePolicy(
+            drops_developer=False,
+            accepts_multiple_system=accepts_multi_sys,
+            drops_nonleading_developer=(not nonleading_ok) and can_use_sys,
+            drops_late_developer=(not late_ok) and can_use_sys,
+        )
+    if _renders_conversation(
+            render,
+        [
+            _probe_msg("system", m0, as_blocks=is_blocks("system")),
+            _probe_msg("system", m1, as_blocks=is_blocks("system")),
+            _probe_msg("user", "hi", as_blocks=is_blocks("user")),
+        ],
+        (m0, m1),
+            "multiple system messages",
+    ):
+        return _DeveloperRolePolicy(drops_developer=True,
+                                    accepts_multiple_system=True)
+    if _renders_role(render,
+                     "system",
+                     role_as_blocks=is_blocks,
+                     probe_prefix=probe_prefix):
+        return _DeveloperRolePolicy(drops_developer=True,
+                                    accepts_multiple_system=False)
+    logger.warning(
+        "Cannot tell whether %s renders developer messages: it rendered "
+        "neither a developer nor a system message. Developer messages are "
+        "passed to it unchanged.", renderer)
+    return _DeveloperRolePolicy(drops_developer=False,
+                                accepts_multiple_system=True)
+
+
+_SystemLayoutEntry = tuple[str, tuple[str, ...], Optional[int]]
+
+
+def _system_role_layout(
+    conversation: list[ConversationMessage],
+) -> tuple[_SystemLayoutEntry, ...]:
+    """Extract role sequence, per-call tool argument shapes, and tool-call link indices."""
+    call_id_to_index: dict[str, int] = {}
+    pre_call_index = 0
+    for message in conversation:
+        if str(message.get("role") or "user") == "assistant":
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, (list, tuple)) and tool_calls:
+                for tool_call in tool_calls:
+                    if isinstance(tool_call, dict):
+                        raw_id = tool_call.get("id")
+                        if isinstance(raw_id, str) and raw_id:
+                            call_id_to_index[raw_id] = pre_call_index
+                    pre_call_index += 1
+    used_call_indices: set[int] = {
+        call_id_to_index[raw_tc_id]
+        for message in conversation
+        if str(message.get("role") or "user") == "tool" and isinstance((
+            raw_tc_id := message.get("tool_call_id")), str)
+        and raw_tc_id in call_id_to_index
+    }
+    call_id_to_index.clear()
+    next_call_index = 0
+    next_unmatched_tool = 0
+    layout: list[_SystemLayoutEntry] = []
+    for message in conversation:
+        role = str(message.get("role") or "user")
+        if role == "assistant":
+            tool_calls = message.get("tool_calls")
+            styles: list[str] = []
+            if isinstance(tool_calls, (list, tuple)) and tool_calls:
+                for tool_call in tool_calls:
+                    style = "dict"
+                    tc_id: Optional[str] = None
+                    if isinstance(tool_call, dict):
+                        raw_id = tool_call.get("id")
+                        if isinstance(raw_id, str) and raw_id:
+                            tc_id = raw_id
+                        fn = tool_call.get("function")
+                        if isinstance(fn, dict) and "arguments" in fn:
+                            style = ("dict" if isinstance(
+                                fn["arguments"], dict) else "str")
+                    if tc_id is not None:
+                        call_id_to_index[tc_id] = next_call_index
+                    next_call_index += 1
+                    styles.append(style)
+            layout.append((role, tuple(styles), None))
+        elif role == "tool":
+            raw_tc_id = message.get("tool_call_id")
+            if isinstance(raw_tc_id, str) and raw_tc_id in call_id_to_index:
+                matched_idx = call_id_to_index[raw_tc_id]
+            else:
+                while (next_unmatched_tool in used_call_indices
+                       and next_unmatched_tool < next_call_index):
+                    next_unmatched_tool += 1
+                matched_idx = (next_unmatched_tool
+                               if next_unmatched_tool < next_call_index else 0)
+                if next_unmatched_tool < next_call_index:
+                    next_unmatched_tool += 1
+            used_call_indices.add(matched_idx)
+            layout.append((role, (), matched_idx))
+        else:
+            layout.append((role, (), None))
+    return tuple(layout)
+
+
+def _probe_accepts_system_layout(
+    render: Callable[[list[dict[str, Any]]], Any],
+    role_layout: tuple[_SystemLayoutEntry, ...],
+    *,
+    role_as_blocks: Optional[Callable[[str], bool]] = None,
+    probe_prefix: str = _ROLE_PROBE,
+) -> bool:
+    """Whether ``render`` accepts and emits every system/developer message in ``role_layout``."""
+    is_blocks = role_as_blocks or (lambda _role: False)
+    conversation: list[dict[str, Any]] = []
+    expected: list[str] = []
+    marker_idx = 0
+    call_idx = 0
+    for role, tool_arg_styles, tool_ref_idx in role_layout:
+        if role in ("system", "developer"):
+            marker = _probe_marker(probe_prefix, marker_idx)
+            marker_idx += 1
+            expected.append(marker)
+            conversation.append(
+                _probe_msg(role, marker, as_blocks=is_blocks(role)))
+        elif role == "assistant":
+            msg = _probe_msg(
+                "assistant",
+                "" if tool_arg_styles else "ok",
+                as_blocks=is_blocks("assistant"),
+            )
+            if tool_arg_styles:
+                probe_calls = []
+                for style in tool_arg_styles:
+                    probe_calls.append({
+                        "id": f"call_{call_idx}",
+                        "type": "function",
+                        "function": {
+                            "name": "probe",
+                            "arguments": {} if style == "dict" else "{}",
+                        },
+                    })
+                    call_idx += 1
+                msg["tool_calls"] = probe_calls
+            conversation.append(msg)
+        elif role == "tool":
+            msg = _probe_msg("tool", "ok", as_blocks=is_blocks("tool"))
+            msg["tool_call_id"] = f"call_{tool_ref_idx or 0}"
+            msg["name"] = "probe"
+            conversation.append(msg)
+        else:
+            conversation.append(
+                _probe_msg(role, "hi", as_blocks=is_blocks(role)))
+    return _renders_conversation(render, conversation, tuple(expected),
+                                 "system message layout")
+
+
+def _render_jinja_for_probe(
+    template: str,
+    conversation: list[dict[str, Any]],
+    *,
+    tools: Optional[list[dict[str, Any]]] = None,
+    documents: Optional[list[dict[str, str]]] = None,
+    add_generation_prompt: bool = True,
+    chat_template_kwargs: Optional[dict[str, Any]] = None,
+) -> str:
+    rendered, _ = render_jinja_template(
+        conversations=[conversation],
+        chat_template=template,
+        add_generation_prompt=add_generation_prompt,
+        tools=tools,
+        documents=documents,
+        **(chat_template_kwargs or {}),
+    )
+    return rendered[0]
+
+
+def _template_role_needs_blocks(
+    template: str,
+    role: str,
+    *,
+    tools: Optional[list[dict[str, Any]]] = None,
+    documents: Optional[list[dict[str, str]]] = None,
+    add_generation_prompt: bool = True,
+    chat_template_kwargs: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Whether ``role`` in ``template`` renders block-list content but not plain strings."""
+    opt_key = _probe_options_cache_key(tools, documents, add_generation_prompt,
+                                       chat_template_kwargs)
+    cache_key = None if opt_key is None else (template, role, opt_key)
+
+    def _compute() -> bool:
+        probe_prefix = _pick_probe_prefix(tools, documents,
+                                          chat_template_kwargs)
+        marker = _probe_marker(probe_prefix, 0)
+        render = lambda conversation: _render_jinja_for_probe(  # noqa: E731
+            template,
+            conversation,
+            tools=tools,
+            documents=documents,
+            add_generation_prompt=add_generation_prompt,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+        if role == "user":
+            make = lambda as_blocks: [  # noqa: E731
+                _probe_msg("user", marker, as_blocks=as_blocks)
+            ]
+        elif role == "assistant":
+            user_blocks = _template_role_needs_blocks(
+                template,
+                "user",
+                tools=tools,
+                documents=documents,
+                add_generation_prompt=add_generation_prompt,
+                chat_template_kwargs=chat_template_kwargs,
+            )
+            make = lambda as_blocks: [  # noqa: E731
+                _probe_msg("user", "hi", as_blocks=user_blocks),
+                _probe_msg("assistant", marker, as_blocks=as_blocks),
+                _probe_msg("user", "next", as_blocks=user_blocks),
+            ]
+        else:
+            user_blocks = _template_role_needs_blocks(
+                template,
+                "user",
+                tools=tools,
+                documents=documents,
+                add_generation_prompt=add_generation_prompt,
+                chat_template_kwargs=chat_template_kwargs,
+            )
+            make = lambda as_blocks: [  # noqa: E731
+                _probe_msg(role, marker, as_blocks=as_blocks),
+                _probe_msg("user", "hi", as_blocks=user_blocks),
+            ]
+        string_ok = _renders_conversation(render, make(False), (marker, ),
+                                          f"string {role}")
+        if string_ok:
+            return False
+        return _renders_conversation(render, make(True), (marker, ),
+                                     f"block {role}")
+
+    return _jinja_cached_probe(_JINJA_ROLE_BLOCKS_CACHE, cache_key, _compute)
+
+
+def _template_developer_policy(
+    template: str,
+    per_role_blocks: bool = False,
+    *,
+    tools: Optional[list[dict[str, Any]]] = None,
+    documents: Optional[list[dict[str, str]]] = None,
+    add_generation_prompt: bool = True,
+    chat_template_kwargs: Optional[dict[str, Any]] = None,
+) -> _DeveloperRolePolicy:
+    """`_probe_developer_policy` for a Jinja chat template, once per template context."""
+    opt_key = _probe_options_cache_key(tools, documents, add_generation_prompt,
+                                       chat_template_kwargs)
+    cache_key = None if opt_key is None else (template, per_role_blocks,
+                                              opt_key)
+
+    def _compute() -> _DeveloperRolePolicy:
+        probe_prefix = _pick_probe_prefix(tools, documents,
+                                          chat_template_kwargs)
+        role_blocks = ((lambda role: _template_role_needs_blocks(
+            template,
+            role,
+            tools=tools,
+            documents=documents,
+            add_generation_prompt=add_generation_prompt,
+            chat_template_kwargs=chat_template_kwargs,
+        )) if per_role_blocks else None)
+        return _probe_developer_policy(
+            lambda conversation: _render_jinja_for_probe(
+                template,
+                conversation,
+                tools=tools,
+                documents=documents,
+                add_generation_prompt=add_generation_prompt,
+                chat_template_kwargs=chat_template_kwargs,
+            ),
+            "the chat template",
+            role_as_blocks=role_blocks,
+            probe_prefix=probe_prefix,
+        )
+
+    return _jinja_cached_probe(_JINJA_DEVELOPER_POLICY_CACHE, cache_key,
+                               _compute)
+
+
+def _template_accepts_late_system(
+    template: str,
+    role_layout: tuple[_SystemLayoutEntry, ...],
+    per_role_blocks: bool = False,
+    *,
+    tools: Optional[list[dict[str, Any]]] = None,
+    documents: Optional[list[dict[str, str]]] = None,
+    add_generation_prompt: bool = True,
+    chat_template_kwargs: Optional[dict[str, Any]] = None,
+) -> bool:
+    """`_probe_accepts_system_layout` for a Jinja chat template, once per template context."""
+    layout = tuple(role_layout)
+    opt_key = _probe_options_cache_key(tools, documents, add_generation_prompt,
+                                       chat_template_kwargs)
+    cache_key = None if opt_key is None else (template, layout, per_role_blocks,
+                                              opt_key)
+
+    def _compute() -> bool:
+        probe_prefix = _pick_probe_prefix(tools, documents,
+                                          chat_template_kwargs)
+        role_blocks = ((lambda role: _template_role_needs_blocks(
+            template,
+            role,
+            tools=tools,
+            documents=documents,
+            add_generation_prompt=add_generation_prompt,
+            chat_template_kwargs=chat_template_kwargs,
+        )) if per_role_blocks else None)
+        return _probe_accepts_system_layout(
+            lambda conversation: _render_jinja_for_probe(
+                template,
+                conversation,
+                tools=tools,
+                documents=documents,
+                add_generation_prompt=add_generation_prompt,
+                chat_template_kwargs=chat_template_kwargs,
+            ),
+            layout,
+            role_as_blocks=role_blocks,
+            probe_prefix=probe_prefix,
+        )
+
+    return _jinja_cached_probe(_JINJA_LATE_SYSTEM_CACHE, cache_key, _compute)
+
+
+def _native_role_needs_blocks(
+    tokenizer: Any,
+    role: str,
+    *,
+    tools: Optional[list[dict[str, Any]]] = None,
+    add_generation_prompt: bool = True,
+    native_kwargs: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Whether a native renderer requires list-of-blocks content for ``role``."""
+    kwargs = native_kwargs or {}
+    opt_key = _probe_options_cache_key(tools, None, add_generation_prompt,
+                                       kwargs)
+    cache_key = None if opt_key is None else (role, opt_key)
+
+    def _compute() -> bool:
+        probe_prefix = _pick_probe_prefix(tools, kwargs)
+        marker = _probe_marker(probe_prefix, 0)
+        render = lambda conversation: tokenizer.apply_chat_template(  # noqa: E731
+            conversation,
+            tools=tools,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            **kwargs,
+        )
+        if role == "user":
+            make = lambda as_blocks: [  # noqa: E731
+                _probe_msg("user", marker, as_blocks=as_blocks)
+            ]
+        elif role == "assistant":
+            user_blocks = _native_role_needs_blocks(
+                tokenizer,
+                "user",
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                native_kwargs=kwargs,
+            )
+            make = lambda as_blocks: [  # noqa: E731
+                _probe_msg("user", "hi", as_blocks=user_blocks),
+                _probe_msg("assistant", marker, as_blocks=as_blocks),
+                _probe_msg("user", "next", as_blocks=user_blocks),
+            ]
+        elif role == "tool":
+            user_blocks = _native_role_needs_blocks(
+                tokenizer,
+                "user",
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                native_kwargs=kwargs,
+            )
+            assistant_blocks = _native_role_needs_blocks(
+                tokenizer,
+                "assistant",
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                native_kwargs=kwargs,
+            )
+
+            def _make_tool(as_blocks: bool) -> list[dict[str, Any]]:
+                assistant_msg = _probe_msg("assistant",
+                                           "",
+                                           as_blocks=assistant_blocks)
+                assistant_msg["tool_calls"] = [{
+                    "id": "probe_call_0",
+                    "type": "function",
+                    "function": {
+                        "name": "probe_fn",
+                        "arguments": {},
+                    },
+                }]
+                tool_msg = _probe_msg("tool", marker, as_blocks=as_blocks)
+                tool_msg["tool_call_id"] = "probe_call_0"
+                return [
+                    _probe_msg("user", "hi", as_blocks=user_blocks),
+                    assistant_msg,
+                    tool_msg,
+                    _probe_msg("user", "next", as_blocks=user_blocks),
+                ]
+
+            make = _make_tool
+        else:
+            user_blocks = _native_role_needs_blocks(
+                tokenizer,
+                "user",
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                native_kwargs=kwargs,
+            )
+            make = lambda as_blocks: [  # noqa: E731
+                _probe_msg(role, marker, as_blocks=as_blocks),
+                _probe_msg("user", "hi", as_blocks=user_blocks),
+            ]
+        string_ok = _renders_conversation(render, make(False), (marker, ),
+                                          f"string {role}")
+        if string_ok:
+            return False
+        return _renders_conversation(render, make(True), (marker, ),
+                                     f"block {role}")
+
+    return _native_cached_probe(_NATIVE_ROLE_BLOCKS_CACHE, tokenizer, cache_key,
+                                _compute)
+
+
+def _native_developer_policy(
+    tokenizer: Any,
+    per_role_blocks: bool = False,
+    *,
+    tools: Optional[list[dict[str, Any]]] = None,
+    add_generation_prompt: bool = True,
+    native_kwargs: Optional[dict[str, Any]] = None,
+) -> _DeveloperRolePolicy:
+    """`_probe_developer_policy` for a tokenizer's own renderer, per tokenizer context."""
+    kwargs = native_kwargs or {}
+    opt_key = _probe_options_cache_key(tools, None, add_generation_prompt,
+                                       kwargs)
+    cache_key = None if opt_key is None else (per_role_blocks, opt_key)
+
+    def _compute() -> _DeveloperRolePolicy:
+        probe_prefix = _pick_probe_prefix(tools, kwargs)
+        role_blocks = ((lambda role: _native_role_needs_blocks(
+            tokenizer,
+            role,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            native_kwargs=kwargs,
+        )) if per_role_blocks else None)
+        return _probe_developer_policy(
+            lambda conversation: tokenizer.apply_chat_template(
+                conversation,
+                tools=tools,
+                tokenize=False,
+                add_generation_prompt=add_generation_prompt,
+                **kwargs,
+            ),
+            f"the chat renderer of {type(tokenizer).__name__}",
+            role_as_blocks=role_blocks,
+            probe_prefix=probe_prefix,
+        )
+
+    return _native_cached_probe(_NATIVE_DEVELOPER_POLICY, tokenizer, cache_key,
+                                _compute)
+
+
+def _native_accepts_late_system(
+    tokenizer: Any,
+    role_layout: tuple[_SystemLayoutEntry, ...],
+    per_role_blocks: bool = False,
+    *,
+    tools: Optional[list[dict[str, Any]]] = None,
+    add_generation_prompt: bool = True,
+    native_kwargs: Optional[dict[str, Any]] = None,
+) -> bool:
+    """`_probe_accepts_system_layout` for a tokenizer's own renderer, per tokenizer context."""
+    layout = tuple(role_layout)
+    kwargs = native_kwargs or {}
+    opt_key = _probe_options_cache_key(tools, None, add_generation_prompt,
+                                       kwargs)
+    cache_key = None if opt_key is None else (layout, per_role_blocks, opt_key)
+
+    def _compute() -> bool:
+        probe_prefix = _pick_probe_prefix(tools, kwargs)
+        role_blocks = ((lambda role: _native_role_needs_blocks(
+            tokenizer,
+            role,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            native_kwargs=kwargs,
+        )) if per_role_blocks else None)
+        return _probe_accepts_system_layout(
+            lambda conversation: tokenizer.apply_chat_template(
+                conversation,
+                tools=tools,
+                tokenize=False,
+                add_generation_prompt=add_generation_prompt,
+                **kwargs,
+            ),
+            layout,
+            role_as_blocks=role_blocks,
+            probe_prefix=probe_prefix,
+        )
+
+    return _native_cached_probe(_NATIVE_ACCEPTS_LATE_SYSTEM, tokenizer,
+                                cache_key, _compute)
+
+
+def _message_to_content_parts(
+    message: ConversationMessage,
+    counts: Optional[dict[str, int]],
+) -> list[Union[str, dict[str, Any]]]:
+    """Normalize a message to ordered content_parts matching `_build_openai_content`."""
+    existing = message.get("content_parts")
+    if existing:
+        return [
+            dict(part) if isinstance(part, dict) else part for part in existing
+        ]
+    parts: list[Union[str, dict[str, Any]]] = []
+    content = message.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text":
+                    if item.get("text"):
+                        parts.append(item["text"])
+                elif item.get("type"):
+                    parts.append({"type": item["type"]})
+        return parts
+    text = content if isinstance(content, str) else ""
+    media_idx = 0
+    num_media = len(message.get("media") or [])
+    for kind, value in _split_text_and_mm_placeholders(text, counts or {}):
+        if kind == "text":
+            parts.append(value)
+        else:
+            part: dict[str, Any] = {"type": value}
+            if media_idx < num_media:
+                part["media_index"] = media_idx
+                media_idx += 1
+            parts.append(part)
+    return parts
+
+
+def _merge_messages(
+    target: ConversationMessage,
+    target_counts: Optional[dict[str, int]],
+    source: ConversationMessage,
+    source_counts: Optional[dict[str, int]],
+    *,
+    role: str = "system",
+) -> tuple[ConversationMessage, Optional[dict[str, int]]]:
+    """Merge ``source`` into ``target`` under ``role`` preserving order and media alignment."""
+    merged: dict[str, Any] = dict(target)
+    merged["role"] = role
+
+    t_content = target.get("content")
+    s_content = source.get("content")
+    if isinstance(t_content, str) and isinstance(s_content, str):
+        if t_content and s_content:
+            merged["content"] = f"{t_content}\n\n{s_content}"
+        else:
+            merged["content"] = t_content or s_content
+    elif isinstance(t_content, list) or isinstance(s_content, list):
+        t_list = list(t_content) if isinstance(t_content,
+                                               list) else ([{
+                                                   "type": "text",
+                                                   "text": t_content
+                                               }] if t_content else [])
+        s_list = list(s_content) if isinstance(s_content,
+                                               list) else ([{
+                                                   "type": "text",
+                                                   "text": s_content
+                                               }] if s_content else [])
+        merged["content"] = t_list + s_list
+    elif s_content is not None:
+        merged["content"] = t_content if t_content is not None else s_content
+
+    t_tools = target.get("tools")
+    s_tools = source.get("tools")
+    if t_tools is not None and s_tools is not None:
+        if isinstance(t_tools, list) and isinstance(s_tools, list):
+            combined_tools = list(t_tools)
+            for tool in s_tools:
+                if tool not in combined_tools:
+                    combined_tools.append(tool)
+            merged["tools"] = combined_tools
+        else:
+            merged["tools"] = t_tools
+    elif s_tools is not None:
+        merged["tools"] = list(s_tools) if isinstance(s_tools,
+                                                      list) else s_tools
+    elif t_tools is not None:
+        merged["tools"] = list(t_tools) if isinstance(t_tools,
+                                                      list) else t_tools
+
+    t_media = list(target.get("media") or [])
+    s_media = list(source.get("media") or [])
+    media_offset = len(t_media)
+    if t_media or s_media:
+        merged["media"] = t_media + s_media
+
+    if "content_parts" in target or "content_parts" in source:
+        t_parts = _message_to_content_parts(target, target_counts)
+        raw_s_parts = _message_to_content_parts(source, source_counts)
+        s_parts = []
+        for part in raw_s_parts:
+            if isinstance(part, dict) and isinstance(part.get("media_index"),
+                                                     int):
+                s_parts.append({
+                    **part,
+                    "media_index":
+                    part["media_index"] + media_offset,
+                })
+            else:
+                s_parts.append(part)
+        merged["content_parts"] = ([*t_parts, "\n\n", *s_parts] if t_parts
+                                   and s_parts else t_parts + s_parts)
+
+    merged_counts: Optional[dict[str, int]] = None
+    if target_counts is not None or source_counts is not None:
+        merged_counts = dict(target_counts or {})
+        for modality, count in (source_counts or {}).items():
+            merged_counts[modality] = merged_counts.get(modality, 0) + count
+
+    return merged, merged_counts
+
+
+def _message_has_media(message: ConversationMessage,
+                       counts: Optional[dict[str, int]]) -> bool:
+    return bool(message.get("media")) or any((counts or {}).values())
+
+
+def _merge_developers_into_leading_system(
+    conversation: list[ConversationMessage],
+    mm_placeholder_counts: Optional[list[dict[str, int]]],
+    *,
+    rewrite_indices: Optional[Collection[int]] = None,
+) -> tuple[list[ConversationMessage], Optional[list[dict[str, int]]]]:
+    """Collapse system and selected developer messages into a single leading system message.
+
+    If a late developer/system message carries media after an earlier non-system
+    message already carried media, moving it ahead would invert the prompt's
+    placeholder order relative to ``multi_modal_data`` / ``mm_item_order``. Such
+    a message stays in place with ``role="user"`` so neither strict templates
+    nor multimodal binding break.
+    """
+    has_counts = mm_placeholder_counts is not None
+    counts_seq: list[Optional[dict[str, int]]] = (list(mm_placeholder_counts)
+                                                  if has_counts else [None] *
+                                                  len(conversation))
+
+    leading_system: Optional[ConversationMessage] = None
+    leading_counts: Optional[dict[str, int]] = None
+    rest: list[ConversationMessage] = []
+    rest_counts: list[Optional[dict[str, int]]] = []
+    pending_user: Optional[ConversationMessage] = None
+    pending_user_counts: Optional[dict[str, int]] = None
+    absorbed_into_last_user = False
+    seen_rest_media = False
+
+    for idx, (message, counts) in enumerate(zip(conversation, counts_seq)):
+        role = message.get("role")
+        msg_has_media = _message_has_media(message, counts)
+        absorb = role == "system" or (role == "developer" and
+                                      (rewrite_indices is None
+                                       or idx in rewrite_indices))
+        if absorb:
+            if seen_rest_media and msg_has_media:
+                as_user: ConversationMessage = {**message, "role": "user"}
+                if pending_user is not None:
+                    pending_user, pending_user_counts = _merge_messages(
+                        pending_user,
+                        pending_user_counts,
+                        as_user,
+                        counts,
+                        role="user",
+                    )
+                elif rest and rest[-1].get("role") == "user":
+                    rest[-1], rest_counts[-1] = _merge_messages(
+                        rest[-1],
+                        rest_counts[-1],
+                        as_user,
+                        counts,
+                        role="user",
+                    )
+                    absorbed_into_last_user = True
+                else:
+                    pending_user = as_user
+                    pending_user_counts = (dict(counts)
+                                           if counts is not None else None)
+                continue
+            rewritten: ConversationMessage = {**message, "role": "system"}
+            if leading_system is None:
+                leading_system = rewritten
+                leading_counts = dict(counts) if counts is not None else None
+            else:
+                leading_system, leading_counts = _merge_messages(
+                    leading_system,
+                    leading_counts,
+                    rewritten,
+                    counts,
+                    role="system",
+                )
+            if rest and rest[-1].get("role") == "user":
+                absorbed_into_last_user = True
+        else:
+            if msg_has_media:
+                seen_rest_media = True
+            if absorbed_into_last_user and role == "user" and rest and rest[
+                    -1].get("role") == "user":
+                rest[-1], rest_counts[-1] = _merge_messages(
+                    rest[-1],
+                    rest_counts[-1],
+                    message,
+                    counts,
+                    role="user",
+                )
+                absorbed_into_last_user = False
+                continue
+            absorbed_into_last_user = False
+            if pending_user is not None:
+                if role == "user":
+                    merged_u, merged_uc = _merge_messages(
+                        pending_user,
+                        pending_user_counts,
+                        message,
+                        counts,
+                        role="user",
+                    )
+                    rest.append(merged_u)
+                    rest_counts.append(merged_uc)
+                    pending_user = None
+                    pending_user_counts = None
+                    continue
+                rest.append(pending_user)
+                rest_counts.append(pending_user_counts)
+                pending_user = None
+                pending_user_counts = None
+            rest.append(message)
+            rest_counts.append(counts)
+
+    if pending_user is not None:
+        rest.append(pending_user)
+        rest_counts.append(pending_user_counts)
+
+    if leading_system is None:
+        return rest, ([c or {} for c in rest_counts] if has_counts else None)
+
+    merged_conv = [leading_system, *rest]
+    if not has_counts:
+        return merged_conv, None
+    return merged_conv, [leading_counts or {}, *[c or {} for c in rest_counts]]
+
+
+def _developer_as_system(
+    conversation: list[ConversationMessage],
+    get_policy: Callable[[Any], _DeveloperRolePolicy],
+    accepts_late_system: Callable[[Any, tuple[_SystemLayoutEntry, ...]], bool],
+    renderer: Any,
+    mm_placeholder_counts: Optional[list[dict[str, int]]] = None,
+) -> tuple[list[ConversationMessage], Optional[list[dict[str, int]]]]:
+    """``conversation`` with developer messages rewritten to system, if needed.
+
+    When ``get_policy(renderer)`` indicates that one or more developer messages
+    will be dropped, only those developer messages are renamed to ``system`` in
+    place if the renderer accepts the resulting system-message positions. On
+    strict templates that reject multiple or late system messages, the
+    rewritten developer messages are merged into a single leading system
+    message at index 0 so the prompt preserves every instruction without
+    raising a template error.
+    """
+    if not any(message.get("role") == "developer" for message in conversation):
+        return conversation, mm_placeholder_counts
+    policy = get_policy(renderer)
+    rewrite_indices: set[int] = set()
+    seen_turn = False
+    for i, message in enumerate(conversation):
+        role = message.get("role")
+        if role == "developer":
+            if (policy.drops_developer
+                    or (policy.drops_nonleading_developer and i > 0)
+                    or (policy.drops_late_developer and seen_turn)):
+                rewrite_indices.add(i)
+        elif role != "system":
+            seen_turn = True
+    if not rewrite_indices:
+        return conversation, mm_placeholder_counts
+
+    renamed = [{
+        **message, "role": "system"
+    } if i in rewrite_indices else message
+               for i, message in enumerate(conversation)]
+
+    total_system_count = 0
+    seen_non_system = False
+    has_nonleading_system = False
+    for message in renamed:
+        role = message.get("role")
+        if role == "system":
+            total_system_count += 1
+            if seen_non_system:
+                has_nonleading_system = True
+        else:
+            seen_non_system = True
+
+    must_merge = False
+    if has_nonleading_system or total_system_count > 2:
+        if not accepts_late_system(renderer, _system_role_layout(renamed)):
+            must_merge = True
+    elif total_system_count == 2 and not policy.accepts_multiple_system:
+        must_merge = True
+
+    if must_merge:
+        merge_indices: Optional[set[int]] = rewrite_indices
+        if policy.drops_nonleading_developer:
+            # Placing a leading system at index 0 shifts any kept index-0 developer
+            # to a non-leading position where the renderer would drop it.
+            merge_indices = None
+        return _merge_developers_into_leading_system(
+            conversation, mm_placeholder_counts, rewrite_indices=merge_indices)
+    return renamed, mm_placeholder_counts
+
+
+def _strip_internal_message_keys(
+        conversation: list[ConversationMessage]) -> list[dict[str, Any]]:
+    """Return message copies without internal media or content_parts keys.
+
+    Native renderers may deep-copy messages, and pending media coroutines
+    cannot be deep-copied; ``content`` already holds any inserted placeholders.
+    """
+    return [{
+        key: value
+        for key, value in message.items()
+        if key not in ("media", "content_parts")
+    } for message in conversation]
+
+
 def apply_chat_template(
     *,
     model_type: str,
@@ -1389,6 +2692,7 @@ def apply_chat_template(
     enable_tokenize: bool = False,
     injected_chat_template_kwargs: Optional[Collection[str]] = None,
     mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> (str | List[str] | List[int]):
     """Apply chat template to the conversation.
 
@@ -1401,6 +2705,9 @@ def apply_chat_template(
     - PYTHON: use a tokenizer-native renderer when no Jinja template is declared
     - OPENAI: reconstructs content as list of dicts for the template to handle
     - STRING: keeps flattened text with pre-inserted placeholders
+
+    A Jinja template or tokenizer-native renderer that drops developer messages
+    gets them as system messages (see `_developer_as_system`).
     """
 
     dispatch = _resolve_render_dispatch(model_type=model_type,
@@ -1431,13 +2738,7 @@ def apply_chat_template(
             raise ChatRejectedError(str(error)) from error
 
     if dispatch.kind == "deepseek_v41":
-        # The native renderer deep-copies messages; omit pending media coroutines
-        # and retain flattened content with its interleaved image placeholders.
-        messages = [{
-            key: value
-            for key, value in message.items()
-            if key not in ("media", "content_parts")
-        } for message in conversation]
+        messages = _strip_internal_message_keys(conversation)
         native_kwargs = dict(chat_template_kwargs or {})
         native_kwargs.update(tokenize=enable_tokenize,
                              add_generation_prompt=add_generation_prompt)
@@ -1462,10 +2763,80 @@ def apply_chat_template(
     tokenizer = dispatch.tokenizer
     if dispatch.kind == "native":
         native_kwargs = dict(chat_template_kwargs or {})
+        if is_qwen4_tokenizer(tokenizer):
+            # Map API thinking controls onto the three kwargs Qwen4Tokenizer reads.
+            native_kwargs = normalize_qwen4_chat_template_kwargs(native_kwargs)
         if documents is not None:
             native_kwargs["documents"] = documents
-        return tokenizer.apply_chat_template(
+        native_has_developer = any(
+            m.get("role") == "developer" for m in conversation)
+        native_content_format = _resolve_content_format(model_type, None)
+        native_per_role_blocks = (
+            is_qwen4_tokenizer(tokenizer)
+            or native_content_format == ContentFormat.OPENAI
+            or any(isinstance(m.get("content"), list) for m in conversation))
+        native_conversation, native_mm_placeholder_counts = _developer_as_system(
             conversation,
+            lambda tok: _native_developer_policy(
+                tok,
+                per_role_blocks=native_per_role_blocks,
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                native_kwargs=native_kwargs,
+            ),
+            lambda tok, layout: _native_accepts_late_system(
+                tok,
+                layout,
+                per_role_blocks=native_per_role_blocks,
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                native_kwargs=native_kwargs,
+            ),
+            tokenizer,
+            mm_placeholder_counts=mm_placeholder_counts,
+        )
+        if (is_qwen4_tokenizer(tokenizer)
+                or native_content_format == ContentFormat.OPENAI):
+            messages = _openai_chat_messages(native_conversation,
+                                             native_mm_placeholder_counts)
+            if native_has_developer:
+                wrapped_messages: list[dict[str, Any]] = []
+                for msg in messages:
+                    role = msg.get("role")
+                    content = msg.get("content")
+                    if (isinstance(content, str) and isinstance(role, str)
+                            and _native_role_needs_blocks(
+                                tokenizer,
+                                role,
+                                tools=tools,
+                                add_generation_prompt=add_generation_prompt,
+                                native_kwargs=native_kwargs,
+                            )):
+                        msg = {
+                            **msg,
+                            "content": ([{
+                                "type": "text",
+                                "text": content
+                            }] if content else []),
+                        }
+                    wrapped_messages.append(msg)
+                messages = wrapped_messages
+        else:
+            messages = _strip_internal_message_keys(native_conversation)
+        if allow_i32_array and enable_tokenize:
+            i32_renderer = getattr(tokenizer, "_apply_chat_template_i32", None)
+            if callable(i32_renderer):
+                arr = i32_renderer(
+                    messages,
+                    tools=tools,
+                    tokenize=True,
+                    add_generation_prompt=add_generation_prompt,
+                    **native_kwargs,
+                )
+                if arr is not None:
+                    return arr
+        return tokenizer.apply_chat_template(
+            messages,
             tools=tools,
             tokenize=enable_tokenize,
             add_generation_prompt=add_generation_prompt,
@@ -1480,17 +2851,66 @@ def apply_chat_template(
     validate_chat_template_kwargs(hf_chat_template,
                                   chat_template_kwargs,
                                   injected_keys=injected_chat_template_kwargs)
-
-    # Determine content format and prepare conversation accordingly
+    has_developer = any(
+        message.get("role") == "developer" for message in conversation)
+    # Determine content format before probing so OpenAI-format block templates
+    # receive list-of-blocks content during the role probe.
     content_format = _resolve_content_format(model_type, hf_chat_template)
+    per_role_blocks = (content_format == ContentFormat.OPENAI or any(
+        isinstance(m.get("content"), list) for m in conversation))
+    conversation, mm_placeholder_counts = _developer_as_system(
+        conversation,
+        lambda tmpl: _template_developer_policy(
+            tmpl,
+            per_role_blocks=per_role_blocks,
+            tools=tools,
+            documents=documents,
+            add_generation_prompt=add_generation_prompt,
+            chat_template_kwargs=chat_template_kwargs,
+        ),
+        lambda tmpl, layout: _template_accepts_late_system(
+            tmpl,
+            layout,
+            per_role_blocks=per_role_blocks,
+            tools=tools,
+            documents=documents,
+            add_generation_prompt=add_generation_prompt,
+            chat_template_kwargs=chat_template_kwargs,
+        ),
+        hf_chat_template,
+        mm_placeholder_counts=mm_placeholder_counts,
+    )
 
+    render_conversation = conversation
     if content_format == ContentFormat.OPENAI:
-        # Path OPENAI: reconstruct content as list of dicts for the template
+        # Path OPENAI: reconstruct content on shallow copies so callers (such as
+        # echo=True reading last_message_content) keep their string content.
+        # On the developer-role compatibility path, roles that only iterate over
+        # block dicts (no string-content branch) also need plain-text messages
+        # wrapped on a per-role basis, without mutating the caller's dicts.
+        converted: list[ConversationMessage] = []
         for conv, mm_placeholder_count in zip(conversation,
                                               mm_placeholder_counts):
-            if mm_placeholder_count:
-                conv["content"] = _build_openai_content(conv,
-                                                        mm_placeholder_count)
+            role = conv.get("role")
+            needs_wrap = bool(mm_placeholder_count) or (
+                has_developer and isinstance(conv.get("content"), str)
+                and isinstance(role, str) and _template_role_needs_blocks(
+                    hf_chat_template,
+                    role,
+                    tools=tools,
+                    documents=documents,
+                    add_generation_prompt=add_generation_prompt,
+                    chat_template_kwargs=chat_template_kwargs,
+                ))
+            if needs_wrap:
+                converted.append({
+                    **conv,
+                    "content":
+                    _build_openai_content(conv, mm_placeholder_count),
+                })
+            else:
+                converted.append(conv)
+        render_conversation = converted
     # STRING path: placeholders already inserted in content by caller
 
     template_renderer = tokenizer.apply_chat_template
@@ -1504,7 +2924,7 @@ def apply_chat_template(
                                     tokenizer)
 
     result = template_renderer(
-        conversation=conversation,
+        conversation=render_conversation,
         tokenize=enable_tokenize,
         return_dict=False,
         add_generation_prompt=add_generation_prompt,
@@ -1532,6 +2952,7 @@ async def async_apply_chat_template(
     enable_tokenize: bool = False,
     injected_chat_template_kwargs: Optional[Collection[str]] = None,
     mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> (str | List[str] | List[int]):
     """Apply chat template without blocking the event loop."""
     with _time_input_processing("chat_template"):
@@ -1550,6 +2971,7 @@ async def async_apply_chat_template(
             enable_tokenize=enable_tokenize,
             injected_chat_template_kwargs=injected_chat_template_kwargs,
             mm_data=mm_data,
+            allow_i32_array=allow_i32_array,
         )
 
 
@@ -1572,7 +2994,7 @@ def apply_mm_placeholders(
     placeholder_counts: Dict[str, int],
     mm_data_tracker: "MultimodalDataTracker",
     *,
-    item_order_start: int = 0,
+    placeholder_order_start: int = 0,
     content_format: Optional[ContentFormat] = None,
 ) -> None:
     """Insert this message's multimodal placeholders into its text, in place.
@@ -1609,7 +3031,8 @@ def apply_mm_placeholders(
             model_type,
             message["content"],
             placeholder_counts,
-            item_order=mm_data_tracker.item_order()[item_order_start:],
+            item_order=mm_data_tracker.placeholder_order(
+                placeholder_order_start),
         )
 
 

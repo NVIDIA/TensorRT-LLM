@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for artifact names, culprit attribution, parallel-config lookup and phases in the unittest wrapper."""
+"""Tests for unittest artifacts, culprit attribution, parallel config, phases, and stage selection."""
 
 import importlib.util
 import sys
@@ -69,6 +69,7 @@ _junit_culprits = _TEST_UNITTESTS._junit_culprits
 _fail_unittests = _TEST_UNITTESTS._fail_unittests
 _parallel_config_key = _TEST_UNITTESTS._parallel_config_key
 _read_no_xdist_tests = _TEST_UNITTESTS._read_no_xdist_tests
+_stage_unittest_markexpr = _TEST_UNITTESTS._stage_unittest_markexpr
 _unittest_case_filename = _TEST_UNITTESTS._unittest_case_filename
 
 
@@ -344,6 +345,25 @@ def test_parallel_config_key_strips_only_ignore_arguments(case: str, expected: s
     assert _parallel_config_key(case) == expected
 
 
+@pytest.mark.parametrize(
+    ("markexpr", "stage_name", "expected"),
+    [
+        ("not cpu_only", "DGX_B200-PyTorch-1", "(not cpu_only) and not post_merge"),
+        ("not cpu_only", "DGX_B200-PyTorch-1-cbts", "(not cpu_only) and not post_merge"),
+        ("cpu_only", "CPU-PyTorch-1", "(cpu_only) and not post_merge"),
+        ("", "DGX_H100-PyTorch-Sanity-Test-1", "not post_merge"),
+        ("not cpu_only", "DGX_B200-PyTorch-Post-Merge-1", "not cpu_only"),
+        ("not cpu_only", "GB300-4_GPUs-PyTorch-Post-Merge-2", "not cpu_only"),
+        ("not cpu_only", None, "not cpu_only"),
+        (None, "", None),
+    ],
+)
+def test_stage_unittest_markexpr_keeps_post_merge_tests_out_of_pre_merge_stages(
+    markexpr: str | None, stage_name: str | None, expected: str | None
+) -> None:
+    assert _stage_unittest_markexpr(markexpr, stage_name) == expected
+
+
 def test_read_no_xdist_tests_consumes_the_list(tmp_path: Path) -> None:
     listed = tmp_path / "no-xdist-tests.txt"
     listed.write_text("CPU/unittest/a.py::test_alone\n\nCPU/unittest/b.py::TestB::test_x\n")
@@ -457,7 +477,8 @@ def _run_wrapper(
     monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
     options = {"--run-ray": False}
     request = SimpleNamespace(
-        config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default))
+        config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)),
+        node=SimpleNamespace(user_properties=[]),
     )
     output_dir = tmp_path / "output"
     output_dir.mkdir(exist_ok=True)

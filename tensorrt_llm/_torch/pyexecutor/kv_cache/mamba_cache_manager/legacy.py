@@ -166,6 +166,8 @@ class PythonMambaCacheManager(BaseResourceManager):
     Supports speculative decoding and disaggregated serving.
     """
 
+    keeps_recurrent_state = True
+
     @dataclass(frozen=True, kw_only=True)
     class State:
         """Base state container for Mamba cache."""
@@ -990,6 +992,8 @@ class MambaCacheManager(BaseResourceManager, BaseMambaCacheManager):
     Delegates to PythonMambaCacheManager.
     """
 
+    keeps_recurrent_state = True
+
     def __init__(
         self,
         d_state: int,
@@ -1396,10 +1400,6 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
     Does not support block reuse / prefix caching for mamba states.
     """
 
-    # Recurrent (conv/SSM) state summarizes the whole matched prefix, so the
-    # cache manager __init__ coerces a positive spec recompute tail to a full
-    # re-prefill (see _has_recurrent_state on the attention-only base classes).
-    _has_recurrent_state = True
     # The GDN layers it serves verify drafts without the fused kernels.
     gdn_fused_verify = False
 
@@ -1621,11 +1621,6 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
     manager preference override and legacy disaggregated routing.
 
     """
-
-    # Recurrent (conv/SSM) state summarizes the whole matched prefix, so the
-    # cache manager __init__ coerces a positive spec recompute tail to a full
-    # re-prefill (see _has_recurrent_state on the attention-only base classes).
-    _has_recurrent_state = True
 
     def __init__(
         self,

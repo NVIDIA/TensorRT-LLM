@@ -605,32 +605,6 @@ def test_fp8_constructor_refuses_what_route_declines():
         ModelingV2Glm53FlashFp8Sm10xTp4(config)
 
 
-@pytest.mark.parametrize(
-    "multimodal_data, refused",
-    [
-        (None, None),
-        ({}, None),
-        ({"image": {"pixel_values": torch.zeros(1)}}, "image"),
-        ({"video": {"pixel_values_videos": torch.zeros(1)}}, "video"),
-    ],
-    ids=["text", "empty-payload", "image", "video"],
-)
-def test_fp8_target_refuses_media_on_admission(multimodal_data, refused):
-    """The text-only target fails a media request on admission, as that request's own error."""
-    from types import SimpleNamespace
-
-    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.modeling import (
-        ModelingV2Glm53FlashFp8Sm10xTp4,
-    )
-
-    request = SimpleNamespace(py_multimodal_data=multimodal_data)
-    if refused is None:
-        ModelingV2Glm53FlashFp8Sm10xTp4.validate_request(None, request)
-        return
-    with pytest.raises(ValueError, match=f"carries {refused} input"):
-        ModelingV2Glm53FlashFp8Sm10xTp4.validate_request(None, request)
-
-
 # The NVFP4 tp4 target: sm_100 and sm_103, with the engine it is written for.
 
 
@@ -803,3 +777,17 @@ def test_flash_on_other_sms_does_not_match(sm, monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: sm)
     config = _model_config(_flash_config(), **_TP4)
     assert modeling_v2_resolve(config, _llm_args("auto", **_tp4_engine())) is None
+
+
+def test_the_fp8_constructor_check_admits_a_layer_prefix():
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.routing import fp8_model_refused
+
+    config = _fp8_config(text_overrides=dict(num_hidden_layers=4))
+
+    def shape_refused(**kwargs):
+        return [r for r in fp8_model_refused(config, (10, 3), **kwargs) if "text_config shape" in r]
+
+    # The route keeps the checkpoint's shape, layer count included; the constructor builds the
+    # layers the config lists (a layer-wise benchmark's prefix).
+    assert shape_refused() and "(4, 4096, 288, 1536, 64)" in shape_refused()[0]
+    assert not shape_refused(pin_num_layers=False)

@@ -422,22 +422,27 @@ def check_target_composition(M) -> None:
     )
 
 
+def _add_moe_test_helper_paths() -> None:
+    """Put the modeling_v2 test root (`_precision`, `_validating`) and MoE helpers (`_fp4_moe_test_utils`) on path."""
+    mv2_tests = Path(__file__).resolve().parents[4]
+    for helper_dir in (mv2_tests, mv2_tests / "moe"):
+        if str(helper_dir) not in sys.path:
+            sys.path.insert(0, str(helper_dir))
+
+
 def check_trtllm_composition(M) -> None:
     """The attention-DP generation targets' TRTLLM-backend experts over the all-to-all (`a2a_experts`: the fused route,
     dispatch, the TRTLLM-Gen runner over the received rows, combine) equal the all-gather path they replace (every
     rank's runner over every rank's rows, partial sums added), row for row, on a fence step and a sentinel step."""
     from mpi4py import MPI
 
-    # the MoE tests' helpers (`tests/unittest/_torch/modeling_v2/moe`)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "moe"))
+    _add_moe_test_helper_paths()
     from _fp4_moe_test_utils import _build, _scalars
 
     from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
         fp4_block_scale_moe_runner,
     )
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.a2a_experts import (
-        a2a_experts,
-    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.a2a_experts import a2a_experts
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp4_quant import (
         dsv4_route_nvfp4_quant,
     )

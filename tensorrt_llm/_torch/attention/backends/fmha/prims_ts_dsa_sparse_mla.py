@@ -27,8 +27,8 @@ neither the NVFP4-to-FP8 gather nor its scratch rows.
 ``DSATrtllmAttention.sparse_attn_predict`` skips that gather when
 :func:`prims_ts_reads_nvfp4_mla_records` holds for the layer and passes the layer's global top-k
 rows, which address the records relative to the primary pool base. DSA metadata asks the same
-function before it leaves out the gather's FP8 rows. Where it does not hold (Helix, beam search, a
-layer whose FMHA list lacks this library, e.g. with skip-correction), the layer gathers and
+function before it leaves out the gather's FP8 rows. Where it does not hold (Helix, beam search,
+or a layer where native MLA takes precedence or PrimTS is unavailable), the layer gathers and
 TRTLLM-Gen serves generation. The query is the E4M3 ``quant_q_buffer`` written by the MLA RoPE
 kernel with a unit scale; the records carry real-valued block scales, so the kernel needs no
 descale. The context phase keeps the gather and the TRTLLM-Gen kernels.
@@ -53,6 +53,7 @@ from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 from .interface import Fmha
+from .native import NativeFmha
 from .prims_ts_sparse_mla import (
     _max_warmup_rows,
     _plan_kernel_variants,
@@ -157,15 +158,22 @@ def get_nvfp4_mla_record_reader_unsupported_reason(mapping=None) -> Optional[str
     return get_prims_ts_toolchain_unsupported_reason()
 
 
-def _layer_lists_library(attn: "TrtllmAttention") -> bool:
-    """Whether the layer's FMHA list holds :class:`PrimsTSDsaSparseMlaFmha` (cached per list)."""
+def _layer_prefers_record_reader(attn: "TrtllmAttention") -> bool:
+    """Whether PrimTS precedes native MLA generation in this layer's dispatch order."""
     manager = getattr(attn, "_fmha_manager", None)
+    if manager is None:
+        return False
     cached = getattr(attn, "_prims_ts_record_reader", None)
     if cached is None or cached[0] is not manager:
-        listed = manager is not None and any(
-            isinstance(fmha, PrimsTSDsaSparseMlaFmha) for fmha in manager.fmha_libs
-        )
-        cached = (manager, listed)
+        reads_records = False
+        for fmha in manager.fmha_libs:
+            if isinstance(fmha, PrimsTSDsaSparseMlaFmha):
+                reads_records = True
+                break
+            if isinstance(fmha, NativeFmha) and fmha.serves(is_mla=True, is_gen=True):
+                # Even probing native MLA generation requires the gathered FP8 rows.
+                break
+        cached = (manager, reads_records)
         attn._prims_ts_record_reader = cached
     return cached[1]
 
@@ -176,18 +184,17 @@ def prims_ts_reads_nvfp4_mla_records(metadata, attn: Optional["TrtllmAttention"]
     The one decision behind both gather skips, so they agree with each other and with what the
     library serves. ``DSATrtllmAttention.sparse_attn_predict`` passes its layer and skips the
     gather when this holds. DSA metadata asks without a layer, before the layers are known to
-    it, and then leaves out the gather's FP8 rows; a layer that gathers nevertheless (its FMHA
-    list lacks the library: skip-correction, an unsupported head count) has them allocated by
+    it, and then leaves out the gather's FP8 rows. Layers that gather allocate those rows with
     ``DSAtrtllmAttentionMetadata.ensure_nvfp4_mla_generation_buffers``.
 
     Without a layer: the cache holds records, the metadata rules out neither beam search nor
     Helix, the library is enabled, and the GPU and the CuTe DSL toolchain can run it. With a
-    layer: the same metadata conditions, and the layer's FMHA list holds the library.
+    layer: the same metadata conditions, and the layer prefers PrimTS for MLA generation.
     """
     if _metadata_unsupported_reason(metadata) is not None:
         return False
     if attn is not None:
-        return _layer_lists_library(attn)
+        return _layer_prefers_record_reader(attn)
     return get_nvfp4_mla_record_reader_unsupported_reason() is None
 
 

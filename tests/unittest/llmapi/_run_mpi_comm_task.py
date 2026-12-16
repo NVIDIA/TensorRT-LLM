@@ -24,8 +24,8 @@ from typing import Literal
 import click
 
 from tensorrt_llm.executor.ipc import ZeroMqQueue
+from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
 from tensorrt_llm.executor.utils import get_spawn_proxy_process_ipc_hmac_key_env
-from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionClient
 from tensorrt_llm.llmapi.utils import print_colored
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -36,7 +36,6 @@ def _check_client_sys_path(
                            "empty"] = "absolute") -> None:
     from _mpi_session_test_tasks import receive_logits_processor
 
-    client.SYNC_IDLE_INTERVAL = 0.1
     worker_pids = client.submit_sync(os.getpid)
     assert len(set(worker_pids)) == 2, worker_pids
     with tempfile.TemporaryDirectory(

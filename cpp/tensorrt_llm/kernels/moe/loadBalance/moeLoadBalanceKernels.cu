@@ -227,6 +227,10 @@ __global__ void updateLoadFactorKernel(MoeLoadBalanceMetaInfo metaInfo, MoeLoadB
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
+    if (expertIdx >= metaInfo.expertCount)
+    {
+        return;
+    }
     int expertTokenCount = expertTokenCountPtr[expertIdx];
     float* loadFactor = statisticInfo.expertLoadFactor;
     loadFactor[expertIdx] = loadFactor[expertIdx] * statisticInfo.decayFactor + expertTokenCount;
@@ -252,7 +256,8 @@ void moeStatisticDevice(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatistic
             threadCount /= 2;
             kernelFunc = shiftWindowKernel<int2>;
         }
-        dim3 gridDim(statisticInfo.rawDataWindowSize + 1);
+        // Block 0 zeroes window 0 and block b > 0 moves window b - 1 into window b.
+        dim3 gridDim(statisticInfo.rawDataWindowSize);
         dim3 blockDim(threadCount);
         int* expertTokenCount = statisticInfo.expertTokenCount;
         void* args[]

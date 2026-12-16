@@ -16,7 +16,7 @@
 
 Modules:
     render: split the test-db list into this shard's regular and isolated tests.
-    commands: build the pytest commands for isolated runs and reruns.
+    commands: build pytest commands for isolated runs, reruns, and narrowed targets.
     execution: run pytest, rerun eligible failures, and record each run's outcome.
     results: count, summarize and merge the JUnit XMLs.
     console: banners and phase summaries in the stage log.

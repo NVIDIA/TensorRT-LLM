@@ -15,18 +15,22 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 import ray
 
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
-from tensorrt_llm.executor.ray.executor import RayExecutor
 from tensorrt_llm.executor.ray.gpu_worker import RayGPUWorker
+from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
 
 # Ray's native core-worker threads register Python DummyThreads during error reporting.
 pytestmark = pytest.mark.threadleak(enabled=False)
+
+
+if TYPE_CHECKING:
+    from ray.actor import ActorClass
 
 
 @ray.remote(num_cpus=1)
@@ -160,6 +164,9 @@ class _MemoryActor:
         self._operate("wakeup", tags)
 
 
+_memory_actor = cast("ActorClass", _MemoryActor)
+
+
 @pytest.fixture(scope="module")
 def memory_ray_runtime() -> Iterator[None]:
     """Start an isolated local Ray runtime unless the test runner owns one."""
@@ -197,11 +204,13 @@ def test_ray_process_failure_requires_group_restart(
     executor._memory_operation_active = None
     executor._memory_parked_tags = set()
     executor.workers = [
-        _MemoryActor.remote(rank, failure_rank, failure, str(tmp_path)) for rank in range(2)
+        _memory_actor.remote(rank, failure_rank, failure, str(tmp_path)) for rank in range(2)
     ]
     # Startup imports are outside the operation deadline under test.
     ray.get([worker.get_memory_status.remote() for worker in executor.workers], timeout=90)
-    monkeypatch.setattr("tensorrt_llm.executor.ray.executor._MEMORY_OPERATION_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.ray_executor._MEMORY_OPERATION_TIMEOUT_S", 5.0
+    )
 
     def operate(method: str) -> None:
         if async_control:
@@ -281,10 +290,12 @@ def test_ray_process_long_control_allows_status_polling(
     executor._memory_operation_active = None
     executor._memory_parked_tags = set()
     executor.workers = [
-        _MemoryActor.remote(rank, -1, blocked_operation, str(tmp_path)) for rank in range(2)
+        _memory_actor.remote(rank, -1, blocked_operation, str(tmp_path)) for rank in range(2)
     ]
     ray.get([worker.get_memory_status.remote() for worker in executor.workers], timeout=90)
-    monkeypatch.setattr("tensorrt_llm.executor.ray.executor._MEMORY_OPERATION_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.ray_executor._MEMORY_OPERATION_TIMEOUT_S", 1.0
+    )
 
     def sleep() -> None:
         if async_control:
@@ -326,7 +337,9 @@ def test_ray_process_long_control_allows_status_polling(
         assert all(
             status["state"] == "parked" for status in executor.collective_rpc("get_memory_status")
         )
-        monkeypatch.setattr("tensorrt_llm.executor.ray.executor._MEMORY_OPERATION_TIMEOUT_S", 5.0)
+        monkeypatch.setattr(
+            "tensorrt_llm.llmapi.engine_client.ray_executor._MEMORY_OPERATION_TIMEOUT_S", 5.0
+        )
         executor.collective_rpc("wakeup", (["kv_cache"],))
         assert all(
             status["state"] == "running" for status in executor.collective_rpc("get_memory_status")

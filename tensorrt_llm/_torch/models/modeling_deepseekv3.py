@@ -546,6 +546,7 @@ class DeepseekV3WeightLoader:
                     if not is_lite and nvfp4_fused_a:
                         nvfp4_fused_a = weights[
                             f"{'.'.join(names[:-1])}.q_a_proj.weight"].dtype == fp4_utils.float4_e2m1x2
+                    q_a_proj = q_a_proj_scale = q_a_proj_scale_2 = None
                     if nvfp4_fused_a:
                         ########### input_scale
                         kv_a_proj_with_mqa_input_scale = weights[
@@ -2076,6 +2077,8 @@ class DeepseekV3Model(DecoderModel):
 @register_auto_model("DeepseekV3ForCausalLM")
 class DeepseekV3ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV3Model,
                                                         PretrainedConfig]):
+
+    supports_prompt_embeds = True
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls,

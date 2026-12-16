@@ -98,6 +98,13 @@ TestStep3p7SpeculativeDecoding::test_step3p7_mtp:
 TestKimiK3DSpark::test_gsm8k_tep8:
   ref_al: 4.323
   min_al: 4.0
+# Inferact drafter on aggregated Helix, FP8 KV, GB300. min_al is 95% of ref_al.
+TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv_kv_pressure:
+  ref_al: 4.285
+  min_al: 4.07
+TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv[tp1cp8]:
+  ref_al: 4.276
+  min_al: 4.06
 disagg::TestDeepSeekV3Lite::test_auto_dtype:
   ref_al: 2.581477287026551
   min_al: 2.452403422675223
@@ -107,9 +114,6 @@ disagg::TestDeepSeekV3Lite::test_symmetric:
 disagg::TestDeepSeekV3Lite::test_gen_first:
   ref_al: 2.58277081324333
   min_al: 2.4536322725811632
-disagg::TestNemotron3Super120B::test_auto_dtype:
-  ref_al: 3.542334313074808
-  min_al: 3.3652175974210676
 # Shared by both legs of TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::
 # test_mtp3_acceptance, at every layout it runs. Keyed by target and variant
 # rather than by test function or layout, because that is what the number is a
@@ -346,6 +350,38 @@ ModelingV2Qwen38FlashNextFp8Sm10xDefault::mtp3_long_context:
   ref_al: 4.000
   min_al: 3.800
 
+# Read by TestModelingV2Qwen435bA3bFp8Sm103Default and TestModelingV2Qwen435bA3bBf16Sm103Default
+# (the test_accuracy.py of the qwen4_exp Qwen4-35B-A3B ModelCores): three drafts of the
+# checkpoint's single MTP module, so acceptance length lives in [1.0, 4.0]. Keyed by ModelCore,
+# layout and workload: `tp1_mtp3` and `tp4_mtp3` over gsm8k, `_long_context` over the
+# 3k-30k-token pass keys (the sparse attention path), and `tp1_mtp3_nvfp4_kv` over gsm8k.
+# ref_al is the case's reading on GB300, min_al 95% of it.
+# test_tp1_mtp3_gsm8k_mmmu_long_context (qwen4-35b-a3b-fp8.yaml), gsm8k.
+ModelingV2Qwen435bA3bFp8Sm103Default::tp1_mtp3:
+  ref_al: 2.711
+  min_al: 2.575
+# test_tp1_mtp3_gsm8k_mmmu_long_context, the pass keys.
+ModelingV2Qwen435bA3bFp8Sm103Default::tp1_mtp3_long_context:
+  ref_al: 3.108
+  min_al: 2.953
+# test_tp4_low_latency_gsm8k_long_context (qwen4-35b-a3b-fp8-tp4-low-latency.yaml), gsm8k.
+ModelingV2Qwen435bA3bFp8Sm103Default::tp4_mtp3:
+  ref_al: 2.714
+  min_al: 2.578
+# test_tp4_low_latency_gsm8k_long_context, the pass keys.
+ModelingV2Qwen435bA3bFp8Sm103Default::tp4_mtp3_long_context:
+  ref_al: 3.146
+  min_al: 2.989
+# test_tp1_high_throughput_gsm8k (qwen4-35b-a3b-fp8-high-throughput.yaml), gsm8k over
+# the NVFP4 KV cache.
+ModelingV2Qwen435bA3bFp8Sm103Default::tp1_mtp3_nvfp4_kv:
+  ref_al: 2.703
+  min_al: 2.568
+# test_tp1_mtp3_gsm8k_mmmu (qwen4-35b-a3b-bf16.yaml), gsm8k.
+ModelingV2Qwen435bA3bBf16Sm103Default::tp1_mtp3:
+  ref_al: 2.715
+  min_al: 2.579
+
 # Read by TestModelingV2Glm53FlashNvfp4Sm10xTp4::test_gsm8k_identity_vs_mtp3_and_acceptance at
 # both of its tp4 layouts. Keyed by target and variant for the same reason as the
 # ModelingV2DeepseekR10528Nvfp4Sm10xDefault::mtp3 entry above. max_draft_len is 3, so
@@ -356,6 +392,18 @@ ModelingV2Glm53FlashNvfp4Sm10xTp4::mtp3:
   # gate is not self-referential; min_al is 95% of it.
   ref_al: 3.3897
   min_al: 3.2202
+
+# Nemotron Shortcut NVFP4, four ranks, dense TP4 / MoE TP2 x EP2, MTP2 greedy (48 tokens, 16 verify steps).
+# Minimum is 95% of the measured reference.
+ModelingV2NemotronShortcutNvfp4::mtp2_greedy:
+  ref_al: 3.0
+  min_al: 2.85
+
+# Nemotron Shortcut NVFP4, dep4 with MTP2 on full GSM8K (1319 questions, GB300 without EPLB:
+# 2.8570; online EPLB measured 2.8573). Minimum is 95% of the non-EPLB baseline.
+ModelingV2NemotronShortcutNvfp4::dep4_mtp2_gsm8k:
+  ref_al: 2.8570
+  min_al: 2.7142
 
 # Read by the DSpark rows of the deepseek_v41 modeling_v2 gates (TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
 # and TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k), in the same run as their GSM8K. Keyed by target and
@@ -370,3 +418,8 @@ ModelingV2DeepseekV41FlashNvfp4Sm103Dep::dep8-dspark3:
   # (modeling_v2="off") 2.8847, modeling_v2 2.9110. ref_al is the STOCK reading; min_al is 95% of it.
   ref_al: 2.8847
   min_al: 2.7405
+
+# Read by TestQwen4_35B_A3B::test_fp8_mtp3 (greedy GSM8K with MTP3; min_al is 95% of ref_al).
+TestQwen4_35B_A3B::test_fp8_mtp3:
+  ref_al: 2.711
+  min_al: 2.575

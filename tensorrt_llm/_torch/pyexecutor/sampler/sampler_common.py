@@ -236,9 +236,10 @@ class RequestSeeds:
     did not specify a seed carries the sampler's global seed and an offset from
     the shared unseeded counter (see ``_SeedManager``).
 
-    ``offset`` advances per request per sampling step, which is what makes a
-    seeded request's stream depend on how many tokens it has drawn rather than
-    on which batch it happened to land in.
+    ``offset`` starts at the request's sequence position and advances per
+    request per sampling step, which is what makes a seeded request's stream
+    depend on the positions of the tokens it draws rather than on which batch it
+    happened to land in.
     """
 
     seed: torch.Tensor

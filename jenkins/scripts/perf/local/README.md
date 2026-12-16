@@ -54,10 +54,10 @@ slurm_launch.sh  (generated)
 ```bash
 # B200
 image=$(grep LLM_DOCKER_IMAGE  $trtllm/jenkins/current_image_tags.properties | head -1 | awk -F "=" '{print $2}' )
-image=$(echo $image | sed 's|urm.nvidia.com/|urm.nvidia.com#|g')
+image=$(echo $image | sed 's|artifactory.nvidia.com/|artifactory.nvidia.com#|g')
 # GB200
 image=$(grep LLM_SBSA_DOCKER_IMAGE  $trtllm/jenkins/current_image_tags.properties | head -1 | awk -F "=" '{print $2}' )
-image=$(echo $image | sed 's|urm.nvidia.com/|urm.nvidia.com#|g')
+image=$(echo $image | sed 's|artifactory.nvidia.com/|artifactory.nvidia.com#|g')
 ```
 
 ## Cluster Settings

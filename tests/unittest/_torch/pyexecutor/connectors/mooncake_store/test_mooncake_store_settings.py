@@ -216,6 +216,20 @@ def test_a_capacity_role_still_leaves_its_host_tier_to_be_sized(monkeypatch, tmp
     assert args.kv_cache_config.host_cache_size is None
 
 
+@pytest.mark.parametrize(
+    "role, host_cache_size, expected",
+    [("both", None, None), ("both", 4 * GIB, 4 * GIB), ("consumer", 4 * GIB, 0)],
+    ids=["writer_auto", "writer_explicit", "reader"],
+)
+def test_chain_mode_keeps_the_host_tier_only_for_a_writing_role(role, host_cache_size, expected):
+    pool = mooncake_store_config(role=role, host_tier_chain=True)
+    args = llm_args(pool=pool, host_cache_size=host_cache_size)
+
+    settings.apply_effective_settings(args)
+
+    assert args.kv_cache_config.host_cache_size == expected
+
+
 def test_the_tiers_go_off_before_any_pool_has_been_provisioned():
     """There is no client config yet, and the role comes off the block."""
     args = llm_args(pool=mooncake_store_config(role="consumer"), host_cache_size=4 * GIB)

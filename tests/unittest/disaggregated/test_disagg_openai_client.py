@@ -65,7 +65,12 @@ from tensorrt_llm.serve.perf_metrics import (
     adjusted_clock_from_headers,
 )
 from tensorrt_llm.serve.responses_utils import ResponseHooks
-from tensorrt_llm.serve.router import Router
+from tensorrt_llm.serve.router import (
+    CoordinatorDelegatingRouter,
+    KvCacheAwareRouter,
+    LoadBalancingRouter,
+    Router,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -2285,13 +2290,15 @@ class TestRequestTimeout:
             coordinator.start = AsyncMock()
 
             finish_calls = []
-            orig_finish_by_id = coordinator.gen_router.finish_request_by_id
+            router = coordinator.gen_router
+            assert isinstance(router, LoadBalancingRouter)
+            orig_finish_by_id = router.finish_request_by_id
 
             async def spy_finish_by_id(req_id, success=True):
                 finish_calls.append((req_id, success))
                 return await orig_finish_by_id(req_id, success)
 
-            coordinator.gen_router.finish_request_by_id = spy_finish_by_id
+            router.finish_request_by_id = spy_finish_by_id
 
             renew_calls = []
             orig_select = coordinator.select
@@ -2348,12 +2355,11 @@ class TestRequestTimeout:
             )
 
             def _active_gen_load() -> int:
-                return sum(
-                    state._num_active_requests
-                    for state in coordinator.gen_router._server_state.values()
-                )
+                assert isinstance(router, LoadBalancingRouter)
+                return sum(state._num_active_requests for state in router._server_state.values())
 
             worker = CoordinatorClient(coord_url, config, request_timeout_s=5.0)
+            assert isinstance(worker.gen_router, CoordinatorDelegatingRouter)
             client = None
             task1 = None
             task2 = None
@@ -2602,6 +2608,7 @@ class TestRequestTimeout:
                 active_gen.pop(req_id, None)
                 finish_calls.append((req_id, success))
 
+            assert isinstance(coordinator.gen_router, KvCacheAwareRouter)
             coordinator.gen_router.get_next_server_by_key = fake_select_by_key
             coordinator.gen_router.finish_request_by_id = fake_finish_by_id
 
@@ -2625,6 +2632,8 @@ class TestRequestTimeout:
             )
 
             worker = CoordinatorClient(coord_url, config, request_timeout_s=5.0)
+            assert isinstance(worker.gen_router, CoordinatorDelegatingRouter)
+            assert isinstance(worker.gen_router._local, KvCacheAwareRouter)
             worker.gen_router._local.routing_key = lambda req: {"tokens": [1, 2, 3, 4]}
             worker.start = AsyncMock()
             service = OpenAIDisaggregatedService(config, worker, _make_client, req_timeout_secs=5)

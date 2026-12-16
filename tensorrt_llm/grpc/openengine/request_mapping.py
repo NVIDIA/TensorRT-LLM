@@ -28,7 +28,12 @@ from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
 from .bindings import encoding_pb2, generation_pb2
-from .capabilities import MediaCapabilities, resolve_media_capabilities, supported_guides
+from .capabilities import (
+    ADAPTER_GUIDES,
+    MediaCapabilities,
+    resolve_media_capabilities,
+    supported_guides,
+)
 from .errors import MediaUnavailableError, UnsupportedFeatureError
 
 # Cap on the number of stop conditions. Each one costs a KMP automaton per
@@ -205,6 +210,8 @@ def _top_n_candidates(selection: Any, name: str) -> int:
 def _guided_decoding_from_request(
     request: generation_pb2.GenerateRequest,
     guided_backend: str | None = None,
+    *,
+    allowed_guides: frozenset[str] | None = None,
 ) -> GuidedDecodingParams | None:
     if not request.HasField("guided"):
         return None
@@ -218,12 +225,20 @@ def _guided_decoding_from_request(
     guide = guided.WhichOneof("guide")
     if guide is None:
         return None
+    if guide not in ADAPTER_GUIDES:
+        raise UnsupportedFeatureError(
+            f"guided decoding mode '{guide}' is not supported by the TRT-LLM OpenEngine adapter"
+        )
     # Reject here rather than letting the grammar compiler fail it in-band, so
     # the client gets an actionable status.
-    if guide not in supported_guides(guided_backend):
+    if allowed_guides is None:
+        allowed_guides = supported_guides(guided_backend)
+        source = f"'{guided_backend or 'configured'}' grammar backend"
+    else:
+        source = "remote engine"
+    if guide not in allowed_guides:
         raise UnsupportedFeatureError(
-            f"guided decoding mode '{guide}' is not supported by the "
-            f"'{guided_backend or 'configured'}' grammar backend"
+            f"guided decoding mode '{guide}' is not supported by the {source}"
         )
     if guide == "json_schema":
         return GuidedDecodingParams(json=guided.json_schema)
@@ -241,8 +256,18 @@ def _guided_decoding_from_request(
 def sampling_params_from_request(
     request: generation_pb2.GenerateRequest,
     guided_backend: str | None = None,
+    *,
+    allowed_guides: frozenset[str] | None = None,
 ) -> SamplingParams:
-    """Translate portable OpenEngine generation options to TensorRT-LLM."""
+    """Translate OpenEngine generation options into TensorRT-LLM sampling parameters.
+
+    Args:
+        request: The OpenEngine request to translate.
+        guided_backend: Local grammar backend used when allowed_guides is None.
+        allowed_guides: Guide kinds accepted by the remote engine and the adapter.
+            When provided, this set overrides guided_backend. An empty set rejects
+            requests that specify a guide.
+    """
     kwargs: dict[str, Any] = {}
     num_sequences = 1
     provided_fields: set[str] = set()
@@ -316,7 +341,9 @@ def sampling_params_from_request(
             raise ValueError(f"extra.{_DETOKENIZE_EXTRA_KEY} must be a boolean")
         kwargs["detokenize"] = detokenize.bool_value
 
-    guided_decoding = _guided_decoding_from_request(request, guided_backend)
+    guided_decoding = _guided_decoding_from_request(
+        request, guided_backend, allowed_guides=allowed_guides
+    )
     if guided_decoding is not None:
         kwargs["guided_decoding"] = guided_decoding
 

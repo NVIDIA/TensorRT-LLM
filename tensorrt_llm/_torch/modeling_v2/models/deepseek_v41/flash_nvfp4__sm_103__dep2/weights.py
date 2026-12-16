@@ -33,7 +33,14 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fc1_scale
 )
 from tensorrt_llm.logger import logger
 
-from ..loaders import SF_BLOCK, load_attention, pad_cols, pad_rows, release_consumed
+from ..loaders import (
+    SF_BLOCK,
+    load_attention,
+    load_global_projections,
+    pad_cols,
+    pad_rows,
+    release_consumed,
+)
 from ..shared_expert import load_shared_expert_fp8
 
 _TILE_K = 128  # the MoE runner's intermediate width must be a multiple of this
@@ -117,13 +124,45 @@ def load_experts(moe, weights: dict, prefix: str, device) -> None:
         )
 
 
+class _Materialized:
+    """A context-only worker's checkpoint dict: the engine hands it lazy safetensors slices (`HfCheckpointLoader`'s
+    context-only lazy loading, so omitted tensors are never read); a read materializes the whole tensor (`[()]` for a
+    scalar, which a slice cannot take), as the eager dict would hold it. The engram tables stay lazy: their loader reads
+    only this rank's row range."""
+
+    def __init__(self, weights):
+        self.weights = weights
+
+    def __getitem__(self, key):
+        v = self.weights[key]
+        if isinstance(v, torch.Tensor) or ".engram.embed." in key:
+            return v
+        return v[()] if len(v.get_shape()) == 0 else v[:]
+
+    def __contains__(self, key):
+        return key in self.weights
+
+    def mark_consumed(self, prefix):
+        release_consumed(self.weights, prefix)
+
+
 def load(core, weights: dict) -> None:
     """Fill the trunk from the checkpoint dict (every rank is handed the whole of it)."""
     dev = torch.device("cuda")
+    split = core.decoder_replay_split if getattr(core, "disagg_context_only", False) else None
+    if split is not None:
+        weights = _Materialized(weights)
     core.embed_tokens.weight.data.copy_(weights["embed.weight"])
-    core.norm.data.copy_(weights["norm.weight"])
+    if split is None:
+        core.norm.data.copy_(weights["norm.weight"])
     for i, layer in enumerate(core.layers):
         p = f"layers.{i}."
+        if split is not None and i >= split:
+            if i == split:
+                layer.attn_norm.data.copy_(weights[p + "attn_norm.weight"])
+                load_global_projections(layer.attn, weights, p + "attn.", dev)
+            release_consumed(weights, f"layers.{i}")
+            continue
         for name in ("attn_norm", "ffn_norm"):
             getattr(layer, name).data.copy_(weights[p + name + ".weight"])
         for n in ("attn", "ffn"):
@@ -131,6 +170,8 @@ def load(core, weights: dict) -> None:
                 getattr(layer, f"hc_{n}_{part}").data.copy_(weights[p + f"hc_{n}_{part}"])
         layer.moe.gate_weight.data.copy_(weights[p + "ffn.gate.weight"])
         layer.moe.gate_bias.data.copy_(weights[p + "ffn.gate.bias"])
+        if layer.moe.gate_bias_vl is not None:
+            layer.moe.gate_bias_vl.data.copy_(weights[p + "ffn.gate.bias_vl"])
         # shared expert: block-32 FP8 -> 128x128 FP8 tiles (stock's requantization)
         load_shared_expert_fp8(layer.shared, weights, p + "ffn.", dev)
         load_experts(layer.moe, weights, p + "ffn.experts.", dev)

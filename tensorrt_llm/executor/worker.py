@@ -31,17 +31,17 @@ from tensorrt_llm.logger import logger
 
 from .._startup_errors import classify_startup_error, wrap_worker_startup_error
 from .._utils import mpi_comm, mpi_rank, print_all_stacks
-from ..llmapi._load_balance_env import (LAUNCH_QUEUES_ENV,
-                                        configure_moe_launch_queues,
-                                        uses_collective_shutdown)
+from ..llmapi.engine_client.postproc_worker import (PostprocWorker,
+                                                    postproc_worker_main)
 from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
-from ..llmapi.mpi_session import set_mpi_session_cpp
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import VizTracer, set_global_tracer
 from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
+from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
+                                uses_collective_shutdown)
 from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
 from .ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
-from .postproc_worker import PostprocWorker, postproc_worker_main
+from .mpi_session import set_mpi_session_cpp
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
@@ -432,6 +432,7 @@ def worker_main(
     llm_args: Optional[BaseLlmArgs] = None,
     rpc_addr: Optional[str] = None,
     hmac_key: bytes = b"",
+    control_addr: Optional[str] = None,
 ) -> None:
 
     launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
@@ -513,6 +514,42 @@ def worker_main(
         from .zmq_wire.worker_bridge import reset_worker_wire_state
         reset_worker_wire_state()
 
+    # Synchronous ack channel back to the proxy for control requests
+    # (start_profile / stop_profile). Connected on first use rather
+    # than at startup: the proxy only binds its end when profiling is
+    # actually requested, and it passes the address on the request,
+    # so a deployment that never profiles never creates this socket.
+    profile_ack_queue = None
+
+    def send_profile_ack(
+        kind: str,
+        err: str | ValueError | None,
+        req: StartProfileRequest | StopProfileRequest,
+    ) -> None:
+        nonlocal profile_ack_queue
+        addr = getattr(req, "ack_addr", None)
+        if addr is None:
+            return
+        if profile_ack_queue is None:
+            profile_ack_queue = IpcQueue(
+                addr,
+                is_server=False,
+                name="worker_profile_ack_queue",
+                serve_engine_wire_enabled=(serve_engine_wire_mode != "off"),
+                serve_engine_wire_strict=(serve_engine_wire_mode == "strict"))
+        request_id = getattr(req, "request_id", None)
+        if serve_engine_wire_mode != "off":
+            from .zmq_wire.worker_bridge import send_profile_ack_frame
+            if send_profile_ack_frame(
+                    profile_ack_queue,
+                    kind,
+                    err,
+                    request_id=request_id,
+                    strict=(serve_engine_wire_mode == "strict")):
+                return
+        profile_ack_queue.put((kind, err, request_id))
+
+    worker_init_status_queue = request_queue = None
     if is_leader:
         # Only set the log level for the leader process, the other processes will
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
@@ -535,37 +572,6 @@ def worker_main(
             is_server=False,
             name="worker_resource_governor_queue"
         ) if worker_queues.resource_governor_queue_addr else None
-        # Synchronous ack channel back to the proxy for control requests
-        # (start_profile / stop_profile). Connected on first use rather
-        # than at startup: the proxy only binds its end when profiling is
-        # actually requested, and it passes the address on the request,
-        # so a deployment that never profiles never creates this socket.
-        profile_ack_queue = None
-
-        def send_profile_ack(kind: str, err: Optional[str],
-                             req: object) -> None:
-            nonlocal profile_ack_queue
-            addr = getattr(req, "ack_addr", None)
-            if addr is None:
-                return
-            if profile_ack_queue is None:
-                profile_ack_queue = IpcQueue(
-                    addr,
-                    is_server=False,
-                    name="worker_profile_ack_queue",
-                    serve_engine_wire_enabled=(serve_engine_wire_mode != "off"),
-                    serve_engine_wire_strict=(
-                        serve_engine_wire_mode == "strict"))
-            if serve_engine_wire_mode != "off":
-                from .zmq_wire.worker_bridge import send_profile_ack_frame
-                if send_profile_ack_frame(
-                        profile_ack_queue,
-                        kind,
-                        err,
-                        strict=(serve_engine_wire_mode == "strict")):
-                    return
-            profile_ack_queue.put((kind, err))
-
         if postproc_worker_config.enabled:
             # IPC queues for sending inputs to the postprocess parallel
             # processes, each one is a PAIR zmq socket
@@ -810,6 +816,7 @@ def worker_main(
             import torch._dynamo.config
             torch._dynamo.config.run_gc_after_compile = False
 
+    control_server = None
     try:
         with worker:
             try:
@@ -851,6 +858,13 @@ def worker_main(
                         worker._await_response_helper.serve_engine_wire_mode = (
                             serve_engine_wire_mode)
 
+                    if control_addr is not None and serve_engine_wire_mode != "off":
+                        from .zmq_wire.control import ZmqControlServer
+
+                        control_server = ZmqControlServer(
+                            worker, control_addr, hmac_key)
+                        control_server.start()
+
                     # Send ready signal with confirmation
                     if response_shm_token is not None:
                         ready_msg = (ready_signal, None,
@@ -882,35 +896,34 @@ def worker_main(
                         if isinstance(req, CancellingRequest):
                             worker.abort_request(req.id)
                         elif isinstance(req, StartProfileRequest):
-                            # ``PyExecutor.start_profile`` raises
-                            # ``RequestError`` on the double-start path.
-                            # Capture it and propagate back to the proxy via
-                            # ``profile_ack_queue`` so the HTTP /start_profile
-                            # handler can return 409 in the IPC-proxy
-                            # deployment too.
-                            ack_err: Optional[str] = None
+                            ack_err: str | ValueError | None = None
                             try:
-                                worker.start_profile(output_dir=req.output_dir,
-                                                     num_steps=req.num_steps,
-                                                     start_step=req.start_step,
-                                                     activities=req.activities)
-                            except RequestError as e:
+                                worker.start_profile(
+                                    output_dir=req.output_dir,
+                                    num_steps=req.num_steps,
+                                    start_step=req.start_step,
+                                    activities=req.activities,
+                                    with_stack=req.with_stack,
+                                    record_shapes=req.record_shapes,
+                                    profile_memory=req.profile_memory,
+                                    profile_prefix=req.profile_prefix,
+                                )
+                            except (RequestError, ValueError, TypeError,
+                                    RuntimeError, OSError) as e:
                                 logger.warning(f"start_profile rejected: {e}")
-                                ack_err = str(e)
+                                ack_err = ValueError(str(e)) if isinstance(
+                                    e, ValueError) else str(e)
                             send_profile_ack("start", ack_err, req)
                         elif isinstance(req, StopProfileRequest):
-                            # ``worker.stop_profile`` blocks until
-                            # ``PyExecutor.stop_profile`` has actually fired
-                            # the in-loop stop and exported the chrome trace
-                            # (or its 30s timeout elapsed). Acking only after
-                            # that return is what gives the proxy its
-                            # synchronous "trace is on disk" guarantee.
+                            # Acknowledge only after the executor finishes flushing.
                             ack_err = None
                             try:
                                 worker.stop_profile()
-                            except RequestError as e:
+                            except (RequestError, ValueError, TypeError,
+                                    RuntimeError, OSError) as e:
                                 logger.warning(f"stop_profile rejected: {e}")
-                                ack_err = str(e)
+                                ack_err = ValueError(str(e)) if isinstance(
+                                    e, ValueError) else str(e)
                             send_profile_ack("stop", ack_err, req)
                         elif isinstance(req, ErrorResponse):
                             # A serve_engine.v1 request that could not be rebuilt:
@@ -943,6 +956,10 @@ def worker_main(
                 logger.error(traceback.format_exc())
                 # This will be captured by mpi4py and handled by future.done_callback
                 raise e
+            finally:
+                if control_server is not None:
+                    # Drain control RPCs while the worker context still owns the engine.
+                    control_server.close()
     finally:
         if is_leader and response_shm_token is not None:
             resp_thread = getattr(worker, "await_response_thread", None)

@@ -6,8 +6,12 @@ from itertools import product
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_attention import (
-    H3TrtllmAttention,
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    H3BlockSparseAttention,
+    H3PrimsRoutedAttention,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.prims_routed import (
+    _vsa_routes_to_prims,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.vsa import (
     build_h3_vsa_metadata,
@@ -48,26 +52,27 @@ def test_h3_vsa_backends_masked_reference(sparsity, batch, segments):
         torch.randn(batch, seq_len, 2, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)
     ]
     gate = torch.randn_like(q) * 0.1
-    backend = H3TrtllmAttention(
+    trtllm_adapter = H3PrimsRoutedAttention(
         layer_idx=0,
         num_heads=2,
         num_kv_heads=2,
         head_dim=128,
-        dtype=torch.bfloat16,
         attention_metadata_state={},
     )
+    cute_adapter = H3BlockSparseAttention(num_heads=2, head_dim=128)
     reference = []
 
-    def run(qt, kt, vt, routes):
+    def run_trtllm(qt, kt, vt, routes):
         seq = qt.shape[1]
         tensors = [x.view(batch, seq, 2, 128) for x in (qt, kt, vt)]
-        actual = backend.forward(*tensors, batch_size=batch, seq_len=seq, routes=routes)
+        actual = trtllm_adapter.forward(*tensors, batch_size=batch, seq_len=seq, routes=routes)
+        prims_routes = _vsa_routes_to_prims(routes, batch=batch, heads=2)
         blocks = torch.zeros(batch, 2, seq // 64, seq // 64, dtype=torch.bool, device="cuda")
         for b in range(batch):
             for head in range(2):
                 for row in range(seq // 64):
-                    start, end = routes["block_indptr"][b, head, row : row + 2].tolist()
-                    blocks[b, head, row, routes["block_indices"][start:end].long()] = True
+                    start, end = prims_routes["block_indptr"][b, head, row : row + 2].tolist()
+                    blocks[b, head, row, prims_routes["block_indices"][start:end].long()] = True
         prefix = metadata.prefix_tiles
         assert blocks[:, :, :prefix].all()
         assert blocks[..., :prefix].all()
@@ -91,10 +96,17 @@ def test_h3_vsa_backends_masked_reference(sparsity, batch, segments):
         reference.append(expected[:, metadata.inverse] + coarse * gate)
         return actual.flatten(2)
 
-    output = h3_vsa_attention(q, k, v, gate, metadata, run)
+    def run_cute(qt, kt, vt, routes):
+        seq = qt.shape[1]
+        tensors = [x.view(batch, seq, 2, 128) for x in (qt, kt, vt)]
+        return cute_adapter.forward(*tensors, batch_size=batch, seq_len=seq, routes=routes).flatten(
+            2
+        )
+
+    output = h3_vsa_attention(q, k, v, gate, metadata, run_trtllm)
     torch.testing.assert_close(output, reference[0], atol=0.02, rtol=0.02)
     torch.testing.assert_close(
         output, h3_vsa_attention.reference(q, k, v, gate, metadata, None), atol=0.02, rtol=0.02
     )
-    cute_output = h3_vsa_attention(q, k, v, gate, metadata, None, backend="CUTEDSL")
+    cute_output = h3_vsa_attention(q, k, v, gate, metadata, run_cute)
     torch.testing.assert_close(cute_output, reference[0], atol=0.02, rtol=0.02)

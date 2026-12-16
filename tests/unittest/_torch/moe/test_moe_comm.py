@@ -2825,6 +2825,7 @@ def _worker_mnnvl_checkpoint_graph_replay(config: CommTestConfig) -> bool:
 
 def _mnnvl_workspace_is_mapped(communication) -> bool:
     if isinstance(communication, NVLinkOneSided):
+        assert isinstance(communication.mnnvl_mem, MnnvlMemory)
         return communication.mnnvl_mem.mapped
     workspaces = (MnnvlMoe.moe_workspace, MnnvlMoe.moe_prepare_workspace)
     assert any(workspace is not None for workspace in workspaces)
@@ -3156,7 +3157,8 @@ class TestMoEComm:
         from nccl.ep import ExpertIdKind, LayoutInfo
 
         layout_info = LayoutInfo(recv_topk_idx_kind=ExpertIdKind.GLOBAL)
-        assert int(layout_info._lowpp.recv_topk_idx_kind) == int(ExpertIdKind.GLOBAL)
+        native_layout = layout_info._lowpp  # pyrefly: ignore [missing-attribute]
+        assert int(native_layout.recv_topk_idx_kind) == int(ExpertIdKind.GLOBAL)
         _run_full_test_group(mpi_pool_executor, group)
 
     @pytest.mark.threadleak(enabled=False)

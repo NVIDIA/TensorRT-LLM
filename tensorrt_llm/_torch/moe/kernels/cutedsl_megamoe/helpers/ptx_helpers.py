@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Minimal inline-PTX primitives required by the greenfield NVFP4 kernels."""
 
 from typing import Optional
@@ -1107,6 +1109,108 @@ def barrier_sync_unaligned(barrier_id, num_threads, *, loc=None, ip=None):
 
 
 
+@dsl_user_op
+def stg_v8_b32(
+    address: Int64,
+    w0: Int32,
+    w1: Int32,
+    w2: Int32,
+    w3: Int32,
+    w4: Int32,
+    w5: Int32,
+    w6: Int32,
+    w7: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """One 32-byte global store (SM100+ ``st.global.v8.b32``)."""
+    llvm.inline_asm(
+        None,
+        [
+            address.ir_value(),
+            w0.ir_value(),
+            w1.ir_value(),
+            w2.ir_value(),
+            w3.ir_value(),
+            w4.ir_value(),
+            w5.ir_value(),
+            w6.ir_value(),
+            w7.ir_value(),
+        ],
+        "st.global.v8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,r,r,r,r,r,r,r,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def st_relaxed_sys_s32(address: Int64, value: Int32, *, loc=None, ip=None) -> None:
+    """One system-scope relaxed 32-bit global store."""
+    llvm.inline_asm(
+        None,
+        [address.ir_value(), value.ir_value()],
+        "st.relaxed.sys.global.b32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ld_relaxed_sys_s32(address: Int64, *, loc=None, ip=None) -> Int32:
+    """One system-scope relaxed 32-bit global load."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [address.ir_value()],
+            "ld.relaxed.sys.global.b32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_acquire_sys_s32(address: Int64, *, loc=None, ip=None) -> Int32:
+    """One system-scope acquire 32-bit global load."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [address.ir_value()],
+            "ld.acquire.sys.global.b32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def st_release_gpu_s32(address: Int64, value: Int32, *, loc=None, ip=None) -> None:
+    """One GPU-scope release 32-bit global store."""
+    llvm.inline_asm(
+        None,
+        [address.ir_value(), value.ir_value()],
+        "st.release.gpu.global.b32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
 __all__ = [
     "barrier_sync_unaligned",
     "TmaCacheHintEvictFirst",
@@ -1120,6 +1224,8 @@ __all__ = [
     "cvt_f32x4_to_f8x4_scaled4_pack_i32",
     "cvt_f32x4_to_f8x4_scaled_pack_i32",
     "exit",
+    "ld_acquire_sys_s32",
+    "ld_relaxed_sys_s32",
     "ldg_v4_b32",
     "lds128_v4_b32",
     "mbarrier_arrive_expect_tx_on_peer",
@@ -1136,6 +1242,8 @@ __all__ = [
     "red_async_add_release_sys_u32",
     "red_add_release_gpu_s32",
     "red_add_release_sys_s32",
+    "st_relaxed_sys_s32",
+    "st_release_gpu_s32",
     "store_i32_to_peer_cluster_smem_async",
     "stg_256b_l2_evict_first",
     "stg_b64",
@@ -1143,6 +1251,7 @@ __all__ = [
     "stg_e8m0x8_from_f32",
     "stg_f32",
     "stg_v4_b32",
+    "stg_v8_b32",
     "tma_load_1d",
     "fence_acq_rel_gpu",
     "f32x2_pack",

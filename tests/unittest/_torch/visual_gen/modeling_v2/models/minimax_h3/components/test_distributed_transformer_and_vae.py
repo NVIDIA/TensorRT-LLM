@@ -6,6 +6,7 @@
 import os
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -65,12 +66,18 @@ def _make_model_config(
     parallel = (
         ParallelConfig(ulysses_size=2, async_ulysses=True) if async_ulysses else ParallelConfig()
     )
-    # DECO is CUTEDSL under a DeCo-Attention recipe.
+    # DECO is CUTEDSL under a DeCo-Attention recipe. The recipe uses non-default channels and sampling.
     head_dim = 128 if backend in ("FA4", "TRTLLM", "FLASHINFER", "DECO") else 16
     attention = (
         AttentionConfig(
             backend="CUTEDSL",
-            quant_attention_config=DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8"),
+            quant_attention_config=DeCoQuantAttentionConfig(
+                qk_dtype="nvfp4",
+                v_dtype="fp8",
+                q_channels=16,
+                k_sample_rate=1 / 32,
+                min_sample_rows=192,
+            ),
         )
         if backend == "DECO"
         else AttentionConfig(backend=backend)
@@ -218,8 +225,8 @@ def _logic_h3_ulysses_and_parallel_vae(
         )
     # Five packed rows and one text row both require padding for two ranks. DeCo-Attention takes
     # sequences of at least 8192 rows, so its sequence has 8193. The ranks see the padded row in
-    # the mask and draw the basis rows from the padded tags, which the one-rank reference does
-    # not; the outputs then differ within the error of the quantized attention.
+    # the mask and build the tagged Q/K Grams over the padded tags, which the one-rank reference
+    # does not; the outputs then differ within the error of the quantized attention.
     inputs = _inputs(device, 8191 if backend == "DECO" else 3)
     tolerance = {"rtol": 0.0, "atol": 1e-2} if backend == "DECO" else {"rtol": 2e-3, "atol": 2e-3}
     with torch.inference_mode():
@@ -228,22 +235,31 @@ def _logic_h3_ulysses_and_parallel_vae(
             from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
 
             prepare, calls = deco_attention.prepare, []
+            local_heads = 4 // ulysses_size
 
             def recording(q, *args, **kwargs):
-                calls.append((tuple(q.shape), kwargs["valid_seq_lens"], kwargs["rows"]))
+                assert q.shape == (1, 8194, local_heads, 128) and kwargs["rows"] is None
+                assert args[4] == (16, deco_attention.default_rank())
+                grams = kwargs["grams"]
+                assert grams.shape == (2, 1, local_heads, 128, 128) and grams.dtype == torch.float32
+                calls.append((kwargs["valid_seq_lens"], torch.isfinite(grams).all()))
                 return prepare(q, *args, **kwargs)
 
-            deco_attention.prepare = recording
-            try:
+            with (
+                patch.object(deco_attention, "prepare", recording),
+                patch.object(
+                    deco_attention.inputs, "modality_grams", wraps=deco_attention.modality_grams
+                ) as build_grams,
+            ):
                 actual = candidate(**inputs)
-            finally:
-                deco_attention.prepare = prepare
             # Every joint block sees the whole padded sequence for its head shard; only the
-            # padded row is excluded, and the basis rows come from the tags.
-            assert len(calls) == len(candidate.transformer_blocks)
-            for shape, lens, rows in calls:
-                assert shape == (1, 8194, 4 // ulysses_size, 128)
-                assert lens.tolist() == [8193] and rows is not None and rows.numel() > 0
+            # padded row is excluded, and the bases come from the tagged Grams.
+            assert len(calls) == len(candidate.transformer_blocks) == build_grams.call_count
+            # At S=8194 the floor raises Q to 192 rows, while K takes 1/32 of the sequence.
+            for call in build_grams.call_args_list:
+                assert (call.kwargs["q_rows"], call.kwargs["k_rows"]) == (192, 256)
+            for lens, finite_grams in calls:
+                assert lens.tolist() == [8193] and finite_grams
         else:
             actual = candidate(**inputs)
     torch.testing.assert_close(actual.sample, expected.sample, **tolerance)

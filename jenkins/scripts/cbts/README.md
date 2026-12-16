@@ -148,31 +148,16 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 
 ## Lookup algorithms
 
-`YAMLIndex.find_match_for_waive` (waive ids): walks the pytest tree from
-the waive id toward the root; the first level whose YAML has a matching
-entry becomes the filter prefix for that block. Prefixes remember their
-originating waive id(s) so `write_filtered_test_db` can apply the `-k`
-keyword guard.
+`YAMLIndex.find_matches_for_waive` walks the pytest tree from the test ID
+through its parents. For a waiver change, the first matching level in each
+test-db context becomes the filter prefix for that context's matching blocks.
+Test-list additions use the first matching level across the entire index.
+An ID is recorded as a miss when no level matches.
 
-```
-waive id (raw)
-   ↓ normalize     strip SKIP/TIMEOUT/full:gpu/comments
-   ↓ strip [params] if present
-target_lookup     (function/class/file/dir level)
-   ↓ try YAML at this level
-       hit  → filter prefix = level (with originating waive ids)
-       miss → strip one level up and retry
-   ↓ all levels miss → recorded as miss; rule decides noop or partial-narrow
-```
-
-An entry matches a level when its canonical target (with `SKIP`/`TIMEOUT`/
-`full:gpu`/`-k`/`-m`/`[params]` stripped) equals the level AND any `-k`
-keyword filter on the entry contains an identifier from the waive id. `-m`
-markers always pass (unverifiable from string).
-
-The `-k` keyword guard runs twice: once at lookup, once when writing
-`cbts_test_db/` (drops sibling entries whose `-k` doesn't match the waived
-test).
+The lookup strips annotations, pytest options, and parameter suffixes to
+compare targets. The original test IDs are retained so the lookup and
+`write_filtered_test_db` can apply the `--ignore` path and `-k` keyword
+checks. `-m` markers depend on runtime metadata.
 
 `YAMLIndex.find_match_for_path` (testdef anchors): bidirectional pytest-
 tree lineage. For an anchor `path::Class::method`, matches YAML entries
@@ -194,8 +179,11 @@ integration conftest, helper modules in dirs no YAML mentions).
 CBTS activates for `/bot run` with any stage-selection or orthogonal flags.
 The command first determines the eligible stage scope (`--stage-list`,
 `--extra-stage`, GPU/backend filters, multi-GPU flags, and `--skip-test`).
-CBTS then selects affected cases and stages within that scope. Sanity and
-coverage-tier multi-GPU stages are retained only if they are in that scope.
+CBTS then selects affected cases and stages within that scope. Stages named
+by `--extra-stage` run with the source test-db, their original stage names,
+and their original shard assignments. Other stages in the scope still use
+CBTS. Sanity and coverage-tier multi-GPU stages are retained only if they
+are in that scope.
 Explicitly selected OnDemand and Post-Merge stages are eligible as well.
 
 `--disable-cbts` remains the explicit kill switch. Official post-merge jobs
@@ -208,10 +196,11 @@ failures likewise use the source test-db within the selected stages.
 
 Stage patterns match original stage names even when narrowed stages have a
 `-cbts` suffix. With `--stage-list` or `--extra-stage`, stages retain their
-original shard IDs and split counts. Pytest collects and splits the full source
-test list using the original durations, then intersects each shard with CBTS's
-selected cases. A successful collection that removes every case from a nonempty
-original shard is a successful no-op. The ordinary/agent runner records a skipped
+original shard IDs and split counts. For stages still subject to CBTS, pytest
+collects and splits the full source test list using the original durations,
+then intersects each shard with CBTS's selected cases. A successful collection
+that removes every case from a nonempty original shard is a successful no-op.
+The ordinary/agent runner records a skipped
 CBTS control testcase so normal JUnit reporting still has a result; unexpected
 empty collections and collection failures remain errors. Cases never move
 from an unselected shard into a selected shard.

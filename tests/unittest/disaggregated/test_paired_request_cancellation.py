@@ -15,9 +15,9 @@ from starlette.types import Message
 
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest
-from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.utils import context_length_exceeded_message
 from tensorrt_llm.llmapi.disagg_utils import DisaggServerConfig, ServerRole
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 from tensorrt_llm.serve.openai_client import OpenAIHttpClient
@@ -119,6 +119,7 @@ async def test_ctx_failure_releases_pending_gen_placement(
             await asyncio.wait_for(gen_cancel_requested.wait(), timeout=3)
             assert not gen_tasks[0].done()
             assert not finished_ids
+            assert isinstance(coordinator.gen_router, LoadBalancingRouter)
             assert coordinator.gen_router._server_state["gen:8000"]._num_active_requests == int(
                 reserved_before_cancel
             )

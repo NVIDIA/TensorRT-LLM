@@ -27,6 +27,7 @@ import torch
 
 from tensorrt_llm.logger import logger
 
+from ..ops.moe.megamoe_local.local_impl import TrtllmCutedslMegaMoeLocalNvfp4Impl
 from . import lc2_decode
 from .m31_switches import m31_disabled
 
@@ -133,7 +134,7 @@ def decline_reason(layer: torch.nn.Module) -> Optional[str]:
     if experts is None:
         return "no MoE"
     backend = getattr(experts, "backend", None)
-    if not hasattr(backend, "set_pad_mask"):
+    if not isinstance(backend, TrtllmCutedslMegaMoeLocalNvfp4Impl):
         return f"backend {type(backend).__name__} takes no pad mask"
     return backend.pad_mask_decline_reason()
 

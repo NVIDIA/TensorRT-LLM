@@ -1912,6 +1912,27 @@ def test_stop_strings_cli_rejects_non_list_of_strings(value):
     assert "JSON list of strings" in result.exception.message
 
 
+@pytest.mark.parametrize(
+    "name", ["GSM8KInferenceX", "GPQAMain", "GPQAExtended", "MMMUPro", "AIME2025", "AIME2026"]
+)
+def test_command_returns_evaluator_score_and_sample_count(monkeypatch, name):
+    from tensorrt_llm.evaluate import lm_eval
+
+    cls = getattr(lm_eval, name)
+    monkeypatch.setattr(cls, "__init__", lambda self, **kwargs: None)
+
+    def score(self, *args, **kwargs):
+        self.evaluated_samples = 3
+        return 75.25
+
+    monkeypatch.setattr(cls, "evaluate", score)
+    result = CliRunner().invoke(
+        cls.command, [], obj=SimpleNamespace(shutdown=lambda: None), standalone_mode=False
+    )
+    assert result.exit_code == 0, result.exception
+    assert result.return_value == (75.25, 3)
+
+
 # ===========================================================================
 # Mistral-native checkpoints: mistral-common renders the chat with its images
 # ===========================================================================

@@ -28,5 +28,7 @@
 # H100_PCIe-*
 # DGX_H100-*
 
-Reason: H100_PCIe-PyTorch-Perf-1 was retired from main; skip the legacy stage in older PR revisions.
+Reason: Temporarily skip GH200 stages to reduce long CI queues. H100_PCIe-PyTorch-Perf-1 was retired from main.
 H100_PCIe-PyTorch-Perf-1
+GH200-*
+NGC-Release-Image-arm64-Sanity-Test-GH200

@@ -203,7 +203,13 @@ class _RecordingTokenizer:
 
 
 def _engine_inputs(
-    tmp_path, tokenizer, content, server_chat_template=None, tool_parser=None, **fields
+    tmp_path,
+    tokenizer,
+    content,
+    server_chat_template=None,
+    tool_parser=None,
+    input_processor=None,
+    **fields,
 ):
     """What ``openai_chat`` hands to the engine for one user message."""
     captured = {}
@@ -215,10 +221,13 @@ def _engine_inputs(
     server = make_stub_openai_server(
         tmp_path, "test-vlm", _TestVlmConfig(), generate_async, tokenizer=tokenizer
     )
+    assert isinstance(server.generator, SimpleNamespace)
+    server.generator.input_processor = input_processor
     server.chat_template = server_chat_template
     server.tool_parser = tool_parser
     if tool_parser is not None:
         # A named tool_choice is decoded under a JSON schema.
+        assert isinstance(server.generator.args, SimpleNamespace)
         server.generator.args.guided_decoding_backend = "xgrammar"
     server.await_disconnected = AsyncMock()
     server._create_chat_response = AsyncMock(
@@ -269,6 +278,45 @@ def test_a_prompt_with_an_image_reaches_the_engine_as_text(tmp_path, test_vlm_pl
     assert "prompt_token_ids" not in prompt
     assert len(prompt["multi_modal_data"]["image"]) == 1
     assert tokenizer.tokenize_requests == [False]
+
+
+def test_a_prompt_with_an_image_uses_native_ids_only_when_processor_opts_in(
+    tmp_path, test_vlm_placeholders
+):
+    with io.BytesIO() as buf:
+        Image.new("RGB", (8, 8), (0, 128, 255)).save(buf, format="PNG")
+        image_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    content = [
+        {"type": "text", "text": "before"},
+        {"type": "image_url", "image_url": {"url": image_url}},
+        {"type": "text", "text": "after"},
+    ]
+
+    tok_opt_in = _RecordingTokenizer()
+    prompt_ids = _engine_inputs(
+        tmp_path,
+        tok_opt_in,
+        content,
+        input_processor=SimpleNamespace(prefers_native_mm_token_ids=True),
+    )
+    assert prompt_ids["prompt_token_ids"] == _RecordingTokenizer.NATIVE_IDS
+    assert "prompt" not in prompt_ids
+    assert len(prompt_ids["multi_modal_data"]["image"]) == 1
+    assert tok_opt_in.tokenize_requests == [True]
+
+    # Kimi-style processor (supports_token_id_mm_expansion without prefers_native_mm_token_ids)
+    # stays on the text path.
+    tok_kimi = _RecordingTokenizer()
+    prompt_text = _engine_inputs(
+        tmp_path,
+        tok_kimi,
+        content,
+        input_processor=SimpleNamespace(
+            supports_token_id_mm_expansion=True, prefers_native_mm_token_ids=False
+        ),
+    )
+    assert "prompt" in prompt_text and "prompt_token_ids" not in prompt_text
+    assert tok_kimi.tokenize_requests == [False]
 
 
 def test_a_forced_tool_call_reaches_the_engine_as_text(tmp_path, test_vlm_placeholders):
@@ -328,15 +376,25 @@ def test_the_engine_tokenizes_the_text_unless_the_native_renderers_ids_are_the_p
     assert tokenizer.tokenize_requests == [False]
 
 
-def test_chat_rejects_media_device_even_without_media(tmp_path):
+@pytest.mark.parametrize(
+    ("modality", "option", "value"),
+    [
+        ("audio", "device", "cpu"),
+        # Only the server can enable a seek, since a crafted file makes it slow.
+        ("video", "enable_fast_seek", True),
+        ("video", "enable_fast_seek", False),
+    ],
+)
+def test_chat_rejects_media_option_even_without_media(tmp_path, modality, option, value):
     server = make_stub_openai_server(tmp_path, "test-vlm", _StubModelConfig(), None)
     response = TestClient(server.app).post(
         "/v1/chat/completions",
         json={
             "model": "test-vlm",
             "messages": [{"role": "user", "content": "hello"}],
-            "media_io_kwargs": {"audio": {"device": "cpu"}},
+            "media_io_kwargs": {modality: {option: value}},
         },
     )
     assert response.status_code == 400
-    assert "media_io_kwargs.audio.device" in response.text
+    assert f"media_io_kwargs.{modality}.{option}" in response.text
+    assert "Remove this key" in response.text
