@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 import numpy as np
 
 from tensorrt_llm._utils import nvtx_range
+from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.bindings.executor import Request
 from tensorrt_llm.mapping import CpType
 
@@ -214,8 +215,16 @@ def partition_context_for_helix(
     Raises:
         ValueError: If the prompt is empty (no blocks to distribute).
     """
-    input_len = len(input_token_ids)
+    tokens, positions, input_len, padding_len = _helix_context_arrays(
+        input_token_ids, cp_rank, cp_size, tokens_per_block
+    )
+    return tokens.tolist(), positions.tolist(), input_len, padding_len
 
+
+def _helix_context_positions(
+    input_len: int, cp_rank: int, cp_size: int, tokens_per_block: int
+) -> tuple[np.ndarray, int]:
+    """Return this CP rank's global token positions and trailing block padding length."""
     num_total_blocks = (input_len + tokens_per_block - 1) // tokens_per_block
     if num_total_blocks == 0:
         raise ValueError("Cannot partition an empty prompt for Helix CP: num_total_blocks == 0.")
@@ -237,12 +246,20 @@ def partition_context_for_helix(
     )
     # Empty rank: this CP rank owns no blocks for this sequence (num_total_blocks < cp_size).
     if block_starts.size == 0:
-        return [], [], input_len, padding_len
+        return np.empty(0, dtype=np.int64), padding_len
 
     positions = (block_starts[:, None] + np.arange(tokens_per_block, dtype=np.int64)).reshape(-1)
     positions = positions[positions < input_len]
-    input_ids_this_rank = input_token_ids[positions].tolist()
-    return input_ids_this_rank, positions.tolist(), input_len, padding_len
+    return positions, padding_len
+
+
+def _helix_context_arrays(
+    input_token_ids: np.ndarray, cp_rank: int, cp_size: int, tokens_per_block: int
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Return the local prompt and its global positions as numpy arrays before list conversion."""
+    input_len = len(input_token_ids)
+    positions, padding_len = _helix_context_positions(input_len, cp_rank, cp_size, tokens_per_block)
+    return input_token_ids[positions], positions, input_len, padding_len
 
 
 def merge_requests_to_llm_requests(
@@ -307,17 +324,29 @@ def merge_helix_requests(
     req_with_children = []
 
     for req_item in new_requests:
-        input_token_ids = req_item.request.get_input_token_ids_array()
-        input_ids_this_rank, position_ids_this_rank, input_len, _ = partition_context_for_helix(
-            input_token_ids, cp_rank, cp_size, tokens_per_block
-        )
+        if req_item.gen_skip_prompt and req_item.num_input_tokens:
+            input_len = req_item.num_input_tokens
+            position_ids_this_rank, _ = _helix_context_positions(
+                input_len, cp_rank, cp_size, tokens_per_block
+            )
+            input_ids_this_rank = np.zeros(len(position_ids_this_rank), dtype=np.int32)
+            input_token_ids = None
+        else:
+            input_token_ids = (
+                req_item.prompt_token_ids
+                if req_item.prompt_token_ids is not None
+                else req_item.request.get_input_token_ids_array()
+            )
+            input_ids_this_rank, position_ids_this_rank, input_len, _ = _helix_context_arrays(
+                input_token_ids, cp_rank, cp_size, tokens_per_block
+            )
 
         req = executor_request_to_llm_request(
             req_id=req_item.id,
             executor_request=req_item.request,
             child_req_ids=req_item.child_req_ids,
             exclude_last_generation_logits=exclude_last_generation_logits,
-            input_token_ids=input_ids_this_rank,
+            input_token_ids=np.ascontiguousarray(input_ids_this_rank, dtype=np.int32),
             position_ids=position_ids_this_rank,
             locality_domain_id=req_item.locality_domain_id,
             vocab_size=vocab_size,
@@ -326,7 +355,10 @@ def merge_helix_requests(
         # The prompt tokens a multi-token stop word ending at the first
         # generated token can span, which this rank's slice may not hold.
         tail_len = max((len(word) - 1 for word in req.py_stop_words_list or ()), default=0)
-        prompt_tail = input_token_ids[max(0, len(input_token_ids) - tail_len) :].tolist()
+        if input_token_ids is None or tail_len == 0:
+            prompt_tail: list[int] = []
+        else:
+            prompt_tail = input_token_ids[max(0, len(input_token_ids) - tail_len) :].tolist()
         # The children hold this rank's slice too; give them the whole length.
         for request in (req, *req.child_requests):
             request.total_input_len_cp = input_len
@@ -448,7 +480,90 @@ def _check_prompt_splice() -> None:
         )
 
 
-def _without_prompt(item):
+_GEN_SKIP_ENV = "TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS"
+_GEN_SKIP_MIN_BYTES_ENV = "TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES"
+
+
+def gen_skip_requested() -> bool:
+    return os.environ.get(_GEN_SKIP_ENV, "0") == "1"
+
+
+def gen_skip_min_bytes() -> int:
+    try:
+        return int(os.environ.get(_GEN_SKIP_MIN_BYTES_ENV, 4096))
+    except ValueError:
+        return 4096
+
+
+def _gen_prompt_skippable(item: "RequestQueueItem") -> bool:
+    """Whether a disaggregated GENERATION_ONLY request never reads prompt token IDs on GEN."""
+    req = item.request
+    if not item.is_normal_request or item.child_req_ids or not isinstance(req, ExecutorRequest):
+        return False
+    raw, inputs = req.request, req.inputs
+    if raw.request_type != tllm_executor.RequestType.REQUEST_TYPE_GENERATION_ONLY:
+        return False
+    if raw.context_phase_params is None or inputs.prompt_trimmed_prefix:
+        return False
+    output_cfg = raw.output_config
+    if (
+        output_cfg is None
+        or not output_cfg.exclude_input_from_output
+        or output_cfg.return_context_logits
+    ):
+        return False
+    if (
+        raw.multimodal_input is not None
+        or getattr(raw, "prompt_tuning_config", None) is not None
+        or raw.guided_decoding_params is not None
+        or raw.mrope_config is not None
+        or inputs.logits_post_processors is not None
+        or getattr(raw, "logits_post_processor_name", None) is not None
+        or inputs.multimodal_data is not None
+        or inputs.prompt_embeds is not None
+        or inputs.prompt_logprobs is not None
+        or raw.encoder_input_token_ids is not None
+        or raw.encoder_input_features is not None
+    ):
+        return False
+    for words in (raw.stop_words, raw.bad_words):
+        if words and any(len(word) > 1 for word in words):
+            return False
+    sc = raw.sampling_config
+    if sc is None:
+        return False
+    if (
+        (getattr(sc, "beam_width", 1) or 1) != 1
+        or (getattr(sc, "num_return_sequences", 1) or 1) != 1
+        or getattr(sc, "repetition_penalty", None) not in (None, 1.0)
+        or getattr(sc, "presence_penalty", None) not in (None, 0.0)
+        or getattr(sc, "frequency_penalty", None) not in (None, 0.0)
+        or getattr(sc, "prompt_ignore_length", None) not in (None, 0)
+        or getattr(sc, "no_repeat_ngram_size", None) not in (None, 0)
+    ):
+        return False
+    return True
+
+
+def strip_for_gen_skip(items: list["RequestQueueItem"], threshold: int) -> list["RequestQueueItem"]:
+    """Rank 0: omit prompt token bytes for GENERATION_ONLY requests whose token values are unused."""
+    out = []
+    for item in items:
+        if not _gen_prompt_skippable(item):
+            out.append(item)
+            continue
+        assert item.request is not None
+        ntok = item.request.num_input_tokens
+        if ntok * 4 < threshold or ntok <= 0:
+            out.append(item)
+        else:
+            out.append(_without_prompt(item, gen_skip_prompt=True))
+    return out
+
+
+def _without_prompt(
+    item: "RequestQueueItem", *, gen_skip_prompt: bool = False
+) -> "RequestQueueItem":
     """A copy of a queued request whose prompt is a one-token placeholder."""
     if item.request is None:
         return item
@@ -456,6 +571,7 @@ def _without_prompt(item):
         item,
         request=_request_without_prompt(item.request),
         num_input_tokens=item.request.num_input_tokens,
+        gen_skip_prompt=gen_skip_prompt,
     )
 
 
@@ -506,6 +622,10 @@ class RequestBroadcaster:
             # Every rank fails here at startup, rather than rank 0 alone mid-broadcast.
             _check_prompt_splice()
         self.prompts_to_owners = prompts_to_owners
+        # Disaggregated GEN zero-prompt broadcast (TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS=1, default off):
+        # omits unused prompt token bytes across all ranks when enable_block_reuse is False.
+        self.disagg_gen_skip_prompt_tokens = False
+        self._gen_skip_min_bytes = gen_skip_min_bytes()
 
     def broadcast(
         self,
@@ -531,6 +651,8 @@ class RequestBroadcaster:
                 broadcast directly. Must be passed with the same value on all
                 ranks.
         """
+        if self.disagg_gen_skip_prompt_tokens and self.dist.rank == 0 and new_requests:
+            new_requests = strip_for_gen_skip(new_requests, self._gen_skip_min_bytes)
         if not known_nonempty:
             if self._single_round(prefer_cpu):
                 return self._broadcast_single_round(new_requests)
@@ -544,7 +666,7 @@ class RequestBroadcaster:
                 return []
 
         if self.dist.rank == 0:
-            # Preserve the original envelopes on rank 0.
+            # Preserve the original envelopes on rank 0 (with eligible GEN prompts stripped).
             self._broadcast_requests(new_requests)
         else:
             with self.hang_detector.pause():

@@ -61,7 +61,12 @@ class QueuedLoadTracker:
             return
         try:
             # The prompt length, with the ids a prompt-tail transport left out.
-            tokens = int(item.request.num_input_tokens + item.request.py_prompt_trimmed_prefix)
+            base_tokens = (
+                item.num_input_tokens
+                if item.num_input_tokens is not None
+                else item.request.num_input_tokens
+            )
+            tokens = int(base_tokens + item.request.py_prompt_trimmed_prefix)
             is_gen = item.request.request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
         except (AttributeError, TypeError) as e:
             logger.warning(

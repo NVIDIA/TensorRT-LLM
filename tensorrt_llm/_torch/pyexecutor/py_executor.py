@@ -165,10 +165,11 @@ from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
 from .profiling import ProfileController, PyExecutorProfileManager
 from .request_delivery import ResponseChannel, mark_shutdown
-from .request_utils import (RequestBroadcaster,
+from .request_utils import (RequestBroadcaster, _check_prompt_splice,
                             derive_attention_dp_per_rank_request_cap,
-                            drain_queued_items, get_from_waiting_queue,
-                            get_num_child_requests, merge_requests)
+                            drain_queued_items, gen_skip_requested,
+                            get_from_waiting_queue, get_num_child_requests,
+                            merge_requests)
 from .resource_manager import (BaseResourceManager, KVCacheManager,
                                NoFreeSlotsError, ResourceManager,
                                ResourceManagerType, is_context_only_kv_cache,
@@ -2230,6 +2231,7 @@ class PyExecutor:
         self._packed_can_queue: Optional[Tuple[bool, bool]] = None
 
         self._maybe_init_kv_connector_manager()
+        self._maybe_enable_disagg_gen_skip_prompt_tokens()
 
         self._validate_moe_a2a_checkpoint_support()
         self._init_postlaunch_admit()
@@ -2312,6 +2314,59 @@ class PyExecutor:
         """Whether the connector hands failed prefix loads back for a restart."""
         connector = getattr(self, "kv_connector_manager", None)
         return connector is not None and connector.reports_failed_loads
+
+    def _maybe_enable_disagg_gen_skip_prompt_tokens(self) -> None:
+        """TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS=1: on disaggregated GEN workers with block reuse off,
+        omit unused prompt token bytes during cross-rank broadcast and Helix request merge."""
+        if not gen_skip_requested():
+            return
+        reasons = []
+        if self.kv_cache_transceiver is None:
+            reasons.append("no kv_cache_transceiver")
+        if not self.dist.mapping.has_cp_helix():
+            reasons.append("requires Helix context parallelism")
+        if self.request_broadcaster.prompts_to_owners:
+            reasons.append("prompts delivered to their owners")
+        if self.kv_cache_manager is None or getattr(self.kv_cache_manager,
+                                                    "enable_block_reuse", True):
+            reasons.append("kv_cache enable_block_reuse on")
+        if self._kv_connector_moves_kv or getattr(self.kv_cache_manager,
+                                                  "kv_connector_manager",
+                                                  None) is not None:
+            reasons.append("kv_connector_manager active")
+        if (self.draft_kv_cache_manager is not None and getattr(
+                self.draft_kv_cache_manager, "enable_block_reuse", False)):
+            reasons.append("draft_kv_cache enable_block_reuse on")
+        model = getattr(self.model_engine, "model", None)
+        if getattr(self, "_enable_remote_tail_adp", False) or getattr(
+                model, "disagg_remote_tail_replay", False):
+            reasons.append("remote_tail replay active")
+        # The target opts in for its own hook. A separate draft hook must also opt in.
+        if getattr(model, "supports_disagg_gen_skip_prompt_tokens",
+                   False) is not True:
+            reasons.append(
+                f"model {type(model).__name__} does not declare supports_disagg_gen_skip_prompt_tokens"
+            )
+        draft = getattr(self.draft_model_engine, "model", None)
+        if callable(getattr(draft, "prepare_disagg_generation_request",
+                            None)) and getattr(
+                                draft, "supports_disagg_gen_skip_prompt_tokens",
+                                False) is not True:
+            reasons.append("draft generation hook requires prompt tokens")
+        if getattr(self.adp_router, "reads_prompt_tokens", False):
+            reasons.append(
+                f"router {type(self.adp_router).__name__} reads prompt tokens")
+        if reasons:
+            logger.warning(
+                "Disagg GEN zero-prompt broadcast requested but off: " +
+                "; ".join(reasons))
+            return
+        _check_prompt_splice()
+        self.request_broadcaster.disagg_gen_skip_prompt_tokens = True
+        logger.info(
+            "Disagg GEN zero-prompt broadcast on: GENERATION_ONLY prompts >= %d bytes omit "
+            "token bytes across ranks (enable_block_reuse=False)",
+            self.request_broadcaster._gen_skip_min_bytes)
 
     def _maybe_init_kv_connector_manager(self) -> None:
         if self.kv_connector_manager is not None:
@@ -5076,7 +5131,10 @@ class PyExecutor:
                 seen_queued_ids.add(item.id)
                 try:
                     # input_token_ids would copy the whole prompt into a list.
-                    token_count = (item.request.num_input_tokens +
+                    base_tokens = (item.num_input_tokens
+                                   if item.num_input_tokens is not None else
+                                   item.request.num_input_tokens)
+                    token_count = (base_tokens +
                                    item.request.py_prompt_trimmed_prefix)
                 except (AttributeError, TypeError) as e:
                     logger.warning(

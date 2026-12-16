@@ -41,9 +41,11 @@ from tensorrt_llm._torch.pyexecutor.request_utils import (
     merge_helix_requests,
     merge_requests,
     partition_context_for_helix,
+    strip_for_gen_skip,
 )
 from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import SlotSamplingParams
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
+from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import QueuedLoadTracker
 from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest as CppLlmRequest
 from tensorrt_llm.conversation_params import ConversationParams
@@ -2604,3 +2606,155 @@ def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: st
         assert cancel.request is None and cancel.is_canceled_request
     assert request.inputs.prompt_embeds is prompt_embeds
     assert torch.equal(prompt_embeds.embeds, rows)
+
+
+class TestDisaggGenSkipPromptTokens:
+    """Generation workers can omit prompt tokens when the request never reads them."""
+
+    @staticmethod
+    def _make_gen_item(
+        req_id: int,
+        prompt_len: int,
+        *,
+        request_type=trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+        exclude_input: bool = True,
+        return_context_logits: bool = False,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        beam_width: int = 1,
+        stop_words=None,
+    ) -> RequestQueueItem:
+        out_cfg = trtllm.OutputConfig()
+        out_cfg.exclude_input_from_output = exclude_input
+        out_cfg.return_context_logits = return_context_logits
+        sc = trtllm.SamplingConfig(
+            beam_width=beam_width,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+        )
+        ctx_params = trtllm.ContextPhaseParams(
+            first_gen_tokens=[42],
+            req_id=req_id,
+            opaque_state=None,
+            draft_tokens=None,
+            ctx_dp_rank=None,
+            disagg_info_endpoint=None,
+        )
+        req = trtllm.Request(
+            input_token_ids=list(range(10, 10 + prompt_len)),
+            max_tokens=16,
+            sampling_config=sc,
+            output_config=out_cfg,
+            type=request_type,
+            context_phase_params=ctx_params,
+            stop_words=stop_words,
+        )
+        return RequestQueueItem(req_id, req)
+
+    @staticmethod
+    def _broadcaster(monkeypatch, dist, *, target_opt_in=True, draft=None) -> RequestBroadcaster:
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
+        executor = object.__new__(PyExecutor)
+        executor.dist = SimpleNamespace(
+            mapping=Mapping(world_size=4, cp_size=4, cp_config={"cp_type": CpType.HELIX})
+        )
+        executor.kv_cache_transceiver = object()
+        executor.kv_cache_manager = SimpleNamespace(enable_block_reuse=False)
+        executor.draft_kv_cache_manager = None
+        executor.adp_router = None
+        model = SimpleNamespace(prepare_disagg_generation_request=lambda request: None)
+        if target_opt_in:
+            model.supports_disagg_gen_skip_prompt_tokens = True
+        executor.model_engine = SimpleNamespace(model=model)
+        executor.draft_model_engine = SimpleNamespace(model=draft) if draft else None
+        executor.request_broadcaster = RequestBroadcaster(dist, MagicMock())
+        executor._maybe_enable_disagg_gen_skip_prompt_tokens()
+        return executor.request_broadcaster
+
+    @pytest.mark.parametrize("single_round", [True, False])
+    def test_skipped_prompt_preserves_queued_load_and_helix_positions(
+        self, monkeypatch: pytest.MonkeyPatch, single_round: bool
+    ) -> None:
+        # One page per CP rank and a partial last page on rank 0.
+        prompt_len = 4 * 64 + 1
+        item = self._make_gen_item(101, prompt_len)
+        threshold = prompt_len * 4
+        assert not strip_for_gen_skip([item], threshold=threshold + 1)[0].gen_skip_prompt
+
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", str(threshold))
+        dist = _SingleRoundDist(rank=0, supports=single_round)
+        broadcaster = self._broadcaster(monkeypatch, dist)
+        root = broadcaster.broadcast([item])
+        assert root[0].gen_skip_prompt and root[0].num_input_tokens == prompt_len
+        assert item.request.num_input_tokens == prompt_len
+        wire = pickle.dumps(dist.calls[-1][1], protocol=pickle.HIGHEST_PROTOCOL)
+        assert len(wire) < len(pickle.dumps([item], protocol=pickle.HIGHEST_PROTOCOL))
+        received = pickle.loads(wire)
+        assert received[0].gen_skip_prompt
+        assert received[0].num_input_tokens == prompt_len
+        assert received[0].request.num_input_tokens == 1
+        queued = QueuedLoadTracker()
+        queued.add(received[0])
+        assert queued.totals() == (0, 0, 1, prompt_len)
+
+        for cp_rank in range(4):
+            ref_req = merge_helix_requests([item], cp_rank, 4, 64, True)[0]
+            skip_req = merge_helix_requests(received, cp_rank, 4, 64, True)[0]
+            assert skip_req.total_input_len_cp == ref_req.total_input_len_cp == prompt_len
+            assert skip_req.seqlen_this_rank_cp == ref_req.seqlen_this_rank_cp
+            assert skip_req.prompt_len == ref_req.prompt_len
+            assert skip_req.orig_prompt_len == ref_req.orig_prompt_len
+            assert skip_req.py_helix_prompt_tail == []
+            np.testing.assert_array_equal(skip_req.py_position_ids, ref_req.py_position_ids)
+            for req in (ref_req, skip_req):
+                req.add_new_token(42, 0)
+                req.add_new_token(99, 0)
+                assert req.get_tokens(0)[req.prompt_len :] == [42, 99]
+
+    @pytest.mark.parametrize("reader", ["target", "draft"])
+    def test_undeclared_generation_hook_gets_full_prompt(self, monkeypatch, reader):
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", "16")
+        dist = _SingleRoundDist(rank=0)
+        draft = SimpleNamespace(prepare_disagg_generation_request=lambda request: None)
+        broadcaster = self._broadcaster(
+            monkeypatch,
+            dist,
+            target_opt_in=reader != "target",
+            draft=draft if reader == "draft" else None,
+        )
+        broadcaster.broadcast([self._make_gen_item(1, 4)])
+        received = pickle.loads(pickle.dumps(dist.calls[-1][1]))[0]
+        assert not received.gen_skip_prompt
+        np.testing.assert_array_equal(
+            received.request.get_input_token_ids_array(), [10, 11, 12, 13]
+        )
+
+    def test_requests_that_read_the_prompt_keep_all_tokens(self):
+        from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+        logprobs = self._make_gen_item(9, 4)
+        logprobs.request.inputs.prompt_logprobs = 1
+        embeds = self._make_gen_item(10, 4)
+        _, prompt_embeds = build_prompt_embeds([10, 11, 12, 13], torch.ones(4, 2))
+        embeds.request.inputs.prompt_embeds = prompt_embeds.identity_only()
+        guarded = [
+            logprobs,
+            embeds,
+            self._make_gen_item(1, 4, request_type=trtllm.RequestType.REQUEST_TYPE_CONTEXT_ONLY),
+            self._make_gen_item(2, 4, exclude_input=False),
+            self._make_gen_item(3, 4, return_context_logits=True),
+            self._make_gen_item(4, 4, repetition_penalty=1.1),
+            self._make_gen_item(5, 4, presence_penalty=0.2),
+            self._make_gen_item(6, 4, frequency_penalty=0.2),
+            self._make_gen_item(7, 4, beam_width=2),
+            self._make_gen_item(8, 4, stop_words=[[11, 12, 99]]),
+        ]
+        out = strip_for_gen_skip(guarded, threshold=16)
+        for orig, res in zip(guarded, out, strict=True):
+            assert res.id == orig.id
+            assert not res.gen_skip_prompt
+            np.testing.assert_array_equal(res.request.get_input_token_ids_array(), [10, 11, 12, 13])

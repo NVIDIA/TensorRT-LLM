@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Model-specific LLM args are rejected for models that do not declare them."""
+"""Model loader configuration and model-specific LLM arguments."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -69,6 +69,38 @@ def test_modeling_v2_only_architecture_checks_its_target(monkeypatch, tmp_path, 
         return
     with pytest.raises(ValueError, match=f"{name} is not supported by _ModelingV2Target"):
         model_loader.ModelLoader.load_config_with_defaults(str(tmp_path), args, checkpoint_loader)
+
+
+@pytest.mark.parametrize("prepare_layout", [False, True])
+def test_model_loader_prepares_target_layout(monkeypatch, tmp_path, prepare_layout):
+    """The model constructor and the executor both see the layout chosen by the target."""
+    from transformers import LlamaConfig
+
+    from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
+    from tensorrt_llm.mapping import Mapping
+
+    class Target(torch.nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.model_config = config
+            self.shard_lm_head = config.mapping.enable_lm_head_tp_in_adp
+
+    class ShardedTarget(Target):
+        @classmethod
+        def prepare_model_config(cls, config, llm_args):
+            config.mapping.enable_lm_head_tp_in_adp = True
+
+    target = ShardedTarget if prepare_layout else Target
+    monkeypatch.setattr(model_loader, "modeling_v2_resolve_on_all_ranks", lambda *_: target)
+    monkeypatch.setattr(model_loader.memory_init, "allocate_model_on_cuda", lambda *a, **kw: None)
+    LlamaConfig(architectures=["LlamaForCausalLM"], num_hidden_layers=1).save_pretrained(tmp_path)
+    args = TorchLlmArgs(model=str(tmp_path), modeling_v2="require", load_format="dummy")
+    mapping = Mapping(enable_attention_dp=True)
+    loader = model_loader.ModelLoader(args, mapping, None, None, 128, 128)
+    model, _ = loader.load(str(tmp_path), HfCheckpointLoader(weight_mapper=MagicMock()))
+
+    assert model.shard_lm_head is prepare_layout
+    assert mapping.enable_lm_head_tp_in_adp is prepare_layout
 
 
 def test_modeling_v2_only_architecture_reports_route_refusal_in_auto(monkeypatch, tmp_path):

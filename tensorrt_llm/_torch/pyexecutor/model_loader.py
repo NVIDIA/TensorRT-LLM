@@ -2009,6 +2009,10 @@ class ModelLoader:
             resolved_config.extra_attrs.update(config.extra_attrs)
         config = resolved_config
         AutoModelForCausalLM._validate_encoder_attention_backend(config)
+        prepare_model_config = getattr(modeling_v2_target,
+                                       "prepare_model_config", None)
+        if prepare_model_config is not None:
+            prepare_model_config(config, self.llm_args)
 
         self.llm_args._validate_dflash_target(config)
         disable_unused_separate_draft_kv_cache(config)
