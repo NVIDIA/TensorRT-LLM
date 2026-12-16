@@ -89,8 +89,9 @@ def _parse_fmha_libs_value(value: str) -> tuple[tuple[str, str], ...]:
     tokens = [token.strip() for token in value.split(",") if token.strip()]
     if tokens:
         logger.warning_once(
-            "TLLM_FMHA_LIBS will be deprecated in a future release. "
-            "Use the per-layer fmha_libs argument to select and order FMHA libraries.",
+            "TLLM_FMHA_LIBS remains supported and will be deprecated in a future release. "
+            "Model authors can use the per-layer fmha_libs argument to select and order "
+            "FMHA libraries.",
             key="tllm_fmha_libs_deprecation",
         )
     has_delta = any(token[0] in "+-" for token in tokens)

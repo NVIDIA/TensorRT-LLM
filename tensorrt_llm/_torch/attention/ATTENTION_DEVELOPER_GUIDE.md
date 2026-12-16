@@ -544,8 +544,9 @@ The main differences across backends:
 
 Each `TrtllmAttention` owns a `FmhaManager` that constructs the layer's FMHA
 libraries, performs phase-aware selection, and caches request-dependent
-selections. Existing callers can omit `fmha_libs` to keep using the ordered
-`DEFAULT_FMHA_LIBS` in `fmha/registry.py`.
+selections. When `fmha_libs` is omitted or `None`, the DeepSeek-V4 sparse MLA
+and MiniMax-M3/M3.1 MSA adapters supply their own ordered lists. The base
+`TrtllmAttention` uses `DEFAULT_FMHA_LIBS` in `fmha/registry.py`.
 
 For a shared library that callers can opt into, decorate the class with
 `@fmha_lib("name")` and import its module in `fmha/__init__.py`. This makes the
@@ -576,7 +577,7 @@ migration. The legacy hook will be removed after those targets move to
 Pass `fmha_libs` to `create_attention()` or `TrtllmAttention` to supply the
 layer's complete ordered base list. Its entries are names registered with
 `@fmha_lib("name")` or FMHA classes that accept the owning attention in their
-constructor. `None` selects the defaults, while `[]` selects an empty base
+constructor. `None` selects the layer's defaults, while `[]` selects an empty base
 list. The resolver places legacy `prepended_fmha_lib_classes` before the
 resolved base candidates and keeps the first occurrence of each class.
 For dense FP4 MLA, an explicit list must include a library that can serve the
@@ -651,8 +652,8 @@ and DeepSeek-V4 sparse MLA with an `fp8_ds_mla` KV cache or on SM120f.
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
-Use the per-layer `fmha_libs` argument to select and order FMHA libraries because
-`TLLM_FMHA_LIBS` will be deprecated in a future release.
+`TLLM_FMHA_LIBS` remains supported and will be deprecated in a future release.
+Model authors can select and order libraries with the per-layer `fmha_libs` argument.
 
 `TLLM_FMHA_LIBS` accepts an exact list of registered names in selection order
 or a list of `+name` and `-name` entries. An exact list replaces the base
@@ -670,6 +671,17 @@ selected through an explicit layer list. The `fallback` alias expands to
 the six native libraries in their default relative order in both
 `fmha_libs` and `TLLM_FMHA_LIBS`. Each operation on the alias applies to all
 six members.
+
+An exact list can exclude libraries that a model supplies by class.
+
+- MiniMax-M3 and M3.1 MSA require both prefill and decode classes. Neither
+  class can be named in an exact list, so the layer fails to initialize.
+  Unset `TLLM_FMHA_LIBS` to use the model's candidates. The former names
+  `msa_prefill` and `msa_decode` are no longer registered.
+- On GLM-5.2 NVFP4 (SM103, TP8), an exact list excludes `SparseMlaDecodeFmha`
+  even when the target enables `sparse_mla_decode`. The target still selects
+  its attention output schedule from the dispatch plan. Unset `TLLM_FMHA_LIBS`
+  to keep the target's preferred kernel and schedule together.
 
 The default candidate list places dense PrimTS ahead of CuTe DSL MLA. Its
 default performance policy considers only supported MLA generation on SM107.

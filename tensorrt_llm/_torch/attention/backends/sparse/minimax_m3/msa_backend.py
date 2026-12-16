@@ -1677,7 +1677,8 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
             raise RuntimeError(
                 f"MiniMax-M3 MSA attention layer {self.layer_idx} is missing required FMHA "
                 f"libraries: {', '.join(missing)}. Both MSA phases need a candidate. "
-                "An exact TLLM_FMHA_LIBS list replaces the model's MSA candidates."
+                "An exact TLLM_FMHA_LIBS list excludes the model's anonymous MSA libraries. "
+                "Unset TLLM_FMHA_LIBS and omit fmha_libs to use the model defaults."
             )
 
     @classmethod

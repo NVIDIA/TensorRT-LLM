@@ -597,7 +597,8 @@ class Attention(nn.Module):
             register_to_config (bool): Register the layer in ``config.extra_attrs["attn_layers"]``, which the custom-op
                 path (torch.compile, breakable CUDA graph) uses to find it with the decoder's metadata. Encoder towers
                 that run with their own metadata pass False.
-            fmha_libs: Ordered FMHA names or classes for the TRTLLM backend. None uses the default candidates.
+            fmha_libs: Ordered FMHA names or classes for the TRTLLM backend.
+                None uses the selected backend's defaults, which can be model-specific.
         """
         super().__init__()
         self.layer_idx = layer_idx
