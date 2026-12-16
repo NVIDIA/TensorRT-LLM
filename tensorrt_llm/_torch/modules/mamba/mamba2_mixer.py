@@ -37,6 +37,7 @@ from ...pyexecutor.breakable_cuda_graph import (eager_on_graph,
 from ...speculative import SpecMetadata
 from ...utils import get_model_extra_attrs, is_torch_compiling
 from ..linear import Linear, TensorParallelMode
+from .cache_manager import Mamba2VerifyMode, uses_mamba_ssm_stochastic_rounding
 from .causal_conv1d import causal_conv1d_fn, causal_conv1d_update
 from .causal_conv1d_triton import \
     causal_conv1d_update as causal_conv1d_update_triton
@@ -294,9 +295,8 @@ class Mamba2Mixer(nn.Module):
                                 head_group_ratio in supported_head_group_ratios
                                 and d_state in supported_d_states)
 
-        self._stochastic_rounding_for_replay = (
-            self._stochastic_rounding_requested
-            and self._mamba_ssm_cache_dtype == torch.float16)
+        self._stochastic_rounding_for_replay = uses_mamba_ssm_stochastic_rounding(
+            self._stochastic_rounding_requested, self._mamba_ssm_cache_dtype)
         self._stochastic_rounding_for_flashinfer = self._stochastic_rounding_for_replay and self._use_flashinfer
 
         self._use_mtp_custom_op = os.environ.get(
@@ -647,17 +647,19 @@ class Mamba2Mixer(nn.Module):
                 assert layer_cache is not None, \
                     "Speculative decoding requires Python MambaCacheManager"
                 intermediate_conv_states = layer_cache.intermediate_conv_window
-                replay_metadata = (attn_metadata.kv_cache_manager.
-                                   get_replay_state_update_metadata())
-                use_replay = replay_metadata is not None
+                use_replay = (layer_cache.mamba2_verify_mode
+                              is Mamba2VerifyMode.REPLAY)
                 draft_token_num = spec_metadata.runtime_draft_len + 1
                 if use_replay:
+                    replay_metadata = (attn_metadata.kv_cache_manager.
+                                       get_replay_state_update_metadata())
                     replay_step_width = replay_metadata.replay_step_width
-                    assert draft_token_num == replay_step_width, (
-                        "Mamba replay state update does not support dynamic "
-                        "draft length yet. Runtime token width "
-                        f"{draft_token_num} must match fixed replay step "
-                        f"width {replay_step_width}.")
+                    if draft_token_num != replay_step_width:
+                        raise RuntimeError(
+                            "Mamba replay state update does not support dynamic "
+                            "draft length yet. Runtime token width "
+                            f"{draft_token_num} must match fixed replay step "
+                            f"width {replay_step_width}.")
 
                 # Dynamic-tree verify uses per-request links; linear MTP skips it.
                 is_dyn_tree = getattr(spec_metadata, 'is_spec_dec_dynamic_tree',
@@ -686,8 +688,7 @@ class Mamba2Mixer(nn.Module):
 
                 # Prefer the cache_manager-owned arange; cached fallback storage
                 # can be recycled by CUDA graph warmup.
-                _km_isi = getattr(attn_metadata.kv_cache_manager,
-                                  'intermediate_state_indices', None)
+                _km_isi = attn_metadata.kv_cache_manager.intermediate_state_indices
                 if _km_isi is not None:
                     intermediate_state_indices = _km_isi[:num_decodes]
                 else:
@@ -791,11 +792,6 @@ class Mamba2Mixer(nn.Module):
                     # cache manager owns the persistent buffer; passing a (1,)
                     # view avoids allocating CUDA tensors per forward.
                     rand_seed = layer_cache.mamba_ssm_rand_seed
-                    assert rand_seed is not None, (
-                        "Mamba SSM stochastic rounding is enabled but the "
-                        "rand_seed buffer was not allocated; check that the "
-                        "cache manager receives mamba_ssm_stochastic_rounding=True."
-                    )
                     rand_seed.add_(1)
                     philox_kwargs['rand_seed'] = rand_seed[:1]
                     philox_kwargs['philox_rounds'] = self._philox_rounds
@@ -920,11 +916,6 @@ class Mamba2Mixer(nn.Module):
                     # in-place add_(1) is CUDA-graph-friendly.
                     rand_seed = (attn_metadata.kv_cache_manager.
                                  get_mamba_ssm_rand_seed())
-                    assert rand_seed is not None, (
-                        "Mamba SSM stochastic rounding is enabled but the "
-                        "rand_seed buffer was not allocated; check that the "
-                        "cache manager receives mamba_ssm_stochastic_rounding=True."
-                    )
                     rand_seed.add_(1)
                     ssu_kwargs['rand_seed'] = rand_seed[:1]
                     ssu_kwargs['philox_rounds'] = self._philox_rounds

@@ -14,6 +14,7 @@ from tensorrt_llm._torch.modules.kimi_kda._kda_kernels import (  # noqa: E402
     is_intree_prefill_available,
     is_kda_optimized_supported,
 )
+from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KDAVerifyMode  # noqa: E402
 
 HIDDEN_SIZE = 512
 NUM_HEADS = 4
@@ -36,12 +37,11 @@ class _Cfg:
 class _LayerCache:
     """Only what the plain-decode path reads; no fused-verify replay caches.
 
-    ``has_kda_replay_caches`` mirrors the manager's property, which is
-    ``kda_k_cache is not None``; the mixer reads it unguarded.
+    ``kda_verify_mode`` mirrors the manager's contract.
     """
 
     kda_k_cache = None
-    has_kda_replay_caches = False
+    kda_verify_mode = KDAVerifyMode.INTERMEDIATE
 
 
 class _MambaMetadata:
@@ -119,6 +119,12 @@ def _prefill_metadata(use_initial_states, has_initial_states, cu_seqlens, slot_i
         # the packed causal convolution takes int32 sequence starts and the conv-pool slots
         query_start_loc=cu_seqlens.to(torch.int32),
         state_indices=slot_indices,
+        kda_cu_seqlens_cpu=None,
+        kda_max_seqlen=int((cu_seqlens[1:] - cu_seqlens[:-1]).max())
+        if cu_seqlens.numel() > 1
+        else 0,
+        kda_seq_order=None,
+        kda_cu_chunks=None,
     )
 
 
