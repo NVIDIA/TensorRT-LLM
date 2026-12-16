@@ -26,19 +26,39 @@ _TESTS = {
 }
 
 
+def _gather_query(comm, label, query):
+    """All ranks exchange their local outcome before inspecting any query failure."""
+    try:
+        local = (query(), None)
+    except Exception:
+        local = (None, traceback.format_exc())
+    outcomes = comm.allgather(local)
+    failures = [f"rank {rank}: {error}" for rank, (_, error) in enumerate(outcomes) if error]
+    if failures:
+        raise ValueError(f"{label} failed:\n" + "\n".join(failures))
+    return [value for value, _ in outcomes]
+
+
 def _run_peer_write_tests(test_file: str) -> tuple[int, int | str, list[str], str]:
     """Run the file on this rank and return its outcome; a raise here would abort the MPI world."""
     comm = MPI.COMM_WORLD
-    hosts = comm.allgather(socket.gethostname())
-    assert comm.size == 8 and len(set(hosts)) == 2 and hosts.count(hosts[0]) == 4, hosts
-    host = hosts[comm.rank]
-    local_rank = hosts[: comm.rank].count(host)
-    device_counts = comm.allgather(torch.cuda.device_count())
-    assert device_counts == [4] * comm.size, (
-        f"Expected four visible GPUs on every rank; got device counts {device_counts}"
-    )
-    devices = comm.allgather((host, str(torch.cuda.get_device_properties(local_rank).uuid)))
-    assert len(set(devices)) == comm.size, devices
+    try:
+        hosts = _gather_query(comm, "hostname", socket.gethostname)
+        assert comm.size == 8 and len(set(hosts)) == 2 and hosts.count(hosts[0]) == 4, hosts
+        host = hosts[comm.rank]
+        local_rank = hosts[: comm.rank].count(host)
+        device_counts = _gather_query(comm, "CUDA device count", torch.cuda.device_count)
+        assert device_counts == [4] * comm.size, (
+            f"Expected four visible GPUs on every rank; got device counts {device_counts}"
+        )
+        devices = _gather_query(
+            comm,
+            "CUDA device UUID",
+            lambda: (host, str(torch.cuda.get_device_properties(local_rank).uuid)),
+        )
+        assert len(set(devices)) == comm.size, devices
+    except (ValueError, AssertionError) as error:
+        return comm.rank, "layout error", [], str(error)
 
     # Each child runs both tests in one NCCL group, outside the launcher's MPI pool.
     port = None
@@ -136,3 +156,19 @@ def test_h3_peer_write_multi_host() -> None:
         f"rank {rank}: exit {returncode}, ran {names}\n{output}"
         for rank, returncode, names, output in sorted(failed)
     )
+
+
+@pytest.mark.cpu_only
+def test_gather_query_reports_failing_rank():
+    def device_uuid():
+        raise RuntimeError("device unavailable")
+
+    class FakeComm:
+        def allgather(self, local):
+            assert local[0] is None and "device unavailable" in local[1]
+            return [("uuid-0", None), local]
+
+    with pytest.raises(
+        ValueError, match=r"(?s)CUDA device UUID failed:.*rank 1:.*device unavailable"
+    ):
+        _gather_query(FakeComm(), "CUDA device UUID", device_uuid)
