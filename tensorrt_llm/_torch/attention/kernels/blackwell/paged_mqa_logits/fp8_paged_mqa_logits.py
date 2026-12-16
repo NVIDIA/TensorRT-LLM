@@ -1166,6 +1166,59 @@ class FP8MQALogitsKernel:
             min_blocks_per_mp=1,
         )
 
+    @cute.jit
+    def _issue_kv_tma_block(
+        self,
+        blk_raw,
+        i,
+        stage,
+        bar,
+        a_mcast_mask,
+        tma_atom_a,
+        tma_atom_s,
+        tAgA,
+        tSgS,
+        tAsA,
+        tSsS,
+        tma_atom_a_lo,
+        tma_atom_s_lo,
+        tAgA_lo,
+        tSgS_lo,
+    ):
+        if cutlass.const_expr(self.dual_pool):
+            slot = blk_raw & cutlass.Int32(0x3FFFFFFF)
+            if (blk_raw & cutlass.Int32(0x40000000)) != 0:
+                cute.copy(
+                    tma_atom_a_lo,
+                    tAgA_lo[(None, 0, 0, slot)],
+                    tAsA[(None, i, stage)],
+                    tma_bar_ptr=bar,
+                    mcast_mask=a_mcast_mask,
+                )
+                cute.copy(
+                    tma_atom_s_lo, tSgS_lo[(None, 0, slot)], tSsS[(None, i, stage)], tma_bar_ptr=bar
+                )
+            else:
+                cute.copy(
+                    tma_atom_a,
+                    tAgA[(None, 0, 0, slot)],
+                    tAsA[(None, i, stage)],
+                    tma_bar_ptr=bar,
+                    mcast_mask=a_mcast_mask,
+                )
+                cute.copy(
+                    tma_atom_s, tSgS[(None, 0, slot)], tSsS[(None, i, stage)], tma_bar_ptr=bar
+                )
+        else:
+            cute.copy(
+                tma_atom_a,
+                tAgA[(None, 0, 0, blk_raw)],
+                tAsA[(None, i, stage)],
+                tma_bar_ptr=bar,
+                mcast_mask=a_mcast_mask,
+            )
+            cute.copy(tma_atom_s, tSgS[(None, 0, blk_raw)], tSsS[(None, i, stage)], tma_bar_ptr=bar)
+
     @cute.kernel
     def kernel(
         self,
@@ -1745,51 +1798,23 @@ class FP8MQALogitsKernel:
                     early_bar_0 = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                     early_stage_0 = kv_prod_state_0.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        if cutlass.const_expr(self.dual_pool):
-                            blk_raw = early_blks_0[i]
-                            blk_slot = blk_raw & cutlass.Int32(0x3FFFFFFF)
-                            if (blk_raw & cutlass.Int32(0x40000000)) != 0:
-                                cute.copy(
-                                    tma_atom_a_lo,
-                                    tAgA_lo_0[(None, 0, 0, blk_slot)],
-                                    tAsA_0[(None, i, early_stage_0)],
-                                    tma_bar_ptr=early_bar_0,
-                                    mcast_mask=a_mcast_mask,
-                                )
-                                cute.copy(
-                                    tma_atom_s_lo,
-                                    tSgS_lo_0[(None, 0, blk_slot)],
-                                    tSsS_0[(None, i, early_stage_0)],
-                                    tma_bar_ptr=early_bar_0,
-                                )
-                            else:
-                                cute.copy(
-                                    tma_atom_a,
-                                    tAgA_0[(None, 0, 0, blk_slot)],
-                                    tAsA_0[(None, i, early_stage_0)],
-                                    tma_bar_ptr=early_bar_0,
-                                    mcast_mask=a_mcast_mask,
-                                )
-                                cute.copy(
-                                    tma_atom_s,
-                                    tSgS_0[(None, 0, blk_slot)],
-                                    tSsS_0[(None, i, early_stage_0)],
-                                    tma_bar_ptr=early_bar_0,
-                                )
-                        else:
-                            cute.copy(
-                                tma_atom_a,
-                                tAgA_0[(None, 0, 0, early_blks_0[i])],
-                                tAsA_0[(None, i, early_stage_0)],
-                                tma_bar_ptr=early_bar_0,
-                                mcast_mask=a_mcast_mask,
-                            )
-                            cute.copy(
-                                tma_atom_s,
-                                tSgS_0[(None, 0, early_blks_0[i])],
-                                tSsS_0[(None, i, early_stage_0)],
-                                tma_bar_ptr=early_bar_0,
-                            )
+                        self._issue_kv_tma_block(
+                            early_blks_0[i],
+                            i,
+                            early_stage_0,
+                            early_bar_0,
+                            a_mcast_mask,
+                            tma_atom_a,
+                            tma_atom_s,
+                            tAgA_0,
+                            tSgS_0,
+                            tAsA_0,
+                            tSsS_0,
+                            tma_atom_a_lo,
+                            tma_atom_s_lo,
+                            tAgA_lo_0,
+                            tSgS_lo_0,
+                        )
                     kv_prod_state_0.advance()
             if is_tma_warp_1:
                 # First KV tile of group 1 (the loop skips this issue once).
@@ -1801,51 +1826,23 @@ class FP8MQALogitsKernel:
                     early_bar_1 = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
                     early_stage_1 = kv_prod_state_1.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        if cutlass.const_expr(self.dual_pool):
-                            blk_raw = early_blks_1[i]
-                            blk_slot = blk_raw & cutlass.Int32(0x3FFFFFFF)
-                            if (blk_raw & cutlass.Int32(0x40000000)) != 0:
-                                cute.copy(
-                                    tma_atom_a_lo,
-                                    tAgA_lo_1[(None, 0, 0, blk_slot)],
-                                    tAsA_1[(None, i, early_stage_1)],
-                                    tma_bar_ptr=early_bar_1,
-                                    mcast_mask=a_mcast_mask,
-                                )
-                                cute.copy(
-                                    tma_atom_s_lo,
-                                    tSgS_lo_1[(None, 0, blk_slot)],
-                                    tSsS_1[(None, i, early_stage_1)],
-                                    tma_bar_ptr=early_bar_1,
-                                )
-                            else:
-                                cute.copy(
-                                    tma_atom_a,
-                                    tAgA_1[(None, 0, 0, blk_slot)],
-                                    tAsA_1[(None, i, early_stage_1)],
-                                    tma_bar_ptr=early_bar_1,
-                                    mcast_mask=a_mcast_mask,
-                                )
-                                cute.copy(
-                                    tma_atom_s,
-                                    tSgS_1[(None, 0, blk_slot)],
-                                    tSsS_1[(None, i, early_stage_1)],
-                                    tma_bar_ptr=early_bar_1,
-                                )
-                        else:
-                            cute.copy(
-                                tma_atom_a,
-                                tAgA_1[(None, 0, 0, early_blks_1[i])],
-                                tAsA_1[(None, i, early_stage_1)],
-                                tma_bar_ptr=early_bar_1,
-                                mcast_mask=a_mcast_mask,
-                            )
-                            cute.copy(
-                                tma_atom_s,
-                                tSgS_1[(None, 0, early_blks_1[i])],
-                                tSsS_1[(None, i, early_stage_1)],
-                                tma_bar_ptr=early_bar_1,
-                            )
+                        self._issue_kv_tma_block(
+                            early_blks_1[i],
+                            i,
+                            early_stage_1,
+                            early_bar_1,
+                            a_mcast_mask,
+                            tma_atom_a,
+                            tma_atom_s,
+                            tAgA_1,
+                            tSgS_1,
+                            tAsA_1,
+                            tSsS_1,
+                            tma_atom_a_lo,
+                            tma_atom_s_lo,
+                            tAgA_lo_1,
+                            tSgS_lo_1,
+                        )
                     kv_prod_state_1.advance()
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
@@ -2028,102 +2025,46 @@ class FP8MQALogitsKernel:
                         bar = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                         stage = kv_prod_state_0.index
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                            if cutlass.const_expr(self.dual_pool):
-                                blk_raw = phys_blks[i]
-                                blk_slot = blk_raw & cutlass.Int32(0x3FFFFFFF)
-                                if (blk_raw & cutlass.Int32(0x40000000)) != 0:
-                                    cute.copy(
-                                        tma_atom_a_lo,
-                                        tAgA_lo_0[(None, 0, 0, blk_slot)],
-                                        tAsA_0[(None, i, stage)],
-                                        tma_bar_ptr=bar,
-                                        mcast_mask=a_mcast_mask,
-                                    )
-                                    cute.copy(
-                                        tma_atom_s_lo,
-                                        tSgS_lo_0[(None, 0, blk_slot)],
-                                        tSsS_0[(None, i, stage)],
-                                        tma_bar_ptr=bar,
-                                    )
-                                else:
-                                    cute.copy(
-                                        tma_atom_a,
-                                        tAgA_0[(None, 0, 0, blk_slot)],
-                                        tAsA_0[(None, i, stage)],
-                                        tma_bar_ptr=bar,
-                                        mcast_mask=a_mcast_mask,
-                                    )
-                                    cute.copy(
-                                        tma_atom_s,
-                                        tSgS_0[(None, 0, blk_slot)],
-                                        tSsS_0[(None, i, stage)],
-                                        tma_bar_ptr=bar,
-                                    )
-                            else:
-                                cute.copy(
-                                    tma_atom_a,
-                                    tAgA_0[(None, 0, 0, phys_blks[i])],
-                                    tAsA_0[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                    mcast_mask=a_mcast_mask,
-                                )
-                                cute.copy(
-                                    tma_atom_s,
-                                    tSgS_0[(None, 0, phys_blks[i])],
-                                    tSsS_0[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                )
+                            self._issue_kv_tma_block(
+                                phys_blks[i],
+                                i,
+                                stage,
+                                bar,
+                                a_mcast_mask,
+                                tma_atom_a,
+                                tma_atom_s,
+                                tAgA_0,
+                                tSgS_0,
+                                tAsA_0,
+                                tSsS_0,
+                                tma_atom_a_lo,
+                                tma_atom_s_lo,
+                                tAgA_lo_0,
+                                tSgS_lo_0,
+                            )
                         kv_prod_state_0.advance()
                 else:
                     kv_pipeline_0.producer_acquire(kv_prod_state_0)
                     bar = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                     stage = kv_prod_state_0.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        if cutlass.const_expr(self.dual_pool):
-                            blk_raw = phys_blks[i]
-                            blk_slot = blk_raw & cutlass.Int32(0x3FFFFFFF)
-                            if (blk_raw & cutlass.Int32(0x40000000)) != 0:
-                                cute.copy(
-                                    tma_atom_a_lo,
-                                    tAgA_lo_0[(None, 0, 0, blk_slot)],
-                                    tAsA_0[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                    mcast_mask=a_mcast_mask,
-                                )
-                                cute.copy(
-                                    tma_atom_s_lo,
-                                    tSgS_lo_0[(None, 0, blk_slot)],
-                                    tSsS_0[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                )
-                            else:
-                                cute.copy(
-                                    tma_atom_a,
-                                    tAgA_0[(None, 0, 0, blk_slot)],
-                                    tAsA_0[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                    mcast_mask=a_mcast_mask,
-                                )
-                                cute.copy(
-                                    tma_atom_s,
-                                    tSgS_0[(None, 0, blk_slot)],
-                                    tSsS_0[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                )
-                        else:
-                            cute.copy(
-                                tma_atom_a,
-                                tAgA_0[(None, 0, 0, phys_blks[i])],
-                                tAsA_0[(None, i, stage)],
-                                tma_bar_ptr=bar,
-                                mcast_mask=a_mcast_mask,
-                            )
-                            cute.copy(
-                                tma_atom_s,
-                                tSgS_0[(None, 0, phys_blks[i])],
-                                tSsS_0[(None, i, stage)],
-                                tma_bar_ptr=bar,
-                            )
+                        self._issue_kv_tma_block(
+                            phys_blks[i],
+                            i,
+                            stage,
+                            bar,
+                            a_mcast_mask,
+                            tma_atom_a,
+                            tma_atom_s,
+                            tAgA_0,
+                            tSgS_0,
+                            tAsA_0,
+                            tSsS_0,
+                            tma_atom_a_lo,
+                            tma_atom_s_lo,
+                            tAgA_lo_0,
+                            tSgS_lo_0,
+                        )
                     kv_prod_state_0.advance()
 
                 # Advance: inline fetch_next_task
@@ -2222,102 +2163,46 @@ class FP8MQALogitsKernel:
                         bar = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
                         stage = kv_prod_state_1.index
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                            if cutlass.const_expr(self.dual_pool):
-                                blk_raw = phys_blks[i]
-                                blk_slot = blk_raw & cutlass.Int32(0x3FFFFFFF)
-                                if (blk_raw & cutlass.Int32(0x40000000)) != 0:
-                                    cute.copy(
-                                        tma_atom_a_lo,
-                                        tAgA_lo_1[(None, 0, 0, blk_slot)],
-                                        tAsA_1[(None, i, stage)],
-                                        tma_bar_ptr=bar,
-                                        mcast_mask=a_mcast_mask,
-                                    )
-                                    cute.copy(
-                                        tma_atom_s_lo,
-                                        tSgS_lo_1[(None, 0, blk_slot)],
-                                        tSsS_1[(None, i, stage)],
-                                        tma_bar_ptr=bar,
-                                    )
-                                else:
-                                    cute.copy(
-                                        tma_atom_a,
-                                        tAgA_1[(None, 0, 0, blk_slot)],
-                                        tAsA_1[(None, i, stage)],
-                                        tma_bar_ptr=bar,
-                                        mcast_mask=a_mcast_mask,
-                                    )
-                                    cute.copy(
-                                        tma_atom_s,
-                                        tSgS_1[(None, 0, blk_slot)],
-                                        tSsS_1[(None, i, stage)],
-                                        tma_bar_ptr=bar,
-                                    )
-                            else:
-                                cute.copy(
-                                    tma_atom_a,
-                                    tAgA_1[(None, 0, 0, phys_blks[i])],
-                                    tAsA_1[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                    mcast_mask=a_mcast_mask,
-                                )
-                                cute.copy(
-                                    tma_atom_s,
-                                    tSgS_1[(None, 0, phys_blks[i])],
-                                    tSsS_1[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                )
+                            self._issue_kv_tma_block(
+                                phys_blks[i],
+                                i,
+                                stage,
+                                bar,
+                                a_mcast_mask,
+                                tma_atom_a,
+                                tma_atom_s,
+                                tAgA_1,
+                                tSgS_1,
+                                tAsA_1,
+                                tSsS_1,
+                                tma_atom_a_lo,
+                                tma_atom_s_lo,
+                                tAgA_lo_1,
+                                tSgS_lo_1,
+                            )
                         kv_prod_state_1.advance()
                 else:
                     kv_pipeline_1.producer_acquire(kv_prod_state_1)
                     bar = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
                     stage = kv_prod_state_1.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        if cutlass.const_expr(self.dual_pool):
-                            blk_raw = phys_blks[i]
-                            blk_slot = blk_raw & cutlass.Int32(0x3FFFFFFF)
-                            if (blk_raw & cutlass.Int32(0x40000000)) != 0:
-                                cute.copy(
-                                    tma_atom_a_lo,
-                                    tAgA_lo_1[(None, 0, 0, blk_slot)],
-                                    tAsA_1[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                    mcast_mask=a_mcast_mask,
-                                )
-                                cute.copy(
-                                    tma_atom_s_lo,
-                                    tSgS_lo_1[(None, 0, blk_slot)],
-                                    tSsS_1[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                )
-                            else:
-                                cute.copy(
-                                    tma_atom_a,
-                                    tAgA_1[(None, 0, 0, blk_slot)],
-                                    tAsA_1[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                    mcast_mask=a_mcast_mask,
-                                )
-                                cute.copy(
-                                    tma_atom_s,
-                                    tSgS_1[(None, 0, blk_slot)],
-                                    tSsS_1[(None, i, stage)],
-                                    tma_bar_ptr=bar,
-                                )
-                        else:
-                            cute.copy(
-                                tma_atom_a,
-                                tAgA_1[(None, 0, 0, phys_blks[i])],
-                                tAsA_1[(None, i, stage)],
-                                tma_bar_ptr=bar,
-                                mcast_mask=a_mcast_mask,
-                            )
-                            cute.copy(
-                                tma_atom_s,
-                                tSgS_1[(None, 0, phys_blks[i])],
-                                tSsS_1[(None, i, stage)],
-                                tma_bar_ptr=bar,
-                            )
+                        self._issue_kv_tma_block(
+                            phys_blks[i],
+                            i,
+                            stage,
+                            bar,
+                            a_mcast_mask,
+                            tma_atom_a,
+                            tma_atom_s,
+                            tAgA_1,
+                            tSgS_1,
+                            tAsA_1,
+                            tSsS_1,
+                            tma_atom_a_lo,
+                            tma_atom_s_lo,
+                            tAgA_lo_1,
+                            tSgS_lo_1,
+                        )
                     kv_prod_state_1.advance()
 
                 # Advance: inline fetch_next_task

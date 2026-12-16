@@ -159,7 +159,7 @@ class CacheLevelsStagingReader(CacheLevelsReader):
     ) -> MixedPrecisionKVStaging:
         if manager is not self.manager:
             raise RuntimeError("Staging reader belongs to another KV cache manager")
-        return MixedPrecisionKVStaging(self.source, buffers, **kwargs)
+        return MixedPrecisionKVStaging(manager, buffers, source=self.source, **kwargs)
 
     def reads_layer(self, layer_idx: int) -> bool:
         return int(layer_idx) in self.layout.layers

@@ -49,7 +49,6 @@ class ColdPage(KVCacheCompressionManager):
         self._marked_groups: List[int] = []
         self._tail: Dict[int, Tuple[range, range]] = {}
         self._synced: Dict[int, Tuple[range, range, range, int]] = {}
-        self.marks_set = self.marks_cleared = 0
 
     def _typical_request(self, manager: "KVCacheManagerV2") -> Tuple[int, str]:
         typical, source = self.typical_request_tokens, "kv_cache_config.avg_seq_len"
@@ -214,14 +213,10 @@ class ColdPage(KVCacheCompressionManager):
                 if b not in commit
             ]
         if stale:
-            self.marks_cleared += levels.set_pressure_target(
-                request_id, stale, None, self._marked_groups
-            )
+            levels.set_pressure_target(request_id, stale, None, self._marked_groups)
         kept = [*head, *commit, *tail]
         if kept:
-            self.marks_set += levels.set_pressure_target(
-                request_id, kept, HOST_HI, self._marked_groups
-            )
+            levels.set_pressure_target(request_id, kept, HOST_HI, self._marked_groups)
         self._tail[request_id] = (commit, tail)
         if ver >= 0:
             self._synced[request_id] = sig

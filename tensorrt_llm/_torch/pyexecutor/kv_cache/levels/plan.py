@@ -12,9 +12,8 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 from tensorrt_llm.logger import logger
 
 TIER_KEYS = ("gpu", "host", "disk")
-GPU_HI, GPU_LO = "gpu.hi", "gpu.lo"
-HOST_HI, HOST_LO = "host.hi", "host.lo"
-DISK_LO = "disk.lo"
+GPU_LO = "gpu.lo"
+HOST_HI = "host.hi"
 
 MIXED_DTYPE = "mixed_dtype"
 COLD_PAGE = "cold_page"
@@ -363,6 +362,8 @@ def _split_tier_configs(
             continue
         low = int(round(total * shares[key][0]))
         high = total - low
+        if key == "gpu" and high == 0:
+            raise ValueError(f"{choice.configuration}: native GPU quota rounds to 0 bytes")
         if key == "gpu" and choice.gpu_lo and low == 0:
             raise ValueError(f"{choice.configuration}: encoded GPU quota rounds to 0 bytes")
         if high > 0:
@@ -439,11 +440,12 @@ def _populate_routes(
             tiers[idx].restore = [*tiers[idx].restore, 0]
 
     for dst in range(1, n):
-        if enc[dst] and not any(
+        if not any(
             dst in tiers[src].evict or dst in tiers[src].transfer for src in range(n) if src != dst
         ):
+            suffix = "lo" if enc[dst] else "hi"
             raise ValueError(
-                f"{choice.configuration}: cache level {dst} ({keys[dst]}.lo) has no incoming route"
+                f"{choice.configuration}: cache level {dst} ({keys[dst]}.{suffix}) has no incoming route"
             )
     return tiers
 

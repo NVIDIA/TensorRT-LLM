@@ -22,6 +22,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
     RECORD_SCALE_OFFSET,
     ROPE_DIM,
     RecordFormat,
+    _e2m1_table,
     decode_dsv4_records,
 )
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
@@ -774,8 +775,11 @@ def cache_levels_of(metadata: object) -> Optional["CacheLevelsBatch"]:
     return state if getattr(metadata, "kv_cache_manager", None) is state.manager else None
 
 
+_FALLBACK_CHUNK_ROWS = 8192
+
+
 def _copy_rows_by_index(src_rows: torch.Tensor, pool: torch.Tensor, out: torch.Tensor) -> None:
-    """Copy level-0 rows ``src_rows >= 0`` into ``out`` without host sync (CUDA-Graph safe)."""
+    """Copy level-0 rows ``src_rows >= 0`` into ``out`` in bounded chunks without host sync."""
     num_rows = src_rows.shape[0]
     if num_rows == 0:
         return
@@ -784,9 +788,13 @@ def _copy_rows_by_index(src_rows: torch.Tensor, pool: torch.Tensor, out: torch.T
     if pool_2d.shape[0] == 0:
         return
     out_2d = out.view(torch.uint8).view(-1, row_width)[:num_rows]
-    valid = (src_rows >= 0) & (src_rows < pool_2d.shape[0])
-    gathered = pool_2d[src_rows.clamp(0, pool_2d.shape[0] - 1).long()]
-    out_2d.copy_(torch.where(valid.unsqueeze(1), gathered, out_2d))
+    max_idx = pool_2d.shape[0] - 1
+    for start in range(0, num_rows, _FALLBACK_CHUNK_ROWS):
+        end = min(start + _FALLBACK_CHUNK_ROWS, num_rows)
+        s = src_rows[start:end]
+        o = out_2d[start:end]
+        valid = (s >= 0) & (s <= max_idx)
+        torch.where(valid.unsqueeze(1), pool_2d[s.clamp(0, max_idx).long()], o, out=o)
 
 
 def _alloc_dsv4_scratch(num_rows: int, device: torch.device) -> torch.Tensor:
@@ -955,14 +963,21 @@ class CacheLevelsBatch:
         rows0, rows1 = self._source_rows(
             requests, indices, rows_per_block, level0_spec, level1_spec, has_level1
         )
+        pool0_rows = level0.view(torch.uint8).numel() // level0.shape[-1]
+        pool1_rows = getattr(
+            self.reader.layout,
+            "num_pool_rows",
+            self.reader.pool_bytes().numel()
+            // getattr(self.reader.layout, "record_bytes", DSV4_RECORD_BYTES),
+        )
         flat0 = rows0.reshape(-1)
-        valid = (indices.reshape(-1) >= 0) & (flat0 >= 0)
+        valid = (indices.reshape(-1) >= 0) & (flat0 >= 0) & (flat0 < pool0_rows)
         if rows1 is not None:
             flat1 = rows1.reshape(-1)
             self._decode_level1(
                 rows1, scratch.view(-1, level0.shape[-1])[:num_pairs].view(num_rows, width, -1)
             )
-            valid |= (indices.reshape(-1) >= 0) & (flat1 >= 0)
+            valid |= (indices.reshape(-1) >= 0) & (flat1 >= 0) & (flat1 < pool1_rows)
         _copy_rows_by_index(flat0, level0, scratch)
         pair_ids = torch.arange(num_pairs, dtype=torch.int32, device=indices.device).view(
             num_rows, width
@@ -1086,12 +1101,15 @@ class CacheLevelsBatch:
         convert = torch.ops.trtllm.convert_req_index_to_global
         width = indices.shape[1]
         table0, stride0, offset0 = level0
-        rows0 = convert(requests, table0, indices, rows_per_block, width, stride0, offset0)
+        safe_req = requests.clamp(0, max(0, table0.shape[0] - 1))
+        bad_req = ((requests < 0) | (requests >= table0.shape[0])).unsqueeze(1)
+        rows0 = convert(safe_req, table0, indices, rows_per_block, width, stride0, offset0)
+        rows0 = torch.where(bad_req, -1, rows0)
         if not self._reads_level1(has_level1):
             return rows0, None
         table1, row_offset = level1
         rows1 = convert(
-            requests,
+            safe_req.clamp(0, max(0, table1.shape[0] - 1)),
             table1,
             indices,
             rows_per_block,
@@ -1099,6 +1117,7 @@ class CacheLevelsBatch:
             self.reader.layout.rows_per_page,
             row_offset // rows_per_block,
         )
+        rows1 = torch.where(bad_req, -1, rows1)
         return rows0, rows1
 
     def _fill_selected(
@@ -1138,12 +1157,19 @@ class CacheLevelsBatch:
         scratch_row = torch.where(valid, compact, capacity).view(-1).long()
         src0 = torch.full((capacity + 1,), -1, dtype=torch.int32, device=device)
         src0.scatter_(0, scratch_row, rows0.view(-1))
-        found = src0 >= 0
+        pool0_rows = level0.view(torch.uint8).numel() // level0.shape[-1]
+        found = (src0 >= 0) & (src0 < pool0_rows)
         if rows1 is not None:
             src1 = torch.full_like(src0, -1)
             src1.scatter_(0, scratch_row, rows1.view(-1))
             self._decode_level1(src1[:capacity].view(capacity, 1), scratch)
-            found |= src1 >= 0
+            pool1_rows = getattr(
+                self.reader.layout,
+                "num_pool_rows",
+                self.reader.pool_bytes().numel()
+                // getattr(self.reader.layout, "record_bytes", DSV4_RECORD_BYTES),
+            )
+            found |= (src1 >= 0) & (src1 < pool1_rows)
         _copy_rows_by_index(src0[:capacity], level0, scratch)
         return torch.where(found[scratch_row].view_as(valid), compact, -1), scratch
 
@@ -1311,6 +1337,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
     ) -> None:
         super().__init__(metadata, reader)
         self._generation_scratches: dict[int, torch.Tensor] = {}
+        _e2m1_table(self.block_table.device)
 
     def gather_rows(
         self,
@@ -1412,12 +1439,19 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
     def _decode_level1(self, rows1: torch.Tensor, scratch: torch.Tensor) -> None:
         flat = rows1.reshape(-1)
         pool = self.reader.pool_bytes().view(-1, DSV4_RECORD_BYTES)
-        if flat.numel() == 0 or pool.shape[0] == 0:
+        n = flat.numel()
+        if n == 0 or pool.shape[0] == 0:
             return
-        out = scratch.view(torch.uint8).view(-1, DSV4_ROW_DIM)[: flat.numel()]
-        valid = (flat >= 0) & (flat < pool.shape[0])
-        decoded = decode_dsv4_records(pool[flat.clamp(0, pool.shape[0] - 1).long()])
-        out.copy_(torch.where(valid.unsqueeze(1), decoded, out))
+        out = scratch.view(torch.uint8).view(-1, DSV4_ROW_DIM)[:n]
+        max_idx = pool.shape[0] - 1
+        for start in range(0, n, _FALLBACK_CHUNK_ROWS):
+            end = min(start + _FALLBACK_CHUNK_ROWS, n)
+            f = flat[start:end]
+            o = out[start:end]
+            valid = (f >= 0) & (f <= max_idx)
+            torch.where(
+                valid.unsqueeze(1), decode_dsv4_records(pool[f.clamp(0, max_idx).long()]), o, out=o
+            )
 
     def _level0_rows(self, manager: object, layer_idx: int) -> torch.Tensor:
         from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (

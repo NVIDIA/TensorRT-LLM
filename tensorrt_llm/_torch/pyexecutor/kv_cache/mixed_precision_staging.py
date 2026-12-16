@@ -25,30 +25,33 @@ class MixedPrecisionKVStaging:
         pool_layout: str,
         tokens_per_block: int,
         name: str = "mixed",
+        source: Optional[object] = None,
     ) -> None:
         """Allocate the per-rank staging copy for the largest batch and longest sequence."""
         self.manager = manager
+        src = manager if source is None else source
+        self._source = src
         self.buffers = buffers
         # Prefix of this staging copy's buffer names, so the target manager and a draft manager
         # with mixed-precision KV each get their own buffers.
         self.name = name
         self.rows = rows
         self.layout = layout
-        self.block_size = manager.tokens_per_block
+        self.block_size = src.tokens_per_block
         self.tokens_per_block = tokens_per_block
-        self.max_seq_len = manager.mixed_precision_max_seq_len
+        self.max_seq_len = src.mixed_precision_max_seq_len
         self.max_blocks_per_seq = -(-self.max_seq_len // tokens_per_block)
-        self.kv_factor = manager.kv_factor
+        self.kv_factor = src.kv_factor
         # Fixed per-request spans keep addresses unchanged as sequences grow.
         self.page_starts = [row * self.max_blocks_per_seq for row in range(rows + 1)]
         # layer_idx -> (staging shape, low pool, high pool), all presented in ``layout``.
         pools: Dict[int, Tuple[List[int], torch.Tensor, torch.Tensor]] = {}
         self.max_page_bytes = 0
-        for layer_idx, local in manager.layer_offsets.items():
-            if local not in manager.mixed_precision_high_layers:
+        for layer_idx, local in src.layer_offsets.items():
+            if local not in src.mixed_precision_high_layers:
                 continue
             low, high = (
-                manager.get_buffers(layer_idx, pool_layout, mixed_precision_pool=pool)
+                src.get_buffers(layer_idx, pool_layout, mixed_precision_pool=pool)
                 for pool in ("low", "high")
             )
             if layout != pool_layout:
@@ -72,13 +75,13 @@ class MixedPrecisionKVStaging:
         self.table_owner: Dict[int, int] = {}
         owners: dict[tuple[tuple[int, int], ...], int] = {}
         for layer_idx in self.pools:
-            key = manager.mixed_precision_page_table_key(layer_idx)
+            key = src.mixed_precision_page_table_key(layer_idx)
             self.table_owner[layer_idx] = owners.setdefault(key, layer_idx)
         # Cache manager interface read by the attention backends.
         self.layer_offsets = {layer: layer for layer in self.pools}
         self.max_attention_window_vec = (None,) * (max(self.pools) + 1)
-        self.dtype = manager.dtype
-        self.mixed_precision_low_dtype = manager.mixed_precision_low_dtype
+        self.dtype = src.dtype
+        self.mixed_precision_low_dtype = src.mixed_precision_low_dtype
         self.kv_cache_pool_pointers = torch.tensor([[storage.data_ptr(), 0]], dtype=torch.int64)
         self.kv_cache_pool_mapping = torch.zeros((max(self.pools) + 1, 2), dtype=torch.int32)
         self.page_counts: List[int] = []
@@ -99,7 +102,7 @@ class MixedPrecisionKVStaging:
         capture_graph: bool,
     ) -> None:
         """Load this batch's page tables and lengths into device buffers."""
-        manager = self.manager
+        manager = self._source
         buffers = self.buffers
         lengths = [cached + new for cached, new in zip(cached_lengths, seq_lens)]
         self.page_counts = []

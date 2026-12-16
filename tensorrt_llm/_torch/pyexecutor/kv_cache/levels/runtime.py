@@ -12,7 +12,6 @@ import numpy as np
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
     GPU_LO,
     MIXED_DTYPE,
-    has_explicit_levels,
     native_levels,
     read_in_place_layer_groups,
     window_blocks,
@@ -25,7 +24,7 @@ if TYPE_CHECKING:
 def level_names_of(manager: "KVCacheManagerV2") -> Tuple[str, ...]:
     native = manager.impl
     tiers = [str(name) for name in manager._stats_cache_level_tier_names()]
-    levels = native_levels(native) if has_explicit_levels(native) else []
+    levels = native_levels(native)
     return tuple(
         f"{tier}.{'lo' if (0 < i < len(levels) and levels[i].codec_index is not None) else 'hi'}"
         for i, tier in enumerate(tiers)

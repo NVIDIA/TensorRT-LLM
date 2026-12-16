@@ -3884,12 +3884,14 @@ class KVCacheManagerV2(BaseResourceManager):
         if host_tier_numa_node is not None:
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
         if self._get_external_cache_bytes(candidate):
+            from copy import copy as _copy_tier
+
             tier0 = config.cache_tiers[0]
-            updated_tier0 = (
-                replace(tier0, quota=candidate.get_quota(GPU_LEVEL))
-                if isinstance(tier0, GpuCacheTierConfig)
-                else GpuCacheTierConfig(quota=candidate.get_quota(GPU_LEVEL))
-            )
+            if isinstance(tier0, GpuCacheTierConfig):
+                updated_tier0 = _copy_tier(tier0)
+                updated_tier0.quota = candidate.get_quota(GPU_LEVEL)
+            else:
+                updated_tier0 = GpuCacheTierConfig(quota=candidate.get_quota(GPU_LEVEL))
             config = replace(
                 config,
                 cache_tiers=[
@@ -4951,19 +4953,22 @@ class KVCacheManagerV2(BaseResourceManager):
             return []
         counts = [int(tier.quota // bytes_per_block) for tier in cache_tiers]
         if self._stats_levels_by_precision():
-            # Cache levels, only where a hardware holds both precisions (the one guard of everything the levels add to
-            # statistics, metrics and events; with nothing configured and with one precision per hardware the event is
-            # main's, byte for byte): a low-precision level holds smaller pages, and not every layer group holds pages
-            # there.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import _page_bytes
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import holds_layer_group
 
             native = self.impl
             groups = range(len(native.get_life_cycle_pool_group_indices(GPU_LEVEL)))
             for level, precision in enumerate(self._stats_cache_level_precisions()):
                 if precision != "low":
                     continue
-                own = sum(_page_bytes(native, level, group) for group in groups)
-                counts[level] = int(native.get_quota(CacheLevel(level)) // own) if own > 0 else 0
+                cl = CacheLevel(level)
+                pools = native.get_life_cycle_pool_group_indices(cl)
+                stats = native.get_storage_statistics(cl)
+                own = sum(
+                    sum(int(sz) for sz in stats[pools[g]].slot_sizes)
+                    for g in groups
+                    if holds_layer_group(native, level, g)
+                )
+                counts[level] = int(native.get_quota(cl) // own) if own > 0 else 0
         return counts
 
     def _get_event_layer_group_ids(self) -> List[int]:

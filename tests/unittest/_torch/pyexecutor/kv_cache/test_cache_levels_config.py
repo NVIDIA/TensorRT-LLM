@@ -469,3 +469,42 @@ def test_choose_levels_handles_plain_v1_manager_class_without_attribute_error():
     choice = choose_levels(args, None, _PlainV1Manager, CacheLevelsFacts())
     assert choice is not None and choice.keeps_mains_code
     assert any("V1" in r for r in choice.reasons)
+
+
+def test_build_cache_tiers_rejects_unreachable_native_disk_and_zero_native_gpu():
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels import plan
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        DiskCacheTierConfig,
+        GpuCacheTierConfig,
+        HostCacheTierConfig,
+    )
+
+    choice = plan.LevelChoice(plan.COLD_PAGE, True, "fp8rope", "cold_page_v2")
+    kv_unreach = SimpleNamespace(
+        cache_levels=SimpleNamespace(
+            gpu_low_precision_fraction=0.4,
+            host_low_precision_fraction=1.0,
+            disk_low_precision_fraction=0.5,
+        )
+    )
+    mgr = SimpleNamespace(_cache_levels_kv_cache_config=kv_unreach, tokens_per_block=64)
+    tiers = [
+        GpuCacheTierConfig(quota=100 << 20),
+        HostCacheTierConfig(quota=100 << 20),
+        DiskCacheTierConfig(quota=100 << 20, path="/tmp"),
+    ]
+    with pytest.raises(ValueError, match="no incoming route"):
+        plan.build_cache_tiers(mgr, choice, tiers)
+
+    kv_zero_gpu = SimpleNamespace(
+        cache_levels=SimpleNamespace(
+            gpu_low_precision_fraction=0.999999999,
+            host_low_precision_fraction=None,
+            disk_low_precision_fraction=None,
+        )
+    )
+    mgr2 = SimpleNamespace(_cache_levels_kv_cache_config=kv_zero_gpu, tokens_per_block=64)
+    with pytest.raises(ValueError, match="native GPU quota rounds to 0"):
+        plan.build_cache_tiers(mgr2, choice, [GpuCacheTierConfig(quota=10)])
