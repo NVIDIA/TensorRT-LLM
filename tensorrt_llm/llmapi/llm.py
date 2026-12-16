@@ -69,6 +69,7 @@ from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     build_prompt_embeds, multimodal_item_spans,
                                     multimodal_run_spans, remap_prompt_embeds)
 from ..logger import logger
+from ..mapping import CpType
 from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .engine_client.postprocessor_hook import (PostProcessorHook,
@@ -2126,9 +2127,14 @@ class BaseLLM:
         # Skip check for gen-only requests.
         if not self.args.enable_chunked_prefill and not is_gen_only:
             max_num_tokens = self.args.max_num_tokens
-            if max_num_tokens and prompt_len / self.args.parallel_config.cp_size > max_num_tokens:
+            parallel = self.args.parallel_config
+            cp_size = parallel.cp_size
+            if (cp_size > 1 and parallel.cp_config is not None
+                    and parallel.cp_config.cp_type == CpType.ULYSSES):
+                cp_size = 1
+            if max_num_tokens and prompt_len > max_num_tokens * cp_size:
                 raise RequestError(
-                    f"The prompt length ({prompt_len/self.args.parallel_config.cp_size}) should not exceed "
+                    f"The prompt length ({prompt_len / cp_size}) should not exceed "
                     f"max_num_tokens ({max_num_tokens})")
         self._check_one_model_speculative_sampling(sampling_params)
 

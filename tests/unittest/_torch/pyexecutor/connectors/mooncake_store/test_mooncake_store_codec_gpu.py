@@ -197,7 +197,10 @@ def make_llm_args():
         context_parallel_size=1,
         sparse_attention_config=None,
         kv_connector_config=SimpleNamespace(
-            connector="mooncake-store", mooncake_store=SimpleNamespace(run_dir=None)
+            connector="mooncake-store",
+            mooncake_store=SimpleNamespace(
+                run_dir=None, host_tier_chain=False, exclusive_pool=False
+            ),
         ),
     )
 

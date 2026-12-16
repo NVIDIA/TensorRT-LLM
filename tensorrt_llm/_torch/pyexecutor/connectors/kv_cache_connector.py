@@ -200,6 +200,13 @@ def _satisfy_flat_abstracts(cls: type, base: type, pairs: Dict[str, str]) -> Non
         setattr(cls, flat, _flat_form_unavailable(flat, grouped))
 
 
+class KvCacheConnectorShutdownIncomplete(RuntimeError):
+    """Raised by `KvCacheConnectorWorker.shutdown` while the worker still holds memory the KV cache manager owns.
+
+    The executor then keeps the KV cache manager allocated until the process exits.
+    """
+
+
 class KvCacheConnectorWorker(ABC):
     # Opt in only when transfers, endpoints and completion are owner-local,
     # and the backend can safely share compatible cache content across owners.
@@ -261,6 +268,33 @@ class KvCacheConnectorWorker(ABC):
         up to the deployer.
         """
         return False
+
+    @property
+    def accepts_cache_tiers_below_gpu(self) -> bool:
+        """Whether this worker runs over KV cache tiers below GPU.
+
+        Cache tiers below GPU are refused while a connector transfers KV,
+        because migrating a page reassigns the GPU slot whose address the
+        connector registered, and a suspended request's pages move down a tier.
+        A worker can override this only if it touches a request's GPU pages
+        nowhere but within the iteration that allocates them, loading
+        synchronously there and saving nothing afterwards. It then receives the
+        KV cache manager through `bind_kv_cache_manager` before its layout is
+        registered.
+        """
+        return False
+
+    def bind_kv_cache_manager(self, kv_cache_manager: object) -> None:
+        """Receive the KV cache manager before `register_kv_cache_layout`; see
+        `accepts_cache_tiers_below_gpu`."""
+
+    @property
+    def pinned_host_bytes(self) -> int:
+        """Host memory this worker pins per rank once the KV cache manager is built.
+
+        The manager's automatic host tier leaves it free.
+        """
+        return 0
 
     def bind_connector_meta(self, metadata: object):
         self._metadata = metadata
@@ -467,6 +501,10 @@ class KvCacheConnectorWorker(ABC):
 
         Called once, after the executor's worker thread has joined, so no
         transfer can start afterwards. Implementations must be idempotent.
+
+        Raises:
+            KvCacheConnectorShutdownIncomplete: When memory the KV cache manager
+                would free is still in use or registered by the worker.
         """
 
 
@@ -974,6 +1012,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self.requires_block_aligned_reuse = (
             worker.requires_block_aligned_reuse is True and not self.capacity_only
         )
+        #: See `KvCacheConnectorWorker.accepts_cache_tiers_below_gpu`.
+        self.accepts_cache_tiers_below_gpu = (
+            worker.accepts_cache_tiers_below_gpu is True and not self.capacity_only
+        )
+        #: See `KvCacheConnectorWorker.pinned_host_bytes`.
+        pinned = getattr(worker, "pinned_host_bytes", 0)
+        self.pinned_host_bytes = pinned if isinstance(pinned, int) and not self.capacity_only else 0
         if self.reports_failed_loads:
             self._validate_failed_load_reporting(worker)
         if speculative_prefill_only and not self.declares_speculative_prefill(

@@ -107,6 +107,7 @@ def test_a_calibration_prices_any_gpu_and_its_identity_resolves_tactics_without_
         intermediate_size_per_partition=32,
         _select_launch_max_tokens=ladder,
         _maxt_buckets=[256, 1024, 4096],
+        _bucket_tactics={},
         _use_in_kernel_fc2_reduce=lambda max_tokens: False,
         apply_topk_in_fc1=False,
         combine_format="16e2m1xbf16",
@@ -122,9 +123,7 @@ def test_a_calibration_prices_any_gpu_and_its_identity_resolves_tactics_without_
     monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
-    # A quantized (NVFP4) combine resolves to the quantized-combine tactic, and from the bulk
-    # threshold's tokens per rank on to the bulk-store tactic, as the launch does: by the tokens,
-    # not by the bucket, which holds both sides of the threshold.
+    # Without a sizing record, the fallback uses the live token count.
     small = repr(op._unpack_tactic(op._MEGAMOE_QUANTIZED_COMBINE_TACTIC))
     bulk = repr(op._unpack_tactic(op._MEGAMOE_NVFP4_COMBINE_BULK_TACTIC))
     threshold = op._MEGAMOE_NVFP4_COMBINE_BULK_MIN_TOKENS
@@ -143,6 +142,15 @@ def test_a_calibration_prices_any_gpu_and_its_identity_resolves_tactics_without_
     backend._shared_expert = None
     # No launch takes more tokens than the top bucket: such a bucket has no tactic.
     assert list(IMPL.decode_calibration_identity(backend, [32, 8192])["tactics"]) == ["32"]
+    # A sized bucket uses its resolved kernel across the bulk threshold.
+    backend._bucket_tactics[4096] = op._unpack_tactic(op._MEGAMOE_NVFP4_COMBINE_BULK_TACTIC)
+    assert IMPL.decode_calibration_identity(backend, [threshold - 1])["tactics"] == {
+        str(threshold - 1): bulk
+    }
+    backend._bucket_tactics[256] = op.default_megamoe_tactic(256)
+    sized = IMPL.decode_calibration_identity(backend, [32])
+    assert sized["tile_rows"] == {"32": 128}
+    assert sized["tactics"] == {"32": repr(backend._bucket_tactics[256])}
     # Autotuned, a bucket takes the tactic its last launch ran (the autotuner's choice), tile and
     # all; before any launch it has none.
     backend.tactic_autotune = True
@@ -272,6 +280,7 @@ def test_only_a_bucket_whose_kernel_has_the_adaptive_route_maps_routes_in_its_ro
         _genphase_direct_input_buckets=set(),
         _padding_drop_buckets=set(),
         _adaptive_router_buckets=set(),
+        _bucket_tactics={},
         layer_load_balancer=SimpleNamespace(router_route=object()),
         _slot_of_expert=None,
         _route_quant_fuses=lambda: True,
@@ -279,7 +288,10 @@ def test_only_a_bucket_whose_kernel_has_the_adaptive_route_maps_routes_in_its_ro
     )
     for bucket, has_route in ((2048, False), (4096, True)):
         properties = SimpleNamespace(
-            supports_direct_inputs=False, masks_invalid_routes=True, routes_adaptive=has_route
+            supports_direct_inputs=False,
+            masks_invalid_routes=True,
+            routes_adaptive=has_route,
+            resolved_tactic=None,
         )
         IMPL._record_bucket_kernel(backend, bucket, properties)
     assert backend._adaptive_router_buckets == {4096}
@@ -326,6 +338,7 @@ def test_home_slots_launch_the_kernel_and_weights_of_a_layer_without_a_balancer(
         _genphase_direct_input_buckets={256},
         _padding_drop_buckets={256},
         _adaptive_router_buckets={256},
+        _bucket_tactics={256: ("replica",)},
     )
     slot_count = lambda: IMPL.compute_slot_count.fget(backend)  # noqa: E731
     assert slot_count() == 6
@@ -335,7 +348,10 @@ def test_home_slots_launch_the_kernel_and_weights_of_a_layer_without_a_balancer(
         asked.append((max_T, world_size, slots))
         big = max_T > 256
         return SimpleNamespace(
-            supports_direct_inputs=big, masks_invalid_routes=big, routes_adaptive=False
+            supports_direct_inputs=big,
+            masks_invalid_routes=big,
+            routes_adaptive=False,
+            resolved_tactic=("home",) if big else None,
         )
 
     backend._kernel_properties = properties
@@ -343,6 +359,7 @@ def test_home_slots_launch_the_kernel_and_weights_of_a_layer_without_a_balancer(
     IMPL.serve_home_slots(backend)
     assert slot_count() == 4 and asked == [(256, 2, 4), (1024, 2, 4)]
     assert backend._genphase_direct_input_buckets == backend._padding_drop_buckets == {1024}
+    assert backend._bucket_tactics == {1024: ("home",)}
     assert not backend._adaptive_router_buckets
     names = ("mega_fc1_weight", "mega_fc1_weight_sf", "mega_fc2_weight", "mega_fc2_weight_sf")
     names += ("fc31_alpha", "fc2_alpha", "fc1_norm_const")
@@ -376,6 +393,7 @@ def _sizing_backend(monkeypatch, home_only: bool):
             supports_direct_inputs=False,
             masks_invalid_routes=False,
             routes_adaptive=True,
+            resolved_tactic=None,
         )
 
     backend = SimpleNamespace(
@@ -399,6 +417,7 @@ def _sizing_backend(monkeypatch, home_only: bool):
         _genphase_direct_input_buckets=set(),
         _padding_drop_buckets=set(),
         _adaptive_router_buckets=set(),
+        _bucket_tactics={},
     )
     backend._kernel_properties = properties
     backend._record_bucket_kernel = lambda max_T, p: IMPL._record_bucket_kernel(backend, max_T, p)

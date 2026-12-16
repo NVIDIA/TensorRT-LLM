@@ -68,8 +68,8 @@ from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
 from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
-                           normalize_kda_state_cache_dtype,
                            resolve_auto_ssm_cache_dtype,
+                           resolve_mamba_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
 from .runtime_hooks import RuntimeHooks
 
@@ -123,14 +123,35 @@ def _validate_multimodal_encoder_parallelism(config: ModelConfig) -> None:
         )
 
 
-def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
-                                               llm_args: TorchLlmArgs) -> None:
+def _validate_and_adjust_mamba_snapshot_config(
+        config: ModelConfig,
+        llm_args: TorchLlmArgs,
+        model_cls: Optional[type] = None) -> None:
     """Validate snapshot reuse after the model and V2 setting are resolved."""
     if not is_hybrid_linear(config.pretrained_config):
         return
 
     kv_cache_config = llm_args.kv_cache_config
     state_config = kv_cache_config.mamba_state_config
+    target = (model_cls if model_cls is not None else getattr(
+        config, "modeling_v2_target", None))
+    # Models that opt into `supports_periodic_conversation_snapshots = True` can
+    # capture interior periodic checkpoints in-forward without forcing extra
+    # chunk boundaries; all other models keep explicit stable-boundary-only
+    # conversation reuse.
+    if (kv_cache_config.block_reuse_config.policy == "per_conversation"
+            and state_config.periodic_snapshot_interval != 0
+            and getattr(target, "supports_periodic_conversation_snapshots",
+                        False) is not True):
+        interval = state_config.periodic_snapshot_interval
+        logger.warning(
+            f"'kv_cache_config.mamba_state_config.periodic_snapshot_interval={interval}' "
+            "is ignored because "
+            "'kv_cache_config.block_reuse_config.policy=per_conversation' disables "
+            "periodic Mamba snapshots; setting it to 0.")
+        state_config = state_config.model_copy(
+            update={"periodic_snapshot_interval": 0})
+        kv_cache_config.mamba_state_config = state_config
     has_additional_snapshots = bool(
         state_config.additional_snapshot_offsets_from_start
         or state_config.additional_snapshot_offsets_from_end)
@@ -155,7 +176,7 @@ def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
 
 def effective_mamba_ssm_cache_dtype(config: ModelConfig,
                                     mamba_ssm_cache_dtype: str) -> torch.dtype:
-    """The recurrent-state cache dtype the engine runs with."""
+    """Resolve auto for routing. Explicit requests are validated and coerced at load time."""
     if mamba_ssm_cache_dtype == "auto":
         return resolve_auto_ssm_cache_dtype(config.pretrained_config,
                                             config.torch_dtype)
@@ -167,10 +188,11 @@ def validate_and_set_mamba_ssm_cache_dtype(
         mamba_ssm_cache_dtype: str,
         mamba_ssm_stochastic_rounding: bool = False,
         mamba_ssm_philox_rounds: int = 10) -> None:
-    mamba_ssm_cache_dtype = normalize_kda_state_cache_dtype(
-        config.pretrained_config,
-        effective_mamba_ssm_cache_dtype(config, mamba_ssm_cache_dtype),
-        mamba_ssm_stochastic_rounding)
+    requested_dtype = (None if mamba_ssm_cache_dtype == "auto" else
+                       str_dtype_to_torch(mamba_ssm_cache_dtype))
+    mamba_ssm_cache_dtype = resolve_mamba_ssm_cache_dtype(
+        config.pretrained_config, requested_dtype,
+        mamba_ssm_stochastic_rounding) or config.torch_dtype
 
     from ..models.modeling_utils import get_model_config_recurrent_state_spec
     from .kv_cache.mamba_cache_manager.common import MambaRole
@@ -178,11 +200,15 @@ def validate_and_set_mamba_ssm_cache_dtype(
     quant_config = config.quant_config
     if hasattr(quant_config, "model_copy"):
         candidate_quant = quant_config.model_copy(
-            update={"mamba_ssm_cache_dtype": mamba_ssm_cache_dtype})
+            update={
+                "mamba_ssm_cache_dtype": mamba_ssm_cache_dtype,
+                "mamba_ssm_stochastic_rounding": mamba_ssm_stochastic_rounding,
+            })
     else:
         import copy
         candidate_quant = copy.copy(quant_config)
         candidate_quant.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
+        candidate_quant.mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
 
     spec = get_model_config_recurrent_state_spec(config,
                                                  quant_config=candidate_quant)
@@ -1452,7 +1478,8 @@ class ModelLoader:
                     llm_args.kv_cache_config.use_kv_cache_manager_v2 = True
         _resolve_kv_cache_manager_v2_auto(llm_args, preference_cls,
                                           config.pretrained_config)
-        _validate_and_adjust_mamba_snapshot_config(config, llm_args)
+        _validate_and_adjust_mamba_snapshot_config(config, llm_args,
+                                                   preference_cls)
         if original_kv_cache_manager_setting == "auto":
             logger.info(
                 "Resolved use_kv_cache_manager_v2='auto' to %s for %s",
@@ -2021,6 +2048,11 @@ class ModelLoader:
             'nvfp4_gemm_allowed_backends'] = config.nvfp4_gemm_allowed_backends
         config.extra_attrs[
             'kv_cache_dtype'] = self.llm_args.kv_cache_config.dtype
+        config.extra_attrs["trust_remote_code"] = bool(
+            self.llm_args.trust_remote_code)
+        if self.spec_config is not None:
+            object.__setattr__(self.spec_config, "_k31_trust_remote_code",
+                               bool(self.llm_args.trust_remote_code))
         config.extra_attrs["bounded_replay_on_generation"] = (
             self.llm_args.bounded_replay_on_generation)
         config.extra_attrs["breakable_prefill_cuda_graph"] = (
