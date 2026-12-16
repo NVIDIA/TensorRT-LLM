@@ -126,6 +126,10 @@ def test_snapshot_of_strided_rows() -> None:
     # A row slice with a storage offset is copied, not refused as a larger view.
     _, sliced = build_prompt_embeds(None, _rows(6)[2:5])
     assert torch.equal(sliced.embeds, _rows(6)[2:5])
+    # A non-contiguous transpose is copied with its values intact.
+    transposed = torch.arange(16, dtype=torch.float16).reshape(8, 2).t()
+    _, pe_t = build_prompt_embeds(None, transposed)
+    assert torch.equal(pe_t.embeds, transposed)
 
 
 def test_digest_covers_values_positions_dtype_and_shape() -> None:
