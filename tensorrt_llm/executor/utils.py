@@ -18,12 +18,15 @@ import concurrent.futures
 import ctypes
 import os
 import re
+import secrets
 import sys
+import tempfile
 import threading
 import traceback
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
+from pathlib import Path
 from queue import Empty, Queue
 from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
                     Union)
@@ -421,6 +424,100 @@ class IntraProcessQueue:
             return False
 
 
+@dataclass(frozen=True, kw_only=True)
+class SupervisedWorkerConfig:
+    """Limit the MPI broadcast to worker settings without owner credentials."""
+
+    bounded_send_timeout_ms: int = 1000
+    sndhwm: int = 128
+    rcvhwm: int = 128
+    forbid_frontend_cancel_all: bool = True
+    forbid_frontend_shutdown: bool = True
+
+    def __post_init__(self) -> None:
+        for limit in (self.bounded_send_timeout_ms, self.sndhwm, self.rcvhwm):
+            if type(limit) is not int or not 0 < limit < 2**31:
+                raise ValueError(
+                    "Send timeout and queue limits must be positive int32 values"
+                )
+
+
+@dataclass(frozen=True)
+class SupervisedEngineConfig(SupervisedWorkerConfig):
+    """Define the fixed lanes and credentials for one engine instance."""
+
+    ipc_dir: str
+    request_addr: str
+    result_addrs: tuple[str, ...]
+    control_addr: str
+    hmac_key: bytes = field(repr=False)
+    rpc_hmac_key: bytes = field(repr=False)
+    owner_shutdown_addr: str
+    owner_hmac_key: bytes = field(repr=False)
+    engine_epoch: str
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not isinstance(self.result_addrs, tuple) or not (1 <= len(
+                self.result_addrs) <= MAX_NUM_FRONTENDS):
+            raise ValueError("Invalid number of supervised result lanes")
+        keys = (self.hmac_key, self.rpc_hmac_key, self.owner_hmac_key)
+        if not all(isinstance(k, bytes) and k
+                   for k in keys) or len(set(keys)) != 3:
+            raise ValueError(
+                "Data, RPC and owner keys must be distinct and nonempty")
+        endpoints = (self.request_addr, *self.result_addrs, self.control_addr,
+                     self.owner_shutdown_addr)
+        if not self.ipc_dir or not self.engine_epoch or not all(
+                isinstance(addr, str) and addr for addr in endpoints):
+            raise ValueError("Missing supervised engine endpoint or epoch")
+        if len(set(endpoints)) != len(endpoints):
+            raise ValueError("Supervised engine endpoints must be distinct")
+
+    @classmethod
+    def allocate(cls,
+                 num_lanes: int = 1,
+                 ipc_dir: Optional[str] = None,
+                 **limits) -> "SupervisedEngineConfig":
+        """Allocate endpoints in a private directory for this instance."""
+        if type(num_lanes
+                ) is not int or not 1 <= num_lanes <= MAX_NUM_FRONTENDS:
+            raise ValueError("Invalid number of supervised result lanes")
+        SupervisedWorkerConfig(**limits)
+        root = Path(ipc_dir or tempfile.mkdtemp(prefix="eng-")).absolute()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if root.stat().st_mode & 0o077:
+            raise ValueError("Supervised IPC directory must be private")
+        prefix = f"ipc://{root}"
+        return cls(ipc_dir=str(root),
+                   request_addr=f"{prefix}/request",
+                   result_addrs=tuple(f"{prefix}/r{i}-{secrets.token_hex(8)}"
+                                      for i in range(num_lanes)),
+                   control_addr=f"{prefix}/control",
+                   hmac_key=secrets.token_bytes(32),
+                   rpc_hmac_key=secrets.token_bytes(32),
+                   owner_shutdown_addr=f"{prefix}/owner",
+                   owner_hmac_key=secrets.token_bytes(32),
+                   engine_epoch=secrets.token_hex(16),
+                   **limits)
+
+    def worker_queues(
+            self, status_addr: tuple[str,
+                                     Optional[bytes]]) -> "WorkerCommIpcAddrs":
+        lanes = [(addr, self.hmac_key) for addr in self.result_addrs]
+        return WorkerCommIpcAddrs(
+            request_queue_addr=(self.request_addr, self.hmac_key),
+            worker_init_status_queue_addr=status_addr,
+            result_queue_addr=lanes[0],
+            frontend_result_queue_addrs=lanes,
+            supervised_config=SupervisedWorkerConfig(
+                bounded_send_timeout_ms=self.bounded_send_timeout_ms,
+                sndhwm=self.sndhwm,
+                rcvhwm=self.rcvhwm,
+                forbid_frontend_cancel_all=self.forbid_frontend_cancel_all,
+                forbid_frontend_shutdown=self.forbid_frontend_shutdown))
+
+
 class WorkerCommIpcAddrs(NamedTuple):
     ''' IPC addresses (str) and HMAC keys (bytes) for communication with the worker processes. '''
     request_queue_addr: tuple[str, Optional[bytes]]
@@ -432,6 +529,7 @@ class WorkerCommIpcAddrs(NamedTuple):
     # these lanes; result_queue_addr then aliases lane 0 (the launcher).
     frontend_result_queue_addrs: Optional[list[tuple[str,
                                                      Optional[bytes]]]] = None
+    supervised_config: Optional[SupervisedWorkerConfig] = None
     # Worker -> proxy ack channel for synchronous control requests
     # (currently: StartProfileRequest, StopProfileRequest). Lets the
     # HTTP /start_profile and /stop_profile handlers wait for the worker

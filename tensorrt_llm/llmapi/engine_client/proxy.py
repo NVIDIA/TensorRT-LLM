@@ -1342,7 +1342,10 @@ class GenerationExecutorProxy(GenerationExecutor):
         # TODO[chunweiy]: convert the dispatch_result_task to async, that should
         # benefit from zmq.asyncio.Context
         try:
-            res = self.result_queue.get()
+            if getattr(self, "_is_supervised", False):
+                res = self.result_queue.get(timeout=0.1)
+            else:
+                res = self.result_queue.get()
         except Empty:
             return True
         if res is None:
@@ -2769,15 +2772,10 @@ class GenerationExecutorProxy(GenerationExecutor):
 
 
 class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
-    """An attached serving frontend for the classic IPC executor path.
+    """Connect a frontend to an engine through fixed PUSH and PULL lanes.
 
-    Used for multi-frontend serving (num_serve_frontends > 1).
-    PUSH-connects to the request ingress bound by the rank0 worker and binds
-    its own per-frontend result lane (PULL); the worker routes responses to
-    this lane by the frontend id embedded in the top bits of client_id (see
-    utils.namespace_client_id). It never owns the engine: no MPI
-    session, no worker launch, and shutdown never emits the worker's None
-    shutdown sentinel -- that right is the launcher frontend's alone.
+    A classic launcher reserves lane zero. A supervised controller owns no result lane.
+    Attached frontends never send an engine shutdown sentinel.
     """
 
     def __init__(
@@ -2802,13 +2800,26 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         self._worker_response_shm_token: Optional[str] = None
         self._wire_decode_logged_handles: set[int] = set()
         num_lanes = len(attach_info["result_addrs"])
-        if not 0 < frontend_id < num_lanes:
+        supervised = attach_info.get("mode") == "supervised"
+        self._is_supervised = supervised
+        if supervised:
+            if not 0 <= frontend_id < num_lanes or frontend_id != attach_info[
+                    "lane_id"]:
+                raise ValueError("Invalid supervised frontend_id")
+            rcvhwm = attach_info["rcvhwm"]
+            if type(rcvhwm) is not int or not 0 < rcvhwm < 2**31:
+                raise ValueError("Invalid supervised RCVHWM")
+            if postproc_worker_config and postproc_worker_config.enabled:
+                raise StrictProtoWireError(
+                    "Supervised frontends cannot use postprocess workers")
+        elif not 0 < frontend_id < num_lanes:
             raise ValueError(
                 f"frontend_id {frontend_id} out of range: attached frontends "
                 f"use ids 1..{num_lanes - 1} (id 0 is the launcher)")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
-        self._serve_engine_wire_mode = get_zmq_wire_mode()
+        self._serve_engine_wire_mode = "strict" if supervised else get_zmq_wire_mode(
+        )
         self._wire_session_key = object()
         if self._serve_engine_wire_mode != "off":
             from .zmq_wire import reset_proxy_wire_state
@@ -2879,6 +2890,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 fuse_message=False,
                 socket_type=zmq.PULL,
                 name=f"frontend_{frontend_id}_result_queue",
+                socket_options={zmq.RCVHWM: rcvhwm} if supervised else None,
                 **self._serve_engine_queue_kwargs())
 
             # Stats / KV events / disagg params share the rank0 worker's stats
@@ -2891,7 +2903,10 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 _validate_serve_engine_prompt_tail(prompt_tail,
                                                    self._serve_engine_wire_mode,
                                                    self.peer_protocol_minor)
-            if attach_info.get("rpc_addr"):
+            if supervised and self._proto_control_client is None:
+                raise StrictProtoWireError(
+                    "Supervised control handshake failed")
+            if not supervised and attach_info.get("rpc_addr"):
                 self.rpc_client = RPCClient(attach_info["rpc_addr"],
                                             hmac_key=bytes.fromhex(
                                                 attach_info["rpc_hmac_key"]))
@@ -2947,6 +2962,13 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         try:
             self.pre_shutdown()
         finally:
+            if getattr(self, "_is_supervised", False):
+                stopped = self._stop_dispatch_thread(drain=False)
+                with self._get_admission_lock():
+                    if stopped or self._dispatcher_exited:
+                        self.result_queue.close()
+                    else:
+                        self._result_queue_close_deferred = True
             # Drain submitted postprocessing tasks, then fail requests whose
             # terminal reply did not arrive before the pool closed.
             error = EngineDeadError(RuntimeError("Attached frontend shut down"))
@@ -2969,7 +2991,9 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             self._close_request_sender()
         except Exception as exc:
             close_err = exc
-        self._abandon_request_queue_if_sender_alive()
+        sender_alive = self._abandon_request_queue_if_sender_alive()
+        if getattr(self, "_is_supervised", False) and not sender_alive:
+            self.request_queue.close()
         if self.rpc_client is not None:
             self.rpc_client.close()
             self.rpc_client = None
@@ -2988,7 +3012,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         self._reset_proxy_wire_state(unlink_pending_shm=engine_dead)
         if close_err is not None:
             raise close_err
-        # The dispatch thread blocks on result_queue.get(); it is a daemon
+        # The classic dispatch thread blocks on result_queue.get(). It is a daemon
         # ManagedThread that exits with the process or on the worker's
         # per-lane None sentinel at engine teardown. Closing its socket from
         # another thread is not ZMQ-safe, so leave the queues to process

@@ -1067,6 +1067,17 @@ class ZeroMqQueue:
         Returns:
             bool: True if acknowledgment received, False if failed after all retries
         """
+        acknowledged, _ = self.notify_with_retry_reply(message, max_retries,
+                                                       timeout)
+        return acknowledged
+
+    def notify_with_retry_reply(self,
+                                message,
+                                max_retries=5,
+                                timeout=1,
+                                *,
+                                match: Callable[[Any], bool] | None = None):
+        """Return the delivery status and the authenticated DEALER reply."""
         if self.socket_type != zmq.DEALER:
             raise ValueError(
                 "notify_with_retry is only supported for DEALER socket for now")
@@ -1077,18 +1088,23 @@ class ZeroMqQueue:
         while retry_count < max_retries:
             try:
                 self.put(message)
-                # Wait for ACK with timeout
-                if self.poll(timeout):
-                    self.get()
-                    return True
-                else:
-                    retry_count += 1
+                deadline = time.monotonic() + timeout
+                remaining = timeout
+                while self.poll(remaining):
+                    reply = self.get()
+                    if match is None or match(reply):
+                        return True, reply
+                    # Discard stale replies without extending this attempt.
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                retry_count += 1
 
             except Exception as e:
                 logger.error(f"Failed to notify with retry: {e}")
                 retry_count += 1
 
-        return False
+        return False, None
 
 
 IpcQueue = ZeroMqQueue
