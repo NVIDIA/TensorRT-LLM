@@ -2441,6 +2441,38 @@ def test_mixed_step_generation_rows_compile_nothing_after_the_decode_warmup(monk
         _gqa_compare(out, _sgc_op(**ungated))
 
 
+@pytest.mark.skipif(
+    not archs.fast_path("qsa_grouped_decode", torch.cuda.get_device_capability()),
+    reason="the request-grouped kernel launches on SM103 / SM107 only",
+)
+def test_warm_compiles_what_ungated_calls_of_its_geometry_launch(monkeypatch) -> None:
+    """`warm` with an unwritten selection over a pool no call has used, as the draft step warms
+    the draft-extend step's geometry: ungated calls of that geometry afterwards, at a split plan
+    and at the balanced one, compile nothing and are within the band of the reference."""
+    monkeypatch.setattr(_sgg_mod, "_COMPILED", {})
+    monkeypatch.setattr(_sgg_mod, "_PLANNED", set())
+    first = _sgg_mod._num_sms(0) + 8
+    spec = _sgg_mod._grouped(
+        dict(_sgg_mod._TEP2, slots=first), first, step=300, **_sgg_mod._TEP2_ROW
+    )
+    rpr, seed = spec["rows_per_request"], 6200
+    args = _sgc_build(spec, seed)
+    args["selected_tokens"].copy_(_sgg_selection(spec, seed + 5))
+    ungated = {k_: v for k_, v in args.items() if k_ != "output_gate"}
+    unwritten = torch.empty_like(ungated["selected_tokens"])
+    _sgg_op.warm(**dict(ungated, selected_tokens=unwritten), rows_per_request=rpr)
+    compiled = set(_sgg_mod._COMPILED)
+    assert compiled, "warm compiled nothing"
+    sliced = ("q", "selected_tokens", "request_indices")
+    # A split plan, then the balanced plan (one KV head: a unit a request).
+    for requests in (40, _sgg_mod.BALANCED_MIN_UNITS):
+        rows = requests * rpr
+        batch = {k_: (v[:rows] if k_ in sliced else v) for k_, v in ungated.items()}
+        out = _sgg_op(**batch, rows_per_request=rpr)
+        assert set(_sgg_mod._COMPILED) == compiled, f"{requests} requests compiled"
+        _gqa_compare(out, _sgg_op.reference(**batch, rows_per_request=rpr))
+
+
 # ---- the FP8 KV range probe (`TRTLLM_MODELING_V2_VALIDATE` over an fp8 pool) ----------------
 # The pool stores K/V at the unit scale, so a magnitude past the e4m3 maximum saturates. The probe
 # reports the largest magnitude of the first eager forward's attention layers, once, and never

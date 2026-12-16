@@ -5814,6 +5814,8 @@ class DecodeTarget:
         self._layers = _layer_views(core)
         self._stack = _stack_views(core)
         self._index_split = _index_split_group(core)
+        # `rows_per_request` values whose draft-extend grouped geometry the draft step compiled.
+        self._draft_extend_warmed: set[int] = set()
 
     def _check_step_contract(self, md) -> None:
         if not self._contract_pending:
@@ -6504,6 +6506,18 @@ class DecodeTarget:
                 ),
                 [n, core.q_width],
             )
+            if cont is not None and p not in self._draft_extend_warmed:
+                # A draft-extend step sends its generation rows to the grouped kernel ungated,
+                # `p` a request, over this pool and with this packed q's strides, while this step
+                # attends one row a request: compile that geometry here, where warm-up runs.
+                q_rows = _packed_q(core, qkv)
+                sel_rows = selected.new_empty([rows, selected.shape[1]])
+                if _grouped_takes(kv, q_rows, sel_rows, p):
+                    qsa_sparse_gqa_grouped_cute.warm(
+                        q_rows, kv.k, kv.v, block_table, sel_rows, req_idx, tokens_per_block,
+                        core.softmax_scale, p,
+                    )  # fmt: skip
+                    self._draft_extend_warmed.add(p)
         else:
             attn = thop_attention(
                 q=qkv,
