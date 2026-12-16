@@ -266,13 +266,22 @@ class TestConfigDatabaseSync(unittest.TestCase):
         recipes = _module.CuratedRecipeList.from_yaml(curated)
         beam = [entry for entry in recipes if entry.arch == "BeamForCausalLM"]
         self.assertEqual(len(beam), 3)
-        index = (REPO_ROOT / "docs/source/deployment-guide/index.rst").read_text()
+        guide = Path("docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md")
+        self.assertIn(guide.name, (REPO_ROOT / guide.with_name("index.rst")).read_text())
+        content = (REPO_ROOT / guide).read_text()
         commands = {row.config_path for row in _module.build_curated_rows(curated)}
         for entry in beam:
             self.assertNotIn(entry.config_path, commands)
-            self.assertIn(f"<../../../{entry.config_path}>", index)
-            assert entry.recipe_page is not None
-            self.assertIn(f"<{Path(entry.recipe_page).stem}>", index)
+            self.assertEqual(entry.recipe_page, guide.as_posix())
+            self.assertIn(f"](../../../{entry.config_path})", content)
+            config = Path(entry.config_path)
+            scales = yaml.safe_load((REPO_ROOT / config).read_text()).get(
+                "beam_kv_cache_scale_file"
+            )
+            if scales:
+                scale_file = config.parent / scales
+                self.assertTrue((REPO_ROOT / scale_file).is_file())
+                self.assertIn(f"](../../../{scale_file.as_posix()})", content)
         for key, value in (
             ("config_path", "examples/configs/curated/missing.yaml"),
             ("recipe_page", "docs/source/missing.md"),

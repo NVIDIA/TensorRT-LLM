@@ -40,7 +40,7 @@ or pass an empty list for text-only requests.
   |---|---|
   | `<TARGET_CHECKPOINT>` | [reflection/Beam-1.0-501B-A23B-NVFP4](https://huggingface.co/reflection/Beam-1.0-501B-A23B-NVFP4/tree/80a30d8345244752aef49aa9ad66c9f6df1e2dea). Download the full snapshot, including all indexed weight shards, quantization metadata, tokenizer and chat template. |
   | `<DRAFTER_CHECKPOINT>` | [reflection/Beam-1.0-501B-A23B-DFlash2](https://huggingface.co/reflection/Beam-1.0-501B-A23B-DFlash2/tree/163b276be744c8ce2b8385ea85de54edb3088211). Download its `config.json` and `model.safetensors`. |
-  | `<KV_SCALES>` | Use `examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json` for the Beam 1.0 NVFP4 target and matching DFlash2 drafter. |
+  | `<KV_SCALES>` | Save the [calibrated FP8 KV scales](../../../examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json) beside the DFlash2 YAML file. |
 
   Point the recipe at the local directories for these revisions. The server reads the weights directly.
 
@@ -50,7 +50,7 @@ or pass an empty list for text-only requests.
   projections quantized. A checkpoint that declares KV-cache quantization is
   refused. The FP8 serving recipes below supply KV-cache scales separately.
 
-  To run the eager BF16-KV baseline on one four-GB300 node, use
+  For the [eager BF16 KV baseline](../../../examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml) on four GB300 GPUs, run
   `trtllm-serve <TARGET_CHECKPOINT> --config examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml`
   from the repository root. The recipe sets `max_batch_size: 1` and leaves `kv_cache_config.max_tokens` unset.
 
@@ -73,12 +73,12 @@ Run the following commands from the repository root on each worker.
 | Execution | Eager or native decode CUDA graphs with overlap. Chunked prefill is enabled. |
 | Server | Native OpenAI-compatible server, one frontend, text-only |
 
-The recipes under `examples/configs/curated/` hold these settings:
+Download the DFlash2 recipe for your deployment from `examples/configs/curated/`.
 
 | Recipe | Role |
 |---|---|
-| [`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml) | Aggregated server |
-| [`beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml) | Aggregated server with decode graphs and overlap |
+| [`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`](../../../examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml) | Aggregated server |
+| [`beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml`](../../../examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml) | Aggregated server with decode graphs and overlap |
 
 Set `max_num_tokens` to an integer from 1 through 8192; `null` is not supported.
 Paged-context attention (cache reuse, chunked prefill, or supported speculative decoding)
