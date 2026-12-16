@@ -599,6 +599,31 @@ def test_external_worker_failure_exit_policy(
         exit_mock.assert_not_called()
 
 
+def test_failed_response_send_exits_worker() -> None:
+    worker = executor_module.DiffusionExecutor.__new__(executor_module.DiffusionExecutor)
+    worker.device_id = 0
+    worker.response_queue_addr = "tcp://127.0.0.1:2"
+    worker.resp_hmac_key = b"key"
+    worker.response_queue = executor_module.queue.Queue()
+    worker.response_queue.put(executor_module.DiffusionResponse(request_id=7))
+    worker.response_queue.put(None)
+    response_socket = SimpleNamespace(setsockopt=MagicMock())
+    responses_ipc = SimpleNamespace(
+        put=MagicMock(side_effect=RuntimeError("response send failed")),
+        socket=response_socket,
+        close=MagicMock(),
+    )
+    with (
+        patch.object(executor_module, "ZeroMqQueue", return_value=responses_ipc),
+        patch.object(executor_module.os, "_exit", side_effect=SystemExit(1)) as exit_mock,
+        pytest.raises(SystemExit),
+    ):
+        worker._sender_loop()
+
+    responses_ipc.put.assert_called_once()
+    exit_mock.assert_called_once_with(1)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="native parent monitoring is Linux-specific")
 def test_worker_is_killed_when_coordinator_is_sigkilled() -> None:
     worker_pid = None

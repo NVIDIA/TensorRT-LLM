@@ -583,25 +583,28 @@ class DiffusionExecutor:
     def _sender_loop(self):
         """Background thread for sending responses."""
         logger.info(f"Worker {self.device_id}: Connecting to response queue")
-        responses_ipc = ZeroMqQueue(
-            (self.response_queue_addr, self.resp_hmac_key),
-            is_server=False,
-            socket_type=zmq.PUSH,
-            use_hmac_encryption=True,
-        )
-
-        while True:
-            try:
+        responses_ipc = None
+        try:
+            responses_ipc = ZeroMqQueue(
+                (self.response_queue_addr, self.resp_hmac_key),
+                is_server=False,
+                socket_type=zmq.PUSH,
+                use_hmac_encryption=True,
+            )
+            while True:
                 resp = self.response_queue.get()
                 if resp is None:
                     break
                 responses_ipc.put(resp)
-            except Exception as e:
-                logger.error(f"Worker {self.device_id}: Sender error: {e}")
-
-        if responses_ipc.socket:
-            responses_ipc.socket.setsockopt(zmq.LINGER, 0)
-        responses_ipc.close()
+        except Exception as e:
+            # A broken response channel cannot report this error; exiting lets
+            # the coordinator fail pending requests, including CE handoffs.
+            _exit_failed_worker(e)
+        finally:
+            if responses_ipc is not None:
+                if responses_ipc.socket:
+                    responses_ipc.socket.setsockopt(zmq.LINGER, 0)
+                responses_ipc.close()
 
     def _load_pipeline(self):
         """
@@ -930,8 +933,8 @@ class DiffusionExecutor:
             )
 
 
-def _exit_external_worker(error: Exception) -> None:
-    """Exit external rank 0 so its launcher retires peers after a worker failure."""
+def _exit_failed_worker(error: Exception) -> None:
+    """Terminate when a worker cannot safely complete an in-flight request."""
     logger.error(f"Worker failed: {error}")
     traceback.print_exc()
     sys.stderr.flush()
@@ -1061,7 +1064,7 @@ def run_diffusion_worker(
                 # This worker is a thread in external rank 0. Fail the process
                 # before monitor cleanup can mask or delay a fatal CE error.
                 exit_process = True
-                _exit_external_worker(e)
+                _exit_failed_worker(e)
             raise
         finally:
             if not exit_process:
@@ -1072,7 +1075,7 @@ def run_diffusion_worker(
 
     except Exception as e:
         if isinstance(e, CeTransportUnrecoverableError) and in_client_process and world_size > 1:
-            _exit_external_worker(e)
+            _exit_failed_worker(e)
         logger.error(f"Worker failed: {e}")
         traceback.print_exc()
         raise
