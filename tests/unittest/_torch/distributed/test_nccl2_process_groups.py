@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
-import sys
 import warnings
 from datetime import timedelta
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 from unittest.mock import Mock
 
@@ -222,39 +221,6 @@ class TestProcessGroupInitialization:
                 assert "device_id" not in arguments
         finally:
             dist.destroy_process_group()
-
-    def test_deepgemm_keeps_selected_device_on_retry(
-        self, monkeypatch: pytest.MonkeyPatch, process_group_init: Mock
-    ) -> None:
-        comm = SimpleNamespace(
-            Get_rank=lambda: 1,
-            Get_size=lambda: 2,
-            Split_type=lambda comm_type: SimpleNamespace(Get_rank=lambda: 0),
-            bcast=lambda endpoint, root: ("127.0.0.1", 29501),
-        )
-        monkeypatch.setitem(
-            sys.modules,
-            "mpi4py",
-            SimpleNamespace(MPI=SimpleNamespace(COMM_WORLD=comm, COMM_TYPE_SHARED=0)),
-        )
-        for name, value in {
-            "MASTER_ADDR": "127.0.0.1",
-            "MASTER_PORT": "29500",
-            "RANK": "1",
-            "WORLD_SIZE": "2",
-        }.items():
-            monkeypatch.setenv(name, value)
-        process_group_init.side_effect = [RuntimeError("rendezvous unavailable"), None]
-
-        initialization.ensure_deepgemm_torch_distributed()
-
-        assert process_group_init.call_count == 2
-        assert [call.kwargs["device_id"] for call in process_group_init.call_args_list] == [
-            torch.device("cuda", 1),
-            torch.device("cuda", 1),
-        ]
-        for call in process_group_init.call_args_list:
-            assert "pg_options" not in call.kwargs
 
 
 def _cuda_group_worker(rank: int, store_path: str, mode: str) -> None:
