@@ -787,14 +787,19 @@ def test_peer_write_operator_fakes_give_the_exchanged_shapes() -> None:
 
 def test_wrap_selects_the_peer_write_exchange_by_rule() -> None:
     """A sync-Ulysses FA4 layer with a runtime gets the one exchange of its group; async
-    Ulysses, a layer without a runtime and another adapter keep the stock wrapper."""
+    Ulysses, a layer without a runtime or with peer write off, and another adapter keep the
+    stock wrapper."""
     group = Group()
     mapping = SimpleNamespace(ulysses_size=2, ulysses_group=group)
     runtime, other = H3AttentionRuntime(), H3AttentionRuntime()
 
-    def wrap(inner, *, async_ulysses=False, runtime=runtime):
+    def wrap(inner, *, async_ulysses=False, runtime=runtime, peer_write=True):
         return wrap_parallel_attention(
-            inner, visual_gen_mapping=mapping, async_ulysses=async_ulysses, runtime=runtime
+            inner,
+            visual_gen_mapping=mapping,
+            async_ulysses=async_ulysses,
+            runtime=runtime,
+            peer_write=peer_write,
         )
 
     def fa4():
@@ -816,6 +821,8 @@ def test_wrap_selects_the_peer_write_exchange_by_rule() -> None:
         # Async Ulysses and a layer without a runtime: the stock wrapper, and nothing to own.
         assert type(wrap(fa4(), async_ulysses=True, runtime=other)) is H3UlyssesAttention
         assert type(wrap(fa4(), runtime=None)) is H3UlyssesAttention
+        # pipeline_config["ulysses_peer_write"] = False: the stock wrapper, no exchange to prepare.
+        assert type(wrap(fa4(), peer_write=False, runtime=other)) is H3UlyssesAttention
         # One line so far, for all layers of the group: they do not run the fused QKV kernel,
         # so their QKV GEMM does not store into the head owners.
         assert emitted.call_count == 1 and not first.peer_push and not second.peer_push
