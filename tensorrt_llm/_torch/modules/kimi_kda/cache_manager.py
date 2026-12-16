@@ -2490,7 +2490,11 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
             self._kda_replay is not None
             and self._kda_replay.replay_shares_state_slot != self._replay_shares_state_slot
         ):
-            raise ValueError("KDA replay state and manager must agree on the replay slot layout")
+            raise ValueError(
+                f"{type(self).__name__}._replay_shares_state_slot={self._replay_shares_state_slot} "
+                f"conflicts with {type(self._kda_replay).__name__}.replay_shares_state_slot="
+                f"{self._kda_replay.replay_shares_state_slot}."
+            )
         if not self._replay_shares_state_slot:
             offsets = {layer: self.layer_offsets[layer] for layer in self.mamba_pp_layers}
             providers = (*self._checkpoint_regions(self._state_layout, offsets), *providers)
