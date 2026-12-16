@@ -38,6 +38,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
@@ -555,6 +556,28 @@ def _qsa_index_rpr56_enabled() -> bool:
     )
 
 
+#: Opt-in fast SM103 flat-grid FP8 index scorer for low-batch decode (b=1..16, rpr in {1, 4};
+#: default OFF = 0): 128B-aligned anchor loads, page-coalesced block-table lookup, balanced
+#: partition over BN=256 (8 warps, 1 stage), SINGLE_GROUP zero-cumsum path with pre-wait page-table
+#: reuse, and automatic PDL overlap on both trunk (rpr=4) and draft (rpr=1). Bitwise identical
+#: (`max_diff == 0.0`) to `_qsa_index_scores_flat_kernel`.
+QSA_INDEX_FAST_ENV = "TRTLLM_QWEN4_EXP_QSA_INDEX_FAST"
+_FAST_FLAT_MAX_RUNS = 16
+_FAST_FLAT_BLOCK_N = 256
+_FAST_FLAT_WARPS = 8
+_FAST_FLAT_STAGES = 1
+
+
+def qsa_index_fast_enabled() -> bool:
+    """Return True when opt-in `TRTLLM_QWEN4_EXP_QSA_INDEX_FAST=1` is enabled (default OFF = 0)."""
+    return os.environ.get(QSA_INDEX_FAST_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 #: Opt-in CuTe flat-grid FP8 index scorer for rpr=4 (default off; set =1 to enable).
 _INDEX_CUTE_FLAT = os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT", "0").strip().lower() in (
     "1",
@@ -835,6 +858,357 @@ def _qsa_index_scores_flat_kernel(
                 )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "max_blocks",
+        "q_stride_row",
+        "q_stride_head",
+        "cache_stride_page128",
+        "cache_stride_token128",
+        "block_table_stride_request",
+        "output_stride_row4",
+    ],
+    do_not_specialize_on_alignment=["block_table", "query_positions", "request_indices"],
+)
+def _qsa_index_scores_flat_fast_kernel(
+    q,
+    cache8,
+    block_table,
+    query_positions,
+    request_indices,
+    output,
+    sink,
+    score_scale,
+    rows,
+    max_blocks,
+    q_stride_row,
+    q_stride_head,
+    cache_stride_page128,
+    cache_stride_token128,
+    block_table_stride_request,
+    output_stride_row4,
+    NUM_INDEX_HEADS: tl.constexpr,
+    INDEX_HEAD_DIM: tl.constexpr,
+    TOKENS_PER_BLOCK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    GROUP_ROWS: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    MAX_GROUPS: tl.constexpr,
+    PROGRAMS: tl.constexpr,
+    EARLY: tl.constexpr,
+    PF_TILES: tl.constexpr,
+    SINGLE_GROUP: tl.constexpr = False,
+    CHECK_SHARED: tl.constexpr = True,
+    COMPACT_CACHE: tl.constexpr = False,
+):
+    """Low-batch SM103 fast flat-grid FP8 index scorer (behind `TRTLLM_QWEN4_EXP_QSA_INDEX_FAST=1`):
+    bitwise identical (`max_diff == 0.0`) to `_qsa_index_scores_flat_kernel`, with 128B-aligned
+    anchor loads, page-coalesced block-table loads (8x fewer lookups), balanced work partitioning
+    (no wave tail), a zero-cumsum `SINGLE_GROUP` path with pre-wait page-table reuse for `b = 1`,
+    and safe `ROW_BY_ROW` handling if a group mixes requests."""
+    BLOCK_H: tl.constexpr = BLOCK_G * NUM_INDEX_HEADS
+    GROUPS_PER_PAGE: tl.constexpr = TOKENS_PER_BLOCK // COMPRESS_RATIO
+    PAGES_PER_TILE: tl.constexpr = BLOCK_N // GROUPS_PER_PAGE
+    pid = tl.program_id(0)
+
+    dim_offsets = tl.arange(0, INDEX_HEAD_DIM)
+    columns = tl.arange(0, BLOCK_H)
+    column_slot = columns // NUM_INDEX_HEADS
+    pg_offs = tl.arange(0, PAGES_PER_TILE)
+    in_pg = tl.arange(0, GROUPS_PER_PAGE)
+    tok_in_pg = (
+        in_pg if COMPACT_CACHE else (in_pg * COMPRESS_RATIO + COMPRESS_RATIO - 1)
+    ).to(tl.int64)
+    block_offsets = tl.arange(0, BLOCK_N)
+    slots = tl.arange(0, BLOCK_G)
+    tk_vec = tl.reshape(
+        tl.broadcast_to(tok_in_pg[None, :], (PAGES_PER_TILE, GROUPS_PER_PAGE)), (BLOCK_N,)
+    )
+
+    if SINGLE_GROUP:
+        row_ok = (slots < GROUP_ROWS) & (slots < rows)
+        positions = tl.load(query_positions + slots, mask=row_ok, other=-1)
+        visible = tl.where(
+            row_ok,
+            tl.maximum(tl.minimum((positions + 1) // COMPRESS_RATIO, max_blocks), 0).to(tl.int32),
+            0,
+        )
+        max_visible = tl.max(visible, axis=0)
+        total = (max_visible + (BLOCK_N - 1)) // BLOCK_N
+        base_t = total // PROGRAMS
+        rem_t = total % PROGRAMS
+        start = pid * base_t + tl.minimum(pid, rem_t)
+        cnt = base_t + tl.where(pid < rem_t, 1, 0)
+        if cnt == 0:
+            if EARLY:
+                gdc_wait_with_memory_clobber()
+                tl.extra.cuda.gdc_launch_dependents()
+            return
+        end = start + cnt
+        lead = tl.load(request_indices).to(tl.int64)
+        lp0 = start * PAGES_PER_TILE + pg_offs
+        vp0 = lp0 * GROUPS_PER_PAGE < max_visible
+        pp0_u = tl.load(
+            block_table + lead * block_table_stride_request + lp0, mask=vp0, other=0
+        ).to(tl.int64)
+        pp0 = tl.reshape(
+            tl.broadcast_to(pp0_u[:, None], (PAGES_PER_TILE, GROUPS_PER_PAGE)), (BLOCK_N,)
+        )
+        if EARLY and PF_TILES > 0:
+            bc0 = start * BLOCK_N + block_offsets
+            vb0 = bc0 < max_visible
+            kp0 = cache8 + (pp0 * cache_stride_page128 + tk_vec * cache_stride_token128) * 128
+            acc = tl.where(vb0, _l2_prefetch(kp0), 0)
+            for k in tl.static_range(1, PF_TILES):
+                tk_idx = start + k
+                if tk_idx < end:
+                    lp_k = tk_idx * PAGES_PER_TILE + pg_offs
+                    vp_k = lp_k * GROUPS_PER_PAGE < max_visible
+                    pp_ku = tl.load(
+                        block_table + lead * block_table_stride_request + lp_k,
+                        mask=vp_k,
+                        other=0,
+                    ).to(tl.int64)
+                    pp_k = tl.reshape(
+                        tl.broadcast_to(pp_ku[:, None], (PAGES_PER_TILE, GROUPS_PER_PAGE)),
+                        (BLOCK_N,),
+                    )
+                    bc_k = tk_idx * BLOCK_N + block_offsets
+                    vb_k = bc_k < max_visible
+                    kp_k = (
+                        cache8
+                        + (pp_k * cache_stride_page128 + tk_vec * cache_stride_token128) * 128
+                    )
+                    acc += tl.where(vb_k, _l2_prefetch(kp_k), 0)
+            tl.store(sink + pid, tl.sum(acc, axis=0), mask=pid < 0)
+            gdc_wait_with_memory_clobber()
+            tl.extra.cuda.gdc_launch_dependents()
+        elif EARLY:
+            gdc_wait_with_memory_clobber()
+            tl.extra.cuda.gdc_launch_dependents()
+
+        column_ok = (column_slot < GROUP_ROWS) & (column_slot < rows)
+        query_values = tl.load(
+            q
+            + column_slot[None, :] * q_stride_row
+            + dim_offsets[:, None]
+            + (columns % NUM_INDEX_HEADS)[None, :] * q_stride_head,
+            mask=column_ok[None, :],
+            other=0.0,
+        ).to(tl.float8e4nv)
+
+        if CHECK_SHARED and GROUP_ROWS > 1:
+            requests = tl.load(request_indices + slots, mask=row_ok, other=0).to(tl.int64)
+            requests = tl.where(row_ok, requests, lead)
+            shared = tl.max((requests != lead).to(tl.int32), axis=0) == 0
+            passes = tl.where(shared, 1, GROUP_ROWS)
+        else:
+            shared = True
+            passes = 1
+
+        for sub in tl.range(0, passes):
+            if CHECK_SHARED and GROUP_ROWS > 1:
+                request = tl.sum(tl.where(slots == sub, requests, 0), axis=0)
+                store_ok = row_ok & (shared | (slots == sub))
+                bound = tl.where(
+                    shared, max_visible, tl.sum(tl.where(slots == sub, visible, 0), axis=0)
+                )
+            else:
+                request = lead
+                store_ok = row_ok
+                bound = max_visible
+            for tile in tl.range(start, end):
+                block_columns = tile * BLOCK_N + block_offsets
+                valid_blocks = block_columns < bound
+                if tile == start and shared:
+                    pp = pp0
+                else:
+                    lp_u = tile * PAGES_PER_TILE + pg_offs
+                    vp = lp_u * GROUPS_PER_PAGE < bound
+                    pp_u = tl.load(
+                        block_table + request * block_table_stride_request + lp_u,
+                        mask=vp,
+                        other=0,
+                    ).to(tl.int64)
+                    pp = tl.reshape(
+                        tl.broadcast_to(pp_u[:, None], (PAGES_PER_TILE, GROUPS_PER_PAGE)),
+                        (BLOCK_N,),
+                    )
+                keys = tl.load(
+                    cache8
+                    + (
+                        pp[:, None] * cache_stride_page128
+                        + tk_vec[:, None] * cache_stride_token128
+                    )
+                    * 128
+                    + dim_offsets[None, :],
+                    mask=valid_blocks[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                per_head_scores = tl.dot(keys, query_values, out_dtype=tl.float32)
+                pairs = tl.sum(
+                    tl.reshape(
+                        tl.maximum(per_head_scores, 0.0),
+                        (BLOCK_N, BLOCK_G, NUM_INDEX_HEADS // 2, 2),
+                    ),
+                    axis=3,
+                )
+                scores = tl.sum(pairs, axis=2)
+                tl.store(
+                    output
+                    + slots[None, :] * (output_stride_row4 * 4)
+                    + block_columns[:, None],
+                    scores * score_scale,
+                    mask=(block_columns[:, None] < visible[None, :]) & store_ok[None, :],
+                )
+        return
+
+    g = tl.arange(0, MAX_GROUPS)
+    all_rows = g[:, None] * GROUP_ROWS + slots[None, :]
+    all_ok = (slots[None, :] < GROUP_ROWS) & (all_rows < rows)
+    all_pos = tl.load(query_positions + all_rows, mask=all_ok, other=-1)
+    all_vis = tl.where(
+        all_ok,
+        tl.maximum(tl.minimum((all_pos + 1) // COMPRESS_RATIO, max_blocks), 0).to(tl.int32),
+        0,
+    )
+    g_tiles = (tl.max(all_vis, axis=1) + (BLOCK_N - 1)) // BLOCK_N
+    cum = tl.cumsum(g_tiles, axis=0)
+    total = tl.sum(g_tiles, axis=0)
+    base_t = total // PROGRAMS
+    rem_t = total % PROGRAMS
+    start = pid * base_t + tl.minimum(pid, rem_t)
+    cnt = base_t + tl.where(pid < rem_t, 1, 0)
+    if cnt == 0:
+        if EARLY:
+            gdc_wait_with_memory_clobber()
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+    end = start + cnt
+    g_first = tl.sum((cum <= start).to(tl.int32), axis=0)
+    g_last = tl.sum((cum <= end - 1).to(tl.int32), axis=0)
+
+    if EARLY and PF_TILES > 0:
+        acc = tl.zeros([BLOCK_N], dtype=tl.int32)
+        for k in tl.static_range(PF_TILES):
+            gt = start + k
+            if gt < end:
+                gk = tl.sum((cum <= gt).to(tl.int32), axis=0)
+                mine = g == gk
+                before = tl.sum(tl.where(mine, cum - g_tiles, 0), axis=0)
+                mv = tl.max(tl.where(mine[:, None], all_vis, 0))
+                req = tl.load(request_indices + gk * GROUP_ROWS).to(tl.int64)
+                tile_l = gt - before
+                lp_u = tile_l * PAGES_PER_TILE + pg_offs
+                vp = lp_u * GROUPS_PER_PAGE < mv
+                pp_u = tl.load(
+                    block_table + req * block_table_stride_request + lp_u, mask=vp, other=0
+                ).to(tl.int64)
+                pp = tl.reshape(
+                    tl.broadcast_to(pp_u[:, None], (PAGES_PER_TILE, GROUPS_PER_PAGE)), (BLOCK_N,)
+                )
+                bc = tile_l * BLOCK_N + block_offsets
+                vb = bc < mv
+                kp = cache8 + (pp * cache_stride_page128 + tk_vec * cache_stride_token128) * 128
+                acc += tl.where(vb, _l2_prefetch(kp), 0)
+        tl.store(sink + pid, tl.sum(acc, axis=0), mask=pid < 0)
+        gdc_wait_with_memory_clobber()
+        tl.extra.cuda.gdc_launch_dependents()
+    elif EARLY:
+        gdc_wait_with_memory_clobber()
+        tl.extra.cuda.gdc_launch_dependents()
+
+    for grp in tl.range(g_first, g_last + 1):
+        mine = g == grp
+        before = tl.sum(tl.where(mine, cum - g_tiles, 0), axis=0)
+        ntiles = tl.sum(tl.where(mine, g_tiles, 0), axis=0)
+        first_tile = tl.maximum(start - before, 0)
+        last_tile = tl.minimum(end - before, ntiles)
+        group_rows = grp * GROUP_ROWS + slots
+        row_ok = (slots < GROUP_ROWS) & (group_rows < rows)
+        lead = tl.load(request_indices + grp * GROUP_ROWS).to(tl.int64)
+        positions = tl.load(query_positions + group_rows, mask=row_ok, other=0)
+        visible = tl.where(
+            row_ok,
+            tl.maximum(tl.minimum((positions + 1) // COMPRESS_RATIO, max_blocks), 0).to(tl.int32),
+            0,
+        )
+        max_visible = tl.max(visible, axis=0)
+        column_rows = grp * GROUP_ROWS + column_slot
+        column_ok = (column_slot < GROUP_ROWS) & (column_rows < rows)
+        query_values = tl.load(
+            q
+            + column_rows[None, :] * q_stride_row
+            + dim_offsets[:, None]
+            + (columns % NUM_INDEX_HEADS)[None, :] * q_stride_head,
+            mask=column_ok[None, :],
+            other=0.0,
+        ).to(tl.float8e4nv)
+        if CHECK_SHARED and GROUP_ROWS > 1:
+            requests = tl.load(request_indices + group_rows, mask=row_ok, other=0).to(tl.int64)
+            requests = tl.where(row_ok, requests, lead)
+            shared = tl.max((requests != lead).to(tl.int32), axis=0) == 0
+            passes = tl.where(shared, 1, GROUP_ROWS)
+        else:
+            shared = True
+            passes = 1
+        for sub in tl.range(0, passes):
+            if CHECK_SHARED and GROUP_ROWS > 1:
+                request = tl.sum(tl.where(slots == sub, requests, 0), axis=0)
+                store_ok = row_ok & (shared | (slots == sub))
+                bound = tl.where(
+                    shared, max_visible, tl.sum(tl.where(slots == sub, visible, 0), axis=0)
+                )
+            else:
+                request = lead
+                store_ok = row_ok
+                bound = max_visible
+            for tile in tl.range(first_tile, last_tile):
+                block_columns = tile * BLOCK_N + block_offsets
+                valid_blocks = block_columns < bound
+                lp_u = tile * PAGES_PER_TILE + pg_offs
+                vp = lp_u * GROUPS_PER_PAGE < bound
+                pp_u = tl.load(
+                    block_table + request * block_table_stride_request + lp_u,
+                    mask=vp,
+                    other=0,
+                ).to(tl.int64)
+                pp = tl.reshape(
+                    tl.broadcast_to(pp_u[:, None], (PAGES_PER_TILE, GROUPS_PER_PAGE)), (BLOCK_N,)
+                )
+                keys = tl.load(
+                    cache8
+                    + (
+                        pp[:, None] * cache_stride_page128
+                        + tk_vec[:, None] * cache_stride_token128
+                    )
+                    * 128
+                    + dim_offsets[None, :],
+                    mask=valid_blocks[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                per_head_scores = tl.dot(keys, query_values, out_dtype=tl.float32)
+                pairs = tl.sum(
+                    tl.reshape(
+                        tl.maximum(per_head_scores, 0.0),
+                        (BLOCK_N, BLOCK_G, NUM_INDEX_HEADS // 2, 2),
+                    ),
+                    axis=3,
+                )
+                scores = tl.sum(pairs, axis=2)
+                tl.store(
+                    output
+                    + group_rows[None, :] * (output_stride_row4 * 4)
+                    + block_columns[:, None],
+                    scores * score_scale,
+                    mask=(block_columns[:, None] < visible[None, :]) & store_ok[None, :],
+                )
+
+
 def _flat_refusal(
     q: torch.Tensor,
     index_cache: torch.Tensor,
@@ -932,7 +1306,7 @@ def _early_sink(device_index: int, programs: int) -> torch.Tensor:
 
 def _qsa_index_scores_flat(
     q, index_cache, block_table, query_positions, request_indices, tokens_per_block,
-    compress_ratio, rows_per_request, early=False,
+    compress_ratio, rows_per_request, early=False, pdl_safe=True,
 ) -> torch.Tensor:  # fmt: skip
     """The flat kernel's scores (visible blocks only), one launch; the caller has checked the
     envelope (`_flat_refusal`). `early`: the PDL launch with the pre-wait tile map and L2
@@ -970,6 +1344,59 @@ def _qsa_index_scores_flat(
     output = torch.empty((rows, max_blocks), dtype=torch.float32, device=q.device)
     cache8 = _fp8_view(index_cache)
     runs = triton.cdiv(rows, rows_per_request)
+    groups_per_page = tokens_per_block // compress_ratio
+    if (
+        qsa_index_fast_enabled()
+        and heads == 4
+        and dim == 128
+        and rows_per_request in (1, 4)
+        and 1 <= runs <= _FAST_FLAT_MAX_RUNS
+        and groups_per_page > 0
+        and (groups_per_page & (groups_per_page - 1)) == 0
+        and _FAST_FLAT_BLOCK_N % groups_per_page == 0
+        and cache8.data_ptr() % 128 == 0
+        and cache8.stride(0) % 128 == 0
+        and cache8.stride(1) % 128 == 0
+    ):
+        programs = (2 if runs <= 2 else 4) * _sm_count(q.device.index or 0)
+        early_fast = bool(early or (get_env_enable_pdl() and pdl_safe))
+        sink = _early_sink(q.device.index or 0, programs) if early_fast else output
+        _qsa_index_scores_flat_fast_kernel[(programs,)](
+            q,
+            cache8,
+            block_table,
+            query_positions,
+            request_indices,
+            output,
+            sink,
+            dim**-0.5,
+            rows,
+            max_blocks,
+            q.stride(0),
+            q.stride(1),
+            cache8.stride(0) // 128,
+            cache8.stride(1) // 128,
+            block_table.stride(0),
+            output.stride(0) // 4,
+            NUM_INDEX_HEADS=heads,
+            INDEX_HEAD_DIM=dim,
+            TOKENS_PER_BLOCK=tokens_per_block,
+            COMPRESS_RATIO=compress_ratio,
+            GROUP_ROWS=rows_per_request,
+            BLOCK_G=max(triton.next_power_of_2(rows_per_request), 16 // heads, 1),
+            BLOCK_N=_FAST_FLAT_BLOCK_N,
+            MAX_GROUPS=4 if runs <= 4 else 16,
+            PROGRAMS=programs,
+            EARLY=early_fast,
+            PF_TILES=_EARLY_PF_TILES if early_fast and not 0 < _EARLY_PF_ROWS < rows else 0,
+            SINGLE_GROUP=(runs == 1),
+            CHECK_SHARED=True,
+            COMPACT_CACHE=_is_compact_index_cache(index_cache, tokens_per_block, compress_ratio),
+            num_warps=_FAST_FLAT_WARPS,
+            num_stages=_FAST_FLAT_STAGES,
+            launch_pdl=early_fast,
+        )
+        return output
     programs = _FLAT_PROGRAMS_PER_SM * _sm_count(q.device.index or 0)
     sink = _early_sink(q.device.index or 0, programs) if early else output
     _qsa_index_scores_flat_kernel[(programs,)](
@@ -1069,7 +1496,8 @@ def qsa_index_scores_fp8_launch(
     _check_operands(q, index_cache, block_table)
     # The kernels read one position and one request index a row at unit stride.
     # If either tensor needs a copy kernel, disable `early` so it cannot race with that copy.
-    early = bool(early and query_positions.is_contiguous() and request_indices.is_contiguous())
+    pos_req_contig = query_positions.is_contiguous() and request_indices.is_contiguous()
+    early = bool(early and pos_req_contig)
     query_positions = query_positions.contiguous()
     request_indices = request_indices.contiguous()
     if (
@@ -1087,9 +1515,10 @@ def qsa_index_scores_fp8_launch(
         )  # fmt: skip
         is None
     ):
+        kw = {} if pos_req_contig else {"pdl_safe": False}
         return _qsa_index_scores_flat(
             q, index_cache, block_table, query_positions, request_indices, tokens_per_block,
-            compress_ratio, rows_per_request, early,
+            compress_ratio, rows_per_request, early, **kw,
         )  # fmt: skip
     if _takes_ctx_tile(q, only_visible_blocks, context_rows, rows_per_request):
         return _qsa_index_scores_fp8_ctx_tile(

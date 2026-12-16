@@ -319,6 +319,7 @@ def _attn_decode_prologue_kernel(
     USE_PDL: tl.constexpr,
     COMPACT_C1: tl.constexpr = False,
     STAGE_VERIFY: tl.constexpr = False,
+    ANCHOR_FP8: tl.constexpr = False,
 ):
     token = tl.program_id(0).to(tl.int64)
     program = tl.program_id(1)
@@ -738,7 +739,15 @@ def _attn_decode_prologue_kernel(
                         ),
                         (ID,),
                     )
-                tl.store(index_cache + page * s_ic_page + slot * s_ic_slot + dims, stored_k)
+                    if ANCHOR_FP8:
+                        tl.store(
+                            index_cache8 + page * s_ic8_page + slot * s_ic8_slot + dims,
+                            stored_k.to(tl.float8e4nv),
+                        )
+                    else:
+                        tl.store(index_cache + page * s_ic_page + slot * s_ic_slot + dims, stored_k)
+                else:
+                    tl.store(index_cache + page * s_ic_page + slot * s_ic_slot + dims, stored_k)
 
 
 class Qwen4ExpAttnDecodePrologue(OpWrapper):
@@ -896,6 +905,7 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         kv_scale_orig_quant: Optional[torch.Tensor] = None,
         rows_per_request: int = 1,
         index_scores: Optional[torch.Tensor] = None,
+        anchor_fp8: bool = False,
         tail_k: Optional[torch.Tensor] = None,
         tail_pos: Optional[torch.Tensor] = None,
         state_indices: Optional[torch.Tensor] = None,
@@ -906,6 +916,8 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         if num_tokens == 0:
             return proj, index_q
         compact_c1 = tail_k is not None
+        if anchor_fp8:
+            assert index_scores is None, "in-launch bf16 scores are not used with anchor_fp8=True"
         if compact_c1:
             assert tail_pos is not None and state_indices is not None
             assert index_scores is None, "in-launch bf16 scores are not used under C1 compact index"
@@ -1046,6 +1058,7 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             USE_PDL=pdl,
             COMPACT_C1=compact_c1,
             STAGE_VERIFY=stage_verify,
+            ANCHOR_FP8=bool(anchor_fp8),
             num_warps=warps,
             launch_pdl=pdl,
         )
@@ -1089,6 +1102,7 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         kv_scale_orig_quant: Optional[torch.Tensor] = None,
         rows_per_request: int = 1,
         index_scores: Optional[torch.Tensor] = None,
+        anchor_fp8: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """The four entries in their composition order, on the given buffers; with
         `index_scores`, then `qsa_paged_index_scores`' visible columns written into it."""
@@ -1132,6 +1146,7 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         token_k = proj[:, index_q_col + index_heads * index_head_dim :][:, :index_head_dim].reshape(
             rows, 1, index_head_dim
         )
+        pre_index8 = index_cache.view(torch.float8_e4m3fn).clone() if anchor_fp8 else None
         _index_store(
             token_k, coords, index_cache, position_cache, request_indices, logical_positions,
             block_table, tokens_per_block,
@@ -1143,6 +1158,25 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             tokens_per_block=tokens_per_block, compress_ratio=compress_ratio,
             mrope_section=compress_mrope_section,
         )  # fmt: skip
+        if anchor_fp8:
+            cache8 = index_cache.view(torch.float8_e4m3fn)
+            reqs = request_indices.long().tolist()
+            poss = logical_positions.long().tolist()
+            num_req, tbl_w = block_table.shape
+            for r, pos in zip(reqs, poss):
+                col = pos // tokens_per_block
+                if (
+                    0 <= r < num_req
+                    and pos >= 0
+                    and col < tbl_w
+                    and (pos + 1) % compress_ratio == 0
+                ):
+                    pg = int(block_table[r, col])
+                    if 0 <= pg < k_cache.shape[0]:
+                        sl = pos % tokens_per_block
+                        fp8_anchor = index_cache[pg, sl, 0].to(torch.float8_e4m3fn)
+                        cache8[pg, sl, 0, index_head_dim:] = pre_index8[pg, sl, 0, index_head_dim:]
+                        cache8[pg, sl, 0, :index_head_dim] = fp8_anchor
         if index_scores is not None:
             scores = _index_scores(
                 q=index_q, index_cache=index_cache, block_table=block_table,
@@ -1172,6 +1206,8 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             "an NVFP4 pool takes both scale planes and kv_scale_orig_quant"
         )
         scores = kwargs.get("index_scores")
+        if kwargs.get("anchor_fp8", False):
+            assert scores is None, "in-launch bf16 scores are not used with anchor_fp8=True"
         if scores is not None:
             assert scores.dtype == torch.float32 and scores.stride(1) == 1, "fp32 index scores"
             assert proj.shape[0] <= SCORE_ROWS and kwargs.get("rows_per_request", 1) == 1, (
