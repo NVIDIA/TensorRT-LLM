@@ -4645,7 +4645,8 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     elif backend == "cluster":
         assert len(pcn) == 1 and "mhcPcnClusterSm103Kernel<5120, 2, 320," in pcn[0], pcn
     else:
-        tma = f"mhcPcnClusterSm103Kernel<5120, 1, 640, true, false, {str(pdl).lower()}, true,"
+        parity = "true" if m == 128 else "false"
+        tma = f"mhcPcnClusterSm103Kernel<5120, 1, 640, true, false, {str(pdl).lower()}, true, {parity}>"
         assert len(pcn) == 1 and tma in pcn[0], pcn
 
     res.mul_(0.5)
