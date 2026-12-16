@@ -3870,6 +3870,10 @@ class PyExecutor:
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
+            release_sparse = getattr(self, "_release_sparse_attention_caches",
+                                     None)
+            if callable(release_sparse):
+                release_sparse()
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
         self._closed = True
@@ -4060,6 +4064,11 @@ class PyExecutor:
         # resource managers start freeing GPU-backed workspaces.
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+        if release_model_owned_graphs:
+            release_sparse = getattr(self, "_release_sparse_attention_caches",
+                                     None)
+            if callable(release_sparse):
+                release_sparse()
         # The guided decoders keep the native fill's threads until the process exits unless released here; captured
         # host functions would otherwise keep their factories alive.
         for guided in (getattr(self, "guided_decoder", None),
@@ -4093,6 +4102,36 @@ class PyExecutor:
             preserve_kv_cache_managers and self.resource_manager is not None)
         self._shutdown_runtime_complete = True
         return self._release_execution_pools()
+
+    @staticmethod
+    def _release_sparse_attention_caches(*,
+                                         include_qsa_core: bool = True) -> None:
+        """Release process-wide sparse-attention caches for the active device.
+
+        Probes ``sys.modules`` without importing so executors that never use
+        DSA/QSA pay no import cost. Safe to call on CPU-only or uninitialized
+        CUDA test doubles where ``torch.cuda.current_device()`` raises.
+        """
+        device_idx: Optional[int] = None
+        if torch.cuda.is_available():
+            try:
+                device_idx = torch.cuda.current_device()
+            except RuntimeError:
+                device_idx = None
+        dsa_indexer = sys.modules.get(
+            "tensorrt_llm._torch.attention.backends.sparse.dsa.indexer")
+        if dsa_indexer is not None:
+            release_mqa = getattr(dsa_indexer, "release_mqa_logits_pools", None)
+            if callable(release_mqa):
+                release_mqa(device_index=device_idx)
+        if include_qsa_core:
+            qsa_core = sys.modules.get(
+                "tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_core"
+            )
+            if qsa_core is not None:
+                clear_qsa = getattr(qsa_core, "clear_prims_ts_core", None)
+                if callable(clear_qsa):
+                    clear_qsa(device_index=device_idx)
 
     def _shutdown_preserved_kv_cache_managers(self) -> None:
         """Shut down KV cache managers left alive by an earlier preserved release."""
@@ -4387,6 +4426,9 @@ class PyExecutor:
         for manager in self._kv_memory_resources():
             if manager.release_guard_page_for_sleep():
                 self._sleep_guard_managers.append(manager)
+        # Drop cached private MQA-logits MemPools on sleep so reserved segments
+        # are returned to the driver alongside released KV cache backing.
+        self._release_sparse_attention_caches(include_qsa_core=False)
 
     def _restore_sleep_internal_caches(self) -> None:
         """Rebuild prior internal requests before the rank can acknowledge wake.

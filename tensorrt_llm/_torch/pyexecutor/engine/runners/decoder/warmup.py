@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import os
+import sys
 import time
 from collections.abc import Callable
 from enum import Enum, auto
@@ -1632,6 +1633,7 @@ class DecoderWarmup:
             # Release what earlier warmup phases cached, as the full pass does
             # below, so it does not inflate the memory baseline.
             clear_memory_buffers()
+            self._release_dsa_mqa_logits_pools()
             torch.cuda.empty_cache()
             return
 
@@ -1807,9 +1809,27 @@ class DecoderWarmup:
         # If not cleared, these inflate the memory baseline seen by the KV cache
         # profiler, reducing memory available for activations during inference.
         clear_memory_buffers()
+        self._release_dsa_mqa_logits_pools()
         torch.cuda.empty_cache()
         if ran_native_forward and parent_moe_warmup_complete:
             self._completed_autotuner_warmup_num_tokens = curr_max_num_tokens
+
+    @staticmethod
+    def _release_dsa_mqa_logits_pools() -> None:
+        """Drop cached DSA eager compressed MQA-logits MemPools on the current device."""
+        dsa_indexer = sys.modules.get("tensorrt_llm._torch.attention.backends.sparse.dsa.indexer")
+        if dsa_indexer is None:
+            return
+        release_mqa = getattr(dsa_indexer, "release_mqa_logits_pools", None)
+        if not callable(release_mqa):
+            return
+        device_idx: int | None = None
+        if torch.cuda.is_available():
+            try:
+                device_idx = torch.cuda.current_device()
+            except RuntimeError:
+                device_idx = None
+        release_mqa(device_index=device_idx)
 
     def _run_mamba_hybrid_warmup(self, resource_manager: ResourceManager) -> None:
         """Pre-JIT the Mamba SSD multi-seq + HAS_INITSTATES=True Triton kernels.
@@ -2021,6 +2041,7 @@ class DecoderWarmup:
                         torch.cuda.empty_cache()
 
         clear_memory_buffers()
+        self._release_dsa_mqa_logits_pools()
         torch.cuda.empty_cache()
 
     def _prewarm_engram_kernels(
