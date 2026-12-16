@@ -304,6 +304,10 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             # is built for each LLM, but the OS process -- and with it the CUDA
             # context and PyTorch caching allocator -- persists.
             gc.collect()
+            release_nvlink = getattr(
+                self, "_release_unused_nvlink_one_sided_workspaces", None)
+            if callable(release_nvlink):
+                release_nvlink()
             torch.cuda.empty_cache()
 
             shutdown_succeeded = True
@@ -391,12 +395,35 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         # shared across successive LLM instances, so the previous model's
         # reservation would otherwise carry into the next LLM in this process.
         gc.collect()
+        release_nvlink = getattr(self,
+                                 "_release_unused_nvlink_one_sided_workspaces",
+                                 None)
+        if callable(release_nvlink):
+            release_nvlink()
         torch.cuda.empty_cache()
 
         # Check if there are any errors from the threads before shutdown.
         self._handle_background_error()
 
         logger_debug(f"Worker {mpi_rank()} shutdown done.\n", "yellow")
+
+    @staticmethod
+    def _release_unused_nvlink_one_sided_workspaces() -> None:
+        """Sweep NVLinkOneSided workspaces orphaned after GC drops the engine."""
+        nvlink_mod = sys.modules.get(
+            "tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided")
+        if nvlink_mod is None:
+            return
+        nvlink_cls = getattr(nvlink_mod, "NVLinkOneSided", None)
+        release_unused = getattr(nvlink_cls, "release_unused_workspaces", None)
+        if not callable(release_unused):
+            return
+        try:
+            release_unused()
+        except Exception as e:
+            logger.error(
+                f"Failed to release unused NVLinkOneSided workspaces on shutdown: {e}"
+            )
 
     def block_subordinates(self):
         if self.rank != 0:
