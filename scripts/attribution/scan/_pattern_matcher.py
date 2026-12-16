@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from fnmatch import fnmatch
 from pathlib import Path
@@ -49,6 +50,30 @@ VENDOR_MARKERS = [
 ]
 # _deps is not in VENDOR_MARKERS because it would interfere with vendor
 # inference in match(). It is checked separately in has_unknown_vendor().
+_VENDOR_MARKER_NAMES: frozenset[str] = frozenset(m.rstrip("/") for m in VENDOR_MARKERS)
+
+
+def _iter_marker_matches(
+    path_lower: str,
+    markers: Sequence[str],
+    *,
+    require_subdir: bool,
+) -> Iterator[tuple[int, int, str]]:
+    """Yield (comp_start, comp_end, component) after each boundary-aligned marker."""
+    for marker in markers:
+        pos = 0
+        while (idx := path_lower.find(marker, pos)) != -1:
+            if idx > 0 and path_lower[idx - 1] != "/":
+                pos = idx + 1
+                continue
+            start = idx + len(marker)
+            end = path_lower.find("/", start)
+            if end == -1:
+                if require_subdir:
+                    break
+                end = len(path_lower)
+            yield start, end, path_lower[start:end]
+            pos = end
 
 
 @dataclass
@@ -134,25 +159,15 @@ class PatternMatcher:
             # (e.g. "_deps/grpc-src/src/core/ext"), record it so subdirectories
             # beneath it are treated as part of that dependency, not unknown vendors.
             comp_norm = comp_lower.rstrip("/")
-            if any(
-                comp_norm == m.rstrip("/") or comp_norm.endswith("/" + m.rstrip("/"))
-                for m in VENDOR_MARKERS
-            ):
+            if comp_norm.rsplit("/", 1)[-1] in _VENDOR_MARKER_NAMES:
                 self._non_vendor_prefixes.add(comp_norm + "/")
             # Register vendored directory components so multi-segment patterns like
             # "_deps/grpc-src/third_party/address_sorting" satisfy has_unknown_vendor().
-            for marker in VENDOR_MARKERS:
-                idx = 0
-                while (idx := comp_lower.find(marker, idx)) != -1:
-                    if idx == 0 or comp_lower[idx - 1] == "/":
-                        start = idx + len(marker)
-                        end = comp_lower.find("/", start)
-                        vendored_comp = comp_lower[start : end if end != -1 else None]
-                        if vendored_comp:
-                            self.known_names.add(vendored_comp)
-                        idx = end if end != -1 else len(comp_lower)
-                    else:
-                        idx += 1
+            for _, _, vendored_comp in _iter_marker_matches(
+                comp_lower, VENDOR_MARKERS, require_subdir=False
+            ):
+                if vendored_comp:
+                    self.known_names.add(vendored_comp)
             # Absolute paths are used directly as source roots
             if comp.startswith("/"):
                 self.absolute_roots[name] = comp
@@ -252,14 +267,12 @@ class PatternMatcher:
         # Vendor inference: check if any vendor marker directory appears strictly
         # deeper than best match and precedes a subdirectory (not a leaf filename).
         # e.g., "deepgemm-src/third-party/cutlass/..." -> infer "cutlass"
-        vendor_markers_no_slash = [m.rstrip("/") for m in VENDOR_MARKERS]
         for i, part in enumerate(parts):
-            if part.lower() in vendor_markers_no_slash and i + 2 < len(parts):
+            if part.lower() in _VENDOR_MARKER_NAMES and i + 2 < len(parts):
                 if i > best_pos:
                     inferred_dep = parts[i + 1]
                     if inferred_dep and not inferred_dep.startswith("."):
                         best_pos = i + 1
-                        best_len = 2
                         best_match = DependencyMapping(
                             file_path=file_path,
                             dependency=inferred_dep,
@@ -420,33 +433,24 @@ class PatternMatcher:
         self._version_cache[cache_key] = version
         return version
 
+    def _is_non_vendor_prefix(self, prefix_lower: str) -> bool:
+        return any(
+            prefix_lower == nv or prefix_lower.endswith("/" + nv)
+            for nv in self._non_vendor_prefixes
+        )
+
     def has_unknown_vendor(self, file_path: str) -> bool:
         """Check if file is in an unknown vendor or FetchContent directory."""
         path_lower = file_path.lower()
         if self._is_known_fetchcontent_build_dir(path_lower):
             return False
-        for marker in [*VENDOR_MARKERS, "_deps/"]:
-            idx = 0
-            while (idx := path_lower.find(marker, idx)) != -1:
-                if idx > 0 and path_lower[idx - 1] != "/":
-                    idx += 1
-                    continue
-                start = idx + len(marker)
-                end = path_lower.find("/", start)
-                if end == -1:
-                    # Leaf filename directly inside marker dir, not a vendored subdirectory.
-                    break
-                prefix_end = path_lower[:start]
-                if any(
-                    prefix_end == nv or prefix_end.endswith("/" + nv)
-                    for nv in self._non_vendor_prefixes
-                ):
-                    idx = end
-                    continue
-                component = path_lower[start:end]
-                if component and component not in self.known_names:
-                    return True
-                idx = end
+        for start, _, component in _iter_marker_matches(
+            path_lower, (*VENDOR_MARKERS, "_deps/"), require_subdir=True
+        ):
+            if self._is_non_vendor_prefix(path_lower[:start]):
+                continue
+            if component and component not in self.known_names:
+                return True
         return False
 
     def get_source_root(self, file_path: str, dependency: str = "") -> Optional[Path]:
@@ -514,29 +518,15 @@ class PatternMatcher:
 
         # Check standard vendor markers
         file_path_lower = file_path.lower()
-        for marker in VENDOR_MARKERS:
-            marker_prefix = marker.rstrip("/") + "/"
-            search_pos = 0
-            while (idx := remainder_lower.find(marker_prefix, search_pos)) != -1:
-                if idx > 0 and remainder_lower[idx - 1] != "/":
-                    search_pos = idx + 1
-                    continue
-                vendor_start = idx + len(marker_prefix)
-                next_slash = remainder_lower.find("/", vendor_start)
-                if next_slash == -1:
-                    break
-                abs_prefix_end = file_path_lower[: len(str(root)) + 1 + vendor_start]
-                if any(
-                    abs_prefix_end == nv or abs_prefix_end.endswith("/" + nv)
-                    for nv in self._non_vendor_prefixes
-                ):
-                    search_pos = next_slash
-                    continue
-                vendor_path = remainder[:next_slash]
-                vendor_root = root / vendor_path
-                if vendor_root.is_dir():
-                    return vendor_root
-                search_pos = next_slash
+        remainder_offset = match.end()
+        for vendor_start, next_slash, _ in _iter_marker_matches(
+            remainder_lower, VENDOR_MARKERS, require_subdir=True
+        ):
+            if self._is_non_vendor_prefix(file_path_lower[: remainder_offset + vendor_start]):
+                continue
+            vendor_root = root / remainder[:next_slash]
+            if vendor_root.is_dir():
+                return vendor_root
 
         return root if root.is_dir() else None
 
