@@ -1174,12 +1174,17 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
                 # The checkpoint contains one trained layer, replayed for each draft token.
                 model_config.pretrained_config.num_nextn_predict_layers = 1
             elif mode.use_one_engine() or mode.has_spec_drafter():
-                name = spec_config.decoding_type
-                if mode.is_mtp_one_model():
-                    variant = "vanilla MTP" if mode.is_mtp_vanilla() else "MTP-Eagle"
-                    name = f"{variant} (use_dynamic_tree=True)"
+                if mode.is_mtp_vanilla():
+                    reason = (
+                        "does not support dynamic trees with vanilla MTP (use_dynamic_tree=True)"
+                    )
+                else:
+                    name = spec_config.decoding_type
+                    if mode.is_mtp_eagle_one_model():
+                        name = "MTP-Eagle (use_dynamic_tree=True)"
+                    reason = f"cannot roll back PLE and QSA state with {name}"
                 raise UnsupportedError(
-                    f"Qwen4-Exp cannot roll back PLE and QSA state with {name}. "
+                    f"Qwen4-Exp {reason}. "
                     "Use vanilla MTP or linear MTP-Eagle with use_dynamic_tree=False."
                 )
         SpecDecOneEngineForCausalLM.__init__(

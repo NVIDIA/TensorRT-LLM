@@ -19,6 +19,8 @@ from tensorrt_llm.llmapi.llm_args import (
     MTPDecodingConfig,
     NGramDecodingConfig,
     SADecodingConfig,
+    SAEnhancerConfig,
+    SaveHiddenStatesDecodingConfig,
 )
 
 
@@ -1160,11 +1162,11 @@ def test_runtime_config_rejects_unsupported_semantics(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "spec_config,drafter",
+    "spec_config,reason",
     [
         (
             MTPDecodingConfig(max_draft_len=2, use_dynamic_tree=True, dynamic_tree_max_topK=2),
-            "MTP-Eagle.*use_dynamic_tree=True",
+            "cannot roll back PLE and QSA state with MTP-Eagle.*use_dynamic_tree=True",
         ),
         (
             MTPDecodingConfig(
@@ -1173,16 +1175,16 @@ def test_runtime_config_rejects_unsupported_semantics(
                 use_dynamic_tree=True,
                 dynamic_tree_max_topK=2,
             ),
-            "vanilla MTP.*use_dynamic_tree=True",
+            "does not support dynamic trees with vanilla MTP.*use_dynamic_tree=True",
         ),
-        (NGramDecodingConfig(max_draft_len=2), "NGram"),
-        (Eagle3DecodingConfig(max_draft_len=2, speculative_model="draft"), "Eagle3"),
-        (SADecodingConfig(max_draft_len=2), "SA"),
-        (DFlashDecodingConfig(max_draft_len=2), "DFlash"),
+        (NGramDecodingConfig(max_draft_len=2), "with NGram"),
+        (Eagle3DecodingConfig(max_draft_len=2, speculative_model="draft"), "with Eagle3"),
+        (SADecodingConfig(max_draft_len=2), "with SA"),
+        (DFlashDecodingConfig(max_draft_len=2), "with DFlash"),
     ],
 )
-def test_rejects_drafters_without_side_state_rollback(
-    spec_config: DecodingBaseConfig, drafter: str
+def test_rejects_unsupported_speculative_decoding(
+    spec_config: DecodingBaseConfig, reason: str
 ) -> None:
     from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -1191,21 +1193,25 @@ def test_rejects_drafters_without_side_state_rollback(
     config = Qwen4ExpTextConfig.from_dict(_text_config_dict())
     model_config = ModelConfig(pretrained_config=config, spec_config=spec_config)
     with pytest.raises(
-        UnsupportedError, match=rf"Qwen4-Exp.*with {drafter}.*vanilla MTP.*linear MTP-Eagle"
+        UnsupportedError, match=rf"Qwen4-Exp.*{reason}.*vanilla MTP.*linear MTP-Eagle"
     ):
         Qwen4ExpForCausalLM(model_config)
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "spec_config",
+    "spec_config,expected_mtp_layers",
     [
-        pytest.param(MTPDecodingConfig(max_draft_len=1, use_mtp_vanilla=True), id="vanilla-mtp"),
-        pytest.param(MTPDecodingConfig(max_draft_len=3), id="linear-mtp-eagle"),
+        pytest.param(MTPDecodingConfig(max_draft_len=1, use_mtp_vanilla=True), 1, id="vanilla-mtp"),
+        pytest.param(MTPDecodingConfig(max_draft_len=3), 1, id="linear-mtp-eagle"),
+        pytest.param(
+            MTPDecodingConfig(max_draft_len=3, sa_config=SAEnhancerConfig()), 1, id="mtp-with-sa"
+        ),
+        pytest.param(SaveHiddenStatesDecodingConfig(output_directory="."), 0, id="save-state"),
     ],
 )
-def test_accepts_linear_mtp(
-    monkeypatch: pytest.MonkeyPatch, spec_config: MTPDecodingConfig
+def test_accepts_linear_mtp_and_hidden_state_capture(
+    monkeypatch: pytest.MonkeyPatch, spec_config: DecodingBaseConfig, expected_mtp_layers: int
 ) -> None:
     from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -1215,7 +1221,7 @@ def test_accepts_linear_mtp(
         pass
 
     def stop_before_gpu_init(model_config: ModelConfig) -> None:
-        assert model_config.pretrained_config.num_nextn_predict_layers == 1
+        assert model_config.pretrained_config.num_nextn_predict_layers == expected_mtp_layers
         raise DecoderReached
 
     monkeypatch.setattr(modeling_qwen4_exp, "Qwen4ExpModel", stop_before_gpu_init)
