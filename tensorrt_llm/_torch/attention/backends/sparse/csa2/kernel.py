@@ -3223,7 +3223,7 @@ def map_selection_(
 
 # Tag written to metadata._csa2_shared_format when SM103 worklist staging owns the bank.
 _SM103_SHARED_FORMAT = "sm103_worklist"
-# GB300 crossover where 4-lane/key SM103 prefix gather beats 1-lane/key CuTe DSL.
+# Above this GB300 crossover, CuTe beats the narrow gather. Aligned buffers can still use 256-bit transfers.
 _SM103_PREFIX_GATHER_MAX_KEYS = 65536
 # GB300 crossover where selected-only MAIN decode saves more than the extra worklist launch.
 _SM103_SHARED_STAGE_MIN_MAIN_ROWS = 32768
@@ -3332,7 +3332,13 @@ def gather_prefix_keys_(
     _check(
         pages.data_ptr() % 16 == 0 and keys.data_ptr() % 16 == 0, "16-byte aligned pages and keys"
     )
-    ok_sm103 = int(descriptors.shape[0]) > 0 and total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS
+    # The launcher owns the wide kernel's minimum size. Only larger gathers require alignment here.
+    wide_aligned = (
+        pages.data_ptr() % 32 == 0 and keys.data_ptr() % 32 == 0 and valid.data_ptr() % 4 == 0
+    )
+    ok_sm103 = int(descriptors.shape[0]) > 0 and (
+        total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS or wide_aligned
+    )
     if ok_sm103 and page_size > 0 and sm103_aux_supported(pages.device.index):
         args = (pages, table, visible, descriptors, keys, scales, valid, rows_out)
         torch.ops.trtllm.csa2_prefix_gather_sm103(*args, int(page_size), int(max_positions))
@@ -8681,7 +8687,6 @@ def stage_selected_rows(
         staged = metadata._csa2_staged_scales
         slot = metadata.__dict__.get("_csa2_staged_slot", 0)
         use_pdl = _pdl()
-        early = bank_extra != 0
         fixup_q = fixup_scale = None
         if q_fixup is not None:
             fixup_q, fixup_scale = q_fixup
@@ -8747,10 +8752,10 @@ def stage_selected_rows(
             int(slot),
             float(softmax_scale),
             not need_compact,
-            bool(early),
-            bool(use_pdl),
-            fixup_q,
-            fixup_scale,
+            early_trigger=False,  # CUDA triggers the dependent when all CTAs exit.
+            pdl_wait=use_pdl,
+            q_fixup_target=fixup_q,
+            q_fixup_scale=fixup_scale,
         )
         metadata._csa2_staged_slot = 1 - slot
         metadata._csa2_staged_group = token

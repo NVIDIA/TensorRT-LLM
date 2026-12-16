@@ -36,7 +36,7 @@ from tensorrt_llm.commands.serve_cli._telemetry import \
 from tensorrt_llm.llmapi.disagg_utils import (parse_disagg_config_file,
                                               parse_metadata_server_config_file)
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve import OpenAIDisaggServer
+from tensorrt_llm.serve import OpenAIDisaggServer, envs
 from tensorrt_llm.usage import apply_usage_session_config
 from tensorrt_llm.usage import config as _telemetry_config
 from tensorrt_llm.usage import set_lifecycle_phase
@@ -199,14 +199,13 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
     from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 
     public_host, public_port = disagg_cfg.hostname, disagg_cfg.port
-    coord_port = int(
-        os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_PORT,
-                       public_port - 1))
+    coord_port = envs.TRTLLM_DISAGG_COORDINATOR_PORT
+    if coord_port is None:
+        coord_port = public_port - 1
     # The fleet is co-located with the implicit coordinator, so route its hot
     # /select,/finish over a Unix domain socket (avoids the TCP loopback stack
     # that dominated per-request latency). Opt-out via the UDS env = "0".
-    use_uds = os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_UDS,
-                             "1") == "1"
+    use_uds = envs.TRTLLM_DISAGG_COORDINATOR_UDS
     # Set before the try so that its finally also cleans up after a failed
     # startup.
     coord_socket = None
@@ -324,13 +323,13 @@ def _init_fleet_worker_process():
     # A worker is a plain HTTP process, never an MPI rank; drop WEB_CONCURRENCY so
     # it is never itself re-forked into multiple uvicorn workers.
     os.environ.pop("WEB_CONCURRENCY", None)
-    if os.getenv("TRTLLM_DISAGG_SERVER_DISABLE_GC", "1") == "1":
+    if envs.TRTLLM_DISAGG_SERVER_DISABLE_GC:
         gc.disable()
 
     # This is a fresh Python process, so the TRT-LLM logger defaults to WARNING
     # and would drop the workers' INFO logs (per-request [ttft_split] /
     # [coord_api]). Restore the parent's level.
-    _worker_log_level = os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_LOG_LEVEL)
+    _worker_log_level = envs.TRTLLM_DISAGG_LOG_LEVEL
     if _worker_log_level:
         logger.set_level(_worker_log_level)
 
@@ -354,18 +353,14 @@ def _build_disagg_server_from_env() -> "OpenAIDisaggServer":
     disagg-id) is read from ``TLLM_DISAGG_WORKER_PROCESS_ID``, which the launcher
     set explicitly per worker (see ``worker_local_process_id``).
     """
-    config_file = os.environ[DisaggWorkerEnvs.TLLM_DISAGG_CONFIG_FILE]
-    coordinator_url = os.environ[DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_URL]
-    metadata_config_file = os.environ.get(
-        DisaggWorkerEnvs.TLLM_DISAGG_METADATA_CONFIG_FILE)
-    request_timeout = int(
-        os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_REQUEST_TIMEOUT, "180"))
-    server_start_timeout = int(
-        os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_SERVER_START_TIMEOUT,
-                       "180"))
+    config_file = envs.TRTLLM_DISAGG_CONFIG_FILE
+    coordinator_url = envs.TRTLLM_DISAGG_COORDINATOR_URL
+    metadata_config_file = envs.TRTLLM_DISAGG_METADATA_CONFIG_FILE
+    request_timeout = envs.TRTLLM_DISAGG_REQUEST_TIMEOUT
+    server_start_timeout = envs.TRTLLM_DISAGG_SERVER_START_TIMEOUT
 
     disagg_cfg = parse_disagg_config_file(config_file)
-    schedule_style = os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_SCHEDULE_STYLE)
+    schedule_style = envs.TRTLLM_DISAGG_SCHEDULE_STYLE
     if schedule_style:
         disagg_cfg.schedule_style = schedule_style
     metadata_server_cfg = parse_metadata_server_config_file(
@@ -418,7 +413,7 @@ def _run_fleet_worker_impl():
     except OSError as e:
         raise RuntimeError(
             f"Fleet worker failed to SO_REUSEPORT-bind {host}:{port}: {e}")
-    pidx = os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_WORKER_PROCESS_ID, "0")
+    pidx = envs.TRTLLM_DISAGG_WORKER_PROCESS_ID
     logger.info(f"Fleet worker process_id={pidx} bound {host}:{port} "
                 f"(SO_REUSEPORT)")
     set_lifecycle_phase("serving")

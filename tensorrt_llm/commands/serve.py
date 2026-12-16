@@ -85,7 +85,7 @@ from tensorrt_llm.llmapi.reasoning_parser import (
     ReasoningParserFactory, detect_auto_reasoning_parser)
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
-from tensorrt_llm.serve import OpenAIServer
+from tensorrt_llm.serve import OpenAIServer, envs
 from tensorrt_llm.serve._frontend_processes import (
     _frontend_affinity_sockets, _init_multi_frontend_mode,
     _signal_frontend_ready, _spawn_attached_frontends,
@@ -467,7 +467,7 @@ def _share_prometheus_multiproc_dir(llm, ipc_dir: str) -> None:
     Not via set_prometheus_multiproc_dir(): it keeps only its latest
     TemporaryDirectory alive, so OpenAIServer's later call would delete this one.
     """
-    if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+    if envs.PROMETHEUS_MULTIPROC_DIR:
         return
     if llm.args.return_perf_metrics or llm.args.perf_metrics_output_dir:
         path = tempfile.mkdtemp(prefix="prometheus_", dir=ipc_dir)
@@ -584,7 +584,7 @@ def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
     """
     if not _dense_dwdp_setting(llm_args.get("dwdp_config")):
         return
-    role = _serving_role(os.environ.get(DisaggLauncherEnvs.TLLM_DISAGG_ROLE))
+    role = _serving_role(envs.TRTLLM_DISAGG_ROLE)
     if role == "generation":
         raise click.BadParameter(
             f"{_DENSE_DWDP_FOR_CONTEXT_ONLY} Remove it from this server's "
@@ -695,13 +695,13 @@ def launch_server(
     # launcher is its parent.
     multi_frontend_serving = None
     if multi_frontend.is_attached_frontend:
-        attached_launcher_uds = os.environ.pop(LAUNCHER_UDS_ENV, None)
+        attached_launcher_uds = envs.consume(LAUNCHER_UDS_ENV)
         if attached_launcher_uds is not None:
             multi_frontend_serving = MultiFrontendServing(
                 launcher_uds=attached_launcher_uds,
                 is_launcher=False,
                 launcher_pid=os.getppid(),
-                frontend_id=int(os.environ["TLLM_EXECUTOR_FRONTEND_ID"]),
+                frontend_id=envs.TLLM_EXECUTOR_FRONTEND_ID,
                 num_frontends=multi_frontend.num_frontends)
     if enable_runtime_control_endpoints and multi_frontend.num_frontends > 1:
         raise click.BadParameter(
@@ -722,7 +722,7 @@ def launch_server(
         # frontends behind one SO_REUSEPORT port, a follow-up request may
         # land on a sibling that has no record of the previous response.
         # Disable storage group-wide (OpenAIServer.enable_store).
-        if not os.getenv("TRTLLM_RESPONSES_API_DISABLE_STORE"):
+        if not envs.TRTLLM_RESPONSES_API_DISABLE_STORE:
             logger.warning(
                 "num_serve_frontends > 1: stateful Responses API storage "
                 "(store/previous_response_id) is disabled; the per-frontend "
@@ -763,7 +763,7 @@ def launch_server(
               _provision_kv_cache_pool(
                   llm_args,
                   owns_engine=not multi_frontend.is_attached_frontend
-                  and os.getenv("TLLM_ENGINE_ENDPOINT") is None) as llm_args):
+                  and envs.TLLM_ENGINE_ENDPOINT is None) as llm_args):
             if backend == 'pytorch':
                 llm_args.pop("build_config", None)
                 llm = PyTorchLLM(**llm_args)
@@ -826,7 +826,7 @@ def launch_server(
                 _apply_fastapi_middlewares(server.app, middleware)
 
                 # Optionally disable GC (default: not disabled)
-                if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
+                if envs.TRTLLM_SERVER_DISABLE_GC:
                     gc.disable()
 
                 executor = getattr(llm, "_executor", None)
@@ -1788,7 +1788,7 @@ def serve(
             "--enable_sleep_mode is only supported by the HTTP server.")
     runtime_control_api_key = None
     if enable_sleep_mode or enable_checkpoint_mode:
-        runtime_control_api_key = os.getenv("TRTLLM_RUNTIME_CONTROL_API_KEY")
+        runtime_control_api_key = envs.TRTLLM_RUNTIME_CONTROL_API_KEY
         if not runtime_control_api_key:
             raise click.UsageError(
                 "Runtime controls require TRTLLM_RUNTIME_CONTROL_API_KEY.")
@@ -1995,7 +1995,8 @@ def serve(
             overrides = dict(llm_args.get("env_overrides") or {})
             overrides[CHECKPOINT_ENABLE_ENV] = "1"
             for key, value in CHECKPOINT_REQUIRED_ENV.items():
-                previous = overrides.get(key, os.environ.get(key))
+                previous = (overrides[key] if key in overrides else
+                            envs.environment_variables[key].read())
                 if previous is not None and previous != value:
                     logger.warning(
                         f"Checkpoint mode overrides {key}: {previous} -> {value}."

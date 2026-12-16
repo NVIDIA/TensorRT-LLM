@@ -329,7 +329,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
     split-row paged logits (`csa2_indexer_split_row.split_row_heads`: six 32-head rows per request from four requests,
     four rows where the batch block-selects), the logits are its CuTe DSL kernel (one pass over a request's keys)
     instead of DeepGEMM's, the same bits on every row's visible columns. Where the batch block-selects
-    (`block_select_rows`: the candidate source above 64 rows, other layers from 256, the kernel's widths), the picks,
+    (`block_select_rows` uses the engine's dispatch policy), the picks,
     and a source's candidates in the same format, come from `csa2_block_select` over the kernel's block maxima, exact
     (lowest-column ties); else the selection below runs on the split logits. A consumer's decode rows (`cand_in`, not
     `prefill_select`) above 64 rows select with `csa2_sparse_logits_topk`, as the engine's.
@@ -364,6 +364,15 @@ class Csa2IndexerTopkDecode(OpWrapper):
     test states a score band instead of an overlap. The reference returns the candidate set as per-request
     position masks, not as the kernel's expanded triple.
     """
+
+    @staticmethod
+    def prepare_block_select(device: torch.device) -> None:
+        """Fix the native BlockSelect route when this device loads the model."""
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.block_select import (
+            sm103_block_select_available,
+        )
+
+        sm103_block_select_available(device, at_load=True)
 
     def __call__(
         self,
@@ -428,10 +437,10 @@ class Csa2IndexerTopkDecode(OpWrapper):
         split = (
             split_rows
             and rpr > 1
-            and split_row_heads(rpr, heads, n // rpr, width, topk, publish_k) == heads
+            and split_row_heads(rpr, heads, n // rpr, width, topk, publish_k, w.device) == heads
         )
         block_max = None
-        if split and block_select_rows(n, width, topk, publish_k):
+        if split and block_select_rows(n, width, topk, publish_k, w.device):
             block_max = torch.empty(n, -(-width // 256) * 8, dtype=torch.float32, device=w.device)
         logits = _logits(
             q,
