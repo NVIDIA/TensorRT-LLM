@@ -497,6 +497,7 @@ def test_estimation_prepare_promotes_skip_est_for_v2(
     from tensorrt_llm._torch.distributed import Distributed
     from tensorrt_llm._torch.pyexecutor._util import CacheCost, KvCacheCreator
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
@@ -515,7 +516,10 @@ def test_estimation_prepare_promotes_skip_est_for_v2(
     )
     creator = KvCacheCreator(
         model_engine=SimpleNamespace(
-            model=SimpleNamespace(model_config=model_config),
+            model=SimpleNamespace(
+                model_config=model_config,
+                runtime_hooks=RuntimeHooks(torch_mem_safety_margin=0),
+            ),
             mm_encoder_cache=None,
             batch_size=1,
             max_cuda_graph_batch_size=1,
