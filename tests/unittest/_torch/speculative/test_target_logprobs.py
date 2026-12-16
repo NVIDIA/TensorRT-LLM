@@ -2,9 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Target logprobs of the tokens a speculative step emits."""
 
+import gc
+from pathlib import Path
+
 import pytest
 import torch
-from utils.llm_data import llm_models_root
+from safetensors.torch import save_file
+from transformers import LlamaConfig
+from transformers import LlamaForCausalLM as HFLlamaForCausalLM
 
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.speculative.mtp import MTPSpecMetadata
@@ -17,7 +22,7 @@ from tensorrt_llm._torch.speculative.target_logprobs import (
 )
 from tensorrt_llm.llmapi import Eagle3DecodingConfig, KvCacheConfig, MTPDecodingConfig
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
 def _reference(logits, tokens, lens, temperature, num_contexts, width):
@@ -54,6 +59,7 @@ def _sharded(full, tokens, lens, temperature, num_contexts, width, vocab, tp):
     return combine_shard_stats(torch.cat(stats), temperature, tokens.shape[0], width)
 
 
+@needs_gpu
 @pytest.mark.parametrize(
     "dtype,num_contexts,num_gens,width,vocab",
     [
@@ -85,6 +91,7 @@ def test_target_logprobs_matches_reference(dtype, num_contexts, num_gens, width,
     torch.testing.assert_close(sharded.cpu().double(), expected, atol=2e-4, rtol=1e-5)
 
 
+@needs_gpu
 @pytest.mark.parametrize("vocab", [4096, 151936])  # single pass and split over the vocabulary
 def test_the_most_likely_token_scores_zero_at_any_temperature(vocab):
     """Scaling only the differences from the row maximum makes the argmax score exactly 0 on every path;
@@ -107,6 +114,7 @@ def test_the_most_likely_token_scores_zero_at_any_temperature(vocab):
     torch.testing.assert_close(out[0, 0].double().cpu(), -torch.log(torch.tensor(2.0).double()))
 
 
+@needs_gpu
 def test_degenerate_rows_score_cleanly():
     """A guided-decoding mask (-inf) leaves the normaliser finite, a fully masked row has no distribution and scores
     0 on every path, padding tokens are never read, and an empty batch scores nothing."""
@@ -139,6 +147,7 @@ def test_degenerate_rows_score_cleanly():
     assert _sharded(no_logits, empty, no_lens, no_divisors, 0, 3, 16, tp=1).shape == (0, 3)
 
 
+@needs_gpu
 def test_batch_shapes_do_not_compile_new_kernels():
     """The per-step counts are runtime arguments: batches of every shape reuse one compiled variant per kernel."""
     from _torch.helpers import triton_num_compiled
@@ -170,6 +179,7 @@ def test_batch_shapes_do_not_compile_new_kernels():
     assert all(a - b <= 1 for a, b in zip(after, before)), (before, after)
 
 
+@needs_gpu
 def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay():
     """Through a real metadata object: steps that cannot hold a request publish nothing; a graph captured while no
     request asks (every divisor 0) still scores, at replay, the requests that ask afterwards, because the divisors
@@ -218,32 +228,118 @@ def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay():
         torch.testing.assert_close(scores.cpu().double(), expected, atol=2e-4, rtol=1e-5)
 
 
-def test_greedy_request_decodes_the_same_tokens_with_and_without_logprobs():
+@needs_gpu
+def test_greedy_request_decodes_the_same_tokens_with_and_without_logprobs(tmp_path: Path):
     """A request that asks for logprobs runs on the sampled variant; its greedy tokens must not change."""
-    root = llm_models_root() / "Qwen3"
-    llm = LLM(
-        model=str(root / "Qwen3-8B"),
-        speculative_config=Eagle3DecodingConfig(
-            speculative_model=str(root / "qwen3_8b_eagle3"), max_draft_len=3
-        ),
-        cuda_graph_config=None,
-        kv_cache_config=KvCacheConfig(enable_block_reuse=False, free_gpu_memory_fraction=0.3),
-        max_batch_size=16,
+    target_dir = tmp_path / "target"
+    draft_dir = tmp_path / "draft"
+    hidden_size, intermediate_size = 512, 1024
+    num_heads, num_kv_heads, head_dim = 4, 1, 128
+    config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_hidden_layers=4,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
+        vocab_size=256,
+        max_position_embeddings=256,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+        torch_dtype="bfloat16",
     )
-    with llm:
-        prompts = [f"Write a short essay about topic number {i}." for i in range(16)]
+    torch.manual_seed(42)
+    hf_model = HFLlamaForCausalLM(config).to(torch.bfloat16)
+    with torch.no_grad():
+        hf_model.lm_head.weight.mul_(5.0)
+    hf_model.save_pretrained(target_dir)
+    del hf_model
+    config.architectures = ["LlamaForCausalLMEagle3"]
+    config.num_hidden_layers = 1
+    config.draft_vocab_size = 256
+    config.save_pretrained(draft_dir)
 
-        def run(**kwargs):
-            params = SamplingParams(max_tokens=96, temperature=0.0, ignore_eos=True, **kwargs)
-            return [o.outputs[0] for o in llm.generate(prompts, params, use_tqdm=False)]
+    gen = torch.Generator().manual_seed(43)
+    dtype = torch.bfloat16
+    draft_weights = {
+        "fc.weight": torch.randn(hidden_size, hidden_size * 3, generator=gen).to(dtype) * 0.02,
+        "midlayer.input_layernorm.weight": torch.ones(hidden_size, dtype=dtype),
+        "midlayer.hidden_norm.weight": torch.ones(hidden_size, dtype=dtype),
+        "midlayer.post_attention_layernorm.weight": torch.ones(hidden_size, dtype=dtype),
+        "midlayer.self_attn.q_proj.weight": torch.randn(
+            num_heads * head_dim, hidden_size * 2, generator=gen
+        ).to(dtype)
+        * 0.02,
+        "midlayer.self_attn.k_proj.weight": torch.randn(
+            num_kv_heads * head_dim, hidden_size * 2, generator=gen
+        ).to(dtype)
+        * 0.02,
+        "midlayer.self_attn.v_proj.weight": torch.randn(
+            num_kv_heads * head_dim, hidden_size * 2, generator=gen
+        ).to(dtype)
+        * 0.02,
+        "midlayer.self_attn.o_proj.weight": torch.randn(
+            hidden_size, num_heads * head_dim, generator=gen
+        ).to(dtype)
+        * 0.02,
+        "midlayer.mlp.gate_proj.weight": torch.randn(
+            intermediate_size, hidden_size, generator=gen
+        ).to(dtype)
+        * 0.02,
+        "midlayer.mlp.up_proj.weight": torch.randn(
+            intermediate_size, hidden_size, generator=gen
+        ).to(dtype)
+        * 0.02,
+        "midlayer.mlp.down_proj.weight": torch.randn(
+            hidden_size, intermediate_size, generator=gen
+        ).to(dtype)
+        * 0.02,
+        "norm.weight": torch.ones(hidden_size, dtype=dtype),
+    }
+    save_file(draft_weights, str(draft_dir / "model.safetensors"))
 
-        plain = run()
-        scored = run(logprobs=0, logprobs_simple_format=True)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        with LLM(
+            model=target_dir,
+            speculative_config=Eagle3DecodingConfig(
+                speculative_model=draft_dir,
+                max_draft_len=3,
+                eagle3_layers_to_capture={0, 1, 2},
+            ),
+            cuda_graph_config=None,
+            kv_cache_config=KvCacheConfig(enable_block_reuse=False, max_tokens=2048),
+            max_batch_size=8,
+            max_seq_len=128,
+            max_num_tokens=256,
+            skip_tokenizer_init=True,
+        ) as llm:
+            prompts = [[1, 3 + i, 5 + i, 7 + i, 9 + i] for i in range(8)]
+            plain_params = SamplingParams(
+                max_tokens=32, temperature=0.0, ignore_eos=True, end_id=-1
+            )
+            scored_params = SamplingParams(
+                max_tokens=32,
+                temperature=0.0,
+                ignore_eos=True,
+                end_id=-1,
+                logprobs=0,
+                logprobs_simple_format=True,
+            )
+            plain = [o.outputs[0] for o in llm.generate(prompts, plain_params, use_tqdm=False)]
+            scored = [o.outputs[0] for o in llm.generate(prompts, scored_params, use_tqdm=False)]
+        del llm
+        gc.collect(2)
+        torch.cuda.empty_cache()
+
     for a, b in zip(plain, scored):
         assert a.token_ids == b.token_ids
         assert len(b.logprobs) == len(b.token_ids)
 
 
+@pytest.mark.cpu_only
 def test_first_token_scalar_logprob_converts_to_dict_with_unknown_rank():
     """A scalar score from a speculative context worker keeps its value; its rank is unknown, not 1."""
     from types import SimpleNamespace

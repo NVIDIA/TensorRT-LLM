@@ -645,6 +645,38 @@ index 239fcaa8892d976fed3fee50c2f28e25dd6a9bc6..6c303730dbf439f4ffa7e584e04b600c
  def batch_mla_decode_with_paged_kv_cache(
      query: torch.Tensor,
      kv_cache: torch.Tensor,
+diff --git a/variants/mla_decode/kernel/latency_1cta/tasks/common.py b/variants/mla_decode/kernel/latency_1cta/tasks/common.py
+index c0bb54a660deebbf8eac85a22f57f1298d6f7b9e..0b636a3c1ce2b5a4e7ba5e4f999fc1d8f5a9ef50 100644
+--- a/variants/mla_decode/kernel/latency_1cta/tasks/common.py
++++ b/variants/mla_decode/kernel/latency_1cta/tasks/common.py
+@@ -1,3 +1,5 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
+ # Copyright (c) 2026 by FlashInfer team.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -62,7 +64,20 @@ class MlaDecodeTask(TaskCacheStageInfoMixin, Task):
+         self.local_warp_idx = Int32(0)
+         self.lane_idx = Int32(0)
+         self.seq_len_kv = Int32(0)
+-        self.local_kv_tiles = Int32(1)
++        # Match runtime_local_kv_tiles's constant return for short direct sparse
++        # schedules so resolve_domain does not mutate a Python meta slot inside
++        # a persistent while loop under CUTLASS FrontendNext.
++        self.local_kv_tiles = Int32(
++            self.cfg.local_kv_tiles(self.cfg.total_kv_tiles)
++            if (
++                self.cfg is not None
++                and self.cfg.seq_len_kv is not None
++                and self.cfg.sparse_direct
++                and self.cfg.seq_len_kv <= 256
++                and self.cfg.num_ctas_per_seq_kv == 1
++            )
++            else 1
++        )
+         if self.caches_visible_kv_end:
+             # An empty prefix masks every tile, which is always exact.
+             self.kv_visible_end = Int32(0)
 diff --git a/variants/mla_decode/launch.py b/variants/mla_decode/launch.py
 index 0b6fce01fbc764e6ca82407637aaf4e672b419b9..573e7e03a6f4076946d97155306aa28a42f2b0ee 100644
 --- a/variants/mla_decode/launch.py

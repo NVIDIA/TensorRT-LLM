@@ -145,7 +145,7 @@ def test_disagg_route_preserves_machine_readable_code():
     """
     msg = context_length_exceeded_message(2048, 4096)
     # create_error_response's body is the exact JSON a context worker sends.
-    worker_body = OpenAIServer.create_error_response(msg).body.decode()
+    worker_body = bytes(OpenAIServer.create_error_response(msg).body).decode()
 
     response = _disagg_server()._handle_exception(_upstream_error(worker_body))
 

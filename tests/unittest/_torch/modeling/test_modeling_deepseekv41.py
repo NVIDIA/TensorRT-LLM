@@ -806,6 +806,7 @@ def test_composite_config_refuses_to_drop_the_quantization_policy(monkeypatch):
         text_config={"quantization_config": explicit},
         quantization_config=RELEASE_QUANT_CONFIG,
     )
+    assert isinstance(cfg.text_config, DeepseekV41TextConfig)
     assert cfg.text_config.quantization_config == explicit
 
     # An unquantized checkpoint stays unquantized on both levels.
@@ -1016,6 +1017,7 @@ def test_release_config_exposes_every_text_field_off_the_composite():
     # tower is `deepseek_v41_text`. Forwarding must not shadow the composite's own,
     # so its value is checked separately rather than against the sub-config.
     assert config.model_type == raw["model_type"] == "deepseek_v41"
+    assert isinstance(config.text_config, DeepseekV41TextConfig)
     assert config.text_config.model_type == raw["text_config"]["model_type"]
 
     for key, value in raw["text_config"].items():
@@ -2005,6 +2007,13 @@ def test_csa2_subtrees_load_once_before_shared_walk(monkeypatch, case):
 
 
 class _ReplayMetadata(_FakeMetadata):
+    begin_model_forward: Mock
+    csa2_decoder_capture_lens: tuple[int, ...] | None
+    csa2_remote_tail_mode: str | None
+    csa2_remote_tail_starts: list[int]
+    decoder_context_ends: tuple[int, ...] | None
+    num_generations: int
+
     _get_csa2_buffer = CSA2TrtllmMetadata._get_csa2_buffer
     _copy_host = CSA2TrtllmMetadata._copy_host
     _copy_csa2_tensor = CSA2TrtllmMetadata._copy_csa2_tensor
