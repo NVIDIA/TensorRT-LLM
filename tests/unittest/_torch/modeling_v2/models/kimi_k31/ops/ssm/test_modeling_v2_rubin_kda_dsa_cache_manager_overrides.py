@@ -33,6 +33,7 @@ from _kda_ops_util import bare  # noqa: E402 — needs the path declared above
 pytest.importorskip("fla")  # the shared kimi_kda package imports fla at load time
 
 from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
+from tensorrt_llm._torch.kda_prefill_schedule import KdaPrefillSchedule
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm import (
     rubin_kda_dsa_cache_manager as dsa_cache_manager,
 )
@@ -269,11 +270,9 @@ def test_the_snapshot_plan_addresses_each_sequence() -> None:
 def test_the_metadata_plans_the_snapshots_the_manager_hands_out(monkeypatch) -> None:
     """After the engine's preparation, the step's context requests ask the cache manager for their
     snapshots; a manager without them, or a step without request ids, plans none."""
-    monkeypatch.setattr(
-        rubin_kda_metadata.KimiK3MambaMetadata, "prepare", lambda self, attn_metadata: None
-    )
+    monkeypatch.setattr(rubin_kda_metadata.KdaMetadata, "prepare", lambda self, attn_metadata: None)
     metadata = object.__new__(rubin_kda_metadata.RubinKdaMetadata)
-    metadata._kda_schedule = torch.zeros(2, 4, dtype=torch.int32)
+    metadata._kda_schedule = KdaPrefillSchedule(4, device="cpu")
     asked = []
 
     def get_snapshots(request_ids):

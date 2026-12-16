@@ -4,6 +4,8 @@
 model runs for a step, and the DSpark worker reading the current batch-to-slot buffer. The family's
 ``test_kimi_k3_step.py`` and ``test_kimi_k3_attn_res.py`` check how a step is classified."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -134,3 +136,17 @@ def test_spec_accept_uses_current_slot_buffer(monkeypatch, request_ids, expected
 @pytest.mark.parametrize("paged", [False, True])
 def test_drafter_inputs_use_current_slot_buffer(monkeypatch, num_contexts, paged):
     check_drafter_inputs_use_current_slot_buffer(monkeypatch, spec_worker, num_contexts, paged)
+
+
+@pytest.mark.parametrize("num_tokens", [5, 8], ids=["padded", "exact"])
+def test_core_break_zeroes_only_padding_rows(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
+) -> None:
+    from _kda_graph_test_utils import KdaCoreStub, assert_kda_padding_rows
+
+    metadata = SimpleNamespace(num_tokens=num_tokens)
+    layer = KdaCoreStub()
+    attrs = {"attention_metadata": lambda: metadata}
+    monkeypatch.setattr(target_kda, "get_model_extra_attrs", lambda: attrs)
+    monkeypatch.setitem(target_kda._BREAK_LAYERS, "0", layer)
+    assert_kda_padding_rows(target_kda._core_inplace, num_tokens)

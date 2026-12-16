@@ -776,6 +776,7 @@ class _Attention(nn.Module):
         self.direct_decode = csa2_direct_decode_supported(self.hl, 1, dev)
         # whether the `gen_fmha` core serves this layer's heads and selection width here
         self.gen_fmha_core = csa2_gen_fmha_supported(self.hl, self.index_topk, dev)
+        csa2_indexer_topk_decode.prepare_block_select(self.wq_a.device)
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]

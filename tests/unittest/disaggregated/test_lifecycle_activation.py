@@ -294,7 +294,9 @@ def test_explicit_lifecycle_policy_cannot_be_ignored_by_factory(
         else None
     )
     with pytest.raises(ValueError, match="requires an enabled Python/NIXL transceiver"):
-        factory.create_kv_cache_transceiver(None, None, Mock(), None, config)
+        factory.create_kv_cache_transceiver(
+            activation.mapping, activation.dist, Mock(), None, config
+        )
     constructor.assert_not_called()
 
 
@@ -308,16 +310,14 @@ def test_legacy_factory_policy_is_unchanged_without_opt_in(
     monkeypatch.setattr(factory, "BindKvCacheTransceiver", constructor)
     monkeypatch.setattr(factory, "is_disagg_inflight_cancel_enabled", lambda: False)
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
+    args = (activation.mapping, activation.dist, Mock(), None)
     if setting == "invalid":
         with pytest.raises(ValueError, match="must be 0 or 1"):
-            factory.create_kv_cache_transceiver(None, None, Mock(), None, config)
+            factory.create_kv_cache_transceiver(*args, config)
         constructor.assert_not_called()
     else:
-        assert (
-            factory.create_kv_cache_transceiver(None, None, Mock(), None, config)
-            is constructor.return_value
-        )
-        assert factory.create_kv_cache_transceiver(None, None, Mock(), None, None) is None
+        assert factory.create_kv_cache_transceiver(*args, config) is constructor.return_value
+        assert factory.create_kv_cache_transceiver(*args, None) is None
         constructor.assert_called_once()
 
 

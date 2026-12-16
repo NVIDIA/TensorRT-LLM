@@ -81,6 +81,7 @@ from .modeling_utils import (
     register_auto_model,
     register_vision_encoder,
     remove_weights,
+    resolve_text_recurrent_state_dtype,
 )
 
 _PendingBlockOutput = torch.Tensor | _DeferredSharedExpertFinalize
@@ -1463,6 +1464,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
     supports_encoder_cache = True
     # The inner decoder's GDN layers read it.
     mamba_metadata_cls = Qwen4ExpForCausalLM.mamba_metadata_cls
+    get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
