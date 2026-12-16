@@ -204,7 +204,7 @@ __global__ void bf16Head(__grid_constant__ CUtensorMap const weightMap, __grid_c
     }
     if (pdl)
     {
-        // Both operands and the pre-zeroed keys may have been produced by preceding launches.
+        // Wait for earlier launches to write the operands and clear the keys.
         asm volatile("griddepcontrol.wait;" ::: "memory");
     }
     __syncthreads();
@@ -282,6 +282,8 @@ __global__ void bf16Head(__grid_constant__ CUtensorMap const weightMap, __grid_c
                     }
                 }
             }
+            // Order all TMEM reads before the MMA warp reuses these columns.
+            asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
         }
         accPhase ^= 1;
         __syncthreads();
@@ -377,7 +379,7 @@ cudaError_t launchBf16HeadSm103(__nv_bfloat16 const* x, __nv_bfloat16 const* wei
     {
         return launch<8>(x, weight, keys, rows, weightRows, validVocab, vocabOffset, smCount, pdl, stream);
     }
-    return launch<16>(x, weight, keys, rows, weightRows, validVocab, vocabOffset, smCount, pdl, stream);
+    return launch<kSm103HeadMaxRows>(x, weight, keys, rows, weightRows, validVocab, vocabOffset, smCount, pdl, stream);
 #endif
 }
 

@@ -134,7 +134,6 @@ class LMHead(Linear):
         local_in_features = embedding_dim
         local_out_features = num_embeddings
         mapping = mapping or Mapping()
-        self.use_sm103_bf16_head = False
         self.enable_lm_head_tp_in_adp = mapping.enable_attention_dp and \
             getattr(mapping, 'enable_lm_head_tp_in_adp', False)
 
@@ -300,34 +299,7 @@ class LMHead(Linear):
             assert bias is None, "LMHead has no bias"
             return _matmul_with_output_dtype(input, self.weight,
                                              self.output_dtype)
-        if self.use_sm103_bf16_head and bias is None and lora_params is None:
-            logits = self._try_sm103_logits(input, self.weight)
-            if logits is not None:
-                return logits
         return super().apply_linear(input, bias, lora_params, layer_idx)
-
-    def _try_sm103_logits(self, input: torch.Tensor,
-                          weight: torch.Tensor) -> Optional[torch.Tensor]:
-        from .bf16_argmax_head import try_bf16_head_logits
-        from .low_m_gemm import _should_apply_low_m_gemm
-
-        if (self.lora is not None or self.has_any_quant
-                or self._locality_domain_weight_shards is not None
-                or self.use_custom_cublas_mm or self.use_cute_dsl_bf16_gemm
-                or _should_apply_low_m_gemm(input, self)):
-            return None
-        return try_bf16_head_logits(input, weight)
-
-    def forward_slice(self, input: torch.Tensor, start: int,
-                      end: int) -> torch.Tensor:
-        if (not self.use_sm103_bf16_head or self.bias is not None
-                or self._writes_output_dtype()):
-            return super().forward_slice(input, start, end)
-        self.prepare_output_slice(start, end)
-        logits = self._try_sm103_logits(input, self.weight[start:end])
-        if logits is not None:
-            return logits
-        return self.quant_method.apply_slice(self, input, start, end)
 
     def local_logits(self, input: torch.Tensor) -> torch.Tensor:
         """This rank's vocabulary columns of the output: a column-parallel head without its gather."""

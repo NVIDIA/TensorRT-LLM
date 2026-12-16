@@ -28,13 +28,13 @@ namespace kernels::lm_head_argmax
 {
 
 constexpr int kSm103HeadHidden = 5120;
-constexpr int kSm103HeadMaxRows = 12;
+constexpr int kSm103HeadMaxRows = 16;
 
 //! Check the current device and prime the kernel attributes before graph capture.
 bool prepareBf16HeadSm103();
 
 //! Fold the BF16-rounded projection of [rows, 5120] and [weightRows, 5120] into pre-zeroed
-//! [rows] unsigned ordered keys (one global token per row).
+//! [rows] unsigned keys. Use the CuTe argmax epilogue format. All NaNs rank first.
 cudaError_t launchBf16HeadSm103(__nv_bfloat16 const* x, __nv_bfloat16 const* weight, unsigned long long* keys, int rows,
     int weightRows, int validVocab, int vocabOffset, int smCount, bool pdl, cudaStream_t stream);
 

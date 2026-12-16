@@ -796,6 +796,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         # Whether this replicated BF16 head can capture the temperature-only Gumbel-Max graph.
         self._supports_fused_target_gumbel: bool = False
         # Instance-owned key workspace for fused target verification (isolated from other streams).
+        self._sm103_argmax_rows = 0
         self._fused_target_keys: Optional[torch.Tensor] = None
         self._retired_fused_target_keys: list[torch.Tensor] = []
         # The draft model of the last forward, boxed so it is not registered as a submodule, and the
@@ -877,11 +878,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     or lm_head.output_dtype not in (None, torch.bfloat16)
                 ):
                     self._vocab_sharded_sampler = GroupShardedVerify.create(
-                        mapping,
-                        lm_head.weight,
-                        group_size,
-                        _GROUP_VERIFY_MAX_ROWS,
-                        use_sm103_bf16_head=lm_head.use_sm103_bf16_head,
+                        mapping, lm_head.weight, group_size, _GROUP_VERIFY_MAX_ROWS
                     )
                 logger.info(
                     "DSpark verify head: "
@@ -992,7 +989,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self, lm_head: nn.Module, attn_metadata: Any, spec_metadata: SpecMetadata
     ) -> bool:
         """Whether this replicated BF16 verify step skips logits materialization via fused
-        CuTe-DSL argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
+        BF16 argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
         self._fused_target_tokens = None
         if not self._supports_replicated_bf16_head(lm_head):
             return False
@@ -1033,8 +1030,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 self._fused_target_keys is None
                 or self._fused_target_keys.device != weight.device
                 or self._fused_target_keys.numel() < rows
-                or not is_bf16_argmax_ready(
-                    rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                or (
+                    (is_temp_only or rows > self._sm103_argmax_rows)
+                    and not is_bf16_argmax_ready(
+                        rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                    )
                 )
             ):
                 return False
@@ -1180,20 +1180,20 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     valid_n=valid_n,
                     keys=key_buf,
                 )
-            else:
+            elif rows <= self._sm103_argmax_rows:
                 from ..kernels.blackwell.argmax_epilogue import argmax_tokens_from_keys
                 from ..modules.bf16_argmax_head import try_bf16_head_keys
 
-                native_keys = None
-                if lm_head.use_sm103_bf16_head:
-                    native_keys = try_bf16_head_keys(
-                        normalized, lm_head.weight, valid_vocab=valid_n, keys=key_buf
-                    )
-                tokens = (
-                    argmax_tokens_from_keys(native_keys)
-                    if native_keys is not None
-                    else bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
+                keys = try_bf16_head_keys(
+                    normalized, lm_head.weight, valid_vocab=valid_n, keys=key_buf
                 )
+                if keys is None:
+                    # A capture can use the native kernel without a compiled CuTe bucket.
+                    self._fused_target_tokens = None
+                    return lm_head(normalized)
+                tokens = argmax_tokens_from_keys(keys)
+            else:
+                tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
             self._fused_target_tokens = tokens
             return normalized.new_empty((rows, 0))
 

@@ -432,12 +432,12 @@ def test_group_sharded_verify_matches_replicated_head(mpi_pool_executor, group_s
 
 
 @torch.inference_mode()
-def _run_sm103_dep4(world: int):
+def _run_sm103_dep4(world: int) -> bool:
     from contextlib import nullcontext
     from unittest.mock import patch
 
-    from tensorrt_llm._torch.modules.bf16_argmax_head import configure_bf16_head
     from tensorrt_llm._torch.speculative import group_sharded_sampling as grouped
+    from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
 
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
@@ -459,8 +459,7 @@ def _run_sm103_dep4(world: int):
     head.weight[shard + 17 + ids, ids] = 2
     head.weight[3 * shard + ids, ids] = 2
     head.weight[3 * shard + ids, len(ids) + ids] = 1
-    configure_bf16_head(head)
-    worker = DSv4DSparkWorker(
+    worker = DSv41DSparkWorker(
         types.SimpleNamespace(
             max_draft_len=3,
             spec_dec_mode=SpeculativeDecodingMode.DSPARK,
@@ -477,7 +476,7 @@ def _run_sm103_dep4(world: int):
     native = grouped.try_bf16_head_keys
     calls = []
 
-    def record(inputs, *args, **kwargs):
+    def record(inputs: torch.Tensor, *args, **kwargs) -> torch.Tensor | None:
         keys = native(inputs, *args, **kwargs)
         calls.append((len(inputs), keys is not None))
         return keys
@@ -505,14 +504,21 @@ def _run_sm103_dep4(world: int):
         x = head.weight.new_zeros((3, 5120))
         start = rank * max_rows
         x[:, start : start + len(x)].fill_diagonal_(1)
-        refusal = patch("torch.ops.trtllm.bf16_head_sm103", return_value=False)
+        refusal = patch("torch.ops.trtllm.bf16_head_argmax_keys_sm103", return_value=False)
         with refusal if rank == 1 else nullcontext():
             tokens = group.sample(group.logits(x))
-        results.append((tokens, (x @ head.weight.T).argmax(-1)))
+        results.append((tokens.clone(), (x @ head.weight.T).argmax(-1)))
+
+        # The same 12 rows must use logits for temperature sampling.
+        temperatures = torch.ones(3, device="cuda")
+        seeds = torch.arange(3, device="cuda")
+        logits = group.logits(x, temperatures, seeds, torch.zeros_like(seeds))
+        group.sample(logits)
 
     # Finish all collective rounds before checking any rank's observations.
     torch.cuda.synchronize()
-    assert calls == [(12, True)] * 2 + [(16, False)] * 2 + [(12, rank != 1)]
+    assert logits.shape == (12, shard)
+    assert calls == [(12, True)] * 2 + [(12, rank != 1)]
     for actual, expected in results:
         assert torch.equal(actual, expected), f"rank {rank}: {actual} != {expected}"
     return True
@@ -523,7 +529,7 @@ def _run_sm103_dep4(world: int):
     reason="requires four SM103 GPUs",
 )
 @pytest.mark.parametrize("mpi_pool_executor", [GPUS_PER_NODE], indirect=True)
-def test_sm103_dep4_greedy_replay(mpi_pool_executor):
+def test_sm103_dep4_greedy_replay(mpi_pool_executor) -> None:
     world = mpi_pool_executor.num_workers
     assert list(mpi_pool_executor.map(_run_sm103_dep4, [world] * world)) == [True] * world
 

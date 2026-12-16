@@ -1,65 +1,38 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+"""Native greedy verification for DeepSeek-V4.1 on SM103."""
 
 import torch
 
-_HIDDEN_SIZE = 5120
-# At M=16 the stock replicated BF16 epilogue is already faster on GB300.
-_MAX_ROWS = 12
-_MIN_VOCAB = 8192
-_VOCAB_LIMIT = 1 << 18
+# The CuTe epilogue wins at 16 rows on a replicated GB300 head.
+_MAX_GREEDY_ROWS = 12
 
 
-_prepared: dict[torch.device, bool] = {}
+def prepare_bf16_head(weight: torch.Tensor, valid_vocab: int, vocab_offset: int = 0) -> int:
+    """Configure the kernel before graph capture. Return the dispatch row limit or zero.
 
-
-def _is_operand(tensor: torch.Tensor) -> bool:
-    return (
-        tensor.is_cuda
-        and tensor.dtype == torch.bfloat16
-        and tensor.ndim == 2
-        and tensor.shape[1] == _HIDDEN_SIZE
-        and tensor.is_contiguous()
-        and tensor.data_ptr() % 16 == 0
-    )
-
-
-def prepare_bf16_head(weight: torch.Tensor) -> bool:
-    """Prime the native kernel for the unquantized [vocab, 5120] checkpoint weight."""
-    if not _is_operand(weight):
-        return False
-    device = weight.device
-    if device not in _prepared:
-        with torch.cuda.device(device):
-            if torch.cuda.is_current_stream_capturing():
-                return False
-            _prepared[device] = torch.ops.trtllm.prepare_bf16_head_sm103(device.index)
-    return _prepared[device]
-
-
-def configure_bf16_head(head: torch.nn.Module) -> None:
-    """Select the SM103 path after a DeepSeek-V4.1 shell loads or shares its weights."""
-    from .embedding import LMHead
-
-    if isinstance(head, LMHead):
-        head.use_sm103_bf16_head = (
-            getattr(head, "weight", None) is not None
-            and not head.has_any_quant
-            and head.lora is None
-            and head.bias is None
-            and head.output_dtype in (None, torch.bfloat16)
-            and prepare_bf16_head(head.weight)
+    Args:
+        weight: Contiguous CUDA BF16 [vocab, hidden] checkpoint shard.
+        valid_vocab: Number of valid rows before vocabulary padding.
+        vocab_offset: Global token ID of the first row.
+    """
+    if (
+        not weight.is_cuda
+        or weight.dtype != torch.bfloat16
+        or weight.ndim != 2
+        or not weight.is_contiguous()
+        or not 8192 <= valid_vocab <= weight.shape[0]
+        or torch.compiler.is_compiling()
+        or weight.data_ptr() % 16
+    ):
+        return 0
+    with torch.cuda.device(weight.device):
+        if torch.cuda.is_current_stream_capturing():
+            return 0
+        capacity = torch.ops.trtllm.prepare_bf16_head_sm103(
+            weight.get_device(), weight.shape[1], valid_vocab, vocab_offset
         )
-
-
-def _supports(x: torch.Tensor, weight: torch.Tensor) -> bool:
-    return (
-        not torch.compiler.is_compiling()
-        and _is_operand(x)
-        and 0 < x.shape[0] <= _MAX_ROWS
-        and x.device == weight.device
-        and prepare_bf16_head(weight)
-    )
+    return min(capacity, _MAX_GREEDY_ROWS)
 
 
 def try_bf16_head_keys(
@@ -70,27 +43,18 @@ def try_bf16_head_keys(
     keys: torch.Tensor,
     vocab_offset: int = 0,
 ) -> torch.Tensor | None:
-    """Fold rounded logits into ordered int64 keys, with the lowest global token winning ties."""
-    if not _supports(x, weight) or not _MIN_VOCAB <= valid_vocab <= weight.shape[0]:
-        return None
-    rows = x.shape[0]
-    if not 0 <= vocab_offset < _VOCAB_LIMIT - valid_vocab:
-        return None
-    if not torch.ops.trtllm.bf16_head_sm103(x, weight, valid_vocab, vocab_offset, keys):
-        return None
-    return keys[:rows]
+    """Fold BF16 scores into ordered keys on a prepared SM103 device.
 
+    Args:
+        x: Contiguous CUDA BF16 [rows, hidden] activations.
+        weight: Contiguous CUDA BF16 [vocab, hidden] checkpoint shard.
+        valid_vocab: Number of valid rows before vocabulary padding.
+        keys: Pre-zeroed CUDA int64 [capacity] accumulator with capacity >= rows.
+        vocab_offset: Global token ID of the first row.
 
-def try_bf16_head_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
-    """Materialize the short TP8 verification projection, including aligned thirds of a shard."""
-    if (
-        torch.compiler.is_compiling()
-        or torch.is_grad_enabled()
-        or x.ndim != 2
-        or not 1 <= x.shape[0] <= 6
-        or weight.ndim != 2
-        or weight.shape[0] not in (5376, 5408, 16160)
-        or not _supports(x, weight)
-    ):
+    Returns:
+        A view of the first rows of keys, or None if the operator declined without writing.
+    """
+    if not torch.ops.trtllm.bf16_head_argmax_keys_sm103(x, weight, valid_vocab, vocab_offset, keys):
         return None
-    return torch.ops.trtllm.bf16_head_logits_sm103(x, weight)
+    return keys[: x.shape[0]]
