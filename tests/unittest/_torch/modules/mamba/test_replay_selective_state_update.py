@@ -279,10 +279,8 @@ def test_replay_tma_strided_state_layout_matches_contiguous(rectangle_for_nowrit
     assert torch.isnan(strided_gap).all()
 
 
-# Representative scenarios covering all 6 state dtypes, both _CONFIGS (TP=8
-# ngroups=1 and TP=4 ngroups=2), all 4 T boundaries (6, 16, 27, 55), all 3
-# write/nowrite kernel paths, and both persistent modes without running the
-# full 2 x 6 x 6 x 3 x 2 = 432 Cartesian cross-product.
+# Each row is one scenario. The rows cover all 6 state dtypes, both _CONFIGS,
+# T in {6, 10, 16, 27, 32, 55}, the 3 write/nowrite paths, and both modes.
 _REPLAY_UPDATE_SCENARIOS = [
     # (nheads, head_dim, d_state, ngroups, state_dtype, T, write_ckpt, rect, mode, id)
     # All 6 dtypes across write / no_write_replay / no_write_rectangle & both modes
@@ -398,6 +396,18 @@ _REPLAY_UPDATE_SCENARIOS = [
         "tp4-fp32-T55-nowrite_replay-pm",
     ),
     (16, 64, 128, 1, torch.int8, 6, True, False, "persistent_main", "tp8-int8-T6-write-pm"),
+    (
+        16,
+        64,
+        128,
+        1,
+        torch.int8,
+        10,
+        False,
+        False,
+        "persistent_main",
+        "tp8-int8-T10-nowrite_replay-pm",
+    ),
     (
         32,
         64,
@@ -1955,12 +1965,23 @@ def test_philox_rounding_unbiased(state_dtype):
 
 # HEADS_PER_BLOCK coverage for multi-head precompute tiles and non-power
 # heads_per_group, where the wrapper must keep each tile within one B/C group.
-# Representative scenarios covering all 3 _HEADS_PER_BLOCK_CONFIGS, both dtypes,
-# T in {6, 16, 32}, HPB in {2, 4}, rect/norect, and pm/pd without the full
-# 3 x 2 x 3 x 2 x 2 x 2 = 144 Cartesian product.
+# Each row covers _HEADS_PER_BLOCK_CONFIGS, both dtypes, T in {6, 16, 32},
+# HPB in {2, 4}, rect/norect, and persistent_main/persistent_dynamic.
 _HPB_SCENARIOS = [
     # (nheads, head_dim, d_state, ngroups, state_dtype, T, hpb, rect, mode, id)
     (16, 64, 128, 1, torch.bfloat16, 6, 2, True, "persistent_main", "tp8-bf16-T6-HPB2-rect-pm"),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.bfloat16,
+        6,
+        2,
+        False,
+        "persistent_dynamic",
+        "tp4-bf16-T6-HPB2-norect-pd",
+    ),
     (
         16,
         64,
@@ -2415,9 +2436,8 @@ def test_replay_heads_per_block(
 # `rectangle_nowrite` forces the rectangle vs non-rectangle nowrite path
 # (via `mode="persistent_main"` + `rectangle_for_nowrite=…` kwargs)
 # rather than relying on the tuning table's mode pick.
-# Representative multistep HPB scenarios covering all 3 configs, both dtypes,
-# T in {6, 16}, HPB in {2, 4}, rect/norect, and pm/pd without the full
-# 3 x 2 x 2 x 2 x 2 x 2 = 96 Cartesian product.
+# Multistep HPB scenarios covering all 3 configs, both dtypes, T in {6, 16},
+# HPB in {2, 4}, rect/norect, and persistent_main/persistent_dynamic.
 _HPB_MULTISTEP_SCENARIOS = [
     # (nheads, head_dim, d_state, ngroups, state_dtype, T, hpb, rect, mode, id)
     (16, 64, 128, 1, torch.bfloat16, 6, 2, True, "persistent_main", "tp8-bf16-T6-HPB2-rect-pm"),

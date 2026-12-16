@@ -55,9 +55,7 @@ from tensorrt_llm.llmapi import LLM, CudaGraphConfig, KvCacheConfig, SamplingPar
 # to most of the (very large B200) device memory, leaving nothing for the other
 # executor components -> OOM at executor creation. Cap it so the whole pipeline
 # fits regardless of card size.
-# These tests never offload KV pages, so also skip the host tier that KV cache
-# manager V2 otherwise sizes to match the device pool: tens of GiB of pinned
-# host memory that executor startup must populate and shutdown must release.
+# These tests never offload KV pages, so skip the KV cache manager V2 host tier.
 _KV_CACHE_CONFIG = KvCacheConfig(max_tokens=1024, host_cache_size=0)
 # Bound batch/graph capture shapes to the single-prompt smoke traffic so startup
 # still validates CUDA-graph capture and replay without sweeping dozens of
