@@ -3,7 +3,9 @@
 
 """One-round routing for small MegaMoE buckets on SM100 and SM103.
 
-In push mode, dispatch works as follows.
+``_MetadataPushRouter`` pays three cross-rank round trips before FC1 can read a token: a size broadcast, a
+metadata push, and the activation pull that ``token_in`` issues once the metadata has landed. At a few tokens per
+rank every one of them is latency, not bytes. Push mode combines all three:
 
   push       every source CTA walks a slice of this rank's tokens. For each (token, top-k slot) whose expert is
              valid it writes one record into the owning rank's inbox, and for each distinct owning rank it writes
@@ -210,7 +212,6 @@ class _OneRoundRouter(AdaptiveRouteMixin, KernelComponent):
         self.one_round_cta_count = int(impl_desc.get("one_round_cta_count", 2))
         self.push_rows = not impl_desc.get("one_round_pull", False)
         self.sm103_mid_router = bool(impl_desc.get("sm103_mid_router", False))
-        self.or_early_launch_dep = problem_desc.get("shared_intermediate_size") is None
         self.mid_packed_sort = (
             self.sm103_mid_router and not self.push_rows and self.max_tokens_per_rank * self.world_size < 65536
         )
@@ -315,7 +316,7 @@ class _OneRoundRouter(AdaptiveRouteMixin, KernelComponent):
         workspace.finalize(max_bytes=48 * 1024)
         return workspace
 
-    def register_device_workspace(self, workspace: DeviceWorkspace) -> None:
+    def _register_shared_workspace(self, workspace: DeviceWorkspace) -> None:
         workspace.register(
             self.inbox_records_region,
             cutlass.Int64,
@@ -339,21 +340,25 @@ class _OneRoundRouter(AdaptiveRouteMixin, KernelComponent):
             buffer_space="shared",
             reset="zero_on_first_allocate",
         )
-        if self.push_rows:
-            workspace.register(
-                self.plane_activation_region,
-                cutlass.Int32,
-                (self.world_size * self.max_tokens_per_rank * self.bytes_per_token // 4,),
-                buffer_space="shared",
-                byte_alignment=128,
-            )
-            workspace.register(
-                self.plane_activation_sf_region,
-                cutlass.Int32,
-                (self.world_size * self.max_tokens_per_rank * self.sf_row_bytes // 4,),
-                buffer_space="shared",
-                byte_alignment=128,
-            )
+        if not self.push_rows:
+            return
+        workspace.register(
+            self.plane_activation_region,
+            cutlass.Int32,
+            (self.world_size * self.max_tokens_per_rank * self.bytes_per_token // 4,),
+            buffer_space="shared",
+            byte_alignment=128,
+        )
+        workspace.register(
+            self.plane_activation_sf_region,
+            cutlass.Int32,
+            (self.world_size * self.max_tokens_per_rank * self.sf_row_bytes // 4,),
+            buffer_space="shared",
+            byte_alignment=128,
+        )
+
+    def register_device_workspace(self, workspace: DeviceWorkspace) -> None:
+        self._register_shared_workspace(workspace)
         workspace.register(
             self.sizes_region,
             cutlass.Int32,
@@ -487,7 +492,7 @@ class _OneRoundRouter(AdaptiveRouteMixin, KernelComponent):
         adaptive_route: Optional[tuple] = None,
         router_pdl: cutlass.Constexpr = False,
     ) -> None:
-        """The main kernel can start before the route and quantization wait only without a shared expert.
+        """Release the main grid after the producer wait and before dispatch.
 
         ``adaptive_route`` (iff ``adaptive_route_experts`` > 0): the device addresses of the layer's packed route
         table row, its statistics row (float32 per expert) and forward count (int64), the recording flag (int32)
@@ -541,8 +546,6 @@ class _OneRoundRouter(AdaptiveRouteMixin, KernelComponent):
         adaptive_stats_first: Optional[Int32],
         use_pdl: cutlass.Constexpr,
     ) -> None:
-        if cutlass.const_expr(self.or_early_launch_dep):
-            cute.arch.griddepcontrol_launch_dependents()
         thread_idx, _, _ = cute.arch.thread_idx()
         cta_idx, _, _ = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(thread_idx // Int32(32))
@@ -550,12 +553,10 @@ class _OneRoundRouter(AdaptiveRouteMixin, KernelComponent):
 
         storage = cutlass.utils.SmemAllocator().allocate(self._smem_workspace.storage_class())
         smem_base = storage.buffer.data_ptr()
-        # Binding the workspace loads its epoch. Wait before that and every adaptive-route
-        # or top-k read. SharedLinear1 can read the producer's MXFP8 rows immediately.
+        # Both grids read the epoch. SharedLinear1 also needs the producer's MXFP8 rows.
         if cutlass.const_expr(use_pdl):
             cute.arch.griddepcontrol_wait()
-        if cutlass.const_expr(not self.or_early_launch_dep):
-            cute.arch.griddepcontrol_launch_dependents()
+        cute.arch.griddepcontrol_launch_dependents()
         device_workspace.assign_device_members(local_workspace, shared_workspace, tmp_buffer)
 
         self._push(
@@ -674,14 +675,14 @@ class _OneRoundRouter(AdaptiveRouteMixin, KernelComponent):
                         score_bits = _f32_as_s32(cutlass.Float32(topk_scores[token, lane_idx]))
                 destination = expert // Int32(self.experts_per_rank)
                 local_expert = expert - destination * Int32(self.experts_per_rank)
+                low_bit = Int32(0)
+                high_bit = Int32(0)
+                if lane_valid:
+                    if destination < Int32(32):
+                        low_bit = Int32(1) << destination
+                    else:
+                        high_bit = Int32(1) << (destination - Int32(32))
                 if cutlass.const_expr(self.push_rows):
-                    low_bit = Int32(0)
-                    high_bit = Int32(0)
-                    if lane_valid:
-                        if destination < Int32(32):
-                            low_bit = Int32(1) << destination
-                        else:
-                            high_bit = Int32(1) << (destination - Int32(32))
                     low_mask = Int32(cute.arch.warp_redux_sync(low_bit, "or"))
                     high_mask = Int32(0)
                     if cutlass.const_expr(self.world_size > 32):

@@ -325,7 +325,7 @@ tests dedup at 512 to 1536 rows without shared fusion. Static placement at EP32 
 and EP16 with 432 slots compares only plain BF16 returns.
 Each extra bucket consumes staging memory and can add a kernel compilation.
 Ranks vote before eager enqueue and replay. They skip a failed candidate together.
-A replay submission failure stops tuning. After serving capture, the comparison only reads the cache.
+An eager or replay submission failure stops tuning. After serving capture, the comparison only reads the cache.
 Decoder warmup releases the scratch before it captures inference graphs.
 
 ### Forward must preserve row identity and storage lifetime

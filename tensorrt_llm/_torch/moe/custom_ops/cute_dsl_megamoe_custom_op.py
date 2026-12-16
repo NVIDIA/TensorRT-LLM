@@ -56,6 +56,7 @@ from tensorrt_llm._torch.autotuner import (
     OptimizationProfile,
     TunableRunner,
     TuningConfig,
+    _CollectiveReplayError,
 )
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.utils import (
@@ -4130,20 +4131,26 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ) -> None:
             if not coordinate or torch.cuda.is_current_stream_capturing():
                 return self.forward(inputs, **kwargs)
-            # Allocation and JIT precede this hook. The first fence collective follows it.
-            reached = False
+            # Reject preparation failures together. Once a peer may have submitted,
+            # a partial launch is fatal: synchronizing or trying another tactic can hang.
+            pending = "prepare"
 
-            def ready() -> None:
-                nonlocal reached
-                reached = True
-                _agree_return_profile("enqueue")
+            def checkpoint(stage: str) -> None:
+                nonlocal pending
+                pending = ""
+                _agree_return_profile(stage)
+                pending = "submit" if stage == "enqueue" else "reset"
 
-            with megamoe_before_enqueue(ready):
-                try:
-                    self.forward(inputs, **kwargs)
-                finally:
-                    if not reached:
-                        _agree_return_profile("failed")
+            submitted = False
+            try:
+                self.forward(inputs, profile_vote=checkpoint, **kwargs)
+                submitted = True
+            finally:
+                if pending == "submit":
+                    if not all(AutoTuner.get().profile_votes(int(submitted))):
+                        raise _CollectiveReplayError("MegaMoE eager submission failed")
+                elif pending:
+                    _agree_return_profile("failed")
 
         def forward(
             self,
@@ -4155,7 +4162,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             shared_num_tokens: int = 0,
             **kwargs,
         ) -> None:
-            del kwargs
+            profile_vote = kwargs.get("profile_vote")
             use_default_tactic = tactic == -1 or tactic is None
             if self.ugpu_weight_layout != "none" and _megamoe_ugpu_is_genphase(
                 self.max_tokens_per_rank
@@ -4549,7 +4556,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
             if _fence:
                 import torch.distributed as _dist
 
-                if _have_dist:
+                if profile_vote:
+                    profile_vote(f"reset-{_barrier_protocol}")
+                elif _have_dist:
                     _verify_megamoe_barrier_protocol_consensus(
                         _dist,
                         int(self.world_size),
@@ -4569,7 +4578,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 # WRITE could be CLOBBERED by our still-pending zero (barrier
                 # spins forever). Sync so the zeros LAND before peers launch.
                 torch.cuda.current_stream().synchronize()
-                if _have_dist:
+                if _have_dist and not profile_vote:
                     _dist.barrier()
                 # Both sides were just re-zeroed, so every OTHER fenced pairing
                 # sharing either side is now phase-stale (the autotune
@@ -4585,6 +4594,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     weakref.ref(local_workspace.untyped_storage()),
                     weakref.ref(shared_workspace.untyped_storage()),
                 )
+            if profile_vote:
+                profile_vote("enqueue")
             self._launch_compiled(
                 compiled,
                 runtime_kwargs,
@@ -5123,20 +5134,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 shared_workspace=prof_shared_workspace,
                 shared_num_tokens=max_tokens_per_rank if tune_sm103_combine else shared_num_tokens,
             )
+        except _ReturnProfileError as exc:
+            logger.warning(f"MegaMoE profiling unavailable, using default tactic: {exc}")
+            best_tactic = -1
         finally:
             runner._shared_live_row_word = shared_live_row_word
             runner._profiling_scratch = None
             runner._profiling_scratch_factory = None
-        if tune_sm103_combine and tuner.is_tuning_mode and local_rank == 0:
-            choice = "default"
-            if best_tactic != -1:
-                choice = "baseline" if best_tactic[3][-1] == "baseline" else "SM103"
-                if _unpack_tactic(best_tactic)[11]:
-                    choice = "dedup"
-            logger.info_once(
-                f"MegaMoE SM103 bucket {max_tokens_per_rank} selected {choice}",
-                key=("sm103_schedule", runner.world_size, max_tokens_per_rank, choice),
-            )
         # Real run always uses the caller's staging buffer + peer_offsets.
         try:
             if ready_generation_from_device and best_tactic == -1:

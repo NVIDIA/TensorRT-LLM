@@ -11059,30 +11059,21 @@ def test_megamoe_kernel_barrier_mode_resolution_and_pdl_env_guard(monkeypatch):
     assert k_v6.token_comm.use_local_tail_parity is True
     assert "_nvlbar_lockfree_double_buffered_gss64" in k_v6.name()
 
-    mid = _build(sm_arch="sm_103", sm103_flash=True)
+    def flash(**kwargs):
+        return _build(sm_arch="sm_103", sm103_flash=True, **kwargs)
+
+    mid = flash()
     router = mid.token_comm._router
     assert mid.one_round_pull and router.mid_packed_sort and router.mid_fast_prefix
-    assert router.or_early_launch_dep and mid.spin_ns_override == 8
+    assert mid.ultra96 and mid.spin_ns_override == 8
+    assert not flash(use_2cta_instrs=False, mma_tiler_mnk=(128, 128, 256)).ultra96
     assert mid.scheduler.num_scheduler_stages == 2
     for experts, picks in ((1025, 4), (32, 33)):
         # EP2 fits the metadata router's 129 push CTAs on GB300.
-        wide = _build(
-            sm_arch="sm_103",
-            world_size=2,
-            sm103_flash=True,
-            launch_cluster_count=72,
-            local_experts=experts,
-            topk=picks,
-        )
+        wide = flash(world_size=2, launch_cluster_count=72, local_experts=experts, topk=picks)
         assert not wide.one_round_pull and not wide.one_round_dispatch
     for combine, quantized in (("bf16", False), ("32e4m3xe8m0", True)):
-        high = _build(
-            sm_arch="sm_103",
-            sm103_flash=True,
-            tokens=768,
-            token_back_mode="epi_warps",
-            combine=combine,
-        )
+        high = flash(tokens=768, token_back_mode="epi_warps", combine=combine)
         assert high.token_comm.token_back_enabled is quantized
         assert high.hot_first_order is not quantized
         assert high.scheduler.num_scheduler_stages == (2 if quantized else 4)

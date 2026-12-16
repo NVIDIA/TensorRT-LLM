@@ -414,19 +414,19 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             and not self.fc1_activation_per_token_scale
         )
         self.one_round_dispatch = self.one_round_dispatch or self.one_round_pull
+        high = sm103 and 512 <= self.max_tokens_per_rank <= 1536
         self.hot_first_order = (
-            sm103 and 512 <= self.max_tokens_per_rank <= 1536
+            high
             and isinstance(self.local_expert_count, int) and self.local_expert_count <= 256
             and self.schedule_mode in ("grouped", "phase_interleave")
             and self.token_back_mode == "epi_warps"  # nosec B105
             and not self.combine_dedup
         )
-        high = sm103 and 512 <= self.max_tokens_per_rank <= 1536
         spin = 8 if self.mid_megamoe_opt else 128 if high else None
         self.spin_ns_override = spin or 150
         self.sched_stages = 4 if high else 2
         self.ultra96 = (
-            sm103 and self.mma_tiler_mnk[2] == 256
+            sm103 and self.use_2cta_instrs and self.mma_tiler_mnk[2] == 256
             and ((high and self.mma_tiler_mnk[1] == 256)
                  or (self.mid_megamoe_opt and self.mma_tiler_mnk[1] == 128))
         )

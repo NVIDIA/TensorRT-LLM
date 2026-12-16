@@ -36,20 +36,14 @@ def test_megamoe_reserves_both_helper_layouts(monkeypatch: pytest.MonkeyPatch, w
         )
 
     monkeypatch.setattr(op, "query_megamoe_kernel_properties", probe)
-    layer = SimpleNamespace(
-        apply_topk_in_fc1=True,
-        compute_slot_count=384 // world + 1,
-        expert_size_per_partition=384 // world,
-        routing_method=SimpleNamespace(experts_per_token=6),
-        hidden_size=5120,
-        intermediate_size_per_partition=2304,
-        expand_intermediate_size_per_partition=4608,
-        act_clamp=10.0,
-        activation_type=None,
-        _use_in_kernel_fc2_reduce=lambda _: False,
-        combine_format="bf16",
-        _ugpu_weight_layout="none",
-    )
+    layer = _sizing_backend(monkeypatch, home_only=False)
+    layer.expert_size_per_partition = 384 // world
+    layer.compute_slot_count = layer.expert_size_per_partition + 1
+    layer.apply_topk_in_fc1 = True
+    layer.intermediate_size_per_partition = 2304
+    layer.expand_intermediate_size_per_partition = 4608
+    layer.act_clamp = layer.activation_type = None
+    layer._use_in_kernel_fc2_reduce = lambda _: False
     assert IMPL._kernel_properties(layer, 256, world).shared_workspace_bytes == 2048
     monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
     assert sum(IMPL._resolve_maxt_buckets(4096, flash_decode=True)) == 6368

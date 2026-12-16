@@ -849,8 +849,8 @@ def _context_only_warmup_requests(context_only: bool) -> Mock:
         return None if context_only and num_gen_requests else ScheduledRequests()
 
     requests.create_warmup_request.side_effect = create_warmup_request
-    requests.release_batch_context.side_effect = lambda request, _resources: (
-        contextlib.nullcontext(request)
+    requests.release_batch_context.side_effect = lambda request, _resources: contextlib.nullcontext(
+        request
     )
     return requests
 
@@ -1027,7 +1027,9 @@ def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
     for this rank's cache in a tuning op before it posts the receive.
     """
     events: list[str] = []
+    monkeypatch.delenv("MEGAMOE_TACTIC_AUTOTUNE", raising=False)
     tuner = SimpleNamespace(
+        post_tune_merge_tactics=lambda **_: events.append("merge"),
         profiling_cache={},
         setup_distributed_state=lambda mapping, dist: None,
         print_profiling_cache=lambda: None,
@@ -1037,8 +1039,8 @@ def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
     )
     requests = Mock()
     requests.create_warmup_request.return_value = ScheduledRequests()
-    requests.release_batch_context.side_effect = lambda request, _resources: (
-        contextlib.nullcontext(request)
+    requests.release_batch_context.side_effect = lambda request, _resources: contextlib.nullcontext(
+        request
     )
     # The first rank of a two-stage pipeline; the other rank agrees with every
     # warmup decision this rank reports.
@@ -1074,6 +1076,7 @@ def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
     warmup._run_autotuner_warmup(resources)
 
     assert events == [
+        "merge",
         "forward",
         "cache_pp_recv",
         "cache_pp_send",
@@ -1821,6 +1824,7 @@ class TestWarmupCleanup(unittest.TestCase):
         Returns (engine, resource_manager, get_num_available_tokens).
         """
         tuner = SimpleNamespace(
+            post_tune_merge_tactics=Mock(),
             setup_distributed_state=Mock(),
             cache_pp_recv=Mock(),
             cache_pp_send=Mock(),
@@ -1991,6 +1995,7 @@ class TestWarmupCleanup(unittest.TestCase):
         flashinfer_module.autotune = Mock(side_effect=flashinfer_autotune)
 
         tuner = SimpleNamespace(
+            post_tune_merge_tactics=Mock(),
             setup_distributed_state=Mock(),
             cache_pp_recv=Mock(),
             cache_pp_send=Mock(),
@@ -2120,6 +2125,7 @@ class TestWarmupCleanup(unittest.TestCase):
         flashinfer_module.autotune = Mock(side_effect=flashinfer_autotune)
 
         tuner = SimpleNamespace(
+            post_tune_merge_tactics=Mock(),
             setup_distributed_state=Mock(),
             profiling_cache={},
             print_profiling_cache=Mock(),
@@ -2223,6 +2229,7 @@ class TestWarmupCleanup(unittest.TestCase):
         flashinfer_module.mm_mxfp8 = Mock()
         flashinfer_module.autotune = Mock(return_value=contextlib.nullcontext())
         tuner = SimpleNamespace(
+            post_tune_merge_tactics=Mock(),
             setup_distributed_state=Mock(),
             cache_pp_recv=Mock(),
             cache_pp_send=Mock(),

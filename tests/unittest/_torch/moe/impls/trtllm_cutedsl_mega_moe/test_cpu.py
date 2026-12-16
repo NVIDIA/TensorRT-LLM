@@ -617,6 +617,9 @@ def test_sm103_flash_dedup_candidate_and_workspace(
     query = {k: v for k, v in problem.items() if k not in {"local_rank", "output_dtype"}}
     props = op.query_megamoe_kernel_properties(**query)
     assert props.supports_sm103_combine_tuning and props.shared_workspace_bytes == 1024
+    for rows in (511, 512, 1536, 1537):
+        key = runner._tactic_lookup_key()
+        assert bool(op._sm103_schedules((*key[:7], rows, *key[8:]))) == (512 <= rows <= 1536)
     for ep, slots, rows in ((32, 13, 256), (16, 27, 1024), (16, 27, 1536)):
         layout = dict(world_size=ep, num_experts_per_rank=slots, max_tokens_per_rank=rows)
         fused = op.Sm100MegaMoENvfp4Runner(**(problem | layout), shared_intermediate_size=2304)
