@@ -778,9 +778,9 @@ class MultimodalScheduler(RequestScheduler):
     attention sequences. Those attention metadata capacities are derived
     separately from the token budget and model geometry.
 
-    With KV cache manager V2, a request needs only the items that its remaining
-    prompt uses: an item wholly inside the confirmed reusable KV prefix is
-    never encoded, and the executor releases it once prefill moves past it.
+    With KV cache manager V2, a request needs only the items that replay
+    and the remaining prompt use. The executor releases each item once
+    prefill moves past it.
     V1 keeps whole-request encoder scheduling. Each pass selects items in one
     of two ways:
 
@@ -1233,7 +1233,8 @@ class MultimodalScheduler(RequestScheduler):
             if state is None:
                 ready_context_requests.append(request)
                 continue
-            begin = chunk.start
+            # Replay adds work before the proposed chunk without advancing its end.
+            begin = get_mm_context_chunk_start(request)
             chunk_items = get_mm_items_for_chunk(request, begin, chunk.end)
             item_cache_keys, retain_after_release = self._get_request_item_cache_keys(
                 request, state
@@ -1278,7 +1279,9 @@ class MultimodalScheduler(RequestScheduler):
                 # A request that cannot run any chunk keeps the items of its
                 # smallest next chunk, so their outputs accumulate when they
                 # do not fit one encoder step together.
-                kept_end = begin + (request.context_chunk_size or self.context_chunk_unit_size or 0)
+                kept_end = chunk.start + (
+                    request.context_chunk_size or self.context_chunk_unit_size or 0
+                )
                 final_items = set(get_mm_items_for_chunk(request, begin, kept_end))
                 for item_idx in chunk_items:
                     if item_idx not in final_items:

@@ -456,9 +456,9 @@ def resolve_mm_encoder_output_budget(
     ``max_num_tokens`` does not participate.
 
     It is the minimum capacity of the unified encoder-output cache and is reserved during
-    KV-capacity estimation. Optional reuse may make the same cache larger. Admission rejects a
-    request whose outputs that must be resident at once exceed this budget: the items in one
-    context chunk unit with chunking, its complete embedding without.
+    KV-capacity estimation. Optional reuse may make the same cache larger. One context chunk
+    unit must fit the output budget, or the whole request without chunking. The cache must
+    also hold the outputs that prefix replay needs alongside the chunk.
 
     The embedding capacity is validated before the model is consulted, so a processor that
     cannot report one raises regardless of what the model implements.
@@ -659,9 +659,8 @@ class MultimodalItemScheduler:
         * (D) reuse cache bytes -- ``encoder_cache_max_bytes`` may make the same
           ``TensorLRUCache`` larger than (C); it does not create a second pool.
 
-        Prefill needs only the items in its current prompt window and releases an item after
-        consuming it, so with context chunking the items in one context chunk unit must fit
-        (C). Without chunking, admission rejects a request whose complete MM embedding exceeds (C).
+        Admission checks one context chunk unit against (C), or the whole request without
+        chunking. The unit and its preceding replay window must fit the shared cache.
         """
         if encoder_max_num_tokens is None:
             raise ValueError(

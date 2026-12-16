@@ -12205,6 +12205,16 @@ class PyExecutor:
             self._validate_request(request)
             if (self._mm_encoder_item_scheduling_enabled
                     and not request.is_generation_only_request):
+                chunk_unit = getattr(self.scheduler, "context_chunk_unit_size",
+                                     None)
+                replay_tokens = 0
+                cache = None
+                manager = self.kv_cache_manager
+                if (chunk_unit is not None
+                        and request.py_multimodal_data is not None
+                        and isinstance(manager, KVCacheManagerV2)):
+                    replay_tokens = manager.max_context_lookback_tokens(request)
+                    cache = getattr(self.model_engine, "mm_encoder_cache", None)
                 initialize_multimodal_encoder_request(
                     request,
                     max_num_tokens=self.model_engine.encoder_max_num_tokens,
@@ -12212,9 +12222,9 @@ class PyExecutor:
                     mm_encoder_output_budget_bytes,
                     bytes_per_encoder_embedding=(
                         self.model_engine.bytes_per_mm_encoder_embedding),
-                    context_chunk_unit_size=getattr(self.scheduler,
-                                                    "context_chunk_unit_size",
-                                                    None))
+                    context_chunk_unit_size=chunk_unit,
+                    max_replay_tokens=replay_tokens,
+                    encoder_cache_bytes=getattr(cache, "max_bytes", None))
             return False
         except Exception as e:
             failed_children.update(map(id, request.child_requests))

@@ -1735,6 +1735,15 @@ def _augment_tokens_with_mm_run_metadata(
     return result
 
 
+def keyed_by_placeholders(req: LlmRequest) -> bool:
+    """Return whether the KV key lacks the information to distinguish multimodal inputs."""
+    return (
+        req.multimodal_hashes is None
+        or req.multimodal_positions is None
+        or req.multimodal_lengths is None
+    )
+
+
 def _augment_multimodal_tokens(
     vocab_size: Optional[int], tokens: Sequence[int], req: LlmRequest, start: int, end: int
 ) -> Sequence[TokenIdExt]:
@@ -1743,11 +1752,7 @@ def _augment_multimodal_tokens(
     chunk_end = end
     is_sliced = chunk_start != 0 or chunk_end != len(tokens)
 
-    if (
-        req.multimodal_hashes is None
-        or req.multimodal_positions is None
-        or req.multimodal_lengths is None
-    ):
+    if keyed_by_placeholders(req):
         return tokens[chunk_start:chunk_end] if is_sliced else tokens
 
     # Reached only with block reuse on, since every caller gates on it, and
@@ -8241,6 +8246,10 @@ class KVCacheManagerV2(BaseResourceManager):
         if not self._resume_context_cache(req, kv_cache):
             return None
         return kv_cache.num_committed_tokens
+
+    def max_context_lookback_tokens(self, req: LlmRequest) -> int:
+        """Bound how many prefix tokens prefill can recompute after KV reuse."""
+        return 0
 
     def context_replay_tokens(self, req: LlmRequest) -> int | None:
         """Pending recovery rows fixed at resume; None keeps ordinary budgeting."""
