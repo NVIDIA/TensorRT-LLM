@@ -83,7 +83,7 @@ def _images(data: dict[str, Any]) -> list[_Image]:
 
 
 class DeepseekV41ImageTower(nn.Module):
-    """Encode each image in request order and return one span per image."""
+    """Encode all images of a tower call in one pass, with one attention segment per image."""
 
     multimodal_data_device_paths = ("image.pixel_values", "multimodal_embedding")
 
@@ -163,13 +163,11 @@ class DeepseekV41ImageTower(nn.Module):
             raise ValueError("No images supplied to DeepSeek-V4.1 encoder")
         encoder = self.encoder
         device = encoder.w["image_start"].device
-        spans = [
-            encoder(
-                pixels.to(device=device, dtype=encoder.dtype), *map(int, (*grid, *llm_grid, length))
-            )
+        inputs = [
+            (pixels.to(device=device, dtype=encoder.dtype), *map(int, (*grid, *llm_grid, length)))
             for pixels, grid, llm_grid, length in images
         ]
-        return spans[0] if len(spans) == 1 else torch.cat(spans)
+        return encoder(*inputs[0]) if len(inputs) == 1 else encoder.forward_batch(inputs)
 
 
 class DeepseekV41ImageModel(MultimodalModelForCausalLM):

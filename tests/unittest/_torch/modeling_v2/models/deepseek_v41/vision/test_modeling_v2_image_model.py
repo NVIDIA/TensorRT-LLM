@@ -17,6 +17,7 @@ from PIL import Image
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.vision import encoder
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.vision.image_model import (
     DeepseekV41ImageModel,
     DeepseekV41ImageTower,
@@ -104,31 +105,46 @@ def test_text_step_has_no_mask() -> None:
     assert kwargs.get("orig_input_ids") is None or kwargs["orig_input_ids"] is ids
 
 
-def test_tower_encodes_request_after_request_image_after_image():
-    calls = []
+def test_tower_encodes_request_after_request_image_after_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One vision pass preserves each image's attention, grid and position in the output."""
+    vision = dict(
+        num_hidden_layers=2,
+        hidden_size=16,
+        num_attention_heads=2,
+        intermediate_size=32,
+        patch_size=2,
+        downsample_ratio=2,
+        rope_theta=10000.0,
+    )
+    tower = DeepseekV41ImageTower(vision, torch.float32, text_hidden=8)
+    gen = torch.Generator().manual_seed(1234)
+    for weight in tower.encoder.w.values():
+        weight.normal_(std=0.25, generator=gen)
+    expected = []
 
-    def encode_one(pixels, n_h, n_w, rows, columns, length):  # one image's encoder run
-        calls.append((n_h, n_w, rows, columns, length))
-        return pixels.flatten()[:1].expand(length, 2)
-
-    encode_one.dtype, encode_one.w = torch.float32, {"image_start": torch.zeros(2)}
-    tower = DeepseekV41ImageTower.__new__(DeepseekV41ImageTower)
-    torch.nn.Module.__init__(tower)
-    tower.encoder = encode_one
-
-    def request(*images):  # (pixel value, patch grid, LLM grid, span length) per image
+    def request(*grids: tuple[int, int]) -> MultimodalParams:
+        images = []
+        for h, w in grids:
+            pixels = torch.randn(h * w, 3, 2, 2, generator=gen)
+            if h < w:
+                pixels = pixels.flatten(1)
+            r, c = -(-h // 2), -(-w // 2)
+            length = r * (c + 1) + 2
+            images.append((pixels, (h, w), (r, c), length))
+            expected.append(tower.encoder(pixels, h, w, r, c, length))
         fields = ("pixel_values", "image_grid_hw", "llm_grid_hw", "num_tokens")
         image = dict(zip(fields, map(list, zip(*images))))
-        image["pixel_values"] = [
-            torch.full((1, 3), float(value)) for value in image["pixel_values"]
-        ]
         return MultimodalParams(multimodal_data={"image": image})
 
-    first = request((1, (2, 2), (1, 1), 4), (2, (4, 4), (2, 2), 8))
-    second = request((3, (2, 4), (1, 2), 5))
+    first = request((2, 4), (3, 3))
+    second = request((2, 4), (4, 2))
+    attention = Mock(wraps=encoder.vision_attention)
+    monkeypatch.setattr(encoder, "vision_attention", attention)
     spans = tower(**tower.build_batched_input([first, second]))
-    assert calls == [(2, 2, 1, 1, 4), (4, 4, 2, 2, 8), (2, 4, 1, 2, 5)]
-    assert spans[:, 0].tolist() == [1.0] * 4 + [2.0] * 8 + [3.0] * 5
+    assert [call.args[0].shape[0] for call in attention.call_args_list] == [33, 33]
+    torch.testing.assert_close(spans, torch.cat(expected))
     first.multimodal_data["image"]["num_tokens"].pop()
     with pytest.raises(ValueError, match="image 1: num_tokens length is 1, expected 2"):
         tower.build_batched_input([first])
@@ -364,9 +380,13 @@ def _recording_image_model(
         calls[-1].append(round(float(pixels.flatten()[0])))
         return torch.full((length, 1), float(calls[-1][-1]))
 
-    encode_one.dtype, encode_one.w = torch.float32, {"image_start": torch.zeros(1)}
     del tower.encoder
-    tower.encoder = encode_one
+    tower.encoder = Mock(
+        side_effect=encode_one,
+        dtype=torch.float32,
+        w={"image_start": torch.zeros(1)},
+        forward_batch=lambda images: torch.cat([encode_one(*image) for image in images]),
+    )
     tower.register_forward_pre_hook(lambda *_: calls.append([]))
 
     def request(*images: tuple[int, tuple[int, int]]) -> _Request:

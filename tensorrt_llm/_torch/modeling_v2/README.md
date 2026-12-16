@@ -363,7 +363,8 @@ embeddings one request at a time.
 
 The DeepSeek-V4.1 processor supplies encoder costs and item partitions. Its
 image tower declares its largest image in `max_call_tokens`.
-The tower runs one encoder pass per image.
+Each call packs all image grids into one encoder pass. Attention stays
+within each image.
 The tower does not support GPU vision normalization, item scheduling or
 encoder CUDA graphs.
 

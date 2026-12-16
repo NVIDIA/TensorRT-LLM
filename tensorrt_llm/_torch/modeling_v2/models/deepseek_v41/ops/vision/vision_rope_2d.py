@@ -38,6 +38,10 @@ class VisionRope2d(OpWrapper):
             why="a non-square grid (rows != columns)",
             spec=dict(n_h=24, n_w=45, heads=16, head_dim=64),
         ),
+        Cell(
+            why="packed grids with independent rotary origins",
+            spec=dict(prefix=((36, 36), (3, 3)), n_h=24, n_w=45, heads=16, head_dim=64),
+        ),
     )
 
     def __call__(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
