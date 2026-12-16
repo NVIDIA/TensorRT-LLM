@@ -9,8 +9,8 @@ Row ``r`` scores each of its ``kv_lens[r] // kpool`` complete pools ``j``:
 
 where ``key_j`` is the pool key cached in the last ``head_dim`` columns of the indexer row of the
 pool's first member (``kpool_update`` maintains it). BF16 x BF16 products are exact in FP32, so
-each dot is an FP32 accumulation of exact products. Pools a row cannot see yet get the FP32
-minimum, so a following top-k never prefers them.
+each dot is an FP32 accumulation of exact products. Columns of pools a row cannot see yet are
+not written: ``kpool_select`` reads a row's complete pools only.
 """
 
 from __future__ import annotations
@@ -42,26 +42,18 @@ def _kpool_score_kernel(
     num_pools_max,
     q_scale,
     w_scale,
-    min_value,
     HD: tl.constexpr,
     KPOOL: tl.constexpr,
     H: tl.constexpr,
     HP: tl.constexpr,
     BP: tl.constexpr,
 ):
-    """Score strided tiles of BP visible pools for row r. The rest get the FP32 minimum."""
+    """Score strided tiles of BP visible pools for row r; the other columns are not written."""
     r = tl.program_id(0).to(tl.int64)
     lane = tl.program_id(1)
     lanes = tl.num_programs(1)
     out_row = OUT + r * num_pools_max
     num_cand = tl.minimum(tl.load(KV_LENS + r).to(tl.int64) // KPOOL, num_pools_max)
-
-    # The graph reserves scores for the longest possible history. Fill the invisible
-    # suffix with wide stores independently of the tiles that gather keys and do dots.
-    first = tl.maximum(0, num_cand).to(tl.int32)
-    for start in range(first + lane * 256, num_pools_max, lanes * 256):
-        tail = start + tl.arange(0, 256)
-        tl.store(out_row + tail, tl.full([256], min_value, tl.float32), mask=tail < num_pools_max)
     if lane * BP >= num_cand:
         return
     for j0 in tl.range(lane * BP, num_cand, lanes * BP, num_stages=2):
@@ -91,7 +83,9 @@ class KpoolScore(OpWrapper):
     FP32 ``[N, num_pools_max]`` pool scores.
 
     Row ``r`` reads block table ``r`` and sees ``kv_lens[r]`` positions: columns ``[0,
-    kv_lens[r] // kpool)`` are its scores, every other column is the FP32 minimum.
+    kv_lens[r] // kpool)`` are its scores; the other columns are not written (the graph reserves
+    the width of the longest possible history, and ``kpool_select`` reads no column past a row's
+    complete pools).
     """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
@@ -174,7 +168,6 @@ class KpoolScore(OpWrapper):
             num_pools_max,
             q_scale,
             w_scale,
-            FP32_MIN,
             HD=head_dim,
             KPOOL=kpool,
             H=num_heads,
@@ -199,7 +192,8 @@ class KpoolScore(OpWrapper):
         q_scale: float,
         w_scale: float,
     ) -> torch.Tensor:
-        """The scores in FP32 from the BF16 operands, every invisible column the FP32 minimum."""
+        """The scores in FP32 from the BF16 operands; every invisible column (unspecified in the op) is
+        the FP32 minimum here."""
         n = q.shape[0]
         dev = q.device
         out = torch.full((n, num_pools_max), FP32_MIN, dtype=torch.float32, device=dev)

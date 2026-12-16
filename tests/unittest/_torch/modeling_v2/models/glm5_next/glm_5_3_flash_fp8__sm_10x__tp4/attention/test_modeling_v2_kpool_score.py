@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.attention.kpool_score import (  # noqa: E501
-    FP32_MIN,
     kpool_score,
 )
 from tensorrt_llm._utils import get_sm_version
@@ -76,7 +75,7 @@ def _check(out: torch.Tensor, args: tuple, kwargs: dict) -> None:
     * sum_h |w_h w_scale| sum_d |q_hd k_d|`` (the reference on absolute values). Both sides
     sum exact BF16 products in FP32, 128 per head and 32 heads, so each is within ``~161 *
     2**-24 * bound`` of the exact score; ``2**-13`` leaves eight times that for the
-    tensor-core accumulation order. Every invisible column is the FP32 minimum."""
+    tensor-core accumulation order. Invisible columns are unspecified."""
     ref = kpool_score.reference(*args, **kwargs)
     q, weights, pool, tables, kv_lens, tpb = args
     bound = kpool_score.reference(
@@ -88,13 +87,12 @@ def _check(out: torch.Tensor, args: tuple, kwargs: dict) -> None:
     err = (out - ref).abs()[visible]
     worst = float((err / bound[visible].clamp_min(1e-30)).max()) if err.numel() else 0.0
     assert bool((err <= 2**-13 * bound[visible]).all()), f"worst error {worst:.3e} of the bound"
-    assert bool((out[~visible] == FP32_MIN).all())
 
 
 @pytest.mark.parametrize("cell", kpool_score.CELLS, ids=[c.why[:44] for c in kpool_score.CELLS])
 def test_kpool_score_matches_reference(cell, certifying):  # noqa: F811
-    """Visible pool scores within the accumulation band of the FP32 reference, every invisible
-    pool at the FP32 minimum; see ``_check`` for the band."""
+    """Visible pool scores within the accumulation band of the FP32 reference; see ``_check`` for
+    the band."""
     certifying(kpool_score)
     args, kwargs = _args(cell.spec, zlib.crc32(cell.why.encode()) % 2**31)
     out = kpool_score(*args, **kwargs)
