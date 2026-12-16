@@ -65,6 +65,8 @@ of:
 For mapped [vendor updates](../../rules/README.md#vendorrule), Tier 2 checks metadata paths for
 compatibility but does not pass them to Python analysis. It selects whole files from the
 DB across the old and new include sets. The selection includes files absent from the checkout.
+Tier 2 also keeps registered tests that directly import a changed managed module.
+This includes imports before a test context exists. It does not trace arbitrary runtime imports or transitive dependencies.
 Other Python changes still use symbol analysis. A vendor without any test-attributed row
 across both sets causes a full run.
 
@@ -77,6 +79,8 @@ only if its repository-relative path matches the collection scope in
 in `zero_touch_files`. A missing row outside that scope cannot distinguish a used helper
 from an unused one, so the selector declines with `outside_collection`. The template
 describes the current collection policy and may differ from that of an older DB.
+The DB can also record a renamed file under its old path. Collection-time execution can lack a named test context.
+Zero local cases describe the available records, not the absence of consumers.
 Independent import targets, package sanity and tests selected by other files or rules are
 retained. A missing function in a file with attributed rows still uses the configured
 no-data policy.
@@ -141,7 +145,7 @@ coverage callers without the import-sanity rule retain the original conservative
 
 ## 5. Full impact resolution
 
-The original bound below is attempted first. With import sanity enabled, an unresolved
+The selector first tries the bound below. With import sanity enabled, an unresolved
 import bound retries only the file's runtime qualnames under the same runtime gates;
 package sanity covers the unresolved import obligation. Without that opt-in, the
 original decline behavior remains.
@@ -157,7 +161,7 @@ for each residual file:
        │    └ local consumers → rows / local caller bound / no-data fallback
        ├ other import-executed change          → decline
        ├ no attributed rows in file → no local runtime cases
-       ├ has DB rows     → tests_touching_func(cf, q)       precise (includes closures, §4.1)
+       ├ has DB rows     → tests_touching_func(cf, q)       precise (includes closures, §2)
        └ no DB rows      → no_data_policy fallback (file by default)
 ```
 
@@ -171,8 +175,7 @@ same stripping, so this introduces no assumption the pipeline does not already m
 Verified literal docstring edits have a separate `DocsRule` contribution. For a
 mixed file, coverage uses its executable selection diff to compute changed lines
 and deletions, while reconstructing the pre-image from the original patch.
-Docstring edits therefore do not add function, class, or module impact here;
-the remaining code changes retain the same narrowing and decline policies.
+Import phase analysis compares the original source images. A mixed docstring edit can therefore affect phase attribution.
 The resulting stage set unions with every rule contribution, including
 `CPU-Build_Docs`, which is not represented by a test-db block.
 

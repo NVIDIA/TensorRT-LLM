@@ -42,6 +42,7 @@ from cbts.coverage.selection.selector import (  # noqa: F401
     CoverageSelector,
 )
 from cbts.coverage.selection.touch_db import TouchDB, db_key, stage_family
+from cbts.repository_reference import RepositoryReferenceIndex
 from cbts.rules.base import PRInputs, RuleResult
 
 
@@ -215,6 +216,7 @@ def apply_coverage_tier(
     )
     vendors = {pair for _, rule in pairs for pair in rule.vendor_scopes}
     whole_files: set[str] = set()
+    vendor_tests: set[str] = set()
     python_files = residual
     if vendors:
         recorded = db.file_paths()
@@ -224,11 +226,18 @@ def apply_coverage_tier(
             if not any(db.file_has_touch_rows(p) for p in matches):
                 return None, f"coverage tier declined: no vendor coverage: {old.destination}"
             whole_files.update(matches)
-        python_files = [
-            p for p in residual if p.endswith(".py") and not any(s.matches(p) for s in scopes)
-        ]
+        # A test can import a constant before collection assigns a test context.
+        managed = {
+            p for p in pr.changed_files if p.endswith(".py") and any(s.matches(p) for s in scopes)
+        }
+        vendor_tests = RepositoryReferenceIndex(repo_root).test_importers(managed)
+        python_files = [p for p in residual if p.endswith(".py") and p not in managed]
     cov = selector.decide(
-        python_files, pr.raw_diffs or pr.diffs, selection_diffs=pr.diffs, whole_files=whole_files
+        python_files,
+        pr.raw_diffs or pr.diffs,
+        selection_diffs=pr.diffs,
+        whole_files=whole_files,
+        test_importers=vendor_tests,
     )
     if not cov.ok:
         return None, f"coverage tier declined: {cov.reason}"
@@ -317,6 +326,7 @@ def apply_coverage_tier(
             **({"shared_state_sanity": cov.shared_state_sanity} if cov.shared_state_sanity else {}),
             "files": len(residual),
             **({"vendor_coverage_files": sorted(whole_files)} if vendors else {}),
+            **({"vendor_test_importers": sorted(vendor_tests)} if vendor_tests else {}),
             "impacted": n_impacted,
             "untrusted": cov.n_untrusted,
             "removed_cases": n_removed,

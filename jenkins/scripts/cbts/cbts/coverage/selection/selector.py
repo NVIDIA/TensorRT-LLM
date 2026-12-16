@@ -24,6 +24,7 @@ from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
 
+from cbts.blocks import _entry_matches_filter
 from cbts.coverage.collection.pystart import read_source_config
 from cbts.coverage.selection.pytest_change_analysis import PytestDependencyError, PytestImpactIndex
 from cbts.coverage.selection.python_change_analysis import (
@@ -89,6 +90,12 @@ def _collection_patterns() -> tuple[str, ...]:
 
 
 class CoverageSelector:
+    """Select runtime hits and independently identified test consumers.
+
+    `import_sanity_files` identifies import edits eligible for a runtime retry.
+    Enable `allow_shared_state_sanity` when the caller can request package sanity.
+    """
+
     def __init__(
         self,
         db: TouchDB,
@@ -655,6 +662,7 @@ class CoverageSelector:
         *,
         selection_diffs: dict[str, str] | None = None,
         whole_files: set[str] | None = None,
+        test_importers: set[str] | None = None,
     ) -> CoverageResult:
         """Resolve impact from raw source images and optional executable selection diffs."""
         for path in residual_files:
@@ -682,7 +690,16 @@ class CoverageSelector:
         untrusted = self.untrusted_families()
         skippable: dict[str, set[str]] = {}
         n_untrusted = 0
+        anchors = {
+            path.removeprefix("tests/").removeprefix("integration/defs/")
+            for path in test_importers or ()
+        }
         for family, known_nodeids in self.db.known_by_family().items():
+            if anchors:
+                for nodeid in known_nodeids:
+                    entry = unwrap_unittest(nodeid) or nodeid
+                    if any(_entry_matches_filter(entry, path) for path in anchors):
+                        impacted.setdefault(family, set()).add(nodeid)
             imp = impacted.get(family, set())
             keep_untrusted = {n for n in known_nodeids if f"{family}/{n}" in untrusted}
             n_untrusted += len(keep_untrusted - imp)
@@ -691,7 +708,7 @@ class CoverageSelector:
         return CoverageResult(
             ok=True,
             reason=(
-                f"{len(residual_files)} file(s) -> {len(impacted_tests)} impacted test(s); "
+                f"{len(residual_files)} file(s) -> {sum(map(len, impacted.values()))} impacted test(s); "
                 f"{n_untrusted} untrusted (incomplete-capture) test(s) forced to run"
             ),
             impacted=impacted,
