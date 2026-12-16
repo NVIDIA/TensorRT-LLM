@@ -16,7 +16,7 @@
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -28,6 +28,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
     Role,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.sharing import StagingOptions, attach_lender
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
@@ -64,13 +65,12 @@ def _manager(mapping: Mapping, *, config: dict | None = None, **kwargs: Any) -> 
     "mapping",
     [
         Mapping(world_size=1),
-        Mapping(world_size=2, cp_size=2),
         Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.HELIX}),
         Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.RING}),
         Mapping(world_size=2, tp_size=2, enable_attention_dp=True),
         Mapping(world_size=2, pp_size=2),
     ],
-    ids=["single-rank", "unspecified-cp", "helix", "ring", "attention-dp", "pipeline"],
+    ids=["single-rank", "helix", "ring", "attention-dp", "pipeline"],
 )
 def test_dkv_requires_a_shared_attention_group(mapping: Mapping) -> None:
     with pytest.raises(ValueError, match="DKV"):
@@ -86,6 +86,10 @@ def test_dkv_requires_a_shared_attention_group(mapping: Mapping) -> None:
         ({"kv_connector_manager": Mock()}, "connectors"),
         ({"config": {"enable_kv_pool_rebalance": True}}, "rebalance"),
         ({"config": {"dtype": "mixed_nvfp4_fp8", "mixed_precision_last_n": 64}}, "mixed-precision"),
+        (
+            {"cold_page_codec_provider": SimpleNamespace(mixed_precision_high_window=(0, 64))},
+            "kv_cache_compression_config.mixed_precision_first_n/last_n",
+        ),
         ({"config": {"disk_cache_size": 1 << 20, "disk_cache_path": "/tmp"}}, "disk"),
         (
             {"config": {"remote_cache_config": {"directory": "/tmp", "level": {"size": 1 << 20}}}},
@@ -97,6 +101,39 @@ def test_dkv_requires_a_shared_attention_group(mapping: Mapping) -> None:
 def test_dkv_rejects_unsupported_pools(options: dict, reason: str) -> None:
     with pytest.raises(ValueError, match=f"DKV.*{reason}"):
         _manager(Mapping(world_size=2, tp_size=2), **options)
+
+
+@pytest.mark.cpu_only
+def test_dkv_rejects_lending_tensor_parallel_pages() -> None:
+    manager = object.__new__(KVCacheManagerV2)
+    manager.mapping = Mapping(world_size=2, tp_size=2)
+    manager.dkv = Dkv(2, 0, 64, lambda obj: [obj, obj])
+    with pytest.raises(ValueError, match="DKV.*one page"):
+        attach_lender(manager, scope=b"dkv", staging=StagingOptions(128))
+    assert manager._sharing is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "enabled, estimating",
+    [(False, False), (True, True), (True, False)],
+    ids=["unsharded", "estimating", "final"],
+)
+def test_map_dkv_pools_requires_final_dkv_pools(enabled: bool, estimating: bool) -> None:
+    manager = object.__new__(KVCacheManagerV2)
+    manager.dkv = Dkv(2, 0, 64, lambda obj: [obj, obj]) if enabled else None
+    manager.is_estimating_kv_cache = estimating
+    manager.impl = Mock()
+    with patch(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.map_peer_regions"
+    ) as mapper:
+        if enabled and not estimating:
+            assert manager.map_dkv_pools(verify=True) is mapper.return_value
+            mapper.assert_called_once_with(manager.dkv, manager.impl, verify=True)
+        else:
+            with pytest.raises(ValueError, match="DKV manager with final pool sizes"):
+                manager.map_dkv_pools()
+            mapper.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -123,9 +160,8 @@ def test_dkv_page_ownership_and_capacity(monkeypatch: pytest.MonkeyPatch) -> Non
     dist = Mock(local_world_size=8)
     dist.allreduce.side_effect = lambda value, op: value
     monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
-    mapping = Mapping(
-        world_size=8, tp_size=2, cp_size=4, rank=5, cp_config={"cp_type": CpType.ULYSSES}
-    )
+    # Mapping defaults to Ulysses when it receives no CP configuration.
+    mapping = Mapping(world_size=8, tp_size=2, cp_size=4, rank=5)
     manager = _manager(mapping)
     try:
         dkv = manager.dkv

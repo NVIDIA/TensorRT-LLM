@@ -2859,8 +2859,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError("DKV does not support disaggregated KV transfer")
             if kv_cache_config.enable_kv_pool_rebalance:
                 raise ValueError("DKV requires fixed GPU pools. Disable KV pool rebalance.")
-            if kv_cache_config.mixed_precision_kv is not None:
-                raise ValueError("DKV does not support mixed-precision KV")
             if kv_connector_manager is not None:
                 raise ValueError("DKV does not support KV cache connectors")
             if kv_cache_config.disk_cache_size or (remote_config and remote_config.level):
@@ -2903,6 +2901,7 @@ class KVCacheManagerV2(BaseResourceManager):
             max_seq_len,
             dtype,
             cold_page_codec_provider=window_provider,
+            enable_dkv=enable_dkv,
         )
         # A subclass that declares sparse buffers whose history lives in host
         # memory passes their sizing; the manager then accounts for that memory.
@@ -3780,13 +3779,12 @@ class KVCacheManagerV2(BaseResourceManager):
             if isinstance(self.event_manager, StreamingKVCacheEventManager)
             else self.event_manager
         )
-        # Aggregated helix CP ranks need a common verdict even without a host
-        # tier: a rank that fails to allocate would otherwise leave its peers
-        # waiting in the first collective. So do ranks with a remote tier,
-        # whose donation and claims can fail on one rank.
+        # DKV and aggregated Helix ranks must agree on allocation success before
+        # the first collective. Remote donations and claims can also fail on one rank.
         sync_init_status = (
             has_host_cache_tier
             or kv_cache_config.remote_cache_config is not None
+            or self.dkv is not None
             or (self._has_cp_helix and not is_disagg)
         )
         if not sync_init_status:
@@ -6557,6 +6555,7 @@ class KVCacheManagerV2(BaseResourceManager):
         max_seq_len: int,
         dtype: DataType,
         cold_page_codec_provider: Optional[object] = None,
+        enable_dkv: bool = False,
     ) -> None:
         """Record the mixed-precision layout from kv_cache_config.dtype or the cold-page window."""
         # Local layer id -> layer id of its mixed-precision high layer.
@@ -6581,6 +6580,8 @@ class KVCacheManagerV2(BaseResourceManager):
             if mixed is not None
             else "kv_cache_compression_config.mixed_precision_first_n/last_n"
         )
+        if enable_dkv:
+            raise ValueError(f"DKV does not support mixed-precision KV from {requested}")
         if type(self) is not KVCacheManagerV2 and not self._supports_mixed_precision_kv:
             raise NotImplementedError(f"{requested} is not supported by {type(self).__name__}")
         if torch.cuda.get_device_capability()[0] not in (10, 12):

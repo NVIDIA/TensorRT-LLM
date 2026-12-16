@@ -255,11 +255,21 @@ def _check_rows(
 
 
 def _partial_reuse(mapping: Mapping) -> None:
+    from tensorrt_llm._torch.modules.dwdp import vmm
+
     stream = torch.cuda.current_stream().cuda_stream
     with (
         _mapped_pool(mapping, host=False) as (manager, peers, own),
         closing(manager.create_kv_cache()) as pad,
     ):
+        location = vmm.get_access_desc(torch.cuda.current_device()).location
+        flags = [
+            vmm.check_cu_result(vmm.cuda.cuMemGetAccess(location, peers.base + rank * peers.stride))
+            for rank in range(RANKS)
+        ]
+        read_only = int(vmm.cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READ)
+        assert MPI.COMM_WORLD.allgather(flags) == [[read_only] * RANKS] * RANKS
+
         # Force different local slot IDs for the same logical block.
         assert pad.resume(stream) and pad.resize(BLOCK * (1 + mapping.rank))
         tokens = [TokenId(i) for i in range(300)]

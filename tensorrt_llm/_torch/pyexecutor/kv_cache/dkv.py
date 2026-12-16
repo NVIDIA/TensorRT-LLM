@@ -83,7 +83,7 @@ def make_dkv(mapping: Mapping, tokens_per_block: int) -> Dkv:
         tokens_per_block: Number of tokens in one physical page.
     """
     if mapping.cp_size > 1 and not mapping.has_cp_ulysses():
-        raise ValueError("DKV requires explicit Ulysses context parallelism when cp_size > 1")
+        raise ValueError("DKV requires Ulysses context parallelism when cp_size > 1")
     if mapping.enable_attention_dp or mapping.pp_size != 1:
         raise ValueError("DKV does not support attention DP or pipeline parallelism")
     dist = Distributed.get(mapping)
@@ -117,7 +117,7 @@ class PeerRegion:
         return self.stride // self.slot_bytes
 
     def tensor(self) -> torch.Tensor:
-        """Expose the virtual range as a flat uint8 tensor on the reader's GPU."""
+        """Expose the range as a read-only uint8 tensor on the reader's GPU."""
         import torch
 
         from tensorrt_llm._dlpack_utils import pack_strided_memory
@@ -206,6 +206,9 @@ def _map_pool(stack: ExitStack, pool: _Pool, exports: list[list[tuple[int, bytes
     cuda = vmm.cuda
     fabric = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
     device = int(vmm.check_cu_result(cuda.cuCtxGetDevice()))
+    # Owners write through the native pool. All aliases in this range are for reads.
+    access = vmm.get_access_desc(device)
+    access.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READ
     lengths = [length for length, _ in exports[0]]
     stride = pad_up(sum(lengths), math.lcm(pool.slot_bytes, vmm.get_allocation_granularity(device)))
     reserved = stride * len(exports)
@@ -220,7 +223,7 @@ def _map_pool(stack: ExitStack, pool: _Pool, exports: list[list[tuple[int, bytes
             stack.callback(vmm.release_handle, handle)
             vmm.map_handle(address, length, handle)
             stack.callback(vmm.unmap_va, address, length)
-            vmm.set_access(address, length, device)
+            vmm.check_cu_result(cuda.cuMemSetAccess(address, length, [access], 1))
             address += length
     return PeerRegion(base, stride, len(exports), pool.slot_bytes)
 

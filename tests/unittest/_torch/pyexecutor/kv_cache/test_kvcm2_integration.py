@@ -478,6 +478,7 @@ def _make_manager_for_cache_tier_test(
     remote_donor: object | None = None,
     manager_cls: type = KVCacheManagerV2,
     kv_connector_manager: object | None = None,
+    enable_dkv: bool = False,
 ) -> tuple[KVCacheManagerV2, Mock]:
     impl_constructor = Mock(side_effect=impl_side_effect)
     if mapping is None:
@@ -588,6 +589,7 @@ def _make_manager_for_cache_tier_test(
             cold_page_codec_provider=cold_page_codec_provider,
             remote_donor=remote_donor,
             kv_connector_manager=kv_connector_manager,
+            enable_dkv=enable_dkv,
         )
     return manager, impl_constructor
 
@@ -2628,19 +2630,15 @@ class TestRemoteTierInitStatus:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("enable_dkv", [False, True], ids=["helix", "dkv"])
 @pytest.mark.parametrize("peer_failed", [False, True])
-def test_agg_helix_gpu_only_init_syncs_status_across_ranks(peer_failed: bool) -> None:
-    """Aggregated helix has no host tier but must still agree on init success.
-
-    Without the sync, a rank that failed to allocate raises alone and its peers
-    carry on into collectives that never complete.
-    """
+def test_gpu_only_init_syncs_status_across_ranks(peer_failed: bool, enable_dkv: bool) -> None:
+    """A GPU allocation failure on one rank must stop every rank before peer access."""
     local_impl = Mock()
-    helix_mapping = Mapping(
-        world_size=2,
-        rank=0,
-        cp_size=2,
-        cp_config={"cp_type": CpType.HELIX},
+    mapping = (
+        Mapping(world_size=2, tp_size=2)
+        if enable_dkv
+        else Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.HELIX})
     )
     module = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
     status = _KVCacheManagerInitStatus.ABORT if peer_failed else _KVCacheManagerInitStatus.OK
@@ -2662,12 +2660,16 @@ def test_agg_helix_gpu_only_init_syncs_status_across_ranks(peer_failed: bool) ->
         )
         if peer_failed:
             with pytest.raises(RuntimeError, match="failed on another rank"):
-                _make_manager_for_cache_tier_test(config, [local_impl], mapping=helix_mapping)
+                _make_manager_for_cache_tier_test(
+                    config, [local_impl], mapping=mapping, enable_dkv=enable_dkv
+                )
             local_impl.shutdown.assert_called_once_with()
         else:
-            _make_manager_for_cache_tier_test(config, [local_impl], mapping=helix_mapping)
+            _make_manager_for_cache_tier_test(
+                config, [local_impl], mapping=mapping, enable_dkv=enable_dkv
+            )
 
-    sync.assert_called_once_with(_KVCacheManagerInitStatus.OK, helix_mapping)
+    sync.assert_called_once_with(_KVCacheManagerInitStatus.OK, mapping)
 
 
 @pytest.mark.parametrize("add_secondary_gpu_tier", [False, True])
