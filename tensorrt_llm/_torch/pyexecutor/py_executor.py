@@ -3991,18 +3991,24 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release this executor stream's shared-FC12 runners, if any were built."""
+        """Release rank-local process-cached MoE scratch buffers for this executor."""
         shared_fc12 = sys.modules.get(
             "tensorrt_llm._torch.moe.kernels.megamoe_shared_fc12")
-        if shared_fc12 is None:
-            return
-
-        device = self.execution_stream.device
-        device_index = device.index if hasattr(device, "index") else int(device)
-        shared_fc12.release_shared_fc12_cache(
-            device_index,
-            stream_handle=int(self.execution_stream.cuda_stream),
-        )
+        if shared_fc12 is not None:
+            device = self.execution_stream.device
+            device_index = device.index if hasattr(device,
+                                                   "index") else int(device)
+            shared_fc12.release_shared_fc12_cache(
+                device_index,
+                stream_handle=int(self.execution_stream.cuda_stream),
+            )
+        shared_expert = sys.modules.get(
+            "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
+        if shared_expert is not None:
+            release_act = getattr(shared_expert,
+                                  "release_shared_activation_buffers", None)
+            if callable(release_act):
+                release_act()
 
     def can_enqueue_requests(self) -> bool:
         """

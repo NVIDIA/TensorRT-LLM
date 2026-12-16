@@ -842,3 +842,102 @@ def test_finalizer_does_not_retry_a_failed_collective_shutdown():
     worker.__del__()
     assert calls == ["shutdown"]
     worker.shutdown = lambda: None
+
+
+def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_group(monkeypatch):
+    events = []
+    cutedsl_module_name = "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op"
+    release_attempts = 0
+
+    def release_megamoe_caches():
+        nonlocal release_attempts
+        release_attempts += 1
+        events.append("release_cutedsl_megamoe")
+        if release_attempts == 1:
+            raise RuntimeError("cutedsl release failed")
+
+    fake_cutedsl = types.ModuleType(cutedsl_module_name)
+    fake_cutedsl.release_megamoe_caches = release_megamoe_caches
+    fake_distributed = types.ModuleType("torch.distributed")
+    fake_distributed.is_initialized = lambda: True
+    fake_distributed.destroy_process_group = lambda: events.append("destroy_pg")
+    fake_torch = types.ModuleType("torch")
+    fake_torch.distributed = fake_distributed
+    fake_torch.cuda = SimpleNamespace(empty_cache=lambda: events.append("empty_cache"))
+    monkeypatch.setitem(sys.modules, cutedsl_module_name, fake_cutedsl)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.distributed", fake_distributed)
+
+    # 1. Collective shutdown retries CuteDSL MegaMoE release before destroying the process group.
+    worker_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/worker.py",
+        "GenerationExecutorWorker",
+        {"shutdown", "_shutdown_rank_local"},
+        {
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "logger_debug": lambda *args, **kwargs: None,
+            "logger": SimpleNamespace(error=lambda *args, **kwargs: events.append("logged")),
+            "mpi_rank": lambda: 0,
+            "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
+            "sys": sys,
+            "_MEGA_MOE_DEEPGEMM_MODULE": "missing_cutedsl_test_dg_module",
+            "gc": SimpleNamespace(collect=lambda: events.append("gc")),
+        },
+    )
+    engine = SimpleNamespace(
+        shutdown_all_ranks=True,
+        can_enqueue_requests=lambda: False,
+        shutdown=lambda: events.append("engine_shutdown"),
+        terminal_cleanup=lambda *, local_safe: events.append(("terminal_cleanup", local_safe)),
+    )
+    worker = worker_cls()
+    worker.doing_shutdown = False
+    worker.rpc_server = None
+    worker.engine = engine
+    worker.llm_args = _llm_args(backend="pytorch")
+    worker._handle_background_error = lambda: events.append("background")
+
+    with pytest.raises(RuntimeError, match="cutedsl release failed"):
+        worker.shutdown()
+    assert events == ["engine_shutdown", ("terminal_cleanup", True), "release_cutedsl_megamoe"]
+    assert worker.engine is engine
+
+    worker.shutdown()
+    assert events[-6:] == [
+        ("terminal_cleanup", True),
+        "release_cutedsl_megamoe",
+        "destroy_pg",
+        "gc",
+        "empty_cache",
+        "background",
+    ]
+    assert worker.engine is None
+
+    # 2. Rank-local shutdown logs CuteDSL release failures without blocking destroy_process_group.
+    events.clear()
+    fake_cutedsl.release_megamoe_caches = lambda: (
+        events.append("release_cutedsl_rank_local"),
+        (_ for _ in ()).throw(RuntimeError("rank local failure")),
+    )
+    worker2 = worker_cls()
+    worker2.doing_shutdown = False
+    worker2.rpc_server = None
+    worker2.engine = SimpleNamespace(
+        shutdown_all_ranks=False,
+        can_enqueue_requests=lambda: False,
+        shutdown=lambda: events.append("engine_shutdown"),
+        local_cleanup=lambda: events.append("local_cleanup"),
+    )
+    worker2.llm_args = _llm_args(per_layer_dynamic=False, backend="pytorch")
+    worker2._handle_background_error = lambda: events.append("background")
+    worker2.shutdown()
+    assert events == [
+        "engine_shutdown",
+        "local_cleanup",
+        "release_cutedsl_rank_local",
+        "logged",
+        "destroy_pg",
+        "gc",
+        "empty_cache",
+        "background",
+    ]

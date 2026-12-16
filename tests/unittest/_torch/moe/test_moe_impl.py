@@ -11160,3 +11160,137 @@ def test_megamoe_symm_provider_separates_distinct_expert_counts(monkeypatch) -> 
     assert p_96 is p_96_again
     assert p_96 is not p_97
     assert len(created) == 2
+
+    # Reusing the same group_name with a new ProcessGroup instance must evict and release the
+    # stale provider rather than handing back dead peer mappings.
+    released_stale = []
+    p_96.release = lambda: released_stale.append("p_96") or 0
+    pg_new = SimpleNamespace(group_name="ep_test")
+    p_96_rebuilt = megamoe.get_megamoe_symm_provider(
+        **{**base, "process_group": pg_new}, num_experts_per_rank=96
+    )
+    assert released_stale == ["p_96"]
+    assert p_96_rebuilt is not p_96
+    assert len(created) == 3
+
+
+@pytest.mark.cpu_only
+def test_release_megamoe_caches_drops_providers_workspaces_and_capture_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Executor teardown must release CuteDSL MegaMoE symmetric providers, local workspaces,
+    shared-expert activation buffers, and reset graph-capture / fence state for worker reuse."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import shared_expert
+
+    if not megamoe.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip("MegaMoE CuteDSL op unavailable")
+
+    released_calls = []
+
+    class _FakeProvider:
+        def __init__(self, tag: str, fail_once: bool = False) -> None:
+            self.tag = tag
+            self.fail_once = fail_once
+            self._buf = torch.empty(16, dtype=torch.uint8)
+
+        def release(self) -> int:
+            released_calls.append(self.tag)
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError(f"{self.tag} release failed")
+            nbytes = int(self._buf.nbytes) if self._buf is not None else 0
+            self._buf = None
+            return nbytes
+
+    good_provider = _FakeProvider("good")
+    flaky_provider = _FakeProvider("flaky", fail_once=True)
+    scratch_provider = _FakeProvider("scratch")
+    runner = SimpleNamespace(
+        _profiling_scratch=object(),
+        _profiling_scratch_factory=object(),
+        _helper_ready_flags=object(),
+        _helper_ready_generation_tensor=object(),
+        _shared_live_row_word=object(),
+        _adaptive_route=object(),
+    )
+
+    monkeypatch.setattr(
+        megamoe,
+        "_MEGAMOE_SYMM_PROVIDER_CACHE",
+        {"good": good_provider, "flaky": flaky_provider},
+    )
+    monkeypatch.setattr(
+        megamoe,
+        "_MEGAMOE_PROFILING_SCRATCH_CACHE",
+        {"scratch": scratch_provider},
+    )
+    monkeypatch.setattr(
+        megamoe,
+        "_MEGAMOE_LOCAL_WORKSPACE_CACHE",
+        {"ws": torch.empty(32, dtype=torch.uint8)},
+    )
+    monkeypatch.setattr(megamoe, "_MEGAMOE_TUNING_WORKSPACE_KEYS", {"ws"})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CUTE_PTR_CACHE", {"p": object()})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CU_STREAMS", {1: object()})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_RUNNER_CACHE", {"r": runner})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_FENCED_KEYS", {(1, 2, 4, "std")})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_FENCED_KEY_WS_REFS", {(1, 2, 4, "std"): (None, None)})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CAPTURED_SHARED_PTRS", {2})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_LAUNCH_EPOCH", {1: 7})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_GRAPH_CAPTURE_SEEN", True)
+
+    # First call fails on flaky_provider, retains only flaky_provider for retry, and still clears
+    # local workspaces and capture/fence state.
+    with pytest.raises(RuntimeError, match="flaky release failed"):
+        megamoe.release_megamoe_caches()
+    assert list(megamoe._MEGAMOE_SYMM_PROVIDER_CACHE) == ["flaky"]
+    assert megamoe._MEGAMOE_PROFILING_SCRATCH_CACHE == {}
+    assert megamoe._MEGAMOE_LOCAL_WORKSPACE_CACHE == {}
+    assert megamoe._MEGAMOE_TUNING_WORKSPACE_KEYS == set()
+    assert megamoe._MEGAMOE_CUTE_PTR_CACHE == {}
+    assert megamoe._MEGAMOE_CU_STREAMS == {}
+    assert megamoe._MEGAMOE_FENCED_KEYS == set()
+    assert megamoe._MEGAMOE_FENCED_KEY_WS_REFS == {}
+    assert megamoe._MEGAMOE_CAPTURED_SHARED_PTRS == set()
+    assert megamoe._MEGAMOE_LAUNCH_EPOCH == {}
+    assert megamoe._MEGAMOE_GRAPH_CAPTURE_SEEN is False
+    assert runner._profiling_scratch is None
+    assert runner._helper_ready_flags is None
+    assert runner._adaptive_route is None
+
+    # Retry succeeds and empties the remaining provider entry.
+    megamoe.release_megamoe_caches()
+    assert megamoe._MEGAMOE_SYMM_PROVIDER_CACHE == {}
+    assert released_calls == ["good", "flaky", "scratch", "flaky"]
+
+    # Real MegaMoeSymmMemProvider.release() must drop buffer/handle/views/group and be idempotent.
+    raw_provider = object.__new__(megamoe.MegaMoeSymmMemProvider)
+    raw_provider._buf = torch.empty(24, dtype=torch.uint8)
+    raw_provider._handle = object()
+    raw_provider._regions = {True: SimpleNamespace(shared_workspace=raw_provider._buf)}
+    raw_provider.cute_views = {"k": object()}
+    raw_provider.process_group = SimpleNamespace(group_name="ep")
+    assert raw_provider.release() == 24
+    assert raw_provider._buf is None
+    assert raw_provider._handle is None
+    assert raw_provider._regions == {}
+    assert raw_provider.cute_views == {}
+    assert raw_provider.process_group is None
+    assert raw_provider.release() == 0
+
+    # Shared-expert activation buffers clear cleanly on teardown.
+    monkeypatch.setattr(
+        shared_expert,
+        "_ACTIVATION_BUFFERS",
+        {
+            ("cpu", 8, 64): (
+                torch.empty((8, 64), dtype=torch.uint8),
+                torch.empty(16, dtype=torch.uint8),
+            )
+        },
+    )
+    shared_expert.release_shared_activation_buffers()
+    assert shared_expert._ACTIVATION_BUFFERS == {}

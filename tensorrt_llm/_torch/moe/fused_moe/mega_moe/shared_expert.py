@@ -43,6 +43,11 @@ def shared_activation_buffers(
     return buffers
 
 
+def release_shared_activation_buffers() -> None:
+    """Release all process-cached shared-expert MXFP8 activation buffers."""
+    _ACTIVATION_BUFFERS.clear()
+
+
 @triton.jit
 def _mxfp8_quant_kernel(
     x_ptr, xq8_ptr, xsf8_ptr, stride_x, stride_xq8, HIDDEN: tl.constexpr, CHUNK: tl.constexpr
