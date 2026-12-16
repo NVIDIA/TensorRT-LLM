@@ -1498,9 +1498,8 @@ def test_connector_max_utilization_is_rejected_on_v1_only(
     keeps the delta and would measure it against pages that are gone.
 
     V2 accepting is the load-bearing half. `KVCacheV2Scheduler` runs
-    `MAX_UTILIZATION` whatever policy is configured, so a guard that still
-    refused here would reject the policy V2 actually uses while admitting the
-    one it discards.
+    `MAX_UTILIZATION` unless `GUARANTEED_NO_EVICT` is set explicitly, so a
+    guard that still refused here would reject the policy V2 runs by default.
     """
     model_fn, _, _ = model_with_connector
     llm_kwargs = dict(scheduler_config=SchedulerConfig(

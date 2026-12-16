@@ -15,6 +15,7 @@ l0_gb300_multi_nodes_node2_gpu8:
       stage: post_merge
       backend: pytorch
   tests:
+  - visual_gen/test_peer_write_multi_host.py::test_h3_peer_write_multi_host
   - accuracy/test_mistral_large4_disaggregated.py::test_mistral_large4_disagg
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_2_4T_A95B::test_nvfp4_tp8_mtp3_trtllm TIMEOUT (60)
   # Kimi K3 GSM8K accuracy plus an acceptance-length gate on the TEP8 DSpark

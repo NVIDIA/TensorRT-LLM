@@ -56,6 +56,7 @@ from .packing import (
     MINIMAX_H3_KEYFRAME_ENCODE_SEED,
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
     MINIMAX_H3_MAX_DURATION,
+    MINIMAX_H3_MAX_PIXELS,
     MINIMAX_H3_MIN_DURATION,
     MINIMAX_H3_PIXEL_MEAN,
     MINIMAX_H3_PIXEL_STD,
@@ -75,6 +76,20 @@ from .packing import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.sleep import PipelineSleepManager, SleepRestoreMode
+
+
+# Media rows have a fixed bound for standard requests. Reserve extra room for prompt
+# and vision tokens without making this an input limit.
+_CROSS_HOST_CONTEXT_ROWS = 4096
+
+
+def _cross_host_packed_rows() -> int:
+    """Packed row budget for a maximum-size clip and two conditioning keyframes."""
+    num_frames = align_num_frames(int(MINIMAX_H3_MAX_DURATION * MINIMAX_H3_FPS))
+    rows_per_frame = MINIMAX_H3_MAX_PIXELS // MINIMAX_H3_CANVAS_MULTIPLE**2
+    video_rows = (video_latent_num_frames(num_frames) + 2) * rows_per_frame
+    audio_rows = audio_latent_num_frames(num_frames) * MINIMAX_H3_AUDIO_CHANNELS
+    return video_rows + audio_rows + _CROSS_HOST_CONTEXT_ROWS
 
 
 def _component_skipped(
@@ -415,7 +430,14 @@ class H3PipelineBase(BasePipeline):
         for runtime in self._iter_attention_runtimes():
             exchanges = runtime.find_resource(H3UlyssesPeerWriteExchanges)
             if exchanges is not None:
-                exchanges.prepare()
+                config = self.transformer.config
+                exchanges.prepare(
+                    (
+                        _cross_host_packed_rows(),
+                        config.num_attention_heads,
+                        config.attention_head_dim,
+                    )
+                )
         self._configure_scheduler_shifts()
         if self.vae is not None and self.device.type == "cuda":
             offloaded = (

@@ -720,35 +720,44 @@ class CSA2Indexer(Indexer):
         Each row's valid columns are its leading ``valid_counts`` ones and
         bound the TopK. Decode rows that one radix-select CTA holds run it and the mapping in one
         launch (``select_mapped_consumer_topk_``), ties at the k-th score lowest column first;
-        larger decode batches on SM100/SM103 rank groups of 8 columns first
-        (``sparse_logits_topk_blocks_`` / ``sparse_logits_topk_``, the same selection).
+        larger decode batches on SM100/SM103 rank groups of 8 columns first.
+        The SM103 block mapper replaces only non-deterministic GVR prefill.
+        It favors lower columns at the cutoff. Keep the configured selector
+        for deterministic GVR and radix prefill to preserve their tie rules.
         """
-        if (
+        prefill_gvr = (
+            is_prefill
+            and output_indices.shape[1] == self.top_k.top_k
+            and output_indices.is_contiguous()
+            and self.top_k.prefill_implementation == TopKImplementation.CUTE_DSL_GVR
+            and not self.top_k.gvr_deterministic
+        )
+        decode_radix = (
             not is_prefill
             and self.top_k.decode_implementation == TopKImplementation.CUTE_DSL_RADIX
             and output_indices.shape[1] == self.top_k.top_k
             and output_indices.is_contiguous()
+        )
+        if (
+            sparse_blocks is not None
+            and self.sparse_block == 8
+            and (
+                prefill_gvr
+                or (decode_radix and self._consumer_block_topk(logits, output_indices.shape[1]))
+            )
         ):
-            if (
-                sparse_blocks is not None
-                and self.sparse_block == 8
-                and self._consumer_block_topk(logits, output_indices.shape[1])
-            ):
-                from .decode_select import (
-                    sm103_sparse_topk_blocks_,
-                    sm103_sparse_topk_blocks_supported,
-                )
+            from .decode_select import sm103_sparse_topk_blocks_, sm103_sparse_topk_blocks_supported
 
-                if sm103_sparse_topk_blocks_supported(
-                    logits, sparse_blocks, output_indices.shape[1], output_indices
-                ):
-                    return sm103_sparse_topk_blocks_(
-                        logits,
-                        valid_counts,
-                        sparse_blocks,
-                        output_indices,
-                        pdl=get_env_enable_pdl(),
-                    )
+            if sm103_sparse_topk_blocks_supported(
+                logits, sparse_blocks, output_indices.shape[1], output_indices
+            ):
+                return sm103_sparse_topk_blocks_(
+                    logits, valid_counts, sparse_blocks, output_indices, pdl=get_env_enable_pdl()
+                )
+        if is_prefill:
+            # GVR widens rows to their stride. Drop DeepGEMM padding even for one row.
+            logits = logits.to(torch.float32, memory_format=torch.contiguous_format)
+        elif decode_radix:
             if logical_positions.is_contiguous():
                 if self._consumer_block_topk(logits, output_indices.shape[1]):
                     from ....kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
@@ -1216,8 +1225,7 @@ class CSA2Indexer(Indexer):
         (pages, block table, candidate counts, row -> request map, and the per-forward
         schedule shared by every consumer layer, or None to build one).
         Returns ``[rows, blocks * sparse_block]`` logits in candidate order: the
-        kernel's BF16 for a CuTe DSL decode TopK, which selects over them directly,
-        and FP32 otherwise.
+        kernel's BF16 for prefill and CuTe DSL radix decode, and FP32 otherwise.
         """
         count = q_data.shape[0]
         num_blocks = sparse_indices.shape[1]
@@ -1234,7 +1242,7 @@ class CSA2Indexer(Indexer):
                 self.sparse_block,
                 False,
             )
-            logits = fp8_fp4_sparse_mqa_logits(
+            return fp8_fp4_sparse_mqa_logits(
                 (q_data.view(torch.int8).contiguous(), q_scale.reshape(count, self.n_heads)),
                 (
                     k_data.view(torch.int8).contiguous(),
@@ -1268,8 +1276,6 @@ class CSA2Indexer(Indexer):
             )
             if self.top_k.decode_implementation == TopKImplementation.CUTE_DSL_RADIX:
                 return logits
-        # A one-row .float() would keep DeepGEMM's padded row stride without the
-        # padding; the self-sampling prefill TopK widens rows to their stride.
         return logits.to(torch.float32, memory_format=torch.contiguous_format)
 
     def sparse_attn_indexer(
@@ -1694,6 +1700,7 @@ class CSA2Indexer(Indexer):
                     output[first:last],
                     sparse_counts[first:last],
                     True,
+                    sparse_blocks=sparse_blocks[first:last],
                 )
             if sizes is not None:
                 output[begin:end] = allgather(
@@ -1817,10 +1824,13 @@ class CSA2Indexer(Indexer):
                     output[first:last],
                     sparse_counts[first:last],
                     True,
+                    sparse_blocks=sparse_blocks[first:last],
                 )
         return True
 
-    def _block_select_applies(self, metadata, decode_count, prior, publish, publication) -> bool:
+    def _block_select_applies(
+        self, metadata, decode_count, prior, publish, publication, device: torch.device
+    ) -> bool:
         """Whether the split-row scorer writes block maxima for ``block_select_``."""
         return (
             getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads
@@ -1829,6 +1839,7 @@ class CSA2Indexer(Indexer):
                 metadata.csa2_indexer_max_seq_len,
                 self.index_topk,
                 self.layout.candidate_topk_blocks if publish is not None else 0,
+                device,
             )
             and prior is None
             and not self.top_k._gvr_emission_armed
@@ -1862,8 +1873,11 @@ class CSA2Indexer(Indexer):
             .reshape(decode_count, 1, self.n_heads)
         )
         block_max = None
-        if self._block_select_applies(metadata, decode_count, prior, publish, publication):
+        if self._block_select_applies(
+            metadata, decode_count, prior, publish, publication, q_data.device
+        ):
             aligned = -(-metadata.csa2_indexer_max_seq_len // 256) * 256
+            # Buffers isolates arenas by the worker's active CUDA device.
             block_max = get_memory_buffers().get_buffer(
                 [decode_count, aligned // 32],
                 torch.float32,

@@ -48,7 +48,8 @@ _FORWARDED_ENV_NAMES = (
     "MASTER_ADDR",
     "MASTER_PORT",
     # MPI may use an environment snapshot from MPI_Init.
-    "CUDA_SCALE_LAUNCH_QUEUES")
+    "CUDA_SCALE_LAUNCH_QUEUES",
+    "OVERRIDE_QUANT_ALGO")
 
 
 def _is_forwarded_env(name: str) -> bool:
