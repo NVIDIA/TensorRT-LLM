@@ -51,10 +51,11 @@ or pass an empty list for text-only requests.
   `trtllm-serve <TARGET_CHECKPOINT> --config examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml`
   from the repository root. Its batch size of one is the accuracy baseline setting.
 
-The bundled table supplies one FP8 KV-cache scale per logical layer for the target and drafter.
-Each layer shares its scale between keys and values. Use a separately calibrated table when
-serving a different checkpoint. The commands below assume the repository root as the working
-directory on each worker.
+The bundled table uses `"scale": 1.0` for all 52 target layers. The drafter uses a
+`scales` map with a separate entry for each of its five layers. The target also accepts
+a per-layer `scales` map in place of `scale`. Each layer shares its scale between keys and
+values. Use a separately calibrated table when serving a different checkpoint.
+Run the following commands from the repository root on each worker.
 
 ## Deployment configuration
 
