@@ -658,7 +658,8 @@ if _CUTE_DSL_AVAILABLE:
 
                         # pass 1: per-head 1/rms of the bf16-rounded projection
                         if cutlass.const_expr(self.exact):
-                            # the SM 107 Triton reduction tree, operation for operation
+                            # the unfused path's Triton reduction tree, operation for operation
+                            # (SM103 and SM107)
                             rstd = []
                             for h in cutlass.range_constexpr(2):
                                 ch = []
