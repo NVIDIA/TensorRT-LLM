@@ -112,7 +112,7 @@ def request_slots(mgr, count: int, first_id: int) -> torch.Tensor:
 def layer_pools(mgr, layer: int) -> dict:
     """The manager's views of one KDA layer's pools: ``conv`` bf16 [slots, 3 HK, W - 1] (q | k | v channels) and
     ``ssm`` fp32 [slots, H, V, K] (plain decode); with the replay caches also, over the replay region's own slots,
-    ``cs_q`` / ``cs_k`` / ``cs_v`` fp32 [replay slots, HK, W - 1 + num_spec] (dim-contiguous), ``state_tok`` fp32
+    ``cs_q`` / ``cs_k`` / ``cs_v`` bf16 [replay slots, HK, W - 1 + num_spec] (dim-contiguous), ``state_tok`` fp32
     [replay slots, 3, num_spec, H, K] and ``pending``, the accepted-draft record every layer shares
     (``prev_num_accepted_tokens``)."""
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode

@@ -6774,14 +6774,6 @@ class KVCacheManagerV2(BaseResourceManager):
         """Layer group ids of ``region``'s buffers, ascending; empty for an undeclared region."""
         return self.region_layout.group_ids(region, self.impl)
 
-    def get_region_state_slot(self, request_id: int, region: str) -> int | None:
-        """Return the current request slot for this region. A resume can move the slot."""
-        groups = self.get_region_group_ids(region)
-        if not groups:
-            return None
-        (group,) = groups
-        return self.get_request_state_slot(request_id, group)
-
     def _fixed_region_quota(self) -> int:
         """GPU bytes of the declared regions' fixed pools.
 

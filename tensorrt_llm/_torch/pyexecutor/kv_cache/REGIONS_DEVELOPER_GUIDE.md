@@ -68,7 +68,9 @@ checkpoint_policies = {cursor.name: PeriodicCheckpoint(64)}
 3. Use the same declaration for the cost estimate and allocation. Kimi K3 uses `_checkpoint_regions()` for both.
 4. Pass the optional `checkpoint_policies` mapping to the hybrid manager for participating regions.
 5. After allocation, bind the cursor with `manager.get_region_buffer(cursor.name, 0, cursor_role)`.
-6. Query `manager.get_region_state_slot(request_id, cursor.name)` before indexing the view. Skip absent slots and refresh the index after resume.
+6. Resolve the group once with `(cursor_group,) = manager.get_region_group_ids(cursor.name)` on ranks that own the cursor.
+7. Before indexing the view, call `manager.get_request_state_slot(request_id, cursor_group)`. Skip the request if the result is `None`.
+   Query the slot again after resume because the physical slot can change.
 
 A `Region` provides itself through `declare_regions()`. A provider can also return a sequence of regions.
 The cursor has one logical element. Its physical slot occupies 16 bytes because the copy kernel requires 16-byte alignment.
@@ -115,6 +117,7 @@ The manager accounts for fixed pools before it divides the remaining quota by ra
 | `_lay_out_regions(config)` | Config build, after `_build_cache_config`, zero-size removal and mixed-precision layers | Adds one native `RegionConfig` per region to `config.regions` |
 | `region_layout` | After declaration | The regions and, once laid out, the owner of each buffer |
 | `get_region_group_ids(name)` | After construction | The region's layer group, through `KVCacheManager.get_region_group_id`; empty for an undeclared region |
+| `get_request_state_slot(request_id, group)` | Before accessing request state | The current slot in the group, or `None` if the request has no active slot there |
 | `KVCacheManager.get_group_life_cycle(group)` | After construction | Any layer group's native life cycle: kind, window, sinks, reuse policy and region index. The manager's window readers (KV events, stats, stale masks, the disaggregation extractor, the connector layout) take a group's window from it, so a region's group reports its own window |
 | `get_disagg_ignored_roles()` | Disaggregated transfer | Model and backend managers identify locally rebuilt buffers to exclude |
 | `mamba_metadata_cls` | Attention metadata creation | The Mamba metadata class the manager's state needs (the model's own class wins); the family classes below carry replay slots and replay work items |
