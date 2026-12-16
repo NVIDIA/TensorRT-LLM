@@ -196,9 +196,9 @@ def context_length_exceeded_counts(message: str) -> tuple[int, int] | None:
 def is_context_length_exceeded_message(message: str) -> bool:
     """True if ``message`` contains a ``context_length_exceeded_message``.
 
-    Substring search rather than equality: the message crosses the executor
-    IPC boundary as a plain string (``RequestError``) and may arrive wrapped
-    in extra context.
+    Substring search rather than equality: the message may arrive wrapped in
+    extra context, and some transports carry only the message, not the
+    exception.
     """
     return bool(_CONTEXT_LENGTH_EXCEEDED_RE.search(message))
 

@@ -445,28 +445,55 @@ _COMPLETION_BODY = {"model": "fake-model", "prompt": "hi"}
 _RESPONSES_BODY = {"model": "fake-model", "input": "hi", "store": False}
 
 
+_SECRET = "scripted failure TRTLLM_SH1"  # carries an opaque-state marker
+
+
 @pytest.mark.parametrize(
-    "error_type, config, path, body",
+    "error_type, config, path, body, message",
     [
-        (RuntimeError, AggConfig(), "/v1/chat/completions", _CHAT_BODY),
-        (RequestRejectedError, AggConfig(), "/v1/chat/completions", _CHAT_BODY),
-        (RequestRejectedError, AggConfig(), "/v1/completions", _COMPLETION_BODY),
-        (RequestRejectedError, AggConfig(), "/v1/responses", _RESPONSES_BODY),
-        (RequestRejectedError, AggConfig(model_type="gpt_oss"), "/v1/chat/completions", _CHAT_BODY),
+        (RuntimeError, AggConfig(), "/v1/chat/completions", _CHAT_BODY, "scripted failure"),
+        (RuntimeError, AggConfig(), "/v1/chat/completions", _CHAT_BODY, _SECRET),
+        (RequestRejectedError, AggConfig(), "/v1/chat/completions", _CHAT_BODY, "scripted failure"),
+        (RequestRejectedError, AggConfig(), "/v1/chat/completions", _CHAT_BODY, _SECRET),
+        (
+            RequestRejectedError,
+            AggConfig(),
+            "/v1/completions",
+            _COMPLETION_BODY,
+            "scripted failure",
+        ),
+        (RequestRejectedError, AggConfig(), "/v1/responses", _RESPONSES_BODY, "scripted failure"),
+        (
+            RequestRejectedError,
+            AggConfig(model_type="gpt_oss"),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
         (
             RequestRejectedError,
             AggConfig(role=ServerRole.MM_ENCODER),
             "/v1/chat/completions",
             _CHAT_BODY,
+            "scripted failure",
         ),
     ],
-    ids=["chat-error", "chat", "completions", "responses", "harmony", "mm_encoder"],
+    ids=[
+        "chat-error",
+        "chat-error-secret",
+        "chat",
+        "chat-secret",
+        "completions",
+        "responses",
+        "harmony",
+        "mm_encoder",
+    ],
 )
 def test_raise_on_call_returns_400_and_records_the_call(
-    serve_env, monkeypatch, error_type, config, path, body
+    serve_env, monkeypatch, error_type, config, path, body, message
 ):
     server = serve_env.build_openai_server(config)
-    server.generator.script(ScriptedOutput(raise_on_call=error_type("scripted failure")))
+    server.generator.script(ScriptedOutput(raise_on_call=error_type(message)))
     logged = []
     for level in ("error", "warning"):
         monkeypatch.setattr(
@@ -478,12 +505,17 @@ def test_raise_on_call_returns_400_and_records_the_call(
     client = serve_env.client(server.app)
     response = client.post(path, json=body)
     assert response.status_code == 400
-    assert response.json()["message"] == "scripted failure"
+    # A message with an opaque-state marker is redacted in the reply and logs.
+    shown = "[REDACTED]" if message == _SECRET else message
+    assert response.json()["message"] == shown
     if error_type is RequestRejectedError:
         # A rejected request is a client error: one warning line, no traceback.
-        assert logged == [("warning", "Request rejected: scripted failure")]
+        assert logged == [("warning", f"Request rejected: {shown}")]
+    elif message == _SECRET:
+        assert ("error", "[REDACTED]") in logged
     else:
         assert ("error", "Traceback") in [(level, msg[:9]) for level, msg in logged]
+    assert not any("TRTLLM_SH1" in msg for _, msg in logged)
     call = server.generator.generate_calls[0]
     assert call.result is None  # recorded before the scripted exception fired
     if config.role is not ServerRole.MM_ENCODER:  # the encoder samples nothing

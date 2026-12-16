@@ -1633,9 +1633,10 @@ class OpenAIServer(_VideoRoutesMixin):
             status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
             error_code: Optional[Union[int, str]] = None) -> Response:
         message = sanitize_opaque_state_text(message)
-        # Over-length prompts are detected from the message text because they
-        # cross the executor IPC boundary as plain strings (RequestError), so
-        # no exception type survives to here.
+        # Over-length prompts are detected from the message text: this takes
+        # only a message, no exception type marks that one refusal, and some
+        # transports (protobuf IPC, the gRPC engine client, the disaggregated
+        # router) carry only the message.
         code: Union[int, str] = (error_code if error_code is not None else
                                  status_code.value)
         if error_code is None and is_context_length_exceeded_message(message):
