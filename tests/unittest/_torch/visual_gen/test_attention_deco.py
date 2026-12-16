@@ -2220,10 +2220,12 @@ def test_deco_key_tags_of_another_length(require_deco_kernels) -> None:
                 kv_token_tags=key_tags,
             ),
         )
-        assert torch.equal(
-            k_mean,
-            deco_attention.modality_k_mean(k, key_tags, None, k_rows=seq_len_kv, heads=num_heads),
+        # FP64 reference on the repeated heads: the visual keys weigh 0.7 and the text keys 0.3.
+        visual, text = (
+            repeated.double()[:, rows].mean(dim=1) for rows in (key_tags == 0, key_tags > 0)
         )
+        expected_mean = 0.7 * visual + 0.3 * text
+        torch.testing.assert_close(k_mean.double(), expected_mean, rtol=2e-5, atol=2e-6)
     with pytest.raises(ValueError, match="SK == SQ without kv_token_tags"):
         deco_attention.modality_grams(q, k, query_tags, None, q_rows=1, k_rows=1, visual_weight=0.7)
     with pytest.raises(ValueError, match="the valid keys"):
