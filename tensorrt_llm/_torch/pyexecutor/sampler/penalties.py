@@ -30,7 +30,7 @@ Both compute the same formula, so a request decodes the same way whichever path
 serves it.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional, Protocol
 
 import torch
@@ -708,9 +708,9 @@ class PenaltyState:
     frequency: torch.Tensor
     active: torch.Tensor
     dummy_row: int
-    # Weak reference to each row's current request, so a request that reaches its slot
-    # without a context step (disaggregated generation) is still detected as new.
-    slot_owner: list[Optional[Callable[[], object]]]
+    # Each row's current request (sampler_common.slot_owner_ref), so a request that reaches
+    # its slot without a context step (disaggregated generation) is still detected as new.
+    slot_owner: list[Optional[Callable[[], object]]] = field(default_factory=list, repr=False)
 
     @classmethod
     def create(

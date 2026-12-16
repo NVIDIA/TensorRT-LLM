@@ -190,7 +190,9 @@ modes.
     suffix automaton are not supported and such requests are rejected even when the flag is on. Only the
     target distribution is penalized; the draft model proposes from its unpenalized
     distribution, which leaves the sampled result unchanged but can lower the
-    acceptance rate as the penalty grows.
+    acceptance rate as the penalty grows. On a disaggregated generation server with
+    Helix context parallelism each rank holds only its slice of the prompt, so the
+    history there holds only the tokens generated after the prompt.
 
 * An embedding bias (`embedding_bias`, or `logit_bias` of the OpenAI API) is added to the
   logits before the penalties, and bad words (`bad`, `bad_token_ids`) are excluded from

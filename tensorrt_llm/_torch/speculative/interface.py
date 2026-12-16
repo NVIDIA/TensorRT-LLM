@@ -17,7 +17,6 @@ import copy
 import functools
 import itertools
 import os
-import weakref
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -64,7 +63,8 @@ from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import (GREEDY_TEMPERATURE_THRESHOLD,
                                               greedy_search_sampling_batch)
-from ..pyexecutor.sampler.sampler_common import request_random_seed
+from ..pyexecutor.sampler.sampler_common import (request_random_seed,
+                                                 slot_owner_ref)
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
 from . import logit_edits
 from .block_verification import block_verify, counter_uniforms
@@ -1648,21 +1648,16 @@ class SpecMetadata:
                             non_blocking=True)
 
     @staticmethod
-    def _request_prompt_tokens(request, prompt_only: bool = True):
-        """The request's prompt token ids, or None when they are unavailable.
+    def _request_tokens(request):
+        """The token ids the request holds, or None when they are unavailable.
 
-        Sliced to ``py_orig_prompt_len`` so only the prompt is taken, never tokens
-        the model has already generated -- those belong to the output counts.
-        With ``prompt_only=False`` the tokens it generated elsewhere are kept: they
-        follow the prompt, so seeding counts them like the tokens generated here.
+        Its prompt, followed by every token it generated before it took its slot:
+        on a disaggregated context worker, or before a pause it replays.
         """
         get_tokens = getattr(request, "get_tokens", None)
         if get_tokens is None:
             return None
-        prompt_len = getattr(request, "py_orig_prompt_len", None)
         tokens = get_tokens(0)
-        if prompt_only and prompt_len is not None:
-            tokens = tokens[:prompt_len]
         if not len(tokens):
             return None
         return torch.tensor(tokens,
@@ -1736,20 +1731,17 @@ class SpecMetadata:
             # every chunk. Resetting on each one would wipe the state the earlier
             # chunks built and re-seed the prompt several times.
             # A disaggregated generation request reaches the slot without a context
-            # step. It starts when it first holds the slot, from its prompt and the
-            # tokens the context worker already generated.
+            # step. It starts when it first holds the slot.
             owner = state.slot_owner[slot]
-            in_context = getattr(request, "is_context_init_state", False)
-            if in_context:
+            if getattr(request, "is_context_init_state", False):
                 starts = getattr(request, "is_last_context_chunk", True)
             else:
                 starts = owner is None or owner() is not request
             if starts:
-                state.slot_owner[slot] = weakref.ref(request)
+                state.slot_owner[slot] = slot_owner_ref(request)
                 reset_slots.append(slot)
                 if active[-1]:
-                    seed_requests.append(
-                        (slot, request, ignore_len, in_context))
+                    seed_requests.append((slot, request, ignore_len))
 
         # Host-side gate for the apply pass: with no penalized request in the batch,
         # the whole vocab-sized rewrite is a no-op worth skipping.
@@ -1785,15 +1777,26 @@ class SpecMetadata:
             state.prompt_mask.index_fill_(0, reset_cuda, 0)
 
         # Seeded after the reset above, or the clear would wipe what we just wrote.
-        for slot, request, ignore_len, in_context in seed_requests:
-            prompt = self._request_prompt_tokens(request,
-                                                 prompt_only=in_context)
-            # The ignored prefix never reaches past the prompt into generated tokens.
-            prompt_len = getattr(request, "py_orig_prompt_len", None)
+        for slot, request, ignore_len in seed_requests:
+            tokens = self._request_tokens(request)
+            # The ignored prefix stays within the prompt as submitted, never the
+            # tokens generated after it (a paused request's prompt grows to hold them).
+            prompt_len = getattr(request, "orig_prompt_len", None)
             if prompt_len is not None:
                 ignore_len = min(ignore_len, prompt_len)
-            if prompt is not None:
-                penalty_ops.seed_prompt(self, slot, prompt, ignore_len)
+            # Under disaggregated Helix each CP rank holds only its slice of the
+            # prompt (merge_helix_requests, which also sets py_helix_prompt_tail).
+            # The ranks sample the same logits and must stay in step, so only the
+            # tokens generated after the prompt, the same on every rank, are seeded.
+            if tokens is not None and getattr(request, "py_helix_prompt_tail",
+                                              None) is not None:
+                if prompt_len is not None and len(tokens) > prompt_len:
+                    tokens = tokens[prompt_len:]
+                    ignore_len = 0
+                else:
+                    tokens = None
+            if tokens is not None:
+                penalty_ops.seed_prompt(self, slot, tokens, ignore_len)
 
     def write_padding_onehot_draft_probs(self, padding_slot_ids, draft_len):
         """Write a one-hot draft-prob row (prob 1.0 at draft-vocab token id 0,

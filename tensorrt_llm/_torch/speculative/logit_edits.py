@@ -41,7 +41,6 @@ for them, and it only reads and writes ``[rows, capacity]`` tensors: its cost
 does not grow with the vocabulary.
 """
 
-import weakref
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
@@ -49,6 +48,8 @@ import torch
 
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
+
+from ..pyexecutor.sampler.sampler_common import slot_owner_ref
 
 __all__ = [
     "MAX_BAD_WORDS",
@@ -121,14 +122,6 @@ def request_has_logit_edits(request) -> bool:
     return getattr(request, "py_embedding_bias", None) is not None or bool(
         getattr(request, "py_bad_words", None)
     )
-
-
-def _owner_ref(request) -> Callable[[], object]:
-    """A reference to ``request`` that does not keep it alive when it can be weak."""
-    try:
-        return weakref.ref(request)
-    except TypeError:
-        return lambda: request
 
 
 @dataclass(kw_only=True)
@@ -276,7 +269,7 @@ class LogitEditState:
                     ban_prefixes.append(prefixes + [[_ANY_TOKEN] * _TAIL_LEN] * pad)
                     ban_tokens.append(tokens + [0] * pad)
                     ban_valid.append([True] * len(tokens) + [False] * pad)
-                loaded.append((slot, _owner_ref(request), bool(ids), bool(tokens)))
+                loaded.append((slot, slot_owner_ref(request), bool(ids), bool(tokens)))
 
             # Only rules with a prefix read the tail; skip the token-history copy otherwise.
             if any(len(word) > 1 for word in getattr(request, "py_bad_words", None) or ()):

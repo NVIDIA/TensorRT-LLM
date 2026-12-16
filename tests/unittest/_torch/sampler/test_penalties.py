@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -19,6 +20,7 @@ import pytest
 import torch
 from utils.util import assert_no_cuda_sync
 
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import Fusions
 from tensorrt_llm._torch.pyexecutor.sampler.penalties import (
     PenaltyHandler,
@@ -27,6 +29,8 @@ from tensorrt_llm._torch.pyexecutor.sampler.penalties import (
     seed_prompt,
 )
 from tensorrt_llm._torch.speculative.interface import SpecMetadata
+from tensorrt_llm.bindings import SamplingConfig
+from tensorrt_llm.sampling_params import SamplingParams
 
 apply_batched_occurrence_penalties = Fusions.apply_batched_occurrence_penalties
 update_occurrence_workspace = Fusions.update_occurrence_workspace
@@ -944,14 +948,16 @@ class _SlotRequest:
         context: bool,
         frequency: float,
         ignore: int = 0,
+        slot: int = 2,
     ) -> None:
-        self.py_seq_slot = 0
-        self.py_orig_prompt_len = prompt_len
+        self.py_seq_slot = slot
+        self.orig_prompt_len = prompt_len
         self.sampling_config = SimpleNamespace(
             frequency_penalty=[frequency], prompt_ignore_length=[ignore]
         )
         self.is_context_init_state = context
         self.is_last_context_chunk = True
+        self.py_helix_prompt_tail: list[int] | None = None
         self.tokens = tokens
 
     def get_tokens(self, beam: int) -> list[int]:
@@ -963,14 +969,22 @@ def test_spec_slot_is_reset_and_seeded_for_a_generation_only_request() -> None:
     vocab_size = 16
     meta = _seed_metadata(vocab_size)
     meta._penalty_value = SpecMetadata._penalty_value
-    meta._request_prompt_tokens = SpecMetadata._request_prompt_tokens
+    meta._request_tokens = SpecMetadata._request_tokens
     state = meta.penalty_state
-    rows = torch.tensor([0], device="cuda")
+    # Slot 2 of three, next to a request that holds slot 0 throughout.
 
-    def populate(request: _SlotRequest) -> tuple[torch.Tensor, torch.Tensor]:
+    def populate(request: _SlotRequest | LlmRequest) -> tuple[torch.Tensor, torch.Tensor]:
         SpecMetadata._populate_penalty_params(meta, [request])
-        seen = _unpack_prompt_mask(state.prompt_mask, rows, vocab_size)[0]
-        return state.counts[0].cpu(), seen.cpu()
+        slot = request.py_seq_slot
+        seen = _unpack_prompt_mask(
+            state.prompt_mask, torch.tensor([slot], device="cuda"), vocab_size
+        )
+        return state.counts[slot].cpu(), seen[0].cpu()
+
+    neighbour = _SlotRequest([10, 10], 2, context=True, frequency=0.5, slot=0)
+    SpecMetadata._populate_penalty_params(meta, [neighbour])
+    neighbour_counts = state.counts[0].cpu()
+    assert neighbour_counts[10] == 2
 
     # A slot that never had an occupant.
     fresh = _SlotRequest([8], 1, context=False, frequency=0.5)
@@ -979,19 +993,19 @@ def test_spec_slot_is_reset_and_seeded_for_a_generation_only_request() -> None:
     # A context request prefilling in chunks takes the slot only at its last chunk.
     previous = _SlotRequest([1, 2], 2, context=True, frequency=0.5, ignore=1)
     previous.is_last_context_chunk = False
-    state.counts[0, 11] += 1
-    held = state.counts[0].cpu()
+    state.counts[2, 11] += 1
+    held = state.counts[2].cpu()
     torch.testing.assert_close(populate(previous)[0], held, rtol=0, atol=0)
     previous.is_last_context_chunk = True
     counts, seen = populate(previous)
     torch.testing.assert_close(counts, _seed_reference([1, 2], 1, vocab_size)[0])
     torch.testing.assert_close(seen, _seed_reference([1, 2], 1, vocab_size)[1])
     # Its first generation step keeps the token the context step counted.
-    state.counts[0, 13] += 1
+    state.counts[2, 13] += 1
     counts[13] += 1
     previous.is_context_init_state = False
     torch.testing.assert_close(populate(previous)[0], counts, rtol=0, atol=0)
-    state.counts[0, 9] += 1  # a token the previous occupant generated
+    state.counts[2, 9] += 1  # a token the previous occupant generated
 
     # Prompt [3] plus the token 4 the context worker generated: the ignored prefix stops at
     # the prompt, so 4 is counted like the tokens generated here.
@@ -1001,7 +1015,7 @@ def test_spec_slot_is_reset_and_seeded_for_a_generation_only_request() -> None:
     torch.testing.assert_close(counts, expected_counts, rtol=0, atol=0)
     torch.testing.assert_close(seen, expected_seen, rtol=0, atol=0)
     # Seeded once: a later step keeps what the request accumulated since.
-    state.counts[0, 7] += 1
+    state.counts[2, 7] += 1
     expected_counts[7] += 1
     counts, seen = populate(request)
     torch.testing.assert_close(counts, expected_counts, rtol=0, atol=0)
@@ -1013,5 +1027,60 @@ def test_spec_slot_is_reset_and_seeded_for_a_generation_only_request() -> None:
 
     # A slot whose owner is gone is taken by the next request.
     del unpenalized, request
+    assert state.slot_owner[2]() is None
     successor = _SlotRequest([12], 1, context=False, frequency=0.5)
     torch.testing.assert_close(populate(successor)[0], _seed_reference([12], 0, vocab_size)[0])
+
+    # A paused request replays its context, on its slot or another, with the tokens it
+    # generated as its prompt: they are seeded too, and the ignored prefix stays within the
+    # prompt as submitted. Native pause keeps py_orig_prompt_len; recompute grows it.
+    for recompute, slot in itertools.product((False, True), (2, 1)):
+        paused = LlmRequest(
+            request_id=7,
+            max_new_tokens=8,
+            input_tokens=[3],
+            sampling_config=SamplingConfig(
+                SamplingParams(
+                    frequency_penalty=0.5, prompt_ignore_length=10_000
+                )._get_sampling_config()
+            ),
+            is_streaming=False,
+        )
+        paused.py_seq_slot = 2
+        paused.context_chunk_size = paused.prompt_len
+        counts, _ = populate(paused)
+        torch.testing.assert_close(counts, _seed_reference([3], 1, vocab_size)[0])
+        paused.state = LlmRequestState.GENERATION_IN_PROGRESS
+        for token in (4, 5):
+            paused.add_new_token(token, 0)
+            state.counts[2, token] += 1  # as the step that sampled it does
+        if recompute:
+            paused.reset_for_recompute(1024)
+        else:
+            paused.pause(1024)
+        paused.py_seq_slot = slot
+        paused.context_chunk_size = paused.prompt_len
+        assert paused.is_context_init_state and paused.is_last_context_chunk
+        assert (paused.orig_prompt_len, paused.py_orig_prompt_len) == (1, 3 if recompute else 1)
+        counts, seen = populate(paused)
+        expected_counts, expected_seen = _seed_reference([3, 4, 5], 1, vocab_size)
+        torch.testing.assert_close(counts, expected_counts, rtol=0, atol=0)
+        torch.testing.assert_close(seen, expected_seen, rtol=0, atol=0)
+
+    # Under disaggregated Helix the request holds only this CP rank's slice of the prompt, so
+    # only the token the context worker generated is seeded, the same on every rank. The tail
+    # kept for multi-token stop words may be empty or not.
+    # Slices differ in length between ranks, and a rank may hold none of the prompt.
+    cases = [([14], [4, 5]), ([], [4]), ([14, 13], [])]
+    for tail, (prompt, generated) in itertools.product(([], [14]), cases):
+        sliced = _SlotRequest(
+            prompt + generated, len(prompt), context=False, frequency=0.5, ignore=10_000
+        )
+        sliced.py_helix_prompt_tail = tail
+        counts, seen = populate(sliced)
+        torch.testing.assert_close(counts, _seed_reference(generated, 0, vocab_size)[0])
+        assert not seen.any()
+
+    # The neighbour's slot kept its occupant and its history through every change of slot 2.
+    assert state.slot_owner[0]() is neighbour
+    torch.testing.assert_close(state.counts[0].cpu(), neighbour_counts, rtol=0, atol=0)
