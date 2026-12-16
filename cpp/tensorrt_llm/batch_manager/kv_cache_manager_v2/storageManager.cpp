@@ -5894,9 +5894,9 @@ bool StorageManager::adjustCacheLevelBestEfforts(CacheLevel level, size_t target
         }
         return false;
     };
-    // Round down to the allocation granularity for both single- and multi-domain levels so a
-    // best-effort shrink reclaims at least the requested reduction and repeated unaligned calls
-    // stay idempotent instead of oscillating across a granule boundary.
+    // Round down to the allocation granularity for both single- and multi-domain levels so the
+    // target stays at or below the request and repeated unaligned calls target the same value
+    // (this does not guarantee the shrink reaches that target or make a repeat a no-op).
     size_t const requestedPerDomain = roundDown(targetQuota / static_cast<size_t>(numDomains), granularity);
     size_t const requestedTotal = requestedPerDomain * static_cast<size_t>(numDomains);
     if (requestedTotal == beforeQuota && !hasSavedDeficit())
@@ -5954,9 +5954,11 @@ bool StorageManager::adjustCacheLevelBestEfforts(CacheLevel level, size_t target
                 = mBestEffortRestoreTargets.emplace(level, std::move(preShrinkSnapshot));
         }
 
-        // Shrink only: compute per-domain targets with extraMinSlots folded into the floors BEFORE
-        // ratio splitting, so un-floored groups absorb the remaining reduction and the level hits
-        // `requestedTotal` whenever free/droppable tail slots allow.
+        // Shrink only: per locality domain, split that domain's equal share of the request by the
+        // domain's current pool-group ratio, with floors (including extraMinSlots) taken off the
+        // top. A group stopped by a HELD/LOCKED tail slot, live host registration, or cross-domain
+        // / cross-level / descendant-bearing chain keeps its excess for this call; a repeated call
+        // re-splits by the updated ratio and cuts again down to floors.
         bool anyShrank = false;
         std::exception_ptr shrinkFailure;
         auto const recordRecoverableShrinkFailure = [&](std::exception const& e)

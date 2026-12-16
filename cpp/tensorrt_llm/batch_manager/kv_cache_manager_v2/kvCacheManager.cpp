@@ -1457,8 +1457,8 @@ bool KvCacheManager::resize(
         }
         try
         {
-            // Keep the current pool-group ratio during best-effort live resize so we only move
-            // capacities monotonically in the requested direction without rebalancing across groups.
+            // Per locality domain, split that domain's share by the current pool-group ratio
+            // (with floors taken off the top) without cross-group rebalancing or page relocation.
             auto const ratioList = mStorage->getRatioList(level);
             TypedVec<PoolGroupIndex, SlotCount> extraMinSlots;
             if (!minBatchConstraints.empty())

@@ -2091,14 +2091,20 @@ class KVCacheManager:
 
         When ``best_efforts`` is False, all KvCaches must be SUSPENDED and ``quota`` is quantized
         (rounded up for one locality domain, down per domain when localized). When ``best_efforts``
-        is True, ACTIVE KvCaches are allowed without relocating HELD/LOCKED pages, ``quota`` is
-        rounded down to the allocation granularity, and tail DROPPABLE pages are discarded by slot
-        position regardless of retention priority without offloading (erasing any retained disk
-        copies). Committed chains spanning another level, pool group, or domain are kept intact, and
-        host-backed pools shrink only at existing CUDA registration chunk boundaries.
-        ``min_batch_constraints`` applies only to ``best_efforts=True`` on the GPU level and sets a
-        per-pool-group floor (computed like ``KVCacheManagerConfig.constraints`` divided by
-        ``max_util_for_resume``) before splitting the shrink budget. Expanding zeroes newly exposed
+        is True, ACTIVE KvCaches are allowed without relocating HELD/LOCKED pages, and ``quota`` is
+        rounded down to the allocation granularity (keeping the target at or below the request and
+        giving repeated unaligned calls the same target, without making the shrink reach that target
+        or making a repeat a no-op). Per locality domain, each call splits that domain's equal share
+        of the request by the domain's current pool-group ratio, with floors (min-slot constraints
+        and any optional hot-level ``min_batch_constraints``, computed like
+        ``KVCacheManagerConfig.constraints`` divided by ``max_util_for_resume``) taken off the top.
+        Tail DROPPABLE pages are discarded by slot position regardless of retention priority without
+        offloading (erasing any retained disk copies). A group that cannot shrink to its share (a
+        HELD/LOCKED tail slot, a live host registration, or a committed chain spanning another
+        level, pool group, or domain or having descendants below the cut) keeps the excess for that
+        call without another group or domain taking it over; a repeated call re-splits by the new
+        ratio and cuts again down to floors. Host-backed pools shrink only at existing CUDA
+        registration chunk boundaries. Expanding zeroes newly exposed
         GPU slots; partial restores scale saved pre-shrink targets proportionally, falling back to
         pool-group order on OOM or pinned-tail overshoot. Must not run while pool memory is exported
         or registered for transfers; lockstep TP ranks must reconcile rank-local outcomes. Returns
