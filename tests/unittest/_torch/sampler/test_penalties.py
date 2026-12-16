@@ -26,6 +26,7 @@ from tensorrt_llm._torch.pyexecutor.sampler.penalties import (
     _unpack_prompt_mask,
     seed_prompt,
 )
+from tensorrt_llm._torch.speculative.interface import SpecMetadata
 
 apply_batched_occurrence_penalties = Fusions.apply_batched_occurrence_penalties
 update_occurrence_workspace = Fusions.update_occurrence_workspace
@@ -930,3 +931,87 @@ def test_seed_prompt_reads_prompt_freed_while_copy_is_queued() -> None:
         rtol=0,
         atol=0,
     )
+
+
+class _SlotRequest:
+    """The request fields ``SpecMetadata._populate_penalty_params`` reads."""
+
+    def __init__(
+        self,
+        tokens: list[int],
+        prompt_len: int,
+        *,
+        context: bool,
+        frequency: float,
+        ignore: int = 0,
+    ) -> None:
+        self.py_seq_slot = 0
+        self.py_orig_prompt_len = prompt_len
+        self.sampling_config = SimpleNamespace(
+            frequency_penalty=[frequency], prompt_ignore_length=[ignore]
+        )
+        self.is_context_init_state = context
+        self.is_last_context_chunk = True
+        self.tokens = tokens
+
+    def get_tokens(self, beam: int) -> list[int]:
+        return self.tokens
+
+
+def test_spec_slot_is_reset_and_seeded_for_a_generation_only_request() -> None:
+    """A disaggregated generation request reaches its slot without a context step."""
+    vocab_size = 16
+    meta = _seed_metadata(vocab_size)
+    meta._penalty_value = SpecMetadata._penalty_value
+    meta._request_prompt_tokens = SpecMetadata._request_prompt_tokens
+    state = meta.penalty_state
+    rows = torch.tensor([0], device="cuda")
+
+    def populate(request: _SlotRequest) -> tuple[torch.Tensor, torch.Tensor]:
+        SpecMetadata._populate_penalty_params(meta, [request])
+        seen = _unpack_prompt_mask(state.prompt_mask, rows, vocab_size)[0]
+        return state.counts[0].cpu(), seen.cpu()
+
+    # A slot that never had an occupant.
+    fresh = _SlotRequest([8], 1, context=False, frequency=0.5)
+    torch.testing.assert_close(populate(fresh)[0], _seed_reference([8], 0, vocab_size)[0])
+
+    # A context request prefilling in chunks takes the slot only at its last chunk.
+    previous = _SlotRequest([1, 2], 2, context=True, frequency=0.5, ignore=1)
+    previous.is_last_context_chunk = False
+    state.counts[0, 11] += 1
+    held = state.counts[0].cpu()
+    torch.testing.assert_close(populate(previous)[0], held, rtol=0, atol=0)
+    previous.is_last_context_chunk = True
+    counts, seen = populate(previous)
+    torch.testing.assert_close(counts, _seed_reference([1, 2], 1, vocab_size)[0])
+    torch.testing.assert_close(seen, _seed_reference([1, 2], 1, vocab_size)[1])
+    # Its first generation step keeps the token the context step counted.
+    state.counts[0, 13] += 1
+    counts[13] += 1
+    previous.is_context_init_state = False
+    torch.testing.assert_close(populate(previous)[0], counts, rtol=0, atol=0)
+    state.counts[0, 9] += 1  # a token the previous occupant generated
+
+    # Prompt [3] plus the token 4 the context worker generated: the ignored prefix stops at
+    # the prompt, so 4 is counted like the tokens generated here.
+    request = _SlotRequest([3, 4], 1, context=False, frequency=0.5, ignore=10_000)
+    expected_counts, expected_seen = _seed_reference([3, 4], 1, vocab_size)
+    counts, seen = populate(request)
+    torch.testing.assert_close(counts, expected_counts, rtol=0, atol=0)
+    torch.testing.assert_close(seen, expected_seen, rtol=0, atol=0)
+    # Seeded once: a later step keeps what the request accumulated since.
+    state.counts[0, 7] += 1
+    expected_counts[7] += 1
+    counts, seen = populate(request)
+    torch.testing.assert_close(counts, expected_counts, rtol=0, atol=0)
+    torch.testing.assert_close(seen, expected_seen, rtol=0, atol=0)
+
+    unpenalized = _SlotRequest([5, 6], 1, context=False, frequency=0.0)
+    counts, seen = populate(unpenalized)
+    assert not counts.any() and not seen.any()
+
+    # A slot whose owner is gone is taken by the next request.
+    del unpenalized, request
+    successor = _SlotRequest([12], 1, context=False, frequency=0.5)
+    torch.testing.assert_close(populate(successor)[0], _seed_reference([12], 0, vocab_size)[0])

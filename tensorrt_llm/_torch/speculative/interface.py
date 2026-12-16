@@ -17,6 +17,7 @@ import copy
 import functools
 import itertools
 import os
+import weakref
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1647,18 +1648,20 @@ class SpecMetadata:
                             non_blocking=True)
 
     @staticmethod
-    def _request_prompt_tokens(request):
+    def _request_prompt_tokens(request, prompt_only: bool = True):
         """The request's prompt token ids, or None when they are unavailable.
 
         Sliced to ``py_orig_prompt_len`` so only the prompt is taken, never tokens
         the model has already generated -- those belong to the output counts.
+        With ``prompt_only=False`` the tokens it generated elsewhere are kept: they
+        follow the prompt, so seeding counts them like the tokens generated here.
         """
         get_tokens = getattr(request, "get_tokens", None)
         if get_tokens is None:
             return None
         prompt_len = getattr(request, "py_orig_prompt_len", None)
         tokens = get_tokens(0)
-        if prompt_len is not None:
+        if prompt_only and prompt_len is not None:
             tokens = tokens[:prompt_len]
         if not len(tokens):
             return None
@@ -1723,20 +1726,30 @@ class SpecMetadata:
             presence.append(pre)
             frequency.append(freq)
             active.append(rep != 1.0 or pre != 0.0 or freq != 0.0)
-            # A context request is starting its sequence: drop whatever the slot's
-            # previous occupant accumulated, then seed the prompt this one starts
-            # from. Only penalized requests are seeded -- reading the prompt costs a
-            # host-side copy that an unpenalized request would never consult.
+            # A request is starting its sequence in this slot: drop whatever the
+            # slot's previous occupant accumulated, then seed the tokens this one
+            # starts from. Only penalized requests are seeded -- reading the tokens
+            # costs a host-side copy that an unpenalized request would never consult.
             #
-            # Gated on the LAST context chunk rather than merely on the context
-            # state: under chunked prefill ``is_context_init_state`` stays true for
-            # every chunk, so resetting on each one would repeatedly wipe the state
-            # the earlier chunks built and re-seed the prompt several times.
-            if getattr(request, "is_context_init_state", False) and getattr(
-                    request, "is_last_context_chunk", True):
+            # A context request starts at its LAST chunk, not merely in the context
+            # state. Under chunked prefill ``is_context_init_state`` stays true for
+            # every chunk. Resetting on each one would wipe the state the earlier
+            # chunks built and re-seed the prompt several times.
+            # A disaggregated generation request reaches the slot without a context
+            # step. It starts when it first holds the slot, from its prompt and the
+            # tokens the context worker already generated.
+            owner = state.slot_owner[slot]
+            in_context = getattr(request, "is_context_init_state", False)
+            if in_context:
+                starts = getattr(request, "is_last_context_chunk", True)
+            else:
+                starts = owner is None or owner() is not request
+            if starts:
+                state.slot_owner[slot] = weakref.ref(request)
                 reset_slots.append(slot)
                 if active[-1]:
-                    seed_requests.append((slot, request, ignore_len))
+                    seed_requests.append(
+                        (slot, request, ignore_len, in_context))
 
         # Host-side gate for the apply pass: with no penalized request in the batch,
         # the whole vocab-sized rewrite is a no-op worth skipping.
@@ -1772,8 +1785,13 @@ class SpecMetadata:
             state.prompt_mask.index_fill_(0, reset_cuda, 0)
 
         # Seeded after the reset above, or the clear would wipe what we just wrote.
-        for slot, request, ignore_len in seed_requests:
-            prompt = self._request_prompt_tokens(request)
+        for slot, request, ignore_len, in_context in seed_requests:
+            prompt = self._request_prompt_tokens(request,
+                                                 prompt_only=in_context)
+            # The ignored prefix never reaches past the prompt into generated tokens.
+            prompt_len = getattr(request, "py_orig_prompt_len", None)
+            if prompt_len is not None:
+                ignore_len = min(ignore_len, prompt_len)
             if prompt is not None:
                 penalty_ops.seed_prompt(self, slot, prompt, ignore_len)
 
