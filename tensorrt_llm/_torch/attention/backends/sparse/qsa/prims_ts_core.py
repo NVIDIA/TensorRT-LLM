@@ -25,10 +25,6 @@ _PREFILL_ROUTE_BUCKET = 256
 # Cache padded host route offsets by row count and chunk-relative boundaries.
 # Evict the oldest insertion first. Cache hits do not refresh that order.
 _PREFILL_ROUTE_CACHE_SIZE = 256
-# Bound the number of cached prepared PrimTS plans in the process-wide core so
-# variable-length prefill shapes or KV pool rebuilds do not accumulate plans
-# without limit.
-_PLAN_CACHE_MAX_SIZE = 512
 # The wrapper re-prepares its launch, with a host readback of the route
 # offsets, whenever the q/out shape changes. Full chunks share one shape;
 # tail chunks are padded to this many rows so each padded shape keeps its
@@ -520,19 +516,8 @@ class _PrimsTSSparseCore:
                     kv_dtype=k_cache.dtype,
                     out_dtype=out_dtype,
                 )
-                if len(self._plans) >= _PLAN_CACHE_MAX_SIZE:
-                    evicted_key, evicted_plan = next(iter(self._plans.items()))
-                    evicted_prepared = evicted_plan.wrapper.prepared_plan
-                    if evicted_prepared is not None:
-                        evicted_offsets = evicted_prepared.attention_plan.qo_indptr
-                        if evicted_offsets is not None:
-                            evicted_offsets.record_stream(torch.cuda.current_stream(q.device))
-                    del self._plans[evicted_key]
-                    self.plan_drops += 1
                 plan = self._plans[key] = _Plan(wrapper)
             else:
-                # Refresh insertion order on hit so hot plans stay resident under LRU eviction.
-                self._plans[key] = self._plans.pop(key)
                 resources = _graph_resources.get()
                 if resources is not None or torch.cuda.is_current_stream_capturing():
                     # Retain the prepared state itself since the wrapper can replace it.
@@ -597,9 +582,9 @@ _CORE = _PrimsTSSparseCore()
 def clear_prims_ts_core(device_index: int | None = None) -> None:
     """Release cached plans, workspace, and route buffers held by the process-wide QSA PrimTS core.
 
-    Call after captured CUDA graphs have been reset and device work synchronized
-    (for example on executor teardown or KV-cache sleep) so old KV-pool plans
-    and high-water workspaces do not outlive the engine.
+    Call only after every CUDA graph that may replay a PrimTS launch is reset
+    and device work is synchronized. KV-cache sleep keeps its graphs; do not
+    call this function there or while another executor on the same device is live.
 
     Args:
         device_index: CUDA device index to clear, or ``None`` to clear all devices.
@@ -608,7 +593,7 @@ def clear_prims_ts_core(device_index: int | None = None) -> None:
 
 
 def plan_drops() -> int:
-    """How many times a new shared workspace has dropped the prepared plans of the process-wide core.
+    """How many times workspace growth or ``clear()`` dropped prepared plans of the process-wide core.
 
     The next eager run of each dropped shape prepares it again. A CUDA graph capture of that shape
     with no eager run first cannot, so a capture pass skips its eager forwards only when no plan
@@ -668,6 +653,8 @@ def prims_ts_sparse_gqa(
 __all__ = [
     "PrimsTSGraphResources",
     "capture_prims_ts_graph_resources",
+    "clear_prims_ts_core",
+    "plan_drops",
     "prims_ts_available",
     "prims_ts_sparse_gqa",
     "resolve_sparse_core_backend",

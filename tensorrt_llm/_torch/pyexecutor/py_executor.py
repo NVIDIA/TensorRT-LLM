@@ -3870,10 +3870,8 @@ class PyExecutor:
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
                 PyExecutor._synchronize_device(getattr(self, "device_id", None))
-            release_sparse = getattr(self, "_release_sparse_attention_caches",
-                                     None)
-            if callable(release_sparse):
-                release_sparse(device_index=getattr(self, "device_id", None))
+            PyExecutor._release_sparse_attention_caches(
+                device_index=getattr(self, "device_id", None))
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
         self._closed = True
@@ -4065,10 +4063,8 @@ class PyExecutor:
         if torch.cuda.is_available():
             PyExecutor._synchronize_device(getattr(self, "device_id", None))
         if release_model_owned_graphs:
-            release_sparse = getattr(self, "_release_sparse_attention_caches",
-                                     None)
-            if callable(release_sparse):
-                release_sparse(device_index=getattr(self, "device_id", None))
+            PyExecutor._release_sparse_attention_caches(
+                device_index=getattr(self, "device_id", None))
         # The guided decoders keep the native fill's threads until the process exits unless released here; captured
         # host functions would otherwise keep their factories alive.
         for guided in (getattr(self, "guided_decoder", None),
@@ -4113,16 +4109,14 @@ class PyExecutor:
 
     @staticmethod
     def _release_sparse_attention_caches(*,
-                                         device_index: Optional[int] = None,
-                                         include_qsa_core: bool = True) -> None:
-        """Release process-wide sparse-attention caches for the target device.
+                                         device_index: Optional[int] = None
+                                         ) -> None:
+        """Release process-wide DSA MQA-logits MemPools for the target device.
 
         Probes ``sys.modules`` without importing so executors that never use
-        DSA/QSA pay no import cost. Uses ``device_index`` when supplied (e.g.
-        ``self.device_id``) so cleanup on another thread targets the executor's
-        GPU rather than the calling thread's current device; falls back to
-        ``torch.cuda.current_device()`` when omitted. Safe to call on CPU-only
-        or uninitialized CUDA test doubles where ``current_device()`` raises.
+        DSA pay no import cost. Uses ``device_index`` when supplied (e.g.
+        ``self.device_id``) so cleanup targets the executor's GPU rather than
+        the calling thread's current device.
         """
         device_idx: Optional[int] = device_index
         if device_idx is None and torch.cuda.is_available():
@@ -4133,17 +4127,7 @@ class PyExecutor:
         dsa_indexer = sys.modules.get(
             "tensorrt_llm._torch.attention.backends.sparse.dsa.indexer")
         if dsa_indexer is not None:
-            release_mqa = getattr(dsa_indexer, "release_mqa_logits_pools", None)
-            if callable(release_mqa):
-                release_mqa(device_index=device_idx)
-        if include_qsa_core:
-            qsa_core = sys.modules.get(
-                "tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_core"
-            )
-            if qsa_core is not None:
-                clear_qsa = getattr(qsa_core, "clear_prims_ts_core", None)
-                if callable(clear_qsa):
-                    clear_qsa(device_index=device_idx)
+            dsa_indexer.release_mqa_logits_pools(device_index=device_idx)
 
     def _shutdown_preserved_kv_cache_managers(self) -> None:
         """Shut down KV cache managers left alive by an earlier preserved release."""
@@ -4440,10 +4424,8 @@ class PyExecutor:
                 self._sleep_guard_managers.append(manager)
         # Drop cached private MQA-logits MemPools on sleep so reserved segments
         # are returned to the driver alongside released KV cache backing.
-        self._release_sparse_attention_caches(
-            device_index=getattr(self, "device_id", None),
-            include_qsa_core=False,
-        )
+        PyExecutor._release_sparse_attention_caches(
+            device_index=getattr(self, "device_id", None))
 
     def _restore_sleep_internal_caches(self) -> None:
         """Rebuild prior internal requests before the rank can acknowledge wake.

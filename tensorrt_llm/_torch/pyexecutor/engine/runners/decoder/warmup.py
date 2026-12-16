@@ -1820,16 +1820,13 @@ class DecoderWarmup:
         dsa_indexer = sys.modules.get("tensorrt_llm._torch.attention.backends.sparse.dsa.indexer")
         if dsa_indexer is None:
             return
-        release_mqa = getattr(dsa_indexer, "release_mqa_logits_pools", None)
-        if not callable(release_mqa):
-            return
         device_idx: int | None = None
         if torch.cuda.is_available():
             try:
                 device_idx = torch.cuda.current_device()
             except RuntimeError:
                 device_idx = None
-        release_mqa(device_index=device_idx)
+        dsa_indexer.release_mqa_logits_pools(device_index=device_idx)
 
     def _run_mamba_hybrid_warmup(self, resource_manager: ResourceManager) -> None:
         """Pre-JIT the Mamba SSD multi-seq + HAS_INITSTATES=True Triton kernels.

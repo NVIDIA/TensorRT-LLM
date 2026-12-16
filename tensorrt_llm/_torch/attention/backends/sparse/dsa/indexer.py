@@ -138,10 +138,9 @@ def _run_mqa_logits(
 def release_mqa_logits_pools(device_index: int | None = None) -> None:
     """Drop cached private ``torch.cuda.MemPool`` instances for eager compressed MQA logits.
 
-    Once no live logits tensor references the pool, dropping the ``MemPool``
-    allows PyTorch's caching allocator to return its reserved segments to the
-    CUDA driver instead of stranding them outside the default pool across
-    warmup, sleep, or engine teardown.
+    Drop the pool once no live logits tensor references it. PyTorch's caching
+    allocator can then return its reserved segments to the CUDA driver instead
+    of stranding them across warmup, sleep, or teardown.
 
     Args:
         device_index: CUDA device index to clear, or ``None`` to clear all devices.

@@ -943,11 +943,10 @@ def test_metadata_module_mismatch_falls_back_to_triton(monkeypatch) -> None:
 
 
 @pytest.mark.cpu_only
-def test_qsa_prims_ts_core_clear_and_plan_lru_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_PrimsTSSparseCore bounds _plans via LRU eviction and releases device state on clear()."""
+def test_qsa_prims_ts_core_clear_and_unbounded_plans(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_PrimsTSSparseCore releases device state on clear() and retains steady-state plans."""
     core = prims_ts_core._PrimsTSSparseCore()
     monkeypatch.setattr(prims_ts_core, "_CORE", core)
-    monkeypatch.setattr(prims_ts_core, "_PLAN_CACHE_MAX_SIZE", 2)
 
     recorded_streams: list[object] = []
 
@@ -1012,10 +1011,8 @@ def test_qsa_prims_ts_core_clear_and_plan_lru_cap(monkeypatch: pytest.MonkeyPatc
     assert core._unmanaged_graph_resources == {}
     assert core.plan_drops == 2
 
-    # 2. Plan cache evicts the least-recently-used entry once _PLAN_CACHE_MAX_SIZE is reached
-    #    and bumps plan_drops so skip_capture_warmup does not skip eager pre-passes.
-    drops_before_lru = core.plan_drops
-    recorded_streams.clear()
+    # 2. Steady-state runs do not evict earlier plans or bump plan_drops under a count cap.
+    drops_before_runs = core.plan_drops
     orig_zeros = torch.zeros
     orig_empty = torch.empty
     monkeypatch.setattr(
@@ -1035,37 +1032,37 @@ def test_qsa_prims_ts_core_clear_and_plan_lru_cap(monkeypatch: pytest.MonkeyPatc
     q = orig_zeros((4, 2, 16), dtype=torch.bfloat16)
     k1 = orig_zeros((1, 2, 4, 16), dtype=torch.bfloat16)
     v1 = orig_zeros((1, 2, 4, 16), dtype=torch.bfloat16)
-    k2 = orig_zeros((1, 2, 4, 16), dtype=torch.bfloat16)
-    k3 = orig_zeros((1, 2, 4, 16), dtype=torch.bfloat16)
     bt = orig_zeros((4, 1), dtype=torch.int32)
     bids = orig_zeros((4, 1), dtype=torch.int32)
     seq_lens = torch.ones((4,), dtype=torch.int32)
     out = torch.zeros_like(q)
-    for kc in (k1, k2, k1, k3):
+    first_plan = None
+    for idx in range(520):
         core.run(
             q,
-            kc,
+            k1,
             v1,
             bt,
             bids,
             page_size=4,
-            max_seq_len_kv=64,
+            max_seq_len_kv=64 + idx * 4,
             softmax_scale=0.25,
             is_decode=True,
             seq_lens=seq_lens,
             out=out,
         )
-    assert len(core._plans) == 2
-    remaining_k_ptrs = {key[1] for key in core._plans}
-    assert remaining_k_ptrs == {k1.data_ptr(), k3.data_ptr()}
-    assert recorded_streams == ["stream-0"]
-    assert core.plan_drops == drops_before_lru + 1
+        if idx == 0:
+            first_plan = next(iter(core._plans.values()))
+    assert len(core._plans) == 520
+    assert first_plan in core._plans.values()
+    assert core.plan_drops == drops_before_runs
 
 
 @pytest.mark.cpu_only
 def test_dsa_mqa_logits_pools_register_and_release(monkeypatch: pytest.MonkeyPatch) -> None:
     """_mqa_logits_pool registers MemPool with the memory monitor and release_mqa_logits_pools drops it."""
     import contextlib
+    from collections.abc import Iterator
 
     from tensorrt_llm._torch.attention.backends.sparse.dsa import indexer as dsa_indexer
     from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
@@ -1080,7 +1077,7 @@ def test_dsa_mqa_logits_pools_register_and_release(monkeypatch: pytest.MonkeyPat
             created_pools.append(self)
 
     @contextlib.contextmanager
-    def _fake_use_mem_pool(pool: object, *, device: object = None):
+    def _fake_use_mem_pool(pool: object, *, device: object = None) -> Iterator[None]:
         used_pools.append((pool, device))
         yield
 
