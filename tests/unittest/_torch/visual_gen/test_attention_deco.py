@@ -1551,6 +1551,21 @@ def test_deco_delegates_unsupported_calls(
     assert not out[~prefix].any()
     assert _relative_error(out[prefix], ref[prefix]) < 2e-2
 
+    # So does a delegated call with keys of another length: a mask with holes reads as the prefix
+    # of its count of keys, whatever the padded keys hold, and a sample without valid keys returns
+    # zeros.
+    holed = torch.ones(2, 128, dtype=torch.bool, device=device)
+    holed[0, 10:40] = False
+    holed[1] = False
+    prefix = torch.arange(128, device=device)[None] < holed.sum(dim=1, keepdim=True)
+    q2, k2, v2 = (x.expand(2, -1, -1, -1).half() for x in (q, k[:, :128], v[:, :128]))
+    nan_k, nan_v = (x.masked_fill(~prefix[:, :, None, None], float("nan")) for x in (k2, v2))
+    out = attn.forward(q2, nan_k, nan_v, key_padding_mask=holed)
+    assert torch.equal(out, attn.forward(q2, k2, v2, key_padding_mask=prefix))
+    ref = _sdpa(q2[:1], k2[:1], v2[:1], attn_mask=prefix[:1, None, None, :])
+    assert _relative_error(out[:1], ref) < 2e-2
+    assert not out[1].any()
+
     # Only the two calls with a key mask of keys of another length reach the kernels.
     assert len(kernel_calls) == 2
     # The layer notes once, whatever its later calls are delegated for.

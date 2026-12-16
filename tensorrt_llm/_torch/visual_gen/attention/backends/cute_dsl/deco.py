@@ -213,18 +213,23 @@ class DeCoAttention(AttentionBackend):
     def _delegate(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
     ) -> torch.Tensor:
-        """Run VANILLA in its native HND layout and zero padded self-attention outputs."""
+        """Run VANILLA in its native HND layout, reading a key padding mask as the kernels do: one
+        prefix of keys per sample, with zero rows for padded queries and samples without valid keys."""
         mask = kwargs.get("key_padding_mask")
         padded = None
-        if mask is not None and q.shape[1] == k.shape[1] == v.shape[1]:
+        if mask is not None and k.shape[1] == v.shape[1]:
             lengths = mask.sum(dim=1, dtype=torch.int32)
-            positions = torch.arange(q.shape[1], dtype=torch.int32, device=q.device)
+            positions = torch.arange(k.shape[1], dtype=torch.int32, device=q.device)
             valid = positions < lengths[:, None]
             kwargs["key_padding_mask"] = valid
-            padded = ~valid[:, :, None, None]
+            dropped = ~valid[:, :, None, None]
             # A NaN in a padded key or value can propagate through SDPA even at zero weight.
-            k = k.masked_fill(padded, 0)
-            v = v.masked_fill(padded, 0)
+            k = k.masked_fill(dropped, 0)
+            v = v.masked_fill(dropped, 0)
+            if q.shape[1] == k.shape[1] and kwargs.get("kv_token_tags") is None:
+                padded = dropped
+            else:
+                padded = (lengths == 0)[:, None, None, None]
         out = self._vanilla.forward(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), **kwargs
         ).transpose(1, 2)
