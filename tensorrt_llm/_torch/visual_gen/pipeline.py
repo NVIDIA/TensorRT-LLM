@@ -359,6 +359,9 @@ class BasePipeline(nn.Module):
     # warmup did not reach, such as a later sparse-attention phase) run without graphs and
     # log a warning once per new input.
     supports_blockwise_cuda_graphs: bool = False
+    # [completed, total] steps of each denoise loop of the current request; the executor sets
+    # a fresh list per request and logs it. None (warmup and direct calls): not recorded.
+    denoise_progress: Optional[List[List[int]]] = None
 
     @classmethod
     def resolve_variant(cls, config: "DiffusionPipelineConfig") -> Type["BasePipeline"]:
@@ -2143,6 +2146,9 @@ class BasePipeline(nn.Module):
                 extra_stream_schedulers[name] = stream_scheduler
 
         start_time = time.time()
+        progress = [0, total_steps]
+        if self.denoise_progress is not None:
+            self.denoise_progress.append(progress)
 
         for i, t in self._profile_denoise_steps(timesteps):
             step_start = time.time()
@@ -2212,6 +2218,7 @@ class BasePipeline(nn.Module):
 
             if post_step_fn is not None:
                 latents, extra_stream_latents = post_step_fn(latents, extra_stream_latents)
+            progress[0] = i + 1
 
             # Logging
             if self.rank == 0:

@@ -141,6 +141,13 @@ def _release_references(params: VisualGenParams) -> None:
         setattr(params, field, None)
 
 
+def _log_engine_request(video_id: str, handle: "VisualGenResult") -> None:
+    """Name the engine request that runs this job; the worker's per-request lines carry its id."""
+    logger.info(
+        "visual_gen_request: " + json.dumps({"job_id": video_id, "request_id": handle.request_id})
+    )
+
+
 class _VideoRoutesMixin:
     """Mixin providing the eight video-generation endpoints.
 
@@ -186,6 +193,7 @@ class _VideoRoutesMixin:
                 handle = await asyncio.to_thread(
                     self.generator.generate_async, request.prompt, params
                 )
+                _log_engine_request(video_id, handle)
                 _release_references(params)
                 output = await handle.aresult()
             except ValidationError as exc:
@@ -419,6 +427,7 @@ class _VideoRoutesMixin:
             # Awaited before the 202, so bad media / unknown extra_params are a
             # 400 rather than a queued job that later fails.
             handle = await asyncio.to_thread(self.generator.generate_async, request.prompt, params)
+            _log_engine_request(video_id, handle)
             _release_references(params)
 
             # Persist the queued job before scheduling the background task so

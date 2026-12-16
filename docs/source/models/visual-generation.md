@@ -143,6 +143,8 @@ video_encoding_config:
   x264_crf: 18
 ```
 
+The server log records the work it did as JSON lines, so a run can be checked against its configuration without the prompts: `visual_gen_args:` (selected resolved settings, including the MP4 encoder settings, once at startup; it leaves out the model location and the LoRA adapter settings except whether one is enabled, and it shows each free-form dict, such as `pipeline_config`, only as its number of entries), `visual_gen_engine:` (what the loaded pipeline runs with, including the transformers' parameter dtypes, once from rank 0), `visual_gen_request:` (the engine request id of each `/v1/videos` job) and `visual_gen_denoise:` (each request's resolved size, frame count, frame rate, step count and seed, and the denoise steps it completed, from rank 0).
+
 ### Reference Inputs
 
 Qwen-Image-Layered supports BF16 image-conditioned layer decomposition through

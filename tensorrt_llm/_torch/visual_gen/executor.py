@@ -3,6 +3,7 @@
 
 import asyncio
 import atexit
+import json
 import os
 import queue
 import socket
@@ -19,6 +20,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import zmq
+from pydantic import BaseModel
 from torch.distributed.constants import default_pg_timeout
 
 from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
@@ -300,6 +302,53 @@ def get_ip_address() -> str:
         s.close()
 
 
+# VisualGenArgs fields that the startup line records. ``model``, ``revision`` and the
+# LoRA adapter location stay out of it.
+_LOGGED_ARGS_FIELDS = (
+    "attention_config",
+    "batching_config",
+    "cache_config",
+    "compilation_config",
+    "cpu_offload_config",
+    "cuda_graph_config",
+    "enable_layerwise_nvtx_marker",
+    "parallel_config",
+    "pipeline_config",
+    "quant_config",
+    "torch_compile_config",
+    "vae_config",
+    "video_encoding_config",
+)
+
+
+def _log_fields(model: BaseModel, names: Any) -> Dict[str, Any]:
+    """JSON values of ``model``'s fields ``names`` for the startup line: nested typed models field
+    by field, and a free-form dict as its number of entries, since its keys and values can be
+    paths."""
+    record = {}
+    for name in names:
+        value = getattr(model, name)
+        if isinstance(value, BaseModel):
+            record[name] = _log_fields(value, type(value).model_fields)
+        elif isinstance(value, dict):
+            record[name] = len(value)
+        else:
+            record[name] = model.model_dump(mode="json", include={name})[name]
+    return record
+
+
+def visual_gen_args_log_record(args: VisualGenArgs) -> Dict[str, Any]:
+    """The settings that the ``visual_gen_args`` startup line records.
+
+    The record holds the fields in ``_LOGGED_ARGS_FIELDS``. A free-form dict in them, at any
+    depth, shows as its number of entries. A LoRA adapter shows as enabled, without its
+    location.
+    """
+    record = _log_fields(args, _LOGGED_ARGS_FIELDS)
+    record["runtime_lora_enabled"] = args.runtime_lora_config is not None
+    return record
+
+
 def _detect_external_launch() -> Optional[Tuple[int, int, int, str, int]]:
     """Detect whether the process was launched by an external distributed launcher.
 
@@ -558,6 +607,8 @@ class DiffusionExecutor:
         try:
             self.memory_monitor.arm()
             logger.info(f"Worker {self.device_id}: Pipeline ready")
+            if self.rank == 0:
+                self._log_engine()
 
             # Sync all workers
             dist.barrier()
@@ -675,7 +726,80 @@ class DiffusionExecutor:
                     f"Dynamic batch: requests={req.batch_info.request_ids}, "
                     f"images={sum(req.batch_info.sample_counts)}"
                 )
-            self.process_request(req)
+            self.pipeline.denoise_progress = []
+            try:
+                self.process_request(req)
+            finally:
+                if self.rank == 0:
+                    self._log_denoise(req)
+                self.pipeline.denoise_progress = None
+
+    def _log_engine(self) -> None:
+        """One ``visual_gen_engine`` line: the settings the loaded pipeline runs with.
+
+        ``dit_dtypes`` are the dtypes of the transformers' floating-point parameters as loaded,
+        so a quantized or cast checkpoint shows here whatever the config asked for.
+        """
+        args = self.visual_gen_args
+        pipeline = self.pipeline
+        attention = args.attention_config
+        quant = args.quant_config
+        quant_algo = quant.get("quant_algo") if isinstance(quant, dict) else quant.quant_algo
+        dtypes = set()
+        for name in getattr(pipeline, "transformer_components", None) or ():
+            module = getattr(pipeline, name, None)
+            if isinstance(module, torch.nn.Module):
+                dtypes.update(
+                    str(p.dtype).removeprefix("torch.")
+                    for p in module.parameters()
+                    if p.is_floating_point()
+                )
+        engine = {
+            "pipeline": type(pipeline).__name__,
+            "world_size": self.world_size,
+            "ulysses_size": args.parallel_config.ulysses_size,
+            "tp_size": args.parallel_config.tp_size,
+            "cfg_size": args.parallel_config.cfg_size,
+            "dit_dtypes": sorted(dtypes),
+            "attention_backend": attention.backend,
+            "quant_algo": quant_algo,
+            "quant_attention": attention.quant_attention_config is not None,
+            "sparse_attention": attention.sparse_attention_config is not None,
+            "step_cache": args.cache_config is not None,
+            "lora": args.runtime_lora_config is not None,
+            "cpu_offload": bool(args.cpu_offload_config.enable),
+            "torch_compile": bool(args.torch_compile_config.enable),
+            "cuda_graphs": bool(args.cuda_graph_config.enable),
+        }
+        logger.info("visual_gen_engine: " + json.dumps(engine, default=str, sort_keys=True))
+
+    def _log_denoise(self, req: DiffusionRequest) -> None:
+        """One ``visual_gen_denoise`` line per request: the parameters it ran with and the
+        denoise steps it completed, keyed by the id the server logged for its job."""
+        params = req.params
+        loops = self.pipeline.denoise_progress or []
+        record = {
+            "width": params.width,
+            "height": params.height,
+            "num_frames": params.num_frames,
+            "fps": params.frame_rate,
+            "num_inference_steps": params.num_inference_steps,
+            "completed": sum(completed for completed, _ in loops),
+            "total": sum(total for _, total in loops),
+            "loops": len(loops),
+        }
+        # A merged batch runs the first request's params, but each request keeps its own seed.
+        if req.batch_info:
+            seeds = zip(req.batch_info.request_ids, req.batch_info.seeds, strict=True)
+        else:
+            seeds = ((req.request_id, params.seed),)
+        for request_id, seed in seeds:
+            logger.info(
+                "visual_gen_denoise: "
+                + json.dumps(
+                    {"request_id": request_id, "seed": seed, **record}, default=str, sort_keys=True
+                )
+            )
 
     def _merge_defaults(self, req: DiffusionRequest):
         """Fill ``None`` fields in *req.params* with pipeline-specific defaults.
