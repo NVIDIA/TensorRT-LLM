@@ -219,6 +219,13 @@ class KvBalancedAdmissionPlanner(Protocol):
     Used by ``DefaultADPRouter`` in place of its own window and planner when
     ``attention_dp_config.enable_kv_balanced_admission`` is on. Every rank calls it
     with the same all-gathered inputs, so it must be deterministic.
+
+    Optional per-rank state: a planner that also defines
+    `rank_payload(active_requests) -> list[int]` gets, on every rank, the ints
+    each rank's call returned for its own active requests (those its rank state
+    counts), gathered with the rank states, as `plan(..., rank_payloads=...)`
+    (indexed by rank). It is called only while KV-balanced admission is on. Every
+    call on every rank must return the same number of ints.
     """
 
     def window(self, max_new_requests: int, free_slots: int) -> int:
@@ -400,6 +407,12 @@ class RuntimeHooks:
     # worker subclass; it changes the acceptance length, so its load-time switch
     # TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE stays.
     dspark_ancestral_override: bool = False
+    # Under attention DP the ranks agree on whether a one-model speculative step samples greedily (the group AND of
+    # the all-greedy flags, before the CUDA graph key is built), as under LM-head TP: the model's sampled draft path
+    # runs a collective across the ranks, so every rank must take the same path.
+    # MV2-EXCEPTION(modelcore): engine executor loop - adp_group_sampling_agreement: the decoder runner exchanges the
+    # all-greedy flags before the graph key; the key is the engine's.
+    adp_group_sampling_agreement: bool = False
     # MiniMax-M3 MSA metadata preparation.
     msa: MsaRuntimePolicy = MsaRuntimePolicy()
     # Device memory, in bytes, the executor leaves outside the PyTorch cap for driver allocations made after
@@ -492,6 +505,11 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_aging: shortest-uncached-first aging and started-request
     # protection; context ordering is the scheduler's.
     ctx_srpt_aging: bool = False
+    # With ctx_srpt_aging: the scheduling passes a waiting context request ages after, in place of 600 (None keeps
+    # 600). TLLM_CTX_SRPT_MAX_WAIT_PASSES still sets it either way.
+    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_max_wait_passes: the aging threshold of shortest-uncached-
+    # first ordering; context ordering is the scheduler's.
+    ctx_srpt_max_wait_passes: Optional[int] = None
     # Replay a failed first context chunk's outcome (SKIP or preemption) while the pool's page counts are unchanged,
     # instead of a real attempt every pass (chunked prefill only). Passed to the KV cache manager V2 scheduler;
     # TRTLLM_CTX_OOP_RETRY_GATE=1 / 0 turns it on / off either way.
@@ -535,6 +553,77 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV transfer - bounce_scatter_on_order_stream: NIXL bounce scatter on the
     # execution stream / copy engine / default priority; applied before the transfer agent is created.
     bounce_scatter_on_order_stream: bool = False
+    # Under attention DP, the next iteration's request fetch (rank-state gather, request broadcast, routing, request
+    # construction) runs right after the forward launch, overlapping the GPU step, and the next schedule takes its
+    # requests instead of fetching. Each iteration still holds one fetch and the waiting queue is popped in the same
+    # order. Refused (logged) with context parallelism, a KV connector, conditional attention DP, the packed loop-head
+    # exchange or post-launch admission builds. Read by this model's executor at construction.
+    # MV2-EXCEPTION(modelcore): engine executor loop - adp_fetch_after_launch: the fetch moves after the launch; the
+    # loop is the executor's.
+    adp_fetch_after_launch: bool = False
+    # Per-slice wait deadline, in seconds, of the native KV sender's writes without physical ownership: a slice still
+    # in flight past it is parked (its pages and in-flight reservation stay held) so the sender worker serves the
+    # slices queued behind it, and it completes or fails through the normal delivery once the transfer agent reports a
+    # terminal state; slices of its (request, peer) stream wait behind it. None waits for every slice. Applied before
+    # the KV cache transceiver is created (transfer.set_model_send_slice_deadline).
+    # MV2-EXCEPTION(modelcore): engine KV transfer - kv_send_slice_deadline_s: the sender's per-slice wait; applied
+    # before the transceiver is created.
+    kv_send_slice_deadline_s: Optional[float] = None
+    # A generation update of the KV cache manager V2 whose history no longer fits its cache (under attention DP a
+    # vetoed iteration can revert the capacity growth, or recycle the pad dummy's cache, before the held batch is
+    # processed) is clamped or skipped instead of raising "history length cannot exceed capacity"; a skipped update
+    # leaves the request at most the draft width of slack. Set on this model's target and draft managers by the KV
+    # cache creator (KVCacheManagerV2.enable_generation_resize_guard).
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - adp_resize_guard: a generation update that does not fit its
+    # cache is clamped or skipped; the resize is the manager's.
+    adp_resize_guard: bool = False
+    # A disaggregated worker counts its in-flight KV sends and its buffered transfer-failure responses as live work in
+    # the executor's idle vote (fleet-wide under attention DP), so it neither blocks on the request queue with sends
+    # outstanding nor leaves a failed request's response unsent, and it reaps finished sends before the transfer
+    # timeout check, so a send that finished while the loop sat idle is not reported as timed out. Read by this
+    # model's executor at construction.
+    # MV2-EXCEPTION(modelcore): engine executor loop - kv_send_reap: in-flight KV sends count as live work in the idle
+    # vote and are reaped before the timeout check; both are the executor's.
+    kv_send_reap: bool = False
+    # The one-model speculative metadata re-uploads its per-request slot-id table (batch_slot_ids, read by rejection
+    # sampling and the penalties) only when the batch's slot ids change, instead of copying it every step.
+    # MV2-EXCEPTION(modelcore): engine speculative metadata - spec_slot_ids_changed_only: the shared SpecMetadata skips
+    # an unchanged slot-id upload; the upload is the metadata's.
+    spec_slot_ids_changed_only: bool = False
+    # The KV cache estimation pass builds its probe managers (target and draft) with no host tier (host_cache_size
+    # 0) instead of the automatic one, whose host memory stays resident after the probe; the final managers keep
+    # the configured tiers. Read by the KV cache creator.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_estimation_without_host_tier: the estimation probes' tier
+    # layout; the probes are built by the KV cache creator before the model serves.
+    kv_estimation_without_host_tier: bool = False
+    # Largest GPU physical piece, in MiB (a power of two from 2 to 512), the KV cache manager V2 maps its GPU tier in;
+    # the piece grows with the quota up to it. Fewer, larger mappings for a large pool. None keeps the native default
+    # (32 MiB). Set process-wide by the KV cache creator before any sizing (set_gpu_phys_piece_max_mib).
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_gpu_phys_piece_max_mib: the GPU tier's mapping unit; set
+    # before any pool is sized.
+    kv_gpu_phys_piece_max_mib: Optional[int] = None
+    # Request admission checks a prompt's token range with one unsigned maximum per token instead of two comparisons
+    # (LlmRequest::checkTokenIdRange single_pass; same result). Read by this model's executor at construction.
+    # MV2-EXCEPTION(modelcore): engine executor loop - lean_request_admission: admission's token-range check; request
+    # admission is the executor's.
+    lean_request_admission: bool = False
+    # Every AllReduce with the AUTO strategy takes the native size and world-size heuristic instead of the autotuned
+    # tactic, so every rank and every start picks the same strategy for a shape. Armed process-wide by the executor
+    # (the AllReduce modules of shared layers do not know the model).
+    # MV2-EXCEPTION(modelcore): engine communication - allreduce_size_heuristic: the AllReduce strategy choice of
+    # shared layers; armed by the executor before warmup.
+    allreduce_size_heuristic: bool = False
+    # Never mix context chunks and generation rows in one step: a step that would carry both runs the context chunks
+    # alone (with the whole token budget) and the generation rows run in the next step, which is decode-only. Passed
+    # to the KV cache manager V2 scheduler.
+    # MV2-EXCEPTION(modelcore): engine scheduler - no_mix_steps: context-only and decode-only steps; step composition
+    # is the scheduler's.
+    no_mix_steps: bool = False
+    # With no_mix_steps: after each context step, this many decode-only steps run before context is admitted again
+    # (0: context is admitted on every step that has it).
+    # MV2-EXCEPTION(modelcore): engine scheduler - no_mix_decode_interval: decode-only steps after a context step;
+    # step composition is the scheduler's.
+    no_mix_decode_interval: int = 0
     # Prefill CUDA graph token buckets the model adds to the configured capture list (breakable backend only; each
     # one at most the engine's capturable ceiling). They extend a configured list and never start prefill graphs on
     # their own: an empty configured list stays empty. Applied once by the engine (apply_prefill_capture_hooks).

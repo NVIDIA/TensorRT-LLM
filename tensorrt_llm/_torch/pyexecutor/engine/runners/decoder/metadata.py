@@ -203,6 +203,7 @@ class DecoderMetadata:
         self.spec_metadata.pack_rng_uploads = self.runtime_hooks.pack_spec_rng_uploads
         self.spec_metadata.skip_verify_row_gather = self.runtime_hooks.skip_verify_row_gather
         self.spec_metadata.tail_bookkeep = self.runtime_hooks.spec_tail_bookkeep
+        self.spec_metadata.slot_ids_changed_only = self.runtime_hooks.spec_slot_ids_changed_only
         # Per-model opt-ins: set on this model's metadata and spec worker, never process-wide.
         self.spec_metadata.context_onehot_index_fill = self.runtime_hooks.context_onehot_index_fill
         if self.runtime_hooks.dspark_ancestral_override:
@@ -501,6 +502,7 @@ def sync_group_all_greedy_sample(
     cuda_graph_runner: CUDAGraphRunner | None = None,
     batch: ScheduledRequests | None = None,
     confidence_enabled: bool = False,
+    model_requires_agreement: bool = False,
 ) -> None:
     """All-gather the per-rank greedy flags and store the group AND.
 
@@ -520,15 +522,19 @@ def sync_group_all_greedy_sample(
     group. Their flags ride the padding exchange of ``batch``'s forward
     (``one_model_sampling_mode``), which every rank runs before the key;
     only without one (CUDA graphs off) do they take the exchange here.
+
+    With `model_requires_agreement` (RuntimeHooks.adp_group_sampling_agreement),
+    attention-DP ranks agree as under LM-head TP.
     """
     shard_sampling = samples_from_adp_head_shards(spec_metadata, mapping)
     # enable_lm_head_tp_in_adp implies enable_attention_dp (asserted in
     # Mapping.__init__), so ADP needs no separate check here. Confidence needs the
     # same group-uniform rejection decision even without LM-head TP.
+    model_group = model_requires_agreement and mapping.enable_attention_dp
     if not (
         (
             spec_metadata.use_rejection_sampling
-            and (mapping.enable_lm_head_tp_in_adp or confidence_enabled)
+            and (mapping.enable_lm_head_tp_in_adp or confidence_enabled or model_group)
         )
         or shard_sampling
     ):

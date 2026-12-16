@@ -393,7 +393,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     auto const& gpuTierConfig = std::get<GpuCacheTierConfig>(config.cacheTiers[kHotLevel]);
     size_t const gpuQuota = cacheTierQuota(config.cacheTiers[kHotLevel]);
-    size_t const gpuTierGranularity = tierAllocationGranularity(CacheTier::GPU_MEM, gpuQuota);
+    size_t const gpuTierGranularity
+        = tierAllocationGranularity(CacheTier::GPU_MEM, gpuQuota, gpuTierConfig.maxPhysPieceExponent);
     mNumLocalityDomains = resolveNumLocalityDomains(gpuTierConfig.enableLocalityDomains);
     if (mNumLocalityDomains > 1)
     {

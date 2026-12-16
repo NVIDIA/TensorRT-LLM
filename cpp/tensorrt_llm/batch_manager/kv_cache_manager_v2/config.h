@@ -37,11 +37,19 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 // Cache tier configuration structs (mirrors _config.py)
 // ---------------------------------------------------------------------------
 
+//! Default exponent of the largest GPU physical piece: 2 MiB << 4 = 32 MiB.
+inline constexpr int kDefaultGpuPhysPieceMaxExponent = 4;
+//! Largest supported exponent: 2 MiB << 8 = 512 MiB.
+inline constexpr int kMaxGpuPhysPieceMaxExponent = 8;
+
 struct GpuCacheTierConfig
 {
     size_t quota = 0; // bytes
     // Place KV pages in per-locality-domain physical memory when the device exposes locality domains.
     bool enableLocalityDomains = false;
+    //! Exponent of the largest physical piece the GPU tier maps (2 MiB << exponent); the piece grows with the
+    //! quota up to it (tierAllocationGranularity).
+    int maxPhysPieceExponent = kDefaultGpuPhysPieceMaxExponent;
 
     [[nodiscard]] CacheTier tier() const noexcept
     {
@@ -52,6 +60,9 @@ struct GpuCacheTierConfig
     {
         if (quota == 0)
             throw std::invalid_argument("GpuCacheTierConfig: quota must be > 0");
+        TLLM_CHECK_WITH_INFO(maxPhysPieceExponent >= 0 && maxPhysPieceExponent <= kMaxGpuPhysPieceMaxExponent,
+            "GpuCacheTierConfig: maxPhysPieceExponent must be in [0, %d], got %d", kMaxGpuPhysPieceMaxExponent,
+            maxPhysPieceExponent);
     }
 };
 

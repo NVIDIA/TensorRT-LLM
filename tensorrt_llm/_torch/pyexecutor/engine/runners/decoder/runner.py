@@ -884,6 +884,7 @@ class DecoderRunner(ScheduledModelRunner):
                     cuda_graph_runner=self.cuda_graph_runner,
                     batch=padded_graph_requests,
                     confidence_enabled=self._dspark_confidence_enabled,
+                    model_requires_agreement=self.runtime_hooks.adp_group_sampling_agreement,
                 )
                 validate_dspark_draft_sampling(
                     spec_metadata,

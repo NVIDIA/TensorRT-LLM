@@ -1045,6 +1045,11 @@ class SpecMetadata:
     # a greedy rank pulled onto the advanced path still samples greedily via
     # its sentinel params.
     group_all_greedy_sample: Optional[bool] = None
+    # [flush]: a model's flush of draft probabilities left pending by the last
+    # captured step, called with draft_probs before input preparation writes its
+    # padding rows; [None] when nothing is pending. The one-slot list is shared
+    # with the create_cuda_graph_metadata copies, so setting [0] once suffices.
+    draft_probs_flush: list = field(default_factory=lambda: [None], repr=False)
     # This rank's batch has only greedy and temperature-only rows (the scan's local value), and
     # its group-synchronized AND when attention-DP ranks sample from shards of a shared head
     # (``sync_group_all_greedy_sample``; None = no group sync).
@@ -1259,6 +1264,15 @@ class SpecMetadata:
     # Used to scatter draft probs by slot at write time and gather them by slot
     # at the next iter's verify. Shape: [max_num_requests], dtype=long.
     batch_slot_ids: Optional[torch.Tensor] = None
+    # Re-upload batch_slot_ids only when the batch's slot ids change
+    # (RuntimeHooks.spec_slot_ids_changed_only).
+    slot_ids_changed_only: bool = False
+    # [buffer, ids]: the slot ids last copied and the buffer they went into.
+    # Nothing else writes batch_slot_ids, so equal ids into the same buffer mean
+    # equal device values. A list for the reason _sampling_params_signature is
+    # one: the graph views share batch_slot_ids too.
+    _batch_slot_ids_last: list = field(default_factory=lambda: [None, None],
+                                       repr=False)
     # Draft probs expanded to the target vocab size. Zero-filled once at
     # prepare(); each rejection iter overwrites only the d2t-selected positions
     # (or [:draft_vocab] when there is no d2t).
@@ -1348,6 +1362,26 @@ class SpecMetadata:
             self._rng_window_counter[key] = step + 1
             offsets.append(base + step * window)
         return offsets
+
+    def _upload_batch_slot_ids(self, per_request_slot_ids) -> None:
+        """Copy the batch's slot ids into ``batch_slot_ids``.
+
+        With ``slot_ids_changed_only`` the copy is skipped when the same ids were
+        last copied into this same buffer (nothing else writes it, so it already
+        holds them); otherwise this is the plain copy and no record is kept.
+        """
+        if self.slot_ids_changed_only:
+            key = tuple(per_request_slot_ids)
+            last = self._batch_slot_ids_last
+            if last[0] is self.batch_slot_ids and last[1] == key:
+                return
+            last[0], last[1] = self.batch_slot_ids, key
+        step_inputs.copy_metadata_(
+            self.batch_slot_ids[:len(per_request_slot_ids)],
+            torch.tensor(per_request_slot_ids,
+                         dtype=torch.long,
+                         pin_memory=prefer_pinned()),
+        )
 
     def _populate_request_rng_state(
         self,
@@ -1800,6 +1834,9 @@ class SpecMetadata:
                 or not getattr(self, "use_rejection_sampling", False)
                 or self.draft_probs is None):
             return
+        flush = self.draft_probs_flush[0]
+        if flush is not None:
+            flush(self.draft_probs)
         onehot_vocab = (self.draft_probs_last_dim if self.draft_probs_last_dim
                         > 0 else self.draft_probs_vocab_size)
         # The last draft_probs row is the shared scratch row (dummy_slot_row).
@@ -2115,12 +2152,7 @@ class SpecMetadata:
         # same table to map logits rows back to their slot, so they enable it too.
         if (self.use_rejection_sampling or self.enable_penalty
                 or self.watermark_ready) and self.batch_slot_ids is not None:
-            step_inputs.copy_metadata_(
-                self.batch_slot_ids[:len(per_request_slot_ids)],
-                torch.tensor(per_request_slot_ids,
-                             dtype=torch.long,
-                             pin_memory=prefer_pinned()),
-            )
+            self._upload_batch_slot_ids(per_request_slot_ids)
 
         # Penalties are independent of the greedy/advanced split -- they rewrite the
         # logits before sampling, so an all-greedy batch is penalized too (its argmax
@@ -2353,11 +2385,42 @@ def _fill_onehot_draft_prob_rows(draft_probs: torch.Tensor, slots: torch.Tensor,
     draft_probs[:, :draft_len, 0].index_fill_(0, slots, 1.0)
 
 
+class SpecTail(Protocol):
+    """A model's replacement of a one-model speculative step's tail (verify, KV rewind, next inputs).
+
+    Installed on the worker with `SpecWorkerBase.enable_spec_tail`; owned by
+    the model, which the worker only calls. Each method either does the stock
+    method's work, leaving every tensor and attribute the stock method writes
+    exactly as it would, and returns its result, or declines (None / False,
+    having written nothing), and the stock method runs.
+    """
+
+    def sample_and_accept_draft_tokens(self, worker: "SpecWorkerBase",
+                                       logits: torch.Tensor, attn_metadata,
+                                       spec_metadata) -> Optional[tuple]:
+        """`SpecWorkerBase.sample_and_accept_draft_tokens`' result, or None."""
+
+    def apply_kv_rewind_after_draft(self, worker: "SpecWorkerBase",
+                                    attn_metadata, spec_metadata) -> bool:
+        """Whether it applied the deferred KV-length rewind after the draft
+        forward (`_apply_kv_rewind_after_draft`)."""
+
+    def prepare_next_new_tokens(
+            self, worker: "SpecWorkerBase", accepted_tokens: torch.Tensor,
+            next_draft_tokens: torch.Tensor, batch_indices_cuda: torch.Tensor,
+            batch_size: int,
+            num_accepted_tokens: torch.Tensor) -> Optional[torch.Tensor]:
+        """`_prepare_next_new_tokens`' result, or None."""
+
+
 class SpecWorkerBase(nn.Module, ABC):
     """
     Base class for speculative decoding workers.
     Provides common functionality for sampling and token handling.
     """
+
+    # A model's step tail (enable_spec_tail); None keeps the stock methods.
+    _spec_tail: Optional[SpecTail] = None
 
     # Declared by the model: a temperature verify step on the key exchange's
     # four-draws Gumbel noise bumps the seed, samples and accepts in one launch
@@ -2371,6 +2434,10 @@ class SpecWorkerBase(nn.Module, ABC):
     # Per-worker target-installed collective; None retains the stock gather.
     _draft_logits_gather_op: Optional[Callable[[torch.Tensor],
                                                Optional[torch.Tensor]]] = None
+    # A target's block verification (enable_block_verify_override); None keeps
+    # block_verify.
+    _block_verify_override: Optional[Callable[..., Optional[tuple[
+        torch.Tensor, torch.Tensor]]]] = None
     # Keep a block sampler's int32 tokens as int32 when no d2t map applies
     # (skips an int32 -> int64 -> int32 round trip); False keeps the widening.
     _block_tokens_keep_int32: bool = False
@@ -3063,6 +3130,26 @@ class SpecWorkerBase(nn.Module, ABC):
                                                      dtype=torch.int64,
                                                      device=device)
 
+    # A target's forced-acceptance override (enable_force_accept_override); None
+    # keeps the stock lines.
+    _force_accept_override: Optional[Callable[...,
+                                              Optional[torch.Tensor]]] = None
+
+    def enable_force_accept_override(self, override) -> bool:
+        """Install a target's forced-acceptance override (None, the default,
+        keeps the stock lines of `_apply_force_accepted_tokens`).
+
+        `override(worker, num_accepted_tokens, num_contexts,
+        runtime_draft_len)` is called only when forced acceptance is on
+        (`force_num_accepted_tokens` non-zero) and the step is not an eager
+        CUDA-graph warmup. It must leave every tensor the stock lines write
+        (the accepted counts and the forced-acceptance RNG counter) exactly as
+        they would and return the accepted counts, or return None having
+        written nothing, and the stock lines run.
+        """
+        self._force_accept_override = override
+        return override is not None
+
     def _apply_force_accepted_tokens(self,
                                      num_accepted_tokens,
                                      num_contexts,
@@ -3111,6 +3198,13 @@ class SpecWorkerBase(nn.Module, ABC):
                          and not torch.cuda.is_current_stream_capturing())
             if is_warmup:
                 return num_accepted_tokens
+
+        if self._force_accept_override is not None:
+            forced = self._force_accept_override(self, num_accepted_tokens,
+                                                 num_contexts,
+                                                 runtime_draft_len)
+            if forced is not None:
+                return forced
 
         # Decompose into a deterministic integer part (always accepted) and a
         # probabilistic fractional part. ``int(...)`` truncates toward zero,
@@ -3946,6 +4040,11 @@ class SpecWorkerBase(nn.Module, ABC):
         with a materially different acceptance path (MTP, Eagle3: relaxed /
         THOP / extra ``input_ids``) override this method entirely.
         """
+        if self._spec_tail is not None:
+            accepted = self._spec_tail.sample_and_accept_draft_tokens(
+                self, logits, attn_metadata, spec_metadata)
+            if accepted is not None:
+                return accepted
         batch_size = attn_metadata.num_seqs
         num_contexts = attn_metadata.num_contexts
         num_gens = batch_size - num_contexts
@@ -4216,6 +4315,12 @@ class SpecWorkerBase(nn.Module, ABC):
                     slot_out = _CHAIN_SPEC_SLOT_OVERRIDE(
                         slot_rows[0], slot_rows[1], runtime_draft_len,
                         full_draft_tokens, target_probs, seed, offset)
+                elif self._block_verify_override is not None:
+                    slot_out = self._block_verify_override(
+                        slot_rows[0], slot_rows[1], full_draft_tokens,
+                        target_probs, seed, offset,
+                        self._block_verify_emitted_sampler(
+                            spec_metadata, seed, offset))
                 if slot_out is None:
                     # Declined, or block verification: the gathered copy, as
                     # without the override.
@@ -4328,6 +4433,45 @@ class SpecWorkerBase(nn.Module, ABC):
                 return False
         return True
 
+    def enable_block_verify_override(self, verify) -> bool:
+        """Install a target's block verification (None, the default, keeps
+        `block_verify`).
+
+        `verify(draft, slot_ids, draft_tokens, target_probs, seed, offset,
+        sample_emitted)` must return `block_verify`'s (accepted tokens,
+        accepted counts) for the step bit for bit, or None (nothing written),
+        and the stock verification runs. `draft` is either the sampler's
+        per-slot draft-prob store with `slot_ids` the generation rows' slots
+        (read in place), or the gathered [rows, drafts, vocab] probabilities
+        with `slot_ids` None. `sample_emitted(weights)` draws the emitted
+        token from unnormalized residual weights as the stock path does. The
+        decision must depend on shapes, dtypes and layouts only, so a graph
+        capture and its replays take the same branch.
+        """
+        self._block_verify_override = verify
+        return verify is not None
+
+    def _block_verify_emitted_sampler(
+            self, spec_metadata: SpecMetadata, seed: torch.Tensor,
+            offset: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
+        """The emitted-token draw block verification makes from residual
+        weights (`_block_verify`'s sampler), for a block verify override."""
+
+        def sample_emitted(weights: torch.Tensor) -> torch.Tensor:
+            mode = spec_metadata.advanced_sampling_mode
+            ones = torch.ones(weights.shape[0],
+                              dtype=torch.float32,
+                              device=weights.device)
+            return self._sample_from_logits(mode,
+                                            weights.log(),
+                                            ones,
+                                            *self._unfiltered_sampling_params(
+                                                mode, ones),
+                                            seed=seed,
+                                            offset=offset)
+
+        return sample_emitted
+
     def _block_verify(
             self, spec_metadata: SpecMetadata, draft_tokens: torch.Tensor,
             draft_probs: torch.Tensor, target_probs: torch.Tensor,
@@ -4339,6 +4483,12 @@ class SpecWorkerBase(nn.Module, ABC):
         (seeded sampler on the residual) are both keyed by the request's
         acceptance-slot RNG state, identical on every rank.
         """
+        if self._block_verify_override is not None:
+            verified = self._block_verify_override(
+                draft_probs, None, draft_tokens, target_probs, seed, offset,
+                self._block_verify_emitted_sampler(spec_metadata, seed, offset))
+            if verified is not None:
+                return verified
         num_drafts = draft_tokens.shape[1]
         uniforms = counter_uniforms(seed, offset, num_drafts)
 
@@ -4868,6 +5018,13 @@ class SpecWorkerBase(nn.Module, ABC):
         if self.guided_decoder is not None:
             self.guided_decoder.rollback_rejected_batch(num_accepted_tokens)
 
+    def enable_spec_tail(self, tail: Optional[SpecTail]) -> bool:
+        """Install a model's step tail (None, the default, keeps the stock
+        sample_and_accept_draft_tokens, _apply_kv_rewind_after_draft and
+        _prepare_next_new_tokens); see `SpecTail`."""
+        self._spec_tail = tail
+        return tail is not None
+
     def _prepare_next_new_tokens(self, accepted_tokens, next_draft_tokens,
                                  batch_indices_cuda, batch_size,
                                  num_accepted_tokens):
@@ -4884,6 +5041,12 @@ class SpecWorkerBase(nn.Module, ABC):
         Returns:
             next_new_tokens: [batch_size, runtime_draft_len + 1] - Input tokens for next iteration
         """
+        if self._spec_tail is not None:
+            tail_tokens = self._spec_tail.prepare_next_new_tokens(
+                self, accepted_tokens, next_draft_tokens, batch_indices_cuda,
+                batch_size, num_accepted_tokens)
+            if tail_tokens is not None:
+                return tail_tokens
         next_new_tokens = accepted_tokens[batch_indices_cuda[:batch_size],
                                           num_accepted_tokens - 1].unsqueeze(1)
         next_new_tokens = torch.concat([next_new_tokens, next_draft_tokens],
