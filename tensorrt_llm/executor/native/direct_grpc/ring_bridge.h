@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -44,21 +45,21 @@ enum class PushStatus : uint8_t
     kFull = 1,
     kClosed = 2,
     kBackpressureHard = 3,
-    kArenaFull = 4,
+    kArenaFull = 4
 };
 
 enum class IngressKind : uint8_t
 {
     kSubmit = 0,
     kCancel = 1,
-    kRelease = 2,
+    kRelease = 2
 };
 
 enum class BackpressureLevel : uint8_t
 {
     kNormal = 0,
     kSoftOverloaded = 1,
-    kHardSlowConsumer = 2,
+    kHardSlowConsumer = 2
 };
 
 //! MPSC ingress item; aux carries max_tokens (Submit), reason (Cancel), or handoff_id (Release).
@@ -74,17 +75,17 @@ struct IngressItem
 
 static_assert(std::is_nothrow_move_constructible_v<IngressItem> && std::is_nothrow_move_assignable_v<IngressItem>);
 
-//! Single-cache-line (64B) egress row: <= 8 tokens inline, > 8 in SessionOutbox handoff arena via overflowIdx.
+//! Single-cache-line (64B) egress row: <= 8 tokens inline, > 8 in handoff arena via generation-tagged overflowIdx.
 struct alignas(kCacheLineBytes) FrameRow
 {
     uint64_t handle = 0U;
     uint32_t stepSeq = 0U;
-    uint32_t rowFlags = 0U;
+    uint32_t rowFlags = 0U; //!< Reserved for direct-gRPC row flags; aligns inlineTokens to +32B.
     uint32_t handoffIdx = kInvalidArenaIndex;
     uint32_t overflowIdx = kInvalidArenaIndex;
     uint32_t numTokens = 0U;
     uint8_t finishReason = 0U;
-    int32_t inlineTokens[kInlineTokenCapacity] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int32_t inlineTokens[kInlineTokenCapacity] = {};
 };
 
 static_assert(sizeof(FrameRow) == kCacheLineBytes && alignof(FrameRow) == kCacheLineBytes
@@ -101,7 +102,7 @@ struct SessionStats
     bool closed = false;
 };
 
-//! Per-session lock-free SPSC egress ring with variable-length handoff arena and atomic byte watermarks.
+//! Per-session lock-free SPSC egress ring with generation-tagged handoff arena and atomic byte watermarks.
 class SessionOutbox
 {
 public:
@@ -116,33 +117,38 @@ public:
     [[nodiscard]] PushStatus tryPushRow(uint64_t handle, std::span<int32_t const> tokens, uint8_t finishReason = 0U,
         uint32_t stepSeq = 0U, std::string_view handoff = {});
     [[nodiscard]] bool tryPopRow(FrameRow& out) noexcept;
-    [[nodiscard]] std::span<uint8_t const> readArena(uint32_t index) const;
-    [[nodiscard]] bool releaseArenaSlot(uint32_t index) noexcept;
+    size_t drainFrames(std::vector<FrameRow>& out, size_t maxRows);
+    [[nodiscard]] std::vector<uint8_t> readArena(uint32_t handle);
+    [[nodiscard]] bool releaseArenaSlot(uint32_t handle) noexcept;
     [[nodiscard]] SessionStats stats() const noexcept;
 
 private:
     struct alignas(kCacheLineBytes) ArenaSlot
     {
-        std::atomic<uint8_t> state{0U};
+        std::mutex mu;
+        uint32_t gen{0U};
+        bool inUse{false};
         std::vector<uint8_t> buffer;
     };
 
     [[nodiscard]] uint32_t allocArena(void const* data, size_t size);
 
     size_t mCapacity;
-    std::vector<FrameRow> mRing;
-    alignas(kCacheLineBytes) std::atomic<uint64_t> mWritePos{0U};
-    alignas(kCacheLineBytes) std::atomic<uint64_t> mReadPos{0U};
     size_t mArenaCap;
-    size_t mArenaCursor{0U};
-    std::vector<ArenaSlot> mArena;
-    alignas(kCacheLineBytes) std::atomic<uint64_t> mArenaBytes{0U};
-    alignas(kCacheLineBytes) std::atomic<size_t> mArenaInUse{0U};
     uint64_t mSoftBytes;
     uint64_t mHardBytes;
+    std::vector<FrameRow> mRing;
+    std::unique_ptr<ArenaSlot[]> mArena;
+    alignas(kCacheLineBytes) std::atomic<uint64_t> mWritePos{0U};
+    size_t mArenaCursor{0U};
+    std::atomic<bool> mPushBusy{false};
+    alignas(kCacheLineBytes) std::atomic<uint64_t> mReadPos{0U};
+    std::atomic<bool> mPopBusy{false};
     alignas(kCacheLineBytes) std::atomic<uint64_t> mPendingBytes{0U};
+    alignas(kCacheLineBytes) std::atomic<uint64_t> mArenaBytes{0U};
+    alignas(kCacheLineBytes) std::atomic<size_t> mArenaInUse{0U};
     alignas(kCacheLineBytes) std::atomic<bool> mHardTripped{false};
-    alignas(kCacheLineBytes) std::atomic<bool> mClosed{false};
+    std::atomic<bool> mClosed{false};
 };
 
 //! Bounded lock-free MPSC ingress ring (Submit / Cancel / Release) with zero-copy prompt ownership.
@@ -175,6 +181,7 @@ private:
     std::vector<MpscSlot> mIngressSlots;
     alignas(kCacheLineBytes) std::atomic<uint64_t> mIngressEnqPos{0U};
     alignas(kCacheLineBytes) std::atomic<uint64_t> mIngressDeqPos{0U};
+    std::atomic<bool> mDrainBusy{false};
     alignas(kCacheLineBytes) std::atomic<bool> mClosed{false};
 };
 

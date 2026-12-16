@@ -33,13 +33,31 @@
 
 static_assert(std::endian::native == std::endian::little, "ring_bridge requires little-endian host");
 
-namespace tensorrt_llm::executor::direct_grpc
-{
 namespace
 {
 
-constexpr uint8_t kFree = 0U, kInUse = 1U, kReleasing = 2U;
 using MO = std::memory_order;
+constexpr uint32_t kIdxMask = 0xFFFFFU, kMaxGen = 4094U;
+
+template <typename F>
+struct Defer
+{
+    F fn;
+
+    ~Defer() noexcept
+    {
+        fn();
+    }
+};
+
+auto acquireBusy(std::atomic<bool>& flag)
+{
+    if (flag.exchange(true, MO::acquire))
+    {
+        throw std::runtime_error("concurrent call on single-producer/single-consumer endpoint");
+    }
+    return Defer{[&flag]() noexcept { flag.store(false, MO::release); }};
+}
 
 size_t checkPow2(size_t cap, char const* name)
 {
@@ -53,7 +71,7 @@ size_t checkPow2(size_t cap, char const* name)
 bool reserveBytes(std::atomic<uint64_t>& pending, std::atomic<bool>& tripped, uint64_t hard, uint64_t delta) noexcept
 {
     uint64_t cur = pending.load(MO::acquire);
-    while (delta <= (~uint64_t{0U}) - cur && cur + delta <= hard)
+    while (delta <= hard && cur <= hard - delta)
     {
         if (pending.compare_exchange_weak(cur, cur + delta, MO::acq_rel, MO::acquire))
         {
@@ -70,22 +88,24 @@ bool reserveBytes(std::atomic<uint64_t>& pending, std::atomic<bool>& tripped, ui
 
 void releaseBytes(std::atomic<uint64_t>& pending, uint64_t delta) noexcept
 {
-    uint64_t cur = pending.load(MO::acquire);
-    while (delta > 0U
-        && !pending.compare_exchange_weak(cur, (cur >= delta) ? (cur - delta) : 0U, MO::acq_rel, MO::acquire))
+    for (uint64_t cur = pending.load(MO::acquire);
+         delta > 0U && !pending.compare_exchange_weak(cur, cur >= delta ? cur - delta : 0U, MO::acq_rel, MO::acquire);)
     {
     }
 }
 
 } // namespace
 
+namespace tensorrt_llm::executor::direct_grpc
+{
+
 SessionOutbox::SessionOutbox(size_t egressCap, size_t arenaCap, uint64_t softBytes, uint64_t hardBytes)
     : mCapacity(checkPow2(egressCap, "egress_capacity"))
-    , mRing(mCapacity)
     , mArenaCap(checkPow2(arenaCap, "arena_capacity"))
-    , mArena(mArenaCap)
     , mSoftBytes(softBytes)
     , mHardBytes(hardBytes)
+    , mRing(mCapacity)
+    , mArena(std::make_unique<ArenaSlot[]>(mArenaCap))
 {
     if (softBytes == 0U || softBytes > hardBytes)
     {
@@ -100,14 +120,16 @@ uint32_t SessionOutbox::allocArena(void const* data, size_t size)
     {
         uint32_t const idx = static_cast<uint32_t>((mArenaCursor + step) & (mArenaCap - 1U));
         ArenaSlot& s = mArena[idx];
-        if (s.state.load(MO::acquire) == kFree)
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.inUse)
         {
             s.buffer.assign(bytes, bytes + size);
+            s.gen = (s.gen % kMaxGen) + 1U;
+            s.inUse = true;
             mArenaBytes.fetch_add(size, MO::acq_rel);
             mArenaInUse.fetch_add(1U, MO::acq_rel);
-            s.state.store(kInUse, MO::release);
             mArenaCursor = (idx + 1U) & (mArenaCap - 1U);
-            return idx;
+            return (s.gen << 20U) | idx;
         }
     }
     return kInvalidArenaIndex;
@@ -116,47 +138,51 @@ uint32_t SessionOutbox::allocArena(void const* data, size_t size)
 PushStatus SessionOutbox::tryPushRow(
     uint64_t handle, std::span<int32_t const> tokens, uint8_t finishReason, uint32_t stepSeq, std::string_view handoff)
 {
+    auto const guard = acquireBusy(mPushBusy);
     if (tokens.size() > std::numeric_limits<uint32_t>::max())
     {
         throw std::overflow_error("token count exceeds uint32_t");
     }
     uint64_t const w = mWritePos.load(MO::relaxed);
     bool const ov = tokens.size() > kInlineTokenCapacity;
-    auto const err = mClosed.load(MO::acquire)            ? PushStatus::kClosed
-        : ((w - mReadPos.load(MO::acquire)) >= mCapacity) ? PushStatus::kFull
-        : (mArenaInUse.load(MO::acquire) + static_cast<size_t>(ov) + static_cast<size_t>(!handoff.empty()) > mArenaCap)
-        ? PushStatus::kArenaFull
-        : PushStatus::kOk;
+    auto const err = mClosed.load(MO::acquire)                                                ? PushStatus::kClosed
+        : ((w - mReadPos.load(MO::acquire)) >= mCapacity)                                     ? PushStatus::kFull
+        : (mArenaInUse.load(MO::acquire) + size_t{ov} + size_t{!handoff.empty()} > mArenaCap) ? PushStatus::kArenaFull
+                                                                                              : PushStatus::kOk;
     if (err != PushStatus::kOk)
     {
         return err;
     }
     uint64_t const ovBytes = ov ? static_cast<uint64_t>(tokens.size()) * sizeof(int32_t) : 0U;
-    if (handoff.size() > (~uint64_t{0U}) - (sizeof(FrameRow) + ovBytes)
-        || !reserveBytes(mPendingBytes, mHardTripped, mHardBytes, sizeof(FrameRow) + ovBytes + handoff.size()))
+    uint64_t const baseBytes = sizeof(FrameRow) + ovBytes;
+    if (handoff.size() > std::numeric_limits<uint64_t>::max() - baseBytes
+        || !reserveBytes(mPendingBytes, mHardTripped, mHardBytes, baseBytes + handoff.size()))
     {
         return PushStatus::kBackpressureHard;
     }
     FrameRow f{handle, stepSeq, 0U, kInvalidArenaIndex, kInvalidArenaIndex, static_cast<uint32_t>(tokens.size()),
         finishReason, {}};
-    if (!ov && !tokens.empty())
+    if (!ov)
     {
-        std::memcpy(f.inlineTokens, tokens.data(), tokens.size() * sizeof(int32_t));
+        std::copy_n(tokens.data(), tokens.size(), f.inlineTokens);
     }
-    try
+    bool ok = false;
+    Defer rb{[&]() noexcept
+        {
+            if (!ok)
+            {
+                releaseBytes(mPendingBytes,
+                    sizeof(FrameRow) + (releaseArenaSlot(f.overflowIdx) ? 0U : ovBytes) + handoff.size());
+            }
+        }};
+    if ((ov && (f.overflowIdx = allocArena(tokens.data(), static_cast<size_t>(ovBytes))) == kInvalidArenaIndex)
+        || (!handoff.empty() && (f.handoffIdx = allocArena(handoff.data(), handoff.size())) == kInvalidArenaIndex))
     {
-        f.overflowIdx = ov ? allocArena(tokens.data(), static_cast<size_t>(ovBytes)) : kInvalidArenaIndex;
-        f.handoffIdx = !handoff.empty() ? allocArena(handoff.data(), handoff.size()) : kInvalidArenaIndex;
-    }
-    catch (...)
-    {
-        uint64_t const rem = sizeof(FrameRow) + (releaseArenaSlot(f.overflowIdx) ? 0U : ovBytes)
-            + (releaseArenaSlot(f.handoffIdx) ? 0U : handoff.size());
-        releaseBytes(mPendingBytes, rem);
-        throw;
+        return PushStatus::kArenaFull;
     }
     mRing[w & (mCapacity - 1U)] = f;
     mWritePos.store(w + 1U, MO::release);
+    ok = true;
     return PushStatus::kOk;
 }
 
@@ -168,52 +194,66 @@ bool SessionOutbox::tryPopRow(FrameRow& out) noexcept
         return false;
     }
     out = mRing[r & (mCapacity - 1U)];
-    mReadPos.store(r + 1U, MO::release);
     releaseBytes(mPendingBytes, sizeof(FrameRow));
+    mReadPos.store(r + 1U, MO::release);
     return true;
 }
 
-std::span<uint8_t const> SessionOutbox::readArena(uint32_t index) const
+size_t SessionOutbox::drainFrames(std::vector<FrameRow>& out, size_t maxRows)
 {
-    if (index == kInvalidArenaIndex)
+    auto const guard = acquireBusy(mPopBusy);
+    size_t const lim = std::min(maxRows, mCapacity);
+    out.clear();
+    for (FrameRow fr{}; out.size() < lim && tryPopRow(fr);)
+    {
+        out.push_back(fr);
+    }
+    return out.size();
+}
+
+std::vector<uint8_t> SessionOutbox::readArena(uint32_t handle)
+{
+    uint32_t const idx = handle & kIdxMask, gen = handle >> 20U;
+    if (idx >= mArenaCap || gen == 0U || gen > kMaxGen)
     {
         return {};
     }
-    if (index >= mArenaCap || mArena[index].state.load(MO::acquire) != kInUse)
-    {
-        throw std::out_of_range("invalid or released arena slot");
-    }
-    return mArena[index].buffer;
+    ArenaSlot& s = mArena[idx];
+    std::lock_guard<std::mutex> lk(s.mu);
+    return (s.inUse && s.gen == gen) ? s.buffer : std::vector<uint8_t>{};
 }
 
-bool SessionOutbox::releaseArenaSlot(uint32_t index) noexcept
+bool SessionOutbox::releaseArenaSlot(uint32_t handle) noexcept
 {
-    uint8_t expected = kInUse;
-    if (index >= mArenaCap
-        || !mArena[index].state.compare_exchange_strong(expected, kReleasing, MO::acq_rel, MO::acquire))
+    uint32_t const idx = handle & kIdxMask, gen = handle >> 20U;
+    if (idx >= mArenaCap || gen == 0U || gen > kMaxGen)
     {
         return false;
     }
-    ArenaSlot& s = mArena[index];
+    ArenaSlot& s = mArena[idx];
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.inUse || s.gen != gen)
+    {
+        return false;
+    }
     uint64_t const bytes = s.buffer.size();
     std::vector<uint8_t>{}.swap(s.buffer);
+    s.inUse = false;
     mArenaBytes.fetch_sub(bytes, MO::acq_rel);
-    s.state.store(kFree, MO::release);
-    mArenaInUse.fetch_sub(1U, MO::acq_rel);
     releaseBytes(mPendingBytes, bytes);
+    mArenaInUse.fetch_sub(1U, MO::acq_rel);
     return true;
 }
 
 SessionStats SessionOutbox::stats() const noexcept
 {
-    uint64_t const cur = mPendingBytes.load(MO::acquire);
-    uint64_t const w = mWritePos.load(MO::acquire);
-    uint64_t const r = mReadPos.load(MO::acquire);
-    auto const lvl = (cur >= mHardBytes) ? BackpressureLevel::kHardSlowConsumer
-        : (cur >= mSoftBytes)            ? BackpressureLevel::kSoftOverloaded
-                                         : BackpressureLevel::kNormal;
-    return {cur, (w >= r) ? static_cast<size_t>(w - r) : 0U, mArenaBytes.load(MO::acquire),
-        mArenaInUse.load(MO::acquire), lvl, mHardTripped.load(MO::acquire), mClosed.load(MO::acquire)};
+    uint64_t const pb = mPendingBytes.load(MO::acquire);
+    uint64_t const w = mWritePos.load(MO::acquire), r = mReadPos.load(MO::acquire);
+    auto const bp = (pb >= mHardBytes) ? BackpressureLevel::kHardSlowConsumer
+        : (pb >= mSoftBytes)           ? BackpressureLevel::kSoftOverloaded
+                                       : BackpressureLevel::kNormal;
+    return {pb, static_cast<size_t>(w >= r ? (w - r) : 0U), mArenaBytes.load(MO::acquire),
+        mArenaInUse.load(MO::acquire), bp, mHardTripped.load(MO::acquire), mClosed.load(MO::acquire)};
 }
 
 RingBridge::RingBridge(size_t ingressCap)
@@ -228,11 +268,14 @@ RingBridge::RingBridge(size_t ingressCap)
 
 PushStatus RingBridge::tryPushIngress(IngressItem&& item) noexcept
 {
-    uint64_t pos = mIngressEnqPos.load(MO::relaxed);
-    while (!mClosed.load(MO::acquire))
+    for (uint64_t pos = mIngressEnqPos.load(MO::relaxed);;)
     {
+        if (mClosed.load(MO::acquire))
+        {
+            return PushStatus::kClosed;
+        }
         MpscSlot& slot = mIngressSlots[pos & (mIngressCapacity - 1U)];
-        auto const diff = static_cast<int64_t>(slot.sequence.load(MO::acquire) - pos);
+        int64_t const diff = static_cast<int64_t>(slot.sequence.load(MO::acquire) - pos);
         if (diff < 0)
         {
             return PushStatus::kFull;
@@ -243,19 +286,24 @@ PushStatus RingBridge::tryPushIngress(IngressItem&& item) noexcept
             slot.sequence.store(pos + 1U, MO::release);
             return PushStatus::kOk;
         }
-        pos = mIngressEnqPos.load(MO::relaxed);
+        if (diff > 0)
+        {
+            pos = mIngressEnqPos.load(MO::relaxed);
+        }
     }
-    return PushStatus::kClosed;
 }
 
 size_t RingBridge::drainIngress(std::vector<IngressItem>& out, size_t maxItems)
 {
-    size_t count = 0U;
+    auto const guard = acquireBusy(mDrainBusy);
+    size_t const lim = std::min(maxItems, mIngressCapacity);
+    out.clear();
+    out.reserve(std::min<size_t>(lim, 256U));
     uint64_t pos = mIngressDeqPos.load(MO::relaxed);
-    while (count < maxItems)
+    for (size_t n = 0U; n < lim; ++n)
     {
         MpscSlot& slot = mIngressSlots[pos & (mIngressCapacity - 1U)];
-        if (static_cast<int64_t>(slot.sequence.load(MO::acquire) - (pos + 1U)) < 0)
+        if (static_cast<int64_t>(slot.sequence.load(MO::acquire) - (pos + 1U)) != 0)
         {
             break;
         }
@@ -263,10 +311,9 @@ size_t RingBridge::drainIngress(std::vector<IngressItem>& out, size_t maxItems)
         slot.data = IngressItem{};
         slot.sequence.store(pos + mIngressCapacity, MO::release);
         ++pos;
-        mIngressDeqPos.store(pos, MO::relaxed);
-        ++count;
     }
-    return count;
+    mIngressDeqPos.store(pos, MO::release);
+    return out.size();
 }
 
 } // namespace tensorrt_llm::executor::direct_grpc
@@ -274,66 +321,74 @@ size_t RingBridge::drainIngress(std::vector<IngressItem>& out, size_t maxItems)
 #if !defined(TRTLLM_DIRECT_RING_NO_NANOBIND)
 namespace tensorrt_llm::nanobind::direct_ring
 {
-namespace
-{
+
 namespace nb = ::nanobind;
 using namespace tensorrt_llm::executor::direct_grpc;
-using PyRow = std::tuple<uint64_t, std::vector<int32_t>, uint8_t, nb::bytes>;
-using PopRow = std::tuple<uint64_t, std::vector<int32_t>, uint8_t, uint32_t, std::string, uint32_t, uint32_t>;
 
-nb::ndarray<nb::numpy, int32_t const, nb::ndim<1>, nb::c_contig> promptArray(IngressItem const& it)
+namespace
 {
-    size_t const shape[1] = {it.promptTokens ? it.promptTokens->size() : 0U};
-    nb::object owner;
-    int32_t const* ptr = nullptr;
-    if (shape[0] > 0U)
+
+using PromptArray = nb::ndarray<nb::numpy, int32_t const, nb::ndim<1>, nb::c_contig>;
+using StepRowIn = std::tuple<uint64_t, std::vector<int32_t>, uint8_t, nb::bytes>;
+using EgressRowOut = std::tuple<uint64_t, std::vector<int32_t>, uint8_t, uint32_t, nb::bytes, uint32_t, uint32_t>;
+
+PromptArray promptArray(IngressItem const& item)
+{
+    static int32_t const kEmpty = 0;
+    if (!item.promptTokens || item.promptTokens->empty())
     {
-        auto h = std::make_unique<std::shared_ptr<std::vector<int32_t>>>(it.promptTokens);
-        ptr = (*h)->data();
-        owner = nb::capsule(h.get(), [](void* p) noexcept { delete static_cast<decltype(h)::element_type*>(p); });
-        h.release();
+        nb::capsule owner(const_cast<int32_t*>(&kEmpty), [](void*) noexcept {});
+        return PromptArray(&kEmpty, {0U}, owner);
     }
-    return {ptr, 1, shape, owner};
+    auto* holder = new std::shared_ptr<std::vector<int32_t>>(item.promptTokens);
+    nb::capsule owner(holder, [](void* p) noexcept { delete static_cast<std::shared_ptr<std::vector<int32_t>>*>(p); });
+    return PromptArray((*holder)->data(), {(*holder)->size()}, owner);
 }
 
-PushStatus pushIngressPy(RingBridge& self, IngressKind kind, uint64_t sid, uint64_t handle, std::vector<int32_t> prompt,
-    uint64_t aux, nb::bytes payload)
+PushStatus pushIngressPy(RingBridge& self, IngressKind kind, uint64_t sessionId, uint64_t handle,
+    std::vector<int32_t> const& promptTokens, uint64_t aux, nb::bytes payload)
 {
-    auto pt = prompt.empty() ? nullptr : std::make_shared<std::vector<int32_t>>(std::move(prompt));
-    IngressItem item{kind, sid, handle, aux, std::move(pt), {payload.c_str(), payload.size()}};
-    nb::gil_scoped_release rel;
+    if (self.isClosed())
+    {
+        return PushStatus::kClosed;
+    }
+    IngressItem item{kind, sessionId, handle, aux,
+        promptTokens.empty() ? nullptr : std::make_shared<std::vector<int32_t>>(promptTokens),
+        std::string(payload.c_str(), payload.size())};
+    nb::gil_scoped_release release;
     return self.tryPushIngress(std::move(item));
 }
 
-nb::tuple drainIngressPy(RingBridge& self, size_t maxItems)
+auto drainIngressPy(RingBridge& self, size_t maxItems)
 {
-    std::vector<IngressItem> items;
+    std::vector<IngressItem> batch;
+    self.drainIngress(batch, maxItems);
+    std::array<std::vector<IngressItem>, 3U> b;
+    for (auto& it : batch)
     {
-        nb::gil_scoped_release rel;
-        self.drainIngress(items, maxItems);
+        b[std::min<size_t>(static_cast<size_t>(it.kind), 2U)].push_back(std::move(it));
     }
-    std::array<nb::list, 3> out;
-    for (auto& it : items)
-    {
-        out[std::min<size_t>(static_cast<size_t>(it.kind), 2U)].append(nb::cast(std::move(it)));
-    }
-    return nb::make_tuple(out[0], out[1], out[2]);
+    return std::make_tuple(std::move(b[0]), std::move(b[1]), std::move(b[2]));
 }
 
-std::pair<size_t, PushStatus> pushStepRowsPy(SessionOutbox& self, std::vector<PyRow> const& rows, uint32_t stepSeq)
+std::pair<size_t, PushStatus> pushStepRowsPy(SessionOutbox& self, std::vector<StepRowIn> const& rows, uint32_t stepSeq)
 {
+    if (self.stats().closed)
+    {
+        return {0U, PushStatus::kClosed};
+    }
     std::vector<std::string_view> hos;
     hos.reserve(rows.size());
     for (auto const& r : rows)
     {
         hos.emplace_back(std::get<3>(r).c_str(), std::get<3>(r).size());
     }
-    nb::gil_scoped_release rel;
+    nb::gil_scoped_release release;
     for (size_t i = 0U; i < rows.size(); ++i)
     {
         auto const& r = rows[i];
-        auto const st = self.tryPushRow(std::get<0>(r), std::get<1>(r), std::get<2>(r), stepSeq, hos[i]);
-        if (st != PushStatus::kOk)
+        if (auto const st = self.tryPushRow(std::get<0>(r), std::get<1>(r), std::get<2>(r), stepSeq, hos[i]);
+            st != PushStatus::kOk)
         {
             return {i, st};
         }
@@ -341,39 +396,49 @@ std::pair<size_t, PushStatus> pushStepRowsPy(SessionOutbox& self, std::vector<Py
     return {rows.size(), PushStatus::kOk};
 }
 
-nb::list drainEgressPy(SessionOutbox& self, size_t maxRows, bool autoRelease)
+std::vector<EgressRowOut> drainEgressPy(SessionOutbox& self, size_t maxRows, bool autoRelease)
 {
-    std::vector<PopRow> popped;
+    std::vector<FrameRow> frames;
+    bool commit = false;
+    Defer cleanup{[&]() noexcept
+        {
+            for (auto const& f : frames)
+            {
+                if (autoRelease || !commit)
+                {
+                    (void) self.releaseArenaSlot(f.overflowIdx);
+                    (void) self.releaseArenaSlot(f.handoffIdx);
+                }
+            }
+        }};
     {
-        nb::gil_scoped_release rel;
-        FrameRow f{};
-        while (popped.size() < maxRows && self.tryPopRow(f))
+        nb::gil_scoped_release release;
+        self.drainFrames(frames, maxRows);
+    }
+    std::vector<EgressRowOut> out;
+    out.reserve(frames.size());
+    for (auto const& f : frames)
+    {
+        std::vector<int32_t> toks(f.numTokens);
+        if (f.numTokens <= kInlineTokenCapacity)
+        {
+            std::copy_n(f.inlineTokens, f.numTokens, toks.data());
+        }
+        else
         {
             auto const ov = self.readArena(f.overflowIdx);
-            size_t const n
-                = ov.empty() ? std::min<size_t>(f.numTokens, kInlineTokenCapacity) : ov.size() / sizeof(int32_t);
-            std::vector<int32_t> toks(n);
-            if (n > 0U)
+            if (ov.size() != static_cast<size_t>(f.numTokens) * sizeof(int32_t))
             {
-                std::memcpy(toks.data(), ov.empty() ? static_cast<void const*>(f.inlineTokens) : ov.data(),
-                    n * sizeof(int32_t));
+                throw std::runtime_error("arena overflow slot missing or truncated");
             }
-            auto const ho = self.readArena(f.handoffIdx);
-            std::string hStr(ho.empty() ? "" : reinterpret_cast<char const*>(ho.data()), ho.size());
-            if (autoRelease)
-            {
-                (void) self.releaseArenaSlot(f.overflowIdx);
-                (void) self.releaseArenaSlot(f.handoffIdx);
-            }
-            popped.emplace_back(
-                f.handle, std::move(toks), f.finishReason, f.stepSeq, std::move(hStr), f.overflowIdx, f.handoffIdx);
+            std::memcpy(toks.data(), ov.data(), ov.size());
         }
+        auto const ho = self.readArena(f.handoffIdx);
+        out.emplace_back(f.handle, std::move(toks), f.finishReason, f.stepSeq,
+            nb::bytes(reinterpret_cast<char const*>(ho.data()), ho.size()),
+            autoRelease ? kInvalidArenaIndex : f.overflowIdx, autoRelease ? kInvalidArenaIndex : f.handoffIdx);
     }
-    nb::list out;
-    for (auto& [h, toks, fin, seq, ho, oi, hi] : popped)
-    {
-        out.append(nb::make_tuple(h, std::move(toks), fin, seq, nb::bytes(ho.data(), ho.size()), oi, hi));
-    }
+    commit = true;
     return out;
 }
 
@@ -381,8 +446,6 @@ nb::list drainEgressPy(SessionOutbox& self, size_t maxRows, bool autoRelease)
 
 void initDirectRingBindings(nb::module_& m)
 {
-    using namespace tensorrt_llm::executor::direct_grpc;
-    using ReleaseGil = nb::call_guard<nb::gil_scoped_release>;
     m.attr("FRAME_ROW_SIZE") = sizeof(FrameRow);
     m.attr("FRAME_ROW_ALIGN") = alignof(FrameRow);
     m.attr("INLINE_TOKEN_CAPACITY") = kInlineTokenCapacity;
@@ -401,6 +464,13 @@ void initDirectRingBindings(nb::module_& m)
         .value("NORMAL", BackpressureLevel::kNormal)
         .value("SOFT_OVERLOADED", BackpressureLevel::kSoftOverloaded)
         .value("HARD_SLOW_CONSUMER", BackpressureLevel::kHardSlowConsumer);
+    nb::class_<IngressItem>(m, "IngressItem")
+        .def_ro("kind", &IngressItem::kind)
+        .def_ro("session_id", &IngressItem::sessionId)
+        .def_ro("handle", &IngressItem::handle)
+        .def_ro("aux", &IngressItem::aux)
+        .def_prop_ro("prompt_tokens", &promptArray, nb::rv_policy::automatic)
+        .def_prop_ro("payload", [](IngressItem const& i) { return nb::bytes(i.payload.data(), i.payload.size()); });
     nb::class_<SessionStats>(m, "SessionStats")
         .def_ro("pending_bytes", &SessionStats::pendingBytes)
         .def_ro("pending_count", &SessionStats::pendingCount)
@@ -409,29 +479,23 @@ void initDirectRingBindings(nb::module_& m)
         .def_ro("backpressure", &SessionStats::backpressure)
         .def_ro("slow_consumer_tripped", &SessionStats::slowConsumerTripped)
         .def_ro("closed", &SessionStats::closed);
-    nb::class_<IngressItem>(m, "IngressItem")
-        .def_ro("kind", &IngressItem::kind)
-        .def_ro("session_id", &IngressItem::sessionId)
-        .def_ro("handle", &IngressItem::handle)
-        .def_ro("aux", &IngressItem::aux)
-        .def_prop_ro("prompt_tokens", &promptArray, nb::rv_policy::automatic)
-        .def_prop_ro("payload", [](IngressItem const& it) { return nb::bytes(it.payload.data(), it.payload.size()); });
-    nb::class_<RingBridge>(m, "RingBridge")
-        .def(nb::init<size_t>(), nb::arg("ingress_capacity") = 4096U)
-        .def("close", &RingBridge::close, ReleaseGil())
-        .def_prop_ro("is_closed", &RingBridge::isClosed)
-        .def("push_ingress", &pushIngressPy, nb::arg("kind"), nb::arg("session_id"), nb::arg("handle"),
-            nb::arg("prompt_tokens") = std::vector<int32_t>{}, nb::arg("aux") = 0U, nb::arg("payload") = nb::bytes(""))
-        .def("drain_ingress", &drainIngressPy, nb::arg("max_items") = 256U);
     nb::class_<SessionOutbox>(m, "SessionOutbox")
         .def(nb::init<size_t, size_t, uint64_t, uint64_t>(), nb::arg("egress_capacity") = 4096U,
             nb::arg("arena_capacity") = 1024U, nb::arg("soft_bytes") = uint64_t{4U} << 20U,
             nb::arg("hard_bytes") = uint64_t{16U} << 20U)
-        .def("close", &SessionOutbox::close, ReleaseGil())
+        .def("close", &SessionOutbox::close)
+        .def_prop_ro("is_closed", [](SessionOutbox const& s) { return s.stats().closed; })
         .def("push_step_rows", &pushStepRowsPy, nb::arg("rows"), nb::arg("step_seq") = 0U)
         .def("drain_egress", &drainEgressPy, nb::arg("max_rows") = 256U, nb::arg("auto_release") = true)
-        .def("release_arena_slot", &SessionOutbox::releaseArenaSlot, nb::arg("index"), ReleaseGil())
-        .def("stats", &SessionOutbox::stats, ReleaseGil());
+        .def("release_arena_slot", &SessionOutbox::releaseArenaSlot, nb::arg("arena_idx"))
+        .def("stats", &SessionOutbox::stats);
+    nb::class_<RingBridge>(m, "RingBridge")
+        .def(nb::init<size_t>(), nb::arg("ingress_capacity") = 4096U)
+        .def("close", &RingBridge::close)
+        .def_prop_ro("is_closed", &RingBridge::isClosed)
+        .def("push_ingress", &pushIngressPy, nb::arg("kind"), nb::arg("session_id"), nb::arg("handle"),
+            nb::arg("prompt_tokens") = std::vector<int32_t>{}, nb::arg("aux") = 0U, nb::arg("payload") = nb::bytes(""))
+        .def("drain_ingress", &drainIngressPy, nb::arg("max_items") = 256U, nb::call_guard<nb::gil_scoped_release>());
 }
 
 } // namespace tensorrt_llm::nanobind::direct_ring
@@ -442,4 +506,4 @@ NB_MODULE(direct_ring_standalone, m)
     tensorrt_llm::nanobind::direct_ring::initDirectRingBindings(m);
 }
 #endif
-#endif // !defined(TRTLLM_DIRECT_RING_NO_NANOBIND)
+#endif
