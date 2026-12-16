@@ -470,6 +470,10 @@ def advance_draft_runtime_kv_lens(attn_metadata, num_rows: int) -> None:
     bounds the device lengths. The host lengths are preset to that bound for the draft layers that
     attend over a window, and advancing them past it would make a CUDA graph capture bake a bound
     longer than the window.
+
+    This advance is in place. The attention metadata caches the host maximum for each forward as
+    ``generation_max_kv_len``. The cache key is the identity of the tensor, so the cache does not
+    see this change. Call ``attn_metadata.update_for_spec_dec()`` after this function to refresh it.
     """
     runtime = getattr(attn_metadata, "kv_lens_runtime", None)
     if runtime is None:
