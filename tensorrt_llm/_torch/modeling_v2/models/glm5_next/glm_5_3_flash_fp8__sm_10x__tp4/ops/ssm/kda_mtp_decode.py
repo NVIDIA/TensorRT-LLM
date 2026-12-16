@@ -11,6 +11,8 @@ import torch
 import tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_kda_mtp_ops  # noqa: F401 -- registers trtllm::kda_mtp_decode
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ...kernels.ssm.kda_mtp_verify import kda_mtp_verify
+
 #: KDA's K = V, and the committed conv window (conv width 4 - 1).
 _HEAD_DIM = 128
 _WINDOW = 3
@@ -73,16 +75,17 @@ class KdaMtpDecode(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     # GLM-5.3-Flash's KDA at TP4 (16 of 64 heads). The op's own edges here; the MTP-3 and MTP-4 steps the
-    # target runs are in this entry's test. With 16 heads the packed fused-norm verify runs the cluster-pair
-    # kernel while B * H <= 64, one CTA per (head, request) while B * H fits the SMs, the two-CTA-per-SM kernel
-    # beyond.
+    # target runs are in this entry's test. An fp32 state with up to three drafts (the layer's dtypes, 16-byte
+    # aligned rows) runs the target's tensor-core kernel (``kernels/ssm/kda_mtp_verify.py``) at every batch size;
+    # other calls run the shared verify (with 16 heads: the cluster-pair kernel while B * H <= 64, one CTA per
+    # (head, request) while B * H fits the SMs, the two-CTA-per-SM kernel beyond).
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="one draft per round, every request accepting it: the shortest replay, cluster-pair kernel",
+            why="one draft per round, every request accepting it: the shortest replay",
             spec=dict(batch=3, num_spec=1, pending=(1, 1, 1), state_dtype=torch.float32, pool=8),
         ),
         Cell(
-            why="seven drafts, accepted counts 0..7: the longest chunk the kernel holds (2 * 7 + 1 tokens)",
+            why="seven drafts, accepted counts 0..7: the shared kernels' longest chunk (2 * 7 + 1 tokens)",
             spec=dict(
                 batch=8,
                 num_spec=7,
@@ -105,11 +108,15 @@ class KdaMtpDecode(OpWrapper):
     )
     note = """
     Fused: conv, SiLU, q/k norm, gate and beta activation, replay, recurrence and
-    the gated RMS norm (on the bf16-rounded raw output, as the kernel's epilogue
-    does); projections are the caller's. The recurrence runs on tensor cores in
-    3xTF32 (within about 2e-6 of fp32); gates, exponents and the norm are fp32 with
-    fast exp / rcp / rsqrt. The committed state is rounded to nearest for a bf16
-    pool. Conv caches hold raw bf16 inputs and are bit copies.
+    the gated RMS norm (on the bf16-rounded raw output, as the kernels' epilogues
+    do); projections are the caller's. Both the target's kernel and the shared
+    kernels it falls back to run the recurrence on tensor cores in 3xTF32 (the
+    target's within about 5e-7 of fp32, the shared ones' within about 5e-5); both
+    compute q, k, the gates, beta and v with the same instructions, so the replay
+    caches and conv windows they write are bitwise equal, and the committed state
+    and the outputs differ by the rounding of the recurrence. Gates, exponents and
+    the norm are fp32 with fast exp / rcp / rsqrt. The committed state is rounded
+    to nearest for a bf16 pool. Conv caches hold raw bf16 inputs and are bit copies.
 
     State protocol: after the call each used slot holds the state as of its golden
     token, with the new drafts pending in the caches. The runtime records how many
@@ -157,6 +164,37 @@ class KdaMtpDecode(OpWrapper):
         onorm_eps: float,
         replay_state_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        out = kda_mtp_verify(
+            x_q=x_q,
+            x_k=x_k,
+            x_v=x_v,
+            w_q=w_q,
+            w_k=w_k,
+            w_v=w_v,
+            cs_q=cs_q,
+            cs_k=cs_k,
+            cs_v=cs_v,
+            g=g,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            recurrent_state=recurrent_state,
+            k_cache=k_cache,
+            g_cache=g_cache,
+            v_cache=v_cache,
+            beta_cache=beta_cache,
+            ssm_state_indices=ssm_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            num_spec=num_spec,
+            lower_bound=lower_bound,
+            scale=scale,
+            onorm_g=onorm_g,
+            onorm_weight=onorm_weight,
+            onorm_eps=onorm_eps,
+            replay_state_indices=replay_state_indices,
+        )
+        if out is not None:
+            return out
         return torch.ops.trtllm.kda_mtp_decode(
             x_q=x_q,
             x_k=x_k,

@@ -172,6 +172,17 @@ greedy outputs can change. The kernel needs its clusters of 16 CTAs resident at 
 steps run the separate path. `TRTLLM_GLM53_FUSED_BOUNDARY=0` keeps every step on the
 separate all-reduce and `Mhc.fused_hc`.
 
+## KDA MTP verify
+
+Verify steps with the FP32 recurrent state and up to three drafts run the target's KDA verify kernel
+(`kernels/ssm/kda_mtp_verify.py`, CuTe DSL): one CTA of 256 threads per (head, request), the chunk recurrence
+on warp-level tensor cores in 3xTF32 with the state in registers. It computes q, k, the gates, beta and v with
+the instructions of the shared Kimi kernels, so the replay caches and conv windows are theirs bit for bit. The
+committed state is within about 5e-7 of the FP32 token-by-token reference (the shared kernels: about 5e-5 of the
+largest entry), and about 4% of the BF16 outputs differ from the shared kernels' by one ulp, so greedy outputs
+can change. Other verify calls (a BF16 state, more drafts) run the shared kernels. The kernel compiles on its
+first call per operand layout, in the engine's warmup.
+
 ## Breakable prefill CUDA graphs
 
 The decoder captures row-local work and TP collectives at fixed token counts.

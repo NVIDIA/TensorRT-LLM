@@ -90,6 +90,24 @@ CELLS: tuple[Cell, ...] = op.CELLS + (
             pool=12,
         ),
     ),
+    Cell(
+        why="MTP-3 verify of 1 request, all three drafts pending, fp32 pool: the longest replay of the target kernel",
+        spec=dict(batch=1, num_spec=3, pending=(3,), state_dtype=torch.float32, pool=4),
+    ),
+    Cell(
+        why="MTP-2 verify of 5 requests, 0..2 drafts pending, fp32 pool",
+        spec=dict(batch=5, num_spec=2, pending=(0, 1, 2, 2, 1), state_dtype=torch.float32, pool=8),
+    ),
+    Cell(
+        why="MTP-3 verify of 28 requests on an fp32 pool: two CTAs per SM",
+        spec=dict(
+            batch=28,
+            num_spec=3,
+            pending=tuple(n % 4 for n in range(28)),
+            state_dtype=torch.float32,
+            pool=32,
+        ),
+    ),
 )
 
 
@@ -194,13 +212,14 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 -- pytest reso
     """The output, the committed state, the conv windows and the replay caches against the fp32 reference;
     unused slots, record padding and the accepted counts untouched.
 
-    Tolerances. The recurrence runs on tensor cores in 3xTF32 (within about 2e-6 of fp32); gates, SiLU, norms
-    and sigmoids use fast exp / rcp / rsqrt (about 1e-6 relative). The output is the gated RMS norm of the raw
+    Tolerances. The recurrence runs on tensor cores in 3xTF32 (the target's kernel within about 5e-7 of fp32, the
+    shared kernels within about 5e-5); gates, SiLU, norms and sigmoids use fast exp / rcp / rsqrt (about 1e-6
+    relative). The output is the gated RMS norm of the raw
     output, which the kernel first rounds to bf16 (2^-9 relative, carried through the norm), then rounded once
     to bf16 on both sides: at most 1.25 bf16 ulps apart, i.e. 2.5 units of 2^-8 of a head row's largest
     magnitude; ``element_ulp=4`` leaves 1.5 units for the rest, and the relative RMS of the three roundings is
     about 0.7 of 2^-8 (``rms_ulp=1.5``). The committed state: an fp32 pool within 1e-4 of the used rows'
-    largest entry (50 times the 3xTF32 error); a bf16 pool is rounded to nearest on both sides from values
+    largest entry (twice the shared kernels' error); a bf16 pool is rounded to nearest on both sides from values
     that close, so entries differ by at most one bf16 ulp (``rtol`` 2^-7) plus that fp32 band. The replay k / v
     / beta caches are bf16 roundings of values within about 1e-6 relative, so at most one ulp apart
     (``rtol`` 2^-7, ``atol`` 1e-5 for entries near zero); the fp32 log-decay cache is ``lower_bound`` times an
@@ -297,40 +316,215 @@ def test_guard_refuses_a_misaligned_operand() -> None:
 
 
 @pytest.mark.parametrize(
-    "spec",
+    "kernel, spec",
     [
-        dict(batch=1, num_spec=3, pending=(2,), state_dtype=torch.bfloat16, pool=8),
-        dict(
-            batch=64,
-            num_spec=3,
-            pending=tuple(n % 4 for n in range(64)),
-            state_dtype=torch.float32,
-            pool=72,
+        ("shared", dict(batch=1, num_spec=3, pending=(2,), state_dtype=torch.bfloat16, pool=8)),
+        (
+            "target",
+            dict(
+                batch=64,
+                num_spec=3,
+                pending=tuple(n % 4 for n in range(64)),
+                state_dtype=torch.float32,
+                pool=72,
+            ),
         ),
-        dict(
-            batch=3, num_spec=4, pending=(0, 2, 4), state_dtype=torch.float32, pool=8, replay_pool=6
+        (
+            "shared",
+            dict(
+                batch=3,
+                num_spec=4,
+                pending=(0, 2, 4),
+                state_dtype=torch.float32,
+                pool=8,
+                replay_pool=6,
+            ),
         ),
     ],
-    ids=["mtp3-1-request", "mtp3-64-requests-two-cta", "mtp4-replay-pool"],
+    ids=["mtp3-1-request-bf16-pool", "mtp3-64-requests", "mtp4-replay-pool"],
 )
-def test_planned_launch_matches_the_first_launch(spec) -> None:
+def test_planned_launch_matches_the_first_launch(kernel, spec) -> None:
     """A call whose argument signature was seen launches the recorded plan without the checks: its output and
     every in-place update equal those of the call that made the plan, bit for bit, and a call of another batch
-    size does not reuse that plan."""
+    size does not reuse that plan. An fp32 state with at most three drafts runs the target's kernel; other calls
+    the shared one."""
     from tensorrt_llm._torch.custom_ops import cute_dsl_kimi_k3_kda_mtp_ops as kda_mtp
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.kernels.ssm import (  # noqa: E501
+        kda_mtp_verify as target_kernel,
+    )
+
+    def plans():
+        if kernel == "shared":
+            return kda_mtp._launch_plans
+        return {sig: plan for sig, plan in target_kernel._plans.items() if plan is not None}
 
     seed = 41 + spec["batch"]
     first_records, _, _, first_args = _build(spec, seed)
     second_records, _, _, second_args = _build(spec, seed)
     kda_mtp._launch_plans.clear()
+    target_kernel._plans.clear()
     first = op(*first_args)
-    assert len(kda_mtp._launch_plans) == 1, "the first call records its launch plan"
+    assert len(plans()) == 1, "the first call records its launch plan"
     second = op(*second_args)
-    assert len(kda_mtp._launch_plans) == 1, "the second call launches the recorded plan"
+    assert len(plans()) == 1, "the second call launches the recorded plan"
     assert torch.equal(first, second)
     for got, want in zip(second_records, first_records):
         assert torch.equal(got, want), "the planned launch updated the pools differently"
     other = dict(spec, batch=2, pending=spec["pending"][:1] * 2)
     _, _, _, other_args = _build(other, seed + 1)
     op(*other_args)
-    assert len(kda_mtp._launch_plans) == 2, "a call of another batch size plans its own launch"
+    assert len(plans()) == 2, "a call of another batch size plans its own launch"
+
+
+def _shared_verify(args) -> torch.Tensor:
+    """The shared tensor-core verify (``trtllm::kda_mtp_decode``) on the op's positional arguments."""
+    (
+        x_q,
+        x_k,
+        x_v,
+        w_q,
+        w_k,
+        w_v,
+        cs_q,
+        cs_k,
+        cs_v,
+        g,
+        beta,
+        a_log,
+        dt_bias,
+        state,
+        k_cache,
+        g_cache,
+        v_cache,
+        beta_cache,
+        slots,
+        num_accepted,
+        num_spec,
+        lower_bound,
+        scale,
+        onorm_g,
+        onorm_weight,
+        onorm_eps,
+        replay,
+    ) = args
+    return torch.ops.trtllm.kda_mtp_decode(
+        x_q=x_q,
+        x_k=x_k,
+        x_v=x_v,
+        w_q=w_q,
+        w_k=w_k,
+        w_v=w_v,
+        cs_q=cs_q,
+        cs_k=cs_k,
+        cs_v=cs_v,
+        g=g,
+        beta=beta,
+        A_log=a_log,
+        dt_bias=dt_bias,
+        recurrent_state=state,
+        k_cache=k_cache,
+        g_cache=g_cache,
+        v_cache=v_cache,
+        beta_cache=beta_cache,
+        ssm_state_indices=slots,
+        cu_seqlens=None,
+        num_spec=num_spec,
+        num_accepted_tokens=num_accepted,
+        lower_bound=lower_bound,
+        scale=scale,
+        zero_accepted_hint=False,
+        regular_metadata_hint=False,
+        packed_token_layout=True,
+        onorm_g=onorm_g,
+        onorm_weight=onorm_weight,
+        onorm_eps=onorm_eps,
+        fuse_output_norm=True,
+        replay_state_indices=replay,
+    )
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        dict(batch=1, num_spec=3, pending=(3,), state_dtype=torch.float32, pool=4),
+        dict(
+            batch=16,
+            num_spec=3,
+            pending=tuple(n % 4 for n in range(16)),
+            state_dtype=torch.float32,
+            pool=20,
+        ),
+        dict(
+            batch=5,
+            num_spec=2,
+            pending=(2, 0, 1, 2, 1),
+            state_dtype=torch.float32,
+            pool=9,
+            replay_pool=7,
+        ),
+        dict(
+            batch=28,
+            num_spec=3,
+            pending=tuple((3 * n) % 4 for n in range(28)),
+            state_dtype=torch.float32,
+            pool=30,
+        ),
+    ],
+    ids=["mtp3-1", "mtp3-16", "mtp2-replay-pool", "mtp3-28"],
+)
+def test_matches_the_shared_kernel(spec) -> None:
+    """Against the shared tensor-core verify on the same inputs: the replay caches and conv windows bit for bit
+    (both kernels compute q, k, the gates, beta and v with the same instructions), a committed state at least as
+    close to the fp32 reference, and outputs as close to it (the root mean square of their error within 2%)."""
+    seed = 61 + spec["batch"]
+    target_records, slots, _, target_args = _build(spec, seed)
+    shared_records, _, _, shared_args = _build(spec, seed)
+    want = op.reference(*target_args)
+    target_out = op(*target_args)
+    shared_out = _shared_verify(shared_args)
+    state_index = 3
+    for index, (got, other) in enumerate(zip(target_records, shared_records)):
+        if index != state_index:
+            assert torch.equal(got, other), f"record {index} differs from the shared kernel's"
+    rows = slots.long()
+    reference = want[1][rows].float()
+    scale = reference.abs().max().item()
+    target_err = (target_args[13][rows].float() - reference).abs().max().item() / scale
+    shared_err = (shared_args[13][rows].float() - reference).abs().max().item() / scale
+    assert target_err <= shared_err, (target_err, shared_err)
+    ref_out = want[0].float()
+
+    def rms_error(out):
+        return (out.float() - ref_out).pow(2).mean().sqrt().item()
+
+    assert rms_error(target_out) <= 1.02 * rms_error(shared_out), (
+        rms_error(target_out),
+        rms_error(shared_out),
+    )
+
+
+def test_a_request_does_not_depend_on_its_batch() -> None:
+    """A request verified alone and as one of 24 gets the same output rows, state and caches bit for bit: each
+    (head, request) tile runs the same instructions whatever the grid."""
+    spec = dict(
+        batch=24,
+        num_spec=3,
+        pending=tuple(n % 4 for n in range(24)),
+        state_dtype=torch.float32,
+        pool=30,
+    )
+    _, slots, replay, batch_args = _build(spec, seed=71)
+    _, _, _, single_args = _build(spec, seed=71)
+    out = op(*batch_args)
+    n, steps = 5, 1 + spec["num_spec"]
+    rows = slice(n * steps, (n + 1) * steps)
+    args = list(single_args)
+    for index in (0, 1, 2, 9, 10, 23):  # x_q, x_k, x_v, g, beta, onorm_g: the request's token rows
+        args[index] = single_args[index][:, rows]
+    args[18] = single_args[18][n : n + 1].clone()
+    single_out = op(*args)
+    assert torch.equal(single_out[0], out[0, rows])
+    s, r = slots[n].long(), replay[n].long()
+    assert torch.equal(single_args[13][s], batch_args[13][s])
+    for index in (6, 7, 8, 14, 15, 16, 17):  # conv windows and replay caches
+        assert torch.equal(single_args[index][r], batch_args[index][r])
