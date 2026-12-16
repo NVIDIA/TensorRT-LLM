@@ -1371,6 +1371,56 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
         assert result.calls == []
         assert result.normal_text == text
 
+    @pytest.mark.parametrize("text", [
+        '{"name": "Alice Smith", "age": 30, "city": "Paris"}',
+        '[{"name": "Alice", "role": "admin"}, {"name": "Bob", "role": "dev"}]',
+        '[{"name":"get_weather","arguments":{"location":"Paris"}},'
+        ' {"name": "Bob"}]',
+        '{"name": 42, "arguments": {}}',
+        '{"title": "Report", "arguments": {"location": "Paris"}}',
+        '[42]',
+    ])
+    def test_bare_json_answer_without_declared_tool_is_content(
+            self, sample_tools, parser, text):
+        """Bare JSON whose objects do not all name a declared tool is content.
+
+        Without the `<tool_call>` wrapper, a JSON answer such as a record
+        with a `name` field must not become a call to an undeclared function,
+        in either the non-streaming or the streaming path.
+        """
+        result = parser.detect_and_parse(text, sample_tools)
+        assert result.calls == []
+        assert result.normal_text == text
+
+        streaming_parser = Qwen3ToolParser()
+        content, calls = "", []
+        for i in range(0, len(text), 5):
+            chunk = streaming_parser.parse_streaming_increment(
+                text[i:i + 5], sample_tools)
+            content += chunk.normal_text
+            calls.extend(chunk.calls)
+        chunk = streaming_parser.finish(sample_tools)
+        content += chunk.normal_text
+        calls.extend(chunk.calls)
+        assert calls == []
+        assert content == text
+
+    def test_bare_json_call_uses_declared_tool_name(self, parser):
+        """A bare call with a qualified name maps onto the declared tool."""
+        tools = [
+            ChatCompletionToolsParam(type="function",
+                                     function=FunctionDefinition(
+                                         name="exec",
+                                         parameters={
+                                             "type": "object",
+                                             "properties": {}
+                                         }))
+        ]
+        result = parser.detect_and_parse(
+            '{"name": "functions.exec", "arguments": {}}', tools)
+
+        assert [call.name for call in result.calls] == ["exec"]
+
     def test_detect_and_parse_bare_json_with_trailing_content(
             self, sample_tools, parser):
         """Bare JSON followed by trailing non-whitespace text is still parsed.
