@@ -583,7 +583,6 @@ def _shutdown_transceiver() -> tuple[KvCacheTransceiverV2, transfer_mod.RxSessio
     worker._registered_mem = []
     instance = KvCacheTransceiverV2.__new__(KvCacheTransceiverV2)
     instance._init_receive_cancellation_state()
-    instance._init_send_outcome_observation_state()
     instance._transfer_worker = worker
     instance._send_sessions = {}
     instance._send_reqs = {}

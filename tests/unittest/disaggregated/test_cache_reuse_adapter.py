@@ -777,7 +777,6 @@ class TestTransceiverContextManager:
         # Bypass the heavy __init__ (cuda device, TransferWorker, dist broadcasts).
         tc = object.__new__(KvCacheTransceiverV2)
         tc._init_receive_cancellation_state()
-        tc._init_send_outcome_observation_state()
         tc._send_sessions = {}
         tc._recv_sessions = {}
         tc._send_reqs = {}

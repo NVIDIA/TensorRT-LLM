@@ -11,7 +11,12 @@ import pytest
 __extra_import_path__ = ["../_torch/disaggregation"]
 
 from fake_dist import FakeDistGroup, FakeDistRank
-from profiler_test_utils import decode_profiler_metadata, mock_profiler, select_regions
+from profiler_test_utils import (
+    decode_profiler_metadata,
+    mock_kv_transport,
+    mock_profiler,
+    select_kv,
+)
 from test_context_first_ownership import _KV_RESULT_REPORT_TOKEN, _native_pair, _request, _worker
 from test_transfer_ownership_regressions import _sole_piece
 
@@ -22,7 +27,7 @@ from tensorrt_llm._torch.disaggregation.native.handle import TaskHandle
 from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_mod
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
-from tensorrt_llm._torch.disaggregation.profiler import _ProfiledKvCacheTransceiver
+from tensorrt_llm._torch.disaggregation.profiler import KvTransferProfiler
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     ExecutorRequestQueue,
@@ -60,7 +65,6 @@ def _harness(
     """Run real coordinator/transfer-manager/reaper code with controlled engine effects."""
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
-    transceiver._init_send_outcome_observation_state()
     transceiver._enable_pipelined_transfer = False
     transceiver._context_first_ownership = True
     transceiver._pending_rank_info_admissions = None
@@ -359,14 +363,14 @@ def _profile_context_sends(
             assert isinstance(rank, int)
             events[rank].append(name)
 
-    select_regions(monkeypatch, "kv")
+    select_kv(monkeypatch)
     mock_profiler(monkeypatch, record)
     for rank, (harness, request) in enumerate(zip(ranks, requests)):
         request.request_id = request.py_request_id
-        monkeypatch.setattr(harness.transceiver, "respond_and_send_async", lambda req: None)
-        wrapper = _ProfiledKvCacheTransceiver(harness.transceiver, "NIXL", rank)
-        harness.coordinator._transceiver = wrapper
-        wrapper.respond_and_send_async(request)
+        owner = harness.transceiver
+        mock_kv_transport(monkeypatch, owner, "respond_and_send_async", lambda req: None)
+        owner._kv_profiler = KvTransferProfiler(owner, "NIXL", rank)
+        owner.respond_and_send_async(request)
     return events
 
 

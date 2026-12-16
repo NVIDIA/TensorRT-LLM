@@ -17,10 +17,7 @@ import threading
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
-from types import MappingProxyType, TracebackType
-from typing import Any, Literal
-
-import torch
+from typing import Literal
 
 from tensorrt_llm import _profiler
 from tensorrt_llm._torch.disaggregation.base.transfer import get_wire_request_id
@@ -33,22 +30,14 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     TransferTerminalOutcome,
     is_disagg_inflight_cancel_enabled,
 )
-from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
+from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
+    cancelled_receive_failed,
+    transfer_failure_cause,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm.bindings import LlmRequestState
 
 _Direction = Literal["send", "recv"]
-
-
-def _cancelled_receive_failed(req: LlmRequest) -> bool:
-    """A receive can retire before the coordinator updates the request state."""
-    return (
-        req.state == LlmRequestState.DISAGG_TRANS_ERROR
-        or getattr(req, "py_kv_transfer_timed_out", False) is True
-        or getattr(req, "py_kv_transfer_committed_cause", None) in ("error", "timeout")
-        or getattr(req, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
-        or getattr(req, "py_kv_receive_cancel_disposition", None) is ReceiveCancellation.FAILED
-    )
 
 
 @dataclass
@@ -63,6 +52,7 @@ class _KvTransferRecord:
     state_at_submission: LlmRequestState
     metadata: dict[str, _profiler.MetadataValue] | None = None
     cancel_requested: bool = False
+    send_failed: bool = False
 
     @property
     def admission_uncertain(self) -> bool:
@@ -74,11 +64,7 @@ class _KvTransferRecord:
         req = self.get_request()
         if req is None or outcome == "complete":
             return outcome
-        if (
-            getattr(req, "py_kv_transfer_timed_out", False) is True
-            or getattr(req, "kv_cache_transfer_timed_out", False) is True
-            or getattr(req, "kv_cache_transfer_failed", False) is True
-        ):
+        if transfer_failure_cause(req) is not None:
             return "failed"
         if self.cancel_requested or getattr(req, "kv_cache_transfer_cancelled", False) is True:
             return "cancelled"
@@ -87,8 +73,8 @@ class _KvTransferRecord:
     def receive_failed(self, retiring: LlmRequest) -> bool:
         """V2 can stamp the failure on the sibling that retires a shared receive."""
         first = self.get_request()
-        return _cancelled_receive_failed(retiring) or (
-            first is not None and first is not retiring and _cancelled_receive_failed(first)
+        return cancelled_receive_failed(retiring) or (
+            first is not None and first is not retiring and cancelled_receive_failed(first)
         )
 
     def get_request(self) -> LlmRequest | None:
@@ -98,110 +84,55 @@ class _KvTransferRecord:
         return self.request() if isinstance(self.request, weakref.ReferenceType) else self.request
 
 
-class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
-    """Delegate the current ABC while recording submit and terminal observations.
+_TransferIndex = dict[tuple[_Direction, int], dict[tuple[int, _Direction], _KvTransferRecord]]
 
-    Args:
-        transceiver: The factory-selected native or Python resource owner.
-        backend: Its resolved transport name, used only in metadata.
-        rank: Its instance rank, used only in metadata.
 
-    No method adds polling or collectives. Unknown admission exceptions retain
-    weak request observations only; request expiry drops observation, not native
-    resources, and is not recorded as safe cancellation.
+class _SendObserver:
+    """Preserve retired sends across partial polls without owning transport state."""
+
+    def __init__(self, index: _TransferIndex) -> None:
+        self._index = index
+        self.ready: dict[int, TransferTerminalOutcome] = {}
+
+    def __contains__(self, rid: int) -> bool:
+        return ("send", rid) in self._index
+
+    def mark_failed(self, rid: int) -> None:
+        """Remember a failure while the session may still own pages."""
+        for record in self._index.get(("send", rid), {}).values():
+            record.send_failed = True
+
+    def has_failed(self, rid: int) -> bool:
+        return any(record.send_failed for record in self._index.get(("send", rid), {}).values())
+
+    def settled(self, rid: int, outcome: TransferTerminalOutcome) -> None:
+        if rid in self:
+            self.ready[rid] = outcome
+
+
+class KvTransferProfiler:
+    """Correlate admissions with owner-reported retirements on one transceiver.
+
+    The owner drives every operation. The profiler holds a weak reference to it
+    and never polls the transport or decides when to release its resources.
     """
 
     def __init__(self, transceiver: KvCacheTransceiver, backend: str, rank: int) -> None:
-        self._transceiver = transceiver
+        self._owner = weakref.ref(transceiver)
         self._backend = backend
         self._rank = rank
         self._records_lock = threading.RLock()
         self._records: dict[tuple[int, _Direction], _KvTransferRecord] = {}
-        self._records_by_status: dict[
-            tuple[_Direction, int], dict[tuple[int, _Direction], _KvTransferRecord]
-        ] = {}
+        self._records_by_status: _TransferIndex = {}
+        self._sends = _SendObserver(self._records_by_status)
         self._receive_state_records: dict[tuple[int, _Direction], _KvTransferRecord] = {}
 
     @property
-    def __wrapped__(self) -> KvCacheTransceiver:
-        return self._transceiver
-
-    def __getattr__(self, name: str) -> object:
-        # Backend capabilities read by orchestration belong to the resource owner.
-        return getattr(self._transceiver, name)
-
-    def __enter__(self) -> "_ProfiledKvCacheTransceiver":
-        return self
-
-    def __exit__(
-        self,
-        _exc_type: type[BaseException] | None,
-        _exc_val: BaseException | None,
-        _exc_tb: TracebackType | None,
-    ) -> None:
-        self.shutdown()
-
-    @property
-    def kv_transfer_timeout_ms(self) -> int | None:
-        return self._transceiver.kv_transfer_timeout_ms
-
-    @property
-    def reads_unique_tokens(self) -> bool:
-        return self._transceiver.reads_unique_tokens
-
-    @property
-    def pipeline_transfer_enabled(self) -> bool:
-        return self._transceiver.pipeline_transfer_enabled
-
-    @property
-    def consumes_transfer_buffer(self) -> bool:
-        return self._transceiver.consumes_transfer_buffer
-
-    def has_inflight_transfer(self, req: LlmRequest) -> bool:
-        return self._transceiver.has_inflight_transfer(req)
-
-    def has_retired_send_session(self, req: LlmRequest) -> bool:
-        return self._transceiver.has_retired_send_session(req)
-
-    def context_transfer_is_waiting_for_peer(self, req: LlmRequest) -> bool:
-        return self._transceiver.context_transfer_is_waiting_for_peer(req)
-
-    def context_transfer_peer_ready_time(self, req: LlmRequest) -> float | None:
-        return self._transceiver.context_transfer_peer_ready_time(req)
-
-    def transfer_resource_ownership(self, req: LlmRequest) -> bool | None:
-        return self._transceiver.transfer_resource_ownership(req)
-
-    def is_transfer_continuation(self, req: LlmRequest, *, send: bool) -> bool:
-        return self._transceiver.is_transfer_continuation(req, send=send)
-
-    def status_request_id(self, req: LlmRequest) -> int:
-        return self._transceiver.status_request_id(req)
-
-    def start_send_terminal_outcome_observation(self, req: LlmRequest) -> None:
-        self._transceiver.start_send_terminal_outcome_observation(req)
-
-    def stop_send_terminal_outcome_observation(self, req: LlmRequest) -> None:
-        self._transceiver.stop_send_terminal_outcome_observation(req)
-
-    def get_send_terminal_outcomes(self) -> MappingProxyType[int, TransferTerminalOutcome]:
-        return self._transceiver.get_send_terminal_outcomes()
-
-    def get_pending_send_shutdown_outcomes(self) -> dict[int, TransferTerminalOutcome]:
-        return self._transceiver.get_pending_send_shutdown_outcomes()
-
-    @property
-    def receive_completion_uses_request_state(self) -> bool:
-        return self._transceiver.receive_completion_uses_request_state
-
-    def supports_inflight_request_cancellation(self) -> bool:
-        return self._transceiver.supports_inflight_request_cancellation()
-
-    def supports_idle_request_cancellation(self, req: LlmRequest | None = None) -> bool:
-        return self._transceiver.supports_idle_request_cancellation(req)
-
-    def has_poisoned_transfer_buffer(self) -> bool:
-        return self._transceiver.has_poisoned_transfer_buffer()
+    def _transceiver(self) -> KvCacheTransceiver:
+        """Callbacks from live operations always have a transceiver."""
+        owner = self._owner()
+        assert owner is not None
+        return owner
 
     def _register(self, req: LlmRequest, direction: _Direction) -> _KvTransferRecord:
         """Index one observation by request identity, direction, and native
@@ -210,7 +141,7 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
         with self._records_lock:
             request_id = req.request_id
             params = req.py_disaggregated_params
-            status_id = self.status_request_id(req)
+            status_id = self._transceiver.status_request_id(req)
             record = _KvTransferRecord(
                 req,
                 (id(req), direction),
@@ -228,11 +159,11 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
                     # Numeric status cannot distinguish the uncertain older generation.
                     # Discard only its observation, without terminal or release claims.
                     self._discard(old)
-            if direction == "send" and not indexed:
-                self._transceiver.start_send_terminal_outcome_observation(req)
+            if direction == "send":
+                self._transceiver._send_observer = self._sends
             self._records[record.key] = record
             self._records_by_status.setdefault(status_key, {})[record.key] = record
-            if direction == "recv" and self.receive_completion_uses_request_state:
+            if direction == "recv" and self._transceiver.receive_completion_uses_request_state:
                 self._receive_state_records[record.key] = record
             return record
 
@@ -288,17 +219,15 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
                 if not indexed:
                     self._records_by_status.pop(status_key, None)
             self._receive_state_records.pop(record.key, None)
-            req = record.get_request()
-            if record.direction == "send" and req is not None and not indexed:
-                try:
-                    self._transceiver.stop_send_terminal_outcome_observation(req)
-                except _profiler.OBSERVATION_ERRORS as error:
-                    # Only observational cleanup is discarded; native ownership is unchanged.
-                    _profiler.warn_profiler_failure(
-                        "trtllm::kv_transfer", "kv", "observation cleanup", error
-                    )
+            if record.direction == "send" and not indexed:
+                self._sends.ready.pop(record.status_id, None)
+            if not self._records:
+                # A weak request callback can outlive the transceiver.
+                owner = self._owner()
+                if owner is not None and owner._send_observer is self._sends:
+                    owner._send_observer = None
 
-    def _observation_active(self) -> bool:
+    def observation_active(self) -> bool:
         """Drop stale observations when the selected profiling window is
         inactive.
         """
@@ -371,7 +300,7 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
                 )
                 self._discard(record)
 
-    def _submit(
+    def submit(
         self,
         req: LlmRequest,
         direction: _Direction,
@@ -379,11 +308,7 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
         *,
         synchronous: bool = False,
     ) -> None:
-        """Observe admission while preserving delegate results and original
-        exceptions.
-        """
-        if not self._observation_active():
-            return submit(req)
+        """Observe an active admission, preserving transport results and exceptions."""
         existing = self._records.get((id(req), direction))
         if existing is not None:
             result = submit(req)
@@ -395,8 +320,8 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
                 self._observe_request_terminal(existing)
             return result
         try:
-            continuation = not synchronous and self.is_transfer_continuation(
-                req, send=direction == "send"
+            continuation = self._transceiver.is_transfer_continuation(
+                req, send=direction == "send", synchronous=synchronous
             )
         except _profiler.OBSERVATION_ERRORS as error:
             _profiler.warn_profiler_failure("trtllm::kv_transfer", "kv", "admission", error)
@@ -424,21 +349,6 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
         if synchronous or req.state == LlmRequestState.DISAGG_TRANS_ERROR:
             self._observe_request_terminal(record)
         return result
-
-    def respond_and_send_async(self, req: LlmRequest) -> None:
-        if not self._records and not _profiler.custom_region_active("kv"):
-            return self._transceiver.respond_and_send_async(req)
-        return self._submit(req, "send", self._transceiver.respond_and_send_async)
-
-    def request_and_receive_async(self, req: LlmRequest) -> None:
-        if not self._records and not _profiler.custom_region_active("kv"):
-            return self._transceiver.request_and_receive_async(req)
-        return self._submit(req, "recv", self._transceiver.request_and_receive_async)
-
-    def request_and_receive_sync(self, req: LlmRequest) -> None:
-        return self._submit(
-            req, "recv", self._transceiver.request_and_receive_sync, synchronous=True
-        )
 
     def _observe_request_terminal(
         self, record: _KvTransferRecord, *, require_unowned: bool = False
@@ -471,21 +381,12 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
                 )
                 self._finish(record, outcome)
 
-    def check_context_transfer_status(
-        self,
-        at_least_request_num: int | None,
-        mark_complete: bool = False,
-    ) -> CtxTransferStatus:
-        """Return native context status and settle matching send observations
-        once.
-        """
-        result = self._transceiver.check_context_transfer_status(
-            at_least_request_num, mark_complete
-        )
-        if not self._observation_active() or not self._records:
-            return result
+    def context_polled(self, result: CtxTransferStatus) -> None:
+        """Consume safely retired sends after a successful status poll."""
+        if not self._records or not self.observation_active():
+            return
         try:
-            outcomes = self._transceiver.get_send_terminal_outcomes().copy()
+            outcomes = self._sends.ready.copy()
         except _profiler.OBSERVATION_ERRORS as error:
             # Status/result preservation takes priority over observational extraction.
             _profiler.warn_profiler_failure("trtllm::kv_transfer", "kv", "send outcomes", error)
@@ -497,7 +398,6 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
         for status_id, outcome in outcomes.items():
             for record in list(self._records_by_status.get(("send", status_id), {}).values()):
                 self._finish(record, outcome)
-        return result
 
     def _cancellation_record(
         self, req: LlmRequest, direction: _Direction
@@ -508,8 +408,8 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
             return record
         try:
             group = getattr(req, "py_sequence_group", None)
-            if group is not None and not self.receive_completion_uses_request_state:
-                key = ("recv", self.status_request_id(req))
+            if group is not None and not self._transceiver.receive_completion_uses_request_state:
+                key = ("recv", self._transceiver.status_request_id(req))
                 with self._records_lock:
                     for candidate in self._records_by_status.get(key, {}).values():
                         first = candidate.get_request()
@@ -522,32 +422,27 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
             _profiler.warn_profiler_failure("trtllm::kv_transfer", "kv", "receive lookup", error)
         return None
 
-    def check_gen_transfer_status(self, at_least_request_num: int | None) -> GenTransferStatus:
-        """Return native generation status and preserve failed receive
-        outcomes.
-        """
+    def generation_poll_failed(self) -> None:
+        """Recover earlier retirements without replacing the poll exception."""
+        # A failed poll can have retired earlier receives without returning their ids.
         try:
-            result = self._transceiver.check_gen_transfer_status(at_least_request_num)
-        except BaseException:
-            # A failed poll can have retired earlier receives without returning their ids.
-            try:
-                if self._observation_active():
-                    for record in list(self._records.values()):
-                        if record.direction == "recv":
-                            try:
-                                self._observe_request_terminal(record, require_unowned=True)
-                            except Exception as error:
-                                # Continue settling later receives after one observation fails.
-                                _profiler.warn_profiler_failure(
-                                    "trtllm::kv_transfer", "kv", "receive settlement", error
-                                )
-            except Exception as error:
-                _profiler.warn_profiler_failure(
-                    "trtllm::kv_transfer", "kv", "receive recovery", error
-                )
-            raise
-        if not self._observation_active() or not self._records:
-            return result
+            if self.observation_active():
+                for record in list(self._records.values()):
+                    if record.direction == "recv":
+                        try:
+                            self._observe_request_terminal(record, require_unowned=True)
+                        except Exception as error:
+                            # Continue settling later receives after one observation fails.
+                            _profiler.warn_profiler_failure(
+                                "trtllm::kv_transfer", "kv", "receive settlement", error
+                            )
+        except Exception as error:
+            _profiler.warn_profiler_failure("trtllm::kv_transfer", "kv", "receive recovery", error)
+
+    def generation_polled(self, result: GenTransferStatus) -> None:
+        """Settle receive observations from status IDs or C++ request mutations."""
+        if not self._records or not self.observation_active():
+            return
         for req in result.cancelled_requests:
             record = self._cancellation_record(req, "recv")
             if record is not None:
@@ -565,76 +460,39 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
         # Native receive polling returns no ids; request mutation is its only evidence.
         for record in list(self._receive_state_records.values()):
             self._observe_request_terminal(record)
-        return result
 
-    def check_gen_transfer_complete(self) -> bool:
-        return self._transceiver.check_gen_transfer_complete()
-
-    def reap_sync_receives(self) -> bool:
-        retired = self._transceiver.reap_sync_receives()
-        if self._records and self._observation_active() and retired:
+    def sync_receives_reaped(self, retired: bool) -> None:
+        """Clear stale windows even when the reaper made no progress."""
+        if self._records and self.observation_active() and retired:
             # The reaper reports progress without IDs. Other receives may still own pages.
             for record in list(self._records.values()):
                 if record.direction == "recv":
                     self._observe_request_terminal(record, require_unowned=True)
-        return retired
 
-    def cancel_gen_logically(
-        self,
-        req: LlmRequest,
-        ready: "torch.cuda.Event | None" = None,
-        *,
-        prior_failure: bool = False,
-    ) -> ReceiveCancellation:
-        return self._transceiver.cancel_gen_logically(req, ready, prior_failure=prior_failure)
-
-    def has_cancelling_gen_pages(self) -> bool:
-        return self._transceiver.has_cancelling_gen_pages()
-
-    def supports_group_receive_cancellation(self) -> bool:
-        return self._transceiver.supports_group_receive_cancellation()
-
-    def supports_no_context_gen_cancellation(self, req: LlmRequest) -> bool:
-        return self._transceiver.supports_no_context_gen_cancellation(req)
-
-    def take_receive_cancellation_intents(self) -> dict[int, bool]:
-        return self._transceiver.take_receive_cancellation_intents()
-
-    def wake_gen_cancellation_poll(self) -> None:
-        self._transceiver.wake_gen_cancellation_poll()
-
-    def has_pending_gen_cancellation_vote(self) -> bool:
-        return self._transceiver.has_pending_gen_cancellation_vote()
-
-    def closed_gen_admission_ids(self) -> frozenset[int]:
-        return self._transceiver.closed_gen_admission_ids()
-
-    def cancel_request(self, req: LlmRequest) -> bool:
-        """Delegate cancellation and settle only proven terminal
-        observations.
-        """
-        cancelled = self._transceiver.cancel_request(req)
+    def cancellation_result(self, req: LlmRequest, cancelled: bool) -> None:
+        """Record an accepted cancellation only when the runtime confirms retirement."""
         if self._receive_state_records:
             # Local refusal can still be followed by a peer's accepted cancellation.
             record = self._receive_state_records.get((id(req), "recv"))
             if record is not None:
                 record.cancel_requested = True
-        if not cancelled or not self._records or not self._observation_active():
-            return cancelled
+        if not cancelled or not self._records or not self.observation_active():
+            return
         # In-flight cancellation acknowledges the request. Status still decides the outcome.
         if not (
             is_disagg_inflight_cancel_enabled()
-            and self.supports_inflight_request_cancellation() is True
+            and self._transceiver.supports_inflight_request_cancellation() is True
         ):
             directions: tuple[_Direction, ...] = ("send", "recv")
             for direction in directions:
                 record = self._cancellation_record(req, direction)
                 if record is not None:
-                    outcome: TransferTerminalOutcome = "cancelled"
+                    outcome: TransferTerminalOutcome = (
+                        "failed" if record.send_failed else "cancelled"
+                    )
                     if direction == "send":
                         try:
-                            ready = self._transceiver.get_send_terminal_outcomes()
-                            outcome = ready.get(record.status_id, outcome)
+                            outcome = self._sends.ready.get(record.status_id, outcome)
                         except _profiler.OBSERVATION_ERRORS as error:
                             _profiler.warn_profiler_failure(
                                 "trtllm::kv_transfer", "kv", "send cancellation outcome", error
@@ -642,47 +500,13 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
                     elif record.receive_failed(req):
                         outcome = "failed"
                     self._finish(record, outcome)
-        return cancelled
 
-    def prepare_context_requests(self, requests: list[LlmRequest]) -> None:
-        return self._transceiver.prepare_context_requests(requests)
-
-    def get_disaggregated_params(self) -> dict[str, object]:
-        return self._transceiver.get_disaggregated_params()
-
-    def commit_blocks_for_reuse(self, req: LlmRequest) -> None:
-        return self._transceiver.commit_blocks_for_reuse(req)
-
-    def set_gen_deferred_receives(self, count: int) -> None:
-        return self._transceiver.set_gen_deferred_receives(count)
-
-    def get_data_transceiver_state(self) -> bytes:
-        return self._transceiver.get_data_transceiver_state()
-
-    def get_status_dump(self) -> str:
-        return self._transceiver.get_status_dump()
-
-    def set_execution_stream(self, stream: Any) -> bool:
-        return self._transceiver.set_execution_stream(stream)
-
-    def prepare_shutdown(self) -> None:
-        return self._transceiver.prepare_shutdown()
-
-    def shutdown(self) -> None:
-        """Preserve ready outcomes and settle only authoritatively retired transfers."""
-        outcomes: dict[int, TransferTerminalOutcome] = {}
-        pending_sends: dict[int, TransferTerminalOutcome] = {}
-        if self._records:
-            try:
-                outcomes = self._transceiver.get_send_terminal_outcomes().copy()
-                pending_sends = self._transceiver.get_pending_send_shutdown_outcomes()
-            except _profiler.OBSERVATION_ERRORS as error:
-                _profiler.warn_profiler_failure(
-                    "trtllm::kv_transfer", "kv", "shutdown send outcomes", error
-                )
-        result = self._transceiver.shutdown()
+    def shutdown_complete(self) -> None:
+        """Discard uncertain requests after the owner finishes shutdown."""
         for record in list(self._records.values()):
-            outcome = outcomes.get(record.status_id) if record.direction == "send" else None
+            outcome = (
+                self._sends.ready.get(record.status_id) if record.direction == "send" else None
+            )
             if outcome is None:
                 req = record.get_request()
                 try:
@@ -699,10 +523,5 @@ class _ProfiledKvCacheTransceiver(KvCacheTransceiver):
                 if owned is not False:
                     self._discard(record)
                     continue
-                outcome = (
-                    pending_sends.get(record.status_id, "cancelled")
-                    if record.direction == "send"
-                    else "cancelled"
-                )
+                outcome = "failed" if record.send_failed else "cancelled"
             self._finish(record, outcome)
-        return result
