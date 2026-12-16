@@ -33,6 +33,8 @@ from cbts.blocks import (
     _entry_in_filter_subtree,
     _estimate_entries_seconds,
     block_matches_stage,
+    durations_for_family,
+    family_of_stage,
     find_context_files,
     write_context_file,
 )
@@ -310,6 +312,7 @@ def compute_coverage_stage_counts(
     removed: dict[tuple[str, int], set[str]],
     durations: dict[str, float],
     target_seconds: int = TARGET_SHARD_SECONDS,
+    stage_durations: dict[str, dict[str, float]] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Return per-stage (kept-entry count, resized split count) for narrowed stages only."""
     avg = _avg_duration(durations)
@@ -331,6 +334,7 @@ def compute_coverage_stage_counts(
         if not had_removal:
             continue
         test_counts[name] = len(entries)
-        seconds = _estimate_entries_seconds(entries, durations, avg)
+        family_durations = durations_for_family(durations, stage_durations, family_of_stage(name))
+        seconds = _estimate_entries_seconds(entries, family_durations, avg)
         split_counts[name] = max(1, min(math.ceil(seconds / target_seconds), stage.total_splits))
     return test_counts, split_counts

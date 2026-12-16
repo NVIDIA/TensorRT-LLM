@@ -681,9 +681,72 @@ def load_durations(durations_path: Path) -> dict[str, float]:
     return {str(k): float(v) for k, v in data.items() if isinstance(v, (int, float))}
 
 
+def load_stage_durations(path: Path) -> dict[str, dict[str, float]]:
+    """Load `.test_durations_by_stage` ({stage family: {test spec: seconds}}); {} if absent/unparsable."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        str(family): {str(k): float(v) for k, v in recorded.items() if isinstance(v, (int, float))}
+        for family, recorded in data.items()
+        if isinstance(recorded, dict)
+    }
+
+
+# The shard suffix of a stage name; mirrors ci_test_runner.durations.stage_family.
+_SHARD_SUFFIX_RE = re.compile(r"-\d+(?:_of_\d+)?(?:-cbts)?$")
+
+
+def family_of_stage(stage_name: str) -> str:
+    """Family of a stage: its name without the shard number and the CBTS suffix."""
+    return _SHARD_SUFFIX_RE.sub("", stage_name)
+
+
+def durations_for_family(
+    durations: dict[str, float],
+    stage_durations: dict[str, dict[str, float]] | None,
+    family: str,
+) -> dict[str, float]:
+    """Durations that size `family`: its own recorded ones over the shared `durations`.
+
+    A shard run balances its tests the same way (ci_test_runner.durations.write_stage_durations):
+    the family's recorded duration wins, and the shared file covers the rest. Returns `durations`
+    itself when the family recorded nothing.
+    """
+    recorded = (stage_durations or {}).get(family)
+    if not recorded:
+        return durations
+    return {**durations, **recorded}
+
+
 def _avg_duration(durations: dict[str, float]) -> float:
     """Average known duration, or 1.0 when empty (mirrors pytest-split)."""
     return (sum(durations.values()) / len(durations)) if durations else 1.0
+
+
+def _match_entry_node_ids(entry: str, durations: dict[str, float]) -> list[str]:
+    """Node ids in `durations` that `entry` runs: its exact key, else its subtree; [] if unknown.
+
+    Exact node-id (with, then without, -k/-m options), else every node id under the entry's
+    target that the entry's `--ignore` options keep.
+    """
+    normalized = normalize_test_id(entry)
+    # .test_durations can key an entry with its -k/-m options intact.
+    if normalized in durations:
+        return [normalized]
+    bare = _strip_pytest_options(normalized)
+    if bare in durations:
+        return [bare]
+    target = _strip_params(bare)
+    return [
+        nid
+        for nid in durations
+        if _target_in_filter_subtree(nid, target)
+        and not _entry_ignores_path(entry, _entry_target(nid))
+    ]
 
 
 def estimate_entries_duration(
@@ -700,27 +763,28 @@ def estimate_entries_duration(
     matched: set[str] = set()
     unknown = 0
     for entry in entries:
-        normalized = normalize_test_id(entry)
-        # .test_durations can key an entry with its -k/-m options intact.
-        if normalized in durations:
-            matched.add(normalized)
-            continue
-        bare = _strip_pytest_options(normalized)
-        if bare in durations:
-            matched.add(bare)
-            continue
-        target = _strip_params(bare)
-        subtree = [
-            nid
-            for nid in durations
-            if _target_in_filter_subtree(nid, target)
-            and not _entry_ignores_path(entry, _entry_target(nid))
-        ]
-        if subtree:
-            matched.update(subtree)
+        node_ids = _match_entry_node_ids(entry, durations)
+        if node_ids:
+            matched.update(node_ids)
         else:
             unknown += 1
     return sum(durations[nid] for nid in matched) + unknown * avg, unknown
+
+
+def count_runnable_tests(entries: list[str], durations: dict[str, float]) -> int | None:
+    """How many test items `entries` run, from `durations`; None when an entry is not in it.
+
+    Each entry counts as the node ids `durations` records for it (see `_match_entry_node_ids`),
+    deduped across entries. An entry absent from `durations` may stand for any number of tests,
+    so the count is then unknown and a caller must not use it as an upper bound.
+    """
+    matched: set[str] = set()
+    for entry in entries:
+        node_ids = _match_entry_node_ids(entry, durations)
+        if not node_ids:
+            return None
+        matched.update(node_ids)
+    return len(matched)
 
 
 def _estimate_entries_seconds(entries: list[str], durations: dict[str, float], avg: float) -> float:
@@ -735,8 +799,12 @@ def compute_stage_split_counts(
     block_filters: dict[tuple[str, int], dict[str, set[str]]],
     durations: dict[str, float],
     target_seconds: int = TARGET_SHARD_SECONDS,
+    stage_durations: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, int]:
-    """Per-stage k = clamp(ceil(est_seconds / target_seconds), 1, min(stage.total_splits, len(entries)))."""
+    """Per-stage k = clamp(ceil(est_seconds / target_seconds), 1, min(stage.total_splits, len(entries))).
+
+    `stage_durations` (`.test_durations_by_stage`) overrides `durations` per stage family.
+    """
     block_by_key: dict[tuple[str, int], Block] = {
         (b.yaml_stem, b.block_index): b for b in yaml_index.blocks
     }
@@ -747,7 +815,10 @@ def compute_stage_split_counts(
         if stage is None:
             continue
         entries = _kept_entries_for_stage(block_by_key, stage, block_filters)
-        seconds = _estimate_entries_seconds(entries, durations, avg)
+        family_durations = durations_for_family(
+            durations, stage_durations, family_of_stage(stage_name)
+        )
+        seconds = _estimate_entries_seconds(entries, family_durations, avg)
         max_splits = min(stage.total_splits, max(1, len(entries)))
         k = max(1, min(math.ceil(seconds / target_seconds), max_splits))
         splits[stage_name] = k
