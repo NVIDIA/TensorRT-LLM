@@ -3,7 +3,7 @@
 """Check the SM103 direct stores against the original TMA epilogue."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -11,12 +11,60 @@ import torch
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
 from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla import launch_gb300
 
-
-@pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or not gen_fmha.gen_fmha_device_supported(torch.cuda.current_device()),
     reason="The staged generation kernels require SM103",
 )
+
+
+@pytest.mark.parametrize(
+    ("argument", "shape", "stride", "dtype", "device"),
+    [
+        ("indices", (512, 192), (384, 2), torch.int32, "cuda"),
+        ("indices", (512, 192), (193, 1), torch.int32, "cuda"),
+        ("indices", (512, 0), (192, 1), torch.int32, "cuda"),
+        ("indices", (512, 193), (192, 1), torch.int32, "cuda"),
+        ("indices", (512, 704), (704, 1), torch.int32, "cuda"),
+        ("lengths", (512, 1), (1, 1), torch.int32, "cuda"),
+        ("lengths", (512,), (2,), torch.int32, "cuda"),
+        ("work_counter", (1,), (1,), torch.int64, "cuda"),
+        ("work_counter", (2,), (1,), torch.uint32, "cuda"),
+        ("work_counter", (1,), (1,), torch.uint32, "cpu"),
+    ],
+)
+def test_invalid_decode_inputs(monkeypatch, argument, shape, stride, dtype, device) -> None:
+    """Reject invalid layouts and counters before the first dynamic launch."""
+    # A missing check must fail the test without launching a kernel on invalid pointers.
+    monkeypatch.setattr(launch_gb300, "_COMPILED", Mock())
+    inputs = dict(
+        indices=torch.empty((512, 192), dtype=torch.int32, device="cuda"),
+        lengths=torch.empty(512, dtype=torch.int32, device="cuda"),
+        work_counter=torch.empty(1, dtype=torch.uint32, device="cuda"),
+    )
+    inputs[argument] = torch.empty_strided(shape, stride, dtype=dtype, device=device)
+    fp8 = torch.float8_e4m3fn
+    q = torch.empty((512, 64, 512), dtype=fp8, device="cuda")
+    scale = torch.ones(1, device="cuda")
+    with pytest.raises(ValueError, match=argument):
+        launch_gb300.sparse_mla_attention_gb300(
+            q=q,
+            bank_ptr=q.data_ptr(),
+            sinks=torch.empty(64, device="cuda"),
+            scale=scale,
+            vscale=scale,
+            out=None,
+            epi="rope_mxfp8",
+            positions=torch.empty(512, dtype=torch.int32, device="cuda"),
+            rope_table=torch.empty((1, 2, 32), dtype=torch.float32, device="cuda"),
+            out_fp8=torch.empty((8, 512, 4096), dtype=fp8, device="cuda"),
+            out_scale=torch.empty(8 * 512 * 128, dtype=torch.uint8, device="cuda"),
+            **inputs,
+        )
+
+
+# A stalled CUDA call can block the main thread during replay or counter readback.
+@pytest.mark.timeout(120, method="thread")
 @torch.inference_mode()
 def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     """Check dispatch, all output bytes, scale padding and counter reuse across graph replays."""
@@ -44,6 +92,7 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     sinks = randn(64)
     angles = randn(64, 32)
     table = torch.stack((angles.cos(), angles.sin()), dim=1)
+    score_scale = 0.25
     counter = torch.empty(1, device="cuda", dtype=torch.uint32)
     # A 2048-entry physical stride must not change the logical SWA boundary.
     for tokens, width, expected, dynamic in (
@@ -64,7 +113,7 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
             prepared_indices=indices,
             prepared_lens=lengths,
             prepared_counter=counter,
-            mla_bmm1_scale=torch.tensor([0.0, 0.25], device="cuda"),
+            mla_bmm1_scale=torch.tensor([0.0, score_scale], device="cuda"),
             mla_bmm2_scale=torch.tensor([0.75], device="cuda"),
         )
         shape = (8, tokens, 4096)
@@ -130,10 +179,10 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
                     counter.fill_(0)
                 run(out, scales, staged=staged)
             assert reset.call_count == int(dynamic and not staged)
-        for step in range(2):
+        for step in range(3 if width == 640 else 2):
             lengths.fill_(width)
             lengths[:5] = rows[:5] * 32
-            if step:
+            if step == 1:
                 lengths[5::2] = width // 2
                 # Exercise zero rows inside full and partial gather groups on replay.
                 indices[5::2, 3] = -1
@@ -141,7 +190,20 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
                 if candidate_indices is not indices:
                     candidate_indices.copy_(indices)
             positions.add_(1).remainder_(len(table))
-            q.copy_(randn(*q.shape))
+            if step == 2:
+                # The kernel visits tiles 1, 2, 0, 3, 4 first. Only the first 32 Q components
+                # contribute to QK. Scores 0, 8 and 16 force zero, one or two rescales.
+                assert 32 * score_scale > kernels.RESCALE_LOG2
+                q.zero_()
+                q[:, :, :32].fill_(1)
+                bank[:3, :32].copy_(torch.arange(3, device="cuda", dtype=torch.float32)[:, None])
+                indices.zero_()
+                indices[1::3, :64] = 1
+                indices[2::3, :64] = 1
+                indices[2::3, 256:320] = 2
+                lengths.fill_(width)
+            else:
+                q.copy_(randn(*q.shape))
             run(ref, ref_scales)
             counter.fill_(37)
             scales.fill_(255)
