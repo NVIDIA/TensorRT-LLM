@@ -118,6 +118,14 @@
       "patch_file": "patches/msa_vllm_minimax_m31.patch"
     },
     {
+      "name": "msa_v1",
+      "git_repository": "https://github.com/MiniMax-AI/MSA.git",
+      "git_tag": "1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431",
+      "git_submodules": "",
+      "source_subdir": "dont-add-this-project-with-add-subdirectory",
+      "patch_file": "patches/msa_v1_minimax_m31.patch"
+    },
+    {
       "name": "nanobind",
       "git_repository": "https://github.com/wjakob/nanobind",
       "git_tag": "a0ed2587f1089ef7657e2ed49ad6756b01c74e9f",

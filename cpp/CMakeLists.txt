@@ -301,6 +301,9 @@ include_directories(${CMAKE_BINARY_DIR}/_deps/nanobind-src/include)
 FetchContent_MakeAvailable(cutlass cxxopts flashmla json msa xgrammar)
 # The MiniMax-M3.1 MSA index scorer and sparse prefill (Python packages).
 FetchContent_MakeAvailable(msa_vllm)
+# The MiniMax-M3.1 MSA v1 Q8KV4 sparse decode attention and decode indexer (a
+# Python package).
+FetchContent_MakeAvailable(msa_v1)
 
 # cppzmq (header-only) is the bounce v2 control-plane dependency AND the UCX
 # bootstrap dependency. Make it available whenever NIXL (-> bounce) or UCX is
