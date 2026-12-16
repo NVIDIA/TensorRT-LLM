@@ -55,6 +55,21 @@ class Gemma4ReasoningParser(BaseReasoningParser):
         self.in_reasoning = False
         self._buffer = ""
 
+    def structured_output_format(
+        self, content: dict[str, Any],
+        chat_template_kwargs: Optional[dict[str,
+                                            Any]]) -> Optional[dict[str, Any]]:
+        r"""Place the constraint after the reasoning channel only when thinking is enabled.
+
+        Gemma 4's stock chat template defaults ``enable_thinking`` to false and
+        already closes an empty ``<|channel>thought\n<channel|>`` block in the
+        prompt unless ``enable_thinking`` is truthy.
+        """
+        if not (isinstance(chat_template_kwargs, dict)
+                and bool(chat_template_kwargs.get("enable_thinking"))):
+            return None
+        return self._reasoning_sequence(content)
+
     def parse(self, text: str) -> ReasoningParserResult:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []

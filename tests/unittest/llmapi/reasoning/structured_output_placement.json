@@ -18,7 +18,7 @@
     "k-exaone": ["think", "think", "raw", "think", "think"],
     "nano-v3": ["think", "think", "raw", "prefilled", "raw"],
     "nemotron-v3": ["think", "think", "raw", "prefilled", "raw"],
-    "gemma4": ["gemma4", "raw", "raw", "gemma4", "gemma4"],
+    "gemma4": ["raw", "raw", "raw", "gemma4", "raw"],
     "kimi_k25": ["think", "raw", "think", "think", "think"],
     "kimi_k2": ["think", "raw", "raw", "think", "think"],
     "kimi_k3": ["kimi", "raw", "kimi", "kimi", "kimi"],
