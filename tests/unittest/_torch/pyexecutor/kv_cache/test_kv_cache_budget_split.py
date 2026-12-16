@@ -266,6 +266,7 @@ class TestSplitGpuBudgetForDraft:
         mode,
     ) -> None:
         class DraftModelConfig:
+            mapping: Mock
             quant_config = None
             sparse_attention_config = None
             pretrained_config = SimpleNamespace(
@@ -372,6 +373,8 @@ class TestSplitGpuBudgetForDraft:
 
         class DraftModelConfig:
             """A one-layer full-attention draft head without window metadata."""
+
+            mapping: Mock
 
             quant_config = None
             sparse_attention_config = None
@@ -582,9 +585,6 @@ class TestSplitGpuBudgetForDraft:
         c._model_engine.model.model_config.pretrained_config.num_hidden_layers = 40
         # The drafter declares no KV pool dtype (a bare Mock attribute is not a torch.dtype).
         c._model_engine.model.draft_model.draft_kv_dtype = None
-        c._fallback_if_unsupported_kv_cache_manager_v2 = Mock(
-            side_effect=lambda manager_cls, *_: manager_cls
-        )
 
         target_manager = Mock()
 
@@ -771,7 +771,6 @@ def test_helix_attention_dp_draft_cost_uses_the_drafter_shard(mocker):
         speculative_config=DSparkDecodingConfig(max_draft_len=7),
         is_disagg=True,
     )
-    c._draft_model_engine = None
     c._is_encoder_decoder = Mock(return_value=False)
     c._should_create_separate_draft_kv_cache = Mock(return_value=True)
     c._get_num_draft_layers = Mock(return_value=5)
@@ -1653,6 +1652,7 @@ class TestExternalDrafterKvDtype:
 
     def _creator(self, mocker, fixture_request: pytest.FixtureRequest, draft_quant_config):
         class DraftModelConfig:
+            mapping: Mock
             quant_config = draft_quant_config
             sparse_attention_config = None
             pretrained_config = SimpleNamespace(
@@ -2422,6 +2422,35 @@ class TestCacheQuotaPerRequest:
         1 / float32(0.95) (1025 -> 1079 blocks, 67.4375 MiB) and rounds the
         pool up to the 2 MiB allocation granularity: it insists on 68 MiB."""
         assert self._call(_v2_model_config(num_layers=1)) == 68 * (1 << 20)
+
+    @pytest.mark.parametrize(
+        "num_key_value_heads",
+        [3, [2, 4]],
+        ids=["scalar-kv-heads", "per-layer-kv-heads"],
+    )
+    def test_head_count_representation_preserves_quota_floor(
+        self, num_key_value_heads: int | list[int]
+    ) -> None:
+        mapping = Mapping(world_size=2, tp_size=2)
+        model_config = ModelConfig(
+            mapping=mapping,
+            pretrained_config=PretrainedConfig(
+                num_hidden_layers=2,
+                hidden_size=512,
+                num_attention_heads=8,
+                num_key_value_heads=num_key_value_heads,
+                head_dim=64,
+            ),
+        )
+        assert KVCacheManagerV2.get_cache_quota_per_request(
+            model_config,
+            mapping,
+            num_layers=2,
+            tokens_per_block=self.TPB,
+            kv_cache_config=KvCacheConfig(enable_block_reuse=False, avg_seq_len=8192),
+            max_seq_len=self.MSL,
+            is_draft=True,
+        ) == 52 * (1 << 20)
 
     def test_declines_without_runtime_constraints(self):
         """No avg_seq_len (or an explicit pool_ratio) means the runtime builds

@@ -12,6 +12,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    MmItemContext,
     ReuseScope,
     gen_multimodal_cache_key_tokens,
     sequence_to_blockchain_keys,
@@ -64,6 +65,7 @@ def test_multimodal_uuid_metadata_does_not_change_digest_token_identity_or_block
     )
 
     assert with_uuid == with_other_uuid == without_uuid
+    assert isinstance(with_uuid[0], MmItemContext)
     assert with_uuid[0].digest == digest
     assert with_uuid[0].uuid == uuid
     assert hash(with_uuid[0]) == hash(with_other_uuid[0]) == hash(without_uuid[0])
@@ -129,7 +131,9 @@ def test_augment_tokens_for_block_reuse_uses_two_item_exact_multimodal_runs(monk
     assert augmented[12:14] == mm_tokens_b[1:3]
     assert augmented[3:6] == tokens[3:6]
     assert augmented[10:12] == tokens[10:12]
+    assert isinstance(augmented[1], MmItemContext)
     assert augmented[1].uuid == "item-a"
+    assert isinstance(augmented[9], MmItemContext)
     assert augmented[9].uuid == "item-b"
     assert generator.call_args_list == [
         call(vocab_size, digest_a, 2, token_offset=0, uuid="item-a"),
@@ -141,6 +145,7 @@ def test_augment_tokens_for_block_reuse_uses_two_item_exact_multimodal_runs(monk
     generator.reset_mock()
     sliced = KVCacheManagerV2._augment_tokens_for_block_reuse(manager, tokens, req, start=8, end=13)
     assert sliced == [tokens[8], mm_tokens_b[0], tokens[10], tokens[11], mm_tokens_b[1]]
+    assert isinstance(sliced[1], MmItemContext)
     assert sliced[1].uuid == "item-b"
     assert generator.call_args_list == [
         call(vocab_size, digest_b, 1, token_offset=0, uuid="item-b"),
@@ -268,6 +273,7 @@ def test_augment_tokens_for_block_reuse_handles_partial_uuid_list():
     )
 
     augmented = KVCacheManagerV2._augment_tokens_for_block_reuse(manager, tokens, req)
+    assert isinstance(augmented[1], MmItemContext)
     assert augmented[1].uuid == "first-item"
     assert isinstance(augmented[6], bytes)
 

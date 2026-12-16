@@ -11,6 +11,7 @@ import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm.functional import AllReduceStrategy
+from tensorrt_llm.llmapi.llm_args import LoadFormat
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import (
@@ -26,7 +27,7 @@ from ..._router_index import (
 from .deployment import check_vision_config
 from .expert_placement import placement_slots
 
-# (world size, attention DP, MoE TP, MoE EP), all on a single node.
+# (world size, attention DP, MoE TP, MoE EP).
 _FOUR_RANK_LAYOUTS = {
     (4, False, 1, 4),
     (4, False, 2, 2),
@@ -35,12 +36,27 @@ _FOUR_RANK_LAYOUTS = {
     (4, True, 2, 2),
     (4, True, 4, 1),
 }
+_EIGHT_RANK_BF16_LAYOUTS = {(8, dp, mtp, 8 // mtp) for dp in (False, True) for mtp in (1, 2, 4, 8)}
 _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
     (1, False, 1, 1),
     (2, False, 1, 2),
     (2, False, 2, 1),
     (2, True, 1, 2),
     (2, True, 2, 1),
+}
+# Measured (compute capability, quant) -> admitted online EPLB layouts.
+# New architectures and ModelCores opt in here after measurement.
+_ONLINE_EPLB_LAYOUTS: dict[
+    tuple[tuple[int, int], QuantAlgo], frozenset[tuple[int, bool, int, int]]
+] = {
+    ((10, 0), QuantAlgo.MIXED_PRECISION): frozenset(
+        {(4, False, 1, 4), (4, True, 1, 4), (2, False, 1, 2), (2, True, 1, 2)}
+    ),
+    ((10, 3), QuantAlgo.MIXED_PRECISION): frozenset(
+        {(4, False, 1, 4), (4, True, 1, 4), (2, False, 1, 2), (2, True, 1, 2)}
+    ),
+    ((10, 0), QuantAlgo.MXFP8): frozenset({(4, False, 1, 4)}),
+    ((10, 3), QuantAlgo.MXFP8): frozenset({(4, False, 1, 4), (2, False, 1, 2)}),
 }
 
 
@@ -89,9 +105,9 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget("The text decoder requires BF16 activations.")
     quant = model_config.quant_config.quant_algo
     if compute_capability == (10, 0):
-        # With GB200 HBM the checkpoint weights need two ranks for NVFP4 and four for MXFP8.
-        if quant is None:
-            raise NoTarget("The BF16 Nemotron Shortcut checkpoint requires four SM103 GPUs.")
+        # With GB200 HBM weights need 2 ranks for NVFP4, 4 for MXFP8, and 8 (2x4) for BF16.
+        if quant is None and mapping.world_size < 8:
+            raise NoTarget("BF16 Nemotron Shortcut checkpoint requires eight GPUs (2x4) on SM100.")
         if quant == QuantAlgo.MXFP8 and mapping.world_size < 4:
             raise NoTarget("The MXFP8 Nemotron Shortcut checkpoint requires four GPUs on SM100.")
         if quant == QuantAlgo.MIXED_PRECISION and mapping.world_size < 2:
@@ -132,15 +148,59 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget(
             "The text decoder requires FP32 recurrent state without stochastic rounding."
         )
+    # MV2-EXCEPTION(routing): 2x4 BF16 TP8 uses NCCL (1x8 SM103 stays AUTO).
+    is_8gpu_bf16 = (
+        compute_capability in ((10, 0), (10, 3))
+        and quant is None
+        and mapping.pp_size == 1
+        and mapping.tp_size == 8
+        and mapping.world_size == 8
+    )
+    bf16_2x4 = is_8gpu_bf16 and mapping.gpus_per_node == 4
+    admitted_8gpu = bf16_2x4 or (
+        is_8gpu_bf16 and compute_capability == (10, 3) and mapping.gpus_per_node == 8
+    )
+    if is_8gpu_bf16:
+        from tensorrt_llm._utils import mpi_disabled
+
+        if getattr(llm_args, "orchestrator_type", None) in ("ray", "rpc") or mpi_disabled():
+            raise NoTarget(
+                "8-GPU BF16 requires the default MPI orchestrator (see NVIDIA/TensorRT-LLM#23559)."
+            )
+        if not admitted_8gpu:
+            raise NoTarget(
+                f"8-GPU BF16 supports only 2x4 (SM100/SM103) and 1x8 (SM103); "
+                f"got {compute_capability}, gpus_per_node={mapping.gpus_per_node}."
+            )
     if (
         mapping.world_size != mapping.tp_size
         or mapping.attn_cp_size != 1
         or mapping.moe_tp_size * mapping.moe_ep_size != mapping.world_size
         or mapping.enable_lm_head_tp_in_adp
         or mapping.dwdp_enabled
-        or mapping.is_multi_node()
+        or (mapping.is_multi_node() and not bf16_2x4)
     ):
-        raise NoTarget("The text decoder requires single-node attention TP or DP with MoE TP/EP.")
+        raise NoTarget(
+            "The text decoder requires single-node attention TP/DP or 2x4 eight-rank BF16 PP1."
+        )
+    if admitted_8gpu:
+        if getattr(llm_args, "enable_return_routed_experts", False):
+            raise NoTarget("8-GPU BF16 does not support enable_return_routed_experts=True.")
+        if spec is not None:
+            if getattr(spec, "use_relaxed_acceptance_for_thinking", False):
+                raise NoTarget(
+                    "8-GPU BF16 MTP does not support use_relaxed_acceptance_for_thinking."
+                )
+            if spec.draft_len_schedule is not None or spec.max_concurrency is not None:
+                raise NoTarget("8-GPU BF16 MTP requires a fixed draft length.")
+            if (
+                mapping.enable_attention_dp
+                and spec.acceptance_rate_window_size
+                and spec.acceptance_rate_threshold is not None
+            ):
+                raise NoTarget(
+                    "8-GPU BF16 attention-DP MTP does not support acceptance-rate cutoffs."
+                )
     if not mapping.enable_attention_dp and mapping.tp_size > 1:
         for raw in (
             getattr(llm_args, "allreduce_strategy", None),
@@ -154,13 +214,8 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                     f"allreduce_strategy={name} is not supported by the direct all-reduce path."
                 )
     lb = model_config.moe_load_balancer
-    if lb is not None and (
-        moe_eplb_mode(model_config) == "online" or getattr(lb, "layer_updates_per_iter", 0) > 0
-    ):
-        raise NoTarget(
-            "Online expert placement is not supported for Nemotron Shortcut yet; use static "
-            "placement (moe_config.load_balancer.layer_updates_per_iter: 0)."
-        )
+    eplb_mode = moe_eplb_mode(model_config)
+    online_eplb = eplb_mode == "online"
     try:
         placement_slots(
             model_config,
@@ -170,6 +225,8 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         )
     except (ValueError, KeyError) as error:
         raise NoTarget(f"Invalid expert placement: {error}") from error
+    if admitted_8gpu and eplb_mode == "static" and lb is not None and lb.num_slots is None:
+        raise NoTarget("8-GPU BF16 static EPLB requires explicit num_slots.")
     if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
         if mapping.enable_attention_dp and mapping.world_size > 2:
             raise NoTarget(
@@ -177,9 +234,31 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             )
         if model_config.lora_config is not None:
             raise NoTarget("FORCE_DETERMINISTIC=1 does not support LoRA adapters.")
+        if online_eplb:
+            raise NoTarget("FORCE_DETERMINISTIC=1 does not support online expert placement.")
         if lb is not None and lb.num_slots is not None and lb.num_slots > cfg.n_routed_experts:
             raise NoTarget(
                 "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
+            )
+    if online_eplb:
+        if mapping.moe_tp_size > 1:
+            raise NoTarget(
+                "Nemotron Shortcut supports online expert placement only at "
+                "moe_tensor_parallel_size=1: the node's host expert copies hold whole experts."
+            )
+        if llm_args.load_format != LoadFormat.AUTO:
+            load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
+            raise NoTarget(
+                "Online expert placement requires host copies read from the checkpoint, "
+                f"which load_format={load_format} does not provide; use load_format=AUTO "
+                "or static placement."
+            )
+        checkpoint_format = getattr(llm_args, "checkpoint_format", None)
+        if str(checkpoint_format or "").upper() == "MX":
+            raise NoTarget(
+                "Online expert placement requires host copies read from the checkpoint, "
+                "which checkpoint_format=MX skips when preloading weights; disable "
+                "ModelExpress or use static placement."
             )
     tp = 1 if mapping.enable_attention_dp else mapping.tp_size
     if (
@@ -232,8 +311,25 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             check_vision_config(cfg.get_media_config())
         except ValueError as error:
             raise NoTarget(str(error)) from error
+    if online_eplb:
+        if quant is None:
+            raise NoTarget(
+                "BF16 online expert placement exceeds single-node host shared-memory capacity; "
+                "use static placement (layer_updates_per_iter: 0) or a quantized checkpoint."
+            )
+        if quant == QuantAlgo.MXFP8 and mapping.enable_attention_dp:
+            raise NoTarget(
+                "MXFP8 online expert placement does not run with attention DP: the replicated "
+                "dense weights with the node's host expert copies exceed GPU or host memory."
+            )
+        if layout not in _ONLINE_EPLB_LAYOUTS.get((compute_capability, quant), ()):
+            raise NoTarget(
+                f"Online expert placement is not validated on SM {compute_capability} for "
+                f"quant={quant}, layout={layout}."
+            )
     if quant is None:
-        if layout not in _FOUR_RANK_LAYOUTS:
+        allowed = _EIGHT_RANK_BF16_LAYOUTS if admitted_8gpu else _FOUR_RANK_LAYOUTS
+        if layout not in allowed:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
         if media:
             from .bf16__sm_103__default.multimodal import ShortcutBf16ForConditionalGeneration

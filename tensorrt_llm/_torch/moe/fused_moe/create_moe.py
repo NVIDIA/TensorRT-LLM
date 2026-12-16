@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from contextlib import nullcontext
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, cast
 
 import torch
 
@@ -180,7 +180,8 @@ def create_moe_backend(
             activation=activation,
         )
     elif moe_cls == VanillaMoE:
-        return moe_cls(
+        vanilla_cls = cast(type[VanillaMoE], moe_cls)
+        return vanilla_cls(
             routing_method=routing_method,
             num_experts=num_experts,
             hidden_size=hidden_size,
@@ -227,7 +228,8 @@ def create_moe_backend(
             activation=activation,
         )
     elif moe_cls == TritonFusedMoE:
-        return moe_cls(
+        triton_cls = cast(type[TritonFusedMoE], moe_cls)
+        return triton_cls(
             routing_method=routing_method,
             num_experts=num_experts,
             hidden_size=hidden_size,

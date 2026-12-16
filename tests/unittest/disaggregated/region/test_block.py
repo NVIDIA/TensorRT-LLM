@@ -91,6 +91,8 @@ def test_spec_region_and_spec_region_pair():
     assert isinstance(spec_dst, SpecRegion)
     pair = SpecRegionPair(src=spec_src, dst=spec_dst)
     assert isinstance(pair, SpecRegionPair)
+    assert isinstance(pair.src.memory, MemRegionGroup)
+    assert isinstance(pair.dst.memory, MemRegionGroup)
     np.testing.assert_array_equal(pair.src.memory.ptrs, [101, 202])
     np.testing.assert_array_equal(pair.dst.memory.ptrs, [303, 404])
     assert pair.src.spec == "spec_src"
@@ -106,6 +108,8 @@ def test_intact_mapper_identity_degenerate():
     mapper = IntactMapper([0, 16], [0, 16], 16, 16)
     result = mapper.map(src_spec, dst_spec)
     assert isinstance(result, SpecRegionPair)
+    assert isinstance(result.src.memory, MemRegionGroup)
+    assert isinstance(result.dst.memory, MemRegionGroup)
     np.testing.assert_array_equal(result.src.memory.ptrs, [100, 200])
     np.testing.assert_array_equal(result.dst.memory.ptrs, [300, 400])
     assert result.src.memory.bytes_per_region == 32
@@ -180,6 +184,8 @@ def test_head_mismatch_mapper():
     )
     result = mapper.map(src_spec, dst_spec)
     assert isinstance(result, SpecRegionPair)
+    assert isinstance(result.src.memory, MemRegionGroup)
+    assert isinstance(result.dst.memory, MemRegionGroup)
     assert isinstance(result.src.memory.ptrs, np.ndarray)
     assert isinstance(result.dst.memory.ptrs, np.ndarray)
     # Source head offset for self rank 1 slicing into the peer's 4-head layout:

@@ -19,8 +19,9 @@ the registry as the only map from an id to its class, resolution by a pinned id
 -- which fails rather than degrading to another implementation -- and the
 parsing rules for partial id queries.
 
-Tests that merely *use* an implementation, such as weight loading, staged hooks,
-or numerical parity across backends, belong in ``test_moe_impl.py``.
+Add shared weight loading, refit and quantization format tests to
+``test_moe_weight_loading.py``.
+Use ``test_moe_impl.py`` for shared execution contracts.
 """
 
 import contextlib
@@ -92,6 +93,7 @@ from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import (
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_densegemm import DenseGEMMFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_marlin import MarlinFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_trtllm_gen import TRTLLMGenFusedMoE
+from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
     MoEEnvironment,
@@ -166,6 +168,12 @@ _ABSTRACT_METHODS = ("can_implement", "_get_quant_method", "quantize_input", "ru
 # publishes.
 
 _DEEPGEMM_IMPL_ID = "deepgemm.cuda.grouped_gemm.fp8_block_scales"
+
+
+def _resolved_leaf_id(report: MoEResolutionReport) -> str:
+    impl = impl_class_for(report)
+    assert issubclass(impl, MoEImplBase)
+    return impl.descriptor.identity.canonical()
 
 
 def _deepgemm_model_config(quant_algo=QuantAlgo.FP8_BLOCK_SCALES):
@@ -1407,7 +1415,7 @@ def test_marlin_literal_picks_the_leaf_that_publishes_the_format(quant_algo, exp
 def test_pinned_marlin_identity_resolves_to_its_leaf(quant_algo, impl_id):
     with override_moe_environment(_marlin_environment()):
         report = resolve_moe_impl(_marlin_model_config(quant_algo), impl_id=impl_id)
-    assert impl_class_for(report).descriptor.identity.canonical() == impl_id
+    assert _resolved_leaf_id(report) == impl_id
     assert report.selected_by == "pinned"
 
 
@@ -1673,7 +1681,7 @@ def test_cutlass_literal_picks_the_fp8_block_scales_leaf_by_sm(sm, impl_id):
         report = resolve_moe_impl(
             _cutlass_model_config(QuantAlgo.FP8_BLOCK_SCALES), dtype=torch.bfloat16
         )
-    assert impl_class_for(report).descriptor.identity.canonical() == impl_id
+    assert _resolved_leaf_id(report) == impl_id
     assert not report.degraded
 
 
@@ -2118,11 +2126,13 @@ def test_llama4_min_latency_experts_keep_the_layer_quant_config(monkeypatch):
     import tensorrt_llm._torch.distributed as distributed
     from tensorrt_llm._torch.models import modeling_llama, modeling_llama_min_latency
 
+    fused_moe = MagicMock()
+    monkeypatch.setattr(modeling_llama_min_latency, "Llama4MinLatencyFusedMoE", fused_moe)
     for module, names in (
         (modeling_llama, ("create_moe", "Linear", "GatedMLP")),
         (
             modeling_llama_min_latency,
-            ("Llama4MinLatencyGatedMLP", "Llama4MinLatencyFusedMoE", "Llama4MinLatencyLinear"),
+            ("Llama4MinLatencyGatedMLP", "Llama4MinLatencyLinear"),
         ),
     ):
         for name in names:
@@ -2151,7 +2161,6 @@ def test_llama4_min_latency_experts_keep_the_layer_quant_config(monkeypatch):
     base_experts = modeling_llama.create_moe.call_args.kwargs
     assert base_experts["layer_idx"] is None
     assert base_experts["override_quant_config"] is None
-    fused_moe = modeling_llama_min_latency.Llama4MinLatencyFusedMoE
     assert fused_moe.call_args.kwargs["override_quant_config"] is nvfp4
 
 
@@ -2366,7 +2375,7 @@ def test_fp8_block_scales_leaves_admit_only_what_their_kernel_runs(
         )
 
     if rejection is None:
-        assert impl_class_for(report).descriptor.identity.canonical() == impl_id
+        assert _resolved_leaf_id(report) == impl_id
     else:
         assert report.winner is None
         assert report.rejected[-1].reason is MoERejectReason.ACTIVATION_UNSUPPORTED
@@ -2612,7 +2621,7 @@ def test_cutedsl_literal_picks_the_leaf_that_publishes_the_format(quant_algo, sm
     """``moe_backend: CUTEDSL`` names the family; the quant picks which leaf."""
     with override_moe_environment(_cutedsl_environment(sm)):
         report = resolve_moe_impl(_cutedsl_model_config(quant_algo))
-    assert impl_class_for(report).descriptor.identity.canonical() == impl_id
+    assert _resolved_leaf_id(report) == impl_id
     assert not report.degraded
 
 
@@ -2627,7 +2636,7 @@ def test_cutedsl_literal_picks_the_leaf_that_publishes_the_format(quant_algo, sm
 def test_pinned_cutedsl_grouped_gemm_identity_resolves_to_its_leaf(quant_algo, impl_id):
     with override_moe_environment(_cutedsl_environment()):
         report = resolve_moe_impl(_cutedsl_model_config(quant_algo), impl_id=impl_id)
-    assert impl_class_for(report).descriptor.identity.canonical() == impl_id
+    assert _resolved_leaf_id(report) == impl_id
     assert report.selected_by == "pinned"
 
 

@@ -96,8 +96,10 @@ from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .disagg_gen_prefetch import disagg_gen_prefetch_leases
 from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
-from .engine.multimodal import (_set_mm_encoder_capacity, is_multimodal,
-                                use_mrope)
+from .engine.multimodal import (_mm_dummy_data, _mm_max_call_tokens,
+                                _mm_max_tokens_per_item,
+                                _set_mm_encoder_capacity, is_multimodal,
+                                mm_encoder_disabled, use_mrope)
 from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
@@ -1979,24 +1981,34 @@ class KvCacheCreator:
         if explicit:
             if _active_encoder_layout(model) is None:
                 return None
-        elif self._llm_args.disable_mm_encoder or (hasattr(
-                model, "mm_encoder") and model.mm_encoder is None):
+        elif mm_encoder_disabled(model) or (hasattr(model, "mm_encoder")
+                                            and model.mm_encoder is None):
             return None
 
         input_processor = self._model_engine.input_processor
         encoder_max_num_tokens = self._model_engine.encoder_max_num_tokens
         if encoder_max_num_tokens is None or encoder_max_num_tokens <= 0:
             return None
+        if getattr(self._llm_args, "encoder_max_num_tokens", None) is None:
+            # A Modeling V2 tower can run one call larger than the default
+            # budget. Profile that call unless the user set the budget.
+            encoder_max_num_tokens = max(encoder_max_num_tokens,
+                                         _mm_max_call_tokens(model))
 
         try:
-            max_tokens_per_item = input_processor.get_mm_max_tokens_per_item(
+            max_tokens_per_item = _mm_max_tokens_per_item(
+                model,
+                input_processor,
                 max_num_encoder_tokens=encoder_max_num_tokens)
             token_cap, item_cap, counts = _mm_encoder_profile_capacity(
                 max_tokens_per_item, encoder_max_num_tokens,
                 self._model_engine.encoder_batch_size)
             if not counts:
                 return None
-            mm_data = input_processor.get_dummy_mm_data(
+            mm_data = _mm_dummy_data(
+                model,
+                input_processor,
+                next(iter(counts)),
                 max_num_encoder_tokens=encoder_max_num_tokens,
                 mm_counts=counts,
                 dtype=model.dtype,
@@ -2627,6 +2639,8 @@ class KvCacheCreator:
         budget_before = kv_cache_max_memory
         workspace_reserve = 0
         local_cap = _NO_CTX_MLA_KV_LEN_CAP
+        reserve_kwargs = None
+        k_bytes_per_token = 0
         if w_bytes_per_token > 0 and kv_len_cap:
             kv_cost = self._get_kv_size_per_token()
             k_bytes_per_token = kv_cost.slope
@@ -2687,7 +2701,7 @@ class KvCacheCreator:
                     "raise kv_cache_config.free_gpu_memory_fraction.")
             if cap >= _NO_CTX_MLA_KV_LEN_CAP:
                 self._fp8_ctx_mla_kv_len_cap = None
-            elif cap != local_cap and w_bytes_per_token > 0 and kv_len_cap:
+            elif cap != local_cap and reserve_kwargs is not None:
                 # Another rank admits fewer tokens: reserve only the staging
                 # that the agreed cap needs on this rank.
                 workspace_reserve, self._fp8_ctx_mla_kv_len_cap = (
@@ -2698,7 +2712,9 @@ class KvCacheCreator:
                                                       **reserve_kwargs))
             else:
                 self._fp8_ctx_mla_kv_len_cap = int(cap)
-        if w_bytes_per_token > 0 and kv_len_cap:
+        if reserve_kwargs is not None:
+            min_workspace_tokens = reserve_kwargs["min_workspace_tokens"]
+            profiled_tokens = reserve_kwargs["profiled_workspace_tokens"]
             if workspace_reserve > 0:
                 kv_cache_max_memory = int(budget_before - workspace_reserve)
                 floor_description = (
@@ -2893,6 +2909,10 @@ class KvCacheCreator:
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
+            guaranteed_no_evict=(issubclass(kv_cache_manager_cls,
+                                            KVCacheManagerV2)
+                                 and not estimating_kv_cache
+                                 and self._target_guarantees_no_evict()),
             **self._unified_draft_cache_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
@@ -2932,6 +2952,28 @@ class KvCacheCreator:
         draft = model.draft_model
         return draft.managed_context_layer_specs(first_layer,
                                                  self._tokens_per_block)
+
+    def _target_guarantees_no_evict(self) -> bool:
+        """Whether the target KV cache manager reserves completion capacity.
+
+        GUARANTEED_NO_EVICT reserves only the target pool, so a deployment with
+        another pool that grows per request keeps MAX_UTILIZATION. Layouts the
+        target manager itself cannot reserve (recurrent or windowed layers,
+        among others) fall back in the manager.
+        """
+        if not _honours_guaranteed_no_evict(
+                getattr(self._llm_args, "scheduler_config", None)):
+            return False
+        if self._should_create_separate_draft_kv_cache():
+            unsupported = "a separate draft KV cache pool"
+        elif self._is_encoder_decoder():
+            unsupported = "a cross-attention KV cache pool"
+        else:
+            return True
+        logger.warning(
+            f"GUARANTEED_NO_EVICT is not supported with {unsupported}; "
+            "KV cache manager v2 schedules with MAX_UTILIZATION instead.")
+        return False
 
     def _should_create_separate_draft_kv_cache(self) -> bool:
         """
@@ -4998,20 +5040,29 @@ class KvCacheCreator:
 
     def can_reuse_kv_cache_manager_after_estimation(
             self, resources: Dict, final_max_seq_len: int) -> bool:
-        """Return whether the estimation-phase KVCacheManagerV2 can be expanded in place.
+        """Return whether the estimation-phase KVCacheManagerV2 may attempt expansion.
 
         When True, profiling can keep the existing VMM-backed KVCacheManagerV2
-        alive and resize its pools to the final capacity instead of tearing down
-        and constructing a second manager.
+        alive for an in-place expansion attempt instead of immediately tearing
+        down and constructing a second manager. Expansion can still be declined
+        when the GPU allocation granularity changes or rejected by a tier
+        resize; the caller then tears down and rebuilds the final managers.
 
         Args:
             resources: Mapping from ``ResourceManagerType`` to estimation-phase managers.
             final_max_seq_len: Final serving maximum sequence length.
 
         Returns:
-            ``True`` when the estimation manager can safely be expanded in place.
+            ``True`` when the estimation manager is compatible with an in-place
+            attempt; ``False`` when profiling must release it before rebuilding.
         """
         if self._skip_est or not self._is_kv_cache_manager_v2:
+            return False
+        if _honours_guaranteed_no_evict(
+                getattr(self._llm_args, "scheduler_config", None)):
+            # The completion ledger is set up when the serving manager is
+            # constructed; expanding the estimation build in place would keep it
+            # without one.
             return False
         if self._llm_args.sleep_config is not None:
             # Under sleep mode, INIT_KV_CACHE runs outside virtual_memory_scope
@@ -5078,8 +5129,8 @@ class KvCacheCreator:
             final_max_seq_len: Final serving maximum sequence length.
 
         Returns:
-            ``True`` if expanded in place, or ``False`` if in-place resize was
-            rejected on any rank and the caller should fall back to rebuilding.
+            ``True`` if expanded in place, or ``False`` if expansion was declined
+            or a tier resize was rejected on any rank; the caller rebuilds.
         """
         kv_cache_manager = resources[ResourceManagerType.KV_CACHE_MANAGER]
         assert isinstance(kv_cache_manager, KVCacheManagerV2)
@@ -5208,6 +5259,19 @@ def _arm_kv_cache_gil_fast_path(manager, model) -> None:
         manager.enable_gil_fast_path()
 
 
+def _honours_guaranteed_no_evict(
+        scheduler_config: Optional[SchedulerConfig]) -> bool:
+    """Whether the V2 scheduler runs GUARANTEED_NO_EVICT.
+
+    Only an explicit setting counts: GUARANTEED_NO_EVICT is also the default
+    policy, which KV cache manager V2 runs as MAX_UTILIZATION.
+    """
+    return (scheduler_config is not None
+            and "capacity_scheduler_policy" in scheduler_config.model_fields_set
+            and scheduler_config.capacity_scheduler_policy
+            == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT)
+
+
 def _create_kv_cache_manager(
         model_engine: Optional[ModelEngine],
         kv_cache_manager_cls,
@@ -5246,6 +5310,7 @@ def _create_kv_cache_manager(
         remote_donor: Optional["RemoteMemDonor"] = None,
         gen_preemption_headroom: int = 0,
         gen_completion_reservation: bool = False,
+        guaranteed_no_evict: bool = False,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5426,6 +5491,7 @@ def _create_kv_cache_manager(
         manager_extra_kwargs["remote_donor"] = remote_donor
         manager_extra_kwargs[
             "gen_completion_reservation"] = gen_completion_reservation
+        manager_extra_kwargs["guaranteed_no_evict"] = guaranteed_no_evict
         manager_extra_kwargs.update(draft_cache_kwargs)
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine

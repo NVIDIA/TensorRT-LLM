@@ -47,6 +47,7 @@ from _torch.moe.moe_test_utils import (
     iter_base_test_configs,
     mxfp8_fused_fc12_skip_reason,
     replay_tactics_and_check,
+    should_skip_cutedsl,
     should_skip_to_accelerate_ci,
     skip_if_insufficient_gpu_memory,
     supports_autotuner_capture,
@@ -65,6 +66,7 @@ from tensorrt_llm._torch.moe.fused_moe import (
     DeepSeekV3MoeRoutingMethod,
     DeepSeekV4MoeRoutingMethod,
     DefaultMoeRoutingMethod,
+    Llama4RenormalizeMoeRoutingMethod,
     RenormalizeMoeRoutingMethod,
     RenormalizeNaiveMoeRoutingMethod,
 )
@@ -2337,6 +2339,19 @@ def _ensure_single_proc_dist_for_megamoe(backend_type: MoeTestFamily, rank: int)
         rank=0,
         world_size=1,
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("top_k,expected_skip", [(1, False), (2, True)])
+def test_cutedsl_nvfp4_llama4_skip(top_k: int, expected_skip: bool) -> None:
+    model = MoeModelConfig(8, top_k, 512, 512)
+    reason = should_skip_cutedsl(
+        MoeTestFamily.CUTEDSL,
+        QuantAlgo.NVFP4,
+        model,
+        routing_method_cls=Llama4RenormalizeMoeRoutingMethod,
+    )
+    assert (reason is not None) == expected_skip
 
 
 @pytest.mark.cpu_only
@@ -7223,7 +7238,8 @@ def _run_megamoe_prologue_helper() -> Callable[[int, bool, int], torch.Tensor]:
                 actual_expert_shape=None,
                 block_idx=cute.arch.block_idx(),
                 smem_workspace=self.smem,
-                smem_base=storage.buffer.data_ptr(),
+                # CuTe returns the generated SmemStorage instance for a struct allocation.
+                smem_base=storage.buffer.data_ptr(),  # pyrefly: ignore [missing-attribute]
                 device_workspace=self.device,
             )
             pipeline_init_arrive(cluster_shape_mn=(1, 1), is_relaxed=True)
@@ -10239,6 +10255,34 @@ def test_configurable_moe_exposes_the_backend_lora_state():
 
 
 @pytest.mark.cpu_only
+def test_partial_fused_gate_up_preserves_missing_down_bias():
+    module = SimpleNamespace(
+        bias=True, tp_size=1, tp_rank=0, _add_raw_shared_weights_for_unmap=Mock()
+    )
+    weights = {
+        "gate_up_proj": torch.arange(8, dtype=torch.float32).reshape(1, 2, 4),
+        "gate_up_proj.bias": torch.tensor([[1.0, 2.0, 3.0, 4.0]]),
+    }
+    gate_up_bias = torch.zeros(1, 4)
+    down_bias = torch.tensor([[5.0, 6.0]])
+    original_down_bias = down_bias.clone()
+    UnquantizedFusedMoEMethod().load_expert_weights_to_dst(
+        module,
+        weights,
+        MoEWeightLoadingMode.FUSED_GATE_UP_PROJ,
+        load_expert_ids=[0],
+        dst_w3_w1_weights_tensor=torch.empty(1, 4, 2),
+        dst_w2_weights_tensor=torch.empty(1, 2, 2),
+        dst_w3_w1_bias_tensor=gate_up_bias,
+        dst_w2_bias_tensor=down_bias,
+        allow_partial_loading=True,
+    )
+    # The destination packs w3 before w1.
+    torch.testing.assert_close(gate_up_bias, torch.tensor([[3.0, 4.0, 1.0, 2.0]]))
+    torch.testing.assert_close(down_bias, original_down_bias)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("meta_init", [False, True])
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("gptoss", [False, True])
@@ -10448,6 +10492,7 @@ def test_mxfp4_fp8_trtllm_gen_forwards_lean_intermediate_size(
     )
     out = leaf.run_moe(ctx)
 
+    assert isinstance(out, torch.Tensor)
     assert out.shape == (2, 2048)
     assert captured["intermediate_size"] == padded_intermediate
     assert captured["valid_hidden_size"] == 2048
