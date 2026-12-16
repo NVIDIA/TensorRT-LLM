@@ -63,11 +63,13 @@ from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm_args import (
+    CapacitySchedulerPolicy,
     DeepSeekSparseAttentionConfig,
     DSparkDecodingConfig,
     KvCacheConfig,
     MTPDecodingConfig,
     MultimodalConfig,
+    SchedulerConfig,
     SkipSoftmaxAttentionConfig,
     TorchLlmArgs,
 )
@@ -282,14 +284,15 @@ def _make_reserve_creator(
     )
     # Match ModelLoader: the model receives the effective, normalized config
     # from TorchLlmArgs rather than retaining the caller's input object.
-    model.model_config.multimodal_config = llm_args.multimodal_config
+    model.model_config = model.model_config.copy_with(
+        multimodal_config=llm_args.multimodal_config, disable_mm_encoder=disable_mm_encoder
+    )
     if isinstance(model, MultimodalModelMixin):
         cache_bytes = mm_encoder_output_budget_bytes or 0
         if model.encoder_cache_active:
-            cache_bytes = max(
-                cache_bytes,
-                model.model_config.multimodal_config.encoder_cache_max_bytes,
-            )
+            multimodal_config = model.model_config.multimodal_config
+            assert multimodal_config is not None
+            cache_bytes = max(cache_bytes, multimodal_config.encoder_cache_max_bytes)
         model._initialize_multimodal_encoder_cache(cache_bytes)
     item_scheduling = mm_encoder_output_budget_bytes is not None
     model_engine = _ModelEngine(
@@ -3405,7 +3408,9 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         HostCacheTierConfig,
     )
 
-    def _make_v2_stub(*, with_host_tier: bool = True) -> KVCacheManagerV2:
+    def _make_v2_stub(
+        *, with_host_tier: bool = True, initial_gpu_quota: int = 64 << 20
+    ) -> KVCacheManagerV2:
         mgr = object.__new__(KVCacheManagerV2)
         mgr.mapping = Mapping()
         mgr.is_estimating_kv_cache = True
@@ -3437,7 +3442,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         mgr.conversation_manager = None
         mgr._sharing = None
 
-        quotas = {GPU_LEVEL: 64 << 20}
+        quotas = {GPU_LEVEL: initial_gpu_quota}
         tiers: list[object] = [GpuCacheTierConfig(quota=quotas[GPU_LEVEL])]
         if with_host_tier:
             quotas[CACHE_LEVEL1] = 64 << 20
@@ -3528,7 +3533,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
 
     # 2b. Integrated GPU auto host tier sizing does not double-charge gpu_quota
     #     and credits back the resident host allocation before sizing.
-    igpu_mgr = _make_v2_stub(with_host_tier=True)
+    igpu_mgr = _make_v2_stub(with_host_tier=True, initial_gpu_quota=16 << 30)
     igpu_cfg = KvCacheConfig(
         use_kv_cache_manager_v2=True,
         max_gpu_total_bytes=60 << 30,
@@ -3702,6 +3707,14 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         "tensorrt_llm._torch.pyexecutor._util._derive_v2_layer_type_attention_windows",
         return_value=None,
     ):
+        assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is True
+        # An explicit GUARANTEED_NO_EVICT rebuilds the serving manager, which sets up the
+        # completion ledger at construction; the policy's default value does not.
+        creator._llm_args.scheduler_config = SchedulerConfig(
+            capacity_scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
+        )
+        assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is False
+        creator._llm_args.scheduler_config = SchedulerConfig()
         assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is True
 
     # Pool generation bump invalidates cached FMHA pool views on the same manager object.

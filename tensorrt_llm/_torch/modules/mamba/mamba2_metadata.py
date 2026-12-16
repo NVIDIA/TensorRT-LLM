@@ -15,7 +15,7 @@
 
 import contextlib
 import math
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 import triton
@@ -211,6 +211,14 @@ def cu_seqlens_to_chunk_indices_offsets(
     return chunk_indices, chunk_offsets
 
 
+class MambaWarmupShape(NamedTuple):
+    """An extra prefill shape and whether every rank must check its budget."""
+
+    num_tokens: int
+    num_gen_requests: int
+    check_budget: bool = False
+
+
 class Mamba2Metadata:
     """Per-iteration metadata of the recurrent layers: the requests' state
     slots and the chunked-scan layout of the context requests.
@@ -231,6 +239,21 @@ class Mamba2Metadata:
     # depending on whether every context length is a multiple of this value.
     # Warmup reads it to cover both variants.
     prefill_chunk_alignment: Optional[int] = None
+
+    @classmethod
+    def extra_warmup_shapes(
+            cls, num_tokens: int,
+            max_total_draft_tokens: int) -> list[MambaWarmupShape]:
+        """Return extra prefill shapes for warmup.
+
+        Args:
+            num_tokens: Capped token budget on this rank.
+            max_total_draft_tokens: Draft token limit per generation request.
+
+        Nonempty lists must have the same length, order and ``check_budget``
+        positions across ranks so budget votes stay aligned.
+        """
+        return []
 
     @classmethod
     @contextlib.contextmanager

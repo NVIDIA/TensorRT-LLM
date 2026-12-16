@@ -6,7 +6,7 @@ import json
 import os
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
 import torch
@@ -173,6 +173,18 @@ def sum_all_kernel_times(timings):
 # ---------------------------------------------------------------------------
 
 
+class _PreData(TypedDict):
+    residual: torch.Tensor
+    fn: torch.Tensor
+    hc_scale: torch.Tensor
+    hc_base: torch.Tensor
+    rms_eps: float
+    hc_pre_eps: float
+    hc_sinkhorn_eps: float
+    hc_post_mult_value: float
+    sinkhorn_repeat: int
+
+
 def generate_pre_data(
     n: int,
     hc_mult: int,
@@ -182,7 +194,7 @@ def generate_pre_data(
     hc_sinkhorn_eps: float = 1e-6,
     hc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
-) -> dict[str, torch.Tensor | float]:
+) -> _PreData:
     """Generate test data for big fuse operator."""
     torch.random.manual_seed(42)
 
@@ -229,7 +241,7 @@ def generate_realistic_pre_data(
     hc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
     seed: int = 123,
-) -> dict[str, torch.Tensor | float]:
+) -> _PreData:
     """Generate real-scale mHC data to catch RMS denominator regressions."""
     torch.random.manual_seed(seed)
 

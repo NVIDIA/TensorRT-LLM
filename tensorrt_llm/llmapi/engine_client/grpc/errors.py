@@ -246,6 +246,7 @@ _ERROR_CODE_POLICY: dict[int, _ErrorCodePolicy] = {
         HTTPStatus.INTERNAL_SERVER_ERROR,
         PublicErrorCategory.INTERNAL,
         "Disaggregated peer configuration is incompatible.",
+        allow_field=True,
     ),
     pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND: _ErrorCodePolicy(
         HTTPStatus.SERVICE_UNAVAILABLE,

@@ -83,6 +83,16 @@ H = W = 8  # latent cells; patch 2 -> 4 x 4 = 16 vision tokens per frame
 TEXT_LEN, MAX_TEXT = 29, 48
 CHUNK_FRAMES, WINDOW_FRAMES = 4, 8
 NUM_TRAIN_TIMESTEPS = 1000.0
+_TOKENS_PER_FRAME = A + (H // 2) * (W // 2)
+_ROLLOUT_SPEC = RolloutSpec(
+    window_tokens=(WINDOW_FRAMES - 1) * _TOKENS_PER_FRAME,
+    max_staged_tokens=CHUNK_FRAMES * _TOKENS_PER_FRAME,
+    causal_blocks={
+        _TOKENS_PER_FRAME: CHUNK_FRAMES,
+        **{k * _TOKENS_PER_FRAME: 1 for k in range(2, CHUNK_FRAMES + 1)},
+    },
+    max_pin_tokens=MAX_TEXT,
+)
 REQUEST_DOMAIN = 2  # the embodiment of every action row of a request built by ``run_request``
 # The VAE's compression: pixel frames per latent frame after the first, pixels per latent cell.
 VAE_TEMPORAL, VAE_SPATIAL = 4, 16
@@ -151,26 +161,14 @@ def model(request):
 
 
 def make_cache(model):
-    tokens_per_frame = A + (H // 2) * (W // 2)
-    spec = RolloutSpec(
-        window_tokens=(WINDOW_FRAMES - 1) * tokens_per_frame,
-        max_staged_tokens=CHUNK_FRAMES * tokens_per_frame,
-        causal_blocks={
-            tokens_per_frame: CHUNK_FRAMES,
-            **{k * tokens_per_frame: 1 for k in range(2, CHUNK_FRAMES + 1)},
-        },
-        max_pin_tokens=MAX_TEXT,
-    )
-    cache = BlockCausalKVCacheManager(
+    return BlockCausalKVCacheManager(
         num_layers=len(model.gen_layers),
         num_kv_heads=model.cache_kv_heads,
         head_dim=model.gen_layers[0].cross_attention.head_dim,
         dtype=DTYPE,
         tokens_per_page=32,
-        pool_tokens=BlockCausalKVCacheManager.pool_tokens_for(spec, tokens_per_page=32),
+        pool_tokens=BlockCausalKVCacheManager.pool_tokens_for(_ROLLOUT_SPEC, tokens_per_page=32),
     )
-    cache.test_spec = spec
-    return cache
 
 
 def prompt(text_len=TEXT_LEN):
@@ -192,7 +190,7 @@ def open_with_prompt(model, cache, text_len=TEXT_LEN):
     """Open ``cache`` and write a prompt of ``text_len`` tokens; the text tower runs
     over ``MAX_TEXT`` positions, as it does over the checkpoint's text cache."""
     text_ids, text_mask = prompt(text_len)
-    cache.open(cache.test_spec, pin_tokens=text_len)
+    cache.open(_ROLLOUT_SPEC, pin_tokens=text_len)
     model.write_prompt_kv(cache, text_ids, text_len, MAX_TEXT)
     cache.commit(text_len)
     return text_ids, text_mask
@@ -458,7 +456,7 @@ def test_prompt_tower_has_one_shape_for_every_prompt(model):
             hook = tower.register_forward_pre_hook(
                 lambda module, args: seen.append((args[0].shape[1], int(args[1].sum())))
             )
-        cache.open(cache.test_spec, pin_tokens=MAX_TEXT)
+        cache.open(_ROLLOUT_SPEC, pin_tokens=MAX_TEXT)
         text_ids, _ = prompt(TEXT_LEN)
         with pytest.raises(ValueError, match="prompt length 49 is outside the 48 positions"):
             model.write_prompt_kv(cache, text_ids, MAX_TEXT + 1, MAX_TEXT)
