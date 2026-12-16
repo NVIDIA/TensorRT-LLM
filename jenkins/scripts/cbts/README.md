@@ -13,8 +13,8 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **Import sanity** | `cbts/rules/import_sanity.py` | Tier 1 applies to all authors. Unresolved import effects keep full `l0_sanity_check` and `l0_cpu` suites. Bounded imports and mixed runtime edits retain coverage selection. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps residual Python changes to tests using the touch DB. Only files in the collection scope may contribute zero local cases when rows are absent. Shared pytest state and unresolved imports retain full package sanity alongside known hits. See `cbts/coverage/selection/SELECTION.md`. |
+| **Import sanity** | `cbts/rules/import_sanity.py` | Tier 1 examines unclaimed product modules for all authors. Unresolved import effects keep full `l0_sanity_check` and `l0_cpu` suites. Bounded imports and mixed runtime edits retain coverage selection. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps residual Python changes to tests using the touch DB. Only files in the collection scope may contribute zero local cases when rows are absent. Coverage keeps package sanity and known hits. Global pytest hook changes require a full run. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -47,7 +47,7 @@ Rules registered in `cbts/command/main.py::RULE_CLASSES`:
 | Rule | Scope | Files |
 |---|---|---|
 | `PythonFormattingRule` | `noop` | Python files whose patch is a verified pure reformat: identical complete ASTs (docstrings and type comments included) and unchanged comments |
-| `ImportSanityRule` | `importsanityonly` | Python import/definition edits; preserves reliable AST bounds and keeps package sanity and all eligible CPU tests for unresolved effects. |
+| `ImportSanityRule` | `importsanityonly` | Unclaimed package modules only. Keep known consumers, package sanity, and all eligible CPU tests. |
 | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `VendorRule` | `noop` / `coverage` | Match lock and patch updates to managed sources. Use [whole-tree coverage](cbts/rules/README.md#vendorrule) when source edits alone cannot bound the update. |
 | `TestsDefRule` | `testdefonly` | `tests/**/*` (.py via AST; data files via dir walk-up) |

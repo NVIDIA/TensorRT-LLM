@@ -64,17 +64,32 @@ class PythonExecutionImpact:
     import_qualnames: set[str] = field(default_factory=set)
     runtime_qualnames: set[str] = field(default_factory=set)
     limitation: str = ""
-    changed_default: bool = False
+    changed_signature: bool = False
+    local_methods: set[str] = field(default_factory=set)
 
 
-def _parameter_defaults(args: ast.arguments) -> dict[str, ast.expr | None]:
-    """Align positional defaults from the right. None denotes a required parameter."""
-    positional = [*args.posonlyargs, *args.args]
-    defaults = [None] * (len(positional) - len(args.defaults)) + args.defaults
-    return {
-        arg.arg: default
-        for arg, default in zip(positional + args.kwonlyargs, defaults + args.kw_defaults)
+def _definitions(
+    tree: ast.Module, scopes: list[_Scope]
+) -> tuple[dict[str, list[tuple[str, str]]], dict[str, list[str]]]:
+    """Compare each declaration separately, including overloads and property setters."""
+    nodes = {
+        min([node.lineno, *(d.lineno for d in node.decorator_list)]): node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
     }
+    functions: dict[str, list[tuple[str, str]]] = {}
+    classes: dict[str, list[str]] = {}
+    # Process children first. An inner function body does not execute in its parent.
+    for scope in reversed(scopes):
+        node = nodes[scope.sig_start]
+        if isinstance(node, ast.ClassDef):
+            if ".<locals>." in scope.qualname:
+                classes.setdefault(scope.qualname, []).append(ast.dump(node))
+            continue
+        body = ast.dump(ast.Module(body=node.body, type_ignores=[]))
+        node.body = []
+        functions.setdefault(scope.qualname, []).append((ast.dump(node), body))
+    return functions, classes
 
 
 def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecutionImpact:
@@ -110,64 +125,34 @@ def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecu
                 )
                 target.add(qualname)
 
-    # A one-line def puts its header and body on the same line. Compare
-    # signatures separately so a default/decorator edit still requires sanity.
-    declarations = []
-    for tree, image_scopes in zip(trees, scopes):
-        nodes = {
-            min([node.lineno, *(d.lineno for d in node.decorator_list)]): node
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        declarations.append(
-            {s.qualname: (s, nodes[s.sig_start]) for s in image_scopes if s.sig_start in nodes}
-        )
-
-    def signature(
-        node: ast.FunctionDef | ast.AsyncFunctionDef,
-    ) -> tuple[str, str, tuple[str, ...], str, tuple[str, ...]]:
-        return (
-            type(node).__name__,
-            ast.dump(node.args),
-            tuple(ast.dump(d) for d in node.decorator_list),
-            ast.dump(node.returns) if node.returns else "",
-            tuple(ast.dump(p) for p in getattr(node, "type_params", [])),
-        )
-
-    for side, image_declarations in enumerate(declarations):
-        for name in image_declarations.keys() - declarations[1 - side].keys():
-            scope, _ = image_declarations[name]
-            target = (
-                result.import_qualnames
-                if scope.sig_attr in imports[side]
-                else result.runtime_qualnames
-            )
-            target.add(scope.sig_attr)
-
-    for name in declarations[0].keys() & declarations[1].keys():
-        old_scope, old = declarations[0][name]
-        new_scope, new = declarations[1][name]
-        if signature(old) == signature(new):
+    # Diff alignment can match a block that moved between two methods.
+    # Compare bodies independently of headers and line positions.
+    (old, old_classes), (new, new_classes) = [
+        _definitions(tree, items) for tree, items in zip(trees, scopes)
+    ]
+    for name in old.keys() | new.keys():
+        if old.get(name) == new.get(name):
             continue
-        old_defaults = _parameter_defaults(old.args)
-        new_defaults = _parameter_defaults(new.args)
-        if any(
-            not _same_ast(old_defaults[key], new_defaults[key])
-            for key in old_defaults.keys() & new_defaults.keys()
-        ):
-            # The expression runs at definition time, but calls that omit the
-            # argument observe its new value even when the body is unchanged.
-            result.runtime_qualnames.add(name)
-            result.changed_default = True
-        elif [ast.dump(n) for n in old.body] == [ast.dump(n) for n in new.body]:
-            result.runtime_qualnames.discard(name)
-        for side, scope in enumerate((old_scope, new_scope)):
-            target = (
-                result.import_qualnames
-                if scope.sig_attr in imports[side]
-                else result.runtime_qualnames
+        result.runtime_qualnames.add(name)
+        if [sig for sig, _ in old.get(name, [])] == [sig for sig, _ in new.get(name, [])]:
+            continue
+        if name in old and name in new:
+            result.changed_signature = True
+        for side, items in enumerate(scopes):
+            for scope in items:
+                if scope.qualname == name:
+                    target = (
+                        result.import_qualnames
+                        if scope.sig_attr in imports[side]
+                        else result.runtime_qualnames
+                    )
+                    target.add(scope.sig_attr)
+    for name in old_classes.keys() | new_classes.keys():
+        if old_classes.get(name) != new_classes.get(name):
+            # A cached factory can return the class without executing its body again.
+            result.local_methods.update(
+                method for method in old.keys() | new.keys() if method.startswith(name + ".")
             )
-            target.add(scope.sig_attr)
     return result
 
 

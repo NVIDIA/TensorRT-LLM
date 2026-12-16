@@ -4,13 +4,14 @@
 
 import difflib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
 from cbts.blocks import Block, Stage, YAMLIndex, parse_stages_from_groovy
-from cbts.command.main import Selector, _Args, _run
+from cbts.command.main import Selector, _Args, _load_pr_inputs, _run, build_rules
 from cbts.coverage.selection.python_change_analysis import (
     analyze_execution_phases,
     analyze_python_changes,
@@ -42,10 +43,10 @@ def _diff(before: str, after: str) -> str:
         ("def f(x=1): return x\n", "def f(x=2): return x\n", {"<module>"}, {"f"}),
         ("def f(x=1, /): return x\n", "def f(x, /): return x\n", {"<module>"}, {"f"}),
         ("def f(*, x): return x\n", "def f(*, x=None): return x\n", {"<module>"}, {"f"}),
-        ("def f(x=1): return x\n", "def f(y=0, x=1): return x\n", {"<module>"}, set()),
+        ("def f(x=1): return x\n", "def f(y=0, x=1): return x\n", {"<module>"}, {"f"}),
         ("def f():\n    return 1\n", "def f():\n    return 2\n", set(), {"f"}),
         ("def f(): return 1\n", "def f(): return 2\n", set(), {"f"}),
-        ("def f(): return 1\n", "async def f(): return 1\n", {"<module>"}, set()),
+        ("def f(): return 1\n", "async def f(): return 1\n", {"<module>"}, {"f"}),
         ("", "def f(): return 1\n", {"<module>"}, {"f"}),
         ("def f(): return 1\n", "", {"<module>"}, {"f"}),
         (
@@ -59,7 +60,7 @@ def _diff(before: str, after: str) -> str:
             "@first\ndef f(): return 1\n",
             "@second\ndef f(): return 1\n",
             {"<module>"},
-            set(),
+            {"f"},
         ),
     ],
 )
@@ -99,7 +100,7 @@ class _DB:
 
 @pytest.fixture
 def setup_case(tmp_path: Path) -> Case:
-    path = "examples/helper.py"
+    path = "tensorrt_llm/helper.py"
     source = tmp_path / path
     source.parent.mkdir()
     index = YAMLIndex()
@@ -154,7 +155,6 @@ def test_changed_default_keeps_sanity_and_runtime_hits(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, DefaultDB()
     )
     assert tier is not None, note
-    assert tier.sanity_required
     assert tier.detail["import_sanity_files"] == [path]
     assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
 
@@ -180,7 +180,6 @@ def test_mixed_edit_keeps_runtime_function_or_file_coverage(
         _DB(function_rows=function_rows),
     )
     assert tier is not None, note
-    assert ("l0_sanity_check", 0) not in tier.removed
     if function_rows:
         assert tier.removed[("l0_a10", 0)] == {"test_x.py::test_unrelated"}
     else:
@@ -201,11 +200,9 @@ def test_mixed_edit_without_file_coverage_keeps_sanity_only(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB(file_rows=False)
     )
     assert tier is not None, note
-    assert tier.sanity_required
     assert tier.detail["import_sanity_files"] == [path]
     assert tier.detail["zero_touch_files"] == [path]
     assert tier.detail["impacted"] == 0
-    assert ("l0_sanity_check", 0) not in tier.removed
     assert tier.removed[("l0_a10", 0)] == {"test_x.py::test_caller", "test_x.py::test_unrelated"}
 
 
@@ -239,6 +236,9 @@ def test_shared_state_keeps_full_sanity_and_direct_hits_without_import_rule(
     setup_case: Case, tmp_path: Path, mutation: str
 ) -> None:
     path, source, index, stages = setup_case
+    path = "examples/helper.py"
+    source = tmp_path / path
+    source.parent.mkdir()
     after = f"def caller(self):\n    {mutation}\n"
     source.write_text(after)
     pr = PRInputs([path], {path: _diff(after.replace("2", "1"), after)})
@@ -251,10 +251,10 @@ def test_shared_state_keeps_full_sanity_and_direct_hits_without_import_rule(
 
     tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, SanityDB())
     assert tier is not None, note
-    assert tier.sanity_required
     assert tier.detail["shared_state_sanity"] == {path: f"{path}::caller (stateful helper)"}
     assert "import_sanity_files" not in tier.detail
     assert "Sanity-1" in tier.affected_stages
+    assert ("l0_sanity_check", 0) not in tier.removed
     assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
 
 
@@ -283,39 +283,6 @@ def test_local_class_body_keeps_factory_hits(setup_case: Case, tmp_path: Path) -
     tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, _DB())
     assert tier is not None, note
     assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
-
-
-@pytest.mark.parametrize("reason", ["impacted", "untrusted", "unaffected"])
-def test_bounded_import_preserves_dynamic_package_sanity(
-    setup_case: Case, tmp_path: Path, reason: str
-) -> None:
-    path, source, index, stages = setup_case
-    before = "VALUE = 1\ndef caller():\n    return VALUE\n"
-    source.write_text(before.replace("VALUE = 1", "VALUE = 2"))
-    pr = PRInputs([path], {path: _diff(before, source.read_text())})
-    # Jenkins generates this stage dynamically, outside the parsed stage map.
-    family = "A100X-PackageSanityCheck-PY312-UB2404"
-    entry = index.blocks[0].tests[0]
-    test = f"{family}/{entry}"
-
-    class SanityDB(_DB):
-        def known_by_family(self) -> dict[str, set[str]]:
-            return {**super().known_by_family(), family: {entry}}
-
-        def tests_touching_func(self, _path: str, name: str) -> set[str]:
-            return {test} if name == "caller" and reason == "impacted" else set()
-
-        def untrusted_tests(self, *_args: object) -> set[str]:
-            return {test} if reason == "untrusted" else set()
-
-    selector = Selector(stages)
-    selector.run(pr, [ImportSanityRule(tmp_path)])
-    tier, note = apply_coverage_tier(
-        pr, selector.pairs, selector.handled, stages, index, tmp_path, SanityDB()
-    )
-    assert tier is not None, note
-    assert tier.sanity_required == (reason != "unaffected")
-    assert ("l0_sanity_check", 0) not in tier.removed
 
 
 def test_removed_definition_retains_old_runtime_rows(setup_case: Case, tmp_path: Path) -> None:
@@ -456,7 +423,6 @@ def test_bounded_import_keeps_consumers_and_runtime(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, ConsumerDB()
     )
     assert tier is not None, note
-    assert tier.sanity_required == mixed  # Runtime keeps its existing sanity gate.
     assert tier.detail["import_sanity_files"] == []
     removed = tier.removed.get(("l0_a10", 0), set())
     assert "test_x.py::test_caller" not in removed
@@ -486,7 +452,7 @@ def test_bounded_and_unbounded_import_files_compose(setup_case: Case, tmp_path: 
     path, source, index, stages = setup_case
     before = "VALUE = 1\ndef caller():\n    return VALUE\n"
     source.write_text(before.replace("VALUE = 1", "VALUE = 2"))
-    opaque_path = "examples/registration.py"
+    opaque_path = "tensorrt_llm/registration.py"
     (tmp_path / opaque_path).write_text("VALUE = opaque_registration()\n")
     pr = PRInputs(
         [path, opaque_path],
@@ -502,12 +468,11 @@ def test_bounded_and_unbounded_import_files_compose(setup_case: Case, tmp_path: 
         pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB()
     )
     assert tier is not None, note
-    assert tier.sanity_required
     assert tier.detail["import_sanity_files"] == [opaque_path]
     assert tier.removed[("l0_a10", 0)] == {"test_x.py::test_unrelated"}
 
 
-def test_bounded_import_command_serializes_coverage_without_sanity(
+def test_bounded_import_command_keeps_package_sanity(
     setup_case: Case,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -544,7 +509,7 @@ def test_bounded_import_command_serializes_coverage_without_sanity(
     assert cpu in decision["affected_stages"]
     assert cpu not in decision["affected_stage_test_counts"]
     assert cpu not in decision["affected_stage_split_counts"]
-    assert not decision["sanity_required"]
+    assert decision["sanity_required"]
     assert decision["test_db_dir_override"] == "cbts_test_db"
 
 
@@ -554,7 +519,7 @@ def test_reference_fallback_keeps_full_sanity_despite_test_list_filter(
     path, source, index, stages = setup_case
     before = "VALUE = 1\ndef caller():\n    return VALUE\n"
     source.write_text(before.replace("VALUE = 1", "VALUE = 2"))
-    (tmp_path / "examples/consumer.py").write_text("from examples.helper import VALUE\n")
+    (tmp_path / "tensorrt_llm/consumer.py").write_text("from tensorrt_llm.helper import VALUE\n")
     list_path = "tests/integration/test_lists/test-db/l0_sanity_check.yml"
     suite = tmp_path / list_path
     suite.parent.mkdir(parents=True)
@@ -571,6 +536,258 @@ def test_reference_fallback_keeps_full_sanity_despite_test_list_filter(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB()
     )
     assert tier is not None, note
-    assert tier.sanity_required
     assert tier.detail["import_sanity_files"] == [path]
-    assert ("l0_sanity_check", 0) not in tier.removed
+    assert tier.removed[("l0_a10", 0)] == {"test_x.py::test_unrelated"}
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("def caller(value):", "def caller(value, /):"),
+        ("def caller(row, col):", "def caller(col, row):"),
+        ("def caller(value, other):", "def caller(value):"),
+        ("def caller(value):", "def caller(*, value):"),
+        ("def caller(value):", "async def caller(value):"),
+        ("@first\ndef caller(value):", "@second\ndef caller(value):"),
+        ("def caller(value: int):", "def caller(value: float):"),
+    ],
+)
+def test_signature_keeps_callers(setup_case: Case, tmp_path: Path, old: str, new: str) -> None:
+    path, source, index, stages = setup_case
+    body = "\n    return 1\n"
+    source.write_text(new + body)
+    pr = PRInputs([path], {path: _diff(old + body, new + body)})
+    selector = Selector(stages)
+    assert selector.run(pr, build_rules(index, stages, tmp_path)).scope is None
+    tier, note = apply_coverage_tier(
+        pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB()
+    )
+    assert tier is not None, note
+    assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
+
+
+def test_property_getter_signature_survives_repeated_name() -> None:
+    before = (
+        "class C:\n    @property\n    def size(self): return 1\n"
+        "    @size.setter\n    def size(self, value): pass\n"
+    )
+    after = before.replace("size(self):", "size(self) -> int:")
+    assert analyze_execution_phases(after, before).runtime_qualnames == {"C.size"}
+
+
+def test_moved_block_keeps_both_methods(setup_case: Case, tmp_path: Path) -> None:
+    path, source, index, stages = setup_case
+    header = "class Runner:\n    def prepare(self):\n        self.ready = True\n"
+    block = "        self.a()\n        self.b()\n        self.c()\n"
+    launch = "    def launch(self):\n        self.start()\n"
+    before, after = header + block + launch, header + launch + block
+    source.write_text(after)
+    pr = PRInputs([path], {path: _diff(before, after)})
+    selector = Selector(stages)
+    assert selector.run(pr, [ImportSanityRule(tmp_path)]).scope is None
+
+    class Methods(_DB):
+        def tests_touching_func(self, _path: str, name: str) -> set[str]:
+            entries = {"Runner.prepare": "test_caller", "Runner.launch": "test_unrelated"}
+            return {"A10-PyTorch-1/test_x.py::" + entries[name]} if name in entries else set()
+
+        def tests_touching_file(self, _path: str) -> set[str]:
+            return set()
+
+    tier, note = apply_coverage_tier(
+        pr, selector.pairs, selector.handled, stages, index, tmp_path, Methods()
+    )
+    assert tier is not None, note
+    assert not tier.removed
+
+
+def test_cached_local_class_keeps_later_method_hits(setup_case: Case, tmp_path: Path) -> None:
+    path, source, index, stages = setup_case
+    before = (
+        "@lru_cache(maxsize=1)\ndef caller():\n    class Local:\n"
+        "        tile = 8\n        def run(self): return self.tile\n    return Local\n"
+    )
+    after = before.replace("tile = 8", "tile = 16")
+    source.write_text(after)
+    pr = PRInputs([path], {path: _diff(before, after)})
+
+    class Cached(_DB):
+        def tests_touching_func(self, path: str, name: str) -> set[str]:
+            if name == "caller.<locals>.Local.run":
+                return {"A10-PyTorch-1/test_x.py::test_unrelated"}
+            return super().tests_touching_func(path, name)
+
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, Cached())
+    assert tier is not None, note
+    assert not tier.removed
+
+
+@pytest.mark.parametrize("rename", [False, True])
+def test_missing_module_keeps_old_hits_and_importers(
+    setup_case: Case, tmp_path: Path, rename: bool
+) -> None:
+    path, source, index, stages = setup_case
+    old = "tensorrt_llm/old.py"
+    before = "from .core import run\n"
+    after = "from .core import launch\n" if rename else ""
+    patch = _diff(before, after)
+    paths = [old]
+    if rename:
+        paths.append(path)
+        source.write_text(after)
+    payload = tmp_path / "inputs.json"
+    payload.write_text(json.dumps({"changed_files": paths, "diffs": dict.fromkeys(paths, patch)}))
+    pr = _load_pr_inputs(payload, tmp_path)
+    importer = tmp_path / "tests/integration/defs/test_x.py"
+    importer.parent.mkdir(parents=True)
+    importer.write_text("from tensorrt_llm.old import run\n")
+    selector = Selector(stages)
+    assert selector.run(pr, build_rules(index, stages, tmp_path)).scope is None
+    assert not selector.handled
+
+    class Moved(_DB):
+        def tests_touching_file(self, file: str) -> set[str]:
+            return {"A10-PyTorch-1/test_x.py::test_caller"} if file == old else set()
+
+    tier, note = apply_coverage_tier(
+        pr, selector.pairs, selector.handled, stages, index, tmp_path, Moved()
+    )
+    assert tier is not None, note
+    assert tier.detail["removed_or_renamed_modules"] == sorted(paths)
+    assert tier.detail["module_test_importers"] == ["tests/integration/defs/test_x.py"]
+    assert not tier.removed
+
+
+@pytest.mark.parametrize(
+    "path, line",
+    [
+        ("tests/integration/defs/conftest.py", "@pytest.fixture(scope='module', name='old')"),
+        ("cpp/kernels/python/generate_kernels.py", "TAG = 'old'"),
+        ("tests/unittest/test_math.py", "@pytest.mark.parametrize('x', ['old'])"),
+        ("tensorrt_llm/_torch/disaggregation/testing/helper.py", "TAG = 'old'"),
+        ("tensorrt_llm/helper.py", "import pytest as pt\n@pt.fixture(name='old')"),
+    ],
+)
+def test_import_rule_excludes_test_and_build_code(tmp_path: Path, path: str, line: str) -> None:
+    source = tmp_path / path
+    source.parent.mkdir(parents=True)
+    before = line + "\ndef f(): pass\n"
+    source.write_text(before.replace("old", "new"))
+    pr = PRInputs([path], {path: _diff(before, source.read_text())})
+    assert ImportSanityRule(tmp_path).apply(pr) is None
+
+
+@pytest.mark.parametrize(
+    "hook", ["pytest_configure", "pytest_generate_tests", "pytest_collection_modifyitems"]
+)
+@pytest.mark.parametrize("header", [False, True])
+def test_global_hook_declines_even_with_sanity(tmp_path: Path, hook: str, header: bool) -> None:
+    path = "tests/test_common/plugin.py"
+    before = f"def {hook}(config):\n    configure(config)\n"
+    after = "@hookimpl\n" + before if header else before.replace("    configure(", "    setup(")
+    result = CoverageSelector(
+        _DB(),
+        tmp_path,
+        read_source=lambda _: after,
+        allow_shared_state_sanity=True,
+        import_sanity_files={path},
+    ).decide([path], {path: _diff(before, after)})
+    assert not result.ok
+    assert "pytest session/collection hook" in result.reason
+
+
+def test_rename_since_collection_keeps_old_rows(setup_case: Case, tmp_path: Path) -> None:
+    path, source, index, stages = setup_case
+    old = "tensorrt_llm/previous.py"
+    before = "def caller():\n    return 1\n"
+    (tmp_path / old).write_text(before)
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    git("add", old)
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-sqm", "Collect")
+    commit = git("rev-parse", "HEAD")
+    git("mv", old, path)
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-sqm", "Move")
+    source.write_text(before.replace("1", "2"))
+    pr = PRInputs([path], {path: _diff(before, source.read_text())})
+
+    class History(_DB):
+        def file_has_touch_rows(self, file: str) -> bool:
+            return file == old
+
+        def tests_touching_file(self, file: str) -> set[str]:
+            return {"A10-PyTorch-1/test_x.py::test_caller"} if file == old else set()
+
+    tier, note = apply_coverage_tier(
+        pr, [], set(), stages, index, tmp_path, History(), coverage_commit=commit
+    )
+    assert tier is not None, note
+    assert tier.detail["coverage_previous_paths"] == {path: old}
+    assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
+
+
+def test_unbounded_helper_import_keeps_file_and_test_importers(
+    setup_case: Case, tmp_path: Path
+) -> None:
+    _, _, index, stages = setup_case
+    path = "tests/test_common/helper.py"
+    source = tmp_path / path
+    source.parent.mkdir(parents=True)
+    source.write_text("VALUE = make_value()\n")
+    consumer = tmp_path / "tests/integration/defs/test_x.py"
+    consumer.parent.mkdir(parents=True)
+    consumer.write_text("from test_common.helper import VALUE\n")
+    pr = PRInputs([path], {path: _diff("VALUE = 1\n", source.read_text())})
+    assert ImportSanityRule(tmp_path).apply(pr) is None
+
+    class Helper(_DB):
+        def tests_touching_file(self, file: str) -> set[str]:
+            return {"A10-PyTorch-1/test_other.py::test_file_hit"}
+
+        def known_by_family(self) -> dict[str, set[str]]:
+            return {
+                "A10-PyTorch": {
+                    "test_x.py::test_caller",
+                    "test_other.py::test_file_hit",
+                    "test_extra.py::test_extra",
+                }
+            }
+
+    index.blocks[1].tests = sorted(Helper().known_by_family()["A10-PyTorch"])
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, Helper())
+    assert tier is not None, note
+    assert tier.removed == {("l0_a10", 0): {"test_extra.py::test_extra"}}
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ("def caller():\n    step()\n", "class caller:\n    pass\n"),
+        (
+            "def first():\n    begin()\ndef caller():\n    step()\n",
+            "def first():\n    begin()\n    step()\n",
+        ),
+    ],
+)
+def test_replaced_function_keeps_old_hits(
+    setup_case: Case, tmp_path: Path, before: str, after: str
+) -> None:
+    path, source, _, _ = setup_case
+    source.write_text(after)
+    result = CoverageSelector(
+        _DB(), tmp_path, import_sanity_files={path}, no_data_policy="ignore"
+    ).decide([path], {path: _diff(before, after)})
+    assert result.ok
+    assert result.impacted == {"A10-PyTorch": {"test_x.py::test_caller"}}
+
+
+def test_import_phase_failure_identifies_file(setup_case: Case, tmp_path: Path) -> None:
+    path, source, _, stages = setup_case
+    source.write_text("VALUE = 3\n")
+    pr = PRInputs([path], {path: _diff("VALUE = 1\n", "VALUE = 2\n")})
+    result = Selector(stages).run(pr, [ImportSanityRule(tmp_path)])
+    assert result.scope is None
+    assert result.reasons[0]["reason"] == f"import phase unknown: {path}: missing pre-image"

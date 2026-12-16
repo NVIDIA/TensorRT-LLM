@@ -26,7 +26,11 @@ from pathlib import Path
 
 from cbts.blocks import _entry_matches_filter
 from cbts.coverage.collection.pystart import read_source_config
-from cbts.coverage.selection.pytest_change_analysis import PytestDependencyError, PytestImpactIndex
+from cbts.coverage.selection.pytest_change_analysis import (
+    PytestDependencyError,
+    PytestImpactIndex,
+    is_pytest_module,
+)
 from cbts.coverage.selection.python_change_analysis import (
     ImportTarget,
     PythonChangeFacts,
@@ -74,7 +78,6 @@ class CoverageResult:
     no_diff_files: list[str] = field(default_factory=list)
     import_sanity_files: set[str] = field(default_factory=set)
     shared_state_sanity: dict[str, str] = field(default_factory=dict)
-    has_runtime_changes: bool = True
 
 
 # Fallback for a changed function with no DB rows: whole file / its importers / nothing.
@@ -92,7 +95,7 @@ def _collection_patterns() -> tuple[str, ...]:
 class CoverageSelector:
     """Select runtime hits and independently identified test consumers.
 
-    `import_sanity_files` identifies import edits eligible for a runtime retry.
+    `import_sanity_files` identifies import edits eligible for package sanity.
     Enable `allow_shared_state_sanity` when the caller can request package sanity.
     """
 
@@ -119,7 +122,7 @@ class CoverageSelector:
         self._shared_state_sanity: dict[str, str] = {}
         self._sanity_fallbacks: set[str] = set()
         self._zero_touch_files: set[str] = set()
-        self._has_runtime_changes = False
+        self._helper_importers: set[str] = set()
         self._worker_sentinel = worker_sentinel
         self._launch_markers = launch_markers
         self._min_funcs = min_funcs
@@ -163,20 +166,20 @@ class CoverageSelector:
         diffs: dict[str, str],
         selection_diffs: dict[str, str] | None = None,
     ) -> tuple[set[str], list[str], list[str], list[str], str | None]:
-        """Try the original bound first, then isolate unresolved import effects."""
+        """Keep independent hits even when one import reference has no bound."""
         impacted: set[str] = set()
         no_data: set[str] = set()
-        callers: set[str] = set()
+        caller_bounded: set[str] = set()
         no_diff: list[str] = []
         self._sanity_fallbacks.clear()
         self._shared_state_sanity.clear()
         self._zero_touch_files.clear()
-        self._has_runtime_changes = False
+        self._helper_importers.clear()
         for path in residual_files:
             cf = canon(path)
             if not self.db.file_has_touch_rows(cf):
                 # An excluded file can never have rows, even when tests call it.
-                # Check before retrying imports so sanity cannot mask this gap.
+                # Check before selecting imports so sanity cannot mask this gap.
                 try:
                     patterns = _collection_patterns()
                 except (OSError, configparser.Error) as exc:
@@ -184,43 +187,8 @@ class CoverageSelector:
                 if patterns and not any(fnmatchcase(cf, pattern) for pattern in patterns):
                     return set(), [], [], [], f"outside coverage collection: {path}"
                 self._zero_touch_files.add(path)
-            if path not in self._import_sanity_files:
-                self._has_runtime_changes = True
-            elif path in self._zero_touch_files:
-                # Keep sanity and any independently resolved import targets.
-                self._sanity_fallbacks.add(path)
-            for runtime_only in (False, True):
-                bounded = self._bounded_impacted_tests(
-                    [path], diffs, selection_diffs, runtime_only=runtime_only
-                )
-                tests, missing, caller_bounded, absent, decline = bounded
-                # A later unresolved reference does not invalidate earlier hits.
-                impacted.update(tests)
-                no_data.update(missing)
-                callers.update(caller_bounded)
-                if not decline:
-                    no_diff.extend(absent)
-                    break
-                if runtime_only or path not in self._import_sanity_files:
-                    return bounded
-                self._sanity_fallbacks.add(path)
-        return impacted, sorted(no_data), sorted(callers), no_diff, None
-
-    def _bounded_impacted_tests(
-        self,
-        residual_files: list[str],
-        diffs: dict[str, str],
-        selection_diffs: dict[str, str] | None = None,
-        *,
-        runtime_only: bool = False,
-    ) -> tuple[set[str], list[str], list[str], list[str], str | None]:
-        """Return impacted tests, diagnostics, and an optional decline reason."""
-        impacted: set[str] = set()
-        no_data: set[str] = set()
-        caller_bounded: set[str] = set()
-        no_diff: list[str] = []
-        for path in residual_files:
-            cf = canon(path)
+                if path in self._import_sanity_files:
+                    self._sanity_fallbacks.add(path)
             diff = diffs.get(path) or ""
             source = self._read_source(path)
             if not diff.strip() or source is None:
@@ -246,11 +214,12 @@ class CoverageSelector:
                     no_diff,
                     f"unparsable source: {path}",
                 )
-            if not lines and not runtime_only:
+            if not lines:
                 continue  # selection diff has no remaining executable edits
             import_executed = import_executed_qualnames(source)
+            previous = reconstruct_diff_pre_image(source, diff)
+            phases = analyze_execution_phases(source, previous)
             if path in self._import_sanity_files:
-                phases = analyze_execution_phases(source, reconstruct_diff_pre_image(source, diff))
                 if phases.limitation:
                     return (
                         impacted,
@@ -259,24 +228,22 @@ class CoverageSelector:
                         no_diff,
                         phases.limitation,
                     )
-                self._has_runtime_changes |= bool(phases.runtime_qualnames)
-                qualnames = phases.runtime_qualnames | (
-                    set() if runtime_only else phases.import_qualnames
-                )
-            if runtime_only:
-                dependencies = PythonChangeFacts(set(), set(), {})
-            else:
-                dependencies = analyze_python_changes(
-                    source,
-                    lines,
-                    iter_diff_deleted_post_lines(selection_diff),
-                    pre_source=reconstruct_diff_pre_image(source, diff),
-                )
+                qualnames = phases.import_qualnames | phases.runtime_qualnames
+            elif not phases.limitation:
+                qualnames.update(phases.runtime_qualnames)
+            for method in phases.local_methods:
+                impacted.update(self.db.tests_touching_func(cf, method))
+            dependencies = analyze_python_changes(
+                source,
+                lines,
+                iter_diff_deleted_post_lines(selection_diff),
+                pre_source=previous,
+            )
             pytest_reason = self._pytest_impact.shared_state_reason(
                 path,
                 source,
                 qualnames | dependencies.changed_bindings,
-                pre_source=reconstruct_diff_pre_image(source, diff),
+                pre_source=previous,
             )
             if pytest_reason:
                 if not self._allow_shared_state_sanity:
@@ -297,123 +264,40 @@ class CoverageSelector:
                         for name in dependencies.new_class_bindings
                     )
                 } | {"<module>"}
-            import_resolved = False
-            for qualname in sorted(qualnames):  # sorted -> deterministic no_data order
-                if qualname in import_executed:
-                    if dependencies.limitation:
-                        why = (
-                            f"import-executed change, no sound bound: {path}::{qualname} "
-                            f"({dependencies.limitation})"
+            imports = qualnames & import_executed
+            runtime = qualnames - imports
+            # A class in the new image can replace a function with the same name.
+            runtime.update(phases.runtime_qualnames & import_executed)
+            if imports:
+                tests, limitation = self._binding_impact(cf, dependencies)
+                impacted.update(tests)
+                if limitation:
+                    if (
+                        self._allow_shared_state_sanity
+                        and path.startswith("tests/test_common/")
+                        and Path(path).name not in {"conftest.py", "__init__.py"}
+                        and not phases.limitation
+                        and not is_pytest_module(path, source)
+                        and not is_pytest_module(path, previous or "")
+                    ):
+                        # Ordinary test helpers can have import-time consumers without rows.
+                        impacted.update(self.db.tests_touching_file(cf))
+                        index = RepositoryReferenceIndex(self.repo_root, module_prefixes=("tests",))
+                        self._helper_importers.update(
+                            item
+                            for item in index.static_importer_paths(path)
+                            if item.startswith(("tests/unittest/", "tests/integration/defs/"))
                         )
+                    elif path not in self._import_sanity_files:
+                        why = f"import-executed change, no sound bound: {path}::{min(imports)} ({limitation})"
+                        if limitation.startswith("import-"):
+                            why = limitation
                         return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
-                    if not import_resolved:
-                        target_tests, target_limitation = self._import_target_impact(
-                            cf,
-                            dependencies.old_import_targets,
-                            dependencies.new_import_targets,
-                        )
-                        if target_limitation:
-                            why = (
-                                f"import-executed change, no sound bound: {path}::{qualname} "
-                                f"({target_limitation})"
-                            )
-                            return (
-                                impacted,
-                                sorted(no_data),
-                                sorted(caller_bounded),
-                                no_diff,
-                                why,
-                            )
-                        impacted |= target_tests
-                        # Bound new imports and functions through their targets
-                        # and consumers. New class names also retain the external
-                        # reference check, including reflective module consumers.
-                        checked_bindings = (
-                            dependencies.changed_bindings
-                            - dependencies.new_import_bindings
-                            - (
-                                dependencies.new_declaration_bindings
-                                - dependencies.new_class_bindings
-                            )
-                        )
-                        external_paths: dict[str, set[str]] = {}
-                        if self._external_reference_paths is not None:
-                            external_paths = self._external_reference_paths(cf, checked_bindings)
-                            external = set(external_paths)
-                        elif self._external_references is not None:
-                            external = self._external_references(cf, checked_bindings)
-                        else:
-                            external = set()
-                        if external:
-                            external_tests, limitation = self._external_test_impact(external_paths)
-                            if limitation:
-                                why = (
-                                    "import-executed change has external binding "
-                                    f"reference(s): {path}::{', '.join(sorted(external))} "
-                                    f"({limitation})"
-                                )
-                                return (
-                                    impacted,
-                                    sorted(no_data),
-                                    sorted(caller_bounded),
-                                    no_diff,
-                                    why,
-                                )
-                            impacted |= external_tests
-                        for consumer in sorted(dependencies.binding_consumers):
-                            if (
-                                not self.db.tests_touching_func(cf, consumer)
-                                and "." not in consumer
-                                and consumer not in dependencies.new_declaration_bindings
-                            ):
-                                consumer_paths: dict[str, set[str]] = {}
-                                if self._external_reference_paths is not None:
-                                    consumer_paths = self._external_reference_paths(cf, {consumer})
-                                    consumer_external = set(consumer_paths)
-                                else:
-                                    consumer_external = self._external_reference_names(
-                                        cf, {consumer}
-                                    )
-                                if consumer_external:
-                                    external_tests, limitation = self._external_test_impact(
-                                        consumer_paths
-                                    )
-                                    if limitation:
-                                        why = (
-                                            "import-derived consumer has external "
-                                            f"reference(s): {path}::{consumer} "
-                                            f"({limitation})"
-                                        )
-                                        return (
-                                            impacted,
-                                            sorted(no_data),
-                                            sorted(caller_bounded),
-                                            no_diff,
-                                            why,
-                                        )
-                                    impacted |= external_tests
-                            if path in self._zero_touch_files:
-                                continue
-                            tests, bounded, limitation = self._qualname_impact(
-                                cf, consumer, dependencies, allow_caller_bound=True
-                            )
-                            if limitation:
-                                return (
-                                    impacted,
-                                    sorted(no_data),
-                                    sorted(caller_bounded),
-                                    no_diff,
-                                    limitation,
-                                )
-                            impacted |= tests
-                            if not self.db.tests_touching_func(cf, consumer):
-                                no_data.add(f"{cf}::{consumer}")
-                                if bounded:
-                                    caller_bounded.add(f"{cf}::{consumer}")
-                        import_resolved = True
-                    continue
-                if path in self._zero_touch_files:
-                    continue
+                    self._sanity_fallbacks.add(path)
+                runtime.update(dependencies.binding_consumers)
+            if path in self._zero_touch_files:
+                continue
+            for qualname in sorted(runtime):
                 tests, bounded, limitation = self._qualname_impact(
                     cf,
                     qualname,
@@ -421,13 +305,60 @@ class CoverageSelector:
                     allow_caller_bound=qualname in dependencies.binding_consumers,
                 )
                 if limitation:
-                    return impacted, sorted(no_data), sorted(caller_bounded), no_diff, limitation
+                    if path not in self._import_sanity_files:
+                        return (
+                            impacted,
+                            sorted(no_data),
+                            sorted(caller_bounded),
+                            no_diff,
+                            limitation,
+                        )
+                    self._sanity_fallbacks.add(path)
+                    tests = self._no_data_fallback(cf)
                 impacted |= tests
                 if not self.db.tests_touching_func(cf, qualname):
                     no_data.add(f"{cf}::{qualname}")
                     if bounded:
                         caller_bounded.add(f"{cf}::{qualname}")
         return impacted, sorted(no_data), sorted(caller_bounded), no_diff, None
+
+    def _binding_impact(self, path: str, facts: PythonChangeFacts) -> tuple[set[str], str | None]:
+        """Collect all known targets and references before reporting the first limitation."""
+        tests, error = self._import_target_impact(
+            path, facts.old_import_targets, facts.new_import_targets
+        )
+        limitation = facts.limitation or error
+        checked = (
+            facts.changed_bindings
+            - facts.new_import_bindings
+            - (facts.new_declaration_bindings - facts.new_class_bindings)
+        )
+        # An uncovered consumer can also have callers outside its module.
+        consumers = {
+            name
+            for name in facts.binding_consumers
+            if "." not in name
+            and name not in facts.new_declaration_bindings
+            and not self.db.tests_touching_func(path, name)
+        }
+        for names, context in (
+            (checked, "import-executed change has external binding reference(s)"),
+            (consumers, "import-derived consumer has external reference(s)"),
+        ):
+            if not names:
+                continue
+            locations = {}
+            if self._external_reference_paths is not None:
+                locations = self._external_reference_paths(path, names)
+                external = set(locations)
+            else:
+                external = self._external_reference_names(path, names)
+            if external:
+                hits, error = self._external_test_impact(locations)
+                tests.update(hits)
+                if error and not limitation:
+                    limitation = f"{context}: {path}::{', '.join(sorted(external))} ({error})"
+        return tests, limitation
 
     def _external_reference_names(self, path: str, names: set[str]) -> set[str]:
         """Return referenced names through either configured reference API."""
@@ -445,6 +376,7 @@ class CoverageSelector:
 
         impacted: set[str] = set()
         known = self.db.known_by_family()
+        error = None
         for path in sorted(paths):
             relative = path.removeprefix("tests/")
             if (
@@ -453,7 +385,8 @@ class CoverageSelector:
                 or not Path(relative).name.startswith("test_")
                 or not relative.endswith(".py")
             ):
-                return set(), f"non-test external reference: {path}"
+                error = error or f"non-test external reference: {path}"
+                continue
 
             matched = False
             for family, nodeids in known.items():
@@ -465,8 +398,8 @@ class CoverageSelector:
                         impacted.add(f"{family}/{nodeid}")
                         matched = True
             if not matched:
-                return set(), f"unregistered external test reference: {path}"
-        return impacted, None
+                error = error or f"unregistered external test reference: {path}"
+        return impacted, error
 
     @staticmethod
     def _unittest_entry_covers(entry: str, test_path: str) -> bool:
@@ -500,24 +433,18 @@ class CoverageSelector:
     ) -> tuple[set[str], str | None]:
         """Validate old bindings and return available tests for new functions."""
         impacted: set[str] = set()
-        for target in sorted(old_targets):
+        error = None
+        for target in sorted(old_targets | new_targets):
             resolved, limitation = self._resolve_import_target(
-                defining_path, target, require_function=False
+                defining_path, target, require_function=target in new_targets
             )
             if limitation:
-                return set(), limitation
+                error = error or limitation
+                continue
             assert resolved is not None
-
-        for target in sorted(new_targets):
-            resolved, limitation = self._resolve_import_target(
-                defining_path, target, require_function=True
-            )
-            if limitation:
-                return set(), limitation
-            assert resolved is not None
-            target_path, target_name = resolved
-            impacted |= self.db.tests_touching_func(target_path, target_name)
-        return impacted, None
+            if target in new_targets:
+                impacted.update(self.db.tests_touching_func(*resolved))
+        return impacted, error
 
     def _resolve_import_target(
         self,
@@ -692,7 +619,7 @@ class CoverageSelector:
         n_untrusted = 0
         anchors = {
             path.removeprefix("tests/").removeprefix("integration/defs/")
-            for path in test_importers or ()
+            for path in self._helper_importers | (test_importers or set())
         }
         for family, known_nodeids in self.db.known_by_family().items():
             if anchors:
@@ -720,5 +647,4 @@ class CoverageSelector:
             caller_bounded_funcs=caller_bounded_funcs,
             import_sanity_files=set(self._sanity_fallbacks),
             shared_state_sanity=dict(self._shared_state_sanity),
-            has_runtime_changes=self._has_runtime_changes or bool(whole_files),
         )

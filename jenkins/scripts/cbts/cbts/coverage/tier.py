@@ -16,7 +16,9 @@
 from __future__ import annotations
 
 import math
+import re
 import shutil
+import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +45,7 @@ from cbts.coverage.selection.selector import (  # noqa: F401
 )
 from cbts.coverage.selection.touch_db import TouchDB, db_key, stage_family
 from cbts.repository_reference import RepositoryReferenceIndex
+from cbts.rules._helpers import reconstruct_diff_pre_image
 from cbts.rules.base import PRInputs, RuleResult
 
 
@@ -59,7 +62,6 @@ class CoverageTierResult:
     reason: str = ""
     must_run_reasons: dict[str, int] = field(default_factory=dict)
     detail: dict[str, object] = field(default_factory=dict)
-    sanity_required: bool | None = None
 
 
 def _rule_kept_entries(block, prefix_to_waives: dict[str, set[str]]) -> set[str]:
@@ -135,7 +137,8 @@ def _build_narrowing(
         served_families = sorted({stage_family(name) for name in served})
         # Shared blocks must preserve multi-node cases, even if the DB has rows.
         if (
-            not served
+            block.yaml_stem == "l0_sanity_check"
+            or not served
             or any("_Nodes" in name for name in served)
             or any(f not in instrumented for f in served_families)
         ):
@@ -188,6 +191,64 @@ def coverage_preflight(
     return residual, ""
 
 
+def _removed_modules(repo: Path, paths: list[str], patches: dict[str, str]) -> set[str]:
+    """Identify complete deletions and paired forge rename patches in the package."""
+    modules = {p for p in paths if p.startswith("tensorrt_llm/") and p.endswith(".py")}
+    removed = set()
+    for path in modules:
+        patch = patches.get(path)
+        if not patch or (repo / path).exists() or (repo / path).is_symlink():
+            continue
+        if re.search(
+            r"^@@ -1(?:,\d+)? \+0,0 @@", patch, re.MULTILINE
+        ) and reconstruct_diff_pre_image("", patch):
+            removed.add(path)
+            continue
+        # Jenkins can supply the same patch for both sides of a rename.
+        destinations = [p for p in modules if patches.get(p) == patch and (repo / p).is_file()]
+        if len(destinations) != 1:
+            continue
+        destination = destinations[0]
+        try:
+            source = (repo / destination).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if reconstruct_diff_pre_image(source, patch) is not None:
+            removed.update((path, destination))
+    return removed
+
+
+def _previous_paths(repo: Path, commit: str | None, missing: set[str]) -> dict[str, str]:
+    """Look for paths renamed since collection when the checkout has both Git trees."""
+    if not missing or not commit or not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit):
+        return {}
+    try:
+        output = subprocess.run(
+            [
+                "git",
+                "diff",
+                "--no-ext-diff",
+                "--find-renames",
+                "--diff-filter=R",
+                "--name-status",
+                "-z",
+                commit,
+                "HEAD",
+                "--",
+                "*.py",
+            ],
+            cwd=repo,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    fields = output.decode("utf-8", errors="surrogateescape").split("\0")
+    return {new: old for old, new in zip(fields[1::3], fields[2::3]) if new in missing}
+
+
 def apply_coverage_tier(
     pr: PRInputs,
     pairs: list[tuple[object, RuleResult]],
@@ -197,6 +258,7 @@ def apply_coverage_tier(
     repo_root: Path,
     db: TouchDB,
     no_data_policy: str = DEFAULT_NO_DATA_POLICY,
+    coverage_commit: str | None = None,
 ) -> tuple[CoverageTierResult | None, str]:
     """Return (narrowing, note); narrowing is None when the tier keeps the Tier-1 result."""
     residual, note = coverage_preflight(pr, pairs, handled)
@@ -232,12 +294,21 @@ def apply_coverage_tier(
         }
         vendor_tests = RepositoryReferenceIndex(repo_root).test_importers(managed)
         python_files = [p for p in residual if p.endswith(".py") and p not in managed]
+    patches = pr.raw_diffs or pr.diffs
+    removed_modules = _removed_modules(repo_root, python_files, patches)
+    python_files = [p for p in python_files if p not in removed_modules]
+    if not coverage_commit and isinstance(db, TouchDB):
+        coverage_commit = db.collection_commit()
+    missing = {p for p in python_files if coverage_commit and not db.file_has_touch_rows(p)}
+    renamed = _previous_paths(repo_root, coverage_commit, missing)
+    moved = removed_modules | set(renamed) | set(renamed.values())
+    importers = RepositoryReferenceIndex(repo_root).test_importers(moved) if moved else set()
     cov = selector.decide(
         python_files,
         pr.raw_diffs or pr.diffs,
         selection_diffs=pr.diffs,
-        whole_files=whole_files,
-        test_importers=vendor_tests,
+        whole_files=whole_files | moved,
+        test_importers=vendor_tests | importers,
     )
     if not cov.ok:
         return None, f"coverage tier declined: {cov.reason}"
@@ -275,10 +346,6 @@ def apply_coverage_tier(
     removed, dropped, must_run_reasons = _build_narrowing(
         cov, stages, yaml_index, rule_block_filters, known, untrusted
     )
-    if sanity_files or cov.shared_state_sanity:
-        removed = {key: value for key, value in removed.items() if key[0] != "l0_sanity_check"}
-        dropped = {s for s in dropped if stages[s].yaml_stem != "l0_sanity_check"}
-
     n_impacted = sum(len(v) for v in cov.impacted.values())
     n_removed = sum(len(v) for v in removed.values())
     narrowed = bool(removed or dropped)
@@ -296,22 +363,6 @@ def apply_coverage_tier(
     has_import_rule = any(
         rule.import_sanity_files or rule.import_coverage_files for _, rule in pairs
     )
-    sanity_required = None
-    if sanity_files or cov.shared_state_sanity:
-        sanity_required = True
-    elif has_import_rule:
-        # Jenkins generates PackageSanityCheck jobs outside the static stage map.
-        # Keep the gate open for recorded hits and incomplete captures there too.
-        sanity_families = {
-            stage_family(s.name) for s in stages.values() if s.yaml_stem == "l0_sanity_check"
-        }
-        sanity_families.update(f for f in known if "PackageSanityCheck" in f)
-        sanity_required = (
-            cov.has_runtime_changes
-            or any(rule.sanity_relevant for _, rule in pairs)
-            or any(cov.impacted.get(family) for family in sanity_families)
-            or any(test.partition("/")[0] in sanity_families for test in untrusted)
-        )
     result = CoverageTierResult(
         affected_stages=(set(stages) - dropped)
         | {stage for _, rule in pairs for stage in rule.affected_stages},
@@ -319,12 +370,18 @@ def apply_coverage_tier(
         dropped=dropped,
         reason=reason,
         must_run_reasons=dict(must_run_reasons),
-        sanity_required=sanity_required,
         detail={
             "source": "coverage",
-            **({"import_sanity_files": sorted(sanity_files)} if has_import_rule else {}),
+            **(
+                {"import_sanity_files": sorted(sanity_files)}
+                if has_import_rule or sanity_files
+                else {}
+            ),
             **({"shared_state_sanity": cov.shared_state_sanity} if cov.shared_state_sanity else {}),
             "files": len(residual),
+            **({"removed_or_renamed_modules": sorted(removed_modules)} if removed_modules else {}),
+            **({"coverage_previous_paths": renamed} if renamed else {}),
+            **({"module_test_importers": sorted(importers)} if importers else {}),
             **({"vendor_coverage_files": sorted(whole_files)} if vendors else {}),
             **({"vendor_test_importers": sorted(vendor_tests)} if vendor_tests else {}),
             "impacted": n_impacted,

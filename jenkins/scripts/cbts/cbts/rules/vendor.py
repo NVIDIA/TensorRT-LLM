@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -127,6 +128,7 @@ class VendorRule(Rule):
 
     name = "vendor"
     needs_diff_for = (f"**/{_LOCK}",)
+    # A documentation-only source edit can accompany a patch and its digest update.
     handles_docstrings = True
 
     def __init__(self, repo_root: Path) -> None:
@@ -187,7 +189,12 @@ class VendorRule(Rule):
             local = {p for p in patches if Path(p).parents[2] == Path(lock).parent.parent}
             try:
                 trees = self._resolve(lock, pr, local)
-            except (OSError, ValueError, yaml.YAMLError):
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                # YAML exceptions can contain lock contents. Report only the failed check.
+                detail = str(exc) if type(exc) is ValueError else type(exc).__name__
+                logging.getLogger(__name__).warning(
+                    "Cannot resolve vendor lock %s: %s", lock, detail
+                )
                 return None
             if trees:
                 scopes.update(trees)
