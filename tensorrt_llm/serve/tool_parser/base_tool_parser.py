@@ -326,6 +326,8 @@ class BaseToolParser(ABC):
             self._tool_indices = self._get_tool_indices(tools)
 
         flags = Allow.ALL if self.current_tool_name_sent else Allow.ALL & ~Allow.STR
+        if not self._strict_json:
+            flags &= ~Allow.NUM
 
         try:
             try:
@@ -470,8 +472,9 @@ class BaseToolParser(ABC):
                 # text stays in the buffer forever.
                 if cur_arguments is not None:
                     # Calculate how much of the arguments we've already streamed
-                    sent = len(
-                        self.streamed_args_for_tool[self.current_tool_id])
+                    sent_args = self.streamed_args_for_tool[
+                        self.current_tool_id]
+                    sent = len(sent_args)
                     cur_args_json = json.dumps(cur_arguments)
                     prev_arguments = None
                     if self.current_tool_id < len(self.prev_tool_call_arr):
@@ -483,7 +486,9 @@ class BaseToolParser(ABC):
                     # If the current tool's JSON is complete, send all remaining arguments
                     tool_index_to_use = self.current_tool_id
                     if is_current_complete:
-                        argument_diff = cur_args_json[sent:]
+                        if self._strict_json or cur_args_json.startswith(
+                                sent_args):
+                            argument_diff = cur_args_json[sent:]
                         # Only remove the processed portion, keep unprocessed content
                         self._finish_current_tool(current_text[start_idx +
                                                                end_idx:])
@@ -494,7 +499,9 @@ class BaseToolParser(ABC):
                         if cur_args_json != prev_args_json:
                             prefix = find_common_prefix(prev_args_json,
                                                         cur_args_json)
-                            argument_diff = prefix[sent:]
+                            if self._strict_json or prefix.startswith(
+                                    sent_args):
+                                argument_diff = prefix[sent:]
 
                     # Send the argument diff if there's something new
                     if argument_diff is not None:

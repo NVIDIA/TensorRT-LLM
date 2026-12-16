@@ -435,6 +435,8 @@ def _streamed_output(
     parser: BaseToolParser,
     increments: Sequence[str],
     tools: list[ChatCompletionToolsParam],
+    *,
+    require_serialized_args: bool = False,
 ) -> tuple[str, list[tuple[str | None, Any]]]:
     """The content and calls a client assembles from increments and finish().
 
@@ -457,8 +459,19 @@ def _streamed_output(
             if call.parameters:
                 arguments[call.tool_index] = (
                     arguments.get(call.tool_index, "") + call.parameters)
-    calls = [(names.get(index), json.loads(arguments.get(index) or "{}"))
-             for index in sorted(names.keys() | arguments.keys())]
+    calls = []
+    for index in sorted(names.keys() | arguments.keys()):
+        raw_args = arguments.get(index)
+        if require_serialized_args:
+            assert raw_args, (
+                f"tool {index} ({names.get(index)!r}) emitted no serialized arguments"
+            )
+            decoded = json.loads(raw_args)
+            if decoded == {}:
+                assert raw_args == "{}"
+        else:
+            decoded = json.loads(raw_args or "{}")
+        calls.append((names.get(index), decoded))
     return content, calls
 
 
@@ -1624,7 +1637,10 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
             text[i:i + chunk_size] for i in range(0, len(text), chunk_size)
         ]
         stream_parser = Qwen3ToolParser()
-        content, calls = _streamed_output(stream_parser, increments, tools)
+        content, calls = _streamed_output(stream_parser,
+                                          increments,
+                                          tools,
+                                          require_serialized_args=True)
         second = stream_parser.finish(tools)
         assert second.normal_text == ""
         assert second.calls == []
@@ -2193,11 +2209,22 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                     }),
                 ],
             ),
+            (
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"rate": 1.2e-3, "values": [3, 14, 27]}}\n'
+                "</tool_call>",
+                "",
+                [("get_weather", {
+                    "rate": 0.0012,
+                    "values": [3, 14, 27]
+                })],
+            ),
         ],
         ids=[
             "same_line_trailing_prose_suppressed",
             "single_call_omitted_closer",
             "two_calls_first_closer_omitted",
+            "scientific_notation_and_array",
         ],
     )
     def test_streaming_preserves_existing_wrapped_controls(
@@ -2462,6 +2489,59 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
             sample_tools,
         )
         assert same_name_calls == expected_single
+
+    def test_streaming_conflicting_duplicate_arguments_withholds_splice(
+            self, sample_tools):
+        """Repeated arguments with a mismatched streamed prefix do not splice onto earlier bytes or block later calls."""
+        stream_parser = Qwen3ToolParser()
+        step1 = stream_parser.parse_streaming_increment(
+            '<tool_call>\n{"name": "get_weather", "arguments": {"location": "Oslo"',
+            sample_tools,
+        )
+        assert [(c.tool_index, c.name, c.parameters)
+                for c in step1.calls] == [(0, "get_weather", "")]
+        step2 = stream_parser.parse_streaming_increment(
+            ', "unit": "c"',
+            sample_tools,
+        )
+        assert [(c.tool_index, c.parameters)
+                for c in step2.calls] == [(0, '{"location": "Oslo"')]
+        step3 = stream_parser.parse_streaming_increment(
+            '}, "arguments": {"location": "Mars", "note": "hello',
+            sample_tools,
+        )
+        assert step3.calls == []
+        step4 = stream_parser.parse_streaming_increment(
+            ' world',
+            sample_tools,
+        )
+        assert step4.calls == []
+        step5 = stream_parser.parse_streaming_increment(
+            '\nline2"}}\n</tool_call>\n'
+            '<tool_call>\n{"name": "search_web", "arguments": {"query": "ok"}}\n</tool_call>',
+            sample_tools,
+        )
+        finish_step = stream_parser.finish(sample_tools)
+        second_finish = stream_parser.finish(sample_tools)
+        assert second_finish.normal_text == ""
+        assert second_finish.calls == []
+
+        names_by_idx: dict[int, str] = {}
+        params_by_idx: dict[int, str] = {}
+        for step in (step1, step2, step3, step4, step5, finish_step):
+            for call in step.calls:
+                if call.name:
+                    names_by_idx[call.tool_index] = call.name
+                if call.parameters:
+                    params_by_idx[call.tool_index] = (
+                        params_by_idx.get(call.tool_index, "") +
+                        call.parameters)
+
+        assert names_by_idx == {0: "get_weather", 1: "search_web"}
+        assert params_by_idx[0] == '{"location": "Oslo"'
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(params_by_idx[0])
+        assert json.loads(params_by_idx[1]) == {"query": "ok"}
 
 
 class TestQwen3CoderRequiredTools:
