@@ -491,10 +491,14 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
     has_rows = any(bool(row.any()) for row in expected_target + expected_draft)
     assert [host.lists.has_prompt_embeds_rows() for host in hosts] == [has_rows] * tp_size
     sent = []
+    sizes_of = {}
 
     def allgather(rows: torch.Tensor, mapping: SimpleNamespace, dim: int, sizes: list[int]):
-        # Rank 0 runs first and sends everything; the peers send nothing.
-        assert dim == 0 and sizes[1:] == [0] * (tp_size - 1)
+        # Rank 0 runs first and sends everything; the peers send nothing. Every
+        # rank enters once with rank 0's sizes.
+        assert dim == 0 and mapping.tp_rank not in sizes_of
+        sizes_of[mapping.tp_rank] = sizes
+        assert sizes == sizes_of[0] and sizes[1:] == [0] * (tp_size - 1)
         assert rows.shape[0] == sizes[mapping.tp_rank]
         if mapping.tp_rank == 0:
             sent.append(rows.clone())
@@ -521,6 +525,7 @@ def test_prompt_embeds_rows_of_target_and_draft_inputs(
                 out.index_copy_(0, pair[0].cpu(), pair[1].cpu())
         assert torch.equal(target, torch.stack(expected_target)), tp_rank
         assert torch.equal(draft, torch.stack(expected_draft)), tp_rank
+    assert sorted(sizes_of) == (list(range(tp_size)) if has_rows and tp_size > 1 else [])
 
 
 @pytest.mark.cpu_only
