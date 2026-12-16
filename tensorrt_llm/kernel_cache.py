@@ -36,7 +36,7 @@ starts afresh only the units of its caches.
   units, it leaves the directory empty and prints ``cold``. Either way, the directory is then one
   that ``load`` may replace again.
 * ``store`` adds the units of the directory that the pool lacks, in a record of the job's own, and
-  then removes the units that no job of the newest ``--keep`` runs added or read.
+  then removes the units that no job added or read in the last ``--keep-days`` days.
 * ``quarantine`` keeps later loads from using the units that the jobs of one run added.
 * ``usage`` reports which of the files that ``load`` copied the processes read since, and which
   they added.
@@ -69,7 +69,7 @@ from typing import BinaryIO
 
 #: Names the directory of the kernel cache.
 KERNEL_CACHE_DIR_ENV = "TRTLLM_KERNEL_CACHE_DIR"
-DEFAULT_KEEP = 20
+DEFAULT_KEEP_DAYS = 10.0
 DEFAULT_MAX_BYTES = 16 << 30
 #: Directory of the pool in the store; another layout of the pool would take another name.
 LAYOUT = "layout-2"
@@ -1050,7 +1050,7 @@ def publish_units(
     name: str,
     source: Path,
     commit: str,
-    keep: int,
+    keep_days: float,
     max_bytes: int,
     timeout: float,
 ) -> bool:
@@ -1058,8 +1058,8 @@ def publish_units(
 
     The units of each type go into a record of their own, named after the run ``name``, ``scope``
     and ``node``, with the units of the pool that the job read. A job that would add more than
-    ``max_bytes`` bytes adds nothing. Then :func:`prune_pool` keeps the units that the jobs of the
-    newest ``keep`` runs added or read.
+    ``max_bytes`` bytes adds nothing. Then :func:`prune_pool` keeps the units that jobs added or
+    read in the last ``keep_days`` days.
 
     Returns:
         Whether a record was written for each type that has new or read units.
@@ -1122,7 +1122,7 @@ def publish_units(
             check_pool(store, unit_type)
             stored &= _add_units(unit_type, publisher, info, new, used, deadline)
             check_pool(store, unit_type)
-            prune_pool(unit_type, keep)
+            prune_pool(unit_type, keep_days)
     except (OSError, StoreError, TimeoutError) as error:
         log(f"not storing: {error}")
         return False
@@ -1130,20 +1130,18 @@ def publish_units(
     return stored
 
 
-def prune_pool(unit_type: UnitType, keep: int) -> None:
-    """Remove the units that no job of the newest ``keep`` runs added or read, and leftovers.
+def prune_pool(unit_type: UnitType, keep_days: float) -> None:
+    """Remove the units that no job added or read in the last ``keep_days`` days, and leftovers.
 
-    A run is as new as its newest record. A record keeps the units that remain and goes with the
-    last of them; an object that no record names goes when it is a day old, as do unfinished files.
+    A record keeps the units that remain and goes with the last of them; an object that no record
+    names goes when it is a day old, as do unfinished files.
     """
     records = list_records(unit_type)
-    newest: dict[str, float] = {}
-    for record in records:
-        newest[record.name] = max(newest.get(record.name, 0.0), record.data["published_at"])
-    live_names = set(sorted(newest, key=lambda n: (newest[n], n), reverse=True)[:keep])
+    horizon = time.time() - keep_days * 24 * 3600
+    recent = {record.path for record in records if record.data["published_at"] >= horizon}
     live = set()
     for record in records:
-        if record.name in live_names:
+        if record.path in recent:
             live.update(record.units, record.used)
     latest_owner: dict[str, Path] = {}
     if unit_type.cache.newest_wins:
@@ -1154,7 +1152,7 @@ def prune_pool(unit_type: UnitType, keep: int) -> None:
     referenced = set()
     for record in records:
         units = record.units
-        if record.name not in live_names:
+        if record.path not in recent:
             units = {
                 unit: files
                 for unit, files in units.items()
@@ -1326,10 +1324,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     sub.add_argument("--node-index", type=int, default=0, help="Index of this node in the job.")
     sub.add_argument("--commit", default="", help="Commit that the run tested.")
     sub.add_argument(
-        "--keep",
-        type=int,
-        default=DEFAULT_KEEP,
-        help="Keep the units that the jobs of this many of the newest runs added or read.",
+        "--keep-days",
+        type=float,
+        default=DEFAULT_KEEP_DAYS,
+        help="Keep the units that jobs added or read within this many days.",
     )
     sub.add_argument(
         "--max-bytes",
@@ -1352,8 +1350,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     directory_arg(sub)
     sub.add_argument("--summary", type=Path, help="Write the JSON report here.")
     args = parser.parse_args(argv)
-    if getattr(args, "keep", 1) < 1:
-        parser.error("--keep must be at least 1")
+    if not getattr(args, "keep_days", 1.0) > 0:
+        parser.error("--keep-days must be positive")
     if getattr(args, "node_index", 0) < 0:
         parser.error("--node-index must not be negative")
     if args.command in ("load", "store", "usage") and args.dir is None:
@@ -1389,7 +1387,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.name,
                 args.dir,
                 args.commit,
-                args.keep,
+                args.keep_days,
                 args.max_bytes,
                 args.timeout,
             )

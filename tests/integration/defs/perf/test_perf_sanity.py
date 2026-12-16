@@ -1771,10 +1771,10 @@ def kernel_cache_fields() -> Dict[str, object]:
     """Return the OpenSearch fields that tell which kernel caches the job started with.
 
     s_kernel_cache is cold when no node loaded kernels from the store, warm when
-    every node did and mixed otherwise. l_kernel_cache_build is the newest
-    post-merge build that had added kernels to the store when the first node
-    that loaded some did, or -1. A job whose stage shares no kernels gets no
-    fields.
+    every node did and mixed otherwise. l_kernel_cache_build is the post-merge
+    build of the newest run that had added kernels to the store when the first
+    node that loaded some did, or -1 when that run was not a post-merge build or
+    no node loaded any. A job whose stage shares no kernels gets no fields.
     """
     state_dir = os.environ.get(KERNEL_CACHE_STATE_DIR_ENV)
     if not state_dir:

@@ -18,8 +18,9 @@
 # tensorrt_llm/kernel_cache.py. slurm_install.sh calls kernel_cache_load, slurm_run.sh the other
 # functions. Nothing here runs unless the launch script sets TRTLLM_CI_KERNEL_CACHE_STORE (the
 # store, mounted in the container) together with TRTLLM_CI_KERNEL_CACHE_SCOPE (the stage).
-# Post-merge runs also set TRTLLM_CI_KERNEL_CACHE_NAME, the run whose kernels they add. No function
-# here fails the job: a step that fails leaves the run cold, as it is without a store.
+# TRTLLM_CI_KERNEL_CACHE_NAME names the run whose kernels the job adds; without it, the job only
+# loads. No function here fails the job: a step that fails leaves the run cold, as it is without a
+# store.
 #
 # Callers set jobWorkspace.
 
@@ -104,8 +105,8 @@ kernel_cache_export() {
 }
 
 # After the tests, on every rank, with the exit code of the rank's tests: rank 0 records the job's
-# result. On a post-merge run, the first task of each node then adds the node's new kernels to the
-# store if the job passed. A failed job adds nothing and quarantines nothing: a failure does not
+# result. In a named run, the first task of each node then adds the node's new kernels to the store
+# if the job passed. A failed job adds nothing and quarantines nothing: a failure does not
 # tell which kernels of the store, if any, it came from.
 # The servers of a disaggregated run stop apart from the benchmark, so they store nothing.
 kernel_cache_finish() {

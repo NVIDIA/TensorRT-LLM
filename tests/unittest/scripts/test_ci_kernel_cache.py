@@ -127,7 +127,7 @@ def _option(call: list[str], name: str) -> str:
 
 
 _ENABLED = {"TRTLLM_CI_KERNEL_CACHE_STORE": "/store", "TRTLLM_CI_KERNEL_CACHE_SCOPE": STAGE}
-_POST_MERGE = {**_ENABLED, "TRTLLM_CI_KERNEL_CACHE_NAME": "3118-job"}
+_NAMED = {**_ENABLED, "TRTLLM_CI_KERNEL_CACHE_NAME": "3118-job"}
 _WARM = {"STUB_LOAD": "warm:3114-job"}
 
 
@@ -139,14 +139,14 @@ def test_steps_do_nothing_without_a_store(tmp_path: Path):
 
 
 def test_steps_survive_a_failing_python(tmp_path: Path):
-    output, calls = _run_steps(tmp_path, {**_POST_MERGE, "STUB_FAIL_ALL": "1"})
+    output, calls = _run_steps(tmp_path, {**_NAMED, "STUB_FAIL_ALL": "1"})
     assert calls == []
     assert "KERNEL_CACHE_DIR=\n" in output and "DONE exit=0" in output
     assert (tmp_path / "ws" / "kernel_cache_job_77" / "load_node0").read_text() == "cold\n"
 
 
-def test_steps_store_a_passing_post_merge_run(tmp_path: Path):
-    output, calls = _run_steps(tmp_path, {**_POST_MERGE, **_WARM})
+def test_steps_store_a_passing_named_run(tmp_path: Path):
+    output, calls = _run_steps(tmp_path, {**_NAMED, **_WARM})
     assert f"KERNEL_CACHE_DIR={tmp_path / 'kernel_cache'}\n" in output and "DONE exit=0" in output
     assert [call[0] for call in calls] == ["load", "store"]
     load, store = calls
@@ -177,19 +177,19 @@ def test_steps_store_a_passing_post_merge_run(tmp_path: Path):
 
 @pytest.mark.parametrize("loaded", ["warm:3114-job", "cold"])
 def test_steps_add_nothing_and_quarantine_nothing_after_a_failed_run(tmp_path: Path, loaded: str):
-    output, calls = _run_steps(tmp_path, {**_POST_MERGE, "STUB_LOAD": loaded}, exit_code=1)
+    output, calls = _run_steps(tmp_path, {**_NAMED, "STUB_LOAD": loaded}, exit_code=1)
     assert "DONE exit=1" in output
     assert [call[0] for call in calls] == ["load"]
 
 
 def test_steps_run_without_the_caches_after_a_failed_load(tmp_path: Path):
-    output, calls = _run_steps(tmp_path, {**_POST_MERGE, "STUB_FAIL_LOAD": "1"})
+    output, calls = _run_steps(tmp_path, {**_NAMED, "STUB_FAIL_LOAD": "1"})
     assert [call[0] for call in calls] == ["load"]
     assert "KERNEL_CACHE_DIR=\n" in output and "DONE exit=0" in output
     assert (tmp_path / "ws" / "kernel_cache_job_77" / "load_node0").read_text() == "cold\n"
 
 
-def test_steps_only_read_outside_post_merge(tmp_path: Path):
+def test_steps_only_read_without_a_run_name(tmp_path: Path):
     output, calls = _run_steps(tmp_path, {**_ENABLED, **_WARM})
     assert [call[0] for call in calls] == ["load"]
     assert f"KERNEL_CACHE_DIR={tmp_path / 'kernel_cache'}\n" in output
@@ -199,7 +199,7 @@ def test_steps_load_and_store_on_the_first_task_of_a_node_only(tmp_path: Path):
     # The first task of the node loaded the caches before the install lock let this one start.
     (tmp_path / "kernel_cache").mkdir()
     (tmp_path / "kernel_cache" / MARKER).touch()
-    env = {**_POST_MERGE, **_WARM, "SLURM_LOCALID": "1", "SLURM_PROCID": "1"}
+    env = {**_NAMED, **_WARM, "SLURM_LOCALID": "1", "SLURM_PROCID": "1"}
     output, calls = _run_steps(tmp_path, env)
     assert calls == []
     assert f"KERNEL_CACHE_DIR={tmp_path / 'kernel_cache'}\n" in output
@@ -210,7 +210,7 @@ def test_steps_use_the_node_index_of_their_node(tmp_path: Path):
     state_dir = tmp_path / "ws" / "kernel_cache_job_77"
     state_dir.mkdir(parents=True)
     (state_dir / "verdict").write_text("0\n")
-    env = {**_POST_MERGE, **_WARM, "SLURM_JOB_NUM_NODES": "2", "SLURM_NODEID": "1"}
+    env = {**_NAMED, **_WARM, "SLURM_JOB_NUM_NODES": "2", "SLURM_NODEID": "1"}
     _, calls = _run_steps(tmp_path, {**env, "SLURM_PROCID": "4"})
     assert [call[0] for call in calls] == ["load", "store"]
     assert _option(calls[0], "--summary") == str(state_dir / "load_node1.json")
@@ -219,13 +219,13 @@ def test_steps_use_the_node_index_of_their_node(tmp_path: Path):
 
 def test_steps_count_the_nodes_of_their_own_step(tmp_path: Path):
     # The tests of the step look for the load of each of its nodes, not of the job's others.
-    env = {**_POST_MERGE, **_WARM, "SLURM_JOB_NUM_NODES": "4", "SLURM_STEP_NUM_NODES": "1"}
+    env = {**_NAMED, **_WARM, "SLURM_JOB_NUM_NODES": "4", "SLURM_STEP_NUM_NODES": "1"}
     output, _ = _run_steps(tmp_path, env)
     assert "KERNEL_CACHE_NODES=1\n" in output
 
 
 def test_steps_store_nothing_from_a_disaggregated_server(tmp_path: Path):
-    env = {**_POST_MERGE, **_WARM, "DISAGG_SERVING_TYPE": "GEN_0"}
+    env = {**_NAMED, **_WARM, "DISAGG_SERVING_TYPE": "GEN_0"}
     output, calls = _run_steps(tmp_path, env)
     assert [call[0] for call in calls] == ["load"]
     assert f"KERNEL_CACHE_DIR={tmp_path / 'kernel_cache'}\n" in output
@@ -270,16 +270,26 @@ def _groovy_function(name: str) -> str:
     return text[start : text.index("\n}\n", start)]
 
 
-def test_l0_test_adds_to_the_store_only_from_post_merge_pipelines():
+def test_l0_test_adds_to_the_store_from_every_pipeline():
     body = _groovy_function("getKernelCacheLaunch")
-    # A pull request can set IS_POST_MERGE or select post-merge stages, but cannot set this.
-    assert "globalVars[POST_MERGE_BUILD_NUMBER]" in body
+    # Pre-merge and post-merge runs both add kernels, under names that tell them apart.
+    assert ":ro" not in body
+    assert "export TRTLLM_CI_KERNEL_CACHE_NAME=${run}-${jobName}" in body
+    assert "globalVars[POST_MERGE_BUILD_NUMBER]" in body and '"build-${env.BUILD_NUMBER' in body
     # runLLMTestlistWithSbatch has no globalVars parameter: only a script field reaches it there.
     assert re.search(r"^@Field\ndef globalVars = \[", L0_TEST.read_text(), re.M)
-    assert "IS_POST_MERGE" not in body and "Post-Merge" not in body
-    assert re.search(r"\$\{store \? '' : ':ro'\}", body)
-    assert "TRTLLM_CI_KERNEL_CACHE_NAME" in body.split("if (store)")[1]
     assert "isInfraDryRun()" in body
+
+
+def test_l0_test_mounts_the_store_of_the_cluster_of_the_stage():
+    text = L0_TEST.read_text()
+    # Every stage that runs through sbatch shares kernels; no list of stages limits it.
+    assert "KERNEL_CACHE_STAGES" not in text
+    sbatch = _groovy_function("runLLMTestlistWithSbatch")
+    assert "getKernelCacheLaunch(stageName, partition.clusterName)" in sbatch
+    lookup = _groovy_function("getKernelCacheHostDir")
+    assert "env.TRTLLM_CI_KERNEL_CACHE_HOST_DIRS" in lookup
+    assert "parts[0].trim() != clusterName" in lookup
 
 
 def test_l0_test_adds_the_store_to_the_one_mount_option():
@@ -288,25 +298,3 @@ def test_l0_test_adds_the_store_to_the_one_mount_option():
     sbatch = _groovy_function("runLLMTestlistWithSbatch")
     assert 'mounts += ",${kernelCache.mount}"' in sbatch
     assert 'envExportStatements += "\\n${kernelCache.exports}"' in sbatch
-
-
-def _l0_test_stage_names(text: str) -> set:
-    names = set(re.findall(r'^\s*"([^"]+)": \[', text, re.M))
-    for template, splits in re.findall(
-        r'buildStageConfigs\(\s*"([^"]+)",\s*"[^"]*",\s*"[^"]*",\s*(\d+)\s*,', text
-    ):
-        for split in range(1, int(splits) + 1):
-            if "{split}" in template:
-                names.add(template.replace("{split}", str(split)))
-            else:
-                names.add(f"{template}-{split}")
-    return names
-
-
-def test_l0_test_keeps_caches_of_aggregated_perf_sanity_stages_only():
-    text = L0_TEST.read_text()
-    stages = re.search(r"KERNEL_CACHE_STAGES = \[(.*?)\] as Set", text, re.S)
-    names = re.findall(r'"([^"]+)"', stages.group(1))
-    assert names and all("PerfSanity" in n and "Disagg" not in n for n in names)
-    # A renamed stage would otherwise lose its caches without any error.
-    assert set(names) <= _l0_test_stage_names(text)

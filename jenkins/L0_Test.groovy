@@ -357,14 +357,11 @@ COMMON_SSH_OPTIONS = Utils.DEFAULT_CUSTOM_SSH_OPTIONS
 // Per-stage CBTS coverage exclusions applied on top of the upstream eligibility decision.
 CBTS_EXCLUDE_STAGES = [] as Set
 
-// Stages that share their JIT kernels between runs (tensorrt_llm/kernel_cache.py), when the
-// Jenkins environment variable TRTLLM_CI_KERNEL_CACHE_HOST_DIR names the store: a directory that
-// exists on every node of the stages' pool and that only the CI user can write to.
-KERNEL_CACHE_STAGES = [
-    "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-Post-Merge-1_of_4",
-    "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-KimiK31-Post-Merge-1_of_4",
-    "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-KimiK31-Post-Merge-2_of_4",
-] as Set
+// Every stage that runLLMTestlistWithSbatch runs shares its JIT kernels between runs
+// (tensorrt_llm/kernel_cache.py) through the store of its Slurm cluster, which the Jenkins
+// environment variable TRTLLM_CI_KERNEL_CACHE_HOST_DIRS names: comma-separated <cluster>=<directory>
+// entries, each a directory that exists on every node of the cluster and that only the CI user can
+// write to. Stages on other clusters share nothing.
 // Where the store is mounted in the test container.
 KERNEL_CACHE_STORE_MOUNT = "/trtllm_ci_kernel_cache_store"
 
@@ -2087,33 +2084,57 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
     return mounts
 }
 
-// Returns the container mount and the launch-script exports that share the stage's JIT kernels
-// between runs (jenkins/scripts/slurm_kernel_cache.sh), or null when it shares none. Only a
-// post-merge pipeline, which L0_MergeRequest.groovy marks with POST_MERGE_BUILD_NUMBER, mounts the
-// store writable and adds kernels to it: a pull request can select post-merge stages, but its code
-// must not reach later runs.
-def getKernelCacheLaunch(String stageName)
+// Returns the store directory that TRTLLM_CI_KERNEL_CACHE_HOST_DIRS names for the Slurm cluster,
+// or null when it names none.
+def getKernelCacheHostDir(String clusterName)
 {
-    def hostDir = env.TRTLLM_CI_KERNEL_CACHE_HOST_DIR?.toString()?.trim()
-    if (!hostDir || isInfraDryRun() || !KERNEL_CACHE_STAGES.contains(stageName)) {
+    def setting = env.TRTLLM_CI_KERNEL_CACHE_HOST_DIRS?.toString()?.trim()
+    if (!setting || !clusterName) {
         return null
     }
-    if (!(hostDir ==~ /(\/[A-Za-z0-9_][A-Za-z0-9._-]*)+/)) {
-        echo "WARNING: Ignoring TRTLLM_CI_KERNEL_CACHE_HOST_DIR '${hostDir}': not an absolute path of [A-Za-z0-9._-] names."
+    for (entry in setting.tokenize(",")) {
+        def parts = entry.tokenize("=")
+        if (parts.size() != 2 || parts[0].trim() != clusterName) {
+            continue
+        }
+        def hostDir = parts[1].trim()
+        if (!(hostDir ==~ /(\/[A-Za-z0-9_][A-Za-z0-9._-]*)+/)) {
+            echo "WARNING: Ignoring the kernel cache store '${hostDir}' of cluster ${clusterName}: not an absolute path of [A-Za-z0-9._-] names."
+            return null
+        }
+        return hostDir
+    }
+    return null
+}
+
+// Returns the container mount and the launch-script exports with which a stage on the Slurm
+// cluster loads the JIT kernels of the cluster's store and adds its own
+// (jenkins/scripts/slurm_kernel_cache.sh), or null when the cluster has no store. Pre-merge and
+// post-merge pipelines both add kernels; the run name tells their records apart.
+def getKernelCacheLaunch(String stageName, String clusterName)
+{
+    if (isInfraDryRun()) {
         return null
     }
+    def hostDir = getKernelCacheHostDir(clusterName)
+    if (!hostDir) {
+        return null
+    }
+    // A post-merge run starts with its build number, which tests/integration/defs/perf/
+    // test_perf_sanity.py reports; another run with "build-" and the build number of this job.
     def postMergeBuildNumber = globalVars[POST_MERGE_BUILD_NUMBER]?.toString()
-    def store = postMergeBuildNumber ==~ /\d+/
+    def run = "build-${env.BUILD_NUMBER ?: 0}"
+    if (postMergeBuildNumber ==~ /\d+/) {
+        run = postMergeBuildNumber
+    }
+    def jobName = (env.JOB_NAME ?: "job").replaceAll(/[^A-Za-z0-9._-]/, "_")
     def exports = [
         "export TRTLLM_CI_KERNEL_CACHE_STORE=${KERNEL_CACHE_STORE_MOUNT}",
         "export TRTLLM_CI_KERNEL_CACHE_SCOPE=${stageName}",
+        "export TRTLLM_CI_KERNEL_CACHE_NAME=${run}-${jobName}",
     ]
-    if (store) {
-        def jobName = (env.JOB_NAME ?: "job").replaceAll(/[^A-Za-z0-9._-]/, "_")
-        exports += "export TRTLLM_CI_KERNEL_CACHE_NAME=${postMergeBuildNumber}-${jobName}"
-    }
     return [
-        mount: "${hostDir}:${KERNEL_CACHE_STORE_MOUNT}${store ? '' : ':ro'}",
+        mount: "${hostDir}:${KERNEL_CACHE_STORE_MOUNT}",
         exports: exports.join("\n"),
     ]
 }
@@ -2685,7 +2706,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Generate Job Launch Script
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
-                def kernelCache = getKernelCacheLaunch(stageName)
+                def kernelCache = getKernelCacheLaunch(stageName, partition.clusterName)
                 if (kernelCache) {
                     mounts += ",${kernelCache.mount}"
                 }

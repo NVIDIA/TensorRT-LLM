@@ -110,9 +110,19 @@ def _load(
 
 
 def _publish(kc: ModuleType, store: Path, root: Path, name: str, **kwargs) -> bool:
-    args = dict(scope=SCOPE, node=0, commit="abc", keep=20, max_bytes=1 << 30, timeout=60.0)
+    args = dict(scope=SCOPE, node=0, commit="abc", keep_days=10.0, max_bytes=1 << 30, timeout=60.0)
     args.update(kwargs)
     return kc.publish_units(store, name=name, source=root, **args)
+
+
+def _publish_days_ago(
+    kc: ModuleType, monkeypatch: pytest.MonkeyPatch, days: float, *args, **kwargs
+) -> bool:
+    """Publish as a job that stores ``days`` days before now does."""
+    then = time.time() - days * 24 * 3600
+    with monkeypatch.context() as patch:
+        patch.setattr(kc.time, "time", lambda: then)
+        return _publish(kc, *args, **kwargs)
 
 
 def _dirs(kc: ModuleType, root: Path) -> dict[str, Path]:
@@ -353,10 +363,12 @@ def test_store_adds_nothing_over_the_size_limit(kc: ModuleType, store: Path, tmp
     assert not (store / "layout-2").exists()
 
 
-def test_store_keeps_the_units_that_the_newest_runs_added_or_read(
-    kc: ModuleType, store: Path, tmp_path: Path
+def test_store_keeps_the_units_that_jobs_added_or_read_in_the_last_days(
+    kc: ModuleType, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    def run(name: str, kernels: dict[str, bytes], read: tuple[str, ...] = ()) -> None:
+    def run(
+        name: str, kernels: dict[str, bytes], read: tuple[str, ...] = (), days_ago: float = 0.0
+    ) -> None:
         run_dir = tmp_path / name
         _load(kc, store, run_dir)
         triton = _dirs(kc, run_dir)["TRITON_CACHE_DIR"]
@@ -365,10 +377,11 @@ def test_store_keeps_the_units_that_the_newest_runs_added_or_read(
         for kernel, data in kernels.items():
             (triton / kernel).mkdir(parents=True)
             (triton / kernel / "kernel.cubin").write_bytes(data)
-        assert _publish(kc, store, run_dir, name, keep=2)
+        assert _publish_days_ago(kc, monkeypatch, days_ago, store, run_dir, name, keep_days=10)
 
-    run("1-job", {"abc": b"abc", "old": b"old"})
-    run("2-job", {"def": b"def"})
+    run("1-job", {"abc": b"abc", "old": b"old"}, days_ago=12)
+    # 1-job stored within 10 days of this job, so this job's prune keeps all of its units.
+    run("2-job", {"def": b"def"}, days_ago=5)
     # Objects that no record names go when they are a day old.
     day_ago = time.time() - 2 * 24 * 3600
     for data in (b"abc", b"old"):
@@ -821,24 +834,25 @@ def test_newest_wins_cache_overwrites_updated_timings_and_tracks_unchanged_as_us
 
 
 def test_newest_wins_prune_drops_superseded_timing_records_and_objects(
-    kc: ModuleType, store: Path, tmp_path: Path
+    kc: ModuleType, store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    def run(name: str, data: bytes) -> None:
+    def run(name: str, data: bytes, days_ago: float = 0.0) -> None:
         run_dir = tmp_path / name
         _load(kc, store, run_dir)
         timings = _dirs(kc, run_dir)["TRTLLM_AUTOTUNER_TIMING_CACHE_DIR"]
         p = timings / "aa" / "u1.json"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
-        assert _publish(kc, store, run_dir, name, keep=2)
+        assert _publish_days_ago(kc, monkeypatch, days_ago, store, run_dir, name, keep_days=10)
 
-    run("1-job", b'{"ms":3.0}')
-    run("2-job", b'{"ms":2.0}')
+    run("1-job", b'{"ms":3.0}', days_ago=12)
+    run("2-job", b'{"ms":2.0}', days_ago=5)
     day_ago = time.time() - 2 * 24 * 3600
     os.utime(_object(store, b'{"ms":3.0}'), (day_ago, day_ago))
     run("3-job", b'{"ms":1.0}')
 
-    # 1-job fell outside keep=2 and was superseded by 3-job, so both its record and old object go.
+    # 1-job stored more than 10 days ago and 3-job superseded its timings, so both its record and
+    # old object go.
     assert _records(store, "1-job") == []
     with pytest.raises(StopIteration):
         _object(store, b'{"ms":3.0}')
