@@ -19,8 +19,9 @@ the registry as the only map from an id to its class, resolution by a pinned id
 -- which fails rather than degrading to another implementation -- and the
 parsing rules for partial id queries.
 
-Tests that merely *use* an implementation, such as weight loading, staged hooks,
-or numerical parity across backends, belong in ``test_moe_impl.py``.
+Add shared weight loading, refit and quantization format tests to
+``test_moe_weight_loading.py``.
+Use ``test_moe_impl.py`` for shared execution contracts.
 """
 
 import contextlib
@@ -92,6 +93,7 @@ from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import (
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_densegemm import DenseGEMMFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_marlin import MarlinFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_trtllm_gen import TRTLLMGenFusedMoE
+from tensorrt_llm._torch.moe.fused_moe.fused_moe_vanilla import VanillaMoE
 from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
@@ -136,7 +138,11 @@ from tensorrt_llm._torch.moe.fused_moe.moe_resolution import (
     mxfp4_quant_algo,
     resolve_moe_impl,
 )
-from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod, RoutingMethodType
+from tensorrt_llm._torch.moe.fused_moe.routing import (
+    DeepSeekV4MoeRoutingMethod,
+    DefaultMoeRoutingMethod,
+    RoutingMethodType,
+)
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import (
     TrtllmTrtllmGenBf16Impl,
     TrtllmTrtllmGenNvfp4Impl,
@@ -146,6 +152,7 @@ from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import (
 )
 from tensorrt_llm._torch.utils import ActivationType
 from tensorrt_llm.llmapi.llm_args import MoeConfig, auto_moe_backend_for_load_balancer
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 # Everything here is a declaration; the one test that reaches a constructor
@@ -3133,6 +3140,45 @@ def test_cutlass_and_vanilla_requests_carry_no_fallback(backend):
     assert set(request.candidates) == BACKEND_FAMILY[backend]
 
 
+@pytest.mark.parametrize(
+    ("backend", "ep_size"), [("VANILLA", 1), ("VANILLA", 2), ("CUTLASS", 1), ("AUTO", 1)]
+)
+def test_moe_requires_all_expert_shards_in_the_tp_group(backend: str, ep_size: int) -> None:
+    """Neither a requested backend nor a fallback may leave expert outputs unreduced."""
+    ulysses = Mapping(world_size=2, tp_size=1, cp_size=2, moe_ep_size=ep_size)
+    tp = Mapping(world_size=2, tp_size=2, moe_ep_size=ep_size)
+    # AUTO prefers TRTLLM for Kimi Linear, which falls back to CUTLASS on SM90.
+    preferred = ModelConfig.resolve_moe_backend(backend, "KimiLinearForCausalLM")
+    with override_moe_environment(MoEEnvironment(sm=90)):
+        ulysses_report = resolve_moe_impl(
+            ModelConfig(mapping=ulysses, moe_backend=preferred), num_experts=2
+        )
+        tp_report = resolve_moe_impl(ModelConfig(mapping=tp, moe_backend=preferred), num_experts=2)
+
+    assert ulysses_report.winner is None
+    assert {r.reason for r in ulysses_report.rejected} == {MoERejectReason.TOPOLOGY_UNSUPPORTED}
+    assert tp_report.degraded is (backend == "AUTO")
+    if backend == "VANILLA":
+        assert tp_report.winner == "VanillaMoE"
+    else:
+        assert impl_class_for(tp_report) is TrtllmCutlassUnquantizedImpl
+
+
+def test_direct_moe_factory_rejects_experts_outside_the_tp_group() -> None:
+    mapping = Mapping(world_size=2, tp_size=1, cp_size=2, moe_tp_size=2, moe_ep_size=1)
+    config = ModelConfig(mapping=mapping, moe_backend="VANILLA", skip_create_weights_in_init=True)
+    with pytest.raises(ValueError, match="MoE spans 2 ranks but the TP group covers only 1"):
+        create_moe_backend(
+            moe_cls=VanillaMoE,
+            routing_method=DefaultMoeRoutingMethod(top_k=1),
+            num_experts=2,
+            hidden_size=2,
+            intermediate_size=4,
+            model_config=config,
+            reduce_results=True,
+        )
+
+
 def test_a_class_without_an_identity_publishes_no_format():
     """Triton and Vanilla are reached by their literal alone, so no format names them."""
     assert moe_impl_request("TRITON").narrowed_to({"w4a16_mxfp4"}).impls == ()
@@ -3832,13 +3878,7 @@ def test_cutlass_communication_selection(monkeypatch, is_oss, method, force_sour
     monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
     if force_source == "env" and method is not None:
         monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", method)
-    mapping = SimpleNamespace(
-        enable_attention_dp=True,
-        dp_size=2,
-        moe_tp_size=1,
-        moe_ep_size=2,
-        has_cp_helix=lambda: False,
-    )
+    mapping = Mapping(world_size=2, tp_size=2, moe_ep_size=2, enable_attention_dp=True)
     config = SimpleNamespace(
         mapping=mapping,
         pretrained_config=SimpleNamespace(hidden_size=128),

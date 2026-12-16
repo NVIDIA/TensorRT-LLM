@@ -107,6 +107,7 @@ from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_restart as moe_warmup_placement_restart
 from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_step as moe_warmup_placement_step
+from ..speculative import spec_host
 from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
@@ -127,6 +128,7 @@ from .cuda_graph_runner import (ADPShapeAgreement, CUDAGraphRunner,
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
 from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
+from .engine.multimodal import _validate_multimodal_input
 from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
@@ -894,6 +896,14 @@ def _request_flag(request, name: str) -> bool:
     return bool(value)
 
 
+def _queued_mm_encoder_data(item: RequestQueueItem) -> Optional[dict]:
+    """Only a queued request that runs prefill here can use the encoder."""
+    if getattr(item.request, "request_type",
+               None) == RequestType.REQUEST_TYPE_GENERATION_ONLY:
+        return None
+    return getattr(item.request, "py_multimodal_data", None)
+
+
 def _single_rank_adp_skips_padding(executor: "PyExecutor") -> bool:
     """Whether a single-rank attention-DP group can skip ADP dummy padding.
 
@@ -1167,6 +1177,7 @@ class PyExecutor:
         self._rebalance_check_interval = kv_pool_rebalance_check_interval
         self._metrics: dict[str, float | dict[str, float]] = {}
         self.device_id = torch.cuda.current_device()
+        self.dist = dist
         self.global_rank = dist.rank
         # Store the execution stream for decoder/model forward operations.
         # This stream is used for proper synchronization with
@@ -1203,8 +1214,13 @@ class PyExecutor:
             is_warmup=lambda: self.is_warmup,
             broadcast_start=self._broadcast_profile_start,
             broadcast_stop=self._broadcast_profile_stop,
+            sync_ranks_stop=self.dist.allgather
+            if self.dist.world_size > 1 else None,
             pause_hang_detector=lambda:
             (self.hang_detector.pause()
+             if self.hang_detector is not None else nullcontext()),
+            extend_hang_detector=lambda seconds:
+            (self.hang_detector.extend(seconds)
              if self.hang_detector is not None else nullcontext()),
         )
         self._perf_metrics = PerfMetricsCollector()
@@ -1236,7 +1252,6 @@ class PyExecutor:
         # decoding. Its build runs as CUDA host functions, so the executor
         # collects its failures with _handle_capturable_guided_decoder_errors.
         self.capturable_guided_decoder = capturable_guided_decoder
-        self.dist = dist
         self._execution_config = _ExecutorExecutionConfig(
             disable_overlap_scheduler=disable_overlap_scheduler,
             enable_early_first_token_response=enable_early_first_token_response,
@@ -4524,32 +4539,22 @@ class PyExecutor:
                       output_dir: Optional[str] = None,
                       num_steps: Optional[int] = None,
                       start_step: int = 0,
-                      activities: Optional[List[str]] = None) -> None:
-        """Start iteration-scoped profiling.
-
-        Mirrors the functionality of the ``TLLM_PROFILE_START_STOP`` /
-        ``TLLM_TORCH_PROFILE_TRACE`` environment variables but is
-        triggerable at runtime (e.g. via ``trtllm-serve``'s
-        ``/start_profile`` HTTP endpoint).
-
-        Args:
-            output_dir: Directory where chrome traces are written. If
-                ``None``, falls back to the ``TLLM_TORCH_PROFILER_DIR``
-                environment variable and finally to a temporary directory.
-            num_steps: Number of iterations to profile. If ``None``,
-                profiling runs until ``stop_profile`` is called.
-            start_step: Additional iterations to skip before profiling
-                starts (relative to the current iteration counter).
-            activities: Subset of ``["CPU", "GPU", "CUDA_PROFILER"]``.
-
-        See ``ProfileController.start_profile`` for the full
-        state-machine contract.
-        """
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
+        """Schedule an iteration-scoped profile window through the controller."""
         return self._profile_controller.start_profile(
             output_dir=output_dir,
             num_steps=num_steps,
             start_step=start_step,
             activities=activities,
+            with_stack=with_stack,
+            record_shapes=record_shapes,
+            profile_memory=profile_memory,
+            profile_prefix=profile_prefix,
         )
 
     def stop_profile(self) -> None:
@@ -7131,8 +7136,7 @@ class PyExecutor:
         Every rank sees the same new requests, so all ranks agree.
         """
         if any(
-                needs_multimodal_item_encoding(
-                    getattr(item.request, "py_multimodal_data", None))
+                needs_multimodal_item_encoding(_queued_mm_encoder_data(item))
                 for item in new_requests):
             self._mm_encoder_work_possible = True
 
@@ -10854,7 +10858,8 @@ class PyExecutor:
         # only this request; the same condition raised inside forward is
         # handled batch-wide.
         mm_data = getattr(request, 'py_multimodal_data', None)
-        if mm_data:
+        if mm_data and not _request_flag(request, "is_generation_only_request"):
+            _validate_multimodal_input(model, mm_data)
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
             if validate_mm is not None:
@@ -12198,7 +12203,8 @@ class PyExecutor:
             return True
         try:
             self._validate_request(request)
-            if self._mm_encoder_item_scheduling_enabled:
+            if (self._mm_encoder_item_scheduling_enabled
+                    and not request.is_generation_only_request):
                 initialize_multimodal_encoder_request(
                     request,
                     max_num_tokens=self.model_engine.encoder_max_num_tokens,
@@ -12750,8 +12756,10 @@ class PyExecutor:
         finally:
             if batcher is not None:
                 batcher.after_schedule()
-        # Requests whose KV pages a failed remote cache level took with it, unable to recompute them here; a
-        # wrapping scheduler (e.g. MultimodalScheduler) forwards them from the scheduler it wraps.
+        # Requests the scheduler fails alone: those whose KV pages a failed remote cache level took with it, unable
+        # to recompute them here, and under GUARANTEED_NO_EVICT those that can never fit. Neither is an executor
+        # error, so neither is charged to the error budget. A wrapping scheduler (e.g. MultimodalScheduler) forwards
+        # them from the scheduler it wraps.
         for request, error_msg in self.scheduler.take_lost_kv_requests():
             self._handle_errors(error_msg,
                                 requests=[request],
@@ -14580,7 +14588,7 @@ class PyExecutor:
         # A cp_type takes effect only with context parallelism on.
         if 'cp_type' in cp_config and self.dist.cp_size > 1:
             cp_type = cp_config['cp_type']
-            if cp_type == CpType.HELIX:
+            if cp_type in (CpType.HELIX, CpType.ULYSSES):
                 # Take the usual route with _update_request_states_tp().
                 pass
             else:
@@ -14747,8 +14755,16 @@ class PyExecutor:
         requests = sample_state.requests
         if not requests:
             return
-        # Per-request hot loop: bound-type attribute reads are hoisted.
         max_draft_len = self.max_draft_len
+        acc_mod = spec_host.get(spec_host.SPEC_HOST_ACCUMULATE_STATS_ENV_VAR)
+        if acc_mod is not None:
+            spec_host.log_engaged(
+                "fast_accumulate_spec_stats",
+                "PyExecutor._accumulate_spec_dec_stats",
+            )
+            acc_mod.fast_accumulate_spec_stats(requests, max_draft_len)
+            return
+        # Per-request hot loop: bound-type attribute reads are hoisted.
         for request in requests:
             drafted_step = request.py_num_draft_tokens_verified
             if drafted_step <= 0:

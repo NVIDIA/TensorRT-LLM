@@ -1732,13 +1732,12 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         draft_layer_specs = kwargs.pop("layer_specs", None) or ()
         kwargs.pop("shared_draft_block_width", None)
         draft_slope = sum(layer.bytes_per_token() for layer in draft_layer_specs)
-        # Every request also reserves room for the drafter's next block in the
-        # target's attention layers and in the draft layers: max_draft_len + 1
-        # tokens, enough for either DSpark slot convention.
+        # Appended draft layers reserve the next block in both the target and
+        # draft layers. Otherwise the caller supplies the per-request scratch size.
         spec_config = kwargs.get("spec_config")
-        draft_scratch_tokens = (
-            spec_config.max_draft_len + 1 if draft_layer_specs and spec_config is not None else 0
-        )
+        draft_scratch_tokens = kwargs.pop("draft_scratch_tokens", 0)
+        if draft_layer_specs and spec_config is not None:
+            draft_scratch_tokens = spec_config.max_draft_len + 1
         slope, intercept = super().get_cache_size_per_token(
             model_config, mapping, draft_scratch_tokens=draft_scratch_tokens, **kwargs
         )
@@ -2286,6 +2285,26 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         self.on_state_transfer_complete(request_ids)
 
 
+def get_kimi_state_dtype(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype | None:
+    """Only the linear-attention variant stores KDA state."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import is_kimi_linear
+
+    if not is_kimi_linear(pretrained_config):
+        return requested_dtype
+    return resolve_kda_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)
+
+
+def resolve_kda_state_dtype(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """Choose and validate the cache dtype for a model with KDA layers."""
+    dtype = requested_dtype or resolve_kimi_ssm_cache_dtype(pretrained_config)
+    validate_kimi_state_cache_dtype(dtype, stochastic_rounding)
+    return dtype
+
+
 def resolve_kimi_ssm_cache_dtype(config) -> torch.dtype:
     """Default KDA state to FP32; BF16 requires an explicit cache configuration.
 
@@ -2390,6 +2409,7 @@ __all__ = [
     "create_kda_replay_state",
     "get_kda_replay_num_spec",
     "get_kimi_cache_params",
+    "get_kimi_state_dtype",
     "kda_mtp_replay_unsupported_reason",
     "resolve_kda_spec_options",
     "resolve_kimi_ssm_cache_dtype",

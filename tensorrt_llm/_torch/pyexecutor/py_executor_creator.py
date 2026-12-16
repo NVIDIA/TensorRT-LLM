@@ -1976,9 +1976,9 @@ def _create_py_executor(
                 if reuse_kv_cache_manager:
                     if not kv_cache_creator.expand_managers(
                             resources, model_engine_max_seq_len):
-                        # In-place resize rejected the final quota (e.g. quota
-                        # below the estimation min_slots floor); fall back to
-                        # tearing down and rebuilding the final managers.
+                        # Expansion declined (for example GPU allocation
+                        # granularity mismatch) or a tier resize was rejected;
+                        # tear down and rebuild the final managers.
                         kv_cache_creator.teardown_managers(resources)
                         gc.collect()
                         torch.cuda.empty_cache()
