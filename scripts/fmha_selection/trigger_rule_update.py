@@ -35,34 +35,75 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from detect_fmha_changes import detect_changes, format_manifest_markdown
-from extract_fmha_catalog import extract_fmha_catalog, find_repo_root
-from validate_rules import validate_policy_dict
+if __package__:
+    from .benchmark_fmha_candidates import detect_gpu_environment, run_benchmark_plan
+    from .detect_fmha_changes import detect_changes, format_manifest_markdown
+    from .extract_fmha_catalog import extract_fmha_catalog, find_repo_root
+    from .fit_thresholds import fit_benchmark_results, format_proposals_markdown
+    from .slurm_benchmark import (
+        SlurmBenchmarkConfig,
+        parse_sm_partition_map,
+        submit_and_wait_slurm_benchmark,
+    )
+    from .validate_rules import validate_policy_dict
+else:
+    from benchmark_fmha_candidates import detect_gpu_environment, run_benchmark_plan
+    from detect_fmha_changes import detect_changes, format_manifest_markdown
+    from extract_fmha_catalog import extract_fmha_catalog, find_repo_root
+    from fit_thresholds import fit_benchmark_results, format_proposals_markdown
+    from slurm_benchmark import (
+        SlurmBenchmarkConfig,
+        parse_sm_partition_map,
+        submit_and_wait_slurm_benchmark,
+    )
+    from validate_rules import validate_policy_dict
 
 
 def build_incremental_update_prompt(
     manifest: dict[str, Any],
     manifest_path: Path,
+    *,
+    benchmark_results_path: Path | None = None,
+    threshold_proposals: dict[str, Any] | None = None,
+    threshold_proposals_path: Path | None = None,
 ) -> str:
     """Build a focused prompt instructing an agent to perform an incremental rule update."""
     stale_impacts = [item for item in manifest["impacts"] if item["stale"]]
+    proposals_by_file: dict[str, dict[str, Any]] = {}
+    if threshold_proposals is not None:
+        for pol in threshold_proposals.get("policies", []):
+            proposals_by_file[pol["rule_file"]] = pol
+
     lines = [
         "Invoke the `fmha-rule-updater` skill (`.devin/skills/fmha-rule-updater/SKILL.md`) and "
         "incrementally update ONLY the affected FMHA selection rules listed below.",
         "",
         f"Full machine-readable manifest: `{manifest_path}`",
-        "",
-        "## Strict Incremental Update Constraints",
-        "1. Preserve every rule in `preserved_rule_ids` verbatim "
-        "(do not reformat, reorder, or rewrite untouched rules).",
-        "2. Inspect only the changed FMHA source files/symbols and diffs listed in the manifest.",
-        "3. Update, add, or remove ONLY the affected rules in each stale `fmha_rules.json`.",
-        "4. Refresh `tracked_sources` in each updated `fmha_rules.json` using "
-        "`extract_fmha_catalog.py --tracked-sources-only`.",
-        "5. Validate every modified file with `python3 scripts/fmha_selection/validate_rules.py <file> --simulate`.",
-        "",
-        "## Affected Rule Files",
     ]
+    if benchmark_results_path is not None:
+        lines.append(f"GPU benchmark results: `{benchmark_results_path}`")
+    if threshold_proposals_path is not None:
+        lines.append(f"Fitted threshold proposals: `{threshold_proposals_path}`")
+
+    lines.extend(
+        [
+            "",
+            "## Strict Incremental Update Constraints",
+            "1. Preserve every rule in `preserved_rule_ids` verbatim "
+            "(do not reformat, reorder, or rewrite untouched rules).",
+            "2. Inspect only the changed FMHA source files/symbols and diffs listed in the manifest.",
+            "3. Update, add, or remove ONLY the affected rules in each stale `fmha_rules.json`.",
+            "4. When GPU benchmark threshold proposals are provided, apply threshold updates ONLY "
+            "where `action` is `update_threshold` or `dominates_all_batches` (ignore `keep_existing` "
+            "to respect hysteresis), and record the hardware/commit `evidence_summary` in `rule.evidence`.",
+            "5. Refresh `tracked_sources` in each updated `fmha_rules.json` using "
+            "`extract_fmha_catalog.py --tracked-sources-only`.",
+            "6. Validate every modified file with "
+            "`python3 scripts/fmha_selection/validate_rules.py <file> --simulate`.",
+            "",
+            "## Affected Rule Files",
+        ]
+    )
     for impact in stale_impacts:
         lines.append(f"### `{impact['rule_file']}`")
         lines.append(f"- Model target: `{impact['model_target']}`")
@@ -70,6 +111,12 @@ def build_incremental_update_prompt(
         lines.append(f"- Affected libraries: `{impact['affected_libraries']}`")
         lines.append(f"- Affected rule IDs (review/update): `{impact['affected_rule_ids']}`")
         lines.append(f"- Preserved rule IDs (KEEP UNCHANGED): `{impact['preserved_rule_ids']}`")
+        triage = impact.get("perf_triage") or {}
+        if triage.get("needs_benchmark"):
+            lines.append(
+                f"- Diff perf triage: benchmark recommended for libs={triage.get('perf_candidate_libs')}, "
+                f"phases={triage.get('affected_phases')}"
+            )
         for src in impact["changed_sources"]:
             lines.append(
                 f"- Changed source `{src['file']}` ({src['reason']}), "
@@ -79,6 +126,18 @@ def build_incremental_update_prompt(
                 lines.append("```diff")
                 lines.append(src["git_diff"])
                 lines.append("```")
+        pol_prop = proposals_by_file.get(impact["rule_file"])
+        if pol_prop and pol_prop.get("proposals"):
+            lines.append("- Fitted GPU benchmark threshold proposals:")
+            for prop in pol_prop["proposals"]:
+                lines.append(
+                    f"  - phase=`{prop['phase']}` H={prop['num_heads']} "
+                    f"fp8_kv={prop['has_fp8_kv_cache']} q={prop['seq_len_q']}: "
+                    f"action=`{prop['action']}`, low=`{prop['low_batch_lib']}`, "
+                    f"high=`{prop['high_batch_lib']}`, proposed_T=`{prop['proposed_min_batch_size']}`, "
+                    f"old_T=`{prop['existing_thresholds']}`, gain=`+{prop['region_speedup_pct']}%`"
+                )
+                lines.append(f"    evidence: {prop['evidence_summary']}")
         lines.append("")
     return "\n".join(lines)
 
@@ -125,16 +184,25 @@ def _run_custom_command(
     cmd_template: str,
     manifest_path: Path,
     prompt_path: Path,
+    *,
+    benchmark_results_path: Path | None = None,
+    threshold_proposals_path: Path | None = None,
 ) -> int:
     rendered = cmd_template.format(
         manifest=shlex.quote(str(manifest_path)),
         prompt=shlex.quote(str(prompt_path)),
         repo_root=shlex.quote(str(repo_root)),
+        benchmark_results=shlex.quote(str(benchmark_results_path or "")),
+        threshold_proposals=shlex.quote(str(threshold_proposals_path or "")),
     )
     env = os.environ.copy()
     env["FMHA_UPDATE_MANIFEST"] = str(manifest_path)
     env["FMHA_UPDATE_PROMPT"] = str(prompt_path)
     env["FMHA_REPO_ROOT"] = str(repo_root)
+    if benchmark_results_path is not None:
+        env["FMHA_BENCHMARK_RESULTS"] = str(benchmark_results_path)
+    if threshold_proposals_path is not None:
+        env["FMHA_THRESHOLD_PROPOSALS"] = str(threshold_proposals_path)
     proc = subprocess.run(rendered, cwd=repo_root, env=env, shell=True, check=False)
     return proc.returncode
 
@@ -223,12 +291,37 @@ def main(argv: list[str] | None = None) -> int:
         "--artifacts-dir",
         type=Path,
         default=None,
-        help="Directory to write manifest.json and prompt.md (temporary directory if omitted).",
+        help="Directory to write manifest.json, benchmark artifacts, and prompt.md.",
     )
+    parser.add_argument(
+        "--benchmark-mode",
+        choices=("off", "slurm", "local", "from-results"),
+        default="off",
+        help="How to run GPU microbenchmarks when diff triage flags kernel perf changes.",
+    )
+    parser.add_argument(
+        "--benchmark-results",
+        type=Path,
+        default=None,
+        help="Existing benchmark_results.json path when --benchmark-mode=from-results.",
+    )
+    parser.add_argument("--min-speedup-pct", type=float, default=3.0)
+    parser.add_argument("--sigma-multiplier", type=float, default=2.0)
+    parser.add_argument("--slurm-partition", type=str, default=None)
+    parser.add_argument("--slurm-account", type=str, default=None)
+    parser.add_argument("--slurm-container-image", type=str, default=None)
+    parser.add_argument("--slurm-container-name", type=str, default=None)
+    parser.add_argument("--slurm-container-mount", action="append", default=[])
+    parser.add_argument("--slurm-sm-partition", action="append", default=[])
+    parser.add_argument("--slurm-time-limit", type=str, default="01:00:00")
+    parser.add_argument("--slurm-dry-run", action="store_true")
+    parser.add_argument("--allow-sm-mismatch", action="store_true")
     args = parser.parse_args(argv)
 
     if args.runner == "command" and not args.agent_cmd:
         parser.error("--agent-cmd is required when --runner=command.")
+    if args.benchmark_mode == "from-results" and args.benchmark_results is None:
+        parser.error("--benchmark-results is required when --benchmark-mode=from-results.")
 
     repo_root = find_repo_root(args.repo_root)
     manifest = detect_changes(
@@ -256,11 +349,87 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path = out_dir / "manifest.json"
         prompt_path = out_dir / "prompt.md"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        prompt = build_incremental_update_prompt(manifest, manifest_path)
+
+        benchmark_results_path: Path | None = None
+        threshold_proposals: dict[str, Any] | None = None
+        threshold_proposals_path: Path | None = None
+
+        if args.benchmark_mode == "from-results":
+            assert args.benchmark_results is not None
+            benchmark_results_path = args.benchmark_results.resolve()
+        elif args.benchmark_mode in ("slurm", "local") and manifest.get("needs_benchmark"):
+            plan_path = out_dir / "benchmark_plan.json"
+            plan_bundle = {
+                "repo_root": manifest["repo_root"],
+                "git_mode": manifest["git_mode"],
+                "needs_benchmark": manifest["needs_benchmark"],
+                "plans": manifest["benchmark_plans"],
+            }
+            plan_path.write_text(json.dumps(plan_bundle, indent=2) + "\n", encoding="utf-8")
+            results_out = out_dir / "benchmark_results.json"
+
+            if args.benchmark_mode == "slurm":
+                slurm_cfg = SlurmBenchmarkConfig(
+                    partition=args.slurm_partition,
+                    account=args.slurm_account,
+                    container_image=args.slurm_container_image,
+                    container_name=args.slurm_container_name,
+                    container_mounts=args.slurm_container_mount,
+                    sm_partition_map=parse_sm_partition_map(args.slurm_sm_partition),
+                    time_limit=args.slurm_time_limit,
+                    allow_sm_mismatch=args.allow_sm_mismatch,
+                    dry_run=args.slurm_dry_run,
+                )
+                slurm_info = submit_and_wait_slurm_benchmark(
+                    repo_root, plan_path, results_out, out_dir / "slurm", slurm_cfg
+                )
+                (out_dir / "slurm_job.json").write_text(
+                    json.dumps(slurm_info, indent=2) + "\n", encoding="utf-8"
+                )
+                if slurm_info["status"] == "completed":
+                    benchmark_results_path = results_out
+            else:
+                gpu_env = detect_gpu_environment()
+                if not gpu_env["cuda_available"]:
+                    print(
+                        "[ERROR] --benchmark-mode=local requires a local CUDA GPU.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                bench_out = run_benchmark_plan(
+                    plan_bundle,
+                    repo_root=repo_root,
+                    gpu_env=gpu_env,
+                    allow_sm_mismatch=args.allow_sm_mismatch,
+                )
+                results_out.write_text(json.dumps(bench_out, indent=2) + "\n", encoding="utf-8")
+                benchmark_results_path = results_out
+
+        if benchmark_results_path is not None and benchmark_results_path.is_file():
+            bench_data = json.loads(benchmark_results_path.read_text(encoding="utf-8"))
+            threshold_proposals = fit_benchmark_results(
+                bench_data,
+                min_speedup_pct=args.min_speedup_pct,
+                sigma_multiplier=args.sigma_multiplier,
+            )
+            threshold_proposals_path = out_dir / "threshold_proposals.json"
+            threshold_proposals_path.write_text(
+                json.dumps(threshold_proposals, indent=2) + "\n", encoding="utf-8"
+            )
+
+        prompt = build_incremental_update_prompt(
+            manifest,
+            manifest_path,
+            benchmark_results_path=benchmark_results_path,
+            threshold_proposals=threshold_proposals,
+            threshold_proposals_path=threshold_proposals_path,
+        )
         prompt_path.write_text(prompt, encoding="utf-8")
 
         if args.runner == "dry-run":
             sys.stdout.write(format_manifest_markdown(manifest))
+            if threshold_proposals is not None:
+                sys.stdout.write("\n---\n" + format_proposals_markdown(threshold_proposals))
             sys.stdout.write("\n---\n### Generated Incremental Agent Prompt\n\n")
             sys.stdout.write(prompt + "\n")
             return 2
@@ -271,7 +440,14 @@ def main(argv: list[str] | None = None) -> int:
             rc = _run_agent_flow(repo_root, prompt, args.agent_flow_backend, args.model)
         else:
             assert args.agent_cmd is not None
-            rc = _run_custom_command(repo_root, args.agent_cmd, manifest_path, prompt_path)
+            rc = _run_custom_command(
+                repo_root,
+                args.agent_cmd,
+                manifest_path,
+                prompt_path,
+                benchmark_results_path=benchmark_results_path,
+                threshold_proposals_path=threshold_proposals_path,
+            )
 
         if rc != 0:
             print(f"[ERROR] Agent runner {args.runner!r} exited with status {rc}.", file=sys.stderr)

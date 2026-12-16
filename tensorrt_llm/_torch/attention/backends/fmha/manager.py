@@ -198,9 +198,14 @@ def _normalize_fmha_cache_grid_value(value: int, grid: tuple[int, ...]) -> int:
 
 
 def _is_fmha_cache_enabled() -> bool:
-    # Selection policy may differ while tuning (currently for CuTe DSL MLA).
-    # Keep all temporary selections out of the serving cache so future FMHAs
-    # inherit the same cache boundary.
+    # Selection policy may differ while tuning (currently for CuTe DSL MLA) or
+    # during benchmark perf-gate bypass sweeps. Keep all temporary selections
+    # out of the serving cache so future FMHAs inherit the same cache boundary.
+    from .selection import is_fmha_perf_gate_bypassed
+
+    if is_fmha_perf_gate_bypassed():
+        return False
+
     from tensorrt_llm._torch.autotuner import AutoTuner
 
     autotuner = AutoTuner._instance

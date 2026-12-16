@@ -419,3 +419,161 @@ def test_modeling_v2_load_target_fmha_config_loads_example_and_extra_libs() -> N
     assert kwargs["use_fmha_libs_env"] is False
     assert kwargs["fmha_selector"] is cfg.fmha_selector
     assert kwargs["fmha_libs"][0] is _TargetLocalFmha
+
+
+def test_bypass_fmha_perf_gates_context_env_and_cache_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import (
+        FMHA_BYPASS_PERF_GATE_ENV,
+        bypass_fmha_perf_gates,
+        is_fmha_perf_gate_bypassed,
+    )
+
+    monkeypatch.delenv(FMHA_BYPASS_PERF_GATE_ENV, raising=False)
+    assert is_fmha_perf_gate_bypassed() is False
+
+    with bypass_fmha_perf_gates():
+        assert is_fmha_perf_gate_bypassed() is True
+        assert fmha_manager._is_fmha_cache_enabled() is False
+        with bypass_fmha_perf_gates():
+            assert is_fmha_perf_gate_bypassed() is True
+        assert is_fmha_perf_gate_bypassed() is True
+    assert is_fmha_perf_gate_bypassed() is False
+
+    with bypass_fmha_perf_gates(False):
+        assert is_fmha_perf_gate_bypassed() is False
+
+    monkeypatch.setenv(FMHA_BYPASS_PERF_GATE_ENV, "1")
+    assert is_fmha_perf_gate_bypassed() is True
+    assert fmha_manager._is_fmha_cache_enabled() is False
+
+
+def test_prims_ts_perf_gate_bypass_preserves_correctness_gate() -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import PrimsTSFmha, bypass_fmha_perf_gates
+    from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
+
+    attn = FakeAttention()
+    attn.is_mla_enable = False
+    fmha = PrimsTSFmha.__new__(PrimsTSFmha)
+    Fmha.__init__(fmha, attn)
+    fmha._explicitly_enabled = False
+
+    meta = _make_metadata(num_contexts=0, num_generations=4)
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+    q = torch.empty((4, 4))
+
+    perf_calls: list[bool] = []
+    correctness_calls: list[bool] = []
+
+    def _fake_perf(_fwd: AttentionForwardArgs) -> tuple[bool, str]:
+        perf_calls.append(True)
+        return False, "blocked by perf gate"
+
+    def _fake_correctness(*_args: object, **_kwargs: object) -> tuple[bool, str]:
+        correctness_calls.append(True)
+        return True, ""
+
+    with (
+        patch.object(fmha, "_is_perf_favorable", side_effect=_fake_perf),
+        patch.object(fmha, "_is_supported_with_reason", side_effect=_fake_correctness),
+    ):
+        assert fmha._is_supported(q, None, None, meta, fwd) is False
+        assert len(perf_calls) == 1
+        assert len(correctness_calls) == 0
+
+        with bypass_fmha_perf_gates():
+            assert fmha._is_supported(q, None, None, meta, fwd) is True
+        assert len(perf_calls) == 1
+        assert len(correctness_calls) == 1
+
+    # Correctness rejection still blocks even when perf gate is bypassed.
+    with (
+        patch.object(fmha, "_is_perf_favorable", side_effect=_fake_perf),
+        patch.object(
+            fmha, "_is_supported_with_reason", return_value=(False, "correctness failure")
+        ),
+        bypass_fmha_perf_gates(),
+    ):
+        assert fmha._is_supported(q, None, None, meta, fwd) is False
+
+
+def test_cute_dsl_mla_perf_gate_bypass_skips_perf_table_but_keeps_can_implement() -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import CuteDslMlaFmha, bypass_fmha_perf_gates
+    from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
+    from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+
+    attn = FakeAttention()
+    attn.is_mla_enable = True
+    attn.num_heads = 128
+    attn.has_fp8_kv_cache = True
+    attn.kv_lora_rank = 512
+    attn.qk_rope_head_dim = 64
+    attn.layer_idx = 0
+
+    fmha = CuteDslMlaFmha.__new__(CuteDslMlaFmha)
+    Fmha.__init__(fmha, attn)
+
+    q = torch.empty((16, 128 * 576), dtype=torch.float8_e4m3fn)
+    out = torch.empty((16, 128 * 512), dtype=torch.bfloat16)
+    meta = SimpleNamespace(
+        num_contexts=0,
+        num_generations=16,
+        num_ctx_tokens=0,
+        is_cross=False,
+        beam_width=1,
+        tokens_per_block=64,
+        kv_cache_manager=object(),
+        helix_position_offsets=None,
+        helix_is_inactive_rank=None,
+        is_spec_dec_tree=False,
+        is_spec_dec_dynamic_tree=False,
+        use_spec_decoding=False,
+        _is_generation_mla_paged=True,
+        host_seq_lens=torch.ones(16, dtype=torch.int32),
+    )
+    fwd = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.generation_only,
+        attention_mask=PredefinedAttentionMask.CAUSAL,
+        output=out,
+    )
+
+    with (
+        patch.object(fmha, "_kernel_can_implement", return_value=(True, "")) as can_impl,
+        patch(
+            "tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla.get_sm_version",
+            return_value=100,
+        ),
+        patch(
+            "tensorrt_llm._torch.autotuner.AutoTuner.get",
+            return_value=SimpleNamespace(is_tuning_mode=False),
+        ),
+    ):
+        # Batch 16 < 64 fails the hardcoded FP8 perf table in normal serving mode.
+        supported_normal, reason = fmha._is_supported_with_reason(q, attn, meta, fwd)
+        assert supported_normal is False
+        assert "batch" in reason.lower() or "min_batch" in reason.lower() or "64" in reason
+        assert can_impl.call_count == 0
+
+        # Under benchmark perf-gate bypass, perf table is skipped and _kernel_can_implement runs.
+        with bypass_fmha_perf_gates():
+            supported_bypass, _ = fmha._is_supported_with_reason(q, attn, meta, fwd)
+        assert supported_bypass is True
+        assert can_impl.call_count == 1
+
+    # Kernel correctness rejection still returns False under bypass.
+    with (
+        patch.object(fmha, "_kernel_can_implement", return_value=(False, "unsupported head_dim")),
+        patch(
+            "tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla.get_sm_version",
+            return_value=100,
+        ),
+        patch(
+            "tensorrt_llm._torch.autotuner.AutoTuner.get",
+            return_value=SimpleNamespace(is_tuning_mode=False),
+        ),
+        bypass_fmha_perf_gates(),
+    ):
+        supported_bad, reason_bad = fmha._is_supported_with_reason(q, attn, meta, fwd)
+        assert supported_bad is False
+        assert "unsupported head_dim" in reason_bad

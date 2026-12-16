@@ -30,16 +30,41 @@ python3 scripts/fmha_selection/detect_fmha_changes.py \
 
 If exit code is `0` (`needs_update: false`), stop — no rules need updating.
 
-### Step 2: Inspect Only Changed Sources and Affected Rules
+### Step 2: Inspect Only Changed Sources and Triage Kernel Performance Changes
 
 For each stale entry in `manifest["impacts"]`:
-1. Inspect `changed_sources` (specifically `changed_symbols`, `added_symbols`, `removed_symbols`, and `git_diff`) and `shared_infra_changes`.
-2. Read the modified lines of the changed FMHA library file(s) to understand the semantic change:
-   - Did a performance crossover threshold change (e.g. `_PERF_MIN_BATCH_FP8` batch floor or supported `num_heads` / `seq_len_q`)?
-   - Did SM version support widen or narrow (e.g. SM107 / SM120 added or gated off)?
-   - Did a new capability flag (`supports_*`) or phase support change?
-   - Was a library added to or removed from `DEFAULT_FMHA_LIBS` / `FMHA_LIBS`?
-   - Was the change purely internal refactoring / logging / bugfix with NO change to selection conditions? (If purely internal, keep all rules unchanged and ONLY refresh `tracked_sources`!)
+1. Inspect `changed_sources` (specifically `changed_symbols`, `added_symbols`, `removed_symbols`, and `git_diff`), `shared_infra_changes`, and `perf_triage`.
+2. Read the modified lines of the changed FMHA library file(s) to classify the semantic change:
+   - **Support / capability change**: SM version support widened/narrowed, `is_available`/`is_supported` constraints changed, or a library was added/removed from `FMHA_LIBS` -> update directly from source.
+   - **Non-functional change**: comments, docstrings, logging, or pure refactoring -> keep all rules unchanged and ONLY refresh `tracked_sources`.
+   - **Kernel performance optimization (`perf_triage.needs_benchmark == true`)**: kernel body (`run_*`, `@triton.jit`, `@cute.kernel`, C++ `kernels/**` / `thop/*fmha*`) or performance gate (`_is_perf_favorable`) changed -> confirm which libraries/phases/SMs are actually affected, then run Step 2B on Slurm to measure new crossover thresholds instead of guessing.
+
+### Step 2B: Run Targeted Slurm GPU Benchmark & Fit Thresholds (When Kernel Perf Changed)
+
+When `perf_triage.needs_benchmark` is true and `threshold_proposals.json` (`FMHA_THRESHOLD_PROPOSALS`) has not already been supplied by `trigger_rule_update.py`:
+
+1. Emit the benchmark plan (refine `sweeps` if your diff review narrows affected phases/heads/dtypes):
+   ```bash
+   python3 scripts/fmha_selection/detect_fmha_changes.py \
+     --base origin/main --head HEAD \
+     --benchmark-plan-output /tmp/fmha_bench/plan.json
+   ```
+2. Submit the targeted GPU sweep to the Slurm cluster (automatically sets `TRTLLM_FMHA_BYPASS_PERF_GATE=1` so `CuteDslMlaFmha` / `PrimsTSFmha` can be measured below legacy hardcoded `_is_perf_favorable` floors while keeping all correctness checks active):
+   ```bash
+   python3 scripts/fmha_selection/slurm_benchmark.py \
+     --plan /tmp/fmha_bench/plan.json \
+     --output /tmp/fmha_bench/results.json \
+     --work-dir /tmp/fmha_bench/slurm \
+     --account <account> --sm-partition 100=<b200_part> --sm-partition 103=<b300_part> \
+     --container-image <trtllm_sqsh_or_image>
+   ```
+3. Fit low-complexity thresholds with hysteresis (`>=3%` speedup and `>=2σ` statistical significance):
+   ```bash
+   python3 scripts/fmha_selection/fit_thresholds.py \
+     --results /tmp/fmha_bench/results.json \
+     --output /tmp/fmha_bench/proposals.json --format markdown
+   ```
+4. Apply ONLY proposals with `action` in `("update_threshold", "dominates_all_batches")`; keep existing thresholds whenever `action == "keep_existing"`. Record `proposal["evidence_summary"]` (GPU model, SM, commit SHA, speedup) in `rule.evidence`.
 
 ### Step 3: Apply Targeted Incremental Edits
 

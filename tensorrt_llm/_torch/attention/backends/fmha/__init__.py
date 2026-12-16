@@ -43,6 +43,7 @@ from .registry import (
 )
 from .sampling_shared_prefix import SamplingSharedPrefixFmha  # noqa: F401
 from .selection import (
+    FMHA_BYPASS_PERF_GATE_ENV,
     FMHA_SELECTION_SCHEMA_VERSION,
     FmhaRuleCondition,
     FmhaSelectionContext,
@@ -50,8 +51,10 @@ from .selection import (
     FmhaSelectionRule,
     FmhaSelectionTrace,
     FmhaSelector,
+    bypass_fmha_perf_gates,
     expand_fmha_lib_names,
     fmha_lib_name,
+    is_fmha_perf_gate_bypassed,
 )
 from .triton_custom_mask import TritonCustomMaskFmha
 from .trtllm_gen import TrtllmGenFmha
@@ -62,6 +65,7 @@ __all__ = [
     "CombinedFmha",
     "CuteDslMlaFmha",
     "DEFAULT_FMHA_LIBS",
+    "FMHA_BYPASS_PERF_GATE_ENV",
     "FMHA_LIBS",
     "FMHA_LIB_GROUPS",
     "FMHA_SELECTION_SCHEMA_VERSION",
@@ -93,8 +97,10 @@ __all__ = [
     "TrtllmGenFmha",
     "UnfusedFmha",
     "XqaFmha",
+    "bypass_fmha_perf_gates",
     "expand_fmha_lib_names",
     "fmha_lib",
     "fmha_lib_name",
     "get_enabled_fmha_lib_classes",
+    "is_fmha_perf_gate_bypassed",
 ]

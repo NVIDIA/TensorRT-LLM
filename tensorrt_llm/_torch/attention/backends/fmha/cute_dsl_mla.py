@@ -555,11 +555,14 @@ class CuteDslMlaFmha(PhasedFmha):
         # Single-token Helix decode without a fallback kernel is another
         # coverage case kept out of the measured-win table; can_implement
         # remains authoritative.
+        from .selection import is_fmha_perf_gate_bypassed
+
         if not (
             helix_verify_group
             or fp8_wide_head_verify_group
             or helix_decode_without_fallback_kernel
             or exclusive_page_size
+            or is_fmha_perf_gate_bypassed()
         ):
             # Perf gate (NOT a correctness limit).
             favorable, reason = self._is_perf_favorable(

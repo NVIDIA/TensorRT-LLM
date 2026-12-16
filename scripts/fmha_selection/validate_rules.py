@@ -29,7 +29,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from extract_fmha_catalog import extract_fmha_catalog, find_repo_root
+if __package__:
+    from .extract_fmha_catalog import extract_fmha_catalog, find_repo_root
+else:
+    from extract_fmha_catalog import extract_fmha_catalog, find_repo_root
 
 SCHEMA_VERSION = 1
 

@@ -28,13 +28,17 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 _SCRIPTS_DIR = _REPO_ROOT / "scripts/fmha_selection"
 _EXAMPLE_RULES = _SCRIPTS_DIR / "examples/deepseek_r1_sm10x_fmha_rules.json"
 
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+__extra_import_path__ = ["~/scripts"]
 
-import detect_fmha_changes  # noqa: E402
-import extract_fmha_catalog  # noqa: E402
-import trigger_rule_update  # noqa: E402
-import validate_rules  # noqa: E402
+from fmha_selection import (  # noqa: E402
+    benchmark_fmha_candidates,
+    detect_fmha_changes,
+    extract_fmha_catalog,
+    fit_thresholds,
+    slurm_benchmark,
+    trigger_rule_update,
+    validate_rules,
+)
 
 
 def test_extract_fmha_catalog_discovers_registered_libs_and_fallback_group() -> None:
@@ -248,3 +252,401 @@ def test_trigger_verification_fails_if_agent_leaves_stale_tracked_sources(tmp_pa
         ]
     )
     assert rc == 1
+
+
+def test_classify_source_change_distinguishes_comment_support_and_kernel_perf() -> None:
+    comment_diff = "@@ -1,2 +1,3 @@\n+# clarify split-kv formula\n"
+    res_comment = detect_fmha_changes.classify_source_change(
+        "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py",
+        [],
+        comment_diff,
+        ["cute_dsl_mla"],
+    )
+    assert res_comment["categories"] == ["non_functional"]
+    assert res_comment["needs_benchmark"] is False
+
+    support_diff = (
+        "@@ -10,2 +10,2 @@\n"
+        "-        return get_sm_version() in (100,)\n"
+        "+        return get_sm_version() in (100, 103)\n"
+    )
+    res_support = detect_fmha_changes.classify_source_change(
+        "tensorrt_llm/_torch/attention/backends/fmha/trtllm_gen.py",
+        ["TrtllmGenFmha._is_available"],
+        support_diff,
+        ["trtllm_gen"],
+    )
+    assert "support_change" in res_support["categories"]
+    assert res_support["needs_benchmark"] is False
+
+    kernel_diff = "@@ -120,2 +120,2 @@\n-        kv_tile = 64\n+        kv_tile = 128  # faster split_kv MMA pipeline\n"
+    res_kernel = detect_fmha_changes.classify_source_change(
+        "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py",
+        ["CuteDslMlaFmha._run_mla_decode"],
+        kernel_diff,
+        ["cute_dsl_mla"],
+    )
+    assert "kernel_perf_change" in res_kernel["categories"]
+    assert res_kernel["needs_benchmark"] is True
+    assert "generation" in res_kernel["affected_phases"]
+
+    cpp_res = detect_fmha_changes.classify_source_change(
+        "cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/fmhaRunner.cpp",
+        [],
+        "@@ -42,1 +42,1 @@\n-    int numWarps = 4;\n+    int numWarps = 8;\n",
+        ["trtllm_gen"],
+    )
+    assert "kernel_perf_change" in cpp_res["categories"]
+    assert cpp_res["needs_benchmark"] is True
+
+
+def test_benchmark_harness_sm_guard_and_binary_search_crossover_refinement(
+    tmp_path: Path,
+) -> None:
+    plan_bundle = {
+        "plans": [
+            {
+                "rule_file": "models/deepseek/fmha_rules.json",
+                "policy_name": "deepseek_mla",
+                "model_target": "deepseek_v3/r1",
+                "sm_versions": [100, 103],
+                "changed_libs": ["cute_dsl_mla"],
+                "bypass_perf_gates": True,
+                "sweeps": [
+                    {
+                        "phase": "generation",
+                        "is_mla": True,
+                        "num_heads": 128,
+                        "has_fp8_kv_cache": True,
+                        "seq_len_q": 1,
+                        "kv_seq_lens": [4096],
+                        "batch_sizes": [8, 16, 64, 128],
+                        "existing_thresholds": [64],
+                        "rule_ids": ["sm100_cute_dsl_decode"],
+                        "candidate_libs": ["cute_dsl_mla", "trtllm_gen"],
+                    }
+                ],
+            }
+        ]
+    }
+
+    # Wrong SM version is skipped unless allow_sm_mismatch=True.
+    skipped = benchmark_fmha_candidates.run_benchmark_plan(
+        plan_bundle,
+        repo_root=tmp_path,
+        gpu_env={"cuda_available": True, "gpu_name": "H100", "sm_version": 90},
+        measure_fn=lambda *_args: {},
+    )
+    assert skipped["results"][0]["status"] == "skipped_sm_mismatch"
+
+    # Synthetic latency model: trtllm_gen wins for B < 32, cute_dsl_mla wins for B >= 32.
+    measured_batches: list[int] = []
+
+    def _synthetic_measure(_sweep: dict, batch_size: int, _kv_len: int) -> dict:
+        measured_batches.append(batch_size)
+        if batch_size < 32:
+            return {
+                "trtllm_gen": {"status": "ok", "median_us": 40.0, "std_us": 0.4, "samples": 30},
+                "cute_dsl_mla": {"status": "ok", "median_us": 52.0, "std_us": 0.5, "samples": 30},
+            }
+        return {
+            "trtllm_gen": {"status": "ok", "median_us": 110.0, "std_us": 0.8, "samples": 30},
+            "cute_dsl_mla": {"status": "ok", "median_us": 82.0, "std_us": 0.6, "samples": 30},
+        }
+
+    out = benchmark_fmha_candidates.run_benchmark_plan(
+        plan_bundle,
+        repo_root=tmp_path,
+        gpu_env={"cuda_available": True, "gpu_name": "B200", "sm_version": 100},
+        measure_fn=_synthetic_measure,
+        refine_crossovers=True,
+        max_refine_steps=5,
+    )
+    assert out["results"][0]["status"] == "ok"
+    # Binary search between 16 and 64 must sample intermediate points around 32.
+    assert 40 in measured_batches or 32 in measured_batches
+    assert any(16 < b < 64 for b in measured_batches)
+
+    fitted = fit_thresholds.fit_benchmark_results(out, min_speedup_pct=3.0, sigma_multiplier=2.0)
+    assert fitted["has_actionable_updates"] is True
+    prop = fitted["policies"][0]["proposals"][0]
+    assert prop["action"] == "update_threshold"
+    assert prop["low_batch_lib"] == "trtllm_gen"
+    assert prop["high_batch_lib"] == "cute_dsl_mla"
+    assert prop["proposed_min_batch_size"] == 32
+    assert prop["proposed_max_batch_size_for_low"] == 31
+    assert "B200" in prop["evidence_summary"]
+    assert "SM100" in prop["evidence_summary"]
+
+
+def test_fit_thresholds_hysteresis_rejects_noisy_marginal_changes() -> None:
+    noisy_results = {
+        "git_commit": "abc1234",
+        "gpu_environment": {"gpu_name": "B200", "sm_version": 100},
+        "results": [
+            {
+                "rule_file": "models/deepseek/fmha_rules.json",
+                "policy_name": "deepseek_mla",
+                "model_target": "deepseek_v3/r1",
+                "status": "ok",
+                "sweeps": [
+                    {
+                        "phase": "generation",
+                        "is_mla": True,
+                        "num_heads": 128,
+                        "has_fp8_kv_cache": True,
+                        "seq_len_q": 1,
+                        "existing_thresholds": [64],
+                        "rule_ids": ["sm100_cute_dsl_decode"],
+                        "points": [
+                            {
+                                "batch_size": 16,
+                                "kv_seq_len": 4096,
+                                "libraries": {
+                                    "trtllm_gen": {
+                                        "status": "ok",
+                                        "median_us": 50.0,
+                                        "std_us": 2.0,
+                                        "samples": 10,
+                                    },
+                                    "cute_dsl_mla": {
+                                        "status": "ok",
+                                        "median_us": 50.5,
+                                        "std_us": 2.0,
+                                        "samples": 10,
+                                    },
+                                },
+                            },
+                            {
+                                "batch_size": 32,
+                                "kv_seq_len": 4096,
+                                "libraries": {
+                                    "trtllm_gen": {
+                                        "status": "ok",
+                                        "median_us": 60.5,
+                                        "std_us": 2.5,
+                                        "samples": 10,
+                                    },
+                                    "cute_dsl_mla": {
+                                        "status": "ok",
+                                        "median_us": 60.0,
+                                        "std_us": 2.5,
+                                        "samples": 10,
+                                    },
+                                },
+                            },
+                            {
+                                "batch_size": 64,
+                                "kv_seq_len": 4096,
+                                "libraries": {
+                                    "trtllm_gen": {
+                                        "status": "ok",
+                                        "median_us": 100.8,
+                                        "std_us": 3.0,
+                                        "samples": 10,
+                                    },
+                                    "cute_dsl_mla": {
+                                        "status": "ok",
+                                        "median_us": 100.0,
+                                        "std_us": 3.0,
+                                        "samples": 10,
+                                    },
+                                },
+                            },
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    fitted = fit_thresholds.fit_benchmark_results(noisy_results, min_speedup_pct=3.0)
+    prop = fitted["policies"][0]["proposals"][0]
+    assert prop["action"] == "keep_existing"
+    assert prop["significant"] is False
+
+
+def test_slurm_benchmark_script_rendering_and_dry_run(tmp_path: Path) -> None:
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(
+        json.dumps({"plans": [{"rule_file": "r.json", "sm_versions": [100]}]}),
+        encoding="utf-8",
+    )
+    output_path = tmp_path / "results.json"
+    work_dir = tmp_path / "slurm_work"
+    cfg = slurm_benchmark.SlurmBenchmarkConfig(
+        partition="fallback_part",
+        account="llm_acct",
+        container_image="/images/trtllm.sqsh",
+        sm_partition_map=slurm_benchmark.parse_sm_partition_map(
+            ["sm100=b200_part", "90=h100_part"]
+        ),
+        dry_run=True,
+    )
+    info = slurm_benchmark.submit_and_wait_slurm_benchmark(
+        tmp_path, plan_path, output_path, work_dir, cfg
+    )
+    assert info["status"] == "dry_run"
+    assert info["partition"] == "b200_part"
+    script_text = Path(info["script_path"]).read_text(encoding="utf-8")
+    assert "#SBATCH --partition=b200_part" in script_text
+    assert "#SBATCH --account=llm_acct" in script_text
+    assert "--container-image /images/trtllm.sqsh" in script_text
+    assert "TRTLLM_FMHA_BYPASS_PERF_GATE=1" in script_text
+    assert "benchmark_fmha_candidates.py" in script_text
+
+
+def test_end_to_end_trigger_with_benchmark_results_updates_threshold(tmp_path: Path) -> None:
+    mini_root, rule_path = _create_mini_repo(tmp_path)
+    cute_file = mini_root / "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py"
+    # Simulate an internal kernel optimization (no threshold constant change in Python).
+    cute_file.write_text(
+        cute_file.read_text(encoding="utf-8")
+        + "\n    def _run_mla_decode(self):\n        kv_tile = 128\n        return kv_tile\n",
+        encoding="utf-8",
+    )
+
+    rel_rule = rule_path.relative_to(mini_root).as_posix()
+    bench_results_path = tmp_path / "slurm_results.json"
+    bench_results_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "git_commit": "deadbeef",
+                "gpu_environment": {"gpu_name": "B200", "sm_version": 100},
+                "results": [
+                    {
+                        "rule_file": rel_rule,
+                        "policy_name": "mini_deepseek_mla",
+                        "model_target": "deepseek_v3/mini_sm10x",
+                        "status": "ok",
+                        "sweeps": [
+                            {
+                                "phase": "generation",
+                                "is_mla": True,
+                                "num_heads": 128,
+                                "has_fp8_kv_cache": True,
+                                "seq_len_q": 1,
+                                "existing_thresholds": [64],
+                                "rule_ids": ["sm100_cute_dsl_decode"],
+                                "points": [
+                                    {
+                                        "batch_size": 16,
+                                        "kv_seq_len": 4096,
+                                        "libraries": {
+                                            "trtllm_gen": {
+                                                "status": "ok",
+                                                "median_us": 40.0,
+                                                "std_us": 0.3,
+                                                "samples": 30,
+                                            },
+                                            "cute_dsl_mla": {
+                                                "status": "ok",
+                                                "median_us": 50.0,
+                                                "std_us": 0.3,
+                                                "samples": 30,
+                                            },
+                                        },
+                                    },
+                                    {
+                                        "batch_size": 32,
+                                        "kv_seq_len": 4096,
+                                        "libraries": {
+                                            "trtllm_gen": {
+                                                "status": "ok",
+                                                "median_us": 90.0,
+                                                "std_us": 0.4,
+                                                "samples": 30,
+                                            },
+                                            "cute_dsl_mla": {
+                                                "status": "ok",
+                                                "median_us": 65.0,
+                                                "std_us": 0.4,
+                                                "samples": 30,
+                                            },
+                                        },
+                                    },
+                                    {
+                                        "batch_size": 64,
+                                        "kv_seq_len": 4096,
+                                        "libraries": {
+                                            "trtllm_gen": {
+                                                "status": "ok",
+                                                "median_us": 150.0,
+                                                "std_us": 0.5,
+                                                "samples": 30,
+                                            },
+                                            "cute_dsl_mla": {
+                                                "status": "ok",
+                                                "median_us": 100.0,
+                                                "std_us": 0.5,
+                                                "samples": 30,
+                                            },
+                                        },
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    mock_agent = tmp_path / "bench_mock_agent.py"
+    mock_agent.write_text(
+        """
+import json, os
+from pathlib import Path
+
+manifest = json.loads(Path(os.environ["FMHA_UPDATE_MANIFEST"]).read_text(encoding="utf-8"))
+proposals = json.loads(Path(os.environ["FMHA_THRESHOLD_PROPOSALS"]).read_text(encoding="utf-8"))
+repo_root = Path(os.environ["FMHA_REPO_ROOT"])
+prop_by_file = {p["rule_file"]: p for p in proposals["policies"]}
+
+for impact in manifest["impacts"]:
+    if not impact["stale"]:
+        continue
+    rf = repo_root / impact["rule_file"]
+    policy = json.loads(rf.read_text(encoding="utf-8"))
+    pol_props = prop_by_file[impact["rule_file"]]["proposals"]
+    for prop in pol_props:
+        if prop["action"] == "update_threshold":
+            for rule in policy["rules"]:
+                if rule["id"] in prop["rule_ids"]:
+                    rule["when"]["min_generation_batch_size"] = prop["proposed_min_batch_size"]
+                    rule["evidence"] = prop["evidence_summary"]
+    policy["tracked_sources"] = impact["next_tracked_sources"]
+    rf.write_text(json.dumps(policy, indent=2) + "\\n", encoding="utf-8")
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    artifacts_dir = tmp_path / "artifacts"
+    rc = trigger_rule_update.main(
+        [
+            "--repo-root",
+            str(mini_root),
+            "--benchmark-mode",
+            "from-results",
+            "--benchmark-results",
+            str(bench_results_path),
+            "--artifacts-dir",
+            str(artifacts_dir),
+            "--runner",
+            "command",
+            "--agent-cmd",
+            f"{sys.executable} {mock_agent}",
+        ]
+    )
+    assert rc == 0
+    assert (artifacts_dir / "threshold_proposals.json").is_file()
+
+    updated = json.loads(rule_path.read_text(encoding="utf-8"))
+    assert updated["rules"][0]["when"]["min_generation_batch_size"] == 32
+    assert "B200" in updated["rules"][0]["evidence"]
+    # Unaffected rule stays verbatim.
+    assert updated["rules"][1]["id"] == "sm107_prims_ts_decode"
+    assert detect_fmha_changes.detect_changes(mini_root)["needs_update"] is False

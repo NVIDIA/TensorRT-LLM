@@ -17,8 +17,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
-from collections.abc import Mapping, Sequence
+import os
+import threading
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -36,6 +39,35 @@ if TYPE_CHECKING:
     )
 
 FMHA_SELECTION_SCHEMA_VERSION = 1
+FMHA_BYPASS_PERF_GATE_ENV = "TRTLLM_FMHA_BYPASS_PERF_GATE"
+
+_PERF_GATE_BYPASS_STATE = threading.local()
+
+
+def is_fmha_perf_gate_bypassed() -> bool:
+    """Return True when benchmark/tuning mode bypasses hardcoded FMHA perf gates.
+
+    Correctness checks (such as ``_kernel_can_implement`` and metadata validation)
+    always remain active; only heuristic ``_is_perf_favorable`` gates are bypassed.
+    """
+    depth = getattr(_PERF_GATE_BYPASS_STATE, "depth", 0)
+    if depth > 0:
+        return True
+    return os.environ.get(FMHA_BYPASS_PERF_GATE_ENV, "").strip().lower() in ("1", "true", "yes")
+
+
+@contextlib.contextmanager
+def bypass_fmha_perf_gates(enabled: bool = True) -> Iterator[None]:
+    """Temporarily bypass hardcoded FMHA performance gates on the current thread."""
+    if not enabled:
+        yield
+        return
+    prev = getattr(_PERF_GATE_BYPASS_STATE, "depth", 0)
+    _PERF_GATE_BYPASS_STATE.depth = prev + 1
+    try:
+        yield
+    finally:
+        _PERF_GATE_BYPASS_STATE.depth = prev
 
 
 def fmha_lib_name(fmha_or_cls: Fmha | type[Fmha]) -> str:
@@ -1017,6 +1049,7 @@ class FmhaSelectionPolicy:
 
 
 __all__ = [
+    "FMHA_BYPASS_PERF_GATE_ENV",
     "FMHA_SELECTION_SCHEMA_VERSION",
     "FmhaRuleCondition",
     "FmhaSelectionContext",
@@ -1024,6 +1057,8 @@ __all__ = [
     "FmhaSelectionRule",
     "FmhaSelectionTrace",
     "FmhaSelector",
+    "bypass_fmha_perf_gates",
     "expand_fmha_lib_names",
     "fmha_lib_name",
+    "is_fmha_perf_gate_bypassed",
 ]
