@@ -1803,6 +1803,11 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
     EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
     EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
     EXPECT_EQ(copyPages(active->getBasePageIndices(lg)), activePagesBefore);
+    std::fill(hostBuf.begin(), hostBuf.end(), uint8_t{0});
+    ASSERT_EQ(
+        cudaMemcpy(hostBuf.data(), reinterpret_cast<void const*>(slot0Addr), kSlotBufBytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_TRUE(std::all_of(hostBuf.begin(), hostBuf.end(), [](uint8_t b) { return b == 0x5A; }));
 
     // Pin a high slot in an ACTIVE cache and verify best-effort shrink stops above it instead of relocating.
     auto highPin = manager->createKvCache({}, {}, 3);
@@ -1882,10 +1887,10 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         tailSeed->close();
     }
 
-    size_t const midQuotaTarget = size_t{8} << 20;
-    ASSERT_GT(expectedPartialQuota, midQuotaTarget);
+    constexpr size_t kMidQuotaTarget = size_t{8} << 20;
+    ASSERT_GT(expectedPartialQuota, kMidQuotaTarget);
     ASSERT_LT(expectedPartialQuota, initialQuota);
-    EXPECT_TRUE(manager->resize(kHotLevel, midQuotaTarget, /*bestEfforts=*/true));
+    EXPECT_TRUE(manager->resize(kHotLevel, kMidQuotaTarget, /*bestEfforts=*/true));
     auto const partialQuota = manager->getQuota(kHotLevel);
     EXPECT_EQ(partialQuota, expectedPartialQuota);
     EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx).total, expectedPinnedSlots);
@@ -1924,7 +1929,7 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
 
         // Target 8 MiB (8 slots): at least one descendant of block 0 sits below slot 8 while
         // block 0 sits above it, so the parent cannot be dropped without pruning the child.
-        EXPECT_TRUE(manager->resize(kHotLevel, midQuotaTarget, /*bestEfforts=*/true));
+        EXPECT_TRUE(manager->resize(kHotLevel, kMidQuotaTarget, /*bestEfforts=*/true));
         EXPECT_EQ(manager->probeReuse({}, TokenSpan{invTokens.data(), static_cast<int>(invTokens.size())}),
             kInvertedBlocks * config.tokensPerBlock);
         EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
@@ -1946,19 +1951,19 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         ASSERT_TRUE(active2->resume(stream));
         ASSERT_TRUE(active2->resize(config.tokensPerBlock * 2));
         auto const active2Pages = active2->getBasePageIndices(LayerGroupId{0});
-        ASSERT_EQ(active2Pages.size(), 2u);
+        ASSERT_EQ(active2Pages.size(), 2U);
         for (auto const p : active2Pages)
         {
             ASSERT_LT(p, 20);
         }
 
-        size_t const unalignedTarget = (size_t{20} << 20) + (size_t{512} << 10);
-        size_t const expectedRoundedDown = roundDown(unalignedTarget, gpuGran);
-        EXPECT_TRUE(manager->resize(kHotLevel, unalignedTarget, /*bestEfforts=*/true));
+        constexpr size_t kUnalignedTarget = (size_t{20} << 20) + (size_t{512} << 10);
+        size_t const expectedRoundedDown = roundDown(kUnalignedTarget, gpuGran);
+        EXPECT_TRUE(manager->resize(kHotLevel, kUnalignedTarget, /*bestEfforts=*/true));
         size_t const firstUnalignedQuota = manager->getQuota(kHotLevel);
         EXPECT_LE(firstUnalignedQuota, expectedRoundedDown);
         // Repeating the same unaligned target must not oscillate across a granule boundary.
-        EXPECT_TRUE(manager->resize(kHotLevel, unalignedTarget, /*bestEfforts=*/true));
+        EXPECT_TRUE(manager->resize(kHotLevel, kUnalignedTarget, /*bestEfforts=*/true));
         EXPECT_EQ(manager->getQuota(kHotLevel), firstUnalignedQuota);
 
         // Optional hot-level minBatchConstraints floor prevents shrinking below one max-length
@@ -2048,6 +2053,73 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
         EXPECT_EQ(st2.getStatistics(kHotLevel, pgA).total, initSlotsA);
         EXPECT_EQ(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
         holdB->close();
+
+        // Two-group proportional partial restore: halve both groups, then restore to the midpoint
+        // (0.75 * initQuota2) and assert both groups regain ~half their deficit within one granule.
+        EXPECT_TRUE(mgr2->resize(kHotLevel, initQuota2 / 2, /*bestEfforts=*/true));
+        EXPECT_EQ(mgr2->getQuota(kHotLevel), initQuota2 / 2);
+        SlotCount const halfSlotsA = st2.getStatistics(kHotLevel, pgA).total;
+        SlotCount const halfSlotsB = st2.getStatistics(kHotLevel, pgB).total;
+        EXPECT_LT(halfSlotsA, initSlotsA);
+        EXPECT_LT(halfSlotsB, initSlotsB);
+
+        size_t const threeQuarterQuota = (initQuota2 * 3) / 4;
+        EXPECT_TRUE(mgr2->resize(kHotLevel, threeQuarterQuota, /*bestEfforts=*/true));
+        EXPECT_EQ(mgr2->getQuota(kHotLevel), threeQuarterQuota);
+        SlotCount const midSlotsA = st2.getStatistics(kHotLevel, pgA).total;
+        SlotCount const midSlotsB = st2.getStatistics(kHotLevel, pgB).total;
+        EXPECT_GT(midSlotsA, halfSlotsA);
+        EXPECT_LT(midSlotsA, initSlotsA);
+        EXPECT_GT(midSlotsB, halfSlotsB);
+        EXPECT_LT(midSlotsB, initSlotsB);
+        SlotCount const granSlotsA = slotCountValueFromSize(gpuGran / (size_t{512} << 10));
+        SlotCount const granSlotsB = slotCountValueFromSize(gpuGran / (size_t{1} << 20));
+        EXPECT_NEAR(midSlotsA, (halfSlotsA + initSlotsA) / 2, granSlotsA);
+        EXPECT_NEAR(midSlotsB, (halfSlotsB + initSlotsB) / 2, granSlotsB);
+        // Completing the restore still recovers both groups' exact pre-shrink slot counts.
+        EXPECT_TRUE(mgr2->resize(kHotLevel, initQuota2, /*bestEfforts=*/true));
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgA).total, initSlotsA);
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
+
+        // Two-group floor-before-ratio-split: request a 24 MiB total quota with a decode-step
+        // minBatchConstraints batch whose full-attention group A needs 24 blocks (25 slots ->
+        // 14 MiB), while SWA group B (window=64, tokensPerBlock=16) needs only ~6 slots (8 MiB).
+        // Because the floor is folded into ratioToSlotCountList BEFORE splitting, group B absorbs
+        // the remaining cut and the level hits the exact 24 MiB requested target instead of staying
+        // at 26 MiB.
+        BatchDesc floorBatch;
+        KVCacheDesc floorDesc;
+        floorDesc.capacity = 16 * 24;
+        floorDesc.historyLength = floorDesc.capacity - 16;
+        floorBatch.kvCaches.push_back(floorDesc);
+        size_t const flooredTarget = size_t{24} << 20;
+        EXPECT_TRUE(mgr2->resize(kHotLevel, flooredTarget, /*bestEfforts=*/true, {floorBatch}));
+        EXPECT_EQ(mgr2->getQuota(kHotLevel), flooredTarget);
+        EXPECT_GE(st2.getStatistics(kHotLevel, pgA).total, 25);
+        EXPECT_LT(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
+
+        // Floor exceeding a group's current size: cap each group's floor at its current capacity so
+        // an oversized constraint does not steal budget from other elastic groups or throw.
+        EXPECT_TRUE(mgr2->resize(kHotLevel, initQuota2, /*bestEfforts=*/true));
+        BatchDesc hugeBatch;
+        KVCacheDesc hugeDesc;
+        hugeDesc.capacity = 16 * static_cast<int>(initSlotsA + 16);
+        hugeDesc.historyLength = hugeDesc.capacity - 16;
+        hugeBatch.kvCaches.push_back(hugeDesc);
+        EXPECT_TRUE(mgr2->resize(kHotLevel, flooredTarget, /*bestEfforts=*/true, {hugeBatch}));
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgA).total, initSlotsA);
+        EXPECT_EQ(mgr2->getQuota(kHotLevel), flooredTarget);
+        EXPECT_LT(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
+
+        // Invalid minBatchConstraints (history > capacity) and non-best-effort / cold-level usage
+        // must be rejected rather than silently ignored.
+        BatchDesc invalidBatch;
+        KVCacheDesc invalidDesc;
+        invalidDesc.capacity = 16;
+        invalidDesc.historyLength = 32;
+        invalidBatch.kvCaches.push_back(invalidDesc);
+        EXPECT_THROW(mgr2->resize(kHotLevel, flooredTarget, /*bestEfforts=*/true, {invalidBatch}), std::exception);
+        EXPECT_THROW(mgr2->resize(kHotLevel, flooredTarget, /*bestEfforts=*/false, {floorBatch}), std::exception);
     }
 }
 
@@ -2131,8 +2203,8 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
     // hostSparsePoolQuota / HostMem::mVmSize instead of throwing an uncaught reservation error.
     {
         auto config = makeSparseTieredConfig();
-        size_t const sparseQuota = size_t{64} << 20;
-        config.hostSparsePoolQuota = sparseQuota;
+        constexpr size_t kSparseQuota = size_t{64} << 20;
+        config.hostSparsePoolQuota = kSparseQuota;
         config.cacheTiers[0] = GpuCacheTierConfig{size_t{4} << 20};
         auto manager = std::make_shared<KvCacheManager>(std::move(config));
         auto const& storage = manager->storage();
@@ -2142,7 +2214,7 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
         EXPECT_NO_THROW((void) manager->resize(kHotLevel, size_t{128} << 20, /*bestEfforts=*/true));
         SlotCount const expandedSlots = storage.getStatistics(kHotLevel, hotPg).total;
         EXPECT_GE(expandedSlots, initialSlots);
-        EXPECT_LE(static_cast<size_t>(expandedSlots) * (size_t{2} << 20), sparseQuota);
+        EXPECT_LE(static_cast<size_t>(expandedSlots) * (size_t{2} << 20), kSparseQuota);
         // Repeating once capped makes no further progress and returns false without throwing.
         EXPECT_FALSE(manager->resize(kHotLevel, size_t{256} << 20, /*bestEfforts=*/true));
         EXPECT_EQ(storage.getStatistics(kHotLevel, hotPg).total, expandedSlots);

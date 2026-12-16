@@ -434,7 +434,12 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
 
 - Every cache level has storage and a per-level eviction controller; each pool
   group has a priority-sorted set of LRU queues. Lower priority is evicted first,
-  then least-recently-used within that priority.
+  then least-recently-used within that priority. Exception: best-effort live tail
+  shrink (`adjustCacheLevelBestEfforts()` / `resize(bestEfforts=true)`) discards
+  unreferenced tail `DROPPABLE` pages by slot position regardless of priority or
+  LRU, without offloading them to colder tiers, and erases any retained disk
+  copies for destroyed pages; committed chains spanning another level, pool
+  group, or locality domain are kept intact.
 - Hot-tier pool groups are sized by ratio: per-lifecycle demand (from
   `initialPoolRatio`, `typicalStep`, `constraints` or the tuner's averages)
   becomes a byte ratio that splits the GPU quota above the constraint floors in
@@ -444,7 +449,7 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   tail shrink/grow while `ACTIVE` caches exist) and for tuner
   targets (`constrainPoolGroupRatio()`). A region with
   `RegionConfig::fixedSlotCount` instead gets a pool group of its own with
-  exactly that many slots (`StorageConfig::fixedSlotCounts`). All three call
+  exactly that many slots (`StorageConfig::fixedSlotCounts`). All four call
   sites take fixed groups out of the quota first and split the rest by ratio;
   their ratio entries are ignored, `adjust()` never resizes them, and their tuner
   target is their actual size. The fixed count is also the group's entry in

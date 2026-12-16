@@ -211,17 +211,19 @@ public:
         return localIndex(slot);
     }
 
-    // Global slot id at `localIdx` (uses the domain's SlotIdMap when localized).
+    //! Global slot id at `localIdx` (uses the domain's SlotIdMap when localized).
     [[nodiscard]] SlotId slotIdOf(LocalSlotIndex localIdx) const noexcept
     {
         return slotId(localIdx);
     }
 
+    //! Mapping between local domain indices and global slot ids, or nullptr when unlocalized.
     [[nodiscard]] SlotIdMap const* slotMap() const noexcept
     {
         return mSlotMap;
     }
 
+    //! Whether local slot index `localIdx` is currently allocated (not free/recycled).
     [[nodiscard]] bool isOccupiedLocal(LocalSlotIndex localIdx) const noexcept
     {
         return localIdx >= SlotCount{0} && localIdx < mCapacity && mOccupiedMask.get(toSizeT(localIdx));
@@ -678,8 +680,9 @@ public:
     //! Wait for all backing before publishing a completed memory restoration.
     void waitUsable() const;
 
-    //! Smallest slot count >= `minNumSlots` that keeps every host-backed pool's surviving
-    //! CUDA registrations intact during a live tail shrink.
+    //! Smallest slot count >= `minNumSlots` whose primary-medium byte size stays aligned with
+    //! every host-backed pool's existing CUDA registration boundaries (assuming the caller snaps
+    //! the shrink cutoff accordingly).
     [[nodiscard]] SlotCount safeLiveShrinkSlots(SlotCount minNumSlots);
 
     // Addresses for all pools at a given slot id.

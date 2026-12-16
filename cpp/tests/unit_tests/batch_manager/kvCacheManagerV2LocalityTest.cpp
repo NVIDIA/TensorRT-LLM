@@ -602,6 +602,18 @@ TEST_F(KvCacheManagerV2MockLocalityTest, BestEffortsResizeWithActiveCacheAcrossD
     auto const pages0Before = copyPages(*cache0);
     auto const pages1Before = copyPages(*cache1);
 
+    // Poison the highest localized tail slot before shrinking so the post-expand zero check below
+    // verifies zeroGpuSlotRange actually zeroes regrown physical chunks rather than reading fresh
+    // untouched memory.
+    auto const poisonedTailSlotId = storage.slotRanges(pgIdx, kHotLevel).back().end - SlotCount{1};
+    size_t const slotBytes = storage.slotSize(kHotLevel, pgIdx).at(PoolIndex{0});
+    {
+        auto const tailAddr
+            = std::get<MemAddress>(storage.slotAddress(kHotLevel, pgIdx, SlotId{poisonedTailSlotId}, PoolIndex{0}));
+        ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(tailAddr), 0xFF, slotBytes, mStream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    }
+
     EXPECT_TRUE(manager->resize(kHotLevel, initialQuota / 2, /*bestEfforts=*/true));
     EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota / 2);
     EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{0}).total, initialDomain0Slots / 2);
@@ -618,10 +630,8 @@ TEST_F(KvCacheManagerV2MockLocalityTest, BestEffortsResizeWithActiveCacheAcrossD
 
     // Verify regrown localized GPU slots are zeroed (no stale bytes exposed in masked attention tails).
     {
-        auto const regrownSlotId = storage.slotRanges(pgIdx, kHotLevel).back().end - SlotCount{1};
         auto const regrownAddr
-            = std::get<MemAddress>(storage.slotAddress(kHotLevel, pgIdx, SlotId{regrownSlotId}, PoolIndex{0}));
-        size_t const slotBytes = storage.slotSize(kHotLevel, pgIdx).at(PoolIndex{0});
+            = std::get<MemAddress>(storage.slotAddress(kHotLevel, pgIdx, SlotId{poisonedTailSlotId}, PoolIndex{0}));
         std::vector<uint8_t> readBack(slotBytes, 0x55);
         ASSERT_EQ(
             cudaMemcpy(readBack.data(), reinterpret_cast<void const*>(regrownAddr), slotBytes, cudaMemcpyDeviceToHost),
@@ -647,11 +657,22 @@ TEST_F(KvCacheManagerV2MockLocalityTest, BestEffortsResizeWithActiveCacheAcrossD
     EXPECT_TRUE(manager->resize(kHotLevel, cappedTarget, /*bestEfforts=*/true));
     EXPECT_LE(manager->getQuota(kHotLevel), cappedTarget);
     EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{0}).total, initialDomain0Slots);
+    EXPECT_LT(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{1}).total, initialDomain1Slots);
     EXPECT_EQ(copyPages(*pin0), pin0PagesBefore);
     EXPECT_EQ(copyPages(*cache0), pages0Before);
     EXPECT_EQ(copyPages(*cache1), pages1Before);
 
+    // Release pin0 while domains remain unbalanced (domain 0 at full size, domain 1 shrunk) and
+    // verify a further best-effort shrink computes per-domain targets cleanly and reaches target.
     pin0->close();
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    EXPECT_TRUE(manager->resize(kHotLevel, initialQuota / 2, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota / 2);
+    EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{0}).total, initialDomain0Slots / 2);
+    EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx, LocalityDomainId{1}).total, initialDomain1Slots / 2);
+    EXPECT_EQ(copyPages(*cache0), pages0Before);
+    EXPECT_EQ(copyPages(*cache1), pages1Before);
+
     cache0->close();
     cache1->close();
 }
