@@ -105,7 +105,7 @@ through hooks that name no family:
 | A standalone drafter's KV layers | `KimiK3HybridCacheManager` (`accepts_appended_draft_layers`) | `_append_layers()` extends the layer masks, `_bind_appended_layers()` maps them to local layers |
 | GDN in-forward snapshots | `Qwen35HybridCacheManager` owns `InforwardSnapshots` (`modules/fla/inforward_snapshot.py`); `GDNMambaMetadata` plans the split | `_setup_model_state()`, `prepare_resources()`, `shutdown()`; the executor and scheduler read `inforward_snapshot_rows` (0 on `KVCacheManagerV2`) |
 | GDN mixer state (iteration context, state-reset gate, aligned decode slots) | `GDNMambaMetadata` | `prepare()`, `prepare_steady_gen_step()` |
-| KDA 2FP4 history table | `KDA2Fp4LiveHistory` (`modules/kimi_kda/replay_region.py`): one row per resident request, plus one scratch row shared by the context-only requests of disaggregated serving | `_get_reserved_device_bytes()` and its estimate twin `_estimate_reserved_device_bytes()` (see below) |
+| KDA 2FP4 history table | `KDA2Fp4LiveHistory` (`modules/kimi_kda/replay_region.py`): one row per resident request, including requests awaiting the PP termination vote on disaggregated workers with block reuse, plus one shared scratch row for context-only requests in disaggregated serving | `_get_reserved_device_bytes()` and its estimate twin `_estimate_reserved_device_bytes()` (see below) |
 
 State beside the pools reaches the memory budget in one of three ways:
 

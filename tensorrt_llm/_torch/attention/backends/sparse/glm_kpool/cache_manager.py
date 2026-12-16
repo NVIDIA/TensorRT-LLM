@@ -161,7 +161,6 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
         )
         self._mamba_ssm_stochastic_rounding = pool_args.pop("mamba_ssm_stochastic_rounding", False)
         self.kda_context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
-        self._kda_is_disagg = bool(pool_args.get("is_disagg", False))
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay

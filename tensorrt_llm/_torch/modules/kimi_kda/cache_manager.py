@@ -25,15 +25,16 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.fp4_mla_layout_hooks import Fp4MlaL
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheLayerSpec,
+    _max_admissible_sequences,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
     MambaLayerCache,
     MambaStateLayout,
     _get_local_mamba_cache_layout,
-    _get_num_cuda_graph_padding_dummy_slots,
     _host_slots_to_device,
     _is_disagg_context_server,
+    _num_reserved_dummy_slots,
     _promote_intermediate_states,
     _reset_mamba_seed_buffer,
     _resolve_base_geometry_from_source,
@@ -1526,6 +1527,43 @@ class KDA2Fp4ReplayState(KDAReplayState):
             + layers * DESC_FIELDS * torch.int64.itemsize
         )
 
+    @staticmethod
+    def _history_capacity(
+        max_batch_size: int,
+        mapping: Mapping,
+        *,
+        is_disagg: bool,
+        enable_block_reuse: bool,
+        gen_preemption_headroom: int,
+        dummy_slots: int,
+    ) -> int:
+        """Rows for requests and reserved dummies, excluding the shared context scratch row."""
+        # With block reuse, disaggregated PP retains finished requests until every
+        # stage votes to release them. New admissions can already own history rows.
+        wait_for_vote = is_disagg and mapping.has_pp() and enable_block_reuse
+        return dummy_slots + _max_admissible_sequences(
+            max_batch_size,
+            mapping,
+            is_disagg=wait_for_vote,
+            # Ordinary overlap and transfers retain KV indices, not live histories.
+            disable_overlap_scheduler=True,
+            gen_preemption_headroom=gen_preemption_headroom,
+        )
+
+    def make_live_history(self, manager: MambaHybridCacheManagerV2) -> KDA2Fp4LiveHistory:
+        """Build the generation-local history table before the V2 pools are sized."""
+        capacity = self._history_capacity(
+            manager.max_batch_size,
+            manager.mapping,
+            is_disagg=manager.is_disagg,
+            enable_block_reuse=manager.kv_cache_config.enable_block_reuse,
+            gen_preemption_headroom=manager.gen_preemption_headroom,
+            dummy_slots=manager._num_reserved_dummy_slots,
+        )
+        return KDA2Fp4LiveHistory(
+            self, manager._state_layout, capacity, scratch_row=manager.is_disagg
+        )
+
     def reserved_gpu_bytes(self, context: MambaStateLayout) -> int:
         """The live history table and the per-batch buffers ``bind`` allocates beside the pools."""
         if not context.mamba_pp_layers:
@@ -1538,13 +1576,17 @@ class KDA2Fp4ReplayState(KDAReplayState):
 
     @staticmethod
     def estimate_reserved_bytes(
-        model_config: ModelConfig, mapping: Mapping, max_batch_size: int, **kwargs
+        model_config: ModelConfig,
+        mapping: Mapping,
+        max_batch_size: int,
+        *,
+        kv_cache_config: KvCacheConfig,
+        **kwargs,
     ) -> int:
         """Estimated ``reserved_gpu_bytes`` of a 2FP4 manager not yet built.
 
-        The table holds a row for every resident request and reserved dummy slot,
-        plus, in disaggregated serving, the context-only requests' scratch row.
-        A disaggregated context worker keeps no history.
+        Disaggregated serving adds a scratch row for context-only requests.
+        A dedicated context worker keeps no history.
         """
         if _is_disagg_context_server(kwargs.get("is_disagg", False)):
             return 0
@@ -1567,13 +1609,15 @@ class KDA2Fp4ReplayState(KDAReplayState):
                 tokens_per_gen_step, heads, head_dim
             ).values()
         )
-        rows = (
-            max_batch_size * mapping.pp_size
-            + int(kwargs.get("gen_preemption_headroom", 0))
-            + _get_num_cuda_graph_padding_dummy_slots(spec_config, max_batch_size)
-            + int(mapping.enable_attention_dp)
-            + int(bool(kwargs.get("is_disagg", False)))
-        )
+        is_disagg = bool(kwargs.get("is_disagg", False))
+        rows = KDA2Fp4ReplayState._history_capacity(
+            max_batch_size,
+            mapping,
+            is_disagg=is_disagg,
+            enable_block_reuse=kv_cache_config.enable_block_reuse,
+            gen_preemption_headroom=int(kwargs.get("gen_preemption_headroom", 0)),
+            dummy_slots=_num_reserved_dummy_slots(spec_config, max_batch_size, mapping),
+        ) + int(is_disagg)
         return rows * local_layers * row_bytes + KDA2Fp4ReplayState._batch_buffer_bytes(
             local_layers, max_batch_size, tokens_per_gen_step, 3 * heads * head_dim
         )
@@ -2196,12 +2240,7 @@ class KDAReplayHost(_KDAReplayHostBase):
         if self._kda_replay is None or not self.mamba_pp_layers:
             return providers
         if isinstance(self._kda_replay, KDA2Fp4ReplayState):
-            self._kda_replay_region = KDA2Fp4LiveHistory(
-                self._kda_replay,
-                self._state_layout,
-                self._max_resident_sequences() + self._num_reserved_dummy_slots,
-                scratch_row=self._kda_is_disagg,
-            )
+            self._kda_replay_region = self._kda_replay.make_live_history(self)
             return providers
         self._kda_replay_region = KDAReplayRegion(
             self._kda_replay,
@@ -2478,7 +2517,7 @@ class KDAReplayHost(_KDAReplayHostBase):
         if not kv_cache_config.mamba_state_config.kda_2fp4_replay:
             return 0
         return KDA2Fp4ReplayState.estimate_reserved_bytes(
-            model_config, mapping, max_batch_size, **kwargs
+            model_config, mapping, max_batch_size, kv_cache_config=kv_cache_config, **kwargs
         )
 
     @classmethod
@@ -2683,7 +2722,6 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         self._draft_layer_specs = tuple(layer_specs or ())
         self._mamba_ssm_stochastic_rounding = pool_args.pop("mamba_ssm_stochastic_rounding", False)
         self.kda_context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
-        self._kda_is_disagg = bool(pool_args.get("is_disagg", False))
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay

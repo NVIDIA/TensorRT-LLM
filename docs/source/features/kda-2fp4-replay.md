@@ -114,8 +114,12 @@ supported by V2 transfer. A context worker (`TRTLLM_DISAGG_ROLE=context`)
 allocates no K/U/G history and skips generation warmup and capture. It
 rejects real generation requests; attention-DP padding rows are still
 allowed. On a generation worker, the history table holds one row per resident
-request, independently of the number of V2 prefix-cache snapshot slots. New and
-transferred requests begin with empty histories.
+request, independently of the number of V2 prefix-cache snapshot slots. With
+pipeline parallelism and block reuse enabled, finished requests retain their
+rows until all stages agree to release them. The generation worker therefore
+reserves room for two batches per pipeline stage instead of one. Preemption
+headroom and dummy slots are counted once. New and transferred requests
+begin with empty histories.
 
 Speculative backends other than DSpark, DSpark confidence scheduling, a KDA
 gate lower bound other than -5 with DSpark, beam search, non-BF16 activations,

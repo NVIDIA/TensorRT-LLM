@@ -191,8 +191,9 @@ class KDA2Fp4LiveHistory:
     A request gets a history row when it is first prepared and returns it when
     it is suspended or released. Suspension first commits the row's pending
     entries into the request's checkpoint (``KDA2Fp4ReplayState.flush``), so a
-    suspended request needs no history and the table holds one row per resident
-    request, however many requests are suspended. It declares no region: the
+    suspended request needs no history. With disaggregated pipeline parallelism
+    and block reuse, finished requests hold their rows until the pipeline
+    stages agree to release them. The table declares no region: the
     table and the per-batch buffers are reserved from the device budget before
     the pools are sized.
 
@@ -204,7 +205,7 @@ class KDA2Fp4LiveHistory:
     Args:
         state: The selected 2FP4 replay state.
         context: Rank-local recurrent geometry, before pool allocation.
-        capacity: Rows for every resident request and reserved dummy slot.
+        capacity: Rows for active, paused and retiring requests and reserved dummies.
         scratch_row: Add the shared row for context-only requests.
     """
 

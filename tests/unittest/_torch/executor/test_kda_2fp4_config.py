@@ -177,27 +177,99 @@ def _dspark(**fields) -> DSparkDecodingConfig:
     )
 
 
+@pytest.mark.parametrize("manager", ["kimi_k3", "glm5_next"])
+@pytest.mark.parametrize(
+    "disagg, reuse, request_rows",
+    [(True, True, 8), (True, False, 4), (False, True, 4)],
+)
+def test_2fp4_pp_history_rows(
+    monkeypatch: pytest.MonkeyPatch, manager: str, disagg: bool, reuse: bool, request_rows: int
+) -> None:
+    """At B=2, PP=2, a termination vote can retain four rows while four more are admitted."""
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextCacheManager
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDA2Fp4ReplayState
+    from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDA2Fp4LiveHistory
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    cls = KimiK3HybridCacheManager if manager == "kimi_k3" else Glm5NextCacheManager
+    mapping = Mapping(world_size=2, pp_size=2)
+    config = _cache_config(enable_block_reuse=reuse)
+    mgr = object.__new__(cls)
+    mgr.mapping = mapping
+    mgr.kv_cache_config = config
+    mgr.max_batch_size = 2
+    mgr.gen_preemption_headroom = 1
+    mgr.is_disagg = disagg
+    mgr._num_reserved_dummy_slots = 1
+    mgr.mamba_pp_layers = [0]
+    mgr._state_layout = SimpleNamespace(
+        mamba_pp_layers=(0,),
+        ssm_state_shape=(4, 1, STATE_BYTES_PER_HEAD),
+        conv_state_shape=(3 * 4 * 128, 3),
+        max_batch_size=2,
+    )
+    mgr._kda_replay = KDA2Fp4ReplayState(None)
+    mgr._region_providers()
+    live = mgr._kda_replay_region
+    assert isinstance(live, KDA2Fp4LiveHistory)
+    live.bind(None, {}, (), batch_capacity=2, device=torch.device("cpu"))
+    indices = torch.zeros(2, dtype=torch.int32)
+    # Keep the previous microbatches' rows until the vote, plus one paused request and a dummy.
+    ids = list(range(request_rows + 2))
+    for i in range(0, len(ids), 2):
+        batch = [
+            SimpleNamespace(py_request_id=j, is_context_only_request=False) for j in ids[i : i + 2]
+        ]
+        live.prepare(batch, {}, indices, indices, num_contexts=0, skip_unchanged=False)
+    assert len(set(live.request_indices(ids))) == len(ids) == live.capacity
+    assert mgr._kda_replay.live_capacity == live.capacity + int(disagg)
+    assert (
+        cls._estimate_reserved_device_bytes(
+            _model_config(),
+            mapping,
+            max_batch_size=2,
+            kv_cache_config=config,
+            is_disagg=disagg,
+            gen_preemption_headroom=1,
+        )
+        == live.reserved_gpu_bytes()
+    )
+
+
 @pytest.mark.parametrize(
     "spec_config, message",
     [
-        (MTPDecodingConfig(max_draft_len=3), "DSpark only"),
-        (_dspark(max_draft_len=8), "1..7"),
+        (
+            MTPDecodingConfig(max_draft_len=3),
+            "KDA 2FP4 speculative decoding currently supports DSpark only",
+        ),
+        (_dspark(max_draft_len=8), r"KDA 2FP4 DSpark requires 1\.\.7 draft tokens"),
         (
             _dspark(
                 enable_confidence_scheduling=True, confidence_cost_table_path="/tmp/dummy_costs"
             ),
-            "enable_confidence_scheduling",
+            r"KDA 2FP4 DSpark does not support speculative_config\.enable_confidence_scheduling",
         ),
     ],
     ids=["mtp", "eight-drafts", "confidence-scheduling"],
 )
 def test_2fp4_speculation_is_rejected_before_the_weights_load(spec_config, message) -> None:
+    from tensorrt_llm._torch.modules.kimi_kda.kda_2fp4 import validate_speculative_config
+
+    # Satisfy DSpark's own padding requirement so only the 2FP4 rule can reject scheduling.
+    args = dict(
+        model="/tmp/dummy_model",
+        speculative_config=spec_config,
+        cuda_graph_config={"enable_padding": True},
+    )
+    TorchLlmArgs(**args)
     with pytest.raises(ValueError, match=message):
-        TorchLlmArgs(
-            model="/tmp/dummy_model",
-            kv_cache_config=_cache_config(),
-            speculative_config=spec_config,
-        )
+        TorchLlmArgs(kv_cache_config=_cache_config(), **args)
+    with pytest.raises(ValueError, match=message):
+        validate_speculative_config(spec_config)
+
+
+def test_2fp4_accepts_linear_dspark() -> None:
     TorchLlmArgs(
         model="/tmp/dummy_model",
         kv_cache_config=_cache_config(),
