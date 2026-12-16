@@ -541,14 +541,13 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
 
 
 def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_inputs: list) -> None:
-    """The algorithm-only recipe uses FP8 PV and a shared basis, and reaches the kernels with the
-    modality-weighted Grams of its sampling defaults."""
+    """The default recipe reaches the kernels with the modality-weighted Grams and K mean."""
     device = require_deco_kernels()
     config = AttentionConfig.model_validate(
         {"backend": "CUTEDSL", "quant_attention_config": {"algorithm": "deco_attention"}}
     )
     recipe = config.quant_attention_config
-    assert isinstance(recipe, DeCoQuantAttentionConfig)
+    assert isinstance(recipe, DeCoQuantAttentionConfig) and recipe.qk_smoothing
     attn = create_attention(
         backend="CUTEDSL", layer_idx=0, num_heads=2, head_dim=HEAD_DIM, attention_config=config
     )
@@ -565,7 +564,7 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
     actual = attn.forward(q, k, v, token_tags=tags, key_padding_mask=mask)
     rows, lengths, grams = kernel_inputs[-1]
     assert rows is None and lengths.tolist() == [valid]
-    expected_grams = deco_attention.modality_grams(
+    expected_grams, expected_k_mean = deco_attention.modality_grams_and_k_mean(
         q,
         k,
         tags,
@@ -576,7 +575,15 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
     )
     torch.testing.assert_close(grams, expected_grams, rtol=0, atol=0)
     expected = _kernels(
-        q, k, v, recipe.v_dtype, grams=expected_grams, bases="shared", valid_seq_lens=lengths
+        q,
+        k,
+        v,
+        recipe.v_dtype,
+        grams=expected_grams,
+        bases="shared",
+        valid_seq_lens=lengths,
+        qk_smoothing=True,
+        k_mean=expected_k_mean,
     )
     assert torch.equal(actual, expected)
     assert not expected[:, valid:].any()
@@ -726,10 +733,10 @@ def test_deco_mask_holes_follow_the_valid_prefix(
 def test_deco_zero_rank_skips_sampling(
     require_deco_kernels, kernel_inputs: list, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With both compensation terms disabled, tags need no sample and padding still applies."""
+    """With zero ranks and no Q/K smoothing, DeCo draws no sample and still applies padding."""
     device = require_deco_kernels()
     q, k, v = _random_qkv(1, 512, 2, device)
-    attn = _backend(2, DeCoQuantAttentionConfig(q_channels=0, k_channels=0))
+    attn = _backend(2, DeCoQuantAttentionConfig(q_channels=0, k_channels=0, qk_smoothing=False))
     tags = torch.arange(512, device=device) % 3
     mask = torch.arange(512, device=device)[None] < 400
 
@@ -1011,7 +1018,9 @@ def test_deco_compensation_fields_follow_the_scores(
     out = _backend(num_heads, recipe).forward(q, k, v)
 
     _assert_follows_the_scores(out, q, k, v)
-    assert torch.equal(out, _kernels(q, k, v, v_dtype, rank=rank, bases="shared"))
+    assert torch.equal(
+        out, _kernels(q, k, v, v_dtype, rank=rank, bases="shared", qk_smoothing=True)
+    )
     assert not torch.equal(out, _backend(num_heads, _kernel_recipe(v_dtype)).forward(q, k, v))
 
 
@@ -2693,6 +2702,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             q_channels=rank[0],
             k_channels=rank[1],
             basis=basis_kind,
+            qk_smoothing=False,
         )
         cfg_on = DeCoQuantAttentionConfig(
             qk_dtype=qk_dtype,
@@ -2741,6 +2751,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             q_sample_rate=0.25,
             k_sample_rate=0.5,
             min_sample_rows=128,
+            qk_smoothing=False,
         )
         cfg_ut_on = DeCoQuantAttentionConfig(
             qk_dtype="mxfp8",
@@ -2807,7 +2818,11 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
             ((32, 32), "separate", False, False),
         ):
             cfg_off = DeCoQuantAttentionConfig(
-                v_dtype=v_dtype, q_channels=rank[0], k_channels=rank[1], basis=basis_kind
+                v_dtype=v_dtype,
+                q_channels=rank[0],
+                k_channels=rank[1],
+                basis=basis_kind,
+                qk_smoothing=False,
             )
             cfg_on = DeCoQuantAttentionConfig(
                 v_dtype=v_dtype,

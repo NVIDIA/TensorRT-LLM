@@ -338,7 +338,7 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         ),
     )
     qk_smoothing: bool = Field(
-        False,
+        True,
         strict=True,
         status="prototype",
         description=(

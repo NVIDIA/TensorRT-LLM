@@ -43,7 +43,7 @@ A recipe names its algorithm and its Q/K and V formats. The Fields column lists 
 | `CUTEDSL` | `bf16` | `fp8` | — | QK16PV8 |
 | `CUTEDSL` | `mxfp8` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | MXFP8 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | NVFP4 Q/K |
-| `CUTEDSL` | `nvfp4` (default) or `mxfp8` (SM100/SM103/SM107) | `fp8` (default) or `nvfp4` (SM120 only) | `q_channels`, `k_channels` in nonnegative multiples of 16 or `null`<br>`basis`: `"shared"` (default), `"separate"`<br>`qk_smoothing`: `false` (default) or `true`<br>`q_sample_rate`, `k_sample_rate` in (0, 1]<br>`min_sample_rows` ≥ 1 (integer) | DeCo-Attention (`algorithm: deco_attention`). See [`DeCoQuantAttentionConfig` field defaults](#configuration-surface). |
+| `CUTEDSL` | `nvfp4` (default) or `mxfp8` (SM100/SM103/SM107) | `fp8` (default) or `nvfp4` (SM120 only) | `q_channels`, `k_channels` in nonnegative multiples of 16 or `null`<br>`basis`: `"shared"` (default), `"separate"`<br>`qk_smoothing`: `true` (default) or `false`<br>`q_sample_rate`, `k_sample_rate` in (0, 1]<br>`min_sample_rows` ≥ 1 (integer) | DeCo-Attention (`algorithm: deco_attention`). See [`DeCoQuantAttentionConfig` field defaults](#configuration-surface). |
 | `FLASHINFER` | `mxfp8` | `fp8` | — | MXFP8 Q/K |
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |
@@ -63,7 +63,7 @@ Video quality is generally more sensitive to BMM1 accuracy than BMM2 accuracy, s
 - The `CUDNN` backend requires Q/K and V to use the same format. Use `fp8` for per-tensor scaling or `mxfp8` for block scaling.
 - For VC-Attention (`algorithm: vc_attention`), `repair_budget: 0.005` (0.5% of the tokens as repair rows) runs faster than the default tile means at unchanged quality; `0.005` to `0.02` is the useful range.
 - For `CUTEDSL` MXFP8 or NVFP4 recipes, `v_scale_granularity: per_channel` uses a separate V scale per head and channel, while `v_scale_granularity: per_tensor` uses one tensor-wide V scale. Try the per-channel variant when the tensor-wide scale loses quality.
-- DeCo-Attention (`algorithm: deco_attention`) defaults to NVFP4 Q/K with FP8 PV and a shared compensation basis on all supported GPUs. It also takes `basis: separate`, `qk_smoothing: true` and, on SM100/SM103/SM107, MXFP8 Q/K. See [Tuning DeCo-Attention](#tuning-deco-attention) for quality and latency trade-offs.
+- DeCo-Attention (`algorithm: deco_attention`) defaults to NVFP4 Q/K with FP8 PV, a shared compensation basis and Q/K smoothing on all supported GPUs. It also takes `basis: separate`, `qk_smoothing: false` and, on SM100/SM103/SM107, MXFP8 Q/K. See [Tuning DeCo-Attention](#tuning-deco-attention) for quality and latency trade-offs.
 
 After a recipe meets the quality target, benchmark its end-to-end throughput with the production workload.
 
@@ -107,7 +107,7 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `q_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels for the Q-residual term (`null` selects the GPU/`qk_dtype` default; `0` drops the term). |
 | `k_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels for the K-residual term (`null` selects the GPU/`qk_dtype` default; `0` drops the term). |
 | `basis` | `"shared" \| "separate"` | `"shared"` | `shared`: one basis from the trace-normalized Q + K Gram sum; `separate`: the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix. |
-| `qk_smoothing` | bool | `False` | Fuse K-smoothing (subtracting sampled K channel mean) and per-channel RMS Q/K equalization (clamped to `[1/32, 32]`) before Hadamard rotation. |
+| `qk_smoothing` | bool | `True` | Fuse K-smoothing (subtracting sampled K channel mean) and per-channel RMS Q/K equalization (clamped to `[1/32, 32]`) before Hadamard rotation. |
 | `q_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the Q Gram sample budget. |
 | `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the K Gram sample budget. |
 | `min_sample_rows` | int ≥ 1 | `1024` | Minimum sample budget per Gram matrix. |
@@ -427,7 +427,7 @@ Start with the minimal YAML above and check that the target layer runs DeCo. Sel
 | Goal | What to change under `quant_attention_config` |
 |---|---|
 | Flexibly trade QK width vs fidelity | Tune `q_channels` and `k_channels` in multiples of 16 within the GPU/`qk_dtype` ceiling (NVFP4: up to 128 total on SM100/SM103/SM107 and 64 on SM120; MXFP8: up to 64 total on SM100/SM103/SM107). Even splits work well: for example, raise NVFP4 from `32/32` to `64/64` on SM100/SM103 for higher fidelity, lower NVFP4 from `64/64` to `32/32` on SM107 for lower latency, or switch to `qk_dtype: mxfp8` (`16/16`, `32/32`, or uncompensated `0/0`) when higher Q/K precision is needed. |
-| Mitigate channel outliers or large K offsets | Set `qk_smoothing: true` to fuse K-centering and per-channel RMS Q/K equalization (clamped to `[1/32, 32]`) into preparation. Works for both compensated and `(0, 0)` ranks with no attention-kernel overhead. |
+| Mitigate channel outliers or large K offsets | Keep the default `qk_smoothing: true`, which fuses K-centering and per-channel RMS Q/K equalization (clamped to `[1/32, 32]`) into preparation. Works for both compensated and `(0, 0)` ranks with no attention-kernel overhead. |
 | Handle asymmetric Q/K distributions (e.g., multimodal sequences) | Set `basis: separate` so each residual term projects onto the leading eigenvectors of the other operand's Gram matrix. When K spans a wider or more diverse distribution than Q, also raise `k_sample_rate` (or `q_sample_rate` symmetrically) for denser Gram estimation. |
 | Reduce preparation time | Lower `q_sample_rate` and `k_sample_rate` together. With the default `min_sample_rows: 1024`, halving both rates from 1/64 to `0.0078125` (1/128) cuts each sample budget from 2,048 to 1,024 at a padded length of 131,072. At 65,536 both rates give 1,024, so a smaller budget also requires lowering `min_sample_rows`. |
 | Prioritize throughput on RTX Blackwell (SM120) | Try `v_dtype: nvfp4`. Compare outputs per second at your production batch size and LPIPS against the `v_dtype: fp8` default. |
