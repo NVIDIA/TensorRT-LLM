@@ -354,6 +354,51 @@ def test_ulysses_ce_pre_boundary_oom_is_terminal(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("heads", "groups", "reserved", "message"),
+    (
+        (3, (1,), True, "must be divisible"),
+        (4, (1,), True, "must be positive and sum"),
+        (4, (2,), False, "must be reserved"),
+    ),
+)
+def test_ulysses_ce_pre_send_validation_preserves_value_error(
+    heads: int, groups: tuple[int, ...], reserved: bool, message: str
+) -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.ulysses_ce_exchange import ulysses_ce_exchange
+
+    pool = SimpleNamespace(world_size=2, rank=0, reserved=reserved, slot_nbytes=128, channels=3)
+    transport = SimpleNamespace(pool=pool, interrupted=False, push=MagicMock())
+    q = torch.empty((1, 2, heads, 2), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match=message):
+        ulysses_ce_exchange(transport, q, q, q, groups, lambda **_: q, heads_first=False)
+    transport.push.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_ulysses_ce_value_error_after_boundary_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+
+    ce_module = importlib.import_module(
+        "tensorrt_llm._torch.visual_gen.parallel.ulysses_ce_exchange"
+    )
+
+    transport = SimpleNamespace(interrupted=False)
+    failure = ValueError("attention rejected a head group")
+
+    def fail_after_boundary(*_args: object, **_kwargs: object) -> None:
+        transport.interrupted = True
+        raise failure
+
+    monkeypatch.setattr(ce_module, "_ulysses_ce_exchange", fail_after_boundary)
+    q = torch.empty((1, 2, 4, 2), dtype=torch.bfloat16)
+    with pytest.raises(CeTransportUnrecoverableError, match="restart the process group") as error:
+        ce_module.ulysses_ce_exchange(transport, q, q, q, (2,), lambda **_: q, heads_first=False)
+    assert error.value.__cause__ is failure
+
+
+@pytest.mark.cpu_only
 def test_post_load_weights_prepares_ce_after_transformer() -> None:
     events = []
     pipeline = object.__new__(BasePipeline)

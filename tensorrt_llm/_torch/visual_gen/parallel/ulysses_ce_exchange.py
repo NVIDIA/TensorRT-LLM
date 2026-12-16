@@ -77,7 +77,7 @@ def ulysses_ce_exchange(
     heads_first: bool,
     **kwargs: Any,
 ) -> torch.Tensor:
-    """Run a CE exchange; any exception after acquisition requires group retirement."""
+    """Run a CE exchange; failures after the boundary starts require group retirement."""
     try:
         return _ulysses_ce_exchange(
             transport, q, k, v, groups, attention_fn, heads_first=heads_first, **kwargs
@@ -85,6 +85,9 @@ def ulysses_ce_exchange(
     except CeTransportUnrecoverableError:
         raise
     except Exception as exc:
+        if isinstance(exc, ValueError) and not transport.interrupted:
+            # Invalid local inputs and an unreserved pool are rejected before any CE send.
+            raise
         # A peer may already be waiting on this rank's flag. A local recovery
         # collective could deadlock if another rank reached the completion fence.
         raise CeTransportUnrecoverableError(
