@@ -991,6 +991,13 @@ class DecoderModelForCausalLM(nn.Module,
         """
         return None
 
+    @staticmethod
+    def get_attention_backend_cls(
+            pretrained_config: Any,
+            attn_backend: str = "TRTLLM") -> Optional[type]:
+        """Return a model-selected attention backend class for workspace queries, or ``None``."""
+        return None
+
     @classmethod
     def get_preferred_transceiver_runtime(
             cls,
@@ -1583,6 +1590,26 @@ def resolve_recurrent_kv_cache_manager_cls(
     if get_cls is None:
         return None
     return get_cls(pretrained_config)
+
+
+def resolve_attention_backend_cls(model_config: Any) -> Optional[type]:
+    """Return a model-declared attention backend class for ``model_config``, or ``None``."""
+    pretrained_config = getattr(model_config, 'pretrained_config', None)
+    attn_backend = getattr(model_config, 'attn_backend', 'TRTLLM')
+    target = getattr(model_config, 'modeling_v2_target', None)
+    if isinstance(target, type):
+        get_backend = getattr(target, 'get_attention_backend_cls', None)
+        if get_backend is not None:
+            backend = get_backend(pretrained_config, attn_backend)
+            if backend is not None:
+                return backend
+    model_cls = resolve_model_class(pretrained_config)
+    if model_cls is None:
+        return None
+    get_backend = getattr(model_cls, 'get_attention_backend_cls', None)
+    if get_backend is None:
+        return None
+    return get_backend(pretrained_config, attn_backend)
 
 
 def is_model_arch_known(model_arch: str) -> bool:

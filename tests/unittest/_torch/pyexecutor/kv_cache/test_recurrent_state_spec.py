@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._errors import ConfigInputError
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager import (
     Glm5NextCacheManager,
     get_glm5_next_cache_params,
@@ -49,7 +50,6 @@ from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     extract_mamba_kv_cache_params,
-    is_hybrid_linear,
     mamba_effective_tp_size,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -71,6 +71,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
     RoleLayoutV2,
     Sectioned,
 )
+from tensorrt_llm._torch.pyexecutor.model_loader import _validate_and_adjust_mamba_snapshot_config
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
 from tensorrt_llm._torch.recurrent_state_spec import (
     LayerKind,
@@ -81,7 +82,7 @@ from tensorrt_llm._torch.recurrent_state_spec import (
     mamba_params_from_recurrent_state_spec,
     recurrent_state_spec_from_mamba_params,
 )
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MambaStateConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -189,18 +190,6 @@ _WRAPPER_CASES = [
     for architecture, (_, _, field, _) in sorted(_WRAPPERS.items())
     for mirrored in ((False, True) if field == "text_config" else (False,))
 ]
-
-# Wrappers that declare state while `is_hybrid_linear` does not recognise their composite config.
-_PREDICATE_BLIND_WRAPPERS = frozenset(
-    {
-        "NemotronH_Nano_VL_V2",
-        "NemotronH_Nano_Omni_Reasoning_V3",
-        "NemotronH_Omni_Reasoning_V3",
-        "Qwen3_5MoeForConditionalGeneration",
-        "Qwen3_5ForConditionalGeneration",
-        "MiniCPMV4_6ForConditionalGeneration",
-    }
-)
 
 # Family -> (conv dtype, SSM dtype, {ranks sharing a request: (conv shape, conv sections, SSM
 # shape)}) of the state buffers the V2 managers allocate for `_text_config(family)`.
@@ -493,7 +482,6 @@ def test_declaration_matches_cache_params_and_state_budget(
 
     spec = resolve_recurrent_state_spec(config, quant_config=quant_config)
 
-    assert is_hybrid_linear(config)
     assert declares_recurrent_state(config)
     assert list(spec.recurrent_layer_mask) == params.mamba_layer_mask
     assert list(spec.attention_layer_mask) == params.target_full_attention_layer_mask
@@ -586,7 +574,9 @@ def test_qwen4_exp_declares_ple_state_on_its_ple_layer():
 
 
 @pytest.mark.parametrize("architecture, mirrored", _WRAPPER_CASES)
-def test_wrapper_declares_the_state_of_its_language_model(architecture, mirrored):
+def test_wrapper_declares_the_state_of_its_language_model(monkeypatch, architecture, mirrored):
+    monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
+    monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
     config = _wrapper_config(architecture, mirrored=mirrored)
     text_config = getattr(config, _WRAPPERS[architecture][2])
 
@@ -594,13 +584,89 @@ def test_wrapper_declares_the_state_of_its_language_model(architecture, mirrored
 
     assert spec is not None
     assert declares_recurrent_state(config)
-    # A reader that moves from the predicate to the declaration changes its answer for the
-    # composite configs the predicate does not recognise.
-    assert is_hybrid_linear(config) == (architecture not in _PREDICATE_BLIND_WRAPPERS)
     assert spec == resolve_recurrent_state_spec(text_config, quant_config=QuantConfig())
-    assert ModelConfig(pretrained_config=config).get_num_mamba_layers() == 2
+    model_config = ModelConfig(pretrained_config=config)
+    assert model_config.get_num_mamba_layers() == 2
     family = _WRAPPERS[architecture][0]
     assert resolve_recurrent_kv_cache_manager_cls(config) is _FAMILY_MANAGERS[family]
+    assert (
+        get_kv_cache_manager_cls(
+            model_config, KvCacheConfig(use_kv_cache_manager_v2=True, enable_block_reuse=False)
+        )
+        is _FAMILY_MANAGERS[family]
+    )
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "NemotronH_Nano_VL_V2",
+        "NemotronH_Nano_Omni_Reasoning_V3",
+        "NemotronH_Omni_Reasoning_V3",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+        "MiniCPMV4_6ForConditionalGeneration",
+    ],
+)
+def test_snapshot_config_validation_covers_vlm_composite_configs(architecture):
+    """Composite VLM wrappers with recurrent text backbones enforce snapshot-reuse rules."""
+    model_config = ModelConfig(pretrained_config=_wrapper_config(architecture, mirrored=False))
+
+    # Block reuse without a snapshot policy is disabled for recurrent composite VLMs.
+    no_policy = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(enable_block_reuse=True, use_kv_cache_manager_v2=True),
+    )
+    _validate_and_adjust_mamba_snapshot_config(model_config, no_policy)
+    assert no_policy.kv_cache_config.enable_block_reuse is False
+
+    # Block reuse stays enabled when a valid V2 snapshot policy is present.
+    for state_cfg in (
+        MambaStateConfig(periodic_snapshot_interval=256),
+        MambaStateConfig(additional_snapshot_offsets_from_start=[128]),
+        MambaStateConfig(additional_snapshot_offsets_from_end=[0]),
+    ):
+        with_policy = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(
+                enable_block_reuse=True,
+                mamba_state_config=state_cfg,
+                use_kv_cache_manager_v2=True,
+            ),
+        )
+        _validate_and_adjust_mamba_snapshot_config(model_config, with_policy)
+        assert with_policy.kv_cache_config.enable_block_reuse is True
+
+    # Additional snapshot offsets with V1 (resolved from "auto") are rejected at config load.
+    v1_offsets = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(
+            enable_block_reuse=True,
+            mamba_state_config=MambaStateConfig(additional_snapshot_offsets_from_end=[0]),
+            use_kv_cache_manager_v2="auto",
+        ),
+    )
+    v1_offsets.kv_cache_config.use_kv_cache_manager_v2 = False
+    with pytest.raises(ConfigInputError, match="use_kv_cache_manager_v2=True"):
+        _validate_and_adjust_mamba_snapshot_config(model_config, v1_offsets)
+
+
+def test_snapshot_config_validation_ignores_non_recurrent_models():
+    """Non-recurrent models keep block reuse and skip recurrent snapshot checks."""
+    non_recurrent = ModelConfig(
+        pretrained_config=SimpleNamespace(architectures=["LlamaForCausalLM"], model_type="llama")
+    )
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(
+            enable_block_reuse=True,
+            mamba_state_config=MambaStateConfig(additional_snapshot_offsets_from_end=[0]),
+            use_kv_cache_manager_v2="auto",
+        ),
+    )
+    args.kv_cache_config.use_kv_cache_manager_v2 = False
+    _validate_and_adjust_mamba_snapshot_config(non_recurrent, args)
+    assert args.kv_cache_config.enable_block_reuse is True
 
 
 @pytest.mark.parametrize(
@@ -626,30 +692,26 @@ class _ManagerOnlyModel:
         return NemotronHybridCacheManager
 
 
+class _SpecOnlyModel:
+    """A model class that declares recurrent state and names no recurrent cache manager."""
+
+    @staticmethod
+    def get_recurrent_state_spec(pretrained_config: object, *, quant_config=None):
+        return RecurrentStateSpec(layers=(LayerStateSpec(kind=LayerKind.RECURRENT),))
+
+
 @pytest.mark.parametrize(
-    "architectures, params_message, selection_message",
+    "architectures, params_message",
     [
-        (None, "No model class is registered", "No model class is registered"),
-        (
-            ["NoSuchArchitectureForCausalLM"],
-            "No model class is registered",
-            "No model class is registered",
-        ),
-        (
-            ["LlamaForCausalLM"],
-            "not a supported hybrid",
-            "LlamaForCausalLM declares no recurrent cache manager",
-        ),
-        (
-            ["ManagerOnlyForCausalLM"],
-            "not a supported hybrid",
-            "NemotronHybridCacheManager is declared .* its model class declares no recurrent state",
-        ),
+        (None, "No model class is registered"),
+        (["NoSuchArchitectureForCausalLM"], "No model class is registered"),
+        (["LlamaForCausalLM"], "not a supported hybrid"),
+        (["ManagerOnlyForCausalLM"], "not a supported hybrid"),
     ],
     ids=["architectures_none", "unregistered", "no_declaration", "manager_only"],
 )
 def test_hybrid_config_without_a_declaring_model_class_is_rejected(
-    monkeypatch, architectures, params_message, selection_message
+    monkeypatch, architectures, params_message
 ):
     monkeypatch.setitem(MODEL_CLASS_MAPPING, "ManagerOnlyForCausalLM", _ManagerOnlyModel)
     config = _text_config("nemotron")
@@ -657,13 +719,74 @@ def test_hybrid_config_without_a_declaring_model_class_is_rejected(
 
     with pytest.raises(ValueError, match=params_message):
         extract_mamba_kv_cache_params(config)
-    with pytest.raises(ValueError, match=selection_message):
+
+
+@pytest.mark.parametrize(
+    "architectures",
+    [None, ["NoSuchArchitectureForCausalLM"], ["LlamaForCausalLM"]],
+    ids=["architectures_none", "unregistered", "non_recurrent"],
+)
+def test_kv_cache_manager_selection_treats_undeclared_config_as_non_hybrid(architectures):
+    """Without a recurrent declaration on the model class, selection takes the non-hybrid route."""
+    config = _text_config("nemotron")
+    config.architectures = architectures
+    model_config = SimpleNamespace(
+        pretrained_config=config,
+        sparse_attention_config=None,
+        get_num_mamba_layers=lambda: 0,
+    )
+
+    assert get_kv_cache_manager_cls(model_config, KvCacheConfig(use_kv_cache_manager_v2=True)) is (
+        KVCacheManagerV2
+    )
+
+
+def test_kv_cache_manager_selection_rejects_half_declared_recurrent_models(monkeypatch):
+    """Declaring only a recurrent manager or only a recurrent state spec fails at selection."""
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "ManagerOnlyForCausalLM", _ManagerOnlyModel)
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "SpecOnlyForCausalLM", _SpecOnlyModel)
+
+    manager_only_config = _text_config("nemotron")
+    manager_only_config.architectures = ["ManagerOnlyForCausalLM"]
+    with pytest.raises(
+        ValueError,
+        match="NemotronHybridCacheManager is declared .* its model class declares no recurrent state",
+    ):
         get_kv_cache_manager_cls(
             SimpleNamespace(
-                pretrained_config=config,
+                pretrained_config=manager_only_config,
                 sparse_attention_config=None,
-                # What `ModelConfig` counts for a class without a declaration.
                 get_num_mamba_layers=lambda: 0,
+            ),
+            KvCacheConfig(),
+        )
+
+    spec_only_config = _text_config("nemotron")
+    spec_only_config.architectures = ["SpecOnlyForCausalLM"]
+    with pytest.raises(
+        ValueError,
+        match="_SpecOnlyModel declares recurrent state .* declares no recurrent cache manager",
+    ):
+        get_kv_cache_manager_cls(
+            SimpleNamespace(
+                pretrained_config=spec_only_config,
+                sparse_attention_config=None,
+                get_num_mamba_layers=lambda: 1,
+            ),
+            KvCacheConfig(),
+        )
+
+    target_spec_only_config = _text_config("nemotron")
+    target_spec_only_config.architectures = ["UnregisteredTargetSpecOnlyForCausalLM"]
+    with pytest.raises(
+        ValueError, match="Recurrent state is declared .* no recurrent cache manager is declared"
+    ):
+        get_kv_cache_manager_cls(
+            SimpleNamespace(
+                pretrained_config=target_spec_only_config,
+                sparse_attention_config=None,
+                modeling_v2_target=_SpecOnlyModel,
+                get_num_mamba_layers=lambda: 1,
             ),
             KvCacheConfig(),
         )

@@ -638,6 +638,18 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         """The indexer state of the sparse layers is an extra buffer of the V2 manager."""
         return True
 
+    @staticmethod
+    def get_attention_backend_cls(
+        pretrained_config: Any,
+        attn_backend: str = "TRTLLM",
+    ) -> type | None:
+        """Return the glm_kpool backend constructed directly by GLM-5.3-Flash sparse-MLA layers."""
+        if (attn_backend or "").upper() != "TRTLLM":
+            return None
+        from ..attention.backends.sparse.glm_kpool import GlmKpoolSparseAttention
+
+        return GlmKpoolSparseAttention
+
     # -- whole-model materialization --------------------------------------
 
     def _load_device(self) -> torch.device:
