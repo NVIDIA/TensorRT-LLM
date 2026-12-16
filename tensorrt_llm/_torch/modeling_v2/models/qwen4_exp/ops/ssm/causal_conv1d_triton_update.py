@@ -220,8 +220,8 @@ class CausalConv1dTritonUpdate(OpWrapper):
     addresses a slot by its index alone, so the pool's size does not change
     the path.
 
-    Raise loudly, so not guarded: width 1 (triton CompilationError); a missing
-    `intermediate_state_indices` with snapshots and slot indices given.
+    The host rejects widths outside 2 through 4 with `ValueError`.
+    Snapshots with slot indices also require `intermediate_state_indices`.
 
     Not guarded (content): duplicate slots or duplicate snapshot rows race;
     `num_accepted_tokens[b]` must lie in `[1, seqlen]` (the accepted-token

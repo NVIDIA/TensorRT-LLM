@@ -25,8 +25,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from test_common.serve.app_factory import AggConfig
-from test_common.serve.fakes import ScriptedOutput, ScriptedStep
+from test_common.engine_client import make_stub_proxy
+from test_common.serve.app_factory import AggConfig, ServeTestEnv
+from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedStep
 
 from tensorrt_llm.llmapi.engine_client.result import Logprob
 from tensorrt_llm.logger import logger
@@ -518,17 +519,12 @@ def test_the_completion_route_gives_postprocessing_the_prompt_ids(serve_env):
 
 @pytest.mark.threadleak(enabled=False)
 def test_the_completion_route_asks_an_external_engine_for_no_prompt_logprobs(
-    serve_env, monkeypatch
-):
-    # External trtllm.engine.v1 engines (backed by GenerationExecutorGrpcProxy) reject a request
-    # for prompt logprobs the engine's capabilities do not declare. The echoed prompt then reports
-    # no logprobs, and the generated tokens' offsets start after its text.
-    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
-
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Omit prompt logprobs for an external engine that does not advertise them."""
     server = serve_env.build_openai_server(AggConfig())
-    fake_proxy = object.__new__(GenerationExecutorGrpcProxy)
-    monkeypatch.setattr(fake_proxy, "shutdown", lambda: None, raising=False)
-    monkeypatch.setattr(server.generator, "_executor", fake_proxy, raising=False)
+    assert isinstance(server.generator, FakeLLM)
+    monkeypatch.setattr(server.generator, "_executor", make_stub_proxy(), raising=False)
     server.generator.script(
         ScriptedOutput(
             steps=(

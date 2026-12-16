@@ -84,7 +84,7 @@ class VideoGenerationEval:
         metric = build_video_evaluator(
             evaluator, config, base_dir, ids, output_paths=None if existing else paths
         )
-        generator = None
+        generator = params = None
         results = []
         generation_params = None
         try:
