@@ -185,7 +185,7 @@ ATOL = 1e-2
 )
 def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected, monkeypatch):
     assert _resolve_cosmos3_cross_attention_backend(backend, mapping) == expected
-    # With DeCo-Attention, CUTEDSL stays on SM100/SM103/SM107 and fails on SM120.
+    # With DeCo-Attention, CUTEDSL stays on SM100, SM103 and SM107 and raises on SM120.
     recipe = DeCoQuantAttentionConfig()
     monkeypatch.setattr(target, "kernel_family", lambda: "tcgen05")
     assert _resolve_cosmos3_cross_attention_backend(backend, mapping, recipe) == expected
@@ -226,20 +226,20 @@ def test_cute_dsl_ulysses_backend_rejected():
 
     assert config.attention.backend == "CUTEDSL"
 
-    # Without Ulysses, the build of a DeCo-Attention layer fails on SM120.
+
+def test_cosmos3_deco_rejected_on_sm120(monkeypatch):
     config = _make_model_config(_COSMOS3_TEST_CONFIG, backend="CUTEDSL")
     config.attention.quant_attention_config = DeCoQuantAttentionConfig()
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(target, "kernel_family", lambda: "sm120")
-        with pytest.raises(ValueError, match="Use attention backend VANILLA"):
-            Cosmos3CrossAttention(
-                hidden_size=_COSMOS3_TEST_CONFIG["hidden_size"],
-                num_attention_heads=_COSMOS3_TEST_CONFIG["num_attention_heads"],
-                num_key_value_heads=_COSMOS3_TEST_CONFIG["num_key_value_heads"],
-                head_dim=_COSMOS3_TEST_CONFIG["head_dim"],
-                model_config=config,
-                recipe=QWEN3_RECIPE,
-            )
+    monkeypatch.setattr(target, "kernel_family", lambda: "sm120")
+    with pytest.raises(ValueError, match="Use attention backend VANILLA"):
+        Cosmos3CrossAttention(
+            hidden_size=_COSMOS3_TEST_CONFIG["hidden_size"],
+            num_attention_heads=_COSMOS3_TEST_CONFIG["num_attention_heads"],
+            num_key_value_heads=_COSMOS3_TEST_CONFIG["num_key_value_heads"],
+            head_dim=_COSMOS3_TEST_CONFIG["head_dim"],
+            model_config=config,
+            recipe=QWEN3_RECIPE,
+        )
 
 
 @pytest.fixture(autouse=True, scope="module")

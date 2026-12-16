@@ -29,10 +29,10 @@ The kernel takes sequences of at least one key tile (128 tokens).
 
 import torch
 
+from ...common.hot_tile import hot_buffers, hot_tile
 from ...constants import HEAD_DIM, QK_ROW_BYTES, QK_SCALE_ATOMS, key_tiles
 from ...inputs import Compensation
 from ...runtime import Layout
-from ...tcgen05.fp8pv.hot_tile import hot_buffers, hot_tile
 from . import launch, prep
 
 

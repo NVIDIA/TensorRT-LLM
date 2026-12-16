@@ -12,20 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The hot key tile of the tcgen05 FP8-PV preparation, in a call without valid lengths.
+"""The hot key tile: with FP8 PV, the 128 highest-score keys of each K/V head move to the last full key tile."""
 
-A softmax that a few keys dominate stores the weights of the keys read after them below the E4M3 grid of P. The
-HOT_KEYS keys of highest score of every head of k therefore go to the last full key tile, which the attention reads
-after the other full tiles and before a partial last tile.
-
-* q_sum_kernel and q_mean_kernel: the mean of the sampled rows of Q of every Q head, over sqrt(128).
-* k_score_kernel: the score of a key, the maximum over the Q heads of its group of its dot product with their means.
-* hot_local_kernel and hot_final_kernel: the HOT_KEYS keys of highest score (of equal scores the lower index first)
-  by radix selects, first per span of keys, then over the candidates of the spans. A hot key outside the last full
-  tile and a key of that tile that is not hot swap places, in index order; perm maps a position to its key of k,
-  moved masks the swapped rows of every tile, pairs lists the swaps.
-* v_pass.py reads v through perm; k_swap_kernel swaps the K' rows and scale factors of the pairs after the encode.
-"""
+from typing import NamedTuple
 
 import cutlass
 import cutlass.cute as cute
@@ -33,26 +22,26 @@ import cutlass.utils as utils
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
-from ...common.expmath import u2f
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
-from ...constants import HEAD_DIM, KEY_TILE
+from ..constants import HEAD_DIM, KEY_TILE
+from .expmath import u2f
+from .mem import gptr, load_invariant, load_vector, sptr, store_vector
 
-# the keys of the hot tile; the CTAs that sum the Q rows of a head
 HOT_KEYS = KEY_TILE
+# CTAs that sum the sampled Q rows of a head
 SCORE_PARTS = 64
-# the most Q heads of a group whose mean rows the score launch holds in registers, and in shared memory
+# most Q heads per K/V head whose mean rows the score launch keeps in registers, and in all
 REG_GROUPS = 8
 MAX_GROUPS = 64
-# the largest batch of a hot call; the batch is a grid y or z coordinate of the hot launches
+# largest batch: the batch is a grid coordinate of the hot launches
 MAX_BATCH = 65535
-# the threads of the select launch
 SELECT_THREADS = 1024
-# the CTAs of the K swap launch per (batch element, Q head); each CTA has four warps, and each warp swaps one pair
+# CTAs of the K swap launch per (batch, Q head); each warp swaps one pair
 SWAP_SPLIT = HOT_KEYS // 4
-# the threads of a CTA of the candidate launch, the fewest keys of a span and the most spans of a head
+# threads of a candidate CTA, fewest keys of a span, most spans of a head
 LOCAL_THREADS = 512
 SPAN_KEYS = 2048
 MAX_SPANS = 32
+# CTAs of the score launch per SM
 SCORE_CTAS_PER_SM = 16
 _RADIX_BITS = 8
 _BINS = 1 << _RADIX_BITS
@@ -60,43 +49,146 @@ _WARPS = SELECT_THREADS // 32
 _LOCAL_WARPS = LOCAL_THREADS // 32
 
 
+class Hot(NamedTuple):
+    """The buffers of the hot tile: tensors, or their global addresses."""
+
+    q_sum: object
+    score: object
+    perm: object
+    moved: object
+    pairs: object
+    npairs: object
+    cands: object
+    vtiles: object
+
+
 def hot_tile(SK: int) -> bool:
-    """Return whether a call of SK keys without valid lengths has a hot tile. It has one with at least two key tiles
-    of HOT_KEYS keys."""
+    """Return whether a call of SK keys can have a hot tile: it needs two full key tiles."""
     return SK >= 2 * HOT_KEYS
 
 
+def hot_call(lens, B: int, H: int, HK: int, SK: int) -> bool:
+    """Return whether a call of B batch elements, H Q heads, HK K/V heads and SK keys has a hot tile."""
+    return lens is None and hot_tile(SK) and B <= MAX_BATCH and H // HK <= MAX_GROUPS
+
+
+def perm_pitch(SK):
+    """Return the entries of a perm row: SK rounded up to 4."""
+    return (SK + 3) // 4 * 4
+
+
+def _shapes(B, H, SK) -> Hot:
+    """Return the shape of each buffer; every entry is 4 bytes."""
+    TK = (SK + KEY_TILE - 1) // KEY_TILE
+    return Hot(
+        q_sum=(B, SCORE_PARTS, H, HEAD_DIM),
+        score=(B, H, SK),
+        perm=(B, H, perm_pitch(SK)),
+        moved=(B, H, TK, KEY_TILE // 32),
+        pairs=(B, H, HOT_KEYS, 2),
+        npairs=(B, H),
+        cands=(B, H, MAX_SPANS, HOT_KEYS, 2),
+        vtiles=(B, TK, H, 4),
+    )
+
+
+def _offsets(B, H, SK) -> tuple[list, object]:
+    """Return the byte offset of each buffer in the hot scratch, 16-byte aligned, and the scratch bytes."""
+    offsets, end = [], 0
+    for shape in _shapes(B, H, SK):
+        offsets.append(end)
+        n = 4
+        for d in shape:
+            n = n * d
+        end = end + (n + 15) // 16 * 16
+    return offsets, end
+
+
 def hot_buffers(B: int, H: int, SK: int) -> dict:
-    """Return the scratch buffers of the hot tile as name -> (dtype, shape). They are sized by the Q head count H,
-    which is at least the head count of k."""
-    return {
-        "hot_q_sum": (torch.float32, (B, SCORE_PARTS, H, HEAD_DIM)),
-        "hot_score": (torch.float32, (B, H, SK)),
-        "hot_perm": (torch.int32, (B, H, -(-SK // 4) * 4)),
-        "hot_moved": (torch.int32, (B, H, -(-SK // KEY_TILE), KEY_TILE // 32)),
-        "hot_pairs": (torch.int32, (B, H, HOT_KEYS, 2)),
-        "hot_npairs": (torch.int32, (B, H)),
-        "hot_cands": (torch.int32, (B, H, MAX_SPANS, HOT_KEYS, 2)),
-    }
+    """Return the workspace buffer of the hot tile, sized by the Q head count H."""
+    return {"hot": (torch.uint8, (_offsets(B, H, SK)[1],))}
+
+
+def hot_views(buf: torch.Tensor, B: int, H: int, SK: int) -> Hot:
+    """Return the buffers of the hot tile as views of its workspace buffer."""
+    offsets, _ = _offsets(B, H, SK)
+    dtypes = Hot(*(torch.int32,) * 8)._replace(
+        q_sum=torch.float32, score=torch.float32, vtiles=torch.float32
+    )
+    views = []
+    for off, shape, dtype in zip(offsets, _shapes(B, H, SK), dtypes):
+        n = 1
+        for d in shape:
+            n *= d
+        views.append(buf[off : off + 4 * n].view(dtype).view(shape))
+    return Hot(*views)
+
+
+def hot_addrs(base, B, H, SK) -> Hot:
+    """Return the global addresses of the buffers of the hot tile at base (Int64) in a host function."""
+    offsets, _ = _offsets(Int64(B), Int64(H), Int64(SK))
+    return Hot(*(base + off for off in offsets))
 
 
 def hot_sizes(B: int, HK: int, SK: int, nsm: int) -> tuple[int, int, int]:
-    """Return the launch sizes of the hot tile on nsm SMs: the score CTAs per head of k, the spans of the candidate
-    launch and the keys per span. The score launch has SCORE_CTAS_PER_SM CTAs per SM. A span holds at least SPAN_KEYS
-    keys, rounded up to a multiple of KEY_TILE, and a head has at most MAX_SPANS spans."""
+    """Return the score CTAs per K/V head, the spans of a head and the keys of a span."""
     chunks = max(1, min(-(-SK // KEY_TILE), (SCORE_CTAS_PER_SM * nsm + B * HK - 1) // (B * HK)))
     span = max(SPAN_KEYS, -(-SK // MAX_SPANS))
     span = -(-span // KEY_TILE) * KEY_TILE
     return chunks, -(-SK // span), span
 
 
+class HotShape(NamedTuple):
+    """The shape of a call with a hot tile: batch size, Q heads, keys and Q heads per K/V head."""
+
+    B: object
+    H: object
+    SK: object
+    head_groups: object
+
+
+def launch_q_mean(hot: Hot, shape: HotShape, q, SQ, QP, rows, nrows, stream) -> None:
+    """Launch the means of the nrows sampled rows of q (at rows) of each Q head."""
+    q_sum_kernel(q, hot.q_sum, SQ, QP, rows, nrows).launch(
+        grid=(SCORE_PARTS, shape.B, shape.H), block=(128, 1, 1), stream=stream
+    )
+    q_mean_kernel(hot.q_sum, nrows).launch(
+        grid=(shape.B, shape.H, 1), block=(128, 1, 1), stream=stream
+    )
+
+
+def launch_score(hot: Hot, shape: HotShape, k, KP, chunks, stream) -> None:
+    """Launch the scores of the keys."""
+    B, H, SK, G = shape
+    k_score_kernel(hot.q_sum, k, KP, SK, H, hot.score, G).launch(
+        grid=(chunks, H // G, B), block=(128, 1, 1), stream=stream
+    )
+
+
+def launch_select(hot: Hot, shape: HotShape, spans, span, stream) -> None:
+    """Launch the select of the hot keys from the scores."""
+    B, H, SK, G = shape
+    hot_local_kernel(hot.score, hot.cands, hot.perm, hot.moved, SK, span).launch(
+        grid=(spans, H // G, B), block=(LOCAL_THREADS, 1, 1), stream=stream
+    )
+    hot_final_kernel(hot.cands, hot.perm, hot.moved, hot.pairs, hot.npairs, SK, spans).launch(
+        grid=(B * (H // G), 1, 1), block=(SELECT_THREADS, 1, 1), stream=stream
+    )
+
+
+def launch_k_swap(hot: Hot, shape: HotShape, k4, k_sf, NBK, row_bytes, atoms, stream) -> None:
+    """Launch the swap of the K' rows and scale factors of the moved keys."""
+    B, H, SK, G = shape
+    k_swap_kernel(k4, k_sf, hot.pairs, hot.npairs, SK, H, NBK, row_bytes, atoms, G).launch(
+        grid=(B * H, SWAP_SPLIT, 1), block=(128, 1, 1), stream=stream
+    )
+
+
 @cute.kernel
 def q_sum_kernel(
     q: cute.Tensor, q_sums: cute.Tensor, SQ: Int32, QP: Int32, rows: Int64, nrows: Int32
 ):
-    """Sum the sampled rows of q per head: grid (SCORE_PARTS, B, H), 128 threads. CTA (p, b, h) sums the rows p,
-    p + SCORE_PARTS, ... of the nrows int32 rows at the global address rows (each held to the sequence), thread t
-    channel t of head h, into q_sums (FP32 [B, SCORE_PARTS, H, 128]). QP: the bytes between consecutive tokens."""
+    """Sum the sampled rows of q per Q head into SCORE_PARTS partial sums; grid (SCORE_PARTS, B, H)."""
     tidx, _, _ = cute.arch.thread_idx()
     part, b, h = cute.arch.block_idx()
     _, _, H = cute.arch.grid_dim()
@@ -126,9 +218,7 @@ def q_sum_kernel(
 
 @cute.jit
 def _group_max(parts: list, c: Int32) -> Float32:
-    """Return the maximum over the heads of the sums over the 16 lanes c of a row (parts: the lane's partial product
-    per head). A power-of-two group up to 16 heads reduce-scatters: each step halves the heads a lane holds, with the
-    bits of the butterfly sum."""
+    """Return the maximum over the Q heads of the 16-lane sums of the partial products parts."""
     G = len(parts)
     if cutlass.const_expr((G & (G - 1)) != 0 or G > 16):
         best = Float32(-3.0e38)
@@ -163,8 +253,7 @@ def _group_max(parts: list, c: Int32) -> Float32:
 
 @cute.kernel
 def q_mean_kernel(q_sums: cute.Tensor, nrows: Int32):
-    """Reduce the SCORE_PARTS sums of q_sum_kernel of a (batch element, Q head) to the mean sampled row over
-    sqrt(128), in part 0: grid (B, H), thread t channel t."""
+    """Reduce the partial sums of q_sum_kernel to the mean row over sqrt(128); grid (B, H)."""
     tidx, _, _ = cute.arch.thread_idx()
     b, h, _ = cute.arch.block_idx()
     _, H, _ = cute.arch.grid_dim()
@@ -189,15 +278,8 @@ def k_score_kernel(
     scores: cute.Tensor,
     HEAD_GROUPS: cutlass.Constexpr,
 ):
-    """Write the score of every key of every head of k (FP32 [B, HK, SK], HK = H / HEAD_GROUPS): the maximum over the
-    Q heads of the group of the key's dot product with the mean sampled row of Q of the head, over sqrt(128).
-
-    * Grid (chunks, HK, B) of 128 threads: CTA (c, g, b) reduces the means of the Q heads of the group of (batch
-      element, head of k) bg = b * HK + g (q_sums of q_sum_kernel) to shared memory, then takes the key tiles c,
-      c + chunks, ...
-    * Thread t reads the 16 bytes t % 16 of keys t // 16, t // 16 + 8, ...: 16 consecutive threads read one row; the
-      16 partial products of a key and a Q head meet by shuffles.
-    """
+    """Write the score of every key: the maximum over the Q heads of its group of its dot product with their
+    mean rows; grid (chunks, HK, B)."""
     tidx, _, _ = cute.arch.thread_idx()
     chunk, g, b = cute.arch.block_idx()
     chunks, _, _ = cute.arch.grid_dim()
@@ -218,7 +300,7 @@ def k_score_kernel(
             sptr(Float32, mq + (i * HEAD_DIM + tidx) * 4), load_invariant(Float32, parts)
         )
     cute.arch.sync_threads()
-    # the 8 channels of the lane of the means of the group: in registers up to REG_GROUPS heads, else read per key
+    # the lane's 8 channels of the means, in registers up to REG_GROUPS heads
     mreg = []
     if cutlass.const_expr(HEAD_GROUPS <= REG_GROUPS):
         for i in cutlass.range_constexpr(HEAD_GROUPS):
@@ -236,8 +318,7 @@ def k_score_kernel(
             + Int64(c * 16)
         )
         sbase = Int64(scores.iterator.toint()) + (Int64(bg) * Int64(SK) + Int64(s0)) * Int64(4)
-        # the rows of BATCH keys are read first, independent of each other (a key from nvalid on reads the last
-        # valid row); fewer with the means in registers
+        # load BATCH key rows before the products; a key past nvalid reads the last valid row
         BATCH = 4 if HEAD_GROUPS > 4 and HEAD_GROUPS <= REG_GROUPS else 8
         for half in cutlass.range_constexpr(KEY_TILE // 8 // BATCH):
             kws = []
@@ -270,16 +351,9 @@ def k_score_kernel(
         j = j + chunks
 
 
-def _perm_pitch(SK):
-    """Return the entries of a row of perm: SK rounded up to 4, so that every row is 16-byte aligned."""
-    return (SK + Int32(3)) // Int32(4) * Int32(4)
-
-
 @cute.jit
 def _key_of(addr: Int64) -> Uint32:
-    """Return the order key of the FP32 score at the global address addr: its bits with the sign flipped for a
-    non-negative score and all bits flipped for a negative one, so that the unsigned keys order as the scores. The
-    padding bits 0xFFFFFFFF of the candidate lists (a NaN, never a score) give key 0, below every score."""
+    """Return the unsigned order key of the FP32 score at addr; padding gives 0."""
     u = load_invariant(Uint32, addr)
     flip = Uint32(
         cutlass.select_((u >> Uint32(31)) != Uint32(0), Uint32(0xFFFFFFFF), Uint32(0x80000000))
@@ -289,7 +363,7 @@ def _key_of(addr: Int64) -> Uint32:
 
 @cute.jit
 def _warp_prefix(x: Int32, lane: Int32) -> Int32:
-    """Return the inclusive prefix sum of x over the lanes of the warp."""
+    """Return the inclusive prefix sum of x over the warp."""
     s = x
     for o in (1, 2, 4, 8, 16):
         y = cute.arch.shuffle_sync_up(s, offset=o)
@@ -307,10 +381,8 @@ def _radix_select(
     NT: cutlass.Constexpr,
     STRIDE: cutlass.Constexpr,
 ):
-    """Return (prefix, need) of the n order keys of the scores at base, base + STRIDE, ...: prefix the order key of
-    the HOT_KEYS-th highest, need the keys equal to it among the HOT_KEYS highest; with n <= HOT_KEYS (0, HOT_KEYS),
-    every key. A radix select of _RADIX_BITS bits a round from the top over a CTA of NT threads, with a histogram per
-    warp in shared memory (hist: NT / 32 * _BINS words, tot: _BINS words, words: 2 words)."""
+    """Return (prefix, need): the order key of the HOT_KEYS-th highest of n scores at base (STRIDE bytes apart),
+    and how many keys equal to it are hot."""
     tidx, _, _ = cute.arch.thread_idx()
     lane = tidx & 31
     warp = tidx >> 5
@@ -348,7 +420,7 @@ def _radix_select(
                 i = i + Int32(NT)
             cute.arch.sync_threads()
             if warp == 0:
-                # lane l holds the bins from the top: _BINS - 1 - (l * per) down
+                # lane l holds bins _BINS - 1 - l * per downward
                 per = _BINS // 32
                 own = Int32(0)
                 for e in cutlass.range_constexpr(per):
@@ -381,9 +453,7 @@ def _radix_select(
 
 @cute.jit
 def _block_rank(flag, counts: Int32, slot: Int32, lane: Int32, warp: Int32, NT: cutlass.Constexpr):
-    """Return (rank of this thread among the threads of the CTA with flag, in thread order; their count). counts: the
-    shared words of slot slot of the per-warp counts (NT / 32 words a slot); the caller syncs before the words are
-    written again."""
+    """Return the rank of this thread among the threads of the CTA with flag, and their count."""
     WARPS = NT // 32
     bal = Uint32(cute.arch.vote_ballot_sync(flag))
     if lane == 0:
@@ -401,8 +471,7 @@ def _block_rank(flag, counts: Int32, slot: Int32, lane: Int32, warp: Int32, NT: 
 
 @cute.jit
 def _hot_flag(valid, key, prefix, need, ties, counts, lane, warp, NT: cutlass.Constexpr):
-    """Return (whether the key is hot, the keys equal to prefix in this pass): above prefix, or equal to it and
-    among the first need such keys (ties: those of the earlier passes), in thread order."""
+    """Return whether the key is hot, and the keys equal to prefix in this pass."""
     eq = valid & (key == prefix)
     eq_rank, eq_total = _block_rank(eq, counts, Int32(0), lane, warp, NT)
     return valid & ((key > prefix) | (eq & (ties + eq_rank < need))), eq_total
@@ -417,14 +486,8 @@ def hot_local_kernel(
     SK: Int32,
     SPAN: Int32,
 ):
-    """Choose the candidates of a span of keys of a (batch element, head of k): grid (spans, HK, B) of LOCAL_THREADS
-    threads, CTA (c, g, b) the keys c * SPAN ... of head bg = b * HK + g (SPAN a multiple of KEY_TILE).
-
-    * The HOT_KEYS keys of highest score of the span (of equal scores the lower index first) go to row (bg, c) of
-      cands (int32 [B * HK, spans, HOT_KEYS, 2]: score bits, key) in index order; a span of fewer keys pads its row
-      with (0xFFFFFFFF, -1). The hot keys of the head are among the candidates of its spans, in index order.
-    * The CTA writes the identity to the perm row of its keys and clears the row masks (moved) of its key tiles;
-      hot_final_kernel writes the swaps over them."""
+    """Write the HOT_KEYS best candidates of a span of keys, the identity perm and clear row masks;
+    grid (spans, HK, B)."""
     tidx, _, _ = cute.arch.thread_idx()
     c, g, b = cute.arch.block_idx()
     spans, HK, _ = cute.arch.grid_dim()
@@ -438,7 +501,7 @@ def hot_local_kernel(
     lo = c * SPAN
     n = cutlass.min(SPAN, SK - lo)
     sb = Int64(scores.iterator.toint()) + (Int64(bg) * Int64(SK) + Int64(lo)) * Int64(4)
-    pb = Int64(perm.iterator.toint()) + (Int64(bg) * Int64(_perm_pitch(SK)) + Int64(lo)) * Int64(4)
+    pb = Int64(perm.iterator.toint()) + (Int64(bg) * Int64(perm_pitch(SK)) + Int64(lo)) * Int64(4)
     NBK = (SK + Int32(KEY_TILE - 1)) // Int32(KEY_TILE)
     mb = Int64(moved.iterator.toint()) + (
         Int64(bg) * Int64(NBK) + Int64(lo // Int32(KEY_TILE))
@@ -489,15 +552,8 @@ def hot_final_kernel(
     SK: Int32,
     SPANS: Int32,
 ):
-    """Choose the hot keys of a (batch element, head of k) from the candidates of its spans (hot_local_kernel) and
-    write the swaps over the identity of its perm row, the row masks of the swapped keys (moved, int32 [B, HK, NBK,
-    KEY_TILE / 32]: bit r % 32 of word r // 32 of a tile) and its swap pairs (module docstring); one CTA of
-    SELECT_THREADS threads per (batch element, head of k), grid B * HK.
-
-    * The HOT_KEYS-th highest score of the candidates comes from the radix select of _radix_select; the candidates are
-      in index order, so of the candidates equal to it the first in order are the lowest indices.
-    * A pass over the candidates ranks the hot keys outside tile T by ballots and lists them in shared memory, and
-      marks the hot keys of T; a pass over T lists its keys that are not hot."""
+    """Pick the hot keys of a K/V head from its candidates and write the swaps into perm, moved and pairs;
+    grid B * HK."""
     tidx, _, _ = cute.arch.thread_idx()
     bg, _, _ = cute.arch.block_idx()
     lane = tidx & 31
@@ -511,7 +567,7 @@ def hot_final_kernel(
     in_t = Int32(smem.allocate_array(Int32, HOT_KEYS, byte_alignment=16).toint())
     n = SPANS * Int32(HOT_KEYS)
     cb = Int64(cands.iterator.toint()) + Int64(bg) * Int64(n) * Int64(8)
-    pb = Int64(perm.iterator.toint()) + Int64(bg) * Int64(_perm_pitch(SK)) * Int64(4)
+    pb = Int64(perm.iterator.toint()) + Int64(bg) * Int64(perm_pitch(SK)) * Int64(4)
     NBK = (SK + Int32(KEY_TILE - 1)) // Int32(KEY_TILE)
     mb = Int64(moved.iterator.toint()) + Int64(bg) * Int64(NBK) * Int64(KEY_TILE // 8)
     if tidx < Int32(HOT_KEYS):
@@ -548,7 +604,7 @@ def hot_final_kernel(
         cute.arch.sync_threads()
         base = base + Int32(SELECT_THREADS)
 
-    # the keys of T that are not hot, in index order (the marks are ordered by the last barrier)
+    # the keys of the last full tile that are not hot, in index order
     mark = cute.arch.load(sptr(Int32, in_t + cutlass.min(tidx, Int32(HOT_KEYS - 1)) * 4), Int32)
     cold = (tidx < Int32(HOT_KEYS)) & (mark == Int32(0))
     d_rank, ndisp = _block_rank(cold, counts, Int32(0), lane, warp, SELECT_THREADS)
@@ -561,7 +617,6 @@ def hot_final_kernel(
         d = cute.arch.load(sptr(Int32, disp + tidx * 4), Int32)
         cute.arch.store(gptr(Int32, pb + Int64(a) * Int64(4)), d)
         cute.arch.store(gptr(Int32, pb + Int64(d) * Int64(4)), a)
-        # bit r % 32 of word r // 32 of the masks of the head: the masks of a tile are its KEY_TILE / 32 words
         cute.arch.atomic_or(
             gptr(Int32, mb + Int64(a >> 5) * Int64(4)),
             Int32(1) << (a & 31),
@@ -593,11 +648,7 @@ def k_swap_kernel(
     ATOMS: cutlass.Constexpr,
     HEAD_GROUPS: cutlass.Constexpr,
 ):
-    """Swap the K' rows (k4, ROW_BYTES bytes) and their UE4M3 / UE8M0 scale words (k_sf, one 32-bit word per row and
-    512-byte atom) of the pairs of hot_final_kernel in place: grid (B * H, SWAP_SPLIT) of 128 threads, CTA (bh, y) the
-    pairs y * 4 + w, (y + SWAP_SPLIT) * 4 + w, ... of (batch element, Q head) bh of the operands in its warps w;
-    lane l < ROW_BYTES / 16 the 16 bytes l of the rows and lane 16 + a the word of atom a. Row r of tile t has its
-    word of atom a at byte ((t * ATOMS + a) * 512 + (r % 32) * 16 + (r // 32) * 4) of the scale factors of its head."""
+    """Swap the K' rows and scale factor words of the pairs in place; grid (B * H, SWAP_SPLIT)."""
     tidx, _, _ = cute.arch.thread_idx()
     bh, y, _ = cute.arch.block_idx()
     _, ny, _ = cute.arch.grid_dim()

@@ -77,8 +77,7 @@ def uses_static_fp8(model_config: DiffusionModelConfig) -> bool:
 
 
 def _cosmos3_cute_dsl_backend(quant_attention_config: Optional[Any]) -> str:
-    """Return CUTEDSL. With DeCo-Attention the generation attention needs the DeCo kernels of SM100,
-    SM103 or SM107: on SM120 the layer build fails."""
+    """Return CUTEDSL; DeCo-Attention on SM120 raises (its kernels serve SM100, SM103 and SM107)."""
     if get_quant_algorithm(quant_attention_config) == "deco_attention":
         from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import target
 
@@ -845,10 +844,7 @@ class Cosmos3CrossAttention(Attention):
                 num_key_value_heads=num_key_value_heads,
                 head_dim=head_dim,
                 qkv_mode=QKVMode.SEPARATE_QKV if static_fp8 else QKVMode.FUSE_QKV,
-                # to_q, to_k and to_v all read the generated tokens; forward puts the text K/V of
-                # the understanding pathway (k_und, v_und) in front of K and V afterwards. The layer
-                # is therefore built as self-attention, with the backend and parallel routes of
-                # one.
+                # Q, K and V project the generated tokens; forward prepends the text K/V afterwards
                 separate_qkv_is_self_attention=True,
                 qk_norm=False,
                 qk_norm_mode="per_head",

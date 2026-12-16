@@ -1730,9 +1730,8 @@ def _eig_body(
     sum of (batch, head) c, or with SEPARATE U^T [2, B, H, DIRECTIONS, 128]: the basis of Gk, then that of Gq (module
     docstring). When DIRECTIONS == 0 with smoothing, only the record of the (batch, head) is written.
 
-    * The launch is a programmatic dependent of the clear launch and releases its own dependent at once. The V pass
-      launched beside it reads the original V and the hot-tile perm and row masks, and writes only its own outputs
-      and its words of gmax. Plain launches before the clear launch write the perm and the row masks.
+    * The launch is a programmatic dependent of the clear launch and releases its own dependent at once: the V pass
+      launched beside it touches only the original V, the hot tile, its own outputs and its words of gmax.
     * The body is the schedule of the CTA: each step runs on the threads its docstring names; each sync_threads is the
       CTA barrier that publishes what the steps since the barrier before it wrote to shared memory (_gram and
       _cluster_repair have barriers of their own, the last of which publishes their result).

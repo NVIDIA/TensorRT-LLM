@@ -17,7 +17,6 @@
 Files:
     prep.py      host chain of the preparation (the family's shared passes of ../prep and this kernel's V pass)
     v_pass.py    E4M3 V minus its means of every 128 keys
-    hot_tile.py  selection of the 128 highest-score keys of each K/V head, and the swap of their K' rows
     launch.py    host entry of the attention: launch plan, scratch of the split launch, compile cache
     kernel.py    the kernel object: configuration, host-side setup of a launch, the CTA body
     load.py, mma.py, softmax.py, epilogue.py   the warp roles

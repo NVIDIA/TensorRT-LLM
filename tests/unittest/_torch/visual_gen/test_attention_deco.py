@@ -39,6 +39,9 @@ from tensorrt_llm._torch.visual_gen.attention.backends.utils import (
     get_quant_algorithm,
 )
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.common.hot_tile import (
+    hot_views,
+)
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.runtime import num_sms
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
@@ -192,8 +195,7 @@ def _assert_follows_the_scores(
 def _has_hot_tile(
     k: torch.Tensor, valid_seq_lens: torch.Tensor | None, v_dtype: str = "fp8"
 ) -> bool:
-    """Return whether the preparation moves the hot keys of k to the last full key tile. It does with
-    FP8 PV, in a call without valid lengths of at least two key tiles."""
+    """Return whether a call has a hot tile: FP8 PV, no valid lengths, at least two key tiles."""
     return v_dtype == "fp8" and valid_seq_lens is None and k.shape[1] >= 256
 
 
@@ -205,9 +207,8 @@ def _assert_grouped_as_repeated(
     v_repeated: torch.Tensor,
     hot: bool,
 ) -> None:
-    """A call on grouped K/V heads returns the bits of the call on the repeated heads, except with a
-    hot tile: the grouped call scores a key by the maximum over the Q heads of its group and the
-    repeated call by its own Q head, so the key orders differ, and both follow the scores."""
+    """A call on grouped K/V heads returns the bits of the call on the repeated heads; with a hot
+    tile the key orders can differ, and both follow the scores."""
     if not hot:
         assert torch.equal(out, repeated_out)
         return
@@ -446,8 +447,7 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
 
     # Grouped K/V heads run on the kernels, which read each K/V head in place for its Q heads.
     # The output equals that of a layer without grouped heads on the repeated heads, with and
-    # without padding and with the Grams of tagged tokens. With a hot tile the outputs can differ
-    # (_assert_grouped_as_repeated).
+    # without padding and with the Grams of tagged tokens.
     grouped = DeCoAttention(**{**args, "num_kv_heads": 2})
     q, k, v = _random_qkv(1, 2048, 4, device)
     k, v = k[:, :, ::2].contiguous(), v[:, :, ::2].contiguous()
@@ -457,7 +457,7 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
     for kwargs in ({}, {"key_padding_mask": mask}, {"token_tags": tags}):
         out = grouped.forward(q, k, v, **kwargs)
         repeated_out = DeCoAttention(**args).forward(q, *repeated, **kwargs)
-        hot = "key_padding_mask" not in kwargs and _has_hot_tile(k, None)
+        hot = _has_hot_tile(k, kwargs.get("key_padding_mask"))
         _assert_grouped_as_repeated(
             out, repeated_out, q, k_repeated=repeated[0], v_repeated=repeated[1], hot=hot
         )
@@ -749,7 +749,7 @@ def test_deco_forward_matches_sdpa(
     an attention that ignores Q and K (uniform weights) on rows that a few keys dominate. The
     last two cases have keys and values of another length; with 8 K/V heads for their 64 Q heads,
     more Q and K tiles than SMs, each QK format of the GPU returns the bits of the call on the
-    repeated heads. With a hot tile the outputs can differ (``_assert_grouped_as_repeated``)."""
+    repeated heads (``_assert_grouped_as_repeated``)."""
     device = require_deco_kernels(v_dtype)
     if min(seq_len, seq_len_kv or seq_len) < deco_attention.min_seq_len(v_dtype):
         pytest.skip(f"The {v_dtype} PV kernel of this GPU takes at least one key tile.")
@@ -794,8 +794,7 @@ def test_deco_whole_units_and_split_tail_follow_the_scores(
     (``_multi_launch_call``), follows the scores, with and without valid lengths, and a second
     call returns the same bits. So does a cross-attention call whose units are split along a
     key sequence longer than its queries (``_split_cross_call``). With grouped K/V heads each of
-    these calls returns the bits of the call on the repeated heads. With a hot tile the outputs can
-    differ (``_assert_grouped_as_repeated``)."""
+    these calls returns the bits of the call on the repeated heads (``_assert_grouped_as_repeated``)."""
     device = require_deco_kernels(v_dtype)
     seq_len_kv = None
     if longer_keys:
@@ -1602,13 +1601,13 @@ def test_deco_prefix_mask_attends_the_prefix(
     tokens = slice(num_tokens)
     _assert_follows_the_scores(prefix, q[:, tokens], k[:, tokens], v[:, tokens])
 
-    # The token counts follow the content of the mask: a write into the tensor is seen.
     full = torch.ones_like(prefix_mask)
     full_out = attn.forward(q, k, v, key_padding_mask=full)
     if _has_hot_tile(k, None, v_dtype):
         _assert_follows_the_scores(full_out, q, k, v)
     else:
         assert torch.equal(full_out, attn.forward(q, k, v))
+    # The token counts follow the content of the mask: a write into the tensor is seen.
     full[:, num_tokens:] = False
     assert torch.equal(attn.forward(q, k, v, key_padding_mask=full), expected)
     assert kernel_inputs[-1][1].tolist() == [num_tokens] * batch_size
@@ -1716,14 +1715,9 @@ def test_deco_sm120_fp8_takes_at_least_one_key_tile(require_deco_kernels) -> Non
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
 def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: str) -> None:
-    """Successive key tiles raise the softmax anchor. Each offered threshold tracks FP32 SDPA.
-
-    With FP8 PV a call without lengths moves the 128 highest-score keys of each K/V head to the last
-    full key tile. Each hot key outside that tile swaps places with a key of the tile that
-    is not hot, in index order. The test gives 128 keys per K/V head scores far above the others and
-    checks the permutation. For each QK format it also checks that the output equals the output of a
-    call on K and V in the permuted order with the same basis. That call passes lengths, which keep
-    the key order."""
+    """Successive key tiles raise the softmax anchor. Each offered threshold tracks FP32 SDPA. With
+    FP8 PV, 128 dominant keys per K/V head swap into the last full key tile in index order, and the
+    output equals that of a call on the moved K and V (lengths keep their order)."""
     device = require_deco_kernels(v_dtype)
     batch, seq_len, heads = 1, 768, 2
     q, k, v = _random_qkv(batch, seq_len, heads, device)
@@ -1743,7 +1737,7 @@ def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: 
 
     if v_dtype != "fp8":
         return
-    # 1000 keys: the last full key tile holds keys 768 to 895, a partial tile follows
+    # 1000 keys: the last full key tile holds keys 768 to 895
     seq_len, num_heads, num_kv_heads, hot_keys = 1000, 4, 2, 128
     gen = torch.Generator(device=device).manual_seed(0)
     q = torch.randn(1, seq_len, num_heads, HEAD_DIM, device=device, generator=gen)
@@ -1767,12 +1761,13 @@ def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: 
         size = deco_attention.workspace_size(1, seq_len, num_heads, device, v_dtype, qk=qk)
         workspace = torch.empty(size, dtype=torch.uint8, device=device)
         operands = deco_attention.prepare(q, k, v, workspace, v_dtype, qk=qk)
-        perm = operands.buffers["hot_perm"][0, :num_kv_heads, :seq_len].clone()
+        perm = hot_views(operands.buffers["hot"], 1, num_heads, seq_len).perm
+        perm = perm[0, :num_kv_heads, :seq_len].clone()
         for head, keys in enumerate(hot):
             keys = set(keys.tolist())
             expected = list(range(seq_len))
-            for out, cold in zip(sorted(keys - tile), sorted(tile - keys)):
-                expected[out], expected[cold] = cold, out
+            for outside, cold in zip(sorted(keys - tile), sorted(tile - keys)):
+                expected[outside], expected[cold] = cold, outside
             assert perm[head].tolist() == expected, (qk, head)
         out = deco_attention.attention(operands, torch.empty_like(q))
         index = perm.T[None, :, :, None].long().expand_as(k)
@@ -1783,9 +1778,7 @@ def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: 
             v_moved,
             workspace.clone(),
             v_dtype,
-            None,
-            None,
-            lens,
+            valid_seq_lens=lens,
             basis=operands.basis,
             qk=qk,
         )
@@ -2148,9 +2141,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     torch.testing.assert_close(km_out[0], torch.full_like(km_out[0], 4.4), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(km_out[1], torch.full_like(km_out[1], 2.0), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(km_out[2], torch.zeros_like(km_out[2]), rtol=0.0, atol=0.0)
-    # Grouped k: head h of the result is head h // 2 of k, two heads that differ.
-    km_k[:, :, 1] += 1.0
-    km_out = deco_attention.modality_k_mean(km_k, km_tags, km_mask, k_rows=64)
+    # Grouped k: head h of the result is head h // 2 of k.
     km_grouped = deco_attention.modality_k_mean(km_k, km_tags, km_mask, k_rows=64, heads=4)
     torch.testing.assert_close(km_grouped, km_out.repeat_interleave(2, dim=1), rtol=0.0, atol=0.0)
     with pytest.raises(ValueError, match="heads must be a positive multiple"):

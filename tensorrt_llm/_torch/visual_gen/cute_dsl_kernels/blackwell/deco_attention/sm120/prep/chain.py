@@ -14,7 +14,8 @@
 # limitations under the License.
 """Host side that the preparation chains of the sm_120 kernels share: compile, launch sizes, scratch and the call.
 
-The chain of a kernel package is its host function (<kernel package>/prep.py): basis launch, V pass, Q'/K' pass, encode.
+The chain of a kernel package is its host function (<kernel package>/prep.py): hot tile, basis launch, Q'/K' pass,
+V pass, encode, K swap.
 """
 
 import inspect
@@ -27,6 +28,17 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
 
+from ...common.hot_tile import (
+    Hot,
+    HotShape,
+    hot_addrs,
+    hot_call,
+    hot_sizes,
+    launch_k_swap,
+    launch_q_mean,
+    launch_score,
+    launch_select,
+)
 from ...common.mem import gptr
 from ...constants import (
     HEAD_DIM,
@@ -38,30 +50,13 @@ from ...constants import (
 )
 from ...inputs import Compensation, hadamard, sample_rows
 from ...runtime import Basis, Layout, compiled, current_stream, num_sms, token_pitches
-from ...tcgen05.fp8pv.hot_tile import (
-    LOCAL_THREADS,
-    MAX_BATCH,
-    MAX_GROUPS,
-    SCORE_PARTS,
-    SELECT_THREADS,
-    SWAP_SPLIT,
-    hot_final_kernel,
-    hot_local_kernel,
-    hot_sizes,
-    k_score_kernel,
-    k_swap_kernel,
-    q_mean_kernel,
-    q_sum_kernel,
-)
 from .basis import EIG_THREADS, basis_plan
 from .encode import ENCODE_THREADS, encode_kernel
-from .qk_pass import QK_THREADS, TILE_SCALES, qk_kernel
+from .qk_pass import QK_THREADS, SCORE_GROUPS, TILE_SCALES, qk_kernel
 
 # the buffers of a stored basis (scratch): that of the Q-residual term, which is the one basis of bases "shared", and
 # that of the K-residual term
 _UT = ("ut_q", "ut_k")
-# the scratch of the hot tile in host argument order (tcgen05/fp8pv/hot_tile.py: hot_buffers)
-_HOT = ("hot_q_sum", "hot_score", "hot_perm", "hot_moved", "hot_pairs", "hot_npairs", "hot_cands")
 
 
 def basis_rows(rank: tuple[int, int], separate: bool) -> tuple[int, ...]:
@@ -122,16 +117,21 @@ def _compile(
     return compiled(cache, key, make)
 
 
+def _tensor(p: Int64) -> cute.Tensor:
+    """Return a tensor at the global address p, for a kernel that reads only its address."""
+    return cute.make_tensor(gptr(Int32, p, 16), cute.make_layout(1))
+
+
 def make_host(
-    basis_kernel, v_kernel, v_threads: int, n_vout: int, k_image=(0, 0, None)
+    basis_kernel, v_kernel, v_threads: int, n_vout: int, k_image=(0, 0, None), v_fix_kernel=None
 ) -> Callable:
     """Return the host function of the chain of a kernel package.
 
     * Every launch takes the shape at run time: SQ tokens and T 128-token tiles of q, SK and TK of k and v.
     * HEAD_GROUPS: the Q heads per K/V head. k and v hold H / HEAD_GROUPS heads, and the basis launch, the V pass
       and the Q'/K' pass read their head h // HEAD_GROUPS for head h of q. Every operand keeps H heads.
-    * HOT: the launches of the hot tile (tcgen05/fp8pv/hot_tile.py) run first, the V scans and passes read V in its
-      key order, and the K swap launch runs after the encode launch.
+    * HOT: the call has a hot tile (common/hot_tile.py). With the V pass as its own launch and at most SCORE_GROUPS
+      Q heads per K/V head, the Q'/K' pass scores the keys and v_fix_kernel rescans the V tiles with moved keys.
     """
 
     @cute.jit
@@ -161,13 +161,7 @@ def make_host(
         tr_p: Int64,
         k_mean_p: Int64,
         lens_p: Int64,
-        hot_q_sum_p: Int64,
-        hot_score_p: Int64,
-        hot_perm_p: Int64,
-        hot_moved_p: Int64,
-        hot_pairs_p: Int64,
-        hot_npairs_p: Int64,
-        hot_cands_p: Int64,
+        hot_p: Int64,
         score_rows_p: Int64,
         B: Int32,
         SQ: Int32,
@@ -215,40 +209,20 @@ def make_host(
             grams = (grams_p, grams_p + Int64(BH) * (HEAD_DIM * HEAD_DIM * 4))
         vout = (vo0_p, vo1_p, vo2_p, vo3_p)[:n_vout]
         k_codes, k_scales, k_pitch = k_image
-        hot = {}
+        # late select: the Q'/K' pass scores the keys
+        late = HOT and not FUSED and HEAD_GROUPS <= SCORE_GROUPS
+        # the V readers of a kernel package with a hot tile take the addresses of perm and moved
+        hot, v_hot = None, {}
         if cutlass.const_expr(HOT):
-            HK = H // HEAD_GROUPS
-            # the hot tile kernels take tensors for the addresses of their buffers
-            q, k, q_sums, scores, perm, moved, pairs, npairs, cands, k4, k_sf = (
-                cute.make_tensor(gptr(Int32, p, 16), cute.make_layout(1))
-                for p in (
-                    q_p,
-                    k_p,
-                    hot_q_sum_p,
-                    hot_score_p,
-                    hot_perm_p,
-                    hot_moved_p,
-                    hot_pairs_p,
-                    hot_npairs_p,
-                    hot_cands_p,
-                    k4_p,
-                    ksf_p,
-                )
-            )
-            q_sum_kernel(q, q_sums, SQ, QP, score_rows_p, nscore).launch(
-                grid=(SCORE_PARTS, B, H), block=(128, 1, 1), stream=stream
-            )
-            q_mean_kernel(q_sums, nscore).launch(grid=(B, H, 1), block=(128, 1, 1), stream=stream)
-            k_score_kernel(q_sums, k, KP, SK, H, scores, HEAD_GROUPS).launch(
-                grid=(score_chunks, HK, B), block=(128, 1, 1), stream=stream
-            )
-            hot_local_kernel(scores, cands, perm, moved, SK, span).launch(
-                grid=(spans, HK, B), block=(LOCAL_THREADS, 1, 1), stream=stream
-            )
-            hot_final_kernel(cands, perm, moved, pairs, npairs, SK, spans).launch(
-                grid=(B * HK, 1, 1), block=(SELECT_THREADS, 1, 1), stream=stream
-            )
-            hot = {"hot": (hot_perm_p, hot_moved_p)}
+            hot = hot_addrs(hot_p, B, H, SK)
+            v_hot = {"hot": (hot.perm, hot.moved)}
+            # the hot tile kernels take their buffers as tensors
+            tensors = Hot(*(_tensor(p) for p in hot[:7]), None)
+            shape = HotShape(B, H, SK, HEAD_GROUPS)
+            launch_q_mean(tensors, shape, _tensor(q_p), SQ, QP, score_rows_p, nscore, stream)
+        if cutlass.const_expr(HOT and not late):
+            launch_score(tensors, shape, _tensor(k_p), KP, score_chunks, stream)
+            launch_select(tensors, shape, spans, span, stream)
         basis_kernel(
             q_p,
             k_p,
@@ -286,24 +260,8 @@ def make_host(
             tr_p=tr_p,
             k_mean_p=k_mean_p,
             head_groups=HEAD_GROUPS,
-            **hot,
+            **({"vtiles": hot.vtiles} if cutlass.const_expr(late) else v_hot),
         ).launch(grid=(neig + nspare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
-        if cutlass.const_expr(not FUSED):
-            v_kernel(
-                v_p,
-                vmax_p,
-                *vout,
-                SK,
-                H,
-                VP,
-                TK,
-                nspare,
-                nv_items,
-                nv_cta,
-                lens_p,
-                head_groups=HEAD_GROUPS,
-                **hot,
-            ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
         qk_kernel(
             q_p,
             k_p,
@@ -331,7 +289,29 @@ def make_host(
             qk_smoothing=QK_SMOOTHING,
             tr_p=tr_p,
             head_groups=HEAD_GROUPS,
+            hot_score=(hot.q_sum, hot.score) if cutlass.const_expr(late) else None,
         ).launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
+        if cutlass.const_expr(late):
+            launch_select(tensors, shape, spans, span, stream)
+            v_fix_kernel(
+                v_p, vmax_p, hot.vtiles, B, SK, H, VP, nspare, head_groups=HEAD_GROUPS, **v_hot
+            ).launch(grid=(2 * nqk_cta, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
+        if cutlass.const_expr(not FUSED):
+            v_kernel(
+                v_p,
+                vmax_p,
+                *vout,
+                SK,
+                H,
+                VP,
+                TK,
+                nspare,
+                nv_items,
+                nv_cta,
+                lens_p,
+                head_groups=HEAD_GROUPS,
+                **v_hot,
+            ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
         encode_kernel(
             prov_p,
             gmax_p,
@@ -349,9 +329,8 @@ def make_host(
             rank=RANK,
         ).launch(grid=(nenc_cta, 1, 1), block=(ENCODE_THREADS, 1, 1), stream=stream)
         if cutlass.const_expr(HOT):
-            k_swap_kernel(
-                k4, k_sf, pairs, npairs, SK, H, TK, QK_ROW_BYTES, QK_SCALE_ATOMS, HEAD_GROUPS
-            ).launch(grid=(B * H, SWAP_SPLIT, 1), block=(128, 1, 1), stream=stream)
+            k4, k_sf = _tensor(k4_p), _tensor(ksf_p)
+            launch_k_swap(tensors, shape, k4, k_sf, TK, QK_ROW_BYTES, QK_SCALE_ATOMS, stream)
 
     return _host
 
@@ -445,12 +424,12 @@ def run(
     qk_smoothing = comp.qk_smoothing
     grids = _grids(B, SQ, SK, H, nsm, comp.rank, separate, qk_smoothing)
     with_grams = comp.grams is not None
-    # the layout of a kernel package with a hot tile holds its scratch when SK allows one
-    hot = lens is None and _HOT[0] in buffers and B <= MAX_BATCH and H // k.shape[2] <= MAX_GROUPS
-    nscore, score_rows, score_chunks, spans, span = 0, 0, 1, 1, 0
+    # only the layout of a kernel package with a hot tile holds its buffer
+    hot = "hot" in buffers and hot_call(lens, B, H, k.shape[2], SK)
+    nscore, score_rows_addr, score_chunks, spans, span = 0, 0, 1, 1, 0
     if hot:
-        rows_s = sample_rows(SQ, dev, comp.rank)
-        nscore, score_rows = rows_s.shape[0], rows_s.data_ptr()
+        score_rows = sample_rows(SQ, dev, comp.rank)
+        nscore, score_rows_addr = score_rows.shape[0], score_rows.data_ptr()
         score_chunks, spans, span = hot_sizes(B, k.shape[2], SK, nsm)
     fn = _compile(
         host,
@@ -484,8 +463,8 @@ def run(
         tr_addr,
         km_addr,
         lens.data_ptr() if lens is not None else 0,
-        *(buffers[n].data_ptr() if hot else 0 for n in _HOT),
-        score_rows,
+        buffers["hot"].data_ptr() if hot else 0,
+        score_rows_addr,
         B,
         SQ,
         SK,
