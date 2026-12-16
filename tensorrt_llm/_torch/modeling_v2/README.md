@@ -363,10 +363,11 @@ embeddings one request at a time.
 
 The DeepSeek-V4.1 processor supplies encoder costs and item partitions. Its
 image tower declares its largest image in `max_call_tokens`.
-Each call packs all image grids into one encoder pass. Attention stays
-within each image. The encoder cache is on by default.
-The tower does not support GPU vision normalization, item scheduling or
-encoder CUDA graphs.
+Item scheduling and the encoder cache are on by default. The scheduler
+selects images for the current chunk, including any replayed positions.
+The tower packs uncached images across requests into one encoder pass.
+Attention stays within each image. The tower does not support GPU vision
+normalization or encoder CUDA graphs.
 
 For disaggregated image serving, leave `bounded_replay_on_generation` off.
 Remote-tail replay supports only text prompts. Without

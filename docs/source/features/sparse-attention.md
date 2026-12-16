@@ -455,9 +455,37 @@ These targets require an FP8 KV cache with 528-byte scaled SWA records
 (`kv_cache_config.dtype: fp8_ds_mla`) and 128-token blocks. With a vision
 checkpoint and the encoder enabled, all three targets serve image requests.
 With `disable_mm_encoder: true`, they accept only text for prefill.
-Workers with an image encoder enable the encoder cache by default.
-The KV cache estimate reserves 128 MiB per rank for it. Set
-`multimodal_config.encoder_cache_max_bytes` to `0` to disable the encoder cache.
+Workers with an image encoder enable item scheduling and encoder caching
+by default. Each call can batch uncached images from several requests.
+For side-stream prefetch, set `multimodal_config.encoder_scheduling_policy`
+to `DISABLED`.
+
+Item scheduling disables the execution-stream loop on `dep` and `tep8` with
+DSpark, even for text-only decode. It also disables packed attention-DP
+synchronization and the disaggregated cancellation fast path. The latter
+remains available when generation ranks must agree on cancellation.
+
+At the default budget of 9,189 patches, the per-request output limit is
+6,144 embeddings (60 MiB) for BF16 at width 5,120. This limit applies to
+one context chunk unit or, without chunked prefill, to the whole request.
+Enable chunked prefill or increase `encoder_max_num_tokens` for larger requests.
+
+With item scheduling, the KV cache estimate reserves the encoder cache capacity
+minus the profiled output. It adds `2 × max_num_tokens × bytes per embedding`
+for chunk assembly. Each BF16 embedding at width 5,120 uses 10,240 bytes.
+At `max_num_tokens: 8192`, one profiled image produces 1,024 embeddings
+(10 MiB), and chunk assembly needs 160 MiB.
+The default reserve per rank is `128 − 10 + 160 = 278 MiB`.
+Disabling item scheduling leaves the default 128 MiB cache reserve per rank.
+Set `multimodal_config.encoder_cache_max_bytes` to `0` to disable encoder
+output reuse across requests. The cache still holds one call's output, so
+the reserve becomes `60 − 10 + 160 = 210 MiB` per rank.
+
+With prefix reuse and Encoder replay, the encoder cache must hold all image
+outputs for one context chunk unit and the preceding replay window.
+Admission checks this capacity even on the first turn.
+If admission fails this check, increase `multimodal_config.encoder_cache_max_bytes`
+or reduce `TRTLLM_V41_BOUNDED_REPLAY_TOKENS`.
 
 For disaggregated image serving, leave `bounded_replay_on_generation` off.
 Remote-tail replay supports only text prompts. Without

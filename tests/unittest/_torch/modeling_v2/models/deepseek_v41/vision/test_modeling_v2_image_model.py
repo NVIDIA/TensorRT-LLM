@@ -452,6 +452,34 @@ def test_second_turn_encodes_only_the_new_image() -> None:
     assert calls == [[-1], [1]]
 
 
+def test_item_scheduling_bounds_the_output_of_a_whole_tower_call() -> None:
+    assert DeepseekV41ImageModel.supports_mm_encoder_item_scheduling
+    tokenizer = Mock(unk_token_id=None, all_special_tokens=[], all_special_ids=[])
+    tokenizer.convert_tokens_to_ids.return_value = _IMG
+    config = _image_config(_IMG, text_hidden=6)
+    processor = DeepseekV41InputProcessor("unused", config, tokenizer)
+    # Six images one patch wide each reach the span limit in the same call.
+    budget = processor.get_mm_max_tokens_per_item()["image"]
+    height, width, ph, pw = processor._plan_grid(14, 1531 * 14)
+    patches = (ph // 14) * (pw // 14)
+    assert 6 * patches <= budget
+    assert height * (width + 1) + 2 == 1024
+    assert processor.get_max_mm_encoder_output_embeddings(budget) == 6 * 1024
+    assert processor.get_max_mm_encoder_output_embeddings(6 * patches - 1) == 6 * 1024 - 2
+
+    # The token cap can shrink images below the minimum pixel area.
+    config.vision_config.min_pixels = 10**6
+    processor = DeepseekV41InputProcessor("unused", config, tokenizer)
+    height, width, ph, pw = processor._plan_grid(1, 10**6)
+    patches = (ph // 14) * (pw // 14)
+    assert height * (width + 1) + 2 == 1024
+    assert processor.get_max_mm_encoder_output_embeddings(2 * patches) >= 2 * 1024
+
+    config.vision_config.min_pixels = 0
+    processor = DeepseekV41InputProcessor("unused", config, tokenizer)
+    assert processor.get_max_mm_encoder_output_embeddings(2) == 8  # Two one-patch images.
+
+
 @pytest.mark.parametrize(
     "limits, largest",
     [

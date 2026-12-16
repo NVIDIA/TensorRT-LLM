@@ -336,6 +336,33 @@ class DeepseekV41InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         height, width = self._dummy_grid(max_num_encoder_tokens)
         return {"image": height * width}
 
+    def get_max_mm_encoder_output_embeddings(self, max_num_encoder_tokens: int) -> int:
+        """Bound the output of a call with patch size s and downsample ratio r.
+
+        Without downsizing, a grid h by w satisfies (s*h+1)(s*w+1) >= min_pixels.
+        Downsizing with r >= 3 keeps both sides >= 2 and area >= max_image_tokens-4.
+        For p patches, width one gives 2*floor((p-1)/r)+4 embeddings.
+        For w >= 2, ceil(w/r)+1 <= w, so wider grids give at most p/r+4.
+        """
+        budget, ratio = max_num_encoder_tokens, self._downsample_ratio
+        patch, limit = self._patch_size, self._max_image_tokens
+        # Fitting x by y cells scales both sides by at least 1/2. A side below two
+        # cells fits one cell or scales by at least 2/3 when the longer side limits it.
+        # For r >= 3, the weakest bound occurs at r = 3. For h,w >= 2,
+        # limit-2 = y*(x+1) <= (2*h+2)*(2*w+5)/9 <= h*w+2.
+        min_patches = min(self._min_pixels // (patch + 1) ** 2, limit - 4)
+        if budget <= 0 or ratio < 3 or min_patches < 4 * ratio:
+            return budget * _num_image_tokens(1, 1)
+
+        # Only grids without downsizing can be one patch wide. Allow one profiling image
+        # even when its synthetic grid bypasses the minimum pixel count.
+        min_height = math.ceil((self._min_pixels / (patch + 1) - 1) / patch)
+        count = max(1, budget // min_height)
+        narrow = min(count * limit, 2 * ((budget - count) // ratio) + 4 * count)
+        # Each wider grid saves at least min_patches/r - 4 against 2*p/r.
+        mixed = (2 * (budget - count) - min_patches) // ratio + 4 * (count + 1)
+        return max(narrow, mixed)
+
     def get_dummy_mm_data(
         self,
         *,

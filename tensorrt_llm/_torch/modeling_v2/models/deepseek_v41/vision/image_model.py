@@ -89,6 +89,7 @@ class DeepseekV41ImageTower(nn.Module):
     multimodal_data_device_paths = ("image.pixel_values", "multimodal_embedding")
     # The cache key includes the media hash and the image token count.
     supports_encoder_cache = True
+    supports_mm_encoder_item_scheduling = True
 
     def __init__(
         self,
