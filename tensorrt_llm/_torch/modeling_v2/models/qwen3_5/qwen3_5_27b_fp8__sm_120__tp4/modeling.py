@@ -32,7 +32,6 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import disable_v2_by_default
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._utils import mpi_barrier, mpi_broadcast
 
@@ -717,12 +716,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
 class _Qwen3527BShell:
     """What both shells share: the cache and runtime declarations, the request checks and the weight entry."""
 
-    @classmethod
-    def get_ssm_state_pool_geometry(
-        cls, pretrained_config: PretrainedConfig, dtype: torch.dtype
-    ) -> SSMStatePoolGeometry | None:
-        """The pool is the plain fp32 state: no special physical encoding to declare."""
-        return None
+    # The recurrent state is the plain fp32 pool: no `transform_recurrent_state_spec` to declare.
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config=None) -> str:
