@@ -1007,13 +1007,15 @@ def test_mp4_settings_come_from_the_client_video_encoding_config(tmp_path, batch
     )
     client = SimpleNamespace(args=args)
     resolved = VisualGenResult(9, client, batch_size)._build_resolved(response)
-    output = resolved if batch_size is None else resolved[0]
+    outputs = [resolved] if batch_size is None else resolved
     default = VisualGenResult(9, SimpleNamespace(), batch_size)._build_resolved(response)
-    assert (default if batch_size is None else default[0])._x264 == encoding.X264Settings(
-        "medium", 23
-    )
+    defaults = [default] if batch_size is None else default
+    assert len(outputs) == len(defaults) == (batch_size or 1)
+    for output in defaults:
+        assert output._x264 == encoding.X264Settings("medium", 23)
 
-    assert _saved_x264(output, tmp_path / "out.mp4") == ("ultrafast", "18")
+    for index, output in enumerate(outputs):
+        assert _saved_x264(output, tmp_path / f"out{index}.mp4") == ("ultrafast", "18")
     # The settings apply to that save only.
     assert encoding._x264_settings.get() == encoding.X264Settings()
 

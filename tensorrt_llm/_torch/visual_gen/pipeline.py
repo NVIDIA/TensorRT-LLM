@@ -473,21 +473,44 @@ class BasePipeline(nn.Module):
         It also publishes each step as ``(step, num_steps)`` under
         ``denoise_step`` in every transformer component's attention metadata
         state, for the attention recipes that follow the step schedule, and
-        clears it when the loop ends.
+        clears it when the loop ends. It records the loop's progress in
+        ``denoise_progress`` (see ``_count_denoise_steps``).
         """
         try:
             num_steps = len(timesteps) if hasattr(timesteps, "__len__") else None
-            if num_steps is None and getattr(self, "_transformer_quant_schedules", {}):
+            if num_steps is None and (
+                getattr(self, "_transformer_quant_schedules", {})
+                or self.denoise_progress is not None
+            ):
                 timesteps = tuple(timesteps)
                 num_steps = len(timesteps)
             if not self._is_warmup and num_steps is not None:
                 self._validate_quant_ignore_steps(num_steps)
             steps = enumerate(timesteps) if self._is_warmup else self._profiler.steps(timesteps)
-            for i, t in steps:
+            for i, t in self._count_denoise_steps(steps, num_steps):
                 self._publish_denoise_step(None if num_steps is None else (i, num_steps))
                 yield i, t
         finally:
             self._publish_denoise_step(None)
+
+    def _count_denoise_steps(
+        self, steps: Iterable[Tuple[int, Any]], num_steps: Optional[int]
+    ) -> Iterator[Tuple[int, Any]]:
+        """Pass a denoise loop's ``(step, timestep)`` pairs through and record its progress.
+
+        When ``denoise_progress`` is a list, the loop adds one ``[completed, num_steps]``
+        entry. A step counts as completed when the loop asks for the next step or ends
+        normally, so a step that raises does not count. A loop that does not use
+        ``_profile_denoise_steps`` wraps its ``enumerate()`` in this method.
+        """
+        if self.denoise_progress is None:
+            yield from steps
+            return
+        progress = [0, num_steps]
+        self.denoise_progress.append(progress)
+        for i, t in steps:
+            yield i, t
+            progress[0] = i + 1
 
     def _validate_quant_ignore_steps(self, num_steps: int) -> None:
         """Validate exclusions against the active stage's local step range."""
@@ -2146,9 +2169,6 @@ class BasePipeline(nn.Module):
                 extra_stream_schedulers[name] = stream_scheduler
 
         start_time = time.time()
-        progress = [0, total_steps]
-        if self.denoise_progress is not None:
-            self.denoise_progress.append(progress)
 
         for i, t in self._profile_denoise_steps(timesteps):
             step_start = time.time()
@@ -2218,7 +2238,6 @@ class BasePipeline(nn.Module):
 
             if post_step_fn is not None:
                 latents, extra_stream_latents = post_step_fn(latents, extra_stream_latents)
-            progress[0] = i + 1
 
             # Logging
             if self.rank == 0:

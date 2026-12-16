@@ -24,6 +24,8 @@ import torch
 
 from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm._torch.visual_gen.executor import DiffusionExecutor, DiffusionRequest
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
+from tensorrt_llm._torch.visual_gen.profiler import VisualGenProfiler
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.serve import openai_video_routes
@@ -232,3 +234,78 @@ def test_args_record_keeps_free_text_of_typed_configs_out():
     assert quant["mamba_ssm_cache_dtype"] == executor_module._LOG_HIDDEN
     assert record["compilation_config"]["resolutions"] == [[768, 1344]]
     assert record["compilation_config"]["num_frames"] == [124]
+
+
+class _StepPipeline(BasePipeline):
+    """A ``BasePipeline`` built without ``__init__``: enough state for the shared loop on CPU."""
+
+
+class _AddScheduler:
+    def step(self, model_output, timestep, sample, return_dict=False):
+        return (sample + model_output,)
+
+
+def _step_pipeline():
+    pipeline = object.__new__(_StepPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = SimpleNamespace(visual_gen_mapping=None)
+    pipeline.cache_accelerator = None
+    pipeline._is_warmup = False
+    pipeline._profiler = VisualGenProfiler()
+    pipeline.denoise_progress = []
+    return pipeline
+
+
+def _denoise(pipeline, num_steps=3, fail_at=None):
+    def forward_fn(latents, extra_streams, step_index, timestep, embeds, extras):
+        if step_index == fail_at:
+            raise RuntimeError("step failed")
+        return torch.ones_like(latents)
+
+    return pipeline.denoise(
+        latents=torch.zeros(1, 2),
+        scheduler=_AddScheduler(),
+        prompt_embeds=torch.zeros(1, 2),
+        guidance_scale=1.0,
+        forward_fn=forward_fn,
+        timesteps=torch.arange(num_steps, 0, -1, dtype=torch.float32),
+    )
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "completed"), [(None, 3), (1, 1)], ids=["complete", "fails_on_step_two"]
+)
+def test_shared_denoise_loop_records_the_steps_it_completed(fail_at, completed):
+    pipeline = _step_pipeline()
+    if fail_at is None:
+        assert torch.equal(_denoise(pipeline), torch.full((1, 2), 3.0))
+    else:
+        with pytest.raises(RuntimeError, match="step failed"):
+            _denoise(pipeline, fail_at=fail_at)
+    assert pipeline.denoise_progress == [[completed, 3]]
+    request = DiffusionRequest(
+        request_id=5, prompt=["p"], params=VisualGenParams(num_inference_steps=3, seed=2)
+    )
+    with patch.object(executor_module.logger, "info") as info:
+        _executor(VisualGenArgs(), pipeline)._log_denoise(request)
+    [line] = _lines(info, "visual_gen_denoise: ")
+    assert (line["completed"], line["total"], line["loops"]) == (completed, 3, 1)
+
+
+def test_own_denoise_loops_record_their_steps_once_each():
+    pipeline = _step_pipeline()
+    # A loop of its own over the step helper, as FastWan writes it; a generator has no length.
+    for _ in pipeline._profile_denoise_steps(t for t in (1000, 757, 522)):
+        pass
+    # A loop of its own over enumerate(), as the Cosmos3 sim chunks run without a profiler.
+    for _ in pipeline._count_denoise_steps(enumerate(range(4)), 4):
+        pass
+    _denoise(pipeline)
+    assert pipeline.denoise_progress == [[3, 3], [4, 4], [3, 3]]
+
+
+def test_denoise_outside_a_request_records_nothing():
+    pipeline = _step_pipeline()
+    pipeline.denoise_progress = None
+    _denoise(pipeline)
+    assert pipeline.denoise_progress is None
