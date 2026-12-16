@@ -4,6 +4,7 @@
 the fallbacks (above max_tokens, non-contiguous input), the guard, and the failure of a collective whose
 peer misses the poll budget."""
 
+import functools
 import glob
 import importlib
 import os
@@ -182,16 +183,19 @@ def _timeout_worker(rank, port, q):
     os._exit(0)
 
 
-def _startup_failure_worker(rank, port, q):
-    """Rank 2 cannot map the shared file: every rank must raise, none may keep a mailbox."""
+def _startup_failure_worker(fault, rank, port, q):
+    """Inject one startup fault: every rank must raise, none may keep a mailbox. ``fault`` is "mmap" (rank 2
+    cannot map the shared file) or "ftruncate" (rank 0 cannot size the shared file)."""
     try:
         mod, mapping = _init_dist(rank, port)
-        if rank == 2:
 
-            def _fail(*args, **kwargs):
-                raise OSError("injected mmap failure")
+        def _fail(*args, **kwargs):
+            raise OSError(f"injected {fault} failure")
 
+        if fault == "mmap" and rank == 2:
             mod.mmap = SimpleNamespace(mmap=_fail)
+        if fault == "ftruncate" and rank == 0:
+            os.ftruncate = _fail  # this worker process only
         try:
             _new_box(mod, mapping, rank).close()
             status = "created"
@@ -216,7 +220,7 @@ def _run_group(target):
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     procs = [ctx.Process(target=target, args=(r, port, q)) for r in range(4)]
-    results, armed, exitcodes = [], set(), []
+    results, armed, exitcodes, forced = [], set(), [], []
     try:
         for p in procs:
             p.start()
@@ -240,6 +244,8 @@ def _run_group(target):
             if rank not in reported:
                 results.append((rank, f"died without reporting (exit code {p.exitcode})", 0.0))
     finally:
+        # A worker still alive here did not finish by itself: the cleanup below must stop it.
+        forced = [rank for rank, p in enumerate(procs) if p.is_alive()]
         for p in procs:
             if p.is_alive():
                 p.terminate()
@@ -251,7 +257,7 @@ def _run_group(target):
         q.close()
         q.join_thread()
         exitcodes = [p.exitcode for p in procs]
-    return sorted(results), exitcodes, armed
+    return sorted(results), exitcodes, armed, forced
 
 
 @pytest.mark.no_xdist
@@ -259,7 +265,7 @@ def _run_group(target):
 def test_host_mailbox_allreduce_matches_nccl():
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("SM120 only")
-    res, exitcodes, _ = _run_group(_worker)
+    res, exitcodes, _, _ = _run_group(_worker)
     errs = [r for r in res if r[1]]
     assert not errs, errs[0][1]
     assert exitcodes == [0, 0, 0, 0], exitcodes
@@ -274,10 +280,12 @@ def test_host_mailbox_allreduce_timeout_fails_the_step():
     """A peer that misses the poll budget must fail the step on the waiting ranks, not feed a stale sum."""
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("SM120 only")
-    res, exitcodes, armed = _run_group(_timeout_worker)
+    res, exitcodes, armed, forced = _run_group(_timeout_worker)
     status = {r[0]: r[1] for r in res}
     # Every rank got through its setup: a broken setup must not pass for the fail-stop contract.
     assert armed == {0, 1, 2, 3}, (armed, status)
+    # A collective that merely hangs is not the fail-stop: every worker must have left by itself.
+    assert not forced, (forced, status)
     # Without the trap the waiting ranks would finish with a stale partial sum: none of them may complete, and the
     # failure comes from the collective (a raise in that stage, or the context dying under it).
     for rank in range(4):
@@ -292,16 +300,24 @@ def test_host_mailbox_allreduce_timeout_fails_the_step():
 
 @pytest.mark.no_xdist
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs 4 GPUs")
-def test_host_mailbox_startup_failure_on_one_rank_fails_every_rank():
-    """One rank fails to map the mailbox: all four raise, and the shared file is removed."""
+@pytest.mark.parametrize("fault", ["mmap", "ftruncate"])
+def test_host_mailbox_startup_failure_on_one_rank_fails_every_rank(fault):
+    """One rank fails to map (rank 2) or to create (rank 0) the mailbox file: all four raise, and the file is
+    removed."""
     if torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("SM120 only")
     before = set(glob.glob("/dev/shm/trtllm_v2_hostmail_ar_*"))
-    res, exitcodes, _ = _run_group(_startup_failure_worker)
+    res, exitcodes, _, _ = _run_group(functools.partial(_startup_failure_worker, fault))
     status = {r[0]: r[1] for r in res}
     assert exitcodes == [0, 0, 0, 0], (exitcodes, status)
-    assert "injected mmap failure" in status[2], status
-    for rank in (0, 1, 3):
-        assert status[rank].startswith("raised RuntimeError"), status
-        assert "another rank" in status[rank], status
+    if fault == "mmap":
+        assert "injected mmap failure" in status[2], status
+        for rank in (0, 1, 3):
+            assert status[rank].startswith("raised RuntimeError"), status
+            assert "another rank" in status[rank], status
+    else:
+        for rank in range(4):
+            assert status[rank].startswith("raised RuntimeError"), status
+            assert "was not created" in status[rank], status
+            assert "injected ftruncate failure" in status[rank], status
     assert set(glob.glob("/dev/shm/trtllm_v2_hostmail_ar_*")) == before

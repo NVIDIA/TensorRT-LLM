@@ -81,7 +81,10 @@ def _shared_draft_vocab(path: str, vocab_size: int, mapping, broadcast) -> list[
     if mapping.tp_rank == 0:
         try:
             ids = load_draft_vocab(path, vocab_size)
-        except ValueError as exc:
+        except (
+            OSError,
+            ValueError,
+        ) as exc:  # an unreadable file must not leave the peers in the broadcast
             error = str(exc)
     ids, error = broadcast((ids, error))
     if error is not None:

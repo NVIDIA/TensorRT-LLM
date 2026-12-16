@@ -134,21 +134,28 @@ def test_every_rank_takes_the_draft_vocabulary_rank_zero_read(tmp_path):
     )
     assert sent == [(None, None)]  # a non-zero rank reads nothing
     assert rt.draft_head.m == 1  # ids[k] with k % 4 == 1 of rank 0's four ids
+    assert rt.draft_head.global_ids.tolist() == [
+        5
+    ]  # rank 0's ids[1]; the local file would give [8]
 
 
-def test_a_bad_draft_vocabulary_raises_on_every_rank(tmp_path):
-    f = tmp_path / "v.json"
-    f.write_text("[3, 3]")
-    seen = []
-
-    def broadcast(obj):  # rank 0's result, shared by all ranks
-        seen.append(obj)
-        return obj if obj[1] is not None else (None, "draft vocabulary ids must be unique")
-
+def _two_ranks_with_one_shared_result(options):
+    """Build on rank 0, then replay rank 0's exact broadcast payload on rank 1; return both payload lists."""
+    published = []
+    payloads = {0: [], 1: []}
+    outcomes = {}
     for rank in (0, 1):
-        with pytest.raises(ValueError, match="unique"):
+
+        def broadcast(obj, rank=rank):
+            payloads[rank].append(obj)
+            if rank == 0:
+                published.append(obj)
+                return obj
+            return published[0]
+
+        try:
             _build(
-                Sm120Tp4Options(draft_vocab_file=str(f)),
+                options,
                 mapping=SimpleNamespace(
                     tp_rank=rank, tp_size=4, pp_size=1, cp_size=1, world_size=4
                 ),
@@ -157,6 +164,38 @@ def test_a_bad_draft_vocabulary_raises_on_every_rank(tmp_path):
                 speculative=True,
                 broadcast=broadcast,
             )
+            outcomes[rank] = None
+        except ValueError as exc:
+            outcomes[rank] = str(exc)
+    return payloads, outcomes
+
+
+def test_a_bad_draft_vocabulary_raises_on_every_rank(tmp_path):
+    f = tmp_path / "v.json"
+    f.write_text("[3, 3]")
+    payloads, outcomes = _two_ranks_with_one_shared_result(Sm120Tp4Options(draft_vocab_file=str(f)))
+    # Both ranks call broadcast once. Rank 0 publishes its own validation error; rank 1 sends nothing.
+    assert len(payloads[0]) == len(payloads[1]) == 1
+    assert payloads[0][0][0] is None and "unique" in payloads[0][0][1]
+    assert payloads[1][0] == (None, None)
+    assert "unique" in outcomes[0] and outcomes[0] == outcomes[1]
+
+
+def test_a_draft_vocabulary_that_cannot_be_read_raises_on_every_rank(tmp_path, monkeypatch):
+    """The file can change after routing read it: rank 0 must publish the error, not leave its peers waiting."""
+    f = tmp_path / "v.json"
+    f.write_text(json.dumps([3, 5, 7, 11]))
+    options = Sm120Tp4Options(draft_vocab_file=str(f))
+
+    def _denied(path, vocab_size):
+        raise PermissionError(13, "Permission denied", path)  # the file changed after the check
+
+    monkeypatch.setattr(f"{_RT}.load_draft_vocab", _denied)
+    payloads, outcomes = _two_ranks_with_one_shared_result(options)
+    assert len(payloads[0]) == len(payloads[1]) == 1
+    assert payloads[0][0][0] is None and payloads[0][0][1]
+    assert payloads[1][0] == (None, None)
+    assert "Permission denied" in outcomes[0] and outcomes[0] == outcomes[1]
 
 
 def test_all_five_options_are_reflected_in_the_runtime(tmp_path, monkeypatch):

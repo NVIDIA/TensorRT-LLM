@@ -163,11 +163,16 @@ class HostMailbox:
         ) as exc:  # reported to the group below; KeyboardInterrupt and the like propagate
             local_error = exc
         try:
-            group_failed = self._any_rank_failed(local_error is not None)
-        finally:
-            # Every rank has mapped the file (or failed) once the sum returns: the name is not needed any more.
-            if self.rank == 0:
-                self._unlink(path)
+            try:
+                group_failed = self._any_rank_failed(local_error is not None)
+            finally:
+                # Every rank has mapped the file (or failed) once the sum returns: the name is not needed any more.
+                if self.rank == 0:
+                    self._unlink(path)
+        except BaseException:
+            # The caller never receives this mailbox, so release the host registration here.
+            self.close()
+            raise
         if group_failed:
             self.close()
             if local_error is not None:
