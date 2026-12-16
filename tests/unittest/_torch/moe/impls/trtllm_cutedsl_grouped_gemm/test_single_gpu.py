@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CuTe DSL FC1 weight and block scale interleaving on device and EPLB host mirrors.
+"""CuTe DSL FC1 interleaving on device and EPLB host mirrors, and SiTU kernel cache keys.
 
 Rubin NVFP4 kernels read [gate16, up16] row groups. Blackwell kernels read [up64, gate64] row groups.
 """
@@ -15,6 +15,20 @@ from _torch.moe.impls.trtllm_cutedsl_grouped_gemm._fc1 import (
     INTERMEDIATE,
     SF_VEC,
     _raw_fc1,
+)
+from _torch.moe.situ_test_utils import (
+    _SITU_NVFP4_REL_L2_MAX,
+    _TP_EXPERTS,
+    _TP_HIDDEN,
+    _TP_INTERMEDIATE,
+    _dequantize_expert_bank,
+    _load_nvfp4_bank_for,
+    _make_nvfp4_moe,
+    _make_test_gate,
+    _quantize_expert_to_nvfp4,
+    _situ_reference_moe,
+    _skip_if_backend_unavailable,
+    nvfp4_moe_supported,
 )
 
 from tensorrt_llm._torch.moe.fused_moe import quantization as quant_mod
@@ -123,3 +137,89 @@ def test_eplb_hooks_skip_non_gated_modules(monkeypatch):
     module = _module_namespace(is_gated_activation=False, local_shared_w3_w1_tensors=raw.clone())
     method._prepare_shared_weights_for_finalization(module)
     assert torch.equal(module.local_shared_w3_w1_tensors, raw)
+
+
+@nvfp4_moe_supported
+def test_cutedsl_situ_betas_reach_the_kernel_cache_key(monkeypatch):
+    """Each soft-cap must distinguish runner identities and compiled kernels.
+
+    Fix FC1 and outer tactics so beta changes cannot be hidden by another
+    tile's cache entry. Change each cap independently, then change both.
+    References use the same dequantized checkpoint weights as the kernel.
+    """
+    _skip_if_backend_unavailable("CUTEDSL")
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    tuner = AutoTuner.get()
+    choose_one = tuner.choose_one
+    identities = set()
+
+    def fixed_tactic(custom_op, runners, tuning_config, inputs, **kwargs):
+        if custom_op == "CuteDslFusedMoE::run_moe_nvfp4":
+            return runners[0], -1
+        if custom_op == "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell":
+            identities.add(runners[0].unique_id())
+            return runners[0], -1
+        return choose_one(custom_op, runners, tuning_config, inputs, **kwargs)
+
+    monkeypatch.setattr(tuner, "choose_one", fixed_tactic)
+    num_experts, hidden, inter = _TP_EXPERTS, _TP_HIDDEN, _TP_INTERMEDIATE
+    gate = _make_test_gate(num_experts=num_experts)
+
+    torch.manual_seed(91)
+    x = torch.randn(8, hidden, dtype=torch.bfloat16, device="cuda") * 0.5
+    w1 = [
+        torch.randn(inter, hidden, dtype=torch.bfloat16, device="cuda") * 0.05
+        for _ in range(num_experts)
+    ]
+    w3 = [
+        torch.randn(inter, hidden, dtype=torch.bfloat16, device="cuda") * 0.05
+        for _ in range(num_experts)
+    ]
+    w2 = [
+        torch.randn(hidden, inter, dtype=torch.bfloat16, device="cuda") * 0.05
+        for _ in range(num_experts)
+    ]
+    bank = [_quantize_expert_to_nvfp4(w1[e], w2[e], w3[e], 1.0) for e in range(num_experts)]
+    dq = [_dequantize_expert_bank(b) for b in bank]
+    w1q, w2q, w3q = ([d[i] for d in dq] for i in range(3))
+    router_logits = gate.compute_logits(x)
+
+    outputs = {}
+    for gate_softcap, linear_softcap in ((4.0, 25.0), (2.0, 25.0), (4.0, 10.0), (2.0, 10.0)):
+        moe = _make_nvfp4_moe(
+            gate,
+            num_experts=num_experts,
+            moe_backend="CUTEDSL",
+            gate_softcap=gate_softcap,
+            linear_softcap=linear_softcap,
+        )
+        _load_nvfp4_bank_for(moe, bank, "CUTEDSL")
+        actual = moe.forward(x, router_logits, all_rank_num_tokens=None).float()
+        expected = _situ_reference_moe(
+            x,
+            router_logits,
+            gate.routing_method,
+            w1q,
+            w2q,
+            w3q,
+            beta=gate_softcap,
+            linear_beta=linear_softcap,
+        )
+        rel_l2 = (
+            torch.linalg.vector_norm(actual - expected) / torch.linalg.vector_norm(expected)
+        ).item()
+        print(f"CUTEDSL SiTU betas=({gate_softcap}, {linear_softcap}): rel_l2={rel_l2:.6f}")
+        assert rel_l2 < _SITU_NVFP4_REL_L2_MAX, (
+            f"betas=({gate_softcap}, {linear_softcap}) gave rel_l2={rel_l2:.6f} against "
+            f"its own SiTU reference. If the first pair passed and this one did not, "
+            f"the kernel compiled for the first betas was reused -- check that "
+            f"unique_id() still carries situ_beta and situ_linear_beta"
+        )
+        outputs[(gate_softcap, linear_softcap)] = actual
+
+    assert len(identities) == len(outputs), "each soft-cap must participate in runner.unique_id()"
+    first = outputs[(4.0, 25.0)]
+    for betas, output in outputs.items():
+        if betas != (4.0, 25.0):
+            assert not torch.allclose(first, output), f"soft-caps {betas} reused the first output"

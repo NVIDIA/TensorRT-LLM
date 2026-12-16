@@ -12,7 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Quantized DS-V4.1 routed/shared MoE parity with real MPI reductions."""
+"""Check DeepSeek V4.1 native expert parallelism and shared expert reduction.
+
+Use pytest to spawn local workers. For external MPI, select cases that match the
+world size and use node-major rank placement. Each rank needs all local GPUs.
+"""
 
 import os
 import pickle
@@ -27,7 +31,18 @@ import pytest
 import torch
 import torch.nn.functional as F
 from _torch.helpers import per_token_cast_to_fp8_e8m0
-from _torch.moe import test_deepseek_v41_parallel_moe as parallel_moe
+from _torch.moe import deepseek_v41_test_utils as parallel_moe
+from _torch.moe.deepseek_v41_test_utils import (
+    _CLAMP,
+    _HIDDEN_SIZE,
+    _INTERMEDIATE_SIZE,
+    _NUM_EXPERTS,
+    _ROUTED_SCALE,
+    _TOP_K,
+    _local_mpi_topology,
+    _nvfp4_input,
+    _ReferenceRouting,
+)
 from _torch.moe.quantize_utils import (
     BaseQuantizeUtil,
     FP8BlockScalesQuantizeUtil,
@@ -44,10 +59,12 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_deepseekv4
 from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     _EAGER_SHARED_EXPERT_OVERLAP_MIN_TOKENS,
+    DeepseekV4Gate,
     DeepseekV4MoE,
     full_tp_shared_expert_forward,
 )
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
+from tensorrt_llm._torch.moe.fused_moe import SwigluActivation, create_moe
 from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
 from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl import CuteDslFusedMoE
@@ -58,7 +75,7 @@ from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import TrtllmGenFusedMoEBase
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
 from tensorrt_llm._torch.moe.kernels.blackwell.sm103_shared_expert import SharedFc2FastCtasRunner
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
-from tensorrt_llm._torch.utils import AuxStreamType, Fp4QuantizedTensor
+from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
@@ -127,7 +144,7 @@ def _shared_fp8_reference(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the shared output and global pre-clamp gate/up projection."""
     import torch
-    from _torch.moe import test_deepseek_v41_parallel_moe as parallel_moe
+    from _torch.moe import deepseek_v41_test_utils as parallel_moe
 
     def dequantize_weight(projection: str) -> torch.Tensor:
         scales = weights[f"0.{projection}.weight_scale"]
@@ -155,13 +172,6 @@ def _shared_fp8_reference(
     return output, torch.cat((gate, up), dim=-1)
 
 
-def _nvfp4_input(x: torch.Tensor, scale: torch.Tensor) -> Fp4QuantizedTensor:
-    """The rows as the FFN boundary's NVFP4 pass hands them to the routed experts."""
-    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary
-
-    return Fp4QuantizedTensor(*mhc_boundary.nvfp4_quantize(x, scale.view(1)), is_sf_swizzled=False)
-
-
 @contextmanager
 def _preserve_env_var(name: str) -> Iterator[None]:
     """Restore ``os.environ[name]`` on exit, removing it if originally unset."""
@@ -183,7 +193,7 @@ def _run_shared_moe(
     num_tokens: int = 1,
     nvfp4_input: bool = False,
 ) -> None:
-    from _torch.moe import test_deepseek_v41_parallel_moe as parallel_moe
+    from _torch.moe import deepseek_v41_test_utils as parallel_moe
 
     rank = mpi_rank()
     world_size = mpi_world_size()
@@ -585,3 +595,144 @@ def test_deepseek_v41_shared_moe(
         repeat(nvfp4_input, world_size),
     )
     assert all(result is None for result in results)
+
+
+def _run_native_ep() -> None:
+    rank = mpi_rank()
+    world_size = mpi_world_size()
+    local_rank, local_size = _local_mpi_topology()
+    torch.cuda.set_device(local_rank)
+    supported = mpi_comm().allgather(NVLinkOneSided.is_platform_supported())
+    if not all(supported):
+        pytest.skip(f"Requires NVLink/MNNVL support on every EP rank: {supported}")
+    mapping = Mapping(
+        world_size=world_size,
+        rank=rank,
+        gpus_per_node=local_size,
+        tp_size=world_size,
+        moe_ep_size=world_size,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+    quant_config = QuantConfig(quant_algo=QuantAlgo.W4A8_MXFP4_MXFP8)
+    model_config = ModelConfig(
+        pretrained_config=PretrainedConfig(
+            hidden_size=_HIDDEN_SIZE,
+            intermediate_size=_INTERMEDIATE_SIZE,
+            num_experts=_NUM_EXPERTS,
+            torch_dtype=torch.bfloat16,
+        ),
+        mapping=mapping,
+        quant_config=quant_config,
+        moe_backend="CUTLASS",
+        max_num_tokens=256,
+    )
+
+    with (
+        torch.device(f"cuda:{local_rank}"),
+        torch.inference_mode(),
+        pytest.MonkeyPatch.context() as env,
+    ):
+        env.setenv("TRTLLM_FORCE_COMM_METHOD", "NVLINK_ONE_SIDED")
+        torch.manual_seed(1701)
+        gate = DeepseekV4Gate(
+            _HIDDEN_SIZE,
+            _NUM_EXPERTS,
+            top_k=_TOP_K,
+            n_group=1,
+            topk_group=1,
+            routed_scaling_factor=_ROUTED_SCALE,
+            is_hashed=False,
+            dtype=torch.bfloat16,
+        )
+        gate.weight.copy_(torch.randn_like(gate.weight) / _HIDDEN_SIZE**0.5)
+        gate.e_score_correction_bias.copy_(torch.randn(_NUM_EXPERTS, dtype=torch.float32) * 0.05)
+        reference_routing = _ReferenceRouting(gate.e_score_correction_bias)
+        quantizer = MXFP4MXFP8QuantizeUtil(
+            num_experts=_NUM_EXPERTS,
+            dtype=torch.bfloat16,
+            intermediate_size=_INTERMEDIATE_SIZE,
+            hidden_size=_HIDDEN_SIZE,
+            quant_config=quant_config,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            swiglu_limit=_CLAMP,
+        )
+        weights = quantizer.create_weights(input_hidden_alignment=128)
+        reference = quantizer.create_ref_module(reference_routing)
+        reference.load_weights([weights])
+
+        with create_moe(
+            routing_method=gate.routing_method,
+            model_config=model_config,
+            reduce_results=True,
+            activation=SwigluActivation(clamp=_CLAMP),
+        ) as moe:
+            assert isinstance(moe.backend, CutlassFusedMoE)
+            moe.load_weights([weights])
+            moe.post_load_weights()
+            del weights
+            assert isinstance(moe.comm, NVLinkOneSided)
+
+            token_counts = [
+                list(range(1, world_size + 1)),
+                [0, *range(2, world_size + 1)],
+                [0] * (world_size - 1) + [640],
+            ]
+            for counts in token_counts:
+                torch.manual_seed(1702)
+                global_x = torch.randn((sum(counts), _HIDDEN_SIZE), dtype=torch.bfloat16)
+                global_selected, _ = reference_routing.apply(
+                    F.linear(global_x.float(), gate.weight.float())
+                )
+                assert set(
+                    (global_selected // (_NUM_EXPERTS // world_size)).flatten().tolist()
+                ) == set(range(world_size))
+                start = sum(counts[:rank])
+                x = global_x[start : start + counts[rank]]
+                ids = torch.arange(start, start + counts[rank], dtype=torch.int32)
+                # Final-window replay can leave a peer empty before the gate.
+                logits = gate(x)
+                reference_logits = F.linear(x.float(), gate.weight.float())
+                torch.testing.assert_close(logits, reference_logits, rtol=1e-4, atol=1e-4)
+                if x.shape[0]:
+                    selected, scales = gate.routing_method.apply(logits)
+                    expected_selected, expected_scales = reference_routing.apply(reference_logits)
+                    torch.testing.assert_close(selected, expected_selected, rtol=0, atol=0)
+                    torch.testing.assert_close(scales, expected_scales, rtol=1e-4, atol=1e-5)
+
+                expected = reference(x, reference_logits)
+                actual = moe(x, logits, all_rank_num_tokens=counts, input_ids=ids)
+                torch.cuda.synchronize()
+                assert actual.shape == expected.shape == x.shape
+                assert torch.isfinite(actual).all()
+                # Runtime fallback must not turn native EP coverage into AllGather coverage.
+                assert isinstance(moe.comm, NVLinkOneSided)
+                returned_counts = mpi_comm().allgather(actual.shape[0])
+                assert returned_counts == counts
+                assert moe.comm._dispatch_state["phase"] == "idle"
+                if rank == 0 and 0 in counts:
+                    print(
+                        f"Idle-rank NVLinkOneSided collective completed: input={counts}, "
+                        f"output={returned_counts}",
+                        flush=True,
+                    )
+                if x.numel():
+                    reference.check_accuracy(actual, expected)
+
+
+@skip_pre_blackwell
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize(
+    "parallel_moe_executor",
+    [pytest.param(2, id="world2"), pytest.param(8, id="world8")],
+    indirect=True,
+)
+def test_deepseek_v41_native_ep(parallel_moe_executor: tuple[MPIPoolExecutor, int] | None) -> None:
+    """Pure EP on one NVLink fabric, including cross-node MNNVL for eight ranks."""
+    if parallel_moe_executor is None:
+        _run_native_ep()
+        return
+    executor, world_size = parallel_moe_executor
+    results = [executor.submit(_run_native_ep) for _ in range(world_size)]
+    assert all(result.result() is None for result in results)

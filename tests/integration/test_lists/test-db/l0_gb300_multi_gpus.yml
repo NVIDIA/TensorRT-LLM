@@ -137,9 +137,9 @@ l0_gb300_multi_gpus:
   # runs them. multi_gpu/test_gqa_kv_replica.py runs in l0_gb300's pre_merge block instead;
   # --ignore arguments do not change the CSV key (test_unittests.py _parallel_config_key).
   - unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py TIMEOUT (150)
-  - unittest/_torch/moe/kernels/parallel
+  - unittest/_torch/moe/kernels/parallel --ignore=unittest/_torch/moe/kernels/parallel/test_situ_and_mul.py --ignore=unittest/_torch/moe/kernels/parallel/test_noaux_tc_route_sort.py
   - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py
-  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_dsv4_route_quant.py --ignore=unittest/_torch/moe/kernels/serial/test_dsv4_fused_router_quant.py --ignore=unittest/_torch/moe/kernels/serial/test_situ_moe.py --ignore=unittest/_torch/moe/kernels/serial/test_noaux_tc_mxfp8_quant.py --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
   - unittest/_torch/kernels/serial
   - unittest/_torch/pyexecutor
   - unittest/_torch/disaggregation
@@ -174,7 +174,7 @@ l0_gb300_multi_gpus:
   # Adaptive EPLB: expert copies between four local ranks over MNNVL memory (torchrun).
   - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py
   # Pre-merge runs it on DGX B200 only.
-  - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
+  - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
   - unittest/_torch/modeling/test_modeling_llama.py
   # Muse Spark Open's fused expert finalize + TP4 all-reduce over CUDA IPC; each
   # test spawns its four ranks with MPIPoolExecutor.
@@ -241,7 +241,7 @@ l0_gb300_multi_gpus:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_full_accuracy[dp4] TIMEOUT (240)
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4ProDSpark::test_gsm8k_megamoe_deepgemm[dp4] TIMEOUT (240)
   # DeepSeek-V4.1 on SM103: dynamic expert parallelism at attention TP against the static expert split.
-  - unittest/_torch/moe/test_moe_ep_dynamic.py
+  - unittest/_torch/moe/features/test_moe_ep_dynamic.py
   # DeepSeek-V4.1 on SM103: MegaMoE serving path, online expert placement, attention-DP
   # graph passes and breakable prefill graphs against eager prefill.
   - unittest/_torch/moe/models/deepseek_v41/test_megamoe_layer.py

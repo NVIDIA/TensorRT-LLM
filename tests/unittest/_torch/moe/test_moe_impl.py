@@ -52,6 +52,26 @@ from _torch.moe.moe_test_utils import (
     supports_autotuner_capture,
 )
 from _torch.moe.quantize_utils import get_test_quant_params
+from _torch.moe.situ_test_utils import (
+    _SITU_NVFP4_REL_L2_MAX,
+    _TP_EXPERTS,
+    _TP_HIDDEN,
+    _TP_INTERMEDIATE,
+    _dequantize_expert_bank,
+    _load_bank,
+    _load_nvfp4_bank_for,
+    _make_nvfp4_expert_bank,
+    _make_nvfp4_moe,
+    _make_packed_expert_bank,
+    _make_routed_moe,
+    _make_test_gate,
+    _quantize_expert_to_nvfp4,
+    _situ_reference_moe,
+    _skip_if_backend_unavailable,
+    _stream_nvfp4_bank,
+    nvfp4_moe_supported,
+    situ_supported,
+)
 from transformers.configuration_utils import PretrainedConfig
 from utils.util import check_accuracy, getSMVersion, skip_pre_blackwell
 
@@ -150,6 +170,7 @@ from tensorrt_llm._torch.moe.fused_moe.mega_moe import (
     TrtllmCutedslMegaMoeNvfp4Impl,
 )
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_deepgemm as mega_moe_deepgemm_module
+from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_deepgemm import _MEGA_MOE_SYMM_BUFFER_CACHE
 from tensorrt_llm._torch.moe.fused_moe.moe_resolution import (
     IMPL_PRIORITY,
     _reject_unsupported_activation,
@@ -191,7 +212,7 @@ from tensorrt_llm._torch.utils import (
     MxFp8QuantizedTensor,
     is_gated_activation,
 )
-from tensorrt_llm._utils import get_sm_version, is_sm_100f, mpi_rank
+from tensorrt_llm._utils import get_free_port, get_sm_version, is_sm_100f, mpi_rank
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
@@ -3079,10 +3100,9 @@ def _class_named(legacy_backend: str) -> type:
 # SiTu rides the generic SwiGLU geometry, so the host-side wiring is easy to
 # get wrong in ways no shape check catches: it reaches the cubin through the
 # same ``gemm1_alpha`` / ``gemm1_beta`` slots SwiGLU's constants use, and only
-# the activation kind separates them. Kernel-level coverage -- tactic
-# availability, launch evidence and SiTu-vs-SwiGLU numerics -- lives in
-# test_kimi_k3_situ_moe.py (and moe/kernels/serial/test_moe.py for the runner). These
-# are the contracts that hold without running a cubin.
+# the activation kind separates them.
+# The tests below check host behavior. The SiTU runner tests in kernels/serial/
+# check numerical results. The TRTLLM-Gen impl tests check cubin launches.
 
 _situ_supported = pytest.mark.skipif(
     not is_sm_100f(),
@@ -11506,3 +11526,389 @@ def test_release_megamoe_caches_drops_providers_workspaces_and_capture_state(
     )
     shared_expert.release_shared_activation_buffers()
     assert shared_expert._ACTIVATION_BUFFERS == {}
+
+
+@pytest.fixture
+def _single_rank_nccl_process_group(monkeypatch):
+    if dist.is_initialized():
+        yield
+        return
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(get_free_port()))
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    torch.cuda.set_device(0)
+    dist.init_process_group(backend="nccl", rank=0, world_size=1)
+    try:
+        yield
+    finally:
+        _MEGA_MOE_SYMM_BUFFER_CACHE.clear()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _plain_swiglu_reference_moe(x, router_logits, routing_method, w1, w2, w3):
+    """Same routing/geometry as the SiTU reference, but plain SwiGLU.
+
+    ``up * silu(gate)`` -- what the FC1 epilogue actually computes when it
+    does not run SiTU. This is the realistic wrong answer, so it is the one
+    worth measuring against: an earlier revision compared with SwigluBias
+    (``gate*sigmoid(gate*alpha)*(up+beta)``), which no epilogue on this path
+    computes, so a genuine SwiGLU fallback sat far from both references and
+    still satisfied a "closer to SiTU" ordering.
+
+    The dequant alpha is already folded into ``g`` and ``u`` here, exactly as
+    the kernel applies it to the accumulator before either epilogue.
+    """
+    ids, weights = routing_method.apply(router_logits)
+    out = torch.zeros_like(x, dtype=torch.float32)
+    xf = x.float()
+    for token in range(x.shape[0]):
+        for slot in range(ids.shape[1]):
+            e = int(ids[token, slot])
+            g = xf[token] @ w1[e].float().t()
+            u = xf[token] @ w3[e].float().t()
+            h = u * (g * torch.sigmoid(g))
+            out[token] += float(weights[token, slot]) * (h @ w2[e].float().t())
+    return out
+
+
+class TestSiTUForward:
+    @situ_supported
+    @pytest.mark.parametrize("tp_size", [8, 16], ids=lambda n: f"tp{n}")
+    @pytest.mark.parametrize("num_tokens", [1, 16], ids=lambda n: f"tokens{n}")
+    def test_tp_sharded_forward_matches_whole_expert(self, num_tokens: int, tp_size: int) -> None:
+        """Sum of the TP-shard partial outputs == whole-expert reference.
+
+        Per-element MXFP4/MXFP8 numerics are identical between the two layouts
+        (group-32 boundaries align: 384 and 192 are multiples of 32), so the only
+        expected error is bf16 rounding of the per-shard FC2 partial sums. At TP16
+        each shard's 192-wide slice is zero-padded to 256 and run as valid 192.
+        """
+        ipp = _TP_INTERMEDIATE // tp_size  # 384 at TP8; 192 at TP16 (the no-spec layout)
+        bank = _make_packed_expert_bank(_TP_EXPERTS, _TP_INTERMEDIATE, _TP_HIDDEN)
+        gate = _make_test_gate()
+
+        whole = _make_routed_moe(_TP_INTERMEDIATE, gate)
+        _load_bank(whole, bank)
+
+        torch.manual_seed(3)
+        x = torch.randn(num_tokens, _TP_HIDDEN, dtype=torch.bfloat16, device="cuda") * 0.5
+        router_logits = gate.compute_logits(x)
+
+        out_whole = whole.forward(x, router_logits, all_rank_num_tokens=None)
+
+        partial_sum = torch.zeros(num_tokens, _TP_HIDDEN, dtype=torch.float32, device="cuda")
+        for tp_rank in range(tp_size):
+            shard = _make_routed_moe(ipp, gate)
+            _load_bank(shard, bank, tp_size=tp_size, tp_rank=tp_rank)
+            out_shard = shard.forward(x, router_logits, all_rank_num_tokens=None)
+            partial_sum += out_shard.float()
+            del shard
+            torch.cuda.empty_cache()
+
+        check_accuracy(
+            partial_sum.to(torch.bfloat16), out_whole, atol=0.08, rtol=0.08, percent=0.98
+        )
+
+    @situ_supported
+    @pytest.mark.parametrize("num_tokens", [1, 16, 128], ids=lambda n: f"tokens{n}")
+    @pytest.mark.parametrize(
+        "num_experts,top_k",
+        [
+            pytest.param(8, 1, id="experts8-top1"),
+            pytest.param(8, 2, id="experts8-top2"),
+            pytest.param(32, 16, id="experts32-top16"),
+        ],
+    )
+    # 3072 is 512-aligned; 2304 clears DeepGEMM's real `% 128` host check but not
+    # 512, so it exercises the two intermediate SF records whose TMA-alignment
+    # asserts `3rdparty/patches/deepgemm_mega_moe_intermediate_sf_alignment.patch`
+    # drops. Without both the patch and the relaxed `MegaMoEDeepGemm` guard, the
+    # 2304 arm either hard-aborts in `get_symm_buffer_size_for_mega_moe` or silently
+    # falls back to a non-MegaMoE backend and compares TRTLLM-Gen with itself.
+    @pytest.mark.parametrize("intermediate_size", [3072, 2304], ids=lambda n: f"inter{n}")
+    def test_megamoe_deepgemm_situ_matches_trtllm_gen(
+        self,
+        num_tokens: int,
+        num_experts: int,
+        top_k: int,
+        intermediate_size: int,
+        _single_rank_nccl_process_group: None,
+    ) -> None:
+        """Compare SiTU kernels with identical packed MXFP4 weights and routing.
+
+        MegaMoE folds routing weights into the FC1 activation before its MXFP8
+        requantization, while TRTLLM-Gen combines after the expert output. The
+        quantized graphs therefore need semantic, rather than elementwise,
+        parity: high cosine similarity and bounded relative L2 error.
+        """
+        bank = _make_packed_expert_bank(num_experts, intermediate_size, _TP_HIDDEN)
+        gate = _make_test_gate(num_experts=num_experts, top_k=top_k)
+
+        trtllm_gen = _load_bank(
+            _make_routed_moe(intermediate_size, gate, num_experts=num_experts),
+            bank,
+        )
+        mega_moe = _load_bank(
+            _make_routed_moe(
+                intermediate_size,
+                gate,
+                num_experts=num_experts,
+                moe_backend="MEGAMOE_DEEPGEMM",
+            ),
+            bank,
+        )
+        # A fallback would compare TRTLLM-Gen against itself and pass vacuously.
+        mega_backend = type(mega_moe.backend)
+        assert "mega_moe" in mega_backend.__module__ and mega_backend is not type(
+            trtllm_gen.backend
+        ), (
+            f"MEGAMOE_DEEPGEMM fell back to {mega_backend.__module__}."
+            f"{mega_backend.__name__} for intermediate_size={intermediate_size}"
+        )
+
+        torch.manual_seed(37)
+        x = torch.randn(num_tokens, _TP_HIDDEN, dtype=torch.bfloat16, device="cuda") * 0.5
+        router_logits = gate.compute_logits(x)
+
+        with torch.inference_mode():
+            trtllm_gen_output = trtllm_gen(x, router_logits)
+            mega_moe_output = mega_moe(x, router_logits)
+
+        assert torch.isfinite(mega_moe_output).all()
+        diff = (mega_moe_output.float() - trtllm_gen_output.float()).abs()
+        ref = trtllm_gen_output.float()
+        cosine = torch.nn.functional.cosine_similarity(
+            mega_moe_output.float().flatten(),
+            ref.flatten(),
+            dim=0,
+        )
+        relative_l2 = torch.linalg.vector_norm(diff) / torch.linalg.vector_norm(ref)
+        print(
+            f"M={num_tokens}, experts={num_experts}, top_k={top_k}: "
+            f"cosine={cosine.item():.8f}, "
+            f"relative_l2={relative_l2.item():.8f}, "
+            f"mean_abs={diff.mean().item():.8f}, "
+            f"p99_abs={torch.quantile(diff, 0.99).item():.8f}, "
+            f"max_abs={diff.max().item():.8f}"
+        )
+        assert cosine > 0.998
+        assert relative_l2 < 0.06
+
+    @nvfp4_moe_supported
+    def test_nvfp4_streamed_experts_forward_runs(self) -> None:
+        """End-to-end guard for the geometry the loader writes into.
+
+        The buffer-equality tests compare two loaders against each other, so they
+        stay green even when both write into a wrongly-shaped destination. Only
+        running the kernel catches that.
+        """
+        bank = _make_nvfp4_expert_bank(_TP_EXPERTS, _TP_INTERMEDIATE, _TP_HIDDEN)
+        gate = _make_test_gate()
+        moe = _make_nvfp4_moe(gate)
+
+        backend = _stream_nvfp4_bank(moe, bank)
+        assert backend.w3_w1_weight.shape[1] == 2 * _TP_INTERMEDIATE
+        backend._weights_transformed = False
+        moe.post_load_weights()
+
+        torch.manual_seed(5)
+        x = torch.randn(16, _TP_HIDDEN, dtype=torch.bfloat16, device="cuda") * 0.5
+        out = moe.forward(x, gate.compute_logits(x), all_rank_num_tokens=None)
+        assert out.shape == x.shape
+        assert torch.isfinite(out).all()
+
+    @nvfp4_moe_supported
+    def test_cutlass_situ_bf16_matches_reference(self) -> None:
+        """CUTLASS + SiTU in BF16, against the golden activation. No quantization.
+
+        This is the unambiguous form of the question the NVFP4 GSM8K collapse
+        raised. With unquantized weights there is no 4-bit noise to hide behind,
+        so a wrong FC1 half assignment or a swapped alpha/beta cannot pass, and
+        nothing about the NVFP4 loader is involved.
+        """
+        from tensorrt_llm.models.modeling_utils import QuantConfig
+
+        num_experts, hidden, inter = _TP_EXPERTS, _TP_HIDDEN, 512
+        gate = _make_test_gate(num_experts=num_experts)
+        moe = _make_routed_moe(
+            inter,
+            gate,
+            num_experts=num_experts,
+            moe_backend="CUTLASS",
+            routed_quant_config=QuantConfig(),
+        )
+
+        torch.manual_seed(77)
+        w1 = [
+            torch.randn(inter, hidden, dtype=torch.bfloat16, device="cuda") * 0.05
+            for _ in range(num_experts)
+        ]
+        w3 = [
+            torch.randn(inter, hidden, dtype=torch.bfloat16, device="cuda") * 0.05
+            for _ in range(num_experts)
+        ]
+        w2 = [
+            torch.randn(hidden, inter, dtype=torch.bfloat16, device="cuda") * 0.05
+            for _ in range(num_experts)
+        ]
+        weights = {}
+        for e in range(num_experts):
+            weights[f"{e}.w1.weight"] = w1[e]
+            weights[f"{e}.w2.weight"] = w2[e]
+            weights[f"{e}.w3.weight"] = w3[e]
+        moe.backend.load_weights([weights])
+        moe.backend._weights_transformed = False
+        moe.post_load_weights()
+
+        x = torch.randn(8, hidden, dtype=torch.bfloat16, device="cuda") * 0.5
+        router_logits = gate.compute_logits(x)
+        actual = moe.forward(x, router_logits, all_rank_num_tokens=None).float()
+        expected = _situ_reference_moe(
+            x, router_logits, gate.routing_method, w1, w2, w3, beta=4.0, linear_beta=25.0
+        )
+
+        cosine = torch.nn.functional.cosine_similarity(actual.flatten(), expected.flatten(), dim=0)
+        rel_l2 = torch.linalg.vector_norm(actual - expected) / torch.linalg.vector_norm(expected)
+        print(
+            f"cutlass-situ-bf16 vs reference: cosine={cosine.item():.6f} rel_l2={rel_l2.item():.6f}"
+        )
+        assert cosine > 0.999, f"cosine={cosine.item()}, rel_l2={rel_l2.item()}"
+
+    @nvfp4_moe_supported
+    @pytest.mark.parametrize(
+        "moe_backend,input_scale",
+        [
+            pytest.param("CUTLASS", 1.0, id="CUTLASS-static_1.0"),
+            pytest.param("TRTLLM", 1.0, id="TRTLLM-static_1.0"),
+            pytest.param("CUTEDSL", 1.0, id="CUTEDSL-static_1.0"),
+            pytest.param("CUTEDSL_FC12", 1.0, id="CUTEDSL_FC12-static_1.0"),
+            # derived_act_scale is a CUTLASS-path finding (see the reason below),
+            # so it stays pinned to CUTLASS rather than becoming a strict xfail the
+            # TRTLLM-Gen path would have to reproduce.
+            pytest.param(
+                "CUTLASS",
+                None,
+                id="CUTLASS-derived_act_scale",
+                marks=pytest.mark.xfail(
+                    strict=True,
+                    reason="OPEN: the conventional NVFP4 activation global scale is the WORSE "
+                    "of the two. Measured cosine/rel_l2 vs the golden activation: "
+                    "static 1.0 -> 0.9727/0.234, derived (448*6)/amax -> 0.8757/0.538. "
+                    "Correct NVFP4 scaling maps amax onto the FP4xE4M3 range and should "
+                    "reduce error, not double it, so this points at the activation scale "
+                    "being applied more than once somewhere on the CUTLASS SiTU path -- "
+                    "which a checkpoint shipping input_scale=1.0 cannot expose, because "
+                    "applying 1.0 twice is still 1.0. nvidia/Kimi-K3-NVFP4 ships exactly "
+                    "that, so this does not affect the current bring-up (GSM8K 96.40 "
+                    "confirms the shipped configuration). strict=True so that fixing it "
+                    "reports here instead of passing silently.",
+                ),
+            ),
+        ],
+    )
+    def test_nvfp4_experts_match_situ_reference(
+        self, moe_backend: str, input_scale: float | None
+    ) -> None:
+        """Check NVFP4 scale handling and distinguish SiTU from a SwiGLU fallback."""
+        _skip_if_backend_unavailable(moe_backend)
+        num_experts, hidden, inter = _TP_EXPERTS, _TP_HIDDEN, _TP_INTERMEDIATE
+        gate = _make_test_gate(num_experts=num_experts)
+
+        torch.manual_seed(91)
+        x = torch.randn(8, hidden, dtype=torch.bfloat16, device="cuda") * 0.5
+        act_scale = float(x.abs().max().float() / (448 * 6)) if input_scale is None else input_scale
+
+        w1 = [
+            torch.randn(inter, hidden, dtype=torch.bfloat16, device="cuda") * 0.05
+            for _ in range(num_experts)
+        ]
+        w3 = [
+            torch.randn(inter, hidden, dtype=torch.bfloat16, device="cuda") * 0.05
+            for _ in range(num_experts)
+        ]
+        w2 = [
+            torch.randn(hidden, inter, dtype=torch.bfloat16, device="cuda") * 0.05
+            for _ in range(num_experts)
+        ]
+        bank = [
+            _quantize_expert_to_nvfp4(w1[e], w2[e], w3[e], act_scale) for e in range(num_experts)
+        ]
+
+        moe = _make_nvfp4_moe(gate, num_experts=num_experts, moe_backend=moe_backend)
+        _load_nvfp4_bank_for(moe, bank, moe_backend)
+
+        router_logits = gate.compute_logits(x)
+        actual = moe.forward(x, router_logits, all_rank_num_tokens=None).float()
+
+        if moe_backend in ("CUTLASS", "TRTLLM"):
+            # Compare against the original BF16 weights to check activation scaling.
+            expected = _situ_reference_moe(
+                x, router_logits, gate.routing_method, w1, w2, w3, beta=4.0, linear_beta=25.0
+            )
+
+            cosine = torch.nn.functional.cosine_similarity(
+                actual.flatten(), expected.flatten(), dim=0
+            )
+            rel_l2 = torch.linalg.vector_norm(actual - expected) / torch.linalg.vector_norm(
+                expected
+            )
+            print(
+                f"nvfp4[{moe_backend}][{input_scale}] vs reference: "
+                f"cosine={cosine.item():.6f} rel_l2={rel_l2.item():.6f}"
+            )
+            assert cosine > 0.95, f"cosine={cosine.item()}, rel_l2={rel_l2.item()}"
+        if input_scale is None:
+            # The strict xfail covers only the derived-scale accuracy check.
+            return
+
+        # Compare both activations with the same dequantized checkpoint weights.
+        dq = [_dequantize_expert_bank(b) for b in bank]
+        w1q, w2q, w3q = ([d[i] for d in dq] for i in range(3))
+
+        situ = _situ_reference_moe(
+            x, router_logits, gate.routing_method, w1q, w2q, w3q, beta=4.0, linear_beta=25.0
+        )
+        swiglu = _plain_swiglu_reference_moe(x, router_logits, gate.routing_method, w1q, w2q, w3q)
+
+        def score(ref):
+            cos = torch.nn.functional.cosine_similarity(actual.flatten(), ref.flatten(), dim=0)
+            l2 = torch.linalg.vector_norm(actual - ref) / torch.linalg.vector_norm(ref)
+            return cos.item(), l2.item()
+
+        situ_cos, situ_l2 = score(situ)
+        swiglu_cos, swiglu_l2 = score(swiglu)
+        # rel_l2**2 == r**2 - 2*r*cos + 1 with r the norm ratio, so printing r and
+        # cosine splits the asserted number into a pure-magnitude and a
+        # pure-direction half: r off with cosine intact is a scaling fault, the
+        # reverse is the wrong activation.
+        norm_ratio = (torch.linalg.vector_norm(actual) / torch.linalg.vector_norm(situ)).item()
+        print(
+            f"NVFP4[{moe_backend}] kernel vs SiTU ref:         "
+            f"cosine={situ_cos:.6f} rel_l2={situ_l2:.6f} |k|/|ref|={norm_ratio:.6f}\n"
+            f"NVFP4[{moe_backend}] kernel vs plain SwiGLU ref: "
+            f"cosine={swiglu_cos:.6f} rel_l2={swiglu_l2:.6f}"
+        )
+        # Which reference it is nearer: the diagnosis. Says what went wrong, not
+        # whether something did -- and being scale-free it accepts a SiTU output
+        # scaled by any constant, so it cannot be the only assertion.
+        assert situ_cos > swiglu_cos, (
+            f"the NVFP4 {moe_backend} kernel matches a plain SwiGLU reference better "
+            f"than the SiTU one (situ={situ_cos:.6f}, swiglu={swiglu_cos:.6f}): the "
+            f"quantized path is not applying SiTU"
+        )
+        # The gate. rel_l2 rather than cosine because cosine is scale-invariant:
+        # a correct SiTU multiplied by two still scores 1.0, so an epilogue that
+        # applies a scale twice passes the ordering check above untouched.
+        assert situ_l2 < _SITU_NVFP4_REL_L2_MAX, (
+            f"the NVFP4 {moe_backend} kernel is {situ_l2:.6f} relative L2 from the "
+            f"SiTU reference, over the {_SITU_NVFP4_REL_L2_MAX} bound whose floor "
+            f"is sqrt(3)*0.0950 = 0.1645. Both references use the dequantized "
+            f"checkpoint weights, so 4-bit weight error is already cancelled. "
+            f"|k|/|ref|={norm_ratio:.6f} and cosine={situ_cos:.6f} split this: a "
+            f"norm ratio away from 1.0 with cosine intact is a scaling fault, "
+            f"which cosine alone cannot see. If both look right, the residual has "
+            f"gained a quantization stage -- sqrt(4)*0.0950 is 0.190"
+        )

@@ -68,6 +68,7 @@ from mpi4py import MPI
 import tensorrt_llm as tllm
 import tensorrt_llm._torch.distributed.mnnvl_memory as mnnvl
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+from tensorrt_llm._torch.moe.fused_moe.communication import CommunicationFactory
 from tensorrt_llm._torch.moe.fused_moe.communication.allgather_reducescatter import (
     AllGatherReduceScatter,
 )
@@ -3417,3 +3418,59 @@ def test_nvlink_prefill_padding_graph_replay(mpi_pool_executor, extra_experts, t
     ]
     for future in futures:
         future.result()
+
+
+def test_communication_factory_accepts_model_selected_method(monkeypatch):
+    mapping = Mapping(world_size=16, tp_size=16, moe_ep_size=16, enable_attention_dp=True)
+    model_config = SimpleNamespace(
+        mapping=mapping,
+        pretrained_config=SimpleNamespace(hidden_size=3584),
+        torch_dtype=torch.bfloat16,
+        quant_config=None,
+        max_num_tokens=4096,
+        moe_max_num_tokens=65536,
+        use_cuda_graph=False,
+        use_low_precision_moe_combine=False,
+    )
+    selected = object()
+    method = None
+
+    def create_forced_method(force_method, *args, **kwargs):
+        nonlocal method
+        method = force_method
+        return selected
+
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
+    monkeypatch.setattr(
+        CommunicationFactory,
+        "_create_forced_method",
+        staticmethod(create_forced_method),
+    )
+    actual = CommunicationFactory.create_strategy(
+        model_config=model_config,
+        num_experts=896,
+        num_slots=896,
+        top_k=16,
+        expert_size_per_partition=56,
+        hidden_size=3584,
+        communication_method="ALLGATHER",
+    )
+
+    assert method == "ALLGATHER"
+    assert actual is selected
+
+
+def test_mapping_records_moe_tp_ep_user_specified():
+    # Auto default: -1 sentinels resolve to (moe_tp=tp, moe_ep=1) but must
+    # NOT be flagged as a user request.
+    auto = Mapping(world_size=8, tp_size=8)
+    assert auto.moe_tp_size == 8 and auto.moe_ep_size == 1
+    assert not auto.moe_tp_ep_user_specified
+
+    tp = Mapping(world_size=8, tp_size=8, moe_tp_size=8, moe_ep_size=1)
+    assert tp.moe_tp_ep_user_specified
+
+    # Setting only one side still counts as explicit.
+    ep = Mapping(world_size=8, tp_size=8, moe_ep_size=8)
+    assert ep.moe_tp_ep_user_specified
+    assert ep.moe_tp_size == 1 and ep.moe_ep_size == 8

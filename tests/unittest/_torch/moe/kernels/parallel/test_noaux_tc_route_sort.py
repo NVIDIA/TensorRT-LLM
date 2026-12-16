@@ -142,9 +142,9 @@ def _token_ordered_sort(ids, offset, num_local):
     return tile_expert, tile_limit, e2p, p2e
 
 
-def _check_outputs(outs, logits, bias, scale, offset, num_local):
+def _check_outputs(outs, logits, bias, scale, offset, num_local, *, reference=None):
     ids, vals, tile_expert, tile_limit, e2p, p2e, total, num_tiles = outs
-    ref_ids, ref_vals = _noaux(logits, bias, scale)
+    ref_ids, ref_vals = reference if reference is not None else _noaux(logits, bias, scale)
     _assert_bit_equal(ids, ref_ids, "topk_ids")
     _assert_bit_equal(vals, ref_vals, "topk_weights")
 
@@ -194,9 +194,10 @@ def _check_outputs(outs, logits, bias, scale, offset, num_local):
 @pytest.mark.parametrize("mode", ["realistic", "rand", "skew", "ties"])
 def test_route_sort_matches_noaux_and_moe_sort(m, mode):
     logits, bias = _logits(m, seed=m, mode=mode)
+    reference = _noaux(logits, bias, 1.0)
     for offset, num_local in LAYOUTS:
         outs = _route(logits, bias, 1.0, offset, num_local)
-        _check_outputs(outs, logits, bias, 1.0, offset, num_local)
+        _check_outputs(outs, logits, bias, 1.0, offset, num_local, reference=reference)
 
 
 @pytest.mark.parametrize("m", [7, 32, 224])
@@ -214,9 +215,10 @@ def test_route_sort_other_expert_counts(num_experts, m, mode):
     """Expert counts other than Kimi-K3's 896: every multiple of 128 up to 1024 is served."""
     logits, bias = _logits(m, seed=3 * m + num_experts, mode=mode, num_experts=num_experts)
     quarter = num_experts // 4
+    reference = _noaux(logits, bias, 1.0)
     for offset, num_local in ((0, num_experts), (quarter, quarter), (num_experts - 16, 16)):
         outs = _route(logits, bias, 1.0, offset, num_local)
-        _check_outputs(outs, logits, bias, 1.0, offset, num_local)
+        _check_outputs(outs, logits, bias, 1.0, offset, num_local, reference=reference)
 
 
 def test_route_sort_cuda_graph_replay():
@@ -305,12 +307,13 @@ def test_route_sort_op_rejects_unsupported_operands():
     with pytest.raises(ValueError, match="256"):
         torch.ops.trtllm.noaux_tc_route_sort(logits, bias, 1.0, 0, NUM_EXPERTS)
     with pytest.raises(ValueError, match="dtype=torch.bfloat16"):
-        torch.ops.trtllm.noaux_tc_route_sort(logits.to(torch.bfloat16), bias, 1.0, 0, NUM_EXPERTS)
+        torch.ops.trtllm.noaux_tc_route_sort(
+            logits[:8].to(torch.bfloat16), bias, 1.0, 0, NUM_EXPERTS
+        )
 
 
 def test_route_sort_op_serves_valid_logits():
     """A supported call through the registered op server matches the kernel API."""
     logits, bias = _logits(4, seed=3)
     out = torch.ops.trtllm.noaux_tc_route_sort(logits, bias, 1.5, 0, NUM_EXPERTS)
-    ref_ids, _ = _noaux(logits, bias, 1.5)
-    _assert_bit_equal(out[0], ref_ids, "op ids")
+    _check_outputs(out, logits, bias, 1.5, 0, NUM_EXPERTS)

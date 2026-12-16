@@ -12,17 +12,29 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CuTe DSL MXFP8 fused FC12 weight and scale interleaving."""
+"""CuTe DSL fused FC12 MXFP8 interleaving and NVFP4 autotuner warmup."""
 
+import pytest
 import torch
 from _torch.moe import mxfp8_refit_test_utils as mxfp8
 from _torch.moe.moe_test_utils import finalize_moe_refit, refit_moe_in_buckets
+from _torch.moe.situ_test_utils import (
+    _TP_EXPERTS,
+    _TP_HIDDEN,
+    _TP_INTERMEDIATE,
+    _make_nvfp4_moe,
+    _make_test_gate,
+    _quantize_expert_to_nvfp4,
+    _stream_nvfp4_bank,
+    nvfp4_moe_supported,
+)
 
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
     MXFP8CuteDslFusedMoEMethod,
     interleave_linear_and_gate,
 )
 from tensorrt_llm._torch.utils import unswizzle_sf
+from tensorrt_llm._utils import get_sm_version
 
 
 @mxfp8.requires_mxfp8_moe
@@ -135,3 +147,70 @@ def test_mxfp8_cutedsl_fc1_weight_is_in_kernel_layout_at_load():
         "a w2-only bucket or the finalize walk rewrote the FC1 weight"
     )
     assert not backend._mxfp8_w3_w1_sf_pending_slots
+
+
+@nvfp4_moe_supported
+def test_cutedsl_fc12_survives_autotune_warmup():
+    """Drive FC12 through a cold AutoTuner warmup.
+
+    ``do_preparation`` only runs from inside ``AutoTuner.choose_one``'s
+    profiling path. Other FC12 tests call ``moe.forward`` outside any
+    ``autotune()`` context, so that branch never runs there. ``clear_cache()``
+    is load-bearing: in tuning mode a cache hit also returns early.
+    """
+    from tensorrt_llm._torch.autotuner import AutoTuner, AutoTunerStatistics, autotune
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+    if get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+        pytest.skip("CUTEDSL_FC12 needs SM107 and CuTe DSL Rubin support")
+
+    custom_op = "CuteDslFc12FusedMoE::run_moe_nvfp4"
+    num_experts, hidden, inter = _TP_EXPERTS, _TP_HIDDEN, _TP_INTERMEDIATE
+    gate = _make_test_gate(num_experts=num_experts)
+
+    torch.manual_seed(91)
+    x = torch.randn(8, hidden, dtype=torch.bfloat16, device="cuda") * 0.5
+    act_scale = float(x.abs().max().float() / (448 * 6))
+    w1 = [
+        torch.randn(inter, hidden, dtype=torch.bfloat16, device="cuda") * 0.05
+        for _ in range(num_experts)
+    ]
+    w3 = [
+        torch.randn(inter, hidden, dtype=torch.bfloat16, device="cuda") * 0.05
+        for _ in range(num_experts)
+    ]
+    w2 = [
+        torch.randn(hidden, inter, dtype=torch.bfloat16, device="cuda") * 0.05
+        for _ in range(num_experts)
+    ]
+    bank = [_quantize_expert_to_nvfp4(w1[e], w2[e], w3[e], act_scale) for e in range(num_experts)]
+
+    moe = _make_nvfp4_moe(gate, num_experts=num_experts, moe_backend="CUTEDSL_FC12")
+    _stream_nvfp4_bank(moe, bank)
+    moe.backend._weights_transformed = False
+    moe.post_load_weights()
+
+    router_logits = gate.compute_logits(x)
+
+    autotuner = AutoTuner.get()
+    saved = (autotuner.warmup, autotuner.repeat, autotuner.stream_delay_micro_secs)
+    autotuner.clear_cache()
+    # The singleton outlives the test; fresh statistics keep the positive
+    # control below from being satisfied by an earlier test.
+    autotuner.stats = AutoTunerStatistics()
+    # Tune the inner FC12 kernel before the outer runner captures its CUDA graph.
+    autotuner.warmup, autotuner.repeat, autotuner.stream_delay_micro_secs = 1, 1, 10
+    try:
+        # No cache_path: a shared on-disk cache would turn a cold miss into a
+        # hit and skip the branch under test.
+        with torch.inference_mode(), autotune():
+            tuned = moe.forward(x, router_logits, all_rank_num_tokens=None)
+    finally:
+        autotuner.warmup, autotuner.repeat, autotuner.stream_delay_micro_secs = saved
+
+    assert tuned.shape == x.shape
+    assert torch.isfinite(tuned.float()).all()
+    # Positive control: without it the test passes when nothing is profiled.
+    profiled = autotuner.stats.tuned_op_profiled_configs.get(custom_op, 0)
+    assert profiled > 0, f"{custom_op} was never profiled; the warmup branch did not run"
+    assert not autotuner.stats.failed_profiling_count.get(custom_op, set())

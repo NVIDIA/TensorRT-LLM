@@ -11,9 +11,8 @@ from contextlib import ExitStack
 import cloudpickle
 import pytest
 import torch
-from _torch.moe import test_deepseek_v41_parallel_moe as parallel_moe
-from _torch.moe.quantize_utils import NVFP4QuantizeUtil
-from _torch.moe.test_deepseek_v41_parallel_moe import (
+from _torch.moe import deepseek_v41_test_utils as parallel_moe
+from _torch.moe.deepseek_v41_test_utils import (
     _CLAMP,
     _HIDDEN_SIZE,
     _INTERMEDIATE_SIZE,
@@ -21,8 +20,9 @@ from _torch.moe.test_deepseek_v41_parallel_moe import (
     _ROUTED_SCALE,
     _TOP_K,
     _local_mpi_topology,
+    _nvfp4_input,
 )
-from _torch.moe.test_deepseek_v41_shared_moe import _nvfp4_input
+from _torch.moe.quantize_utils import NVFP4QuantizeUtil
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 from transformers import PretrainedConfig

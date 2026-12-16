@@ -137,7 +137,7 @@ l0_b200:
   - unittest/_torch/speculative/test_dspark_fused_accept.py
   - unittest/_torch/speculative/test_dspark_compact_argmax.py
   - unittest/_torch/speculative/test_dspark_stage0_table.py
-  - unittest/_torch/moe/test_dspark_draft_moe_tables.py
+  - unittest/_torch/moe/models/deepseek_v41/test_dspark_draft_moe_tables.py
   - unittest/_torch/speculative/test_spec_store_scatter.py
   # Fused DS-V4 routing and activation quantization for the TRTLLM and MegaMoE backends.
   - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_count_routing_early_exit_mask_and_cuda_graph
@@ -147,7 +147,7 @@ l0_b200:
   - unittest/_torch/modules/test_embedding_vocab_slice.py
   - unittest/_torch/distributed/test_ll_allgather.py
   # ------------- Kimi K3 (KimiLinear) unit tests ---------------
-  - unittest/_torch/modeling/test_kimi_k3_checkpoint.py TIMEOUT (15)
+  - unittest/_torch/modeling/test_kimi_k3_checkpoint.py::test_checkpoint_loads_fp8_mla_values TIMEOUT (15)
   - unittest/_torch/modeling/test_kimi_k3_mla.py TIMEOUT (15)
   - unittest/_torch/modeling/test_kimi_kda_fp8_packed_prefill.py
   - unittest/_torch/modules/kimi_kda/test_kda_mtp_replay.py
@@ -221,7 +221,6 @@ l0_b200:
   - unittest/_torch/modules/test_gate_add_rmsnorm_fp8.py
   - unittest/_torch/moe/test_moe_decode_front.py
   - unittest/_torch/modules/test_embedding_lookup.py
-  - unittest/_torch/moe/test_draft_experts_nvfp4.py
   - unittest/_torch/modules/mamba
   # DWDP expert prefetch on real streams and copies; the peer-GPU gather
   # cases skip below 2 GPUs.
@@ -233,12 +232,13 @@ l0_b200:
   # PagePool occupancy on the real VMM path, read by the memory monitor.
   - unittest/_torch/modules/dwdp/test_page_pool_statistics.py
   # ------------- MoE components tests ---------------
-  - unittest/_torch/moe/impls/trtllm_cutedsl_grouped_gemm/test_single_gpu.py
-  - unittest/_torch/moe/impls/trtllm_trtllm_gen_fused_moe/test_single_gpu.py
+  - unittest/_torch/moe/features/test_draft_experts_nvfp4.py
+  - unittest/_torch/moe/impls/trtllm_cutedsl_grouped_gemm/test_single_gpu.py -k "test_weight_method_picks or test_eplb_"
+  - unittest/_torch/moe/impls/trtllm_trtllm_gen_fused_moe/test_single_gpu.py -k "test_inplace_refit or test_repeated or test_undelivered or test_untouched or test_reload_before or test_missing_expert or test_gated_layer"
   - unittest/_torch/modules/test_mxfp8_linear_partial_loading.py
   # Pre-merge runs the SM-agnostic MoE checks on one GPU type each: the load balancer and
   # the fused DeepGEMM helpers here; test_moe_routing.py, the test_cutlass_moe_* checks and
-  # test_kimi_k3_mlp.py on H100 (l0_h100), and post-merge here.
+  # the Kimi K3 MLP tests on H100 (l0_h100), and post-merge here.
   - unittest/_torch/moe/features/test_moe_load_balancer.py
   - unittest/_torch/moe/features/test_comm_timeout_guard.py
   - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py
@@ -248,8 +248,7 @@ l0_b200:
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_nvfp4_misaligned_input_raises
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_nvfp4_per_expert_fc1_act_scale
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_gen_mxfp4_fp8_input_quantization
-  - unittest/_torch/moe/test_kimi_k3_moe_gate.py::test_fused_route_quant_matches_unfused_chain
-  - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_single_gpu.py
+  - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_single_gpu.py -k "test_helper_slots or test_initial_streaming or test_partial_load or test_bf16_inputs_stage"
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_tuning_mode_forces_top_maxt_bucket
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_helper_bearing_tactics_match_the_helper_free_launch
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_runner_cache_identity_includes_swiglu_constants
@@ -275,8 +274,8 @@ l0_b200:
   # The op test runs via moe/kernels/parallel post-merge on B200 and pre-merge on B300.
   - unittest/_torch/moe/test_moe_impl.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
   # MXFP8 MoE weight loading and partial refits on SM100 (CUTLASS and CuTe DSL fused FC12).
-  - unittest/_torch/moe/test_moe_weight_loading.py
-  - unittest/_torch/moe/impls/trtllm_cutedsl_fused_fc12/test_single_gpu.py
+  - unittest/_torch/moe/test_moe_weight_loading.py -k "test_mxfp8"
+  - unittest/_torch/moe/impls/trtllm_cutedsl_fused_fc12/test_single_gpu.py -k "test_mxfp8"
   # ------------- MoE: test_single_gpu (by impl) ---------------
   # MegaMoE CuteDSL and TRTLLM W4A8_NVFP4_FP8 use separate SM100 and SM103 kernels.
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "trtllm.trtllm_gen.fused_moe. and W4A8_NVFP4_FP8"
@@ -308,7 +307,7 @@ l0_b200:
   - unittest/_torch/visual_gen/kernels/parallel
   - unittest/_torch/misc/test_autotuner.py::test_nvmmh_tactics_compute_the_product
   - unittest/_torch/misc/test_autotuner.py::test_trtllm_gen_moe_tactics_file_keeps_routing_configurations_apart
-  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_dsv4_route_quant.py --ignore=unittest/_torch/moe/kernels/serial/test_dsv4_fused_router_quant.py --ignore=unittest/_torch/moe/kernels/serial/test_situ_moe.py --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
   - unittest/_torch/kernels/serial
   - unittest/_torch/modeling/test_modeling_llama.py
   - unittest/_torch/modeling/test_modeling_afmoe.py
@@ -536,7 +535,7 @@ l0_b200:
   - unittest/_torch/modules/tests_lora_modules/test_qwen3_sanity.py
   # Kimi K3 routing shape (896 experts, top_k 16) on the TRTLLM backend.
   # Single-GPU, random weights; too heavy for pre_merge.
-  - unittest/_torch/moe/test_moe_impl.py -k "kimi_k3_shape"
+  - unittest/_torch/moe/test_moe_impl.py -k "kimi_k3_shape or TestSiTUForward"
   # The indexer Top-K grid cases outside their modules' PRE_MERGE_CELLS; the cells run in
   # the kernels/parallel pre_merge entry.
   - unittest/_torch/kernels/parallel/test_indexer_topk.py -m post_merge TIMEOUT (90)
@@ -691,10 +690,18 @@ l0_b200:
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "(deepgemm.cuda.grouped_gemm. or deepgemm.cuda.mega_moe.) and not deepgemm.cuda.mega_moe."
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "trtllm.cutedsl.dense_gemm."
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "deepgemm.cuda.mega_moe."
-  - unittest/_torch/moe/kernels/parallel
+  - unittest/_torch/moe/kernels/parallel --ignore=unittest/_torch/moe/kernels/parallel/test_situ_and_mul.py --ignore=unittest/_torch/moe/kernels/parallel/test_noaux_tc_route_sort.py
   - unittest/_torch/moe/test_trtllm_gen_nvfp4_core.py
-  - unittest/_torch/moe/test_kimi_k3_situ_moe.py
-  - unittest/_torch/moe/test_kimi_k3_mlp.py
+  - unittest/_torch/moe/models/kimi_k3/test_moe_runtime.py -k "test_kimi_ or test_explicit_cutedsl"
+  - unittest/_torch/moe/kernels/serial/test_situ_moe.py
+  - unittest/_torch/moe/test_moe_weight_loading.py::TestExpertWeightLoading
+  # Exclude unrelated files so CBTS skips these batches when only those files change.
+  - unittest/_torch/moe/impls --ignore=unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py --ignore=unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py --ignore=unittest/_torch/moe/impls/test_flashinfer_cutedsl_b12x.py --ignore=unittest/_torch/moe/impls/test_marlin_cuda_fused_moe.py --ignore=unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py --ignore=unittest/_torch/moe/impls/test_trtllm_triton_fp8_act_grouped_gemm.py --ignore=unittest/_torch/moe/impls/test_trtllm_triton_grouped_gemm.py --ignore=unittest/_torch/moe/impls/trtllm_cutedsl_fused_fc12/test_cpu.py --ignore=unittest/_torch/moe/impls/trtllm_cutedsl_grouped_gemm/test_cpu.py --ignore=unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_cpu.py --ignore=unittest/_torch/moe/impls/trtllm_trtllm_gen_fused_moe/test_cpu.py -k "test_fused_forward_launches_situ_kernel or test_tp16_nvfp4_padded_loaders or test_cutedsl_situ_betas_reach_the_kernel_cache_key or test_cutedsl_fc12_survives_autotune_warmup or test_mega_format_transform_is_slot_blockwise"
+  - unittest/_torch/moe/test_moe_comm.py -k "test_communication_factory_accepts_model_selected_method or test_mapping_records_moe_tp_ep_user_specified"
+  - unittest/_torch/modeling/test_kimi_k3_checkpoint.py -k "test_materialize_handles_scalar_lazy_safetensors or test_fp8_block_scaled_dequantization"
+  - unittest/_torch/moe/models/kimi_k3/test_shared_expert.py
+  - unittest/_torch/modules/test_gated_mlp.py::TestGatedMLPSiTU
+  - unittest/_torch/modeling/test_kimi_linear_modeling.py::test_kimi_k3_dense_layer_uses_gated_mlp
   - unittest/_torch/moe/test_moe_routing.py
   - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_routing_round_trip

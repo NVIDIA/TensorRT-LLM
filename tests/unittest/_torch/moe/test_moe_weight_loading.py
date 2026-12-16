@@ -25,6 +25,22 @@ from _torch.moe.moe_test_utils import (
     nvfp4_expert_scales,
     refit_moe_in_buckets,
 )
+from _torch.moe.situ_test_utils import (
+    _TP_EXPERTS,
+    _TP_HIDDEN,
+    _TP_INTERMEDIATE,
+    _bitwise_equal,
+    _load_bank,
+    _load_nvfp4_bank_whole,
+    _make_nvfp4_expert_bank,
+    _make_nvfp4_moe,
+    _make_packed_expert_bank,
+    _make_routed_moe,
+    _make_test_gate,
+    _stream_nvfp4_bank,
+    nvfp4_moe_supported,
+    situ_supported,
+)
 
 from tensorrt_llm._torch.moe.fused_moe import quantization
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
@@ -543,3 +559,106 @@ def test_resolve_gate_up_weight_scale_2():
         resolved = cls()._resolve_gate_up_weight_scale_2(gate, gate)
         torch.testing.assert_close(resolved[0], gate)
         torch.testing.assert_close(resolved[1], gate)
+
+
+_NVFP4_LOADED_STATE = (
+    "w3_w1_weight",
+    "w2_weight",
+    "w3_w1_weight_scale",
+    "w2_weight_scale",
+    "fc31_alpha",
+    "fc2_alpha",
+    "fc31_input_scale",
+    "fc2_input_scale",
+)
+
+
+class TestExpertWeightLoading:
+    @situ_supported
+    @pytest.mark.parametrize("tp_size", [2, 8, 16], ids=lambda n: f"tp{n}")
+    def test_tp_shard_loader_matches_manual_slice(self, tp_size: int) -> None:
+        """The stock shard loaders must equal a manual contiguous slice.
+
+        Guards the group-32 packed-byte / scale slicing assumptions: w1/w3
+        column-shard along intermediate rows, w2 row-shard along the packed
+        intermediate bytes and per-32-group scales.
+        """
+        ipp = _TP_INTERMEDIATE // tp_size
+        num_experts = 2
+        bank = _make_packed_expert_bank(num_experts, _TP_INTERMEDIATE, _TP_HIDDEN)
+        gate = _make_test_gate(num_experts=num_experts)
+
+        for tp_rank in (0, tp_size - 1):
+            via_shard = _make_routed_moe(ipp, gate, num_experts=num_experts)
+            _load_bank(via_shard, bank, tp_size=tp_size, tp_rank=tp_rank)
+
+            rows = slice(tp_rank * ipp, (tp_rank + 1) * ipp)
+            cols_packed = slice(tp_rank * (ipp // 2), (tp_rank + 1) * (ipp // 2))
+            cols_sf = slice(tp_rank * (ipp // 32), (tp_rank + 1) * (ipp // 32))
+            manual_bank = [
+                {
+                    "w1": e["w1"][rows].contiguous(),
+                    "w1_sf": e["w1_sf"][rows].contiguous(),
+                    "w3": e["w3"][rows].contiguous(),
+                    "w3_sf": e["w3_sf"][rows].contiguous(),
+                    "w2": e["w2"][:, cols_packed].contiguous(),
+                    "w2_sf": e["w2_sf"][:, cols_sf].contiguous(),
+                }
+                for e in bank
+            ]
+            # The TP16 destination is physically padded from 192 to 256. Loading
+            # the logical slice through a tp1 module exercises the same padding
+            # and transform while providing an ownership-independent reference.
+            via_manual = _make_routed_moe(ipp, gate, num_experts=num_experts)
+            _load_bank(via_manual, manual_bank)
+
+            for name in ("w3_w1_weight", "w2_weight", "w3_w1_weight_scale", "w2_weight_scale"):
+                a = getattr(via_shard.backend, name).data
+                b = getattr(via_manual.backend, name).data
+                assert torch.equal(a, b), f"{name} mismatch for tp_size={tp_size} tp_rank={tp_rank}"
+
+    @nvfp4_moe_supported
+    @pytest.mark.parametrize("num_threads", [1, 4], ids=lambda n: f"threads{n}")
+    def test_nvfp4_streaming_expert_load_matches_whole_checkpoint(self, num_threads: int) -> None:
+        """Compare streamed weights with the full checkpoint using one thread and K3's four threads."""
+        bank = _make_nvfp4_expert_bank(_TP_EXPERTS, _TP_INTERMEDIATE, _TP_HIDDEN)
+        gate = _make_test_gate()
+
+        reference = _load_nvfp4_bank_whole(_make_nvfp4_moe(gate), bank)
+        streamed = _stream_nvfp4_bank(
+            _make_nvfp4_moe(gate), bank, num_threads=num_threads, check_drain=num_threads == 1
+        )
+
+        assert streamed._streamed_expert_slots == set(range(_TP_EXPERTS))
+        for name in _NVFP4_LOADED_STATE:
+            expected = getattr(reference, name).data
+            actual = getattr(streamed, name).data
+            assert actual.shape == expected.shape, name
+            assert _bitwise_equal(actual, expected), name
+
+        if num_threads == 1:
+            # Swapping gate and up must change the packed bytes without changing the shape.
+            swapped = _stream_nvfp4_bank(_make_nvfp4_moe(gate), bank, swap_w1_w3=True)
+            assert swapped.w3_w1_weight.shape == reference.w3_w1_weight.shape
+            assert not _bitwise_equal(swapped.w3_w1_weight.data, reference.w3_w1_weight.data)
+
+    @nvfp4_moe_supported
+    def test_nvfp4_streaming_expert_load_rejects_duplicate_slot(self) -> None:
+        bank = _make_nvfp4_expert_bank(2, _TP_INTERMEDIATE, _TP_HIDDEN)
+        gate = _make_test_gate()
+        moe = _make_nvfp4_moe(gate)
+        backend = moe.backend
+        backend.quant_method.prepare_streaming_expert_load(backend)
+
+        kwargs = dict(
+            global_expert_id=0,
+            local_slot_id=0,
+            **{
+                f"{w}_{kind}": bank[0][f"{w}.{kind}"]
+                for w in ("w1", "w2", "w3")
+                for kind in ("weight", "weight_scale", "weight_scale_2", "input_scale")
+            },
+        )
+        backend.quant_method.load_streaming_nvfp4_expert(backend, **kwargs)
+        with pytest.raises(ValueError, match="loaded twice"):
+            backend.quant_method.load_streaming_nvfp4_expert(backend, **kwargs)
