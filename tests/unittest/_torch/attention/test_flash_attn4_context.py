@@ -170,5 +170,6 @@ def test_full_window_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
                 attention_mask=PredefinedAttentionMask.FULL, attention_window_size=window
             ),
         )
+        assert isinstance(output, torch.Tensor)
         assert output.shape == (sum(lengths), 16 * 72)
         assert used == expected

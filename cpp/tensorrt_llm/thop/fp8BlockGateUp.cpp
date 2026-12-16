@@ -75,7 +75,9 @@ std::tuple<at::Tensor, at::Tensor> fp8BlockGateUp(
     if (rows != 0)
     {
 #if defined(TLLM_ENABLE_FP8_BLOCK_GATE_UP)
-        kernels::invokeFp8BlockGateUp(input.data_ptr(), weight.data_ptr(),
+        // Contiguous FP8 slices can start at a byte offset. TMA needs a 16-byte aligned base address.
+        auto const alignedInput = reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 ? input : input.clone();
+        kernels::invokeFp8BlockGateUp(alignedInput.data_ptr(), weight.data_ptr(),
             reinterpret_cast<uint32_t const*>(scaleStorage.data_ptr<int32_t>()),
             reinterpret_cast<uint32_t const*>(weightScale.data_ptr<int32_t>()), output.data_ptr(),
             reinterpret_cast<uint32_t*>(scales.data_ptr<int32_t>()), static_cast<uint32_t>(rows),

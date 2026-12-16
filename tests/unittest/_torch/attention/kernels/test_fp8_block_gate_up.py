@@ -123,6 +123,17 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection) -> None:
     assert torch.equal(direct.view(torch.uint8), actual.view(torch.uint8))
     assert torch.equal(direct_sf, actual_sf)
 
+    # A slice with unit stride can be contiguous without satisfying TMA alignment.
+    storage = torch.empty(qa.numel() + 1, device=qa.device, dtype=qa.dtype)
+    offset_qa = storage[1:].view_as(qa)
+    offset_qa.copy_(qa)
+    assert offset_qa.is_contiguous() and offset_qa.data_ptr() % 16 == 1
+    offset_out, offset_sf = torch.ops.trtllm.fp8_block_gate_up_swiglu(
+        offset_qa, padded_sfa[:1025], component.weight, component.scales
+    )
+    assert torch.equal(offset_out.view(torch.uint8), direct.view(torch.uint8))
+    assert torch.equal(offset_sf, direct_sf)
+
 
 def test_native_epilogue_fake_layout() -> None:
     text = Qwen35ConfigCompat.normalize(
@@ -147,12 +158,12 @@ def test_native_epilogue_fake_layout() -> None:
         hidden_size=32, intermediate_size=64, bias=False, dtype=torch.bfloat16, config=config
     )
     assert enabled._fp8_block_gate_up is not None
-    config.pretrained_config.use_fp8_block_gate_up = False
+    config.pretrained_config.update({"use_fp8_block_gate_up": False})
     disabled = GatedMLP(
         hidden_size=32, intermediate_size=64, bias=False, dtype=torch.bfloat16, config=config
     )
     assert disabled._fp8_block_gate_up is None
-    config.pretrained_config.use_fp8_block_gate_up = "true"
+    config.pretrained_config.update({"use_fp8_block_gate_up": "true"})
     with pytest.raises(ValueError, match="must be a bool"):
         GatedMLP(
             hidden_size=32, intermediate_size=64, bias=False, dtype=torch.bfloat16, config=config
