@@ -29,7 +29,7 @@ from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.utils import PostprocWorkerConfig
 from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-from tensorrt_llm.llmapi.llm_args import GenerationHostConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import ExecutorRuntimeConfig, TorchLlmArgs
 from tensorrt_llm.llmapi.utils import ManagedThread
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -284,7 +284,7 @@ def test_shutdown_delivers_in_flight_batch_before_sentinel(monkeypatch: pytest.M
     monkeypatch.setattr(worker_module, "ProcessPoolExecutor", Mock())
     monkeypatch.setattr(worker_module, "_AWAIT_RESPONSE_STOP_TIMEOUT_S", 2)
     args = TorchLlmArgs.model_construct(
-        generation_host_config=GenerationHostConfig(rank0_io_gate_ms=10)
+        executor_runtime_config=ExecutorRuntimeConfig(rank0_io_gate_ms=10)
     )
     queues = Mock(frontend_result_queue_addrs=None, resource_governor_queue_addr=None)
     try:

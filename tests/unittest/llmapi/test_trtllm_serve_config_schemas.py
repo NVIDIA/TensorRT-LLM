@@ -80,9 +80,23 @@ _COLD_PAGE_FORMAT_CASES = [
     ("filename", "config", "valid"),
     [
         (generator.SERVE_SCHEMA, {}, True),
-        (generator.SERVE_SCHEMA, {"generation_host_config": {"rank0_io_gate_ms": 12}}, True),
-        (generator.SERVE_SCHEMA, {"generation_host_config": {"rank0_io_gate_ms": 31}}, False),
-        (generator.SERVE_SCHEMA, {"generation_host_config": {"packed_postproc": "on"}}, False),
+        (generator.SERVE_SCHEMA, {"executor_runtime_config": {"rank0_io_gate_ms": 12}}, True),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "executor_runtime_config": {
+                        "stagger_stream_interval": True,
+                        "stage_responses": True,
+                        "rank0_io_gate_ms": 12,
+                        "packed_postproc": True,
+                    }
+                }
+            },
+            True,
+        ),
+        (generator.SERVE_SCHEMA, {"executor_runtime_config": {"rank0_io_gate_ms": 31}}, False),
+        (generator.SERVE_SCHEMA, {"executor_runtime_config": {"packed_postproc": "on"}}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": 8}, True),
         (generator.SERVE_SCHEMA, {"max_batch_szie": 8}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": "eight"}, False),

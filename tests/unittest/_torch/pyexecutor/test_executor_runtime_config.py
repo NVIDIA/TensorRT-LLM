@@ -12,19 +12,19 @@ from pydantic import ValidationError
 from tensorrt_llm._torch.pyexecutor import request_delivery
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import RankZeroIOGate, ResponseChannel
-from tensorrt_llm.llmapi.llm_args import GenerationHostConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import ExecutorRuntimeConfig, TorchLlmArgs
 
 pytestmark = pytest.mark.cpu_only
 
 
-def test_generation_host_config() -> None:
-    assert TorchLlmArgs.model_fields["generation_host_config"].default is None
-    config = GenerationHostConfig()
+def test_executor_runtime_config() -> None:
+    assert TorchLlmArgs.model_fields["executor_runtime_config"].default is None
+    config = ExecutorRuntimeConfig()
     assert not any(config.model_dump().values())
-    assert GenerationHostConfig(rank0_io_gate_ms=30).rank0_io_gate_ms == 30
+    assert ExecutorRuntimeConfig(rank0_io_gate_ms=30).rank0_io_gate_ms == 30
     for invalid in ({"rank0_io_gate_ms": -1}, {"rank0_io_gate_ms": 31}, {"typo": True}):
         with pytest.raises(ValidationError):
-            GenerationHostConfig.model_validate(invalid)
+            ExecutorRuntimeConfig.model_validate(invalid)
 
 
 def test_stagger_strided_ids_and_first_content() -> None:

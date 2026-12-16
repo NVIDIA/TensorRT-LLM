@@ -617,11 +617,12 @@ def worker_main(
             result_queue is not None or frontend_result_queues is not None)
         # A gated publisher can already own the last batch when intake sees
         # shutdown. Wake it before joining and transferring its sockets.
-        if worker is not None and host is not None and host.rank0_io_gate_ms:
+        if worker is not None and runtime_config is not None and runtime_config.rank0_io_gate_ms:
             if (gate := worker.engine._r0_io_gate) is not None:
                 gate.resume(shutdown=True)
-        if wire or (host is not None and
-                    (host.rank0_io_gate_ms or host.packed_postproc)):
+        if wire or (runtime_config is not None and
+                    (runtime_config.rank0_io_gate_ms
+                     or runtime_config.packed_postproc)):
             publisher_stopped = True
             stop_err_detail: Optional[str] = None
             if worker is not None:
@@ -815,9 +816,9 @@ def worker_main(
             and serve_engine_wire_mode == "off"):
         worker.engine.peer_response_packer = pack_final_responses
 
-    host = (llm_args.generation_host_config if isinstance(
+    runtime_config = (llm_args.executor_runtime_config if isinstance(
         llm_args, TorchLlmArgs) else None)
-    if (host is not None and host.packed_postproc
+    if (runtime_config is not None and runtime_config.packed_postproc
             and postproc_worker_config.enabled
             and serve_engine_wire_mode != "strict"
             and worker.engine.enable_attention_dp):
@@ -906,7 +907,7 @@ def worker_main(
                         worker.engine.set_resource_governor_queue(
                             resource_governor_queue)
                     assert request_queue is not None
-                    if host is not None and host.rank0_io_gate_ms:
+                    if runtime_config is not None and runtime_config.rank0_io_gate_ms:
                         request_queue.parse_gate = worker.engine.wait_for_r0_io_window
                         worker._await_response_helper.io_gate = worker.engine.wait_for_r0_io_window
                     elif (isinstance(llm_args, TorchLlmArgs)
@@ -985,7 +986,7 @@ def worker_main(
                 # Release bound methods before worker.__exit__ collects the
                 # engine. MPI workers can host another engine in this process.
                 if is_leader and request_queue is not None:
-                    if host is not None and host.rank0_io_gate_ms:
+                    if runtime_config is not None and runtime_config.rank0_io_gate_ms:
                         worker._await_response_helper.io_gate = None
                         request_queue.parse_gate = None
                 if control_server is not None:

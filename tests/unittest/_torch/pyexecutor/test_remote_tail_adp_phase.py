@@ -651,7 +651,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
             batch_wait_timeout_ms=0,
             batch_wait_timeout_iters=0,
             batch_wait_max_tokens_ratio=0,
-            generation_host_config=None,
+            executor_runtime_config=None,
             enable_client_io_during_gpu_wait=False,
         ),
         get_max_num_sequences=lambda: 8,

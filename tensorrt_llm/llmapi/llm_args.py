@@ -9465,8 +9465,8 @@ _TORCH_LLMARGS_REMOVED_ARG_CHECKS: Dict[str, Callable[[Any], None]] = {
 TORCH_LLMARGS_REMOVED_ARGS = frozenset(_TORCH_LLMARGS_REMOVED_ARG_CHECKS)
 
 
-class GenerationHostConfig(StrictBaseModel):
-    """Host scheduling and response transport for streaming generation."""
+class ExecutorRuntimeConfig(StrictBaseModel):
+    """Configure executor I/O scheduling and streaming response delivery."""
 
     stagger_stream_interval: bool = Field(
         default=False,
@@ -9857,10 +9857,10 @@ class TorchLlmArgs(BaseLlmArgs):
         "iter_perf_stats_interval iterations while enable_iter_perf_stats is true.",
         status="beta")
 
-    generation_host_config: Optional[GenerationHostConfig] = Field(
+    executor_runtime_config: Optional[ExecutorRuntimeConfig] = Field(
         default=None,
         description=
-        "Optional host optimizations for high concurrency generation.",
+        "Optional executor I/O scheduling and response delivery settings.",
         status="prototype")
 
     enable_client_io_during_gpu_wait: bool = Field(
