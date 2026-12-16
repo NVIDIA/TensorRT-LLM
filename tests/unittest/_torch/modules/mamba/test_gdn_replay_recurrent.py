@@ -28,7 +28,7 @@ bit like history indexed by the state slots.
 
 import math
 from types import SimpleNamespace
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import pytest
 import torch
@@ -998,7 +998,9 @@ def test_gdn_commit_tune_applies_only_to_unspecified_args_and_derives_warps(monk
     ids=["cached-affine", "cached-indirect", "native-bf16", "native-fp8", "tcgen05-fp8"],
 )
 @torch.inference_mode()
-def test_gdn_replay_batch_schedule(indirect, mode, fp8):
+def test_gdn_replay_batch_schedule(
+    indirect: bool, mode: Literal["cached", "native", "tcgen05"], fp8: bool
+) -> None:
     """Scheduled graph buckets share history across widths and commit strategies."""
     from tensorrt_llm._torch.modules.fla.cache_manager import GDNReplayState
     from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
@@ -1008,6 +1010,23 @@ def test_gdn_replay_batch_schedule(indirect, mode, fp8):
         MambaAcceptanceBatch,
     )
     from tensorrt_llm._utils import is_sm_100f
+
+    class _ReplayScheduleBucket(NamedTuple):
+        """Store tensors and graph state for one batch size."""
+
+        raw: torch.Tensor
+        a: torch.Tensor
+        b: torch.Tensor
+        si: torch.Tensor
+        ri: torch.Tensor
+        accepted: torch.Tensor
+        out: torch.Tensor
+        processed: torch.Tensor
+        z: torch.Tensor
+        normed: torch.Tensor
+        attn: SimpleNamespace
+        acceptance: MambaAcceptanceBatch
+        graph: torch.cuda.CUDAGraph | None
 
     fused = mode != "cached"
     if fused and not is_sm_100f():
@@ -1080,16 +1099,17 @@ def test_gdn_replay_batch_schedule(indirect, mode, fp8):
     ref_conv = [c.clone() for c in conv]
     ref_lengths = torch.zeros(slots, device="cuda", dtype=torch.int32)
     ref_buffers = torch.zeros_like(ref_lengths)
-    persistent = [
-        *states,
-        *conv,
+    persistent = [*states, *conv]
+    for buffer in (
         state.old_x,
         state.old_B,
         state.old_dt,
         state.prev_num_accepted_tokens,
         state.cache_buf_idx,
-    ]
-    buckets = {}
+    ):
+        assert isinstance(buffer, torch.Tensor)
+        persistent.append(buffer)
+    buckets: dict[int, _ReplayScheduleBucket] = {}
     flushes = 0
     for step, batch_size in enumerate([2, 15, 3, 16, 2, 16] * 4):
         width = {2: 8, 3: 3, 15: 2, 16: 1}[batch_size]
@@ -1137,7 +1157,7 @@ def test_gdn_replay_batch_schedule(indirect, mode, fp8):
                 destination_state_indices=si,
                 is_dummy_request=dummy,
             )
-            buckets[batch_size] = [
+            buckets[batch_size] = _ReplayScheduleBucket(
                 raw,
                 a,
                 b,
@@ -1151,7 +1171,7 @@ def test_gdn_replay_batch_schedule(indirect, mode, fp8):
                 attn,
                 acceptance,
                 None,
-            ]
+            )
         raw, a, b, si, ri, accepted, out, processed, z, normed, attn, acceptance, graph = buckets[
             batch_size
         ]
@@ -1162,7 +1182,7 @@ def test_gdn_replay_batch_schedule(indirect, mode, fp8):
         accepted.copy_(1 + (torch.arange(batch_size, device="cuda") + step) % width)
         acceptance.accepted_positions.copy_(accepted - 1)
 
-        def run_step():
+        def run_step() -> None:
             mm.state_indices[:batch_size].copy_(si)
             mm.replay_state_indices = ri
             mm._prepare_replay_work_items(attn)
@@ -1235,7 +1255,7 @@ def test_gdn_replay_batch_schedule(indirect, mode, fp8):
                 run_step()
             for actual, before in zip(persistent, saved):
                 actual.copy_(before)
-            buckets[batch_size][-1] = graph
+            buckets[batch_size] = buckets[batch_size]._replace(graph=graph)
         graph.replay()
         sr, rr = si.long(), ri.long()
         flushed = ref_lengths[rr] + width > 16
