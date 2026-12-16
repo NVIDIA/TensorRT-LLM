@@ -302,14 +302,24 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
 
         self._store, self._segment_host = _open_store(self._config)
-        record_segment(
-            self._run_dir,
-            host=self._segment_host,
-            rank=self._rank,
-            segment_size=self._config.global_segment_size,
-            role=self._config.role.value,
-            model_key=self._model_key,
-        )
+        try:
+            record_segment(
+                self._run_dir,
+                host=self._segment_host,
+                rank=self._rank,
+                segment_size=self._config.global_segment_size,
+                role=self._config.role.value,
+                model_key=self._model_key,
+            )
+        except BaseException:
+            # The store is all this worker holds yet, and a worker that failed to build is never shut down.
+            try:
+                self._store.close()
+            except Exception as exc:  # noqa: BLE001 - the original error is the one to report
+                logger.warning(
+                    f"mooncake-store close after a failed start failed: {type(exc).__name__}: {exc}"
+                )
+            raise
 
         self._save_queue: "Queue[Optional[Tuple[torch.cuda.Event, List[RequestTransfers]]]]" = (
             Queue()
@@ -466,8 +476,23 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     def register_kv_cache_layout(self, layout: KvCacheLayout) -> None:
         """Bind the KV cache layout (registering KV pools or opening staging) and start saves."""
         if self._addressing is not None:
+            # A worker that already serves a layout keeps running.
             raise RuntimeError("KV cache layout already registered")
-        # Checked before anything is registered, so a refused chain leaves the layout unbound.
+        try:
+            self._register_layout(layout)
+        except KvCacheConnectorShutdownIncomplete:
+            raise
+        except BaseException:
+            # An executor that fails to start may never shut this worker down, and the process-wide worker would
+            # keep the store open and the KV cache manager bound: release both here, whether the layout was refused
+            # or a later step failed. A part that cannot be released raises KvCacheConnectorShutdownIncomplete,
+            # which the executor answers by keeping the KV cache manager.
+            self.shutdown()
+            raise
+
+    def _register_layout(self, layout: KvCacheLayout) -> None:
+        """Check the layout, then register the KV pools or open staging, and start the save thread and the chain."""
+        # Checked before anything is registered.
         chain_manager = self._chain_manager(layout) if self.accepts_cache_tiers_below_gpu else None
 
         if self.capacity_only:
@@ -486,19 +511,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # executor thread; the save thread would otherwise see device 0.
         if torch.cuda.is_available():
             self._device_index = torch.cuda.current_device()
-        try:
-            self._bind_layout(layout, chain_manager)
-        except KvCacheConnectorShutdownIncomplete:
-            raise
-        except BaseException:
-            # Nothing owns what was registered or started until the layout is bound, and an executor that fails
-            # to start may never shut this worker down: release it here. A part that cannot be released raises
-            # KvCacheConnectorShutdownIncomplete, which the executor answers by keeping the KV cache manager.
-            self.shutdown()
-            raise
-
-    def _bind_layout(self, layout: KvCacheLayout, chain_manager: Optional[object]) -> None:
-        """Register the KV pools or open staging, start the save thread and the chain."""
         codec = layout.page_codec
         if codec is not None:
             # Pages pass through the codec and pinned staging, so the store
@@ -1342,6 +1354,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._load_arena = None
             self._save_arena = None
         self._save_stream = None
+        # Nothing here reads the KV cache any more, so the worker no longer keeps its manager alive.
+        self._kv_cache_manager = None
         global _LOCAL_WORKER
         if _LOCAL_WORKER is self:
             _LOCAL_WORKER = None

@@ -18,6 +18,7 @@ Runs without a Mooncake installation and without a GPU.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -142,11 +143,14 @@ def test_the_chain_needs_a_host_tier_of_plain_pages(manager, layout, error, monk
             worker._chain_manager(layout)
 
 
-def test_a_refused_chain_leaves_the_layout_unregistered():
+def test_a_refused_chain_shuts_the_worker_down():
+    """With host_cache_size=0 the chain is refused; the process-wide worker must not keep the store and manager."""
     worker = chain_worker(manager=manager_with_tiers(CacheTier.GPU_MEM))
+    worker.shutdown = Mock()
     with pytest.raises(RuntimeError, match="needs a host cache tier"):
         worker.register_kv_cache_layout(PLAIN_LAYOUT)
     assert worker._addressing is None
+    worker.shutdown.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
