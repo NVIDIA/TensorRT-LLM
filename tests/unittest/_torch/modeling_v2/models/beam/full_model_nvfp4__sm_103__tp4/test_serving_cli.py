@@ -160,7 +160,7 @@ def gather(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
 
 def test_target_load_carries_the_agreed_table(tmp_path, gather):
     table = weights.read_kv_cache_scales(_scale_file(tmp_path / "scales.json"))
-    draft = mock.Mock(kv_cache_scales=table["draft"])
+    draft = mock.Mock(kv_cache_scales=table["draft"], config=SimpleNamespace(num_hidden_layers=5))
     model = _target(QuantAlgo.FP8, drafter=draft)
     model.model_config.extra_attrs["beam_kv_cache_scales"] = table
     model.load_checkpoint("/target")
@@ -199,6 +199,22 @@ def test_target_load_refuses_a_table_that_does_not_match_the_kv_cache(
         model.load_checkpoint("/target")
     model.model.load.assert_not_called()
     gather.assert_called_once()
+
+
+@pytest.mark.parametrize("section", ["target", "draft"])
+def test_scale_count_mismatch_stops_before_weight_load(
+    tmp_path: Path, gather: mock.Mock, section: str
+) -> None:
+    table = weights.read_kv_cache_scales(_scale_file(tmp_path / "scales.json"))
+    table[section] = table[section][:-1]
+    drafter = mock.Mock(config=SimpleNamespace(num_hidden_layers=5))
+    model = _target(QuantAlgo.FP8, drafter=drafter)
+    model.model.load.side_effect = AssertionError("invalid scales reached the weight loader")
+    model.model_config.extra_attrs["beam_kv_cache_scales"] = table
+    with pytest.raises(ValueError, match=rf"{section}.*got {len(table[section])}"):
+        model.load_checkpoint("/target")
+    gather.assert_called_once()
+    model.model.load.assert_not_called()
 
 
 def test_target_load_refuses_ranks_with_different_tables(tmp_path, gather):

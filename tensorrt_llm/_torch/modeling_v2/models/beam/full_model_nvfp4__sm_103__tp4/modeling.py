@@ -427,7 +427,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
     def _check_kv_cache_scales(self, table: Optional[dict]) -> None:
         from tensorrt_llm._torch.distributed import Distributed
 
-        from .weights import table_identity, validate_scale_selection
+        from .weights import table_identity, validate_scale_count, validate_scale_selection
 
         # Agree before entering the component's collective weight load.
         identities = Distributed.get(self.model_config.mapping).allgather(table_identity(table))
@@ -441,6 +441,8 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             fp8=self.kv_cache_quant_algo == QuantAlgo.FP8,
             has_drafter=self.draft_model is not None,
         )
+        if table is not None and self.draft_model is not None:
+            validate_scale_count(table, "draft", self.draft_model.config.num_hidden_layers)
 
     def _apply_kv_cache_scales(self, table: Optional[dict]) -> None:
         if self.kv_cache_quant_algo != QuantAlgo.FP8:
