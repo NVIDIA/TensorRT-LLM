@@ -763,6 +763,14 @@ def _expected_role_layout_from_state_plane(plane: StatePlaneSpec, num_shards: in
     return ByHead(head_bytes=trailing_bytes, dtype=plane.dtype)
 
 
+class _Qwen4WithMovedPLE:
+    @staticmethod
+    def transform_recurrent_state_spec(spec, pretrained_config, *, quant_config=None):
+        # Move PLE from layer 0 to layer 2 without changing the checkpoint config.
+        first, attention, second, last = spec.layers
+        return RecurrentStateSpec((second, attention, first, last))
+
+
 @skip_no_cuda
 @pytest.mark.parametrize("family", sorted(_TEXT_MODELS))
 @pytest.mark.parametrize(
@@ -776,7 +784,10 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
     model_config = ModelConfig(
         pretrained_config=config, mapping=mapping, quant_config=QuantConfig()
     )
-    spec = resolve_recurrent_state_spec(config, quant_config=model_config.quant_config)
+    move_ple = family == "qwen4" and mapping.tp_size == 2
+    if move_ple:
+        model_config.modeling_v2_target = _Qwen4WithMovedPLE
+    spec = model_config.get_recurrent_state_spec()
     assert spec is not None
     num_shards = mamba_effective_tp_size(mapping)
 
@@ -817,8 +828,17 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
                 ) == _expected_role_layout_from_state_plane(plane, num_shards)
         if family == "qwen4":
             assert isinstance(manager, Qwen4ExpHybridCacheManager)
-            ple = {plane.role: plane for plane in spec.layers[0].planes[2:]}
-            ple_conv_state, ple_ngram_context = manager.ple_layer_cache(0)
+            layout = resolve_recurrent_layout(spec, mapping, max_batch_size=4)
+            assert manager._mamba_state_bytes_per_slot() == layout.bytes_per_slot
+            for layer_id, planes in layout.planes.items():
+                buffers = manager._get_recurrent_buffer_configs(layer_id)
+                assert len(buffers) == len(planes)
+                assert {buffer.role: buffer.size for buffer in buffers} == {
+                    role: plane.bytes_per_slot for role, plane in planes.items()
+                }
+            ple_layer = 2 if move_ple else 0
+            ple = {plane.role: plane for plane in spec.layers[ple_layer].planes[2:]}
+            ple_conv_state, ple_ngram_context = manager.ple_layer_cache(ple_layer)
             assert (tuple(ple_conv_state.shape[1:]), ple_conv_state.dtype) == (
                 ple[PLE_CONV_STATE].local_shape(num_shards),
                 ple[PLE_CONV_STATE].dtype,
@@ -2253,6 +2273,29 @@ def test_with_plane_storage_validation_and_unsharded_plane():
             dtype=torch.int8,
             encoding="q8",
         )
+
+
+@pytest.mark.cpu_only
+def test_qwen4_estimate_follows_declared_ple_layer():
+    config = _text_config("qwen4")
+
+    for rank in (0, 1):
+        mapping = Mapping(world_size=2, pp_size=2, rank=rank)
+        model_config = ModelConfig(
+            pretrained_config=config,
+            mapping=mapping,
+            quant_config=QuantConfig(),
+            modeling_v2_target=_Qwen4WithMovedPLE,
+        )
+        spec = model_config.get_recurrent_state_spec()
+        assert spec is not None
+        base_bytes = resolve_mamba_base_geometry(spec, mapping).base_state_bytes_per_layer
+        ple_bytes = 64 * 3 * 2 + 2 * 8 if rank == 1 else 0
+        _, fixed = Qwen4ExpHybridCacheManager.get_cache_size_per_token(
+            model_config, mapping, max_batch_size=1, kv_cache_config=_kv_cache_config()
+        )
+        # Each stage reserves two live slots and one padding slot.
+        assert fixed == 3 * (base_bytes + ple_bytes)
 
 
 @pytest.mark.cpu_only
