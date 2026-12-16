@@ -1451,6 +1451,84 @@ TEST_F(NCCLWindowAllocatorTest, RegistrationCapabilityProbesDoNotBlockOnAllocato
         EXPECT_EQ(nccl_util::NCCLWindowAllocatorTestAccess::isCommWindowSupported(*comm), *expectedWorldSupported);
     }
 
+    // Two distinct full-world communicators on MPI_COMM_WORLD (as with a tuned communicator created alongside
+    // the default communicator): a full-world registration must use kNcclWindowRegistration rather than tagless
+    // MPI_Allreduce so it cannot collide with an in-flight allocation vote on the already-registered communicator.
+    {
+        auto secondWorldComm = createSplitComm(*mComm, 0, mRank);
+        int const allocTag = static_cast<int>(mpi::MpiTag::kNcclWindowAllocation);
+        MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
+
+        if (mRank == 0)
+        {
+            auto allocFuture
+                = std::async(std::launch::async, [this]() { return nccl_util::hostAllTrue(*mComm, false); });
+            bool sawTaggedSetup = false;
+            bool allocCollidedWithSetup = false;
+            int probedTag = MPI_ANY_TAG;
+            while (!sawTaggedSetup && !allocCollidedWithSetup)
+            {
+                int flag = 0;
+                MPI_Status status{};
+                MPICHECK(MPI_Iprobe(/*source=*/1, MPI_ANY_TAG, MPI_COMM_WORLD, &flag, &status));
+                if (flag != 0)
+                {
+                    sawTaggedSetup = true;
+                    probedTag = status.MPI_TAG;
+                    break;
+                }
+                if (allocFuture.wait_for(std::chrono::milliseconds(1)) == std::future_status::ready)
+                {
+                    allocCollidedWithSetup = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(sawTaggedSetup) << "full-world registration bypassed tagged exchange";
+            EXPECT_NE(probedTag, allocTag) << "full-world registration reused kNcclWindowAllocation";
+            EXPECT_FALSE(allocCollidedWithSetup)
+                << "full-world allocation vote collided with concurrent full-world registration";
+            if (sawTaggedSetup)
+            {
+                std::unique_lock<std::mutex> lock;
+                if (completedWhileHeld)
+                {
+                    lock = nccl_util::NCCLWindowAllocatorTestAccess::holdAllocatorLock(allocator);
+                }
+                nccl_util::registerHostCommunicator(*secondWorldComm, MPI_COMM_WORLD, ranks);
+                EXPECT_FALSE(allocFuture.get()) << "full-world allocation vote did not observe rank 0 false vote";
+            }
+            else
+            {
+                // Drain non-zero ranks' post-registration hostAllTrue(*mComm, true) so no rank hangs on mismatch.
+                (void) allocFuture.get();
+                (void) nccl_util::hostAllTrue(*mComm, true);
+            }
+        }
+        else
+        {
+            bool setupThrew = false;
+            try
+            {
+                nccl_util::registerHostCommunicator(*secondWorldComm, MPI_COMM_WORLD, ranks);
+            }
+            catch (std::exception const&)
+            {
+                setupThrew = true;
+            }
+            EXPECT_FALSE(setupThrew) << "full-world registration collided with pending allocation allreduce";
+            EXPECT_FALSE(nccl_util::hostAllTrue(*mComm, true)) << "full-world allocation vote missed rank 0 false vote";
+        }
+
+        EXPECT_EQ(nccl_util::NCCLWindowAllocatorTestAccess::storedCommWindowSupported(*secondWorldComm),
+            expectedWorldSupported)
+            << "stored full-world capability diverged from uncontended registration";
+        if (expectedWorldSupported.has_value())
+        {
+            EXPECT_EQ(nccl_util::NCCLWindowAllocatorTestAccess::isCommWindowSupported(*secondWorldComm),
+                *expectedWorldSupported);
+        }
+    }
+
     if (mWorldSize >= 4)
     {
         // Verify strict-subgroup registration ({0, 1, 2}) does not reuse kNcclWindowAllocation and stores the

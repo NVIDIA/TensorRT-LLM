@@ -114,7 +114,7 @@ bool mpiAllTrue(
 {
     mpi::MpiComm const hostMpi(comm, false);
     int value = localOk;
-    if (ranks.size() == static_cast<size_t>(hostMpi.getSize()))
+    if (tag == mpi::MpiTag::kNcclWindowAllocation && ranks.size() == static_cast<size_t>(hostMpi.getSize()))
     {
         int allOk = 0;
         hostMpi.allreduce(&value, &allOk, 1, mpi::MpiType::kINT32, mpi::MpiOp::MIN);
@@ -153,7 +153,7 @@ bool pgAllTrue(c10::intrusive_ptr<c10d::ProcessGroup> const& pg, std::vector<int
 {
     int value = localOk;
     pg_utils::PgHelper hostPg(pg);
-    if (ranks.size() == static_cast<size_t>(pg->getSize()))
+    if (tagEnum == mpi::MpiTag::kNcclWindowAllocation && ranks.size() == static_cast<size_t>(pg->getSize()))
     {
         PGCHECK_THROW(hostPg.allreduce(&value, {c10d::ReduceOp::MIN}));
         return value != 0;
