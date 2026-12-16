@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_dsa_cache_manager import (
     KimiK3DSAHybridCacheManager,
@@ -46,11 +47,17 @@ def test_disaggregated_target_builds_one_kv_cache(
         spec = DFlashDecodingConfig(max_draft_len=7, attention_backend="VANILLA")
     draft = SimpleNamespace(_kv_factor=1, _num_attn_layers=2, _head_dim=576, context_kv_fp8=True)
     target_config = SimpleNamespace(
-        is_generation=True, pretrained_config=SimpleNamespace(), dkv_config=None
+        is_generation=True,
+        pretrained_config=SimpleNamespace(),
+        dkv_config=None,
+        attn_backend="TRTLLM",
     )
     creator = object.__new__(KvCacheCreator)
     creator._model_engine = SimpleNamespace(
-        model=SimpleNamespace(model_config=target_config, draft_model=draft, modules=lambda: ())
+        model=SimpleNamespace(model_config=target_config, draft_model=draft, modules=lambda: ()),
+        batch_size=2,
+        max_cuda_graph_batch_size=1,
+        max_seq_len=128,
     )
     creator._draft_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(dflash_config={"attention_mode": "mla"}),
@@ -68,7 +75,12 @@ def test_disaggregated_target_builds_one_kv_cache(
     creator._kv_connector_manager = creator._execution_stream = None
     creator._sparse_attention_config = None
     creator._disable_overlap_scheduler = True
-    creator._llm_args = SimpleNamespace(kv_cache_config=creator._kv_cache_config)
+    creator._llm_args = SimpleNamespace(
+        kv_cache_config=creator._kv_cache_config, disable_overlap_scheduler=True
+    )
+    creator._dummy_reqs = [SimpleNamespace(input_token_ids=range(127))]
+    creator._max_gpu_total_bytes_in = None
+    creator._is_kv_cache_manager_v2 = True
     creator._mapping = Mapping(world_size=4, tp_size=4, rank=0)
     creator._skip_est = False
     creator._max_seq_len = 128
@@ -89,6 +101,10 @@ def test_disaggregated_target_builds_one_kv_cache(
     monkeypatch.setattr(manager_cls, "get_cache_size_per_token", estimate)
     monkeypatch.setattr(_util, "_register_kv_cache_monitor_providers", lambda *_: None)
 
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (1 << 30, 1 << 30))
+    assert creator.try_prepare_estimation()
+    # The temporary cache needs five 32-token blocks in each of two pools.
+    assert creator._kv_cache_config.max_tokens == 2 * 5 * 32
     creator._per_manager_cache_cost(manager_cls, target_config)
     resources = {}
     creator.build_managers(resources)

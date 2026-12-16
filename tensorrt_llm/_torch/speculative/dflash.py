@@ -702,8 +702,8 @@ class DFlashSpecMetadata(SpecMetadata):
     # Only a target with a context-only drafter can request this layout.
     project_captures: bool = False
     projected_captures: Optional[torch.Tensor] = None
-    # Shallow graph copies share the full capture buffer and projection buffers by shape.
-    _capture_buffers: dict[tuple[int, int, torch.dtype], torch.Tensor] = field(
+    # Graph copies can bind the projection or its plain fallback after the copy is made.
+    _capture_buffers: dict[tuple[int, int, torch.dtype, torch.device], torch.Tensor] = field(
         default_factory=dict, init=False, repr=False
     )
 
@@ -740,11 +740,10 @@ class DFlashSpecMetadata(SpecMetadata):
             self._layer_to_idx = {}
 
     def _capture_buffer(self, rows: int, width: int, dtype: torch.dtype) -> torch.Tensor:
-        key = (rows, width, dtype)
+        device = self.batch_indices_cuda.device
+        key = (rows, width, dtype, device)
         if key not in self._capture_buffers:
-            self._capture_buffers[key] = torch.empty(
-                (rows, width), dtype=dtype, device=self.batch_indices_cuda.device
-            )
+            self._capture_buffers[key] = torch.empty((rows, width), dtype=dtype, device=device)
         return self._capture_buffers[key]
 
     def _allocate_capture_buffer(self) -> None:
@@ -757,7 +756,9 @@ class DFlashSpecMetadata(SpecMetadata):
             and existing.device == self.batch_indices_cuda.device
         ):
             return
-        self.captured_hidden_states = self._capture_buffer(self.max_num_tokens, width, self.dtype)
+        self.captured_hidden_states = torch.empty(
+            (self.max_num_tokens, width), dtype=self.dtype, device=self.batch_indices_cuda.device
+        )
 
     def bind_capture_projection(
         self,
@@ -788,7 +789,9 @@ class DFlashSpecMetadata(SpecMetadata):
         if blocks is None:
             self._capture_projection = None
             self.projected_captures = None
-            self._allocate_capture_buffer()
+            self.captured_hidden_states = self._capture_buffer(
+                self.max_num_tokens, self.hidden_size * self.num_capture_layers, self.dtype
+            )
             return
         if len(blocks) != self.num_capture_layers or any(
             block.ndim != 2 or block.shape != (blocks[0].shape[0], self.hidden_size)

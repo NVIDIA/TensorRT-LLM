@@ -88,7 +88,7 @@ def _recording_allgather(monkeypatch, vocab):
 
     def allgather(tensor, mapping, dim=-1):
         calls.append((tensor, mapping, dim))
-        return torch.zeros(tensor.shape[0], vocab, dtype=torch.bfloat16)
+        return tensor.repeat(1, vocab // tensor.shape[1])
 
     monkeypatch.setattr(distributed, "allgather", allgather)
     return calls
@@ -104,10 +104,13 @@ def test_sharded_logits_are_gathered_for_post_processors(
 
     def penalize(req_id: int, rows: torch.Tensor, tokens: list, s: object, c: object) -> None:
         assert rows.shape == (1, 1, 32)
-        rows[..., 26] = -42
+        rows[..., 26] = -req_id
 
-    request = _generation_request([penalize])
-    shard = torch.ones(1, 8, dtype=torch.bfloat16)
+    first, second = _generation_request([penalize]), _generation_request([penalize])
+    second.py_request_id = 8
+    first.py_draft_tokens = [10, 11, 12]
+    second.py_draft_tokens = [13, 14, 15]
+    shard = torch.ones(8, 8, dtype=torch.bfloat16)
     engine = _engine()
     if helix:
         engine._mapping = Mapping(
@@ -120,9 +123,11 @@ def test_sharded_logits_are_gathered_for_post_processors(
         )
 
     outputs = {"logits": shard, "logits_vocab_shard": True}
-    engine._execute_logit_post_processors(_scheduled(request), outputs)
+    engine._execute_logit_post_processors(_scheduled(first, second), outputs)
     assert outputs["logits_vocab_shard"] and outputs["logits"] is shard
-    assert shard[0, 2].item() == -42
+    expected = torch.ones_like(shard)
+    expected[0, 2], expected[4, 2] = -7, -8
+    torch.testing.assert_close(shard, expected)
 
     ((tensor, group, dim),) = calls
     assert tensor is shard and dim == -1

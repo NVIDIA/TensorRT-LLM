@@ -3503,7 +3503,7 @@ class KvCacheCreator:
         A target manager that describes its own target layers gets only the
         drafter's.
         """
-        if not self._should_unify_dflash_kv_cache():
+        if self._standalone_draft_placement() != "appended":
             return ()
         draft_specs = self._build_unified_draft_layer_specs(kv_cache_config)
         if self._kv_cache_manager_describes_target_layers():
@@ -3586,8 +3586,10 @@ class KvCacheCreator:
         classmethod ``unified_draft_cache_kwargs``, which also rejects the
         drafter settings it cannot serve.
         """
-        declare = getattr(getattr(self, "_kv_cache_manager_cls", None),
-                          "unified_draft_cache_kwargs", None)
+        manager_cls = getattr(self, "_kv_cache_manager_cls", None)
+        if not isinstance(manager_cls, type):
+            return {}
+        declare = getattr(manager_cls, "unified_draft_cache_kwargs", None)
         if declare is None:
             return {}
         return dict(

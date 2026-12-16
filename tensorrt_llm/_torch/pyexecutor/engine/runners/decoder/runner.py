@@ -1480,14 +1480,12 @@ class DecoderRunner(ScheduledModelRunner):
                         request, context_logits_handled=context_logits_handled
                     )
                 else:
-                    # Generation rows are laid out at the static admission
-                    # width, so that is the stride between requests, while
-                    # only the leading beam_width rows hold live beams under
-                    # a variable beam width array. Advancing the offset by the
-                    # narrower width would make every request after the first
-                    # rewrite another request's logits rows in place.
+                    # Verification packs the sampled row followed by its draft rows.
+                    # Beam search reserves the full admission width even when fewer
+                    # beams are live. Only the leading live rows are processed.
                     beam_width = request.get_beam_width_by_iter(for_next_iteration=False)
-                    row_stride = request.py_beam_width
+                    draft_tokens = getattr(request, "py_draft_tokens", None)
+                    row_stride = 1 + len(draft_tokens) if draft_tokens else request.py_beam_width
 
                 logits_processors = getattr(request, "py_logits_post_processors", None)
                 if logits_processors:
