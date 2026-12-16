@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import Block, Stage, YAMLIndex
+from cbts.blocks import Block, Stage, YAMLIndex, parse_stages_from_groovy
 from cbts.command.main import Selector, _Args, _run
 from cbts.coverage.selection.python_change_analysis import (
     analyze_execution_phases,
@@ -368,6 +368,47 @@ def test_repository_import_edit_uses_existing_package_sanity(
     assert decision["sanity_required"]
     assert not decision["perfsanity_required"]
     assert not decision["test_db_dir_override"]
+    stages = parse_stages_from_groovy(root / "jenkins/L0_Test.groovy", include_post_merge=True)
+    cpu = {name for name, stage in stages.items() if stage.yaml_stem == "l0_cpu"}
+    assert {stages[name].cpu_arch for name in cpu} == {"x86", "sbsa"}
+    assert set(decision["affected_stages"]) == cpu
+
+
+@pytest.mark.parametrize("with_import", [False, True])
+def test_cpu_and_gpu_list_edits_keep_full_cpu_only_for_import_sanity(
+    setup_case: Case, tmp_path: Path, capfd: pytest.CaptureFixture[str], with_import: bool
+) -> None:
+    path, source, _, _ = setup_case
+    diffs = {}
+    if with_import:
+        source.write_text("VALUE = opaque_registration()\n")
+        diffs[path] = _diff("VALUE = 1\n", source.read_text())
+    test_db = tmp_path / "tests/integration/test_lists/test-db"
+    test_db.mkdir(parents=True)
+    for stem in ("l0_cpu", "l0_a10"):
+        suite = test_db / f"{stem}.yml"
+        before = f"{stem}:\n- tests:\n  - test_x.py::test_original\n"
+        after = before + "  - test_x.py::test_added\n"
+        suite.write_text(after)
+        diffs[str(suite.relative_to(tmp_path))] = _diff(before, after)
+    (tmp_path / "jenkins").mkdir()
+    (tmp_path / "jenkins/L0_Test.groovy").write_text(
+        '"CPU-Generic-x86-1": ["cpu", "l0_cpu", 1, 2],\n'
+        '"CPU-Generic-x86-2": ["cpu", "l0_cpu", 2, 2],\n'
+        '"A10-PyTorch-1": ["a10", "l0_a10", 1, 1],\n'
+    )
+    payload = tmp_path / "input.json"
+    payload.write_text(json.dumps({"changed_files": list(diffs), "diffs": diffs}))
+    assert _run(_Args(str(payload), False, str(tmp_path), None, None, None, None, "file")) == 0
+    decision = json.loads(capfd.readouterr().out)
+    cpu = {"CPU-Generic-x86-1", "CPU-Generic-x86-2"}
+    assert set(decision["affected_stages"]) == cpu | {"A10-PyTorch-1"}
+    filtered = {"A10-PyTorch-1"} if with_import else set(decision["affected_stages"])
+    assert decision["affected_stage_test_counts"] == dict.fromkeys(filtered, 1)
+    assert decision["affected_stage_split_counts"] == dict.fromkeys(filtered, 1)
+    override = tmp_path / decision["test_db_dir_override"]
+    assert (override / "l0_cpu.yml").exists() == (not with_import)
+    assert "test_original" not in (override / "l0_a10.yml").read_text()
 
 
 def test_import_and_sanity_list_edit_keep_full_shared_suite(
@@ -495,13 +536,24 @@ def test_bounded_import_command_serializes_coverage_without_sanity(
     )
     from cbts.command import main as command
 
+    cpu = "CPU-Generic-x86-1"
+    stages[cpu] = Stage(cpu, "l0_cpu", "x86", 1, 1)
+    index.blocks.append(Block("l0_cpu", 0, {}, ["test_cpu.py::test_unrelated"]))
+
+    class CPUDB(_DB):
+        def known_by_family(self) -> dict[str, set[str]]:
+            return {**super().known_by_family(), "CPU-Generic-x86": {"test_cpu.py::test_unrelated"}}
+
     monkeypatch.setattr(command.YAMLIndex, "load", lambda _: index)
     monkeypatch.setattr(command, "parse_stages_from_groovy", lambda *a, **k: stages)
     monkeypatch.setattr(command, "build_rules", lambda *a: [ImportSanityRule(tmp_path)])
-    monkeypatch.setattr(command, "open_db", lambda _: _DB())
+    monkeypatch.setattr(command, "open_db", lambda _: CPUDB())
     assert _run(_Args(str(payload), False, str(tmp_path), None, None, "fake.db", None, "file")) == 0
     decision = json.loads(capfd.readouterr().out)
     assert decision["scope"] == "coverage"
+    assert cpu in decision["affected_stages"]
+    assert cpu not in decision["affected_stage_test_counts"]
+    assert cpu not in decision["affected_stage_split_counts"]
     assert not decision["sanity_required"]
     assert decision["test_db_dir_override"] == "cbts_test_db"
 
