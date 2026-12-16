@@ -627,9 +627,10 @@ def _build_qsa_case(
     else:
         raw = torch.randn((pool_pages, tpb, 2, 128), generator=g, device=dev, dtype=torch.bfloat16)
         icache = raw[:, :, :1]
-        every = torch.cat([torch.arange(cr - 1, l, cr, device=dev, dtype=torch.int64) for l in req_lens if l >= cr])
+        eff_lens = [max(l, max(l - rpr, 0) + rpr) for l in req_lens]
+        every = torch.cat([torch.arange(cr - 1, el, cr, device=dev, dtype=torch.int64) for el in eff_lens if el >= cr])
         owners = torch.cat(
-            [torch.full((l // cr,), r, device=dev, dtype=torch.int32) for r, l in enumerate(req_lens) if l >= cr]
+            [torch.full((el // cr,), r, device=dev, dtype=torch.int32) for r, el in enumerate(eff_lens) if el >= cr]
         )
         if every.numel() > 0:
             index_anchors_to_fp8(icache, bt, owners, every, tpb, cr)
