@@ -268,7 +268,7 @@
       "library workspace"
     ],
     "traffic_note": "Writing and reading V and M doubles the workspace byte count before cache effects. Footprint is not traffic.",
-    "transform_count_note": "Illustrative point sets and unfactored matrix evaluation in the analytic model; not the optimized implementation coefficients.",
+    "transform_count_note": "Unfactored matrix evaluation with illustrative interpolation points and monic input polynomials.",
     "rows": [
       {
         "method": "direct",
@@ -316,7 +316,7 @@
         "method": "F(8x8)",
         "gemm_flops_per_output_pixel": 3276800.0,
         "extra_workspace_bytes_per_output_pixel": 6400.0,
-        "transform_ops_per_output_pixel": 76800.0
+        "transform_ops_per_output_pixel": 72960.0
       }
     ],
     "transform_source_sha256": "b4c873b94413700910cec6c1ad7dbebe4f4728b15ff9f219540d3d3ea2c93f77"

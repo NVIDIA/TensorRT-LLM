@@ -109,7 +109,9 @@ The larger-tile experiments use 32 tiles, 1024 input and output channels, and th
 
 ## Arithmetic and workspace model
 
-Figure 10 assumes equal channel counts C = 1024, a 3 × 3 filter, and FP16 storage for V and M. Transform operation counts apply the illustrative matrices along columns and rows: one addition per extra nonzero coefficient and one multiplication per coefficient other than ±1. Weight preparation is excluded. The point sequence is 0, 1, −1, 2, −1/2, 1/2, −2, 4, −1/4, with infinity appended as required by the tile size. The implementation uses the optimized coefficients described in the precision study.
+Figure 10 assumes equal channel counts C = 1024, a 3 × 3 filter, and FP16 storage for V and M. The model counts one addition per extra nonzero coefficient and one multiplication per nonzero coefficient other than ±1 in each row and column transform. Weight preparation is excluded. The point sequence is 0, 1, −1, 2, −1/2, 1/2, −2, 4, −1/4, with infinity appended as required by the tile size. The input-transform polynomials are monic, with leading coefficient 1. The implementation uses the optimized coefficients described in the precision study.
+
+For F8, a one-dimensional input transform takes 138 operations and a one-dimensional output transform takes 100. Each 8 × 8 output tile uses 20 input transforms per input channel and 18 output transforms per output channel. At 1024 input and output channels, that gives (20 × 138 + 18 × 100) × 1024 / 64 = 72,960 transform operations per output pixel.
 
 GEMM FLOPs count multiply-add as two. The workspace model counts V and M once each, excluding original inputs, outputs, weights, padding, and library workspace. Reading and writing both intermediates doubles their byte count before cache effects. Neither panel is a measured GPU performance curve. The source script's SHA256 and exact plotted values are in `data.json`.
 
