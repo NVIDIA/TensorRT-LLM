@@ -692,8 +692,13 @@ def test_build_attention_metadata_v2_attaches_recurrent_state_via_keeps_recurren
         return sentinel_metadata
 
     monkeypatch.setattr(metadata_base, "build_metadata", _fake_build_metadata)
+    claim = Mock()
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.engine.metadata.claim_attention_metadata", claim
+    )
 
     result = call_builder(kv_cache_manager=manager, mamba_metadata_cls=sentinel_mamba_cls)
     assert result is sentinel_metadata
+    claim.assert_called_once_with(result)
     assert RecurrentStateMetadata in captured["metadata_types"]
     assert captured["engine_inputs"].mamba_metadata_cls is sentinel_mamba_cls

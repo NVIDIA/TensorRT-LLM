@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -394,4 +394,6 @@ def build_attention_metadata_v2(
         max_draft_tokens=max_draft_tokens,
         draft_is_mla=draft_is_mla,
     )
-    return build_metadata(metadata_types, config)
+    metadata = cast(TrtllmCoreMetadata, build_metadata(metadata_types, config))
+    claim_attention_metadata(metadata)
+    return metadata

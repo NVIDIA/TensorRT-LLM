@@ -125,8 +125,6 @@ class TrtllmCoreMetadata(Metadata):
         self.fmha_plan_caches: Dict[str, dict] = {}
         # Per-step device tensors FMHA libraries derive once per forward, keyed by library.
         self.fmha_step_caches: Dict[str, dict] = {}
-        # Context-only plan shared by the layers of one forward.
-        self.context_plan = None
         self._cute_dsl_mla_split_plan: Optional[torch.Tensor] = None
         self._cute_dsl_mla_split_plan_key: Optional[tuple] = None
 
@@ -292,7 +290,6 @@ class TrtllmCoreMetadata(Metadata):
 
     def invalidate_step_caches(self) -> None:
         """Drop what the layers cached from the step's rows and lengths."""
-        self.context_plan = None
         self.fmha_step_caches = {}
         self._mla_scheduler_buffers_valid = False
         self._mla_ctx_cu_seqlens_valid = False

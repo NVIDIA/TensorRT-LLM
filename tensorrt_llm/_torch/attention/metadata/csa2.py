@@ -90,6 +90,10 @@ class CSA2Metadata(Metadata):
         self.enable_context_mla_with_cached_kv = False
         self.indexer_max_chunk_size = params.indexer_max_chunk_size
         self.indexer_q_split_threshold = params.q_split_threshold
+        # Graph clones share the tile and workspace caches even before the first warmup.
+        self._csa2_query_tiles = {}
+        self._csa2_family_workspaces = {}
+        self._csa2_prims_ts_arenas = {}
         self.decoder_replay_plan = None
         self.decoder_context_ends = None
         self.csa2_decoder_capture_lens = None

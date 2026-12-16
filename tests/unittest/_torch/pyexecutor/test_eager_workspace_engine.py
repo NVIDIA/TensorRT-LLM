@@ -441,7 +441,6 @@ class TestEagerWorkspaceEngine(unittest.TestCase):
             core.workspace = torch.empty(4096, dtype=torch.int8)
             core.workspace_reclaimable = True
             core.is_cuda_graph = False
-            core.context_plan = None
             object.__setattr__(
                 core,
                 "get_metadata",

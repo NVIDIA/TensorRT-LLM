@@ -39,6 +39,7 @@ from .names import ATTENTION_WORKSPACE, MEMORY_BUFFERS
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
     from tensorrt_llm._torch.memory_buffer_utils import Buffers
 
 __all__ = [
@@ -243,7 +244,7 @@ def claim_buffer_pool(pool: Buffers) -> bool:
     return _claim_owner(pool, _collect_buffer_pool_pointers, MEMORY_BUFFERS)
 
 
-def claim_attention_metadata(metadata: AttentionMetadata) -> bool:
+def claim_attention_metadata(metadata: AttentionMetadata | TrtllmCoreMetadata) -> bool:
     """Attribute attention-backend workspace tensors on ``metadata``.
 
     For CUDA-graph metadata (``getattr(metadata, "is_cuda_graph", False)``),
