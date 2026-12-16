@@ -549,12 +549,14 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
             and moe_output.is_contiguous()
         )
         has_aux_streams = self._has_moe_output_memset_aux_stream()
+        main_stream = None
         if self.use_fused_finalize and has_aux_streams and not fc1_zero:
+            main_stream = torch.cuda.current_stream(x.device) if x.is_cuda else None
             memset_stream = self._moe_output_memset_run_stream()
-            self.event_dict[EventType.Main].record()
+            self.event_dict[EventType.Main].record(main_stream)
             moe_output.record_stream(memset_stream)
             with torch.cuda.stream(memset_stream):
-                self.event_dict[EventType.Main].wait()
+                self.event_dict[EventType.Main].wait(memset_stream)
                 if use_count_native_expert_metadata:
                     torch.ops.trtllm.moe_output_memset_from_expert_counts_inplace(
                         input=moe_output,
@@ -575,7 +577,7 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
                         ep_size=self.mapping.moe_ep_size,
                         enable_alltoall=enable_alltoall,
                     )
-                self.event_dict[EventType.MoeOutputMemset].record()
+                self.event_dict[EventType.MoeOutputMemset].record(memset_stream)
 
         # Fused gather + GEMM + activation + quantize for FC1.
         # For gated (SwiGLU): weights are interleaved [up, gate], output is N/2.
@@ -662,7 +664,7 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
             if fc1_zero:
                 pass  # FC2 follows FC1, which zeroed moe_output, on this stream.
             elif has_aux_streams:
-                self.event_dict[EventType.MoeOutputMemset].wait()
+                self.event_dict[EventType.MoeOutputMemset].wait(main_stream)
             elif use_count_native_expert_metadata:
                 torch.ops.trtllm.moe_output_memset_from_expert_counts_inplace(
                     input=moe_output,

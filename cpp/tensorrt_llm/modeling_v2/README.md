@@ -22,7 +22,10 @@ library per family, `libth_modeling_v2_<family>.so`, installed next to
 `libth_common.so`. Nothing in it is linked into the other TensorRT-LLM
 libraries. [`_native.py`](../../../tensorrt_llm/_torch/modeling_v2/_native.py)
 loads the library only when routing selects one of the family's ModelCores.
-Adding a family with native code does not require changes under `cpp/`.
+Adding a family with native code can reuse existing dependencies without changes
+under `cpp/`. Declare existing kernel components directly with
+`DEPS tllm::kernel_<name>`; these names are validated against CMake targets.
+A new shared component or dependency provider still needs its own build definition.
 
 ## Shared infrastructure
 
@@ -106,7 +109,7 @@ ModelCore. Kimi K3 (`models/kimi_k3_vl/`) is an example.
 | Option | Values |
 |---|---|
 | `ARCHS` (required) | `NN`, `NNa` or `NNf`, kept only if the build requests a matching architecture. For example, `103a` builds SM103-specific code when the build includes SM103. `100f` builds family-portable code when the build includes any SM 10.x architecture from SM100 up; use it for `sm_10x` ModelCores. |
-| `DEPS` | Any of `cublas`, `cublaslt`, `cuda_driver`, `flashmla`, `internal_cutlass`, `nccl`, `trtllm_gen_fmha_interface`. |
+| `DEPS` | Any of `cublas`, `cublaslt`, `cuda_driver`, `flashmla`, `internal_cutlass`, `kernel_communication`, `nccl`, `trtllm_gen_fmha_interface`, or an existing `tllm::kernel_<name>` target. |
 | `REQUIRES` | Any of `MULTI_DEVICE`, `NVSHMEM`. |
 
 On aarch64 builds that use Clang, code that declares `flashmla` is compiled
@@ -152,3 +155,7 @@ otherwise. The package picks up the rebuilt library directly only if
 a hard link to the build output; relinking replaces the build output with a
 new file and leaves the installed copy unchanged. In that case, rerun
 `build_wheel.py` to install the new library.
+
+`add_visual_gen_native` accepts the same `DEPS` declarations for native catalog
+and model sources. The `kernel_communication` spelling remains supported for
+existing families; new component dependencies can use their CMake target names.

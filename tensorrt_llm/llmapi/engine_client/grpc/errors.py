@@ -29,8 +29,6 @@ from tensorrt_llm.llmapi.engine_client._error_policy import (
     PUBLIC_ENGINE_UNAVAILABLE_MESSAGE,
     PUBLIC_INTERNAL_ERROR_MESSAGE,
     PublicErrorCategory,
-    format_engine_disconnected_message,
-    format_startup_rpc_error_message,
     sanitize_logical_field_name,
     sanitize_public_client_message,
 )
@@ -51,8 +49,6 @@ __all__ = [
     "error_code_to_http_status",
     "error_code_to_public_message",
     "error_info_to_exception",
-    "format_engine_disconnected_message",
-    "format_startup_rpc_error_message",
     "is_client_fault_error_code",
     "make_completion_output",
     "make_logprob",
@@ -275,6 +271,13 @@ def _error_code_policy(code: int) -> _ErrorCodePolicy:
     return _ERROR_CODE_POLICY.get(int(code), _DEFAULT_ERROR_POLICY)
 
 
+def _error_code_name(code: int) -> str:
+    try:
+        return pb.common_pb2.ErrorCode.Name(code)
+    except ValueError:
+        return str(code)
+
+
 def error_code_to_http_status(code: int) -> HTTPStatus:
     """Map trtllm.engine.v1.ErrorCode integer to HTTPStatus."""
     return _error_code_policy(code).http_status
@@ -352,14 +355,8 @@ class EngineRequestError(EngineClientError, _BaseRequestError):
             http_status if http_status is not None else error_code_to_http_status(code)
         )
         self.category = error_code_to_category(self.code)
-        try:
-            code_name = pb.common_pb2.ErrorCode.Name(self.code)
-        except ValueError:
-            code_name = str(self.code)
-        self.code_name = code_name
-        prefix = f"[{code_name}]"
-        if field:
-            prefix = f"[{code_name} field={field}]"
+        self.code_name = _error_code_name(self.code)
+        prefix = f"[{self.code_name} field={field}]" if field else f"[{self.code_name}]"
         super().__init__(f"{prefix} {message}" if message else prefix)
 
     def __reduce__(self) -> tuple[object, ...]:
@@ -492,10 +489,6 @@ def error_info_to_exception(
         or engine_fatal
         or policy.category != PublicErrorCategory.CLIENT_FAULT
     ):
-        try:
-            code_name = pb.common_pb2.ErrorCode.Name(code)
-        except ValueError:
-            code_name = str(code)
         log_fn = (
             logger.error
             if engine_fatal or policy.category == PublicErrorCategory.INTERNAL
@@ -505,7 +498,7 @@ def error_info_to_exception(
             "Engine error from %s: code=%s retry_scope=%d phase=%d engine_fatal=%s "
             "raw_field=%r raw_message=%r",
             target or "<unknown>",
-            code_name,
+            _error_code_name(code),
             retry_scope,
             phase,
             engine_fatal,
