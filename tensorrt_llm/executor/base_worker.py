@@ -50,7 +50,7 @@ from ..inputs.prompt_embeds import (plain_cache_salt, prompt_embeds_cache_salt,
 from ..llmapi.engine_client.executor import GenerationExecutor
 from ..llmapi.engine_client.postproc_worker import PostprocWorker
 from ..llmapi.engine_client.result import GenerationResult
-from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
+from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType, SADecodingConfig
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import global_tracer
 from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
@@ -779,17 +779,14 @@ class BaseWorker(GenerationExecutor):
                                 "mRoPE decode requires one integer position delta"
                             )
                         first = prompt_len + int(deltas.item())
-                        # As the KV cache is sized: the draft tokens of a step
-                        # and of the overlap scheduler's next step, plus extra
-                        # tokens of a one-engine drafter.
                         from .._torch.speculative.utils import \
                             get_num_extra_kv_tokens
-                        overlap = not getattr(
-                            self.engine, "disable_overlap_scheduler", False)
-                        lookahead = (engine.original_max_total_draft_tokens *
-                                     (2 if overlap else 1) +
-                                     get_num_extra_kv_tokens(
-                                         getattr(engine, "spec_config", None)))
+                        width = engine.original_max_total_draft_tokens
+                        spec_config = getattr(engine, "spec_config", None)
+                        # A suffix automaton runs no extra model forward.
+                        lookahead = width
+                        if not isinstance(spec_config, SADecodingConfig):
+                            lookahead += get_num_extra_kv_tokens(spec_config)
                         context_drafts = len(handoff.draft_tokens or [])
                         # Once the acceptance-rate cutoff turns speculation off
                         # it stays off: each later step of a linear decoder
@@ -807,7 +804,7 @@ class BaseWorker(GenerationExecutor):
                                 and not (getattr(self.engine,
                                                  "enable_attention_dp", False)
                                          and self.engine.dist.tp_size > 1)):
-                            lookahead = context_drafts = 0
+                            width = lookahead = context_drafts = 0
                         # The executor finishes a request on the first token
                         # from context, except under beam search or with a KV
                         # connector that moves KV: those need a decode step.
@@ -823,6 +820,12 @@ class BaseWorker(GenerationExecutor):
                         # and the first decode step can receive a wider draft
                         # from context.
                         fitting = limit + 1 - first - lookahead
+                        # A budget of two ends after one decode step. Reserve
+                        # the next draft only for a longer overlapping decode.
+                        if fitting > 2 and not getattr(
+                                self.engine, "disable_overlap_scheduler",
+                                False):
+                            fitting = max(2, fitting - width)
                         if first + context_drafts >= limit:
                             fitting = min(fitting, 1)
                         # The delta puts first right after the prompt's highest

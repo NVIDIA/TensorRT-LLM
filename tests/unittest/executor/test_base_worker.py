@@ -1256,6 +1256,7 @@ def test_failed_enqueue_preserves_media_ownership(
 def test_generation_mrope_budget_stops_at_rotary_table():
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.llmapi import SADecodingConfig
 
     worker = object.__new__(BaseWorker)
     worker.doing_shutdown = True
@@ -1285,8 +1286,11 @@ def test_generation_mrope_budget_stops_at_rotary_table():
                                      disagg_request_id=1),
                                  multimodal_params=params).set_id(1)
 
-    def enqueued_max_tokens() -> int:
+    def enqueued_max_tokens(requested: int = 32,
+                            ignore_eos: bool = False) -> int:
         request = make_request()
+        request.sampling_params.max_tokens = requested
+        request.sampling_params.ignore_eos = ignore_eos
         assert worker._enqueue_request(request) == 42
         max_tokens = worker.engine.enqueue_request.call_args.args[0].max_tokens
         # A wire frontend is told the budget that the request runs with.
@@ -1315,20 +1319,34 @@ def test_generation_mrope_budget_stops_at_rotary_table():
     # token from context gets that token only, up to a prompt that ends at
     # the table's last position. A prompt outside the table fails, and
     # prepared local state must fit the same lower bound as a wire handoff.
-    delta.fill_(6)
-    assert enqueued_max_tokens() == 2
-    for value in (7, 8, 12):
+    for value in (6, 7, 8):
+        delta.fill_(value)
+        assert enqueued_max_tokens() == 2
+    for value in (9, 12):
         delta.fill_(value)
         assert enqueued_max_tokens() == 1
     for value in (13, -5):
         delta.fill_(value)
         with pytest.raises(RequestError, match="mRoPE decode positions exceed"):
             worker._enqueue_request(make_request())
+    assert worker.engine.enqueue_request.call_count == 9
+
+    # The last verification fits exactly. One position later it cannot run.
+    for width, overlap in ((1, True), (2, False)):
+        worker.engine.disable_overlap_scheduler = not overlap
+        worker.engine.model_engine.original_max_total_draft_tokens = width
+        worker.engine.model_engine.spec_config = SADecodingConfig(
+            max_draft_len=width)
+        delta.fill_(11 - width)
+        for ignore_eos in (True, False):
+            assert enqueued_max_tokens(2, ignore_eos) == 2
+        assert enqueued_max_tokens(3) == 2
+        delta.add_(1)
+        assert enqueued_max_tokens(2) == 1
     params.multimodal_data["mrope_config"][
         "mrope_position_deltas"] = torch.tensor([[0.5]])
     with pytest.raises(RequestError, match="integer position delta"):
         worker._enqueue_request(make_request())
-    assert worker.engine.enqueue_request.call_count == 8
 
 
 @pytest.mark.cpu_only
