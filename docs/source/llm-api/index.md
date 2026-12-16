@@ -462,9 +462,13 @@ writable cache directory. We tested ccache 4.9.1. Setting `CCACHE_DISABLE`
 disables this integration. An explicit `FLASHINFER_NVCC_LAUNCHER` takes precedence.
 
 The launcher caches standard release builds. It runs NVCC directly for debug
-and line-info builds, unrecognized options, or nonempty `NVCC_PREPEND_FLAGS`
-or `NVCC_APPEND_FLAGS`. Each slot keeps its own sources, headers and build
-files. The launcher resolves symlinks in the active workspace before making
+and line-info builds or unrecognized options. It also bypasses ccache if
+`NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS` or `NVCC_CCBIN` is nonempty.
+Each new MPI pool takes these variables and
+`CCACHE_*` from the current parent environment, then applies worker overrides.
+
+Each slot keeps its own sources, headers and build files. The launcher
+resolves symlinks in the active workspace before making
 compiler paths relative. On a hit, each slot still links its own shared
 library. Concurrent builds can both miss an empty cache.
 

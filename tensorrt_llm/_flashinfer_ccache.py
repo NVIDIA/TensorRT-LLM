@@ -44,6 +44,7 @@ def _cacheable(compiler: str, args: list[str]) -> bool:
         or "CCACHE_DISABLE" in os.environ
         or os.environ.get("NVCC_PREPEND_FLAGS")
         or os.environ.get("NVCC_APPEND_FLAGS")
+        or os.environ.get("NVCC_CCBIN")
         or not os.path.isabs(compiler)
         or os.path.basename(compiler) != "nvcc"
     ):
@@ -64,7 +65,7 @@ def main(compiler: str, args: list[str]) -> int:
         flags = ["-MD" if arg == "--generate-dependencies-with-compile" else arg for arg in args]
         command = [
             *shlex.split(settings),
-            "namespace=trtllm-flashinfer-release-v1",
+            "namespace=trtllm-flashinfer-release-v2",
             "depend_mode=true",
             "hash_dir=false",
             f"compiler={compiler}",

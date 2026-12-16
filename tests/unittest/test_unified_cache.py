@@ -5,6 +5,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -91,11 +92,22 @@ def test_flashinfer_ccache_configures_nvcc_for_private_slot(flashinfer_env: dict
     assert "disable=true" not in command
 
 
+def test_flashinfer_ccache_disappears_after_setup(flashinfer_env: dict[str, str]) -> None:
+    _bootstrap._setup_flashinfer_ccache()
+    nvcc = "/cuda/bin/nvcc"
+    args = ["--generate-dependencies-with-compile", "-c", "/op.cu"]
+    with patch.object(subprocess, "call", side_effect=[FileNotFoundError(), 17]) as run:
+        assert _flashinfer_ccache.main(nvcc, args) == 17
+    assert run.call_args_list[0].args[0][0] == "/tools/ccache"
+    assert run.call_args.args[0] == [nvcc, *args]
+
+
 @pytest.mark.parametrize(
     "setting,extra",
     [
         ("NVCC_PREPEND_FLAGS", []),
         ("NVCC_APPEND_FLAGS", []),
+        ("NVCC_CCBIN", []),
         (None, ["-lineinfo"]),
         (None, ["--device-debug"]),
         (None, ["--options-file", "/flags"]),
@@ -106,11 +118,29 @@ def test_flashinfer_ccache_bypasses_unsafe_commands(
 ) -> None:
     _bootstrap._setup_flashinfer_ccache()
     if setting:
-        flashinfer_env[setting] = "-DVALUE=23"
+        flashinfer_env[setting] = "/usr/bin/g++" if setting == "NVCC_CCBIN" else "-DVALUE=23"
     args = ["--generate-dependencies-with-compile", *extra, "-c", "/op.cu"]
     with patch.object(subprocess, "call", return_value=0) as run:
         _flashinfer_ccache.main("/cuda/bin/nvcc", args)
         run.assert_called_once_with(["/cuda/bin/nvcc", *args])
+
+
+@pytest.mark.parametrize(
+    "executable,script",
+    [
+        ("", _bootstrap.__file__),
+        ("./python", _bootstrap.__file__),
+        ("/usr/bin/python", "_bootstrap.py"),
+    ],
+)
+def test_flashinfer_ccache_unusable_launcher_path(
+    monkeypatch: pytest.MonkeyPatch, flashinfer_env: dict[str, str], executable: str, script: str
+) -> None:
+    monkeypatch.setattr(sys, "executable", executable)
+    monkeypatch.setattr(_bootstrap, "__file__", script)
+    before = flashinfer_env.copy()
+    _bootstrap._setup_flashinfer_ccache()
+    assert flashinfer_env == before
 
 
 @pytest.mark.parametrize("denied", ["create", "write", "unsafe-path"])

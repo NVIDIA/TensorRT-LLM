@@ -157,6 +157,10 @@ def _setup_flashinfer_ccache() -> None:
         # A removed working directory can also break application log handlers.
         return
 
+    # Ninja runs the launcher from the module's build directory.
+    if not sys.executable or not os.path.isabs(sys.executable) or not os.path.isabs(__file__):
+        log.warning("FlashInfer ccache requires absolute Python and launcher paths.")
+        return
     script = Path(__file__).with_name("_flashinfer_ccache.py")
     launcher = shlex.join([sys.executable, "-I", "-S", str(script)])
     if any(c in launcher or c in str(cache_dir) or c in base_dir for c in "$\r\n"):
