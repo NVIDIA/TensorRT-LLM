@@ -42,7 +42,7 @@ PUBLIC_STARTUP_FAILED_MESSAGE = "Engine session handshake failed."
 
 # Syntactic shape for protobuf-style dotted logical field paths (e.g. "sampling.top_k",
 # "mm.io.video.num_frames"). Callers exposing untrusted engine-supplied fields MUST also
-# supply ``allowed_fields`` / ``allowed_prefixes`` so dotted internal DNS hostnames (such as
+# supply ``allowed_fields`` or ``allowed_patterns`` so dotted internal DNS hostnames (such as
 # "internal.corp.example") are rejected rather than treated as logical fields.
 _LOGICAL_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _SAFE_CODE_TOKEN_RE = re.compile(r"^[A-Z0-9_]{1,64}$")
@@ -63,16 +63,13 @@ def sanitize_logical_field_name(
     field: str | None,
     *,
     allowed_fields: Collection[str] | None = None,
-    allowed_prefixes: tuple[str, ...] = (),
     allowed_patterns: tuple[re.Pattern[str], ...] = (),
 ) -> str | None:
     """Return ``field`` if it is a valid, allowlisted dotted logical field name, else ``None``.
 
     Rejects non-identifier text (IP addresses, URIs, socket paths, arbitrary diagnostics).
-    When any of ``allowed_fields``, ``allowed_prefixes``, or ``allowed_patterns`` is provided,
-    only exact matches in ``allowed_fields``, dotted paths starting with one of
-    ``allowed_prefixes``, or full matches against ``allowed_patterns`` are accepted, preventing
-    internal DNS hostnames from passing dotted-identifier syntax alone.
+    A name must match an entry in ``allowed_fields`` or a full pattern in
+    ``allowed_patterns``. Without an allowlist even valid dotted names are rejected.
     """
     if field is None:
         return None
@@ -81,18 +78,11 @@ def sanitize_logical_field_name(
         return None
     if not _LOGICAL_FIELD_RE.fullmatch(stripped):
         return None
-    if allowed_fields is not None or allowed_prefixes or allowed_patterns:
-        if allowed_fields is not None and stripped in allowed_fields:
-            return stripped
-        if any(
-            stripped.startswith(prefix) and len(stripped) > len(prefix)
-            for prefix in allowed_prefixes
-        ):
-            return stripped
-        if any(pattern.fullmatch(stripped) is not None for pattern in allowed_patterns):
-            return stripped
-        return None
-    return stripped
+    if allowed_fields is not None and stripped in allowed_fields:
+        return stripped
+    if any(pattern.fullmatch(stripped) for pattern in allowed_patterns):
+        return stripped
+    return None
 
 
 def sanitize_public_client_message(

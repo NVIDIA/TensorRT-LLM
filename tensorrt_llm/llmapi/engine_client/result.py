@@ -269,11 +269,17 @@ class GenerationResultBase:
         self.candidate_metrics: list[dict] = []
         self.candidate_metric_records: list[PerfMetricsRecord] = []
         self.trace_headers: Optional[dict[str, str]] = None
-        # Multi-beam search does not report logprobs incrementally: each response
-        # carries the full list, so it is sliced against _last_logprobs_len rather
-        # than appended wholesale.
-        self._logprobs_reported_cumulatively = (sampling_params.use_beam_search
-                                                and sampling_params.best_of > 1)
+        # Multi-beam search (including variable-width schedules that widen
+        # beyond 1 via beam_width_array, matching C++ checkBeamWidthArray)
+        # reports tokens/logprobs cumulatively rather than incrementally.
+        beam_width_array = getattr(sampling_params, "beam_width_array", None)
+        base_beam_width = (sampling_params.best_of
+                           if sampling_params.use_beam_search else 1)
+        effective_beam_width = max(
+            base_beam_width,
+            max(beam_width_array) if beam_width_array else 1,
+        )
+        self._logprobs_reported_cumulatively = effective_beam_width > 1
 
         if has_event_loop():
             self.aqueue = AsyncQueue()
@@ -1260,8 +1266,8 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
 
             can_decode_incrementally = (
                 hasattr(self.tokenizer, 'decode_incrementally')
-                and self._streaming
-                and not self.sampling_params.use_beam_search)
+                and self._streaming and not self.sampling_params.use_beam_search
+                and not self._logprobs_reported_cumulatively)
             for seq_idx, beam_output in enumerate(self._outputs):
                 output_key = id(beam_output)
                 if (not self.sampling_params.use_beam_search

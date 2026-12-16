@@ -137,6 +137,51 @@ CONTRACTS = (
         ),
     ),
     Contract(
+        name="openai_protocol imports no handler module",
+        importers=("tensorrt_llm.serve.openai_protocol",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.openai_disagg_server",
+            "tensorrt_llm.serve.openai_disagg_service",
+            "tensorrt_llm.serve.openai_service",
+            "tensorrt_llm.serve.coordinator_server",
+            "tensorrt_llm.serve.openai_video_routes",
+            "tensorrt_llm.serve.responses_utils",
+            "tensorrt_llm.serve.postprocess_handlers",
+            "tensorrt_llm.serve.harmony_adapter",
+            "tensorrt_llm.serve.anthropic_adapter",
+            "tensorrt_llm.serve.anthropic_batches",
+            "tensorrt_llm.serve.api",
+            "tensorrt_llm.serve.app",
+            "tensorrt_llm.serve.disagg",
+        ),
+        include_type_checking=True,
+        fix=(
+            "serve/openai_protocol/ holds request and response models and the helpers that turn "
+            "them into engine parameters; servers, handlers and routers import it, never the "
+            "reverse. Move the code that needs the handler module out of the "
+            "protocol package, or have the caller pass the value in."
+        ),
+    ),
+    Contract(
+        name="serve/_base depends on no server or endpoint module",
+        importers=("tensorrt_llm.serve._base",),
+        forbidden=(
+            "tensorrt_llm.serve.api",
+            "tensorrt_llm.serve.app",
+            "tensorrt_llm.serve.coordinator_server",
+            "tensorrt_llm.serve.openai_disagg_server",
+            "tensorrt_llm.serve.openai_disagg_service",
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.openai_service",
+            "tensorrt_llm.serve.openai_video_routes",
+            "tensorrt_llm.serve.perf_metrics",
+        ),
+        fix=(
+            "serve/_base is shared infrastructure: endpoint modules import it, never the reverse."
+        ),
+    ),
+    Contract(
         name="llmapi/engine_client/grpc/ is a pure protocol client with no serve or commands imports",
         importers=("tensorrt_llm.llmapi.engine_client.grpc",),
         forbidden=(
@@ -411,3 +456,22 @@ def test_type_checking_imports_are_skipped_by_default(synthetic_package):
         fix="unused",
     )
     assert len(check_contracts(edges, [including])) == 1
+
+
+def test_serve_base_contract_rejects_server_and_endpoint_imports(tmp_path):
+    base_dir = tmp_path / "serve" / "_base"
+    base_dir.mkdir(parents=True)
+    (base_dir / "__init__.py").write_text("")
+    (base_dir / "bad.py").write_text(
+        textwrap.dedent(
+            """
+            import tensorrt_llm.serve.coordinator_server
+            import tensorrt_llm.serve.openai_video_routes
+            import tensorrt_llm.serve.perf_metrics
+            """
+        )
+    )
+    edges = build_import_graph(tmp_path, "tensorrt_llm")
+    problems = check_contracts(edges, CONTRACTS)
+    assert len(problems) == 3
+    assert all("serve/_base depends on no server or endpoint module" in p for p in problems)
