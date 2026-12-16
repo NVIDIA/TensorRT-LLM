@@ -104,6 +104,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     megamoe_activation_sf_bytes_per_row,
 )
@@ -1653,9 +1654,16 @@ def _extract_kda_extra_attrs(layer_idx: str):
 
 
 def kda_core_inplace(hidden_states: torch.Tensor, layer_idx: str, output: torch.Tensor) -> None:
-    """Run the metadata-dependent KDA core and write it into ``output``."""
+    """Run the metadata-dependent KDA core and write it into ``output``.
+
+    Clear the unused tail of the post-normalization KDA core before projecting
+    the full graph buffer, whose reused padding may be non-finite. This does
+    not define padding from other graph breaks.
+    """
     metadata, kda_layer = _extract_kda_extra_attrs(layer_idx)
     kda_layer._forward_impl(hidden_states, metadata, output=output)
+    if metadata.num_tokens < output.shape[0]:
+        output[metadata.num_tokens :].zero_()
 
 
 maybe_bcg_kda_core_inplace = eager_on_graph(kda_core_inplace)
@@ -2028,7 +2036,7 @@ class K3KDALinearAttention(nn.Module):
         inputs whenever prefill or plain decode advances it. No-op without replay caches (no
         speculative decoding, or a context-only server).
         """
-        if not bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if layer_cache is None or layer_cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY:
             return
         layer_cache.commit_conv_window(slot_indices, conv_pool)
 
@@ -2410,7 +2418,7 @@ class K3KDALinearAttention(nn.Module):
         ``forward_verify_context_only`` instead (the manager marks such a server with
         ``kda_context_only``, passed in as ``context_only``).
         """
-        if bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             return self.forward_verify_fused(
                 x2d,
                 num_steps,

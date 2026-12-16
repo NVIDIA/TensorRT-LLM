@@ -210,6 +210,8 @@ whole registry. `CUTLASS` has no further fallback; `VANILLA` has neither a
 fallback nor a tactic. A substitution logs a warning with the reason in
 `MoEResolutionReport.degraded_from`. `allow_degradation=False` makes it an error.
 
+The V1 MoE group (MoE TP × EP × cluster size) must fit within the model's TP group. The resolver rejects wider groups for every candidate, including fallbacks. Ulysses splits the TP communicators by CP rank, so the communication factory and direct strategy constructors reject Ulysses before allocating workspaces. Helix layers use `Mapping.repurpose_helix_cp_to_tp()` to fold CP into TP before selection.
+
 [`MoESelection`](../../model_config.py) carries one choice. Pass only the
 tactic or the resolved family to [`moe_impl_request`](moe_resolution.py),
 the single place that turns a selection into candidates.
@@ -548,6 +550,31 @@ for configuration.
 | V2 op | [TRTLLM-Gen NVFP4 op](../../modeling_v2/catalog/moe/trtllm_gen_nvfp4_moe.py) and [model caller](../../modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/modeling.py) | Explicit operands, physical validation, independent numerical reference and actual model use |
 | Kernel | [Python kernels](../kernels/), [custom ops](../custom_ops/), [C++ bindings](../../../../cpp/tensorrt_llm/thop/moe/) and [kernels](../../../../cpp/tensorrt_llm/kernels/moe/) | Follow the registration to the launch and the operand reads |
 
+### Native build targets
+
+Backend directories define their CMake targets. Role directories use explicit kernel components.
+`kernels_src` selects their archive members for aggregate consumers.
+`th_common_moe` compiles the Torch registrations; `th_common` contains their object files.
+
+Native source paths in this table are relative to `cpp/tensorrt_llm/`.
+
+| Native source path | Build target |
+|---|---|
+| `kernels/moe/cutlass/` | `moe_gemm_src` and architecture-specific OBJECT libraries |
+| `kernels/moe/trtllmGen/` | `trtllm_gen_fp8_block_scale_moe`, `trtllm_gen_fp8_block_scale_moe_routing` |
+| `kernels/moe/cuteDsl/` | `cute_dsl_src` |
+| `kernels/moe/sm103LowM/` | `moe_sm103_lowm_src`; other architectures use placeholders |
+| `kernels/moe/communication/` | `tllm_kernel_moe_prepare`, `tllm_kernel_moe_communication` |
+| `kernels/moe/loadBalance/` | `tllm_kernel_moe_load_balance`, `moe_dynamic_eplb_src` |
+| `kernels/moe/routing/` | `tllm_kernel_moe_custom_routing` |
+| `kernels/moe/utils/` | `tllm_kernel_moe_prepare` |
+| `thop/moe/` | `th_common_moe` |
+| `runtime/moeLoadBalancer/` | `runtime_src` |
+
+`kernels/cutlass_kernels/CMakeLists.txt` defines the CUTLASS MoE targets.
+Shared headers and mixed kernel directories remain outside `moe/` because other components also use them.
+Read the [custom kernel guide](../../../../docs/source/torch/adding_custom_kernels.md#31-kernel-source) and [C++ test README](../../../../cpp/tests/README.md#kernel-components-and-torch-operator-families) for source ownership and archive rules.
+
 ### Identity, inheritance, and naming rules
 
 - One concrete class per `provider.technique.kernel_name.quant` identity.
@@ -582,14 +609,19 @@ implementation ran, not a fallback.
 In [V1 MoE tests](../../../../tests/unittest/_torch/moe/):
 
 - Use `test_moe_impl_identity.py` for selection, declarations and rejection,
-  `test_moe_impl.py` for shared loading and execution contracts, `impls/` for
-  one implementation and `test_moe_module.py` for integration. Keep shared
-  matrices and skips aligned with eligibility. Do not extend `test_fused_moe.py`.
+  `test_moe_impl.py` for shared execution contracts and `test_moe_module.py`
+  for integration. Keep shared matrices and skips aligned with eligibility.
+  Do not extend `test_fused_moe.py`.
+- Add shared weight loading, refit and quantization format tests to
+  `test_moe_weight_loading.py`. Parameterize across implementations and formats
+  that share the same behavior and assertions. Existing staged post-load hook
+  and NVFP4 streaming loader tests remain in `test_moe_impl.py`.
+- Put implementation-specific weight layouts, state management, dispatch and
+  tuning in `impls/test_<provider>_<technique>_<kernel_name>.py`. For example,
+  `impls/test_trtllm_trtllm_gen_fused_moe.py` covers TRTLLM-Gen BF16 host and
+  slot weight layouts.
 - Put independent feature tests and their helpers in `features/`, including
   `test_moe_load_balancer.py`, per-layer dynamic EPLB, HALO and warmup placement.
-  Host-copy and refit examples at the MoE test root are
-  `test_bf16_trtllm_gen_eplb_host_copy.py`, `test_mxfp8_moe_partial_refit.py`
-  and `test_trtllm_gen_bf16_moe_inplace_refit.py`.
 - Keep single-GPU pre-merge and post-merge filters complementary in the
   [hardware test lists](../../../../tests/integration/test_lists/test-db/).
   Select fast, representative regressions before merge and run broader

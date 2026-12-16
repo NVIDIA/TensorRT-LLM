@@ -219,17 +219,21 @@ class QsaRuntimePolicy:
 
 @dataclass(frozen=True)
 class DFlashRuntimePolicy:
-    """DFlash capabilities declared by the target."""
+    """DFlash capabilities that the target declares.
+
+    Before model construction, the loader reads only class attributes.
+    Targets with an instance property use the default policy at that stage.
+    """
 
     # Whether the standalone MLA drafter stores context in KV pages for this mapping and disaggregation mode.
     uses_paged_context: Optional[Callable[[Mapping, bool], bool]] = None
     # The target worker can do rejection sampling over the flattened Helix TP group.
     supports_helix_rejection_sampling: bool = False
-    # The target keeps a standalone DSpark drafter's context in its worker's buffers or in the target KV cache
-    # manager's draft layers, so the engine builds no separate draft KV cache manager for it. The model loader
-    # reads this off the routed target class before the model is built, so it takes effect only where
-    # ``runtime_hooks`` is a class attribute.
+    # The target stores the standalone DSpark context in worker buffers or draft layers.
+    # The engine skips the separate draft KV cache manager.
     standalone_dspark_owns_context: bool = False
+    # A standalone DSpark context drafter projects captures and transfers its draft pages.
+    supports_context_kv_only: bool = False
 
 
 class KvBalancedAdmissionPlanner(Protocol):
@@ -588,6 +592,12 @@ class RuntimeHooks:
     # sparse attention parameters); the engine uses this subclass instead, and with it the subclass's metadata class
     # (resolve_attention_backend rejects a class that is not a subclass). None keeps the resolved class.
     attention_backend_cls: Optional[type] = None
+    # A subclass of RequestBroadcaster built instead of the stock broadcaster
+    # (PyExecutor rejects a class that is not a subclass). None keeps the stock class.
+    request_broadcaster_cls: Optional[type] = None
+    # A subclass of ConversationAwareADPRouter built when conversation affinity is enabled
+    # (PyExecutor rejects a class that is not a subclass). None keeps the stock class.
+    conversation_adp_router_cls: Optional[type] = None
     dflash_policy: DFlashRuntimePolicy = DFlashRuntimePolicy()
 
     @property
@@ -606,6 +616,12 @@ class RuntimeHooks:
 
 
 DEFAULT_RUNTIME_HOOKS = RuntimeHooks()
+
+
+def class_runtime_hooks(target: Optional[type]) -> RuntimeHooks:
+    """Return the hooks available before the loader creates a target instance."""
+    hooks = getattr(target, "runtime_hooks", None)
+    return hooks if isinstance(hooks, RuntimeHooks) else DEFAULT_RUNTIME_HOOKS
 
 
 def runtime_hooks_of(model: object) -> RuntimeHooks:

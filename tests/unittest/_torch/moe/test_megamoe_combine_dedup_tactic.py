@@ -35,6 +35,8 @@ from typing import Protocol
 
 import pytest
 
+pytestmark = pytest.mark.cpu_only
+
 _ROOT = Path(__file__).resolve().parents[4]
 _OP = _ROOT / "tensorrt_llm/_torch/moe/custom_ops/cute_dsl_megamoe_custom_op.py"
 
@@ -469,3 +471,77 @@ def test_query_sizes_the_provider_for_dedup_and_its_base(
         inputs = [SimpleNamespace(shape=(tokens, 7168))]
         tactics = runner.get_valid_tactics(inputs, None)
         assert [t for t in tactics if op._unpack_tactic(t)[11]] == [default]
+
+
+def test_legacy_default_reaches_the_runner_and_helper_candidates(
+    op: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(op, "get_sm_version", lambda: 100)
+    legacy = op._MEGAMOE_NONBULK_STANDALONE_TACTIC[:10]
+    monkeypatch.setattr(op, "_default_megamoe_tactic_for_key", lambda key, *, num_tokens: legacy)
+    for helpers in (0, 2):
+        runner = op.Sm100MegaMoENvfp4Runner(**_problem(helper_expert_count=helpers))
+        selected = runner._default_tactic(8192)
+        assert selected == op._unpack_tactic(legacy)
+        candidates = runner.get_valid_tactics([SimpleNamespace(shape=(8192, 7168))], None)
+        assert selected in candidates
+        if helpers:
+            assert op._atomic_counter_twin(selected, 100) in candidates
+
+
+def test_large_prefill_unmeasured_buckets(op: types.ModuleType) -> None:
+    mini = op.Sm100MegaMoENvfp4Runner(
+        **_problem(
+            world_size=8,
+            num_topk=4,
+            num_experts_per_rank=16,
+            hidden_size=6144,
+            max_tokens_per_rank=32768,
+            apply_topk_in_fc1=False,
+            gate_up_clamp=7.0,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+        )
+    )
+    expected = op._unpack_tactic(op._SM107_LARGE_PREFILL_TACTIC)
+    assert mini._default_tactic(32768) == expected
+    for key in (
+        op._sm107_dsv4_pro_problem_key(4, 100, 16384),
+        op._sm107_dsv4_pro_problem_key(8, 48, 32768),
+        op._sm107_dsv4_pro_problem_key(16, 24, 16384),
+        op._sm107_dsv41_flash_problem_key(8, 12288, None),
+        op._sm107_glm52_problem_key(16, 16, 16384),
+    ):
+        assert op._default_megamoe_tactic_for_key(key, num_tokens=key[7]) == expected
+
+
+def test_large_prefill_preserves_measured_and_out_of_range_defaults(op: types.ModuleType) -> None:
+    for capacity in (2048, 4096, 8192, 16384):
+        for slots, helpers in ((56, 0), (58, 0), (58, 2)):
+            key = (*op._sm107_kimi_k3_problem_key(16, capacity, slots)[:17], helpers)
+            assert op._default_megamoe_tactic_for_key(
+                key, num_tokens=capacity
+            ) == op.default_megamoe_tactic(capacity)
+    for capacity in (8192, 8193, 16384, 32768, 32769):
+        key = op._sm107_dsv4_pro_problem_key(4, 128, capacity)
+        selected = op._default_megamoe_tactic_for_key(key, num_tokens=capacity)
+        if 8192 < capacity <= 32768:
+            assert selected[3:8] == (
+                ("phase_interleave", 4),
+                "atomic_counter",
+                "epi_warps",
+                True,
+                2,
+            )
+            assert not selected[11]
+        else:
+            assert selected == op.default_megamoe_tactic(capacity)
+    flash = op._sm107_dsv41_flash_problem_key(16, 16384, None)
+    assert op._default_megamoe_tactic_for_key(flash, num_tokens=16384) == op._unpack_tactic(
+        op._SM107_DSV41_FLASH_DEFAULT_TACTICS[flash]
+    )
+    # A capacity between measured entries still uses the original dedup and plain pair.
+    key = op._sm107_dsv4_pro_problem_key(4, 96, 12288)
+    assert op._default_megamoe_tactic_for_key(
+        key, num_tokens=12288, combine_dedup=False
+    ) == op.default_megamoe_tactic(12288)
