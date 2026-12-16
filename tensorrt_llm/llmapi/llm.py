@@ -976,7 +976,7 @@ class BaseLLM:
         # As for hashing, None and empty containers hold no media items.
         return not any(
             d is not None and not (isinstance(d, (list, tuple)) and not d)
-            for d in (mm_data or {}).values())
+            for _, d in (mm_data or {}).items())
 
     @staticmethod
     def _has_empty_media_dict(inputs: Mapping[str, Any]) -> bool:
@@ -988,7 +988,7 @@ class BaseLLM:
         """
         ids = inputs.get("prompt_token_ids")
         mm_data = inputs.get("multi_modal_data")
-        return (type(ids) is list and type(mm_data) is dict
+        return (isinstance(ids, list) and isinstance(mm_data, dict)
                 and inputs.get("multi_modal_embeddings") is None
                 and BaseLLM._holds_no_media_items(mm_data)
                 and BaseLLM._is_token_id_list(ids))

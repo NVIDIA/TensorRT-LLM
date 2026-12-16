@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections import OrderedDict, defaultdict
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -446,8 +447,15 @@ def test_placeholder_in_a_text_request_is_text(llm, monkeypatch, data):
             send()
 
 
+class TokenIds(list):
+    """A list subclass accepted by TokensPrompt."""
+
+
 @pytest.mark.parametrize("style", ["context_first", "generation_first"])
-def test_token_ids_without_media_items_are_bare_token_ids(llm, style):
+@pytest.mark.parametrize(
+    "id_list, media_dict", [(list, dict), (list, OrderedDict), (TokenIds, dict)]
+)
+def test_token_ids_without_media_items_are_bare_token_ids(llm, style, id_list, media_dict):
     from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 
     class MergingProcessor(NoItemsProcessor):
@@ -486,8 +494,8 @@ def test_token_ids_without_media_items_are_bare_token_ids(llm, style):
 
     # A dict without items next to token IDs is no multi_modal_data: the IDs
     # are used as given, directly, prepared and through a context worker.
-    for ids in ([64, 65], [1, 2, 3]):
-        for empty in ({"image": None}, {}):
+    for ids in (id_list([64, 65]), id_list([1, 2, 3])):
+        for empty in (media_dict(image=None), media_dict()):
             request = {"prompt_token_ids": ids, "multi_modal_data": empty}
             served(request, gen, ids)
             served(llm.preprocess(request, None, gen), gen, ids)
@@ -500,8 +508,22 @@ def test_token_ids_without_media_items_are_bare_token_ids(llm, style):
                 served(inputs, reply, ids)
     assert MergingProcessor.calls == 0
 
+    # An image still goes through the processor, which supplies no cache identity here.
+    request = {
+        "prompt_token_ids": id_list([64, 65]),
+        "multi_modal_data": media_dict(image=[torch.zeros(1)]),
+    }
+    with pytest.raises(ValueError, match="KV reuse requires cache identity"):
+        submit(llm, request, gen)
+    with pytest.raises(ValueError, match="KV reuse requires cache identity"):
+        llm.preprocess(request, None, gen)
+    assert MergingProcessor.calls == 2
 
-def test_media_handoff_with_an_empty_mapping_restores_the_context_state(llm):
+
+@pytest.mark.parametrize(
+    "empty", [{}, OrderedDict(), defaultdict(list)], ids=["dict", "ordered", "default"]
+)
+def test_media_handoff_with_an_empty_mapping_restores_the_context_state(llm, empty):
     from dataclasses import asdict
 
     from tensorrt_llm.inputs.multimodal import MultimodalInput
@@ -525,7 +547,7 @@ def test_media_handoff_with_an_empty_mapping_restores_the_context_state(llm):
     }
     llm.input_processor = EmptyDictProcessor()
     llm.args.multimodal_config = None
-    forms = ({"prompt_token_ids": ids}, {"prompt_token_ids": ids, "multi_modal_data": {}})
+    forms = ({"prompt_token_ids": ids}, {"prompt_token_ids": ids, "multi_modal_data": empty})
     # Both forms enqueue the same state, without the image, with KV reuse on and off.
     for reuse in (True, False):
         llm.args.kv_cache_config.enable_block_reuse = reuse
