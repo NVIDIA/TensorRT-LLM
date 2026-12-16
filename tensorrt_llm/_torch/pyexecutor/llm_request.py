@@ -868,7 +868,12 @@ def release_exported_handles(result: "PyResult | LlmResult") -> None:
     ]
     for handle in handles:
         if handle is not None:
-            SharedTensorContainer.release_dict(handle)
+            try:
+                SharedTensorContainer.release_dict(handle)
+            except (KeyError, ValueError, TypeError, OSError,
+                    RuntimeError) as exc:
+                logger.warning("Could not release exported tensor handle: %s",
+                               exc)
 
 
 def release_undelivered_response(response: Any) -> None:

@@ -2153,3 +2153,697 @@ def test_unindexed_protobuf_handles_share_identity_cache_without_mutating_caller
     assert consumed.count(pre_raw["storage_handle"]) == 1
     assert consumed.count(raw_shared["storage_handle"]) == 1
     assert consumed.count(raw_distinct["storage_handle"]) == 1
+
+
+def _distinct_cuda_handle(offset: int) -> dict:
+    handle = _cuda_handle()
+    tag = bytes([offset & 0xFF])
+    handle["storage_handle"] = _b64(b"\x03c" + tag * 64)
+    handle["ref_counter_offset"] = offset
+    return handle
+
+
+def test_worker_publish_responses_releases_unsent_lane_encoder_exports_on_send_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.utils import FRONTEND_ID_SHIFT
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+
+    l0_mm = _distinct_cuda_handle(10)
+    l1_mm = _distinct_cuda_handle(20)
+    l1_ids = _distinct_cuda_handle(21)
+    l1_deltas = _distinct_cuda_handle(22)
+    l2_mm = _distinct_cuda_handle(30)
+
+    class _FailingQueue(_Queue):
+        def send_raw(self, data: bytes) -> None:
+            raise RuntimeError("transport send boom")
+
+    q0, q1, q2 = _Queue(), _FailingQueue(), _Queue()
+    cid0 = (0 << FRONTEND_ID_SHIFT) | 11
+    cid1 = (1 << FRONTEND_ID_SHIFT) | 12
+    cid2 = (2 << FRONTEND_ID_SHIFT) | 13
+    worker = SimpleNamespace(
+        result_queue=q0,
+        frontend_result_queues=[q0, q1, q2],
+        _refused_client_ids=set(),
+        _results={},
+        _has_background_error=lambda: False,
+        _pop_result=lambda _: None,
+        _wire_external_tensor_result_clients={cid0, cid1, cid2},
+    )
+    responses = [
+        ZmqStepResponse(
+            cid0,
+            cid0,
+            result=ZmqStepResult(
+                output_token_ids=[[]], is_final=True, mm_embedding_handles=[l0_mm]
+            ),
+        ),
+        ZmqStepResponse(
+            cid1,
+            cid1,
+            result=ZmqStepResult(
+                output_token_ids=[[]],
+                is_final=True,
+                mm_embedding_handles=[l1_mm],
+                mrope_position_ids_handle=l1_ids,
+                mrope_position_deltas_handle=l1_deltas,
+            ),
+        ),
+        ZmqStepResponse(
+            cid2,
+            cid2,
+            result=ZmqStepResult(
+                output_token_ids=[[]], is_final=True, mm_embedding_handles=[l2_mm]
+            ),
+        ),
+    ]
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        with pytest.raises(RuntimeError, match="transport send boom"):
+            worker_publish_responses(worker, responses, mode="strict")
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert len(q0.sent) == 1
+    assert q2.sent == []
+    released_offsets = [handle["ref_counter_offset"] for handle in released]
+    assert l0_mm["ref_counter_offset"] not in released_offsets
+    assert sorted(released_offsets) == [20, 21, 22, 30]
+
+
+def test_worker_publish_responses_releases_encoder_exports_when_send_returns_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released = _record_releases(monkeypatch)
+    mm_handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    ids_handle = SharedTensorContainer.from_tensor(torch.zeros(2)).dump_to_dict()
+    queue = _Queue()
+    worker = _publishing_worker(queue, {91})
+    rsp = ZmqStepResponse(
+        91,
+        91,
+        result=ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=True,
+            is_request_done=True,
+            mm_embedding_handles=[mm_handle],
+            mrope_position_ids_handle=ids_handle,
+        ),
+    )
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        monkeypatch.setattr(worker_bridge, "send_raw_proto", lambda *_a, **_kw: 0)
+        assert worker_publish_responses(worker, [rsp], mode="strict") is True
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert {handle["storage_handle"] for handle in released} == {
+        mm_handle["storage_handle"],
+        ids_handle["storage_handle"],
+    }
+    assert len(released) == 2
+
+
+def test_worker_publish_responses_releases_all_lane_exports_on_mid_batch_encode_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.utils import FRONTEND_ID_SHIFT
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+
+    l0_mm = _distinct_cuda_handle(40)
+    l1_mm = _distinct_cuda_handle(41)
+    l2_mm = _distinct_cuda_handle(42)
+
+    q0, q1, q2 = _Queue(), _Queue(), _Queue()
+    cid0 = (0 << FRONTEND_ID_SHIFT) | 21
+    cid1 = (1 << FRONTEND_ID_SHIFT) | 22
+    cid2 = (2 << FRONTEND_ID_SHIFT) | 23
+    worker = SimpleNamespace(
+        result_queue=q0,
+        frontend_result_queues=[q0, q1, q2],
+        _refused_client_ids=set(),
+        _results={},
+        _has_background_error=lambda: False,
+        _pop_result=lambda _: None,
+        _wire_external_tensor_result_clients={cid0, cid1, cid2},
+    )
+    responses = [
+        ZmqStepResponse(
+            cid0,
+            cid0,
+            result=ZmqStepResult(
+                output_token_ids=[[]], is_final=True, mm_embedding_handles=[l0_mm]
+            ),
+        ),
+        ZmqStepResponse(
+            cid1,
+            cid1,
+            result=ZmqStepResult(
+                output_token_ids=[[]], is_final=True, mm_embedding_handles=[l1_mm]
+            ),
+        ),
+        ZmqStepResponse(
+            cid2,
+            cid2,
+            result=ZmqStepResult(
+                output_token_ids=[[]], is_final=True, mm_embedding_handles=[l2_mm]
+            ),
+        ),
+    ]
+
+    orig_encode = worker_bridge.encode_step_responses_bytes
+    calls = 0
+
+    def _fail_second_lane(rsps: list[object], **kwargs: object) -> bytes:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("mid-batch encode boom")
+        return orig_encode(rsps, **kwargs)
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        monkeypatch.setattr(worker_bridge, "encode_step_responses_bytes", _fail_second_lane)
+        with pytest.raises(RuntimeError, match="mid-batch encode boom"):
+            worker_publish_responses(worker, responses, mode="strict")
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert q0.sent == [] and q1.sent == [] and q2.sent == []
+    assert sorted(handle["ref_counter_offset"] for handle in released) == [40, 41, 42]
+
+
+def test_worker_publish_responses_no_double_release_when_isolated_and_send_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+
+    isolated_mm = _distinct_cuda_handle(50)
+    healthy_mm = _distinct_cuda_handle(51)
+
+    class _FailingQueue(_Queue):
+        def send_raw(self, data: bytes) -> None:
+            raise RuntimeError("lane send failed")
+
+    queue = _FailingQueue()
+    worker = _publishing_worker(queue, {102})
+    responses = [
+        ZmqStepResponse(
+            101,
+            101,
+            result=ZmqStepResult(
+                output_token_ids=[[]],
+                is_final=True,
+                is_request_done=True,
+                mm_embedding_handles=[isolated_mm],
+            ),
+        ),
+        ZmqStepResponse(
+            102,
+            102,
+            result=ZmqStepResult(
+                output_token_ids=[[]],
+                is_final=True,
+                is_request_done=True,
+                mm_embedding_handles=[healthy_mm],
+            ),
+        ),
+    ]
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        with pytest.raises(RuntimeError, match="lane send failed"):
+            worker_publish_responses(worker, responses, mode="strict")
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert sorted(handle["ref_counter_offset"] for handle in released) == [50, 51]
+
+
+def test_worker_publish_responses_unlinks_shm_and_releases_exports_on_send_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pathlib
+
+    from google.protobuf.message import Message as ProtoMessage
+
+    from tensorrt_llm.contracts.engine.v1 import bindings as pb
+    from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.executor.zmq_wire.codec import RawTensor
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+
+    created_shm: list[pathlib.Path] = []
+    orig_write = wc.write_shm_bytes
+
+    def _recording_write(data: bytes) -> ProtoMessage:
+        loc = orig_write(data)
+        created_shm.append(wc._shm_path_for_name(loc.name))
+        return loc
+
+    class _FailingQueue(_Queue):
+        def send_raw(self, data: bytes) -> None:
+            raise RuntimeError("shm frame send failed")
+
+    mm_handle = _distinct_cuda_handle(60)
+    big_logits = RawTensor(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=(1, 70000),
+        data=b"\x00" * (70000 * 4),
+    )
+    queue = _FailingQueue()
+    worker = _publishing_worker(queue, {103})
+    rsp = ZmqStepResponse(
+        103,
+        103,
+        result=ZmqStepResult(
+            output_token_ids=[[42]],
+            is_final=True,
+            is_request_done=True,
+            generation_logits=big_logits,
+            mm_embedding_handles=[mm_handle],
+        ),
+    )
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        monkeypatch.setattr(wc, "write_shm_bytes", _recording_write)
+        with pytest.raises(RuntimeError, match="shm frame send failed"):
+            worker_publish_responses(worker, [rsp], mode="strict")
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert len(created_shm) == 1
+    assert not created_shm[0].exists()
+    assert [handle["ref_counter_offset"] for handle in released] == [60]
+
+
+def test_worker_publish_responses_post_send_error_preserves_delivered_lane_exports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.utils import FRONTEND_ID_SHIFT
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+
+    l0_mm = _distinct_cuda_handle(70)
+    l1_mm = _distinct_cuda_handle(71)
+    q0, q1 = _Queue(), _Queue()
+    cid0 = (0 << FRONTEND_ID_SHIFT) | 31
+    cid1 = (1 << FRONTEND_ID_SHIFT) | 32
+    worker = SimpleNamespace(
+        result_queue=q0,
+        frontend_result_queues=[q0, q1],
+        _refused_client_ids=set(),
+        _results={},
+        _has_background_error=lambda: False,
+        _pop_result=lambda _: None,
+        _wire_external_tensor_result_clients={cid0, cid1},
+    )
+    responses = [
+        ZmqStepResponse(
+            cid0,
+            cid0,
+            result=ZmqStepResult(
+                output_token_ids=[[]], is_final=True, mm_embedding_handles=[l0_mm]
+            ),
+        ),
+        ZmqStepResponse(
+            cid1,
+            cid1,
+            result=ZmqStepResult(
+                output_token_ids=[[]], is_final=True, mm_embedding_handles=[l1_mm]
+            ),
+        ),
+    ]
+
+    def _uncaught_stat_error(_field: str, _delta: int = 1) -> None:
+        raise TypeError("unexpected post-send stat failure")
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        monkeypatch.setattr(worker_bridge, "_bump_stat", _uncaught_stat_error)
+        with pytest.raises(TypeError, match="unexpected post-send stat failure"):
+            worker_publish_responses(worker, responses, mode="strict")
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert len(q0.sent) == 1
+    assert q1.sent == []
+    assert [handle["ref_counter_offset"] for handle in released] == [71]
+
+
+def test_worker_publish_responses_auto_mode_pickle_fallback_preserves_exports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+
+    mm_handle = _distinct_cuda_handle(80)
+    queue = _Queue()
+    worker = _publishing_worker(queue, {104})
+    rsp = ZmqStepResponse(
+        104,
+        104,
+        result=ZmqStepResult(
+            output_token_ids=[[]], is_final=True, mm_embedding_handles=[mm_handle]
+        ),
+    )
+    fallback_out: list[object] = []
+
+    def _recoverable_encode_err(*_a: object, **_kw: object) -> bytes:
+        raise ValueError("simulated recoverable encode failure")
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        monkeypatch.setattr(worker_bridge, "encode_step_responses_bytes", _recoverable_encode_err)
+        assert (
+            worker_publish_responses(
+                worker, [rsp], mode="auto", fallback_responses_out=fallback_out
+            )
+            is False
+        )
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert queue.sent == []
+    assert len(fallback_out) == 1
+    assert released == []
+    assert get_global_wire_stats()["pickle_fallbacks"] == 1
+    reset_global_wire_stats()
+
+
+def test_worker_publish_responses_releases_deduped_sibling_exports_on_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+
+    first_mm = _distinct_cuda_handle(90)
+    second_mm = _distinct_cuda_handle(91)
+
+    queue = _Queue()
+    worker = _publishing_worker(queue, {105})
+    rsp_first = ZmqStepResponse(
+        105,
+        105,
+        result=ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=False,
+            is_request_done=False,
+            mm_embedding_handles=[first_mm],
+        ),
+    )
+    rsp_second = ZmqStepResponse(
+        105,
+        105,
+        result=ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=True,
+            is_request_done=True,
+            mm_embedding_handles=[second_mm],
+        ),
+    )
+    orig_encode = worker_bridge.encode_step_responses_bytes
+
+    def _fail_second_item(rsps: list[object], **kwargs: object) -> bytes:
+        if any(item is rsp_second for item in rsps):
+            raise ValueError("simulated encode failure on second response")
+        return orig_encode(rsps, **kwargs)
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        monkeypatch.setattr(worker_bridge, "encode_step_responses_bytes", _fail_second_item)
+        assert worker_publish_responses(worker, [rsp_first, rsp_second], mode="strict") is True
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert len(queue.sent) == 1
+    _, _, payload = unpack_raw_frame(queue.sent[0], queue.hmac_key)
+    smsg = pb.session_pb2.ServerMessage.FromString(payload)
+    decoded = decode_step_frame(smsg.frame)
+    assert len(decoded) == 1
+    assert decoded[0].has_error()
+    assert sorted(handle["ref_counter_offset"] for handle in released) == [90, 91]
+
+
+def test_worker_publish_responses_oserror_retry_skips_deduped_sibling_for_victim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+
+    sib_mm = _distinct_cuda_handle(92)
+    bad_mm = _distinct_cuda_handle(93)
+    other_mm = _distinct_cuda_handle(94)
+
+    queue = _Queue()
+    worker = _publishing_worker(queue, {106, 107})
+    rsp_sib = ZmqStepResponse(
+        106,
+        106,
+        result=ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=False,
+            is_request_done=False,
+            mm_embedding_handles=[sib_mm],
+        ),
+    )
+    rsp_bad = ZmqStepResponse(
+        106,
+        106,
+        result=ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=True,
+            is_request_done=True,
+            mm_embedding_handles=[bad_mm],
+        ),
+    )
+    rsp_other = ZmqStepResponse(
+        107,
+        107,
+        result=ZmqStepResult(
+            output_token_ids=[[7]],
+            is_final=True,
+            is_request_done=True,
+            mm_embedding_handles=[other_mm],
+        ),
+    )
+
+    orig_encode = worker_bridge.encode_step_responses_bytes
+    repaired_calls = 0
+
+    def _oserror_then_oversized(rsps: list[object], **kwargs: object) -> bytes:
+        nonlocal repaired_calls
+        if any(item is rsp_bad for item in rsps):
+            raise OSError("simulated /dev/shm ENOSPC")
+        # Single-item probe for rsp_sib returns a larger payload than rsp_other so a buggy
+        # victim selector that fails to skip isolated_bad_cids would re-isolate rsp_sib.
+        if len(rsps) == 1 and rsps[0] is rsp_sib:
+            return orig_encode(rsps, **kwargs) + b"\x00" * 512
+        if len(rsps) > 1 and kwargs.get("max_inline_bytes") is not None:
+            repaired_calls += 1
+            if repaired_calls == 1:
+                raise ValueError("combined repaired frame exceeds inline cap")
+        return orig_encode(rsps, **kwargs)
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        monkeypatch.setattr(worker_bridge, "encode_step_responses_bytes", _oserror_then_oversized)
+        assert (
+            worker_publish_responses(worker, [rsp_sib, rsp_bad, rsp_other], mode="strict") is True
+        )
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert len(queue.sent) == 1
+    assert sorted(handle["ref_counter_offset"] for handle in released) == [92, 93, 94]
+
+
+def test_release_exported_handles_continues_after_per_handle_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmResult, release_undelivered_response
+
+    h_a = _distinct_cuda_handle(95)
+    h_b = _distinct_cuda_handle(96)
+    h_c = _distinct_cuda_handle(97)
+    attempted: list[int] = []
+
+    def _fail_middle(handle: dict) -> None:
+        offset = handle["ref_counter_offset"]
+        attempted.append(offset)
+        if offset == 96:
+            raise RuntimeError("simulated IPC release failure")
+
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", staticmethod(_fail_middle))
+
+    res = LlmResult(
+        b"",
+        SimpleNamespace(
+            mm_embedding_handles=[h_a, h_b],
+            mrope_position_ids_handle=h_c,
+            mrope_position_deltas_handle=None,
+        ),
+        is_final=True,
+    )
+    rsp = SimpleNamespace(client_id=108, request_id=108, result=res)
+
+    release_undelivered_response(rsp)
+
+    assert attempted == [95, 96, 97]
+
+
+def test_worker_publish_responses_releases_exports_once_when_abort_request_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+
+    mm_handle = _distinct_cuda_handle(98)
+    queue = _Queue()
+    worker = _publishing_worker(queue, {109})
+
+    def _abort_boom(_cid: int) -> None:
+        raise RuntimeError("abort failed")
+
+    worker.abort_request = _abort_boom
+    rsp = ZmqStepResponse(
+        109,
+        109,
+        result=ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=False,
+            is_request_done=False,
+            mm_embedding_handles=[mm_handle],
+        ),
+    )
+
+    def _encode_boom(*_a: object, **_kw: object) -> bytes:
+        raise ValueError("simulated strict encode failure")
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        monkeypatch.setattr(worker_bridge, "encode_step_responses_bytes", _encode_boom)
+        with pytest.raises(RuntimeError, match="abort failed"):
+            worker_publish_responses(worker, [rsp], mode="strict")
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert queue.sent == []
+    assert [handle["ref_counter_offset"] for handle in released] == [98]
+
+
+def test_worker_publish_responses_pre_encode_abort_error_releases_sibling_exports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+
+    refused_mm = _distinct_cuda_handle(99)
+    sibling_mm = _distinct_cuda_handle(100)
+    queue = _Queue()
+    worker = _publishing_worker(queue, {111})
+
+    def _abort_boom(_cid: int) -> None:
+        raise RuntimeError("pre-encode abort failed")
+
+    worker.abort_request = _abort_boom
+    rsp_refused = ZmqStepResponse(
+        110,
+        110,
+        result=ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=False,
+            is_request_done=False,
+            mm_embedding_handles=[refused_mm],
+        ),
+    )
+    rsp_sibling = ZmqStepResponse(
+        111,
+        111,
+        result=ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=True,
+            is_request_done=True,
+            mm_embedding_handles=[sibling_mm],
+        ),
+    )
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        with pytest.raises(RuntimeError, match="pre-encode abort failed"):
+            worker_publish_responses(worker, [rsp_refused, rsp_sibling], mode="strict")
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert queue.sent == []
+    assert sorted(handle["ref_counter_offset"] for handle in released) == [99, 100]
