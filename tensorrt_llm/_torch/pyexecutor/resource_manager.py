@@ -319,6 +319,11 @@ class BaseResourceManager(ABC):
     def update_resources(self, scheduled_batch: ScheduledRequests):
         pass
 
+    @property
+    def commits_every_generation_step(self) -> bool:
+        """Whether to commit base state after sampling even on steps without drafts."""
+        return False
+
     def on_speculative_acceptance(self, acceptance: SpeculativeAcceptance,
                                   phase: SpeculativeAcceptancePhase) -> None:
         """Commit the state this manager keeps for the accepted tokens.

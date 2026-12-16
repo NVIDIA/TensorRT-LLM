@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from fastapi import UploadFile
 from pydantic import AliasChoices, Field, field_validator, model_validator
 
-from tensorrt_llm.serve.openai_protocol import OpenAIBaseModel
+from tensorrt_llm.serve.openai_protocol.common import OpenAIBaseModel
 from tensorrt_llm.visual_gen.params import MediaRole
 
 

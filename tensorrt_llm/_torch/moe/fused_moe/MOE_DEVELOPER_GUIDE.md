@@ -297,9 +297,9 @@ Use `is_valid` to reject inputs that would silently produce wrong results.
   checkpoint `input_scale` of 0.25 gives a quantization multiplier of 4,
   but `fc1_alpha` uses `0.25 * weight_scale_2`.
 
-**Collective workspace.** Allocate symmetric memory in consistent EP order
-during setup, once the device and dimensions are known. The hook depends
-on the backend:
+**Collective workspace.** Allocate the symmetric workspace required for
+inference during setup, once the device and dimensions are known. Use the
+same allocation order on all EP ranks. The hook depends on the backend:
 
 - [MegaMoE CuTeDSL](mega_moe/mega_moe_cute_dsl.py) creates its symmetric memory
   provider in `create_weights()` for multi-rank EP. A single rank needs no rendezvous.
@@ -309,9 +309,16 @@ on the backend:
   Size the buffer by the global slot count, which can exceed the expert
   count under EPLB.
 
-Do not defer a collective allocation to `run_moe`: the first forward may
-skip a layer on some ranks or run under CUDA graph capture. Sharing a
+Do not defer inference workspace allocation to `run_moe`. The first forward
+may skip a layer on some ranks or run under CUDA graph capture. Sharing a
 workspace also requires a compatible group, layout and non-overlapping use.
+
+For multi-rank autotuning, MegaMoE CuTeDSL allocates a separate symmetric
+scratch buffer on demand in the [profiling pre-hook](../custom_ops/cute_dsl_megamoe_custom_op.py).
+With `DistributedTuningStrategy.MERGE`, all EP ranks enter the hook in
+lockstep only when a tuning cache miss requires profiling.
+Decoder warmup profiles MegaMoE eagerly and releases the scratch before
+capturing inference graphs.
 
 ### Forward must preserve row identity and storage lifetime
 
@@ -540,6 +547,31 @@ for configuration.
 | V2 schedule | [`Target.forward` and its helpers](#scheduling-in-targetforward-modeling-v2) | Chunk order, stream dependencies, communication and who consumes each intermediate |
 | V2 op | [TRTLLM-Gen NVFP4 op](../../modeling_v2/catalog/moe/trtllm_gen_nvfp4_moe.py) and [model caller](../../modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/modeling.py) | Explicit operands, physical validation, independent numerical reference and actual model use |
 | Kernel | [Python kernels](../kernels/), [custom ops](../custom_ops/), [C++ bindings](../../../../cpp/tensorrt_llm/thop/moe/) and [kernels](../../../../cpp/tensorrt_llm/kernels/moe/) | Follow the registration to the launch and the operand reads |
+
+### Native build targets
+
+Backend directories define their CMake targets. Role directories use explicit kernel components.
+`kernels_src` selects their archive members for aggregate consumers.
+`th_common_moe` compiles the Torch registrations; `th_common` contains their object files.
+
+Native source paths in this table are relative to `cpp/tensorrt_llm/`.
+
+| Native source path | Build target |
+|---|---|
+| `kernels/moe/cutlass/` | `moe_gemm_src` and architecture-specific OBJECT libraries |
+| `kernels/moe/trtllmGen/` | `trtllm_gen_fp8_block_scale_moe`, `trtllm_gen_fp8_block_scale_moe_routing` |
+| `kernels/moe/cuteDsl/` | `cute_dsl_src` |
+| `kernels/moe/sm103LowM/` | `moe_sm103_lowm_src`; other architectures use placeholders |
+| `kernels/moe/communication/` | `tllm_kernel_moe_prepare`, `tllm_kernel_moe_communication` |
+| `kernels/moe/loadBalance/` | `tllm_kernel_moe_load_balance`, `moe_dynamic_eplb_src` |
+| `kernels/moe/routing/` | `tllm_kernel_moe_custom_routing` |
+| `kernels/moe/utils/` | `tllm_kernel_moe_prepare` |
+| `thop/moe/` | `th_common_moe` |
+| `runtime/moeLoadBalancer/` | `runtime_src` |
+
+`kernels/cutlass_kernels/CMakeLists.txt` defines the CUTLASS MoE targets.
+Shared headers and mixed kernel directories remain outside `moe/` because other components also use them.
+Read the [kernel build guide](../../../../cpp/tensorrt_llm/kernels/README.md) for source ownership and archive rules.
 
 ### Identity, inheritance, and naming rules
 
