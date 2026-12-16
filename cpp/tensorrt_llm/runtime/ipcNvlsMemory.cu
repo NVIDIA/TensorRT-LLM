@@ -618,8 +618,16 @@ public:
         }
 
         CUCHECK(cuMulticastAddDevice(nvlsHandle->mc_handle, cuDevice));
-        CUCHECK(cuMulticastBindMem(nvlsHandle->mc_handle, 0, nvlsHandle->uc_handle, 0, size, 0));
-        pending.multicastBound = true;
+        auto const bindResult = cuMulticastBindMem(nvlsHandle->mc_handle, 0, nvlsHandle->uc_handle, 0, size, 0);
+        pending.multicastBound = bindResult == CUDA_SUCCESS;
+        if (rendezvous)
+        {
+            rendezvous->checkAllocationResult(bindResult);
+        }
+        else
+        {
+            CUCHECK(bindResult);
+        }
         CUCHECK(cuMemAddressReserve(&nvlsHandle->mc_va, size, multicastGranularity, 0U, 0));
         CUCHECK(cuMemMap(nvlsHandle->mc_va, size, 0, nvlsHandle->mc_handle, 0));
         pending.multicastMapped = true;
