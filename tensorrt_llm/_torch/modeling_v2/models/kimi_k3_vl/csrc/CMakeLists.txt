@@ -21,7 +21,7 @@ add_modeling_v2_shared(
   kimi_k3_vl
   ARCHS 100f
   SOURCES *.cu *.cpp
-  DEPS internal_cutlass)
+  DEPS internal_cutlass kernel_communication)
 
 # The attention-residual kernels are copies of
 # cpp/tensorrt_llm/kernels/kimiK3AttnRes, which compiles with --use_fast_math;

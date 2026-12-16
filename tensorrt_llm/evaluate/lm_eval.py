@@ -1253,6 +1253,8 @@ class LmEvalEvaluator(Evaluator):
                     f"Unknown --post_process_fn={post_process_fn!r}; expected "
                     "'strip_thinking_mmmu' or 'kimi_k3_mmmu'.")
 
+        # Each CLI subclass supplies task_name in its constructor.
+        # pyrefly: ignore [missing-argument]
         evaluator = cls(
             dataset_path=kwargs.pop("dataset_path", None),
             num_samples=kwargs.pop("num_samples", None),
