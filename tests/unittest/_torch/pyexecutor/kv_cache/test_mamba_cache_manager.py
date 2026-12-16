@@ -6966,15 +6966,15 @@ def test_v2_kda_replay_host_drafter_records_active_requests(monkeypatch):
     mgr.is_estimating_kv_cache = False
     mgr.local_num_mamba_layers = 1
     mgr.spec_config = SimpleNamespace(decoding_type="NGram")
-    mgr._request_id_to_state_index = {101: 1, 303: 2}
-    mgr._request_id_to_is_dummy = {101: False, 303: True}
+    mgr._request_id_to_state_index = {101: 1, 303: 2, 505: 3}
+    mgr._request_id_to_is_dummy = {101: False, 303: True, 505: False}
     policy = KDAReplayState(
         num_speculative_tokens=2,
     )
-    policy.prev_num_accepted_tokens = torch.tensor([7, 8, 9], dtype=torch.int32, device="cuda")
+    policy.prev_num_accepted_tokens = torch.tensor([7, 8, 9, 10], dtype=torch.int32, device="cuda")
     mgr._kda_replay = policy
     mgr._speculative_state = policy
-    policy.acceptance_pending = {101, 202, 404}
+    policy.acceptance_pending = {101, 202, 404, 505}
     base_update = MagicMock()
 
     @mock_target(
@@ -6993,7 +6993,7 @@ def test_v2_kda_replay_host_drafter_records_active_requests(monkeypatch):
         "update_resources",
         update_resources,
     )
-    active = SimpleNamespace(
+    all_accepted = SimpleNamespace(
         py_request_id=101,
         py_draft_tokens=[11, 12],
         py_num_accepted_draft_tokens=2,
@@ -7008,12 +7008,19 @@ def test_v2_kda_replay_host_drafter_records_active_requests(monkeypatch):
         py_draft_tokens=[31, 32],
         py_num_accepted_draft_tokens=1,
     )
-    scheduled_batch = SimpleNamespace(generation_requests=[active, completed, dummy])
+    none_accepted = SimpleNamespace(
+        py_request_id=505,
+        py_draft_tokens=[51, 52],
+        py_num_accepted_draft_tokens=0,
+    )
+    scheduled_batch = SimpleNamespace(
+        generation_requests=[none_accepted, completed, dummy, all_accepted]
+    )
 
     mgr.update_resources(scheduled_batch)
 
     base_update.assert_called_once_with(scheduled_batch, None, None)
-    assert policy.prev_num_accepted_tokens.tolist() == [7, 2, 9]
+    assert policy.prev_num_accepted_tokens.tolist() == [7, 2, 9, 0]
     # The batch's acceptances are recorded; another batch's are still pending.
     assert policy.acceptance_pending == {404}
 
@@ -9532,12 +9539,16 @@ def test_v2_state_index_setup_skips_unchanged_uploads(monkeypatch: pytest.Monkey
         assert mgr._dummy_request_mask[:2].tolist() == [False, True]
         mask.reset_mock()
 
-        padding_cache.slot = 2
         padding.is_dummy = False
+        mgr._setup_state_indices([live, padding])
+        mask.assert_called_once()
+        assert mgr._dummy_request_mask[:2].tolist() == [False, False]
+
+        slots.reset_mock()
+        padding_cache.slot = 2
         mgr._setup_state_indices([live, padding])
         torch.cuda.synchronize()
         slots.assert_called_once()
-        mask.assert_called_once()
         assert mgr.cuda_state_indices[:2].tolist() == [0, 2]
         assert mgr._dummy_request_mask[:2].tolist() == [False, False]
     finally:
