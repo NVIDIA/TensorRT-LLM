@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import sys
 from collections.abc import Mapping as AbcMapping
 from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Sequence, Union
 
@@ -9,13 +10,17 @@ import torch
 import transformers
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import (
-    NemotronShortcutConfig, NemotronShortcutTextConfig)
+    NemotronShortcutConfig,
+    NemotronShortcutTextConfig,
+)
 from tensorrt_llm._utils import str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
-from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
-                                          SparseAttentionConfig,
-                                          is_speculators_dspark_config,
-                                          translate_speculators_dspark_config)
+from tensorrt_llm.llmapi.llm_args import (
+    CacheTransceiverConfig,
+    SparseAttentionConfig,
+    is_speculators_dspark_config,
+    translate_speculators_dspark_config,
+)
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -377,8 +382,7 @@ def resolve_ssm_cache_dtype(config):
 def resolve_auto_ssm_cache_dtype(config, fallback):
     """Resolve the model's automatic recurrent-state dtype."""
     if is_kimi_linear(config):
-        from ..modules.kimi_kda.cache_manager import \
-            resolve_kimi_ssm_cache_dtype
+        from ..modules.kimi_kda.cache_manager import resolve_kimi_ssm_cache_dtype
         return resolve_kimi_ssm_cache_dtype(config)
     if is_glm5_next(config):
         return torch.float32
@@ -395,8 +399,7 @@ def normalize_kda_state_cache_dtype(
         mamba_ssm_stochastic_rounding: bool = False) -> torch.dtype:
     """Validate KDA cache settings and resolve the state dtype."""
     if is_kimi_linear(config):
-        from ..modules.kimi_kda.cache_manager import \
-            validate_kimi_state_cache_dtype
+        from ..modules.kimi_kda.cache_manager import validate_kimi_state_cache_dtype
         validate_kimi_state_cache_dtype(mamba_ssm_cache_dtype,
                                         mamba_ssm_stochastic_rounding)
     elif is_glm5_next(config) and mamba_ssm_cache_dtype != torch.float32:
@@ -658,8 +661,7 @@ class MambaKVCacheParams:
         draft-only manager receives target-sized false prefixes. A combined
         manager receives the concatenated target and draft layouts.
         """
-        from tensorrt_llm._torch.recurrent_state_spec import \
-            build_mamba_layer_masks
+        from tensorrt_llm._torch.recurrent_state_spec import build_mamba_layer_masks
 
         return build_mamba_layer_masks(
             self.mamba_layer_mask,
@@ -694,9 +696,11 @@ def extract_mamba_kv_cache_params(
         quant_config: Optional["QuantConfig"] = None) -> MambaKVCacheParams:
     """Return the cache geometry that the model class declares."""
     # Imported lazily: both modules import this one.
-    from ..models.modeling_utils import (get_model_config_recurrent_state_spec,
-                                         resolve_model_class,
-                                         resolve_recurrent_state_spec)
+    from ..models.modeling_utils import (
+        get_model_config_recurrent_state_spec,
+        resolve_model_class,
+        resolve_recurrent_state_spec,
+    )
     from ..recurrent_state_spec import mamba_params_from_recurrent_state_spec
 
     if hasattr(config, "pretrained_config"):
@@ -1155,8 +1159,7 @@ def load_pretrained_config(model_name_or_path: str,
                            **kwargs) -> transformers.PretrainedConfig:
     if checkpoint_format in (CheckpointFormat.MISTRAL,
                              CheckpointFormat.MISTRAL_LARGE_3):
-        from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import \
-            MistralConfigLoader
+        from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import MistralConfigLoader
         return MistralConfigLoader().load_pretrained_config(model_name_or_path)
 
     config_dict, _ = transformers.PretrainedConfig.get_config_dict(
@@ -1225,10 +1228,8 @@ def load_pretrained_config(model_name_or_path: str,
         # pplx-decider packages a text-only decision model in a composite
         # Qwen3.5 config. Flatten the nested text config before the generic
         # Qwen3.5 VLM branches preserve the vision config.
-        from tensorrt_llm._torch.models.modeling_pplx_decider import \
-            PPLX_DECIDER_NUM_LABELS
-        from tensorrt_llm._torch.models.modeling_qwen3_5 import \
-            Qwen35ConfigCompat
+        from tensorrt_llm._torch.models.modeling_pplx_decider import PPLX_DECIDER_NUM_LABELS
+        from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen35ConfigCompat
         normalized_config = Qwen35ConfigCompat.normalize(
             config_dict, require_text_config=True)
         normalized_config["architectures"] = ["PplxDeciderForDecision"]
@@ -1241,8 +1242,7 @@ def load_pretrained_config(model_name_or_path: str,
            (architectures
             and architectures[0] == "Qwen3_5MoeForConditionalGeneration"))):
         # Qwen3.5-MoE VLM: HF native composite config + model-side normalizer.
-        from tensorrt_llm._torch.models.modeling_qwen3_5 import \
-            _normalize_qwen35_vl_config
+        from tensorrt_llm._torch.models.modeling_qwen3_5 import _normalize_qwen35_vl_config
         model_config = transformers.Qwen3_5MoeConfig.from_pretrained(
             model_name_or_path, **kwargs)
         _normalize_qwen35_vl_config(model_config,
@@ -1254,8 +1254,7 @@ def load_pretrained_config(model_name_or_path: str,
         # Qwen3.5 dense VLM: HF native composite config + model-side normalizer.
         # Must precede the text-only `qwen3_5` branch below so the composite
         # config isn't flattened and vision_config dropped.
-        from tensorrt_llm._torch.models.modeling_qwen3_5 import \
-            _normalize_qwen35_vl_config
+        from tensorrt_llm._torch.models.modeling_qwen3_5 import _normalize_qwen35_vl_config
         model_config = transformers.Qwen3_5Config.from_pretrained(
             model_name_or_path, **kwargs)
         _normalize_qwen35_vl_config(model_config,
@@ -1326,8 +1325,7 @@ def load_pretrained_config(model_name_or_path: str,
     elif model_type in ("deepseek_v41", "deepseek_v41_text"):
         # Preserve the composite config and propagate its dtype to the text tower.
         # Vision checkpoints use the internal ConditionalGeneration dispatch alias.
-        from tensorrt_llm._torch.configs import (DeepseekV41Config,
-                                                 DeepseekV41TextConfig)
+        from tensorrt_llm._torch.configs import DeepseekV41Config, DeepseekV41TextConfig
         nested_text = config_dict.get("text_config")
         if isinstance(nested_text, dict) and nested_text:
             resolved_dtype = _resolve_composite_torch_dtype(
@@ -1374,8 +1372,7 @@ def load_pretrained_config(model_name_or_path: str,
                                 "Qwen3_5ForConditionalGeneration",
                             )):
         # Qwen3.5 text-only: flatten to Qwen3NextConfig via the model-side shim.
-        from tensorrt_llm._torch.models.modeling_qwen3_5 import \
-            Qwen35ConfigCompat
+        from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen35ConfigCompat
         model_config = transformers.Qwen3NextConfig.from_dict(
             Qwen35ConfigCompat.normalize(config_dict))
     elif (model_type == "exaone4" and config_dict.get("sliding_window") is None
@@ -1400,9 +1397,12 @@ def load_pretrained_config(model_name_or_path: str,
         # holds only the module's name at this point, so import it first.
         # Only the first architecture: it is the one the model class is
         # resolved from (resolve_model_class).
-        # Imported lazily: both modules import this one.
-        from ..models.modeling_utils import import_external_model_provider
-        if requested_architectures:
+        # External modules are declared through modeling_utils, so if it is
+        # not loaded yet there is nothing to import. It is heavy, do not
+        # load it from here.
+        if (requested_architectures
+                and "tensorrt_llm._torch.models.modeling_utils" in sys.modules):
+            from ..models.modeling_utils import import_external_model_provider
             import_external_model_provider(requested_architectures[0])
         try:
             model_config = transformers.AutoConfig.from_pretrained(
@@ -1416,8 +1416,7 @@ def load_pretrained_config(model_name_or_path: str,
             renamed = nemotron_h_legacy_layer_types(config_dict)
             if renamed is None:
                 raise
-            from transformers.models.auto.configuration_auto import \
-                CONFIG_MAPPING
+            from transformers.models.auto.configuration_auto import CONFIG_MAPPING
             model_config = CONFIG_MAPPING[model_type].from_dict(
                 renamed, **kwargs)
             cause = (str(exc).splitlines() or [""])[0]
