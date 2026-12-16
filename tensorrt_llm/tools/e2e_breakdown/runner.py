@@ -64,6 +64,8 @@ from tensorrt_llm._torch.distributed.ops import allgather, warmup_named_allreduc
 from tensorrt_llm._torch.memory_buffer_utils import clear_memory_buffers
 from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
 from tensorrt_llm._torch.pyexecutor import model_loader
+from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import AutotunerWarmupMode
 from tensorrt_llm._torch.pyexecutor.hang_detector import distributed_warmup_guard
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
@@ -848,19 +850,18 @@ class BreakdownRunner:
         forward reaches, not each bucket up to the token bound. Thus the timed forwards dispatch the
         tactics that a server tuned for their shapes. The engine captures the decode graphs with only
         the start and end probes of the forward.
+
+        The autotuner pass of the startup warmup also chooses the backends of MXFP8 GEMMs and tunes
+        them. Thus a model with MXFP8 GEMMs runs that pass, and its cases then run without tuning.
         """
         start = time.perf_counter()
         executor, engine = self.executor, self.model_engine
         model = engine.model
-        if any(
+        startup_autotune = any(
             isinstance(getattr(module, "quant_method", None), MXFP8LinearMethod)
             for module in model.modules()
-        ):
-            raise NotImplementedError(
-                "the E2E breakdown's warmup does not choose and tune the MXFP8 GEMM backends, as "
-                "the startup warmup does"
-            )
-        tune = self.llm_args.enable_autotuner
+        )
+        tune = self.llm_args.enable_autotuner and not startup_autotune
         stream = executor.execution_stream
         stream.wait_stream(torch.cuda.current_stream())
         # As the executor runs its startup warmup.
@@ -871,7 +872,10 @@ class BreakdownRunner:
         ):
             warmup_named_allreduce_topologies(model)
             engine._configure_allreduce_tuning()
-            if tune:
+            if startup_autotune:
+                logger.info("E2E breakdown: the autotuner pass of the startup warmup (MXFP8 GEMMs)")
+                self._run_startup_autotuner()
+            elif tune:
                 AutoTuner.get().setup_distributed_state(engine.mapping, executor.dist)
             with (
                 self._graphs.no_cuda_graph(),
@@ -900,6 +904,20 @@ class BreakdownRunner:
         logger.info(
             f"E2E breakdown: warmed up the {len(cases)} cases in {time.perf_counter() - start:.1f} s"
         )
+
+    def _run_startup_autotuner(self) -> None:
+        """Run the autotuner pass of the startup warmup, in the mode that the startup warmup uses."""
+        warmup = self._decoder._warmup
+        mapping = self.model_engine.mapping
+        helix = mapping.has_cp_helix()
+        if (helix and warmup._config.is_disagg) or is_decode_only(warmup.sparse_attention_config):
+            mode = AutotunerWarmupMode.GENERATION_ONLY
+        elif helix:
+            mode = AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
+        else:
+            mode = AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION
+        with warmup._torch_compile_bypass():
+            warmup._run_autotuner_warmup(self.resource_manager, mode=mode)
 
     def _check_segments(self, case: BreakdownCase, forwards: List[Forward]) -> None:
         """Check that the probed forwards of ``case`` ran the segments of the ModelCore's spec.
