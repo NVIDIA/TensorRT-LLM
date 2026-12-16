@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import click
 
-from cbts.command.coverage import pilot as _pilot
 from cbts.command.coverage.collection import group as _collection_group
 from cbts.command.coverage.selection import group as _selection_group
 
@@ -27,6 +26,5 @@ def group() -> None:
     """Coverage-related tools (Tier 2 selection, Layer C collection)."""
 
 
-group.add_command(_pilot.main)
 group.add_command(_selection_group)
 group.add_command(_collection_group)

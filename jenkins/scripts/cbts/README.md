@@ -19,12 +19,11 @@ The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
 for what it does and does not record.
 
-Tier 2 is evaluated for every eligible CBTS run (`/bot run` and
-`/bot run --post-merge`). Coverage decisions for authors outside
-`CBTS_COVERAGE_PILOT_USERS` are shadow-only: their candidate scope, stages,
-case counts, and skip rate are reported, and the baseline filter chain remains
-active. The candidate decision and narrowed test DB are saved as an artifact.
-Tier 1 decisions continue to apply to all users.
+Both tiers apply to all PR authors on eligible CBTS runs (`/bot run` and
+`/bot run --post-merge`). Jenkins prepares and audits the touch DB for Tier-2
+residuals, and successful coverage decisions narrow the actual test run.
+If coverage is unavailable or cannot safely narrow the changes, CI keeps the
+command-selected stages. `/bot run --disable-cbts` still disables CBTS.
 
 ## Consumption layers
 
@@ -133,7 +132,6 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │       ├── dryrun.py       `dryrun` — replay CBTS over historical commits → per-PR summary.txt + filtered YAMLs + INDEX.md (debug only)
 │       ├── report_decision.py  `report-decision` — post the decision (hit-stage count, case-level skip rate, fallback) to OpenSearch for CI-health monitoring
 │       └── coverage/
-│           ├── pilot.py        `coverage pilot` — resolve the PR author for the coverage pilot policy
 │           ├── selection/
 │           │   ├── artifact.py `coverage selection artifact` — resolve and merge the x86/SBSA post-merge touch DBs
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
@@ -309,16 +307,6 @@ If the upload, the read, or the extraction fails, the override directory is
 absent and `renderTestDB` falls back to the source test-db. Layer 2 still
 applies. For applied decisions, the tarball carries only the narrowed YAMLs,
 so no PR diff text travels between jobs.
-
-Shadow coverage decisions use the same `cbts/cbts_test_db.tar.gz` upload path,
-then return `null` to the baseline filter chain. The archive contains the final
-`cbts_shadow_decision.json` and, when present, the narrowed `cbts_test_db/`.
-Downstream stages use the archive only when the CBTS result is applied, so
-neither Layer 2 stage filtering nor Layer 3 test-db narrowing affects a shadow
-run.
-OpenSearch records the artifact path in `s_shadow_selection_artifact_path` after
-a successful upload. `s_scope=coverage` with `b_cbts_applied=false` identifies
-a successful shadow candidate.
 
 ## Split-resize heuristic (Layer 2.5)
 
