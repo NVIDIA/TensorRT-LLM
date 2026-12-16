@@ -225,7 +225,8 @@ A softmax that a few keys dominate sets its running maximum at these keys. The k
 them get weights far below the maximum, which round below the E4M3 grid of P. With FP8 PV the preparation of a call
 without valid lengths, with at most 65535 batch elements, at least 256 keys and at most 64 Q heads per K/V head
 therefore moves the 128 keys of highest score of every K/V head to the last full key tile, so that the online softmax
-meets them after the other full tiles. A partial last tile is still read after them.
+meets them after the other full tiles. A partial last tile is still read after them. On SM120 only a call whose key
+count is a multiple of 128 has a hot tile, because the attention kernel there reads only the last key tile last.
 
 - **Score of a key.** The dot product of its row of K with the mean of the sampled rows of Q of a Q head, over
   sqrt(128), and for grouped K/V heads the maximum over the Q heads of the group. The rows are the default draw of

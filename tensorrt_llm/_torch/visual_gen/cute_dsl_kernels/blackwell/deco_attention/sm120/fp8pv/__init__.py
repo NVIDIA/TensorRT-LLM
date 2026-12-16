@@ -29,7 +29,7 @@ The kernel takes sequences of at least one key tile (128 tokens).
 
 import torch
 
-from ...constants import HEAD_DIM, QK_ROW_BYTES, QK_SCALE_ATOMS, key_tiles
+from ...constants import HEAD_DIM, KEY_TILE, QK_ROW_BYTES, QK_SCALE_ATOMS, key_tiles
 from ...inputs import Compensation
 from ...runtime import Layout
 from ...tcgen05.fp8pv.hot_tile import hot_buffers, hot_tile
@@ -47,7 +47,8 @@ def layout(
     qk_smoothing: bool = False,
 ) -> Layout:
     """Return the buffers of one call in their order in the workspace, name -> (dtype, shape), with T tiles of the
-    s query tokens and of the sk key tokens."""
+    s query tokens and of the sk key tokens. The call has a hot tile only when sk is a multiple of KEY_TILE: the
+    attention kernel reads the last key tile last, and the hot tile must be that tile."""
     q_tiles, tiles = key_tiles(s), key_tiles(sk)
     return {
         "q4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
@@ -61,7 +62,7 @@ def layout(
         "v_flags": (torch.int32, (b, h, tiles)),
         **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing),
         **launch.scratch(b, s, sk, h, nsm),
-        **(hot_buffers(b, h, sk) if hot_tile(sk) else {}),
+        **(hot_buffers(b, h, sk) if hot_tile(sk) and sk % KEY_TILE == 0 else {}),
     }
 
 

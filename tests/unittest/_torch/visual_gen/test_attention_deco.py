@@ -193,8 +193,14 @@ def _has_hot_tile(
     k: torch.Tensor, valid_seq_lens: torch.Tensor | None, v_dtype: str = "fp8"
 ) -> bool:
     """Return whether the preparation moves the hot keys of k to the last full key tile. It does with
-    FP8 PV, in a call without valid lengths of at least two key tiles."""
-    return v_dtype == "fp8" and valid_seq_lens is None and k.shape[1] >= 256
+    FP8 PV, in a call without valid lengths of at least two key tiles. On SM120 the key count must
+    also be a multiple of 128."""
+    return (
+        v_dtype == "fp8"
+        and valid_seq_lens is None
+        and k.shape[1] >= 256
+        and (k.shape[1] % 128 == 0 or deco_attention.target.kernel_family() != "sm120")
+    )
 
 
 def _assert_grouped_as_repeated(
@@ -1723,7 +1729,9 @@ def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: 
     is not hot, in index order. The test gives 128 keys per K/V head scores far above the others and
     checks the permutation. For each QK format it also checks that the output equals the output of a
     call on K and V in the permuted order with the same basis. That call passes lengths, which keep
-    the key order."""
+    the key order. On SM120 the attention kernel reads only the last key tile last, so a call with
+    a partial last tile keeps the key order: with the dominant keys first, its output equals the
+    output of the same call with lengths."""
     device = require_deco_kernels(v_dtype)
     batch, seq_len, heads = 1, 768, 2
     q, k, v = _random_qkv(batch, seq_len, heads, device)
@@ -1754,8 +1762,11 @@ def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: 
     shared = torch.randn(HEAD_DIM, device=device, generator=gen)
     shared /= shared.norm()
     q += 2.0 * shared
+    sm120 = deco_attention.target.kernel_family() == "sm120"
     hot = [
-        torch.randperm(seq_len, device=device, generator=gen)[:hot_keys]
+        torch.arange(hot_keys, device=device)
+        if sm120
+        else torch.randperm(seq_len, device=device, generator=gen)[:hot_keys]
         for _ in range(num_kv_heads)
     ]
     for head, keys in enumerate(hot):
@@ -1763,6 +1774,18 @@ def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: 
     q, k, v = (x.to(torch.bfloat16) for x in (q, k, v))
     tile = set(range(768, 896))
     lens = torch.full((1,), seq_len, dtype=torch.int32, device=device)
+    if sm120:
+        for qk in deco_attention.qk_formats():
+            size = deco_attention.workspace_size(1, seq_len, num_heads, device, v_dtype, qk=qk)
+            workspace = torch.empty(size, dtype=torch.uint8, device=device)
+            operands = deco_attention.prepare(q, k, v, workspace, v_dtype, qk=qk)
+            assert "hot_perm" not in operands.buffers, qk
+            out = deco_attention.attention(operands, torch.empty_like(q))
+            with_lens = deco_attention.prepare(
+                q, k, v, workspace.clone(), v_dtype, None, None, lens, basis=operands.basis, qk=qk
+            )
+            assert torch.equal(out, deco_attention.attention(with_lens, torch.empty_like(q))), qk
+        return
     for qk in deco_attention.qk_formats():
         size = deco_attention.workspace_size(1, seq_len, num_heads, device, v_dtype, qk=qk)
         workspace = torch.empty(size, dtype=torch.uint8, device=device)
