@@ -10,11 +10,14 @@ which falls back to the built-in model when the target does not claim the deploy
 
 `route()` names the first fact that rules the target out, before any weight loads. Examples:
 another topology, a non-FP8-block-scale checkpoint, a dynamic draft tree
-(`use_dynamic_tree=True`), or `max_batch_size >= 16` with speculative decoding (a verify step
+(`use_dynamic_tree=True`), `max_batch_size >= 16` with speculative decoding (a verify step
 of 16 or more generation requests needs the partitioned replay, which the target does not
-implement). Under `auto` the built-in model serves instead; under `require` the reason is raised.
-Options the target cannot honour (unknown keys, bad values, an option with no claiming target,
-a `draft_vocab_file` with fewer ids than TP ranks) raise `ValueError` rather than being ignored.
+implement), MTP on a checkpoint with `mtp_num_hidden_layers=0`, a DFlash drafter trained with
+blocks smaller than `max_draft_len + 1`, a model dtype other than bf16, and an enabled prefill
+CUDA-graph backend. Under `auto` the built-in model serves instead; under `require` the reason
+is raised. Options the target cannot honour (unknown keys, bad values, an option with no
+claiming target, a `draft_vocab_file` with fewer ids than TP ranks) raise `ValueError` rather
+than being ignored.
 
 ## Opt-in options
 
@@ -26,8 +29,8 @@ passed as `LLM(model_kwargs={"sm120_tp4_options": {...}})` or in the YAML under 
 | `replay_value_tile` | none | only `32` | no (bitwise identical to the default) |
 | `ba_kernel` | false | split-K kernel for the tiny `in_proj_ba` GEMM (<= 64 rows); selects unfused projections | slightly (not bit-identical) |
 | `keep_fp8_qkvz` | false | keeps the q/k/v/z projection FP8 with fp32 block scales; selects unfused projections | yes |
-| `host_allreduce` (+ `host_allreduce_max_tokens` 16, `host_allreduce_num_blocks` 32) | false | host-memory all-reduce for <= max_tokens rows, sums in rank order; a timeout traps the step | no (fixed summation order) |
-| `draft_vocab_file` | none | JSON list of token ids (>= TP size) restricting the drafter's lm_head (MTP head or DFlash) | affects draft acceptance only, not target outputs |
+| `host_allreduce` (+ `host_allreduce_max_tokens` 16, `host_allreduce_num_blocks` 32) | false | host-memory all-reduce for <= max_tokens rows, sums in rank order; a peer that misses the poll budget traps the step; a startup failure on any rank fails every rank | no (fixed summation order) |
+| `draft_vocab_file` | none | JSON list of token ids (>= TP size) restricting the drafter's lm_head (MTP head or DFlash); rank 0 reads it and shares the list; up to 64 rows per step use the reduced head, greedy steps above that keep the stock sharded argmax | affects draft acceptance only, not target outputs |
 
 At load the target logs one INFO line, `qwen3_5 fp8 sm120 tp4 options (optimized|default
 path): ...`, listing which options are active.
