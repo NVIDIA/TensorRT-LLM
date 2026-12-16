@@ -662,6 +662,45 @@ class mHC(nn.Module):
             layer_input.view(*outer_shape, self.hidden_size),
         )
 
+    def _use_tc_v2(self, num_tokens: int) -> bool:
+        """Select the same pipeline for capture readiness and launch."""
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+        from .mhc_lowm import mhc_split_enabled
+
+        return (
+            not self.replicated
+            and TC_MIN_ROWS <= num_tokens <= v2.TUNING_BUCKETS[-1]
+            and self.fn.dtype == torch.float32
+            and self.fn.is_cuda
+            and self.fn.device.index == torch.cuda.current_device()
+            and torch.cuda.get_device_capability() == (10, 3)
+            and mhc_split_enabled(num_tokens, self.hidden_size, self.mult, mega_mhc=False)
+            and v2.MhcCoefficientTcV2Kernel.supports(self.hidden_size)
+        )
+
+    def tune_split_coefficients(self, max_tokens: int) -> None:
+        """Profile grid caps if the largest decode graph (``max_tokens`` rows) can use both."""
+        if self._coeff_counters is None or self.replicated:
+            return
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+        rows = v2.SINGLE_GRID_ROWS + 1
+        if (
+            max_tokens < rows
+            or not self._use_tc_v2(rows)
+            or not self.coefficient_kernel_ready(rows)
+        ):
+            return
+        # Visit every bucket even when a partially loaded cache hits on the first one.
+        sample = torch.zeros(
+            (v2.TUNING_BUCKETS[-1], self.mult, self.hidden_size),
+            dtype=torch.bfloat16,
+            device=self.fn.device,
+        )
+        for rows in v2.TUNING_BUCKETS:
+            self.lagged_coefficients(sample[:rows])
+
     def coefficient_kernel_ready(self, num_tokens: int) -> bool:
         """Whether :meth:`lagged_coefficients` can run the CuTe DSL coefficient kernel of
         ``num_tokens`` rows now."""
@@ -674,9 +713,17 @@ class mHC(nn.Module):
         if num_tokens >= _tc_min_rows():
             # Built in the warm-up that precedes capture at the same shape.
             if self._tc_weight is not None or (not capturing and self._build_tc_state()):
+                if not capturing:
+                    return True
                 from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
 
-                return not capturing or tc.compiled(self.hidden_size, self.sinkhorn_iters)
+                cls = (
+                    v2.MhcCoefficientTcV2Kernel
+                    if self._use_tc_v2(num_tokens)
+                    else tc.MhcCoefficientTcKernel
+                )
+                return tc.compiled(self.hidden_size, self.sinkhorn_iters, cls)
             if num_tokens > MMA_SYNC_MAX_TOKENS:
                 return False
         if self._coeff_counters is None:
@@ -848,8 +895,10 @@ class mHC(nn.Module):
         # mma.sync kernel up to MMA_SYNC_MAX_TOKENS rows, else the bigfuse path below.
         if self.tc_rows(m):
             from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+            from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
 
-            pre, post, comb = tc.mhc_coefficients_tc(
+            launch = v2.mhc_coefficients_tc_v2 if self._use_tc_v2(m) else tc.mhc_coefficients_tc
+            pre, post, comb = launch(
                 residual.view(m, n, self.hidden_size),
                 self._tc_weight,
                 self.scale,

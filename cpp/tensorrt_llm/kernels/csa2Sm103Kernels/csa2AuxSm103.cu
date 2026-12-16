@@ -82,6 +82,31 @@ __device__ __forceinline__ void stgV8(void* ptr, U32x8 const& r)
                  : "memory");
 }
 
+__device__ __forceinline__ uint64_t evictFirst()
+{
+    uint64_t ef;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef));
+    return ef;
+}
+
+__device__ __forceinline__ U32x8 loadStreaming(void const* src, uint64_t ef)
+{
+    U32x8 xv;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+                 : "=r"(xv.v[0]), "=r"(xv.v[1]), "=r"(xv.v[2]), "=r"(xv.v[3]), "=r"(xv.v[4]), "=r"(xv.v[5]),
+                 "=r"(xv.v[6]), "=r"(xv.v[7])
+                 : "l"(src), "l"(ef));
+    return xv;
+}
+
+__device__ __forceinline__ void storeStreaming(void* dst, U32x8 const& ov, uint64_t ef)
+{
+    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8}, %9;" ::"l"(dst),
+                 "r"(ov.v[0]), "r"(ov.v[1]), "r"(ov.v[2]), "r"(ov.v[3]), "r"(ov.v[4]), "r"(ov.v[5]), "r"(ov.v[6]),
+                 "r"(ov.v[7]), "l"(ef)
+                 : "memory");
+}
+
 __device__ __forceinline__ uint32_t f16x2Splat(float v)
 {
     __half2 const h = __float2half2_rn(v);
@@ -181,7 +206,7 @@ __device__ __forceinline__ int32_t findPiece(int32_t const* desc, int32_t pieces
     int32_t hi = pieces - 1;
     while (lo < hi)
     {
-        int32_t const m = (lo + hi + 1) >> 1;
+        int32_t const m = lo + ((hi - lo + 1) >> 1);
         if (val >= __ldg(desc + static_cast<i64>(m) * kPrefixDescWidth + col))
         {
             lo = m;
@@ -257,8 +282,149 @@ __device__ __forceinline__ int32_t emitBallot(bool ok, i64 br, int32_t tot, uint
     return tot + __popc(b);
 }
 
+__device__ __forceinline__ i64 prefixSlot(PrefixGatherParams const& p, i64 key, int sh, bool wholePage)
+{
+    int const piece = findPiece(p.descriptors, p.pieces, 2, key);
+    auto const* dp = p.descriptors + static_cast<i64>(piece) * kPrefixDescWidth;
+    i64 const pos = key - __ldg(dp + 2);
+    if (wholePage
+        && ((pos & 63) != 0 || pos + 64 > p.maxPositions
+            || (piece + 1 < p.pieces && key + 64 > __ldg(dp + kPrefixDescWidth + 2))))
+    {
+        return -1;
+    }
+    return lookupSlot(
+        p.table, __ldg(dp), pos, p.tableRows, p.columns, p.tableStride, p.pageSize, sh, p.maxPositions, p.capacity);
+}
+
+// Two 128-thread groups each copy one physical page. The page footer contains the 64 scale words.
+__device__ __forceinline__ void gatherWide(PrefixGatherParams const& p, int sh)
+{
+    __shared__ i64 slots[2];
+    int const group = threadIdx.x >> 7;
+    int const lane = threadIdx.x & 127;
+    i64 const first = static_cast<i64>(blockIdx.x) * 128 + group * 64;
+    if (lane == 0)
+    {
+        slots[group] = sh == 6 && first + 64 <= p.totalKeys ? prefixSlot(p, first, sh, true) : -1;
+    }
+    __syncthreads();
+    i64 const key = first + (lane >> 1);
+    if (key >= p.totalKeys)
+    {
+        return;
+    }
+    // Capacity is a multiple of 64. A valid aligned slot therefore covers the entire page.
+    bool const full = slots[group] >= 0;
+    i64 const slot = full ? slots[group] + (lane >> 1) : prefixSlot(p, key, sh, false);
+    i64 const page = (slot >> 6) * (64 * 17);
+    i64 const row = slot & 63;
+    int const offset = (lane & 1) * 8;
+    uint64_t const policy = evictFirst();
+    U32x8 const data = slot >= 0 ? loadStreaming(p.pages + page + row * 16 + offset, policy) : U32x8{};
+    auto* dst = p.keysOut + key * 16 + offset;
+    // Preserve the keys for MQA until the output occupies half of the GB300 L2 cache.
+    constexpr i64 kStreamingKeys = (64LL << 20) / 64;
+    if (p.totalKeys >= kStreamingKeys)
+    {
+        storeStreaming(dst, data, policy);
+    }
+    else
+    {
+        stgV8(dst, data);
+    }
+    if (full)
+    {
+        if (lane < 64)
+        {
+            p.scalesOut[first + lane] = __ldg(p.pages + page + 1024 + lane);
+        }
+        else if (lane < 80)
+        {
+            reinterpret_cast<uint32_t*>(p.validOut + first)[lane - 64] = 0x01010101U;
+        }
+    }
+    else if (offset == 0)
+    {
+        p.scalesOut[key] = slot >= 0 ? __ldg(p.pages + page + 1024 + row) : 0;
+        p.validOut[key] = slot >= 0;
+    }
+}
+
+__device__ __forceinline__ uint32_t packE2m1(float const* x)
+{
+    uint32_t result;
+    asm("{.reg .b8 a,b,c,d; cvt.rn.satfinite.e2m1x2.f32 a,%2,%1; cvt.rn.satfinite.e2m1x2.f32 b,%4,%3;"
+        "cvt.rn.satfinite.e2m1x2.f32 c,%6,%5; cvt.rn.satfinite.e2m1x2.f32 d,%8,%7; mov.b32 %0,{a,b,c,d};}"
+        : "=r"(result)
+        : "f"(x[0]), "f"(x[1]), "f"(x[2]), "f"(x[3]), "f"(x[4]), "f"(x[5]), "f"(x[6]), "f"(x[7]));
+    return result;
+}
+
 #endif
 
+// Eight lanes process one 128-channel head. Each pair shares one UE8M0 scale.
+constexpr int kIndexRopeThreads = 32 * 8;
+
+__launch_bounds__(kIndexRopeThreads) __global__ void indexRopePackKernel(uint32_t const* query,
+    int32_t const* positions, float const* cosSin, i64 numPositions, uint2* packed, uint8_t* scales)
+{
+#if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
+    i64 const token = blockIdx.x;
+    i64 const pos = positions[token];
+    if (pos < 0 || pos >= numPositions)
+    {
+        asm volatile("trap;");
+        return;
+    }
+    int const lane = threadIdx.x & 7;
+    i64 const chunk = token * 256 + threadIdx.x;
+    U32x8 const input = loadStreaming(query + chunk * 8, evictFirst());
+    float x[16];
+    float amax = 0.0F;
+    bool nan = false;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        float2 v = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&input.v[i]));
+        if (lane >= 4)
+        {
+            i64 const idx = pos * 64 + (lane - 4) * 8 + i;
+            float const c = cosSin[idx];
+            float const s = cosSin[idx + 32];
+            // Preserve the BF16 rounding boundary between MLA RoPE and index quantization.
+            v = __bfloat1622float2(
+                __floats2bfloat162_rn(__fmaf_rn(c, v.x, -__fmul_rn(s, v.y)), __fmaf_rn(s, v.x, __fmul_rn(c, v.y))));
+        }
+        x[2 * i] = v.x;
+        x[2 * i + 1] = v.y;
+        nan |= isnan(v.x) || isnan(v.y);
+        amax = fmaxf(amax, fmaxf(fabsf(v.x), fabsf(v.y)));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 1));
+    unsigned const mask = __ballot_sync(0xFFFFFFFFU, nan);
+    bool const invalid = (mask & (3U << (threadIdx.x & 30))) != 0;
+    // ceil(log2(max(amax / 6, 2^-126))) with the exponent bias already included.
+    uint32_t const bits = __float_as_uint(__fdiv_rn(fmaxf(amax, 6.0F * 0x1p-126F), 6.0F));
+    uint32_t const code = (bits >> 23) + ((bits & 0x7FFFFFU) != 0);
+    float const inv = code == 255 ? 0.0F : __uint_as_float(code == 254 ? 0x00400000U : (254U - code) << 23);
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+    {
+        // Match the CuTe packer even under --use_fast_math. Scaling can bring a subnormal back into range.
+        asm("mul.rn.f32 %0, %1, %2;" : "=f"(x[i]) : "f"(x[i]), "f"(inv));
+    }
+    packed[chunk] = invalid ? make_uint2(0x77777777U, 0x77777777U) : make_uint2(packE2m1(x), packE2m1(x + 8));
+    if ((lane & 1) == 0)
+    {
+        scales[chunk / 2] = invalid ? 0 : code;
+    }
+#else
+    asm volatile("trap;");
+#endif
+}
+
+template <bool kWide>
 __launch_bounds__(256) __global__ void prefixGatherSm103Kernel(PrefixGatherParams const p, int32_t sh, int32_t kb)
 {
 #if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
@@ -266,18 +432,14 @@ __launch_bounds__(256) __global__ void prefixGatherSm103Kernel(PrefixGatherParam
     int const block = blockIdx.x;
     if (block < kb)
     {
-        int const klane = tid & 3;
-        int const baseLane = (tid & 31) & ~3;
-        i64 const key = static_cast<i64>(block) * 64 + (tid >> 2);
-        i64 sl = -1LL;
-        if (klane == 0 && key < p.totalKeys)
+        if constexpr (kWide)
         {
-            int32_t const* const dp
-                = p.descriptors + static_cast<i64>(findPiece(p.descriptors, p.pieces, 2, key)) * kPrefixDescWidth;
-            sl = lookupSlot(p.table, __ldg(dp), key - __ldg(dp + 2), p.tableRows, p.columns, p.tableStride, p.pageSize,
-                sh, p.maxPositions, p.capacity);
+            gatherWide(p, sh);
+            return;
         }
-        sl = bcastI64(sl, baseLane);
+        int const klane = tid & 3;
+        i64 const key = static_cast<i64>(block) * 64 + (tid >> 2);
+        i64 const sl = bcastI64(klane == 0 && key < p.totalKeys ? prefixSlot(p, key, sh, false) : -1, tid & 28);
         if (key >= p.totalKeys)
         {
             return;
@@ -647,15 +809,10 @@ __global__ void __launch_bounds__(128, 8) gatherRmsNormBf16D512Kernel(__nv_bfloa
     {
         asm volatile("trap;");
     }
-    uint64_t ef;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef));
+    uint64_t const ef = evictFirst();
     int const col = (threadIdx.x & 31) * 16;
-    U32x8 xv;
+    U32x8 const xv = loadStreaming(src + srcR * srcRowStride + col, ef);
     U32x8 ov;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
-                 : "=r"(xv.v[0]), "=r"(xv.v[1]), "=r"(xv.v[2]), "=r"(xv.v[3]), "=r"(xv.v[4]), "=r"(xv.v[5]),
-                 "=r"(xv.v[6]), "=r"(xv.v[7])
-                 : "l"(src + srcR * srcRowStride + col), "l"(ef));
     uint4 const w0 = __ldg(reinterpret_cast<uint4 const*>(weight + col));
     uint4 const w1 = __ldg(reinterpret_cast<uint4 const*>(weight + col) + 1);
     uint32_t const wu[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
@@ -682,11 +839,7 @@ __global__ void __launch_bounds__(128, 8) gatherRmsNormBf16D512Kernel(__nv_bfloa
         __nv_bfloat162 const ob2 = __floats2bfloat162_rn((xf[2 * i] * rstd) * wf2.x, (xf[2 * i + 1] * rstd) * wf2.y);
         ov.v[i] = *reinterpret_cast<uint32_t const*>(&ob2);
     }
-    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8}, %9;" ::"l"(
-                     out + outR * kHeadDim + col),
-                 "r"(ov.v[0]), "r"(ov.v[1]), "r"(ov.v[2]), "r"(ov.v[3]), "r"(ov.v[4]), "r"(ov.v[5]), "r"(ov.v[6]),
-                 "r"(ov.v[7]), "l"(ef)
-                 : "memory");
+    storeStreaming(out + outR * kHeadDim + col, ov, ef);
 #else
     asm volatile("trap;");
 #endif
@@ -726,7 +879,7 @@ bool isAuxSupported()
     bool ok = common::getSMVersion() == 103;
     if (ok)
     {
-        cudaError_t const err = cudaFuncGetAttributes(&attr, prefixGatherSm103Kernel);
+        cudaError_t const err = cudaFuncGetAttributes(&attr, prefixGatherSm103Kernel<false>);
         if (err == cudaErrorInvalidDeviceFunction || err == cudaErrorNoKernelImageForDevice
             || err == cudaErrorUnsupportedPtxVersion || err == cudaErrorInvalidPtx)
         {
@@ -746,6 +899,18 @@ bool isAuxSupported()
 #endif
 }
 
+void runIndexRopePack(void const* query, int32_t const* positions, float const* cosSin, i64 numPositions, void* packed,
+    uint8_t* scales, int32_t tokens, cudaStream_t stream)
+{
+    TLLM_CHECK_WITH_INFO(isAuxSupported(), "Index query packing requires SM103");
+    if (tokens > 0)
+    {
+        indexRopePackKernel<<<tokens, kIndexRopeThreads, 0, stream>>>(
+            static_cast<uint32_t const*>(query), positions, cosSin, numPositions, static_cast<uint2*>(packed), scales);
+        TLLM_CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 void runPrefixGather(PrefixGatherParams const& params, cudaStream_t stream)
 {
     if (params.pieces <= 0 || (params.totalKeys <= 0 && params.rows <= 0))
@@ -753,12 +918,19 @@ void runPrefixGather(PrefixGatherParams const& params, cudaStream_t stream)
         return;
     }
     TLLM_CHECK_WITH_INFO(params.pageSize > 0, "runPrefixGather: pageSize must be positive");
-    TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 auxiliary kernels require an SM103 GPU and an sm_103a build");
-    i64 const kb = (params.totalKeys + 63) / 64;
+    TLLM_CHECK_WITH_INFO(isAuxSupported(), "CSA2 SM103 auxiliary kernels require an SM103 GPU and an sm_103a build");
+    constexpr i64 kMinWideKeys = 4096;
+    // Python admits aligned gathers above the narrow kernel's 64K crossover.
+    static_assert(kMinWideKeys <= 65536, "Large aligned gathers must use the wide kernel");
+    bool const wide = params.totalKeys >= kMinWideKeys && reinterpret_cast<uintptr_t>(params.pages) % 32 == 0
+        && reinterpret_cast<uintptr_t>(params.keysOut) % 32 == 0
+        && reinterpret_cast<uintptr_t>(params.validOut) % 4 == 0;
+    i64 const keysPerBlock = wide ? 128 : 64;
+    i64 const kb = (params.totalKeys + keysPerBlock - 1) / keysPerBlock;
     i64 const tb = kb + (static_cast<i64>(params.rows) + 255) / 256;
     TLLM_CHECK_WITH_INFO(tb <= kI32Max, "prefixGatherSm103 grid overflow");
-    prefixGatherSm103Kernel<<<static_cast<int32_t>(tb), 256, 0, stream>>>(
-        params, pow2Shift(params.pageSize), static_cast<int32_t>(kb));
+    auto const kernel = wide ? prefixGatherSm103Kernel<true> : prefixGatherSm103Kernel<false>;
+    kernel<<<static_cast<int32_t>(tb), 256, 0, stream>>>(params, pow2Shift(params.pageSize), static_cast<int32_t>(kb));
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 

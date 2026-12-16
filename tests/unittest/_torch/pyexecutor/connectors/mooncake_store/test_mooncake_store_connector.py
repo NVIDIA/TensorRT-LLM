@@ -37,6 +37,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+    KvCacheConnectorShutdownIncomplete,
     RequestData,
     SchedulerOutput,
 )
@@ -305,7 +306,9 @@ def make_llm_args(*, run_dir: str | None = None) -> SimpleNamespace:
         # config could not hand it; see config.pool_config.
         kv_connector_config=SimpleNamespace(
             connector="mooncake-store",
-            mooncake_store=SimpleNamespace(run_dir=run_dir),
+            mooncake_store=SimpleNamespace(
+                run_dir=run_dir, host_tier_chain=False, exclusive_pool=False
+            ),
         ),
     )
 
@@ -1223,6 +1226,13 @@ def test_a_save_thread_that_cannot_start_fails_registration(
         with make_worker(fake_store, layout=make_layout()):
             pytest.fail("registration should not have completed")
 
+    # The executor may never shut down a worker whose registration failed, so it releases what it registered.
+    (worker,) = fake_store.workers
+    registered = [address for address, _ in fake_store.registered]
+    assert registered and sorted(fake_store.unregistered) == sorted(registered)
+    assert fake_store.closed
+    assert worker._save_thread is None
+
 
 def test_shutdown_leaves_the_store_open_under_a_save_still_reading(
     store_config, fake_store, staged_copies, monkeypatch
@@ -1256,7 +1266,9 @@ def test_shutdown_leaves_the_store_open_under_a_save_still_reading(
         )
         assert reading.wait(30.0), "the save thread never reached the store"
 
-        worker.shutdown()
+        # Raised, so the executor keeps the KV cache manager whose pools the thread still reads.
+        with pytest.raises(KvCacheConnectorShutdownIncomplete, match="save thread did not stop"):
+            worker.shutdown()
 
         assert not fake_store.closed
         assert worker._store is fake_store
@@ -1302,6 +1314,8 @@ class FakeWorker:
     def __init__(self, hit_blocks=0):
         self.hit_blocks = hit_blocks
         self.queries = []
+        #: Chain mode off, as on a worker without mooncake_store.host_tier_chain.
+        self._chain = None
 
     def count_prefix_hit(self, block_hashes):
         self.queries.append(list(block_hashes))
@@ -2084,7 +2098,9 @@ def test_the_worker_tells_the_node_check_whether_pages_may_be_encoded(
     worker = MooncakeStoreConnectorWorker(llm_args)
     fake_store.workers.append(worker)
     worker.shutdown()
-    assert seen == [{"may_encode_pages": expected}]
+    assert seen == [
+        {"may_encode_pages": expected, "chain_bytes_per_rank": 0, "host_tier_bytes_per_rank": 0}
+    ]
 
 
 def test_codec_keys_separate_incompatible_kv_row_orders(store_config, fake_store):
