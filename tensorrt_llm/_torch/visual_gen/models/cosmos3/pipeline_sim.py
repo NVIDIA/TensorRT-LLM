@@ -26,7 +26,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, Union, cast
 
 import PIL.Image
@@ -41,7 +41,14 @@ from ...attention.backends.interface import AttentionBackend
 from ...cache import BlockCausalKVCacheManager, RolloutSpec
 from ...cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from ...output import CudaPhaseTimer, PipelineOutput
-from ...pipeline import ExtraParamSchema, RefSlotSpec
+from ...pipeline import (
+    AdvanceResult,
+    ExtraParamSchema,
+    RefSlotSpec,
+    SessionCapabilities,
+    SessionInputSpec,
+    SessionStreamSpec,
+)
 from ...pipeline_registry import register_pipeline
 from ...quantization.transformer_quant_dispatcher import TransformerQuantSchedule
 from ...utils import (
@@ -66,10 +73,13 @@ from .pipeline_cosmos3 import (
     _ResolvedRequest,
 )
 from .sampling import FixedStochasticSchedule, SigmaGrid
+from .transfer import resolve_transfer_config
 from .transformer_cosmos3 import Cosmos3VFMTransformer, uses_static_fp8
 
 if TYPE_CHECKING:
     from ...config import DiffusionPipelineConfig
+    from ...executor import DiffusionRequest
+    from ...slot_pool import DeliverySlot, StreamBuffer
     from ..wan.wino_vae import WinoVae
 
 # Tokens per K/V cache page. The cache takes any power of two; the attention kernels
@@ -214,7 +224,11 @@ class _ChunkDecoder:
         with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream):
             yield
 
-    def submit(self, chunk: torch.Tensor) -> None:
+    @contextlib.contextmanager
+    def _decoded(self, chunk: torch.Tensor) -> Iterator[torch.Tensor]:
+        """The uint8 frames ``[1, T, H, W, 3]`` of one chunk of latents, on the decoding
+        GPU. The decoding stream is current inside, so what the caller queues there is
+        ordered after the decode."""
         stream, ready = self.stream, None
         if stream is not None:
             ready = torch.cuda.Event()
@@ -230,7 +244,10 @@ class _ChunkDecoder:
                     # The decoding stream reads the caller's memory: it goes back to the
                     # caller's pool only after that read.
                     chunk.record_stream(stream)
-            frames = postprocess_video_tensor(self.vae.decode_stream_step(chunk))
+            yield postprocess_video_tensor(self.vae.decode_stream_step(chunk))
+
+    def submit(self, chunk: torch.Tensor) -> None:
+        with self._decoded(chunk) as frames:
             if self.host is None:
                 _, _, height, width, channels = frames.shape
                 self.host = torch.empty(
@@ -243,6 +260,25 @@ class _ChunkDecoder:
             # to that stream's pool and is reused only by work ordered after the copy.
             self.host[:, self.written : self.written + t].copy_(frames, non_blocking=True)
             self.written += t
+
+    def write(
+        self, chunk: torch.Tensor, buffer: "StreamBuffer", check: Optional[Callable] = None
+    ) -> torch.Tensor:
+        """Decode one chunk straight into ``buffer``, a stream's buffer in a session's
+        delivery slot, and return the view written. The copy is queued on the decoding
+        stream. ``check``, when given, takes the frames in host memory as a NumPy array
+        ``[T, H, W, 3]`` and returns the frames to deliver, or ``None`` to refuse them
+        (``ValueError``)."""
+        with self._decoded(chunk) as frames:
+            view = buffer.view(tuple(frames.shape), frames.dtype)
+            if check is None:
+                view.copy_(frames, non_blocking=True)
+                return view
+            checked = check(frames[0].cpu().numpy())
+            if checked is None:
+                raise ValueError("Cosmos3 Sim session: the video was blocked by the guardrails")
+            view[0].copy_(torch.from_numpy(checked))
+            return view
 
     def close(self) -> None:
         """End the VAE's clip and wait for the decoding stream. No effect once closed."""
@@ -346,6 +382,26 @@ class _SimRollout:
     With a stream only frame 0's are."""
     spec: RolloutSpec
     """The cache geometry the rollout was opened with."""
+
+
+@dataclass
+class _SimSession:
+    """One open session: its rollout, the decoder of its chunks and where it stands."""
+
+    rollout: Optional[_SimRollout]
+    """``None`` once the session is closed."""
+    decoder: Optional[_ChunkDecoder]
+    """Decodes each chunk into the delivery slot; ``None`` on a rank given no slot."""
+    domain_id: int
+    """The embodiment the session opened with: its weights project the action rows
+    the ``domain_name`` input names no embodiment for."""
+    action_width: int
+    """Values per action row."""
+    use_guardrails: bool
+    next_frame: int
+    """First latent frame of the next advance."""
+    remaining: Optional[int]
+    """Advances the session may still run; ``None``: no limit."""
 
 
 @register_pipeline(
@@ -925,6 +981,20 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         ``raw_action_dim`` the values per row the request sent."""
         if not request.do_action:
             return None, None, None
+        first_frame = self._first_frame_latent(request)
+        actions, _, _, raw_action_dim = self._prepare_action_latents(
+            mode=request.action_mode,
+            action_chunk_size=request.action_chunk_size,
+            raw_action_dim=request.raw_action_dim,
+            generator=make_noise_generator(seed, self.device),
+            action_input=action,
+            use_state=request.use_state,
+        )
+        return first_frame, actions, raw_action_dim
+
+    def _first_frame_latent(self, request: _ResolvedRequest) -> torch.Tensor:
+        """Latent frame 0 ``[1, C, 1, H, W]`` of a forward-dynamics request: its first
+        frame on its canvas, encoded alone and cut to the picture's content."""
         frame = self._preprocess_action_first_frame(
             request.image, None, request.height, request.width
         )
@@ -938,15 +1008,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             raise ValueError(
                 f"Cosmos3 Sim first-frame latent has {first_frame.shape[2]} frames, expected 1."
             )
-        actions, _, _, raw_action_dim = self._prepare_action_latents(
-            mode=request.action_mode,
-            action_chunk_size=request.action_chunk_size,
-            raw_action_dim=request.raw_action_dim,
-            generator=make_noise_generator(seed, self.device),
-            action_input=action,
-            use_state=request.use_state,
-        )
-        return first_frame, actions, raw_action_dim
+        return first_frame
 
     def _prepare_rollout(
         self,
@@ -1715,6 +1777,310 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         if getattr(self.vae, "latent_affine_folded", False):
             return latents
         return super()._scale_latents_for_decode(latents)
+
+    # ------------------------------------------------------------------ sessions
+    #
+    # A session is forward dynamics run one chunk at a time: it opens from a first
+    # frame, which is its initial result, and every advance takes the action rows of
+    # one chunk and returns that chunk's frames. The embodiment of the rows is a live
+    # input, one name for all rows or one per row: it holds until the client sends
+    # another.
+
+    @property
+    def supports_sessions(self) -> bool:
+        return True
+
+    def _session_action_rows(self) -> int:
+        """Action rows one advance takes: those of one chunk of frames."""
+        return self.sim.chunk_frames * self.sim.action_tokens_per_frame
+
+    def _session_request(self, req: "DiffusionRequest") -> tuple[_ResolvedRequest, bool]:
+        """``(request, use_guardrails)`` of a session: resolved as the forward-dynamics
+        generation request of one advance, so a session and ``infer`` read a request
+        alike. Raises ``ValueError`` for a request a session cannot serve."""
+        params = req.params
+        extra = params.extra_params or {}
+        specified = params.model_fields_set
+
+        def as_given(name: str) -> Any:
+            return getattr(params, name) if name in specified else None
+
+        if extra.get("action") is not None:
+            raise ValueError(
+                "A Cosmos3 Sim session takes its action rows through the 'actions' input of "
+                "each advance, not through extra_params['action']."
+            )
+        refs_image, refs_video = params.image_reference, params.video_reference
+        if not refs_image:
+            raise ValueError(
+                "A Cosmos3 Sim session starts from a first frame: give image_reference."
+            )
+        request, row_domain_ids = self._resolve_sim_request(
+            image=refs_image[0].content,
+            height=as_given("height"),
+            width=as_given("width"),
+            num_frames=None,
+            num_inference_steps=as_given("num_inference_steps"),
+            guidance_scale=as_given("guidance_scale"),
+            max_sequence_length=params.max_sequence_length,
+            frame_rate=as_given("frame_rate"),
+            use_system_prompt=extra.get("use_system_prompt"),
+            use_duration_template=extra.get("use_duration_template"),
+            use_resolution_template=extra.get("use_resolution_template"),
+            enable_audio=extra.get("enable_audio", False),
+            output_type=extra.get("output_type", "video"),
+            video=refs_video[0].content if refs_video else None,
+            flow_shift=extra.get("flow_shift"),
+            action_mode=extra.get("action_mode") or ACTION_MODE_FORWARD_DYNAMICS,
+            domain_name=extra.get("domain_name"),
+            domain_id=extra.get("domain_id"),
+            raw_action_dim=extra.get("raw_action_dim"),
+            action_chunk_size=self._session_action_rows(),
+            use_state=extra.get("use_state"),
+            action_resolution=extra.get("action_resolution"),
+            action_fps=extra.get("action_fps"),
+            transfer_config=resolve_transfer_config(extra, params, req.prompt),
+            sigma_grid=extra.get("sigma_grid"),
+        )
+        if row_domain_ids is not None:
+            raise ValueError(
+                "A Cosmos3 Sim session opens with one embodiment; the 'domain_name' input "
+                "changes it between advances."
+            )
+        if request.raw_action_dim is None:
+            raise ValueError(
+                "A Cosmos3 Sim session needs the width of an action row: name an embodiment "
+                "the checkpoint declares, or give raw_action_dim."
+            )
+        use_guardrails = bool(extra.get("use_guardrails", True))
+        return request, use_guardrails and not pipeline_cosmos3.TRTLLM_DISABLE_COSMOS3_GUARDRAILS
+
+    def _session_frame_size(self, request: _ResolvedRequest) -> tuple[int, int]:
+        """``(height, width)`` in pixels of the frames a session of ``request`` delivers:
+        the picture's content, as the VAE decodes its latent."""
+        s = self.vae_scale_factor_spatial
+        return (
+            max(request.action_content_height // s, 1) * s,
+            max(request.action_content_width // s, 1) * s,
+        )
+
+    def _session_length(self, request: _ResolvedRequest) -> Optional[int]:
+        """Advances a session of ``request`` may run. With a window: no limit. With full
+        history every chunk reads all the frames before it, so as many as the K/V cache
+        holds frames for at this frame size."""
+        if self.sim.history_frames is not None:
+            return None
+        if not self._pool_settled:
+            self._kv_cache_manager()  # sizes the pool when no warmup did
+        height, width = self._session_frame_size(request)
+        history = self._history_frames_for(self._tokens_per_frame(height, width))
+        # Advance i generates frames [1 + i * c, 1 + (i + 1) * c) and reads the
+        # 1 + i * c frames before them.
+        return max((history - 1) // self.sim.chunk_frames + 1, 0) if history >= 1 else 0
+
+    def session_capabilities(self, req: "DiffusionRequest") -> SessionCapabilities:
+        if self.world_size > 1:
+            raise ValueError(
+                f"Cosmos3 Sim sessions run on one GPU; this engine runs {self.world_size} ranks."
+            )
+        if self._decode_device is not None or not self._streams_decode():
+            raise ValueError(
+                "A Cosmos3 Sim session decodes each chunk as it finishes, on the rollout's "
+                "GPU: pipeline_config.vae_decode_device, component offloading and parallel "
+                "VAE decode are not supported in a session."
+            )
+        request, _ = self._session_request(req)
+        height, width = self._session_frame_size(request)
+        rows, row_width = self._session_action_rows(), int(request.raw_action_dim)
+        frames = self.sim.chunk_frames * self.vae_scale_factor_temporal
+        return SessionCapabilities(
+            inputs=(
+                SessionInputSpec(
+                    name="actions",
+                    type="tensor",
+                    dtype=torch.float32,
+                    shape=(rows, row_width),
+                    description=(
+                        f"The {rows} action rows that lead into the next {frames} frames, "
+                        f"{row_width} values per row."
+                    ),
+                ),
+                SessionInputSpec(
+                    name="domain_name",
+                    type="list",
+                    policy="live",
+                    default=[request.domain_name],
+                    description=(
+                        f"The embodiment of the action rows: one name for all {rows} rows, or "
+                        f"one per row. The checkpoint declares {sorted(self.sim.embodiments)}."
+                    ),
+                ),
+            ),
+            streams=(
+                SessionStreamSpec(
+                    name="video",
+                    kind="video",
+                    dtype=torch.uint8,
+                    max_shape=(1, frames, height, width, 3),
+                    rate=float(request.frame_rate),
+                ),
+            ),
+            initial_result=True,
+            length=self._session_length(request),
+            lockstep=True,
+        )
+
+    def open_session(
+        self, req: "DiffusionRequest", initial_slot: Optional["DeliverySlot"]
+    ) -> tuple[_SimSession, AdvanceResult]:
+        """Open the rollout, run frame 0 (the first frame, a chunk of its own) and
+        decode it into ``initial_slot`` as the session's initial result."""
+        request, use_guardrails = self._session_request(req)
+        prompt = [req.prompt] if isinstance(req.prompt, str) else list(req.prompt)
+        if len(prompt) != 1:
+            raise ValueError("Cosmos3 Sim runs one prompt per request.")
+        cond_ids = self._prompt_ids(request, prompt)
+        if self._is_text_blocked(prompt, req.params.negative_prompt, use_guardrails):
+            raise ValueError("Cosmos3 Sim session: the prompt was blocked by the guardrails.")
+        sim = self.sim
+        first_frame = self._first_frame_latent(request)
+        domain_id = resolve_domain_id(
+            domain_id=request.domain_id, domain_name=request.domain_name, require_explicit=True
+        )
+        # Frame 0 has no action before it: its rows are the null action.
+        frame0_hidden = self._sim_action_hidden(None, domain_id, None, 1)
+        inputs = _RolloutInputs(
+            latent_shape=(first_frame.shape[1], 1 + sim.chunk_frames, *first_frame.shape[-2:]),
+            first_frame=first_frame,
+            action_hidden=frame0_hidden,
+            actions=None,
+            raw_action_dim=request.raw_action_dim,
+            latents=None,
+        )
+        s = self.vae_scale_factor_spatial
+        _, _, H, W = inputs.latent_shape
+        self._report_unwarmed((request.height, request.width, H * s, W * s))
+        self._tf.reset_cache()
+        # The action rows arrive with each advance: only frame 0's are null.
+        ro = replace(
+            self._rollout_begin(request, inputs, cond_ids=cond_ids, seed=req.params.seed),
+            null_actions=False,
+        )
+        session = _SimSession(
+            rollout=ro,
+            decoder=None,
+            domain_id=domain_id,
+            action_width=int(request.raw_action_dim),
+            use_guardrails=use_guardrails,
+            next_frame=1,
+            remaining=self._session_length(request),
+        )
+        try:
+            x = self._rollout_chunk(ro, 0, 1, frame0_hidden, commit=True)
+            if initial_slot is not None:
+                session.decoder = self._start_chunk_decode(1 + sim.chunk_frames)
+            return session, self._session_result(session, x, initial_slot)
+        except Exception:
+            self.close_session(session)
+            raise
+
+    def validate_input(self, state: _SimSession, name: str, value: Any) -> None:
+        if name == "actions":
+            # The input's declaration already fixed the dtype and the shape.
+            if not bool(torch.isfinite(value).all()):
+                raise ValueError("Cosmos3 Sim session: action rows must be finite.")
+        elif name == "domain_name":
+            self._session_domain_runs(state, value)
+
+    def _session_domain_runs(
+        self, state: _SimSession, domain_names: Optional[Sequence[Optional[str]]]
+    ) -> list[tuple[int, int]]:
+        """The embodiment of an advance's action rows as ``(row_count, domain_id)`` runs
+        in row order. ``domain_names`` is one name for all rows or one per row, from the
+        checkpoint's table; ``None``, as a name or in place of the list, is the
+        embodiment the session opened with. Raises ``ValueError`` for another number
+        of names, a name the checkpoint does not declare, and an embodiment whose
+        action rows are not as wide as the session's."""
+        rows = self._session_action_rows()
+        names = [None] if domain_names is None else list(domain_names)
+        if len(names) == 1:
+            names = names * rows
+        if len(names) != rows:
+            raise ValueError(
+                f"Cosmos3 Sim session: domain_name takes one name or one per action row "
+                f"({rows}), got {len(names)}."
+            )
+        ids = []
+        for name in names:
+            if name is None:
+                ids.append(state.domain_id)
+                continue
+            if not isinstance(name, str):
+                raise ValueError(f"Cosmos3 Sim session: domain_name must be a name, got {name!r}.")
+            (domain_id,) = self.sim.row_domain_ids([name])
+            self.sim.resolve_embodiment(None, domain_id, state.action_width)
+            ids.append(domain_id)
+        return domain_runs(ids)
+
+    def advance(
+        self, state: _SimSession, inputs: dict[str, Any], slot: Optional["DeliverySlot"]
+    ) -> AdvanceResult:
+        """Generate the next chunk of frames from its action rows and decode it into
+        ``slot``."""
+        f0 = state.next_frame
+        f1 = f0 + self.sim.chunk_frames
+        last = state.remaining is not None and state.remaining <= 1
+        runs = self._session_domain_runs(state, inputs.get("domain_name"))
+        hidden = self._session_action_hidden(inputs["actions"], runs)
+        # Nothing reads the K/V of a session's last chunk.
+        x = self._rollout_chunk(state.rollout, f0, f1, hidden, commit=not last)
+        state.next_frame = f1
+        if state.remaining is not None:
+            state.remaining -= 1
+        result = self._session_result(state, x, slot)
+        result.done = last
+        return result
+
+    def close_session(self, state: _SimSession) -> None:
+        decoder, state.decoder = state.decoder, None
+        ro, state.rollout = state.rollout, None
+        try:
+            if decoder is not None:
+                decoder.close()
+        finally:
+            if ro is not None:
+                self._close_rollout(ro.kv_cache, ro.spec)
+
+    def _session_action_hidden(
+        self, rows: torch.Tensor, runs: Sequence[tuple[int, int]]
+    ) -> torch.Tensor:
+        """Action tokens ``[1, n, hidden_size]`` of ``n`` action rows ``[n, width]`` in
+        host memory: zero-padded to the model's row width, each row projected with the
+        weights of its embodiment (``runs``, as ``domain_runs`` returns them)."""
+        tf = self._tf
+        count, width = rows.shape
+        padded = torch.zeros(1, count, tf.action_dim, device=self.device, dtype=self.dtype)
+        padded[0, :, :width].copy_(rows)
+        return tf.embed_action_rows(padded, runs)
+
+    def _session_result(
+        self, state: _SimSession, latents: torch.Tensor, slot: Optional["DeliverySlot"]
+    ) -> AdvanceResult:
+        """Decode one chunk's latents into ``slot`` and report the view written, with an
+        event recorded behind this rank's work on the current stream. A rank given no
+        slot decodes nothing."""
+        written = {}
+        if slot is not None:
+            check = None
+            if state.use_guardrails and self.safety_checker is not None:
+                check = self.safety_checker.check_video_safety
+            with self.offloader.context_if_requested(COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT):
+                written["video"] = state.decoder.write(latents, slot["video"], check)
+        event = None
+        if self.device.type == "cuda":
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream())
+        return AdvanceResult(written=written, event=event)
 
     def _sim_action_hidden(
         self,

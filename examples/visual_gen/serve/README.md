@@ -495,6 +495,31 @@ grows with the rollout: about 1.08 GB for 901 frames at 832x480 (900 action
 rows). See [Tensor-format consumer contract](#tensor-format-consumer-contract)
 for reading it.
 
+**Cosmos3 Nano Sim Bimanual — a session: actions in, frames out, one chunk at a time**
+
+A session keeps the rollout open on the server. The client opens it with the first
+frame, then sends the action rows of the next chunk of frames and receives those
+frames, and repeats: a policy can look at each chunk before it picks the next rows.
+Sessions are a prototype and off unless the server is started with
+`--visual_gen_streaming`:
+
+```bash
+trtllm-serve nvidia/Cosmos3-Nano-Sim-Bimanual --visual_gen_streaming \
+  --visual_gen_args ../configs/cosmos3-nano-sim-1gpu.yaml
+
+python sim_session.py --image first_frame.png --actions actions.json \
+  --prompt "Smooth out a messy brown shorts with both arms and spread it flat." \
+  --fps 30 --output sim_session.npy
+```
+
+[`sim_session.py`](sim_session.py) speaks the `/v1/sessions` WebSocket route. The
+`opened` message lists what the session takes and returns: `actions`, a `float32`
+tensor with the rows of one chunk, sent as raw bytes, and `domain_name`, the
+embodiment of those rows (one name, or one per row), which holds until the client
+sends another. The first `result` is the first frame; every later one is the frames
+of one chunk. While a session is open the generation routes answer HTTP 503. A
+session runs on one GPU.
+
 **T2AV — video with synchronized audio**
 
 Cosmos3-Nano and Cosmos3-Super support video generation with synchronized

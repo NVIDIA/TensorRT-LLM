@@ -13,10 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Cosmos3 Nano Sim: checkpoint dispatch, the declared rollout settings, the serving
-config, the sizing of the K/V pool and the requests the rollout takes."""
+config, the sizing of the K/V pool, the requests the rollout takes and the sessions it
+serves."""
 
+import contextlib
 import inspect
 import json
+import math
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1830,3 +1833,247 @@ def test_decode_gpu_needs_the_chunks_decoded_during_the_rollout():
     for conflict in (dict(offloaded=["vae"]), dict(parallel_vae_size=2)):
         with pytest.raises(ValueError, match="needs the chunks decoded during the rollout"):
             pipe_with(gpu1, **conflict)._check_decode_device()
+
+
+# ---------------------------------------------------------------------- sessions
+
+
+def _session_pipe(monkeypatch, *, frame=(480, 832), **envelope):
+    """``_envelope_pipe`` that resolves a session request without a model: the generic
+    resolution returns the embodiment it was given and a picture of ``frame`` pixels."""
+
+    def generic_resolution(self, **kwargs):
+        return SimpleNamespace(
+            height=frame[0],
+            width=frame[1],
+            num_frames=kwargs["action_chunk_size"] + 1,
+            action_chunk_size=kwargs["action_chunk_size"],
+            action_content_height=frame[0],
+            action_content_width=frame[1],
+            raw_action_dim=kwargs["raw_action_dim"],
+            domain_name=kwargs["domain_name"],
+            domain_id=kwargs["domain_id"],
+            frame_rate=kwargs["frame_rate"] or 15.0,
+        )
+
+    monkeypatch.setattr(Cosmos3OmniMoTPipeline, "_resolve_request", generic_resolution)
+    monkeypatch.setattr(pipeline_sim, "resolve_transfer_config", lambda *a, **k: None)
+    pipe = _envelope_pipe(**envelope)
+    pipe._decode_device = None
+    pipe._streams_decode = lambda: True
+    pipe._device = torch.device("cpu")
+    pipe.safety_checker = None
+    return pipe
+
+
+def _session_req(**extra_params):
+    """A session request: a prompt, a first frame and the given ``extra_params``."""
+    return SimpleNamespace(
+        prompt="fold the shorts",
+        params=SimpleNamespace(
+            extra_params=extra_params,
+            model_fields_set={"frame_rate"},
+            frame_rate=30.0,
+            image_reference=[SimpleNamespace(content=b"png")],
+            video_reference=None,
+            max_sequence_length=None,
+            negative_prompt=None,
+            seed=7,
+        ),
+    )
+
+
+def test_session_takes_one_chunk_of_action_rows_and_a_live_embodiment(monkeypatch):
+    """One advance is one chunk of frames: its action rows are a tensor of one fixed
+    shape, the frames come back as the ``video`` stream, and the embodiment of the rows
+    is a live input that starts as the request's."""
+    pipe = _session_pipe(monkeypatch, window_frames=96, pool_history=96)
+    caps = pipe.session_capabilities(_session_req())
+    actions, domain = caps.inputs
+    # 4 frames per chunk, 4 action rows per frame, 59 values per row of the default body.
+    assert (actions.name, actions.type, actions.dtype, actions.shape) == (
+        "actions",
+        "tensor",
+        torch.float32,
+        (16, 59),
+    )
+    assert actions.policy == "queued"
+    assert (domain.name, domain.type, domain.policy, domain.default) == (
+        "domain_name",
+        "list",
+        "live",
+        ["agibotworld"],
+    )
+    (video,) = caps.streams
+    assert (video.name, video.dtype, video.max_shape, video.rate, video.placement) == (
+        "video",
+        torch.uint8,
+        (1, 16, 480, 832, 3),
+        30.0,
+        "host",
+    )
+    assert caps.lockstep and caps.initial_result
+    assert caps.length is None, "a window does not limit how long a session runs"
+    assert pipe.session_capabilities(_session_req(domain_name="abc_yam")).inputs[1].default == [
+        "abc_yam"
+    ]
+
+
+def test_full_history_session_is_as_long_as_the_cache_holds_frames(monkeypatch):
+    """With full history advance ``i`` reads the ``1 + 4 i`` frames before its chunk. A
+    pool of 8 frames holds that for two advances (1 and 5 frames), not for a third (9)."""
+    pipe = _session_pipe(monkeypatch, window_frames=None, pool_history=8)
+    assert pipe.session_capabilities(_session_req()).length == 2
+    pipe = _session_pipe(monkeypatch, window_frames=None, pool_history=9)
+    assert pipe.session_capabilities(_session_req()).length == 3
+
+
+def test_requests_a_session_cannot_serve_are_refused(monkeypatch):
+    pipe = _session_pipe(monkeypatch, window_frames=96, pool_history=96)
+    with pytest.raises(ValueError, match="through the 'actions' input"):
+        pipe.session_capabilities(_session_req(action=[[0.0] * 59]))
+    with pytest.raises(ValueError, match="opens with one embodiment"):
+        pipe.session_capabilities(_session_req(domain_name=["agibotworld"] * 16))
+    no_frame = _session_req()
+    no_frame.params.image_reference = None
+    with pytest.raises(ValueError, match="starts from a first frame"):
+        pipe.session_capabilities(no_frame)
+    pipe._decode_device = torch.device("cuda:1")
+    with pytest.raises(ValueError, match="not supported in a session"):
+        pipe.session_capabilities(_session_req())
+    pipe._decode_device = None
+    pipe._streams_decode = lambda: False
+    with pytest.raises(ValueError, match="not supported in a session"):
+        pipe.session_capabilities(_session_req())
+    pipe._streams_decode = lambda: True
+    monkeypatch.setattr(Cosmos3SimPipeline, "world_size", property(lambda self: 2))
+    with pytest.raises(ValueError, match="run on one GPU"):
+        pipe.session_capabilities(_session_req())
+
+
+def test_session_inputs_are_checked_before_they_are_admitted(monkeypatch):
+    pipe = _session_pipe(monkeypatch, window_frames=96, pool_history=96)
+    state = SimpleNamespace(domain_id=15, action_width=59)
+    rows = torch.zeros(16, 59)
+    pipe.validate_input(state, "actions", rows)
+    rows[3, 7] = float("nan")
+    with pytest.raises(ValueError, match="must be finite"):
+        pipe.validate_input(state, "actions", rows)
+    # One name for all 16 rows of an advance, or one per row; None is the session's own.
+    runs = pipe._session_domain_runs
+    assert runs(state, None) == runs(state, [None]) == [(16, 15)]
+    assert runs(state, ["camera_pose"]) == [(16, 2)]
+    per_row = ["agibotworld"] * 6 + ["camera_pose"] * 6 + [None] * 4
+    assert runs(state, per_row) == [(6, 15), (6, 2), (4, 15)]
+    pipe.validate_input(state, "domain_name", per_row)
+    with pytest.raises(ValueError, match=r"one name or one per action row \(16\), got 2"):
+        pipe.validate_input(state, "domain_name", ["agibotworld", "camera_pose"])
+    with pytest.raises(ValueError, match="declares no domain id for embodiment 'spot'"):
+        pipe.validate_input(state, "domain_name", ["spot"])
+    with pytest.raises(ValueError, match="must be a name, got 2"):
+        pipe.validate_input(state, "domain_name", [2])
+    # An embodiment whose rows have another width cannot take over the session's rows.
+    pipe.sim = sim_settings(dict(CHECKPOINT_BLOCK, conditioning=CONDITIONING_SCHEMA_3))
+    narrow = SimpleNamespace(domain_id=15, action_width=29)
+    with pytest.raises(ValueError, match="contradicts the checkpoint"):
+        pipe.validate_input(narrow, "domain_name", ["camera_pose"])
+
+
+def test_session_advances_one_chunk_at_a_time(monkeypatch):
+    """Each advance generates the next chunk of frames from its own action rows, in the
+    embodiment the live input names, and commits the chunk's K/V unless it is the
+    session's last."""
+    pipe = _session_pipe(monkeypatch, window_frames=None, pool_history=8)
+    chunks, embedded, written = [], [], []
+
+    def rollout_chunk(ro, f0, f1, action_hidden, *, commit):
+        chunks.append((f0, f1, action_hidden, commit))
+        return f"latents[{f0}:{f1}]"
+
+    def action_hidden(rows, runs):
+        embedded.append((rows, runs))
+        return f"hidden{len(embedded)}"
+
+    def write(latents, buffer, check):
+        written.append((latents, buffer, check))
+        return torch.zeros(1)
+
+    pipe._rollout_chunk = rollout_chunk
+    pipe._session_action_hidden = action_hidden
+    pipe.offloader = SimpleNamespace(context_if_requested=lambda name: contextlib.nullcontext())
+    state = pipeline_sim._SimSession(
+        rollout="rollout",
+        decoder=SimpleNamespace(write=write),
+        domain_id=15,
+        action_width=59,
+        use_guardrails=False,
+        next_frame=1,
+        remaining=2,
+    )
+    slot = {"video": "buffer"}
+    first = pipe.advance(state, {"actions": "rows1", "domain_name": None}, slot)
+    assert not first.done and first.event is None and list(first.written) == ["video"]
+    last = pipe.advance(state, {"actions": "rows2", "domain_name": ["camera_pose"]}, slot)
+    assert last.done
+    assert chunks == [(1, 5, "hidden1", True), (5, 9, "hidden2", False)]
+    assert embedded == [("rows1", [(16, 15)]), ("rows2", [(16, 2)])]
+    assert written == [("latents[1:5]", "buffer", None), ("latents[5:9]", "buffer", None)]
+    assert (state.next_frame, state.remaining) == (9, 0)
+
+
+def test_session_close_ends_the_decode_and_the_rollout():
+    pipe = _envelope_pipe()
+    closed = []
+    pipe._close_rollout = lambda kv_cache, spec: closed.append(("rollout", kv_cache, spec))
+    state = pipeline_sim._SimSession(
+        rollout=SimpleNamespace(kv_cache="cache", spec="spec"),
+        decoder=SimpleNamespace(close=lambda: closed.append("decoder")),
+        domain_id=15,
+        action_width=59,
+        use_guardrails=False,
+        next_frame=5,
+        remaining=None,
+    )
+    pipe.close_session(state)
+    pipe.close_session(state)  # a second close finds nothing left to release
+    assert closed == ["decoder", ("rollout", "cache", "spec")]
+
+
+def test_chunk_is_decoded_straight_into_a_delivery_slot():
+    """A session's chunk goes from the VAE into the slot's buffer as uint8 frames, and
+    the view reported is the start of that buffer. A guardrail sees the frames first
+    and may replace or refuse them."""
+
+    class _VAE:
+        def decode_stream_start(self):
+            pass
+
+        def decode_stream_step(self, chunk):
+            # [1, C=3, T, H, W] in [-1, 1]: every latent frame becomes one pixel frame.
+            return chunk.expand(1, 3, -1, 2, 2)
+
+    class _Buffer:
+        def __init__(self):
+            self.storage = torch.zeros(64, dtype=torch.uint8)
+
+        def view(self, shape, dtype):
+            return self.storage[: math.prod(shape)].view(shape)
+
+    decoder = pipeline_sim._ChunkDecoder(_VAE(), None, num_pixel_frames=4)
+    chunk = torch.tensor([-1.0, 1.0]).view(1, 1, 2, 1, 1)
+    buffer = _Buffer()
+    view = decoder.write(chunk, buffer)
+    assert view.shape == (1, 2, 2, 2, 3) and view.dtype == torch.uint8
+    assert view.data_ptr() == buffer.storage.data_ptr()
+    assert view[0, 0].unique().tolist() == [0] and view[0, 1].unique().tolist() == [255]
+
+    seen = []
+
+    def blur(frames):
+        seen.append(frames.shape)
+        return frames // 2
+
+    view = decoder.write(chunk, _Buffer(), blur)
+    assert seen == [(2, 2, 2, 3)] and view[0, 1].unique().tolist() == [127]
+    with pytest.raises(ValueError, match="blocked by the guardrails"):
+        decoder.write(chunk, _Buffer(), lambda frames: None)
