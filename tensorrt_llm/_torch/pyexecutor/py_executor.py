@@ -1390,7 +1390,8 @@ class PyExecutor:
         # the hang-detector status provider are initialized.
         self.kv_cache_transceiver = kv_cache_transceiver
         # Context-only preemption must not free pages a transfer still reads.
-        set_probe = getattr(self.scheduler, "set_transfer_probe", None)
+        set_probe = getattr(get_llm_scheduler(self.scheduler),
+                            "set_transfer_probe", None)
         transfer_probe = getattr(kv_cache_transceiver, "has_inflight_transfer",
                                  None)
         if set_probe is not None and transfer_probe is not None:
@@ -3084,7 +3085,8 @@ class PyExecutor:
         """Tell the scheduler which context requests sit in ``batch``, the
         previous batch kept unprocessed this pass (None: nothing is held back),
         so context-only preemption leaves them alone until it is processed."""
-        report = getattr(self.scheduler, "set_unprocessed_context", None)
+        report = getattr(get_llm_scheduler(self.scheduler),
+                         "set_unprocessed_context", None)
         if report is None:
             return
         report(frozenset() if batch is None else frozenset(
