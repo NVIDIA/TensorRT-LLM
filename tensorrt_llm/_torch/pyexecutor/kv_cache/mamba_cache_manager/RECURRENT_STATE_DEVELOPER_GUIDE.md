@@ -20,25 +20,29 @@ and the family modules under `tensorrt_llm/_torch/modules/`.
 
 ## Region declarations
 
-A model can declare the base state in a required request region.
-Kimi K3 uses its resolved local geometry to declare the SSM and convolution tensors.
-The estimator and manager use the same provider. Each region owns its slots.
-See [the region guide](../REGIONS_DEVELOPER_GUIDE.md) for placement policies and checkpoint matching.
+The model describes its layers, tensor geometry and sharding in `RecurrentStateSpec`.
+The runtime resolves the geometry for each rank before the provider declares storage.
+A family can store base state in layer buffers or in a required request region.
+Each local layer and role has one owner.
+
+For example, Kimi K3 can declare the SSM matrix and convolution history together in `recurrent_state`.
+The estimator and manager use the same provider.
+Before allocation, `region_layout.storing(MambaRole.SSM_STATE)` lists the regions that declare the matrix.
+After allocation, `ssm_layer_group_id` identifies the primary group through the anchor role, whether a layer or a region owns it.
+Additional request regions have their own group IDs and slot indices.
+The [region guide](../REGIONS_DEVELOPER_GUIDE.md#adding-a-region) shows a declaration and an optional placement policy.
 
 ## The contract
 
-| Face | What it is | Owner |
+| Component | Responsibility | Owner |
 |---|---|---|
-| Declaration | The kind of every layer and, for a recurrent layer, its planes of base state: role, shape, dtype and how ranks split it. Plain data that depends on the configuration alone | The model class |
-| Cache manager | The buffers of base state it allocates, the geometry resolved for one rank (`MambaStateLayout`) and its public methods | The V2 manager of the family |
-| State | The family's algorithm over state slots (`MambaState`) and the memory it needs beyond the base state | The family module |
+| `RecurrentStateSpec` | Layer kinds and base tensor shapes, types and sharding before allocation | Model class |
+| `MambaStateLayout` | Local geometry and slot capacity after allocation | Hybrid manager |
+| `Region` | Local planes with a common allocation and reuse lifecycle | Family or backend provider |
+| `MambaState` | Operations on state slots, including recovery after a rejected draft | Family module |
 
-The declaration and the cache manager are built from the same configuration, so the buffers a
-cache allocates agree with the declaration;
-`tests/unittest/_torch/pyexecutor/kv_cache/test_recurrent_state_spec.py` holds the two together.
-
-Not unified, and not part of the contract: mixers and kernels, how a family recovers after a
-rejected draft, the layout of replay buffers, and the contents of per-step metadata.
+[`test_recurrent_state_spec.py`](../../../../../tests/unittest/_torch/pyexecutor/kv_cache/test_recurrent_state_spec.py)
+checks the allocated tensors against the model declaration.
 
 ## Where shared code gets its answers
 
@@ -91,16 +95,10 @@ The declared planes, with `inner = head_dim * num_heads` and `grouped = n_groups
 
 Rules:
 
-- **Base state only.** Replay history and other speculative buffers depend on the built model and
-  the runtime environment, so they are declared as regions (`../REGIONS_DEVELOPER_GUIDE.md`), not
-  here.
-- **Storage, not algorithm.** A plane says what is stored: a role, a shape, a dtype and how ranks
-  split it. What the numbers mean to the family is not declared, for example which convolution
-  section holds which signal. The family's state code takes that from the model's configuration.
-  The conversion to cache parameters and base-geometry resolution derive the common manager's group
-  count from the total convolution width and SSM geometry (see "Single-rank geometry and cache
-  parameters of a declaration"). A family's constructor keeps its semantic section boundaries when
-  it allocates the convolution plane.
+- **Base state only.** The model declares base geometry before the manager exists.
+  The family chooses replay storage from the built model and runtime options.
+- **Plane geometry.** The common manager derives group counts from the convolution width and SSM dimensions.
+  The family supplies section boundaries and the interpretation of each section.
 - **Target-model layers only.** Shared code appends the draft layers of one-model speculative
   decoding, which are attention layers.
 - **A model, not a rank.** Shapes are whole. `StatePlaneSpec.local_shape(num_shards)` and
@@ -334,8 +332,8 @@ it a state object, a `MambaState`, which the manager then calls at these points:
 | `intermediate_indices`, `intermediate_ssm`, `intermediate_conv` | Read through the manager's `intermediate_state_indices`, `intermediate_ssm_states` and `intermediate_conv_states` | The intermediate views that mixers pass to their kernels; `None` when the state keeps none |
 | `shutdown()` | The manager's `shutdown()` | Release what the state holds |
 
-A state that keeps replay buffers has further hooks. `../REGIONS_DEVELOPER_GUIDE.md` describes how
-those buffers are laid out, bound and reset.
+The [region guide](../REGIONS_DEVELOPER_GUIDE.md#replay-regions-of-the-model-families)
+describes how the family declares, binds and resets replay buffers.
 
 The manager itself answers the rest:
 
@@ -607,10 +605,11 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
    recurrent state: through `get_recurrent_kv_cache_manager_cls` on the model class, or the
    Modeling V2 manager selector. Derive any family-specific attention geometry or constructor
    options from `model_config`, `model` and `sparse_attention_config` in `__init__` before calling
-   `super().__init__`. A family whose recurrent layers keep no SSM state declares its buffers in
-   `_get_recurrent_buffer_configs`, names one of them `_state_anchor_role`, and overrides
-   `_setup_states()` to bind its buffers through `_get_state_buffer()`: the inherited
-   `_setup_states()` binds the SSM and convolution state.
+   `super().__init__`.
+   Use `_region_providers()` to register regions and `_get_recurrent_buffer_configs()` for any remaining layer buffers.
+   Declare the role that `_state_anchor_role` names on each recurrent layer.
+   Override `_setup_states()` to bind custom views.
+   Use `get_region_buffer()` for typed request planes and `_get_state_buffer()` for layer buffers.
 3. In every VLM wrapper around a built-in model, forward `get_recurrent_state_spec`,
    `get_recurrent_state_dtype` and `get_recurrent_kv_cache_manager_cls` to the same text
    backbone. Accept both the composite config and the text config used to build that model.
@@ -625,7 +624,7 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
    a setting that leads to a V1 manager fails at construction. For a model that returns `True`,
    `get_kv_cache_manager_cls` returns the family class after the V1 rejections and does not reach
    the later checks of the shared V2 route: block reuse with pool rebalancing, and the QSA route.
-6. Declare persistent memory as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
+6. [Declare a separate region](../REGIONS_DEVELOPER_GUIDE.md#choosing-a-region) for buffers with a different lifecycle.
 7. When a verification forward writes state beside the base state that a rejection has to undo,
 
    hold what it staged on the family's manager and commit it in an override of

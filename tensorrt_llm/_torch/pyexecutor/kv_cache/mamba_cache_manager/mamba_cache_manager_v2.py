@@ -199,11 +199,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     describes_own_target_layers = True
     appended_draft_layers_use_target_kv_factor = True
 
-    # The buffer role through which the manager addresses a recurrent layer's
-    # state slots: their layer group, page index scale and page count. A
-    # subclass whose recurrent layers declare other buffers
-    # (`_get_recurrent_buffer_configs`) names one of them; every recurrent
-    # layer declares it.
+    # Each recurrent layer declares this role in its layer buffers or a request region.
+    # It identifies the primary state slots. Independent regions use their own group IDs.
     _state_anchor_role: DataRole = MambaRole.SSM_STATE
     _checkpoint_policies: MappingType[str, CheckpointPolicy] | None = None
     _checkpoint_groups: dict[int, CheckpointPolicy | None] | None = None
@@ -1365,8 +1362,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         )
         layout_policy = self._attention_cache_layout_policy
         if layout_policy is not None:
-            # The policy adds its virtual layers and lifecycles; SSM layers are
-            # left unchanged.
+            # The attention policy configures its layers before the manager places region buffers.
             result = layout_policy._build_cache_config(self, result)
         return result
 

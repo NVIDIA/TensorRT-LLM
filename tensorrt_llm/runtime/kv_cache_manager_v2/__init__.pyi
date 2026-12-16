@@ -588,26 +588,18 @@ class RegionBuffer:
 
 @dataclass(slots=True)
 class RegionConfig:
-    """Buffers that share a life cycle of the region's own, never merged with another one.
+    """Buffers that share one allocation and reuse lifecycle.
 
-    A REQUEST region holds one slot per living KV cache and beam, returned when
-    the cache closes. The region's life cycle is an SSM life cycle with its reuse policy: a
-    PRIVATE region is never published for reuse, and a REQUIRED one is snapshotted at commit
-    and restored at a matched prefix. Layer buffers and regions together have at most one
-    REQUIRED SSM life cycle. Each buffer sits on a layer that has an SsmLayerConfig, which may
-    have no buffers of its own, and sets no reuse policy of its own.
+    A REQUEST region holds one working slot per living cache and beam on SSM layers.
+    PRIVATE state stays with the request. Required request groups can take snapshots independently.
+    A prefix hit requires a checkpoint at the same exact position for every required SSM group.
 
-    A TOKEN_BLOCK region uses the REQUIRED reuse policy: one page per token block, committed
-    at block boundaries and required by every prefix match, as the buffers of an attention
-    layer without sink tokens are. ``window_size`` marks the blocks before the window stale;
-    None keeps every block. Each buffer sits on a layer that has an AttentionLayerConfig.
+    A TOKEN_BLOCK region keeps required pages on attention layers.
+    ``window_size`` selects a trailing window. None retains the full history.
 
-    Region buffers set no reuse policy of their own.
-
-    ``fixed_slot_count`` set gives a REQUEST region a pool group of its own with exactly that
-    many GPU slots, which ratio-based sizing (construction, resize(), adjust() and the tuner)
-    leaves alone; a GPU quota too small to hold it is raised. None sizes it by ratio. A
-    TOKEN_BLOCK region is always sized by ratio.
+    Each buffer inherits the region's reuse policy. A layer config can hold no buffers of its own.
+    Only REQUEST regions can reserve a separate pool with ``fixed_slot_count``.
+    The manager preserves that count during resizing and tuning. None selects ratio sizing.
     """
 
     name: str
@@ -1033,7 +1025,14 @@ class _KVCache:
         ssm_from_pending: bool = False,
         *,
         snapshot_groups: Sequence[int] | None = None,
-    ) -> None: ...
+    ) -> None:
+        """Commit tokens and save the selected request groups at the endpoint.
+
+        Use native lifecycle IDs. None selects every non-private request group.
+        An empty sequence commits tokens without a request snapshot.
+        A pending snapshot requires ``snapshot_groups=None``.
+        """
+        ...
     def acquire_ssm_snapshot_slot(self) -> int | None: ...
     @property
     def pending_ssm_snapshot_slot(self) -> int | None: ...

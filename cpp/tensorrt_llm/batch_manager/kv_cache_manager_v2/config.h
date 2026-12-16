@@ -490,20 +490,16 @@ struct RegionBuffer
     BufferConfig buffer;
 };
 
-//! Buffers that share a life cycle of the region's own. The life cycle is never merged
-//! with another one, even one whose parameters are equal.
+//! A region groups buffers that the manager allocates and releases together.
+//! Each region has its own lifecycle, even when two regions have equal parameters.
 //!
-//! A request region holds one slot per living KV cache and beam, returned when
-//! the cache closes. The region's life cycle is an SSM life cycle with the region's reuse
-//! policy: a PRIVATE region is never published for reuse, and a REQUIRED one is snapshotted at
-//! commit and restored at a matched prefix like an SSM layer's state. A manager has at most one
-//! REQUIRED SSM life cycle, from SSM layer buffers or a region. Each buffer sits on a layer that
-//! has an SsmLayerConfig, which may have no buffers of its own.
-//! A token-block region uses the REQUIRED reuse policy: one page per token block,
-//!   committed at block boundaries and required by every prefix match, as the buffers of an
-//!   attention layer without sink tokens are. An optional window marks the blocks before it
-//!   stale. Each buffer sits on a layer that has an AttentionLayerConfig. Its life cycle is
-//!   an AttnLifeCycle.
+//! A request region holds one working slot per living KV cache and beam on SsmLayerConfig layers.
+//! PRIVATE state stays with its request. Each REQUIRED group can save checkpoints at different positions.
+//! Reuse requires a checkpoint at the same exact token position for every REQUIRED SSM group.
+//!
+//! A token-block region holds one page per block on AttentionLayerConfig layers.
+//! Its REQUIRED attention lifecycle covers the full history or a trailing window, without sink blocks.
+//! Each layer config can be empty when regions own all its buffers.
 struct RegionConfig
 {
     std::string name;
