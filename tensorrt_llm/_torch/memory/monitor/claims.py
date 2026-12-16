@@ -132,6 +132,28 @@ _ATTENTION_WORKSPACE_LIST_ATTRS = (
 )
 
 
+def _collect_nested_tensors(
+    obj: object,
+    found: list[_StorageSpan],
+    label: str,
+    device_index: int | None,
+    *,
+    max_depth: int = 3,
+) -> None:
+    """Collect CUDA tensors from shallow dict/list/tuple workspace containers."""
+    if isinstance(obj, torch.Tensor):
+        _append_storage_span(found, obj, label, device_index=device_index)
+        return
+    if max_depth <= 0:
+        return
+    if isinstance(obj, dict):
+        for val in list(obj.values()):
+            _collect_nested_tensors(val, found, label, device_index, max_depth=max_depth - 1)
+    elif isinstance(obj, (list, tuple)):
+        for val in list(obj):
+            _collect_nested_tensors(val, found, label, device_index, max_depth=max_depth - 1)
+
+
 def _collect_attention_workspace_pointers(
     metadata: object,
     found: list[_StorageSpan],
@@ -148,7 +170,7 @@ def _collect_attention_workspace_pointers(
             for item in list(items):
                 if isinstance(item, torch.Tensor):
                     _append_storage_span(found, item, label, device_index=device_index)
-    # CSA2 retains per-tile and per-family native scratch workspaces on metadata.
+    # CSA2 retains per-tile, per-family, PrimTS arena, indexer, and scratch buffers on metadata.
     tiles = getattr(metadata, "_csa2_query_tiles", None)
     if isinstance(tiles, dict):
         for tile in list(tiles.values()):
@@ -156,11 +178,19 @@ def _collect_attention_workspace_pointers(
                 val = getattr(tile, attr, None)
                 if isinstance(val, torch.Tensor):
                     _append_storage_span(found, val, label, device_index=device_index)
-    family_workspaces = getattr(metadata, "_csa2_family_workspaces", None)
-    if isinstance(family_workspaces, dict):
-        for val in list(family_workspaces.values()):
-            if isinstance(val, torch.Tensor):
-                _append_storage_span(found, val, label, device_index=device_index)
+    for dict_attr in (
+        "_csa2_family_workspaces",
+        "_csa2_prims_ts_arenas",
+        "_csa2_indexer_workspaces",
+        "_csa2_buffers",
+    ):
+        container = getattr(metadata, dict_attr, None)
+        if isinstance(container, dict):
+            _collect_nested_tensors(container, found, label, device_index)
+    # FMHA plan caches (PrimTS sparse MLA / DSA / CSA2 / block-sparse / shared-prefix).
+    plan_caches = getattr(metadata, "fmha_plan_caches", None)
+    if isinstance(plan_caches, dict):
+        _collect_nested_tensors(plan_caches, found, label, device_index)
 
 
 def _collect_attention_cross_buffer_pointers(
@@ -241,6 +271,46 @@ def _collect_process_backend_workspaces(
                 if isinstance(val, torch.Tensor):
                     _append_storage_span(found, val, ATTENTION_WORKSPACE, device_index=device_index)
 
+    beam_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix")
+    beam_ws = getattr(beam_mod, "_float_workspace", None) if beam_mod is not None else None
+    if beam_ws is not None:
+        for val in list(beam_ws.values()):
+            if isinstance(val, torch.Tensor):
+                _append_storage_span(found, val, ATTENTION_WORKSPACE, device_index=device_index)
+
+    gqa_split_mod = sys.modules.get(
+        "tensorrt_llm._torch.attention.backends.fmha.gqa_split_kv_decode"
+    )
+    gqa_split_bufs = getattr(gqa_split_mod, "_BUFFERS", None) if gqa_split_mod is not None else None
+    if isinstance(gqa_split_bufs, dict):
+        _collect_nested_tensors(gqa_split_bufs, found, ATTENTION_WORKSPACE, device_index)
+
+    gqa_rep_mod = sys.modules.get(
+        "tensorrt_llm._torch.attention.backends.fmha.gqa_kv_replica_fused"
+    )
+    gqa_rep_states = getattr(gqa_rep_mod, "_STATES", None) if gqa_rep_mod is not None else None
+    if isinstance(gqa_rep_states, dict):
+        for state in list(gqa_rep_states.values()):
+            for attr in ("workspace", "counters"):
+                val = getattr(state, attr, None)
+                if isinstance(val, torch.Tensor):
+                    _append_storage_span(found, val, ATTENTION_WORKSPACE, device_index=device_index)
+
+    gqa_partial_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.fmha.gqa_kv_replica")
+    gqa_partials = (
+        getattr(gqa_partial_mod, "_PUSHED_PARTIAL_PLACEHOLDERS", None)
+        if gqa_partial_mod is not None
+        else None
+    )
+    if isinstance(gqa_partials, dict):
+        _collect_nested_tensors(gqa_partials, found, ATTENTION_WORKSPACE, device_index)
+
+    mp_mod = sys.modules.get(
+        "tensorrt_llm._torch.attention.backends.sparse.mixed_precision_high_rows"
+    )
+    mp_claims = getattr(mp_mod, "_overlay_claims", None) if mp_mod is not None else None
+    if isinstance(mp_claims, dict):
+        _collect_nested_tensors(mp_claims, found, ATTENTION_WORKSPACE, device_index)
 
 def _prune_dead_owners_locked() -> None:
     """Drop dead weak references from ``_claimed_owners`` and reset the prune watermark."""

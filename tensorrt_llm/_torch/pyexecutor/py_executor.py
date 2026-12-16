@@ -4201,6 +4201,22 @@ class PyExecutor:
         except BaseException as error:
             local_errors.append(error)
 
+        # Collectively release any NVLinkOneSided workspaces orphaned by GC
+        # finalizers (__del__ skips collective eviction).
+        nvlink_mod = sys.modules.get(
+            "tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided")
+        if nvlink_mod is not None:
+            release_unused = getattr(
+                getattr(nvlink_mod, "NVLinkOneSided", None),
+                "release_unused_workspaces",
+                None,
+            )
+            if callable(release_unused):
+                try:
+                    release_unused()
+                except BaseException as error:
+                    local_errors.append(error)
+
         if local_errors:
             raise local_errors[0]
         self._terminal_model_engines = ()
