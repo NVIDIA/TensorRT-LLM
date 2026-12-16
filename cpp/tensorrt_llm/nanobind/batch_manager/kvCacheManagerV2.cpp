@@ -1970,9 +1970,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("buffer", &kv::RegionBuffer::buffer) DEF_COPY(kv::RegionBuffer);
 
     nb::class_<kv::RegionConfig>(m, "RegionConfig",
-        "A REQUEST region places per-request state on SSM layers. Layer buffers and regions together have at "
-        "most one REQUIRED SSM lifecycle. A TOKEN_BLOCK region places REQUIRED attention pages on attention "
-        "layers and may set a sliding window.")
+        "A REQUEST region holds per-request state on SSM layers. Each required request group can save "
+        "checkpoints independently. Reuse requires a common checkpoint across all required SSM groups. "
+        "A TOKEN_BLOCK region holds required attention pages and can specify a sliding window.")
         .def(
             "__init__",
             [](kv::RegionConfig* cfg, std::string name, std::vector<kv::RegionBuffer> buffers,
@@ -1997,9 +1997,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("window_size", &kv::RegionConfig::windowSize, nb::for_setter(nb::arg("value").none()),
             "Sliding window of a TOKEN_BLOCK region, in tokens; None keeps every block. None on a REQUEST region.")
         .def_rw("fixed_slot_count", &kv::RegionConfig::fixedSlotCount, nb::for_setter(nb::arg("value").none()),
-            "GPU slot count for a REQUEST region. When set, the region gets a pool group of its own with "
-            "exactly this many hot-tier slots, which ratio-based sizing (construction, resize(), adjust() and the "
-            "tuner) leaves alone; a GPU quota too small to hold it is raised. None sizes the region by ratio.")
+            "GPU slot count for a REQUEST region. A fixed count reserves a separate pool group. "
+            "The manager preserves this count during resizing and tuning. None selects ratio sizing. "
+            "TOKEN_BLOCK regions require None.")
         .def("validate", &kv::RegionConfig::validate) DEF_COPY(kv::RegionConfig);
 
     nb::class_<kv::KVCacheDesc>(m, "KVCacheDesc")

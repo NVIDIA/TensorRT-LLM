@@ -982,17 +982,16 @@ warmup shapes. A one-model MTP drafter on such a worker must draft a single
 token (`max_draft_len: 1`), because its later draft steps are generation steps;
 the generation worker fills in the drafts it lacks.
 
-The hybrid linear-attention model Kimi K3 keeps its MLA latent cache in
-`KimiK3HybridCacheManager`, which selects `Fp4MlaV2CacheLayoutPolicy` through the
-hybrid manager's `_configure_attention_cache_layout` hook;
-`MambaHybridCacheManagerV2` composes the policy with the recurrent-state
-lifecycle and forwards the attention-layout operations to it: the policy owns
-the MLA roles and snapshot alignment. The hybrid manager keeps KDA state.
-The hybrid HP ring shares the real FP4 layer with its latent. Use
-`get_buffer_group_id(layer, role)` to select the group.
-See [FP4 MLA regions](../pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md#the-fp4-mla-regions). The layout
-itself is an `Fp4MlaCacheLayout` object that the manager holds as
-`fp4_mla_layout`. A manager class that takes the layout lists `Fp4MlaLayoutHooks`
+`KimiK3HybridCacheManager` selects `Fp4MlaV2CacheLayoutPolicy` through `_configure_attention_cache_layout()`.
+The manager registers `Fp4MlaCacheLayout` as a region provider and holds it as `fp4_mla_layout`.
+The policy aligns recurrent snapshots to full cache blocks.
+The layout declares separate full-history FP4 and FP8 latent regions when those layers are present.
+The required `mla_hp_ring` region shares the real FP4 layer with its latent.
+Use `get_buffer_group_id(layer, role)` to select the group for each buffer.
+The standalone dense manager keeps its private HP ring on a virtual layer.
+See [FP4 MLA regions](../pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md#the-fp4-mla-regions).
+
+A manager class that takes the layout lists `Fp4MlaLayoutHooks`
 ahead of `KVCacheManagerV2` in its bases, or `configure_manager` raises
 `NotImplementedError`. New FP4 MLA state and operations belong on the layout: an
 operation the hybrid manager calls gets a forwarder on the policy, and a V2
@@ -1259,6 +1258,7 @@ as the current blocker.
   How K/V are appended, what layout is assumed, how cached state is indexed and
   reused, whether chunked prefill or speculative decoding matters, and whether
   sparse side caches are required.
+  For persistent buffers, see [Choosing a region](../pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md#choosing-a-region).
 
 - **Workspace memory accounting**
   Whether the backend stages a workspace sized by a runtime quantity the KV-cache

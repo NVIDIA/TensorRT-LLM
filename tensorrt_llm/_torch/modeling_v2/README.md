@@ -412,6 +412,11 @@ Routing can query the automatic dtype before it selects a target. The loader
 validates explicit requests and checks the resulting state planes.
 [Nemotron Shortcut routing](models/nemotron_shortcut/routing.py) is an example.
 
+The runtime resolves each rank's tensor shapes and types before the cache manager allocates storage.
+Group persistent buffers by their allocation, release and checkpoint requirements.
+See [Choosing a region](../pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md#choosing-a-region)
+and the [declaration example](../pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md#adding-a-region).
+
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),
 so a ModelCore with MoE layers declares the MoE implementation ids it runs.
 `moe_impls_honored` lists the ids a `moe_config.tactic` may resolve to for the

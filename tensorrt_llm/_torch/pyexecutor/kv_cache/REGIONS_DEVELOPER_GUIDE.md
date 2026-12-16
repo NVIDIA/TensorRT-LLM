@@ -3,24 +3,85 @@
 
 # KV Cache Regions Developer Guide
 
-Model and attention-backend code can declare persistent memory, including base recurrent state, as a **region**. A region names its planes per model layer and one life
-cycle. `KVCacheManagerV2` lays each region out as a native `RegionConfig`, so the region's buffers
-get a life cycle, and a layer group, of their own. Shared code asks what a region declared, not
-what a model is.
+A **region** groups persistent buffers that the cache manager allocates and releases together.
+Model and attention backend authors declare the planes on each local layer and choose one lifecycle per region.
+`KVCacheManagerV2` uses the declaration to size storage and build a native `RegionConfig`.
 
-Code: `tensorrt_llm/_torch/pyexecutor/kv_cache/regions.py` (declarations and their layout),
-`KVCacheManagerV2` (declaration and layout hooks, region lookups),
-the model families' replay providers (`modules/mamba/replay_region.py`, `modules/fla/replay_region.py`,
-`modules/kimi_kda/replay_region.py`), Kimi K3's recurrent-state provider
-(`modules/kimi_kda/recurrent_region.py`), and the native side in
-`cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/` (`RegionConfig` in `config.h`, the life-cycle
-registry and pool grouping; see that directory's `AGENTS.md`).
+## Choosing a region
+
+First identify which values the same request needs after its next forward or a suspension.
+Then identify which values another request needs to resume from a shared prefix.
+Keep temporary workspace with the operation that uses it.
+
+| Allocation | Hand-off | Reuse policy | What a reader needs at token `p` |
+|---|---|---|---|
+| `REQUEST` | `NEVER` | `PRIVATE` | Its own working slot. The model initializes or rebuilds the contents before reading them. |
+| `REQUEST` | `DECLARED_POINTS` | `REQUIRED` | A checkpoint of this region after exactly `p` tokens. |
+| `TOKEN_BLOCK` | `BLOCK_BOUNDARIES` | `REQUIRED` | Pages covering the prefix or its live trailing window at `p`. |
+
+These are the combinations that [`lay_out_regions`](regions.py) supports.
+Use a separate region when buffers need different allocation, release or checkpoint times.
+Two regions can use the same lifecycle parameters and still need independent capacity shares.
+
+For example, Kimi K3 restores its KDA matrix and convolution history together.
+On targets with independent replay slots, each request keeps its own draft records.
+Kimi declares separate full-history FP4 and FP8 latent regions and a windowed high-precision (HP) ring.
+
+With 128-token blocks and a 19-token ring, a hit at token 256 needs both blocks of each local latent region.
+The hit also needs the second HP page and the KDA checkpoint at 256.
+The first HP page can be absent. The reader initializes its own replay slot.
+
+## Adding a region
+
+The model or backend resolves local layer IDs, tensor dimensions and data types before the provider declares storage.
+Keep sharding rules in the code that resolves those values.
+A region describes local storage. It does not specify how to transfer state between workers.
+
+This example declares a cursor on one local recurrent layer.
+The cursor can take checkpoints independently of the layer's other state.
+
+```python
+import torch
+
+from tensorrt_llm._torch.pyexecutor.kv_cache.checkpoint import PeriodicCheckpoint
+from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
+    AllocationUnit,
+    HandOff,
+    Region,
+    RegionLayer,
+    RegionLifeCycle,
+    TensorPlane,
+)
+from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
+
+cursor_role = DataRole("cursor")
+cursor = Region(
+    name="cursor",
+    life_cycle=RegionLifeCycle(AllocationUnit.REQUEST, HandOff.DECLARED_POINTS),
+    layers=(RegionLayer(model_layer=0, planes=(TensorPlane(cursor_role, (1,), torch.int32),)),),
+)
+checkpoint_policies = {cursor.name: PeriodicCheckpoint(64)}
+```
+
+1. Return the region through `_region_providers()` on ranks that own it. Preserve existing providers.
+2. Give each local `(layer, role)` pair one owner. Remove any duplicate layer buffer.
+3. Use the same declaration for the cost estimate and allocation. Kimi K3 uses `_checkpoint_regions()` for both.
+4. Pass the optional `checkpoint_policies` mapping to the hybrid manager for participating regions.
+5. After allocation, bind the cursor with `manager.get_region_buffer(cursor.name, 0, cursor_role)`.
+6. Query `manager.get_region_state_slot(request_id, cursor.name)` before indexing the view. Skip absent slots and refresh the index after resume.
+
+A `Region` provides itself through `declare_regions()`. A provider can also return a sequence of regions.
+The cursor has one logical element. Its physical slot occupies 16 bytes because the copy kernel requires 16-byte alignment.
+The model sees only the declared element.
+
+See the [KDA provider](../../modules/kimi_kda/recurrent_region.py) and [Kimi manager](../../modules/kimi_kda/cache_manager.py) for a complete implementation.
+The [independent checkpoint test](../../../../tests/unittest/_torch/pyexecutor/kv_cache/test_mamba_cache_manager.py) exercises a second region named `cursor`.
 
 ## Vocabulary
 
 | Term | Meaning | Type |
 |---|---|---|
-| Plane | One kind of data a region stores per model layer, under one buffer role | `Plane` |
+| Plane | One tensor or opaque payload per layer and role | `TensorPlane` or `Plane` |
 | Region layer | The planes a region stores for one rank-local model layer | `RegionLayer` |
 | Life cycle | How the region's memory is allocated, when it is handed off to the prefix index, and the window of a token-block region | `RegionLifeCycle` |
 | Region | Planes over a set of model layers with one life cycle, and optionally a fixed slot count | `Region` |
@@ -31,20 +92,18 @@ registry and pool grouping; see that directory's `AGENTS.md`).
 
 | Property | Rule |
 |---|---|
-| Supported life cycles | `REQUEST` allocation, handed off `NEVER` (reuse policy `PRIVATE`) or at `DECLARED_POINTS` (`REQUIRED`). `TOKEN_BLOCK` allocation, handed off at `BLOCK_BOUNDARIES` (`REQUIRED`). |
-| Request slots | One slot per living KV cache and beam, held while the cache is suspended and released when it closes. |
-| Request hand-off | A `PRIVATE` region is never published to the prefix index. A `REQUIRED` request region is an SSM life cycle like a recurrent layer's state: its slot is snapshotted at the last token of each `commit()`, and a request that matches a prefix restores the snapshot at the matched endpoint. The match backs off to the last endpoint that has both a snapshot and its attention pages. |
-| Multiple required checkpoints | Prefix matching requires every required request group at the same exact endpoint. A partial block must have the same coverage for each group. |
-| Identity | The region index is part of the native attention or SSM life cycle, so a region never shares a layer group with a layer config's buffers or another region, even with equal parameters. |
-| Numbering | Region layer groups follow every layer-config group, in declaration order. Declaring a region never renumbers the other groups. |
-| Ownership | Each `(layer, role)` belongs to one layer config or one region. A request region sits on an `SsmLayerConfig` and a token-block region on an `AttentionLayerConfig`, which may hold no buffers of its own, and sets no reuse policy, `tokens_per_block_override` or sparsity of its own. |
-| Fixed slot count | Only a request region may set a fixed count. Set, the region's group gets a pool group of its own with exactly that many GPU slots, taken from the quota before ratio sizing. `resize()`, `adjust()` and the pool-rebalance tuner leave it at that size, and a GPU quota too small to hold it is raised, as for the constraint floors. Unset, the group is sized by ratio like the others. |
-| Token-block region | One page per token block, committed to the prefix index at block boundaries and required by every prefix match. Its native life cycle is an `AttnLifeCycle` with the region's window and no sink blocks, so its slot floor, stale blocks, page-loss handling, conversation drop plans and match coverage are those of an attention layer with that window. |
+| Request slots | Each live cache holds one working slot per beam. Suspension retains its contents. Closing the cache releases the slot. Retained checkpoints consume additional slots. |
+| Checkpoint coverage | All required request groups must have a checkpoint at the same token position. The attention pages must cover that position. |
+| Identity | The region index distinguishes native lifecycles even when all parameters match. Each region has its own layer group. |
+| Numbering | Native groups for layer buffers come first. Region groups follow in declaration order. |
+| Ownership | Request regions use `SsmLayerConfig` layers. Token-block regions use `AttentionLayerConfig` layers. A layer config can be empty when regions own all its buffers. |
+| Buffer options | All planes inherit the region's reuse policy. Region buffers cannot override the block size or enable sparsity. |
+| Fixed slot count | Only a request region can set `fixed_slot_count`. Its dedicated GPU pool keeps this count across resizing, adjustment and rebalancing. |
+| Token-block window | `window=None` keeps full history. A positive window keeps trailing tokens. Native attention lifecycles for regions have no sink blocks. |
 
-**The provider computes the fixed slot count.** The core does not count owners. A count that must
-let every owner resume includes the headroom `KvCache.resume` needs: resume fails when any pool
-group is above `max_util_for_resume`, so `N` owners need `ceil(N / max_util_for_resume)` slots.
-The pool group belongs to the region alone, so this arithmetic is exact.
+**The provider computes the fixed slot count.** Include active requests, suspended requests, beams and reserved slots.
+For `N` owners, reserve `ceil(N / max_util_for_resume)` slots to allow every owner to resume.
+The manager accounts for fixed pools before it divides the remaining quota by ratio.
 
 ## Manager hooks
 
@@ -131,75 +190,80 @@ modules name none of this state and import none of the families' modules.
 
 ## Request planes and checkpoint policies
 
-A provider receives the storage geometry for this rank. It can declare a `TensorPlane`
-with a role, a shape per slot and a dtype. The manager uses the same plane to size
-storage and bind the tensor. Tensor pages include padding for 16-byte copies.
-The model sees only the declared elements. Use `Plane` for opaque bytes. A region can have different
-planes on each local layer. Group planes that share allocation and release events.
+Use `TensorPlane` for a dense local tensor. Its shape and dtype determine the padded page size and the logical tensor view.
+Use `Plane` for an opaque payload with an explicit byte count per request slot or token block.
+Layers in a region can declare different planes.
 
-The manager accepts an optional `checkpoint_policies` mapping from region names to
-placement policies. Only request regions with `DECLARED_POINTS` accept policies.
-A policy implements `plan(context)` and returns positions within the prompt.
-The context includes the request ID, prompt length and configured positions.
-Unbound groups use the configured positions. A policy can implement
-`estimate_snapshots(capacity, num_requests)` to estimate retained copies.
-The manager reserves live slots separately.
+### Checkpoint placement
 
-For example, attach `PeriodicCheckpoint(128)` to one region and `PeriodicCheckpoint(256)`
-to another. The scheduler uses the union of the aligned positions. At token 128 only
-the first group saves a checkpoint. Both groups save one at token 256.
-A reader can restore both at token 256 if the required attention pages remain available.
-A branch or a waiting request can request a complete checkpoint at another position.
+[`MambaHybridCacheManagerV2`](mamba_cache_manager/mamba_cache_manager_v2.py) accepts an optional `checkpoint_policies` mapping keyed by region name.
+Only request regions with `DECLARED_POINTS` accept a policy.
+Unbound groups keep the configured snapshot points. Applications can change the policy without changing the region declaration.
 
-Use `get_region_buffer(name, local_layer, role)` for the typed request buffer.
-Use `get_region_state_slot(request_id, name)` for the current slot. Query it again
-after resuming a request because each group can move independently.
+A [policy](checkpoint.py) implements `plan(context)`. The context contains the request ID, prompt length and default points.
+Return positive token positions up to the prompt length. `CompositeCheckpoint` combines proposals from several policies.
+The manager aligns the positions for each group, removes duplicates and gives the scheduler their union.
+A branch or a waiting request can require a complete checkpoint at an additional boundary.
+
+A policy can implement `estimate_snapshots(capacity, num_requests)` to estimate retained copies.
+Use a nonnegative integer and count only checkpoints. The manager budgets live slots separately.
+Without an estimate, the manager uses the configured snapshot rules.
+
+### Commit and restore
+
+The manager passes the selected lifecycle IDs to `commit(tokens, snapshot_groups=...)` at each endpoint.
+Omitting the selection saves all eligible request groups. An empty selection saves none.
+The single pending page for an in-forward snapshot can serve only one non-private request group.
+This limit applies only to the pending page. A manager can have several required request regions.
+
+Suppose the primary state takes checkpoints every 32 tokens and the cursor every 64 tokens.
+Both regions use `REQUEST` and `DECLARED_POINTS`. Assume all attention pages remain available.
+
+| Prompt position | Groups that save a checkpoint | Latest reusable prefix |
+|---|---|---|
+| 32 | Primary state | 0 |
+| 64 | Primary state and cursor | 64 |
+| 96 | Primary state | 64 |
+
+Prefix matching selects the latest exact checkpoint common to all required groups.
+Different offsets within the same block represent different states.
+If the cursor loses its checkpoint at 64, this example has no reusable prefix.
 
 ## The KDA recurrent region
 
-Kimi K3 declares the recurrent state of its local KDA layers as the `recurrent_state` region of
-`KDARecurrentRegion`, on every rank with local KDA layers: with or without speculative decoding,
-and on a disaggregated context server too. It declares this region before the replay region, so
-the recurrent group id does not depend on whether a replay region follows. GLM5Next, Kimi K3
-SM107 and K3.1 keep their recurrent state in their layer configs.
+On targets with independent replay slots, Kimi K3 declares `recurrent_state` on every rank with local KDA layers.
+This includes context workers and runs without speculative decoding.
+Kimi declares this region before the MLA and replay regions, so its group ID remains stable when replay is absent.
+GLM5Next, Kimi K3 SM107 and Kimi K3.1 keep their base recurrent state in layer buffers.
 
-| Field | Value |
+| Property | KDA checkpoint |
 |---|---|
-| Life cycle | `REQUEST`, `DECLARED_POINTS`: reuse policy `REQUIRED` |
-| Layers | The local KDA layers |
-| Planes | `SSM_STATE` and `CONV_STATE` per layer, at the sizes the layer configs would declare |
-| Fixed slot count | None: sized by ratio, above the live floor of one slot per resident sequence and reserved dummy |
+| Lifecycle | `REQUEST` with `DECLARED_POINTS` and `REQUIRED` reuse |
+| Planes | `SSM_STATE` and `CONV_STATE` on each local KDA layer |
+| Capacity | Ratio sizing with a minimum for resident requests and reserved dummy slots |
 
-While the region is declared, Kimi K3's `_get_recurrent_buffer_configs` returns no buffers, and
-each KDA layer stays an empty `SsmLayerConfig` under the region's buffers. Shared Mamba code finds
-the recurrent state by its `SSM_STATE` plane rather than by the region's name:
-`ssm_layer_group_id` resolves through `get_buffer_group_id` to the region's group, and
-`_mamba_state_bytes_per_slot()` sums all checkpoint regions before allocation.
+The estimator and manager call `_checkpoint_regions()` with the resolved geometry and local layer offsets.
+[`KDARecurrentRegion`](../../modules/kimi_kda/recurrent_region.py) supplies the same tensor planes to both.
+Kimi leaves the corresponding `SsmLayerConfig` buffers empty.
+Use `region_layout.storing(MambaRole.SSM_STATE)` to find the regions that declare the matrix before allocation.
+The manager resolves `ssm_layer_group_id` through `get_buffer_group_id(layer, MambaRole.SSM_STATE)` after allocation.
+It binds the state views with `get_region_buffer()`.
 
-Snapshots are taken at the commit boundaries `prepare_expect_snapshot_points` declares, and the
-hybrid manager stops committing at the prompt. A checkpoint is therefore always a prefill state,
-which the two planes describe completely. Replay state never enters a checkpoint: a request that
-restores one is a context request, whose accepted-draft count is reset and whose replay windows
-prefill seeds from `CONV_STATE`.
+The hybrid manager counts layer buffers and variable checkpoint regions in `_mamba_state_bytes_per_slot()`.
+It charges fixed pools separately. Kimi commits checkpoints during prefill.
+The matrix and convolution history suffice to resume the prompt. Each reader initializes its private replay state.
 
 ## The KDA replay region
 
 `KDAReplayRegion` declares `replay_state` from the geometry supplied by `KDAReplayState`.
 Kimi K3 and GLM5Next compose this provider in their model-specific cache managers and register it
-through `_region_providers()`. The provider owns the region's identity, lifecycle, planes,
-capacity. The shared managers consume its declaration through the generic
-region interfaces.
+through `_region_providers()`. The provider declares the planes and capacity. The manager binds the replay views after native pool allocation.
 
-The KDA managers bind the provider after the native pools and final layer mapping exist, before
-binding the replay algorithm. The provider borrows typed views through `_get_state_buffer()`;
-KVCM owns the underlying pages. The region's memory is its fixed pool,
-`fixed_slot_count * bytes_per_slot()`, counted once and independently of recurrent snapshots.
-`_fixed_region_quota()` adds it to the GPU quota and to the minimum allocation as it is, outside the
-`1 / max_util_for_resume` scaling of the ratio-sized pools, because the fixed count already carries
-the resume headroom. Before the manager exists, KDA's `_estimate_fixed_region_bytes()` gives the
-cost estimate the same bytes, from the layout `kda_draft_records` selects: `KvCacheCreator` passes
-that flag to the estimate as it passes it to the manager. `_update_model_state()` dispatches
-acceptance without choosing replay slots.
+For independent slots, the manager reserves `fixed_slot_count * bytes_per_slot()` once.
+The slot count includes resume headroom. The manager applies the utilization margin only to pools that use ratio sizing.
+The [Kimi manager](../../modules/kimi_kda/cache_manager.py) uses `resolve_kda_spec_options()` during both estimation and construction.
+The helper reads the model settings when the caller omits explicit flags.
+This keeps the estimated replay layout consistent with the allocated layout.
 
 | Field | Value |
 |---|---|
@@ -260,7 +324,10 @@ the global model layer, wherever the ring is stored.
 
 ## Region names in events, stats and logs
 
-A region is one life cycle, so everything keyed by life cycle or by pool group can name it:
+Use `kvCacheLifeCycles` to map each region to its pool group.
+Use `region_layout.checkpoint_regions()` to include every region that can save a request checkpoint.
+The recurrent status log counts each pool group once across layer buffers and checkpoint regions.
+Private replay regions do not contribute their own pool groups to these counters.
 
 | Output | Where the region name is |
 |---|---|
@@ -278,8 +345,7 @@ describe prefix blocks and carry no region.
 
 ### Reading a region's statistics
 
-The iteration stats are built with `enable_iter_perf_stats: true` and read from `GET /metrics` or
-`LLM.get_stats()`. Each record answers three questions about a region:
+Set `enable_iter_perf_stats: true`. Read the iteration stats through `GET /metrics` or `LLM.get_stats()`.
 
 | Question | Where to look |
 |---|---|
@@ -287,39 +353,39 @@ The iteration stats are built with `enable_iter_perf_stats: true` and read from 
 | How full is a region? | The `kvCacheIterationStatsByPoolGroup` row whose `regions` lists it: `primaryUsedNumBlocks` of `primaryMaxNumBlocks`, each block `sum(slotSize)` bytes. A row that lists several regions is shared by them |
 | Is a region reused? | The `kvCacheIterationStatsByLifecycle` row with its `region`: `iterReusedBlocks` and `iterMissedBlocks` for a token-block region, `snapshotStats` for a `REQUIRED` request region. An iteration without activity has no row, and a `PRIVATE` region never has one |
 
-Kimi K3 with one FP8 fallback layer and `max_seq_len` 512 reports, with the counters trimmed:
+This example shows selected counters for Kimi K3 with one FP8 fallback layer and `max_seq_len` 512.
 
 ```json
-"kvCacheLifeCycles": {
-  "0": {"lifeCycleId": 0, "poolGroupId": 0, "windowSize": null, "kind": "ssm", "region": "recurrent_state"},
-  "1": {"lifeCycleId": 1, "poolGroupId": 2, "windowSize": 512, "kind": "attention", "region": "fp4_mla_latent"},
-  "2": {"lifeCycleId": 2, "poolGroupId": 3, "windowSize": 512, "kind": "attention", "region": "fp8_mla_latent"},
-  "3": {"lifeCycleId": 3, "poolGroupId": 1, "windowSize": 16, "kind": "attention", "region": "mla_hp_ring"}
-},
-"kvCacheIterationStatsByPoolGroup": {
-  "2": {"poolGroupId": 2, "slotSize": [10240, 1280, 1024], "windowSizes": [512], "lifeCycleIds": [1],
-        "regions": ["fp4_mla_latent"], "primaryMaxNumBlocks": 204, "primaryUsedNumBlocks": 0},
-  "3": {"poolGroupId": 3, "slotSize": [12288], "windowSizes": [512], "lifeCycleIds": [2],
-        "regions": ["fp8_mla_latent"], "primaryMaxNumBlocks": 170, "primaryUsedNumBlocks": 0}
+{
+  "kvCacheLifeCycles": {
+    "0": {"lifeCycleId": 0, "poolGroupId": 0, "windowSize": null, "kind": "ssm", "region": "recurrent_state"},
+    "1": {"lifeCycleId": 1, "poolGroupId": 2, "windowSize": 512, "kind": "attention", "region": "fp4_mla_latent"},
+    "2": {"lifeCycleId": 2, "poolGroupId": 3, "windowSize": 512, "kind": "attention", "region": "fp8_mla_latent"},
+    "3": {"lifeCycleId": 3, "poolGroupId": 1, "windowSize": 16, "kind": "attention", "region": "mla_hp_ring"}
+  },
+  "kvCacheIterationStatsByPoolGroup": {
+    "2": {"poolGroupId": 2, "slotSize": [10240, 1280, 1024], "windowSizes": [512], "lifeCycleIds": [1],
+          "regions": ["fp4_mla_latent"], "primaryMaxNumBlocks": 204, "primaryUsedNumBlocks": 0},
+    "3": {"poolGroupId": 3, "slotSize": [12288], "windowSizes": [512], "lifeCycleIds": [2],
+          "regions": ["fp8_mla_latent"], "primaryMaxNumBlocks": 170, "primaryUsedNumBlocks": 0}
+  }
 }
 ```
 
 The two latents keep every block, so both report window 512 and `kvCacheIterationStats["512"]`
 counts their 374 blocks together.
 
-## Adding a region
+## Testing a region
 
-1. Implement `declare_regions()` on a provider and return it from `_region_providers()`.
-2. Give every plane its exact byte size per request slot or token block. Token-block regions are sized by ratio.
-3. Token blocks hand off at `BLOCK_BOUNDARIES` with an optional window. For a request region, choose the hand-off. `NEVER` keeps the region private to its request. `DECLARED_POINTS` makes
-   the region the manager's one `REQUIRED` SSM life cycle: declare in it every plane a restored
-   request needs, and leave the layer configs no `REQUIRED` buffer. A region with an `SSM_STATE`
-   plane is the hybrid manager's recurrent state, and its slot is the recurrent-state slot.
-4. Decide whether the region needs a fixed slot count. A request-private region whose demand is
-   its owners' count gains nothing from slots beyond it, so give it the count those owners need,
-   including the resume headroom. The manager adds the fixed pool to the GPU quota as it is;
-   override `_estimate_fixed_region_bytes()` so the cost estimate reserves the same bytes.
-5. Resolve the region's layer group with `get_region_group_ids(name)` and its buffers with the
-   per-buffer APIs (`get_buffer_group_id`, page strides, base addresses).
-6. Describe transfer views through the manager's disaggregation hooks. List buffers the
-   receiving worker rebuilds in `get_disagg_ignored_roles()`.
+- Compare the estimator's bytes with the allocated planes, including padding and any fixed pool.
+- Check that each local layer and role has one owner after layer compaction.
+- Exercise a rank that omits the region when the model supports that layout.
+- Check that suspension preserves values even if the physical slot changes on resume.
+- For required regions, remove one checkpoint and verify fallback to the previous common endpoint.
+- For private state, reuse a prefix and verify initialization before the first read.
+- Check the region name in the lifecycle report. Count a shared pool only once.
+
+[Region layout tests](../../../../tests/unittest/_torch/pyexecutor/kv_cache/test_regions.py)
+cover the declaration and native configuration.
+[Native checkpoint tests](../../../../cpp/tests/unit_tests/batch_manager/kvCacheManagerV2StatsTest.cpp)
+cover selective commits and restoration.
