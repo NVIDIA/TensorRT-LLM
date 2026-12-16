@@ -67,7 +67,10 @@ observation's terminal. Prompt length reflects the first active metadata
 extraction, not necessarily factory construction or submission when the
 profiler was inactive. Submissions made without an active profiler are not admitted to correlation
 bookkeeping. A later profiling window therefore does not invent submit events
-for transfers admitted before that window.
+for transfers admitted before that window. Later chunks of an open V2
+send produce no new submit marker. Candidates that share one V2 receive
+share one event pair, including while rank information is pending. Both
+events use the first candidate's metadata, even if a sibling retires the receive.
 Changing the environment does not reconfigure a running process.
 
 ## Ownership, cancellation and limits
@@ -82,15 +85,25 @@ Python sends expose precise opt-in terminal outcomes at their existing safe
 retirement boundary, including cancellations omitted from ordinary status
 lists or folded into bridge errors. This bounded table contains no request
 references and is removed as observations retire. A retired boolean alone
-does not identify an outcome. Python receive cancellation comes from the
-named `cancelled_requests` list. C++ receives report through request-state
-mutation with empty status lists; timeout-related native failures reported
-as `DISAGG_TRANS_ERROR` are recorded as failed, not guessed cancellations.
+does not identify an outcome. A deadline that forces send cancellation
+produces `failed` when the send retires.
 
-`cancel_request(False)` is retryable and emits no terminal. For the native
-backend, True accepts cancellation but does not prove completion: terminal
-metadata waits for the existing final status observation. Python retirement
-uses its authoritative safe-release outcome.
+Python receives use the transport outcome in `cancelled_requests`.
+On the default profile, a peer cancellation without failure evidence
+produces `cancelled`. The coordinator can still fail the request if the
+client did not cancel it.
+
+With C++ in-flight cancellation, the profiler waits for terminal status.
+A native error status produces `cancelled` for an accepted send cancellation
+or a requested receive cancellation. A peer can accept a receive cancellation
+even when the local rank refuses it. Explicit failures and timeouts take
+precedence over cancellation. A completed transfer still produces `complete`.
+The native send status cannot distinguish a peer-only cancellation from a
+failure when the local rank refused cancellation. The profiler reports
+`failed` in that case. Without in-flight cancellation, a successful
+cancellation retires immediately.
+
+A refused cancellation emits no terminal by itself.
 Duplicate submissions still reach the backend but do not duplicate an
 existing observation. Terminal records are removed independently by
 direction; stale status IDs cannot re-emit a retired marker.

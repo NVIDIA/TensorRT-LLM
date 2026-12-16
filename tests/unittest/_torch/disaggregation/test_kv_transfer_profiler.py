@@ -84,6 +84,7 @@ def _v2_owner() -> KvCacheTransceiverV2:
     """Skip transport construction while preserving outcome-observation state."""
     owner = object.__new__(KvCacheTransceiverV2)
     owner._init_receive_cancellation_state()
+    owner._enable_pipelined_transfer = False
     owner._profile_send_outcomes = {}
     owner._profile_send_observers = set()
     owner._profile_send_failures = set()
@@ -514,7 +515,7 @@ def test_v2_failed_receive_safe_cancellation_preserves_failure(
     assert not wrapper._records
 
 
-@pytest.mark.parametrize("error_at", ["never", "before_cancel", "after_cancel"])
+@pytest.mark.parametrize("error_at", ["never", "before_cancel", "after_cancel", "deadline"])
 @pytest.mark.parametrize("retirement_path", ["cancel", "poll"])
 def test_v2_send_cancellation_preserves_retirement_outcome(
     monkeypatch: pytest.MonkeyPatch,
@@ -574,6 +575,8 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     owner._send_sessions[17] = session
     owner._send_reqs[17] = req
     failed = error_at == "before_cancel"
+    req.py_kv_transfer_timed_out = error_at == "deadline"
+    terminal = "failed" if failed or req.py_kv_transfer_timed_out else "cancelled"
     if failed:
         session.set_exception("original send failure")
     original_outcome = session._logical_outcomes.terminal
@@ -581,7 +584,7 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     assert wrapper.cancel_request(req) is False
     if error_at == "after_cancel":
         session.set_exception("late auxiliary worker failure")
-    assert (session.exception is not None) is (error_at != "never")
+    assert (session.exception is not None) is (error_at in ("before_cancel", "after_cancel"))
     assert session.committed_failure is failed
     assert not session.resources_drained()
     assert not wrapper.check_context_transfer_status(0).error_request_ids
@@ -603,7 +606,7 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     else:
         # Pipeline teardown can retire before the wrapper's next status poll.
         owner._retire_send_session(17, req, outcome="cancelled")
-        assert owner.get_send_terminal_outcome(req) == ("failed" if failed else "cancelled")
+        assert owner.get_send_terminal_outcome(req) == terminal
         result = wrapper.check_context_transfer_status(0)
         assert result.completed_request_ids == []
         assert result.error_request_ids == []
@@ -619,7 +622,7 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     assert not wrapper._records
     assert [name for name, _ in events] == [
         "trtllm::kv_transfer_submit",
-        "trtllm::kv_transfer_failed" if failed else "trtllm::kv_transfer_cancelled",
+        f"trtllm::kv_transfer_{terminal}",
     ]
     assert events[0][1] == events[1][1]
     sender.setup_session.assert_called_once_with(session)
@@ -628,9 +631,9 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     fatal.assert_not_called()
 
 
-@pytest.mark.parametrize("failed", [False, True], ids=["cancelled", "failed"])
+@pytest.mark.parametrize("cause", ["cancelled", "failed", "deadline"])
 def test_v2_legacy_send_cancellation_preserves_retirement_outcome(
-    failed: bool, request: pytest.FixtureRequest
+    cause: str, request: pytest.FixtureRequest
 ) -> None:
     """Retain native failure evidence when legacy cancellation replaces status."""
     owner = _v2_owner()
@@ -654,6 +657,8 @@ def test_v2_legacy_send_cancellation_preserves_retirement_outcome(
     owner._send_sessions = {17: session}
     owner._send_reqs = {17: req}
     owner.start_send_terminal_outcome_observation(req)
+    failed = cause == "failed"
+    req.py_kv_transfer_timed_out = cause == "deadline"
     if failed:
         session.set_exception("original send failure")
         assert session.status is SessionStatus.ERROR
@@ -663,7 +668,9 @@ def test_v2_legacy_send_cancellation_preserves_retirement_outcome(
     assert (session.exception is not None) is failed
     owner._retire_send_session(17, req, outcome="cancelled")
 
-    assert owner.get_send_terminal_outcome(req) == ("failed" if failed else "cancelled")
+    assert owner.get_send_terminal_outcome(req) == (
+        "cancelled" if cause == "cancelled" else "failed"
+    )
     assert req.py_kv_send_session_retired
     assert owner._send_sessions == {}
     assert owner._send_reqs == {}
@@ -1668,16 +1675,38 @@ def test_inactive_profiler_never_extracts_payload(monkeypatch: pytest.MonkeyPatc
     assert not wrapper._records
 
 
-@pytest.mark.parametrize("direction", ["send", "recv"])
-@pytest.mark.parametrize("outcome", ["complete", "failed"])
-def test_native_accepted_inflight_cancel_waits_for_terminal_status(
-    monkeypatch: pytest.MonkeyPatch, events: list, direction: str, outcome: str
+@pytest.mark.parametrize(
+    ("direction", "accepted", "cause", "outcome"),
+    [
+        ("send", True, "complete", "complete"),
+        ("send", True, "cancel", "cancelled"),
+        ("send", True, "timeout", "failed"),
+        ("send", False, "error", "failed"),
+        ("recv", True, "complete", "complete"),
+        ("recv", True, "cancel", "cancelled"),
+        ("recv", True, "error", "failed"),
+        ("recv", False, "peer_cancel", "cancelled"),
+        ("recv", False, "error", "failed"),
+    ],
+)
+def test_native_inflight_cancel_waits_for_terminal_status(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list,
+    direction: str,
+    accepted: bool,
+    cause: str,
+    outcome: str,
 ) -> None:
-    """Verify accepted native cancellation waits for later terminal evidence."""
+    """Classify native cancellation only after the status poll reports retirement."""
+
+    def cancel(request: SimpleNamespace) -> bool:
+        request.kv_cache_transfer_cancelled = accepted
+        return accepted
+
     monkeypatch.setattr(factory, "_disagg_inflight_cancel_enabled_cache", True)
     backend = object.__new__(BindKvCacheTransceiver)
     backend.impl = Mock()
-    backend.impl.cancel_request.return_value = True
+    backend.impl.cancel_request.side_effect = cancel
     backend._supports_inflight_request_cancellation = True
     backend.kv_transfer_timeout_ms = 1000
     wrapper = _wrap(backend, monkeypatch)
@@ -1691,23 +1720,47 @@ def test_native_accepted_inflight_cancel_waits_for_terminal_status(
         wrapper.respond_and_send_async if direction == "send" else wrapper.request_and_receive_async
     )
     submit(req)
-    assert wrapper.cancel_request(req) is True
+    assert wrapper.cancel_request(req) is accepted
     assert len(events) == 1 and wrapper._records
+    req.kv_cache_transfer_timed_out = cause == "timeout"
+    req.kv_cache_transfer_failed = direction == "recv" and cause == "error"
     if direction == "send":
         backend.impl.check_context_transfer_status.return_value = (
-            ([req.request_id], []) if outcome == "complete" else ([], [req.request_id])
+            ([req.request_id], []) if cause == "complete" else ([], [req.request_id])
         )
         wrapper.check_context_transfer_status(0)
     else:
         state = (
             LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
-            if outcome == "complete"
+            if cause == "complete"
             else LlmRequestState.DISAGG_TRANS_ERROR
         )
         backend.impl.check_gen_transfer_status.side_effect = lambda bound: setattr(
             req, "state", state
         )
         wrapper.check_gen_transfer_status(0)
+    assert [name for name, _ in events] == [
+        "trtllm::kv_transfer_submit",
+        f"trtllm::kv_transfer_{outcome}",
+    ]
+    assert not wrapper._records
+
+
+@pytest.mark.parametrize("deadline, outcome", [(False, "cancelled"), (True, "failed")])
+def test_native_legacy_send_cancel(
+    monkeypatch: pytest.MonkeyPatch, events: list, deadline: bool, outcome: str
+) -> None:
+    """Keep the executor deadline when native cancellation retires a send immediately."""
+    monkeypatch.setattr(factory, "_disagg_inflight_cancel_enabled_cache", False)
+    backend = object.__new__(BindKvCacheTransceiver)
+    backend.impl = Mock()
+    backend.impl.cancel_request.return_value = True
+    backend.kv_transfer_timeout_ms = 1000
+    wrapper = _wrap(backend, monkeypatch)
+    req = _request()
+    wrapper.respond_and_send_async(req)
+    req.py_kv_transfer_timed_out = deadline
+    assert wrapper.cancel_request(req) is True
     assert [name for name, _ in events] == [
         "trtllm::kv_transfer_submit",
         f"trtllm::kv_transfer_{outcome}",
@@ -2028,6 +2081,109 @@ def test_v2_pipeline_retirement_is_visible_before_final_request_registration() -
     owner.start_send_terminal_outcome_observation(req)
     owner._retire_send_session(17, outcome="cancelled")
     assert owner.get_send_terminal_outcome(req) == "cancelled"
+
+
+@pytest.mark.parametrize("first_active", [False, True])
+def test_pipelined_send_observes_only_the_first_chunk(
+    monkeypatch: pytest.MonkeyPatch, events: list, first_active: bool
+) -> None:
+    """Opening a profiling window cannot turn a later chunk into a new send."""
+    owner = _v2_owner()
+    owner._enable_pipelined_transfer = True
+    owner._fp4_mla_bridge_enabled = False
+    owner._send_sessions, owner._send_reqs = {}, {}
+    owner._transfer_worker = Mock()
+    session = owner._transfer_worker.create_tx_session.return_value
+    session._enforce_physical_ownership = False
+    session.exception = None
+    owner._build_prefill_extent = Mock(
+        return_value=SimpleNamespace(local=SimpleNamespace(is_last=False))
+    )
+    publisher = Mock()
+    monkeypatch.setattr("tensorrt_llm._torch.disaggregation.transceiver.PeerPublish", publisher)
+    req = _request()
+    req.set_kv_cache_transfer_start = Mock()
+    wrapper = _wrap(owner, monkeypatch)
+    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: first_active)
+    wrapper.respond_and_send_async(req)
+    assert len(events) == int(first_active)
+    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: True)
+    wrapper.respond_and_send_async(req)
+    owner._transfer_worker.create_tx_session.assert_called_once_with(req)
+    assert publisher.return_value.publish.call_count == 2
+    owner._retire_send_session(17, outcome="cancelled")
+    owner.check_context_transfer_status = Mock(return_value=CtxTransferStatus([], []))
+    wrapper.check_context_transfer_status(0)
+    expected = ["trtllm::kv_transfer_submit", "trtllm::kv_transfer_cancelled"]
+    assert [name for name, _ in events] == (expected if first_active else [])
+    assert not wrapper._records
+
+
+@pytest.mark.parametrize("first_id", [5, 6])
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize(
+    "ending", ["complete", "cancel_first", "cancel_sibling", "poll_sibling", "late_window"]
+)
+def test_sampling_candidates_share_one_receive(
+    monkeypatch: pytest.MonkeyPatch, events: list, first_id: int, pending: bool, ending: str
+) -> None:
+    """One V2 admission keeps the first candidate's metadata through sibling retirement."""
+    owner = _v2_owner()
+    owner._fp4_mla_bridge_enabled = owner._context_first_ownership = False
+    owner._wait_reqs, owner._send_sessions, owner._recv_sessions, owner._recv_reqs = {}, {}, {}, {}
+    owner._pending_rank_info_admissions = {} if pending else None
+    owner._transfer_worker = Mock()
+    session = Mock(timed_out=False, committed_failure=True)
+    session.has_transferring_tasks.return_value = False
+
+    def start(req: SimpleNamespace) -> None:
+        owner._recv_sessions[17] = session
+        owner._recv_reqs[17] = req
+
+    owner._start_async_receive = Mock(side_effect=start)
+    first, sibling = _request(first_id), _request(11 - first_id)
+    first.py_sequence_group = sibling.py_sequence_group = object()
+    first.py_request_id, sibling.py_request_id = first.request_id, sibling.request_id
+    first.set_kv_cache_transfer_start, sibling.set_kv_cache_transfer_start = Mock(), Mock()
+    wrapper = _wrap(owner, monkeypatch)
+    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: ending != "late_window")
+    wrapper.request_and_receive_async(first)
+    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: True)
+    wrapper.request_and_receive_async(sibling)
+    first.set_kv_cache_transfer_start.assert_called_once()
+    sibling.set_kv_cache_transfer_start.assert_called_once()
+    admission = owner._transfer_worker.prepare_rank_info if pending else owner._start_async_receive
+    admission.assert_called_once_with(first)
+    if ending.startswith("cancel"):
+        retiring = first if ending == "cancel_first" else sibling
+        assert wrapper.cancel_request(retiring)
+        terminal = "cancelled" if pending else "failed"
+    else:
+        status = GenTransferStatus([17], [], [])
+        terminal = "complete"
+        if ending == "complete":
+            # A late cancellation from a different family must not consume this ID.
+            stale = _request(7)
+            stale.py_sequence_group = object()
+            owner.check_gen_transfer_status = Mock(return_value=GenTransferStatus([], [], [stale]))
+            wrapper.check_gen_transfer_status(0)
+            assert len(events) == 1
+        if ending == "poll_sibling":
+            sibling.py_kv_transfer_committed_cause = "timeout"
+            status = GenTransferStatus([], [], [sibling])
+            terminal = "failed"
+        owner.check_gen_transfer_status = Mock(return_value=status)
+        wrapper.check_gen_transfer_status(0)
+    assert not wrapper._records
+    if ending == "late_window":
+        assert not events
+        return
+    assert [name for name, _ in events] == [
+        "trtllm::kv_transfer_submit",
+        f"trtllm::kv_transfer_{terminal}",
+    ]
+    assert events[0][1] == events[1][1]
+    assert decode_profiler_metadata(events[0][1])[1]["kv.request_id"] == first_id
 
 
 def test_v2_actual_partial_send_admission_keeps_record_until_safe_retirement(
@@ -2418,6 +2574,9 @@ def test_successful_native_receive_retry_confirms_admission(
     wrapper.check_gen_transfer_status(0)
     assert len(events) == 1 and wrapper._records
 
+    backend.impl.cancel_request.return_value = False
+    backend._supports_inflight_request_cancellation = True
+    assert wrapper.cancel_request(req) is False
     backend.impl.request_and_receive_async.side_effect = None
     if terminal == "sync-complete":
         wrapper.request_and_receive_sync(req)
