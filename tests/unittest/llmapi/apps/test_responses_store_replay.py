@@ -116,6 +116,35 @@ def test_replay_drops_a_reasoning_only_turn_and_keeps_others_as_stored():
     assert replayed[1:] == [{"role": "user", "content": "hi"}]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gone", ["kept", "evicted", "deleted"])
+async def test_a_reused_response_id_keeps_only_its_latest_history(gone: str) -> None:
+    """A client-set request_id stored again replaces the history it named.
+
+    That holds whether its earlier response is still stored, was evicted, or
+    was deleted.
+    """
+    store = ConversationHistoryStore(resp_capacity=2, max_conversations=4)
+
+    async def turn(resp_id: str, text: str) -> None:
+        await store.store_messages(resp_id, [{"role": "user", "content": text}], None)
+        answer = {"role": "assistant", "content": f"answer {text}"}
+        await store.store_response(resp=SimpleNamespace(id=resp_id), resp_msgs=[answer])
+
+    await turn("resp_retry", "0")
+    if gone == "evicted":
+        await turn("resp_a", "a")
+        await turn("resp_b", "b")
+    elif gone == "deleted":
+        await store.pop_response("resp_retry")
+    await turn("resp_retry", "1")
+    assert await store.get_conversation_history("resp_retry") == [
+        {"role": "user", "content": "1"},
+        {"role": "assistant", "content": "answer 1"},
+    ]
+    assert list(store.conversation_to_response.values()).count("resp_retry") == 1
+
+
 def test_trimming_a_stored_conversation_leaves_the_callers_messages_whole():
     store = ConversationHistoryStore(resp_capacity=1)
     messages = [{"role": ("user", "assistant")[i % 2], "content": str(i)} for i in range(8)]
@@ -182,8 +211,12 @@ def test_the_stored_call_precedes_its_result_on_replay(contents, call_id):
 # ---------------------------------------------------------------------------
 
 
-async def _preprocess(monkeypatch, store_flag):
-    """Run the real request_preprocess with rendering faked; the store is real."""
+async def _preprocess(monkeypatch, store_flag, relayed):
+    """Run the real request_preprocess with rendering faked; the store is real.
+
+    A relayed turn is a generation-only request carrying the context worker's
+    prompt tokens, so nothing is rendered.
+    """
     import tensorrt_llm.serve.responses_utils as ru
 
     store = ConversationHistoryStore()
@@ -219,34 +252,127 @@ async def _preprocess(monkeypatch, store_flag):
         ResponsesRequest, "to_sampling_params", lambda self, **kw: SimpleNamespace()
     )
 
-    request = ResponsesRequest(
-        model="m",
-        input="next turn",
-        previous_response_id="resp_prev",
-        store=store_flag,
-        request_id="resp_new",
+    earlier = [
+        {"role": "user", "content": "earlier turn"},
+        {"role": "assistant", "content": "earlier answer"},
+    ]
+    # Two turns branch from resp_prev and overlap: both are preprocessed
+    # before either completes.
+    requests = []
+    for request_id, text in (("resp_new", "next turn"), ("resp_other", "other turn")):
+        relay = (
+            dict(
+                disaggregated_params=DisaggregatedParams(request_type="generation_only"),
+                prompt_token_ids=[1, 2, 3],
+            )
+            if relayed
+            else {}
+        )
+        request = ResponsesRequest(
+            model="m",
+            input=text,
+            previous_response_id="resp_prev",
+            store=store_flag,
+            request_id=request_id,
+            **relay,
+        )
+        await request_preprocess(
+            request=request,
+            prev_response=None,
+            conversation_store=store,
+            enable_store=True,
+            use_harmony=False,
+            tokenizer=None,
+            model_config=None,
+            processor=None,
+            reasoning_parser=None,
+        )
+        assert (request._messages_to_store is not None) == store_flag
+        if request_id == "resp_new":
+            seen = request._messages_to_store if relayed else captured["messages"]
+            saw_prior = any(m.get("content") == "earlier answer" for m in seen)
+        requests.append(request)
+    # Nothing is stored before generation returns, so a refused request, or
+    # a streamed one (it never reaches create_response), leaves the previous
+    # conversation as it was.
+    assert "resp_new" not in store.response_to_conversation
+    assert await store.get_conversation_history("resp_prev") == earlier
+
+    def answer(request):
+        return {"role": "assistant", "content": f"answer to {request.input}"}
+
+    monkeypatch.setattr(
+        ru,
+        "_create_response",
+        lambda **kw: (SimpleNamespace(id=kw["request"].request_id), [answer(kw["request"])]),
     )
-    await request_preprocess(
-        request=request,
-        prev_response=None,
-        conversation_store=store,
-        enable_store=True,
-        use_harmony=False,
-        tokenizer=None,
-        model_config=None,
-        processor=None,
-        reasoning_parser=None,
-    )
-    saw_prior = any(m.get("content") == "earlier answer" for m in captured["messages"])
+    # The later-preprocessed turn completes first.
+    for request in reversed(requests):
+        await ru.create_response(
+            request=request,
+            sampling_params=None,
+            model_name="m",
+            conversation_store=store,
+            generation_result=object(),
+            enable_store=True,
+            use_harmony=False,
+        )
     persisted = "resp_new" in store.response_to_conversation
+    if persisted:
+        # Each turn has its own history; neither changes resp_prev's or the
+        # other's.
+        for request in requests:
+            assert await store.get_conversation_history(request.request_id) == [
+                *earlier,
+                {"role": "user", "content": request.input},
+                answer(request),
+            ]
+        assert await store.get_conversation_history("resp_prev") == earlier
     return saw_prior, persisted
 
 
-@pytest.mark.parametrize("store_flag", [False, True])
-def test_prior_context_is_read_whether_or_not_the_turn_is_stored(monkeypatch, store_flag):
-    saw_prior, persisted = asyncio.run(_preprocess(monkeypatch, store_flag=store_flag))
+@pytest.mark.parametrize(
+    "store_flag,relayed",
+    [(False, False), (True, False), (True, True)],
+    ids=["off", "on", "relayed"],
+)
+def test_prior_context_is_read_whether_or_not_the_turn_is_stored(monkeypatch, store_flag, relayed):
+    """The turn is stored, input and output together, once generation returns."""
+    saw_prior, persisted = asyncio.run(
+        _preprocess(monkeypatch, store_flag=store_flag, relayed=relayed)
+    )
     assert saw_prior
     assert persisted == store_flag
+
+
+def test_a_stored_harmony_turn_keeps_its_history_without_reasoning(monkeypatch) -> None:
+    """The Harmony path captures the turn's history, minus analysis messages."""
+    from openai_harmony import Message, Role
+
+    import tensorrt_llm.serve.responses_utils as ru
+
+    monkeypatch.setattr(ru, "_render_for_completion", lambda messages: [1, 2, 3])
+    earlier = [
+        Message.from_role_and_content(Role.USER, "earlier turn"),
+        Message.from_role_and_content(Role.ASSISTANT, "thinking").with_channel("analysis"),
+        Message.from_role_and_content(Role.ASSISTANT, "earlier answer").with_channel("final"),
+    ]
+    request = ResponsesRequest(model="m", input="next turn", request_id="resp_new")
+    tokens = asyncio.run(
+        ru._create_input_tokens_harmony(
+            request=request,
+            prev_response=SimpleNamespace(output=[]),
+            prev_msgs=earlier,
+            conversation_store=None,
+            enable_store=True,
+        )
+    )
+    assert tokens == [1, 2, 3]
+    assert request._messages_to_store == [
+        earlier[0],
+        earlier[2],
+        Message.from_role_and_content(Role.USER, "next turn"),
+    ]
 
 
 def _server_up_to_preprocess(monkeypatch):

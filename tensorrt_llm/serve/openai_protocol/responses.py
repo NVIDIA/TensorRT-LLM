@@ -277,6 +277,10 @@ class ResponsesRequest(OpenAIBaseModel):
 
     # doc: end-responses-extra-params
     _resolved_thinking: Optional[bool] = PrivateAttr(default=None)
+    # The turn's history: the previous response's messages and this input.
+    # Stored with the response once generation returns a result, including a
+    # cancelled or timed-out one; a request refused before then stores nothing.
+    _messages_to_store: Optional[list] = PrivateAttr(default=None)
 
     @field_validator("prompt_token_ids_b64")
     @classmethod
