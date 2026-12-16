@@ -90,6 +90,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
+from typing_extensions import NotRequired, TypedDict
 
 from tensorrt_llm.functional import PositionEmbeddingType, RopeEmbeddingUtils
 from tensorrt_llm.logger import logger
@@ -524,6 +525,36 @@ def _rmsnorm_rope_batched(
     if rope_head_dim > 0:
         t = _rope_last_dims_batched(t, rope_head_dim, freqs_cis, inverse=inverse_rope)
     return t
+
+
+class _DSparkAttentionWeights(TypedDict):
+    wq_a: torch.Tensor | None
+    q_norm_w: torch.Tensor
+    wq_b: torch.Tensor | Callable[[torch.Tensor], torch.Tensor]
+    wkv: torch.Tensor | None
+    kv_norm_w: torch.Tensor
+    wo_a: torch.Tensor | None
+    wo_b: torch.Tensor | Callable[[torch.Tensor], torch.Tensor]
+    attn_sink: torch.Tensor
+    qkv_proj: NotRequired[Callable[[torch.Tensor], torch.Tensor] | None]
+    o_a_proj: NotRequired[torch.Tensor | None]
+    o_a_scale: NotRequired[torch.Tensor | None]
+    o_a_dequant: NotRequired[torch.Tensor | None]
+    use_fused_output_projection: NotRequired[bool]
+    use_fused_qkv_input_projection: NotRequired[bool]
+    use_fused_q_input_projection: NotRequired[bool]
+
+
+class _DSparkAttentionParams(TypedDict):
+    n_heads: int
+    head_dim: int
+    rope_head_dim: int
+    n_groups: int
+    o_lora_rank: int
+    window_size: int
+    eps: float
+    softmax_scale: float
+    q_b_norm_enabled: NotRequired[bool]
 
 
 def dspark_attention_forward(
@@ -1730,7 +1761,7 @@ class CompactTPArgmax:
         unsupported metadata returns None before any GEMM or collective. All TP
         ranks must enter the same statically guarded path; ``all_rank_num_tokens``
         (every attention-DP rank's draft tokens) selects the attention-DP group's split head.
-        ``next_tokens``: the fused Markov chain also writes ``self.next_new_tokens``.
+        ``next_tokens``: fused Markov paths also write ``self.next_new_tokens``.
         """
         self.next_new_tokens = None
         supported = (
@@ -1874,6 +1905,22 @@ class CompactTPArgmax:
                 base = head.apply_linear(normalized, head.bias)
             # The chain kernels read BF16 logits; a head with an FP32 output dtype is rounded here.
             base = base.to(torch.bfloat16)
+            if (
+                batch == 1
+                and 1 < block_size == base.shape[1]
+                and ranks == 1
+                and local_vocab == vocab
+            ):
+                from ..speculative.dspark_markov_chain import try_unsharded_markov_chain
+
+                chain = try_unsharded_markov_chain(
+                    base, self._w2, self._w1, bonus_tokens, next_tokens
+                )
+                if chain is not None:
+                    tokens, self.next_new_tokens = chain
+                    if not capturing:
+                        self._warmed_shapes.add(warmup_key)
+                    return tokens
             workspace = self.markov_workspace
             if (
                 ranks > 1
@@ -2165,6 +2212,7 @@ class DSv4DSparkBlock(DeepseekV4DecoderLayer):
     and only the last stage owns the draft heads, matching the ``mtp.*`` schema.
     """
 
+    _dspark_attn: _DSparkAttentionWeights
     uses_hc_head = True
 
     @staticmethod
@@ -2534,18 +2582,17 @@ class DSv4DSparkDraftModel(nn.Module):
         # reference ``inference/model.py`` ``Attention.__init__``. ``head_dim`` is
         # the MLA latent (MQA) dim; ``softmax_scale = head_dim ** -0.5``; the dense
         # draft disables YaRN and uses the base ``rope_theta``.
-        self._attn_params = dict(
+        head_dim = int(getattr(config, "head_dim", config.kv_lora_rank + config.qk_rope_head_dim))
+        self._attn_params = _DSparkAttentionParams(
             n_heads=int(config.num_attention_heads),
-            head_dim=int(
-                getattr(config, "head_dim", config.kv_lora_rank + config.qk_rope_head_dim)
-            ),
+            head_dim=head_dim,
+            softmax_scale=head_dim**-0.5,
             rope_head_dim=int(config.qk_rope_head_dim),
             n_groups=int(config.o_groups),
             o_lora_rank=int(config.o_lora_rank),
             window_size=int(getattr(config, "window_size", 128)),
             eps=float(config.rms_norm_eps),
         )
-        self._attn_params["softmax_scale"] = self._attn_params["head_dim"] ** -0.5
         self._rope_theta = float(getattr(config, "rope_theta", 10000.0))
         # Fixed-cap plain-RoPE table shared by the eager and CUDA-graph-safe
         # batched paths. It is built once per device and gathered/sliced by the
@@ -3635,6 +3682,7 @@ class DSv4DSparkDraftModel(nn.Module):
             and getattr(stage, "_mhc_split", None) is not None
             and stage._mhc_split(T * block)
         )
+        attn_pre = ffn_pre = None
         attn_coeff_event = ffn_coeff_event = None
         if (deferred_in is not None or defer_out) and not split:
             raise ValueError("Deferred draft MoE boundaries require split mHC boundaries")
@@ -4328,7 +4376,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 return self._block_dequant(weight, scale, block=self.checkpoint_fp8_block_size)
 
             stage._dspark_context_wkv_slice = None
-            stage._dspark_attn = dict(
+            stage._dspark_attn = _DSparkAttentionWeights(
                 wq_a=dequant("wq_a"),
                 q_norm_w=weights[f"{prefix}q_norm.weight"].to(device=device, dtype=torch.bfloat16),
                 wq_b=dequant("wq_b"),
@@ -4401,7 +4449,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 projection = attn.kv_a_proj_with_mqa
                 projection.prepare_output_slice(q_lora_rank, q_lora_rank + head_dim)
                 stage._dspark_context_wkv_slice = (projection, q_lora_rank, q_lora_rank + head_dim)
-            stage._dspark_attn = dict(
+            stage._dspark_attn = _DSparkAttentionWeights(
                 wq_a=None,
                 q_norm_w=attn.q_a_layernorm.weight,
                 wq_b=attn.q_b_proj,
@@ -6012,6 +6060,7 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
             key="mla_dspark_block_decode_variant",
         )
         # Eager path only: dense key mask over the gathered context.
+        key_valid = None
         if not use_kernel:
             if paged:
                 page_tables = page_tables.long()

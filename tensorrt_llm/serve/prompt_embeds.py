@@ -15,7 +15,6 @@ started with ``--enable_prompt_embeds``. Decoding is bounded by
 and runs off the event loop.
 """
 
-import os
 import sys
 import uuid
 from dataclasses import dataclass
@@ -25,6 +24,7 @@ import torch
 
 from tensorrt_llm.inputs.prompt_embeds import PLACEHOLDER_TOKEN_ID  # noqa: F401 (re-exported)
 from tensorrt_llm.inputs.utils import load_base64_tensor_sized
+from tensorrt_llm.serve import envs
 
 if TYPE_CHECKING:
     from starlette.requests import Request
@@ -58,7 +58,7 @@ def prompt_embeds_max_bytes() -> int:
         ValueError: ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` is set but is not a
             positive integer of at most ``sys.maxsize``.
     """
-    value = os.environ.get(PROMPT_EMBEDS_MAX_BYTES_ENV)
+    value = envs.TRTLLM_PROMPT_EMBEDS_MAX_BYTES
     if value is None:
         return DEFAULT_PROMPT_EMBEDS_MAX_BYTES
     try:

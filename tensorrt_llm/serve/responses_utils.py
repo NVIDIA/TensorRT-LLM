@@ -4,7 +4,6 @@
 
 import asyncio
 import json
-import os
 import re
 import time
 import uuid
@@ -71,6 +70,7 @@ from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.llmapi.tokenizer import TokenizerBase, TransformersTokenizer
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
@@ -107,12 +107,6 @@ REASONING_EFFORT = {
     "low": ReasoningEffort.LOW,
 }
 
-# Set TRTLLM_RESPONSES_DEBUG=1 to log each parsed input item and the full
-# prompt handed to the model. Off by default: it prints whole
-# conversations, so it is a debugging aid rather than something to leave
-# enabled on a shared server.
-ENABLE_RESPONSES_DEBUG_MSG = os.environ.get("TRTLLM_RESPONSES_DEBUG") == "1"
-
 # The parameter a freeform custom tool is described with; see
 # _get_chat_completion_function_tools and _tool_call_output_item.
 CUSTOM_TOOL_INPUT_ARG = "input"
@@ -134,8 +128,12 @@ class StreamedItem:
     text: str = ""
 
 
+# Set TRTLLM_RESPONSES_DEBUG=1 to log each parsed input item and the full
+# prompt handed to the model. Off by default: it prints whole
+# conversations, so it is a debugging aid rather than something to leave
+# enabled on a shared server.
 def _responses_debug_log(msg):
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         logger.info(msg)
 
 
@@ -290,7 +288,7 @@ class ConversationHistoryStore:
         resp_id = resp.id
         _responses_debug_log(
             f"ConversationHistoryStore storing resp: {resp_id}")
-        if ENABLE_RESPONSES_DEBUG_MSG:
+        if envs.TRTLLM_RESPONSES_DEBUG:
             _responses_debug_log(f" -> resp_msgs:")
             for msg in resp_msgs:
                 _responses_debug_log(f" -> {msg}")
@@ -347,7 +345,7 @@ class ConversationHistoryStore:
             None
         """
         _responses_debug_log(f"ConversationHistoryStore storing msg:")
-        if ENABLE_RESPONSES_DEBUG_MSG:
+        if envs.TRTLLM_RESPONSES_DEBUG:
             for msg in msgs:
                 _responses_debug_log(f" -> {msg}")
 
@@ -599,7 +597,7 @@ def _construct_harmony_messages(
 
 def _render_for_completion(messages: list[Message]) -> list[int]:
     conversation = Conversation.from_messages(messages)
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         _responses_debug_log("Rendering conversation:")
         _responses_debug_log(conversation.to_json())
     token_ids = _get_encoding().render_conversation_for_completion(
@@ -1699,7 +1697,7 @@ async def request_preprocess(
     prev_response_id = request.previous_response_id
 
     # TODO: better way to enable metrics
-    if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
+    if len(envs.TRTLLM_KVCACHE_TIME_OUTPUT_PATH) > 0:
         sampling_params.return_perf_metrics = True
 
     prev_msgs = []
@@ -1759,7 +1757,7 @@ async def request_preprocess(
                             request, model_type=model_type),
                     ))
 
-    if ENABLE_RESPONSES_DEBUG_MSG:  # decoding is not free; skip it otherwise
+    if envs.TRTLLM_RESPONSES_DEBUG:  # decoding is not free; skip it otherwise
         if isinstance(input_tokens, dict):
             prompt_text = (input_tokens.get("prompt")
                            if "prompt" in input_tokens else _decode_tokens(
@@ -2223,7 +2221,7 @@ def _create_output_content_harmony(
     output_messages = _parse_output_tokens(final_res.outputs[0].token_ids)
     output_content = []
 
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         _responses_debug_log(f"output messages: {len(output_messages)}")
         for msg in output_messages:
             _responses_debug_log(f" -> {msg.to_json()}")
@@ -3054,6 +3052,7 @@ def _generate_streaming_event(
     if calls:
         yield from _close_open_item(streaming_events_helper)
 
+    call_fragments = None
     if incremental_calls:
         call_fragments = streaming_events_helper.tool_call_fragments(output_idx)
         _accumulate_tool_call_fragments(call_fragments, calls)
@@ -3497,6 +3496,7 @@ async def guard_responses_stream(
                 text = tail + chunk
                 delimiter, markers = _sse_delimiter_and_markers(text)
                 events_sent += text.count(delimiter) - tail.count(delimiter)
+                frame_rest = 0
                 if in_terminal_frame:
                     # A delimiter that ends the frame takes a byte of this chunk.
                     frame_rest = max(len(tail) - len(delimiter) + 1, 0)

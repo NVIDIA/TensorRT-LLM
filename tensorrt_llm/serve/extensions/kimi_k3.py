@@ -23,12 +23,12 @@ request fields and adapts a replayed conversation to the way the K3 renderer
 binds tool results to their calls.
 """
 
-import os
 import re
 from itertools import groupby
 from typing import Any, Dict, List, Optional, Union
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam,
     ChatCompletionRequest,
@@ -56,7 +56,7 @@ def enforce_kimi_param_policy(request: Union[ChatCompletionRequest, ResponsesReq
     and top_p. Off unless ``TRTLLM_KIMI_PARAM_POLICY=1``, so deployments keep
     accepting the requests they accept without the policy.
     """
-    if os.getenv("TRTLLM_KIMI_PARAM_POLICY", "0") != "1":
+    if not envs.TRTLLM_KIMI_PARAM_POLICY:
         return
     if request.top_p is None or request.top_p == 1.0:
         # None would fall back to 1.0 in to_sampling_params; an explicit 1.0

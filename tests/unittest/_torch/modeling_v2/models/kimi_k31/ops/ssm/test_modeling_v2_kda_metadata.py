@@ -13,8 +13,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_metadata import KdaMetadata
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -30,7 +30,8 @@ class _ReplayCacheManager:
 
     def __init__(self, capacity: int) -> None:
         self._state_indices_buffer = DeviceCopyBuffer(
-            torch.zeros(capacity, dtype=torch.int32, device="cuda")
+            torch.zeros(capacity, dtype=torch.int32, device="cuda"),
+            site=CopySite.RECURRENT_STATE_INDICES,
         )
 
     def set_slots(self, slots: list[int]) -> None:

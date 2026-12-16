@@ -155,6 +155,10 @@ You can then send OpenAI-compatible requests, such as via curl or API clients, t
 
 `trtllm-serve` renders the chat template itself and marks the resulting `TextPrompt` with `chat_template_applied`, as do the multimodal prompt builders in `tensorrt_llm.inputs.utils`. An input processor that would otherwise apply the chat template to a raw `prompt` should use such a prompt verbatim; see `TextPrompt` in `tensorrt_llm/inputs/data.py`.
 
+### Precomputed embeddings
+
+Qwen2.5-VL, Qwen3-VL and Qwen3.5 accept image and video encoder output computed ahead of time in place of the raw media: `multi_modal_embeddings` in the LLM API (see [Prompt Embeddings](prompt-embeds.md#precomputed-image-and-video-embeddings)) and `image_embeds` / `video_embeds` chat parts in [`trtllm-serve`](../../source/commands/trtllm-serve/trtllm-serve.rst).
+
 ### Input processing and encoder metrics
 
 Enable the existing metrics options in the serving YAML:

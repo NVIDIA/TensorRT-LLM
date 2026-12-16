@@ -1957,35 +1957,36 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
         # Consumers that read UE8M0 scales from the FP32 K128 layout (e.g. the
         # fused shared FC12 kernel) ask for the rounding alone.
         round_to_ue8m0 = getattr(module, "round_block_scales_to_ue8m0", False)
-        if use_deep_gemm_layout or use_indexer_q_cutedsl_layout or round_to_ue8m0:
-            weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
-                                                        module.weight_scale)
-            if use_deep_gemm_layout and _uses_fp8_small_m_gemm(module):
-                # The small-M kernel reads the power-of-two 128x128 scales as FP32.
-                _set_weight_scale_block128(module, weight_scale)
+        if not (use_deep_gemm_layout or use_indexer_q_cutedsl_layout
+                or round_to_ue8m0):
+            return
+        weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
+                                                    module.weight_scale)
+        if use_deep_gemm_layout and _uses_fp8_small_m_gemm(module):
+            # The small-M kernel reads the power-of-two 128x128 scales as FP32.
+            _set_weight_scale_block128(module, weight_scale)
 
-            if use_indexer_q_cutedsl_layout:
-                # Native SM100 MXF8 MMA consumes one scale per 32 K values.
-                # The checkpoint/production quantization contract remains
-                # 128x128: expand each row block and repeat each K scale four
-                # times, then materialize CUTLASS/CuTe's 128x4 swizzle once at
-                # weight-load time.
-                n = weight.shape[0]
-                scale_cutedsl = weight_scale.repeat_interleave(128, dim=0)[:n]
-                scale_cutedsl = scale_cutedsl.repeat_interleave(4, dim=1)
-                scale_cutedsl = torch.ops.trtllm.block_scale_interleave(
-                    scale_cutedsl.to(torch.float8_e8m0fnu).view(torch.uint8))
-                module.register_buffer(
-                    "indexer_q_weight_scale_cutedsl",
-                    scale_cutedsl,
-                    persistent=False,
-                )
-                module.register_buffer(
-                    "indexer_q_alpha_cutedsl",
-                    torch.ones((1, ), dtype=torch.float32,
-                               device=weight.device),
-                    persistent=False,
-                )
+        if use_indexer_q_cutedsl_layout:
+            # Native SM100 MXF8 MMA consumes one scale per 32 K values.
+            # The checkpoint/production quantization contract remains
+            # 128x128: expand each row block and repeat each K scale four
+            # times, then materialize CUTLASS/CuTe's 128x4 swizzle once at
+            # weight-load time.
+            n = weight.shape[0]
+            scale_cutedsl = weight_scale.repeat_interleave(128, dim=0)[:n]
+            scale_cutedsl = scale_cutedsl.repeat_interleave(4, dim=1)
+            scale_cutedsl = torch.ops.trtllm.block_scale_interleave(
+                scale_cutedsl.to(torch.float8_e8m0fnu).view(torch.uint8))
+            module.register_buffer(
+                "indexer_q_weight_scale_cutedsl",
+                scale_cutedsl,
+                persistent=False,
+            )
+            module.register_buffer(
+                "indexer_q_alpha_cutedsl",
+                torch.ones((1, ), dtype=torch.float32, device=weight.device),
+                persistent=False,
+            )
 
         if use_deep_gemm_layout:
             transformed_scale = transform_sf_into_required_layout(
@@ -3831,17 +3832,20 @@ def mxfp8_gemm_backend_override() -> Optional[str]:
     return backend
 
 
-# FlashInfer's CuTe DSL quantizer writes the same bytes as the native op and
-# takes less GPU time at every size, but about 9 us more host time per call;
-# from this many rows on, the GPU saving outweighs it.
+# Above this threshold, the GPU savings cover about 9 us of extra host time.
 _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS = 8192
+
+
+def uses_cute_dsl_mxfp8_quantization(rows: int) -> bool:
+    """Select the eager activation quantizer. Native scaling can flush subnormal values."""
+    return (IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE and not is_torch_compiling()
+            and rows >= _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS)
 
 
 def mxfp8_quantize_activation(
         input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """MXFP8-quantize an eager 2-D activation with swizzled scales."""
-    if (IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE and not is_torch_compiling()
-            and input.shape[0] >= _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS):
+    if uses_cute_dsl_mxfp8_quantization(input.shape[0]):
         return MXFP8QuantizeRunner(
             input.dtype)([input], tactic=MXFP8QuantizeRunner.CUTE_DSL)
     return torch.ops.trtllm.mxfp8_quantize(input, True)
@@ -3867,6 +3871,15 @@ def flashinfer_mxfp8_decode_graph_capture_active() -> bool:
     return _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
 
 
+FLASHINFER_MXFP8_AUTOTUNE_SKIP_OPS = frozenset({"trtllm_batch_decode_mla"})
+"""FlashInfer ops ``flashinfer_mxfp8_autotune`` keeps out of profiling.
+
+``trtllm_batch_decode_mla``: FlashInfer profiles MLA decode with page tables of random
+pages below ``kv_cache.shape[0]``, the attention extent, which with KV pool rebalancing
+is a bound the pool may grow into, not the mapped pool. The trtllm-gen backend TRT-LLM
+calls it with has one tactic, so skipping it loses no tuning."""
+
+
 @contextmanager
 def flashinfer_mxfp8_autotune() -> Iterator[None]:
     """Tune FlashInfer MXFP8 tactics while enabling auto-dispatched calls."""
@@ -3874,7 +3887,8 @@ def flashinfer_mxfp8_autotune() -> Iterator[None]:
 
     token = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.set(True)
     try:
-        with autotune(), no_eager_forks():
+        with autotune(skip_ops=set(
+                FLASHINFER_MXFP8_AUTOTUNE_SKIP_OPS)), no_eager_forks():
             yield
     finally:
         _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.reset(token)
@@ -4950,6 +4964,10 @@ class Linear(nn.Module):
                 slice_start, slice_end = self.tp_sharding
             elif isinstance(self.tp_sharding, dict):
                 slice_start, slice_end = self.tp_sharding[name]
+            else:
+                raise TypeError(
+                    f"Unsupported tensor-parallel sharding: {type(self.tp_sharding)}"
+                )
 
             if scale_span:
                 assert slice_end % scale_span == 0 and slice_start % scale_span == 0
