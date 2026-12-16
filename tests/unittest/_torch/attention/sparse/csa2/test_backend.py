@@ -1553,8 +1553,7 @@ def test_prims_ts_packed_context_and_output(
         stored.fill_(0x5A)
         full = torch.empty_like(stored)
         decode_main_bank(main, metadata.prims_ts_main_bank, full)
-    actual = _helper_forward(attn, q.flatten(1), metadata, args)
-    if main_bank == "selected":
+        actual = _helper_forward(attn, q.flatten(1), metadata, args)
         # Logical rows 7 and 3 + 17 k are never selected; the others decode as a full bank.
         chosen = torch.zeros(512, device="cuda", dtype=torch.bool)
         chosen[main_logical[main_logical >= 0].unique()] = True
@@ -1562,6 +1561,8 @@ def test_prims_ts_packed_context_and_output(
         torch.testing.assert_close(stored[chosen], full[chosen], atol=0, rtol=0)
         assert bool((stored[~chosen] == 0x5A).all())
         assert torch.count_nonzero(main_bank_marks(arenas, q.device, 512)) == 0
+    else:
+        actual = _helper_forward(attn, q.flatten(1), metadata, args)
     assert actual.data_ptr() == args.output.data_ptr()
     assert metadata.shared_plan is None
     formats = {key[5] for key in metadata.fmha_plan_caches["csa2_prims_ts"]}

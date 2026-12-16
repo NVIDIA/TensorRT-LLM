@@ -137,6 +137,7 @@ async def guard_responses_stream(
                 text = tail + chunk
                 delimiter, markers = _sse_delimiter_and_markers(text)
                 events_sent += text.count(delimiter) - tail.count(delimiter)
+                frame_rest = 0
                 if in_terminal_frame:
                     # A delimiter that ends the frame takes a byte of this chunk.
                     frame_rest = max(len(tail) - len(delimiter) + 1, 0)
@@ -149,8 +150,6 @@ async def guard_responses_stream(
                 # Only a whole terminal frame completes the stream; a client
                 # cut off inside it has not received the response.
                 if in_terminal_frame:
-                    # Both paths that set or preserve in_terminal_frame set frame_rest.
-                    # pyrefly: ignore [unbound-name]
                     completed = text.find(delimiter, frame_rest) >= 0
                 tail = text[-_SSE_TAIL_LENGTH:]
             yield chunk

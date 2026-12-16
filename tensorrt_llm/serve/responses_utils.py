@@ -2973,6 +2973,7 @@ def _generate_streaming_event(
     if calls:
         yield from _close_open_item(streaming_events_helper)
 
+    call_fragments = None
     if incremental_calls:
         call_fragments = streaming_events_helper.tool_call_fragments(output_idx)
         _accumulate_tool_call_fragments(call_fragments, calls)

@@ -144,6 +144,39 @@ def bind_projection(weight: Any) -> Callable[..., torch.Tensor]:
     return partial(_quantized_projection, weight=weight)
 
 
+def _verify_single_node_tp8_mpi(world_size: int) -> bool:
+    """Return True for an unsplit host-local MPI session, False for a valid split session."""
+    from mpi4py import MPI
+
+    from tensorrt_llm import _bootstrap
+    from tensorrt_llm._utils import global_mpi_size, mpi_disabled, mpi_rank, mpi_world_size
+    from tensorrt_llm.bindings import BuildInfo, MpiComm
+
+    libs = getattr(torch.classes, "loaded_libraries", ())
+    has_th = any(os.path.basename(p) in ("libth_common.so", "th_common.dll") for p in libs)
+    ready = (
+        not mpi_disabled()
+        and os.getenv("TRT_LLM_NO_LIB_INIT", "0") != "1"
+        and BuildInfo.ENABLE_MULTI_DEVICE
+        and getattr(_bootstrap, "_inited", False)
+        and has_th
+        and MPI.Is_initialized()
+        and not MPI.Is_finalized()
+    )
+    if not ready or mpi_world_size() != world_size or global_mpi_size() < world_size:
+        raise RuntimeError("Single-node 8-rank TP requires an initialized MPI instance.")
+    if MpiComm.size() != world_size or MpiComm.rank() != mpi_rank():
+        raise RuntimeError("Single-node 8-rank TP requires a synchronized C++ MPI session.")
+    if global_mpi_size() > world_size:
+        return False
+    local_size = MpiComm.local_size()
+    if local_size != world_size:
+        raise RuntimeError(
+            f"Single-node 8-rank TP requires {world_size} local MPI ranks; got {local_size}."
+        )
+    return True
+
+
 class ShortcutDecoder(DecoderModel):
     # Sparse prefill constructs per-request plans from host context lengths.
     supports_prefill_cuda_graph = False
@@ -177,6 +210,7 @@ class ShortcutDecoder(DecoderModel):
         if mapping.tp_size > 1:
             if self.tp_size > 1 and not self.deterministic_allreduce:
                 raw_strategy = getattr(model_config, "allreduce_strategy", AllReduceStrategy.AUTO)
+                raw_strategy = AllReduceStrategy.AUTO if raw_strategy is None else raw_strategy
                 strategy = (
                     AllReduceStrategy[raw_strategy.upper()]
                     if isinstance(raw_strategy, str)
@@ -186,13 +220,38 @@ class ShortcutDecoder(DecoderModel):
                     raise ValueError(
                         f"allreduce_strategy={strategy.name} is not supported by ShortcutDecoder."
                     )
-                if strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
+                tp_spans_nodes = any(
+                    mapping.get_node_rank(r) != mapping.node_rank for r in mapping.tp_group
+                )
+                is_8gpu_tp = mapping.world_size == 8 and self.tp_size == 8
+                if tp_spans_nodes or (is_8gpu_tp and strategy == AllReduceStrategy.NCCL_SYMMETRIC):
+                    if strategy not in (AllReduceStrategy.AUTO, AllReduceStrategy.NCCL):
+                        scope = "across nodes" if tp_spans_nodes else "for 8-rank attention-TP"
+                        logger.warning_once(
+                            f"Nemotron Shortcut runs allreduce_strategy={strategy.name} as NCCL "
+                            f"{scope}.",
+                            key=f"shortcut_allreduce_nccl_{scope}_{strategy.name}",
+                        )
+                    strategy = AllReduceStrategy.NCCL
+                elif strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
                     logger.warning_once(
                         f"Nemotron Shortcut runs allreduce_strategy={strategy.name} as AUTO; "
                         f"its attention-TP all-reduce has no {strategy.name} kernel.",
                         key=f"shortcut_allreduce_{strategy.name}",
                     )
                     strategy = AllReduceStrategy.AUTO
+                if is_8gpu_tp and not tp_spans_nodes and strategy != AllReduceStrategy.NCCL:
+                    if not _verify_single_node_tp8_mpi(mapping.world_size):
+                        if strategy != AllReduceStrategy.AUTO:
+                            raise RuntimeError(
+                                "Single-node 8-rank TP IPC requires an unsplit MPI instance."
+                            )
+                        logger.warning_once(
+                            "Nemotron Shortcut runs allreduce_strategy=AUTO as NCCL in a split "
+                            "MPI session.",
+                            key="shortcut_allreduce_nccl_split_mpi_AUTO",
+                        )
+                        strategy = AllReduceStrategy.NCCL
                 ar_strategy = int(strategy)
             else:
                 ar_strategy = int(AllReduceStrategy.NCCL)
