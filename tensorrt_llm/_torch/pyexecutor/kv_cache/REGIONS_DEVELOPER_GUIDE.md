@@ -139,8 +139,8 @@ Every provider follows the same contract:
 | Case | Storage |
 |---|---|
 | Own slots (Mamba2, GDN Triton / CuTe / fused verify, KDA including Kimi K3 draft records) | `replay_state` (`REQUEST`, `NEVER`) over the local recurrent layers, `fixed_slot_count = ceil(IndexMapper capacity / max_util_for_resume)` |
-| Shared slots (GDN FlashInfer ring, GLM5Next draft records, Kimi K3 SM107 and K3.1 replay) | `shared_buffers()` adds the replay buffers to the layer's `SsmLayerConfig`, and they follow the recurrent state's life cycle |
-| Disaggregated context server | The manager omits the replay provider. Kimi K3 still declares its recurrent region on ranks with local KDA layers. |
+| Shared slots (GDN FlashInfer ring, GLM5Next draft records, Kimi K3 SM107 and K3.1 replay, `K3UllCacheManager` checkpoints) | `shared_buffers()` adds the replay buffers to the layer's `SsmLayerConfig`. They use the recurrent state's slot index and lifecycle. |
+| Disaggregated context server | The manager omits the replay provider. Only Kimi K3 managers with independent replay slots declare `recurrent_state` on ranks with local KDA layers. |
 
 The provider binds the replay views (`bind_replay_pool`) before the state's `bind()`, keeps each
 request's replay slot (the manager's `replay_layer_group_id`, `get_replay_state_indices` and
@@ -234,7 +234,10 @@ If the cursor loses its checkpoint at 64, this example has no reusable prefix.
 On targets with independent replay slots, Kimi K3 declares `recurrent_state` on every rank with local KDA layers.
 This includes context workers and runs without speculative decoding.
 Kimi declares this region before the MLA and replay regions, so its group ID remains stable when replay is absent.
-GLM5Next, Kimi K3 SM107 and Kimi K3.1 keep their base recurrent state in layer buffers.
+
+GLM5Next and Kimi managers with shared slots keep their base recurrent state in layer buffers.
+`KimiK3Sm107CacheManager`, `K31HybridCacheManager` and [`K3UllCacheManager`](../../modeling_v2/models/kimi_k3_vl/ops/cache/k3_ull_cache_manager.py) set `_replay_shares_state_slot = True`.
+On SM107 Helix16, `K3UllCacheManager` uses one slot index for the live KDA state, speculative checkpoints and accepted draft count.
 
 | Property | KDA checkpoint |
 |---|---|
@@ -255,7 +258,7 @@ The matrix and convolution history suffice to resume the prompt. Each reader ini
 
 ## The KDA replay region
 
-`KDAReplayRegion` declares `replay_state` from the geometry supplied by `KDAReplayState`.
+`KDAReplayRegion` declares `replay_state` only for independent slots, using the geometry from `KDAReplayState`.
 Kimi K3 and GLM5Next compose this provider in their model-specific cache managers and register it
 through `_region_providers()`. The provider declares the planes and capacity. The manager binds the replay views after native pool allocation.
 
