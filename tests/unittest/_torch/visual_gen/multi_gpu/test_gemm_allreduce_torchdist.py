@@ -19,7 +19,10 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from utils.util import skip_pre_blackwell
 
-from tensorrt_llm._torch.custom_ops.torch_custom_ops import Fp4GemmAllreduceRunner
+from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
+    Fp4GemmAllreduceRunner,
+    GemmAllreduceRunner,
+)
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm.bindings import ipc_nvls_supported
@@ -837,6 +840,44 @@ def _prepared_worker(rank: int, world_size: int, port: int) -> None:
         torch.testing.assert_close(
             captured, torch.full_like(captured, -128 * world_size), rtol=0, atol=0
         )
+        if world_size == 2:
+            capacity = torch.ops.trtllm.gemm_allreduce_workspace_size()
+            row_bytes = weight.shape[0] * weight.element_size()
+            rows = capacity // row_bytes + 1
+            oversized = torch.ones(rows, weight.shape[1], device="cuda", dtype=weight.dtype)
+            with pytest.raises(
+                RuntimeError,
+                match=f"TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE to at least {rows * row_bytes} bytes",
+            ):
+                runner.run_prepared(oversized, weight, -1, token)
+
+            linear = Linear(
+                weight.shape[1] * world_size,
+                weight.shape[0],
+                bias=True,
+                dtype=torch.float16,
+                mapping=VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size),
+                tensor_parallel_mode=TensorParallelMode.ROW,
+                allreduce_strategy=AllReduceStrategy.NCCL,
+            ).cuda()
+            linear.weight.data.fill_(1)
+            linear.bias.data.fill_(0.5)
+            linear.prepare_fused_gemm_allreduce(oversized.device)
+            prepared_runner = linear._torch_dist_gemm_allreduce_runner
+            assert isinstance(prepared_runner, GemmAllreduceRunner)
+            assert prepared_runner._prepared_token is not None
+            with patch.object(
+                linear.quant_method, "apply", wraps=linear.quant_method.apply
+            ) as ordinary_call:
+                # The smaller call must reuse fusion after the real capacity failure.
+                for value in (oversized, inputs[0]):
+                    output = linear(value)
+                    assert output.shape == (value.shape[0], weight.shape[0])
+                    torch.testing.assert_close(
+                        output, torch.full_like(output, 256.5), rtol=0, atol=0
+                    )
+                    assert ordinary_call.call_count == 1
+                    assert linear.use_fused_gemm_allreduce
     finally:
         cleanup.close()
         if dist.is_initialized():

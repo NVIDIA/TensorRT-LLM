@@ -195,7 +195,9 @@ public:
             "GEMM+allreduce prepared binding does not match device, group, width, dtype or launch config");
         TORCH_CHECK(static_cast<size_t>(rows)
                 <= getPreferredWorkspaceSize() / (key.columns * c10::elementSize(key.output_dtype)),
-            "GEMM+allreduce input exceeds prepared workspace capacity");
+            "GEMM+allreduce input exceeds prepared workspace capacity; set "
+            "TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE to at least ",
+            static_cast<size_t>(rows) * key.columns * c10::elementSize(key.output_dtype), " bytes");
         return {found->second.workspace.get(), found->second.handle->getHandle()};
     }
 
@@ -789,6 +791,7 @@ private:
 
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
+    m.def("gemm_allreduce_workspace_size() -> int", []() { return static_cast<int64_t>(getPreferredWorkspaceSize()); });
     auto fp4Runner = m.class_<torch_ext::Fp4GemmAllreduceRunner>("Fp4GemmAllreduceRunner");
     fp4Runner.def(torch::init<at::ScalarType, int64_t, torch::List<int64_t>>());
 #ifdef USING_OSS_CUTLASS_ALLREDUCE_GEMM

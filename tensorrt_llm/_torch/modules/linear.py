@@ -4725,6 +4725,7 @@ class Linear(nn.Module):
         self.disable_deep_gemm = disable_deep_gemm
         self.enable_locality_domain_bf16_linear = enable_locality_domain_bf16_linear
         self._enable_gemm_allreduce_fusion = enable_gemm_allreduce_fusion
+        self._fused_gemm_allreduce_workspace_size = 0
         self.fused_weight_shard_indices_mapping = fused_weight_shard_indices_mapping
         # Store NVFP4 GEMM allowed backends configuration
         # Read from model_extra_attrs if not explicitly provided (allows config via llm_api_options)
@@ -5258,7 +5259,8 @@ class Linear(nn.Module):
 
     def forward(
         self,
-        input: Union[torch.Tensor, Fp4QuantizedTensor],
+        input: Union[torch.Tensor, Fp4QuantizedTensor, Tuple[torch.Tensor,
+                                                             torch.Tensor]],
         *,
         all_reduce_params: Optional[AllReduceParams] = None,
         lora_params: Optional[dict] = None,
@@ -5275,6 +5277,20 @@ class Linear(nn.Module):
                                         and lora_params is None)
             if use_fused_gemm_allreduce and all_reduce_params is not None:
                 use_fused_gemm_allreduce = all_reduce_params.enable_allreduce and all_reduce_params.fusion_op == AllReduceFusionOp.NONE
+            if (use_fused_gemm_allreduce
+                    and self._fused_gemm_allreduce_workspace_size > 0):
+                if isinstance(input, Fp4QuantizedTensor):
+                    input_tensor = input.fp4_tensor
+                elif isinstance(input, tuple):
+                    input_tensor = input[0]
+                else:
+                    input_tensor = input
+                output_bytes = (math.prod(input_tensor.shape[:-1]) *
+                                self.weight.shape[0] * self.dtype.itemsize)
+                # Capacity is agreed during setup. An oversized input falls
+                # back for this call without discarding the prepared binding.
+                use_fused_gemm_allreduce = (
+                    output_bytes <= self._fused_gemm_allreduce_workspace_size)
 
             bias = None if (self.tp_rank > 0) else self.bias
             fused_norm = None
@@ -5439,6 +5455,9 @@ class Linear(nn.Module):
             # Every rank agrees on slot exhaustion or TorchDist allocation OOM
             # during preparation and keeps this layer unfused.
             self.use_fused_gemm_allreduce = False
+        else:
+            self._fused_gemm_allreduce_workspace_size = (
+                torch.ops.trtllm.gemm_allreduce_workspace_size())
 
     def pre_reload_weights(self):
         self._output_slice_cache = None
@@ -5462,6 +5481,7 @@ class Linear(nn.Module):
     def _refresh_fused_gemm_allreduce(self) -> None:
         """Recompute the fused GEMM/all-reduce gate from final quantization."""
         self._gemm_allreduce_process_group = None
+        self._fused_gemm_allreduce_workspace_size = 0
         self.use_fused_gemm_allreduce = False
         if not all([
                 self.reduce_output,
