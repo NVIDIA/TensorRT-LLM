@@ -525,7 +525,9 @@ def test_generation_capture_agrees_on_sequence_family(
             ),
             forward_warmup=forward,
         )
-        runner._capture_generation_cuda_graphs(Mock())
+        runner._capture_generation_cuda_graphs(
+            ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: Mock(spec=KVCacheManagerV2)})
+        )
         live_graphs = []
         for prompt_len in (64, 320):
             for child_ids in ([], [101, 102]):
