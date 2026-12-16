@@ -762,6 +762,38 @@ class DFlashForCausalLM(nn.Module):
                 f"unavailable for {cls.__name__}: {reason}."
             )
 
+    def _resolve_target_hidden_size(self, pretrained_config) -> None:
+        """Set ``target_hidden_size`` from the draft config, before anything is built.
+
+        A drafter whose hidden_size differs from the target's, usually a narrower
+        one, has two extra bias-free linear layers:
+        - input_adapter maps the target's token embeddings to hidden_size
+          before the first draft layer.
+        - output_adapter maps the draft's output to target_hidden_size after
+          the final norm, so the target's LM head can read it.
+        Only generic DFlash drafters support them.
+        """
+        target_hidden_size = getattr(pretrained_config, "target_hidden_size", None)
+        if target_hidden_size is not None and target_hidden_size <= 0:
+            raise ValueError(
+                f"{type(self).__name__}: target_hidden_size must be positive, "
+                f"got {target_hidden_size}."
+            )
+        hidden_size = pretrained_config.hidden_size
+        self.target_hidden_size = target_hidden_size or hidden_size
+        if self.target_hidden_size == hidden_size:
+            return
+        dflash_config = getattr(pretrained_config, "dflash_config", None) or {}
+        is_dflash2 = not self._uses_lilicorr and is_dflash2_checkpoint(
+            getattr(pretrained_config, "architectures", None), dflash_config
+        )
+        if type(self) is not DFlashForCausalLM or is_dflash2:
+            raise NotImplementedError(
+                f"{type(self).__name__}: a drafter whose width differs from the target's (hidden_size="
+                f"{hidden_size}, target_hidden_size={self.target_hidden_size}) is supported only "
+                "for generic DFlash, not DFlash 2, LiLiCorr, DSpark or Laguna drafters."
+            )
+
     def __init__(self, draft_config, *, dflash_attention_backend: str = "AUTO"):
         """Build the draft model, resolving its architecture from the draft config
         (falling back to a model_type-derived name when the checkpoint uses a
@@ -769,6 +801,7 @@ class DFlashForCausalLM(nn.Module):
         super().__init__()
 
         pretrained_cfg = draft_config.pretrained_config
+        self._resolve_target_hidden_size(pretrained_cfg)
         try:
             DraftModelClass, _ = get_model_architecture(pretrained_cfg)
         except (RuntimeError, ConfigInputError, UnsupportedError):
@@ -918,29 +951,9 @@ class DFlashForCausalLM(nn.Module):
         self.mlp_convs = None
         self.candidate_selector = None
 
-        # A drafter whose hidden_size differs from the target's, usually a
-        # narrower one, has two extra bias-free linear layers:
-        # - input_adapter maps the target's token embeddings to hidden_size
-        #   before the first draft layer.
-        # - output_adapter maps the draft's output to target_hidden_size after
-        #   the final norm, so the target's LM head can read it.
-        target_hidden_size = getattr(pretrained_config, "target_hidden_size", None)
-        if target_hidden_size is not None and target_hidden_size <= 0:
-            raise ValueError(
-                f"{type(self).__name__}: target_hidden_size must be positive, "
-                f"got {target_hidden_size}."
-            )
-        self.target_hidden_size = target_hidden_size or pretrained_config.hidden_size
+        # Built in load_weights() for a drafter of another width than the target.
         self.input_adapter = None
         self.output_adapter = None
-        has_adapters = self.target_hidden_size != pretrained_config.hidden_size
-        if has_adapters and (type(self) is not DFlashForCausalLM or self._is_dflash2):
-            raise NotImplementedError(
-                f"{type(self).__name__}: a drafter whose width differs from the target's (hidden_size="
-                f"{pretrained_config.hidden_size}, target_hidden_size="
-                f"{self.target_hidden_size}) is supported only for generic DFlash, "
-                "not DFlash 2, LiLiCorr, DSpark or Laguna drafters."
-            )
 
         self.logits_processor = None  # Set by caller after construction
 
@@ -1373,11 +1386,14 @@ class DFlashForCausalLM(nn.Module):
             num_capture = len(self.target_layer_ids or ())
             if num_capture:
                 input_width = num_capture * self.target_hidden_size
-                input_ok = fc_weight.shape[1] == input_width
             else:
                 input_width = f"a multiple of {self.target_hidden_size}"
-                input_ok = fc_weight.shape[1] % self.target_hidden_size == 0
-            if fc_weight.shape[0] != hidden_size or not input_ok:
+            shape_ok = fc_weight.ndim == 2 and fc_weight.shape[0] == hidden_size
+            if shape_ok and num_capture:
+                shape_ok = fc_weight.shape[1] == input_width
+            elif shape_ok:
+                shape_ok = fc_weight.shape[1] % self.target_hidden_size == 0
+            if not shape_ok:
                 raise ValueError(
                     f"{type(self).__name__}: a drafter of another width (hidden_size={hidden_size}, "
                     f"target_hidden_size={self.target_hidden_size}, target_layer_ids="
@@ -1398,6 +1414,14 @@ class DFlashForCausalLM(nn.Module):
                     f"of shape {list(shape)}; the checkpoint has "
                     f"{None if weight is None else list(weight.shape)}."
                 )
+        # The adapters are bias-free, and the backbone loader would drop any
+        # other adapter key without a message.
+        extra = sorted(k for k in weights if k.startswith(("input_adapter.", "output_adapter.")))
+        if extra:
+            raise ValueError(
+                f"{type(self).__name__}: the adapters are bias-free linear layers with only a "
+                f"weight, but the checkpoint also has {extra}."
+            )
         # The adapters sit on the draft's activation path, so they take the draft's
         # dtype whatever dtype the checkpoint stores them in.
         dtype = self.model_config.torch_dtype
@@ -2721,24 +2745,23 @@ def _build_dflash_draft(model_config, draft_config, lm_head, model):
             "'DFlash' does not implement. Set speculative_config.decoding_type "
             "to 'DSpark' to run it."
         )
-    # The drafter reads the target's hidden states and token embeddings, so a
-    # declared target width must be the target's.
-    target_hidden_size = getattr(draft_config.pretrained_config, "target_hidden_size", None)
-    if (
-        target_hidden_size is not None
-        and target_hidden_size != model_config.pretrained_config.hidden_size
-    ):
-        raise ValueError(
-            f"The DFlash drafter was trained for target_hidden_size={target_hidden_size}, "
-            f"but the target model's hidden_size is {model_config.pretrained_config.hidden_size}."
-        )
-    # A drafter that declares no target width must have the target's width. The
-    # check needs the target's config, which some callers do not pass.
+    # The drafter reads the target's hidden states and token embeddings, so its
+    # target width must be the target's. A multimodal target keeps hidden_size
+    # in its text config. The check needs the target's config, which some
+    # callers do not pass.
     target_config = getattr(model_config, "pretrained_config", None)
+    if hasattr(target_config, "get_text_config"):
+        target_config = target_config.get_text_config()
     model_hidden_size = getattr(target_config, "hidden_size", None)
-    if target_hidden_size is None and model_hidden_size is not None:
+    target_hidden_size = getattr(draft_config.pretrained_config, "target_hidden_size", None)
+    if model_hidden_size is not None:
+        if target_hidden_size is not None and target_hidden_size != model_hidden_size:
+            raise ValueError(
+                f"The DFlash drafter was trained for target_hidden_size={target_hidden_size}, "
+                f"but the target model's hidden_size is {model_hidden_size}."
+            )
         draft_hidden_size = draft_config.pretrained_config.hidden_size
-        if draft_hidden_size != model_hidden_size:
+        if target_hidden_size is None and draft_hidden_size != model_hidden_size:
             raise ValueError(
                 f"The DFlash drafter's hidden_size={draft_hidden_size} differs from the "
                 f"target model's hidden_size={model_hidden_size}, and its config has no "

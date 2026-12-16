@@ -1216,23 +1216,49 @@ class _DFlashSubclass(DFlashForCausalLM):
     """Stands for the DSpark, LiLiCorr and Laguna drafters, which subclass DFlashForCausalLM."""
 
 
+class _MultimodalTargetConfig:
+    """A multimodal target config, which keeps hidden_size only in its text config."""
+
+    def __init__(self, hidden_size):
+        self.text_config = SimpleNamespace(hidden_size=hidden_size)
+
+    def get_text_config(self):
+        return self.text_config
+
+
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text_target", "multimodal_target"])
 @pytest.mark.parametrize(
     "narrow_config, target_hidden, match",
     [
+        (True, TARGET_HIDDEN, None),
         (True, TARGET_HIDDEN + 64, f"target_hidden_size={TARGET_HIDDEN}"),
         (False, TARGET_HIDDEN, "its config has no target_hidden_size"),
     ],
-    ids=["declared_for_another_target", "undeclared_narrow"],
+    ids=["matching_target", "declared_for_another_target", "undeclared_narrow"],
 )
-def test_narrow_drafter_for_another_target_width_is_rejected(narrow_config, target_hidden, match):
-    from tensorrt_llm._torch.models.modeling_dflash import _build_dflash_draft
+def test_narrow_drafter_for_another_target_width_is_rejected(
+    monkeypatch, multimodal, narrow_config, target_hidden, match
+):
+    from tensorrt_llm._torch.models import modeling_dflash
 
-    target = SimpleNamespace(pretrained_config=SimpleNamespace(hidden_size=target_hidden))
+    # Stands in for the drafter build, which needs a GPU.
+    monkeypatch.setattr(modeling_dflash, "DFlashForCausalLM", lambda *args, **kwargs: "built")
+    target_config = (
+        _MultimodalTargetConfig(target_hidden)
+        if multimodal
+        else SimpleNamespace(hidden_size=target_hidden)
+    )
+    target = SimpleNamespace(
+        pretrained_config=target_config, spec_config=SimpleNamespace(attention_backend="AUTO")
+    )
     config = _narrow_config() if narrow_config else _tiny_config(False)
     draft = SimpleNamespace(pretrained_config=config)
+    if match is None:
+        assert modeling_dflash._build_dflash_draft(target, draft, None, None) == "built"
+        return
     with pytest.raises(ValueError, match=match):
-        _build_dflash_draft(target, draft, None, None)
+        modeling_dflash._build_dflash_draft(target, draft, None, None)
 
 
 def _weights_check_wrapper(narrow: bool = True):
@@ -1256,8 +1282,14 @@ def _weights_check_wrapper(narrow: bool = True):
         ("input_adapter.weight", None),
         ("output_adapter.weight", torch.Tensor.t),
         ("fc.weight", lambda w: w[:, :TARGET_HIDDEN]),
+        ("fc.weight", torch.Tensor.flatten),
     ],
-    ids=["missing_input_adapter", "transposed_output_adapter", "fc_for_one_capture_layer"],
+    ids=[
+        "missing_input_adapter",
+        "transposed_output_adapter",
+        "fc_for_one_capture_layer",
+        "fc_of_rank_one",
+    ],
 )
 def test_narrow_checkpoint_needs_matching_widths(key, transform):
     """Without the check, the adapters or fc would be missing or wrongly shaped at draft time."""
@@ -1279,13 +1311,23 @@ def test_adapters_with_a_full_width_config_are_rejected():
         _weights_check_wrapper(narrow=False).load_weights(weights)
 
 
-@needs_gpu
+@pytest.mark.cpu_only
+def test_adapter_bias_is_rejected():
+    """The adapters are bias-free, so the backbone loader would drop a bias without a message."""
+    weights = _narrow_weights()
+    weights["input_adapter.bias"] = torch.zeros(TINY["hidden_size"], dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match=r"bias-free.*input_adapter\.bias"):
+        _weights_check_wrapper().load_weights(weights)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "dflash2, cls",
     [(True, DFlashForCausalLM), (False, _DFlashSubclass)],
     ids=["dflash2", "subclass"],
 )
 def test_narrow_config_on_a_drafter_variant_is_rejected(dflash2, cls):
+    """Rejected before the backbone is built, so no GPU is needed."""
     with pytest.raises(NotImplementedError, match="supported only for generic DFlash"):
         _narrow_drafter(dflash2, cls)
 
@@ -1305,9 +1347,10 @@ def test_target_width_of_the_drafter_builds_no_adapters(dflash2, cls, target_hid
     assert drafter.output_adapter is None
 
 
-@needs_gpu
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("target_hidden", [0, -TINY["hidden_size"]], ids=["zero", "negative"])
 def test_non_positive_target_hidden_size_is_rejected(target_hidden):
+    """Rejected before the backbone is built, so no GPU is needed."""
     from tensorrt_llm._torch.model_config import ModelConfig
 
     config = _tiny_config(False)
