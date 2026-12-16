@@ -5,7 +5,7 @@ import json
 import os
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Collection, Dict, Optional, Type
+from typing import TYPE_CHECKING, Collection, Dict, Optional, Type, Union
 
 import torch
 
@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
 from ..pyexecutor.config_utils import (is_glm5_next, is_nemotron_hybrid,
@@ -787,10 +786,25 @@ def update_spec_config_from_draft_model_config(spec_config,
     spec_config._num_draft_hidden_layers = num_layers
 
 
+_OneEngineWorkerCls = Union[
+    Type[MTPWorker],
+    Type[MTPEagleWorker],
+    Type[MTPEagleDynamicTreeWorker],
+    Type[Eagle3OneModelWorker],
+    Type[Eagle3OneModelDynamicTreeWorker],
+    Type[PARDWorker],
+    Type[DFlashWorker],
+    Type[DSparkWorker],
+    Type[DSv4DSparkWorker],
+    Type[SAWorker],
+    Type[DraftTargetOneModelWorker],
+]
+
+
 def resolve_spec_worker_cls(
     spec_config: "DecodingBaseConfig",
     model_config: Optional["ModelConfig"] = None,
-) -> Optional[Type["SpecWorkerBase"]]:
+) -> Optional[_OneEngineWorkerCls]:
     """Return the one-engine worker class for ``spec_config``, or ``None``.
 
     Args:
@@ -814,10 +828,7 @@ def resolve_spec_worker_cls(
     if spec_dec_mode.is_dflash():
         return DFlashWorker
     if spec_dec_mode.is_dspark():
-        from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
-
-        if (isinstance(spec_config, DSparkDecodingConfig)
-                and spec_config.draft_is_embedded_in_target):
+        if getattr(spec_config, "draft_is_embedded_in_target", False):
             sparse_cfg = (model_config.sparse_attention_config
                           if model_config is not None else None)
             if sparse_cfg is not None and sparse_cfg.algorithm == "csa2":
@@ -912,27 +923,32 @@ def get_spec_worker(spec_config,
     worker_cls = resolve_spec_worker_cls(spec_config, model_config)
     if worker_cls is None:
         return None
-    if worker_cls in (MTPWorker, MTPEagleDynamicTreeWorker):
-        return worker_cls(spec_config,
-                          model_config,
-                          use_separate_draft_kv_cache,
-                          mapping=mapping)
+    if worker_cls is MTPWorker:
+        return MTPWorker(spec_config,
+                         model_config,
+                         use_separate_draft_kv_cache,
+                         mapping=mapping)
+    if worker_cls is MTPEagleDynamicTreeWorker:
+        return MTPEagleDynamicTreeWorker(spec_config,
+                                         model_config,
+                                         use_separate_draft_kv_cache,
+                                         mapping=mapping)
     if worker_cls is MTPEagleWorker:
-        return worker_cls(spec_config,
-                          model_config,
-                          use_separate_draft_kv_cache,
-                          mapping=mapping,
-                          key_exchange=key_exchange,
-                          spec_decode_fast_paths=spec_decode_fast_paths)
+        return MTPEagleWorker(spec_config,
+                              model_config,
+                              use_separate_draft_kv_cache,
+                              mapping=mapping,
+                              key_exchange=key_exchange,
+                              spec_decode_fast_paths=spec_decode_fast_paths)
     if worker_cls is Eagle3OneModelWorker:
-        return worker_cls(
+        return Eagle3OneModelWorker(
             spec_config,
             mapping=mapping,
             use_separate_draft_kv_cache=use_separate_draft_kv_cache,
             key_exchange=key_exchange,
             spec_decode_fast_paths=spec_decode_fast_paths)
-    if worker_cls is SAWorker:
-        return worker_cls(spec_config, model_config)
+    if issubclass(worker_cls, SAWorker):
+        return SAWorker(spec_config, model_config)
     if (spec_config.spec_dec_mode.is_dspark()
             and spec_config.draft_is_embedded_in_target
             and spec_config.use_ancestral_draft_sampling):
