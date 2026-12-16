@@ -251,12 +251,17 @@ class _CoalescedUploads:
         return result
 
     def flush(self) -> None:
-        from . import kernel
-
         tables, self._tables = self._tables, []
         if not tables:
             self._upload_pending()
             return
+        manager = cast("CSA2CacheManager", self._metadata.kv_cache_manager)
+        with manager.page_table_read():
+            self._flush_tables(tables)
+
+    def _flush_tables(self, tables: list) -> None:
+        from . import kernel
+
         targets, values, lives = zip(*tables)
         descriptors = None
         if targets[0].is_cuda and kernel.dsl_available():
@@ -2106,6 +2111,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         from .....pyexecutor import device_copy
         from . import kernel
 
+        writes = None
+        if use_row_bounds and descriptors is not None:
+            manager = cast("CSA2CacheManager", self.kv_cache_manager)
+            if all(live is lives[0] for live in lives):
+                writes = manager.batch_table_writes()
         tracked = self._csa2_buffers.get(_BANK_TABLE_LIVE)
         if tracked is None:
             tracked = self._csa2_buffers[_BANK_TABLE_LIVE] = PageTableBounds()
@@ -2115,31 +2125,55 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 if uploads is not None:
                     uploads._upload_pending()
             else:
+                # A common serial snapshot proves all targets received the same bounds.
+                dirty = tracked.changed_rows(targets, writes)
+                bound_targets = targets if dirty is None else targets[:1]
                 bounds = (
-                    self._table_copy_bounds(tracked, targets, lives, max_rows)
+                    self._table_copy_bounds(tracked, bound_targets, lives, max_rows)
                     if use_row_bounds
                     else None
                 )
-                columns = None
+                columns = indices = None
                 width = max_columns if fallback_columns is None else fallback_columns
+                if bounds is None:
+                    dirty = None
+                if dirty is not None and not len(dirty):
+                    if uploads is not None:
+                        uploads._upload_pending()
+                    return
+                limit = max(1, max_rows // 4)
+                if dirty is not None and len(dirty) > limit:
+                    dirty = None
                 if uploads is not None:
                     # Full prepares batch the row bounds with the other host values.
-                    if bounds is not None:
+                    if bounds is not None and dirty is None:
                         columns = uploads.copy("table_copy_columns", bounds)
                     uploads._upload_pending()
-                elif bounds is not None:
+                if bounds is not None and columns is None:
+                    # A bucket stores either all bounds or the compact indices and bounds.
+                    capacity = max(max_rows, 2 * limit)
+                    if dirty is not None:
+                        bounds = bounds[dirty]
                     width = min(max_columns, int(bounds.max(initial=0)))
+                    if dirty is not None:
+                        bounds = np.concatenate((dirty.astype(np.int32), bounds))
                     columns = self._get_csa2_buffer(
-                        "steady_table_copy_columns", bounds.shape, torch.int32
-                    )
+                        "steady_table_copy_columns", (capacity,), torch.int32
+                    )[: len(bounds)]
                     site = device_copy.CopySite.CSA2_STEADY_TABLE_COLUMNS
                     device_copy.copy(
                         site, columns, torch.from_numpy(bounds), snapshot=maybe_pin_memory
                     )
                     if device_copy.CHECK_MODE:
                         device_copy.expect_landed(site, columns)
+                    if dirty is not None:
+                        indices, columns = columns[: len(dirty)], columns[len(dirty) :]
                 kernel.copy_tables_(
-                    self._device_descriptors(key, descriptors), max_rows, width, row_columns=columns
+                    self._device_descriptors(key, descriptors),
+                    max_rows if dirty is None else len(dirty),
+                    width,
+                    row_columns=columns,
+                    row_indices=indices,
                 )
         except Exception:
             for target in targets:
@@ -2149,7 +2183,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             raise
         tracked.prune()
         for target, live in zip(targets, lives):
-            tracked.record(target, live)
+            tracked.record(target, live, writes)
 
     def _device_descriptors(self, kind: str, rows) -> torch.Tensor:
         """Device int64 table of the host descriptor ``rows``, uploaded only when they change."""
@@ -2490,8 +2524,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 # valid, so only the host positions, the routing state and the
                 # live device endpoints are refreshed, plus the page tables
                 # when a request crossed a page. When requests left or joined
-                # the batch, the rows changed: their start bases are uploaded
-                # again and every table is re-read.
+                # the batch, upload all start bases again. Eligible SM103 owner tables
+                # only need rows that changed since their last copy.
                 moved = self._steady_pages_moved(snapshot, rows)
                 remapped = not isinstance(rows, slice)
                 refresh = remapped or moved.any()
@@ -2499,16 +2533,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     # A failed refresh must not leave the old bank eligible for reuse.
                     self._csa2_buffers.pop(_BANK_WRITER, None)
                     replay_starts_np = np.asarray(replay_starts, dtype=np.int64)
-                if remapped:
-                    uploads = _CoalescedUploads(self)
-                    starts32 = starts_np.astype(np.int32)
-                    self._csa2_query_base = uploads.copy("query_base", starts32)
-                    uploads.copy("source_base", starts32)
-                    self.csa2_replay_start_positions = uploads.copy(
-                        "replay_starts", replay_starts_np
-                    )
-                    uploads.flush()
-                if refresh:
+                    if remapped:
+                        uploads = _CoalescedUploads(self)
+                        starts32 = starts_np.astype(np.int32)
+                        self._csa2_query_base = uploads.copy("query_base", starts32)
+                        uploads.copy("source_base", starts32)
+                        self.csa2_replay_start_positions = uploads.copy(
+                            "replay_starts", replay_starts_np
+                        )
+                        uploads.flush()
                     self._refresh_steady_page_tables(
                         swa_publication,
                         request_ids,
@@ -2708,6 +2741,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         query_ranges = self.csa2_request_query_ranges
         owners = manager.layout.kv_source_layer_ids
         context_requests = self.num_contexts
+        shared_geometry = shared_cu = None
         if self.csa2_replay_mode is None:
             # Every owner reads the same source rows.
             shared_geometry = (
@@ -2721,6 +2755,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         table_live = manager.batch_table_live()
         self._csa2_main_domain_matrix = None
         numeric_counts = False
+        last_pages = None
         if context_requests:
             # Shared prefill staging only uses the leading context rows. Include
             # their published pages so upward live-end corrections fit.

@@ -642,6 +642,9 @@ class Mamba2Mixer(nn.Module):
         if num_decodes > 0:
             is_target_verify = attn_metadata.kv_cache_manager.is_speculative(
             ) and spec_metadata is not None
+            use_replay = is_dyn_tree = False
+            retrieve_parent_token = intermediate_state_indices = None
+            draft_token_num = 1
             if is_target_verify:
                 # Speculative decoding only supported with Python path
                 assert layer_cache is not None, \

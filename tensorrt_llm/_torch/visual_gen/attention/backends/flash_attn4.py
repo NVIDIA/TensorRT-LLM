@@ -20,16 +20,13 @@ Expects NHD layout ([B, S, H, D]) and supports float16/bfloat16.
 """
 
 import math
-import os
 from typing import Optional, Tuple
 
 import torch
 
 from ....attention.backends.interface import PredefinedAttentionMask
+from ....cute_dsl_utils import fa4_import_with_2cta_off
 from .interface import AttentionBackend, AttentionTensorLayout
-
-# 2CTA regresses long sequences; must precede the import below.
-os.environ.setdefault("FA_DISABLE_2CTA", "1")
 
 
 def _install_cutlass_dsl_compatibility() -> None:
@@ -100,7 +97,10 @@ def _install_flash_attn_tile_scheduler_compatibility() -> None:
 _flash_attn_fwd_import_error = None
 try:
     _install_cutlass_dsl_compatibility()
-    from flash_attn.cute.interface import _flash_attn_fwd
+    # The one-CTA default of this backend, on every GPU: FA4's 2-CTA forward regressed long
+    # sequences here. MiniMax-H3 lifts it per call on SM 107 only, where its shapes run faster.
+    with fa4_import_with_2cta_off():
+        from flash_attn.cute.interface import _flash_attn_fwd
 
     _install_flash_attn_tile_scheduler_compatibility()
 except (AttributeError, ImportError, OSError) as e:

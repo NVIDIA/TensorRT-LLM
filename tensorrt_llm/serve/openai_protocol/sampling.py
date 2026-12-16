@@ -127,6 +127,9 @@ def _response_format_to_guided_decoding_params(
         json_schema = response_format.json_schema
         if isinstance(json_schema, dict) and "schema" in json_schema:
             json_schema = json_schema["schema"]
+            if json_schema is None:
+                raise ValueError(
+                    "response_format.json_schema.schema cannot be null")
         guided_decoding_params = GuidedDecodingParams(json=json_schema)
     elif response_format.type == "json_object":
         guided_decoding_params = GuidedDecodingParams(json_object=True)
@@ -169,12 +172,13 @@ def _response_format_to_guided_decoding_params(
         content = {"type": "regex", "pattern": guided_decoding_params.regex}
     elif guided_decoding_params.grammar is not None:
         content = {"type": "grammar", "grammar": guided_decoding_params.grammar}
+    else:
+        return guided_decoding_params
 
     extension_format = structured_output_format_for(reasoning_parser)
     if extension_format is not None:
         # A registered per-model serving extension owns the placement of the
         # constraint relative to this model's reasoning markup.
-        # pyrefly: ignore[unbound-name]
         stag_format = extension_format(content, chat_template_kwargs)
         if stag_format is None:
             return guided_decoding_params
@@ -205,7 +209,6 @@ def _response_format_to_guided_decoding_params(
                     },
                     "end": parser.reasoning_end,
                 },
-                # pyrefly: ignore[unbound-name]
                 content,
             ],
         }

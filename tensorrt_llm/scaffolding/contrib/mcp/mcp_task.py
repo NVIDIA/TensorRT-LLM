@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from enum import Enum
+from typing import Optional
 
 from tensorrt_llm.scaffolding.task import Task
 
@@ -13,7 +14,7 @@ class MCPCallTask(Task):
     retry: Optional[int] = field(default=1)
     delay: Optional[float] = field(default=10)
 
-    worker_tag: Union[str, "Controller.WorkerTag"] = None
+    worker_tag: str | Enum | None = None
 
     #result field
     result_str: Optional[str] = None
@@ -33,7 +34,7 @@ class MCPCallTask(Task):
 
 @dataclass
 class MCPListTask(Task):
-    worker_tag: Union[str, "Controller.WorkerTag"] = None
+    worker_tag: str | Enum | None = None
 
     #result field
     result_str: Optional[str] = None

@@ -601,6 +601,40 @@ class TestFluxTransformer(unittest.TestCase):
             skip_create_weights_in_init=False,
         )
 
+    @pytest.mark.cpu_only
+    def test_step_invariant_embeddings_require_guidance_only_when_enabled(self):
+        from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import (
+            FluxTransformer2DModel,
+        )
+
+        config = dict(
+            FLUX1_CONFIG,
+            num_layers=0,
+            num_single_layers=0,
+            num_attention_heads=1,
+            attention_head_dim=8,
+            axes_dims_rope=[2, 2, 4],
+            joint_attention_dim=8,
+            pooled_projection_dim=8,
+        )
+        inputs = dict(
+            encoder_hidden_states=torch.zeros(1, 1, 8),
+            pooled_projections=torch.zeros(1, 8),
+            txt_ids=torch.zeros(1, 3),
+            img_ids=torch.zeros(1, 3),
+            dtype=torch.float32,
+        )
+        model = FluxTransformer2DModel(self._create_model_config(config)).float()
+        with pytest.raises(ValueError, match="guidance is required"):
+            model._step_invariant_embeddings(guidance=None, **inputs)
+        _, _, conditions = model._step_invariant_embeddings(guidance=torch.ones(1), **inputs)
+        self.assertEqual(len(conditions), 2)
+
+        config["guidance_embeds"] = False
+        model = FluxTransformer2DModel(self._create_model_config(config)).float()
+        _, _, conditions = model._step_invariant_embeddings(guidance=None, **inputs)
+        self.assertEqual(len(conditions), 1)
+
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_flux1_model_structure(self):
         """Test FLUX.1 model can be instantiated with correct structure."""

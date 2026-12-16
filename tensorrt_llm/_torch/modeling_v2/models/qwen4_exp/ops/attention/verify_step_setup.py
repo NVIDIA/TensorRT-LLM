@@ -186,8 +186,38 @@ class VerifyStepSetup(OpWrapper):
             )
         return pos3, cu_seqlens, slots_out, pages, within, index_old
 
-    def reference(self, *args):
-        raise NotImplementedError("test_modeling_v2_verify_step_setup compares the composed ops")
+    def reference(
+        self,
+        position_ids,
+        seq_lens,
+        slots,
+        request_indices,
+        logical_positions,
+        block_table,
+        tokens_per_block: int,
+        planes,
+        num_planes: int,
+    ):
+        """The six outputs as the class docstring states them, in torch indexing: copies, an
+        integer cumsum and floor division, so exact.
+
+        Takes the planes themselves where `__call__` takes `plane_table(planes)` (`plane_ptrs`,
+        `plane_strides`): torch cannot dereference the raw base addresses the kernel is
+        handed, so the reference reads the tensors the table was built from.
+        """
+        pos2 = torch.reshape(position_ids, [3, -1])
+        rows = pos2.shape[1]
+        pos3 = torch.empty([3, rows], dtype=torch.int32, device=pos2.device)
+        pos3.copy_(pos2)
+        cu_seqlens = torch.zeros(seq_lens.shape[0] + 1, dtype=torch.int64, device=pos2.device)
+        cu_seqlens[1:] = torch.cumsum(seq_lens.to(torch.int64), 0)
+        positions = logical_positions[:rows].to(torch.int64)
+        request = request_indices[:rows].to(torch.int64)
+        column = torch.div(positions, tokens_per_block, rounding_mode="floor")
+        pages = block_table[request, column].to(torch.int64)
+        within = torch.remainder(positions, tokens_per_block)
+        index_old = torch.stack([t[pages, within].reshape(rows, ROW) for t in planes[:num_planes]])
+        return pos3, cu_seqlens, slots.to(torch.int64), pages, within, index_old
 
     def is_valid(
         self,

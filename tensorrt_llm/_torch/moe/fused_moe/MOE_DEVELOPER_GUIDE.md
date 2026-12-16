@@ -607,14 +607,19 @@ implementation ran, not a fallback.
 In [V1 MoE tests](../../../../tests/unittest/_torch/moe/):
 
 - Use `test_moe_impl_identity.py` for selection, declarations and rejection,
-  `test_moe_impl.py` for shared loading and execution contracts, `impls/` for
-  one implementation and `test_moe_module.py` for integration. Keep shared
-  matrices and skips aligned with eligibility. Do not extend `test_fused_moe.py`.
+  `test_moe_impl.py` for shared execution contracts and `test_moe_module.py`
+  for integration. Keep shared matrices and skips aligned with eligibility.
+  Do not extend `test_fused_moe.py`.
+- Add shared weight loading, refit and quantization format tests to
+  `test_moe_weight_loading.py`. Parameterize across implementations and formats
+  that share the same behavior and assertions. Existing staged post-load hook
+  and NVFP4 streaming loader tests remain in `test_moe_impl.py`.
+- Put implementation-specific weight layouts, state management, dispatch and
+  tuning in `impls/test_<provider>_<technique>_<kernel_name>.py`. For example,
+  `impls/test_trtllm_trtllm_gen_fused_moe.py` covers TRTLLM-Gen BF16 host and
+  slot weight layouts.
 - Put independent feature tests and their helpers in `features/`, including
   `test_moe_load_balancer.py`, per-layer dynamic EPLB, HALO and warmup placement.
-  Host-copy and refit examples at the MoE test root are
-  `test_bf16_trtllm_gen_eplb_host_copy.py`, `test_mxfp8_moe_partial_refit.py`
-  and `test_trtllm_gen_bf16_moe_inplace_refit.py`.
 - Keep single-GPU pre-merge and post-merge filters complementary in the
   [hardware test lists](../../../../tests/integration/test_lists/test-db/).
   Select fast, representative regressions before merge and run broader
