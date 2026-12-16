@@ -45,6 +45,10 @@ def _pdl_device_policy(device_index: int) -> tuple[bool, int]:
     return allowed, props.multi_processor_count
 
 
+#: The launch configurations whose PDL variant for the other side of the SM count is compiled.
+_WARMED_PDL_VARIANTS: set[tuple] = set()
+
+
 def _multirow_pdl(grid_size: int, device_index: int) -> bool:
     """Use PDL only when the launch grid cannot cover all SMs by itself."""
     allowed, num_sms = _pdl_device_policy(device_index)
@@ -213,30 +217,45 @@ class RmsNormGatedTokenMajor(OpWrapper):
         grid_size = triton.cdiv(rows, _MULTIROW_ROWS)
         device_index = x.device.index
         launch_with_pdl = _multirow_pdl(grid_size, device_index)
+        pdl_allowed = _pdl_device_policy(device_index)[0]
+        args = (
+            x,
+            out,
+            weight,
+            z,
+            None,
+            fp8_scale,
+            x.stride(0),
+            out.stride(0),
+            z.stride(0),
+            rows,
+            eps,
+        )
+        meta = dict(
+            N=width,
+            ROWS=_MULTIROW_ROWS,
+            HEADS_PER_TOK=z.shape[1],
+            GATE_SIGMOID=gate_activation == "sigmoid",
+            WEIGHT_IS_DELTA=False,
+            num_warps=_MULTIROW_NUM_WARPS,
+            # Dependents (out_proj) prefetch their weights; they read Y only
+            # after their own griddepcontrol.wait.
+            EARLY_TRIGGER=pdl_allowed,
+        )
         with torch.cuda.device(device_index):
+            if pdl_allowed:
+                # The grid size picks the PDL variant: compile the other one with this first launch
+                # of the configuration, so a later step on the other side of the SM count does not
+                # compile while the engine serves.
+                key = (device_index, x.dtype, z.dtype, weight.dtype, out.dtype, *meta.values())
+                if key not in _WARMED_PDL_VARIANTS:
+                    _WARMED_PDL_VARIANTS.add(key)
+                    other = not launch_with_pdl
+                    _rms_norm_gated_fwd_multirow_kernel.warmup(
+                        *args, **meta, LAUNCH_WITH_PDL=other, launch_pdl=other, grid=(1,)
+                    )
             _rms_norm_gated_fwd_multirow_kernel[(grid_size,)](
-                x,
-                out,
-                weight,
-                z,
-                None,
-                fp8_scale,
-                x.stride(0),
-                out.stride(0),
-                z.stride(0),
-                rows,
-                eps,
-                N=width,
-                ROWS=_MULTIROW_ROWS,
-                HEADS_PER_TOK=z.shape[1],
-                GATE_SIGMOID=gate_activation == "sigmoid",
-                WEIGHT_IS_DELTA=False,
-                LAUNCH_WITH_PDL=launch_with_pdl,
-                num_warps=_MULTIROW_NUM_WARPS,
-                # Dependents (out_proj) prefetch their weights; they read Y only
-                # after their own griddepcontrol.wait.
-                EARLY_TRIGGER=_pdl_device_policy(device_index)[0],
-                launch_pdl=launch_with_pdl,
+                *args, **meta, LAUNCH_WITH_PDL=launch_with_pdl, launch_pdl=launch_with_pdl
             )
         return out
 
