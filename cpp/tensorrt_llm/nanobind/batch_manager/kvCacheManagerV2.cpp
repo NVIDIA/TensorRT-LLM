@@ -3973,11 +3973,18 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "relocated. ``quota`` is rounded down to the level's allocation granularity so shrinking "
             "reclaims at least the requested reduction. Shrinking reclaims only tail free slots and "
             "DROPPABLE pages above the highest immovable slot (respecting min-slot constraints and any "
-            "optional hot-level ``min_batch_constraints`` floor, discarding those tail pages regardless "
-            "of retention priority and without offloading them to colder tiers), and expanding steps "
-            "down on allocation failure while zeroing newly exposed GPU slots. Returns True if the level "
-            "reached ``quota`` or made progress toward it; call ``get_quota(cache_level)`` for the "
-            "resulting quota.")
+            "optional hot-level ``min_batch_constraints`` floor, which is computed like "
+            "``KVCacheManagerConfig.constraints`` divided by ``max_util_for_resume`` and applied before "
+            "splitting the budget across pool groups), discarding those tail pages by slot position "
+            "regardless of retention priority, without offloading them to colder tiers, and erasing any "
+            "retained disk copies. Committed chains spanning another level, pool group, or domain are "
+            "kept intact, and host-backed pools shrink only at existing CUDA registration chunk "
+            "boundaries. Expanding steps down on allocation failure while zeroing newly exposed GPU "
+            "slots; partial restores scale saved pre-shrink targets proportionally to the requested "
+            "budget, falling back to pool-group order on OOM or pinned-tail overshoot. Must not run "
+            "while pool memory is exported/registered for external transfers; lockstep TP ranks must "
+            "reconcile rank-local outcomes. Returns True if the level reached ``quota`` or made "
+            "progress toward it; call ``get_quota(cache_level)`` for the resulting quota.")
         .def(
             "get_quota",
             [](kv::KvCacheManager const& self, int cacheLevel) { return self.getQuota(kv::CacheLevel{cacheLevel}); },

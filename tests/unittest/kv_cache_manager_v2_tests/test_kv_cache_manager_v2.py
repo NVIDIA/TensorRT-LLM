@@ -8811,7 +8811,7 @@ class TestResizeQuota(TestKVCacheManagerV2):
         self.manager.shutdown()
 
     def test_resize_quota_best_efforts_with_active_cache(self) -> None:
-        if self.disk_tier_options is not None:
+        if self.disk_tier_options:
             self.skipTest("GPU-only best-efforts resize test does not configure a disk tier")
         self.prepare(64 << 20, 0, 0, 2, None, 0, tokens_per_block=32, kv_buf_size=262144)
         gpu_level = CacheLevel(0)
@@ -8827,29 +8827,32 @@ class TestResizeQuota(TestKVCacheManagerV2):
         self.assertTrue(active.resize(tokens_per_block * 2))
         active_pages_before = list(active.get_base_page_indices(lg))
 
-        # Write a deterministic non-uniform pattern into active slot 0's K buffer and verify it
-        # survives both best-effort shrink and expansion untouched.
+        # Write a deterministic non-uniform pattern into active block 0's layer-0 K buffer and
+        # verify it survives both best-effort shrink and expansion untouched.
         import cuda.bindings.runtime as cudart
 
         kv_buf_bytes = 262144
         key_base = self.manager.get_mem_pool_base_address(LayerId(0), "key")
         key_stride = self.manager.get_page_stride(LayerId(0), "key")
-        slot0_addr = key_base + active_pages_before[0] * key_stride
+        key_page_indices = self.manager.get_page_index_converter(LayerId(0), "key")(
+            active_pages_before
+        )
+        active0_key_addr = key_base + key_page_indices[0] * key_stride
         pattern = bytes((i * 31 + 7) & 0xFF for i in range(kv_buf_bytes))
         src_buf = (ctypes.c_ubyte * kv_buf_bytes).from_buffer_copy(pattern)
         (err,) = cudart.cudaMemcpy(
-            slot0_addr,
+            active0_key_addr,
             ctypes.addressof(src_buf),
             kv_buf_bytes,
             cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
         )
         self.assertEqual(int(err), 0)
 
-        def _assert_slot0_intact() -> None:
+        def _assert_active0_key_intact() -> None:
             dst_buf = (ctypes.c_ubyte * kv_buf_bytes)()
             (copy_err,) = cudart.cudaMemcpy(
                 ctypes.addressof(dst_buf),
-                slot0_addr,
+                active0_key_addr,
                 kv_buf_bytes,
                 cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
             )
@@ -8860,7 +8863,7 @@ class TestResizeQuota(TestKVCacheManagerV2):
             self.manager.resize(gpu_level, 16 << 20, best_efforts=False)
         self.assertEqual(self.manager.get_quota(gpu_level), initial_quota)
         self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
-        _assert_slot0_intact()
+        _assert_active0_key_intact()
 
         seed = self.manager.create_kv_cache()
         self.assertTrue(seed.resume(stream))
@@ -8871,12 +8874,28 @@ class TestResizeQuota(TestKVCacheManagerV2):
         seed.close()
         self.assertEqual(self.manager.probe_reuse(input_tokens=seed_tokens), len(seed_tokens))
 
+        # Best-effort shrink with min_batch_constraints holds at least ceil(24 / 0.97) == 25 slots
+        # (25 MiB at 1 MiB/slot) even when requesting 16 MiB.
+        min_batch = [
+            BatchDesc(kv_caches=[KVCacheDesc(capacity=tokens_per_block * 24, history_length=0)])
+        ]
+        self.assertTrue(
+            self.manager.resize(
+                gpu_level, 16 << 20, best_efforts=True, min_batch_constraints=min_batch
+            )
+        )
+        floored_quota = self.manager.get_quota(gpu_level)
+        self.assertGreaterEqual(floored_quota, 25 << 20)
+        self.assertLess(floored_quota, initial_quota)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_active0_key_intact()
+
         self.assertTrue(self.manager.resize(gpu_level, 16 << 20, best_efforts=True))
         shrunk_quota = self.manager.get_quota(gpu_level)
-        self.assertLess(shrunk_quota, initial_quota)
-        self.assertLessEqual(shrunk_quota, 16 << 20)
+        self.assertLess(shrunk_quota, floored_quota)
+        self.assertEqual(shrunk_quota, 16 << 20)
         self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
-        _assert_slot0_intact()
+        _assert_active0_key_intact()
         # Tail reusable blocks above the shrink cutoff are dropped, while prefix blocks below the
         # cutoff remain reusable.
         retained_reuse = self.manager.probe_reuse(input_tokens=seed_tokens)
@@ -8887,7 +8906,7 @@ class TestResizeQuota(TestKVCacheManagerV2):
         self.assertTrue(self.manager.resize(gpu_level, initial_quota, best_efforts=True))
         self.assertEqual(self.manager.get_quota(gpu_level), initial_quota)
         self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
-        _assert_slot0_intact()
+        _assert_active0_key_intact()
 
         active.close()
         self.manager.shutdown()

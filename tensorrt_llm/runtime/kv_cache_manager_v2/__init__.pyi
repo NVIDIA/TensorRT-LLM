@@ -2092,9 +2092,16 @@ class KVCacheManager:
         When ``best_efforts`` is False, all KvCaches must be SUSPENDED and ``quota`` is quantized
         (rounded up for one locality domain, down per domain when localized). When ``best_efforts``
         is True, ACTIVE KvCaches are allowed without relocating HELD/LOCKED pages, ``quota`` is
-        rounded down to the allocation granularity, tail DROPPABLE pages are discarded regardless
-        of retention priority without offloading (respecting min-slot constraints and any optional
-        hot-level ``min_batch_constraints`` floor), and newly exposed GPU slots are zeroed; returns
+        rounded down to the allocation granularity, and tail DROPPABLE pages are discarded by slot
+        position regardless of retention priority without offloading (erasing any retained disk
+        copies). Committed chains spanning another level, pool group, or domain are kept intact, and
+        host-backed pools shrink only at existing CUDA registration chunk boundaries.
+        ``min_batch_constraints`` applies only to ``best_efforts=True`` on the GPU level and sets a
+        per-pool-group floor (computed like ``KVCacheManagerConfig.constraints`` divided by
+        ``max_util_for_resume``) before splitting the shrink budget. Expanding zeroes newly exposed
+        GPU slots; partial restores scale saved pre-shrink targets proportionally, falling back to
+        pool-group order on OOM or pinned-tail overshoot. Must not run while pool memory is exported
+        or registered for transfers; lockstep TP ranks must reconcile rank-local outcomes. Returns
         True if the level reached ``quota`` or made progress toward it.
         """
     def get_quota(self, cache_level: CacheLevel) -> int: ...

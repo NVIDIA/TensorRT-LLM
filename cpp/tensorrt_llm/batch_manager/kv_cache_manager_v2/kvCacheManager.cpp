@@ -1449,13 +1449,19 @@ bool KvCacheManager::resize(
     TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for pool resize");
     if (bestEfforts)
     {
+        TLLM_CHECK_WITH_INFO(minBatchConstraints.empty() || level == kHotLevel,
+            "min_batch_constraints applies only to best-effort resizes of the GPU level");
+        for (auto const& batch : minBatchConstraints)
+        {
+            batch.validate();
+        }
         try
         {
             // Keep the current pool-group ratio during best-effort live resize so we only move
             // capacities monotonically in the requested direction without rebalancing across groups.
             auto const ratioList = mStorage->getRatioList(level);
             TypedVec<PoolGroupIndex, SlotCount> extraMinSlots;
-            if (level == kHotLevel && !minBatchConstraints.empty())
+            if (!minBatchConstraints.empty())
             {
                 extraMinSlots = mStorage->computePoolGroupMinSlotsFromConstraints(
                     minBatchConstraints, mConfig.tokensPerBlock, mConfig.swaScratchReuse, mConfig.maxUtilForResume);
@@ -1478,6 +1484,8 @@ bool KvCacheManager::resize(
             return false;
         }
     }
+    TLLM_CHECK_WITH_INFO(
+        minBatchConstraints.empty(), "min_batch_constraints applies only to best-effort resizes of the GPU level");
     // Same precondition as adjust(): _adjustLevel may defragment, invalidating any page index an
     // ACTIVE cache holds.
     for (KvCache* kvc : mLivingKvCaches)

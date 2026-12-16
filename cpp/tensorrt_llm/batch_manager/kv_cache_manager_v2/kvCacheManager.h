@@ -389,10 +389,26 @@ public:
     //! reduction and repeated unaligned calls stay idempotent. Shrinking reclaims only tail free
     //! slots and DROPPABLE pages above the highest immovable slot (respecting min-slot constraints
     //! and any optional hot-level \p minBatchConstraints floor), discarding those tail DROPPABLE
-    //! pages regardless of retention priority and without offloading them to colder tiers.
-    //! Expanding grows tail backing while stepping down on allocation failure and zeroes newly
-    //! exposed GPU slots before publishing them. Returns true if the level reached \p quota or made
-    //! progress toward it (inspect getQuota(level) for the resulting quota).
+    //! pages by slot position regardless of retention priority, without offloading them to colder
+    //! tiers, and erasing any retained disk copies for destroyed pages. Committed chains whose
+    //! block or subtree spans another cache level, pool group, or locality domain are kept intact,
+    //! and host-backed pools only shrink at existing CUDA registration chunk boundaries.
+    //!
+    //! Expanding grows tail backing without relocating pages, stepping down on allocation failure
+    //! and zeroing newly exposed GPU slots before publishing them. A partial restore scales saved
+    //! pre-shrink targets proportionally to the requested budget, falling back to pool-group order
+    //! if an allocation failure stops the restore or a group stayed above its share due to a pinned
+    //! tail.
+    //!
+    //! \p minBatchConstraints applies only when \p bestEfforts is true on the GPU (hot) level; it
+    //! computes a per-pool-group slot floor identically to KVCacheManagerConfig::constraints (scaled
+    //! by 1 / maxUtilForResume) before splitting the shrink budget across pool groups.
+    //!
+    //! Do not invoke live shrink while pool memory is exported or registered for external transfers
+    //! (unmapping tail chunks invalidates registered addresses). Because tail reclamation depends on
+    //! rank-local slot layout, lockstep TP ranks must reconcile results externally. Returns true if
+    //! the level reached \p quota or made progress toward it (inspect getQuota(level) for the
+    //! resulting quota).
     bool resize(CacheLevel level, size_t quota, bool bestEfforts = false,
         std::vector<BatchDesc> const& minBatchConstraints = {});
     size_t getQuota(CacheLevel level) const;

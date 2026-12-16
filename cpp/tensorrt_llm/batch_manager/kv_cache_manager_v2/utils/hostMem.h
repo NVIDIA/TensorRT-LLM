@@ -134,7 +134,8 @@ public:
     [[nodiscard]] size_t safeShrinkSize(size_t minSize);
 
     //! Live shrink to `newSize` (<= mSize) in a single backing decommit pass without intermediate
-    //! commit-chunk boundaries, preserving every surviving registration below `newSize`.
+    //! commit-chunk boundaries. Surviving registrations below `newSize` remain untouched when
+    //! `newSize` is snapped via safeShrinkSize().
     void shrinkLive(size_t newSize);
 
     //! Speculative synchronous grow to `newSize` (>= mSize). On failure (e.g. HostOOMError),
