@@ -157,6 +157,11 @@ invalidate resume. Environment values are not compared: if a change affects mode
 use a fresh output directory. Older managed-run manifests that stored `server_env` values
 also require a fresh directory; existing artifacts are not automatically redacted.
 
+For managed Beam runs, the evaluator also hashes the contents of the effective FP8 scale file.
+`TRTLLM_MODELING_V2_KV_CACHE_SCALES` takes precedence over the recipe-relative
+`beam_kv_cache_scale_file`. Use a fresh output directory if the file contents change or the
+previous run did not record the digest.
+
 The output directory receives:
 
 - `results.jsonl`: one line per question attempt, written and flushed as each reply arrives: the
