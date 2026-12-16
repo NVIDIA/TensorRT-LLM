@@ -515,12 +515,12 @@ def max_base64_line_breaks(num_chars: int) -> int:
 def base64_char_limit(max_bytes: int, num_payloads: int = 1) -> int:
     """Return the most base64 characters payloads may hold under ``max_bytes``.
 
-    The limit allows for MIME line breaks in each of the ``num_payloads``
-    payloads.
+    The limit allows for the padding and MIME line breaks of each of the
+    ``num_payloads`` payloads.
     """
-    encoded_limit = base64_encoded_len(max_bytes)
-    return (encoded_limit + max_base64_line_breaks(encoded_limit) + 2 *
-            (num_payloads - 1))
+    extra = 2 * (num_payloads - 1)
+    encoded_limit = base64_encoded_len(max_bytes + extra)
+    return encoded_limit + max_base64_line_breaks(encoded_limit) + extra
 
 
 def load_base64_tensor(data: str,

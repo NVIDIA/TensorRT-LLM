@@ -211,12 +211,22 @@ def test_completion_byte_limit_counts_whole_storage(
     assert len(_generator(server).generate_calls) == 1
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "wrapped"])
 def test_completion_byte_limit_counts_whole_archive(
-    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch, wrapped: bool
 ) -> None:
     """Each payload's whole decoded archive, not only its storage, is charged."""
-    payload = _b64(torch.zeros(16, HIDDEN))
+    # An archive of 1 mod 3 bytes: two such payloads, each with its own
+    # padding and MIME line breaks, still fit a limit of their decoded size.
+    payload = next(
+        p
+        for p in (_b64(torch.zeros(rows, HIDDEN)) for rows in range(16, 32))
+        if len(base64.b64decode(p)) % 3 == 1
+    )
     archive = len(base64.b64decode(payload))
+    if wrapped:
+        payload = base64.encodebytes(base64.b64decode(payload)).decode("ascii")
+        payload = payload.replace("\n", "\r\n")
     assert archive > torch.zeros(16, HIDDEN).untyped_storage().nbytes()
     for limit, status in ((2 * archive - 1, 400), (2 * archive, 200)):
         # The limit is read when the server starts.
