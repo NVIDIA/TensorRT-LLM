@@ -1653,9 +1653,16 @@ def _extract_kda_extra_attrs(layer_idx: str):
 
 
 def kda_core_inplace(hidden_states: torch.Tensor, layer_idx: str, output: torch.Tensor) -> None:
-    """Run the metadata-dependent KDA core and write it into ``output``."""
+    """Run the metadata-dependent KDA core and write it into ``output``.
+
+    Clear the unused tail of the post-normalization KDA core before projecting
+    the full graph buffer, whose reused padding may be non-finite. This does
+    not define padding from other graph breaks.
+    """
     metadata, kda_layer = _extract_kda_extra_attrs(layer_idx)
     kda_layer._forward_impl(hidden_states, metadata, output=output)
+    if metadata.num_tokens < output.shape[0]:
+        output[metadata.num_tokens :].zero_()
 
 
 maybe_bcg_kda_core_inplace = eager_on_graph(kda_core_inplace)
@@ -5614,6 +5621,8 @@ class ModelingV2KimiK3Nvfp4Sm107Dep16(KimiK3DefaultWeights, PreTrainedModel):
         model_config._frozen = False
         model_config.pretrained_config = self.llm.config
         model_config._frozen = True
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     # Forward spec-dec / weight-loading attrs to self.llm: this wrapper is not
     # itself a spec-dec model but is the outer model that those paths see.

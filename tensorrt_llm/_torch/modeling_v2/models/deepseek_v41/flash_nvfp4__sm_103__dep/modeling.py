@@ -217,7 +217,7 @@ from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, opt_into_small_m_gemm, text_model_config
 from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
-from ..limits import checkpoint_dir, dep_refused
+from ..limits import checkpoint_dir, dep_refused, require_peer_memory
 from ..loaders import load_head
 from ..shared_expert import SharedExpertFp8
 from ..swa_tables import engine_swa_tables
@@ -1812,6 +1812,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep(
         refused = dep_refused(model_config)
         if refused:
             raise NoTarget(f"the deepseek_v41 dep target does not implement: {'; '.join(refused)}")
+        require_peer_memory(model_config)
         model_config = text_model_config(model_config)
         cfg = model_config.pretrained_config
         # The inherited shell builds the DSpark draft model and its worker from

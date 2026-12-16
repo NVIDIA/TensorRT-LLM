@@ -725,59 +725,81 @@ def test_kda_mtp_replay_history_follows_a_suspended_request(slot_taken):
         assert torch.equal(got, want), f"verify round {round_idx}"
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "commits", [True, False, "not_a_mamba_manager"], ids=["replay_state", "other_state", "other"]
+    "cache", ["replay_state", "other_state", "attention", "no_cache", "event_only"]
 )
 @pytest.mark.parametrize("num_contexts", [1, 3], ids=["mixed", "contexts_only"])
-def test_skip_drafting_commits_replay_states(commits, num_contexts):
-    """A step without drafts still commits its generation tokens to a replay state.
-
-    Only a recurrent-state manager is asked; another object with the same
-    attribute is not.
-    """
+def test_skip_drafting_commits_replay_states(cache, num_contexts):
+    """A step without drafts still commits its generation tokens through the acceptance event."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         MambaHybridCacheManagerV2,
     )
-    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+    from tensorrt_llm._torch.pyexecutor.resource_manager import (
+        SpeculativeAcceptance,
+        SpeculativeAcceptancePhase,
+    )
+    from tensorrt_llm._torch.speculative.mtp import MTPWorker
 
+    events = []
     calls = []
 
     class ReplayManager(MambaHybridCacheManagerV2):
-        commits_every_generation_step = commits is True
+        commits_every_generation_step = cache == "replay_state"
+
+        def on_speculative_acceptance(
+            self, acceptance: SpeculativeAcceptance, phase: SpeculativeAcceptancePhase
+        ) -> None:
+            events.append((acceptance, phase))
+            super().on_speculative_acceptance(acceptance, phase)
 
         def update_mamba_states(self, **kwargs):
             calls.append(kwargs)
 
-    if commits == "not_a_mamba_manager":
+    if cache == "no_cache":
+        manager = None
+    elif cache == "attention":
+        manager = object.__new__(KVCacheManagerV2)
+        manager.on_speculative_acceptance = lambda *args: events.append(args)
+    elif cache == "event_only":
         manager = SimpleNamespace(
             commits_every_generation_step=True,
-            update_mamba_states=lambda **kwargs: calls.append(kwargs),
+            on_speculative_acceptance=lambda *args: events.append(args),
         )
     else:
         manager = object.__new__(ReplayManager)
-    worker = SimpleNamespace(
-        _execute_guided_decoder_if_present=lambda logits: None,
-        _sample_tokens_for_batch=lambda logits, spec_metadata, nc, bs: torch.tensor(
-            [5, 6, 7], dtype=torch.int32
-        ),
-    )
-    state_indices = torch.tensor([4, 1, 2], dtype=torch.int32)
+    worker = MTPWorker(MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True))
+    worker._sample_tokens_for_batch = lambda *args: torch.tensor([5, 6, 7], dtype=torch.int32)
     attn_metadata = SimpleNamespace(
         num_seqs=3,
         num_contexts=num_contexts,
         kv_cache_manager=manager,
-        mamba_metadata=SimpleNamespace(state_indices=state_indices),
+    )
+    if isinstance(manager, ReplayManager):
+        attn_metadata.mamba_metadata = SimpleNamespace(
+            state_indices=torch.tensor([4, 1, 2], dtype=torch.int32)
+        )
+
+    out = worker.skip_drafting(
+        None, None, None, torch.zeros(3, 8), attn_metadata, SimpleNamespace(), None
     )
 
-    out = SpecWorkerBase.skip_drafting(
-        worker, None, None, None, torch.zeros(3, 8), attn_metadata, SimpleNamespace(), None
-    )
-
-    assert out["new_tokens"][:, 0].tolist() == [5, 6, 7]
-    if commits is not True or num_contexts == 3:
+    assert out["next_new_tokens"].tolist() == [[5], [6], [7]]
+    out["next_new_tokens"][0, 0] = 0
+    assert out["new_tokens"].tolist() == [[5], [6], [7]]
+    if cache not in ("replay_state", "event_only") or num_contexts == 3:
+        assert events == []
         assert calls == []
+        return
+    ((acceptance, phase),) = events
+    assert phase is SpeculativeAcceptancePhase.BASE_STATE
+    assert (acceptance.num_contexts, acceptance.num_gens) == (1, 2)
+    assert acceptance.num_accepted_tokens is out["new_tokens_lens"]
+    assert acceptance.leaf_positions is None
+    if cache == "event_only":
         return
     (call,) = calls
     assert call["attn_metadata"] is attn_metadata
     assert call["num_accepted_tokens"].tolist() == [1, 1, 1]
-    assert call["state_indices"] is state_indices
+    assert call["state_indices"] is attn_metadata.mamba_metadata.state_indices

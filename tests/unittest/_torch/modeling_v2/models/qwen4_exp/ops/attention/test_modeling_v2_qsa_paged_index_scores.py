@@ -27,6 +27,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as _qsa_kernels
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
     qsa_paged_index_scores as _entry,
 )
@@ -35,6 +36,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_in
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_paged_index_scores requires a CUDA device"
@@ -311,7 +313,135 @@ def _visible(args):
     return blocks[None, :] < bound[:, None]
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+def _qwen4_spec(**overrides) -> dict:
+    """Qwen4's call: 4 index heads of 128 sliced from the packed `[T, 4 + 1 + 1, 128]` index
+    scratch, 32-token pages, 4-token groups, int64 positions and int32 request slots, visible
+    blocks only, over a plain index pool."""
+    spec = dict(
+        heads=4,
+        head_dim=128,
+        tokens_per_block=32,
+        compress_ratio=4,
+        dtype=torch.bfloat16,
+        positions_dtype=torch.int64,
+        request_dtype=torch.int32,
+        q_layout="scratch_slice",
+        only_visible_blocks=True,
+        context_rows=False,
+    )
+    return {**spec, **overrides}
+
+
+def _qwen4_positions(requests: int, rows_per_request: int) -> tuple[int, ...]:
+    """Request start positions over the 32772-page table (max_seq_len 1048576): the first
+    request's last row at the envelope's last position, the rest spread over it."""
+    return (1048576 - rows_per_request,) + tuple(
+        1 + (104729 * g) % 1000000 for g in range(1, requests)
+    )
+
+
+#: The shapes both Qwen4 ModelCores call this entry with. The tables: 32772 pages a slot at
+#: max_seq_len 1048576, 25448 / 25476 where a tp1 rank's KV pool caps it, 8196 at max_seq_len
+#: 262144; the slots are max_batch_size (16, 4 at the tp4 low-latency deployment, 160).
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 decode: 1 row at the [16, 25476] table's last position 815231",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=(25476 * 32 - 1,),
+            rows_per_request=1,
+            slots=16,
+            pages=25476,
+            use_pdl=True,
+            branch="visible_split",
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp2/tep2 decode: 16 requests x 1 row to position 1048575, [16, 32772] table",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=_qwen4_positions(16, 1),
+            rows_per_request=1,
+            slots=16,
+            pages=32772,
+            use_pdl=True,
+            branch="visible_split",
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify: 16 requests x 4 rows to 814335, [16, 25448] table",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=(25448 * 32 - 4,) + tuple(1 + (52981 * g) % 800000 for g in range(1, 16)),
+            rows_per_request=4,
+            call_rows_per_request=4,
+            slots=16,
+            pages=25448,
+            use_pdl=True,
+            branch="request_group",
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp4/tep4 MTP3 verify: 4 requests x 4 rows scored row by row, [4, 32772] table",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=(1048572, 30000, 2044, 9000),
+            rows_per_request=4,
+            slots=4,
+            pages=32772,
+            use_pdl=True,
+            branch="visible_split",
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify with NVFP4 KV: 160 requests x 4 = 640 rows, "
+        "[160, 8196] table",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=(262140,) + tuple(29 + 199 * r for r in range(1, 160)),
+            rows_per_request=4,
+            call_rows_per_request=4,
+            slots=160,
+            pages=8196,
+            use_pdl=True,
+            branch="request_group",
+        ),
+    ),
+    Cell(
+        why="Qwen4 context step: 256 rows of a fresh prompt from position 0, [16, 32772] table",
+        spec=_qwen4_spec(
+            layout="capture",
+            lengths=(256,),
+            slots=16,
+            pages=32772,
+            context_rows=True,
+            branch="visible_split",
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 draft step: 7 requests x 1 row, no PDL, [16, 25476] table",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=(25476 * 32 - 33, 2, 2047, 2051, 30000, 99999, 400001),
+            rows_per_request=1,
+            slots=16,
+            pages=25476,
+            branch="visible_split",
+        ),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     args = _build(cell.spec, seed=sum(map(ord, cell.why)))

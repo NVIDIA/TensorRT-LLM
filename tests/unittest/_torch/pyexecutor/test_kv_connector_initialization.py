@@ -18,8 +18,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorSchedulerOutputRequest,
+    KvCacheConnectorShutdownIncomplete,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
@@ -127,6 +129,47 @@ def test_v2_connector_rejects_a_cache_with_state_layers(
         executor._maybe_init_kv_connector_manager()
 
     executor.kv_connector_manager.wait_for_initialization.assert_not_called()
+
+
+@pytest.mark.parametrize("accepts", [False, True])
+def test_v2_connector_keeps_a_host_tier_only_when_it_accepts_one(
+    monkeypatch: pytest.MonkeyPatch, accepts: bool
+) -> None:
+    connector = _connector()
+    connector.accepts_cache_tiers_below_gpu = accepts
+    cache = _v2_cache(AttentionLayerConfig)
+    cache.impl.init_config.cache_tiers.append(SimpleNamespace(tier=CacheTier.HOST_MEM))
+    executor = _connector_executor(cache, connector=connector)
+    layout = SimpleNamespace(groups=[SimpleNamespace(window_size=None)])
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
+        lambda manager: layout,
+    )
+    calls = []
+    connector.worker.bind_kv_cache_manager.side_effect = lambda m: calls.append(("bind", m))
+    connector.worker.register_kv_cache_layout.side_effect = lambda layout: calls.append(
+        ("layout", layout)
+    )
+
+    if accepts:
+        executor._maybe_init_kv_connector_manager()
+        # The worker has the manager before its layout is registered.
+        assert calls == [("bind", cache), ("layout", layout)]
+    else:
+        with pytest.raises(NotImplementedError, match="cache tiers below GPU"):
+            executor._maybe_init_kv_connector_manager()
+        assert calls == []
+
+
+def test_a_connector_that_accepts_a_host_tier_still_needs_block_reuse() -> None:
+    connector = _connector()
+    connector.accepts_cache_tiers_below_gpu = True
+    cache = _v2_cache(AttentionLayerConfig, tier=CacheTier.HOST_MEM)
+    cache.enable_block_reuse = False
+    executor = _connector_executor(cache, connector=connector)
+
+    with pytest.raises(NotImplementedError, match="block reuse"):
+        executor._maybe_init_kv_connector_manager()
 
 
 @pytest.mark.parametrize(
@@ -341,3 +384,24 @@ def test_a_chunk_that_ends_inside_a_block_reports_only_the_blocks_it_completed()
     req.context_current_position, req.context_remaining_length = 127, 4 * 64 - 127
     manager.get_page_indices_by_layer_group.return_value = [[4, 5, 6, 7]]
     assert tracker.update_and_build_data(req, manager).new_block_ids == [5]
+
+
+def test_a_connector_start_up_that_leaves_memory_registered_retains_the_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _connector_executor(_v2_cache(AttentionLayerConfig))
+    executor._kv_connector_failed = False
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
+        lambda manager: SimpleNamespace(groups=[SimpleNamespace(window_size=None)]),
+    )
+    monkeypatch.setattr(py_executor_module, "_failed_kv_connector_executors", {})
+    executor.kv_connector_manager.worker.register_kv_cache_layout.side_effect = (
+        KvCacheConnectorShutdownIncomplete("ring still registered")
+    )
+
+    with pytest.raises(KvCacheConnectorShutdownIncomplete):
+        executor._maybe_init_kv_connector_manager()
+
+    assert executor._kv_connector_failed
+    assert py_executor_module._failed_kv_connector_executors == {id(executor): executor}

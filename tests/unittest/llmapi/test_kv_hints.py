@@ -18,6 +18,7 @@ from pydantic import JsonValue, ValidationError
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.kv_hints import KvHintsEnvelope
 from tensorrt_llm.kv_hints.protocol import MAX_KV_HINTS_BYTES, admit_kv_hints, snapshot_kv_hints
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -475,6 +476,7 @@ def test_worker_and_llm_request_conversion(with_hints: bool) -> None:
     request = _request(_hints() if with_hints else None)
     request.set_id(42)
     worker = MagicMock()
+    worker.mapping = Mapping()
     worker._is_pytorch_backend = True
     worker.max_seq_len = None
     worker._effective_cache_salt.side_effect = lambda r: r.cache_salt

@@ -27,7 +27,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._utils import is_sm_120f
 
 from .interface import FmhaPhase
-from .phased import FmhaParams, PhasedFmha, _host_max
+from .phased import FmhaParams, PhasedFmha, _context_max_lens
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -100,7 +100,7 @@ class NativeFmha(PhasedFmha):
         num_gen_tokens = num_tokens if is_gen_only else num_tokens - metadata.num_ctx_tokens
         phase_num_gen_tokens = num_gen_tokens if has_generation else 0
         if check_context:
-            num_contexts = metadata.num_contexts
+            max_q_len, max_kv_len = _context_max_lens(metadata)
             params = self.context_params(
                 q,
                 k,
@@ -109,8 +109,8 @@ class NativeFmha(PhasedFmha):
                 forward_args,
                 workspace,
                 0,
-                max_q_len=_host_max(metadata.prompt_lens_cpu_runtime, 0, num_contexts),
-                max_kv_len=_host_max(metadata.kv_lens_runtime, 0, num_contexts),
+                max_q_len=max_q_len,
+                max_kv_len=max_kv_len,
                 num_gen_tokens=phase_num_gen_tokens,
             )
             if not self.is_phase_supported(params, False):

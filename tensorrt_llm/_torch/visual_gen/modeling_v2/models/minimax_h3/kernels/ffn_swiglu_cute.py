@@ -1252,6 +1252,15 @@ def ffn_swiglu_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) ->
     return tuple(weight_shape) == (N_DIM, K_DIM) and in_features == K_DIM
 
 
+def validate_gate_up_swiglu_inputs(x: torch.Tensor, weight: torch.Tensor) -> None:
+    """Validate the matrix shapes shared by the H3 GateUp+SwiGLU custom ops."""
+    if x.ndim != 2 or weight.ndim != 2 or weight.shape[1] != x.shape[1] or weight.shape[0] % 2:
+        raise ValueError(
+            "Expected 2D x [M, K] and weight [2I, K], got "
+            f"x={tuple(x.shape)} weight={tuple(weight.shape)}."
+        )
+
+
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     if not tensor.is_contiguous():
         tensor = tensor.contiguous()
@@ -1343,11 +1352,7 @@ def _fallback_gate_up_swiglu(x: torch.Tensor, weight: torch.Tensor) -> torch.Ten
 )
 def ffn_swiglu_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Opaque custom op for H3 BF16 FFN Gate+Up+SwiGLU (``torch.compile(fullgraph=True)``-safe)."""
-    if x.ndim != 2 or weight.ndim != 2 or weight.shape[1] != x.shape[1] or weight.shape[0] % 2:
-        raise ValueError(
-            "Expected 2D x [M, K] and weight [2I, K], got "
-            f"x={tuple(x.shape)} weight={tuple(weight.shape)}."
-        )
+    validate_gate_up_swiglu_inputs(x, weight)
     if x.shape[0] == 0:
         return torch.empty((0, weight.shape[0] // 2), dtype=x.dtype, device=x.device)
     if (
