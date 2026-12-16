@@ -6,7 +6,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 
-from partial_json_parser.core.exceptions import MalformedJSON
+from partial_json_parser.core.exceptions import MalformedJSON, PartialJSON
 from partial_json_parser.core.options import Allow
 from xgrammar.structural_tag import StructuralTag
 
@@ -253,6 +253,17 @@ class BaseToolParser(ABC):
         return (self._buffer, self.current_tool_id, self.current_tool_name_sent,
                 tuple(self.streamed_args_for_tool))
 
+    def _consume_closed_frame(self, current_text: str, after_end: int) -> None:
+        if not self.eot_token:
+            return
+        eot_pos = current_text.find(self.eot_token, after_end)
+        if eot_pos == -1 or current_text[after_end:eot_pos].strip() != "":
+            return
+        if self.current_tool_id > 0:
+            self._buffer = current_text[eot_pos:]
+        else:
+            self._buffer = current_text[eot_pos + len(self.eot_token):]
+
     def parse_streaming_increment(self, new_text: str,
                                   tools: List[Tool]) -> StreamingParseResult:
         """
@@ -324,6 +335,7 @@ class BaseToolParser(ABC):
                 if start_idx >= len(current_text):
                     return StreamingParseResult()
 
+                used_raw_decode = False
                 try:
                     (obj,
                      end_idx) = partial_json_loads(current_text[start_idx:],
@@ -341,8 +353,6 @@ class BaseToolParser(ABC):
                             current_text, start_idx)
                     except json.JSONDecodeError:
                         return StreamingParseResult()
-                    if not isinstance(obj, dict):
-                        return StreamingParseResult()
                     end_idx = abs_end - start_idx
                     if self.eot_token:
                         eot_pos = current_text.find(self.eot_token, abs_end)
@@ -350,6 +360,24 @@ class BaseToolParser(ABC):
                                 or current_text[abs_end:eot_pos].strip() != ""):
                             return StreamingParseResult()
                     is_current_complete = True
+                    used_raw_decode = True
+
+                if not isinstance(obj, dict):
+                    if not self._strict_json and self.eot_token:
+                        if used_raw_decode or is_current_complete:
+                            self._consume_closed_frame(current_text,
+                                                       start_idx + end_idx)
+                        elif current_text.find(self.eot_token, start_idx) != -1:
+                            try:
+                                _, abs_end = (
+                                    _NON_STRICT_JSON_DECODER.raw_decode(
+                                        current_text, start_idx))
+                            except json.JSONDecodeError:
+                                pass
+                            else:
+                                self._consume_closed_frame(
+                                    current_text, abs_end)
+                    return StreamingParseResult()
 
                 # Handle parameters/arguments consistency
                 # NOTE: we assume here that the obj is always partial of a single tool call
@@ -360,10 +388,13 @@ class BaseToolParser(ABC):
 
                 current_tool_call = obj
 
-            except MalformedJSON:
+            except (MalformedJSON, PartialJSON):
                 return StreamingParseResult()
 
             if not current_tool_call:
+                if is_current_complete and not self._strict_json:
+                    self._consume_closed_frame(current_text,
+                                               start_idx + end_idx)
                 return StreamingParseResult()
 
             # Case 1: Handle tool name streaming
@@ -371,7 +402,7 @@ class BaseToolParser(ABC):
             if not self.current_tool_name_sent:
                 function_name = current_tool_call.get("name")
 
-                if function_name:
+                if isinstance(function_name, str) and function_name:
                     # If this is a new tool (current_tool_id was -1), initialize it
                     if self.current_tool_id == -1:
                         self.current_tool_id = 0
@@ -393,6 +424,10 @@ class BaseToolParser(ABC):
                     ], )
                     self.current_tool_name_sent = True
                 else:
+                    if is_current_complete and not self._strict_json:
+                        self._consume_closed_frame(current_text,
+                                                   start_idx + end_idx)
+                        return StreamingParseResult()
                     res = StreamingParseResult()
 
             # Case 2: Handle streaming arguments

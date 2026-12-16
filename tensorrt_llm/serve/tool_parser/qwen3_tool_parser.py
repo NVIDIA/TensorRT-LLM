@@ -170,13 +170,13 @@ class Qwen3ToolParser(BaseToolParser):
             match = cls._JSON_OUTSIDE_RE.search(text, cursor)
             if match is None:
                 return None, no_quote_from
-            token = match.group()
+            char = match.group()
             cursor = match.end()
-            if token == '"':
+            if char == '"':
                 in_string = True
-            elif token in "{[":
+            elif char in "{[":
                 depth += 1
-            elif token == "<":
+            elif char == "<":
                 return None, no_quote_from
             else:
                 depth -= 1
@@ -351,7 +351,8 @@ class Qwen3ToolParser(BaseToolParser):
                     partial_json_loads(accumulated[leading_ws:],
                                        Allow.ALL,
                                        strict=False)
-                except (MalformedJSON, json.JSONDecodeError, IndexError):
+                except (MalformedJSON, json.JSONDecodeError, IndexError,
+                        AssertionError):
                     self._stream_mode = self._STREAM_MODE_WRAPPED
                     self._bare_json_buffer = ""
                     return self._wrapped_streaming(accumulated, tools)
