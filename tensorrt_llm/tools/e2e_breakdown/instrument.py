@@ -429,7 +429,8 @@ def _install_forward(
     def recorded(*args: Any, **kwargs: Any) -> Any:
         if torch.compiler.is_compiling():
             return forward(*args, **kwargs)
-        arguments = signature.bind_partial(*args, **kwargs).arguments
+        # A forward that takes ``**kwargs`` binds its keyword arguments there, not to their names.
+        arguments = {**kwargs, **signature.bind_partial(*args, **kwargs).arguments}
         attn_metadata = arguments.get("attn_metadata")
         if attn_metadata is None:
             raise RuntimeError("the ModelCore's forward was called without its attn_metadata")
