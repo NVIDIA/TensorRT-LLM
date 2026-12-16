@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import List, Optional
@@ -417,7 +417,7 @@ _AWAIT_RESPONSE_STOP_TIMEOUT_S = 60.0
 
 @print_traceback_on_error
 def worker_main(
-    worker_queues: WorkerCommIpcAddrs,
+    worker_queues: Optional[WorkerCommIpcAddrs],
     log_level: str,
     worker_cls: type = GenerationExecutorWorker,
     tracer_init_kwargs: Optional[dict] = None,
@@ -433,6 +433,8 @@ def worker_main(
     rpc_addr: Optional[str] = None,
     hmac_key: bytes = b"",
     control_addr: Optional[str] = None,
+    direct_leader_runner: Optional[Callable[[GenerationExecutorWorker],
+                                            None]] = None,
 ) -> None:
 
     launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
@@ -479,9 +481,6 @@ def worker_main(
     postproc_worker_config = postproc_worker_config or PostprocWorkerConfig()
 
     is_leader: bool = mpi_rank() == 0
-    # Multi-frontend serving: the worker binds the request ingress (PULL)
-    # and pushes responses to per-frontend result lanes.
-    multi_frontend_addrs = worker_queues.frontend_result_queue_addrs
     frontend_result_queues: Optional[List[FusedIpcQueue]] = None
     if tracer_init_kwargs is not None and is_leader:
         tracer = VizTracer(**tracer_init_kwargs)
@@ -502,6 +501,36 @@ def worker_main(
         register_external_model_modules(_torch_external_model_modules or {})
 
     set_mpi_session_cpp(mpi_comm())
+
+    if direct_leader_runner is not None:
+        if is_leader:
+            logger.set_level(log_level)
+        if postproc_worker_config.enabled:
+            raise ValueError(
+                "Direct worker mode does not support postprocess workers.")
+        mpi_comm().barrier()
+        worker = worker_cls(postproc_worker_config=postproc_worker_config,
+                            is_llm_executor=is_llm_executor,
+                            hf_model_dir=hf_model_dir,
+                            tokenizer=tokenizer,
+                            llm_args=llm_args,
+                            rpc_addr=rpc_addr,
+                            hmac_key=hmac_key)
+        worker.proxy_holds_results = False
+        if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") == "1":
+            gc.disable()
+        with worker:
+            worker.block_subordinates()
+            if is_leader:
+                direct_leader_runner(worker)
+        return
+    if worker_queues is None:
+        raise ValueError("worker_queues is required unless "
+                         "direct_leader_runner is provided.")
+
+    # Multi-frontend serving: the worker binds the request ingress (PULL)
+    # and pushes responses to per-frontend result lanes.
+    multi_frontend_addrs = worker_queues.frontend_result_queue_addrs
 
     serve_engine_wire_mode = get_zmq_wire_mode()
     if (is_leader and serve_engine_wire_mode == "strict"
