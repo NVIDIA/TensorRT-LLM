@@ -2451,6 +2451,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
             if cutlass.const_expr(self.generate_sfc):
                 norm_const = norm_const_tensor[0]
+                inv_norm_const = cute.arch.rcp_approx(norm_const)
                 # (EPI_TILE_M, EPI_TILE_N, RestM, RestN, RestL)
                 gSFC_mnl = cute.local_tile(mSFC_mnl, epi_tile, (None, None, None))
 
@@ -2730,14 +2731,16 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         # TODO: need to add f8x2 -> f32x2 conversion
                         tCrSFC_qpvscale_up = tCrSFC.load().to(cutlass.Float32)
                         fp32_max = cutlass.Float32(3.40282346638528859812e38)
+                        # Compute rcp(sf * rcp(norm_const)) to match CUDA fp4_quantize and FlashInfer.
                         if cutlass.const_expr(self.vectorized_f32):
                             for vi in cutlass.range_constexpr(0, cute.size(tCrSFC), 2):
-                                acc_scale = cute.arch.mul_packed_f32x2(
-                                    (
-                                        cute.arch.rcp_approx(tCrSFC_qpvscale_up[vi]),
-                                        cute.arch.rcp_approx(tCrSFC_qpvscale_up[vi + 1]),
-                                    ),
-                                    (norm_const, norm_const),
+                                denom0, denom1 = cute.arch.mul_packed_f32x2(
+                                    (tCrSFC_qpvscale_up[vi], tCrSFC_qpvscale_up[vi + 1]),
+                                    (inv_norm_const, inv_norm_const),
+                                )
+                                acc_scale = (
+                                    cute.arch.rcp_approx(denom0),
+                                    cute.arch.rcp_approx(denom1),
                                 )
                                 acc_scale_min0 = fmin(acc_scale[0], fp32_max, nan=True)
                                 acc_scale_min1 = fmin(acc_scale[1], fp32_max, nan=True)
@@ -2752,8 +2755,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         else:
                             for vi in cutlass.range_constexpr(cute.size(tCrSFC)):
                                 # TODO:Need to add E8M0 rcp approximation
-                                acc_scale = norm_const * cute.arch.rcp_approx(
-                                    tCrSFC_qpvscale_up[vi]
+                                acc_scale = cute.arch.rcp_approx(
+                                    tCrSFC_qpvscale_up[vi] * inv_norm_const
                                 )
                                 acc_scale = fmin(acc_scale, fp32_max, nan=True)
 
