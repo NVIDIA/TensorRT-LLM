@@ -7,7 +7,7 @@ A standalone multi-node case: an external launcher starts one process per GPU on
 each running this file, for example on two nodes of four GPUs
 
     torchrun --nnodes 2 --nproc-per-node 4 --rdzv-backend c10d --rdzv-endpoint HOST:29500 \\
-        -m pytest -q -p no:cacheprovider test_ulysses_peer_write_multi_host.py
+        -m pytest -q -x -p no:cacheprovider test_ulysses_peer_write_multi_host.py
 
 Without such a launch, or when the ranks share one host, it skips.
 """
