@@ -22,7 +22,7 @@ include(modeling_v2)
 # units in its own csrc/CMakeLists.txt. Scope determines the library and
 # namespace.
 function(add_visual_gen_native)
-  cmake_parse_arguments(PARSE_ARGV 0 arg "" "" "ARCHS;SOURCES")
+  cmake_parse_arguments(PARSE_ARGV 0 arg "" "" "ARCHS;SOURCES;DEPS")
   if(arg_UNPARSED_ARGUMENTS
      OR arg_KEYWORDS_MISSING_VALUES
      OR NOT arg_ARCHS
@@ -32,6 +32,7 @@ function(add_visual_gen_native)
         "add_visual_gen_native requires ARCHS and SOURCES in ${CMAKE_CURRENT_SOURCE_DIR}"
     )
   endif()
+  _modeling_v2_check_deps(${arg_DEPS})
   file(RELATIVE_PATH directory "${visual_gen_source_dir}"
        "${CMAKE_CURRENT_SOURCE_DIR}")
   set(identifier "[A-Za-z][A-Za-z0-9_]*")
@@ -113,6 +114,21 @@ function(add_visual_gen_native)
     add_dependencies(visual_gen_libs ${library})
   endif()
 
+  _modeling_v2_link_libraries(dep_libraries ${arg_DEPS})
+  target_link_libraries(${library} PRIVATE ${dep_libraries})
+
+  _modeling_v2_host_compiler(host_compiler cuda_flags ${arg_DEPS})
+  if(host_compiler)
+    set(CMAKE_CUDA_HOST_COMPILER "${host_compiler}")
+    set(CMAKE_CUDA_FLAGS "${cuda_flags}")
+    set(CMAKE_CUDA_HOST_COMPILER
+        "${host_compiler}"
+        PARENT_SCOPE)
+    set(CMAKE_CUDA_FLAGS
+        "${cuda_flags}"
+        PARENT_SCOPE)
+  endif()
+
   set(kernels "")
   set(bindings "")
   foreach(source IN LISTS sources)
@@ -143,6 +159,7 @@ function(add_visual_gen_native)
       else()
         target_link_libraries(${objects} PRIVATE ${TORCH_LIBRARIES})
       endif()
+      _modeling_v2_apply_compile_deps(${objects} ${arg_DEPS})
       target_sources(${library} PRIVATE $<TARGET_OBJECTS:${objects}>)
     endif()
   endforeach()
