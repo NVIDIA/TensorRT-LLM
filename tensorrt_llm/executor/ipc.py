@@ -745,7 +745,7 @@ class ZeroMqQueue:
                 raise ValueError(f"timeout_ms must be >= 0, got {timeout_ms}")
             deadline = time.monotonic() + (timeout_ms / 1000.0)
             while True:
-                sock = self.socket
+                sock: Optional[zmq.Socket] = self.socket
                 if sock is None:
                     logger.warning(
                         f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"

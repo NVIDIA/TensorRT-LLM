@@ -367,7 +367,7 @@ def test_publication_rejects_mixed_devices_before_pack_or_launch(
     if cache_format == "packed_index":
         values = pack_rows(values, "index")
 
-    def publish(args):
+    def publish(args: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> None:
         if cache_format == "packed_index":
             quantization.write_packed_index_rows(*args)
         elif cache_format == "index":
@@ -386,7 +386,7 @@ def test_publication_rejects_mixed_devices_before_pack_or_launch(
         guard.setattr(quantization, "pack_rows", forbidden)
         guard.setattr(kernel, "_launch", forbidden)
         with pytest.raises(ValueError, match="share a device"):
-            publish(invalid)
+            publish(tuple(invalid))
     torch.testing.assert_close(pool, before, rtol=0, atol=0)
     torch.testing.assert_close(invalid[0], invalid_before, rtol=0, atol=0)
     # A rejected host pointer must not poison subsequent legal CUDA work.

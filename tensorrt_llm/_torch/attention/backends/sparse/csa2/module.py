@@ -938,6 +938,7 @@ class DeepseekV41Attention(nn.Module):
             and latent.is_contiguous()
             and self.q_norm.weight.dtype == torch.bfloat16
         )
+        quantized_inputs = None
         if norm_in_q_b:
             qr = None
             inputs = (latent,)
@@ -960,7 +961,7 @@ class DeepseekV41Attention(nn.Module):
             qr, quantized, scales = rms_norm_mxfp8(
                 latent, self.q_norm.weight, self.q_norm.variance_epsilon, prefetch=prefetch
             )
-            inputs = (quantized, scales)
+            quantized_inputs = inputs = (quantized, scales)
         else:
             qr = self.q_norm(latent)
             inputs = (qr,)
@@ -971,12 +972,11 @@ class DeepseekV41Attention(nn.Module):
             if fp8_query is not None:
                 fp8_query.quant_q.record_stream(late_stream)
         with torch.cuda.stream(late_stream):
-            if fused and fp8_query is not None:
+            if quantized_inputs is not None and fp8_query is not None:
                 from .query_projection import fp8_query_gemm
 
                 fp8_query.applied = fp8_query_gemm(
-                    quantized,
-                    scales,
+                    *quantized_inputs,
                     self.wq_b.weight,
                     self.wq_b.weight_scale,
                     self.wq_b._mxfp8_alpha,
@@ -1004,15 +1004,14 @@ class DeepseekV41Attention(nn.Module):
                     mma_options=_lowm_query_mma_options(self.wq_b.weight, latent.shape[0]),
                     smem_carveout=smem_carveout,
                 )
-            elif fused:
+            elif quantized_inputs is not None:
                 from .projection import mxfp8_query_gemm, projection_backends
 
                 backends = self.wq_b.mxfp8_allowed_backends
                 if backends is self._qb_default_backends:
                     backends = (*backends, "cublaslt")
                 q = mxfp8_query_gemm(
-                    quantized,
-                    scales,
+                    *quantized_inputs,
                     self.wq_b.weight,
                     self.wq_b.weight_scale,
                     query_b=True,
@@ -2071,6 +2070,8 @@ class DeepseekV41Attention(nn.Module):
             attn_metadata.resolve_swa_slots()
             self._selection_start.record()
         weights_stream = None
+        side_weights = None
+        auxiliary = (None, None, None)
         index_ready = None
         if overlap:
             if self.aux_stream.device != hidden_states.device:
