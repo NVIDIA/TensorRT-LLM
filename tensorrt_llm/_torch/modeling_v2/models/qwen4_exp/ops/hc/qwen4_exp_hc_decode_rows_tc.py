@@ -33,6 +33,7 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import const_expr
+from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.runtime import from_dlpack
@@ -93,10 +94,43 @@ BLOCK_H = 16
 #:   reuse of `sU` for post-wait `sL`/`sX`/`sV`, and K-chunked `ldmatrix` for `sL`.
 HC_MIX2_128CTA_ENV = "TRTLLM_QWEN4_EXP_HC_MIX2_128CTA"
 BLOCK_H_OPT = 32
+#: Opt-in Track T2 single-wave 4-warp transposed-MMA `_Mix2` switch (default OFF = 0):
+#: runs 160 CTAs of 4 warps (128 threads, 43 KiB SMEM via `sU` overlay, `min_blocks_per_mp=2`),
+#: fitting all 160 CTAs in a single wave on 152-SM GB300 while halving the MMA count for M<=8
+#: (`up [64, 320] @ low^T [320, 8]`, reusing the preloaded `tCrA` across both halves for M=9..16),
+#: cutting register pressure in half for SM-level PDL co-residency with `_First2`, and using
+#: SM103 native `cvt.rn.satfinite.{e4m3x2,e2m1x2}.f32` + coalesced 64-bit NVFP4 stores.
+HC_MIX2_1WAVE_ENV = "TRTLLM_QWEN4_EXP_HC_MIX2_1WAVE"
+#: Opt-in Track T2 low-M `_First2` SM-spreading switch (default OFF = 0):
+#: raises dynamic SMEM floor to 115 KiB (> half of GB300's 228 KiB/SM) for M<=15 so the 14
+#: 8-CTA clusters spread across 112 distinct SMs instead of stacking 2 clusters on 8 SMs while
+#: leaving 113 KiB/SM for 2x 43 KiB `_Mix2Transposed4W` CTAs to co-reside under PDL.
+HC_FIRST2_FAST_ENV = "TRTLLM_QWEN4_EXP_HC_FIRST2_FAST"
+_FIRST2_SMEM_FLOOR = 115 * 1024
 
 
 def _hc_mix2_128cta_enabled() -> bool:
     return os.environ.get(HC_MIX2_128CTA_ENV, "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _hc_mix2_1wave_enabled() -> bool:
+    return os.environ.get(HC_MIX2_1WAVE_ENV, "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _hc_first2_fast_enabled() -> bool:
+    return os.environ.get(HC_FIRST2_FAST_ENV, "0").strip().lower() not in (
         "",
         "0",
         "false",
@@ -196,6 +230,182 @@ def _bf16x2(lo, hi, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, *, loc=None, ip=None):
+    """Exact warp `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`."""
+    ty = T.f32()
+    res = _asm(
+        llvm.StructType.get_literal([ty] * 4),
+        [
+            cutlass.Int32(a0),
+            cutlass.Int32(a1),
+            cutlass.Int32(a2),
+            cutlass.Int32(a3),
+            cutlass.Int32(b0),
+            cutlass.Int32(b1),
+            cutlass.Float32(d0),
+            cutlass.Float32(d1),
+            cutlass.Float32(d2),
+            cutlass.Float32(d3),
+        ],
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
+        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
+        loc,
+        ip,
+    )
+    return [cutlass.Float32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
+@dsl_user_op
+def _ldmatrix_x4(addr, *, loc=None, ip=None):
+    """`ldmatrix.sync.aligned.m8n8.x4.shared.b16` -> four 32-bit fragment registers."""
+    ty = T.i32()
+    res = _asm(
+        llvm.StructType.get_literal([ty] * 4),
+        [cutlass.Int32(addr)],
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r",
+        loc,
+        ip,
+        side_effects=True,
+    )
+    return [cutlass.Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
+@dsl_user_op
+def _ldmatrix_x2(addr, *, loc=None, ip=None):
+    """`ldmatrix.sync.aligned.m8n8.x2.shared.b16` -> two 32-bit fragment registers."""
+    ty = T.i32()
+    res = _asm(
+        llvm.StructType.get_literal([ty] * 2),
+        [cutlass.Int32(addr)],
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {$0, $1}, [$2];",
+        "=r,=r,r",
+        loc,
+        ip,
+        side_effects=True,
+    )
+    return [cutlass.Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(2)]
+
+
+@dsl_user_op
+def _cp_async_cg_16(smem_addr, gmem_addr, *, loc=None, ip=None):
+    """16-byte L1-bypass `cp.async.cg.shared.global` for cold weight rows."""
+    _asm(
+        T.i32(),
+        [cutlass.Int32(smem_addr), cutlass.Int64(gmem_addr)],
+        "{ cp.async.cg.shared.global [$1], [$2], 16; mov.u32 $0, 0; }",
+        "=r,r,l",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
+@dsl_user_op
+def _cvt_e2m1x2_f32(hi, lo, *, loc=None, ip=None):
+    """SM100/SM103 hardware NVFP4 pair conversion (lo -> low nibble, hi -> high nibble)."""
+    return cutlass.Int32(
+        _asm(
+            T.i32(),
+            [cutlass.Float32(hi), cutlass.Float32(lo)],
+            "{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, $1, $2; cvt.u32.u8 $0, q; }",
+            "=r,f,f",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def _e4m3_scale(amax, gs, rcp6, *, loc=None, ip=None):
+    """Hardware e4m3 scale byte `cvt.rn.satfinite.e4m3x2.f32(gs * (amax * rcp(6)))`."""
+    return cutlass.Int32(
+        _asm(
+            T.i32(),
+            [cutlass.Float32(amax), cutlass.Float32(gs), cutlass.Float32(rcp6)],
+            "{ .reg .f32 t; .reg .b16 h; mul.rn.f32 t, $1, $3; mul.rn.f32 t, $2, t; "
+            "cvt.rn.satfinite.e4m3x2.f32 h, 0f00000000, t; cvt.u32.u16 $0, h; }",
+            "=r,f,f,f",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def _e2m1_out_scale(sf, rcp_gs, amax, *, loc=None, ip=None):
+    """`amax != 0 ? rcp.approx.ftz(float(e4m3 sf) * rcp(gs)) : 0`."""
+    return cutlass.Float32(
+        _asm(
+            T.f32(),
+            [cutlass.Int32(sf), cutlass.Float32(rcp_gs), cutlass.Float32(amax)],
+            "{ .reg .b16 h, lo, hi; .reg .b32 f2; .reg .f32 s, t; .reg .pred p; "
+            "cvt.u16.u32 h, $1; cvt.rn.f16x2.e4m3x2 f2, h; mov.b32 {lo, hi}, f2; "
+            "cvt.f32.f16 s, lo; mul.rn.f32 t, s, $2; rcp.approx.ftz.f32 t, t; "
+            "setp.neu.f32 p, $3, 0f00000000; selp.f32 $0, t, 0f00000000, p; }",
+            "=f,r,f,f",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def _shfl_down_f32(val, offset: int, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _asm(
+            T.f32(),
+            [cutlass.Float32(val)],
+            f"shfl.sync.down.b32 $0, $1, {offset}, 31, 0xffffffff;",
+            "=f,f",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def _shfl_down_i32(val, offset: int, *, loc=None, ip=None):
+    return cutlass.Int32(
+        _asm(
+            T.i32(),
+            [cutlass.Int32(val)],
+            f"shfl.sync.down.b32 $0, $1, {offset}, 31, 0xffffffff;",
+            "=r,r",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def _stg_u8(addr, val, *, loc=None, ip=None):
+    _asm(
+        T.i32(),
+        [cutlass.Int64(addr), cutlass.Int32(val)],
+        "{ .reg .u8 b; cvt.u8.u32 b, $2; st.global.u8 [$1], b; mov.u32 $0, 0; }",
+        "=r,l,r",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
+@dsl_user_op
+def _stg_u64(addr, lo, hi, *, loc=None, ip=None):
+    _asm(
+        T.i32(),
+        [cutlass.Int64(addr), cutlass.Int32(lo), cutlass.Int32(hi)],
+        "{ st.global.v2.u32 [$1], {$2, $3}; mov.u32 $0, 0; }",
+        "=r,l,r,r",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
 class _First2:
     def __init__(
         self,
@@ -210,6 +420,7 @@ class _First2:
         topk=0,
         groups=1,
         bulk_w=False,
+        smem_floor=0,
     ):
         assert hidden == KH * KHW and n_cols <= NC * NCH and rows <= MAX_ROWS_GROUPED
         assert topk == 0 or combine, "the finalize fold needs the combine"
@@ -224,6 +435,7 @@ class _First2:
         self.hidden, self.rank, self.n_cols, self.rows = hidden, rank, n_cols, rows
         self.inject, self.combine, self.pdl, self.topk = inject, combine, pdl, topk
         self.bulk_w = bulk_w
+        self.smem_floor = smem_floor
         self.ld = KHW + PAD
         self.rld = NC + 2  # pushed slot: NC partials + the sum of squares (+pad)
 
@@ -241,7 +453,7 @@ class _First2:
             b += 2 * r(self.rows * self.topk * 4)  # the fold's slot rows and weights
         if self.topk and self.rows >= FOLD_SPLIT_ROWS:
             b += r(self.rows * KHW * 2) + 128  # the block rows of the K half, and an mbarrier
-        return b + 256 + 128
+        return max(b + 256 + 128, self.smem_floor)
 
     @cute.jit
     def __call__(
@@ -818,6 +1030,7 @@ def _compiled_first(
     gate_stride=1,
     groups=1,
     bulk_w=False,
+    smem_floor=0,
 ):
     """`rows` the launch's (all groups'); the kernel is compiled for `rows // groups` a group."""
     kern = _First2(
@@ -831,6 +1044,7 @@ def _compiled_first(
         topk=topk,
         groups=groups,
         bulk_w=bulk_w,
+        smem_floor=smem_floor,
     )
     dev, bf = "cuda", torch.bfloat16
     width = hidden * hc_count
@@ -923,6 +1137,15 @@ def first_rows(
         and weight.shape[1] == 4 * hidden
         and (weight.data_ptr() % 16 == 0)
     )
+    # At M<=7, keeping First2 at ~90 KiB lets 3x 43 KiB `_Mix2Transposed4W` CTAs co-reside
+    # under PDL; at M=8..15 (or without MIX2_1WAVE), raising First2 SMEM to 115 KiB spreads all
+    # 14 8-CTA clusters across 112 distinct SMs instead of stacking 2 clusters on 8 SMs.
+    first2_min_rows = 8 if _hc_mix2_1wave_enabled() else 1
+    smem_floor = (
+        _FIRST2_SMEM_FLOOR
+        if (_hc_first2_fast_enabled() and groups == 1 and first2_min_rows <= rows <= MAX_ROWS)
+        else 0
+    )
     fn = _compiled_first(
         hidden,
         hc_count,
@@ -940,6 +1163,7 @@ def first_rows(
         gate.stride(0),
         groups,
         bulk_w,
+        smem_floor,
     )
     blk = block_out if has_inject else hyper_input.new_empty(rows, hidden)
     inj = inject if has_inject else hyper_input.new_empty(rows, hc_count)
@@ -1278,6 +1502,365 @@ class _Mix2:
                             ] = sf8
 
 
+class _Mix2Transposed4W:
+    """Single-wave 4-warp transposed-MMA `_Mix2` (`TRTLLM_QWEN4_EXP_HC_MIX2_1WAVE=1`) for 1..16 rows:
+    160 CTAs of 4 warps (128 threads, 43 KiB SMEM via `sU` overlay, `min_blocks_per_mp=2`), fitting
+    all 160 CTAs in one wave on 152-SM GB300 without double-tile stragglers while halving the
+    register footprint for SM-level PDL overlap with `_First2`. Each warp owns one stream (all 16
+    hidden columns) and computes `up [16, rank] @ low^T [rank, 8 or 16]` (halving MMA count for
+    M<=8, reusing preloaded `tCrA` across both 8-row halves for M=9..16), followed by a 2-rows/warp
+    epilogue with SM103 native `cvt.rn.satfinite.{e4m3x2,e2m1x2}.f32` and coalesced 64-bit NVFP4
+    stores. Outputs (`mixed`, `xq`, `xsf`) are bitwise identical to stock `_Mix2`.
+    """
+
+    def __init__(self, *, hidden, streams, rank, rows, fp4, pdl, use_cg=True, k_chunk=64):
+        assert streams == 4 and hidden % BLOCK_H == 0 and 1 <= rows <= MAX_ROWS
+        assert rank % k_chunk == 0 and k_chunk % 16 == 0
+        self.hidden = hidden
+        self.streams = streams
+        self.rank = rank
+        self.rows = rows
+        self.fp4 = fp4
+        self.pdl = pdl
+        self.use_cg = use_cg
+        self.k_chunk = k_chunk
+        self.n_row_tiles = 1 if rows <= 8 else 2
+        self.ld = rank + PAD
+
+    def smem_bytes(self):
+        def r(n):
+            return -(-n // 128) * 128
+
+        nrow = self.streams * BLOCK_H
+        s_u = r(nrow * self.ld * 2)
+        s_post = r(self.rows * self.ld * 2) + r(self.rows * nrow * 2) + r(self.rows * nrow * 4)
+        assert s_post <= s_u
+        return s_u + r(self.rows * self.streams * 4) + r(nrow * 4) + 256
+
+    @cute.jit
+    def __call__(
+        self, mLow, mRstd, mUp, mHc, mNorm, mGs, mMixed, mXq, mXsf, stream: cuda_drv.CUstream
+    ):
+        g2s = cute.make_copy_atom(cpasync.CopyG2SOp(), cutlass.BFloat16, num_bits_per_copy=128)
+        self.kernel(mLow, mRstd, mUp, mHc, mNorm, mGs, mMixed, mXq, mXsf, g2s).launch(
+            grid=[self.hidden // BLOCK_H, 1, 1],
+            block=[128, 1, 1],
+            smem=self.smem_bytes(),
+            stream=stream,
+            use_pdl=self.pdl,
+            min_blocks_per_mp=2,
+        )
+
+    @cute.kernel
+    def kernel(
+        self, mLow, mRstd, mUp, mHc, mNorm, mGs, mMixed, mXq, mXsf, g2s: cute.CopyAtom
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp_i = cute.arch.warp_idx()
+        lane = cute.arch.lane_idx()
+        hidden: cutlass.Constexpr = self.hidden
+        streams: cutlass.Constexpr = self.streams
+        rank: cutlass.Constexpr = self.rank
+        rows: cutlass.Constexpr = self.rows
+        ld: cutlass.Constexpr = self.ld
+        block_h: cutlass.Constexpr = BLOCK_H
+        nrow: cutlass.Constexpr = streams * block_h
+        threads: cutlass.Constexpr = 128
+        nk16: cutlass.Constexpr = rank // 16
+        kc_tiles: cutlass.Constexpr = self.k_chunk // 16
+        n_chunks: cutlass.Constexpr = nk16 // kc_tiles
+        two_rt: cutlass.Constexpr = self.n_row_tiles == 2
+        i0 = bidx * block_h
+
+        smem = cutlass.utils.SmemAllocator()
+        sU = smem.allocate_tensor(
+            cutlass.BFloat16, cute.make_layout((nrow, rank), stride=(ld, 1)), byte_alignment=128
+        )
+        off_x: cutlass.Constexpr = -(-(rows * ld * 2) // 128) * 128
+        off_v: cutlass.Constexpr = off_x + (-(-(rows * nrow * 2) // 128) * 128)
+        sL = cute.make_tensor(sU.iterator, cute.make_layout((rows, rank), stride=(ld, 1)))
+        sX = cute.make_tensor(
+            sU.iterator + (off_x // 2), cute.make_layout((rows, nrow), stride=(nrow, 1))
+        )
+        sV = cute.make_tensor(
+            cute.recast_ptr(sU.iterator + (off_v // 2), dtype=cutlass.Float32),
+            cute.make_layout((rows, nrow), stride=(nrow, 1)),
+        )
+        sR = smem.allocate_tensor(
+            cutlass.Float32,
+            cute.make_layout((rows, streams), stride=(streams, 1)),
+            byte_alignment=128,
+        )
+        sG = smem.allocate_tensor(
+            cutlass.Float32, cute.make_layout((nrow,), stride=(1,)), byte_alignment=128
+        )
+
+        # 1. Pre-PDL-wait: ONLY static weights (`mUp`, `mNorm`, `mGs`), then LDSM.x4 into `tCrA`.
+        su_base = cutlass.Int32(sU.iterator.toint())
+        up_base = mUp.iterator.toint()
+        u_vec = cute.logical_divide(mUp, (None, VEC))
+        su_vec = cute.logical_divide(sU, (None, VEC))
+        pieces: cutlass.Constexpr = nrow * (rank // VEC)
+        for i in cutlass.range_constexpr(-(-pieces // threads)):
+            c = tidx + i * threads
+            if c < pieces:
+                n = c // (rank // VEC)
+                p = c % (rank // VEC)
+                jrow = (n // block_h) * hidden + i0 + n % block_h
+                if const_expr(self.use_cg):
+                    _cp_async_cg_16(
+                        su_base + (n * ld + p * VEC) * 2,
+                        up_base + (cutlass.Int64(jrow) * rank + p * VEC) * 2,
+                    )
+                else:
+                    cute.copy(g2s, u_vec[jrow, (None, p)], su_vec[n, (None, p)])
+        cute.arch.cp_async_commit_group()
+        if tidx < nrow:
+            sG[tidx] = 1.0 + mNorm[0, (tidx // block_h) * hidden + i0 + tidx % block_h].to(
+                cutlass.Float32
+            )
+        gs = cutlass.Float32(0.0)
+        rcp_gs = cutlass.Float32(0.0)
+        rcp6 = cutlass.Float32(0.0)
+        if const_expr(self.fp4):
+            gs = mGs[0]
+            rcp_gs = cute.arch.rcp_approx(gs)
+            rcp6 = cute.arch.rcp_approx(cutlass.Float32(6.0))
+        if const_expr(self.pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.sync_threads()
+
+        a_row = warp_i * block_h + (lane & 15)
+        a_col_half = (lane >> 4) * 8
+        a_off = (a_row * ld + a_col_half) * 2
+        tCrA = cute.make_rmem_tensor(cute.make_layout((nk16, 4), stride=(4, 1)), cutlass.Int32)
+        for kt in cutlass.range_constexpr(nk16):
+            av = _ldmatrix_x4(su_base + a_off + kt * 32)
+            tCrA[kt, 0], tCrA[kt, 1], tCrA[kt, 2], tCrA[kt, 3] = av[0], av[1], av[2], av[3]
+        cute.arch.sync_threads()  # `sU` is now free for `sL`, `sX`, `sV`
+        if const_expr(self.pdl):
+            cute.arch.griddepcontrol_wait()
+
+        # 2. Post-wait: ONE commit group for `mLow` -> `sL` and `mHc` -> `sX`, plus `mRstd` -> `sR`.
+        l_vec = cute.logical_divide(mLow, (None, VEC))
+        sl_vec = cute.logical_divide(sL, (None, VEC))
+        lp: cutlass.Constexpr = rows * (rank // VEC)
+        for i in cutlass.range_constexpr(-(-lp // threads)):
+            c = tidx + i * threads
+            if c < lp:
+                rr = c // (rank // VEC)
+                p = c % (rank // VEC)
+                cute.copy(g2s, l_vec[rr, (None, p)], sl_vec[rr, (None, p)])
+        if tidx < rows * streams:
+            sR[tidx // streams, tidx % streams] = mRstd[tidx // streams, tidx % streams]
+        h_vec = cute.logical_divide(mHc, (None, VEC))
+        sx_vec = cute.logical_divide(sX, (None, VEC))
+        xp: cutlass.Constexpr = rows * (nrow // VEC)
+        for i in cutlass.range_constexpr(-(-xp // threads)):
+            c = tidx + i * threads
+            if c < xp:
+                rr = c // (nrow // VEC)
+                q = c % (nrow // VEC)
+                cute.copy(
+                    g2s,
+                    h_vec[
+                        rr,
+                        (
+                            None,
+                            ((q * VEC) // block_h) * (hidden // VEC)
+                            + (i0 + (q * VEC) % block_h) // VEC,
+                        ),
+                    ],
+                    sx_vec[rr, (None, q)],
+                )
+        cute.arch.cp_async_commit_group()
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.sync_threads()
+
+        # 3. Transposed MMA: `up [16, rank] @ low^T [rank, 8 or 16]`, pipelined over `k_chunk`.
+        sl_base = cutlass.Int32(sL.iterator.toint())
+        b_col_half = ((lane >> 3) & 1) * 8
+        b_row0 = cutlass.min(lane & 7, cutlass.Int32(rows - 1))
+        b_off0 = (b_row0 * ld + b_col_half) * 2
+        b_row1 = cutlass.min(8 + (lane & 7), cutlass.Int32(rows - 1))
+        b_off1 = (b_row1 * ld + b_col_half) * 2
+
+        d0 = cutlass.Float32(0.0)
+        d1 = cutlass.Float32(0.0)
+        d2 = cutlass.Float32(0.0)
+        d3 = cutlass.Float32(0.0)
+        e0 = cutlass.Float32(0.0)
+        e1 = cutlass.Float32(0.0)
+        e2 = cutlass.Float32(0.0)
+        e3 = cutlass.Float32(0.0)
+
+        b_buf0 = cute.make_rmem_tensor(
+            cute.make_layout((kc_tiles, 2), stride=(2, 1)), cutlass.Int32
+        )
+        if const_expr(two_rt):
+            b_buf1 = cute.make_rmem_tensor(
+                cute.make_layout((kc_tiles, 2), stride=(2, 1)), cutlass.Int32
+            )
+
+        for ch in cutlass.range_constexpr(n_chunks):
+            for kk in cutlass.range_constexpr(kc_tiles):
+                kt = ch * kc_tiles + kk
+                bv0 = _ldmatrix_x2(sl_base + b_off0 + kt * 32)
+                b_buf0[kk, 0], b_buf0[kk, 1] = bv0[0], bv0[1]
+                if const_expr(two_rt):
+                    bv1 = _ldmatrix_x2(sl_base + b_off1 + kt * 32)
+                    b_buf1[kk, 0], b_buf1[kk, 1] = bv1[0], bv1[1]
+            for kk in cutlass.range_constexpr(kc_tiles):
+                kt = ch * kc_tiles + kk
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16(
+                    d0,
+                    d1,
+                    d2,
+                    d3,
+                    tCrA[kt, 0],
+                    tCrA[kt, 1],
+                    tCrA[kt, 2],
+                    tCrA[kt, 3],
+                    b_buf0[kk, 0],
+                    b_buf0[kk, 1],
+                )
+                if const_expr(two_rt):
+                    e0, e1, e2, e3 = _mma_m16n8k16_bf16(
+                        e0,
+                        e1,
+                        e2,
+                        e3,
+                        tCrA[kt, 0],
+                        tCrA[kt, 1],
+                        tCrA[kt, 2],
+                        tCrA[kt, 3],
+                        b_buf1[kk, 0],
+                        b_buf1[kk, 1],
+                    )
+
+        # 4. Gate x normed -> `sV` (warp `warp_i` owns stream `warp_i`).
+        col_lo = lane >> 2
+        col_hi = col_lo + 8
+        n_lo = warp_i * block_h + col_lo
+        n_hi = warp_i * block_h + col_hi
+        r0 = (lane & 3) * 2
+        r1 = r0 + 1
+        g_lo = sG[n_lo]
+        g_hi = sG[n_hi]
+        if r0 < rows:
+            sV[r0, n_lo] = (1.0 / (1.0 + cute.math.exp(-d0))) * (
+                sX[r0, n_lo].to(cutlass.Float32) * sR[r0, warp_i] * g_lo
+            )
+            sV[r0, n_hi] = (1.0 / (1.0 + cute.math.exp(-d2))) * (
+                sX[r0, n_hi].to(cutlass.Float32) * sR[r0, warp_i] * g_hi
+            )
+        if r1 < rows:
+            sV[r1, n_lo] = (1.0 / (1.0 + cute.math.exp(-d1))) * (
+                sX[r1, n_lo].to(cutlass.Float32) * sR[r1, warp_i] * g_lo
+            )
+            sV[r1, n_hi] = (1.0 / (1.0 + cute.math.exp(-d3))) * (
+                sX[r1, n_hi].to(cutlass.Float32) * sR[r1, warp_i] * g_hi
+            )
+        if const_expr(two_rt):
+            r2 = 8 + r0
+            r3 = 8 + r1
+            if r2 < rows:
+                sV[r2, n_lo] = (1.0 / (1.0 + cute.math.exp(-e0))) * (
+                    sX[r2, n_lo].to(cutlass.Float32) * sR[r2, warp_i] * g_lo
+                )
+                sV[r2, n_hi] = (1.0 / (1.0 + cute.math.exp(-e2))) * (
+                    sX[r2, n_hi].to(cutlass.Float32) * sR[r2, warp_i] * g_hi
+                )
+            if r3 < rows:
+                sV[r3, n_lo] = (1.0 / (1.0 + cute.math.exp(-e1))) * (
+                    sX[r3, n_lo].to(cutlass.Float32) * sR[r3, warp_i] * g_lo
+                )
+                sV[r3, n_hi] = (1.0 / (1.0 + cute.math.exp(-e3))) * (
+                    sX[r3, n_hi].to(cutlass.Float32) * sR[r3, warp_i] * g_hi
+                )
+        cute.arch.sync_threads()
+
+        # 5. 2-rows/warp epilogue (warp-uniform shuffles, safe for odd and even `rows`) + NVFP4.
+        fp4_blk: cutlass.Constexpr = 16
+        half_w = lane >> 4
+        col = lane & 15
+        xq_base = mXq.iterator.toint()
+        xsf_base = mXsf.iterator.toint()
+        for rb in cutlass.range_constexpr(0, rows, 8):
+            r = rb + warp_i * 2 + half_w
+            r_safe = cutlass.min(r, cutlass.Int32(rows - 1))
+            tot = (
+                sV[r_safe, col]
+                + sV[r_safe, block_h + col]
+                + sV[r_safe, 2 * block_h + col]
+                + sV[r_safe, 3 * block_h + col]
+            )
+            mb = (tot * 0.25).to(cutlass.BFloat16)
+            if r < rows:
+                mMixed[r, i0 + col] = mb
+            m = mb.to(cutlass.Float32)
+            if const_expr(self.fp4):
+                amax = cute.arch.warp_reduction_max(cute.math.abs(m), threads_in_group=fp4_blk)
+                sf_u32 = _e4m3_scale(amax, gs, rcp6)
+                osc = _e2m1_out_scale(sf_u32, rcp_gs, amax)
+                sv = m * osc
+                sv_hi = _shfl_down_f32(sv, 1)
+                q_byte = _cvt_e2m1x2_f32(sv_hi, sv)
+                q_b1 = _shfl_down_i32(q_byte, 2)
+                q_b2 = _shfl_down_i32(q_byte, 4)
+                q_b3 = _shfl_down_i32(q_byte, 6)
+                q_u32 = q_byte | (q_b1 << 8) | (q_b2 << 16) | (q_b3 << 24)
+                q_u32_hi = _shfl_down_i32(q_u32, 8)
+                if r < rows:
+                    if col == 0:
+                        _stg_u64(
+                            xq_base + cutlass.Int64(r * (hidden // 2) + (i0 // 2)),
+                            q_u32,
+                            q_u32_hi,
+                        )
+                        _stg_u8(xsf_base + cutlass.Int64(r * (hidden // fp4_blk) + bidx), sf_u32)
+
+
+@functools.lru_cache(maxsize=None)
+def _compiled_mix_1wave(hidden, streams, rank, rows, hc_stride, fp4, pdl, use_cg):
+    kern = _Mix2Transposed4W(
+        hidden=hidden,
+        streams=streams,
+        rank=rank,
+        rows=rows,
+        fp4=fp4,
+        pdl=pdl,
+        use_cg=use_cg,
+    )
+    dev, bf = "cuda", torch.bfloat16
+    width = hidden * streams
+    low = torch.empty(rows, rank, dtype=bf, device=dev)
+    rstd = torch.empty(rows, streams, dtype=torch.float32, device=dev)
+    up = torch.empty(width, rank, dtype=bf, device=dev)
+    hc = torch.empty(rows, hc_stride, dtype=bf, device=dev)[:, :width]
+    norm = torch.empty(1, width, dtype=bf, device=dev)
+    gs = torch.empty(1, dtype=torch.float32, device=dev)
+    mixed = torch.empty(rows, hidden, dtype=bf, device=dev)
+    xq = torch.empty(rows, hidden // 2, dtype=torch.uint8, device=dev)
+    xsf = torch.empty(rows * (hidden // 16), dtype=torch.float8_e4m3fn, device=dev)
+    stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
+    return cute_ext.compile(
+        kern,
+        _dl(low),
+        _dl(rstd, 4),
+        _dl(up),
+        _dl(hc, 16),
+        _dl(norm, 2),
+        _dl(gs, 4),
+        _dl(mixed, 2),
+        _dl(xq, 1),
+        _dl(xsf, 1),
+        stream,
+    )
+
+
 @functools.lru_cache(maxsize=None)
 def _compiled_mix(
     hidden, streams, rank, rows, hc_stride, fp4, pdl, block_h=BLOCK_H, opt=False
@@ -1335,24 +1918,43 @@ def mix_rows(low, rstd, up, hc_out, norm_weight, hc_count, global_scale=None):
     m_opt = M if rows <= M else 2 * M
     ld_opt = rank + PAD
     r128 = lambda n: -(-n // 128) * 128  # noqa: E731
-    s_u_bytes = r128(((nrow_opt - 1) * ld_opt + rank) * 2)
-    overlay_fits = (
-        r128(m_opt * ld_opt * 2) + r128(m_opt * nrow_opt * 2) + r128(m_opt * nrow_opt * 4)
-        <= s_u_bytes
-    )
-    opt = (
-        _hc_mix2_128cta_enabled()
-        and (hidden % BLOCK_H_OPT == 0)
-        and (rank % 16 == 0)
-        and ((hc_count * BLOCK_H_OPT) % (WARPS * 8) == 0)
-        and overlay_fits
+    nrow_1w = hc_count * BLOCK_H
+    use_1wave = (
+        _hc_mix2_1wave_enabled()
+        and 1 <= rows <= MAX_ROWS
+        and hc_count == 4
+        and (hidden % BLOCK_H == 0)
+        and (rank % 64 == 0)
         and up_t.is_contiguous()
         and (up_t.data_ptr() % 16 == 0)
+        and (
+            r128(rows * ld_opt * 2) + r128(rows * nrow_1w * 2) + r128(rows * nrow_1w * 4)
+            <= r128(nrow_1w * ld_opt * 2)
+        )
     )
-    block_h = BLOCK_H_OPT if opt else BLOCK_H
-    fn = _compiled_mix(
-        hidden, hc_count, rank, rows, hc_out.stride(0), fp4, bool(pdl), block_h, opt
-    )
+    if use_1wave:
+        fn = _compiled_mix_1wave(
+            hidden, hc_count, rank, rows, hc_out.stride(0), fp4, bool(pdl), rows <= 12
+        )
+    else:
+        s_u_bytes = r128(((nrow_opt - 1) * ld_opt + rank) * 2)
+        overlay_fits = (
+            r128(m_opt * ld_opt * 2) + r128(m_opt * nrow_opt * 2) + r128(m_opt * nrow_opt * 4)
+            <= s_u_bytes
+        )
+        opt = (
+            _hc_mix2_128cta_enabled()
+            and (hidden % BLOCK_H_OPT == 0)
+            and (rank % 16 == 0)
+            and ((hc_count * BLOCK_H_OPT) % (WARPS * 8) == 0)
+            and overlay_fits
+            and up_t.is_contiguous()
+            and (up_t.data_ptr() % 16 == 0)
+        )
+        block_h = BLOCK_H_OPT if opt else BLOCK_H
+        fn = _compiled_mix(
+            hidden, hc_count, rank, rows, hc_out.stride(0), fp4, bool(pdl), block_h, opt
+        )
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     gs = global_scale.reshape(1) if fp4 else mixed.new_empty(1, dtype=torch.float32)
     q = xq if fp4 else mixed.new_empty(rows, hidden // 2, dtype=torch.uint8)
