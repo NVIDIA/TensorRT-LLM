@@ -28,7 +28,12 @@ from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.logger import logger
 
 from .admission import DisaggTransferAdmissionController
-from .cancellation import ReceiveCancellation
+from .cancellation import (
+    ReceiveCancellation,
+    has_observed_transfer_timeout,
+    retired_receive_failed,
+    transfer_failure_cause,
+)
 from .interfaces import ActiveRequestRegistry, ExecutorEffects
 
 if TYPE_CHECKING:
@@ -188,22 +193,6 @@ class DisaggTransferCoordinator:
         counts = self._transfer_outcomes
         return (counts[0], counts[1], counts[2]) if counts is not None else None
 
-    @staticmethod
-    def _has_observed_transfer_timeout(request: LlmRequest) -> bool:
-        return (
-            getattr(request, "py_kv_transfer_timed_out", False) is True
-            or getattr(request, "kv_cache_transfer_timed_out", False) is True
-            or getattr(request, "py_kv_transfer_committed_cause", None) == "timeout"
-        )
-
-    @staticmethod
-    def _retired_receive_failed(request: LlmRequest) -> bool:
-        return (
-            getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
-            or getattr(request, "py_kv_receive_cancel_disposition", None)
-            is ReceiveCancellation.FAILED
-        )
-
     def _record_transfer_outcome(
         self, request: LlmRequest, outcome: str, *, backend_failure: bool = False
     ) -> None:
@@ -224,7 +213,7 @@ class DisaggTransferCoordinator:
             if getattr(request, "is_child", False) is True
             else request.py_request_id
         )
-        if self._has_observed_transfer_timeout(request):
+        if has_observed_transfer_timeout(request):
             outcome = "timeout"
         elif (
             outcome == "error"
@@ -236,7 +225,7 @@ class DisaggTransferCoordinator:
             # Neither retirement nor the later error sweep proves a transfer failed.
             return
         elif rid in canceled_ids and outcome == "error" and not backend_failure:
-            if self._retired_receive_failed(request):
+            if retired_receive_failed(request):
                 # This retired peer cancellation stays uncharged after the
                 # executor consumes the client abort and delivers the error.
                 self._settled_transfer_ids.add(transfer_id)
@@ -709,7 +698,7 @@ class DisaggTransferCoordinator:
         for request in ready if self._transfer_outcomes is not None else ():
             if not request.is_generation_only_request:
                 continue
-            timed_out = self._has_observed_transfer_timeout(request)
+            timed_out = has_observed_transfer_timeout(request)
             failed = getattr(request, "py_kv_transfer_committed_cause", None) == "error"
             if not (timed_out or failed):
                 continue
@@ -1252,7 +1241,7 @@ class DisaggTransferCoordinator:
                     logger.warning(f"Request {request_id} not found in transfer manager")
                 continue
             request = requests_in_transfer[request_id]
-            if self._has_observed_transfer_timeout(request):
+            if has_observed_transfer_timeout(request):
                 self._record_transfer_outcome(request, "timeout")
             elif request_id in backend_failed_ids:
                 self._record_transfer_outcome(request, "error", backend_failure=True)
@@ -1326,7 +1315,7 @@ class DisaggTransferCoordinator:
                 rid = get_unique_rid(req)
                 if rid in self._settled_transfer_ids:
                     continue
-                if self._has_observed_transfer_timeout(req):
+                if has_observed_transfer_timeout(req):
                     self._record_transfer_outcome(req, "timeout")
                 elif rid in failed_ids or getattr(req, "kv_cache_transfer_failed", False) is True:
                     backend_failure = (
@@ -1344,7 +1333,7 @@ class DisaggTransferCoordinator:
         if gen_status.cancelled_requests:
             user_canceled_ids = set(self._registry.canceled_request_ids())
             for req in gen_status.cancelled_requests:
-                if self._has_observed_transfer_timeout(req):
+                if has_observed_transfer_timeout(req):
                     self._record_transfer_outcome(req, "timeout")
                 elif get_unique_rid(req) in backend_failed_ids:
                     self._record_transfer_outcome(req, "error", backend_failure=True)
@@ -1491,10 +1480,9 @@ class DisaggTransferCoordinator:
         if callable(supports) and supports() is True:
             return True
         if not self._inflight_cancel_unsupported_logged:
-            owner = getattr(self._transceiver, "__wrapped__", self._transceiver)
             logger.warning(
                 "TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL=1 was requested, but "
-                f"{type(owner).__name__} does not advertise in-flight "
+                f"{type(self._transceiver).__name__} does not advertise in-flight "
                 "request cancellation support. Cancellation and transfer-buffer "
                 "quarantine are currently scoped to the C++ NIXL transceiver "
                 "with the UCX plugin; using the existing timeout and "
@@ -1668,10 +1656,9 @@ class DisaggTransferCoordinator:
         outcome that an earlier poll or cancellation vote already counted from
         being counted again.
         """
-        if self._has_observed_transfer_timeout(request):
-            self._record_transfer_outcome(request, "timeout")
-        elif getattr(request, "py_kv_transfer_committed_cause", None) == "error":
-            self._record_transfer_outcome(request, "error", backend_failure=True)
+        cause = transfer_failure_cause(request, include_native_error=False)
+        if cause is not None:
+            self._record_transfer_outcome(request, cause, backend_failure=cause == "error")
 
     def request_cancellation(self, request: LlmRequest, *, failed: bool = False) -> bool:
         """Cancel transfers, retaining unpublished fences and resources until safe.
@@ -1750,11 +1737,7 @@ class DisaggTransferCoordinator:
             )
             return False
 
-        if (
-            retired
-            and self._transfer_outcomes is not None
-            and self._retired_receive_failed(request)
-        ):
+        if retired and self._transfer_outcomes is not None and retired_receive_failed(request):
             self._record_transfer_outcome(
                 request,
                 "error",

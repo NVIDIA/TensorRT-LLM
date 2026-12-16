@@ -1475,7 +1475,6 @@ def test_prepare_context_requests_skips_consensus_when_nothing_waiting() -> None
 def _make_bare_transceiver() -> KvCacheTransceiverV2:
     """Skip transport construction while retaining constructor observation state."""
     transceiver = object.__new__(KvCacheTransceiverV2)
-    transceiver._init_send_outcome_observation_state()
     return transceiver
 
 

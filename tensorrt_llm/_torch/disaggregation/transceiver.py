@@ -20,7 +20,6 @@ import uuid
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import chain, islice
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
 
 import numpy as np
@@ -29,6 +28,7 @@ import torch
 import tensorrt_llm.bindings
 from tensorrt_llm import _profiler, logger
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
+from tensorrt_llm._torch.disaggregation import kv_transfer_hooks as kv_hooks
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.agent import use_pure_python_transfer_agent
 from tensorrt_llm._torch.disaggregation.base.transfer import (
@@ -43,7 +43,6 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
     GenTransferStatus,
     KvCacheTransceiver,
-    TransferTerminalOutcome,
     is_gen_only_no_context_benchmark,
 )
 from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
@@ -71,6 +70,8 @@ from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellation,
     ReceiveCancellationVote,
     agree_receive_cancellation,
+    cancelled_receive_failed,
+    transfer_failure_cause,
 )
 from tensorrt_llm._torch.disaggregation.resource.cache_reuse import (
     CacheReuseAdapter,
@@ -611,7 +612,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._send_reqs = {}
         self._recv_reqs = {}
         self._cancelled_receive_fences: dict[int, dict[int, _CancelledReceiveFence]] = {}
-        self._init_send_outcome_observation_state()
         self._wait_reqs = {}
         self._page_table = self._transfer_worker.page_table
         try:
@@ -649,12 +649,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             and mapping.pp_size == 1
             and mapping.cp_size == 1
         )
-
-    def _init_send_outcome_observation_state(self) -> None:
-        """Keep tracked send IDs, pending failures and retired outcomes local to this rank."""
-        self._profile_send_outcomes: dict[int, TransferTerminalOutcome] = {}
-        self._profile_send_observers: set[int] = set()
-        self._profile_send_failures: set[int] = set()
 
     def _init_receive_cancellation_state(self) -> None:
         """Create fresh receive ownership and peer-intent tables for this rank."""
@@ -911,6 +905,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             return False
         return self._transfer_worker.set_scatter_order_stream(int(stream.cuda_stream))
 
+    @kv_hooks.shutdown
     def shutdown(self) -> None:
         with self._get_shutdown_lock():
             self._shutdown_once()
@@ -923,9 +918,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             return
         self._close_sessions_for_shutdown()
         self._transfer_worker.shutdown()
-        self._profile_send_outcomes.clear()
-        self._profile_send_observers.clear()
-        self._profile_send_failures.clear()
         # Record completion only after every owner and worker has shut down.
         # A refusal leaves shutdown retryable after the physical operation drains.
         self._shutdown_complete = True
@@ -957,9 +949,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         for rid, session in list(self._send_sessions.items()):
             self._close_session_or_raise(session, rid, "shutdown")
         self._send_sessions.clear()
-        # Preparation can release sessions before the profiler's final shutdown snapshot.
-        for rid, outcome in self.get_pending_send_shutdown_outcomes().items():
-            self._record_send_terminal_outcome(rid, outcome)
         self._send_reqs.clear()
         self._recv_sessions.clear()
         self._recv_reqs.clear()
@@ -1624,9 +1613,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     self._mark_retired_gen_failure(req)
                 else:
                     req.py_kv_send_session_retired = True
-            if mark_retired:
-                self._record_send_terminal_outcome(rid, "failed")
             sessions.pop(rid, None)
+            if mark_retired and (
+                self._send_observer is not None
+                or disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED
+            ):
+                self._emit_transfer_settled("ctx", rid, req, session, "failed")
 
     def _retire_send_session(
         self,
@@ -1644,8 +1636,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             elif session.close() is False:
                 return
         self._send_sessions.pop(rid, None)
-        failed_before_cancel = rid in self._profile_send_failures
-        self._profile_send_failures.discard(rid)
         # Early teardown may occur before _send_reqs is populated.
         req = req if req is not None else self._send_reqs.get(rid)
         self._send_reqs.pop(rid, None)
@@ -1662,82 +1652,35 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # ranks already agreed on stays.
                 req.py_kv_transfer_committed_cause = "error"
             req.py_kv_send_session_retired = True
-        if outcome == "completed":
-            self._record_send_terminal_outcome(rid, "complete")
-        elif outcome == "cancelled":
-            observed_outcome: TransferTerminalOutcome = (
-                "failed" if failed_before_cancel else "cancelled"
-            )
-            if (
-                observed_outcome != "failed"
-                and session is not None
-                and rid in self._profile_send_observers
-            ):
-                try:
-                    # A deadline can force cancellation before any local writer fails.
-                    cause = getattr(req, "py_kv_transfer_committed_cause", None)
-                    timed_out = getattr(req, "py_kv_transfer_timed_out", False) is True
-                    if cause in ("error", "timeout") or timed_out:
-                        observed_outcome = "failed"
-                    elif isinstance(session, TxSession):
-                        # A late AUX exception is diagnostic if cancellation committed first.
-                        observed_outcome = "failed" if session.committed_failure else "cancelled"
-                    elif (
-                        getattr(session, "status", None) == SessionStatus.ERROR
-                        or session.exception is not None
-                    ):
-                        observed_outcome = "failed"
-                except _profiler.OBSERVATION_ERRORS as error:
-                    _profiler.warn_profiler_failure(
-                        "trtllm::kv_transfer", "kv", "send retirement outcome", error
-                    )
-            self._record_send_terminal_outcome(rid, observed_outcome)
+        if outcome != "retired" and (
+            self._send_observer is not None
+            or disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED
+        ):
+            self._emit_transfer_settled("ctx", rid, req, session, outcome)
 
-    def start_send_terminal_outcome_observation(self, req: LlmRequest) -> None:
-        """Track one pending send without retaining the request or polling it."""
-        rid = self.status_request_id(req)
-        self._profile_send_observers.add(rid)
+    @staticmethod
+    def _send_session_failed(session: object, *, retired: bool) -> bool:
+        """Read committed evidence without polling the TxSession watchdog."""
+        if isinstance(session, TxSession):
+            # A late AUX exception cannot overturn a committed cancellation.
+            return session.committed_failure
+        status = getattr(session, "status", None)
+        return status == SessionStatus.ERROR or (
+            (retired or status is None) and getattr(session, "exception", None) is not None
+        )
 
     def _observe_send_failure_before_cancel(self, rid: int, session: TxSessionBase) -> None:
         """Keep opt-in failure evidence private until the send safely retires."""
-        if rid not in self._profile_send_observers:
+        observer = self._send_observer
+        if observer is None or rid not in observer:
             return
         try:
-            if isinstance(session, TxSession):
-                # Reading status polls the watchdog and can turn cancellation into a timeout.
-                failed = session.committed_failure
-            else:
-                status = getattr(session, "status", None)
-                failed = status == SessionStatus.ERROR or (
-                    status is None and session.exception is not None
-                )
-            if failed:
-                self._profile_send_failures.add(rid)
+            if self._send_session_failed(session, retired=False):
+                observer.mark_failed(rid)
         except _profiler.OBSERVATION_ERRORS as error:
             _profiler.warn_profiler_failure(
                 "trtllm::kv_transfer", "kv", "send failure before cancellation", error
             )
-
-    def stop_send_terminal_outcome_observation(self, req: LlmRequest) -> None:
-        """Release a send's observation after terminal or rejected admission."""
-        rid = self.status_request_id(req)
-        self._profile_send_outcomes.pop(rid, None)
-        self._profile_send_observers.discard(rid)
-        self._profile_send_failures.discard(rid)
-
-    def _record_send_terminal_outcome(self, rid: int, outcome: TransferTerminalOutcome) -> None:
-        """Retain terminal evidence only for a send with an active observer."""
-        self._profile_send_failures.discard(rid)
-        if rid in self._profile_send_observers:
-            self._profile_send_outcomes[rid] = outcome
-
-    def get_send_terminal_outcomes(self) -> MappingProxyType[int, TransferTerminalOutcome]:
-        """Allow constant-time cancellation lookup without exposing mutable owner state."""
-        return MappingProxyType(self._profile_send_outcomes)
-
-    def get_pending_send_shutdown_outcomes(self) -> dict[int, TransferTerminalOutcome]:
-        """Preserve prior send failures when shutdown finally retires their resources."""
-        return dict.fromkeys(self._profile_send_failures, "failed")
 
     @staticmethod
     def _ownership_blocks_retirement(session: object) -> bool:
@@ -1809,9 +1752,34 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         rid: Optional[int],
         req: Optional[LlmRequest],
         session: Optional[object],
-        outcome: str,
+        outcome: Literal["completed", "failed", "cancelled"],
     ) -> None:
-        """Report session retirement, not physical drain, without polling state."""
+        """Report one retirement decision using local IDs for traces and wire IDs for logs."""
+        observer = self._send_observer if side == "ctx" else None
+        if outcome == "cancelled":
+            try:
+                if side == "gen":
+                    failed = req is not None and cancelled_receive_failed(req)
+                else:
+                    failed = req is not None and transfer_failure_cause(req) is not None
+                    if observer is not None and rid is not None and rid in observer:
+                        failed = (
+                            failed
+                            or observer.has_failed(rid)
+                            or self._send_session_failed(session, retired=True)
+                        )
+                if failed:
+                    outcome = "failed"
+            except _profiler.OBSERVATION_ERRORS as error:
+                phase = "send retirement outcome" if side == "ctx" else "receive retirement outcome"
+                _profiler.warn_profiler_failure("trtllm::kv_transfer", "kv", phase, error)
+        if observer is not None and rid is not None:
+            observer.settled(rid, "complete" if outcome == "completed" else outcome)
+        if not disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+            return
+        if side == "ctx" and session is None:
+            # A stale consensus result did not retire a local send session.
+            return
         with disagg_diagnostics.suppress_diagnostic_errors():
             request_id_scope = "unknown"
             if req is not None:
@@ -1976,12 +1944,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Observe the same authoritative ownership predicate used by the executor."""
         return self.has_inflight_transfer(req)
 
-    def is_transfer_continuation(self, req: LlmRequest, *, send: bool) -> bool:
+    def is_transfer_continuation(
+        self, req: LlmRequest, *, send: bool, synchronous: bool = False
+    ) -> bool:
         """Recognize later prefill chunks and candidates sharing one receive."""
         rid = self.status_request_id(req)
         if send:
             return self.pipeline_transfer_enabled and rid in self._send_sessions
-        return rid in self._recv_sessions or rid in (self._pending_rank_info_admissions or ())
+        return rid in self._recv_sessions or (
+            not synchronous and rid in (self._pending_rank_info_admissions or ())
+        )
 
     def has_retired_send_session(self, req: LlmRequest) -> bool:
         """Whether req's send session was torn down before its last slice."""
@@ -2042,10 +2014,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             ),
         )
 
+    @kv_hooks.submit("send")
     @nvtx_range("KvCacheTransceiverV2.respond_and_send_async")
     def respond_and_send_async(self, req: LlmRequest) -> None:
         """Send the request's next KV slice to the generation server."""
-
         if not self._validate_bridge_req(req):
             return
         self._ever_had_send_session = True
@@ -2092,6 +2064,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 cast(Any, session).set_exception(f"transfer admission failed: {error}")
             raise
 
+    @kv_hooks.submit("recv", synchronous=True)
     @nvtx_range("KvCacheTransceiverV2.request_and_receive_sync")
     def request_and_receive_sync(self, req: LlmRequest) -> None:
         # Before anything that can return or raise: every rank requests the
@@ -2124,7 +2097,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         session = None
         fetches = None
         receive_started = False
-        settlement_outcome = None
+        settlement_outcome: Literal["completed", "failed"] | None = None
         try:
             extent = self._create_cache_extent(req)
             paged_bytes, state_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
@@ -2206,6 +2179,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if worker is not None:
             worker.drain_rank_info_replies()
 
+    @kv_hooks.reap
     def reap_sync_receives(self) -> bool:
         """Retry close for synchronous receives left open by the blocking call."""
         self._drain_rank_info_replies()
@@ -2250,6 +2224,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._gen_idle_agreed = False
         self._gen_deferred_receives = count
 
+    @kv_hooks.submit("recv")
     @nvtx_range("KvCacheTransceiverV2.request_and_receive_async")
     def request_and_receive_async(self, req: LlmRequest) -> None:
         """Start background KV cache receive from the context server.
@@ -2452,6 +2427,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         sessions = self._send_sessions if req.is_context_only_request else self._recv_sessions
         return self._describe_timeout_session(sessions.get(rid))
 
+    @kv_hooks.context_poll
     def check_context_transfer_status(
         self, at_least_request_num: Optional[int], mark_complete: bool = False
     ) -> CtxTransferStatus:
@@ -2520,11 +2496,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         cancelled, failed, completed, quiesced_ids, backend_failed = self._ctx_consensus_outcome(
             to_process, cancelled, failed, completed, locally_quiesced
         )
-        if (failed or backend_failed) and self._profile_send_observers:
-            # A peer cancellation can mask a committed failure in the public outcome.
-            self._profile_send_failures.update(
-                self._profile_send_observers.intersection(backend_failed.union(failed))
-            )
+        if (failed or backend_failed) and self._send_observer is not None:
+            # Keep consensus evidence until every physical writer has drained.
+            for rid in backend_failed.union(failed):
+                self._send_observer.mark_failed(rid)
         quiesced = set(quiesced_ids)
         cancelled = [rid for rid in cancelled if rid in quiesced]
         failed = [rid for rid in failed if rid in quiesced]
@@ -2541,45 +2516,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             for rid in cancelled
             if getattr(self._send_sessions[rid], "_enforce_physical_ownership", False)
         ]
-        diagnostics_enabled = disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED
-
         for rid in cancelled:
-            diagnostic_record = None
-            if diagnostics_enabled:
-                with disagg_diagnostics.suppress_diagnostic_errors():
-                    diagnostic_record = (
-                        self._send_reqs.get(rid),
-                        self._send_sessions[rid],
-                    )
             self._retire_send_session(rid, outcome="cancelled")
-            if diagnostic_record is not None:
-                req, session = diagnostic_record
-                self._emit_transfer_settled("ctx", rid, req, session, "cancelled")
 
         for rid in completed:
             req = self._send_reqs[rid]
-            diagnostic_session = None
-            if diagnostics_enabled:
-                with disagg_diagnostics.suppress_diagnostic_errors():
-                    diagnostic_session = self._send_sessions[rid]
             self._retire_send_session(rid, outcome="completed")
             if mark_complete:
                 req.state = LlmRequestState.DISAGG_CONTEXT_COMPLETE
-            if diagnostic_session is not None:
-                self._emit_transfer_settled("ctx", rid, req, diagnostic_session, "completed")
 
-        failed_records = None
-        if diagnostics_enabled:
-            with disagg_diagnostics.suppress_diagnostic_errors():
-                failed_records = []
-                for rid in failed:
-                    session = self._send_sessions.get(rid)
-                    if session is not None:
-                        failed_records.append((rid, self._send_reqs.get(rid), session))
         self._close_failed_sessions(self._send_sessions, self._send_reqs, failed, mark_retired=True)
-        if failed_records:
-            for rid, req, session in failed_records:
-                self._emit_transfer_settled("ctx", rid, req, session, "failed")
 
         # Sweep orphaned RecvReqInfo entries from ADP broadcast on non-assigned
         # DP ranks (entries that will never have a TxSession created for them).
@@ -2588,6 +2534,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         failed.extend(owned_cancelled)
         return CtxTransferStatus(completed, failed, tuple(cancelled), tuple(sorted(backend_failed)))
 
+    @kv_hooks.generation_poll
     def check_gen_transfer_status(self, at_least_request_num: Optional[int]) -> GenTransferStatus:
         self._drain_rank_info_replies()
         if not self._ever_had_recv_session and not self._gen_need_sync:
@@ -2719,7 +2666,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             del self._recv_reqs[rid]
             del self._recv_sessions[rid]
             if diagnostics_enabled:
-                self._emit_transfer_settled("gen", rid, req, session, "cancelled")
+                self._emit_transfer_settled(
+                    "gen", rid, req, session, "failed" if rid in backend_failed else "cancelled"
+                )
 
         # Log gen-side transfer summary after consensus.
         if completed and os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH"):
@@ -3287,6 +3236,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # operation settles. Repeated cancellation joins the same drain window.
         return True
 
+    @kv_hooks.cancel
     def cancel_request(self, req: LlmRequest) -> bool:
         """Cancel the transfer for the given request.
 
@@ -3366,8 +3316,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     outcome="cancelled",
                     session_already_closed=True,
                 )
-                if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-                    self._emit_transfer_settled("ctx", rid, req, session, "cancelled")
 
         if rid in self._recv_sessions:
             session = self._recv_sessions[rid]

@@ -26,10 +26,14 @@ to Chrome traces without the `kv.*` fields. See the
 [shared metadata contract](profiler-metadata.md) for process-start selection,
 supported metadata types, `TRTLLM1` framing, and observational error behavior.
 
-The current KV transceiver factory wraps its selected Python/NIXL or C++
-runtime only when KV profiling is selected. Configuration validation, backend
-resolution, Mamba restrictions, and runtime selection still happen first.
-When KV is disabled, the factory returns the original transceiver unchanged.
+Select `kv` before importing TRT-LLM. Otherwise, the decorators return the
+original transceiver methods. When selected, the hooks follow PyTorch capture
+windows without changing the process configuration.
+
+The factory returns the original Python/NIXL or C++ transceiver. It attaches
+a transfer profiler only when the process selects the KV region. Configuration
+validation, backend resolution, Mamba restrictions and runtime selection still
+happen first.
 
 | Event | Meaning |
 | --- | --- |
@@ -42,8 +46,11 @@ When KV is disabled, the factory returns the original transceiver unchanged.
 Submit scopes measure CPU admission, not asynchronous fabric duration. The
 zero-work terminal markers indicate when a caller observes retirement; the
 gap from submit to terminal can include scheduling and polling delays. It is
-not a GPU-kernel interval or precise network-transfer timer. A synchronous
-receive call can return without waiting if a sibling owns the receive.
+not a GPU-kernel interval or precise network-transfer timer.
+
+If a sibling already owns a Python receive, the synchronous call returns
+without waiting and the profiler emits no second scope. A retry after the
+receive drains gets its own scope.
 
 ## Identity and metadata
 
@@ -90,18 +97,18 @@ Changing the environment does not reconfigure a running process.
 
 ## Ownership, cancellation and limits
 
-The adapter delegates all status calls exactly once with their original
-arguments, even with no tracked requests. It adds no polling, waits,
-collectives, cancellation attempts, or resource-release decisions. It
-preserves named status results, backend exceptions, capability properties,
-reuse, diagnostics, and shutdown behavior.
+The transceiver records submissions and reports the results of status polls,
+cancellations, synchronous reaping and shutdown. The profiler adds no polls,
+waits, collectives or release decisions. It preserves the identity of the
+transceiver, its methods and its capabilities.
 
-Python sends expose precise opt-in terminal outcomes at their existing safe
-retirement boundary, including cancellations omitted from ordinary status
-lists or folded into bridge errors. The bounded table stores no request
-references. The profiler removes entries as observations retire.
-A retired boolean alone does not identify an outcome. A deadline that
-forces send cancellation produces `failed` when the send retires.
+Python sends notify an optional observer at safe retirement, including
+cancellations omitted from status lists or folded into bridge errors.
+The profiler keeps pending failure evidence on the tracked send and holds
+retired outcomes until the next successful poll, cancellation or shutdown.
+The runtime allocates no profiler tables. Diagnostics and trace events use
+the same retirement decision. An earlier committed failure or deadline
+takes precedence over a later cancellation.
 
 For Python receives, `cancel_request` can emit the terminal marker when
 direct or group cancellation completes. Group cancellation requires
@@ -109,7 +116,9 @@ agreement across ranks. Polling can also report the transport outcome
 through `cancelled_requests`.
 On the default profile, a peer cancellation without failure evidence
 produces `cancelled`. The coordinator can still fail the request if the
-client did not cancel it.
+client did not cancel it. The coordinator counts transport errors separately.
+A model failure before receive admission creates neither a transfer event nor
+a backend error count.
 
 When `TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL` is enabled and the runtime
 advertises in-flight cancellation support, the profiler waits for terminal
@@ -131,7 +140,7 @@ record independently. Stale status IDs cannot trigger a second marker.
 Admission exceptions are not automatically safe-release evidence. Python's
 authoritative ownership predicate keeps partially admitted observations
 pending until retirement. If C++ admission remains unknown after an
-exception, the adapter holds only a weak request observation. Its expiry
+exception, the profiler holds only a weak request observation. Its expiry
 removes profiling bookkeeping without emitting a terminal or releasing
 C++ resources. Non-weak-referenceable unknown requests lose observation
 immediately. A distinct request reusing the same direction/status ID also

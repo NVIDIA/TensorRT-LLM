@@ -3,14 +3,16 @@
 
 from abc import ABC, abstractmethod
 from os import getenv
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, NamedTuple, Optional
 
 if TYPE_CHECKING:
     import torch
 
+    from .profiler import KvTransferProfiler, _SendObserver
+
 import tensorrt_llm
 from tensorrt_llm import logger
+from tensorrt_llm._torch.disaggregation import kv_transfer_hooks as kv_hooks
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm.bindings import WorldConfig
 from tensorrt_llm.llmapi.llm_args import (_CACHE_TRANSCEIVER_BACKEND_ENV_VARS,
@@ -263,16 +265,15 @@ def create_kv_cache_transceiver(
 def _maybe_profile_kv_cache_transceiver(
         transceiver: "KvCacheTransceiver", backend: str,
         mapping: Mapping) -> "KvCacheTransceiver":
-    """Wrap the resource owner only when KV profiling was selected at
-    startup.
-    """
+    """Enable observation on the selected owner and preserve its identity."""
     from tensorrt_llm._profiler import custom_region_enabled
 
-    if not custom_region_enabled("kv"):
-        return transceiver
-    from .profiler import _ProfiledKvCacheTransceiver
+    if custom_region_enabled("kv") and transceiver._kv_profiler is None:
+        from .profiler import KvTransferProfiler
 
-    return _ProfiledKvCacheTransceiver(transceiver, backend, mapping.rank)
+        transceiver._kv_profiler = KvTransferProfiler(transceiver, backend,
+                                                      mapping.rank)
+    return transceiver
 
 
 TransferTerminalOutcome = Literal["complete", "failed", "cancelled"]
@@ -409,32 +410,18 @@ class KvCacheTransceiver(ABC):
         """
         return None
 
-    def is_transfer_continuation(self, req: LlmRequest, *, send: bool) -> bool:
-        """Whether this async submission continues an existing transfer."""
+    def is_transfer_continuation(self,
+                                 req: LlmRequest,
+                                 *,
+                                 send: bool,
+                                 synchronous: bool = False) -> bool:
+        """Whether a submission shares an already admitted transfer."""
         return False
 
-    def start_send_terminal_outcome_observation(self, req: LlmRequest) -> None:
-        """Observe one pending send's safely retired outcome without polling.
+    _kv_profiler: Optional["KvTransferProfiler"] = None
 
-        Implementations without precise terminal evidence leave this a no-op.
-        Observers stop observation after terminal or rejected admission.
-        """
-
-    def stop_send_terminal_outcome_observation(self, req: LlmRequest) -> None:
-        """Discard outcome observation without changing transfer ownership."""
-
-    def get_send_terminal_outcomes(
-            self) -> MappingProxyType[int, TransferTerminalOutcome]:
-        """View safely retired sends by local status ID without polling.
-
-        Copy before polling cleanup or shutdown can remove entries.
-        """
-        return MappingProxyType({})
-
-    def get_pending_send_shutdown_outcomes(
-            self) -> Dict[int, TransferTerminalOutcome]:
-        """Snapshot outcomes that apply only after shutdown releases ownership."""
-        return {}
+    # Only a selected profiler with tracked sends needs retirement callbacks.
+    _send_observer: Optional["_SendObserver"] = None
 
     @property
     def receive_completion_uses_request_state(self) -> bool:
@@ -472,6 +459,7 @@ class KvCacheTransceiver(ABC):
         """
         raise NotImplementedError
 
+    @kv_hooks.reap
     def reap_sync_receives(self) -> bool:
         """Retire deferred synchronous receives locally and report any progress."""
         return False
@@ -725,6 +713,7 @@ class KvCacheTransceiver(ABC):
         """
         return False
 
+    @kv_hooks.shutdown
     def shutdown(self) -> None:
         """Idempotently stop the transceiver and release registered resources.
 
@@ -848,15 +837,19 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             cache_transceiver_config._to_pybind(), rnn_layer_num_per_pp_rank,
             indexer_layer_num_per_pp_rank)
 
+    @kv_hooks.submit("send")
     def respond_and_send_async(self, req: LlmRequest) -> None:
         return self.impl.respond_and_send_async(req)
 
+    @kv_hooks.submit("recv", synchronous=True)
     def request_and_receive_sync(self, req: LlmRequest) -> None:
         return self.impl.request_and_receive_sync(req)
 
+    @kv_hooks.submit("recv")
     def request_and_receive_async(self, req: LlmRequest) -> None:
         return self.impl.request_and_receive_async(req)
 
+    @kv_hooks.context_poll
     def check_context_transfer_status(
             self,
             at_least_request_num: Optional[int],
@@ -865,6 +858,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             at_least_request_num, mark_complete)
         return CtxTransferStatus(completed_ids, error_ids)
 
+    @kv_hooks.generation_poll
     def check_gen_transfer_status(
             self, at_least_request_num: Optional[int]) -> GenTransferStatus:
         # The C++ runtime reports outcomes via request-state mutation only,
@@ -875,8 +869,18 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
     def check_gen_transfer_complete(self) -> bool:
         return self.impl.check_gen_transfer_complete()
 
+    @kv_hooks.cancel
     def cancel_request(self, req: LlmRequest) -> bool:
         return self.impl.cancel_request(req)
+
+    def prepare_shutdown(self) -> None:
+        """Native preparation is a no-op. Only final shutdown ends observation."""
+
+    def __enter__(self) -> "BindKvCacheTransceiver":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.shutdown()
 
     def supports_inflight_request_cancellation(self) -> bool:
         return self._supports_inflight_request_cancellation

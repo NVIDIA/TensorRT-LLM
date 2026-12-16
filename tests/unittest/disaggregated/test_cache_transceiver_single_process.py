@@ -45,7 +45,7 @@ from profiler_test_utils import (
     decode_node_metadata,
     execution_trace_observer,
     profiler_nodes,
-    select_regions,
+    select_kv,
 )
 
 import tensorrt_llm
@@ -2103,11 +2103,13 @@ def test_cache_transceiver_deferred_gen_receive(
         _init_pool_data_v2([gen_mgr], 1, is_mla=False, fill_random=False)
         torch.cuda.synchronize()
         (ctx_owner,) = create_instance_transceivers(1, 1, False, [ctx_mgr], config, False)
-        select_regions(monkeypatch, "kv")
+        select_kv(monkeypatch)
         ctx_tc = _maybe_profile_kv_cache_transceiver(ctx_owner, "NIXL", mapping)
+        assert ctx_tc is ctx_owner
         cleanup.callback(ctx_tc.shutdown)
         (gen_owner,) = create_instance_transceivers(1, 1, False, [gen_mgr], config, False)
         gen_tc = _maybe_profile_kv_cache_transceiver(gen_owner, "NIXL", mapping)
+        assert gen_tc is gen_owner
         cleanup.callback(gen_tc.shutdown)
         cleanup.callback(torch.cuda.synchronize)
         gen, _ = _offload_lifecycle_executor(gen_mgr, gen_tc)

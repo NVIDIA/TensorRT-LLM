@@ -596,7 +596,6 @@ def test_shared_rank_info_handshake_survives_one_cancellation(last_waiter: str) 
     receiver._incompatible_peers = {}
     tc = object.__new__(KvCacheTransceiverV2)
     tc._init_receive_cancellation_state()
-    tc._init_send_outcome_observation_state()
     tc._pending_rank_info_admissions = {}
     tc._recv_reqs, tc._send_reqs = {}, {}
     tc._wait_reqs, tc._send_sessions, tc._recv_sessions = {}, {}, {}

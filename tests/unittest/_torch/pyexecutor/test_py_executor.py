@@ -3950,7 +3950,6 @@ def _partial_prefill_rank(dist, tp_size, *, write_in_flight):
 
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
-    transceiver._init_send_outcome_observation_state()
     transceiver._send_sessions = {5: session}
     transceiver._send_reqs = {5: request}
     transceiver._recv_sessions = {}

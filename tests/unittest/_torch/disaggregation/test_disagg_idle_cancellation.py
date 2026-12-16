@@ -21,7 +21,7 @@ import zmq
 from _torch.pyexecutor.llm_request_factory import make_llm_request
 from coordinator_harness import CoordinatorHarness
 from fake_dist import FakeDistGroup, FakeDistRank
-from profiler_test_utils import capture_cpu_event_names, select_regions
+from profiler_test_utils import capture_cpu_event_names, mock_kv_transport, select_kv
 from test_common.interface_checks import verify_instance
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
@@ -45,7 +45,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellationVote,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
-from tensorrt_llm._torch.disaggregation.profiler import _ProfiledKvCacheTransceiver
+from tensorrt_llm._torch.disaggregation.profiler import KvTransferProfiler
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
     PyExecutorEffects,
@@ -194,7 +194,6 @@ def _make_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
-    transceiver._init_send_outcome_observation_state()
     transceiver._fp4_mla_bridge_enabled = True
     transceiver._ever_had_recv_session = False
     transceiver._gen_need_sync = False
@@ -4643,20 +4642,20 @@ def test_fp4_reaped_receive_keeps_first_outcome(
 
 def _profile_receive(
     monkeypatch: pytest.MonkeyPatch, executor: PyExecutor, req: LlmRequest
-) -> tuple[_ProfiledKvCacheTransceiver, RxSession, Mock]:
-    """Publish a receive through the wrapper during the active profiler window."""
+) -> tuple[KvCacheTransceiverV2, RxSession, Mock]:
+    """Observe a receive on its owner during the active profiler window."""
     owner = _require_v2_transceiver(executor)
     published = []
 
     def admit(request: LlmRequest) -> None:
         published.append(_published_receive(executor, request))
 
-    monkeypatch.setattr(owner, "request_and_receive_async", admit)
-    select_regions(monkeypatch, "kv")
-    wrapper = _ProfiledKvCacheTransceiver(owner, "NIXL", 0)
-    wrapper.request_and_receive_async(req)
+    mock_kv_transport(monkeypatch, owner, "request_and_receive_async", admit)
+    select_kv(monkeypatch)
+    owner._kv_profiler = KvTransferProfiler(owner, "NIXL", 0)
+    owner.request_and_receive_async(req)
     ((session, aux),) = published
-    return wrapper, session, aux
+    return owner, session, aux
 
 
 @pytest.mark.parametrize("order", ["peer-only", "peer-first", "client-first"])
@@ -4670,8 +4669,8 @@ def test_default_receive_traces_transport_cancel(
     owner = _require_v2_transceiver(executor)
     owner._fp4_mla_bridge_enabled = False
     with capture_cpu_event_names("trtllm::kv_transfer_") as names:
-        wrapper, session, aux = _profile_receive(monkeypatch, executor, req)
-        executor.disagg._transceiver = wrapper
+        endpoint, session, aux = _profile_receive(monkeypatch, executor, req)
+        assert endpoint is owner
         if order == "client-first":
             _abort(executor, req)
             executor._handle_canceled_requests()
@@ -4698,19 +4697,19 @@ def test_profiled_fp4_receive_waits_for_both_writers(
     """Report a peer failure or clean cancellation only after KV and AUX have both drained."""
     req = _request(1)
     with capture_cpu_event_names("trtllm::kv_transfer_", "test::") as names:
-        wrapper, session, aux = _profile_receive(monkeypatch, executor, req)
+        owner, session, aux = _profile_receive(monkeypatch, executor, req)
         assert session.cancel_local(by_peer=peer_first)
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
-        assert wrapper.check_gen_transfer_status(0).cancelled_requests == []
+        assert owner.check_gen_transfer_status(0).cancelled_requests == []
         aux.free_slot.assert_not_called()
         with torch.profiler.record_function("test::last_writer"):
             session.process_aux_agent_result(0, AgentResult.SUCCESS)
-        status = wrapper.check_gen_transfer_status(0)
+        status = owner.check_gen_transfer_status(0)
         assert status.cancelled_requests == [req]
         assert status.completed_request_ids == status.error_request_ids == []
         assert status.backend_failed_request_ids == ()
         assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
-        assert wrapper.check_gen_transfer_status(0).cancelled_requests == []
+        assert owner.check_gen_transfer_status(0).cancelled_requests == []
         aux.free_slot.assert_called_once_with(0)
 
     terminal = "failed" if peer_first else "cancelled"
