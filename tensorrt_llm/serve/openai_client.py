@@ -49,6 +49,7 @@ from tensorrt_llm.serve.disagg_auth import (
     build_internal_disagg_auth_headers,
     build_subagent_affinity_headers,
     request_requires_internal_disagg_auth,
+    sanitize_opaque_state_text,
 )
 from tensorrt_llm.serve.multi_frontend import frontend_of_conversation
 from tensorrt_llm.serve.openai_protocol import (
@@ -1010,20 +1011,22 @@ class OpenAIHttpClient(OpenAIClient):
                 # to carry the response body up; the retry budget here is meant
                 # for transport failures, not for server-side rejections.
                 # 408 and 429 are transient, not deterministic: keep them retryable.
+                safe_error = sanitize_opaque_state_text(str(e))
+                safe_tb = sanitize_opaque_state_text(traceback.format_exc())
                 if (
                     isinstance(e, aiohttp.ClientResponseError)
                     and 400 <= e.status < 500
                     and e.status not in (408, 429)
                 ):
                     logger.error(
-                        f"Client error to {url}: {e} - not retrying, {e.status} is deterministic",
-                        traceback.format_exc(),
+                        f"Client error to {url}: {safe_error} - not retrying, {e.status} is deterministic",
+                        safe_tb,
                     )
                     raise
                 if lines_yielded > 0:
                     logger.error(
-                        f"Client error to {url}: {e} - cannot retry since {lines_yielded} lines were yielded",
-                        traceback.format_exc(),
+                        f"Client error to {url}: {safe_error} - cannot retry since {lines_yielded} lines were yielded",
+                        safe_tb,
                     )
                     raise
                 # Once the generation server may have accepted a generation leg,
@@ -1035,9 +1038,9 @@ class OpenAIHttpClient(OpenAIClient):
                     response_started or not isinstance(e, _GENERATION_LEG_RETRYABLE_ERRORS)
                 ):
                     logger.error(
-                        f"Client error to {url}: {e} - not retrying a generation request "
+                        f"Client error to {url}: {safe_error} - not retrying a generation request "
                         "the generation server may have accepted",
-                        traceback.format_exc(),
+                        safe_tb,
                     )
                     raise
                 # ServerDisconnectedError and connection resets can result from
@@ -1055,20 +1058,21 @@ class OpenAIHttpClient(OpenAIClient):
                     effective_max = max(max_retries, _TRANSIENT_TCP_BUDGET)
                 if retry >= effective_max:
                     logger.error(
-                        f"Client error to {url}: {e} - last retry {retry} of {effective_max}failed",
-                        traceback.format_exc(),
+                        f"Client error to {url}: {safe_error} - last retry {retry} of {effective_max}failed",
+                        safe_tb,
                     )
                     raise
                 logger.error(
-                    f"{self._role} client error to {url}: {e} - retry {retry} of {effective_max}",
-                    traceback.format_exc(),
+                    f"{self._role} client error to {url}: {safe_error} - retry {retry} of {effective_max}",
+                    safe_tb,
                 )
                 await self._router.renew_request(request, req_id=req_id)
                 await asyncio.sleep(self._retry_interval_sec)
                 self._metrics_collector.retry_requests.inc()
             except Exception as e:
                 logger.error(
-                    f"Unexpected error while processing {self._role} request to {url}: {e}"
+                    f"Unexpected error while processing {self._role} request to {url}: "
+                    f"{sanitize_opaque_state_text(str(e))}"
                 )
                 raise
 
@@ -1138,12 +1142,13 @@ class OpenAIHttpClient(OpenAIClient):
                 await asyncio.sleep(0)
 
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            safe_error = sanitize_opaque_state_text(str(e))
             if not pending.startswith(_SSE_DONE_EVENT):
-                logger.error(f"{self._role} client {server} error: {e}")
+                logger.error(f"{self._role} client {server} error: {safe_error}")
                 raise
             # The upstream broke after [DONE], while its trailing metrics event was
             # arriving. The client has every token, so end its stream normally.
-            logger.warning(f"{self._role} client {server} error after [DONE]: {e}")
+            logger.warning(f"{self._role} client {server} error after [DONE]: {safe_error}")
             # Forward only the held [DONE]; drop any partial metrics trailer.
             pending = _SSE_DONE_EVENT
 

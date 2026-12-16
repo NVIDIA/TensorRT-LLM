@@ -804,10 +804,9 @@ class AttentionPolicy:
         """
         factor_self, factor_peer = self._head_factors(peer_ri, self_pv, peer_pv)
         is_dup_head = factor_self != factor_peer
-        # Slot layout is compatible if kv_heads_per_rank matches (same slot size).
+        # An MLA target can also own head-sharded GQA draft views.
         self_heads, peer_heads = self._head_counts(peer_ri, self_pv, peer_pv)
-        head_match = self._ri.attention.is_mla or self_heads == peer_heads
-        return head_match, is_dup_head
+        return self_heads == peer_heads, is_dup_head
 
     def duplicate_head_factors(
         self,

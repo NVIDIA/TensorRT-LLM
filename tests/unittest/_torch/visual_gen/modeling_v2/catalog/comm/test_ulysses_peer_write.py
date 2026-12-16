@@ -19,7 +19,10 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm.ulysses_peer_write 
     ulysses_peer_write_qkv,
 )
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
-from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPeerWrite
+from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import (
+    _SUPPORTED_ARCHS,
+    UlyssesPeerWrite,
+)
 
 
 def _gather(tensor: torch.Tensor, world_size: int) -> list[torch.Tensor]:
@@ -118,8 +121,8 @@ def test_ulysses_peer_write(cell, tmp_path, monkeypatch):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires {world_size} CUDA GPUs")
     caps = {torch.cuda.get_device_capability(rank) for rank in range(world_size)}
-    if caps != {(10, 0)}:
-        pytest.skip("requires SM100 GPUs")
+    if len(caps) != 1 or not caps <= set(_SUPPORTED_ARCHS):
+        pytest.skip("requires SM100, SM103 or SM107 GPUs")
     member_ids = [str(torch.cuda.get_device_properties(rank).uuid) for rank in range(world_size)]
     for rank in range(world_size):
         with torch.cuda.device(rank):
