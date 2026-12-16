@@ -16,6 +16,7 @@
 decode QKV packing, the dense in_proj row permutation, the multi-row
 gated RMSNorm, the conv1d verify options and the fused MTP target verify."""
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1732,6 +1733,7 @@ def test_gdn_mtp_zero_draft_step_commits_target_state(backend, family):
         _execute_guided_decoder_if_present=lambda logits: None,
         _sample_tokens_for_batch=lambda *args: torch.tensor([7, 9], dtype=torch.int32),
     )
+    worker._commit_accepted_base_state = partial(SpecWorkerBase._commit_accepted_base_state, worker)
     metadata = SimpleNamespace(
         num_seqs=2,
         num_contexts=1,

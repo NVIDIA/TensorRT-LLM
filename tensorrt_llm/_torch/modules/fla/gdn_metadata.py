@@ -312,12 +312,12 @@ class GDNMambaMetadata(Mamba2Metadata):
             return
         use_mtp = mode is GDNVerifyMode.MTP_REPLAY
         # Fused small-batch replay reads the slots directly in the forward.
-        if (
-            not use_mtp
-            and kv_cache_manager.use_gdn_cached_replay_all_layer_commit
-            and not kv_cache_manager.gdn_replay_partitioned(num_decodes)
+        if not use_mtp and getattr(
+            kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False
         ):
-            return
+            replay_partitioned = getattr(kv_cache_manager, "gdn_replay_partitioned")
+            if not replay_partitioned(num_decodes):
+                return
         if device_copy.CHECK_MODE:
             expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
             expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
