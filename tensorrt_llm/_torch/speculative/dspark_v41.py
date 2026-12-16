@@ -75,7 +75,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         group = self.group_verify
         if group is not None:
             group.sm103_argmax_rows = prepare_bf16_head(
-                group.weight, group.local_vocab, group.vocab_offset
+                group.weight, group.local_vocab, group.vocab_offset, group_size=group.group_size
             )
         else:
             self._sm103_argmax_rows = prepare_bf16_head(lm_head.weight, lm_head.num_embeddings)

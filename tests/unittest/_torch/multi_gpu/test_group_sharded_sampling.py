@@ -449,12 +449,12 @@ def _run_sm103_dep4(world: int) -> bool:
         enable_attention_dp=True,
         enable_lm_head_tp_in_adp=True,
     )
-    shard = 8192
+    shard = 32320  # Four-way V4.1 Flash head, including the 16-row greedy dispatch.
     head = LMHead(world * shard, 5120, dtype=torch.bfloat16, mapping=mapping).cuda()
     head.weight.zero_()
     # Shard 1 wins the tie despite its larger local index. Shard 3 wins the next
     # replay with a lower score, so stale keys would select the previous token.
-    max_rows = 4
+    max_rows = 5
     ids = torch.arange(world * max_rows, device="cuda")
     head.weight[shard + 17 + ids, ids] = 2
     head.weight[3 * shard + ids, ids] = 2
@@ -483,7 +483,7 @@ def _run_sm103_dep4(world: int) -> bool:
 
     results = []
     with patch.object(grouped, "try_bf16_head_keys", record):
-        for rows in (3, 4):
+        for rows in (3, 4, 5):
             x = head.weight.new_zeros((rows, 5120))
             start = rank * max_rows
             x[:, start : start + rows].fill_diagonal_(1)
@@ -518,7 +518,7 @@ def _run_sm103_dep4(world: int) -> bool:
     # Finish all collective rounds before checking any rank's observations.
     torch.cuda.synchronize()
     assert logits.shape == (12, shard)
-    assert calls == [(12, True)] * 2 + [(12, rank != 1)]
+    assert calls == [(12, True)] * 2 + [(16, True)] * 2 + [(12, rank != 1)]
     for actual, expected in results:
         assert torch.equal(actual, expected), f"rank {rank}: {actual} != {expected}"
     return True

@@ -8,13 +8,16 @@ import torch
 _MAX_GREEDY_ROWS = 12
 
 
-def prepare_bf16_head(weight: torch.Tensor, valid_vocab: int, vocab_offset: int = 0) -> int:
+def prepare_bf16_head(
+    weight: torch.Tensor, valid_vocab: int, vocab_offset: int = 0, *, group_size: int = 1
+) -> int:
     """Configure the kernel before graph capture. Return the dispatch row limit or zero.
 
     Args:
         weight: Contiguous CUDA BF16 [vocab, hidden] checkpoint shard.
         valid_vocab: Number of valid rows before vocabulary padding.
         vocab_offset: Global token ID of the first row.
+        group_size: Attention-DP ranks sharing the head, or one for a replicated head.
     """
     if (
         not weight.is_cuda
@@ -32,6 +35,9 @@ def prepare_bf16_head(weight: torch.Tensor, valid_vocab: int, vocab_offset: int 
         capacity = torch.ops.trtllm.prepare_bf16_head_sm103(
             weight.get_device(), weight.shape[1], valid_vocab, vocab_offset
         )
+    # On the four-way V4.1 Flash shard, native greedy also wins at 4 rows per rank.
+    if group_size == 4 and valid_vocab == 32320:
+        return capacity
     return min(capacity, _MAX_GREEDY_ROWS)
 
 
