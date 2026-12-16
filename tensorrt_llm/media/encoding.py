@@ -15,9 +15,10 @@ import tempfile
 import threading
 import wave
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
-from typing import IO, Any, List, Optional, Tuple, Union
+from typing import IO, Any, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 from PIL import Image
@@ -56,29 +57,15 @@ def _check_ffmpeg_available() -> bool:
     return bool(_FFMPEG_PATH)
 
 
-_X264_PRESETS = (
-    "ultrafast",
-    "superfast",
-    "veryfast",
-    "faster",
-    "fast",
-    "medium",
-    "slow",
-    "slower",
-    "veryslow",
-    "placebo",
-)
+class X264Settings(NamedTuple):
+    """libx264 settings of one MP4 encode (``VideoEncodingConfig``)."""
+
+    preset: str = "medium"
+    crf: int = 23
 
 
-def _x264_preset() -> str:
-    """libx264 preset; ``TRTLLM_VIDEO_ENCODING_X264_PRESET`` overrides the medium default."""
-    preset = os.environ.get("TRTLLM_VIDEO_ENCODING_X264_PRESET", "medium").strip().lower()
-    if preset not in _X264_PRESETS:
-        raise ValueError(
-            f"TRTLLM_VIDEO_ENCODING_X264_PRESET={preset!r} is not a libx264 preset; "
-            f"expected one of {_X264_PRESETS}"
-        )
-    return preset
+# libx264 settings of the current save; VisualGenOutput.save sets them from VideoEncodingConfig.
+_x264_settings: ContextVar[X264Settings] = ContextVar("x264_settings", default=X264Settings())
 
 
 _PIPE_MODE_ENV = "TRTLLM_VIDEO_ENCODING_PIPE"
@@ -407,6 +394,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 audio_output_args = ["-c:a", "aac", "-shortest"]
 
             ffmpeg_path = _get_ffmpeg_path()
+            x264 = _x264_settings.get()
             cmd = [
                 ffmpeg_path,
                 "-y",
@@ -426,9 +414,9 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 "-pix_fmt",
                 "yuv420p",
                 "-preset",
-                _x264_preset(),
+                x264.preset,
                 "-crf",
-                "23",
+                str(x264.crf),
                 *audio_output_args,
                 output_path,
             ]

@@ -8,6 +8,7 @@ import subprocess
 from contextlib import ExitStack
 from dataclasses import fields, is_dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -988,3 +989,48 @@ def test_batch_failure_never_raises_regardless_of_error_class(error_type):
         assert all(o.error is not None for o in outs)
     finally:
         fx.stop()
+
+
+@pytest.mark.parametrize("batch_size", [None, 2], ids=["single", "batch"])
+def test_mp4_settings_come_from_the_client_video_encoding_config(tmp_path, batch_size):
+    from tensorrt_llm.visual_gen import VideoEncodingConfig, VisualGenArgs
+    from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
+
+    response = DiffusionResponse(
+        request_id=9,
+        output=PipelineOutput(
+            video=torch.zeros(batch_size or 1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24
+        ),
+    )
+    args = VisualGenArgs(
+        video_encoding_config=VideoEncodingConfig(x264_preset="ultrafast", x264_crf=18)
+    )
+    client = SimpleNamespace(args=args)
+    resolved = VisualGenResult(9, client, batch_size)._build_resolved(response)
+    output = resolved if batch_size is None else resolved[0]
+    default = VisualGenResult(9, SimpleNamespace(), batch_size)._build_resolved(response)
+    assert (default if batch_size is None else default[0])._x264 == encoding.X264Settings(
+        "medium", 23
+    )
+
+    commands = []
+    process = MagicMock(returncode=0)
+    process.communicate.return_value = (b"", b"")
+
+    def popen(cmd, **_kwargs):
+        commands.append(cmd)
+        return process
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.object(encoding, "_get_video_encoder", return_value=encoding._FfmpegCliEncoder())
+        )
+        stack.enter_context(patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"))
+        stack.enter_context(patch.object(encoding.subprocess, "Popen", side_effect=popen))
+        stack.enter_context(patch.dict("os.environ", {encoding._PIPE_MODE_ENV: "serial"}))
+        output.save(tmp_path / "out.mp4")
+    assert len(commands) == 1
+    assert commands[0][commands[0].index("-preset") + 1] == "ultrafast"
+    assert commands[0][commands[0].index("-crf") + 1] == "18"
+    # The settings apply to that save only.
+    assert encoding._x264_settings.get() == encoding.X264Settings()

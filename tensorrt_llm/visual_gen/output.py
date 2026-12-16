@@ -11,11 +11,12 @@ on every successful output and is ``None`` on error outputs.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import ClassVar, List, Optional, Union
 
 import torch
 
 from tensorrt_llm.llmapi.utils import set_api_status
+from tensorrt_llm.media.encoding import X264Settings, _x264_settings
 
 
 def _infer_format_from_path(
@@ -100,6 +101,8 @@ class VisualGenOutput:
     audio_sample_rate: Optional[int] = None
     error: Optional[str] = None
     metrics: Optional[VisualGenMetrics] = None
+    # VideoEncodingConfig of the VisualGen that made the output. Not a dataclass field.
+    _x264: ClassVar[X264Settings] = X264Settings()
 
     def save(
         self,
@@ -191,25 +194,29 @@ class VisualGenOutput:
                 )
             asr = audio_sample_rate if audio_sample_rate is not None else self.audio_sample_rate
             asr_value = asr if asr is not None else 24000
-            if is_batch:
-                saved_list = save_videos(
+            token = _x264_settings.set(self._x264)
+            try:
+                if is_batch:
+                    saved_list = save_videos(
+                        self.video,
+                        [str(p) for p in path],
+                        audios=self.audio,
+                        frame_rate=fr,
+                        format=format,
+                        audio_sample_rate=asr_value,
+                    )
+                    return [Path(p) for p in saved_list]
+                saved = save_video(
                     self.video,
-                    [str(p) for p in path],
-                    audios=self.audio,
+                    path,
+                    audio=self.audio,
                     frame_rate=fr,
                     format=format,
                     audio_sample_rate=asr_value,
                 )
-                return [Path(p) for p in saved_list]
-            saved = save_video(
-                self.video,
-                path,
-                audio=self.audio,
-                frame_rate=fr,
-                format=format,
-                audio_sample_rate=asr_value,
-            )
-            return Path(saved)
+                return Path(saved)
+            finally:
+                _x264_settings.reset(token)
 
         if self.audio is not None:
             raise NotImplementedError("Saving audio-only outputs is not supported in this release.")

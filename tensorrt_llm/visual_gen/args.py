@@ -727,6 +727,38 @@ class VAEConfig(StrictBaseModel):
     )
 
 
+class VideoEncodingConfig(StrictBaseModel):
+    """libx264 settings of every MP4 that the server encodes from a finished video."""
+
+    x264_preset: Literal[
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+        "slower",
+        "veryslow",
+        "placebo",
+    ] = Field(
+        "medium",
+        status="prototype",
+        description="libx264 preset of every MP4 VisualGen encodes; faster presets give larger files.",
+    )
+    x264_crf: int = Field(
+        23,
+        ge=0,
+        le=51,
+        strict=True,
+        status="prototype",
+        description=(
+            "libx264 constant rate factor of every MP4 VisualGen encodes: 0 is lossless, 51 "
+            "the smallest file; libx264's default is 23."
+        ),
+    )
+
+
 class ParallelConfig(StrictBaseModel):
     """Configuration for distributed parallelism across DiT-shaped models.
 
@@ -1338,6 +1370,11 @@ class VisualGenArgs(StrictBaseModel):
         default_factory=VAEConfig,
         status="prototype",
         description="Configuration for VAE execution.",
+    )
+    video_encoding_config: VideoEncodingConfig = Field(
+        default_factory=VideoEncodingConfig,
+        status="prototype",
+        description="Encoder settings for MP4 outputs.",
     )
     parallel_config: ParallelConfig = Field(
         default_factory=ParallelConfig,
