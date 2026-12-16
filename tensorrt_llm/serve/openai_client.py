@@ -16,7 +16,6 @@
 import asyncio
 import errno
 import json
-import os
 import time
 import traceback
 from abc import ABC, abstractmethod
@@ -44,6 +43,7 @@ from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.conversation_id import get_request_conversation_id
 from tensorrt_llm.serve.disagg_auth import (
     build_internal_disagg_auth_headers,
@@ -444,7 +444,7 @@ class OpenAIHttpClient(OpenAIClient):
             timeout=aiohttp.ClientTimeout(total=timeout_secs),
             max_field_size=_PERF_METRICS_HEADER_BUDGET_BYTES,
         )
-        self._no_retry = os.getenv("TRTLLM_DISAGG_NO_RETRY", "0") == "1"
+        self._no_retry = envs.TRTLLM_DISAGG_NO_RETRY
         self._max_retries = 0 if self._no_retry else max_retries
         if self._no_retry:
             logger.info(
@@ -898,8 +898,8 @@ class OpenAIHttpClient(OpenAIClient):
             headers.update(self._get_request_headers(request))
             response_started = False
             streaming_status_rejected = False
+            lines_yielded = 0
             try:
-                lines_yielded = 0
                 start_time = get_steady_clock_now_in_seconds()
                 async with self._post(
                     url,
@@ -1088,6 +1088,7 @@ class OpenAIHttpClient(OpenAIClient):
         )
         # Also read by the except block below.
         pending = b""
+        metrics_event = b""
         try:
             last_token_time = start_time
             chunk_count = 0
@@ -1096,7 +1097,6 @@ class OpenAIHttpClient(OpenAIClient):
             awaiting_output = isinstance(request, ResponsesRequest)
             marker = f"event: {SSE_METRICS_EVENT}\n".encode()
             event_delimiter = b"\n\n"
-            metrics_event = b""
             async for chunk in http_response.content.iter_any():
                 now_time = get_steady_clock_now_in_seconds()
                 if awaiting_output and chunk:

@@ -280,6 +280,14 @@ def _cuda_group_worker(rank: int, store_path: str, mode: str) -> None:
             assert mapping.tp_group_pg == dist.group.WORLD
             flat = pg_utils.flatten_device_mesh(mesh["cfg", "cp"], mesh_dim_name="flat")
             mesh_groups = [mesh["cfg"].get_group(), mesh["cp"].get_group(), flat.get_group()]
+            from tensorrt_llm.mapping import Mapping
+
+            DeviceMeshTopologyImpl.device_mesh = None
+            expert_mapping = Mapping(world_size=2, rank=rank, tp_size=1, cp_size=2, moe_ep_size=2)
+            expert_mapping.build_mesh()
+            assert expert_mapping.cp_group_pg == dist.group.WORLD
+            assert expert_mapping.moe_ep_group_pg == dist.group.WORLD
+            mesh_groups.extend([expert_mapping.tp_group_pg, expert_mapping.moe_tp_group_pg])
             for group in mesh_groups:
                 backend: Any = group._get_backend(device)
                 assert group.bound_device_id == backend.bound_device_id == device

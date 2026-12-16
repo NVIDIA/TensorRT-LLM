@@ -20,7 +20,7 @@ Uses diffusion-specific wrappers (TrtllmAttention, VanillaAttention)
 that handle metadata preparation internally for simplified usage.
 """
 
-from typing import NamedTuple, Optional, Type
+from typing import TYPE_CHECKING, NamedTuple, Optional, Type
 
 import torch
 
@@ -28,6 +28,28 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig, BaseQuantAttentionConfig
 
 from .interface import AttentionBackend
+
+if TYPE_CHECKING:
+    from .cudnn import CuDNNAttention
+    from .cute_dsl import CuTeDSLAttention, DeCoAttention
+    from .flash_attn4 import FlashAttn4Attention
+    from .flashinfer import FlashInferAttention
+    from .sparse.sol.backend import SOLCuTeDSLAttention
+    from .trtllm import TrtllmAttention
+    from .vanilla import VanillaAttention
+
+    _SelectableBackend = (
+        CuDNNAttention
+        | CuTeDSLAttention
+        | DeCoAttention
+        | FlashAttn4Attention
+        | FlashInferAttention
+        | SOLCuTeDSLAttention
+        | TrtllmAttention
+        | VanillaAttention
+    )
+else:
+    _SelectableBackend = AttentionBackend
 
 
 def get_quant_algorithm(
@@ -52,7 +74,7 @@ def get_visual_gen_attention_backend(
     backend_name: str,
     sparse_algorithm: Optional[str] = None,
     quant_algorithm: Optional[str] = None,
-) -> Type[AttentionBackend]:
+) -> Type[_SelectableBackend]:
     """
     Get diffusion attention backend class by name, sparse algorithm and quantization algorithm.
 

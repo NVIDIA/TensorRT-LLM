@@ -1876,9 +1876,6 @@ class TorchDist(Distributed):
 
     @log_op
     def broadcast(self, obj, root=0, prefer_cpu=False):
-        assert not (self.mapping.has_cp_ulysses() and self.mapping.has_tp()
-                    ), 'Unsupported mix of Ulysses CP and TP.'
-
         if mpi_disabled():
             # prefer_cpu: a long-parking collective must not hold a spinning
             # NCCL kernel on the GPU (see the base-class docstring) -- fall
@@ -1896,7 +1893,11 @@ class TorchDist(Distributed):
                 dist.broadcast_object_list(obj_list, src=root)
                 return obj_list[0]
 
+        # Only the subgroup fallback must choose between CP and TP. The
+        # world broadcast above reaches every rank in a mixed layout.
         if self.mapping.has_cp_ulysses():
+            assert not self.mapping.has_tp(
+            ), 'Unsupported mix of Ulysses CP and TP.'
             return self.cp_broadcast(obj, root)
         if self.mapping.has_tp():
             return self.tp_broadcast(obj, root)

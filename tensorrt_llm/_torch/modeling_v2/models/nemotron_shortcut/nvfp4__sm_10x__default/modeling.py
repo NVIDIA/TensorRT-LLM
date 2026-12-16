@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Mixed-precision text-generation target for Blackwell."""
+"""Mixed-precision text-generation target for Blackwell and Rubin."""
 
 from __future__ import annotations
 
@@ -68,3 +68,4 @@ class Nvfp4Decoder(ShortcutDecoder):
 class ShortcutNvfp4ForCausalLM(ShortcutForCausalLM):
     decoder_cls = Nvfp4Decoder
     weight_loader = staticmethod(load)
+    supports_nvfp4_kv_cache = True
