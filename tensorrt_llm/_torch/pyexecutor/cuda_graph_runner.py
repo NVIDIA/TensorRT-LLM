@@ -1352,6 +1352,17 @@ class CUDAGraphRunner:
             self._capture_stream = torch.cuda.Stream(priority=priority)
         return self._capture_stream
 
+    def _priority_capture_stream(self) -> Optional[torch.cuda.Stream]:
+        """Use a high-priority stream for eligible decode graphs, else PyTorch's capture stream."""
+        if not self.config.prioritize_decode_graphs:
+            return None
+        priority = decode_stream_priority(self.config.max_num_tokens)
+        if priority == 0:
+            return None
+        if self._capture_stream is None:
+            self._capture_stream = torch.cuda.Stream(priority=priority)
+        return self._capture_stream
+
     def _get_num_tokens_for_key(self, key: KeyType) -> int:
         token_per_generation = key.draft_len + 1
         return (key.num_contexts * key.context_query_len +
@@ -1453,14 +1464,18 @@ class CUDAGraphRunner:
                 return result
 
             caller_stream = torch.cuda.current_stream()
-            # Keep the warmup-only pass on this stream too: the later capture
-            # pass may skip eager forwards and reuse its stream-local resources.
-            capture_stream = self._get_capture_stream()
-            capture_stream.wait_stream(caller_stream)
+            capture_stream = None
+            warmup_scope: contextlib.AbstractContextManager = contextlib.nullcontext(
+            )
+            if os.environ.get("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED",
+                              "0") == "1":
+                # Fused GEMM/all-reduce workspaces belong to their CUDA stream.
+                # Reuse it across warmup-only and capture passes.
+                capture_stream = self._get_capture_stream()
+                capture_stream.wait_stream(caller_stream)
+                warmup_scope = torch.cuda.stream(capture_stream)
             try:
-                # Stream-keyed resources (including NVLS workspaces) must be
-                # allocated on the stream that will execute the captured call.
-                with torch.cuda.stream(capture_stream):
+                with warmup_scope:
                     for _ in range(_capture_warmup_steps(self)):
                         if self.is_warmup_only:
                             output = run_warmup()
@@ -1469,7 +1484,8 @@ class CUDAGraphRunner:
                                     capture_inputs):
                                 run_warmup()
             finally:
-                caller_stream.wait_stream(capture_stream)
+                if capture_stream is not None:
+                    caller_stream.wait_stream(capture_stream)
 
             if self.is_warmup_only:
                 return output
@@ -1489,7 +1505,10 @@ class CUDAGraphRunner:
                 qsa_scope = prims_ts_core.capture_prims_ts_graph_resources(
                     qsa_resources)
             with capture_scope(), nccl_window_graph_capture(
-                    graph, graph_pool, stream=capture_stream), qsa_scope:
+                    graph,
+                    graph_pool,
+                    stream=capture_stream if capture_stream is not None else
+                    self._priority_capture_stream()), qsa_scope:
                 # A pre-replay hook reads the static inputs before the replay, so their copies must land before it.
                 prologue_pack = (None if self._pre_replay_hooks else
                                  step_inputs.capture_prologue())

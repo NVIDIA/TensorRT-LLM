@@ -393,7 +393,8 @@ class CaptureStateTestCase(unittest.TestCase):
         self.assertEqual(attn_metadata.on_update_kv_lens.call_count, 2)
 
 
-@pytest.mark.parametrize("prioritize", [False, True])
+@pytest.mark.parametrize("fusion_enabled", [False, True])
+@pytest.mark.parametrize("prioritize,decode_priority", [(False, 0), (True, 0), (True, -1)])
 @pytest.mark.parametrize(
     "warmup_only,fail_warmup,skip_after_warmup",
     [
@@ -406,17 +407,21 @@ class CaptureStateTestCase(unittest.TestCase):
 )
 def test_capture_warms_stream_local_resources(
     monkeypatch: pytest.MonkeyPatch,
+    fusion_enabled: bool,
     prioritize: bool,
+    decode_priority: int,
     warmup_only: bool,
     fail_warmup: bool,
     skip_after_warmup: bool,
 ) -> None:
     caller, capture = Mock(name="caller_stream"), Mock(name="capture_stream")
+    implicit_capture = Mock(name="pytorch_capture_stream")
     current = caller
     capturing = False
     warmed = set()
     calls = []
     events = []
+    capture_stream_args = []
     caller.wait_stream.side_effect = lambda stream: events.append(("wait", caller, stream))
     capture.wait_stream.side_effect = lambda stream: events.append(("wait", capture, stream))
 
@@ -433,7 +438,8 @@ def test_capture_warms_stream_local_resources(
     @contextlib.contextmanager
     def capture_graph(graph, pool, *, stream):
         nonlocal capturing
-        with use_stream(stream):
+        capture_stream_args.append(stream)
+        with use_stream(implicit_capture if stream is None else stream):
             capturing = True
             try:
                 yield
@@ -443,9 +449,9 @@ def test_capture_warms_stream_local_resources(
     def forward(inputs):
         calls.append((current, capturing))
         events.append(("forward", current, capturing))
-        if capturing:
+        if capturing and fusion_enabled:
             assert current in warmed, "stream-local allocation attempted during capture"
-        else:
+        elif not capturing:
             warmed.add(current)
             if fail_warmup:
                 events.append(("failure", current))
@@ -457,7 +463,9 @@ def test_capture_warms_stream_local_resources(
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
     monkeypatch.setattr(torch.cuda, "stream", use_stream)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", MagicMock())
-    monkeypatch.setattr(cuda_graph_runner_module, "decode_stream_priority", lambda _: -1)
+    monkeypatch.setattr(
+        cuda_graph_runner_module, "decode_stream_priority", lambda _: decode_priority
+    )
     monkeypatch.setattr(cuda_graph_runner_module, "nccl_window_graph_capture", capture_graph)
     monkeypatch.setattr(cuda_graph_runner_module, "make_weak_ref", lambda output: output)
     monkeypatch.setattr(cuda_graph_runner_module, "_STRICT_BUFFER_CHECK", False)
@@ -466,6 +474,10 @@ def test_capture_warms_stream_local_resources(
         "discard_nccl_window_tensor_outputs",
         lambda _: contextlib.nullcontext(),
     )
+    if fusion_enabled:
+        monkeypatch.setenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "1")
+    else:
+        monkeypatch.delenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", raising=False)
     runner = _empty_runner()
     runner.memory_pool = (1, 2)
     runner.config = SimpleNamespace(
@@ -487,16 +499,21 @@ def test_capture_warms_stream_local_resources(
     else:
         result = runner.capture(key, forward, {"attn_metadata": object()})
         assert result.tolist() == [2]
-    expected_stream = capture
+    expected_stream = capture if fusion_enabled else caller
+    explicit_capture = fusion_enabled or (prioritize and decode_priority != 0)
+    expected_capture_stream = capture if explicit_capture else implicit_capture
     warmup_steps = 1 if fail_warmup else runner.WARMUP_STEPS
-    captured_calls = [] if warmup_only or fail_warmup else [(capture, True)]
+    captured_calls = [] if warmup_only or fail_warmup else [(expected_capture_stream, True)]
     assert calls == [(expected_stream, False)] * warmup_steps + captured_calls
     assert events == (
-        [("wait", expected_stream, caller)]
+        ([("wait", expected_stream, caller)] if fusion_enabled else [])
         + [("forward", expected_stream, False)] * warmup_steps
         + ([("failure", expected_stream)] if fail_warmup else [])
-        + [("wait", caller, expected_stream)]
+        + ([("wait", caller, expected_stream)] if fusion_enabled else [])
         + [("forward", stream, capturing) for stream, capturing in captured_calls]
+    )
+    assert capture_stream_args == (
+        [capture if explicit_capture else None] if captured_calls else []
     )
     assert current is caller
     if skip_after_warmup:
@@ -506,16 +523,22 @@ def test_capture_warms_stream_local_resources(
         runner.skip_capture_warmup = True
         result = runner.capture(key, forward, {"attn_metadata": object()})
         assert result.tolist() == [2]
-        assert calls == [(capture, True)]
-        assert events == [
-            ("wait", capture, caller),
-            ("wait", caller, capture),
-            ("forward", capture, True),
-        ]
+        assert calls == [(expected_capture_stream, True)]
+        assert events == (
+            ([("wait", capture, caller), ("wait", caller, capture)] if fusion_enabled else [])
+            + [("forward", expected_capture_stream, True)]
+        )
+        assert capture_stream_args == [capture if explicit_capture else None]
         assert current is caller
-    stream_factory.assert_called_once_with(priority=-1 if prioritize else 0)
-    assert runner._get_capture_stream() is capture
-    stream_factory.assert_called_once()
+    created_stream = fusion_enabled or (
+        explicit_capture and not fail_warmup and (not warmup_only or skip_after_warmup)
+    )
+    if created_stream:
+        stream_factory.assert_called_once_with(priority=decode_priority if prioritize else 0)
+        assert runner._get_capture_stream() is capture
+        stream_factory.assert_called_once()
+    else:
+        stream_factory.assert_not_called()
 
 
 def test_encoder_capture_discards_warmup_and_capture_outputs(
