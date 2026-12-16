@@ -7581,24 +7581,13 @@ class KVCacheManagerV2(BaseResourceManager):
         # A request that has not started must also hold the first token it generates.
         if num_tokens + (0 if generating else 1) <= limit:
             return None
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import chunked_window_rule
 
-        rule = (
-            "a request's first N / last N window and current chunk must fit GPU cache level 0 (gpu.hi) and the "
-            "rest of it the low-precision GPU level (gpu.lo); the two hold"
-            if chunked_window_rule(self)
-            else "a request must fit GPU cache level 0 (gpu.hi) by itself; that level holds"
-        )
         why = (
-            f"With cache levels {rule} {limit} tokens of one request, prompt and generated tokens together "
-            "(kv_cache_config.max_tokens, max_gpu_total_bytes or free_gpu_memory_fraction size the GPU budget, "
-            "and kv_cache_config.cache_levels.gpu_low_precision_fraction splits it)."
+            f"Cache levels GPU limit is {limit} tokens/request "
+            "(adjust kv_cache_config GPU budget or cache_levels.gpu_low_precision_fraction)."
         )
         if generating:
-            return (
-                f"The request reached {num_tokens} tokens (prompt and generated tokens), more than the KV "
-                f"cache holds of one request: {limit} tokens. Generation stops here. {why}"
-            )
+            return f"Request reached {num_tokens} tokens, exceeding limit {limit}. {why}"
         from tensorrt_llm.executor.utils import context_length_exceeded_message
 
         return f"{context_length_exceeded_message(max(0, limit - 1), num_tokens)} {why}"

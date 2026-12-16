@@ -12,8 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cache levels in main's configurations: the shares of ``kv_cache_config.cache_levels`` and ``cold_page_v2`` of
-cold-page compression, what they accept and what they refuse before a model is loaded."""
 
 import pytest
 from pydantic import ValidationError
@@ -73,8 +71,6 @@ def test_the_shares_default_to_the_features_own_and_are_checked_for_range():
 
 
 def test_the_short_form_lists_the_shares_of_the_gpu_the_host_and_the_disk():
-    """``cache_levels: [gpu, host, disk]``: one to three shares in that order, the missing ones the defaults; each
-    is checked like the named field."""
     host, disk = (
         dict(host_cache_size=1 << 30),
         dict(disk_cache_size=1 << 30, disk_cache_path="/tmp"),
@@ -188,7 +184,6 @@ def test_the_mixed_dtype_keeps_mains_refusals():
 
 
 def test_cold_page_v2_fails_fast_when_cache_levels_cannot_run():
-    """Explicit cold_page_v2=True must raise ValueError instead of silently falling back to plain cold page."""
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
@@ -397,7 +392,6 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
 
 
 def test_reuse_fit_cut_validates_global_cut_across_multiple_encoded_pools(monkeypatch):
-    """When two encoded pools share one native pool, recomputation headroom must check the global min cut."""
     from types import SimpleNamespace
 
     import numpy as np
@@ -451,7 +445,6 @@ def test_reuse_fit_cut_validates_global_cut_across_multiple_encoded_pools(monkey
 
 
 def test_choose_levels_handles_plain_v1_manager_class_without_attribute_error():
-    """Passing a plain V1 manager class lacking cache_levels_low_formats must not raise AttributeError."""
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import CacheLevelsFacts, choose_levels

@@ -10196,12 +10196,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      acc_dtype,
                      output_dtype,
                      num_next_n_atoms=1,
-                     atom=None):
+                     atom=None,
+                     pdl=False):
             from ..attention.kernels.blackwell.paged_mqa_logits.fp8_paged_mqa_logits import \
                 FP8MQALogitsDualPoolKernel
             key = (compute_block_kv, phys_block_kv, num_heads, head_dim, next_n,
                    num_sms, num_epi_subtiles, epi_dtype, acc_dtype,
-                   output_dtype, num_next_n_atoms, atom)
+                   output_dtype, num_next_n_atoms, atom, pdl)
             if key in cls.kernel_cache:
                 return
             to_cutlass = _TORCH_TO_CUTLASS_DTYPE
@@ -10266,6 +10267,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 epi_dtype=to_cutlass[epi_dtype],
                 acc_dtype=to_cutlass[acc_dtype],
                 output_dtype=to_cutlass[output_dtype],
+                pdl=pdl,
             )
             compiled = cute.compile(
                 kernel,
@@ -10308,6 +10310,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             output_dtype: torch.dtype = torch.float32,
             num_next_n_atoms: int = 1,
             atom: Optional[int] = None,
+            out: Optional[torch.Tensor] = None,
+            pdl: bool = False,
         ) -> torch.Tensor:
             B, next_n, H, D = q.shape
             atom = validate_atom_split(next_n, H, num_next_n_atoms, atom,
@@ -10349,25 +10353,28 @@ if IS_CUTLASS_DSL_AVAILABLE:
             kv_hi_flat = cls._flatten_strided_kv(kv_fused_hi)
             kv_lo_flat = cls._flatten_strided_kv(kv_fused_lo)
 
-            SPLIT_KV = compute_block_kv * 2
-            aligned_max_ctx = (
-                (max_context_len + SPLIT_KV - 1) // SPLIT_KV) * SPLIT_KV
-            _reserve = torch.cuda.is_current_stream_capturing()
-            logits = get_memory_buffers().get_buffer(
-                [B * next_n, aligned_max_ctx],
-                output_dtype,
-                buffer_name="cute_dsl_mqa_logits",
-                reserve_buffer=_reserve,
-            )
-            logits = logits[:, :max_context_len]
+            if out is not None:
+                logits = out
+            else:
+                SPLIT_KV = compute_block_kv * 2
+                aligned_max_ctx = (
+                    (max_context_len + SPLIT_KV - 1) // SPLIT_KV) * SPLIT_KV
+                _reserve = torch.cuda.is_current_stream_capturing()
+                logits = get_memory_buffers().get_buffer(
+                    [B * next_n, aligned_max_ctx],
+                    output_dtype,
+                    buffer_name="cute_dsl_mqa_logits",
+                    reserve_buffer=_reserve,
+                )
+                logits = logits[:, :max_context_len]
 
             key = (compute_block_kv, phys_block_kv, H, D, next_n, num_sms,
                    num_epi_subtiles, epi_dtype, acc_dtype, output_dtype,
-                   num_next_n_atoms, atom)
+                   num_next_n_atoms, atom, pdl)
             if key not in cls.kernel_cache:
                 cls._compile(compute_block_kv, phys_block_kv, H, D, next_n,
                              num_sms, num_epi_subtiles, epi_dtype, acc_dtype,
-                             output_dtype, num_next_n_atoms, atom)
+                             output_dtype, num_next_n_atoms, atom, pdl)
             compiled = cls.kernel_cache[key]
             q_for_ffi = (q_3d.view(torch.uint8) if q_3d.dtype
                          in (torch.float8_e4m3fn, torch.float8_e5m2) else q_3d)

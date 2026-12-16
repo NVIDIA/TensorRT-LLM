@@ -12,9 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The interface of ``KVCacheManagerV2`` for kernels that read both GPU levels: ``get_level_page_tables`` (the slot of
-every block in gpu.hi and in gpu.lo) and ``get_low_level_pool_info`` (where the gpu.lo pool is and how its pages are
-laid out), on a request of main's mixed-precision dtype whose middle blocks are in gpu.lo."""
 
 import numpy as np
 import pytest
@@ -94,8 +91,6 @@ def test_every_block_is_in_one_of_the_two_page_tables(family):
 
 
 def test_a_gpu_lo_page_of_the_dsa_family_holds_the_records_and_the_indexer_keys_of_its_block():
-    """The page a kernel reads at ``base_address + slot * page_bytes``: the 352-byte record of every token of each
-    layer in layer order, then the indexer keys of each layer unchanged."""
     with built("dsa", _mixed("dsa")) as b:
         manager = b.manager
         generator = torch.Generator().manual_seed(20261204)

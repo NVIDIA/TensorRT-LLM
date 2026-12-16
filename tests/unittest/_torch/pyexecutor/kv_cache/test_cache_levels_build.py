@@ -12,11 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Main's configurations build the cache levels of the KV cache manager: the levels, their quotas and the
-transition matrix of the built manager, and the single copy of main's mixed-precision dtype (the first N / last N
-tokens of a sequence in gpu.hi, the blocks between them in gpu.lo, read in place).
-
-Each manager is built the way the executor builds it (``cache_levels_helpers.build``) on a tiny shape."""
 
 import numpy as np
 import pytest
@@ -142,9 +137,6 @@ def test_the_mixed_dtype_builds_a_low_gpu_level_read_in_place(family):
 
 @pytest.mark.parametrize("family", ["dsa", "dense"])
 def test_without_chunked_prefill_the_longest_request_fits_gpu_hi_by_itself(family):
-    """Without chunked prefill a request's whole prompt is written into gpu.hi in one pass before the window moves its
-    middle to gpu.lo: the default split leaves gpu.hi room for the longest request the configuration allows, and no
-    request is longer than gpu.hi holds of one request."""
     with built(family, _mixed(family)) as b:
         manager = b.manager
         assert manager.max_seq_len <= manager.impl.clamp_max_seq_len_for_mem(1, 1 << 20)
@@ -158,9 +150,6 @@ def test_without_chunked_prefill_the_longest_request_fits_gpu_hi_by_itself(famil
 
 @pytest.mark.parametrize("family", ["dsa", "dense"])
 def test_with_chunked_prefill_only_the_window_and_the_current_chunk_fit_gpu_hi(family):
-    """With chunked prefill the blocks that left a request's window move to gpu.lo after each chunk: the default split
-    gives gpu.hi the windows of the running requests and the new tokens of an iteration, and a request longer than
-    gpu.hi holds is served by the two GPU levels together."""
     chunk = 8 * FAMILIES[family].block
     budget = {"dsa": 65536, "dense": 131072}[family]
     shape = dict(max_seq_len=32768, max_num_tokens=chunk)
@@ -221,8 +210,6 @@ def test_the_mixed_dtype_with_a_disk_has_six_levels(tmp_path):
 
 @pytest.mark.parametrize("family", ["dsa", "dense"])
 def test_the_window_keeps_the_first_and_last_n_in_gpu_hi_and_moves_the_rest_to_gpu_lo(family):
-    """One pass prefills twelve blocks: the first two and the last two committed blocks (and the block being
-    written) stay in gpu.hi, the eight between them move to gpu.lo, each block in exactly one level."""
     with built(family, _mixed(family)) as b:
         manager = b.manager
         one = request(1, prompt(family, 12))
@@ -251,8 +238,6 @@ def test_the_window_keeps_the_first_and_last_n_in_gpu_hi_and_moves_the_rest_to_g
 @pytest.mark.parametrize("family", ["dsa", "dense"])
 @pytest.mark.parametrize("quant", ["nvfp4", "turboquant"])
 def test_cold_page_builds_its_low_level_below_the_gpu(family, quant):
-    """Main's cold page (NVFP4 or TurboQuant): what memory pressure takes out of the GPU is quantized by main's codec
-    into host.lo and decoded when it returns; the GPU has one level."""
     compression = ColdPageQuantizationCompressionConfig(quant=quant)
     with built(family, kv_config(family, host_cache_size=HOST[family]), compression) as b:
         manager = b.manager
@@ -262,8 +247,6 @@ def test_cold_page_builds_its_low_level_below_the_gpu(family, quant):
 
 
 def test_the_cold_page_window_keeps_its_pages_in_high_precision_below_the_gpu():
-    """Main's cold-page first N / last N window: the window's pages leave the GPU as they are, into host.hi (a
-    pressure entry a page takes when it names it); every other page is quantized into host.lo."""
     compression = ColdPageQuantizationCompressionConfig(
         mixed_precision_first_n=N, mixed_precision_last_n=N
     )
@@ -277,9 +260,6 @@ def test_the_cold_page_window_keeps_its_pages_in_high_precision_below_the_gpu():
 
 @pytest.mark.parametrize("family", ["dsa", "dsv4"])
 def test_cold_page_v2_quantizes_into_gpu_lo_and_never_back_into_gpu_hi(family):
-    """``cold_page_v2``: memory pressure quantizes a page into gpu.lo, where attention reads it; it moves below the
-    GPU by plain copies. DeepSeek-V4's layer groups that are never read in gpu.lo (windows, compressor state) leave
-    the GPU as they are, into host.hi."""
     shares = KvCacheLevelsConfig(gpu_low_precision_fraction=0.3)
     host = 3 << 30 if family == "dsv4" else HOST[family]
     sizes = (
@@ -313,7 +293,6 @@ def test_cold_page_v2_gives_gpu_lo_a_tenth_of_the_gpu_budget_by_default():
 
 
 def test_shares_that_no_level_takes_are_refused_at_start_up():
-    """Main's cold page builds no low-precision GPU level: a GPU share is refused, not ignored."""
     kv = kv_config(
         "dsa",
         host_cache_size=HOST["dsa"],
@@ -324,7 +303,6 @@ def test_shares_that_no_level_takes_are_refused_at_start_up():
 
 
 def test_the_gpu_levels_take_the_gpu_budget_of_main():
-    """gpu.hi and gpu.lo split the bytes main's manager gives its one GPU level."""
     with built("dsa", kv_config("dsa")) as b:
         mains = level_bytes(b.manager, 0)
     with built(
@@ -336,9 +314,6 @@ def test_the_gpu_levels_take_the_gpu_budget_of_main():
 
 
 def test_a_reused_history_read_in_gpu_lo_is_cut_to_what_gpu_lo_holds():
-    """cold_page_v2: a reused history comes back into gpu.lo, where it is read. A reuse longer than gpu.lo holds is
-    cut to the blocks that fit (a tenth of gpu.lo stays for the other requests; the rest is computed again) instead
-    of a request that is never admitted."""
     from types import SimpleNamespace
 
     import numpy as np
@@ -387,11 +362,6 @@ def test_a_reused_history_read_in_gpu_lo_is_cut_to_what_gpu_lo_holds():
     "feature, max_tokens", [("mixed", 4096), ("mixed", 65536), ("cold_page_v2", 4096)]
 )
 def test_dsv4_groups_never_read_in_gpu_lo_keep_mains_level0_slots(feature, max_tokens):
-    """DeepSeek-V4: the layer groups never read in gpu.lo (windows, compressor state) keep at least the level-0 slots
-    main gives them at the same budget: with nothing configured, and under the mixed dtype those of main's own mixed
-    dtype too (built where the levels refuse it). gpu.hi and gpu.lo together take no more GPU memory than main, but for
-    the 2 MiB allocation unit the second GPU level rounds up to."""
-
     def slots(manager):
         native, hot = manager.impl, CacheLevel(0)
         pools = native.get_life_cycle_pool_group_indices(hot)

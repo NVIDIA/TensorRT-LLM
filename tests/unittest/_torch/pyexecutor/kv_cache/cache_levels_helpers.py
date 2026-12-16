@@ -12,15 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared helpers of the cache-level tests.
-
-``build`` is the only place that knows how the executor turns main's configurations (``KvCacheConfig``,
-``kv_cache_compression_config``) into a KV cache manager: it runs main's own start-up (``TorchLlmArgs``,
-``KvCacheCreator.build_managers``, the binding of ``create_py_executor_instance``) and replaces only the two calls
-that need a real model (the manager class of the model and its constructor arguments). The step functions drive a
-request through main's calls of one executor pass. Everything else the tests read is public: the native manager
-(``manager.impl``) and the methods of ``KVCacheManagerV2``.
-"""
 
 import contextlib
 from dataclasses import dataclass, field, replace

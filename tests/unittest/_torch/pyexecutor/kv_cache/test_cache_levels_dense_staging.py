@@ -12,12 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Dense attention over two GPU levels through main's mixed-precision staging (``MixedPrecisionKVStaging``).
-
-A request of main's mixed-precision dtype on the dense base manager holds known FP8 values; its middle blocks are
-in gpu.lo as main's NVFP4 row records. The staging copy presents gpu.hi blocks bit-exact and gpu.lo blocks as the
-decode of their records; the step's new tokens are written back into level 0 only; and main's conversion kernel
-neither reads nor writes a block whose page index is -1."""
 
 import torch
 from cache_levels_helpers import (
@@ -175,7 +169,6 @@ def test_the_new_tokens_are_written_back_into_level_0_only():
 
 
 def test_a_block_without_a_page_is_neither_read_nor_written():
-    """Main's conversion kernel: a table entry of -1 is skipped, in the low pool and in the memory in front of it."""
     from tensorrt_llm._torch.attention.kernels.blackwell import mixed_precision_kv as kernels
     from tensorrt_llm._torch.attention.kernels.blackwell.mixed_precision_kv import (
         get_mixed_precision_kv_row_bytes,

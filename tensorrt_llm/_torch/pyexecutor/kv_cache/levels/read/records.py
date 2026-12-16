@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Cache levels: the record pages of gpu.lo that attention reads in place, one codec for both record formats.
-
-``fp8rope`` (the DSA family, GLM-5.2): a 576-byte FP8 MLA latent row becomes a 352-byte record that main's NVFP4 MLA
-gather reads. ``dsv4_records`` (DeepSeek-V4): a 512-byte FP8 compressed row becomes a 288-byte record."""
+"""NVFP4 record page codec (fp8rope for DSA / dsv4_records for DeepSeek-V4)."""
 
 from __future__ import annotations
 
@@ -81,9 +78,6 @@ def _e2m1_table(device: torch.device) -> torch.Tensor:
 
 
 def quantize_fp8_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """FP8 rows ``[n, k]`` uint8 -> (``[n, k / 2]`` packed E2M1, ``[n, k / 16]`` E4M3 block scales), with main's NVFP4
-    quantizer on their exact BF16 values (global scale 1, scale = E4M3(max / 6)). A negative zero and the two NaN
-    codes are stored as +0, and a block whose scale rounds to 0 keeps only its sign bits (it reads back as zeros)."""
     n = rows.shape[0]
     rows = rows.masked_fill((rows == 0x80) | ((rows & 0x7F) == 0x7F), 0)
     packed, scales = torch.ops.trtllm.fp4_quantize(
@@ -286,27 +280,6 @@ def _pack_records_to_cold_kernel(
     tl.store(dst_rec + dst_s_offs, scales)
 
 
-@triton.jit
-def _zero_cold_tail_kernel(
-    cold_base_ptr,
-    cold_index_ptr,
-    cold_page_bytes,
-    used_bytes,
-    tail_bytes,
-    BLOCK_B: tl.constexpr,
-):
-    page_i = tl.program_id(0)
-    tile_i = tl.program_id(1)
-    offs = tile_i * BLOCK_B + tl.arange(0, BLOCK_B)
-    mask = offs < tail_bytes
-    c_slot = tl.load(cold_index_ptr + page_i).to(tl.int64)
-    tl.store(
-        cold_base_ptr + c_slot * cold_page_bytes + used_bytes + offs,
-        tl.zeros((BLOCK_B,), dtype=tl.uint8),
-        mask=mask,
-    )
-
-
 def decode_dsv4_records(record: torch.Tensor) -> torch.Tensor:
     """NVFP4 records ``[rows, 288]`` uint8 -> FP8 compressed rows ``[rows, 512]`` uint8: each product rounded to the
     nearest E4M3 value (ties to even), saturating at 448."""
@@ -331,9 +304,6 @@ def _fp8rope_rows(layer: object, tokens_per_block: int) -> Optional[int]:
 
 
 def _dsv4_rows(layer: object, tokens_per_block: int) -> Optional[int]:
-    """Rows per block of a DeepSeek-V4 compressed layer, else None. Level 0 must be plain FP8 rows of 512 bytes:
-    BF16 (1024 bytes per row), the footer-scale fp8_ds_mla page (584 bytes per row) and an NVFP4 level 0 (288 bytes
-    per row plus a block-scale buffer) are other sizes or carry other roles."""
     roles = [str(buffer.role) for buffer in layer.buffers]
     if roles.count(COMPRESS_ROLE) != 1 or not set(roles) <= {COMPRESS_ROLE, INDEXER_ROLE}:
         return None
@@ -516,9 +486,6 @@ def build_layout(fmt: RecordFormat, lifecycle: object, tokens_per_block: int) ->
 
 
 class ColdPageCodecProvider:
-    """The skeleton of a Python cold-page provider (``native.create_python_cold_page_codec``) of a cache-levels page
-    format: a format lays out the pages of the life cycles it owns (``_lay_out``) and converts pages (``_convert``)."""
-
     provides_cold_page_codec = True
     uses_iteration_lifecycle = False
     #: No first-N / last-N high-precision layers: the level a page lives in is its precision.
@@ -893,13 +860,4 @@ class CacheLevelsRecordCodecProvider(ColdPageCodecProvider):
                 encode,
             )
             if encode and layout.used_bytes < layout.cold_page_bytes:
-                tail_bytes = layout.cold_page_bytes - layout.used_bytes
-                _zero_cold_tail_kernel[(count, triton.cdiv(tail_bytes, 1024))](
-                    cold,
-                    cold_index,
-                    layout.cold_page_bytes,
-                    layout.used_bytes,
-                    tail_bytes,
-                    BLOCK_B=1024,
-                    num_warps=2,
-                )
+                cold[cold_index, layout.used_bytes :] = 0

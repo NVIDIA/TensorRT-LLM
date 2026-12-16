@@ -12,10 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Sparse attention over two GPU levels (GLM-5.2's DSA family): after top-k, every selected token's row comes from
-the level its block is in. A request of main's mixed-precision dtype holds known latents; its middle blocks are in
-gpu.lo. The rows handed to the unchanged sparse MLA kernel are the bytes written for a gpu.hi block and the record
-codec's decode of the block's record for a gpu.lo block."""
 
 from types import SimpleNamespace
 
@@ -177,13 +173,10 @@ def test_selected_rows_come_from_the_level_of_their_block(layer):
 
 @pytest.mark.parametrize("generation", [True, False])
 def test_dsv4_selected_rows_come_from_the_level_of_their_block(generation):
-    """DeepSeek-V4: a selected compressed row's scratch row holds the level-0 bytes of a gpu.hi block and the record
-    codec's decode of a gpu.lo block; in a prefill, query rows that select the same row share one scratch row."""
     from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
     from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
         DeepseekV4AttentionType,
     )
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import nvfp4_decode_table
 
     generator = torch.Generator().manual_seed(20261204)
     rows, ratio, blocks, layer_idx, layer_id = (
@@ -218,11 +211,8 @@ def test_dsv4_selected_rows_come_from_the_level_of_their_block(generation):
         rows_per_block={layer_id: rows},
     )
     batch = object.__new__(sparse.Dsv4CacheLevelsBatch)
-    batch.reader = SimpleNamespace(
-        layout=layout, views={}, pool_bytes=lambda: pool, decode_table=nvfp4_decode_table
-    )
+    batch.reader = SimpleNamespace(layout=layout, views={}, pool_bytes=lambda: pool)
     batch.block_table, batch.pair_ids = table1.cuda(), {}
-    batch._decode_table = nvfp4_decode_table(batch.block_table.device)
     batch.gen_has_level1 = batch.ctx_has_level1 = True
     raw_tokens = 2 * blocks * rows * ratio
     metadata = SimpleNamespace(

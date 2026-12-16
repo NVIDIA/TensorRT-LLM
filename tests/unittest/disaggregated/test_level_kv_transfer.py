@@ -338,7 +338,6 @@ def test_what_gpu_lo_cannot_serve_is_refused_at_start_up_or_when_a_request_arriv
 
 
 def test_malformed_level_list_runs_raise_value_error():
-    """Odd run bounds or non-monotonic ranges in a wire level list must fail fast instead of silently truncating."""
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.transfer import (
