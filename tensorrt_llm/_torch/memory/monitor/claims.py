@@ -132,6 +132,14 @@ _ATTENTION_WORKSPACE_LIST_ATTRS = (
 )
 
 
+_PLAN_STATE_TENSOR_ATTRS = (
+    "route_workspace",
+    "row_route_offsets",
+    "dummy_kv_valid_bits",
+    "sage_scales",
+)
+
+
 def _collect_nested_tensors(
     obj: object,
     found: list[_StorageSpan],
@@ -140,7 +148,7 @@ def _collect_nested_tensors(
     *,
     max_depth: int = 3,
 ) -> None:
-    """Collect CUDA tensors from shallow dict/list/tuple workspace containers."""
+    """Collect CUDA tensors from shallow dict/list/tuple workspace and plan containers."""
     if isinstance(obj, torch.Tensor):
         _append_storage_span(found, obj, label, device_index=device_index)
         return
@@ -152,6 +160,21 @@ def _collect_nested_tensors(
     elif isinstance(obj, (list, tuple)):
         for val in list(obj):
             _collect_nested_tensors(val, found, label, device_index, max_depth=max_depth - 1)
+    else:
+        # Block-sparse PrimTS wrappers expose tensor workspaces via plan_state / captured_plan_states.
+        plan_state = getattr(obj, "plan_state", None)
+        if plan_state is not None:
+            for attr in _PLAN_STATE_TENSOR_ATTRS:
+                val = getattr(plan_state, attr, None)
+                if isinstance(val, torch.Tensor):
+                    _append_storage_span(found, val, label, device_index=device_index)
+        captured_states = getattr(obj, "captured_plan_states", None)
+        if isinstance(captured_states, dict):
+            for state in list(captured_states.values()):
+                for attr in _PLAN_STATE_TENSOR_ATTRS:
+                    val = getattr(state, attr, None)
+                    if isinstance(val, torch.Tensor):
+                        _append_storage_span(found, val, label, device_index=device_index)
 
 
 def _collect_attention_workspace_pointers(
