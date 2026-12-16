@@ -11,7 +11,8 @@ rather than raising.
 
 Every rank can regenerate every other rank's partial from the seed, so the reference is arithmetic rather than a
 second collective. The IPC workspace's one host-side exchange of memory handles goes through a gloo group, as in
-the catalog's allreduce matrix.
+the catalog's allreduce matrix. The mHC inputs are the checkpoint-like ones of the target's mHC op tests
+(`mhc/_glm53_mhc_inputs.py`).
 
 Not a pytest module: the `check_*` bodies are one ordered sequence inside one job and read rank state that only
 `_run_one_rank` binds.
@@ -22,6 +23,7 @@ import signal
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 from typing import Any, List
 
@@ -38,7 +40,9 @@ DEADLINE_S = 900
 entry: Any = None
 library_allreduce: Any = None
 assert_within_ulp: Any = None
+mhc_inputs: Any = None
 WORKSPACE: Any = None
+HELD = 0  # the most rows the device's resident clusters take (``max_rows``)
 RANK = 0
 WORLD = 1
 HOST_GROUP: Any = None
@@ -47,8 +51,16 @@ MAPPING: Any = None
 MULT, HIDDEN, MIX = 4, 4096, 24
 NORM_EPS, HC_EPS, SINKHORN_EPS, POST_MULT, LAYER_INPUT_EPS = 1e-6, 1e-6, 1e-6, 2.0, 1e-5
 
-# The band `_compare` gates on, and how it was measured, is in its docstring.
-BF16_ELEMENT_ULP, BF16_RMS_ULP, FP32_ATOL = 3.0, 0.5, 5e-3
+# The bands `_compare` and `_compare_unfused` gate on, and how they were measured, are in their docstrings.
+STREAM_ELEMENT_ULP, STREAM_RMS_ULP, COEFF_ATOL, LAYER_ELEMENT_ULP, LAYER_RMS_ULP = (
+    3.0,
+    0.5,
+    5e-3,
+    4.0,
+    1.0,
+)
+UNFUSED_COEFF_ATOL, UNFUSED_ELEMENT_ULP, UNFUSED_RMS_ULP = 1e-4, 3.0, 0.25
+LOGIT_ATOL = 1e-2
 OUTPUTS = ("residual_out", "post_out", "comb_out", "layer_input")
 # 1: rank 0 prints each call's deviations in the band's units; 2: prints them and gates nothing.
 REPORT = os.environ.get("MHC_AR_MATRIX_REPORT", "0")
@@ -78,6 +90,11 @@ class _TunerExchange(_HostExchange):
         return box[0]
 
 
+def _cells() -> list:
+    """The op's cells this device holds: every one on GB300 (7 clusters of 16 CTAs)."""
+    return [cell for cell in entry.CELLS if cell.spec["rows"] <= HELD]
+
+
 def _partial(rank: int, rows: int, seed: int) -> torch.Tensor:
     """One rank's share of a block output, at the scale an o_proj / MoE partial has."""
     gen = torch.Generator(device="cuda").manual_seed(seed * 977 + rank + 1)
@@ -85,26 +102,23 @@ def _partial(rank: int, rows: int, seed: int) -> torch.Tensor:
 
 
 def _boundary_inputs(rows: int, seed: int) -> dict:
-    """The streams, the previous block's coefficients and the next block's mixer and norm (shared by the ranks)."""
-    gen = torch.Generator(device="cuda").manual_seed(seed * 31 + 7)
-    residual = torch.randn(rows, MULT, HIDDEN, generator=gen, device="cuda").to(torch.bfloat16)
-    post = torch.rand(rows, MULT, generator=gen, device="cuda") * POST_MULT
-    comb = torch.rand(rows, MULT, MULT, generator=gen, device="cuda")
-    comb = comb / comb.sum(-2, keepdim=True)
+    """The streams, the previous block's coefficients and the next block's mixer and norm (shared by the ranks),
+    as the target's mHC op tests draw them: BF16-representable mixer weights at the checkpoint's scale."""
+    gen = mhc_inputs.generator(seed * 31 + 7)
+    post, comb = mhc_inputs.coefficients(rows, gen)
+    fn, scale, base = mhc_inputs.mixer(gen)
     return dict(
-        residual=residual,
+        residual=mhc_inputs.streams(rows, gen),
         post=post,
         comb=comb.contiguous(),
-        fn=torch.randn(MIX, MULT * HIDDEN, generator=gen, device="cuda") * 0.02,
-        scale=0.75 + 0.5 * torch.rand(3, generator=gen, device="cuda"),
-        base=torch.randn(MIX, generator=gen, device="cuda") * 0.1,
-        norm_weight=(1 + 0.1 * torch.randn(HIDDEN, generator=gen, device="cuda")).to(
-            torch.bfloat16
-        ),
+        fn=fn,
+        scale=scale,
+        base=base,
+        norm_weight=mhc_inputs.norm_weight(gen),
     )
 
 
-def _scalars(cell) -> dict:
+def _scalars(cell, logits_in: bool = False, logits_out: bool = False) -> dict:
     return dict(
         sinkhorn_iters=cell.spec["sinkhorn_iters"],
         norm_eps=NORM_EPS,
@@ -112,123 +126,251 @@ def _scalars(cell) -> dict:
         sinkhorn_eps=SINKHORN_EPS,
         post_mult=POST_MULT,
         layer_input_eps=LAYER_INPUT_EPS,
+        comb_logits_in=logits_in,
+        comb_logits_out=logits_out,
     )
 
 
-def _report(out, ref) -> None:
-    """Print each output's deviation in the units `_compare` gates on."""
+def _report(tag: str, out, ref) -> None:
+    """Print each output's deviation in the units the bands gate on."""
     # Imported here, not at module scope: _validating imports tensorrt_llm, which the launcher must not, and the
     # rank body puts it on sys.path.
     from _validating import ULP
 
     ulp = ULP[torch.bfloat16]
+    parts = []
     for name, o, r in zip(OUTPUTS, out, ref):
         d = o.float() - r.float()
         if r.dtype != torch.bfloat16:
-            print(f"[report] {name}: max abs {d.abs().max().item():.3g}", flush=True)
+            parts.append(f"{name} {d.abs().max().item():.3g} abs")
             continue
         flat_d, flat_r = d.reshape(-1, r.shape[-1]), r.float().reshape(-1, r.shape[-1])
         row_scale = flat_r.abs().amax(1, keepdim=True).clamp_min(1e-9)
         element = (flat_d.abs() / row_scale).max().item() / ulp
         rms = (flat_d.square().mean().sqrt() / flat_r.square().mean().sqrt()).item() / ulp
-        print(f"[report] {name}: {element:.2f} ulp per element, {rms:.3f} ulp RMS", flush=True)
+        parts.append(f"{name} {element:.2f} ulp {rms:.3f} rms")
+    print(f"[report] {tag}: " + ", ".join(parts), flush=True)
 
 
-def _compare(out, ref, layer_input_rms_ulp: float = BF16_RMS_ULP) -> None:
-    """The BF16 outputs within 3 ulp per element against the row scale and 0.5 ulp relative RMS, the FP32
-    coefficients within 5e-3 absolute.
+def _compare(out, ref, tag: str = "") -> None:
+    """Against the FP32 reference: the streams within 3 ulp per element of the row scale and 0.5 ulp relative RMS,
+    ``post`` and ``comb`` within 5e-3 absolute, the layer input within 4 ulp per element and 1 ulp RMS -- the band
+    of the unfused ``mhc_fused_hc`` op test (``mhc/test_modeling_v2_mhc_fused_hc.py``), whose CUDA-core tactics
+    differ from the same reference in the same way.
 
-    Measured on B200 over the 15 calls of this file (4 ranks; the three cells x 3 seeds, 4 interleaved and 2
-    graph-replayed calls):
-
-    - residual_out: at most 1.74 ulp per element, 0.17 ulp RMS. The streams differ from the reference only by
-      the order of their FP32 sums before one BF16 rounding; a flip of one ulp of a row's largest elements
-      reads as 1 to 2 ulp of the row scale.
-    - layer_input: at most 2.02 ulp per element, 0.25 ulp RMS. A stream's flip carries into the collapsed
-      row on top of its own rounding, and `pre` comes out of the TF32 mixer.
-    - post_out and comb_out: at most 1.9e-3 and 1.4e-3 absolute, on values in [0, 2] and [0, 1]. The mixer
-      weights round to TF32 (the BF16 streams are exact in it).
-
-    A reduction that drops a rank measures 148 to 175 ulp per element (120 to 130 ulp RMS) on the BF16
-    outputs and 0.44 to 0.65 absolute on the coefficients; `check_the_gate_discriminates_a_wrong_reduction`
-    checks the band refuses one.
+    Measured on GB300 over the cells (3 seeds each): the streams are the reference's FP32 sums rounded once, apart
+    from rare one-step flips. From 32 rows the mixer reads the BF16 streams like the reference and the coefficients
+    differ only in summation order; below 32 rows it reads the FP32 streams before their rounding, which moves a
+    mixer output by about 0.15% of its spread, as the unfused FMA tactics do. A reduction that drops a rank moves
+    every output by tens to hundreds of times its band; `check_the_gate_discriminates_a_wrong_reduction` checks it.
     """
     if REPORT in ("1", "2") and RANK == 0:
-        _report(out, ref)
+        _report(tag or "reference", out, ref)
     if REPORT == "2":
         return
-    for name, o, r in zip(OUTPUTS, out, ref):
-        if r.dtype == torch.bfloat16:
-            rms_ulp = layer_input_rms_ulp if name == "layer_input" else BF16_RMS_ULP
-            assert_within_ulp(o, r, element_ulp=BF16_ELEMENT_ULP, rms_ulp=rms_ulp)
-        else:
-            torch.testing.assert_close(
-                o, r, rtol=0.0, atol=FP32_ATOL, msg=lambda m, n=name: f"{n}: {m}"
-            )
+    residual_out, post_out, comb_out, layer_input = out
+    ref_residual, ref_post, ref_comb, ref_layer_input = ref
+    assert_within_ulp(
+        residual_out, ref_residual, element_ulp=STREAM_ELEMENT_ULP, rms_ulp=STREAM_RMS_ULP
+    )
+    torch.testing.assert_close(post_out, ref_post, rtol=0.0, atol=COEFF_ATOL)
+    torch.testing.assert_close(comb_out, ref_comb, rtol=0.0, atol=COEFF_ATOL)
+    assert_within_ulp(
+        layer_input, ref_layer_input, element_ulp=LAYER_ELEMENT_ULP, rms_ulp=LAYER_RMS_ULP
+    )
 
 
-def _run(rows: int, seed: int, cell, inputs: dict | None = None):
+def _compare_unfused(out, unfused, tag: str = "") -> None:
+    """Against the unfused kernels at the tactic a decode step tunes: the streams bit for bit, ``post`` and
+    ``comb`` within 1e-4 absolute, the layer input within 3 ulp per element and 0.25 ulp RMS.
+
+    The all-reduced rows and the new streams are the same FP32 sums in the same order. The mixer, the sum of squares
+    and the collapsed row's sum of squares (from the Gram matrix here) are summed in other orders, and the
+    coefficients' arithmetic is BigFuse's; measured on GB300 over the cells: the coefficients within 2e-5, the
+    layer input within 2.1 ulp per element and 0.15 ulp RMS (about 1% of its elements one step apart).
+    """
+    if REPORT in ("1", "2") and RANK == 0:
+        _report(tag or "unfused", out, unfused)
+    if REPORT == "2":
+        return
+    residual_out, post_out, comb_out, layer_input = out
+    ref_residual, ref_post, ref_comb, ref_layer_input = unfused
+    assert torch.equal(residual_out, ref_residual), (
+        "the new streams differ from the unfused kernels' bits"
+    )
+    torch.testing.assert_close(post_out, ref_post, rtol=0.0, atol=UNFUSED_COEFF_ATOL)
+    torch.testing.assert_close(comb_out, ref_comb, rtol=0.0, atol=UNFUSED_COEFF_ATOL)
+    assert_within_ulp(
+        layer_input, ref_layer_input, element_ulp=UNFUSED_ELEMENT_ULP, rms_ulp=UNFUSED_RMS_ULP
+    )
+
+
+def _run(rows: int, seed: int, cell, inputs: dict | None = None, logits_in=False, logits_out=False):
     inputs = _boundary_inputs(rows, seed) if inputs is None else inputs
-    out = entry(_partial(RANK, rows, seed), WORKSPACE, RANK, **inputs, **_scalars(cell))
+    scalars = _scalars(cell, logits_in, logits_out)
+    out = entry(_partial(RANK, rows, seed), WORKSPACE, RANK, **inputs, **scalars)
     ref = entry.reference(
-        [_partial(r, rows, seed) for r in range(WORLD)], WORKSPACE, RANK, **inputs, **_scalars(cell)
+        [_partial(r, rows, seed) for r in range(WORLD)], WORKSPACE, RANK, **inputs, **scalars
     )
     return out, ref
 
 
+def _digest(tensors) -> int:
+    torch.cuda.synchronize()
+    return zlib.crc32(
+        b"".join(t.contiguous().view(torch.uint8).cpu().numpy().tobytes() for t in tensors)
+    )
+
+
 def check_certified_cells() -> None:
-    """Every cell, three seeds, against the entry's reference and this file's band."""
-    for cell in entry.CELLS:
+    """Every cell, three seeds, against the entry's reference and the band; every rank returns the same bits."""
+    for cell in _cells():
+        rows = cell.spec["rows"]
         for seed in range(3):
-            out, ref = _run(cell.spec["rows"], seed, cell)
-            _compare(out, ref)
+            out, ref = _run(rows, seed, cell)
+            _compare(out, ref, f"rows {rows} seed {seed}")
+            digests = _HostExchange().tp_allgather(_digest(out))
+            assert len(set(digests)) == 1, f"the ranks' outputs differ at {rows} rows: {digests}"
+
+
+def check_fp32_weights() -> None:
+    """Mixer weights that are not BF16 values (an FP32 refit), which the kernel multiplies as a BF16 high part plus
+    a BF16 remainder, against the reference and the band."""
+    cells = {c.spec["rows"]: c for c in _cells()}
+    for rows in (4, 28, 32, 128):
+        if rows not in cells:
+            continue
+        cell = cells[rows]
+        inputs = _boundary_inputs(rows, 80)
+        fn = (
+            torch.randn(inputs["fn"].shape, device="cuda", generator=mhc_inputs.generator(81))
+            * 0.03
+        )
+        assert not torch.equal(fn, fn.to(torch.bfloat16).float())
+        inputs["fn"] = fn
+        out, ref = _run(rows, 80, cell, inputs)
+        _compare(out, ref, f"rows {rows} fp32 weights")
+
+
+def check_logits_in_and_out() -> None:
+    """A comb that holds the Sinkhorn input, and a returned comb that does, against the reference.
+
+    The returned logits are compared after the reference's Sinkhorn normalization, in the band of a normalized comb,
+    and as they are within 1e-2 absolute: they are the combination entries before their softmax, of magnitude up to
+    about 6 at these inputs, and below 32 rows the FP32-stream mixer moves them by up to 5.1e-3 (measured on GB300).
+    """
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.mhc.mhc_big_fuse import (  # noqa: E501
+        sinkhorn,
+    )
+
+    for cell in _cells():
+        rows = cell.spec["rows"]
+        inputs = _boundary_inputs(rows, 60)
+        inputs["comb"] = torch.randn(
+            rows, MULT, MULT, device="cuda", generator=mhc_inputs.generator(61)
+        )
+        out, ref = _run(rows, 60, cell, inputs, logits_in=True, logits_out=True)
+        iters = cell.spec["sinkhorn_iters"]
+        normalized = [sinkhorn(t[2], iters, SINKHORN_EPS) for t in (out, ref)]
+        _compare(
+            (*out[:2], normalized[0], out[3]),
+            (*ref[:2], normalized[1], ref[3]),
+            f"rows {rows} logits",
+        )
+        if REPORT != "2":
+            torch.testing.assert_close(out[2], ref[2], rtol=0.0, atol=LOGIT_ATOL)
+
+
+def check_deferred_sinkhorn_is_bit_exact() -> None:
+    """Two calls in a row give the same bits whether the second normalizes the first one's comb or the first does."""
+    for cell in _cells():
+        rows = cell.spec["rows"]
+        first, second = _boundary_inputs(rows, 70), _boundary_inputs(rows, 71)
+        scalars = _scalars(cell)
+        site = {k: second[k] for k in ("fn", "scale", "base", "norm_weight")}
+        runs = []
+        for deferred in (False, True):
+            a = entry(
+                _partial(RANK, rows, 70),
+                WORKSPACE,
+                RANK,
+                **first,
+                **dict(scalars, comb_logits_out=deferred),
+            )
+            b = entry(
+                _partial(RANK, rows, 71),
+                WORKSPACE,
+                RANK,
+                residual=a[0],
+                post=a[1],
+                comb=a[2],
+                **site,
+                **dict(scalars, comb_logits_in=deferred),
+            )
+            runs.append((a, b))
+        (a0, b0), (a1, b1) = runs
+        assert torch.equal(a0[0], a1[0]) and torch.equal(a0[3], a1[3]) and torch.equal(a0[1], a1[1])
+        for name, u, v in zip(OUTPUTS, b0, b1):
+            assert torch.equal(u, v), f"{name} at {rows} rows differs with the Sinkhorn deferred"
 
 
 def check_interleaves_with_the_library_allreduce() -> None:
-    """The op and the library's one-shot all-reduce share the workspace's Lamport rotation: alternate them."""
-    cell = entry.CELLS[-1]
-    for seed in range(4):
-        out, ref = _run(cell.spec["rows"], seed, cell)
-        _compare(out, ref)
-        x = _partial(RANK, 8, 100 + seed)
+    """The op and the library's one-shot all-reduce share the workspace's Lamport rotation: alternate them, with
+    messages of different sizes so that each call clears what a different-sized one left."""
+    cells = {c.spec["rows"]: c for c in _cells()}
+    for seed, rows, lib_rows in ((0, 4, 8), (1, 128, 512), (2, 16, 1), (3, 64, 128), (4, 1, 8)):
+        if rows not in cells:
+            continue
+        cell = cells[rows]
+        out, ref = _run(rows, seed, cell)
+        _compare(out, ref, f"interleaved rows {rows}")
+        x = _partial(RANK, lib_rows, 100 + seed)
         summed = library_allreduce(x)
-        expect = torch.stack([_partial(r, 8, 100 + seed).float() for r in range(WORLD)]).sum(0)
+        expect = torch.stack([_partial(r, lib_rows, 100 + seed).float() for r in range(WORLD)]).sum(
+            0
+        )
         assert_within_ulp(
-            summed, expect.to(torch.bfloat16), element_ulp=BF16_ELEMENT_ULP, rms_ulp=BF16_RMS_ULP
+            summed,
+            expect.to(torch.bfloat16),
+            element_ulp=STREAM_ELEMENT_ULP,
+            rms_ulp=STREAM_RMS_ULP,
         )
 
 
 def check_cuda_graph_replay() -> None:
     """Captured once, replayed on new partials and streams written into the captured inputs."""
-    cell = entry.CELLS[1]
-    rows = cell.spec["rows"]
-    inputs = _boundary_inputs(rows, 0)
-    partial = _partial(RANK, rows, 0)
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        entry(partial, WORKSPACE, RANK, **inputs, **_scalars(cell))
-    torch.cuda.current_stream().wait_stream(side)
-    dist.barrier()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = entry(partial, WORKSPACE, RANK, **inputs, **_scalars(cell))
-    for seed in (5, 6):
-        fresh = _boundary_inputs(rows, seed)
-        for name, tensor in fresh.items():
-            inputs[name].copy_(tensor)
-        partial.copy_(_partial(RANK, rows, seed))
+    cells = {c.spec["rows"]: c for c in _cells()}
+    for rows in (4, 64):
+        if rows not in cells:
+            continue
+        cell = cells[rows]
+        inputs = _boundary_inputs(rows, 0)
+        partial = _partial(RANK, rows, 0)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            entry(partial, WORKSPACE, RANK, **inputs, **_scalars(cell))
+        torch.cuda.current_stream().wait_stream(side)
         dist.barrier()
-        graph.replay()
-        torch.cuda.synchronize()
-        ref = entry.reference(
-            [_partial(r, rows, seed) for r in range(WORLD)],
-            WORKSPACE,
-            RANK,
-            **inputs,
-            **_scalars(cell),
-        )
-        _compare(out, ref)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = entry(partial, WORKSPACE, RANK, **inputs, **_scalars(cell))
+        for seed in (5, 6):
+            fresh = _boundary_inputs(rows, seed)
+            for name, tensor in fresh.items():
+                inputs[name].copy_(tensor)
+            partial.copy_(_partial(RANK, rows, seed))
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            ref = entry.reference(
+                [_partial(r, rows, seed) for r in range(WORLD)],
+                WORKSPACE,
+                RANK,
+                **inputs,
+                **_scalars(cell),
+            )
+            _compare(out, ref, f"graph rows {rows} seed {seed}")
 
 
 def check_the_gate_discriminates_a_wrong_reduction() -> None:
@@ -245,7 +387,7 @@ def check_the_gate_discriminates_a_wrong_reduction() -> None:
         **_scalars(cell),
     )
     try:
-        _compare(out, wrong)
+        _compare(out, wrong, "wrong reduction")
     except AssertionError:
         return
     if REPORT != "2":
@@ -267,7 +409,7 @@ def _partial_with_zero_words(rank: int, rows: int, seed: int) -> torch.Tensor:
 def check_zero_words_do_not_stall_the_exchange() -> None:
     """A partial whose 32-bit word equals the empty-slot sentinel is sent as +0.0, so the receivers'
     polling does not wait on it: the call completes and matches the reference."""
-    for cell in entry.CELLS:
+    for cell in _cells():
         rows, seed = cell.spec["rows"], 40
         inputs = _boundary_inputs(rows, seed)
         partial = _partial_with_zero_words(RANK, rows, seed)
@@ -283,14 +425,13 @@ def check_zero_words_do_not_stall_the_exchange() -> None:
             **inputs,
             **_scalars(cell),
         )
-        _compare(out, ref)
+        _compare(out, ref, f"zero words rows {rows}")
 
 
 def check_tuned_fused_hc_tactic_is_shared() -> None:
-    """A cold tuning pass of the decode boundary's ``mhc_fused_hc`` lands every TP rank on one tactic, so
-    the ranks' replicated streams (and the router logits computed from them) stay bitwise equal."""
-    import zlib
-
+    """A cold tuning pass of the decode boundary's ``mhc_fused_hc`` (the unfused path of steps above the op's
+    rows) lands every TP rank on one tactic, so the ranks' replicated streams (and the router logits computed from
+    them) stay bitwise equal."""
     from tensorrt_llm._torch.autotuner import AutoTuner, autotune
     from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.mhc.mhc_fused_hc import (  # noqa: E501
         fused_hc_scratch,
@@ -330,26 +471,25 @@ def check_tuned_fused_hc_tactic_is_shared() -> None:
             f"the ranks tuned different tactics: {tactics}"
         )
         out = mhc_fused_hc(*args, tactic, *fused_hc_scratch(rows, tactic, x.device))
-        torch.cuda.synchronize()
-        digest = zlib.crc32(
-            b"".join(t.contiguous().view(torch.uint8).cpu().numpy().tobytes() for t in out)
-        )
-        digests = _HostExchange().tp_allgather(digest)
+        digests = _HostExchange().tp_allgather(_digest(out))
         assert len(set(digests)) == 1, f"the ranks' boundary outputs differ: {digests}"
     finally:
         tuner.clear_cache()
         tuner.setup_distributed_state(MAPPING, None)
 
 
-def check_matches_the_unfused_boundary() -> None:
-    """The decode target's wiring of the op against the path it replaces: the library one-shot all-reduce of
-    the partials, then the mHC site's ``fused_hc``, on a real ``Mhc`` site.
+def _decode_tactic(rows: int) -> tuple:
+    """The ``mhc_fused_hc`` tactic a GB300 decode step's autotuner picks at this row count: the half-fused FMA
+    kernel below 32 rows, the half-fused TF32 kernel from 32 rows."""
+    if rows < 32:
+        return ("fused_half_fma", 3, 4 if rows <= 4 else 2, 512, 1)
+    return ("fused_half_mma", 0, 64, 512, 1)
 
-    The same band, except 1 ulp RMS on the layer input: the unfused path rounds the collapsed row to BF16
-    before its RMSNorm and the op does not (see ``MhcArBoundary.reference``). Measured on B200 over the three
-    cells: the layer input within 1.95 ulp per element and 0.77 ulp RMS, the streams within 0.2 ulp, the
-    coefficients within 4e-5.
-    """
+
+def check_matches_the_unfused_boundary() -> None:
+    """Against the path it replaces: the library one-shot all-reduce of the partials, then ``mhc_fused_hc`` at the
+    tactic a decode step tunes (`_compare_unfused`); and the decode target's wiring of the op on a real ``Mhc``
+    site against that site's ``fused_hc`` (`_compare`)."""
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.layers.mhc import (  # noqa: E501
@@ -358,10 +498,41 @@ def check_matches_the_unfused_boundary() -> None:
     from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.modeling import (  # noqa: E501
         DecodeTarget,
     )
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.mhc.mhc_fused_hc import (  # noqa: E501
+        fused_hc_mma_enabled,
+        fused_hc_scratch,
+        mhc_fused_hc,
+    )
 
-    for cell in entry.CELLS:
+    for cell in _cells():
         rows, seed = cell.spec["rows"], 20
         inputs = _boundary_inputs(rows, seed)
+        partial = _partial(RANK, rows, seed)
+        out = entry(partial, WORKSPACE, RANK, **inputs, **_scalars(cell))
+        tactic = _decode_tactic(rows)
+        if tactic[0] == "fused_half_mma" and not fused_hc_mma_enabled():
+            continue
+        x = library_allreduce(partial)
+        unfused = mhc_fused_hc(
+            x,
+            inputs["residual"],
+            inputs["post"],
+            inputs["comb"],
+            inputs["fn"],
+            inputs["scale"],
+            inputs["base"],
+            inputs["norm_weight"],
+            cell.spec["sinkhorn_iters"],
+            NORM_EPS,
+            HC_EPS,
+            SINKHORN_EPS,
+            POST_MULT,
+            LAYER_INPUT_EPS,
+            tactic,
+            *fused_hc_scratch(rows, tactic, x.device),
+        )
+        _compare_unfused(out, unfused, f"rows {rows} {tactic[0]}")
+
         dims = SimpleNamespace(
             hc_mult=MULT,
             hc_sinkhorn_iters=cell.spec["sinkhorn_iters"],
@@ -373,35 +544,58 @@ def check_matches_the_unfused_boundary() -> None:
             comm=SimpleNamespace(workspace=WORKSPACE, tp_rank=RANK),
             core=SimpleNamespace(dims=SimpleNamespace(rms_eps=LAYER_INPUT_EPS)),
         )
-        partial = _partial(RANK, rows, seed)
         streams = (inputs["residual"], inputs["post"], inputs["comb"])
-        fused = DecodeTarget._fused_boundary(target, partial, *streams, hc, inputs["norm_weight"])
-        unfused = hc.fused_hc(
+        fused = DecodeTarget._fused_boundary(
+            target, partial, *streams, hc, inputs["norm_weight"], False, False
+        )
+        site = hc.fused_hc(
             library_allreduce(partial), *streams, inputs["norm_weight"], LAYER_INPUT_EPS
         )
-        _compare(
-            fused, tuple(t.view_as(f) for t, f in zip(unfused, fused)), layer_input_rms_ulp=1.0
+        _compare(fused, tuple(t.view_as(f) for t, f in zip(site, fused)), f"wiring rows {rows}")
+
+
+def check_max_rows_is_the_devices() -> None:
+    """Every rank's device holds the same rows; a call past them is refused before it launches."""
+    held = _HostExchange().tp_allgather(HELD)
+    assert len(set(held)) == 1, f"the ranks' devices hold different rows: {held}"
+    if RANK == 0:
+        print(
+            f"[rank 0] the device holds {HELD} of {entry.CELLS[-1].spec['rows']} rows", flush=True
         )
+    if HELD < entry.CELLS[-1].spec["rows"]:
+        rows = HELD + 1
+        inputs = _boundary_inputs(rows, 0)
+        try:
+            entry(_partial(RANK, rows, 0), WORKSPACE, RANK, **inputs, **_scalars(entry.CELLS[0]))
+        except RuntimeError as error:
+            assert "cannot hold every cluster" in str(error), error
+            return
+        raise AssertionError(f"a call of {rows} rows launched past the device's {HELD}")
 
 
 def check_is_valid_rejects_what_the_kernel_cannot_take() -> None:
     cell = entry.CELLS[0]
-    inputs = _boundary_inputs(9, 0)
+    rows = entry.CELLS[-1].spec["rows"] + 1
+    inputs = _boundary_inputs(rows, 0)
     try:
-        entry.is_valid(_partial(RANK, 9, 0), WORKSPACE, RANK, **inputs, **_scalars(cell))
+        entry.is_valid(_partial(RANK, rows, 0), WORKSPACE, RANK, **inputs, **_scalars(cell))
     except AssertionError:
         return
-    raise AssertionError("is_valid accepted 9 rows")
+    raise AssertionError(f"is_valid accepted {rows} rows")
 
 
 CHECKS = (
     check_certified_cells,
+    check_fp32_weights,
+    check_logits_in_and_out,
+    check_deferred_sinkhorn_is_bit_exact,
     check_interleaves_with_the_library_allreduce,
     check_cuda_graph_replay,
     check_the_gate_discriminates_a_wrong_reduction,
     check_zero_words_do_not_stall_the_exchange,
     check_tuned_fused_hc_tactic_is_shared,
     check_matches_the_unfused_boundary,
+    check_max_rows_is_the_devices,
     check_is_valid_rejects_what_the_kernel_cannot_take,
 )
 
@@ -409,7 +603,17 @@ CHECKS = (
 def _run_one_rank() -> int:
     """Body of one spawned rank: run every check; a failing rank exits nonzero and the launcher kills its
     siblings."""
-    global RANK, WORLD, HOST_GROUP, MAPPING, WORKSPACE, entry, library_allreduce, assert_within_ulp
+    global \
+        RANK, \
+        WORLD, \
+        HOST_GROUP, \
+        MAPPING, \
+        WORKSPACE, \
+        HELD, \
+        entry, \
+        library_allreduce, \
+        assert_within_ulp
+    global mhc_inputs
     os.environ.setdefault("TLLM_DISABLE_MPI", "1")
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
@@ -440,6 +644,7 @@ def _run_one_rank() -> int:
     MAPPING = mapping
 
     entry = boundary_module.mhc_ar_boundary
+    HELD = boundary_module.max_rows(torch.device("cuda", rank))
     group_args = ar_entry.allreduce_group_args(mapping, strategy=int(AllReduceStrategy.ONESHOT))
     WORKSPACE = group_args["workspace"]
 
@@ -456,11 +661,14 @@ def _run_one_rank() -> int:
             **group_args,
         )
 
-    # Spawned worker, not a pytest module: reach the modeling_v2 test helpers directly.
+    # Spawned worker, not a pytest module: reach the modeling_v2 test helpers and the target's mHC inputs directly.
     sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mhc"))
+    import _glm53_mhc_inputs
     from _validating import assert_within_ulp as _assert_within_ulp
 
     assert_within_ulp = _assert_within_ulp
+    mhc_inputs = _glm53_mhc_inputs
 
     for check in CHECKS:
         try:

@@ -105,6 +105,8 @@ def _boundary_inputs(rows: int) -> tuple:
         1e-6,
         2.0,
         1e-5,
+        True,
+        True,
     )
 
 
@@ -135,7 +137,7 @@ def test_mhc_ar_boundary_under_fake_tensor_mode(rows):
     with FakeTensorMode():
         inputs = _boundary_inputs(rows)
         written = [_empty(*shape, dtype=dtype) for shape, dtype in outputs]
-        assert native_ops.mhc_ar_boundary(*inputs, *written, False) is None
+        assert native_ops.mhc_ar_boundary(*inputs[:-2], *written, *inputs[-2:], False) is None
         wrapped = boundary_module.mhc_ar_boundary(*inputs)
     assert len(wrapped) == len(outputs)
     for (shape, dtype), out, returned in zip(outputs, written, wrapped):

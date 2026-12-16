@@ -113,7 +113,7 @@ void mhcArBoundary(at::Tensor const& partial, at::Tensor const& workspace, int64
     at::Tensor const& post, at::Tensor const& comb, at::Tensor const& fn, at::Tensor const& scale,
     at::Tensor const& base, at::Tensor const& normWeight, int64_t sinkhornIters, double normEps, double hcEps,
     double sinkhornEps, double postMult, double layerInputEps, at::Tensor& residualOut, at::Tensor& postOut,
-    at::Tensor& combOut, at::Tensor& layerInput, bool pdl)
+    at::Tensor& combOut, at::Tensor& layerInput, bool combLogitsIn, bool combLogitsOut, bool pdl)
 {
     char const* const op = "mhc_ar_boundary";
     TORCH_CHECK(partial.is_cuda() && partial.dim() == 2 && partial.size(0) >= 1
@@ -141,8 +141,8 @@ void mhcArBoundary(at::Tensor const& partial, at::Tensor const& workspace, int64
     checkOperand(op, "base", base, device, at::kFloat, {mix}, Alignment::kAny);
     checkOperand(op, "norm_weight", normWeight, device, at::kBFloat16, {hidden}, Alignment::kAny);
     checkOperand(op, "residual_out", residualOut, device, at::kBFloat16, {rows, mult, hidden}, Alignment::k16Bytes);
-    checkOperand(op, "post_out", postOut, device, at::kFloat, {rows, mult}, Alignment::kAny);
-    checkOperand(op, "comb_out", combOut, device, at::kFloat, {rows, mult, mult}, Alignment::kAny);
+    checkOperand(op, "post_out", postOut, device, at::kFloat, {rows, mult}, Alignment::k16Bytes);
+    checkOperand(op, "comb_out", combOut, device, at::kFloat, {rows, mult, mult}, Alignment::k16Bytes);
     checkOperand(op, "layer_input", layerInput, device, at::kBFloat16, {rows, hidden}, Alignment::k16Bytes);
 
     c10::cuda::CUDAGuard const deviceGuard{device};
@@ -168,9 +168,24 @@ void mhcArBoundary(at::Tensor const& partial, at::Tensor const& workspace, int64
     args.sinkhornEps = static_cast<float>(sinkhornEps);
     args.postMult = static_cast<float>(postMult);
     args.layerInputEps = static_cast<float>(layerInputEps);
+    args.combLogitsIn = combLogitsIn;
+    args.combLogitsOut = combLogitsOut;
     args.pdl = pdl;
     cudaError_t const err = kernels::mhcArBoundary(args, at::cuda::getCurrentCUDAStream(device.index()));
+    TORCH_CHECK(err != cudaErrorCooperativeLaunchTooLarge,
+        "mhc_ar_boundary: the device cannot hold every cluster of the grid at once (mhc_ar_boundary_max_rows gives the "
+        "rows it holds); it would hang rather than fail");
     TORCH_CHECK(err == cudaSuccess, "mhc_ar_boundary launch failed: ", cudaGetErrorString(err));
+}
+
+int64_t mhcArBoundaryMaxRows(int64_t device)
+{
+    TORCH_CHECK(device >= 0, "mhc_ar_boundary_max_rows: device must be a CUDA device index, got ", device);
+    c10::cuda::CUDAGuard const deviceGuard{static_cast<c10::DeviceIndex>(device)};
+    int maxRows = 0;
+    cudaError_t const err = kernels::mhcArBoundaryMaxRows(static_cast<int>(device), maxRows);
+    TORCH_CHECK(err == cudaSuccess, "mhc_ar_boundary_max_rows failed: ", cudaGetErrorString(err));
+    return maxRows;
 }
 
 } // namespace
@@ -186,11 +201,18 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         "mhc_ar_boundary(Tensor partial, Tensor workspace, int rank, Tensor residual, Tensor post, Tensor comb, "
         "Tensor fn, Tensor scale, Tensor base, Tensor norm_weight, int sinkhorn_iters, float norm_eps, "
         "float hc_eps, float sinkhorn_eps, float post_mult, float layer_input_eps, Tensor(a!) residual_out, "
-        "Tensor(b!) post_out, Tensor(c!) comb_out, Tensor(d!) layer_input, bool pdl) -> ()");
+        "Tensor(b!) post_out, Tensor(c!) comb_out, Tensor(d!) layer_input, bool comb_logits_in, bool comb_logits_out, "
+        "bool pdl) -> ()");
+    m.def("mhc_ar_boundary_max_rows(int device) -> int");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl("decode_moe", &TRTLLM_MV2_NS::decodeMoe);
     m.impl("mhc_ar_boundary", &TRTLLM_MV2_NS::mhcArBoundary);
+}
+
+TRTLLM_MV2_LIBRARY_IMPL(CompositeExplicitAutograd, m)
+{
+    m.impl("mhc_ar_boundary_max_rows", &TRTLLM_MV2_NS::mhcArBoundaryMaxRows);
 }

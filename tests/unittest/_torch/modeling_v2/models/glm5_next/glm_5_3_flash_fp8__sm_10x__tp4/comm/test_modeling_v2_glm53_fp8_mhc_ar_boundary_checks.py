@@ -4,7 +4,8 @@
 
 Each case breaks one operand of an otherwise valid call; the binding must raise before the launch,
 so one process and one device are enough (a call that launched would wait for the other ranks).
-The collective itself is certified by ``_mhc_ar_boundary_op_matrix.py``.
+The collective itself is certified by ``_mhc_ar_boundary_op_matrix.py``; the device query
+``max_rows`` is checked here too.
 """
 
 import pytest
@@ -55,6 +56,8 @@ def _call() -> dict:
         post_out=empty(ROWS, MULT),
         comb_out=empty(ROWS, MULT, MULT),
         layer_input=empty(ROWS, HIDDEN, dtype=bf16),
+        comb_logits_in=False,
+        comb_logits_out=False,
         pdl=False,
     )
 
@@ -92,3 +95,36 @@ def test_rejects_an_operand_the_kernel_cannot_read(name):
     call[name] = _BAD[name]()
     with pytest.raises(RuntimeError, match=f"mhc_ar_boundary: {name} must"):
         native_ops.mhc_ar_boundary(*call.values())
+
+
+# The kernel writes post and comb in 16-byte stores.
+_MISALIGNED = {
+    "post_out": lambda: _misaligned(ROWS, MULT, dtype=torch.float32),
+    "comb_out": lambda: _misaligned(ROWS, MULT, MULT, dtype=torch.float32),
+}
+
+
+@pytest.mark.parametrize("name", list(_MISALIGNED))
+def test_rejects_a_misaligned_coefficient_output(name):
+    call = _call()
+    call[name] = _MISALIGNED[name]()
+    with pytest.raises(
+        RuntimeError, match=f"mhc_ar_boundary: {name} must start on a 16-byte boundary"
+    ):
+        native_ops.mhc_ar_boundary(*call.values())
+
+
+def test_rejects_more_rows_than_the_kernel_holds():
+    rows = boundary.MAX_ROWS + 1
+    call = _call()
+    call["partial"] = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="mhc_ar_boundary: partial must be a CUDA"):
+        native_ops.mhc_ar_boundary(*call.values())
+
+
+def test_max_rows_reports_the_rows_the_device_holds():
+    # GB300 holds the 7 clusters of 16 CTAs that 128 rows take.
+    rows = boundary.max_rows(torch.device("cuda"))
+    assert 1 <= rows <= boundary.MAX_ROWS, rows
+    if get_sm_version() == 103:
+        assert rows == boundary.MAX_ROWS, rows

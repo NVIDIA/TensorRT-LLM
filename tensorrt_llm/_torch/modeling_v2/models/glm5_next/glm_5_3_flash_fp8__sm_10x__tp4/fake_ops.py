@@ -3,8 +3,9 @@
 """Fake (meta) implementations of this target's native ops, built from its csrc/.
 
 The loader imports this module right after the target is found in the family
-library, so a fake for an op the library does not define fails the load. Both ops
-write their outputs in place and return nothing. Each fake is named ``fake_<op>``
+library, so a fake for an op the library does not define fails the load. The kernel
+ops write their outputs in place and return nothing; ``mhc_ar_boundary_max_rows`` is a
+device query. Each fake is named ``fake_<op>``
 and takes the op's schema arguments by their schema names, in schema order; the
 target's fake-op test checks both against the library.
 """
@@ -45,6 +46,14 @@ def fake_mhc_ar_boundary(
     post_out,
     comb_out,
     layer_input,
+    comb_logits_in,
+    comb_logits_out,
     pdl,
 ):
     return None
+
+
+@torch.library.register_fake(f"{_NS}::mhc_ar_boundary_max_rows")
+def fake_mhc_ar_boundary_max_rows(device):
+    # The kernel's bound (kMhcArBoundaryMaxRows); the device's own count needs the device.
+    return 128

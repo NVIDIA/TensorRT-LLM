@@ -20,8 +20,8 @@ Each step runs one of two targets:
   parallelism for generation rows except in short rejection-sampling prefill graphs, where
   those rows join the sequence-parallel context rows.
 - ``DecodeTarget`` for generation-only steps (the steps CUDA graphs capture): the decoder
-  over every row under TP, with the TP all-reduce of a step of at most four rows fused into
-  the mHC boundary after each sublayer.
+  over every row under TP, with the TP all-reduce of a step of up to 128 rows fused into the
+  mHC boundary after each sublayer.
 
 Every layer's computation is this target's: ``layers/`` holds the KDA, sparse MLA, FFN and
 mHC layers on catalog and target operations, ``weights.py`` reads the checkpoint, and
@@ -70,6 +70,7 @@ from .layers.mhc import Mhc
 from .layers.mla import MlaLayer, SparseAttentionScratch
 from .layers.streams import AuxStream
 from .ops.comm.mhc_ar_boundary import WORLD as _FUSED_BOUNDARY_WORLD
+from .ops.comm.mhc_ar_boundary import max_rows as _fused_boundary_rows
 from .ops.comm.mhc_ar_boundary import mhc_ar_boundary
 from .ops.comm.sp_collectives import WORLD as _SP_WORLD
 from .ops.comm.sp_collectives import (
@@ -79,7 +80,6 @@ from .ops.comm.sp_collectives import (
     sp_reducescatter,
 )
 from .ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
-from .ops.moe.decode_moe import MAX_ROWS as _DECODE_MOE_ROWS
 from .ops.moe.prefill_moe import PrefillMoeWorkspace
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
 from .refit import WeightRefit
@@ -93,6 +93,9 @@ if TYPE_CHECKING:
 #: The TP all-reduce of more rows than this runs on NCCL; fewer on the one-shot kernel,
 #: whose workspace the fused boundary shares.
 _ONESHOT_MAX_ROWS = 512
+#: ``TRTLLM_GLM53_FUSED_BOUNDARY=0`` keeps every decode step on the separate all-reduce and
+#: ``Mhc.fused_hc``.
+_FUSED_BOUNDARY_ENV = "TRTLLM_GLM53_FUSED_BOUNDARY"
 _AR_NONE = int(AllReduceFusionOp.NONE)
 
 #: The prepared hybrid-cache metadata fields the KDA layers read (``StepSchedule.build`` reads
@@ -511,16 +514,21 @@ def generation_partial_from_graph(
 
 
 class DecodeTarget:
-    """Generation-only steps under TP, with optional all-reduce and mHC fusion."""
+    """Generation-only steps under TP. Steps of up to 128 rows (fewer on a device that holds
+    fewer of the fused kernel's clusters) fuse each sublayer's TP all-reduce into the mHC
+    boundary after it; larger ones run the one-shot or NCCL all-reduce, then ``Mhc.fused_hc``."""
 
     def __init__(self, core: "Glm53FlashFp8Sm10xTp4Core") -> None:
         self.core = core
         self.comm = core.comm
-        # The four-row MTP-3 check on SM103 is faster with the regular one-shot
-        # all-reduce followed by the independently tuned mHC operation.
-        self._separate_verify = (
-            core.use_rejection_sampling and torch.cuda.get_device_capability() == (10, 3)
+        # The fused boundary is compiled for four ranks and stores through the all-reduce
+        # workspace's peer pointers.
+        fusable = (
+            self.comm.tp_size == _FUSED_BOUNDARY_WORLD
+            and self.comm.peer_access
+            and os.environ.get(_FUSED_BOUNDARY_ENV, "1") == "1"
         )
+        self._fused_rows = _fused_boundary_rows(torch.cuda.current_device()) if fusable else 0
 
     def forward(
         self, step: StepSchedule, input_ids: torch.Tensor, attn_metadata: AttentionMetadata
@@ -530,12 +538,7 @@ class DecodeTarget:
         eps = core.dims.rms_eps
         layers = core.layers
         x = torch.nn.functional.embedding(input_ids, core.w.embed)
-        fused = (
-            x.shape[0] <= _DECODE_MOE_ROWS
-            and comm.tp_size == _FUSED_BOUNDARY_WORLD
-            and comm.peer_access
-            and not (self._separate_verify and step.gen_tokens_per_request == 4)
-        )
+        fused = x.shape[0] <= self._fused_rows
         residual = _expand_streams(x, core.dims.hc_mult)
         post, comb, x = layers[0].hc_attn.pre_mapping(residual)
         x = flashinfer_rmsnorm(x, layers[0].input_norm, eps)
@@ -544,20 +547,30 @@ class DecodeTarget:
                 partial = layer.attention.partial(x, step, attn_metadata)
             else:
                 partial = layer.attention.generation_partial(x, step)
+            last = i + 1 == len(layers)
             if fused:
+                # Between two fused boundaries comb holds the logits; the first boundary reads the
+                # first pre-mapping's comb and the last one leaves a normalized comb for the final
+                # post-mapping.
                 residual, post, comb, x = self._fused_boundary(
-                    partial, residual, post, comb, layer.hc_ffn, layer.post_norm
+                    partial, residual, post, comb, layer.hc_ffn, layer.post_norm, i > 0, not last
                 )
             else:
                 residual, post, comb, x = layer.hc_ffn.fused_hc(
                     comm.allreduce(partial), residual, post, comb, layer.post_norm, eps
                 )
             del partial
-            last = i + 1 == len(layers)
-            if fused and not last and isinstance(layer.mlp, MoeLayer):
+            if fused and not last:
                 nxt = layers[i + 1]
                 residual, post, comb, x = self._fused_boundary(
-                    layer.mlp.partial(x), residual, post, comb, nxt.hc_attn, nxt.input_norm
+                    layer.mlp.partial(x),
+                    residual,
+                    post,
+                    comb,
+                    nxt.hc_attn,
+                    nxt.input_norm,
+                    True,
+                    True,
                 )
                 continue
             mlp_out = comm.allreduce(layer.mlp.partial(x))
@@ -596,9 +609,12 @@ class DecodeTarget:
         comb: torch.Tensor,
         hc: Mhc,
         norm_weight: torch.Tensor,
+        comb_logits_in: bool,
+        comb_logits_out: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """What ``hc.fused_hc(allreduce(partial), residual, post, comb, norm_weight, eps)``
-        returns, with the TP all-reduce of ``partial`` fused in."""
+        returns, with the TP all-reduce of ``partial`` fused in; ``comb`` in and out holds the
+        Sinkhorn input instead of its result where the flags say so (``MhcArBoundary``)."""
         rows, mult = residual.shape[0], hc.mult
         residual_out, post_out, comb_out, layer_input = mhc_ar_boundary(
             partial,
@@ -612,6 +628,8 @@ class DecodeTarget:
             hc.base,
             norm_weight,
             *hc.scalars(self.core.dims.rms_eps),
+            comb_logits_in,
+            comb_logits_out,
         )
         return residual_out.view_as(residual), post_out.view(rows, mult), comb_out, layer_input
 

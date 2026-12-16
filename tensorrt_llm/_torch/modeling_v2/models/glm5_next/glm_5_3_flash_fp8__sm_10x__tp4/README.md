@@ -129,6 +129,18 @@ accumulator, so the logits that the log probabilities come from are never rounde
 BF16. On 4x GB300 it leaves the step times unchanged within noise, and greedy outputs
 of a set of long prompts match the BF16 head token for token.
 
+## Decode all-reduce and mHC boundary
+
+Decode steps of up to 128 rows (32 requests at MTP-3) run each sublayer's TP all-reduce
+and the mHC boundary after it (the post-mapping, the next sublayer's pre-mapping and its
+input RMSNorm) as one kernel on the one-shot all-reduce's workspace. The residual streams
+are the separate kernels' bit for bit. The mixer sums on BF16 tensor cores in its own
+order, so the layer input can differ from the separate path by up to 2 BF16 ulp and
+greedy outputs can change. The kernel needs its clusters of 16 CTAs resident at once
+(seven on GB300 for 128 rows); a device that holds fewer takes fewer rows, and larger
+steps run the separate path. `TRTLLM_GLM53_FUSED_BOUNDARY=0` keeps every step on the
+separate all-reduce and `Mhc.fused_hc`.
+
 ## Breakable prefill CUDA graphs
 
 The decoder captures row-local work and TP collectives at fixed token counts.

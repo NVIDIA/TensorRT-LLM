@@ -28,7 +28,10 @@ namespace kernels
 {
 
 //! The most rows (tokens) one call takes.
-constexpr int kMhcArBoundaryMaxRows = 8;
+constexpr int kMhcArBoundaryMaxRows = 128;
+//! Below this many rows the mixer multiplies the new streams before their BF16 rounding; from it on, the rounded
+//! streams.
+constexpr int kMhcArBoundaryRoundedRows = 32;
 //! The hidden size the kernel is compiled for.
 constexpr int kMhcArBoundaryHidden = 4096;
 //! The number of residual streams (hc_mult) the kernel is compiled for.
@@ -41,7 +44,8 @@ constexpr int kMhcArBoundaryMix = (2 + kMhcArBoundaryMult) * kMhcArBoundaryMult;
 constexpr int kMhcArBoundaryWorkspacePointers = 3 * kMhcArBoundaryRanks + 2;
 
 //! The operands of one mhcArBoundary() call. Every tensor is contiguous; partial, residual, post, comb, fn and the
-//! outputs written in 16-byte stores (residualOut, layerInput) start on 16-byte boundaries.
+//! outputs written in 16-byte stores (residualOut, layerInput) start on 16-byte boundaries. Every output is a
+//! separate tensor: none of them may alias an input.
 struct MhcArBoundaryArgs
 {
     void** workspace;       //!< the TP group's TensorRT-LLM all-reduce workspace (Lamport buffers, flag, sizes)
@@ -49,14 +53,14 @@ struct MhcArBoundaryArgs
     void const* partial;    //!< [M, 4096] bf16 this rank's partial output of the block
     void const* residual;   //!< [M, 4, 4096] bf16 the streams before the block's post-mapping
     float const* postPrev;  //!< [M, 4]
-    float const* combPrev;  //!< [M, 4, 4]
+    float const* combPrev;  //!< [M, 4, 4] Sinkhorn-normalized, or with combLogitsIn its input (the logits)
     float const* fn;        //!< [24, 4 * 4096] the next block's mixer weights
     float const* scale;     //!< [3]
     float const* base;      //!< [24]
     void const* normWeight; //!< [4096] bf16 the next block's input RMSNorm
     void* residualOut;      //!< [M, 4, 4096] bf16
     float* postOut;         //!< [M, 4]
-    float* combOut;         //!< [M, 4, 4]
+    float* combOut;         //!< [M, 4, 4] Sinkhorn-normalized, or with combLogitsOut its input (the logits)
     void* layerInput;       //!< [M, 4096] bf16 RMS-normalized
     int rows;               //!< M, 1 to kMhcArBoundaryMaxRows
     int sinkhornIters;      //!< at least 1
@@ -65,14 +69,24 @@ struct MhcArBoundaryArgs
     float sinkhornEps;      //!< the Sinkhorn normalization's epsilon
     float postMult;         //!< post's multiplier
     float layerInputEps;    //!< the next block's RMSNorm epsilon
+    bool combLogitsIn;      //!< combPrev holds the previous boundary's Sinkhorn input, normalized here first
+    bool combLogitsOut;     //!< combOut gets the Sinkhorn input, which the next boundary normalizes
     bool pdl;               //!< programmatic dependent launch (only the weights are read before the wait)
 };
 
 //! One launch on `stream`: the all-reduce reads and rotates the workspace's Lamport state, so it is ordered with the
-//! other users of that workspace (the library's one-shot all-reduce) by the stream.
+//! other users of that workspace (the library's one-shot all-reduce) by the stream. The grid is one cluster of 16 CTAs
+//! per group of rows, every cluster resident at once on an idle device: groups of 8 rows below
+//! kMhcArBoundaryRoundedRows, else the smallest group of 8, 12, 16 or 20 rows whose clusters the device holds (on
+//! GB300, 7 clusters: 8 rows up to 56 rows, 12 up to 84, 16 up to 112, then 20).
 //!
-//! Returns cudaErrorInvalidValue for a row count out of range and otherwise the result of the CUDA calls.
+//! Returns cudaErrorInvalidValue for a row count out of range, cudaErrorCooperativeLaunchTooLarge when the device
+//! cannot hold every cluster of the grid at once, and otherwise the result of the CUDA calls.
 cudaError_t mhcArBoundary(MhcArBoundaryArgs const& args, cudaStream_t stream);
+
+//! The most rows R such that mhcArBoundary() runs every row count from 1 to R on `device` (the current device), at
+//! most kMhcArBoundaryMaxRows; 0 if it runs none.
+cudaError_t mhcArBoundaryMaxRows(int device, int& maxRows);
 
 } // namespace kernels
 

@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """The tensor-parallel all-reduce of a decode step's partial rows fused with the mHC boundary after it.
 
-One cluster of 16 CTAs runs TensorRT-LLM's Lamport one-shot all-reduce on the TP group's all-reduce
-workspace, so its calls interleave with the library's one-shot all-reduce on that workspace, and then
-the boundary between two mHC-wrapped blocks: the previous block's post-mapping into the residual
-streams and the next block's pre-mapping (mixer, Sinkhorn-normalized stream combination, RMS-normalized
-layer input). It takes decode steps of at most 8 rows in place of the library all-reduce and
-``mHC.fused_hc``. The CTA's slice of the mixer weights is loaded before the grid-dependency wait, and the 16 CTAs
-add their partial mixer sums over distributed shared memory in a fixed order. The kernel is in
+One launch runs TensorRT-LLM's Lamport one-shot all-reduce on the TP group's all-reduce workspace, so
+its calls interleave with the library's one-shot all-reduce on that workspace, and then the boundary
+between two mHC-wrapped blocks: the previous block's post-mapping into the residual streams and the
+next block's pre-mapping (mixer, Sinkhorn-normalized stream combination, RMS-normalized layer input).
+It takes decode steps of up to 128 rows (``max_rows``) in place of the library all-reduce and
+``mHC.fused_hc``. The grid is one cluster of 16 CTAs per 8, 12, 16 or 20 rows; each CTA owns 256
+columns and loads its slice of the mixer weights before the grid-dependency wait. Each row's
+partial sums go to one CTA of the cluster, which adds them in a fixed order and sends every CTA
+the row's coefficients, over distributed shared memory. Between two calls the Sinkhorn
+normalization of the stream combination can move into the second call (``comb_logits_out`` /
+``comb_logits_in``), where it runs while the all-reduce is in flight. The kernel is in
 ``csrc/mhcArBoundary.cu``.
 """
 
@@ -19,15 +23,36 @@ from typing import Sequence
 import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ... import native_ops
 from ..mhc.mhc_big_fuse import sinkhorn
+from ..mhc.mhc_fused_hc import DETERMINISTIC_TACTIC, MIX, fused_hc_scratch, mhc_fused_hc
+from ..mhc.mhc_gemm_sqrsum import mhc_gemm_sqrsum
 
 WORLD = 4
-MAX_ROWS = 8
+MAX_ROWS = 128
 MULT = 4
 HIDDEN = 4096
+#: From this many rows on the mixer reads the BF16-rounded streams; below, the FP32 streams.
+ROUNDED_ROWS = 32
+
+
+def comb_logits(
+    streams: torch.Tensor,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    norm_eps: float,
+) -> torch.Tensor:
+    """``[M, 4, 4]`` FP32: the next block's stream-combination logits from the new BF16 ``streams``, the
+    Sinkhorn input of ``mhc_big_fuse.reference``."""
+    rows = streams.shape[0]
+    mixes, sqrsum = mhc_gemm_sqrsum.reference(streams.reshape(rows, -1), fn, 0)
+    rstd = torch.rsqrt(sqrsum.float().reshape(rows, 1) / (MULT * HIDDEN) + norm_eps)
+    scaled = mixes.float().reshape(rows, MIX) * rstd
+    s, b = scale.float().reshape(-1), base.float().reshape(-1)
+    return (scaled[:, 2 * MULT :] * s[2] + b[2 * MULT : MIX]).reshape(rows, MULT, MULT)
 
 
 class MhcArBoundary(OpWrapper):
@@ -44,6 +69,10 @@ class MhcArBoundary(OpWrapper):
     streams`` (BF16), the next block's ``post`` and Sinkhorn-normalized ``comb`` (FP32, ``[M, 4]`` and
     ``[M, 4, 4]``) and its RMS-normalized layer input (BF16) -- what the library all-reduce followed by
     ``mHC.fused_hc(..., norm_weight=...)`` returns, ``post`` without its trailing unit dimension.
+
+    With ``comb_logits_out`` the returned ``comb`` is the Sinkhorn normalization's input (the logits),
+    and with ``comb_logits_in`` the given ``comb`` is: the next call normalizes it, bit for bit as this
+    one would have, so a chain of calls passes the logits between them.
     """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
@@ -53,17 +82,44 @@ class MhcArBoundary(OpWrapper):
     CELLS: tuple[Cell, ...] = (
         Cell(why="decode of one request without MTP", spec=dict(rows=1, **_GLM)),
         Cell(why="MTP-3 verify of one request", spec=dict(rows=4, **_GLM)),
-        Cell(why="the kernel's 8-row bound", spec=dict(rows=8, **_GLM)),
+        Cell(why="MTP-3 verify of two requests: one full 8-row cluster", spec=dict(rows=8, **_GLM)),
+        Cell(why="MTP-3 verify of four requests: two 8-row clusters", spec=dict(rows=16, **_GLM)),
+        Cell(
+            why="MTP-3 verify of seven requests: the last FP32-stream mixer, a partial cluster",
+            spec=dict(rows=28, **_GLM),
+        ),
+        Cell(
+            why="MTP-3 verify of eight requests: the first BF16-stream mixer",
+            spec=dict(rows=32, **_GLM),
+        ),
+        Cell(why="MTP-3 verify of 14 requests: seven 8-row clusters", spec=dict(rows=56, **_GLM)),
+        Cell(why="MTP-3 verify of 16 requests: 12-row clusters", spec=dict(rows=64, **_GLM)),
+        Cell(why="MTP-3 verify of 28 requests: seven 16-row clusters", spec=dict(rows=112, **_GLM)),
+        Cell(
+            why="MTP-3 verify of 32 requests: the kernel's 128-row bound, 20-row clusters",
+            spec=dict(rows=128, **_GLM),
+        ),
     )
 
     note = """
-    The kernel is compiled for 4 ranks, hc_mult 4 and hidden 4096 and holds at most 8 rows. The model
-    uses it for at most 4 rows. Larger steps and SM103 MTP-3 verification with rejection sampling
-    use the library all-reduce and ``mHC.fused_hc``. It reads and rotates the workspace's
-    Lamport state (receive buffers, flag, counter, clear size), so its calls and the library one-shot
-    all-reduce's on that workspace must be ordered on one stream. The mixer products run on TF32
-    tensor cores (the BF16 streams are exact in TF32) and the layer input's RMS comes from the 4 x 4
-    Gram matrix of the new streams, so no second reduction over the hidden dimension is needed.
+    The kernel is compiled for 4 ranks, hc_mult 4 and hidden 4096 and holds at most 128 rows. Every
+    cluster of its grid must be resident at once: the launch takes the smallest group of rows whose
+    clusters the device holds (on GB300, 7 clusters of 16 CTAs: 8 rows each up to 56 rows, 12 up to
+    84, 16 up to 112, then 20), and ``max_rows`` gives the rows a device takes. It reads and rotates
+    the workspace's Lamport state (receive buffers, flag, counter, clear size), so its calls and the
+    library one-shot all-reduce's on that workspace must be ordered on one stream.
+
+    Against the unfused boundary (the library all-reduce, then ``mHC.fused_hc``) at the tactic a
+    decode step's autotuner picks: the all-reduced rows and the new streams are the same bits (the
+    same FP32 sums in the same order, rounded once). The mixer runs on BF16 tensor cores and sums in
+    its own order: from 32 rows on it multiplies the BF16 streams, like the TF32 tactics; below 32
+    rows also their BF16 rounding remainders, so the FP32 streams before their rounding, like the
+    CUDA-core FMA tactics. The weights enter as a BF16 high part plus, where some weight is not a
+    BF16 value, a BF16 remainder (the checkpoint's BF16 values exactly, any FP32 weight to 16
+    significant bits). The coefficients repeat BigFuse's fast-math arithmetic; the mixer's sum of
+    squares is the trace of the 4 x 4 Gram matrix of the BF16 streams, and the RMSNorm scale of the
+    collapsed row (rounded to BF16 before it, as BigFuse does) comes from the same Gram matrix
+    instead of a second reduction over the rounded row. Every rank computes the same bits.
     """
 
     def __call__(
@@ -84,6 +140,8 @@ class MhcArBoundary(OpWrapper):
         sinkhorn_eps: float,
         post_mult: float,
         layer_input_eps: float,
+        comb_logits_in: bool,
+        comb_logits_out: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         rows = partial.shape[0]
         residual_out = torch.empty_like(residual)
@@ -111,6 +169,8 @@ class MhcArBoundary(OpWrapper):
             post_out,
             comb_out,
             layer_input,
+            comb_logits_in,
+            comb_logits_out,
             get_env_enable_pdl(),
         )
         return residual_out, post_out, comb_out, layer_input
@@ -133,41 +193,45 @@ class MhcArBoundary(OpWrapper):
         sinkhorn_eps: float,
         post_mult: float,
         layer_input_eps: float,
+        comb_logits_in: bool,
+        comb_logits_out: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """The same outputs in FP32 torch. A collective: ``partial`` is the group's partials in rank
+        """The unfused boundary in FP32 torch. A collective: ``partial`` is the group's partials in rank
         order, not this rank's one; ``workspace`` and ``rank`` are ignored.
 
-        Rounded to BF16 where the op stores a tensor: the all-reduce result and the new streams (the
-        next block reads the stored streams); everything else stays FP32, with FP32 matmuls. The
-        collapsed layer input is normalized in FP32: the kernel takes its RMS from the Gram matrix of
-        the new streams and never stores the row, so unlike the unfused path (the library all-reduce,
-        then ``mHC.fused_hc``) it is not rounded to BF16 before the RMSNorm. That moves the layer
-        input by under 2 ulp per element (0.8 ulp RMS) against the unfused path.
+        The group's FP32 sum rounded to BF16 (the library all-reduce), then ``mhc_fused_hc.reference``:
+        the BF16 new streams, a true-FP32 mixer over them, and the collapsed layer input rounded to BF16
+        before its RMSNorm. ``comb`` is first normalized with ``comb_logits_in``, and with
+        ``comb_logits_out`` the returned ``comb`` is its logits (``comb_logits``).
         """
-        rows = residual.shape[0]
-        with true_fp32_matmul():
-            x = torch.stack([p.float() for p in partial]).sum(0).to(torch.bfloat16).float()
-            streams = residual.float().reshape(rows, MULT, HIDDEN)
-            post_prev = post.float().reshape(rows, MULT, 1)
-            comb_prev = comb.float().reshape(rows, MULT, MULT)
-            new = (x.unsqueeze(1) * post_prev + torch.bmm(comb_prev.mT, streams)).to(torch.bfloat16)
-            flat = new.float().reshape(rows, MULT * HIDDEN)
-            rstd = torch.rsqrt(flat.square().mean(-1, keepdim=True) + norm_eps)
-            mixes = flat @ fn.float().T * rstd
-        scales = torch.cat(
-            [scale[0].expand(MULT), scale[1].expand(MULT), scale[2].expand(MULT * MULT)]
-        ).float()
-        mixes = mixes * scales + base.float()
-        pre = torch.sigmoid(mixes[:, :MULT]) + hc_eps
-        post_out = torch.sigmoid(mixes[:, MULT : 2 * MULT]) * post_mult
-        comb_out = sinkhorn(
-            mixes[:, 2 * MULT :].reshape(rows, MULT, MULT), sinkhorn_iters, sinkhorn_eps
+        x = torch.stack([p.float() for p in partial]).sum(0).to(torch.bfloat16)
+        rows = x.shape[0]
+        if comb_logits_in:
+            comb = sinkhorn(comb.float().reshape(rows, MULT, MULT), sinkhorn_iters, sinkhorn_eps)
+        y_ws, r_ws, done_ws = fused_hc_scratch(rows, DETERMINISTIC_TACTIC, x.device)
+        new, post_out, comb_out, layer_input = mhc_fused_hc.reference(
+            x,
+            residual,
+            post,
+            comb,
+            fn,
+            scale,
+            base,
+            norm_weight,
+            sinkhorn_iters,
+            norm_eps,
+            hc_eps,
+            sinkhorn_eps,
+            post_mult,
+            layer_input_eps,
+            DETERMINISTIC_TACTIC,
+            y_ws,
+            r_ws,
+            done_ws,
         )
-        collapsed = (new.float() * pre.unsqueeze(-1)).sum(1)
-        layer_input = collapsed * torch.rsqrt(
-            collapsed.square().mean(-1, keepdim=True) + layer_input_eps
-        )
-        return new, post_out, comb_out, (layer_input * norm_weight.float()).to(torch.bfloat16)
+        if comb_logits_out:
+            comb_out = comb_logits(new, fn, scale, base, norm_eps)
+        return new.reshape(residual.shape), post_out.reshape(rows, MULT), comb_out, layer_input
 
     def is_valid(
         self,
@@ -187,6 +251,8 @@ class MhcArBoundary(OpWrapper):
         sinkhorn_eps: float,
         post_mult: float,
         layer_input_eps: float,
+        comb_logits_in: bool,
+        comb_logits_out: bool,
     ) -> None:
         rows, hidden = partial.shape
         assert 1 <= rows <= MAX_ROWS, f"{rows} rows; at most {MAX_ROWS}"
@@ -205,3 +271,12 @@ class MhcArBoundary(OpWrapper):
 
 
 mhc_ar_boundary = MhcArBoundary()
+
+
+def max_rows(device: torch.device | int) -> int:
+    """The most rows R such that ``mhc_ar_boundary`` takes every row count from 1 to R on ``device``
+    (a CUDA device; one without an index is the current device): ``MAX_ROWS`` where the device holds
+    the kernel's clusters (7 on GB300), fewer where it holds fewer."""
+    device = torch.device(device)
+    index = torch.cuda.current_device() if device.index is None else device.index
+    return int(native_ops.mhc_ar_boundary_max_rows(index))
