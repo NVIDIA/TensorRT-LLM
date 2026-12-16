@@ -49,6 +49,7 @@ from tensorrt_llm.llmapi.llm_args import (BaseLlmArgs, BlockReuseConfig,
                                           DeepSeekSparseAttentionConfig,
                                           DeepSeekV4SparseAttentionConfig,
                                           DFlashDecodingConfig,
+                                          DirectPeerCopyConfig,
                                           DSparkDecodingConfig, DwdpConfig,
                                           DynamicBatchConfig,
                                           Eagle3DecodingConfig,
@@ -5472,6 +5473,72 @@ class TestStrictBaseModelArbitraryArgs:
         CacheTransceiverConfig(kv_cache_bounce_size_mb=512,
                                agent_bounce_buffer_enable=False)
         assert warnings_seen == []
+
+    def test_cache_transceiver_config_direct_peer_copy(self):
+        """direct_peer_copy defaults, byte strings and the copy-method rules."""
+        assert CacheTransceiverConfig().direct_peer_copy is None
+        config = CacheTransceiverConfig(direct_peer_copy={}).direct_peer_copy
+        assert isinstance(config, DirectPeerCopyConfig)
+        assert config.model_dump() == {
+            "enable": None,
+            "copy_method": "auto",
+            "copy_engine_min_bytes": 128 * 1024,
+            "sm_kernel_max_ctas": None,
+            "idle_unmap_timeout_s": 300.0,
+        }
+        assert CacheTransceiverConfig.model_fields[
+            "direct_peer_copy"].json_schema_extra["status"] == "prototype"
+
+        # Byte strings use binary units in any case; KB and KiB are both 1024.
+        for value, expected in (("64KiB", 65536), ("64kb", 65536), (" 1 MiB ",
+                                                                    1 << 20),
+                                ("512", 512), (0, 0), (4096, 4096)):
+            assert DirectPeerCopyConfig(
+                copy_engine_min_bytes=value).copy_engine_min_bytes == expected
+        for bad in ("64K", "1.5MiB", "-1", "", -1):
+            with pytest.raises(ValidationError):
+                DirectPeerCopyConfig(copy_engine_min_bytes=bad)
+        for bad in (0, -8):
+            with pytest.raises(ValidationError):
+                DirectPeerCopyConfig(sm_kernel_max_ctas=bad)
+        # The idle timeout is finite and at most one year.
+        one_year = 365 * 24 * 3600
+        for bad in (-1, float("inf"), float("nan"), one_year + 1):
+            with pytest.raises(ValidationError):
+                DirectPeerCopyConfig(idle_unmap_timeout_s=bad)
+        assert DirectPeerCopyConfig(
+            idle_unmap_timeout_s=one_year).idle_unmap_timeout_s == one_year
+        with pytest.raises(ValidationError):
+            DirectPeerCopyConfig(copy_method="nvlink")
+        with pytest.raises(ValidationError, match="unexpected_field"):
+            DirectPeerCopyConfig(unexpected_field=1)
+
+        # An option that the selected copy method does not use is an error, not ignored.
+        for method in ("copy_engine", "sm_kernel"):
+            with pytest.raises(ValidationError,
+                               match="applies only to copy_method 'auto'"):
+                DirectPeerCopyConfig(copy_method=method,
+                                     copy_engine_min_bytes="128KiB")
+        with pytest.raises(ValidationError, match="sm_kernel_max_ctas"):
+            DirectPeerCopyConfig(copy_method="copy_engine",
+                                 sm_kernel_max_ctas=8)
+        assert DirectPeerCopyConfig(
+            copy_method="sm_kernel",
+            sm_kernel_max_ctas=8).sm_kernel_max_ctas == 8
+        assert DirectPeerCopyConfig(
+            copy_method="copy_engine",
+            sm_kernel_max_ctas=None).copy_method == "copy_engine"
+        # A copy keeps which fields the user set, so validation gives the same result.
+        forced = DirectPeerCopyConfig(copy_method="copy_engine")
+        assert DirectPeerCopyConfig(**forced.model_dump(
+            exclude_unset=True)).copy_method == "copy_engine"
+
+        # The C++ transceiver config carries no direct peer copy field.
+        pybind_config = CacheTransceiverConfig(backend="NIXL",
+                                               direct_peer_copy={
+                                                   "enable": True
+                                               })._to_pybind()
+        assert not any("direct" in attr for attr in dir(pybind_config))
 
     def test_agent_bounce_param_keys_match_cpp_env_knobs(self):
         """AGENT_BOUNCE_PARAM_KEYS must mirror kEnvKnobs in BounceConfig.h (parsed here)."""

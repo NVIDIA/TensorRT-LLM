@@ -21,14 +21,15 @@ import pytest
 
 _TEST_GROUP_DIRS = {
     "executor_bounce": "executor/bounce",
+    "executor_direct_peer_copy": "executor/directPeerCopy",
 }
 
 
 @pytest.mark.parametrize("build_google_tests", ["80", "86", "89", "90"],
                          indirect=True)
 @pytest.mark.parametrize("test_group", [
-    "batch_manager", "common", "executor", "executor_bounce", "kernels",
-    "runtime", "thop"
+    "batch_manager", "common", "executor", "executor_bounce",
+    "executor_direct_peer_copy", "kernels", "runtime", "thop"
 ])
 def test_unit_tests(build_google_tests, test_group, build_dir, request):
 

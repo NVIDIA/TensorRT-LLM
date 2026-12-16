@@ -15,6 +15,12 @@
 
 """Select native build targets from the collected C++ integration tests."""
 
+# CMake names a directory target after the test directory, with "-" for "/".
+_TEST_GROUP_TARGET_DIRS = {
+    "executor_bounce": "executor-bounce",
+    "executor_direct_peer_copy": "executor-directPeerCopy",
+}
+
 _MULTI_GPU_TARGETS = {
     "test_mpi_utils": "mpiUtilsTest",
     "test_kv_cache_manager_v2_numa": "kvCacheManagerV2HostMemNumaTest",
@@ -37,7 +43,7 @@ def selected_build_targets(items, cuda_arch):
             continue
         if item.originalname == "test_unit_tests":
             group = params["test_group"]
-            directory = "executor-bounce" if group == "executor_bounce" else group
+            directory = _TEST_GROUP_TARGET_DIRS.get(group, group)
             targets.add(f"cpp-tests-{directory}")
         else:
             # Future fixture consumers retain full coverage until mapped.

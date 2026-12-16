@@ -76,6 +76,32 @@ _COLD_PAGE_FORMAT_CASES = [
 ]
 
 
+# (direct_peer_copy, valid) pairs that DirectPeerCopyConfig accepts or rejects: byte strings and
+# the options that the selected copy method does not use.
+_DIRECT_PEER_COPY_CASES = [
+    ({}, True),
+    ({"enable": True, "copy_engine_min_bytes": "64KiB"}, True),
+    ({"copy_engine_min_bytes": " 1 mib "}, True),
+    ({"copy_engine_min_bytes": 0}, True),
+    ({"copy_engine_min_bytes": "64K"}, False),
+    ({"copy_engine_min_bytes": "1.5MiB"}, False),
+    ({"copy_engine_min_bytes": -1}, False),
+    ({"copy_method": "sm_kernel", "sm_kernel_max_ctas": 4}, True),
+    ({"copy_method": "sm_kernel", "copy_engine_min_bytes": 131072}, False),
+    ({"copy_method": "copy_engine", "copy_engine_min_bytes": "128KiB"}, False),
+    ({"copy_method": "copy_engine", "sm_kernel_max_ctas": None}, True),
+    ({"copy_method": "copy_engine", "sm_kernel_max_ctas": 8}, False),
+    ({"sm_kernel_max_ctas": 0}, False),
+    ({"idle_unmap_timeout_s": 0}, True),
+    ({"idle_unmap_timeout_s": -1}, False),
+    ({"idle_unmap_timeout_s": 31536000}, True),
+    ({"idle_unmap_timeout_s": 31536001}, False),
+    ({"copy_method": "nvlink"}, False),
+    ({"enable": "auto"}, False),
+    ({"handle_type": "FABRIC"}, False),
+]
+
+
 @pytest.mark.parametrize(
     ("filename", "config", "valid"),
     [
@@ -311,6 +337,23 @@ _COLD_PAGE_FORMAT_CASES = [
             (filename, config, valid)
             for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA)
             for config, valid in _COLD_PAGE_FORMAT_CASES
+        ),
+        # DirectPeerCopyConfig rules, in both serving schemas.
+        *(
+            (
+                generator.SERVE_SCHEMA,
+                {"cache_transceiver_config": {"direct_peer_copy": config}},
+                valid,
+            )
+            for config, valid in _DIRECT_PEER_COPY_CASES
+        ),
+        *(
+            (
+                generator.DISAGG_SCHEMA,
+                {"generation_servers": {"cache_transceiver_config": {"direct_peer_copy": config}}},
+                valid,
+            )
+            for config, valid in _DIRECT_PEER_COPY_CASES
         ),
         (generator.DISAGG_SCHEMA, {"backend": "pytorch"}, True),
         (generator.DISAGG_SCHEMA, {"backend": "_autodeploy"}, False),
@@ -1072,6 +1115,20 @@ def test_cold_page_format_rules_match_runtime(config: dict, valid: bool) -> None
 
     try:
         ColdPageQuantizationCompressionConfig(**config["kv_cache_compression_config"])
+    except ValidationError:
+        assert not valid
+    else:
+        assert valid
+
+
+@pytest.mark.parametrize(("config", "valid"), _DIRECT_PEER_COPY_CASES)
+def test_direct_peer_copy_rules_match_runtime(config: dict, valid: bool) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
+
+    try:
+        DirectPeerCopyConfig(**config)
     except ValidationError:
         assert not valid
     else:

@@ -72,6 +72,28 @@ def test_python_agent_accepts_topology_without_forwarding_it_to_nixl():
 
 
 @pytest.mark.cpu_only
+def test_python_agent_ignores_direct_peer_copy_with_one_warning():
+    from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
+
+    agent_py = pytest.importorskip(_AGENT_PY_MODULE, exc_type=ImportError)
+    with (
+        patch.object(agent_py, "nixl_agent_config") as agent_config,
+        patch.object(agent_py, "nixl_agent"),
+        patch.object(agent_py.logger, "warning_once") as warning_once,
+    ):
+        agent = agent_py.NixlTransferAgent(
+            "testAgent", direct_peer_copy=DirectPeerCopyConfig(enable=True)
+        )
+        agent_py.NixlTransferAgent("off", direct_peer_copy=None)
+
+    warning_once.assert_called_once()
+    assert "direct_peer_copy" in warning_once.call_args.args[0]
+    assert agent.direct_peer_copy_enabled is False
+    for call_args in agent_config.call_args_list:
+        assert call_args.kwargs == dict(enable_prog_thread=True, backends=["UCX"], num_threads=1)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("outcome", [True, False, RuntimeError("metadata lookup failed")])
 def test_python_check_remote_descs(
     outcome: bool | RuntimeError,
@@ -343,6 +365,34 @@ class TestBindingsNixlTransferStatusRelease(TestCase):
         unraisable.assert_not_called()
 
 
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not _HAS_CPP_NIXL_BINDING, reason="nixl C++ transfer-agent binding unavailable")
+def test_direct_peer_copy_config_builds_the_real_binding_config():
+    """The Python settings reach the real nanobind types, keyword by keyword."""
+    from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import _direct_peer_copy_config
+    from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
+    from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (
+        BaseAgentConfig,
+        DirectPeerCopyMethod,
+    )
+
+    config = _direct_peer_copy_config(
+        DirectPeerCopyConfig(
+            enable=True, copy_method="sm_kernel", sm_kernel_max_ctas=6, idle_unmap_timeout_s=0
+        )
+    )
+    assert config.enable is True
+    assert config.copy_method == DirectPeerCopyMethod.SM_KERNEL
+    assert config.copy_engine_min_bytes == 128 * 1024
+    assert config.sm_kernel_max_ctas == 6
+    assert config.idle_unmap_timeout_s == 0.0
+    agent_config = BaseAgentConfig(name="ctx0", direct_peer_copy=config)
+    assert agent_config.direct_peer_copy.copy_method == DirectPeerCopyMethod.SM_KERNEL
+    assert agent_config.direct_peer_copy.sm_kernel_max_ctas == 6
+    assert BaseAgentConfig(name="ctx0").direct_peer_copy.enable is False
+    assert _direct_peer_copy_config(None).enable is False
+
+
 @pytest.mark.skipif(not _HAS_CPP_NIXL_BINDING, reason="nixl C++ transfer-agent binding unavailable")
 class TestBindingsNixlTransferAgentShutdown(TestCase):
     """Cover BindingsNixlTransferAgent.shutdown() (#14137) idempotency.
@@ -378,9 +428,10 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             agent.submit_transfer_requests(Mock())
 
     @pytest.mark.cpu_only
+    @patch(f"{_AGENT_CPP_MODULE}.CppDirectPeerCopyConfig")
     @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
     @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
-    def test_topology_is_forwarded_to_config(self, base_config, cpp_agent):
+    def test_topology_is_forwarded_to_config(self, base_config, cpp_agent, direct_config):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TRTLLM_NIXL_NUM_WORKERS", None)
             BindingsNixlTransferAgent("testAgent", rank=2, world_size=4)
@@ -400,13 +451,19 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             num_workers=0,
             enable_numa_affinity=False,
             numa_node=None,
+            direct_peer_copy=direct_config.return_value,
         )
+        # Without a direct_peer_copy config the agent gets the default (off) settings.
+        direct_config.assert_called_once_with()
         cpp_agent.assert_called_once_with(base_config.return_value)
 
     @pytest.mark.cpu_only
+    @patch(f"{_AGENT_CPP_MODULE}.CppDirectPeerCopyConfig")
     @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
     @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
-    def test_nixl_tuning_and_worker_precedence_forwarded(self, base_config, cpp_agent):
+    def test_nixl_tuning_and_worker_precedence_forwarded(
+        self, base_config, cpp_agent, direct_config
+    ):
         # Direct BindingsNixlTransferAgent num_workers keeps legacy raw plugin-total units and
         # overrides TRTLLM_NIXL_NUM_WORKERS; progress delay & NUMA flow cleanly.
         with patch.dict(
@@ -437,6 +494,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             num_workers=3,
             enable_numa_affinity=True,
             numa_node=1,
+            direct_peer_copy=direct_config.return_value,
         )
         cpp_agent.assert_called_once_with(base_config.return_value)
 
@@ -469,6 +527,84 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
         for bad_workers in (0, -2, 1 << 32, True, False, 0.5, 1.5, "0", "-1", "abc", "1.5", ""):
             with self.assertRaises(ValueError):
                 BindingsNixlTransferAgent("badWorkers", num_workers=bad_workers)
+
+    @pytest.mark.cpu_only
+    @patch(f"{_AGENT_CPP_MODULE}.CppDirectPeerCopyConfig")
+    @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
+    @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
+    def test_direct_peer_copy_is_forwarded_to_config(self, base_config, cpp_agent, direct_config):
+        from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
+        from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
+        from tensorrt_llm.tensorrt_llm_transfer_agent_binding import DirectPeerCopyMethod
+
+        cpp_agent.normalize_backend.side_effect = lambda backend: "UCX"
+        cases = [
+            (
+                DirectPeerCopyConfig(enable=True, copy_method="sm_kernel", sm_kernel_max_ctas=6),
+                dict(
+                    enable=True,
+                    copy_method=DirectPeerCopyMethod.SM_KERNEL,
+                    copy_engine_min_bytes=128 * 1024,
+                    sm_kernel_max_ctas=6,
+                    idle_unmap_timeout_s=300.0,
+                ),
+            ),
+            (
+                DirectPeerCopyConfig(
+                    enable=True, copy_engine_min_bytes="1MiB", idle_unmap_timeout_s=0
+                ),
+                dict(
+                    enable=True,
+                    copy_method=DirectPeerCopyMethod.AUTO,
+                    copy_engine_min_bytes=1 << 20,
+                    # None selects the built-in CTA count.
+                    sm_kernel_max_ctas=0,
+                    idle_unmap_timeout_s=0.0,
+                ),
+            ),
+            (
+                DirectPeerCopyConfig(enable=True, copy_method="copy_engine"),
+                dict(
+                    enable=True,
+                    copy_method=DirectPeerCopyMethod.COPY_ENGINE,
+                    copy_engine_min_bytes=128 * 1024,
+                    sm_kernel_max_ctas=0,
+                    idle_unmap_timeout_s=300.0,
+                ),
+            ),
+            # No settings: the feature stays off in the agent.
+            (None, {}),
+        ]
+        with patch.object(transfer_mod, "NixlTransferAgent", BindingsNixlTransferAgent):
+            for config, expected in cases:
+                direct_config.reset_mock()
+                transfer_mod._create_nixl_agent(
+                    "ctx0", rank=0, world_size=1, direct_peer_copy=config
+                )
+                direct_config.assert_called_once_with(**expected)
+                self.assertIs(
+                    base_config.call_args.kwargs["direct_peer_copy"], direct_config.return_value
+                )
+
+    @pytest.mark.cpu_only
+    def test_direct_peer_copy_accessors_forward_to_binding(self):
+        agent = self._agent_with_mock_cpp()
+        cpp = agent._cpp_agent
+        cpp.direct_peer_copy_enabled = True
+        cpp.direct_peer_copy_quiesce.return_value = False
+        cpp.direct_peer_copy_peer_ready.return_value = True
+        stats = {"sm_kernel_submits": 3, "fallbacks": {"peer_importing": 1}}
+        cpp.direct_peer_copy_stats.return_value = stats
+
+        self.assertTrue(agent.direct_peer_copy_enabled)
+        self.assertFalse(agent.direct_peer_copy_quiesce(5000))
+        cpp.direct_peer_copy_quiesce.assert_called_once_with(5000)
+        self.assertTrue(agent.direct_peer_copy_peer_ready("gen0"))
+        cpp.direct_peer_copy_peer_ready.assert_called_once_with("gen0")
+        self.assertEqual(agent.direct_peer_copy_stats(), stats)
+        agent.shutdown()
+        # A shut-down agent copies nothing; callers may still ask.
+        self.assertFalse(agent.direct_peer_copy_enabled)
 
     @pytest.mark.cpu_only
     @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
