@@ -400,12 +400,25 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
         # metadata variants; warming up a later, larger workload can resize that workspace and
         # invalidate pointers captured by an earlier graph. This matches the ordering used by the
         # LLM CUDA-graph runners and also lets smaller graphs reuse the larger graph's memory pool.
-        for bucket in reversed(self._buckets):
-            key = self._padded_key_for_bucket(bucket)
-            if key in self._captured:
-                continue
-            padded_seq_lengths = self._dummy_padded_seq_lengths(bucket, key)
-            self._capture_key(key, padded_seq_lengths, device)
+        had_pool_before = self._memory_pool is not None
+        captured_in_call: list[EncoderGraphKey] = []
+        try:
+            for bucket in reversed(self._buckets):
+                key = self._padded_key_for_bucket(bucket)
+                if key in self._captured:
+                    continue
+                padded_seq_lengths = self._dummy_padded_seq_lengths(bucket, key)
+                self._capture_key(key, padded_seq_lengths, device)
+                captured_in_call.append(key)
+        except BaseException:
+            for key in captured_in_call:
+                captured = self._captured.pop(key, None)
+                if captured is not None:
+                    captured.graph.reset()
+            if not had_pool_before and self._memory_pool is not None:
+                abandon_nccl_window_graph_owner(self._memory_pool)
+                self._memory_pool = None
+            raise
 
     def maybe_run(
         self,

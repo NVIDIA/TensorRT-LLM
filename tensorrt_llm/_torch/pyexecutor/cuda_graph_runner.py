@@ -2390,10 +2390,9 @@ class CUDAGraphRunner:
             ):
                 manager = getattr(attn_metadata, manager_attr, None)
                 offsets = getattr(attn_metadata, offsets_attr, None)
-                unchanged = getattr(manager, "_unchanged_copies", None)
-                if isinstance(unchanged, dict) and isinstance(
-                        offsets, torch.Tensor):
-                    unchanged.pop(offsets.untyped_storage().data_ptr(), None)
+                forget = getattr(manager, "forget_block_offsets", None)
+                if callable(forget) and isinstance(offsets, torch.Tensor):
+                    forget(offsets)
 
     def clear(self, *, release_nccl_window_owners: bool = True):
         """Releases all captured graphs and the associated memory pool."""

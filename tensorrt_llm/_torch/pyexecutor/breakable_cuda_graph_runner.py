@@ -485,6 +485,14 @@ class BreakableCUDAGraphRunner:
         created_break_pool = self._break_graph_pool is None
         if created_break_pool:
             self._break_graph_pool = torch.cuda.graph_pool_handle()
+        # Snapshot existing break-graph keys so a partial failure rolls back only
+        # the graphs captured in this attempt before dropping the new pool.
+        existing_break_keys: list[tuple[Any, set[Any]]] = [
+            (fn, set(fn.graphs.keys()))
+            for graph in self._graphs.values()
+            for fn in graph._break_functions
+            if hasattr(fn, "graphs")
+        ]
         current_stream = torch.cuda.current_stream()
         # Current-stream capture has no stream before its first bucket or after clear(), and
         # then no bucket graph either: the forward runs eagerly on the caller's stream.
@@ -501,6 +509,10 @@ class BreakableCUDAGraphRunner:
             ):
                 engine_forward()
         except BaseException:
+            for fn, prior_keys in existing_break_keys:
+                for key in list(fn.graphs.keys()):
+                    if key not in prior_keys:
+                        fn.graphs.pop(key).reset()
             if created_break_pool and self._break_graph_pool is not None:
                 clear_memory_buffers_for_pool(self._break_graph_pool)
                 self._break_graph_pool = None
