@@ -133,7 +133,7 @@ sufficient memory, and record `cpu.max` and before/after `cpu.stat` to detect
 quota throttling. Thread counts and preprocessing concurrency are workload
 settings, not universal optimal values.
 
-This Draft's operator regressions do not establish whole-model accuracy or a
+Operator tests do not establish whole-model accuracy or a
 throughput improvement on every workload. QKVZ and backend changes require
 application validation. Do not interpret preserved BF16 rounding as bitwise
 identity between different GEMM or reduction implementations.
