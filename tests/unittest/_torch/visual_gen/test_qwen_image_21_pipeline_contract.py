@@ -22,6 +22,7 @@ from tensorrt_llm._torch.visual_gen.models.qwen_image_21.transformer_qwen_image_
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 
 
+@pytest.mark.cpu_only
 def test_qwen_image_21_pipeline_runtime_contract_is_native_t2i_default():
     """Check the text-to-image defaults and registered component classes."""
 
@@ -48,6 +49,7 @@ def test_qwen_image_21_pipeline_runtime_contract_is_native_t2i_default():
     assert "DiffusionPipeline" not in repr(runtime_config)
 
 
+@pytest.mark.cpu_only
 def test_qwen_image_21_vae_fallback_requires_model_index_symbol(monkeypatch):
     """The declared Qwen-Image-2.1 VAE symbol is the only accepted fallback.
 
@@ -74,6 +76,7 @@ def test_qwen_image_21_vae_fallback_requires_model_index_symbol(monkeypatch):
     assert vae_name == "diffusers.AutoencoderKLQwenImage21"
 
 
+@pytest.mark.cpu_only
 def test_qwen_image_21_vae_fallback_rejects_qwen_image_1x_alias(monkeypatch):
     """Diffusers 0.40.x ``AutoencoderKLQwenImage`` is not compatible with 2.1 weights."""
 
@@ -89,6 +92,7 @@ def test_qwen_image_21_vae_fallback_rejects_qwen_image_1x_alias(monkeypatch):
         _resolve_qwen_image_21_vae_fallback()
 
 
+@pytest.mark.cpu_only
 def test_qwen_image_21_transformer_checkpoint_norm_keys_keep_distinct_semantics():
     """Checkpoint-facing keys distinguish regular attention RMSNorm and zero-centered text RMSNorm."""
 
@@ -111,6 +115,7 @@ def test_qwen_image_21_transformer_checkpoint_norm_keys_keep_distinct_semantics(
     torch.testing.assert_close(state["txt_in.text_norm.weight"], torch.zeros(16))
 
 
+@pytest.mark.cpu_only
 def test_prompt_extraction_keeps_token_and_mask_alignment():
     pipeline = QwenImage21Pipeline.__new__(QwenImage21Pipeline)
     torch.nn.Module.__init__(pipeline)
@@ -141,6 +146,7 @@ def test_prompt_extraction_keeps_token_and_mask_alignment():
     assert slots.tolist() == [[False, True, False], [True, False, False]]
 
 
+@pytest.mark.cpu_only
 def test_distilled_schedule_is_rejected_before_loading_components(tmp_path):
     (tmp_path / "model_index.json").write_text('{"sample_sigmas":[1.0,0.5]}')
     pipeline = object.__new__(QwenImage21Pipeline)
@@ -148,6 +154,7 @@ def test_distilled_schedule_is_rejected_before_loading_components(tmp_path):
         pipeline.load_standard_components(str(tmp_path), torch.device("cpu"))
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "group, field, value",
     [
@@ -183,11 +190,13 @@ def test_unsupported_parallelism_and_attention(group, field, value):
         QwenImage21Pipeline(config)
 
 
+@pytest.mark.cpu_only
 def test_dynamic_batching_is_disabled():
     pipeline = object.__new__(QwenImage21Pipeline)
     assert pipeline.supports_dynamic_batching is False
 
 
+@pytest.mark.cpu_only
 def test_post_load_uses_base_hook_not_qwen_image_1x(monkeypatch):
     calls = []
     monkeypatch.setattr(BasePipeline, "post_load_weights", lambda self: calls.append(self))
@@ -196,6 +205,7 @@ def test_post_load_uses_base_hook_not_qwen_image_1x(monkeypatch):
     assert calls == [pipeline]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("option", ["cache_backend", "cpu_offload_config", "cuda_graph"])
 def test_unsupported_options_fail_before_pipeline_initialization(option):
     config = types.SimpleNamespace(
@@ -211,7 +221,7 @@ def test_unsupported_options_fail_before_pipeline_initialization(option):
         QwenImage21Pipeline(config)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", [pytest.param("cpu", marks=pytest.mark.cpu_only), "cuda"])
 def test_latents_accept_cpu_generator(device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
@@ -225,6 +235,7 @@ def test_latents_accept_cpu_generator(device):
     torch.testing.assert_close(actual.cpu(), expected)
 
 
+@pytest.mark.cpu_only
 def test_decode_preserves_alpha():
     pipeline = QwenImage21Pipeline.__new__(QwenImage21Pipeline)
     torch.nn.Module.__init__(pipeline)
