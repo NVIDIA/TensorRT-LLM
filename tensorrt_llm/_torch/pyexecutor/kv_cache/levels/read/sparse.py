@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import NO_PAGE, CacheLevelsRead
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import NO_PAGE, CacheLevelsReader
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
     DSV4_RECORD_BYTES,
     DSV4_RECORDS,
@@ -49,17 +49,6 @@ _cute: Any = None
 _cute_dsl_available: Optional[bool] = None
 _cute_gather_cls: Optional[type] = None
 _cute_gather_cache: dict[tuple[str, bool, int, int], Callable[..., None]] = {}
-_device_sm_counts: dict[int, int] = {}
-
-
-def _get_sm_count(device: torch.device) -> int:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    sms = _device_sm_counts.get(idx)
-    if sms is None:
-        sms = _device_sm_counts[idx] = int(
-            torch.cuda.get_device_properties(idx).multi_processor_count
-        )
-    return sms
 
 
 def _load_cute_gather_cls() -> Optional[type]:
@@ -636,12 +625,6 @@ def _load_cute_gather_cls() -> Optional[type]:
     return _cute_gather_cls
 
 
-def _format_params(fmt: RecordFormat) -> tuple[int, int, int, int, bool]:
-    if fmt is FP8ROPE:
-        return NOPE_DIM, ROPE_DIM, RECORD_ROPE_OFFSET, RECORD_SCALE_OFFSET, True
-    return DSV4_ROW_DIM, 0, DSV4_SCALE_OFFSET, DSV4_SCALE_OFFSET, False
-
-
 def _compile_cute_gather(
     fmt: RecordFormat, has_level1: bool, tile_p: int, num_sms: int
 ) -> Optional[Callable[..., None]]:
@@ -659,7 +642,11 @@ def _compile_cute_gather(
         make_fake_tensor,
     )
 
-    _, rope_dim, rope_offset, scale_offset, swizzled_scales = _format_params(fmt)
+    is_dsa = fmt is FP8ROPE
+    rope_dim = ROPE_DIM if is_dsa else 0
+    rope_offset = RECORD_ROPE_OFFSET if is_dsa else DSV4_SCALE_OFFSET
+    scale_offset = RECORD_SCALE_OFFSET if is_dsa else DSV4_SCALE_OFFSET
+    swizzled_scales = is_dsa
     kernel_obj = cls(
         has_level1=has_level1,
         rope_dim=rope_dim,
@@ -723,51 +710,6 @@ def _compile_cute_gather(
     return compiled
 
 
-def _can_use_cute_gather(
-    requests: torch.Tensor,
-    indices: torch.Tensor,
-    table0: torch.Tensor,
-    table1: torch.Tensor,
-    level0_u8: torch.Tensor,
-    pool1_u8: torch.Tensor,
-    scratch_u8: torch.Tensor,
-    compact: torch.Tensor,
-    num_pairs: int,
-    nope_dim: int,
-    rope_dim: int,
-    record_bytes: int,
-    rope_offset: int,
-    has_level1: bool,
-) -> bool:
-    return (
-        get_sm_version() >= 100
-        and nope_dim == NOPE_DIM
-        and (rope_dim & 15) == 0
-        and (record_bytes & 15) == 0
-        and (rope_offset & 15) == 0
-        and num_pairs <= 0x7FFFFFFF
-        and requests.dim() == 1
-        and requests.dtype == torch.int32
-        and requests.is_contiguous()
-        and indices.dim() == 2
-        and indices.dtype == torch.int32
-        and table0.dim() == 2
-        and table0.dtype == torch.int32
-        and table1.dim() == 2
-        and table1.dtype == torch.int32
-        and compact.dim() == 2
-        and compact.dtype == torch.int32
-        and compact.stride(1) == 1
-        and (not has_level1 or table1.shape[0] >= table0.shape[0])
-        and level0_u8.is_contiguous()
-        and pool1_u8.is_contiguous()
-        and scratch_u8.is_contiguous()
-        and (level0_u8.data_ptr() & 15) == 0
-        and (pool1_u8.data_ptr() & 15) == 0
-        and (scratch_u8.data_ptr() & 15) == 0
-    )
-
-
 def cache_levels_of(metadata: object) -> Optional["CacheLevelsBatch"]:
     state = getattr(metadata, "cache_levels", None)
     if not isinstance(state, CacheLevelsBatch):
@@ -812,7 +754,7 @@ class CacheLevelsBatch:
 
     _cache_name = "cache_levels_block_table"
 
-    def __init__(self, metadata: "DSAtrtllmAttentionMetadata", reader: CacheLevelsRead) -> None:
+    def __init__(self, metadata: "DSAtrtllmAttentionMetadata", reader: CacheLevelsReader) -> None:
         self.manager = reader.manager
         self.reader = reader
         self._is_cuda_graph = bool(metadata.is_cuda_graph)
@@ -886,31 +828,23 @@ class CacheLevelsBatch:
         num_pairs = num_rows * width
         if num_pairs == 0:
             return True
-        nope_dim, rope_dim, rope_offset, _, _ = _format_params(fmt)
         l0_u8, p1_u8, sc_u8 = (
             level0.view(torch.uint8),
             self.reader.pool_bytes().view(torch.uint8),
             scratch.view(torch.uint8),
         )
-        if not _can_use_cute_gather(
-            requests,
-            indices,
-            table0,
-            table1,
-            l0_u8,
-            p1_u8,
-            sc_u8,
-            compact,
-            num_pairs,
-            nope_dim,
-            rope_dim,
-            fmt.record_bytes,
-            rope_offset,
-            has_level1,
+        if not (
+            get_sm_version() >= 100
+            and l0_u8.is_contiguous()
+            and p1_u8.is_contiguous()
+            and sc_u8.is_contiguous()
+            and compact.stride(1) == 1
         ):
             return False
+        from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import _get_num_sms
+
         tile_p = _CUTE_GATHER_COOP_TILE_P if num_pairs >= _CUTE_GATHER_MIN_COOP_PAIRS else 1
-        compiled = _compile_cute_gather(fmt, has_level1, tile_p, _get_sm_count(indices.device))
+        compiled = _compile_cute_gather(fmt, has_level1, tile_p, _get_num_sms())
         if compiled is None:
             return False
         compiled(
@@ -1333,7 +1267,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
     _cache_name = "dsv4_cache_levels_block_table"
 
     def __init__(
-        self, metadata: "DeepseekV4TrtllmAttentionMetadata", reader: CacheLevelsRead
+        self, metadata: "DeepseekV4TrtllmAttentionMetadata", reader: CacheLevelsReader
     ) -> None:
         super().__init__(metadata, reader)
         self._generation_scratches: dict[int, torch.Tensor] = {}

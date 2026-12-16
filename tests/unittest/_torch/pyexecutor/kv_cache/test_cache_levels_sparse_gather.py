@@ -20,6 +20,8 @@ import pytest
 import torch
 from cache_levels_helpers import (
     built,
+    encode_dsv4_records,
+    encode_records,
     finish,
     kv_config,
     needs_sm100,
@@ -152,9 +154,7 @@ def test_selected_rows_come_from_the_level_of_their_block(layer):
         for (request_id, block, latent_layer), latent in written.items():
             if latent_layer == layer:
                 low = bool(in_lo[request_id - 1, block])
-                rows_of_block = (
-                    codec.decode_records(codec.encode_records(latent)) if low else latent
-                )
+                rows_of_block = codec.decode_records(encode_records(latent)) if low else latent
                 expected[request_id, block] = (low, rows_of_block.cpu().numpy())
         seen = [0, 0]
         for row in range(topk.shape[0]):
@@ -201,7 +201,7 @@ def test_dsv4_selected_rows_come_from_the_level_of_their_block(generation):
             if block in (1, 2):
                 slot = 2 * request_index + block - 1
                 table0[request_index, block], table1[request_index, block] = -1, slot
-                record = codec.encode_dsv4_records(random_fp8((rows, row_dim), generator))
+                record = encode_dsv4_records(random_fp8((rows, row_dim), generator))
                 start = (slot * rows_per_page + row_offset) * record_bytes
                 pool[start : start + rows * record_bytes] = record.view(-1)
                 expected[request_index, block] = codec.decode_dsv4_records(record)

@@ -21,16 +21,6 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 
-def level_names_of(manager: "KVCacheManagerV2") -> Tuple[str, ...]:
-    native = manager.impl
-    tiers = [str(name) for name in manager._stats_cache_level_tier_names()]
-    levels = native_levels(native)
-    return tuple(
-        f"{tier}.{'lo' if (0 < i < len(levels) and levels[i].codec_index is not None) else 'hi'}"
-        for i, tier in enumerate(tiers)
-    )
-
-
 def chunked_window_rule(manager: "KVCacheManagerV2") -> bool:
     """Whether only a request's window and current chunk need to fit level 0."""
     choice, level1 = manager._cache_levels_choice, manager._encoded_gpu_level
@@ -81,7 +71,11 @@ class CacheLevelsRuntime:
 
         self.manager = manager
         self.choice = manager._cache_levels_choice
-        self.level_names = level_names_of(manager)
+        lvls = native_levels(manager.impl)
+        self.level_names = tuple(
+            f"{t}.{'lo' if (0 < i < len(lvls) and lvls[i].codec_index is not None) else 'hi'}"
+            for i, t in enumerate(manager._stats_cache_level_tier_names())
+        )
         self.tokens_per_block = int(manager.tokens_per_block)
         self.rewind_tail_tokens = int(manager.max_draft_len or 0) + int(
             manager.num_extra_kv_tokens or 0

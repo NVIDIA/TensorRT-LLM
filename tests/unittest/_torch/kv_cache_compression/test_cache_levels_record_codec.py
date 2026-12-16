@@ -20,6 +20,7 @@ numpy reference computes here from the documented layout alone."""
 import numpy as np
 import pytest
 import torch
+from _torch.pyexecutor.kv_cache.cache_levels_helpers import encode_dsv4_records, encode_records
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import records
@@ -96,7 +97,7 @@ def mains_nvfp4(rows: torch.Tensor) -> tuple:
 
 def test_a_glm52_record_is_mains_nvfp4_of_the_nope_part_and_keeps_the_rope_bytes():
     latent = latent_rows(256, 1)
-    record = records.encode_records(latent)
+    record = encode_records(latent)
     assert record.shape == (256, records.RECORD_BYTES) == (256, 352)
     packed, scales = mains_nvfp4(latent[:, :512].contiguous())
     assert torch.equal(record[:, :256], packed)
@@ -108,7 +109,7 @@ def test_a_glm52_record_is_mains_nvfp4_of_the_nope_part_and_keeps_the_rope_bytes
 
 def test_a_glm52_record_decodes_to_the_e4m3_of_its_nvfp4_values():
     latent = latent_rows(512, 2)
-    record = records.encode_records(latent)
+    record = encode_records(latent)
     decoded = records.decode_records(record).cpu().numpy()
     host = record.cpu().numpy()
     order = [8 * (b % 4) + b // 4 for b in range(32)]
@@ -118,7 +119,7 @@ def test_a_glm52_record_decodes_to_the_e4m3_of_its_nvfp4_values():
 
 def test_a_deepseek_v4_record_is_mains_nvfp4_of_the_row():
     rows = random_fp8_rows(256, 512, 3)
-    record = records.encode_dsv4_records(rows)
+    record = encode_dsv4_records(rows)
     assert record.shape == (256, records.DSV4_RECORD_BYTES) == (256, 288)
     packed, scales = mains_nvfp4(rows)
     assert torch.equal(record[:, :256], packed) and torch.equal(record[:, 256:], scales[:, :32])
@@ -136,7 +137,7 @@ def test_zero_negative_zero_and_nan_codes_are_stored_as_zero():
     rows[3, :16] = (
         0x01  # the smallest subnormal: the block scale rounds to 0, the block reads back as zeros
     )
-    decoded = records.decode_dsv4_records(records.encode_dsv4_records(rows)).cpu().numpy()
+    decoded = records.decode_dsv4_records(encode_dsv4_records(rows)).cpu().numpy()
     assert (decoded[0] == 0).all() and (decoded[1] == 0).all()
     assert (decoded[2, :16] == 0).all() and (decoded[3, :16] == 0).all()
     assert np.array_equal(

@@ -17,7 +17,7 @@ import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
-    CacheLevelsRead,
+    KIND_GATHER,
     get_cache_levels_reader,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import (
@@ -343,7 +343,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     def _init_cache_levels(self, capture_graph: bool) -> None:
         """Cache levels: set up the two-level read state when the cache manager has a second GPU level."""
         reader = get_cache_levels_reader(self.kv_cache_manager)
-        if not isinstance(reader, CacheLevelsRead):
+        if reader is None or reader.kind != KIND_GATHER:
             # No low GPU level; or the reader of another piece (a staging reader has no DSA read state).
             return
         self.cache_levels = CacheLevelsBatch(self, reader)

@@ -37,8 +37,6 @@ INDEXER_ROLE = "deepseek_v4_indexer_compress"
 #: A DeepSeek-V4 layer's block holds ``tokens_per_block`` divided by its compression ratio rows.
 COMPRESS_RATIOS = (4, 128)
 
-assert RECORD_SCALE_OFFSET + NOPE_DIM // 16 == RECORD_BYTES
-assert DSV4_SCALE_OFFSET + DSV4_ROW_DIM // 16 == DSV4_RECORD_BYTES
 
 #: E2M1 nibble -> value; bit 3 is the sign.
 E2M1_VALUES = (
@@ -77,33 +75,6 @@ def _e2m1_table(device: torch.device) -> torch.Tensor:
     return table
 
 
-def quantize_fp8_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    n = rows.shape[0]
-    rows = rows.masked_fill((rows == 0x80) | ((rows & 0x7F) == 0x7F), 0)
-    packed, scales = torch.ops.trtllm.fp4_quantize(
-        rows.view(torch.float8_e4m3fn).to(torch.bfloat16),
-        _unit_scale(rows.device),
-        16,
-        False,
-        False,
-    )
-    packed, scales = packed.view(torch.uint8).view(n, -1, 8), scales.view(torch.uint8).view(n, -1)
-    packed = torch.where((scales == 0).unsqueeze(-1), packed & 0x88, packed)
-    return packed.view(n, -1), scales
-
-
-def encode_records(latent: torch.Tensor) -> torch.Tensor:
-    """FP8 latent rows ``[rows, 576]`` uint8 -> ``fp8rope`` records ``[rows, 352]`` uint8."""
-    rows = latent.shape[0]
-    packed, scales = quantize_fp8_rows(latent[:, :NOPE_DIM].contiguous())
-    record = torch.empty((rows, RECORD_BYTES), dtype=torch.uint8, device=latent.device)
-    record[:, :RECORD_ROPE_OFFSET] = packed
-    record[:, RECORD_ROPE_OFFSET:RECORD_SCALE_OFFSET] = latent[:, NOPE_DIM:]
-    # The scale of block b is at byte 8 * (b % 4) + b // 4 of the scale part.
-    record[:, RECORD_SCALE_OFFSET:] = scales.view(rows, 8, 4).transpose(1, 2).reshape(rows, -1)
-    return record
-
-
 def decode_records(record: torch.Tensor) -> torch.Tensor:
     """``fp8rope`` records ``[rows, 352]`` uint8 -> FP8 latent rows ``[rows, 576]`` uint8 (the NVFP4 MLA gather)."""
     record = record.contiguous()
@@ -124,12 +95,6 @@ def decode_records(record: torch.Tensor) -> torch.Tensor:
         rows,
     )
     return latent.view(torch.uint8).view(rows, LATENT_DIM)
-
-
-def encode_dsv4_records(rows: torch.Tensor) -> torch.Tensor:
-    """FP8 compressed rows ``[rows, 512]`` uint8 -> NVFP4 records ``[rows, 288]`` uint8 (packed, then scales)."""
-    packed, scales = quantize_fp8_rows(rows)
-    return torch.cat([packed, scales], dim=1)
 
 
 @triton.jit
@@ -393,16 +358,6 @@ class RecordPageLayout:
         return self.cold_page_bytes // self.format.record_bytes
 
 
-@dataclass
-class _CodecState:
-    """State of one native codec (one KV cache manager)."""
-
-    format: RecordFormat
-    layer_ids: tuple[int, ...]
-    tokens_per_block: int
-    layouts: tuple[RecordPageLayout, ...] = ()
-
-
 def _merge_regions(
     buffers: Sequence[tuple[int, int, int]],
     cold_offset: int,
@@ -460,7 +415,6 @@ def build_layout(fmt: RecordFormat, lifecycle: object, tokens_per_block: int) ->
         rows = nbytes // fmt.row_dim
         record_layers.append((layer_id, rows, offset))
         offset += rows * fmt.record_bytes
-    assert offset == used
     other_regions, used = _merge_regions(
         [(base, slot, nbytes) for _, _, base, slot, nbytes in others], used, (1, 1)
     )
@@ -468,7 +422,6 @@ def build_layout(fmt: RecordFormat, lifecycle: object, tokens_per_block: int) ->
     for layer_id, role, _, _, nbytes in others:
         other_buffers.append((layer_id, role, offset, nbytes))
         offset += nbytes
-    assert offset == used
     # Both records are multiples of 16 bytes: a page of whole records keeps the readers' 16-byte loads aligned.
     cold_page_bytes = -(-used // fmt.record_bytes) * fmt.record_bytes
     return RecordPageLayout(
@@ -525,7 +478,6 @@ class ColdPageCodecProvider:
         view[0].copy_(torch.from_numpy(cold_pages))
         view[1].copy_(torch.from_numpy(hot_slots))
         dev = view.to(device, non_blocking=True)
-        assert ev is not None
         ev.record(torch.cuda.current_stream(device))
         if len(self._pinned_pool) < 8:
             self._pinned_pool.append((buf, ev))
@@ -738,7 +690,14 @@ class CacheLevelsRecordCodecProvider(ColdPageCodecProvider):
                 for layer_id, _ in members
             )
             if layer_ids:
-                return self._create(_CodecState(fmt, tuple(layer_ids), tokens_per_block))
+                return self._create(
+                    SimpleNamespace(
+                        format=fmt,
+                        layer_ids=tuple(layer_ids),
+                        tokens_per_block=tokens_per_block,
+                        layouts=(),
+                    )
+                )
         logger.info(
             "Cache levels record codec: no life cycle of FP8 576-wide latent or 512-wide compressed layers; "
             "cold pages keep the lossless default."
@@ -746,7 +705,7 @@ class CacheLevelsRecordCodecProvider(ColdPageCodecProvider):
         return None
 
     @staticmethod
-    def _lay_out(codec_state: _CodecState, lifecycles: Sequence[object]) -> tuple:
+    def _lay_out(codec_state: object, lifecycles: Sequence[object]) -> tuple:
         return tuple(
             build_layout(codec_state.format, lifecycle, codec_state.tokens_per_block)
             for lifecycle in lifecycles
@@ -764,7 +723,7 @@ class CacheLevelsRecordCodecProvider(ColdPageCodecProvider):
 
     def _convert(
         self,
-        codec_state: _CodecState,
+        codec_state: object,
         lifecycle_index: int,
         cold_base: int,
         cold_pages: np.ndarray,

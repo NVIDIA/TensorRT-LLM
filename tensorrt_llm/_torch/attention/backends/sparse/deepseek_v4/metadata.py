@@ -11,7 +11,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
-    CacheLevelsRead,
+    KIND_GATHER,
     get_cache_levels_reader,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import (
@@ -395,7 +395,7 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         """Cache levels: the two-level read state (`levels/read/sparse.py`), when the cache manager keeps part
         of the compressed history in a read-in-place GPU level; `self.cache_levels` stays None everywhere else."""
         reader = get_cache_levels_reader(self.kv_cache_manager)
-        if isinstance(reader, CacheLevelsRead):
+        if reader is not None and reader.kind == KIND_GATHER:
             self.cache_levels = Dsv4CacheLevelsBatch(self, reader)
 
     def _init_sparse_offload_state(self) -> None:

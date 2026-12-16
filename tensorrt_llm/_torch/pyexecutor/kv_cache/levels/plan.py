@@ -20,9 +20,6 @@ COLD_PAGE = "cold_page"
 COLD_PAGE_ALGORITHM = "quantization_for_cold_page"
 COLD_PAGE_BLOB = "cold_page_blob"
 NVFP4_ROWS = "nvfp4_rows"
-RECORD_PROVIDER = "CacheLevelsRecordCodecProvider"
-NVFP4_ROWS_PROVIDER = "CacheLevelsRowCodecProvider"
-COLD_PAGE_BLOB_PROVIDER = "ColdPageQuantizationCompression"
 SPARSE_FAMILIES = ("dsa", "deepseek_v4")
 SHORT_SEQ_MHA_ENV = "TRTLLM_MLA_SHORT_SEQ_MHA_THRESHOLD"
 MODELING_V2_MANAGER = "cache_levels_kv_cache_manager_cls"
@@ -39,7 +36,6 @@ class LowFormat:
     name: str
     readable_on_gpu: bool = False
     unsupported_reason: Optional[str] = None
-    provider: str = ""
 
 
 @dataclass(frozen=True)
@@ -75,29 +71,12 @@ class LevelChoice:
     def runs(self) -> bool:
         return not self.keeps_mains_code
 
-    @property
-    def mode(self) -> str:
-        if self.feature == MIXED_DTYPE:
-            return "first_last_n"
-        return "no_requant_cold_page" if self.gpu_lo else "cold_page"
-
-    def describe(self) -> str:
-        if self.runs:
-            return (
-                f"{self.configuration} runs on cache levels ({self.mode}, format={self.low_format})"
-            )
-        return f"{self.configuration} falls back to default path: " + "; ".join(self.reasons)
-
-
-def _cold_page_config(llm_args: object) -> Optional[object]:
-    cfg = getattr(llm_args, "kv_cache_compression_config", None)
-    return cfg if getattr(cfg, "algorithm", None) == COLD_PAGE_ALGORITHM else None
-
 
 def configured_feature(llm_args: object) -> Optional[str]:
     if getattr(getattr(llm_args, "kv_cache_config", None), "mixed_precision_kv", None) is not None:
         return MIXED_DTYPE
-    return COLD_PAGE if _cold_page_config(llm_args) is not None else None
+    comp = getattr(llm_args, "kv_cache_compression_config", None)
+    return COLD_PAGE if getattr(comp, "algorithm", None) == COLD_PAGE_ALGORITHM else None
 
 
 def _sparse_algorithm(llm_args: object, model_config: Optional[object]) -> Optional[str]:
@@ -105,12 +84,6 @@ def _sparse_algorithm(llm_args: object, model_config: Optional[object]) -> Optio
         llm_args, "sparse_attention_config", None
     )
     return getattr(sparse, "algorithm", None)
-
-
-def decides_before_load(llm_args: object, model_config: Optional[object]) -> bool:
-    return configured_feature(llm_args) == MIXED_DTYPE and (
-        _sparse_algorithm(llm_args, model_config) in SPARSE_FAMILIES
-    )
 
 
 def modeling_v2_manager_cls(target: Optional[object]) -> Optional[type]:
@@ -191,7 +164,7 @@ def choose_levels(
             reasons.append(f"sparse record formats require FP8 native KV, got {mixed.high}")
         low_format = None if readable is None else readable.name
     else:
-        cold = _cold_page_config(llm_args)
+        cold = getattr(llm_args, "kv_cache_compression_config", None)
         configuration = f"kv_cache_compression_config.algorithm={COLD_PAGE_ALGORITHM!r}"
         builds_gpu_lo = bool(getattr(cold, "cold_page_v2", False))
         has_window = getattr(cold, "mixed_precision_high_window", None) is not None
@@ -227,30 +200,6 @@ def choose_levels(
         reasons=tuple(reasons),
         window=window,
     )
-
-
-def sparse_read_path_problems(kv_cache_config: object, attn_backend: Optional[str]) -> List[str]:
-    from tensorrt_llm._utils import get_sm_version
-
-    problems: List[str] = []
-    if attn_backend is not None and str(attn_backend).upper() != "TRTLLM":
-        problems.append(f"attn_backend={attn_backend!r} (only TRTLLM reads encoded GPU level)")
-    if get_sm_version() < 100:
-        problems.append("SM < 100 (FlashMLA reads level 0 only)")
-    if getattr(kv_cache_config, "dtype", None) == "fp8_ds_mla":
-        problems.append("dtype='fp8_ds_mla' uses FlashInfer level-0 reader")
-    try:
-        short_seq = int(os.environ.get(SHORT_SEQ_MHA_ENV, "0") or "0")
-    except ValueError:
-        short_seq = 1
-    if short_seq > 0:
-        problems.append(f"{SHORT_SEQ_MHA_ENV} > 0")
-    return problems
-
-
-def log_choice(choice: Optional[LevelChoice]) -> None:
-    if choice is not None:
-        logger.info(f"Cache levels: {choice.describe()}")
 
 
 def _tier_key(tier_enum: object) -> str:
@@ -682,19 +631,10 @@ def cold_page_blob_problem(facts: CacheLevelsFacts) -> Optional[str]:
     return None
 
 
-def nvfp4_rows_problem(facts: CacheLevelsFacts) -> Optional[str]:
-    from tensorrt_llm.bindings import DataType
-
-    return (
-        None
-        if facts.kv_dtype in (DataType.HALF, DataType.BF16, DataType.FP8)
-        else f"unsupported KV dtype {facts.kv_dtype}"
-    )
-
-
 def sparse_record_low_formats(
     facts: CacheLevelsFacts, record_format: str, fallback: object
 ) -> tuple:
+    from tensorrt_llm._utils import get_sm_version
     from tensorrt_llm.bindings import DataType
 
     if (
@@ -706,11 +646,20 @@ def sparse_record_low_formats(
         return fallback(facts)
     if facts.kv_dtype != DataType.FP8:
         return ()
-    problems = sparse_read_path_problems(facts.kv_cache_config, facts.attn_backend)
-    return (
-        LowFormat(record_format, True, "; ".join(problems) or None, RECORD_PROVIDER),
-        LowFormat(COLD_PAGE_BLOB, provider=COLD_PAGE_BLOB_PROVIDER),
-    )
+    problems: List[str] = []
+    if facts.attn_backend is not None and str(facts.attn_backend).upper() != "TRTLLM":
+        problems.append(
+            f"attn_backend={facts.attn_backend!r} (only TRTLLM reads encoded GPU level)"
+        )
+    if get_sm_version() < 100:
+        problems.append("SM < 100 (FlashMLA reads level 0 only)")
+    try:
+        short_seq = int(os.environ.get(SHORT_SEQ_MHA_ENV, "0") or "0")
+    except ValueError:
+        short_seq = 1
+    if short_seq > 0:
+        problems.append(f"{SHORT_SEQ_MHA_ENV} > 0")
+    return (LowFormat(record_format, True, "; ".join(problems) or None), LowFormat(COLD_PAGE_BLOB))
 
 
 def create_codec_provider(
@@ -767,7 +716,10 @@ def choose_before_load(llm_args: object, model_config: object) -> LevelChoice:
 
 def loader_kv_dtype(llm_args: object, model_config: object) -> str:
     dtype = llm_args.kv_cache_config.dtype
-    if not decides_before_load(llm_args, model_config):
+    if (
+        configured_feature(llm_args) != MIXED_DTYPE
+        or _sparse_algorithm(llm_args, model_config) not in SPARSE_FAMILIES
+    ):
         return dtype
     choice = choose_before_load(llm_args, model_config)
     model_config.cache_levels = choice

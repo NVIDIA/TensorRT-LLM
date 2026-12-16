@@ -452,3 +452,37 @@ def random_fp8(shape, generator: torch.Generator) -> torch.Tensor:
 
 
 # ---- the extension point: a level method of a future algorithm -------------------------------------------------------
+
+
+def quantize_fp8_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    n = rows.shape[0]
+    rows = rows.masked_fill((rows == 0x80) | ((rows & 0x7F) == 0x7F), 0)
+    unit = torch.ones(1, dtype=torch.float32, device=rows.device)
+    packed, scales = torch.ops.trtllm.fp4_quantize(
+        rows.view(torch.float8_e4m3fn).to(torch.bfloat16), unit, 16, False, False
+    )
+    packed, scales = packed.view(torch.uint8).view(n, -1, 8), scales.view(torch.uint8).view(n, -1)
+    packed = torch.where((scales == 0).unsqueeze(-1), packed & 0x88, packed)
+    return packed.view(n, -1), scales
+
+
+def encode_records(latent: torch.Tensor) -> torch.Tensor:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
+        NOPE_DIM,
+        RECORD_BYTES,
+        RECORD_ROPE_OFFSET,
+        RECORD_SCALE_OFFSET,
+    )
+
+    rows = latent.shape[0]
+    packed, scales = quantize_fp8_rows(latent[:, :NOPE_DIM].contiguous())
+    record = torch.empty((rows, RECORD_BYTES), dtype=torch.uint8, device=latent.device)
+    record[:, :RECORD_ROPE_OFFSET] = packed
+    record[:, RECORD_ROPE_OFFSET:RECORD_SCALE_OFFSET] = latent[:, NOPE_DIM:]
+    record[:, RECORD_SCALE_OFFSET:] = scales.view(rows, 8, 4).transpose(1, 2).reshape(rows, -1)
+    return record
+
+
+def encode_dsv4_records(rows: torch.Tensor) -> torch.Tensor:
+    packed, scales = quantize_fp8_rows(rows)
+    return torch.cat([packed, scales], dim=1)

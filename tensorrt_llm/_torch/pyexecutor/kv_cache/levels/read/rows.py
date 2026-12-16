@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Optional, Sequence
 
 import numpy as np
@@ -17,7 +18,6 @@ from tensorrt_llm._torch.attention.kernels.blackwell.mixed_precision_kv import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
     ColdPageCodecProvider,
     _merge_regions,
-    _Region,
 )
 from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
 from tensorrt_llm.bindings import DataType
@@ -55,19 +55,6 @@ class RowPageLayout:
             if layer.layer_id == int(layer_id):
                 return layer
         raise KeyError(f"layer {layer_id} not in life cycle {self.life_cycle_id}")
-
-
-@dataclass
-class _RowCodecState:
-    layer_ids: tuple[int, ...]
-    tokens_per_block: int
-    dtype: torch.dtype
-    geometry: dict[int, tuple[int, int]]
-    layouts: tuple[RowPageLayout, ...] = ()
-    plans: tuple[
-        tuple[tuple[tuple[RowLayerLayout, tuple[tuple[int, int], ...]], ...], tuple[_Region, ...]],
-        ...,
-    ] = ()
 
 
 class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
@@ -128,10 +115,17 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
             logger.info("Cache levels row codec: no eligible full-history attention group.")
             return None
         return self._create(
-            _RowCodecState(tuple(layer_ids), tpb, dtype, {i: geometry[i] for i in layer_ids})
+            SimpleNamespace(
+                layer_ids=tuple(layer_ids),
+                tokens_per_block=tpb,
+                dtype=dtype,
+                geometry={i: geometry[i] for i in layer_ids},
+                layouts=(),
+                plans=(),
+            )
         )
 
-    def _lay_out(self, codec_state: _RowCodecState, lifecycles: Sequence[object]) -> tuple:
+    def _lay_out(self, codec_state: object, lifecycles: Sequence[object]) -> tuple:
         built = [self.build_layout(lc, codec_state) for lc in lifecycles]
         codec_state.plans = tuple(p for _, p in built)
         return tuple(lo for lo, _ in built)
@@ -148,7 +142,7 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
         )
 
     @staticmethod
-    def build_layout(lifecycle: object, codec_state: _RowCodecState) -> tuple[RowPageLayout, tuple]:
+    def build_layout(lifecycle: object, codec_state: object) -> tuple[RowPageLayout, tuple]:
         tpb = codec_state.tokens_per_block
         elem_bytes = torch.empty(0, dtype=codec_state.dtype).element_size()
         offset, layers, converted, others = 0, [], [], []
@@ -200,7 +194,7 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
 
     def _convert(
         self,
-        codec_state: _RowCodecState,
+        codec_state: object,
         lifecycle_index: int,
         cold_base: int,
         cold_pages: np.ndarray,

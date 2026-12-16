@@ -47,36 +47,33 @@ class StagedLayer:
     low_row_bytes: int
 
 
-@dataclass(frozen=True)
-class CacheLevelsStagingLayout:
-    level: int
-    low_format: str
-    tokens_per_block: int
-    groups: Mapping[int, LayerGroupPages]
-    layers: Mapping[int, StagedLayer]
+class CacheLevelsStagingReader(CacheLevelsReader):
+    """Dense staging reader directly implementing the source interface for ``MixedPrecisionKVStaging``."""
 
-    @property
-    def layer_group_ids(self) -> tuple[int, ...]:
-        return tuple(sorted(self.groups))
+    kind = KIND_STAGING
 
-    @property
-    def layer_group_id(self) -> int:
-        return self.layer_group_ids[0]
-
-
-class CacheLevelsStagingSource:
-    """Adapter presenting two GPU cache levels to ``MixedPrecisionKVStaging``."""
-
-    def __init__(self, reader: "CacheLevelsStagingReader") -> None:
-        self.reader = reader
-        self.manager = manager = reader.manager
-        self.tokens_per_block = int(manager.tokens_per_block)
+    def __init__(
+        self,
+        manager: object,
+        level: int,
+        low_format: str,
+        tokens_per_block: int,
+        groups: Mapping[int, LayerGroupPages],
+        layers: Mapping[int, StagedLayer],
+    ) -> None:
+        self.level = level
+        self.low_format = low_format
+        self.tokens_per_block = tokens_per_block
+        self.groups = groups
+        self.layers = layers
+        self.layer_group_id = min(groups)
+        super().__init__(self, manager=manager)
         self.kv_factor = int(manager.kv_factor)
         self.dtype = manager.dtype
         self.mixed_precision_max_seq_len = int(manager.mixed_precision_max_seq_len)
         self.layer_offsets = manager.layer_offsets
         self.mixed_precision_high_layers = {
-            layer.local_layer: layer.local_layer for layer in reader.layout.layers.values()
+            layer.local_layer: layer.local_layer for layer in layers.values()
         }
         self._low_views: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -98,11 +95,10 @@ class CacheLevelsStagingSource:
         key = (int(layer_idx), kv_layout)
         view = self._low_views.get(key)
         if view is None:
-            layout = self.reader.layout
-            layer = layout.layers[int(layer_idx)]
-            group = layout.groups[layer.layer_group_id]
-            pool = self.reader.pool_bytes(group.layer_group_id)
-            tokens, heads, row = layout.tokens_per_block, layer.num_kv_heads, layer.low_row_bytes
+            layer = self.layers[int(layer_idx)]
+            group = self.groups[layer.layer_group_id]
+            pool = self.pool_bytes(group.layer_group_id)
+            tokens, heads, row = self.tokens_per_block, layer.num_kv_heads, layer.low_row_bytes
             kv_bytes = tokens * heads * row
             if kv_layout == "NHD":
                 shape = (group.num_slots, layer.kv_factor, tokens, heads, row)
@@ -124,57 +120,35 @@ class CacheLevelsStagingSource:
         )
 
     def mixed_precision_page_table_key(self, layer_idx: int) -> tuple:
-        return (
-            self.reader.layout.layers[int(layer_idx)].layer_group_id,
-            *self._level0_scale(int(layer_idx)),
-        )
+        return (self.layers[int(layer_idx)].layer_group_id, *self._level0_scale(int(layer_idx)))
 
     def fill_mixed_precision_page_tables(
         self, request_ids: Sequence[int], layer_idx: int, out: np.ndarray
     ) -> None:
-        group = self.reader.layout.layers[int(layer_idx)].layer_group_id
+        group = self.layers[int(layer_idx)].layer_group_id
         scale, divisor = self._level0_scale(int(layer_idx))
-        level0, level1 = self.reader.page_tables(request_ids, out.shape[2], group)
+        level0, level1 = self.page_tables(request_ids, out.shape[2], group)
         out[0, : len(request_ids)] = level1
         out[1, : len(request_ids)] = np.where(
             level0 < 0, NO_PAGE, level0.astype(np.int64) * scale // divisor
         )
 
-
-class CacheLevelsStagingReader(CacheLevelsReader):
-    kind = KIND_STAGING
-
-    def __init__(self, manager: object, layout: CacheLevelsStagingLayout) -> None:
-        super().__init__(layout, manager=manager)
-        self._source: Optional[CacheLevelsStagingSource] = None
-
-    @property
-    def source(self) -> CacheLevelsStagingSource:
-        if self._source is None:
-            self._source = CacheLevelsStagingSource(self)
-        return self._source
-
     def create_staging(
         self, manager: object, buffers: object, **kwargs: object
     ) -> MixedPrecisionKVStaging:
-        if manager is not self.manager:
-            raise RuntimeError("Staging reader belongs to another KV cache manager")
-        return MixedPrecisionKVStaging(manager, buffers, source=self.source, **kwargs)
+        return MixedPrecisionKVStaging(manager, buffers, source=self, **kwargs)
 
     def reads_layer(self, layer_idx: int) -> bool:
-        return int(layer_idx) in self.layout.layers
+        return int(layer_idx) in self.layers
 
     def release(self) -> None:
         super().release()
-        if self._source is not None:
-            self._source._low_views.clear()
-            self._source = None
+        self._low_views.clear()
 
 
 def attach_cache_levels_staging_reader(
     manager: object, codec_provider: object
 ) -> Optional[CacheLevelsStagingReader]:
-    from tensorrt_llm.bindings import DataType
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
     from ..plan import first_read_in_place_level, read_in_place_layer_groups
@@ -184,11 +158,7 @@ def attach_cache_levels_staging_reader(
     if level is None:
         return None
     level = int(level)
-    if manager.dtype not in (DataType.FP8, DataType.BF16, DataType.HALF):
-        raise NotImplementedError(
-            f"Unsupported level-0 KV dtype {manager.dtype} for staging reader"
-        )
-    tokens_per_block = int(manager.tokens_per_block)
+    tpb = int(manager.tokens_per_block)
     in_place = read_in_place_layer_groups(native)
     candidates = {
         int(lidx): (int(local), int(native.get_layer_group_id(local)))
@@ -199,19 +169,17 @@ def attach_cache_levels_staging_reader(
     geometry: dict[int, tuple[int, int, int]] = {}
     for lidx, (local, _) in candidates.items():
         kv_factor = int(manager.get_layer_kv_factor(lidx))
-        heads, head_dim = (
+        heads, hdim = (
             int(manager.num_kv_heads_per_layer[local] or 0),
             int(manager.head_dim_per_layer[local]),
         )
-        if manager._get_layer_dtype_by_local_id(local) != manager.dtype:
-            reasons.append(f"layer {lidx} has a different KV dtype")
-        if kv_factor != int(manager.kv_factor):
-            reasons.append(f"layer {lidx} kv_factor={kv_factor} != {manager.kv_factor}")
-        if heads <= 0 or head_dim % 16:
-            reasons.append(
-                f"layer {lidx} unsupported geometry (heads={heads}, head_dim={head_dim})"
-            )
-        geometry[local] = (kv_factor, heads, head_dim)
+        if manager._get_layer_dtype_by_local_id(local) != manager.dtype or kv_factor != int(
+            manager.kv_factor
+        ):
+            reasons.append(f"layer {lidx} incompatible dtype/kv_factor")
+        if heads <= 0 or hdim % 16:
+            reasons.append(f"layer {lidx} unsupported geometry (heads={heads}, head_dim={hdim})")
+        geometry[local] = (kv_factor, heads, hdim)
     pages = row_page_layouts(native, codec_provider) if not reasons else {}
     groups: dict[int, LayerGroupPages] = {}
     layers: dict[int, StagedLayer] = {}
@@ -226,7 +194,7 @@ def attach_cache_levels_staging_reader(
         if row_layer is None:
             reasons.append(f"layer {lidx} (group {group}) missing from row page layout")
             continue
-        kv_factor, heads, head_dim = geometry[local]
+        kv_factor, heads, hdim = geometry[local]
         if group not in groups:
             pool_base, page_bytes = (
                 int(x) for x in native.get_level_pool(CacheLevel(level), group)
@@ -252,8 +220,8 @@ def attach_cache_levels_staging_reader(
             row_layer.head_dim,
         ) != (
             kv_factor,
-            tokens_per_block * heads,
-            head_dim,
+            tpb * heads,
+            hdim,
         ):
             reasons.append(f"layer {lidx} page geometry/alignment mismatch")
         layers[lidx] = StagedLayer(
@@ -262,40 +230,23 @@ def attach_cache_levels_staging_reader(
             group,
             kv_factor,
             heads,
-            head_dim,
+            hdim,
             int(row_layer.offset),
             int(row_layer.row_bytes),
         )
     if reasons:
         raise NotImplementedError("Cache levels staging unsupported: " + "; ".join(reasons))
-    layout = CacheLevelsStagingLayout(
-        level, str(getattr(codec_provider, "low_format", None)), tokens_per_block, groups, layers
-    )
-    return CacheLevelsStagingReader(manager, layout).attach(manager)
-
-
-def enabled_opt_in_fmha_libraries() -> tuple:
-    try:
-        from tensorrt_llm._torch.attention.backends.fmha.registry import (
-            FMHA_LIBS,
-            get_enabled_fmha_lib_classes,
-        )
-    except (ImportError, RuntimeError, OSError):
-        return ()
-    enabled = set(get_enabled_fmha_lib_classes())
-    return tuple(name for name, fmha_cls in FMHA_LIBS.items() if fmha_cls in enabled)
-
-
-def dense_staging_low_formats(kv_dtype: object) -> tuple[str, ...]:
-    from tensorrt_llm.bindings import DataType
-
-    return (NVFP4_ROWS,) if kv_dtype in (DataType.FP8, DataType.BF16, DataType.HALF) else ()
+    return CacheLevelsStagingReader(
+        manager, level, str(getattr(codec_provider, "low_format", None)), tpb, groups, layers
+    ).attach(manager)  # type: ignore[return-value]
 
 
 def dense_staging_unsupported_reasons(facts: object) -> list[str]:
+    from tensorrt_llm.bindings import DataType
+
     reasons: list[str] = []
     kv_dtype = getattr(facts, "kv_dtype", None)
-    if kv_dtype is not None and not dense_staging_low_formats(kv_dtype):
+    if kv_dtype is not None and kv_dtype not in (DataType.FP8, DataType.BF16, DataType.HALF):
         reasons.append(f"unsupported KV dtype {kv_dtype}")
     backend = str(
         getattr(facts, "attn_backend_cls", None) or getattr(facts, "attn_backend", None) or ""
@@ -318,35 +269,39 @@ def dense_staging_unsupported_reasons(facts: object) -> list[str]:
     sparse = getattr(getattr(facts, "sparse_attention_config", None), "algorithm", None)
     if sparse:
         reasons.append(f"sparse attention {sparse} unsupported in dense staging")
-    blocked = [
-        n
-        for n in enabled_opt_in_fmha_libraries()
-        if n in ("flash_attn4_generation", "sampling_shared_prefix", "beam_shared_prefix")
-    ]
+    try:
+        from tensorrt_llm._torch.attention.backends.fmha.registry import (
+            FMHA_LIBS,
+            get_enabled_fmha_lib_classes,
+        )
+
+        enabled = set(get_enabled_fmha_lib_classes())
+        blocked = [
+            name
+            for name, fmha_cls in FMHA_LIBS.items()
+            if fmha_cls in enabled
+            and name in ("flash_attn4_generation", "sampling_shared_prefix", "beam_shared_prefix")
+        ]
+    except (ImportError, RuntimeError, OSError):
+        blocked = []
     if blocked:
         reasons.append(f"opt-in FMHA libraries {blocked} unsupported")
     return reasons
 
 
-def dense_staging_reasons(manager_cls: type, facts: object) -> list:
-    if not attention_enters_staging(manager_cls):
-        return [f"{manager_cls.__name__} does not declare {STAGING_DECLARATION}"]
-    return dense_staging_unsupported_reasons(facts)
-
-
 def dense_formats(manager_cls: type, facts: object) -> tuple:
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
         COLD_PAGE_BLOB,
-        COLD_PAGE_BLOB_PROVIDER,
-        NVFP4_ROWS_PROVIDER,
         LowFormat,
         cold_page_blob_problem,
-        nvfp4_rows_problem,
     )
 
-    row_problem = nvfp4_rows_problem(facts)
-    problems = [row_problem] if row_problem else dense_staging_reasons(manager_cls, facts)
+    problems = (
+        [f"{manager_cls.__name__} does not declare {STAGING_DECLARATION}"]
+        if not attention_enters_staging(manager_cls)
+        else dense_staging_unsupported_reasons(facts)
+    )
     return (
-        LowFormat(NVFP4_ROWS, True, "; ".join(problems) or None, NVFP4_ROWS_PROVIDER),
-        LowFormat(COLD_PAGE_BLOB, False, cold_page_blob_problem(facts), COLD_PAGE_BLOB_PROVIDER),
+        LowFormat(NVFP4_ROWS, True, "; ".join(problems) or None),
+        LowFormat(COLD_PAGE_BLOB, False, cold_page_blob_problem(facts)),
     )

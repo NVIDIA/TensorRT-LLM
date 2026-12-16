@@ -12,7 +12,6 @@ from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, _check_cache
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
     COLD_PAGE_ALGORITHM,
     COLD_PAGE_BLOB,
-    COLD_PAGE_BLOB_PROVIDER,
     MODELING_V2_MANAGER,
     MODELING_V2_READER,
     CacheLevelsFacts,
@@ -60,10 +59,7 @@ def _dummy_llm_args(*, dtype="fp8", cold_page=False, cold_page_v2=False, window=
 class _DummyMgr:
     @classmethod
     def cache_levels_low_formats(cls, facts):
-        return (
-            LowFormat("fp8rope", True, None, "CacheLevelsRecordCodecProvider"),
-            LowFormat(COLD_PAGE_BLOB, False, None, COLD_PAGE_BLOB_PROVIDER),
-        )
+        return (LowFormat("fp8rope", True, None), LowFormat(COLD_PAGE_BLOB, False, None))
 
 
 class _UndeclaredV2Target:

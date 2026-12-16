@@ -19,6 +19,7 @@ import torch
 from cache_levels_helpers import (
     built,
     device_bytes,
+    encode_records,
     finish,
     kv_config,
     needs_sm100,
@@ -29,7 +30,7 @@ from cache_levels_helpers import (
     request,
 )
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import RECORD_BYTES, encode_records
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import RECORD_BYTES
 
 pytestmark = needs_sm100
 
