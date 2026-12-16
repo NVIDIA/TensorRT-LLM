@@ -5,10 +5,11 @@ import json
 import os
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Collection, Dict, Optional
 
 import torch
 
+from tensorrt_llm._errors import UnsupportedError
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -21,7 +22,7 @@ from ..pyexecutor.config_utils import (is_glm5_next, is_nemotron_hybrid,
                                        match_nemotron_h_layer_types)
 from ..pyexecutor.sampler import TorchSampler
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
-from ..speculative.interface import SpecMetadata
+from ..speculative.interface import SpecMetadata, SpeculativeDecodingMode
 from .dflash import DFlashSpecMetadata, DFlashWorker
 from .draft_target import (DraftTargetOneModelSpecMetadata,
                            DraftTargetOneModelWorker)
@@ -784,6 +785,94 @@ def update_spec_config_from_draft_model_config(spec_config,
     spec_config._num_draft_hidden_layers = num_layers
 
 
+def resolve_spec_worker_cls(spec_config, model_config=None):
+    """Return the one-engine worker class for ``spec_config``, or ``None``."""
+    spec_dec_mode = spec_config.spec_dec_mode
+    if spec_dec_mode.is_mtp_vanilla():
+        return MTPWorker
+    if spec_dec_mode.is_mtp_eagle_one_model():
+        if getattr(spec_config, 'use_dynamic_tree', False):
+            return MTPEagleDynamicTreeWorker
+        return MTPEagleWorker
+    if spec_dec_mode.is_eagle3_one_model():
+        if _is_effective_dynamic_tree(spec_config):
+            return Eagle3OneModelDynamicTreeWorker
+        return Eagle3OneModelWorker
+    if spec_dec_mode.is_pard():
+        return PARDWorker
+    if spec_dec_mode.is_dflash():
+        return DFlashWorker
+    if spec_dec_mode.is_dspark():
+        if getattr(spec_config, "draft_is_embedded_in_target", False):
+            if getattr(getattr(model_config, "sparse_attention_config", None),
+                       "algorithm", None) == "csa2":
+                from .dspark_v41 import DSv41DSparkWorker
+
+                return DSv41DSparkWorker
+            return DSv4DSparkWorker
+        return DSparkWorker
+    if spec_dec_mode.is_sa():
+        return SAWorker
+    if spec_dec_mode.is_draft_target_one_model():
+        return DraftTargetOneModelWorker
+    return None
+
+
+def validate_recurrent_spec_config(
+    spec_config,
+    *,
+    model_config=None,
+    supported_host_drafter_modes: Collection[str] = (),
+    supports_tree_spec_acceptance: Optional[bool] = None,
+    context: Optional[str] = None,
+) -> None:
+    """Reject speculative decoding modes incompatible with recurrent-state targets."""
+    if spec_config is None:
+        return
+    spec_dec_mode = getattr(spec_config, "spec_dec_mode", None)
+    if not isinstance(spec_dec_mode, SpeculativeDecodingMode):
+        return
+    if (spec_dec_mode.is_none() or spec_dec_mode == SpeculativeDecodingMode.AUTO
+            or spec_dec_mode.is_save_hidden_states()):
+        return
+    mode_name = getattr(spec_config, "decoding_type",
+                        None) or spec_dec_mode.name
+    target_desc = context or "Recurrent-state models"
+    if spec_dec_mode.use_one_engine():
+        worker_cls = resolve_spec_worker_cls(spec_config, model_config)
+        if worker_cls is None or not worker_cls.commits_recurrent_base_state:
+            worker_desc = (worker_cls.__name__
+                           if worker_cls is not None else "this mode")
+            raise UnsupportedError(
+                f"{target_desc} do not support speculative decoding mode "
+                f"{mode_name!r}: {worker_desc} does not commit accepted "
+                "recurrent state.")
+        retained_draft_tokens = getattr(spec_config, "max_total_draft_tokens",
+                                        None)
+        if (supports_tree_spec_acceptance is False
+                and _is_effective_dynamic_tree(spec_config) and
+            (retained_draft_tokens is None or retained_draft_tokens > 1)):
+            raise UnsupportedError(
+                f"{target_desc} do not support tree speculative decoding mode "
+                f"{mode_name!r}: {worker_cls.__name__} verifies a branching "
+                "tree that this recurrent verifier does not support.")
+        max_draft_len = getattr(spec_config, "max_draft_len", None)
+        if (getattr(spec_config, "is_linear_tree", True)
+                and max_draft_len is not None
+                and spec_config.tokens_per_gen_step != max_draft_len + 1):
+            raise UnsupportedError(
+                f"{target_desc} do not support speculative decoding mode "
+                f"{mode_name!r}: target verification requires "
+                f"{max_draft_len + 1} tokens per generation step, got "
+                f"{spec_config.tokens_per_gen_step}.")
+        return
+    if spec_dec_mode.name not in supported_host_drafter_modes:
+        raise UnsupportedError(
+            f"{target_desc} do not support host-drafter speculative decoding "
+            f"mode {mode_name!r}: accepted recurrent state is not committed "
+            "for this mode.")
+
+
 def get_spec_worker(spec_config,
                     model_config,
                     mapping,
@@ -795,62 +884,37 @@ def get_spec_worker(spec_config,
     worker samples vocabulary-sharded logits with, or None.
     spec_decode_fast_paths: the model takes the one-engine speculative fast
     paths (SpecDecOneEngineForCausalLM.spec_decode_fast_paths)."""
-    spec_dec_mode = spec_config.spec_dec_mode
-    if spec_dec_mode.is_mtp_vanilla():
-        return MTPWorker(spec_config,
-                         model_config,
-                         use_separate_draft_kv_cache,
-                         mapping=mapping)
-    if spec_dec_mode.is_mtp_eagle_one_model():
-        if getattr(spec_config, 'use_dynamic_tree', False):
-            return MTPEagleDynamicTreeWorker(spec_config,
-                                             model_config,
-                                             use_separate_draft_kv_cache,
-                                             mapping=mapping)
-        return MTPEagleWorker(spec_config,
-                              model_config,
-                              use_separate_draft_kv_cache,
-                              mapping=mapping,
-                              key_exchange=key_exchange,
-                              spec_decode_fast_paths=spec_decode_fast_paths)
-    if spec_dec_mode.is_eagle3_one_model():
-        if _is_effective_dynamic_tree(spec_config):
-            return Eagle3OneModelDynamicTreeWorker(spec_config, mapping,
-                                                   use_separate_draft_kv_cache)
-        return Eagle3OneModelWorker(
+    worker_cls = resolve_spec_worker_cls(spec_config, model_config)
+    if worker_cls is None:
+        return None
+    if worker_cls in (MTPWorker, MTPEagleDynamicTreeWorker):
+        return worker_cls(spec_config,
+                          model_config,
+                          use_separate_draft_kv_cache,
+                          mapping=mapping)
+    if worker_cls is MTPEagleWorker:
+        return worker_cls(spec_config,
+                          model_config,
+                          use_separate_draft_kv_cache,
+                          mapping=mapping,
+                          key_exchange=key_exchange,
+                          spec_decode_fast_paths=spec_decode_fast_paths)
+    if worker_cls is Eagle3OneModelWorker:
+        return worker_cls(
             spec_config,
             mapping=mapping,
             use_separate_draft_kv_cache=use_separate_draft_kv_cache,
             key_exchange=key_exchange,
             spec_decode_fast_paths=spec_decode_fast_paths)
-    if spec_dec_mode.is_pard():
-        return PARDWorker(spec_config, mapping, use_separate_draft_kv_cache)
-    if spec_dec_mode.is_dflash():
-        return DFlashWorker(spec_config, mapping, use_separate_draft_kv_cache)
-    # Embedded DSpark uses captured target hidden states with V4 rolling
-    # windows or V4.1 CSA2 draft pages. Standalone DSpark extends DFlashWorker
-    # with the Markov bias, shift_label slot convention, and confidence state.
-    if spec_dec_mode.is_dspark():
-        if spec_config.draft_is_embedded_in_target:
-            if spec_config.use_ancestral_draft_sampling:
-                raise ValueError(
-                    "use_ancestral_draft_sampling=True is not supported with a "
-                    "drafter embedded in the target checkpoint.")
-            if getattr(getattr(model_config, "sparse_attention_config", None),
-                       "algorithm", None) == "csa2":
-                from .dspark_v41 import DSv41DSparkWorker
-
-                return DSv41DSparkWorker(spec_config, mapping,
-                                         use_separate_draft_kv_cache)
-            return DSv4DSparkWorker(spec_config, mapping,
-                                    use_separate_draft_kv_cache)
-        return DSparkWorker(spec_config, mapping, use_separate_draft_kv_cache)
-    if spec_dec_mode.is_sa():
-        return SAWorker(spec_config, model_config)
-    if spec_dec_mode.is_draft_target_one_model():
-        return DraftTargetOneModelWorker(spec_config, mapping,
-                                         use_separate_draft_kv_cache)
-    return None
+    if worker_cls is SAWorker:
+        return worker_cls(spec_config, model_config)
+    if (spec_config.spec_dec_mode.is_dspark()
+            and spec_config.draft_is_embedded_in_target
+            and spec_config.use_ancestral_draft_sampling):
+        raise ValueError(
+            "use_ancestral_draft_sampling=True is not supported with a "
+            "drafter embedded in the target checkpoint.")
+    return worker_cls(spec_config, mapping, use_separate_draft_kv_cache)
 
 
 def get_num_extra_kv_tokens(spec_config):

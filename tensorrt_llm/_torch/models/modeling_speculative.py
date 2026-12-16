@@ -2081,6 +2081,20 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         self.spec_decode_fast_paths = False
         key_exchange = None
         if spec_config and spec_config.spec_dec_mode.use_one_engine():
+            if (isinstance(model_config, ModelConfig)
+                    and model_config.get_num_mamba_layers() > 0):
+                from ..speculative.utils import validate_recurrent_spec_config
+                from .modeling_utils import \
+                    resolve_recurrent_kv_cache_manager_cls
+
+                family_cls = resolve_recurrent_kv_cache_manager_cls(
+                    model_config.pretrained_config)
+                validate_recurrent_spec_config(
+                    spec_config,
+                    model_config=model_config,
+                    supports_tree_spec_acceptance=getattr(
+                        family_cls, "supports_tree_spec_acceptance", False),
+                )
             self.spec_decode_fast_paths = self.supports_spec_decode_fast_paths(
                 model_config)
             if self.spec_decode_fast_paths:
@@ -2181,6 +2195,18 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 elif spec_config.uses_replacement_heads:
                     self.draft_config = _replacement_mtp_model_config(
                         model_config)
+
+                if (isinstance(self.draft_config, ModelConfig)
+                        and (spec_config.uses_external_draft_model
+                             or spec_config.spec_dec_mode.is_external_drafter())
+                        and self.draft_config.get_num_mamba_layers() > 0):
+                    from ..._errors import UnsupportedError
+
+                    mode_name = (getattr(spec_config, "decoding_type", None)
+                                 or spec_config.spec_dec_mode.name)
+                    raise UnsupportedError(
+                        f"Speculative decoding mode {mode_name!r} does not "
+                        "support a recurrent-state draft model.")
 
                 self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(
                     spec_config)

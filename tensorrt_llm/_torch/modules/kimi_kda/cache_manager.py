@@ -1541,6 +1541,27 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     # Draft-owned attention layers kept after the target layers (layer_specs).
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
     _kda_mtp_replay = False
+    supported_host_drafter_modes = frozenset({"NGRAM"})
+
+    @override
+    def _validate_speculative_config(self, spec_config) -> None:
+        super()._validate_speculative_config(spec_config)
+        if (
+            spec_config is not None
+            and not self.is_draft
+            and not self.is_context_only_cache
+            and not self._is_disagg_context_server
+            and any(self._mamba_layer_mask)
+            and spec_config.spec_dec_mode.is_ngram()
+            and self._kda_replay is None
+        ):
+            from tensorrt_llm._torch.speculative.utils import validate_recurrent_spec_config
+
+            validate_recurrent_spec_config(
+                spec_config,
+                supported_host_drafter_modes=(),
+                context=type(self).__name__,
+            )
 
     @property
     @override
@@ -1609,7 +1630,10 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         )
         self._draft_layer_specs = tuple(layer_specs or ())
         self._mamba_ssm_stochastic_rounding = pool_args.pop("mamba_ssm_stochastic_rounding", False)
-        self.kda_context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
+        self._is_disagg_context_server = _is_disagg_context_server(
+            pool_args.get("is_disagg", False)
+        )
+        self.kda_context_only = self._is_disagg_context_server
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay
