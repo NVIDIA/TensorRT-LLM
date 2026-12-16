@@ -1078,7 +1078,7 @@ def test_packed_prefill_matches_per_request_path(candidate_source, monkeypatch):
     assert calls == list(zip([5, 6, 4], widths))
     # Plan the requests unmerged, as for the decoded MQA fallback.
     with monkeypatch.context() as context:
-        context.setattr("tensorrt_llm._utils.get_sm_version", lambda: 90)
+        context.setattr(CSA2TrtllmMetadata, "indexer_sm", 90)
         _plan_indexer(metadata)
     expected, expected_published = run()
     torch.testing.assert_close(_canonical(output), _canonical(expected), atol=0, rtol=0)

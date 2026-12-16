@@ -21,10 +21,10 @@ kernel's warp partition and barrier choreography with the following deltas:
 Architecture:
   - 256 or 512 math threads (2 or 4 WGs) + 128 specialized (2 TMA + 2 UMMA)
   - 1 TMA per KV block [128, 128] (FP4 packed bytes = 64 / row)
-  - 2 warp groups process 2 KV blocks per iteration (kNumMathWarpGroups=2)
+  - Two KV tiles per iteration. Each tile uses one or two math warp groups.
   - Q reloaded via TMA pipeline when q_idx (batch) changes
   - Persistent kernel: CTAs iterate through assigned (q_idx, kv_idx) pairs
-  - Weights cached in registers: preloaded once per q_idx change
+  - Math warps read weights from shared memory or a register cache.
 
 Fused KV layout (same shape as FP8, half the data bytes):
   [num_phys_blocks, phys_block_kv, 1, head_dim/2 + 4] uint8
@@ -65,12 +65,6 @@ from cutlass.cute.nvgpu.tcgen05 import find_tmem_tensor_col_offset
 from cutlass.cutlass_dsl import BaseDSL, T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from tensorrt_llm._torch.autotuner import (
-    AutoTuner,
-    OptimizationProfile,
-    TunableRunner,
-    TuningConfig,
-)
 from tensorrt_llm._torch.kernels.blackwell.utils import (
     TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
@@ -559,108 +553,27 @@ def _max_n_tile() -> int:
 class Fp4MqaTactic(NamedTuple):
     """SM103 scheduling choices. All lanes use the same FP32 epilogue."""
 
-    k2_mode: Literal["0", "2wg", "4wg"] = "0"
-    three_pipe: Literal["0", "1"] = "0"
-    v4_dws: Literal["0", "taper_90"] = "0"
-    mid_opt: bool = False
+    mode: Literal["static", "2wg", "4wg"] = "static"
+    taper: bool = False
     stream_store: bool = False
+    double_buffer: bool = False
+    evict_first: bool = True
 
     def supports_batch(self, batch: int) -> bool:
-        return self.v4_dws == "0" or batch <= _MAX_DWS_BATCH
+        return not self.taper or batch <= MAX_DWS_BATCH
 
 
+MAX_DWS_BATCH = 1024
+_RELU_FMA_HEADS = 24  # Match deepgemm_mqa_logits_relu24.patch for each logical row.
 _STATIC = Fp4MqaTactic()
-_K2 = (
-    Fp4MqaTactic(k2_mode="2wg"),
-    Fp4MqaTactic(k2_mode="4wg"),
-    Fp4MqaTactic(k2_mode="2wg", v4_dws="taper_90"),
-    Fp4MqaTactic(k2_mode="4wg", v4_dws="taper_90"),
-)
-_PACKED = (
-    Fp4MqaTactic(three_pipe="1"),
-    Fp4MqaTactic(three_pipe="1", stream_store=True),
-    Fp4MqaTactic(three_pipe="1", mid_opt=True, stream_store=True),
-)
-_MAX_DWS_BATCH = 1024
-# Match deepgemm_mqa_logits_relu24.patch per logical 32-head row. Doubling
-# an accumulator >= 2**127 overflows, so this cannot depend on register pressure.
-_RELU_FMA_HEADS = 24
-
-_TACTICS = {(32, 3): _K2, (64, 1): _PACKED[:2], (64, 2): _PACKED, (64, 3): _PACKED}
-
-
-class Fp4PagedMqaLogitsRunner(TunableRunner):
-    """Profile the actual CSA2 page table and schedule together, without resizing live inputs."""
-
-    primes_cached_tactics = True
-    tuning_config = TuningConfig(use_cuda_graph=True)
-    op = "csa2::fp4_paged_mqa_logits"
-
-    def __init__(self, heads: int, rows: int, width: int, num_sms: int, emit_max: bool) -> None:
-        self.heads = heads
-        self.rows = rows
-        self.width = width
-        self.num_sms = num_sms
-        self.emit_max = emit_max
-        self.pdl = TRTLLM_ENABLE_PDL
-
-    @staticmethod
-    def supports(q: torch.Tensor) -> bool:
-        from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import is_sm103_device
-
-        return (q.shape[2], q.shape[1]) in _TACTICS and is_sm103_device(q.device)
-
-    def get_valid_tactics(
-        self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
-    ) -> list[int]:
-        if not self.supports(inputs[0]):
-            return []
-        batch = inputs[0].shape[0]
-        return [i for i, config in enumerate(self.configs()) if config.supports_batch(batch)]
-
-    def configs(self) -> tuple[Fp4MqaTactic, ...]:
-        return (_STATIC, *_TACTICS.get((self.heads, self.rows), ()))
-
-    def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1, **kwargs) -> torch.Tensor:
-        from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
-            CuteDSLFP4PagedMQALogitsRunner,
-        )
-
-        valid = self.get_valid_tactics(inputs, None)
-        if not valid or inputs[0].device.index != torch.cuda.current_device():
-            raise ValueError("FP4 MQA scheduling requires the current SM103 device")
-        if tactic == -1:
-            # The 4-WG tile trades register capacity for parallelism. Keep
-            # the wider packed tiles on the static path for long contexts.
-            config = _STATIC
-            if self.heads == 32:
-                config = _K2[0]
-            elif self.rows == 1:
-                config = _PACKED[1]
-            elif self.rows == 3 and self.width <= 4096:
-                config = _PACKED[2]
-        else:
-            config = self.configs()[tactic] if type(tactic) is int and tactic in valid else _STATIC
-        return CuteDSLFP4PagedMQALogitsRunner.forward(
-            *inputs[:7],
-            self.width,
-            row_heads=32,
-            block_max32_out=inputs[7] if self.emit_max else None,
-            row_visible=inputs[8] if self.emit_max else None,
-            tactic=config,
-        )
-
-    def run(self, inputs: list[torch.Tensor]) -> torch.Tensor:
-        tuner = AutoTuner.get()
-        if tuner.is_tuning_mode and torch.cuda.is_current_stream_capturing():
-            # Reuse the warmup winner without profiling or priming kernels inside capture.
-            shapes = tuple(t.size() for t in inputs)
-            tactic = tuner.profiling_cache.search_cache(
-                self.op, [self], shapes, self.tuning_config
-            )[2]
-        else:
-            _, tactic = tuner.choose_one(self.op, [self], self.tuning_config, inputs)
-        return self.forward(inputs, tactic=tactic)
+_K2 = (Fp4MqaTactic("2wg"), Fp4MqaTactic("4wg"))
+_PACKED = (_STATIC, _K2[1], Fp4MqaTactic("4wg", stream_store=True))
+FP4_MQA_TACTICS = {
+    (32, 3): (_STATIC, *_K2, *(t._replace(taper=True) for t in _K2)),
+    (64, 1): _PACKED,
+    (64, 2): (*_PACKED, _PACKED[2]._replace(evict_first=False)),
+    (64, 3): (*_PACKED, _PACKED[2]._replace(evict_first=False, double_buffer=True)),
+}
 
 
 class FP4MQALogitsKernel:
@@ -928,19 +841,19 @@ class FP4MQALogitsKernel:
 
         # CSA2 also uses DeepGEMM's pairwise sum for three unpacked rows.
         # Other callers keep the ordinary left-to-right 32-head reduction.
-        self.csa2_tactic = tactic is not None
+        self.relu24 = row_heads == 32
         # The static path pre-scales register weights only. Cache through
         # head 23 of the second query. On SM103, 56 cached weights also
         # avoid the slowdown seen with 60 or 64 for two packed rows.
-        if self.csa2_tactic and num_heads == 64 and next_n >= 2:
+        if self.relu24 and num_heads == 64 and next_n >= 2:
             self.block_max_w_cut = _max_num_w_in_reg(epi_dtype, next_n, num_heads) - (
                 32 + _RELU_FMA_HEADS
             )
-        self.paired_sum = self.split_rows > 1 or (self.csa2_tactic and num_heads == 32)
+        self.paired_sum = self.split_rows > 1 or (self.relu24 and num_heads == 32)
         tactic = tactic or _STATIC
-        self.fast_rows = tactic != _STATIC
-        if self.fast_rows and (
-            tactic not in _TACTICS.get((num_heads, next_n), ())
+        self.scheduled_rows = tactic != _STATIC
+        if self.scheduled_rows and (
+            tactic not in FP4_MQA_TACTICS.get((num_heads, next_n), ())
             or row_heads != 32
             or num_next_n_atoms != 1
             or self.uneven
@@ -954,16 +867,18 @@ class FP4MQALogitsKernel:
             or not use_relu_trick
             or torch.cuda.get_device_capability() != (10, 3)
         ):
-            raise ValueError("Unsupported SM103 FP32 paged MQA tactic")
-        self.four_wg = tactic.k2_mode == "4wg" or tactic.three_pipe == "1"
-        self.taper = tactic.v4_dws == "taper_90"
-        self.prefix_size = _MAX_DWS_BATCH + 1 if self.taper else 1
+            raise ValueError(
+                f"Unsupported {tactic} for {num_heads=} {next_n=} {row_heads=} {epi_dtype=}"
+            )
+        self.four_wg = tactic.mode == "4wg"
+        self.taper = tactic.taper
+        self.prefix_size = MAX_DWS_BATCH + 1 if self.taper else 1
         self.stream_store = tactic.stream_store
         self.cache_weights = not self.four_wg or next_n == 1
-        self.double_buffer = tactic.mid_opt and next_n == 3
-        self.kv_policy = 0 if tactic.mid_opt else _TMA_L2_EVICT_FIRST
-        self.math_regs = 112 if self.four_wg else (232 if self.fast_rows else 240)
-        self.spec_regs = 32 if self.fast_rows else 24
+        self.double_buffer = tactic.double_buffer
+        self.kv_policy = _TMA_L2_EVICT_FIRST if tactic.evict_first else 0
+        self.math_regs = 112 if self.four_wg else (232 if self.scheduled_rows else 240)
+        self.spec_regs = 32 if self.scheduled_rows else 24
         self.num_math_threads = 512 if self.four_wg else 256
         self.num_specialized_threads = 128
         self.threads_per_cta = self.num_math_threads + self.num_specialized_threads
@@ -1021,6 +936,15 @@ class FP4MQALogitsKernel:
             return (qa // na) * self.next_n + atom_token_offset(
                 qa, na, self.atom_base, self.atom_rem
             )
+
+    @cute.jit
+    def _load_q_stage(self, query, stage, barrier, loads):
+        """Load Q, its scales and its weights under one producer barrier."""
+        (atom, src, dst, mask), (sf, scales, s_scales), (w, weights, s_weights) = loads
+        q = self._q_tma_coord(query)
+        cute.copy(atom, src[None, 0, q], dst[None, stage], tma_bar_ptr=barrier, mcast_mask=mask)
+        cute.copy(sf, scales[None, q], s_scales[None, stage], tma_bar_ptr=barrier)
+        cute.copy(w, weights[None, q], s_weights[None, stage], tma_bar_ptr=barrier)
 
     def _q_tma_coord(self, qa):
         """TMA L-coordinate of the Q / SF-Q / weights stage for q_atom_idx.
@@ -1188,7 +1112,7 @@ class FP4MQALogitsKernel:
                     x2 = acc_vec[n0 + 2]
                     x3 = acc_vec[n0 + 3]
                     if cutlass.const_expr(
-                        self.use_relu_trick and (not self.csa2_tactic or h_g % 32 < _RELU_FMA_HEADS)
+                        self.use_relu_trick and (not self.relu24 or h_g % 32 < _RELU_FMA_HEADS)
                     ):
                         # 2*relu(x); w_cache is pre-halved at preload.
                         a0, a1 = cute.arch.add_packed_f32x2(
@@ -1198,10 +1122,10 @@ class FP4MQALogitsKernel:
                             (x2, x3), (abs(x2), abs(x3)), rnd=_RND_RN
                         )
                     else:
-                        a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=not self.csa2_tactic)
-                        a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=not self.csa2_tactic)
-                        a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=not self.csa2_tactic)
-                        a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=not self.csa2_tactic)
+                        a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=not self.relu24)
+                        a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=not self.relu24)
+                        a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=not self.relu24)
+                        a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=not self.relu24)
                     r0 = t * NUM_W_IN_REG + h_g
                     w0 = w_cache[r0]
                     w1 = w_cache[r0 + 1]
@@ -1239,10 +1163,10 @@ class FP4MQALogitsKernel:
                     x1 = acc_vec[n0 + 1]
                     x2 = acc_vec[n0 + 2]
                     x3 = acc_vec[n0 + 3]
-                    a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=not self.csa2_tactic)
-                    a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=not self.csa2_tactic)
-                    a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=not self.csa2_tactic)
-                    a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=not self.csa2_tactic)
+                    a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=not self.relu24)
+                    a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=not self.relu24)
+                    a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=not self.relu24)
+                    a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=not self.relu24)
                     w_i = t * num_heads + h_g
                     w0 = sw_col[w_i]
                     w1 = sw_col[w_i + 1]
@@ -1341,7 +1265,8 @@ class FP4MQALogitsKernel:
         return q, kv, end_q, end_kv
 
     @cute.jit
-    def _claim_tail(self, prefix, ticket, counter, lengths, batch):
+    def _claim_tail(self, tail):
+        prefix, ticket, counter, lengths, batch = tail
         # All roles have drained the same packet. Publish one claim to the CTA
         # and keep it live until every warp has read it, even for a one-tile tail.
         barrier = pipeline.NamedBarrier(barrier_id=4, num_threads=self.threads_per_cta)
@@ -1386,7 +1311,6 @@ class FP4MQALogitsKernel:
         group, barriers, acc_base, tile, copy_atom, q_pipe, weights = mma
         logits, maxima, visible = outputs
         lengths, batch, start_q, start_kv, end_q, end_kv = work
-        prefix, ticket, counter = tail
         ref = acc_base[(None, None, None, 0)][((None, None), 0, 0)]
         ref_epi = cute.flat_divide(ref, tile)
         copy = tcgen05.make_tmem_copy(copy_atom, ref_epi[(None, None, 0, 0)])
@@ -1462,9 +1386,7 @@ class FP4MQALogitsKernel:
             active = (q != end_q) | (kv != stop)
             if cutlass.const_expr(self.taper):
                 if not active:
-                    q, kv, end_q, stop, _, active = self._claim_tail(
-                        prefix, ticket, counter, lengths, batch
-                    )
+                    q, kv, end_q, stop, _, active = self._claim_tail(tail)
         if previous < batch:
             q_pipe.consumer_release(qs)
 
@@ -2103,7 +2025,7 @@ class FP4MQALogitsKernel:
             # See the FP8 kernel: pins the entry register count so ptxas keeps
             # the setmaxnreg pair (C7508 otherwise).
             min_blocks_per_mp=1,
-            use_pdl=self.fast_rows and self.use_pdl,
+            use_pdl=self.scheduled_rows and self.use_pdl,
         )
 
     @cute.kernel
@@ -2175,14 +2097,15 @@ class FP4MQALogitsKernel:
         # Early schedule metadata load: issue global loads ASAP so their
         # ~200-cycle L2 latency overlaps with subsequent prologue setup
         # (SMEM alloc, TMA partition, MMA fragment creation, etc.)
-        NUM_MATH_WG = 2  # kNumMathWarpGroups
+        NUM_MATH_WG = 2  # KV tiles per split, including when two math WGs share each tile.
         NUM_BLOCKS_PER_MMA = self.num_blocks_per_mma
-        if cutlass.const_expr(self.fast_rows and self.use_pdl):
+        if cutlass.const_expr(self.scheduled_rows and self.use_pdl):
             griddepcontrol_wait()
         smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         prefix = storage.prefix.data_ptr()
         ticket = storage.ticket.ptr
+        tail = (prefix, ticket, mScheduleMeta, mContextLens, batch_size)
         if cutlass.const_expr(self.taper):
             if warp_idx == 0:
                 self._split_prefix(prefix, mContextLens, batch_size)
@@ -2560,7 +2483,7 @@ class FP4MQALogitsKernel:
 
         # Epilogue setup
         c_layout = cutlass.tensor_utils.LayoutEnum.ROW_MAJOR
-        epi_sub_mn = (epi_tile[0], 32 if self.fast_rows else num_heads // num_epi_subtiles)
+        epi_sub_mn = (epi_tile[0], 32 if self.scheduled_rows else num_heads // num_epi_subtiles)
         copy_atom_t2r = sm100_utils.get_tmem_load_op(
             self.cta_tile_shape_mnk,
             c_layout,
@@ -2606,29 +2529,18 @@ class FP4MQALogitsKernel:
             cached_blks = [cutlass.Int32(0) for _ in range(NUM_BLOCKS_PER_MMA)]
             kv_blk_ptr = cutlass.Int32(32)  # force prefetch on first use
 
+            q_loads = (
+                (tma_atom_b, tBgB, tBsB, b_mcast_mask),
+                (tma_atom_sf_q, tSF_Q_gSF_Q, tSF_Q_sSF_Q),
+                (tma_atom_w, tWgW, tWsW),
+            )
             # Prefetch first Q before loop
             q_pipeline.producer_acquire(q_prod_state)
-            q_bar = q_pipeline.producer_get_barrier(q_prod_state)
-            q_l = self._q_tma_coord(next_q_idx)
-            cute.copy(
-                tma_atom_b,
-                tBgB[(None, 0, q_l)],
-                tBsB[(None, q_prod_state.index)],
-                tma_bar_ptr=q_bar,
-                mcast_mask=b_mcast_mask,
-            )
-            # SF_Q TMA load — under same q_bar as Q + W.
-            cute.copy(
-                tma_atom_sf_q,
-                tSF_Q_gSF_Q[(None, q_l)],
-                tSF_Q_sSF_Q[(None, q_prod_state.index)],
-                tma_bar_ptr=q_bar,
-            )
-            cute.copy(
-                tma_atom_w,
-                tWgW[(None, q_l)],
-                tWsW[(None, q_prod_state.index)],
-                tma_bar_ptr=q_bar,
+            self._load_q_stage(
+                next_q_idx,
+                q_prod_state.index,
+                q_pipeline.producer_get_barrier(q_prod_state),
+                q_loads,
             )
             q_prod_state.advance()
 
@@ -2643,57 +2555,17 @@ class FP4MQALogitsKernel:
                 if q_idx != q_idx_old:
                     kv_blk_ptr = cutlass.Int32(32)  # force re-prefetch
                     prefetch_next = q_idx + 1
-                    if prefetch_next < end_q_idx:
+                    if (prefetch_next < end_q_idx) | (
+                        (prefetch_next == end_q_idx) & (end_kv_idx > 0)
+                    ):
                         q_pipeline.producer_acquire(q_prod_state)
-                        q_bar = q_pipeline.producer_get_barrier(q_prod_state)
-                        q_l = self._q_tma_coord(prefetch_next)
-                        cute.copy(
-                            tma_atom_b,
-                            tBgB[(None, 0, q_l)],
-                            tBsB[(None, q_prod_state.index)],
-                            tma_bar_ptr=q_bar,
-                            mcast_mask=b_mcast_mask,
-                        )
-                        # SF_Q TMA load — under same q_bar.
-                        cute.copy(
-                            tma_atom_sf_q,
-                            tSF_Q_gSF_Q[(None, q_l)],
-                            tSF_Q_sSF_Q[(None, q_prod_state.index)],
-                            tma_bar_ptr=q_bar,
-                        )
-                        cute.copy(
-                            tma_atom_w,
-                            tWgW[(None, q_l)],
-                            tWsW[(None, q_prod_state.index)],
-                            tma_bar_ptr=q_bar,
+                        self._load_q_stage(
+                            prefetch_next,
+                            q_prod_state.index,
+                            q_pipeline.producer_get_barrier(q_prod_state),
+                            q_loads,
                         )
                         q_prod_state.advance()
-                    elif prefetch_next == end_q_idx:
-                        if end_kv_idx > 0:
-                            q_pipeline.producer_acquire(q_prod_state)
-                            q_bar = q_pipeline.producer_get_barrier(q_prod_state)
-                            q_l = self._q_tma_coord(prefetch_next)
-                            cute.copy(
-                                tma_atom_b,
-                                tBgB[(None, 0, q_l)],
-                                tBsB[(None, q_prod_state.index)],
-                                tma_bar_ptr=q_bar,
-                                mcast_mask=b_mcast_mask,
-                            )
-                            # SF_Q TMA load — under same q_bar.
-                            cute.copy(
-                                tma_atom_sf_q,
-                                tSF_Q_gSF_Q[(None, q_l)],
-                                tSF_Q_sSF_Q[(None, q_prod_state.index)],
-                                tma_bar_ptr=q_bar,
-                            )
-                            cute.copy(
-                                tma_atom_w,
-                                tWgW[(None, q_l)],
-                                tWsW[(None, q_prod_state.index)],
-                                tma_bar_ptr=q_bar,
-                            )
-                            q_prod_state.advance()
 
                 # Block table prefetch for group 0.
                 # Each lane loads num_blocks_per_mma physical block indices
@@ -2705,7 +2577,7 @@ class FP4MQALogitsKernel:
                         base_phys = prefetch_kv * NUM_BLOCKS_PER_MMA
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
                             page = base_phys + i
-                            if cutlass.const_expr(self.csa2_tactic and i > 0):
+                            if cutlass.const_expr(i > 0):
                                 # An odd final 64-token page only fills half the tile.
                                 page = min(page, mBlockTable.shape[1] - 1)
                             cached_blks[i] = mBlockTable[(self._atom_seq(q_idx), page)]
@@ -2754,34 +2626,16 @@ class FP4MQALogitsKernel:
                 if cutlass.const_expr(self.taper):
                     if not has_work:
                         next_q_idx, next_kv_idx, end_q_idx, end_kv_idx, next_num_kv, has_work = (
-                            self._claim_tail(
-                                prefix, ticket, mScheduleMeta, mContextLens, batch_size
-                            )
+                            self._claim_tail(tail)
                         )
                         kv_blk_ptr = Int32(32)
                         if has_work and next_q_idx != q_idx:
                             q_pipeline.producer_acquire(q_prod_state)
-                            q_bar = q_pipeline.producer_get_barrier(q_prod_state)
-                            q_l = self._q_tma_coord(next_q_idx)
-                            cute.copy(
-                                tma_atom_b,
-                                tBgB[(None, 0, q_l)],
-                                tBsB[(None, q_prod_state.index)],
-                                tma_bar_ptr=q_bar,
-                                mcast_mask=b_mcast_mask,
-                            )
-                            # SF_Q TMA load — under same q_bar as Q + W.
-                            cute.copy(
-                                tma_atom_sf_q,
-                                tSF_Q_gSF_Q[(None, q_l)],
-                                tSF_Q_sSF_Q[(None, q_prod_state.index)],
-                                tma_bar_ptr=q_bar,
-                            )
-                            cute.copy(
-                                tma_atom_w,
-                                tWgW[(None, q_l)],
-                                tWsW[(None, q_prod_state.index)],
-                                tma_bar_ptr=q_bar,
+                            self._load_q_stage(
+                                next_q_idx,
+                                q_prod_state.index,
+                                q_pipeline.producer_get_barrier(q_prod_state),
+                                q_loads,
                             )
                             q_prod_state.advance()
                         # Re-arm the next-query prefetch even when the new
@@ -2825,7 +2679,7 @@ class FP4MQALogitsKernel:
                         base_phys = prefetch_kv * NUM_BLOCKS_PER_MMA
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
                             page = base_phys + i
-                            if cutlass.const_expr(self.csa2_tactic and i > 0):
+                            if cutlass.const_expr(i > 0):
                                 # An odd final 64-token page only fills half the tile.
                                 page = min(page, mBlockTable.shape[1] - 1)
                             cached_blks[i] = mBlockTable[(self._atom_seq(q_idx), page)]
@@ -2874,9 +2728,7 @@ class FP4MQALogitsKernel:
                 if cutlass.const_expr(self.taper):
                     if not has_work:
                         next_q_idx, next_kv_idx, end_q_idx, end_kv_idx, next_num_kv, has_work = (
-                            self._claim_tail(
-                                prefix, ticket, mScheduleMeta, mContextLens, batch_size
-                            )
+                            self._claim_tail(tail)
                         )
                         kv_blk_ptr = Int32(32)
 
@@ -3079,9 +2931,7 @@ class FP4MQALogitsKernel:
                                 end_kv_idx,
                                 next_num_kv,
                                 has_work,
-                            ) = self._claim_tail(
-                                prefix, ticket, mScheduleMeta, mContextLens, batch_size
-                            )
+                            ) = self._claim_tail(tail)
 
         elif is_umma_warp_1:
             # UMMA warp for group 1
@@ -3239,9 +3089,7 @@ class FP4MQALogitsKernel:
                                 end_kv_idx,
                                 next_num_kv,
                                 has_work,
-                            ) = self._claim_tail(
-                                prefix, ticket, mScheduleMeta, mContextLens, batch_size
-                            )
+                            ) = self._claim_tail(tail)
 
         elif is_math_warp:
             cute.arch.warpgroup_reg_alloc(self.math_regs)
@@ -3265,7 +3113,7 @@ class FP4MQALogitsKernel:
             local_tidx = tidx % 128
             cC = cute.make_identity_tensor(epi_sub_mn)
 
-            if cutlass.const_expr(self.fast_rows):
+            if cutlass.const_expr(self.scheduled_rows):
                 group = warpgroup_idx // 2 if cutlass.const_expr(self.four_wg) else warpgroup_idx
                 barriers = storage.umma_mbar_0.data_ptr()
                 if group == 1:
@@ -3277,7 +3125,7 @@ class FP4MQALogitsKernel:
                     (group, barriers, acc_base, epi_sub_mn, copy_atom_t2r, q_pipeline, sW),
                     (mLogits, mBlockMax32, mRowVisible),
                     (mContextLens, batch_size, start_q, start_kv_half, end_q_idx, end_kv_half),
-                    (prefix, ticket, mScheduleMeta),
+                    tail,
                 )
                 if cutlass.const_expr(self.four_wg):
                     # K2 splits three rows 2+1. Packed queries split evenly.
@@ -3440,7 +3288,7 @@ class FP4MQALogitsKernel:
                                 if cutlass.const_expr(
                                     self.epi_dtype == cutlass.Float32
                                     and self.use_relu_trick
-                                    and (not self.csa2_tactic or w_j % 32 < _RELU_FMA_HEADS)
+                                    and (not self.relu24 or w_j % 32 < _RELU_FMA_HEADS)
                                 ):
                                     w_val = w_val * 0.5
                                 w_cache[t_i * NUM_W_IN_REG + w_j] = w_val
@@ -4258,7 +4106,7 @@ class FP4MQALogitsKernel:
                                 if cutlass.const_expr(
                                     self.epi_dtype == cutlass.Float32
                                     and self.use_relu_trick
-                                    and (not self.csa2_tactic or w_j % 32 < _RELU_FMA_HEADS)
+                                    and (not self.relu24 or w_j % 32 < _RELU_FMA_HEADS)
                                 ):
                                     w_val = w_val * 0.5
                                 w_cache[t_i * NUM_W_IN_REG + w_j] = w_val

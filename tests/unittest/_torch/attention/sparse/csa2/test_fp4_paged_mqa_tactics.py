@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check SM103 CSA2 scheduling against the original 32-head DeepGEMM scorer."""
 
+from unittest.mock import patch as spy
+
 import pytest
 import torch
 
@@ -45,12 +47,10 @@ def _inputs(next_n: int, batch: int, width: int) -> list[torch.Tensor]:
 )
 @pytest.mark.parametrize("next_n", [2, 3, 4, 6])
 def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import fp4_mqa
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import split_row_logits_heads
     from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
         DISABLE_SM103_INDEXER_ENV,
-    )
-    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.fp4_paged_mqa_logits import (
-        Fp4PagedMqaLogitsRunner,
     )
 
     monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
@@ -68,7 +68,7 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
     pages[table[0, :1], :4096] = 0x22
     pages[table[0, :1], 4096:] = 187
     sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-    runner = Fp4PagedMqaLogitsRunner(q.shape[2], q.shape[1], width, sms, True)
+    runner = fp4_mqa.Fp4PagedMqaLogitsRunner(q, width)
     causal = visible.view(batch, next_n)
     ref = deep_gemm.fp8_fp4_paged_mqa_logits(
         (q.view(torch.int8).view(batch, next_n, 32, 64), scales.view(batch, next_n, 32)),
@@ -100,27 +100,27 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
     assert len(valid) == {2: 3, 3: 5, 4: 4, 6: 4}[next_n]
     if next_n in (2, 3):
         args = next_n, 32, batch, width, 512, 2048
-        assert split_row_logits_heads(*args, device=q.device) == 32
-        assert split_row_logits_heads(*args) == 0
-        assert split_row_logits_heads(*args, device=torch.device("cpu")) == 0
+        assert split_row_logits_heads(*args, q.device, native_rows=True) == 32
+        assert split_row_logits_heads(*args, q.device) == 0
+        assert split_row_logits_heads(*args, torch.device("cpu"), native_rows=True) == 0
         with monkeypatch.context() as patch:
             patch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
             assert runner.get_valid_tactics(inputs, None) == []
-            assert split_row_logits_heads(*args, device=q.device) == 0
+            assert split_row_logits_heads(*args, q.device, native_rows=True) == 0
     if next_n == 3:
         from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
 
-        limit = Fp4PagedMqaLogitsRunner(32, 3, 256, sms, False)
         small = _inputs(3, 1025, 256)[:7]
+        limit = fp4_mqa.Fp4PagedMqaLogitsRunner(small[0], 256)
         assert limit.get_valid_tactics(_inputs(3, 1024, 256)[:7], None) == valid
         assert limit.get_valid_tactics(small, None) == [0, 1, 2]
         with pytest.raises(ValueError, match="schedule capacity"):
             ops.CuteDSLFP4PagedMQALogitsRunner.forward(
-                *small, 256, row_heads=32, tactic=limit.configs()[3]
+                *small, 256, row_heads=32, tactic=limit.configs[3]
             )
     for tactic in valid:
         check(runner(inputs, tactic=tactic))
-        if runner.configs()[tactic].v4_dws != "0":
+        if runner.configs[tactic].taper:
             # Grow the last request by one split after capture. Each replay must reset the ticket.
             lengths[-1] -= 256
             causal[-1] -= 256
@@ -134,33 +134,33 @@ def test_fp4_paged_mqa_tactics(next_n: int, monkeypatch: pytest.MonkeyPatch) -> 
             dynamic.replay()
             check(replayed)
 
-    def production() -> torch.Tensor:
-        return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
-            *inputs[:7], width, row_heads=32, block_max32_out=maxima, row_visible=visible
-        )
-
-    check(production())
+    lower = fp4_mqa.CuteDSLFP4PagedMQALogitsRunner
+    with spy.object(lower, "forward", wraps=lower.forward) as launch:
+        check(runner.run(inputs))
+        default = runner.configs[{2: 2, 3: 1, 4: 0, 6: 0}[next_n]]
+        assert launch.call_args.kwargs["tactic"] == default
+    if next_n == 6:
+        with spy.object(lower, "forward") as launch:
+            fp4_mqa.Fp4PagedMqaLogitsRunner(q, width + 1).run(inputs)
+            assert launch.call_args.kwargs["tactic"] == default
     with autotune():
-        check(production())
-    _, selected = AutoTuner.get().choose_one(runner.op, [runner], runner.tuning_config, inputs)
+        check(runner.run(inputs))
+    tuner = AutoTuner.get()
+    assert not tuner.stats.failed_profiling_count.get(runner.op)
+    _, selected = tuner.choose_one(runner.op, [runner], runner.tuning_config, inputs)
     assert selected in valid
-    # A capture nested in a tuning scope must also use the cached winner.
-    observed = []
-    forward = Fp4PagedMqaLogitsRunner.forward
-
-    def record(self, tensors, *, tactic=-1, **kwargs):
-        observed.append(tactic)
-        return forward(self, tensors, tactic=tactic, **kwargs)
-
-    monkeypatch.setattr(Fp4PagedMqaLogitsRunner, "forward", record)
     for tuning in (False, True):
         graph = torch.cuda.CUDAGraph()
-        with autotune(tune_mode=tuning), torch.cuda.graph(graph):
-            captured = production()
+        with spy.object(lower, "forward", wraps=lower.forward) as launch:
+            with autotune(tune_mode=tuning), torch.cuda.graph(graph):
+                captured = runner.run(inputs)
+            assert (
+                launch.call_count == 1
+                and launch.call_args.kwargs["tactic"] == runner.configs[selected]
+            )
         for _ in range(2):
             graph.replay()
             check(captured)
-    assert observed == [selected, selected]
     # Older DeepGEMM wheels lack the first-24-head ReLU patch. Check the
     # overflow side of the boundary directly on a replay with updated scales.
     sf[0, 23] = 187

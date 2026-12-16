@@ -717,15 +717,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         so replays see newly published keys. Reindex layers gather each context
         request's prefix. All descriptors ride one upload.
         """
-        from tensorrt_llm._utils import get_sm_version
-
         from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET, _split_prefill_queries
 
         layout = self.kv_cache_manager.layout
         ranges = self.csa2_request_query_ranges
         contexts = self.csa2_num_context_requests
         starts = self.csa2_request_start_positions
-        sm = self.indexer_sm if contexts < len(ranges) else get_sm_version()
+        sm = self.indexer_sm
         decoded = layout.index_head_dim != 128 or sm < 100
         native_decode = 100 <= sm < 110 and 1 <= layout.index_heads <= 64 and not decoded
         requests = contexts if native_decode else len(ranges)

@@ -28,6 +28,7 @@ def _prepare_sm103(monkeypatch: pytest.MonkeyPatch, *, require_native: bool = Tr
 
 def _tie_only(old, new, scores):
     """Rows of two increasing selections differ only by entries scoring the new k-th score."""
+    assert torch.equal((old >= 0).sum(1), (new >= 0).sum(1))
     for row in (old != new).any(1).nonzero().flatten().tolist():
         a = set(old[row][old[row] >= 0].tolist())
         b = set(new[row][new[row] >= 0].tolist())

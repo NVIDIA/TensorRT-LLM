@@ -13350,13 +13350,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
     # ------------------------------------------------------------------ #
 
     from ..attention.kernels.blackwell.paged_mqa_logits.fp4_paged_mqa_logits import (
-        Fp4MqaTactic, Fp4PagedMqaLogitsRunner)
+        MAX_DWS_BATCH, Fp4MqaTactic, _target_is_rubin)
 
     @functools.cache
-    def _fp4_mqa_num_sms(device: torch.device) -> int:
+    def fp4_mqa_num_sms(device: torch.device) -> int:
+        """Return the SM count for the query device after validating the CuTe target."""
         props = torch.cuda.get_device_properties(device)
-        if props.major != 10:
-            raise ValueError("FP4 paged MQA logits require an SM100 family GPU")
+        if props.major != 10 or (props.minor >= 7) != _target_is_rubin():
+            raise ValueError(
+                f"FP4 MQA needs a matching CuTe target for {device} (SM{props.major}{props.minor})"
+            )
         return props.multi_processor_count
 
     class CuteDSLFP4PagedMQALogitsRunner:
@@ -13678,6 +13681,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 num_epi_subtiles: epilogue sub-tile count (1, 2, or 4)
                 epi_dtype: epilogue compute dtype
                 output_dtype: output logits dtype
+                tactic: optional SM103 FP32 schedule. Tapering raises ValueError
+                    above 1024 requests. A cold capture raises RuntimeError.
                 row_heads: when nonzero, each H-head query row holds H / row_heads
                     rows of row_heads heads, each its own logits row (FP32, one
                     epilogue sub-tile, no emission); block_table rows may be strided.
@@ -13705,6 +13710,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             eager / CUDA-graph only.
             """
             B, next_n, H, half_D = q.shape
+            if q.device.index != torch.cuda.current_device():
+                raise ValueError(f"Select {q.device} before launching FP4 MQA")
+            num_sms = fp4_mqa_num_sms(q.device)
             if row_heads:
                 if (H % row_heads or num_next_n_atoms != 1 or atom is not None
                         or num_epi_subtiles != 1 or epi_dtype != torch.float32
@@ -13725,8 +13733,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             compute_block_kv = 128
             num_phys_blocks = kv_fused.shape[0]
             if tactic is not None and not tactic.supports_batch(B):
-                raise ValueError("Batch exceeds the FP4 MQA schedule capacity")
-            num_sms = _fp4_mqa_num_sms(q.device)
+                raise ValueError(
+                    f"Batch {B} exceeds the FP4 MQA schedule capacity {MAX_DWS_BATCH}"
+                )
 
             # Reshape Q: [B, next_n, H, D/2] -> [B, N, D/2] -> [N, D/2, B]
             # NOTE: do NOT call .contiguous() — that would repack memory and
@@ -13967,7 +13976,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     emit_block_max=emit_block_max,
                     tactic=tactic)
             compiled = cls.kernel_cache[key]
-            if tactic is not None and tactic.v4_dws == "taper_90":
+            if tactic is not None and tactic.taper:
                 # A private ticket replaces the static schedule. Capture the
                 # reset so replays never share work with a previous launch.
                 schedule_meta = torch.zeros((1, 2),
@@ -14019,7 +14028,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        num_sms = _fp4_mqa_num_sms(q.device)
         if num_epi_subtiles not in (1, 2, 4):
             raise ValueError(
                 f"num_epi_subtiles must be one of (1, 2, 4), got {num_epi_subtiles}"
@@ -14040,53 +14048,36 @@ if IS_CUTLASS_DSL_AVAILABLE:
             f"epi_dtype={epi_dtype} output_dtype={output_dtype}",
             key="cute_dsl_fp4_paged_mqa_logits_inputs",
         )
-        if (row_heads == 32 and Fp4PagedMqaLogitsRunner.supports(q)
-                and q.shape[3] == 64 and kv_fused.shape[1] == 64
-                and num_next_n_atoms == num_epi_subtiles == 1 and atom is None
-                and epi_dtype == output_dtype == weights.dtype == torch.float32
-                and not remove_online_sf_transpose and block_max_out is None
-                and seed_thr is None and cand_out is None
-                and (block_max32_out is None) == (row_visible is None)):
-            inputs = [
-                q, sf_q, kv_fused, weights, context_lens, block_table,
-                schedule_meta
-            ]
-            if block_max32_out is not None:
-                inputs.extend((block_max32_out, row_visible))
-            runner = Fp4PagedMqaLogitsRunner(q.shape[2], q.shape[1],
-                                             max_context_len, num_sms,
-                                             block_max32_out is not None)
-            with torch.cuda.device(q.device):
-                return runner.run(inputs)
-        ret = CuteDSLFP4PagedMQALogitsRunner.forward(
-            q,
-            sf_q,
-            kv_fused,
-            weights,
-            context_lens,
-            block_table,
-            schedule_meta,
-            max_context_len,
-            num_epi_subtiles=num_epi_subtiles,
-            epi_dtype=epi_dtype,
-            output_dtype=output_dtype,
-            remove_online_sf_transpose=remove_online_sf_transpose,
-            emit_block_meta=block_max_out is not None,
-            emit_hit_stats=False,
-            block_max_out=block_max_out,
-            emit_seed_counts=seed_thr is not None,
-            seed_thr=seed_thr,
-            emit_cand_bucketed=cand_out is not None,
-            accept_cap=accept_cap,
-            cand_out=cand_out,
-            cand_idx_out=cand_idx_out,
-            cand_ctl_out=cand_ctl_out,
-            cand_cur_out=cand_cur_out,
-            num_next_n_atoms=num_next_n_atoms,
-            atom=atom,
-            row_heads=row_heads,
-            block_max32_out=block_max32_out,
-            row_visible=row_visible)
+        with torch.cuda.device(q.device):
+            ret = CuteDSLFP4PagedMQALogitsRunner.forward(
+                q,
+                sf_q,
+                kv_fused,
+                weights,
+                context_lens,
+                block_table,
+                schedule_meta,
+                max_context_len,
+                num_epi_subtiles=num_epi_subtiles,
+                epi_dtype=epi_dtype,
+                output_dtype=output_dtype,
+                remove_online_sf_transpose=remove_online_sf_transpose,
+                emit_block_meta=block_max_out is not None,
+                emit_hit_stats=False,
+                block_max_out=block_max_out,
+                emit_seed_counts=seed_thr is not None,
+                seed_thr=seed_thr,
+                emit_cand_bucketed=cand_out is not None,
+                accept_cap=accept_cap,
+                cand_out=cand_out,
+                cand_idx_out=cand_idx_out,
+                cand_ctl_out=cand_ctl_out,
+                cand_cur_out=cand_cur_out,
+                num_next_n_atoms=num_next_n_atoms,
+                atom=atom,
+                row_heads=row_heads,
+                block_max32_out=block_max32_out,
+                row_visible=row_visible)
         # with emission on the runner returns a tuple; the op returns
         # logits only (emission buffers are caller-owned)
         return ret[0] if isinstance(ret, tuple) else ret
