@@ -1557,7 +1557,7 @@ def tmem_st_32x32b_x8_x4_scaled(a0, a1, a2, a3, vals, fs, *, loc=None, ip=None):
     )
 
 
-class SparseMlaAttentionSM103V4(SparseMlaAttentionGB300):
+class SparseMlaGlobalSM103(SparseMlaAttentionGB300):
     """Compute staged generation attention and store grouped MXFP8 output directly.
 
     The first two score tiles share a maximum. Keep the second tile in registers
@@ -1852,7 +1852,7 @@ class SparseMlaAttentionSM103V4(SparseMlaAttentionGB300):
                 tokens,
             )
 
-        # Wait for all output warps before V4 overlaps the dependent setup with TMEM release.
+        # Wait for all output warps before the global kernel signals dependent work.
         cute.arch.sync_threads()
         if cutlass.const_expr(self.pdl and not self.swa):
             griddep_launch_dependents()
@@ -2524,12 +2524,12 @@ class SparseMlaAttentionSM103V4(SparseMlaAttentionGB300):
             st_global_noalloc_b32(_saddr, e_pair | (e_hi << 16))
 
 
-SparseMlaAttentionSM103V4.kernel.set_name_prefix(
-    SparseMlaAttentionSM103V4.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+SparseMlaGlobalSM103.kernel.set_name_prefix(
+    SparseMlaGlobalSM103.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )
 
 
-class SparseMlaSwa128SM103(SparseMlaAttentionSM103V4):
+class SparseMlaSwa128SM103(SparseMlaGlobalSM103):
     """Use two Q buffers and three KV stages for lists of at most two tiles.
 
     Both tiles use the same maximum. The PV and correction warps need no rescale barriers.

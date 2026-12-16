@@ -40,8 +40,8 @@ def sparse_mla_attention_gb300(
     (padding rows zero), from ``positions`` int32 ``[T]`` and the layer's inverse-RoPE ``rope_table`` FP32
     ``[max_pos, 2, 32]`` (cos, sin).
 
-    V4 uses ``work_counter`` for at least 512 queries. Supply a private 32-bit integer
-    on the query device for each concurrent launch. The kernel returns it to zero.
+    The global kernel uses ``work_counter`` for batches of at least 512 queries.
+    Supply a private 32-bit integer on the query device for each concurrent launch. The kernel returns it to zero.
     Static schedules ignore this argument.
 
     ``pdl``: launch with a programmatic edge to the preceding kernel; the kernel's setup runs before it waits for
@@ -131,8 +131,8 @@ def sparse_mla_attention_gb300(
     # meet the TMA contract without meeting this stronger alignment.
     direct = rope and (major, minor) == (10, 3) and out_fp8.data_ptr() % 32 == 0
     use_swa128_mx8 = direct and indices.shape[1] <= 128
-    use_v4 = direct and not use_swa128_mx8
-    dyn_steal = use_v4 and tokens >= 512 and work_counter is not None
+    use_global_mx8 = direct and not use_swa128_mx8
+    dyn_steal = use_global_mx8 and tokens >= 512 and work_counter is not None
     inputs = (
         make_ptr(cutlass.Float8E4M3FN, q.data_ptr(), gmem, assumed_align=16),
         make_ptr(cutlass.Float8E4M3FN, bank_ptr, gmem, assumed_align=16),
@@ -178,7 +178,7 @@ def sparse_mla_attention_gb300(
             make_ptr(cutlass.Int32, counter.data_ptr(), gmem, assumed_align=4),
             *launch,
         )
-        kernel = _k.SparseMlaSwa128SM103 if use_swa128_mx8 else _k.SparseMlaAttentionSM103V4
+        kernel = _k.SparseMlaSwa128SM103 if use_swa128_mx8 else _k.SparseMlaGlobalSM103
     else:
         out_ptr = make_ptr(
             cutlass.BFloat16, (out_fp8 if rope else out).data_ptr(), gmem, assumed_align=16
@@ -192,8 +192,8 @@ def sparse_mla_attention_gb300(
             raise RuntimeError("Compile the sm_103 sparse MLA kernel before CUDA graph capture")
         if use_swa128_mx8:
             op = _k.SparseMlaSwa128SM103(arch, pdl=pdl)
-        elif use_v4:
-            op = _k.SparseMlaAttentionSM103V4(arch, pdl=pdl, dyn_steal=dyn_steal)
+        elif use_global_mx8:
+            op = _k.SparseMlaGlobalSM103(arch, pdl=pdl, dyn_steal=dyn_steal)
         else:
             op = _k.SparseMlaAttentionGB300(arch, epi=epi, pdl=pdl)
         fn = _COMPILED[key] = cute.compile(op, *args)
