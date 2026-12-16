@@ -144,7 +144,7 @@ class RequestError(RuntimeError):
     ''' The error raised when the request is failed. '''
 
 
-class RequestRejected(RequestError):
+class RequestRejectedError(RequestError):
     """The error raised when a request is invalid for this engine; a client error."""
 
 

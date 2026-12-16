@@ -3536,7 +3536,7 @@ def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
     from queue import Queue
 
     from tensorrt_llm.executor import GenerationRequest, GenerationResult
-    from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.executor.utils import EngineDeadError, RequestRejectedError
     from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
     from tensorrt_llm.llmapi.llm import LLM
     from tensorrt_llm.sampling_params import SamplingParams
@@ -3554,6 +3554,11 @@ def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
             )
 
     _RemoteArgsLLM()._check_arguments(20000, SamplingParams(max_tokens=4), is_gen_only=False)
+    # A local frontend refuses the same prompt as a client error.
+    local = _RemoteArgsLLM()
+    local._is_remote_engine_frontend = False
+    with pytest.raises(RequestRejectedError, match="should not exceed max_num_tokens"):
+        local._check_arguments(20000, SamplingParams(max_tokens=4), is_gen_only=False)
 
     # arrival_time_ns is a same-machine stamp: only Unix-socket endpoints receive it.
     for endpoint, expected in (

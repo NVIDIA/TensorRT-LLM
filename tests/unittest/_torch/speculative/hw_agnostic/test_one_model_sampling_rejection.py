@@ -51,7 +51,7 @@ from tensorrt_llm._torch.speculative.spec_sampler_base import (
     penalty_unsupported_reason,
     verifies_through_edit_pass,
 )
-from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.utils import RequestError, RequestRejectedError
 from tensorrt_llm.llmapi import LLM
 from tensorrt_llm.llmapi.llm_args import (
     DSparkDecodingConfig,
@@ -158,7 +158,7 @@ def test_check_arguments_raises_before_submission_under_sa(name, kwargs, expecte
     """SA is one-engine, so the request must fail while generate_async is
     still synchronous -- that is what turns the aborted stream into a 4xx."""
     spec_config = SADecodingConfig(max_draft_len=4, max_matching_ngram_size=-1)
-    with pytest.raises(RequestError) as excinfo:
+    with pytest.raises(RequestRejectedError) as excinfo:
         _check_arguments(spec_config, SamplingParams(**kwargs))
     assert str(excinfo.value) == expected
 

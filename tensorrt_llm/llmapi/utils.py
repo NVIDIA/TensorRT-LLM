@@ -55,8 +55,11 @@ def print_traceback_on_error(func):
         try:
             return func(*args, **kwargs)
         except Exception as e:
+            # Imported here: executor.utils imports this module.
+            from ..executor.utils import RequestRejectedError
             logger_debug(f"Exception in {func.__name__}: {e}\n", "red")
-            traceback.print_exc()
+            if not isinstance(e, RequestRejectedError):  # a client error
+                traceback.print_exc()
             raise e
 
     return wrapper

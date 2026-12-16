@@ -51,7 +51,7 @@ from tensorrt_llm.executor.request import (PROFILE_ALREADY_IN_PROGRESS,
                                            PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
-                                         RequestRejected,
+                                         RequestRejectedError,
                                          is_context_length_exceeded_message)
 from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
@@ -1625,6 +1625,18 @@ class OpenAIServer(_VideoRoutesMixin):
                                        code=code)
         return JSONResponse(content=error_response.model_dump(),
                             status_code=status_code.value)
+
+    def _request_error_response(self, e: Exception) -> Response:
+        """Log a failed request once and map it to an error response.
+
+        A rejected request is a client error, so it logs one line without a
+        traceback.
+        """
+        if isinstance(e, RequestRejectedError):
+            logger.warning(f"Request rejected: {e}")
+        else:
+            logger.error(traceback.format_exc())
+        return self._create_error_response_for_exception(e)
 
     def _create_error_response_for_exception(
             self,
@@ -3416,13 +3428,8 @@ class OpenAIServer(_VideoRoutesMixin):
             signal.raise_signal(signal.SIGINT)
         except ValueError as e:
             return self._create_error_response_for_exception(e)
-        except RequestRejected as e:
-            # A client error, so one line without a traceback.
-            logger.warning(f"Request rejected: {e}")
-            return self._create_error_response_for_exception(e)
         except Exception as e:
-            logger.error(traceback.format_exc())
-            return self._create_error_response_for_exception(e)
+            return self._request_error_response(e)
         finally:
             _record_input_processing("total", input_started)
 
@@ -3873,13 +3880,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # If internal executor error is raised, shutdown the server
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
-        except RequestRejected as e:
-            # A client error, so one line without a traceback.
-            logger.warning(f"Request rejected: {e}")
-            return self._create_error_response_for_exception(e)
         except Exception as e:
-            logger.error(traceback.format_exc())
-            return self._create_error_response_for_exception(e)
+            return self._request_error_response(e)
         finally:
             _record_input_processing("total", input_started)
 
@@ -4135,13 +4137,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # If internal executor error is raised, shutdown the server
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
-        except RequestRejected as e:
-            # A client error, so one line without a traceback.
-            logger.warning(f"Request rejected: {e}")
-            return self._create_error_response_for_exception(e)
         except Exception as e:
-            logger.error(traceback.format_exc())
-            return self._create_error_response_for_exception(e)
+            return self._request_error_response(e)
         finally:
             # A later prompt can fail or be cancelled while earlier requests
             # are running. Keep them alive only once the response is ready.
@@ -4317,10 +4314,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
         except ValueError as e:
             return self._create_error_response_for_exception(e)
-        except RequestRejected as e:
-            # A client error, so one line without a traceback.
-            logger.warning(f"Request rejected: {e}")
-            return self._create_error_response_for_exception(e)
+        except RequestRejectedError as e:
+            return self._request_error_response(e)
         except Exception as e:
             logger.error("Error in harmony chat completion: %s", e)
             logger.debug("Error details: %s", traceback.format_exc())
@@ -4661,13 +4656,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # If internal executor error is raised, shutdown the server
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
-        except RequestRejected as e:
-            # A client error, so one line without a traceback.
-            logger.warning(f"Request rejected: {e}")
-            return self._create_error_response_for_exception(e)
         except Exception as e:
-            logger.error(traceback.format_exc())
-            return self._create_error_response_for_exception(e)
+            return self._request_error_response(e)
 
         finally:
             _record_input_processing("total", input_started)

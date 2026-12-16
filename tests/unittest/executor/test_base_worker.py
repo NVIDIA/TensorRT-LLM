@@ -43,7 +43,7 @@ from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.executor.logprobs import LogProbsResult
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
 from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
-                                         RequestRejected,
+                                         RequestRejectedError,
                                          context_length_exceeded_message)
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
@@ -469,11 +469,22 @@ def test_helix_v2_generation_budget_at_sequence_limit():
         prompt_token_ids=[1] * 1024,
         sampling_params=SamplingParams(max_tokens=1)).set_id(3)
 
-    with pytest.raises(RequestError) as error:
+    with pytest.raises(RequestRejectedError) as error:
         worker._enqueue_request(request)
 
     assert str(error.value) == context_length_exceeded_message(1024, 1024)
     worker.engine.enqueue_request.assert_not_called()
+
+    # A prompt that generates nothing may fill max_seq_len, but no more.
+    worker.engine.is_generation_model = False
+    request = GenerationRequest(
+        prompt_token_ids=[1] * 1025,
+        sampling_params=SamplingParams(max_tokens=1)).set_id(5)
+    with pytest.raises(RequestRejectedError) as error:
+        worker._enqueue_request(request)
+    assert str(error.value) == context_length_exceeded_message(1024, 1025)
+    worker.engine.enqueue_request.assert_not_called()
+    worker.engine.is_generation_model = True
 
     request = GenerationRequest(
         prompt_token_ids=[1] * 1023,
@@ -953,7 +964,7 @@ def test_prompt_adapter_rejected_before_loading_or_changing_tokens() -> None:
             prompt_adapter_request=object())
     request.id = 1
     # An unsupported adapter must fail before accessing any worker resources.
-    with pytest.raises(RequestRejected,
+    with pytest.raises(RequestRejectedError,
                        match="Prompt adapters are not supported"):
         BaseWorker._enqueue_request((SimpleNamespace()), request)
 
@@ -964,7 +975,7 @@ def test_prompt_adapter_rejected_before_loading_or_changing_tokens() -> None:
     worker._get_logprob_params.return_value = None
     worker._enqueue_request.side_effect = lambda req: BaseWorker._enqueue_request(
         (worker), req)
-    with pytest.raises(RequestRejected,
+    with pytest.raises(RequestRejectedError,
                        match="Prompt adapters are not supported"):
         BaseWorker.submit((worker), request)
     assert worker._results == {}
@@ -1111,7 +1122,7 @@ def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
     proxy._get_logprob_params.return_value = None
 
     if unsupported_adapter:
-        with pytest.raises(RequestRejected,
+        with pytest.raises(RequestRejectedError,
                            match="Prompt adapters are not supported"):
             executor_class.submit(proxy, request)
         proxy.rpc_client.submit.assert_not_called()
@@ -1303,7 +1314,8 @@ def test_generation_first_rejects_generation_logits(
     ).set_id(11)
 
     if schedule_style == "GENERATION_FIRST":
-        with pytest.raises(RequestRejected, match="return_generation_logits"):
+        with pytest.raises(RequestRejectedError,
+                           match="return_generation_logits"):
             worker._enqueue_request(request)
         assert not captured
     else:
@@ -1459,7 +1471,7 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
     if match is None:
         BaseWorker._check_prompt_embeds(worker, request)
     else:
-        with pytest.raises(RequestRejected, match=match):
+        with pytest.raises(RequestRejectedError, match=match):
             BaseWorker._check_prompt_embeds(worker, request)
 
 
@@ -1493,7 +1505,8 @@ def test_prompt_embeds_disaggregated_deployment_checks(
     if v2:
         BaseWorker._check_prompt_embeds(worker, request)
     else:
-        with pytest.raises(RequestRejected, match="use_kv_cache_manager_v2"):
+        with pytest.raises(RequestRejectedError,
+                           match="use_kv_cache_manager_v2"):
             BaseWorker._check_prompt_embeds(worker, request)
 
 
@@ -1519,7 +1532,7 @@ def test_prompt_embeds_generation_first_rejects_candidates(
             request_type=request_type,
             schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST))
     worker = _prompt_embeds_worker("float16", keys_rows=True)
-    with pytest.raises(RequestRejected, match="only n=1 and best_of=1"):
+    with pytest.raises(RequestRejectedError, match="only n=1 and best_of=1"):
         BaseWorker._check_prompt_embeds(worker, request)
 
 

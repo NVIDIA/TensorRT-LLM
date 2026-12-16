@@ -25,7 +25,7 @@ import pytest
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.rpc_worker_mixin import RpcWorkerMixin
-from tensorrt_llm.executor.utils import ErrorResponse, RequestError, RequestRejected
+from tensorrt_llm.executor.utils import ErrorResponse, RequestError, RequestRejectedError
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
 from tensorrt_llm.sampling_params import SamplingParams
@@ -436,7 +436,7 @@ def _transport_worker(transport: str) -> GenerationExecutorWorker:
 
 
 @pytest.mark.parametrize("transport", ["ipc", "ipc-stats-rpc", "rpc"])
-@pytest.mark.parametrize("error_type", [RequestError, RequestRejected, RuntimeError])
+@pytest.mark.parametrize("error_type", [RequestError, RequestRejectedError, RuntimeError])
 def test_submit_rejection_preserves_transport_error_route(
     transport: str, error_type: type[Exception]
 ) -> None:
@@ -444,7 +444,10 @@ def test_submit_rejection_preserves_transport_error_route(
     request = _request(17)
     error = error_type("request rejected")
     stream_rejection = transport == "rpc" and isinstance(error, RequestError)
-    with patch.object(BaseWorker, "submit", side_effect=error) as submit:
+    with (
+        patch.object(BaseWorker, "submit", side_effect=error) as submit,
+        patch("tensorrt_llm.executor.rpc_worker_mixin.logger") as logger,
+    ):
         if stream_rejection:
             assert worker.submit(request) is None
         else:
@@ -457,10 +460,15 @@ def test_submit_rejection_preserves_transport_error_route(
         if stream_rejection:
             sent = errors.get_nowait()
             assert (sent.client_id, sent.request_id) == (17, 17)
-            if error_type is RequestRejected:
+            # A client rejection logs at debug only; any other request error
+            # keeps its error line.
+            rejected = error_type is RequestRejectedError
+            assert logger.debug.called == rejected
+            assert logger.error.called != rejected
+            if error_type is RequestRejectedError:
                 # It keeps its type, so the server logs a client error, but
                 # carries no traceback that would keep the request alive.
-                assert type(sent.error_msg) is RequestRejected
+                assert type(sent.error_msg) is RequestRejectedError
                 assert str(sent.error_msg) == "request rejected"
                 assert sent.error_msg.__traceback__ is None
             else:

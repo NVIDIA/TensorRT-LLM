@@ -36,8 +36,9 @@ from test_common.serve.middleware import middleware_snapshot
 from test_common.serve.routes import _records_conflict, compare, effective_routes, snapshot_routes
 
 import tensorrt_llm._utils
-from tensorrt_llm.executor.utils import RequestRejected
+from tensorrt_llm.executor.utils import RequestRejectedError
 from tensorrt_llm.inputs.media_io import BaseMediaIO
+from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve import openai_server
 from tensorrt_llm.usage import usage_lib
@@ -391,27 +392,53 @@ def test_postprocess_worker_path_answers_through_postprocess_result(serve_env):
     assert any('"content"' in line for line in lines[:-1])
 
 
-@pytest.mark.parametrize("error_type", [RuntimeError, RequestRejected])
-def test_raise_on_call_returns_400_and_records_the_call(serve_env, monkeypatch, error_type):
-    server = serve_env.build_openai_server(AggConfig())
+_COMPLETION_BODY = {"model": "fake-model", "prompt": "hi"}
+_RESPONSES_BODY = {"model": "fake-model", "input": "hi", "store": False}
+
+
+@pytest.mark.parametrize(
+    "error_type, config, path, body",
+    [
+        (RuntimeError, AggConfig(), "/v1/chat/completions", _CHAT_BODY),
+        (RequestRejectedError, AggConfig(), "/v1/chat/completions", _CHAT_BODY),
+        (RequestRejectedError, AggConfig(), "/v1/completions", _COMPLETION_BODY),
+        (RequestRejectedError, AggConfig(), "/v1/responses", _RESPONSES_BODY),
+        (RequestRejectedError, AggConfig(model_type="gpt_oss"), "/v1/chat/completions", _CHAT_BODY),
+        (
+            RequestRejectedError,
+            AggConfig(role=ServerRole.MM_ENCODER),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+        ),
+    ],
+    ids=["chat-error", "chat", "completions", "responses", "harmony", "mm_encoder"],
+)
+def test_raise_on_call_returns_400_and_records_the_call(
+    serve_env, monkeypatch, error_type, config, path, body
+):
+    server = serve_env.build_openai_server(config)
     server.generator.script(ScriptedOutput(raise_on_call=error_type("scripted failure")))
     logged = []
     for level in ("error", "warning"):
         monkeypatch.setattr(
-            openai_server.logger, level, lambda msg, level=level: logged.append((level, msg))
+            openai_server.logger,
+            level,
+            # Rendered as logging would, so arguments are checked too.
+            lambda msg, *args, level=level: logged.append((level, msg % args if args else msg)),
         )
     client = serve_env.client(server.app)
-    response = client.post("/v1/chat/completions", json=_CHAT_BODY)
+    response = client.post(path, json=body)
     assert response.status_code == 400
     assert response.json()["message"] == "scripted failure"
-    if error_type is RequestRejected:
+    if error_type is RequestRejectedError:
         # A rejected request is a client error: one warning line, no traceback.
         assert logged == [("warning", "Request rejected: scripted failure")]
     else:
         assert ("error", "Traceback") in [(level, msg[:9]) for level, msg in logged]
     call = server.generator.generate_calls[0]
     assert call.result is None  # recorded before the scripted exception fired
-    assert isinstance(call.sampling_params, SamplingParams)
+    if config.role is not ServerRole.MM_ENCODER:  # the encoder samples nothing
+        assert isinstance(call.sampling_params, SamplingParams)
 
 
 def test_raise_after_steps_ends_a_stream_with_the_scripted_error(serve_env):
