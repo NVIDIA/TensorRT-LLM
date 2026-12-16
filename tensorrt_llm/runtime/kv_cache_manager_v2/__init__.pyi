@@ -216,6 +216,8 @@ class KVCacheStatsDelta:
     @property
     def empty(self) -> bool: ...
 
+_KV_CACHE_ITERATION_STATS_DELTA_FIELDS: tuple[str, ...]
+
 @dataclass(slots=True)
 class KVCacheIterationStatsDelta:
     iter_alloc_total_blocks: int = 0
