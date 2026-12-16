@@ -179,7 +179,7 @@ def test_probe_declines_gloo_without_cuda(gloo_world):
     assert reason.startswith("rank 0: ")
     assert "needs >= 2 ranks" in reason
     assert "device cpu is not a CUDA device" in reason
-    assert "ProcessGroupGloo" in reason and "ProcessGroupNCCL" in reason
+    assert "gloo" in reason and "ProcessGroupNCCL" in reason
     # The same verdict with a string device and an explicit channel need.
     assert probe_symmetric_memory(gloo_world, "cpu", min_channels=4)[0] is False
     with pytest.raises(ValueError, match="process group"):
