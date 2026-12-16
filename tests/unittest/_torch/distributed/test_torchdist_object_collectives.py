@@ -443,3 +443,15 @@ def test_pinned_staging_grows_and_is_reused(td, world):
     assert td._cuda_obj_staging[pg]["size_in"] is size_in
     assert td._cuda_obj_staging[pg]["size_out"] is size_out
     assert size_out.numel() == pg.size()
+
+
+def test_object_collectives_run_on_the_highest_priority_stream(td, world):
+    rank, _, _ = world
+    obj = {"payload": list(range(64)), "rank": 0}
+    assert td.broadcast_or_none(obj if rank == 0 else None, root=0) == obj
+    stream = td._cuda_obj_stream
+    assert stream is not None
+    assert stream.priority == torch.cuda.Stream.priority_range()[1]
+    # Created once: later collectives reuse the same stream.
+    td.tp_allgather({"vote": rank})
+    assert td._cuda_obj_stream is stream
