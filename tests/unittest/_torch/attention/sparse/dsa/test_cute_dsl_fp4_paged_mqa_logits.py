@@ -1168,13 +1168,8 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv
 # ---------------------------------------------------------------------------
 
 
-_FP4_MQA_NAMES = ("FP4MQALogitsKernel_kernel_cutlass_", "kernel_cutlass_kernel_")
-
-
-def _bench_kineto(
-    fn, kernel_names: tuple[str, ...], num_tests: int = 30, flush_l2: bool = True
-) -> float:
-    """Return the mean CUDA time in seconds for one kernel with alternative names."""
+def _bench_kineto(fn, marker: str, num_tests: int = 30, flush_l2: bool = True) -> float:
+    """Return the mean CUDA time in seconds for the single kernel matching the marker."""
     import os as _os
 
     if int(_os.environ.get("DG_USE_NVIDIA_TOOLS", 0)):
@@ -1203,12 +1198,11 @@ def _bench_kineto(
     matches = [
         event
         for event in profiler.events()
-        if event.device_type == torch.autograd.DeviceType.CUDA
-        and any(name in event.name for name in kernel_names)
+        if event.device_type == torch.autograd.DeviceType.CUDA and marker in event.name
     ]
     names = {event.name for event in matches}
     if len(names) != 1:
-        raise RuntimeError(f"Expected one CUDA kernel matching {kernel_names}, got {names}")
+        raise RuntimeError(f"Expected one CUDA kernel matching {marker!r}, got {names}")
     mean_us = sum(event.device_time_total for event in matches) / len(matches)
     if mean_us <= 0:
         raise RuntimeError(f"Expected positive CUDA time for {names}, got {mean_us} us")
@@ -1485,7 +1479,7 @@ def benchmark_fp4_paged_mqa_logits(
                 base_us = (
                     _bench_kineto(
                         _make_dsl_fn(base_t, dsl_schedule_meta_base),
-                        _FP4_MQA_NAMES,
+                        "_cutlass_",
                         num_iterations,
                     )
                     * 1e6
@@ -1494,7 +1488,7 @@ def benchmark_fp4_paged_mqa_logits(
                     exp_us = (
                         _bench_kineto(
                             _make_dsl_fn(exp_t, dsl_schedule_meta_exp),
-                            _FP4_MQA_NAMES,
+                            "_cutlass_",
                             num_iterations,
                         )
                         * 1e6
@@ -1530,7 +1524,7 @@ def benchmark_fp4_paged_mqa_logits(
                             logits_dtype=output_dtype,
                         )
 
-                    dg_us = _bench_kineto(dg_fn, ("paged_mqa_logits",), num_iterations) * 1e6
+                    dg_us = _bench_kineto(dg_fn, "paged_mqa_logits", num_iterations) * 1e6
                 except RuntimeError:
                     pass
 
