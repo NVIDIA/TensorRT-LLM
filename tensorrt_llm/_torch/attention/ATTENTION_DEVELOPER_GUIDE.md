@@ -694,8 +694,9 @@ by default because a dense fallback cannot preserve its routing semantics.
 
 Select GQA decode libraries through the layer's `fmha_libs` argument.
 The layer also needs a `GqaDecodeSetup`. `Attention` builds it with
-`use_gqa_decode_fmha=True` for TRTLLM layers without Helix CP. Qwen3.5 supplies
-its own FMHA list for TRTLLM layers, with PrimTS ahead of the GQA candidates.
+`use_gqa_decode_fmha=True` for TRTLLM layers without Helix CP. Qwen3-Next and
+Qwen3.5 use `QWEN3_NEXT_FMHA_LIBS` for their TRTLLM layers. The list places
+PrimTS ahead of the GQA candidates.
 
 DeepSeek-V4 includes the PrimTS sparse MLA library (`prims_ts_sparse_mla`) in
 its own FMHA candidate list. It serves generation on SM100, ahead of the

@@ -16,6 +16,7 @@
 import copy
 import functools
 import weakref
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Optional
 
@@ -48,6 +49,7 @@ from tensorrt_llm._torch.attention.backends.fmha.gqa_decode import (
 from tensorrt_llm._torch.attention.backends.fmha.gqa_kv_replica import kv_replica_partial_merge_free
 from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
 from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionBackend,
     AttentionForwardArgs,
     AttentionInputType,
 )
@@ -57,7 +59,7 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3Attention
-from tensorrt_llm._torch.models.modeling_qwen3_next import QWEN3_5_FMHA_LIBS
+from tensorrt_llm._torch.models.modeling_qwen3_next import QWEN3_NEXT_FMHA_LIBS
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -85,11 +87,13 @@ MIB = 1 << 20
 
 @pytest.fixture
 def qwen_gqa_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    create = backend_case.create_attention
+    create: Callable[..., AttentionBackend] = backend_case.create_attention
 
-    def create_with_qwen_candidates(backend_name, *args, **kwargs):
+    def create_with_qwen_candidates(
+        backend_name: str, *args: object, **kwargs: object
+    ) -> AttentionBackend:
         if backend_name == "TRTLLM":
-            kwargs.update(gqa_decode=GqaDecodeSetup(), fmha_libs=QWEN3_5_FMHA_LIBS)
+            kwargs.update(gqa_decode=GqaDecodeSetup(), fmha_libs=QWEN3_NEXT_FMHA_LIBS)
         return create(backend_name, *args, **kwargs)
 
     monkeypatch.setattr(backend_case, "create_attention", create_with_qwen_candidates)
@@ -210,7 +214,7 @@ def _qwen3_next_attention(use_gqa_decode_fmha: bool) -> Qwen3Attention:
         attn_output_gate=True,
         use_gemma_rms_norm=True,
         use_gqa_decode_fmha=use_gqa_decode_fmha,
-        fmha_libs=QWEN3_5_FMHA_LIBS,
+        fmha_libs=QWEN3_NEXT_FMHA_LIBS,
     ).cuda()
     attn._fuse_qk_norm_rope_gate = True
     generator = torch.Generator(device="cuda").manual_seed(0)
@@ -711,7 +715,7 @@ def _gqa_layer(num_heads: int, setup: GqaDecodeSetup) -> TrtllmAttention:
         num_kv_heads=1,
         quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
         gqa_decode=setup,
-        fmha_libs=QWEN3_5_FMHA_LIBS,
+        fmha_libs=QWEN3_NEXT_FMHA_LIBS,
     )
 
 

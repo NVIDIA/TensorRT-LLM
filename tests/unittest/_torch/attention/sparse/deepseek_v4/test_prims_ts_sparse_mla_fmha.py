@@ -55,7 +55,9 @@ def _skip_unless_toolchain() -> None:
         pytest.skip(reason)
 
 
-def test_registry_entry_is_in_deepseek_v4_candidates_before_fallback(monkeypatch) -> None:
+def test_registry_entry_is_in_deepseek_v4_candidates_before_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
     assert registry.FMHA_LIBS[LIB_NAME] is PrimsTSSparseMlaFmha
     names = DEEPSEEK_V4_FMHA_LIBS
@@ -929,7 +931,9 @@ def test_fused_output_matches_trtllm_inverse_rope_quant(
         "mixed_heavy_decode",
     ],
 )
-def test_forward_sparse_mla_unified_prims_ts(monkeypatch, batch_name, kv_cache_dtype, library):
+def test_forward_sparse_mla_unified_prims_ts(
+    monkeypatch: pytest.MonkeyPatch, batch_name: str, kv_cache_dtype: str, library: str
+) -> None:
     """Verify that DeepSeek-V4 selects PrimTS for generation by default.
 
     With PrimTS excluded, generation uses ``TrtllmGenFmha``, as on SM103

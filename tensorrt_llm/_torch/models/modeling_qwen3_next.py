@@ -1661,7 +1661,7 @@ class Qwen3NextLinearDecoderLayer(_Qwen3NextDecoderLayerBase):
                                 **kwargs)
 
 
-QWEN3_5_FMHA_LIBS: list[str | FmhaCls] = [
+QWEN3_NEXT_FMHA_LIBS: list[str | FmhaCls] = [
     "fp4_mla",
     "triton_custom_mask",
     "prims_ts",
@@ -1669,6 +1669,7 @@ QWEN3_5_FMHA_LIBS: list[str | FmhaCls] = [
     "flashinfer_sparse_mla",
     "prims_ts_block_sparse",
     "prims_ts_dsa_sparse_mla",
+    # GQA generation kernels in precedence order, then general GQA decode.
     "gqa_kv_replica_fused",
     "gqa_kv_replica",
     "gqa_split_kv",
@@ -1691,7 +1692,7 @@ class Qwen3NextAttention(Qwen3Attention):
         # FP8 paged context attention stages each K / V tile's whole head.
         stage_kv_head_dim = (model_config.pretrained_config.head_dim
                              if prefill_kernels else 0)
-        fmha_libs = (QWEN3_5_FMHA_LIBS
+        fmha_libs = (QWEN3_NEXT_FMHA_LIBS
                      if model_config.attn_backend == "TRTLLM" else None)
         super().__init__(model_config,
                          layer_idx,
