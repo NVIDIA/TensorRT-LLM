@@ -1114,6 +1114,7 @@ class PyExecutor:
     shutdown_all_ranks = True
     # Defaults for executors built without __init__ (test stubs); __init__ sets
     # the real values.
+    _received_shutdown_request = False
     _packed_sync_enabled = False
     _stage_timing = False
     # Set on a rank that reports completions while requests its first-token
@@ -1932,6 +1933,7 @@ class PyExecutor:
             reset_fmha_step_stats(self.kv_cache_manager)
 
         self.is_shutdown = False
+        self._received_shutdown_request = False
         # Set at the executor loops' normal-exit `break` sites, and ONLY
         # there. It answers exactly one question for _event_loop_wrapper:
         # "did event_loop() reach its own termination?" -- which decides
@@ -4660,6 +4662,18 @@ class PyExecutor:
             not self._has_pending_native_sends() and \
             not self.disagg.has_retiring_gen_receives and \
             not self._has_pending_context_retirement()
+
+    def _should_stop_scheduling(self) -> bool:
+        """Keep idle attention DP ranks participating until the last batch drains."""
+        ready = self.should_stop_processing
+        # Only the broadcast sentinel guarantees all peers reach this vote.
+        # A local error can also set is_shutdown.
+        if not (self._received_shutdown_request and self.enable_attention_dp
+                and self.dist.pp_size == 1 and self.dist.world_size > 1):
+            return ready
+        # Overlap scheduling still owes the previous batch a sampler update.
+        ready = ready and self.previous_batch is None
+        return bool(self.dist.allreduce(int(ready), op=ReduceOp.MIN))
 
     def _has_pending_context_retirement(self) -> bool:
         """Keep qualified source retirement live after the logical result leaves.
@@ -7703,7 +7717,7 @@ class PyExecutor:
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
         new_requests = self._fetch_and_activate_new_requests()
-        if self.should_stop_processing:
+        if self._should_stop_scheduling():
             self._kv_connector_drain_shutdown()
             return None, None
 
@@ -12427,6 +12441,7 @@ class PyExecutor:
                 finished_prefix_load_ids.extend(
                     req_item.finished_prefix_load_ids)
             elif req_item.is_shutdown_request:
+                self._received_shutdown_request = True
                 # Response waiters wait for a response or for shutdown, and an
                 # empty response batch does not wake them, so wake them here.
                 mark_shutdown(self, getattr(self, "_response_channel", None))
