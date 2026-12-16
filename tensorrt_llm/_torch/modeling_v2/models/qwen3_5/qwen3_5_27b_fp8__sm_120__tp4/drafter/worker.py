@@ -16,6 +16,7 @@ from typing import Optional
 import torch
 
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm.logger import logger
 
 from ..head.reduced_draft_head import ReducedVocabDraftHead
 from .model import Qwen3DFlashDrafter
@@ -68,6 +69,11 @@ class Qwen3DFlashWorker(DFlashWorker):
             return
         self._reduced_head = head
         self._reduced_max_rows = max_rows
+        if head.rank == 0:
+            logger.info(
+                f"reduced draft head installed on {type(self).__name__}: {head.m} ids on rank 0, "
+                f"up to {max_rows} rows (greedy draft blocks)"
+            )
         if self._vocab_parallel is not None:
             # The vocabulary-parallel draft path projects the whole shard first; the reduced head replaces it.
             self._vocab_parallel.draft_tokens = None

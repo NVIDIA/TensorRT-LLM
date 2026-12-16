@@ -85,6 +85,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from tensorrt_llm.logger import logger
+
 from .head.reduced_draft_head import ReducedVocabDraftHead
 from .ops.activation.fused_sigmoid_mul_inplace import fused_sigmoid_mul_inplace
 from .ops.activation.silu_mul import silu_mul
@@ -411,3 +413,8 @@ def install_reduced_draft_head(
     falls back to the shard logits otherwise."""
     if head is not None:
         worker.draft_head = ReducedDraftHeadAdapter(head, max_rows)
+        if head.rank == 0:
+            logger.info(
+                f"reduced draft head installed on {type(worker).__name__}: {head.m} ids on rank 0, "
+                f"up to {max_rows} rows (greedy MTP passes)"
+            )

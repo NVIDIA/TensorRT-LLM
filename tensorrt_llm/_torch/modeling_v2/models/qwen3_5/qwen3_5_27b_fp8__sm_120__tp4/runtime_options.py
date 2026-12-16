@@ -15,6 +15,8 @@ from typing import Callable, Optional
 
 import torch
 
+from tensorrt_llm.logger import logger
+
 from .head.reduced_draft_head import ReducedVocabDraftHead, load_draft_vocab
 from .ops.comm.host_mailbox_allreduce import HostMailbox
 from .ops.gemm.sm120_inproj_ba import BaWorkspace
@@ -36,6 +38,39 @@ class Sm120Tp4Runtime:
         if self.host_allreduce is not None:
             self.host_allreduce.close()
             self.host_allreduce = None
+
+
+def describe_active(
+    options: Sm120Tp4Options, runtime: Sm120Tp4Runtime, *, speculative: bool
+) -> str:
+    """One line naming which opt-in options are active in the built target, for the server log.
+
+    Each entry is read from the built objects, not from the request, so a run's log shows what the
+    forward will launch: ``host_allreduce`` is the mailbox kernel (NCCL above its row limit),
+    ``ba_kernel`` the split-K b/a kernel (decode batches up to the row cutoff), ``replay_value_tile``
+    the GDN replay tile, ``reduced_head`` the drafter's restricted-vocabulary argmax, ``keep_fp8_qkvz``
+    the unfused FP8 q/k/v/z projection.
+    """
+    mailbox = runtime.host_allreduce
+    head = runtime.draft_head
+    state = {
+        "host_allreduce": "off"
+        if mailbox is None
+        else f"on(max_tokens={options.host_allreduce_max_tokens},"
+        f"blocks={options.host_allreduce_num_blocks})",
+        "ba_kernel": "on" if runtime.ba_workspace is not None else "off",
+        "replay_value_tile": options.replay_value_tile or "default",
+        "reduced_head": "off"
+        if head is None
+        else f"on(ids/rank={head.m},file={options.draft_vocab_file})",
+        "keep_fp8_qkvz": "on" if options.keep_fp8_qkvz else "off",
+    }
+    path = "optimized" if options.any_enabled else "default"
+    fields = " ".join(f"{k}={v}" for k, v in state.items())
+    return (
+        f"qwen3_5 fp8 sm120 tp4 options ({path} path): {fields} "
+        f"fused_in_proj={options.fuse_projections} speculative={speculative}"
+    )
 
 
 def build_runtime(
@@ -60,20 +95,8 @@ def build_runtime(
     all-gather (concatenation on dim 0) the reduced draft head uses at load and in forward;
     ``allreduce_fallback`` is the TP sum the host all-reduce runs above its row limit.
     """
-    runtime = Sm120Tp4Runtime()
-    if options.ba_kernel:
-        runtime.ba_workspace = BaWorkspace(BA_OUT_FEATURES, device)
-    if options.host_allreduce:
-        runtime.host_allreduce = HostMailbox.create(
-            mapping,
-            hidden_size,
-            options.host_allreduce_max_tokens,
-            options.host_allreduce_num_blocks,
-            broadcast,
-            barrier,
-            allreduce_fallback,
-            enable_attention_dp=enable_attention_dp,
-        )
+    # Everything that can be refused is checked before the mailbox registers host memory.
+    draft_ids = None
     if options.draft_vocab_file is not None:
         if not speculative:
             raise ValueError(
@@ -81,13 +104,34 @@ def build_runtime(
             )
         if lm_head_weight is None:
             raise ValueError("draft_vocab_file needs the lm_head weight shard")
-        ids = load_draft_vocab(options.draft_vocab_file, vocab_size)
-        runtime.draft_head = ReducedVocabDraftHead(
-            lm_head_weight,
-            ids,
-            tp_rank=mapping.tp_rank,
-            tp_size=mapping.tp_size,
-            vocab_size=vocab_size,
-            all_gather=all_gather,
-        )
+        draft_ids = load_draft_vocab(options.draft_vocab_file, vocab_size)
+    runtime = Sm120Tp4Runtime()
+    try:
+        if options.ba_kernel:
+            runtime.ba_workspace = BaWorkspace(BA_OUT_FEATURES, device)
+        if options.host_allreduce:
+            runtime.host_allreduce = HostMailbox.create(
+                mapping,
+                hidden_size,
+                options.host_allreduce_max_tokens,
+                options.host_allreduce_num_blocks,
+                broadcast,
+                barrier,
+                allreduce_fallback,
+                enable_attention_dp=enable_attention_dp,
+            )
+        if draft_ids is not None:
+            runtime.draft_head = ReducedVocabDraftHead(
+                lm_head_weight,
+                draft_ids,
+                tp_rank=mapping.tp_rank,
+                tp_size=mapping.tp_size,
+                vocab_size=vocab_size,
+                all_gather=all_gather,
+            )
+    except BaseException:
+        runtime.close()  # a failed load must not leave the host registration behind
+        raise
+    if mapping.tp_rank == 0:
+        logger.info(describe_active(options, runtime, speculative=speculative))
     return runtime

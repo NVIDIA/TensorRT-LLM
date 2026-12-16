@@ -10,12 +10,16 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.options import (
     Sm120Tp4Options,
+    parse_options,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.runtime_options import (  # noqa: E501
     build_runtime,
+    describe_active,
 )
 
 pytestmark = pytest.mark.cpu_only
+
+_RT = "tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.runtime_options"
 
 
 def _build(options, **over):
@@ -46,10 +50,131 @@ def test_draft_vocab_needs_speculation(tmp_path):
         _build(Sm120Tp4Options(draft_vocab_file=str(f)))
 
 
-def test_host_allreduce_refused_off_sm120():
-    # No SM120 device here (or a mapping that does not match): the op must raise, not fall back.
+def test_host_allreduce_refused_for_unsupported_topology():
     with pytest.raises(RuntimeError, match="unavailable"):
         _build(
             Sm120Tp4Options(host_allreduce=True),
             mapping=SimpleNamespace(tp_rank=0, tp_size=2, pp_size=1, cp_size=1, world_size=2),
         )
+
+
+def test_host_allreduce_refused_on_unsupported_hardware(monkeypatch):
+    """A valid TP4 mapping on a device the kernel is not built for must raise, not fall back."""
+    import tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.comm.host_mailbox_allreduce as mb
+
+    mapping = SimpleNamespace(tp_rank=0, tp_size=4, pp_size=1, cp_size=1, world_size=4)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (9, 0))
+    reason = mb.is_supported(mapping, False)
+    assert reason is not None and "SM120" in reason
+    with pytest.raises(RuntimeError, match="unavailable"):
+        _build(Sm120Tp4Options(host_allreduce=True), mapping=mapping)
+
+
+def test_failed_draft_head_load_closes_the_mailbox(tmp_path, monkeypatch):
+    closed = []
+
+    class _Mailbox:
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(f"{_RT}.HostMailbox.create", lambda *a, **k: _Mailbox())
+
+    def _boom(*a, **k):
+        raise ValueError("head build failed")
+
+    monkeypatch.setattr(f"{_RT}.ReducedVocabDraftHead", _boom)
+    f = tmp_path / "v.json"
+    f.write_text(json.dumps([1, 2, 3, 4]))
+    with pytest.raises(ValueError, match="head build failed"):
+        _build(
+            Sm120Tp4Options(host_allreduce=True, draft_vocab_file=str(f)),
+            vocab_size=64,
+            lm_head_weight=torch.zeros(16, 16, dtype=torch.bfloat16),
+            speculative=True,
+        )
+    assert closed == [True]
+
+
+def test_bad_draft_vocab_is_refused_before_the_mailbox_registers_memory(tmp_path, monkeypatch):
+    created = []
+    monkeypatch.setattr(f"{_RT}.HostMailbox.create", lambda *a, **k: created.append(1))
+    f = tmp_path / "v.json"
+    f.write_text("[3, 3]")
+    with pytest.raises(ValueError, match="unique"):
+        _build(
+            Sm120Tp4Options(host_allreduce=True, draft_vocab_file=str(f)),
+            vocab_size=64,
+            lm_head_weight=torch.zeros(16, 16, dtype=torch.bfloat16),
+            speculative=True,
+        )
+    assert created == []
+
+
+def test_all_five_options_are_reflected_in_the_runtime(tmp_path, monkeypatch):
+    """Every option set through `sm120_tp4_options` shows up in the built objects and the log line."""
+    created = []
+
+    class _Mailbox:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        f"{_RT}.HostMailbox.create", lambda *a, **k: created.append((a, k)) or _Mailbox()
+    )
+    f = tmp_path / "v.json"
+    f.write_text(json.dumps([3, 5, 7, 11]))
+    options = parse_options(
+        {
+            "replay_value_tile": 32,
+            "ba_kernel": True,
+            "keep_fp8_qkvz": True,
+            "host_allreduce": True,
+            "draft_vocab_file": str(f),
+        }
+    )
+    assert options.any_enabled and not options.fuse_projections
+    rt = _build(
+        options,
+        mapping=SimpleNamespace(tp_rank=0, tp_size=1, pp_size=1, cp_size=1, world_size=1),
+        vocab_size=64,
+        lm_head_weight=torch.randn(64, 16, dtype=torch.bfloat16),
+        speculative=True,
+    )
+    assert rt.ba_workspace is not None
+    assert rt.host_allreduce is not None and len(created) == 1
+    assert rt.draft_head is not None and rt.draft_head.m == 4
+    line = describe_active(options, rt, speculative=True)
+    for needle in (
+        "optimized path",
+        "host_allreduce=on",
+        "ba_kernel=on",
+        "replay_value_tile=32",
+        "reduced_head=on(ids/rank=4",
+        "keep_fp8_qkvz=on",
+        "fused_in_proj=False",
+        "speculative=True",
+    ):
+        assert needle in line, (needle, line)
+
+
+def test_no_options_selects_the_default_path():
+    options = parse_options({})
+    assert not options.any_enabled and options.fuse_projections
+    rt = _build(options)
+    line = describe_active(options, rt, speculative=False)
+    for needle in (
+        "default path",
+        "host_allreduce=off",
+        "ba_kernel=off",
+        "replay_value_tile=default",
+        "reduced_head=off",
+        "keep_fp8_qkvz=off",
+        "fused_in_proj=True",
+    ):
+        assert needle in line, (needle, line)
+
+
+@pytest.mark.parametrize("name", ["ba_kernel", "keep_fp8_qkvz"])
+def test_each_projection_option_unfuses_the_in_projection(name):
+    assert not parse_options({name: True}).fuse_projections
