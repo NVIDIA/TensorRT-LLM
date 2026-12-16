@@ -40,11 +40,20 @@ at their startup boundary. Native initialization is thread safe; probes remain
 inactive until initialization. Do not initialize from a collective, profiler
 callback, ABI entry point or shared-library static initializer.
 
-Native NCCL metadata scopes require `ENABLE_NCCL_PROFILING`, which defaults
-to OFF. Runtime selection cannot enable instrumentation omitted at build time.
-The capability is exposed by `tensorrt_llm.bindings.BuildInfo.ENABLE_NCCL_PROFILING`.
-Native nanobind metadata scopes are not yet instrumented in this layer; the
-`nanobind` selector token is reserved.
+`ENABLE_NCCL_PROFILING` and `ENABLE_NANOBIND_PROFILING` default to OFF.
+Runtime selection cannot enable instrumentation omitted at build time. Build
+capabilities are exposed by `tensorrt_llm.bindings.BuildInfo`.
+
+To compile the profiling-enabled nanobind dispatcher and adapter on Linux, run
+the native profiler tests from the repository root in a TRT-LLM build environment.
+This builds the `profilerTest` target and its dependencies without packaging a wheel.
+
+```bash
+python3 scripts/build_wheel.py --configure-only -b Release --build_dir cpp/build-profiler \
+    -D ENABLE_NANOBIND_PROFILING=ON
+cmake --build cpp/build-profiler --target profilerTest -j 4
+ctest --test-dir cpp/build-profiler -R '^Profiler' --output-on-failure --no-tests=error
+```
 
 ## Capture prerequisites and output formats
 
@@ -199,3 +208,38 @@ communication completion. Profiling introduces scope and metadata overhead.
 Direct `_utils.mpi_*` helpers and background-thread calls without a profiler are
 not covered by `MPIDist` annotations. A missing scope cannot establish that no
 communication occurred.
+
+## Nanobind binding coverage and compatibility
+
+Build with `ENABLE_NANOBIND_PROFILING=ON`; no NCCL profiling dependency is
+required. `tensorrt_llm.bindings.BuildInfo.ENABLE_NANOBIND_PROFILING` is a Python
+bool in both configurations. OFF builds retain the upstream dispatch paths.
+ON scopes are named `trtllm::nanobind::<module>.<qualname>`. All four pinned
+function vectorcall paths are covered, including rejected arguments and
+exceptions. Bound methods and constructors delegate to those paths without
+adding a second scope. Native startup and probes use the existing native
+shared-core implementation, not a second embedded selector.
+
+Names are extracted only for active callbacks. Direct Tensor positional and
+keyword arguments are inspected only when callbacks request inputs; nested
+containers are not traversed. Metadata uses region `nanobind` and the fields
+`nanobind.tensor_count` (int64) and `nanobind.tensor.<index>.shape` (int64 list),
+`.stride` (int64 list for strided tensors), `.dtype` and `.device` (strings).
+Indices follow positional arguments then keyword values, including self when
+it is a Tensor. Tensor handles are copied without reading data or synchronizing
+devices; Python Tensor subclasses are recognized by their concrete C subtype.
+Symbolic shape/stride failures can omit the observational scope, never the call.
+
+The private Tensor adapter requires PyTorch 2.14 or newer and the full, GIL-enabled
+CPython API. The pinned nanobind version is recorded in
+[`3rdparty/fetch_content.json`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/3rdparty/fetch_content.json).
+Validation currently covers PyTorch 2.14; newer minors still need compatibility
+validation. Stable Python ABI and free-threaded Python are unsupported. Revalidate private headers and adapter/vectorcall
+behavior when updating either dependency. OFF builds do not include the private
+adapter. Source overrides must include the checked-in dispatcher patch; configure
+time checks reject incompatible overrides when profiling is enabled.
+
+Setup and cleanup preserve the current Python error type, value and traceback.
+Name extraction, metadata and profiler failures remain observational. The scopes
+cover host binding dispatch, not GPU execution or graph replay, and do not replace
+executor-thread profiler start/stop.

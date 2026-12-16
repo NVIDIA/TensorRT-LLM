@@ -255,6 +255,17 @@ class KDAReplayRegion:
         bytes_per_slot = KDAReplayState.estimate_bytes_per_slot(model_config, mapping, **kwargs)
         if not bytes_per_slot:
             return 0
+        return bytes_per_slot * KDAReplayRegion.estimate_slot_count(
+            mapping, max_batch_size, max_util_for_resume, **kwargs
+        )
+
+    @staticmethod
+    def estimate_slot_count(
+        mapping: ParallelMapping, max_batch_size: int, max_util_for_resume: float, **kwargs
+    ) -> int:
+        """Fixed request slots including graph padding, admission and resume headroom."""
+        from .cache_manager import KDAReplayState
+
         reserved = _get_num_cuda_graph_padding_dummy_slots(
             kwargs.get("spec_config"), max_batch_size
         ) + int(mapping.enable_attention_dp)
@@ -267,7 +278,7 @@ class KDAReplayRegion:
             has_guard_page=_read_guard_page_setting()[1] is not None,
             gen_preemption_headroom=kwargs.get("gen_preemption_headroom", 0),
         )
-        return KDAReplayState.replay_slot_count(capacity, max_util_for_resume) * bytes_per_slot
+        return KDAReplayState.replay_slot_count(capacity, max_util_for_resume)
 
 
 __all__ = ["KDAReplayRegion", "REPLAY_STATE_REGION", "ReplayLayout"]

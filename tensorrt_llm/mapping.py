@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
-from typing import List
+from typing import TYPE_CHECKING, List
 
 import torch
 from strenum import StrEnum
@@ -688,6 +688,28 @@ class Mapping(MappingBase):
                        tp_size=tp_size,
                        pp_size=self.world_size // tp_size,
                        enable_attention_dp=enable_attention_dp)
+
+    if TYPE_CHECKING:
+        # Both concrete topologies provide these rank groups.
+        @property
+        def tp_group(self) -> list[int]:
+            ...
+
+        @property
+        def pp_group(self) -> list[int]:
+            ...
+
+        @property
+        def cp_group(self) -> list[int]:
+            ...
+
+        @property
+        def moe_tp_group(self) -> list[int]:
+            ...
+
+        @property
+        def moe_ep_group(self) -> list[int]:
+            ...
 
     # DeviceMesh specific methods
     @property
