@@ -2165,7 +2165,7 @@ class PoolFixture(unittest.TestCase):
         fleet.inflight.setdefault(job_id, 0)
         return backend
 
-    def register(self, directory, job_id, heartbeat_age=0.0):
+    def register(self, directory, job_id, heartbeat_age=0.0, run_dir=None, end_time=None):
         now = time.time()
         path = os.path.join(directory, "%s.json" % job_id)
         with open(path, "w") as handle:
@@ -2173,9 +2173,9 @@ class PoolFixture(unittest.TestCase):
                 {
                     "job_id": job_id,
                     "url": "http://127.0.0.1:%d" % (9000 + int(job_id) % 1000),
-                    "run_dir": "/var/runs/%s" % job_id,
+                    "run_dir": run_dir if run_dir is not None else "/var/runs/%s" % job_id,
                     "state": "running attempt 1",
-                    "end_time": now + 86400,
+                    "end_time": end_time if end_time is not None else now + 86400,
                     "heartbeat": now - heartbeat_age,
                 },
                 handle,
@@ -4679,12 +4679,11 @@ class ReviewHardeningTests(PoolFixture):
 
         fleet = self.fleet()
         fleet.args.no_relay = False
-        self.register(self.fleet_dir, "600")
-        self.register(self.fleet_dir, "601")
+        clock = [1000.0]
+        self.register(self.fleet_dir, "600", end_time=clock[0] + 7200.0)
+        self.register(self.fleet_dir, "601", end_time=0)
         fleet.discover()
         fleet.active = "601"
-        fleet.backends["601"].end_time = 0
-        clock = [1000.0]
         fleet.draining["600"] = clock[0] - 10.0  # past deadline
 
         quit_calls = []
@@ -4721,7 +4720,6 @@ class ReviewHardeningTests(PoolFixture):
                 # placement and marking it expiring) until discovery retires it.
                 clock[0] += 35.0
                 fleet.backends["600"].healthy = True
-                fleet.backends["600"].end_time = clock[0] + 7200.0
                 fleet.backends["601"].healthy = True
                 asyncio.run(gateway.supervise(fleet))
                 self.assertEqual(2, len(quit_calls))
@@ -4741,9 +4739,18 @@ class ReviewHardeningTests(PoolFixture):
                 asyncio.run(gateway.supervise(fleet))
                 self.assertEqual(2, len(quit_calls))
                 self.assertIn("600", fleet.draining)
-                # Once the backend disappears from discovery -> draining, quitting, and retry state clear.
+                # Disappearing from discovery alone keeps quitting/draining until
+                # Slurm confirms the job has stopped.
                 os.unlink(os.path.join(self.fleet_dir, "600.json"))
                 fleet.discover()
+                self.assertIn("600", fleet.draining)
+                self.assertIn("600", fleet.quitting)
+                with mock.patch.object(
+                    sup_mod,
+                    "slurm_job_status",
+                    side_effect=mock.AsyncMock(return_value=("GONE", "")),
+                ):
+                    asyncio.run(gateway.supervise(fleet))
                 self.assertNotIn("600", fleet.draining)
                 self.assertNotIn("600", fleet.quitting)
                 self.assertNotIn("600", fleet.reclaim_retry)
@@ -4756,15 +4763,13 @@ class ReviewHardeningTests(PoolFixture):
         fleet = self.fleet()
         fleet.args.no_relay = False
         fleet.args.reclaim_after = 0.0
-        self.register(self.fleet_dir, "610")
-        self.register(self.fleet_dir, "611")
+        clock = [2000.0]
+        self.register(self.fleet_dir, "610", end_time=clock[0] + 7200.0)
+        self.register(self.fleet_dir, "611", end_time=0)
         fleet.discover()
         fleet.active = "611"
         fleet.backends["610"].healthy = True
         fleet.backends["611"].healthy = True
-        fleet.backends["611"].end_time = 0
-        clock = [2000.0]
-        fleet.backends["610"].end_time = clock[0] + 7200.0
         fleet.draining["610"] = clock[0] + 3000.0  # drained early, well before deadline
 
         quit_calls = []
@@ -4800,15 +4805,13 @@ class ReviewHardeningTests(PoolFixture):
         fleet = self.fleet()
         fleet.args.no_relay = False
         fleet.args.reclaim_after = 0.0
-        self.register(self.fleet_dir, "620")
-        self.register(self.fleet_dir, "621")
+        clock = [3000.0]
+        self.register(self.fleet_dir, "620", end_time=clock[0] + 7200.0)
+        self.register(self.fleet_dir, "621", end_time=0)
         fleet.discover()
         fleet.active = "621"
         fleet.backends["620"].healthy = True
         fleet.backends["621"].healthy = True
-        fleet.backends["621"].end_time = 0
-        clock = [3000.0]
-        fleet.backends["620"].end_time = clock[0] + 7200.0
         fleet.draining["620"] = clock[0] - 10.0
 
         async def failing_serve_sh(_view, *argv):
@@ -4839,14 +4842,12 @@ class ReviewHardeningTests(PoolFixture):
         outgoing = self.fleet()
         outgoing.args.no_relay = False
         outgoing.args.reclaim_after = 0.0
-        self.register(self.fleet_dir, "630")
-        self.register(self.fleet_dir, "631")
+        self.register(self.fleet_dir, "630", end_time=clock[0] + 7200.0)
+        self.register(self.fleet_dir, "631", end_time=clock[0] + 3600.0)
         outgoing.discover()
         outgoing.active = "631"
         outgoing.backends["630"].healthy = True
         outgoing.backends["631"].healthy = True
-        outgoing.backends["630"].end_time = clock[0] + 7200.0
-        outgoing.backends["631"].end_time = clock[0] + 3600.0
         outgoing.draining["630"] = clock[0] + 3000.0
 
         async def ok_serve_sh(_view, *argv):
@@ -4924,15 +4925,516 @@ class ReviewHardeningTests(PoolFixture):
                 )
                 incoming.backends["631"].healthy = True
 
-                # Once 630 disappears and the new supervisor sweeps, the shared
-                # quitting entry is pruned from relay_jobs.json too.
+                # Once 630 disappears and Slurm confirms it has stopped, the
+                # shared quitting entry is cleared and pruned from relay_jobs.json.
                 os.unlink(os.path.join(self.fleet_dir, "630.json"))
                 incoming.discover()
-                self.assertNotIn("630", incoming.quitting)
+                self.assertIn("630", incoming.quitting)
                 incoming.args.no_relay = False
-                asyncio.run(gateway.supervise(incoming))
+                with mock.patch.object(
+                    sup_mod,
+                    "slurm_job_status",
+                    side_effect=mock.AsyncMock(return_value=("GONE", "")),
+                ):
+                    asyncio.run(gateway.supervise(incoming))
+                self.assertNotIn("630", incoming.quitting)
                 on_disk = sup_mod.read_relay_jobs(relay_path)
                 self.assertFalse((on_disk or {}).get("quitting"))
+        finally:
+            gateway.run_serve_sh = saved
+
+    def test_inherited_quitting_persists_until_job_confirmed_stopped(self):
+        import gateway.supervisor as sup_mod
+
+        clock = [7000.0]
+        outgoing = self.fleet()
+        outgoing.args.no_relay = False
+        outgoing.args.reclaim_after = 0.0
+        self.register(self.fleet_dir, "670", end_time=clock[0] + 7200.0)
+        self.register(self.fleet_dir, "671", end_time=clock[0] + 3600.0)
+        outgoing.discover()
+        outgoing.active = "671"
+        outgoing.backends["670"].healthy = True
+        outgoing.backends["671"].healthy = True
+        outgoing.draining["670"] = clock[0] + 3000.0
+
+        async def ok_serve_sh(_view, *argv):
+            return 0, "ok"
+
+        saved = gateway.run_serve_sh
+        gateway.run_serve_sh = ok_serve_sh
+        try:
+            with mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]):
+                asyncio.run(gateway.supervise(outgoing))
+                self.assertIn("670", outgoing.quitting)
+                relay_path = sup_mod.relay_jobs_path(outgoing.args)
+
+                # Incoming boots while 670's registration is transiently missing
+                # from startup discovery, then sweeps while Slurm still shows
+                # 670 alive/completing or unreachable.
+                reg_670 = os.path.join(self.fleet_dir, "670.json")
+                with open(reg_670) as handle:
+                    reg_670_payload = handle.read()
+                os.unlink(reg_670)
+
+                incoming = self.fleet()
+                incoming.args.no_relay = False
+                incoming.args.request_margin = 0.0
+                incoming.discover()
+                self.assertNotIn("670", incoming.backends)
+                incoming.backends["671"].healthy = True
+                incoming.backends["671"].end_time = clock[0] + 3600.0
+                sup_mod.load_relay_jobs(incoming, now=clock[0] + 1.0)
+                self.assertIn("670", incoming.quitting)
+
+                for status in (("RUNNING", ""), ("COMPLETING", ""), None):
+                    with mock.patch.object(
+                        sup_mod,
+                        "slurm_job_status",
+                        side_effect=mock.AsyncMock(return_value=status),
+                    ):
+                        asyncio.run(gateway.supervise(incoming))
+                    self.assertIn("670", incoming.quitting)
+                    self.assertIn("670", incoming.draining)
+                    on_disk = sup_mod.read_relay_jobs(relay_path)
+                    self.assertIn("670", (on_disk or {}).get("quitting", {}).get("default", {}))
+
+                # When 670's registration reappears while still shutting down,
+                # it stays excluded from election and routing.
+                with open(reg_670, "w") as handle:
+                    handle.write(reg_670_payload)
+                incoming.discover()
+                incoming.backends["670"].healthy = True
+                incoming.backends["670"].end_time = clock[0] + 7200.0
+                incoming.elect()
+                self.assertEqual("671", incoming.active)
+                self.assertNotIn("670", incoming.serving())
+                self.assertNotIn("670", incoming.accepting())
+                self.assertNotIn("670", incoming.last_resort())
+                incoming.router._set_pin("convo-reappeared", "670", clock[0])
+                pool_of = {j: b.pool for j, b in incoming.backends.items()}
+                self.assertEqual(
+                    "671",
+                    incoming.router.route(
+                        "convo-reappeared",
+                        incoming.accepting(),
+                        incoming.serving(),
+                        now=clock[0] + 2.0,
+                        expiring=incoming.expiring(now=clock[0] + 2.0),
+                        pool_of=pool_of,
+                        last_resort=incoming.last_resort(),
+                    ),
+                )
+
+                # Once 670 disappears again and Slurm confirms a terminal state,
+                # the record clears in memory and in relay_jobs.json.
+                os.unlink(reg_670)
+                incoming.discover()
+                self.assertIn("670", incoming.quitting)
+                with mock.patch.object(
+                    sup_mod,
+                    "slurm_job_status",
+                    side_effect=mock.AsyncMock(return_value=("COMPLETED", "")),
+                ):
+                    asyncio.run(gateway.supervise(incoming))
+                self.assertNotIn("670", incoming.quitting)
+                self.assertNotIn("670", incoming.draining)
+                on_disk = sup_mod.read_relay_jobs(relay_path)
+                self.assertFalse((on_disk or {}).get("quitting"))
+
+                # Even when older than RELAY_JOB_MAX_AGE, quitting entries are
+                # NOT cleared until Slurm confirms the run stopped (or a new run
+                # replaces it), and they survive handover reload.
+                incoming.quitting.add("672")
+                incoming.quitting_at["672"] = clock[0] - sup_mod.RELAY_JOB_MAX_AGE - 100.0
+                incoming.quitting_meta["672"] = ("", 0.0)
+                incoming.draining["672"] = clock[0] - 10.0
+                asyncio.run(sup_mod.save_relay_jobs(incoming))
+                for status in (("RUNNING", ""), None):
+                    with mock.patch.object(
+                        sup_mod,
+                        "slurm_job_status",
+                        side_effect=mock.AsyncMock(return_value=status),
+                    ) as mock_status:
+                        asyncio.run(gateway.supervise(incoming))
+                    mock_status.assert_awaited_once_with("672")
+                    self.assertIn("672", incoming.quitting)
+                    self.assertIn("672", incoming.draining)
+
+                # Handover reload preserves the aged quitting entry.
+                reloaded = self.fleet()
+                reloaded.args.no_relay = False
+                sup_mod.load_relay_jobs(reloaded, now=clock[0])
+                self.assertIn("672", reloaded.quitting)
+
+                # Once Slurm reports a stopped/requeued state (e.g. REQUEUED or
+                # PENDING or GONE), the aged quitting record clears cleanly.
+                with mock.patch.object(
+                    sup_mod,
+                    "slurm_job_status",
+                    side_effect=mock.AsyncMock(return_value=("REQUEUED", "")),
+                ):
+                    asyncio.run(gateway.supervise(incoming))
+                self.assertNotIn("672", incoming.quitting)
+                self.assertNotIn("672", incoming.draining)
+        finally:
+            gateway.run_serve_sh = saved
+
+    def test_requeued_same_job_id_clears_stale_quitting_without_sending_quit(self):
+        import gateway.supervisor as sup_mod
+
+        clock = [7500.0]
+        old_run_dir = os.path.join(self.fleet_dir, "run_680_old")
+        new_run_dir = os.path.join(self.fleet_dir, "run_680_new")
+        os.makedirs(old_run_dir, exist_ok=True)
+        os.makedirs(new_run_dir, exist_ok=True)
+
+        outgoing = self.fleet()
+        outgoing.args.no_relay = False
+        outgoing.args.reclaim_after = 0.0
+        self.register(self.fleet_dir, "680", run_dir=old_run_dir, end_time=clock[0] + 3600.0)
+        self.register(self.fleet_dir, "681", end_time=clock[0] + 3600.0)
+        outgoing.discover()
+        outgoing.active = "681"
+        outgoing.backends["680"].healthy = True
+        outgoing.backends["681"].healthy = True
+        outgoing.draining["680"] = clock[0] - 10.0
+
+        quit_calls = []
+
+        async def record_serve_sh(_view, *argv):
+            quit_calls.append(argv)
+            return 0, "ok"
+
+        saved = gateway.run_serve_sh
+        gateway.run_serve_sh = record_serve_sh
+        try:
+            with mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]):
+                asyncio.run(gateway.supervise(outgoing))
+                self.assertIn("680", outgoing.quitting)
+                self.assertEqual([("quit", old_run_dir)], quit_calls)
+                quit_calls.clear()
+
+                # Slurm requeues job 680 into a brand-new run_dir with a later end_time.
+                # Handover loads the stale quitting entry while 680 is transiently absent,
+                # then discovers the requeued run under the same job_id.
+                os.unlink(os.path.join(self.fleet_dir, "680.json"))
+                incoming = self.fleet()
+                incoming.args.no_relay = False
+                incoming.args.reclaim_after = 0.0
+                incoming.discover()
+                incoming.backends["681"].healthy = True
+                sup_mod.load_relay_jobs(incoming, now=clock[0] + 1.0)
+                self.assertIn("680", incoming.quitting)
+
+                self.register(
+                    self.fleet_dir, "680", run_dir=new_run_dir, end_time=clock[0] + 7200.0
+                )
+                incoming.discover()
+                self.assertNotIn("680", incoming.quitting)
+                self.assertNotIn("680", incoming.draining)
+                incoming.backends["680"].healthy = True
+                incoming.elect()
+                self.assertIn("680", incoming.serving())
+
+                # Re-applying stale quitting data from disk must NOT re-mark the new run.
+                relay_path = sup_mod.relay_jobs_path(incoming.args)
+                status, data = sup_mod.read_relay_jobs_status(relay_path)
+                self.assertEqual("ok", status)
+                sup_mod._apply_relay_jobs(
+                    incoming, data, now=clock[0] + 2.0, path=relay_path, sync_quitting_only=True
+                )
+                self.assertNotIn("680", incoming.quitting)
+
+                asyncio.run(gateway.supervise(incoming))
+                self.assertEqual([], quit_calls)
+                self.assertNotIn("680", incoming.quitting)
+                on_disk = sup_mod.read_relay_jobs(relay_path)
+                self.assertFalse((on_disk or {}).get("quitting"))
+
+                # Same-hour requeue (identical run_dir, end_time moved forward by even 1s)
+                # also clears stale quitting state without issuing quit.
+                self.register(
+                    self.fleet_dir, "682", run_dir=old_run_dir, end_time=clock[0] + 3600.0
+                )
+                incoming.discover()
+                incoming.backends["682"].healthy = True
+                incoming.quitting.add("682")
+                incoming.quitting_at["682"] = clock[0]
+                incoming.quitting_meta["682"] = (old_run_dir, clock[0] + 3600.0)
+                incoming.draining["682"] = clock[0] - 5.0
+                self.register(
+                    self.fleet_dir, "682", run_dir=old_run_dir, end_time=clock[0] + 3601.0
+                )
+                incoming.discover()
+                self.assertNotIn("682", incoming.quitting)
+                self.assertNotIn("682", incoming.draining)
+                asyncio.run(gateway.supervise(incoming))
+                self.assertEqual([], quit_calls)
+
+                # Registration updated on disk ahead of discover() (new run_dir) must
+                # clear stale quitting state rather than issuing quit to the new run_dir.
+                self.register(
+                    self.fleet_dir, "683", run_dir=old_run_dir, end_time=clock[0] + 3600.0
+                )
+                incoming.discover()
+                incoming.backends["683"].healthy = True
+                incoming.quitting.add("683")
+                incoming.quitting_at["683"] = clock[0]
+                incoming.quitting_meta["683"] = (old_run_dir, clock[0] + 3600.0)
+                incoming.draining["683"] = clock[0] - 5.0
+                self.register(
+                    self.fleet_dir, "683", run_dir=new_run_dir, end_time=clock[0] + 7200.0
+                )
+                # Intentionally do NOT call incoming.discover() before supervise().
+                asyncio.run(gateway.supervise(incoming))
+                self.assertEqual([], quit_calls)
+                self.assertNotIn("683", incoming.quitting)
+                self.assertNotIn("683", incoming.draining)
+
+                # Concurrent replacement during save_relay_jobs() (both same-dir later
+                # end_time and different run_dir, without discover()) must skip quit AND
+                # clear draining so the next sweep does not quit the new run either.
+                for jid, rep_dir, rep_end in (
+                    ("684", old_run_dir, clock[0] + 7200.0),
+                    ("685", new_run_dir, clock[0] + 7200.0),
+                ):
+                    self.register(
+                        self.fleet_dir, jid, run_dir=old_run_dir, end_time=clock[0] + 3600.0
+                    )
+                    incoming.discover()
+                    incoming.backends[jid].healthy = True
+                    incoming.draining[jid] = clock[0] - 5.0
+                    orig_save = sup_mod.save_relay_jobs
+
+                    async def save_and_replace(
+                        fl, _jid=jid, _dir=rep_dir, _end=rep_end, _orig=orig_save
+                    ):
+                        ok = await _orig(fl)
+                        self.register(self.fleet_dir, _jid, run_dir=_dir, end_time=_end)
+                        return ok
+
+                    with mock.patch.object(
+                        sup_mod, "save_relay_jobs", side_effect=save_and_replace
+                    ):
+                        asyncio.run(gateway.supervise(incoming))
+                    self.assertEqual([], quit_calls)
+                    self.assertNotIn(jid, incoming.quitting)
+                    self.assertNotIn(jid, incoming.draining)
+                    incoming.discover()
+                    asyncio.run(gateway.supervise(incoming))
+                    self.assertEqual([], quit_calls)
+
+                # Legacy 2-element handover record lacking run identity keeps routing
+                # isolation but does NOT auto-issue serve.sh quit.
+                self.register(
+                    self.fleet_dir, "686", run_dir=new_run_dir, end_time=clock[0] + 7200.0
+                )
+                legacy = self.fleet()
+                legacy.args.no_relay = False
+                legacy.args.reclaim_after = 0.0
+                legacy.discover()
+                legacy.active = "681"
+                legacy.backends["681"].healthy = True
+                legacy.backends["686"].healthy = True
+                sup_mod._apply_relay_jobs(
+                    legacy,
+                    {"pools": {}, "quitting": {"default": {"686": [clock[0] - 10.0, clock[0]]}}},
+                    now=clock[0],
+                )
+                self.assertIn("686", legacy.quitting)
+                self.assertNotIn("686", legacy.serving())
+                asyncio.run(gateway.supervise(legacy))
+                self.assertEqual([], quit_calls)
+                self.assertIn("686", legacy.quitting)
+
+                # First-time reclaim (draining, not yet quitting) whose registration
+                # switched to a new run_dir before discover() must clear draining and
+                # NOT issue quit to the new run_dir.
+                self.register(
+                    self.fleet_dir, "687", run_dir=old_run_dir, end_time=clock[0] + 3600.0
+                )
+                incoming.discover()
+                incoming.backends["687"].healthy = True
+                incoming.draining["687"] = clock[0] - 5.0
+                self.register(
+                    self.fleet_dir, "687", run_dir=new_run_dir, end_time=clock[0] + 7200.0
+                )
+                asyncio.run(gateway.supervise(incoming))
+                self.assertEqual([], quit_calls)
+                self.assertNotIn("687", incoming.draining)
+                self.assertNotIn("687", incoming.quitting)
+
+                # Concurrent replacement when save_relay_jobs() fails (returns False or
+                # raises) must still clear draining/retry rather than restoring prev_deadline.
+                for jid, fail_mode in (("688", "false"), ("689", "raise")):
+                    self.register(
+                        self.fleet_dir, jid, run_dir=old_run_dir, end_time=clock[0] + 3600.0
+                    )
+                    incoming.discover()
+                    incoming.backends[jid].healthy = True
+                    incoming.draining[jid] = clock[0] - 5.0
+
+                    async def fail_and_replace(_fl, _jid=jid, _mode=fail_mode):
+                        self.register(
+                            self.fleet_dir, _jid, run_dir=new_run_dir, end_time=clock[0] + 7200.0
+                        )
+                        if _mode == "raise":
+                            raise RuntimeError("disk fault")
+                        return False
+
+                    with mock.patch.object(
+                        sup_mod, "save_relay_jobs", side_effect=fail_and_replace
+                    ):
+                        if fail_mode == "raise":
+                            with self.assertRaises(RuntimeError):
+                                asyncio.run(sup_mod._supervise_pool(incoming))
+                        else:
+                            asyncio.run(gateway.supervise(incoming))
+                    self.assertEqual([], quit_calls)
+                    self.assertNotIn(jid, incoming.quitting)
+                    self.assertNotIn(jid, incoming.draining)
+                    self.assertNotIn(jid, incoming.reclaim_retry)
+                    incoming.discover()
+                    asyncio.run(gateway.supervise(incoming))
+                    self.assertEqual([], quit_calls)
+
+                # Inherited quitting entry with saved_end_time=0 whose live_end_time
+                # changes from 0 to >0 during save_relay_jobs() retains routing isolation
+                # without auto-issuing quit.
+                self.register(self.fleet_dir, "690", run_dir=old_run_dir, end_time=0.0)
+                zero_end = self.fleet()
+                zero_end.args.no_relay = False
+                zero_end.args.reclaim_after = 0.0
+                zero_end.discover()
+                zero_end.active = "681"
+                zero_end.backends["681"].healthy = True
+                zero_end.backends["690"].healthy = True
+                zero_end.quitting.add("690")
+                zero_end.quitting_at["690"] = clock[0]
+                zero_end.quitting_meta["690"] = (old_run_dir, 0.0)
+                zero_end.draining["690"] = clock[0] + 100.0
+                orig_save = sup_mod.save_relay_jobs
+
+                async def save_and_fill_end(fl, _orig=orig_save):
+                    ok = await _orig(fl)
+                    self.register(
+                        self.fleet_dir, "690", run_dir=old_run_dir, end_time=clock[0] + 7200.0
+                    )
+                    return ok
+
+                with mock.patch.object(sup_mod, "save_relay_jobs", side_effect=save_and_fill_end):
+                    asyncio.run(gateway.supervise(zero_end))
+                self.assertEqual([], quit_calls)
+                self.assertIn("690", zero_end.quitting)
+                self.assertNotIn("690", zero_end.serving())
+
+                # discover() refreshing an already-draining (not yet quitting) backend
+                # into a new run_dir or later end_time clears draining/retry so supervise()
+                # does NOT quit the new run.
+                for jid, rep_dir, rep_end in (
+                    ("691", new_run_dir, clock[0] + 7200.0),
+                    ("692", old_run_dir, clock[0] + 7200.0),
+                ):
+                    self.register(
+                        self.fleet_dir, jid, run_dir=old_run_dir, end_time=clock[0] + 3600.0
+                    )
+                    incoming.discover()
+                    incoming.backends[jid].healthy = True
+                    incoming.draining[jid] = clock[0] - 5.0
+                    self.register(self.fleet_dir, jid, run_dir=rep_dir, end_time=rep_end)
+                    incoming.discover()
+                    self.assertNotIn(jid, incoming.draining)
+                    self.assertNotIn(jid, incoming.quitting)
+                    self.assertNotIn(jid, incoming.reclaim_retry)
+                    asyncio.run(gateway.supervise(incoming))
+                    self.assertEqual([], quit_calls)
+
+                # Replacement occurring during rollback save_relay_jobs() after a failed
+                # or raising run_serve_sh("quit") must clear draining/retry so a later
+                # sweep after backoff does NOT quit the new run.
+                for jid, fail_mode in (("693", "rc1"), ("694", "raise")):
+                    self.register(
+                        self.fleet_dir, jid, run_dir=old_run_dir, end_time=clock[0] + 3600.0
+                    )
+                    incoming.discover()
+                    incoming.backends[jid].healthy = True
+                    incoming.draining[jid] = clock[0] - 5.0
+                    save_count = [0]
+                    orig_save = sup_mod.save_relay_jobs
+
+                    async def save_replace_on_rollback(
+                        fl, _jid=jid, _cnt=save_count, _orig=orig_save
+                    ):
+                        _cnt[0] += 1
+                        ok = await _orig(fl)
+                        if _cnt[0] == 2:
+                            self.register(
+                                self.fleet_dir,
+                                _jid,
+                                run_dir=new_run_dir,
+                                end_time=clock[0] + 7200.0,
+                            )
+                        return ok
+
+                    async def failing_quit_once(_view, *argv, _mode=fail_mode):
+                        quit_calls.append(argv)
+                        if _mode == "raise":
+                            raise RuntimeError("quit crashed")
+                        return 1, "busy"
+
+                    gateway.run_serve_sh = failing_quit_once
+                    with mock.patch.object(
+                        sup_mod, "save_relay_jobs", side_effect=save_replace_on_rollback
+                    ):
+                        if fail_mode == "raise":
+                            with self.assertRaises(RuntimeError):
+                                asyncio.run(sup_mod._supervise_pool(incoming))
+                        else:
+                            asyncio.run(gateway.supervise(incoming))
+                    gateway.run_serve_sh = record_serve_sh
+                    self.assertEqual([("quit", old_run_dir)], quit_calls)
+                    quit_calls.clear()
+                    self.assertNotIn(jid, incoming.quitting)
+                    self.assertNotIn(jid, incoming.draining)
+                    self.assertNotIn(jid, incoming.reclaim_retry)
+                    clock[0] += 125.0
+                    incoming.discover()
+                    asyncio.run(gateway.supervise(incoming))
+                    self.assertEqual([], quit_calls)
+
+                # Transient disappearance + re-registration of the SAME run during
+                # run_serve_sh("quit") recreates the Backend object, but must KEEP
+                # quitting isolation intact (both in memory and on disk).
+                self.register(
+                    self.fleet_dir, "695", run_dir=old_run_dir, end_time=clock[0] + 3600.0
+                )
+                incoming.discover()
+                incoming.backends["695"].healthy = True
+                incoming.draining["695"] = clock[0] - 5.0
+
+                async def quit_with_transient_bounce(_view, *argv):
+                    quit_calls.append(argv)
+                    reg_path = os.path.join(self.fleet_dir, "695.json")
+                    os.unlink(reg_path)
+                    incoming.discover()
+                    self.assertNotIn("695", incoming.backends)
+                    self.register(
+                        self.fleet_dir, "695", run_dir=old_run_dir, end_time=clock[0] + 3600.0
+                    )
+                    incoming.discover()
+                    incoming.backends["695"].healthy = True
+                    return 0, "ok"
+
+                gateway.run_serve_sh = quit_with_transient_bounce
+                asyncio.run(gateway.supervise(incoming))
+                gateway.run_serve_sh = record_serve_sh
+                self.assertEqual([("quit", old_run_dir)], quit_calls)
+                quit_calls.clear()
+                self.assertIn("695", incoming.quitting)
+                self.assertNotIn("695", incoming.serving())
+                on_disk = sup_mod.read_relay_jobs(relay_path)
+                self.assertIn("695", (on_disk or {}).get("quitting", {}).get("default", {}))
         finally:
             gateway.run_serve_sh = saved
 
@@ -4945,14 +5447,12 @@ class ReviewHardeningTests(PoolFixture):
         outgoing.args.reclaim_after = 0.0
         incoming = self.fleet()
         incoming_takeover = self.fleet()
-        self.register(self.fleet_dir, "640")
-        self.register(self.fleet_dir, "641")
+        self.register(self.fleet_dir, "640", end_time=clock[0] + 7200.0)
+        self.register(self.fleet_dir, "641", end_time=clock[0] + 3600.0)
         for fl in (outgoing, incoming, incoming_takeover):
             fl.discover()
             fl.backends["640"].healthy = True
             fl.backends["641"].healthy = True
-            fl.backends["640"].end_time = clock[0] + 7200.0
-            fl.backends["641"].end_time = clock[0] + 3600.0
         outgoing.active = "641"
         outgoing.draining["640"] = clock[0] + 2000.0
         incoming.elect()

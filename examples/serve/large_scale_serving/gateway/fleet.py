@@ -211,6 +211,7 @@ class Pool:
         self.draining = {}
         self.quitting = set()
         self.quitting_at = {}
+        self.quitting_meta = {}
         self._synced_quitting = {}
         self.reclaim_retry = {}
         self.relaying = {}
@@ -245,6 +246,35 @@ def decode_json_object(data):
     return payload if isinstance(payload, dict) else None
 
 
+def is_same_quitting_run(meta, backend=None, *, run_dir=None, end_time=None):
+    """Return False when a candidate run under the same job_id is clearly a new run."""
+    if not meta:
+        return True
+    if run_dir is None and backend is not None:
+        run_dir = backend.run_dir
+    if end_time is None and backend is not None:
+        end_time = backend.end_time
+    saved_run_dir, saved_end_time = meta
+    if saved_run_dir and run_dir and run_dir != saved_run_dir:
+        return False
+    if saved_end_time > 0 and end_time is not None and end_time > saved_end_time:
+        return False
+    return True
+
+
+def clear_quitting_state(state, job_id, *, clear_draining=True):
+    """Remove per-job quitting metadata (and optionally draining/retry state)."""
+    if clear_draining:
+        state.draining.pop(job_id, None)
+        state.reclaim_retry.pop(job_id, None)
+    state.quitting.discard(job_id)
+    state.quitting_at.pop(job_id, None)
+    if hasattr(state, "quitting_meta"):
+        state.quitting_meta.pop(job_id, None)
+    if hasattr(state, "_synced_quitting"):
+        state._synced_quitting.pop(job_id, None)
+
+
 class Fleet:
     """Everything the request path and the supervisor share."""
 
@@ -255,6 +285,7 @@ class Fleet:
         self.draining = {}  # job_id -> reclaim deadline (unix ts)
         self.quitting = set()  # job_ids already sent `serve.sh quit` (rc=0)
         self.quitting_at = {}  # job_id -> unix ts when quit state was recorded
+        self.quitting_meta = {}  # job_id -> (run_dir, end_time) of the quitting run
         self._synced_quitting = {}  # job_id -> prior local drain deadline (or None)
         self.reclaim_retry = {}  # job_id -> (attempts, next_retry_ts)
         # A default dict on purpose. Requests outlive their backend's entry --
@@ -614,9 +645,12 @@ class Fleet:
                     int(now - heartbeat),
                 )
             seen.add(job_id)
+            prev_identity = None
             if job_id in self.backends:
+                prev_backend = self.backends[job_id]
+                prev_identity = (prev_backend.run_dir, prev_backend.end_time)
                 try:
-                    self.backends[job_id].refresh(record)
+                    prev_backend.refresh(record)
                 except (ValueError, TypeError, AttributeError) as exc:
                     # Same exposure as construction: keep a bad rewrite local to
                     # its own file and hold the last good view of the backend.
@@ -641,6 +675,22 @@ class Fleet:
                     self.backends[job_id].url,
                     fmt_time(self.backends[job_id].end_time),
                 )
+            state = self.state_for(pool)
+            cur_backend = self.backends[job_id]
+            if (
+                prev_identity is not None
+                and (
+                    job_id in state.draining
+                    or job_id in state.quitting
+                    or job_id in state.reclaim_retry
+                )
+                and not is_same_quitting_run(prev_identity, cur_backend)
+            ):
+                clear_quitting_state(state, job_id)
+            elif job_id in state.quitting and not is_same_quitting_run(
+                state.quitting_meta.get(job_id), cur_backend
+            ):
+                clear_quitting_state(state, job_id)
 
         for job_id in [j for j in self.backends if j not in seen]:
             backend = self.backends[job_id]
@@ -660,11 +710,9 @@ class Fleet:
             # and the only place still holding the run_dir.
             state.lost.setdefault(job_id, (backend.run_dir, now))
             self.backends.pop(job_id, None)
-            state.draining.pop(job_id, None)
-            state.quitting.discard(job_id)
-            state.quitting_at.pop(job_id, None)
-            state._synced_quitting.pop(job_id, None)
-            state.reclaim_retry.pop(job_id, None)
+            if job_id not in state.quitting:
+                state.draining.pop(job_id, None)
+                state.reclaim_retry.pop(job_id, None)
             state.superseded.discard(job_id)
             # Keep the counter while anything is still streaming off this
             # backend; a later sweep collects it once the count reaches zero.
@@ -953,6 +1001,7 @@ class PoolView:
         "draining",
         "quitting",
         "quitting_at",
+        "quitting_meta",
         "_synced_quitting",
         "reclaim_retry",
         "relaying",
