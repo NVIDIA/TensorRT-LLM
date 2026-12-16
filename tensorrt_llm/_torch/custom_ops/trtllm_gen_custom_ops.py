@@ -2081,18 +2081,27 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
                 and ((self.local_num_experts == 128
                       and args.hidden_states.shape[0] >= 8)
                      or not torch.cuda.is_current_stream_capturing())):
-            native = getattr(torch.ops.trtllm, "try_dsv4_draft_moe_sm103", None)
+            native = getattr(torch.ops.trtllm, "dsv4_draft_moe_sm103", None)
             if native is not None:
                 table = (None if routing_tables is None else
                          routing_tables[routing_tiles.index(8)])
-                result = native(args.hidden_states, args.hidden_states_scale,
-                                args.gemm1_weights, args.gemm1_weights_scale,
-                                args.gemm2_weights, args.gemm2_weights_scale,
-                                args.gemm1_clamp_limit, args.topk_ids,
-                                args.topk_weights, self.local_expert_offset,
-                                self.local_num_experts, table)
-                if result:
-                    return result
+                try:
+                    return list(
+                        native(args.hidden_states, args.hidden_states_scale,
+                               args.gemm1_weights, args.gemm1_weights_scale,
+                               args.gemm2_weights, args.gemm2_weights_scale,
+                               args.gemm1_clamp_limit, args.topk_ids,
+                               args.topk_weights, self.local_expert_offset,
+                               self.local_num_experts, table))
+                except NotImplementedError:
+                    # The fallback also uses TMA. A contiguous view can start
+                    # at a misaligned storage offset, so contiguous() is insufficient.
+                    if args.gemm1_weights.data_ptr() % 32:
+                        args = replace(args,
+                                       gemm1_weights=args.gemm1_weights.clone())
+                    if args.gemm2_weights.data_ptr() % 32:
+                        args = replace(args,
+                                       gemm2_weights=args.gemm2_weights.clone())
         kernel_runner = self.get_runner()
 
         def layout(num_experts, local_expert_offset, routing=True):

@@ -20,9 +20,10 @@
 #include <algorithm>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/Exception.h>
 #include <optional>
 #include <torch/library.h>
-#include <vector>
+#include <tuple>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -61,33 +62,29 @@ bool matrix(Tensor const& x, at::Device device, at::ScalarType type, int64_t row
         && x.stride(1) == 1 && x.stride(0) >= x.size(1);
 }
 
-//! Return an empty list if the TRTLLM-Gen runner must handle this call.
-std::vector<Tensor> tryDraftMoe(Tensor const& x, Tensor const& scales, Tensor const& w1, Tensor const& s1,
+std::tuple<Tensor, Tensor, Tensor> draftMoe(Tensor const& x, Tensor const& scales, Tensor const& w1, Tensor const& s1,
     Tensor const& w2, Tensor const& s2, OptionalTensor const& clamp, Tensor const& ids, Tensor const& weights,
     int64_t offset, int64_t local, OptionalTensor const& table)
 {
-    if (!supported(x) || x.dim() != 2 || local < 1 || local > 128 || offset < 0 || offset > 128 - local)
-    {
-        return {};
-    }
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        supported(x) && x.dim() == 2 && local >= 1 && local <= 128 && offset >= 0 && offset <= 128 - local,
+        "SM103 draft MoE requires a 2D input and a valid local expert range");
     auto const dev = x.device();
     auto const rows = x.size(0);
-    if (rows < 1 || rows > 40 || !matches(x, dev, at::kFloat8_e4m3fn, {rows, 5120}, 16)
-        || !matches(scales, dev, at::kByte, {rows * 160}, 4) || !matches(w1, dev, at::kByte, {local, 1280, 2560}, 32)
-        || !matches(s1, dev, at::kByte, {local, 1280, 160}, 16) || !matches(w2, dev, at::kByte, {local, 5120, 320}, 32)
-        || !matches(s2, dev, at::kByte, {local, 5120, 20}, 16) || (clamp && !matches(*clamp, dev, at::kFloat, {local}))
-        || !matches(ids, dev, at::kInt, {rows, 3}) || !matches(weights, dev, at::kBFloat16, {rows, 3}))
-    {
-        return {};
-    }
+    TORCH_CHECK_NOT_IMPLEMENTED(rows >= 1 && rows <= 40 && matches(x, dev, at::kFloat8_e4m3fn, {rows, 5120}, 16)
+            && matches(scales, dev, at::kByte, {rows * 160}, 4) && matches(w1, dev, at::kByte, {local, 1280, 2560}, 32)
+            && matches(s1, dev, at::kByte, {local, 1280, 160}, 16)
+            && matches(w2, dev, at::kByte, {local, 5120, 320}, 32) && matches(s2, dev, at::kByte, {local, 5120, 20}, 16)
+            && (!clamp || matches(*clamp, dev, at::kFloat, {local})) && matches(ids, dev, at::kInt, {rows, 3})
+            && matches(weights, dev, at::kBFloat16, {rows, 3}),
+        "Unsupported SM103 draft MoE input layout or alignment");
     int64_t const routes = rows * 3;
     int64_t const used = std::min(local, routes);
     int64_t const capacity = used + (routes - used) / 8;
-    if (table
-        && (rows > 8 || !matrix(*table, dev, at::kInt, 5, std::max(routes, capacity * 8)) || !table->is_contiguous()))
-    {
-        return {};
-    }
+    TORCH_CHECK_NOT_IMPLEMENTED(!table
+            || (rows <= 8 && matrix(*table, dev, at::kInt, 5, std::max(routes, capacity * 8))
+                && table->is_contiguous()),
+        "Unsupported SM103 draft MoE routing table");
     c10::cuda::CUDAGuard const guard(dev);
     // Graph-private allocations keep the workspace alive across replay and isolate concurrent streams.
     auto const scratch = at::empty({capacity * 8, 660}, s1.options());
@@ -116,11 +113,11 @@ TRTLLM_NAMESPACE_END
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def(
-        "try_dsv4_draft_moe_sm103(Tensor x, Tensor scales, Tensor w1, Tensor s1, Tensor w2, Tensor s2, Tensor? clamp, "
-        "Tensor ids, Tensor weights, int offset, int local, Tensor? table) -> Tensor[]");
+        "dsv4_draft_moe_sm103(Tensor x, Tensor scales, Tensor w1, Tensor s1, Tensor w2, Tensor s2, Tensor? clamp, "
+        "Tensor ids, Tensor weights, int offset, int local, Tensor? table) -> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
 {
-    m.impl("try_dsv4_draft_moe_sm103", &tensorrt_llm::torch_ext::tryDraftMoe);
+    m.impl("dsv4_draft_moe_sm103", &tensorrt_llm::torch_ext::draftMoe);
 }
