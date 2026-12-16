@@ -166,7 +166,9 @@ class Unpickler(pickle.Unpickler):
                  disallowed_imports=None,
                  **kwargs):
         super().__init__(*args, **kwargs)
-        self.approved_imports = approved_imports or {}
+        self.approved_imports = (
+            {} if approved_imports is None else approved_imports
+        )
         self.approved_module_patterns = approved_module_patterns or []
         self.disallowed_imports = disallowed_imports or {}
 
