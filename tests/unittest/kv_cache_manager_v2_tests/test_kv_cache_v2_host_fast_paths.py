@@ -108,11 +108,11 @@ def _make_stub_manager(
 
     false_attrs = (
         "is_draft enable_block_reuse _has_cp_helix kv_compression_manages_history "
-        "enable_swa_scratch_reuse _keep_growth_block _enable_kv_pool_rebalance"
+        "enable_swa_scratch_reuse _keep_growth_block _enable_kv_pool_rebalance "
+        "_disagg_prealloc_warned"
     ).split()
     none_attrs = (
-        "_sharing _fresh_page_fill kv_connector_manager _sparse_kv_offload "
-        "_defer_decode_resize_flag _swa_life_cycles_cached"
+        "_sharing _fresh_page_fill kv_connector_manager _sparse_kv_offload _swa_life_cycles_cached"
     ).split()
     dict_attrs = (
         "kv_cache_map _allocated_draft_lens _retained_generation_allocations _inflight_draft_lens "
@@ -157,7 +157,7 @@ def _make_stub_manager(
         _ensure_generation_beam_width=lambda req, kv: True,
         _effective_draft_len=lambda req: len(req.py_draft_tokens),
         _generation_history_length=lambda req: req.max_beam_num_tokens - 1,
-        _defer_decode_resize_requested=defer_decode_resize,
+        _defer_decode_resize_flag=None if defer_decode_resize else False,
         _disagg_prealloc_tokens_cached=disagg_gen_prealloc_tokens,
     )
     return mgr
@@ -220,28 +220,26 @@ def test_swa_next_stale_history_exact_multi_window(
 @pytest.mark.cpu_only
 def test_kv_cache_and_remote_donor_config_validation() -> None:
     donor_default = RemoteDonorConfig(size=1 << 30)
-    assert donor_default.min_rank == 0
-    assert RemoteDonorConfig(size=1 << 30, min_rank=2).min_rank == 2
-    with pytest.raises(ValidationError):
-        RemoteDonorConfig(size=1 << 30, min_rank=-1)
-    with pytest.raises(ValidationError):
-        RemoteDonorConfig(size=1 << 30, min_rank=True)
+    assert donor_default.ranks is None
+    assert RemoteDonorConfig(size=1 << 30, ranks=None).ranks is None
+    assert RemoteDonorConfig(size=1 << 30, ranks=[0, 2, 4, 6]).ranks == [0, 2, 4, 6]
+    for bad_ranks in ([], [2, 2], [-1], [True], 2):
+        with pytest.raises(ValidationError):
+            RemoteDonorConfig(size=1 << 30, ranks=bad_ranks)
 
     default_cfg = KvCacheConfig()
-    assert default_cfg.defer_decode_resize is False
+    assert not hasattr(default_cfg, "defer_decode_resize")
     assert default_cfg.disagg_gen_prealloc_tokens == 0
 
     for v2 in (True, "auto"):
         cfg = KvCacheConfig(
             use_kv_cache_manager_v2=v2,
-            defer_decode_resize=True,
             disagg_gen_prealloc_tokens=96,
         )
-        assert cfg.defer_decode_resize is True
         assert cfg.disagg_gen_prealloc_tokens == 96
 
-    with pytest.raises(ValidationError, match="defer_decode_resize requires"):
-        KvCacheConfig(use_kv_cache_manager_v2=False, defer_decode_resize=True)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(defer_decode_resize=True)
     with pytest.raises(ValidationError, match="disagg_gen_prealloc_tokens requires"):
         KvCacheConfig(use_kv_cache_manager_v2=False, disagg_gen_prealloc_tokens=96)
     with pytest.raises(ValidationError):
@@ -391,22 +389,51 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
     assert kv_ctx.capacity == kv_ctx.history_length == 100
     assert 10 not in mgr._disagg_prealloc_credit and 10 not in mgr._disagg_prealloc_inflight_used
 
-    # Sparse KV offload and KV compression managing history (e.g. TriAttention) must be excluded.
-    mgr_sparse = _make_stub_manager(tpb=32, max_seq_len=512, disagg_gen_prealloc_tokens=96)
-    mgr_sparse._sparse_kv_offload = types.SimpleNamespace()
-    mgr_sparse.prepare_context_cache = lambda req: 0
-    kv_sp = _FakeKvCache(capacity=0, history_length=0)
-    mgr_sparse.kv_cache_map[20] = kv_sp
-    assert mgr_sparse._prepare_disagg_gen_init_cache(_make_req(20, 128, 128))
-    assert kv_sp.capacity == 128 and 20 not in mgr_sparse._disagg_prealloc_credit
+    # Ineligible generation workers must skip preallocation and log a warning once on rank 0.
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
 
-    mgr_comp = _make_stub_manager(tpb=32, max_seq_len=512, disagg_gen_prealloc_tokens=96)
-    mgr_comp.kv_compression_manages_history = True
-    mgr_comp.prepare_context_cache = lambda req: 0
-    kv_comp = _FakeKvCache(capacity=0, history_length=0)
-    mgr_comp.kv_cache_map[21] = kv_comp
-    assert mgr_comp._prepare_disagg_gen_init_cache(_make_req(21, 128, 128))
-    assert kv_comp.capacity == 128 and 21 not in mgr_comp._disagg_prealloc_credit
+    warnings: list[str] = []
+    monkeypatch.setattr(kv2_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(str(msg)))
+
+    for attr, val, expected_reason in (
+        ("enable_block_reuse", True, "enable_block_reuse=True"),
+        ("is_draft", True, "is_draft=True"),
+        ("_has_cp_helix", True, "helix context parallelism enabled"),
+        ("_sparse_kv_offload", types.SimpleNamespace(), "sparse KV offload enabled"),
+        ("kv_compression_manages_history", True, "kv_compression_manages_history=True"),
+    ):
+        warnings.clear()
+        mgr_excl = _make_stub_manager(tpb=32, max_seq_len=512, disagg_gen_prealloc_tokens=96)
+        setattr(mgr_excl, attr, val)
+        mgr_excl.prepare_context_cache = lambda req: 0
+        for req_id in (20, 21):
+            kv_excl = _FakeKvCache(capacity=0, history_length=0)
+            mgr_excl.kv_cache_map[req_id] = kv_excl
+            req_excl = _make_req(req_id, 128, 128)
+            req_excl.total_input_len_cp = 128
+            req_excl.context_current_position = 0
+            req_excl.py_served_prefix_end = 0
+            req_excl.context_remaining_length = 128
+            req_excl.set_prepopulated_prompt_len = lambda _reuse, _tpb: None
+            assert mgr_excl._prepare_disagg_gen_init_cache(req_excl)
+            assert kv_excl.capacity == 128 and req_id not in mgr_excl._disagg_prealloc_credit
+        assert len(warnings) == 1 and expected_reason in warnings[0]
+
+    # Non-zero ranks must not duplicate the warning.
+    warnings.clear()
+    mgr_rank1 = _make_stub_manager(tpb=32, max_seq_len=512, disagg_gen_prealloc_tokens=96)
+    mgr_rank1.enable_block_reuse = True
+    mgr_rank1.mapping = Mapping(world_size=2, rank=1, tp_size=2, pp_size=1)
+    mgr_rank1.prepare_context_cache = lambda req: 0
+    kv_r1 = _FakeKvCache(capacity=0, history_length=0)
+    mgr_rank1.kv_cache_map[22] = kv_r1
+    req_r1 = _make_req(22, 128, 128)
+    req_r1.context_current_position = 0
+    req_r1.py_served_prefix_end = 0
+    req_r1.context_remaining_length = 128
+    req_r1.set_prepopulated_prompt_len = lambda _reuse, _tpb: None
+    assert mgr_rank1._prepare_disagg_gen_init_cache(req_r1)
+    assert kv_r1.capacity == 128 and not warnings
 
 
 @pytest.mark.cpu_only
@@ -718,21 +745,24 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
 
 
 @pytest.mark.cpu_only
-def test_remote_donor_min_rank_colocated_counting(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_remote_donor_ranks_colocated_counting(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
 
-    remote_cfg = RemoteCacheConfig(directory="d", donor=RemoteDonorConfig(size=1 << 30, min_rank=2))
+    remote_cfg = RemoteCacheConfig(
+        directory="d", donor=RemoteDonorConfig(size=1 << 30, ranks=[0, 2, 4])
+    )
     host = kv2_mod._local_host_identity()
     assert host
 
-    # Simulate 4 co-located ranks on this host (ranks 0-1 skipped, ranks 2-3 donating) + 2 remote.
+    # Simulate 4 co-located ranks on this host (even ranks 0, 2 donating; odd ranks 1, 3 skipped)
+    # + 2 remote ranks (rank 4 donating, rank 5 skipped).
     unstarted_entries = [
-        (host, False, False),
+        (host, True, False),
         (host, False, False),
         (host, True, False),
-        (host, True, False),
+        (host, False, False),
         ("other-node", True, False),
-        ("other-node", True, False),
+        ("other-node", False, False),
     ]
     sent_unstarted: list[tuple[str, bool, bool]] = []
     monkeypatch.setattr(
@@ -747,13 +777,13 @@ def test_remote_donor_min_rank_colocated_counting(monkeypatch: pytest.MonkeyPatc
     for rank in range(4):
         m = Mapping(world_size=6, rank=rank, tp_size=6, pp_size=1)
         assert _count_unstarted_local_donors(m, remote_cfg, donation_started=False) == 2
-        assert sent_unstarted[-1] == (host, rank >= 2, False)
+        assert sent_unstarted[-1] == (host, rank in (0, 2, 4), False)
 
     started_entries = [
-        (host, False, False),
+        (host, True, True),
         (host, False, False),
         (host, True, True),
-        (host, True, True),
+        (host, False, False),
     ]
     sent_started: list[tuple[str, bool, bool]] = []
     monkeypatch.setattr(
@@ -767,8 +797,9 @@ def test_remote_donor_min_rank_colocated_counting(monkeypatch: pytest.MonkeyPatc
     )
     for rank in range(4):
         m = Mapping(world_size=4, rank=rank, tp_size=4, pp_size=1)
-        assert _count_unstarted_local_donors(m, remote_cfg, donation_started=(rank >= 2)) == 0
-        assert sent_started[-1] == (host, rank >= 2, rank >= 2)
+        donates = rank in (0, 2)
+        assert _count_unstarted_local_donors(m, remote_cfg, donation_started=donates) == 0
+        assert sent_started[-1] == (host, donates, donates)
 
 
 @pytest.mark.cpu_only
@@ -791,7 +822,9 @@ def test_early_donor_rank_gate_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
         "start_donation",
         lambda cfg, dev, **kw: (started_calls.append({"dev": dev, **kw}), _FakeDonor())[1],
     )
-    remote_cfg = RemoteCacheConfig(directory="d", donor=RemoteDonorConfig(size=1 << 30, min_rank=2))
+    remote_cfg = RemoteCacheConfig(
+        directory="d", donor=RemoteDonorConfig(size=1 << 30, ranks=[0, 2])
+    )
     shared_kv_cfg = KvCacheConfig(
         remote_cache_config=remote_cfg,
         host_cache_bind_to_gpu_numa_node=True,
@@ -814,7 +847,7 @@ def test_early_donor_rank_gate_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
     assert creator_r2._remote_donor.wait_calls == 1
     assert started_calls == [{"dev": 0, "prefer_gpu_numa_node": False}]
 
-    # Also verify KVCacheManagerV2._add_remote_level enforces min_rank when no early donor ran.
+    # Also verify KVCacheManagerV2._add_remote_level enforces donor.ranks when no early donor ran.
     monkeypatch.setattr(remote_donor_mod, "resolve_rendezvous_directory", lambda d: d)
     monkeypatch.setattr(remote_donor_mod, "ensure_rendezvous_directory", lambda _d: None)
     started_calls.clear()
@@ -834,8 +867,8 @@ def test_early_donor_rank_gate_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.cpu_only
-def test_constructor_donor_min_rank_host_tier_sizing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """KVCacheManagerV2.__init__ subtracts only unstarted donating co-located ranks when min_rank > 0."""
+def test_constructor_donor_ranks_host_tier_sizing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """KVCacheManagerV2.__init__ subtracts only unstarted donating co-located ranks when donor.ranks is set."""
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
 
     gib = 1 << 30
@@ -844,13 +877,13 @@ def test_constructor_donor_min_rank_host_tier_sizing(monkeypatch: pytest.MonkeyP
     mem_available = 60 * gib
     host = kv2_mod._local_host_identity()
 
-    # 4 co-located ranks, min_rank=2: ranks 0-1 skipped, rank 2 already started, rank 3 pending.
+    # 4 co-located ranks, donor.ranks=[0, 2]: rank 0 already started, ranks 1 & 3 skipped, rank 2 pending.
     # Subtracting only the 1 pending donor leaves 50 GiB available (vs 20 GiB if 4*10 GiB subtracted).
     entries = [
-        (host, False, False),
-        (host, False, False),
         (host, True, True),
+        (host, False, False),
         (host, True, False),
+        (host, False, False),
     ]
     fake_dist = types.SimpleNamespace(
         local_world_size=4,
@@ -903,7 +936,7 @@ def test_constructor_donor_min_rank_host_tier_sizing(monkeypatch: pytest.MonkeyP
             KvCacheConfig(
                 max_gpu_total_bytes=gpu_quota,
                 remote_cache_config=RemoteCacheConfig(
-                    directory="d", donor=RemoteDonorConfig(size=donor_size, min_rank=2)
+                    directory="d", donor=RemoteDonorConfig(size=donor_size, ranks=[0, 2])
                 ),
             ),
             CacheType.SELF,
@@ -913,7 +946,7 @@ def test_constructor_donor_min_rank_host_tier_sizing(monkeypatch: pytest.MonkeyP
             tokens_per_block=16,
             max_seq_len=128,
             max_batch_size=2,
-            mapping=Mapping(world_size=4, rank=0, tp_size=4, pp_size=1),
+            mapping=Mapping(world_size=4, rank=1, tp_size=4, pp_size=1),
             dtype=DataType.HALF,
             vocab_size=1024,
             execution_stream=types.SimpleNamespace(cuda_stream=0),
@@ -934,7 +967,7 @@ def test_constructor_donor_min_rank_host_tier_sizing(monkeypatch: pytest.MonkeyP
             KvCacheConfig(
                 max_gpu_total_bytes=gpu_quota,
                 remote_cache_config=RemoteCacheConfig(
-                    directory="d", donor=RemoteDonorConfig(size=donor_size, min_rank=2)
+                    directory="d", donor=RemoteDonorConfig(size=donor_size, ranks=[0, 2, 4, 6])
                 ),
             ),
             CacheType.SELF,
@@ -944,7 +977,7 @@ def test_constructor_donor_min_rank_host_tier_sizing(monkeypatch: pytest.MonkeyP
             tokens_per_block=16,
             max_seq_len=128,
             max_batch_size=2,
-            mapping=Mapping(world_size=8, rank=0, tp_size=8, pp_size=1),
+            mapping=Mapping(world_size=8, rank=1, tp_size=8, pp_size=1),
             dtype=DataType.HALF,
             vocab_size=1024,
             execution_stream=types.SimpleNamespace(cuda_stream=0),
@@ -964,7 +997,6 @@ def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> 
                 host_cache_size=0,
                 enable_block_reuse=False,
                 max_attention_window=windows,
-                defer_decode_resize=lazy_sync,
             ),
             CacheType.SELF,
             num_layers=len(windows),
@@ -980,6 +1012,8 @@ def test_gpu_swa_lazy_sync_bitwise_equivalent_to_default(windows: list[int]) -> 
         )
         upload_bufs: list[torch.Tensor] = []
         try:
+            if not lazy_sync:
+                mgr._defer_decode_resize_flag = False
             assert mgr._can_defer_decode_resize() is lazy_sync
             kv = mgr.impl.create_kv_cache(id=1)
             mgr.kv_cache_map[1] = kv
@@ -1089,7 +1123,6 @@ def test_gpu_swa_lazy_sync_exhausted_pool_releases_stale_block_on_growth() -> No
             enable_block_reuse=False,
             max_attention_window=[64],
             max_util_for_resume=1.0,
-            defer_decode_resize=True,
         ),
         CacheType.SELF,
         num_layers=1,
@@ -1301,14 +1334,13 @@ def test_gpu_csa2_defer_decode_resize_and_scratch_guard() -> None:
         (1, CSA2CacheRole.COMPRESSOR_KV),
     )
 
-    def make_csa2(defer_decode_resize: bool, enable_swa_scratch_reuse: bool) -> CSA2CacheManager:
+    def make_csa2(enable_swa_scratch_reuse: bool) -> CSA2CacheManager:
         return CSA2CacheManager(
             KvCacheConfig(
                 max_gpu_total_bytes=64 << 20,
                 host_cache_size=0,
                 enable_block_reuse=False,
                 enable_swa_scratch_reuse=enable_swa_scratch_reuse,
-                defer_decode_resize=defer_decode_resize,
                 dtype="bfloat16",
             ),
             CacheType.SELFKONLY,
@@ -1324,8 +1356,8 @@ def test_gpu_csa2_defer_decode_resize_and_scratch_guard() -> None:
             encoder_replay=False,
         )
 
-    # enable_swa_scratch_reuse=True must disable deferred decode resize on CSA2CacheManager.
-    mgr_scratch = make_csa2(defer_decode_resize=True, enable_swa_scratch_reuse=True)
+    # enable_swa_scratch_reuse=True must disable automatic deferred decode resize on CSA2CacheManager.
+    mgr_scratch = make_csa2(enable_swa_scratch_reuse=True)
     try:
         assert not mgr_scratch._can_defer_decode_resize()
         kv_s = mgr_scratch.impl.create_kv_cache(id=1)
@@ -1343,8 +1375,10 @@ def test_gpu_csa2_defer_decode_resize_and_scratch_guard() -> None:
         mgr_scratch.shutdown()
 
     def run_trace(lazy: bool) -> tuple[list[dict[tuple[int, CSA2CacheRole], list[bool]]], int]:
-        mgr = make_csa2(defer_decode_resize=lazy, enable_swa_scratch_reuse=False)
+        mgr = make_csa2(enable_swa_scratch_reuse=False)
         try:
+            if not lazy:
+                mgr._defer_decode_resize_flag = False
             assert mgr._can_defer_decode_resize() is lazy
             kv = mgr.impl.create_kv_cache(id=1)
             mgr.kv_cache_map[1] = kv
