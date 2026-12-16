@@ -36,7 +36,10 @@ starts afresh only the units of its caches.
   units, it leaves the directory empty and prints ``cold``. Either way, the directory is then one
   that ``load`` may replace again.
 * ``store`` adds the units of the directory that the pool lacks, in a record of the job's own, and
-  then removes the units that no job added or read in the last ``--keep-days`` days.
+  lists the units of the pool that the job read, which loads do not read. Then, unless another job
+  pruned the store in the last hour or so, it prunes every type of the store: it removes the units
+  that no job added or read in the last ``--keep-days`` days.
+* ``prune`` prunes the same way without storing.
 * ``quarantine`` keeps later loads from using the units that the jobs of one run added.
 * ``usage`` reports which of the files that ``load`` copied the processes read since, and which
   they added.
@@ -76,12 +79,20 @@ LAYOUT = "layout-2"
 #: Format of the records of units.
 FORMAT = 1
 #: Directories of a type of units: file contents by sha256, the records of the units that each job
-#: added, and the marks of quarantined records.
+#: added, the lists of the units of the pool that each job read, and the marks of quarantined
+#: records. A load reads the records only.
 OBJECTS = "objects"
 UNITS = "units"
+USES = "used"
 QUARANTINE_DIR = "quarantined"
 #: What a type key names, in the type's directory.
 TYPE_KEY = "KEY.json"
+#: When a job last added or read each unit of a type, in the type's directory (:func:`prune_pool`).
+INDEX = "INDEX.json"
+#: Seconds between the starts of two prunes of a type of units, at least.
+PRUNE_INTERVAL = 3600.0
+#: Seconds that an object that no record names, or an unfinished file, stays in the pool.
+GRACE_SECONDS = 24 * 3600
 #: Marks a kernel cache directory that ``load`` made, which a later ``load`` may replace.
 MARKER = ".trtllm_kernel_cache.json"
 #: Python distributions whose versions a type key can name (:attr:`Cache.pool_key`).
@@ -665,6 +676,7 @@ def check_pool(store: Path, unit_type: UnitType) -> None:
         path.parent,
         path,
         path / UNITS,
+        path / USES,
         path / OBJECTS,
         path / QUARANTINE_DIR,
     ):
@@ -791,6 +803,21 @@ def _load_unit(objects: str, base: Path, files: dict[str, list], deadline: float
     return None
 
 
+def _remove_empty_dirs(base: Path, files: dict[str, list]) -> None:
+    """Remove the directories under ``base`` that only the files of a unit left out of a load fill.
+
+    A library then finds no trace of the unit, as in an empty cache.
+    """
+    for name in files:
+        directory = (base / _relative(name)).parent
+        while directory != base and base in directory.parents:
+            try:
+                directory.rmdir()
+            except OSError:
+                break
+            directory = directory.parent
+
+
 def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tuple[str, dict]:
     """Copy every unit of the pool's types for this node to ``dest``.
 
@@ -843,6 +870,9 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
                 (base / _relative(name)).parent.mkdir(parents=True, exist_ok=True)
         with concurrent.futures.ThreadPoolExecutor(_COPY_WORKERS) as pool:
             errors = list(pool.map(lambda item: _load_unit(*item, deadline), plan))
+        for (_, base, files), error in zip(plan, errors):
+            if error is not None:
+                _remove_empty_dirs(base, files)
         loaded = [files for (_, _, files), error in zip(plan, errors) if error is None]
         failed = [error for error in errors if error is not None]
         if not loaded:
@@ -914,7 +944,7 @@ def _read_file(src: Path, deadline: float, out: BinaryIO | None = None) -> tuple
     return digest.hexdigest(), size
 
 
-def _store_object(src: Path, objects: Path, deadline: float) -> list:
+def _store_object(src: Path, objects: Path, deadline: float) -> tuple[list, bool]:
     """Copy ``src`` into ``objects`` under its sha256, unless an object has its contents.
 
     ``src`` is hashed before anything is written, so a file that the pool has costs no write. The
@@ -925,7 +955,8 @@ def _store_object(src: Path, objects: Path, deadline: float) -> list:
     client touches it fails that client's call.
 
     Returns:
-        The file's entry in a record, ``[size, sha256, mtime_ns, mode]``.
+        The file's entry in a record, ``[size, sha256, mtime_ns, mode]``, and whether the object
+        was in place.
     """
     info = os.stat(src)
     sha256, size = _read_file(src, deadline)
@@ -934,7 +965,7 @@ def _store_object(src: Path, objects: Path, deadline: float) -> list:
     try:
         # A newer mtime keeps prune_pool from removing the object before the record names it.
         os.utime(final)
-        return entry
+        return entry, True
     except FileNotFoundError:
         pass
     final.parent.mkdir(mode=0o755, exist_ok=True)
@@ -954,23 +985,41 @@ def _store_object(src: Path, objects: Path, deadline: float) -> list:
             pass
     finally:
         incoming.unlink(missing_ok=True)
-    return entry
+    return entry, False
 
 
-def _write_record(unit_type: UnitType, publisher: str, data: dict) -> bool:
-    """Write the record ``<publisher>.json`` of ``unit_type``, unless it exists."""
-    final = unit_type.path / UNITS / f"{publisher}.json"
-    incoming = final.with_name(f".{final.name}.{os.getpid()}")
+def _temporary(final: Path) -> Path:
+    """A path next to ``final`` that no other thread, process or host writes."""
+    host = socket.gethostname()
+    return final.with_name(f".{final.name}.{host}.{os.getpid()}.{threading.get_ident()}")
+
+
+def _write_new(final: Path, data: dict) -> bool:
+    """Write ``data`` as the read-only file ``final``, unless it exists.
+
+    Of the jobs that write ``final`` at the same time, the first to link its file wins.
+    """
+    incoming = _temporary(final)
     try:
         incoming.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
         os.chmod(incoming, 0o444)
         os.link(incoming, final)
     except FileExistsError:
-        log(f"not storing: another job stored {final} first")
         return False
     finally:
         incoming.unlink(missing_ok=True)
     return True
+
+
+def _replace(final: Path, data: dict) -> None:
+    """Replace the file ``final`` with the read-only ``data`` at once, for readers too."""
+    incoming = _temporary(final)
+    try:
+        incoming.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        os.chmod(incoming, 0o444)
+        os.replace(incoming, final)
+    finally:
+        incoming.unlink(missing_ok=True)
 
 
 def _add_units(
@@ -981,37 +1030,46 @@ def _add_units(
     used: list[str],
     deadline: float,
 ) -> bool:
-    """Store the files of the units ``new`` and a record of them and of the units ``used``."""
+    """Store the files of the units ``new`` with a record of them, and a list of the units ``used``.
+
+    Loads read the records only, so a job that adds no units costs later loads nothing.
+    """
     path = unit_type.path
-    if os.path.lexists(path / UNITS / f"{publisher}.json"):
-        log(f"not storing: {path / UNITS / publisher}.json exists")
-        return False
-    for directory in (path / OBJECTS, path / UNITS):
+    record = path / UNITS / f"{publisher}.json"
+    uses = path / USES / f"{publisher}.json"
+    for written in (record, uses):
+        if os.path.lexists(written):
+            log(f"not storing: {written} exists")
+            return False
+    for directory in (path / OBJECTS, path / UNITS, path / USES):
         directory.mkdir(mode=0o755, parents=True, exist_ok=True)
-    key_file = path / TYPE_KEY
-    if not key_file.exists():
-        # Every job of the type writes the same key: the first to link it wins.
-        incoming = key_file.with_name(f".{TYPE_KEY}.{socket.gethostname()}.{os.getpid()}")
-        key = {"cache": unit_type.cache.subdir, **unit_type.key}
-        try:
-            incoming.write_text(json.dumps(key, indent=1, sort_keys=True), encoding="utf-8")
-            try:
-                os.link(incoming, key_file)
-            except FileExistsError:
-                pass
-        finally:
-            incoming.unlink(missing_ok=True)
-    calls = [
-        (_store_object, file, path / OBJECTS, deadline)
-        for files in new.values()
-        for file in files.values()
-    ]
-    with concurrent.futures.ThreadPoolExecutor(_COPY_WORKERS) as pool:
-        entries = iter(_run_all(pool, calls))
-    units = {unit: {name: next(entries) for name in files} for unit, files in new.items()}
-    record = {**info, "published_at": time.time(), "type": unit_type.key}
-    record.update(units=units, used=used)
-    return _write_record(unit_type, publisher, record)
+    if not (path / TYPE_KEY).exists():
+        # Every job of the type writes the same key.
+        _write_new(path / TYPE_KEY, {"cache": unit_type.cache.subdir, **unit_type.key})
+    header = {**info, "type": unit_type.key}
+    if new:
+        calls = [
+            (_store_object, file, path / OBJECTS, deadline)
+            for files in new.values()
+            for file in files.values()
+        ]
+        with concurrent.futures.ThreadPoolExecutor(_COPY_WORKERS) as pool:
+            stored = _run_all(pool, calls)
+        entries = iter(entry for entry, _ in stored)
+        units = {unit: {name: next(entries) for name in files} for unit, files in new.items()}
+        data = {**header, "published_at": time.time(), "units": units, "used": []}
+        if not _write_new(record, data):
+            log(f"not storing: another job stored {record} first")
+            return False
+        # A prune may have removed an object that was in place between this job's finding it and
+        # naming it: the record now keeps the object from later prunes, so it is put back.
+        for (_, file, objects, _), (entry, in_place) in zip(calls, stored):
+            if in_place and not (objects / entry[1][:2] / entry[1]).exists():
+                _store_object(file, objects, deadline)
+    if used and not _write_new(uses, {**header, "published_at": time.time(), "used": used}):
+        log(f"not storing: another job stored {uses} first")
+        return False
+    return True
 
 
 def _unit_changed(
@@ -1057,12 +1115,12 @@ def publish_units(
     """Add the units of the kernel cache directory ``source`` that the pool lacks.
 
     The units of each type go into a record of their own, named after the run ``name``, ``scope``
-    and ``node``, with the units of the pool that the job read. A job that would add more than
-    ``max_bytes`` bytes adds nothing. Then :func:`prune_pool` keeps the units that jobs added or
-    read in the last ``keep_days`` days.
+    and ``node``, and the units of the pool that the job read into a list of that name. A job that
+    would add more than ``max_bytes`` bytes adds nothing. Then :func:`prune_store` keeps the units
+    that jobs added or read in the last ``keep_days`` days.
 
     Returns:
-        Whether a record was written for each type that has new or read units.
+        Whether a record or list was written for each type that has new or read units.
     """
     start = time.monotonic()
     deadline = start + timeout
@@ -1121,28 +1179,92 @@ def publish_units(
                 continue
             check_pool(store, unit_type)
             stored &= _add_units(unit_type, publisher, info, new, used, deadline)
-            check_pool(store, unit_type)
-            prune_pool(unit_type, keep_days)
     except (OSError, StoreError, TimeoutError) as error:
         log(f"not storing: {error}")
         return False
     log(f"stored {new_bytes} new bytes as {publisher}, {time.monotonic() - start:.1f} s")
+    try:
+        prune_store(store, keep_days, deadline=deadline)
+    except (OSError, StoreError) as error:
+        log(f"not pruning: {error}")
     return stored
+
+
+def _read_uses(path: Path) -> tuple[float, list[str]] | None:
+    """When the job of the list of read units at ``path`` stored it, and the units; None if invalid."""
+    try:
+        if not stat.S_ISREG(_check_owned(path).st_mode):
+            raise StoreError(f"{path} is not a file")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not (
+            isinstance(data, dict)
+            and data.get("format") == FORMAT
+            and isinstance(data.get("published_at"), (int, float))
+            and isinstance(data.get("used"), list)
+            and all(isinstance(unit, str) for unit in data["used"])
+        ):
+            raise StoreError(f"{path} is not a list of units")
+    except (OSError, ValueError, StoreError) as error:
+        log(f"skipping {path}: {error}")
+        return None
+    return data["published_at"], data["used"]
+
+
+def _read_index(unit_type: UnitType) -> dict[str, float] | None:
+    """When a job last added or read each unit of ``unit_type``, or None without a valid index."""
+    path = unit_type.path / INDEX
+    try:
+        if not stat.S_ISREG(_check_owned(path).st_mode):
+            raise StoreError(f"{path} is not a file")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        last_used = data.get("last_used") if isinstance(data, dict) else None
+        if not (
+            isinstance(last_used, dict)
+            and data.get("format") == FORMAT
+            and all(isinstance(at, (int, float)) for at in last_used.values())
+        ):
+            raise StoreError(f"{path} is not an index of units")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, StoreError) as error:
+        log(f"ignoring {path}: {error}")
+        return None
+    return last_used
 
 
 def prune_pool(unit_type: UnitType, keep_days: float) -> None:
     """Remove the units that no job added or read in the last ``keep_days`` days, and leftovers.
 
-    A record keeps the units that remain and goes with the last of them; an object that no record
-    names goes when it is a day old, as do unfinished files.
+    The lists of read units go into the type's index of when a job last added or read each unit
+    (:data:`INDEX`), which loads do not read. Without a valid index, every unit of the pool counts
+    as read now. A record keeps the units that remain and goes with the last of them; an object that
+    no record names goes when it is a day old, as do unfinished files.
     """
+    now = time.time()
+    horizon = now - keep_days * 24 * 3600
     records = list_records(unit_type)
-    horizon = time.time() - keep_days * 24 * 3600
-    recent = {record.path for record in records if record.data["published_at"] >= horizon}
-    live = set()
+    uses = []
+    for path in _entries(unit_type.path / USES):
+        if not path.name.startswith(".") and path.suffix == ".json":
+            found = _read_uses(path)
+            if found is not None:
+                uses.append((path, found))
+    last_used = _read_index(unit_type)
+    if last_used is None:
+        last_used = {unit: now for record in records for unit in (*record.units, *record.used)}
+
+    def mark(units, at: float) -> None:
+        for unit in units:
+            last_used[unit] = max(at, last_used.get(unit, at))
+
     for record in records:
-        if record.path in recent:
-            live.update(record.units, record.used)
+        mark((*record.units, *record.used), record.data["published_at"])
+    for _, (at, used) in uses:
+        mark(used, at)
+    live = {unit for unit, at in last_used.items() if at >= horizon}
+    recent = {record.path for record in records if record.data["published_at"] >= horizon}
     latest_owner: dict[str, Path] = {}
     if unit_type.cache.newest_wins:
         for record in records:
@@ -1164,16 +1286,20 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
                     record.path.unlink()
                     continue
                 if len(units) < len(record.units):
-                    incoming = record.path.with_name(f".{record.path.name}.{os.getpid()}")
-                    data = {**record.data, "units": units, "used": []}
-                    incoming.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-                    os.chmod(incoming, 0o444)
-                    os.replace(incoming, record.path)
+                    _replace(record.path, {**record.data, "units": units, "used": []})
             except OSError as error:
                 log(f"cannot prune {record.path}: {error}")
                 units = record.units
         referenced.update(entry[1] for files in units.values() for entry in files.values())
-    cutoff = time.time() - 24 * 3600
+    index = {unit: at for unit, at in sorted(last_used.items()) if at >= horizon}
+    try:
+        _replace(unit_type.path / INDEX, {"format": FORMAT, "pruned_at": now, "last_used": index})
+    except OSError as error:
+        log(f"cannot write {unit_type.path / INDEX}: {error}")
+    else:
+        for path, _ in uses:
+            path.unlink(missing_ok=True)
+    cutoff = now - GRACE_SECONDS
 
     def remove_if_old(path: Path) -> None:
         try:
@@ -1191,9 +1317,11 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
                 for obj in path.iterdir():
                     if obj.name not in referenced:
                         remove_if_old(obj)
-    for path in _entries(unit_type.path / UNITS):
-        if path.name.startswith("."):
-            remove_if_old(path)
+    # Unfinished files, and the turns of earlier prunes (_prune_turn).
+    for directory in (unit_type.path, unit_type.path / UNITS, unit_type.path / USES):
+        for path in _entries(directory):
+            if path.name.startswith("."):
+                remove_if_old(path)
     for path in _entries(unit_type.path / QUARANTINE_DIR):
         if path.name.startswith("."):
             remove_if_old(path)
@@ -1203,6 +1331,78 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
 
 def _entries(directory: Path) -> list[Path]:
     return list(directory.iterdir()) if directory.is_dir() else []
+
+
+def store_unit_types(store: Path) -> list[UnitType]:
+    """Every type of units in ``store``, whichever nodes it is for."""
+    caches = {cache.subdir: cache for cache in CACHES}
+    types = []
+    for root in _entries(store / LAYOUT):
+        for directory in _entries(root):
+            cache = caches.get(directory.name)
+            for path in _entries(directory) if cache else ():
+                try:
+                    _check_owned(path / TYPE_KEY)
+                    key = json.loads((path / TYPE_KEY).read_text(encoding="utf-8"))
+                except (OSError, ValueError, StoreError):
+                    continue
+                if isinstance(key, dict) and key.pop("cache", None) == cache.subdir:
+                    types.append(UnitType(cache, path, key))
+    return types
+
+
+def _prune_turn(unit_type: UnitType, interval: float) -> bool:
+    """Whether this job prunes ``unit_type`` now.
+
+    Time is cut into intervals of ``interval`` seconds. In each, the first job to take the turn
+    prunes, unless a job took the turn of the interval before. Prunes of a type thus start at least
+    ``interval`` seconds apart, and one ends before the next starts unless it takes that long.
+    """
+    turn = int(time.time() // interval)
+    if os.path.lexists(unit_type.path / f".prune-{turn - 1}"):
+        return False
+    try:
+        fd = os.open(unit_type.path / f".prune-{turn}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"host": socket.gethostname(), "pid": os.getpid()}))
+    return True
+
+
+def prune_store(
+    store: Path,
+    keep_days: float,
+    interval: float | None = None,
+    deadline: float = float("inf"),
+) -> int:
+    """Prune each type of units in ``store`` whose turn this job takes (:func:`prune_pool`).
+
+    Of the jobs that store at the same time, one prunes a type, at most once every ``interval``
+    seconds (:data:`PRUNE_INTERVAL` by default; :func:`_prune_turn`). Every type is pruned, so the
+    units of versions that no node has any more go too. No type is pruned after ``deadline``
+    (:func:`time.monotonic`).
+
+    Returns:
+        How many types were pruned.
+    """
+    check_store(store)
+    interval = PRUNE_INTERVAL if interval is None else interval
+    pruned = 0
+    for unit_type in store_unit_types(store):
+        if time.monotonic() > deadline:
+            log("not pruning the other types: ran out of time")
+            break
+        try:
+            check_pool(store, unit_type)
+            if _prune_turn(unit_type, interval):
+                prune_pool(unit_type, keep_days)
+                pruned += 1
+        except (OSError, StoreError) as error:
+            log(f"not pruning {unit_type.path}: {error}")
+    if pruned:
+        log(f"pruned {pruned} types of units")
+    return pruned
 
 
 def quarantine_units(store: Path, name: str, reason: str) -> int:
@@ -1296,6 +1496,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             help=f"Kernel cache directory; ${KERNEL_CACHE_DIR_ENV} by default.",
         )
 
+    def keep_days_arg(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument(
+            "--keep-days",
+            type=float,
+            default=DEFAULT_KEEP_DAYS,
+            help="Keep the units that jobs added or read within this many days.",
+        )
+
     sub = commands.add_parser(
         "load", help="Copy the pool's units for this node into the directory."
     )
@@ -1323,12 +1531,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     sub.add_argument("--scope", default="", help="What the job ran, such as a CI stage.")
     sub.add_argument("--node-index", type=int, default=0, help="Index of this node in the job.")
     sub.add_argument("--commit", default="", help="Commit that the run tested.")
-    sub.add_argument(
-        "--keep-days",
-        type=float,
-        default=DEFAULT_KEEP_DAYS,
-        help="Keep the units that jobs added or read within this many days.",
-    )
+    keep_days_arg(sub)
     sub.add_argument(
         "--max-bytes",
         type=int,
@@ -1343,6 +1546,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     store_arg(sub)
     sub.add_argument("--name", required=True, help="The run, as store was given it.")
     sub.add_argument("--reason", default="", help="Why, for the record.")
+
+    sub = commands.add_parser(
+        "prune",
+        help="Remove the units that no job added or read lately, as a store does once an hour.",
+    )
+    store_arg(sub)
+    keep_days_arg(sub)
 
     sub = commands.add_parser(
         "usage", help="Report which loaded files the processes read since, and which they added."
@@ -1395,6 +1605,13 @@ def main(argv: list[str] | None = None) -> int:
             log(f"not storing: {error}")
             stored = False
         return 0 if stored else 1
+    if args.command == "prune":
+        try:
+            prune_store(args.store, args.keep_days)
+        except (OSError, StoreError) as error:
+            log(f"not pruning: {error}")
+            return 1
+        return 0
     try:
         count = quarantine_units(args.store, args.name, args.reason)
     except (OSError, ValueError, StoreError) as error:

@@ -404,8 +404,10 @@ kernel's directory. `load` copies every unit that suits the node, checking the
 SHA-256 of each file, and prints `warm:<name>`, where `<name>` is the newest run
 that added units; with none, it leaves the directory empty and prints `cold`.
 `store` adds the units that the pool lacks, each file once by its SHA-256, and
-records which units of the pool the job read; it then removes the units that no
-job added or read in the last 10 days (`--keep-days`). Units are kept apart by GPU
+lists which units of the pool the job read, apart from the records that `load`
+reads. At most once an hour, one `store` also prunes the store: it removes the
+units that no job added or read in the last 10 days (`--keep-days`), for every
+GPU and library version; `prune` does the same alone. Units are kept apart by GPU
 architecture and Python ABI, and each cache's units also by what its own keys
 leave out: the CUDA version, the GPU driver for the CUDA cache, and the versions
 of the JIT libraries that build them (PyTorch, Triton, FlashInfer, TVM FFI and
