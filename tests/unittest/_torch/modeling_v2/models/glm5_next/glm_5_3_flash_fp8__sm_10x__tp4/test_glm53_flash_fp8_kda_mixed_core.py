@@ -90,6 +90,7 @@ def _weights(gen: torch.Generator) -> KdaWeights:
     conv = rnd(3 * DIM, WINDOW + 1, scale=0.3)
     o_norm = 1 + rnd(HEAD_DIM, scale=0.1)
     return KdaWeights(
+        proj=rnd(1, 1),
         qkv=rnd(1, 1),
         fa_ga_b=rnd(1, 1),
         fb_gb=rnd(1, 1),

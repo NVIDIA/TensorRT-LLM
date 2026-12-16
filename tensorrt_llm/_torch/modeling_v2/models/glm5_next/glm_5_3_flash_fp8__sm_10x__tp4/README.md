@@ -172,6 +172,22 @@ greedy outputs can change. The kernel needs its clusters of 16 CTAs resident at 
 steps run the separate path. `TRTLLM_GLM53_FUSED_BOUNDARY=0` keeps every step on the
 separate all-reduce and `Mhc.fused_hc`.
 
+## Decode GEMMs on GB300
+
+The BF16 projections of steps of up to 128 rows run FlashInfer's low-M CuTe DSL GEMMs (the
+direct, cluster split-K and warp split-K kernels and the TGV GEMM) at a tactic per shape and row
+count measured on GB300 (`ops/gemm/low_m_bf16_gemm.py`; B200 keeps its own table), cuBLAS
+elsewhere. On GB300 a KDA layer computes `[q; k; v]` and `[f_a; g_a; b]` of its generation rows
+as one GEMM over the stacked weight, and an MLA layer `[q_a; kv_a]` and the indexer's
+`[k; gate; weights]` as one GEMM over their BF16 copies (two GEMMs side by side at 17-32 rows);
+the MLA indexer query GEMM runs beside the pool refresh rather than beside the query GEMM. The
+MLA projections take their dequantized BF16 copies up to 128 rows instead of quantizing the
+activations to FP8. The router logits of 12 to 128 rows come from the cluster split-K kernel with
+an FP32 output, one tactic for every row count, so a row's logits do not depend on the other
+rows of the step. Every kernel accumulates BF16 products in FP32; they sum in other orders than
+the kernels they replace, so greedy outputs can change. `TRTLLM_GLM53_GB300_GEMMS=0` keeps a
+GB300 on the B200 choices.
+
 ## KDA MTP verify
 
 Verify steps with the FP32 recurrent state and up to three drafts run the target's KDA verify kernel

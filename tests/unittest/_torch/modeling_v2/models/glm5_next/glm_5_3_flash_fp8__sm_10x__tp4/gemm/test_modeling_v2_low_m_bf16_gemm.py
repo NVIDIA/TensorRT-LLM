@@ -95,6 +95,18 @@ def test_row_counts(shape: tuple[int, int]) -> None:
         _compare(op(x, weight), op.reference(x, weight.detach()))
 
 
+@pytest.mark.parametrize(
+    "m, n, split", [(24, 6416, 6144), (96, 2336, 2048)], ids=["kda-inputs", "mla-inputs"]
+)
+def test_column_views_of_a_fused_output(m: int, n: int, split: int) -> None:
+    """The KDA and MLA layers read their input projections as column views of one product over
+    the stacked weight: the views hold the separate products' values."""
+    x, weight = _build(m, n, 4096, seed=5)
+    fused = op(x, weight)
+    _compare(fused[:, :split], op.reference(x, weight.detach()[:split]))
+    _compare(fused[:, split:], op.reference(x, weight.detach()[split:]))
+
+
 def test_misaligned_operand_takes_cublas() -> None:
     """An operand that does not start on a 32-byte boundary goes to cuBLAS, not to a kernel."""
     x, weight = _build(5, 4096, 2048, seed=9)

@@ -95,7 +95,15 @@ _CHOICES_SM100: Choices = {
 #: GB300 (sm_103), measured per M (cold weights, CUDA-graph replay, PDL; back to back and behind a producer
 #: kernel). A row replaced the C10 choice or cuBLAS where it was faster in both.
 _CHOICES_SM103: Choices = {
-    # KDA [q | k | v] (3 x 16 local heads x 128), the conv input of every KDA layer.
+    # KDA [q | k | v | f_a | g_a | b] (layers/kda.py's fused input projection of generation rows).
+    (6416, 4096): (
+        (8, "wsplitk", (16, 8, 256, 6, 2)),
+        (16, "wsplitk", (16, 16, 128, 8, 2)),
+        (32, "tgv", (64, 32, 11, True)),
+        (48, "tgv", (64, 48, 10, True)),
+        (64, "tgv", (64, 64, 9, True)),
+    ),
+    # KDA [q | k | v] (3 x 16 local heads x 128) alone.
     (6144, 4096): (
         (8, "wsplitk", (32, 8, 128, 10, 2)),
         (16, "wsplitk", (32, 16, 128, 8, 2)),
@@ -125,6 +133,21 @@ _CHOICES_SM103: Choices = {
         (64, "splitkc", (64, 16, 4, 10)),
         (96, "splitkc", (64, 24, 3, 9)),
         (128, "splitkc", (64, 32, 3, 8)),
+    ),
+    # MLA [q_a | kv_a | indexer k | gate | weights] (1536 + 512 + 288) on the BF16 copies: layers/mla.py's
+    # fused input projection of generation rows.
+    (2336, 4096): (
+        (1, "wsplitk", (16, 8, 256, 16, 1)),
+        (8, "splitkc", (64, 8, 3, 12)),
+        (16, "splitkc", (64, 16, 3, 10)),
+        (24, "splitkc", (64, 24, 3, 9)),
+        (32, "splitkc", (64, 32, 3, 8)),
+        (40, "splitkc", (64, 40, 3, 7)),
+        (48, "splitkc", (64, 48, 3, 7)),
+        (56, "splitkc", (64, 56, 2, 7)),
+        (64, "tgv", (64, 32, 11, True)),
+        (96, "tgv", (64, 48, 10, True)),
+        (128, "tgv", (64, 64, 9, True)),
     ),
     # MLA [q_a | kv_a] (1536 + 512), replicated, on its dequantized BF16 copy.
     (2048, 4096): (
@@ -255,6 +278,10 @@ class LowMBf16Gemm(OpWrapper):
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="KDA fused input projection, verify of one request", spec=dict(m=4, n=6416, k=4096)
+        ),
+        Cell(why="KDA fused input projection, six requests", spec=dict(m=24, n=6416, k=4096)),
         Cell(why="KDA [f_a | g_a | b], verify of 24 requests", spec=dict(m=96, n=272, k=4096)),
         Cell(why="KDA [f_a | g_a | b], MTP-3 verify of one request", spec=dict(m=4, n=272, k=4096)),
         Cell(why="KDA [f_a | g_a | b], verify of eight requests", spec=dict(m=32, n=272, k=4096)),
@@ -267,6 +294,9 @@ class LowMBf16Gemm(OpWrapper):
         Cell(why="indexer [k | gate | weights], 16 requests", spec=dict(m=64, n=288, k=4096)),
         Cell(why="indexer wq_b, one request", spec=dict(m=4, n=4096, k=1536)),
         Cell(why="indexer wq_b, eight requests", spec=dict(m=32, n=4096, k=1536)),
+        Cell(why="MLA fused input projection, MTP draft row", spec=dict(m=1, n=2336, k=4096)),
+        Cell(why="MLA fused input projection, one request", spec=dict(m=4, n=2336, k=4096)),
+        Cell(why="MLA fused input projection, 24 requests", spec=dict(m=96, n=2336, k=4096)),
         Cell(why="MLA [q_a | kv_a], one request", spec=dict(m=4, n=2048, k=4096)),
         Cell(why="MLA [q_a | kv_a], 24 requests", spec=dict(m=96, n=2048, k=4096)),
         Cell(why="MLA o_proj, one request", spec=dict(m=4, n=4096, k=4096)),

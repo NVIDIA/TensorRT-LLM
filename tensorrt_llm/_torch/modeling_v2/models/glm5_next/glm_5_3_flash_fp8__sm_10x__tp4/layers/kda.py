@@ -11,12 +11,16 @@ forget and output gates, ``A_log`` and ``dt_bias``. The gates' down projections 
 the layer's output is a partial the caller reduces. The checkpoint's KDA tensors are BF16 except
 the FP32 ``A_log`` and ``dt_bias``, which stay FP32.
 
-Projections. One ``[q; k; v]`` GEMM gives the conv inputs. One ``[f_a; g_a; b]`` GEMM (rows
-padded to a multiple of 8) gives both gates' low-rank inputs and the beta logits, and one batched
-GEMM of its adjacent ``f_a`` / ``g_a`` columns with ``[f_b; g_b]`` gives the forget-gate and the
-output-gate logits. ``[q; k; v]``, ``[f_a; g_a; b]`` and ``o_proj`` run on ``low_m_bf16_gemm``
-(its low-M kernels for decode-sized steps, cuBLAS otherwise). In a CUDA-graph-captured generation
+Projections. The layer's input projections are one ``[q; k; v; f_a; g_a; b]`` weight (``proj``,
+the gate rows padded to a multiple of 8), of which ``qkv`` and ``fa_ga_b`` are row views:
+``[q; k; v]`` gives the conv inputs, ``[f_a; g_a; b]`` both gates' low-rank inputs and the beta
+logits, and one batched GEMM of its adjacent ``f_a`` / ``g_a`` columns with ``[f_b; g_b]`` gives the
+forget-gate and the output-gate logits. On GB300 a generation step of at most 128 rows runs one
+GEMM over ``proj``; the conv inputs and the gate inputs are column views of its output. Otherwise
+the ``[q; k; v]`` and ``[f_a; g_a; b]`` GEMMs run separately, and in a CUDA-graph-captured generation
 step of at most 128 rows the gate projections run on the aux stream beside the ``[q; k; v]`` GEMM.
+Every projection, ``o_proj`` included, runs on ``low_m_bf16_gemm`` (its low-M kernels for
+decode-sized steps, cuBLAS otherwise).
 
 Rows of a step are packed context first, and each kind of row runs one recurrence kernel:
 
@@ -68,7 +72,7 @@ from tensorrt_llm._utils import prefer_pinned
 
 from ..checkpoint import Checkpoint, Cut, cols, rows, share
 from ..dims import Dims
-from ..ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
+from ..ops.gemm.low_m_bf16_gemm import gb300_gemms, low_m_bf16_gemm
 from ..ops.norm.rms_norm_gated_token_major import rms_norm_gated_token_major
 from ..ops.ssm.kda_decode import kda_decode
 from ..ops.ssm.kda_mixed_graph import (
@@ -103,6 +107,9 @@ _GATE_ROWS_ALIGN = 8
 #: Captured generation steps of at most this many rows run the gate projections on the aux
 #: stream beside the ``[q; k; v]`` GEMM.
 _OVERLAP_MAX_ROWS = 128
+#: Generation steps of at most this many rows on GB300 (``gb300_gemms``) run the layer's input
+#: projections as one GEMM.
+_FUSED_MAX_ROWS = 128
 
 
 @dataclass
@@ -110,8 +117,12 @@ class KdaWeights:
     """One KDA layer at this rank's heads (``H`` heads, ``D = H * 128`` channels), in the
     layouts the operations read."""
 
-    qkv: torch.Tensor  # [3D, hidden] bf16, rows [q; k; v]
-    fa_ga_b: torch.Tensor  # [2 * 128 + H padded to 8, hidden] bf16, rows [f_a; g_a; b; zeros]
+    #: [3D + 2 * 128 + H padded to 8, hidden] bf16, rows [q; k; v; f_a; g_a; b; zeros]: every input
+    #: projection of the layer, one GEMM for generation rows; ``qkv`` and ``fa_ga_b`` are its row views.
+    proj: torch.Tensor
+    qkv: torch.Tensor  # [3D, hidden] bf16, rows [q; k; v] (a view of proj)
+    #: [2 * 128 + H padded to 8, hidden] bf16, rows [f_a; g_a; b; zeros] (a view of proj)
+    fa_ga_b: torch.Tensor
     fb_gb: torch.Tensor  # [2D, 128] bf16, rows [f_b; g_b]
     #: ``fb_gb`` as the batched GEMM's ``[2, 128, D]`` operand ``(f_b^T, g_b^T)`` (a view).
     fb_gb_t: torch.Tensor
@@ -149,19 +160,16 @@ def load_kda(ck: Checkpoint, dims: Dims, layer: int) -> KdaWeights:
     def read(name: str, cut: Optional[Cut] = None, dtype: torch.dtype = bf16) -> torch.Tensor:
         return ck.read(f"{prefix}{name}", cut=cut, dtype=dtype)
 
-    qkv = torch.empty((3 * d, hidden), dtype=bf16, device=device)
+    num_gate_rows = 2 * hd + heads
+    gate_rows = -(-num_gate_rows // _GATE_ROWS_ALIGN) * _GATE_ROWS_ALIGN
+    proj = torch.zeros((3 * d + gate_rows, hidden), dtype=bf16, device=device)
+    qkv, fa_ga_b = proj[: 3 * d], proj[3 * d :]
     conv = torch.empty((3 * d, _CONV_WIDTH), dtype=bf16, device=device)
     for i, part in enumerate("qkv"):
         qkv[i * d : (i + 1) * d] = read(f"{part}_proj.weight", channels)
         taps = read(f"{part}_conv1d.weight", channels)
         assert taps.shape == (d, 1, _CONV_WIDTH), f"{prefix}{part}_conv1d: {tuple(taps.shape)}"
         conv[i * d : (i + 1) * d] = taps.squeeze(1)
-    num_gate_rows = 2 * hd + heads
-    fa_ga_b = torch.zeros(
-        (-(-num_gate_rows // _GATE_ROWS_ALIGN) * _GATE_ROWS_ALIGN, hidden),
-        dtype=bf16,
-        device=device,
-    )
     fa_ga_b[:hd] = read("f_a_proj.weight")
     fa_ga_b[hd : 2 * hd] = read("g_a_proj.weight")
     fa_ga_b[2 * hd : num_gate_rows] = read("b_proj.weight", rows(h0, h1))
@@ -171,6 +179,7 @@ def load_kda(ck: Checkpoint, dims: Dims, layer: int) -> KdaWeights:
     o_norm = read("o_norm.weight")
     assert o_norm.shape == (hd,), f"{prefix}o_norm: {tuple(o_norm.shape)}"
     weights = KdaWeights(
+        proj=proj,
         qkv=qkv,
         fa_ga_b=fa_ga_b,
         fb_gb=fb_gb,
@@ -418,7 +427,7 @@ class KdaLayer:
         n = step.num_ctx_tokens
         assert x.shape[0] == n + step.num_generation_tokens
         context = self.project(x[:n]) if n else None
-        generation = self.project(x[n:]) if step.num_generations else None
+        generation = self.project(x[n:], generation=True) if step.num_generations else None
         core = self.recurrent_core(step, attn_metadata, context, generation)
         return low_m_bf16_gemm(core, self.w.o_proj)
 
@@ -559,21 +568,35 @@ class KdaLayer:
         """``[n, D]`` columns as the kernels' ``[1, n, H, 128]`` view (the row stride kept)."""
         return columns.unflatten(-1, (self.heads, self.head_dim)).unsqueeze(0)
 
-    def _gates(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``(beta [n, H], forget [n, D], out_gate [n, D])`` logits of rows ``x [n, hidden]``:
-        the ``[f_a; g_a; b]`` GEMM, then ``f_b`` / ``g_b`` as one batched GEMM over its adjacent
-        ``f_a`` / ``g_a`` columns. ``beta`` is a column view of the first GEMM's output."""
+    def _gate_logits(
+        self, fa_ga_b: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(beta [n, H], forget [n, D], out_gate [n, D])`` from the ``[f_a; g_a; b]`` product
+        ``fa_ga_b [n, >= 2 * 128 + H]``: ``f_b`` / ``g_b`` as one batched GEMM over its adjacent
+        ``f_a`` / ``g_a`` columns. ``beta`` is a column view of ``fa_ga_b``."""
         hd = self.head_dim
-        fa_ga_b = low_m_bf16_gemm(x, self.w.fa_ga_b)
         beta = fa_ga_b[:, 2 * hd : 2 * hd + self.heads]
         pair = fa_ga_b[:, : 2 * hd].reshape(-1, 2, hd).transpose(0, 1)  # [2, n, hd] strided
         gates = torch.bmm(pair, self.w.fb_gb_t)  # [2, n, D]
         return beta, gates[0], gates[1]
 
-    def project(self, x: torch.Tensor) -> KdaProjections:
-        """``(qkv [n, 3D], (beta, forget, out_gate))`` of generation rows ``x``. In a captured
-        step of at most ``_OVERLAP_MAX_ROWS`` rows the gate projections run on the aux stream
-        while the ``[q; k; v]`` GEMM runs on the current one; otherwise both run in order."""
+    def _gates(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The gate logits of rows ``x [n, hidden]``: the ``[f_a; g_a; b]`` GEMM, then
+        ``_gate_logits``."""
+        return self._gate_logits(low_m_bf16_gemm(x, self.w.fa_ga_b))
+
+    def project(self, x: torch.Tensor, generation: bool = False) -> KdaProjections:
+        """``(qkv [n, 3D], (beta, forget, out_gate))`` of rows ``x``. Generation rows of at most
+        ``_FUSED_MAX_ROWS`` on GB300 (``gb300_gemms``) run every input projection as one GEMM
+        over ``proj`` (``qkv`` and the gate logits' input are column views of its output). Otherwise,
+        in a captured step of at most ``_OVERLAP_MAX_ROWS`` rows the gate projections run on the aux
+        stream while the ``[q; k; v]`` GEMM runs on the current one, and both run in order beyond."""
+        if generation and x.shape[0] <= _FUSED_MAX_ROWS and gb300_gemms():
+            projected = low_m_bf16_gemm(x, self.w.proj)
+            qkv_cols = 3 * self.channels
+            return KdaProjections(
+                projected[:, :qkv_cols], *self._gate_logits(projected[:, qkv_cols:])
+            )
         qkv = lambda: low_m_bf16_gemm(x, self.w.qkv)  # noqa: E731
         gates = lambda: self._gates(x)  # noqa: E731
         if x.shape[0] > _OVERLAP_MAX_ROWS:

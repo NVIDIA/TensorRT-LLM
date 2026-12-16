@@ -15,17 +15,20 @@ Weights (``load_mla``). The ``[q_a; kv_a]`` latent projections (one fused 128 x 
 GEMM), the norms and the whole indexer (its ``[wk; compress gate; weights_proj]`` rows fused into
 one BF16 GEMM, and ``wq_b``) are replicated. ``q_b_proj``, the absorbed ``kv_b_proj`` and
 ``o_proj``'s input columns exist twice: this rank's 16 of the 64 query heads (generation rows,
-head parallel) and all 64 (sequence-parallel context rows). Products of at most 32 rows with
-``[q_a; kv_a]`` or this rank's ``q_b`` / ``o_proj`` run on ``low_m_bf16_gemm`` over a dequantized
-BF16 copy of the weight, without quantizing the activation; larger ones, and the all-head
-products, quantize the rows 1 x 128 and run the blockwise FP8 GEMM.
+head parallel) and all 64 (sequence-parallel context rows). Products of at most 32 rows (128 on
+GB300) with ``[q_a; kv_a]`` or this rank's ``q_b`` / ``o_proj`` run on ``low_m_bf16_gemm`` over a
+dequantized BF16 copy of the weight, without quantizing the activation; larger ones, and the
+all-head products, quantize the rows 1 x 128 and run the blockwise FP8 GEMM.
 
 Generation rows (``generation_partial``; decode is ``T = 1``, MTP verify ``T = 4`` or ``T = 5``): the two
 input GEMMs, then ``mla_prologue`` (the norms and both cache writes in one launch), then two
 branches: the selection (``kpool_update`` of the rows' pools, the indexer query, ``kpool_score``
 and ``kpool_select``: top-k, expansion to latent rows and packing in one launch) and the query
 (``q_b``, the absorbed key product, conversion to cache precision). In a CUDA graph capture the second input
-GEMM and the query branch run on the aux stream. Then ``sparse_mla_decode`` with this rank's
+GEMM and the query branch run on the aux stream. On GB300 (``gb300_gemms``) the two input GEMMs are
+one GEMM over the BF16 copies (``inputs_bf16``; at 17-32 rows they stay two), and the selection is
+split: ``kpool_update`` runs on the aux stream beside the indexer query GEMM, then the scoring and
+selection beside the query branch. Then ``sparse_mla_decode`` with this rank's
 heads, ``latent_values`` (zero for a row that selected nothing) and ``o_proj``'s row-parallel
 partial, which the caller reduces.
 
@@ -73,7 +76,7 @@ from ..ops.attention.sparse_mla_decode import (
     sparse_mla_decode,
 )
 from ..ops.gemm.fp8_blockwise_gemm import fp8_blockwise_gemm
-from ..ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
+from ..ops.gemm.low_m_bf16_gemm import gb300_gemms, low_m_bf16_gemm
 from ..ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
 from ..schedule import MixedSlice, StepSchedule
 from .streams import AuxStream
@@ -83,9 +86,23 @@ if TYPE_CHECKING:
         Glm5NextCacheManager,
     )
 
-#: Block-FP8 projections of at most this many rows run on ``low_m_bf16_gemm`` over the
-#: weight's dequantized BF16 copy; more rows run the FP8 GEMM.
+#: Block-FP8 projections of at most this many rows (on GB300, ``gb300_gemms``, and on other GPUs) run
+#: on ``low_m_bf16_gemm`` over the weight's dequantized BF16 copy; more rows run the FP8 GEMM.
+_BF16_COPY_MAX_ROWS_GB300 = 128
 _BF16_COPY_MAX_ROWS = 32
+#: Row counts of a GB300 generation step that run both input GEMMs as one GEMM over the BF16 copies;
+#: at 17-32 rows the two GEMMs side by side are faster.
+_FUSED_INPUT_ROWS = (range(1, 17), range(33, _BF16_COPY_MAX_ROWS_GB300 + 1))
+
+
+def _bf16_copy_max_rows() -> int:
+    return _BF16_COPY_MAX_ROWS_GB300 if gb300_gemms() else _BF16_COPY_MAX_ROWS
+
+
+def _fused_inputs(rows: int) -> bool:
+    return gb300_gemms() and any(rows in r for r in _FUSED_INPUT_ROWS)
+
+
 #: The indexer key LayerNorm's epsilon.
 _INDEX_KEY_NORM_EPS = 1e-6
 #: The expanded selection is padded to the sparse attention's 64-column tiles.
@@ -117,10 +134,14 @@ class MlaWeights:
 
     qkv_a: torch.Tensor  # [q_lora + kv_lora, hidden] e4m3, rows [q_a; kv_a]
     qkv_a_scale: torch.Tensor  # [(q_lora + kv_lora) / 128, hidden / 128] fp32
-    qkv_a_bf16: torch.Tensor  # [q_lora + kv_lora, hidden] bf16, qkv_a dequantized
+    #: [q_lora + kv_lora + 2 * index_head_dim + index_heads, hidden] bf16: rows [qkv_a dequantized;
+    #: index_kgw], both input GEMMs of a generation step as one; the two are its row views.
+    inputs_bf16: torch.Tensor
+    qkv_a_bf16: torch.Tensor  # [q_lora + kv_lora, hidden] bf16, qkv_a dequantized (a view)
     q_norm: torch.Tensor  # [q_lora] bf16, q_a_layernorm
     kv_norm: torch.Tensor  # [kv_lora] bf16, kv_a_layernorm
-    #: [2 * index_head_dim + index_heads, hidden] bf16, rows [wk; compress gate; weights_proj]
+    #: [2 * index_head_dim + index_heads, hidden] bf16, rows [wk; compress gate; weights_proj] (a
+    #: view of inputs_bf16)
     index_kgw: torch.Tensor
     index_q: torch.Tensor  # [index_heads * index_head_dim, q_lora] bf16, wq_b
     index_k_norm: torch.Tensor  # [index_head_dim] bf16, the key LayerNorm's weight
@@ -196,8 +217,9 @@ def load_mla(ck: Checkpoint, dims: Dims, layer: int) -> MlaWeights:
         o_scale=o_scale[:, v0 // BLOCK : v1 // BLOCK].contiguous(),
     )
 
-    index_kgw = torch.cat(
+    inputs_bf16 = torch.cat(
         [
+            dequantize_block_fp8(qkv_a, qkv_a_scale),
             read_bf16("indexer.wk.weight", (index_dim, hidden)),
             read_bf16("indexer.index_kpool_compress_gate", (index_dim, hidden)),
             read_bf16("indexer.weights_proj.weight", (index_heads, hidden)),
@@ -206,10 +228,11 @@ def load_mla(ck: Checkpoint, dims: Dims, layer: int) -> MlaWeights:
     return MlaWeights(
         qkv_a=qkv_a,
         qkv_a_scale=qkv_a_scale,
-        qkv_a_bf16=dequantize_block_fp8(qkv_a, qkv_a_scale),
+        inputs_bf16=inputs_bf16,
+        qkv_a_bf16=inputs_bf16[: q_lora + kv_lora],
         q_norm=read_bf16("q_a_layernorm.weight", (q_lora,)),
         kv_norm=read_bf16("kv_a_layernorm.weight", (kv_lora,)),
-        index_kgw=index_kgw,
+        index_kgw=inputs_bf16[q_lora + kv_lora :],
         index_q=read_bf16("indexer.wq_b.weight", (index_heads * index_dim, q_lora)),
         index_k_norm=read_bf16("indexer.k_norm.weight", (index_dim,)),
         index_k_bias=read_bf16("indexer.k_norm.bias", (index_dim,)),
@@ -404,7 +427,7 @@ def _linear_fp8(
 ) -> torch.Tensor:
     """``x @ weight^T`` for a block-FP8 weight: up to ``_BF16_COPY_MAX_ROWS`` rows on
     ``low_m_bf16_gemm`` over its dequantized copy ``weight_bf16``, the FP8 GEMM above."""
-    if x.shape[0] <= _BF16_COPY_MAX_ROWS:
+    if x.shape[0] <= _bf16_copy_max_rows():
         return low_m_bf16_gemm(x, weight_bf16)
     return _fp8_gemm(x, weight, scale)
 
@@ -495,10 +518,15 @@ class MlaLayer:
         tpb = pools.tokens_per_block
         first = step.num_contexts
         tables = step.block_tables[first : first + step.num_generations]
-        qkv, idx = self.aux.fork_join(
-            lambda: _linear_fp8(x, w.qkv_a, w.qkv_a_scale, w.qkv_a_bf16),
-            lambda: low_m_bf16_gemm(x, w.index_kgw),
-        )
+        if _fused_inputs(num_rows):
+            both = low_m_bf16_gemm(x, w.inputs_bf16)
+            split = w.qkv_a_bf16.shape[0]
+            qkv, idx = both[:, :split], both[:, split:]
+        else:
+            qkv, idx = self.aux.fork_join(
+                lambda: _linear_fp8(x, w.qkv_a, w.qkv_a_scale, w.qkv_a_bf16),
+                lambda: low_m_bf16_gemm(x, w.index_kgw),
+            )
         q_resid = mla_prologue(
             qkv,
             idx,
@@ -517,7 +545,7 @@ class MlaLayer:
         )
         index_weights = idx[:, 2 * self.index_head_dim :]
 
-        def select() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        def update() -> None:
             # The rows' pools in position order, so a pool spanning several draft rows ends with
             # all of its visible members.
             kpool_update(
@@ -529,17 +557,34 @@ class MlaLayer:
                 head_dim=self.index_head_dim,
                 kpool=self.kpool,
             )
-            q_index = low_m_bf16_gemm(q_resid, w.index_q).view(
+
+        def index_query() -> torch.Tensor:
+            return low_m_bf16_gemm(q_resid, w.index_q).view(
                 num_rows, self.index_heads, self.index_head_dim
             )
-            return self._select_rows(pools, q_index, index_weights, rows.tables, rows.visible)
 
         def query() -> torch.Tensor:
             q = _linear_fp8(q_resid, w.local.q_b, w.local.q_b_scale, w.q_b_bf16)
             q = q.view(num_rows, self.heads_local, self.qk_nope)
             return _query_rows(torch.bmm(q.transpose(0, 1), w.local.w_k), pools)
 
-        (packed, lengths, nonempty), query_rows = self.aux.fork_join(select, query)
+        if gb300_gemms():
+            # The pool refresh beside the indexer query GEMM, then the scoring and selection
+            # beside the query branch: the query GEMM does not run beside the indexer's.
+            q_index, _ = self.aux.fork_join(index_query, update)
+            (packed, lengths, nonempty), query_rows = self.aux.fork_join(
+                lambda: self._select_rows(pools, q_index, index_weights, rows.tables, rows.visible),
+                query,
+            )
+        else:
+
+            def select() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                update()
+                return self._select_rows(
+                    pools, index_query(), index_weights, rows.tables, rows.visible
+                )
+
+            (packed, lengths, nonempty), query_rows = self.aux.fork_join(select, query)
         latent = sparse_mla_decode(
             query_rows,
             pools.kv_rows,
