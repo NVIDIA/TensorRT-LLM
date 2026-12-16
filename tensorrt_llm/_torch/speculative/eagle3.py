@@ -1323,9 +1323,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     attn_metadata.use_spec_decoding = False
                 else:
                     if hasattr(attn_metadata, 'kv_lens_cuda'):
-                        defer_increment = (
-                            step0 is not None and i + 1 < runtime_draft_len
-                            and self._draft_folds_kv_lens_increment)
+                        defer_increment = (step0 is not None
+                                           and i + 1 < runtime_draft_len and
+                                           self._draft_folds_kv_lens_increment)
                         if defer_increment:
                             # The next MTP pass applies it (in its fused
                             # input launch when it takes one).
@@ -1352,8 +1352,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
     @staticmethod
     def _update_kv_lens_after_first_draft_step(
-            attn_metadata, num_accepted_tokens: torch.Tensor,
-            num_contexts: int, batch_size: int, runtime_draft_len: int,
+            attn_metadata, num_accepted_tokens: torch.Tensor, num_contexts: int,
+            batch_size: int, runtime_draft_len: int,
             epilogue_updated_device: bool) -> None:
         """Move the KV lengths from the verification step to the first draft step.
 

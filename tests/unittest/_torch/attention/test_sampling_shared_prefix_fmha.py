@@ -59,6 +59,20 @@ needs_kernel = pytest.mark.skipif(
     not (_fa4_available() or _triton_available()),
     reason="needs a GPU with FlashAttention-4 (SM90, SM100) or Triton bf16 tensor cores",
 )
+
+
+def _e2e_gpu_available():
+    # The end-to-end tests load 7B or 8B checkpoints. Run them on FlashAttention-4 GPUs
+    # and on SM120 only, not on every GPU that has the Triton backend.
+    if _fa4_available():
+        return True
+    return _triton_available() and torch.cuda.get_device_capability()[0] == 12
+
+
+needs_e2e_gpu = pytest.mark.skipif(
+    not _e2e_gpu_available(),
+    reason="needs a GPU with FlashAttention-4 (SM90, SM100) or SM120",
+)
 BACKENDS = ["fa4", "triton"]
 
 
@@ -1422,12 +1436,12 @@ def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager()
             slot_page, slot = page_tables[r][(kv_lens[r] - 1) // tpb], (kv_lens[r] - 1) % tpb
             k_cols = qkv[r, heads * head_dim : (heads + kv_heads) * head_dim]
             v_cols = qkv[r, (heads + kv_heads) * head_dim :]
-            assert torch.equal(draft_pool[slot_page, 0, :, slot], k_cols.view(kv_heads, head_dim)), (
-                f"row {r}: the new token's K was not written"
-            )
-            assert torch.equal(draft_pool[slot_page, 1, :, slot], v_cols.view(kv_heads, head_dim)), (
-                f"row {r}: the new token's V was not written"
-            )
+            assert torch.equal(
+                draft_pool[slot_page, 0, :, slot], k_cols.view(kv_heads, head_dim)
+            ), f"row {r}: the new token's K was not written"
+            assert torch.equal(
+                draft_pool[slot_page, 1, :, slot], v_cols.view(kv_heads, head_dim)
+            ), f"row {r}: the new token's V was not written"
             kv = draft_pool[pages].permute(0, 3, 1, 2, 4).reshape(-1, 2, kv_heads, head_dim)
             kv = kv[: kv_lens[r]].float()
             qr = q[r].float().view(kv_heads, -1, head_dim)
@@ -1645,7 +1659,8 @@ def _eagle3_llm(model, prompts, n, max_tokens, draft_len, block_reuse=True):
     )
 
 
-@needs_kernel
+@needs_e2e_gpu
+@pytest.mark.no_xdist
 @_eagle3_models("qwen2.5_7b")
 @pytest.mark.threadleak(enabled=False)
 def test_eagle3_n_sampling_with_library_keeps_acceptance_e2e(model):
@@ -1690,11 +1705,14 @@ def test_eagle3_n_sampling_with_library_keeps_acceptance_e2e(model):
     allowed = max(0.05 * mean_off, 3.0 * std_error)
     print(f"accepted length without {mean_off:.4f} {np.round(off, 3).tolist()}")
     print(f"accepted length with    {mean_on:.4f} {np.round(on, 3).tolist()}")
-    print(f"difference {mean_on - mean_off:+.4f}, allowed {allowed:.4f} (std error {std_error:.4f})")
+    print(
+        f"difference {mean_on - mean_off:+.4f}, allowed {allowed:.4f} (std error {std_error:.4f})"
+    )
     assert abs(mean_on - mean_off) <= allowed, (mean_on, mean_off, allowed)
 
 
-@needs_kernel
+@needs_e2e_gpu
+@pytest.mark.no_xdist
 @_eagle3_models("qwen3_8b", "qwen2.5_7b")
 @pytest.mark.threadleak(enabled=False)
 def test_eagle3_greedy_n_sampling_matches_regular_attention_e2e(model):
@@ -1730,7 +1748,9 @@ def test_eagle3_greedy_n_sampling_matches_regular_attention_e2e(model):
     fa4_decode = ",+flash_attn4_generation" if _fa4_available() else ""
     # The reference opts the library out, whatever the calling process has set.
     reference, _ = run({"TLLM_FMHA_LIBS": f"-{lib.LIB_NAME}{fa4_decode}"})
-    candidate, shared_steps = run({**_LIBRARY_ENV, "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME}{fa4_decode}"})
+    candidate, shared_steps = run(
+        {**_LIBRARY_ENV, "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME}{fa4_decode}"}
+    )
     assert shared_steps > 0, "the library served no step, so the comparison proves nothing"
     assert len(reference) == len(candidate) == len(prompts)
     for ref_samples, cand_samples in zip(reference, candidate):

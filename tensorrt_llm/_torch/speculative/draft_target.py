@@ -30,8 +30,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.mapping import Mapping
 
 from ..attention.backends import AttentionMetadata
-from .interface import (SpecMetadata, SpecWorkerBase,
-                        advance_draft_runtime_kv_lens)
+from .interface import SpecMetadata, SpecWorkerBase, advance_draft_runtime_kv_lens
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import DraftTargetDecodingConfig

@@ -99,7 +99,10 @@ def test_eagle3_loop_keeps_the_host_length_an_upper_bound(accepted, defer_increm
     if epilogue:
         # The step-0 epilogue kernel applies the device update itself.
         metadata.kv_lens_cuda += torch.cat(
-            [torch.ones(num_contexts, dtype=torch.int32), (accepted[num_contexts:] - draft_len).int()]
+            [
+                torch.ones(num_contexts, dtype=torch.int32),
+                (accepted[num_contexts:] - draft_len).int(),
+            ]
         )
     Eagle3OneModelWorker._update_kv_lens_after_first_draft_step(
         metadata, accepted, num_contexts, batch_size, draft_len, epilogue

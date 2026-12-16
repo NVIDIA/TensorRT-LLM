@@ -101,12 +101,7 @@ from .shared_prefix_fa4 import (
     fa4_supported,
     prefix_request_tables,
 )
-from .shared_prefix_triton import (
-    TritonPrefix,
-    TritonTail,
-    triton_prefix_splits,
-    triton_supported,
-)
+from .shared_prefix_triton import TritonPrefix, TritonTail, triton_prefix_splits, triton_supported
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (

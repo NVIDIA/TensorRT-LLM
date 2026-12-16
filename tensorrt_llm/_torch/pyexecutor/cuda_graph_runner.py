@@ -292,8 +292,8 @@ def _save_spec_decode_capture_state(
 
 
 def _restore_spec_decode_capture_state(
-    attn_metadata: Any,
-    saved: Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]) -> None:
+        attn_metadata: Any,
+        saved: Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]) -> None:
     if saved is None:
         return
     saved_kv_lens_cuda, saved_kv_lens_runtime = saved
@@ -1447,8 +1447,8 @@ class CUDAGraphRunner:
             capture_inputs[
                 "encoder_hidden_states"] = static_encoder_hidden_states
         attn_metadata = capture_inputs["attn_metadata"]
-        saved_kv_lens = _save_spec_decode_capture_state(
-            attn_metadata, enable_spec_decode)
+        saved_kv_lens = _save_spec_decode_capture_state(attn_metadata,
+                                                        enable_spec_decode)
 
         self.graph_metadata[key] = {
             "attn_metadata": attn_metadata,
@@ -1469,8 +1469,7 @@ class CUDAGraphRunner:
                 result = forward_fn(capture_inputs)
                 if postprocess_fn is not None:
                     postprocess_fn(capture_inputs)
-                _restore_spec_decode_capture_state(attn_metadata,
-                                                   saved_kv_lens)
+                _restore_spec_decode_capture_state(attn_metadata, saved_kv_lens)
                 return result
 
             caller_stream = torch.cuda.current_stream()
@@ -1533,8 +1532,7 @@ class CUDAGraphRunner:
                 self._hostfunc_graph_keys.add(key)
             if record_tensor_ptrs or _STRICT_BUFFER_CHECK:
                 self._record_graph_tensor_ptrs(key)
-            _restore_spec_decode_capture_state(attn_metadata,
-                                               saved_kv_lens)
+            _restore_spec_decode_capture_state(attn_metadata, saved_kv_lens)
 
         self.graphs[key] = graph
         if qsa_resources:
