@@ -70,15 +70,6 @@ The following is a table of supported models for the PyTorch backend:
 | `T5ForConditionalGeneration`         | T5, Flan-T5, ByT5                  | `google/flan-t5-small`                       |
 | `WhisperForConditionalGeneration`    | Whisper                            | `openai/whisper-large-v3`                    |
 
-
-Beam uses the experimental ModelingV2/StairCase path on **four GB300 GPUs per
-worker**, with NVFP4 weights and TP4. The [Beam deployment guide](../deployment-guide/deployment-guide-for-beam-on-trtllm.md)
-covers aggregated serving on one node,
-DFlash2 speculative decoding and FP8 KV cache with explicit per-layer scales.
-Execution remains eager with overlap scheduling disabled; Dynamo and CUDA graphs
-are outside these recipes. Follow the guide's configuration and build requirements;
-an older release image may not include this support.
-
 ## Models Supported outside main branch
 
 Some newly released models are first supported on a dedicated feature branch, with release
