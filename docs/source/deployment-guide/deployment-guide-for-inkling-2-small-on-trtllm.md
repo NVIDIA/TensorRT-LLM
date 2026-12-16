@@ -29,8 +29,8 @@ The examples below serve the model by its Hub id. Replace it with a local checkp
 
 ## Feature Support Notes
 
-* **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), text input only, with a BF16 KV cache, on the default KV cache manager (v2). Decode steps run under CUDA graphs; steps that compute prompt tokens run eagerly.
-* **TensorRT LLM builds the model only for that deployment.** Unless the configuration sets them, the model turns KV cache block reuse off and sets `max_seq_len` to 262,144, so the deployment needs no setting beyond its parallelism. It refuses `kv_cache_config.enable_block_reuse: true`, a `max_seq_len` above 262,144, and these changes to the defaults:
+* **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), text input only, with a BF16 KV cache, on the default KV cache manager (v2). Decode steps run under CUDA graphs, and every step runs under the overlap scheduler. Steps that compute prompt tokens run eagerly. The exception is a final one-token context (a one-token prompt or last chunk), which runs as a decode row.
+* **TensorRT LLM builds the model only for that deployment.** Unless the configuration sets them, the model turns KV cache block reuse off and sets `max_seq_len` to 262,144. So `trtllm-serve` and the LLM API need no setting beyond the parallelism; `trtllm-eval` needs one more (see [Troubleshooting Tips](#troubleshooting-tips)). The model refuses `kv_cache_config.enable_block_reuse: true`, a `max_seq_len` above 262,144, and these changes to the defaults:
   * in `kv_cache_config`: `use_kv_cache_manager_v2: false`, a `dtype` other than `auto` (`bfloat16` included; the KV cache is BF16 already), `enable_swa_scratch_reuse: true`, a `max_attention_window` other than the model's windows, and a `pool_ratio` without one entry per window (two);
   * an attention backend other than `TRTLLM`, beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), sparse attention (`sparse_attention_config`), speculative decoding, disaggregated serving, and pipeline, context or attention-data parallelism.
 
@@ -70,7 +70,9 @@ If you want to use latest main branch, you can choose to build from source to in
 
 ### Configuration
 
-The model needs no configuration file: `trtllm-serve thinkingmachines/Inkling-2-Small --tp_size 4 --ep_size 4` serves it with the defaults, which run decode steps under CUDA graphs and the overlap scheduler. Create a YAML configuration file with the settings we validated, which also size the server and chunk long prompts:
+The model needs no configuration file: `trtllm-serve thinkingmachines/Inkling-2-Small --tp_size 4 --ep_size 4` serves it with the defaults. These run every step under the overlap scheduler. They capture decode steps of 1 to 32, 64 and 128 requests in CUDA graphs, without padding, so a decode step of another batch size runs eagerly. Chunked prefill is off, so a prompt longer than the default `max_num_tokens` of 8192 is rejected.
+
+Create a YAML configuration file with the settings we validated. They pad every decode step up to a captured batch size, chunk long prompts and size the server:
 
 ```shell
 EXTRA_LLM_API_FILE=/path/to/inkling2.yaml
@@ -85,6 +87,8 @@ cuda_graph_config:
   batch_sizes: [1, 2, 4, 8, 16, 32, 64]
   enable_padding: true
 enable_chunked_prefill: true
+kv_cache_config:
+  enable_block_reuse: false
 EOF
 ```
 
@@ -122,17 +126,21 @@ These options are set within the YAML file passed to `trtllm-serve` via the `--c
 
 Both must be 4. Each GPU runs 12 query and 2 KV heads of every attention layer and 96 of the 384 experts of every MoE layer.
 
+#### `max_batch_size`
+
+`max_batch_size` bounds the requests in one step. Set it to your expected concurrency; the YAML file sets 64. Every request the KV cache manager admits keeps the windows of its short convolutions, about 2.7 MiB per GPU. With the overlap scheduler on, the manager keeps 2 × `max_batch_size` + 8 of them, and more with GEN preemption. At the default `max_batch_size` of 2048, that is about 10.7 GiB per GPU, taken from the KV cache.
+
 #### `max_seq_len` / `max_num_tokens`
 
 `max_seq_len` bounds the prompt plus the generated tokens, including reasoning: at most 262,144, which is also the default. `max_num_tokens` bounds the tokens of one forward step. With `enable_chunked_prefill: true` a longer prompt is computed in chunks of at most that many tokens; without it, `max_num_tokens` must cover the longest prompt, and a longer one is rejected with `The prompt length (...) should not exceed max_num_tokens (...)`.
 
 #### `cuda_graph_config` / `enable_chunked_prefill`
 
-`cuda_graph_config` captures decode steps of the listed batch sizes in CUDA graphs, and `enable_padding: true` pads a decode step of any other batch size up to the next listed one; every step that computes prompt tokens runs eagerly. The overlap scheduler (on by default) prepares each step while the previous one runs. `enable_chunked_prefill` lets a prompt exceed `max_num_tokens`. All three are optional: `cuda_graph_config: null`, `disable_overlap_scheduler: true` and `enable_chunked_prefill: false` give the eager baseline.
+`cuda_graph_config` captures decode steps of the listed batch sizes in CUDA graphs. With `enable_padding: true`, a decode step of another batch size is padded up to the next listed one; without it, that step runs eagerly. Steps that compute prompt tokens run eagerly too, except a final one-token context, which runs as a decode row. The overlap scheduler (on by default) prepares each step while the previous one runs. `enable_chunked_prefill` lets a prompt exceed `max_num_tokens`. All three are optional: `cuda_graph_config: null`, `disable_overlap_scheduler: true` and `enable_chunked_prefill: false` give the eager baseline.
 
 #### `kv_cache_config`
 
-Block reuse stays off, the model's default: besides the KV cache, each request carries the windows of its short convolutions, which block reuse does not restore. Lower `free_gpu_memory_fraction` (default 0.9) if other processes share the GPUs.
+Block reuse must stay off: besides the KV cache, each request carries the windows of its short convolutions, which block reuse does not restore. It is the model's default. The YAML file sets it too, for tools that turn block reuse on themselves, such as `trtllm-eval`. Lower `free_gpu_memory_fraction` (default 0.9) if other processes share the GPUs.
 
 ### LLM API
 
@@ -293,18 +301,21 @@ Measured on one GB300 tray with this target (TP4/EP4, eager), against the model'
 
 The InferenceX protocol sends each problem through the chat template at the default reasoning effort, with a budget of 12,288 tokens.
 
+GSM8K under the InferenceX protocol scores 97.80 through the LLM API with decode CUDA graphs, the overlap scheduler and chunked prefill. That run uses the [configuration](#configuration) above with 512-token steps, so every prompt is chunked.
+
 ## Troubleshooting Tips
 
-* **Startup fails with `'Inkling2ForConditionalGeneration' has no built-in fallback, and no modeling_v2 target matches this deployment`:** the deployment differs from the validated one, so the Modeling V2 target declined it, and TensorRT LLM has no other implementation of this model. The rest of the message names the unmet conditions; with `kv_cache_config.enable_block_reuse: true`, for example:
+* **Startup fails with `'Inkling2ForConditionalGeneration' has no built-in fallback, and no modeling_v2 target matches this deployment`:** the deployment differs from the validated one, so the Modeling V2 target declined it, and TensorRT LLM has no other implementation of this model. The rest of the message names the unmet conditions; with `attn_backend: FLASHINFER`, for example:
 
   ```text
-  the inkling2 target is Inkling-2-Small on sm_103 (validated on GB300) with attention TP4 and MoE EP4, text only; this deployment lacks: no KV cache block reuse (the convolution windows are not cached) (...)
+  the inkling2 target is Inkling-2-Small on sm_103 (validated on GB300) with attention TP4 and MoE EP4, text only; this deployment lacks: the TRTLLM attention backend (attn_backend TRTLLM) (...)
   ```
 
   With `modeling_v2: require` in the YAML file, the error reads `modeling_v2='require', but no target fits 'Inkling2ForConditionalGeneration': ...`, with the same conditions.
+* **Startup fails with `ModelingV2Inkling2SmallNvfp4Sm103Tep4 does not support kv_cache_config.enable_block_reuse`:** the configuration turns KV cache block reuse on, which the model does not support. Remove the setting, or set `kv_cache_config.enable_block_reuse: false`. `trtllm-eval` turns block reuse on itself: pass `--disable_kv_cache_reuse`, or a YAML file that turns it off, such as the one above.
 * **A request fails with `The prompt length (...) should not exceed max_num_tokens (...)`:** set `enable_chunked_prefill: true`, or raise `max_num_tokens`.
 * **`content` is empty and `finish_reason` is `length`:** the reasoning used up `max_tokens`. Raise `max_tokens` or lower the reasoning effort.
 * **Reasoning effort has no effect:** pass it as `chat_template_kwargs.reasoning_effort`. The request-level `reasoning_effort` field is accepted but does not reach this model's chat template.
 * **A request with an image fails with `Unknown modality: image` (HTTP 400):** this deployment takes text input only. The LLM API does not reject images: it drops a prompt's `multi_modal_data` and runs the request on its text alone.
 * **Tool calls or reasoning content not parsed:** pass `--tool_parser inkling` and `--reasoning_parser inkling` on the `trtllm-serve` command line; `auto` resolves to `inkling` only for a local checkpoint directory.
-* **CUDA out-of-memory errors:** reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`.
+* **CUDA out-of-memory errors:** reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`, or capture fewer `cuda_graph_config.batch_sizes`.

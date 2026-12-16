@@ -61,24 +61,15 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
 
     @skip_not_sm103
     @pytest.mark.skip_less_device(4)
-    def test_gsm8k_chunked_prefill(self) -> None:
-        """Chunked prefill with a 512-token step budget, which splits prompts across steps."""
-        self._gsm8k(
-            max_num_tokens=512,
-            cuda_graph_config=None,
-            disable_overlap_scheduler=True,
-            enable_chunked_prefill=True,
-        )
-
-    @skip_not_sm103
-    @pytest.mark.skip_less_device(4)
     def test_gsm8k_cuda_graphs_overlap(self) -> None:
-        """Decode CUDA graphs, the overlap scheduler and chunked prefill.
+        """Decode CUDA graphs, the overlap scheduler and chunked prefill, as the guide sets them.
 
-        A decode batch is padded up to the next captured size.
+        A decode batch is padded up to the next captured size. The step budget is 512 tokens
+        instead of the guide's 8192, so that chunked prefill splits the 5-shot prompts of about
+        1000 tokens across steps.
         """
         self._gsm8k(
-            max_num_tokens=8192,
+            max_num_tokens=512,
             cuda_graph_config=CudaGraphConfig(
                 batch_sizes=[1, 2, 4, 8, 16, 32, 64], enable_padding=True
             ),

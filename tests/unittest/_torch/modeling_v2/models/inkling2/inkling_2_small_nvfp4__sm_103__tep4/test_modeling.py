@@ -15,7 +15,6 @@ from tensorrt_llm._torch.modeling_v2.models.inkling2.config import InklingDims
 from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
     modeling,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 pytestmark = pytest.mark.cpu_only
 
@@ -38,7 +37,6 @@ def _decode_step(monkeypatch):
     """A CPU manager holding requests 0-2, its geometry, and the step's metadata as the engine
     gives it for a decode step (`num_contexts == 0`) and for the same rows planned as contexts."""
     manager = cpu_manager(monkeypatch, tokens_per_block=4, sliding_window_size=8)
-    monkeypatch.setattr(KVCacheManagerV2, "prepare_resources", lambda self, batch: None)
     stub_pages(
         manager,
         sliding=[[-1, -1, -1, 3, 4, 5], [0, 1], [7]],
@@ -69,10 +67,15 @@ def test_a_decode_step_plans_on_the_device_what_the_host_would(monkeypatch):
     manager, core, metadata = _decode_step(monkeypatch)
     positions = torch.tensor([_CACHED], dtype=torch.int32)
     host = modeling.Inkling2SmallCore._plan(core, metadata(num_contexts=3), positions, 3)
+    # The slots and tables are views of the step buffers. Keep the host plan's rows, then empty the
+    # buffers, so the decode plan passes only if it stages the rows again.
+    expected = {field: getattr(host, field).clone() for field in _STEP_FIELDS}
     host_tables = {layer: t.clone() for layer, t in host.page_tables.items()}
+    manager.step_slots.fill_(-1)
+    manager.step_tables.fill_(-1)
     decode = modeling.Inkling2SmallCore._plan(core, metadata(num_contexts=0), positions, 3)
     for field in _STEP_FIELDS:
-        assert torch.equal(getattr(decode, field), getattr(host, field)), field
+        assert torch.equal(getattr(decode, field), expected[field]), field
     assert decode.block_t == host.block_t
     assert decode.has_state.tolist() == [1, 1, 0]
     for layer, table in decode.page_tables.items():
@@ -105,7 +108,7 @@ def test_the_pre_replay_hook_stages_the_step_in_place(monkeypatch):
     hook(key=None, num_tokens=3, static_tensors={}, current_inputs={"attn_metadata": metadata(0)})
     assert manager.step_slots.data_ptr() == slots_ptr
     assert manager.step_tables.data_ptr() == tables_ptr
-    assert manager.step_slots[:3].tolist() == manager.conv_slots([0, 1, 2]).tolist()
+    assert manager.step_slots[:3].tolist() == manager._conv_slots.lookup([0, 1, 2])
     assert manager.step_tables[0, 0, :6].tolist() == [-1, -1, -1, 3, 4, 5]
 
 

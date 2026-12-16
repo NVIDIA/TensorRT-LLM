@@ -14,22 +14,28 @@ engine frees its KV cache. The windows are not part of the KV cache's prefix reu
 reuse must be off.
 
 The forward reads each step's rows from buffers at fixed addresses, which a captured CUDA graph
-keeps: `step_slots` (each row's slot) and `step_tables` (each row's page table per window kind,
-sliding and global, -1 past its pages). `stage_step` writes them before the step's forward: the
-forward itself does on eager steps, and the target's pre-replay hook does before a CUDA graph
-replay, which runs no Python.
+keeps. `step_slots` holds each row's slot. `step_tables` holds each row's page table per window
+kind, sliding and global. The kernels read a row's table only up to its KV length, so the columns
+past it may hold an earlier step's pages. `stage_step` writes both before the step's forward. On an
+eager step the forward calls it. Before a CUDA graph replay, which runs no Python, the target's
+pre-replay hook calls it.
 """
 
 from __future__ import annotations
 
-from typing import Iterable, Optional, Sequence
+from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence
 
 import numpy as np
 import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._utils import prefer_pinned
 
 from ..config import InklingDims, text_config_of
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 
 #: Slots beyond the resident requests: CUDA-graph padding and warmup requests.
 SPARE_SLOTS = 8
@@ -146,26 +152,22 @@ class Inkling2KVCacheManager(KVCacheManagerV2):
         """Layer `layer`'s windows: `k`, `v`, `attn`, `mlp`, each `[slots, 3, C]` bf16."""
         return self._conv_state[layer]
 
-    def conv_slots(self, request_ids: Iterable[int]) -> torch.Tensor:
-        """Each request's slot, as int32 on the device."""
-        return torch.tensor(self._conv_slots.lookup(request_ids), dtype=torch.int32).to(
-            self._conv_state[0]["k"].device, non_blocking=True
-        )
-
-    def prepare_resources(self, scheduled_batch):
+    def prepare_resources(self, scheduled_batch: ScheduledRequests) -> None:
         super().prepare_resources(scheduled_batch)
         # Before the step's forward, so that a replayed CUDA graph finds every row's slot.
         self._conv_slots.acquire(r.py_request_id for r in scheduled_batch.all_requests())
 
-    def add_dummy_requests(self, request_ids, *args, **kwargs):
+    def add_dummy_requests(
+        self, request_ids: List[int], *args, **kwargs
+    ) -> Optional[List[LlmRequest]]:
         requests = super().add_dummy_requests(request_ids, *args, **kwargs)
         if requests:
             self._conv_slots.acquire(r.py_request_id for r in requests)
         return requests
 
-    def free_resources(self, request, pin_on_release: bool = False):
+    def free_resources(self, request: LlmRequest, pin_on_release: bool = False) -> None:
         self._conv_slots.release(request.py_request_id)
-        return super().free_resources(request, pin_on_release)
+        super().free_resources(request, pin_on_release)
 
     def stage_step(
         self, request_ids: Sequence[int], cached: Sequence[int], lengths: Sequence[int]
@@ -192,16 +194,16 @@ class Inkling2KVCacheManager(KVCacheManagerV2):
             )
         if not self._tables_checked:
             self._check_kinds_share_tables(request_ids, end)
-        # Fresh pinned host tensors: the copies below are asynchronous, and the host allocator
-        # reuses a block only after the copy that reads it has finished.
-        pin = torch.cuda.is_available()
+        # Fresh host tensors, pinned only when `prefer_pinned()` allows: not without a GPU, and not
+        # under Confidential Compute, which makes pinned copies synchronous. The pinned allocator
+        # reuses a block only after its copy finishes; `copy_` reads a pageable source before it
+        # returns.
+        pin = prefer_pinned()
         slots = torch.tensor(
             self._conv_slots.lookup(request_ids), dtype=torch.int32, pin_memory=pin
         )
         tables = torch.full((2, rows, width), -1, dtype=torch.int32, pin_memory=pin)
         for kind, layer in enumerate(self._kind_layers):
-            if layer is None:
-                continue
             # A row the manager holds fewer blocks for keeps -1 at the end, which the check sees.
             have = [min(int(self.kv_cache_map[r].num_blocks), e) for r, e in zip(request_ids, end)]
             flat = self.get_batch_cache_indices_flat(

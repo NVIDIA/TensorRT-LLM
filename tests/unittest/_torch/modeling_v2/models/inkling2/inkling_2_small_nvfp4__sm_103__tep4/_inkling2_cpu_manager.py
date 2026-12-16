@@ -3,8 +3,10 @@
 """An `Inkling2KVCacheManager` on the CPU for tests of its own logic.
 
 `cpu_manager` builds one over a stubbed `KVCacheManagerV2` (no pools are allocated): the windows
-and step buffers it allocates on the current CUDA device are allocated on the CPU instead.
-`stub_pages` gives it the page indices the base manager would return for a step's requests.
+and step buffers it allocates on the current CUDA device are allocated on the CPU instead. The
+base manager's `prepare_resources` does nothing, and the manager stages its steps from pageable
+host tensors (`prefer_pinned`). `stub_pages` gives it the page indices the base manager would
+return for a step's requests.
 """
 
 from __future__ import annotations
@@ -61,7 +63,8 @@ def cpu_manager(
     mapping=None,
     **text_overrides,
 ) -> cache.Inkling2KVCacheManager:
-    """The manager over a stubbed base: block reuse off, `admissible` resident sequences."""
+    """The manager over a stubbed base: block reuse off, `admissible` resident sequences, and a
+    `prepare_resources` that only takes the requests' convolution slots."""
 
     def base_init(self, *args, **kwargs):
         self.enable_block_reuse = False
@@ -70,11 +73,13 @@ def cpu_manager(
         self.max_seq_len = max_seq_len
 
     monkeypatch.setattr(KVCacheManagerV2, "__init__", base_init)
+    monkeypatch.setattr(KVCacheManagerV2, "prepare_resources", lambda self, batch: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     for name in ("zeros", "full", "arange"):
         real = getattr(torch, name)
         monkeypatch.setattr(torch, name, lambda *a, _real=real, device=None, **kw: _real(*a, **kw))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cache, "prefer_pinned", lambda: False)
     return cache.Inkling2KVCacheManager(
         pretrained_config=SimpleNamespace(text_config=small_text_config(**text_overrides)),
         mapping=mapping,
