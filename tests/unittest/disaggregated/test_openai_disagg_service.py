@@ -1275,6 +1275,40 @@ async def test_a_reply_the_context_phase_finishes_after_a_retry_carries_the_new_
 
 
 @pytest.mark.asyncio
+async def test_a_reply_follows_a_retried_context_request_even_when_the_retry_fails(
+    monkeypatch,
+):
+    """A failed retried context request still renames an auto-named reply to the new id."""
+
+    async def retried_then_rejected(request, server=None, hooks=None, req_id=None):
+        request.disaggregated_params.disagg_request_id = 202
+        if hooks:
+            hooks.on_disagg_request_id(202)
+        raise aiohttp.ClientResponseError(
+            SimpleNamespace(real_url="http://ctx:8000/v1/responses"),
+            (),
+            status=400,
+            message="context_length_exceeded",
+        )
+
+    service = _service_with_disagg_request_id_101(
+        monkeypatch, "context_first", _generation_worker_answer, retried_then_rejected
+    )
+
+    auto_req = ResponsesRequest(model="test-model", input="hello", stream=True)
+    with pytest.raises(aiohttp.ClientResponseError):
+        await service.openai_responses(auto_req)
+    assert re.fullmatch(r"resp_202_[0-9a-f]{16}", auto_req.request_id)
+
+    client_req = ResponsesRequest(
+        model="test-model", input="hello", stream=True, request_id="resp_client"
+    )
+    with pytest.raises(aiohttp.ClientResponseError):
+        await service.openai_responses(client_req)
+    assert client_req.request_id == "resp_client"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ctx_retries_first", [False, True], ids=["gen_first", "ctx_retry_first"])
 async def test_gen_first_surviving_reply_and_metrics_keep_initial_id_across_ctx_retry(
     monkeypatch, ctx_retries_first

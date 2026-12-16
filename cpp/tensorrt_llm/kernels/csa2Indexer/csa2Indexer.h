@@ -40,6 +40,35 @@ constexpr int kReindexTopK = 512;
 constexpr int kReindexHeads = 32;
 constexpr int kIndexPageRows = 64;
 
+constexpr int kBlockSelectTopK = 512;
+constexpr int kBlockSelectPublishK = 2048;
+constexpr int kBlockSelectMaxWidth = 1 << 20;
+
+struct BlockSelectParams
+{
+    float const* logits;     //!< FP32 scores, [rows, width], 16-byte aligned.
+    float const* maxima;     //!< FP32 maxima per 32 columns, 16-byte aligned.
+    uint8_t const* valid;    //!< Backed-page flag per 64 columns.
+    int32_t const* visible;  //!< Contiguous visible position count per row.
+    int32_t* output;         //!< 512 ascending positions per row, padded with -1.
+    int32_t* published;      //!< Optional published positions, [rows, publishedWidth].
+    int32_t* sparseIds;      //!< Optional published 8-position block IDs.
+    int32_t* sparseCounts;   //!< Optional count of published positions per row, excluding padding.
+    int64_t logitsStride;    //!< Logit row stride in elements.
+    int64_t maximaStride;    //!< Maxima row stride in elements.
+    int64_t validStride;     //!< Page flag row stride in elements.
+    int64_t outputStride;    //!< Selection row stride in elements.
+    int64_t publishedStride; //!< Publication row stride in elements.
+    int64_t sparseStride;    //!< Published block ID row stride in elements.
+    int32_t rows;            //!< Number of queries.
+    int32_t width;           //!< Number of allocated logit columns.
+    int32_t publishedWidth;  //!< Number of allocated publication columns, or 0.
+    bool enablePdl;          //!< Wait for the scorer and trigger dependents through PDL.
+};
+
+//! Select exact FP32 positions with optional 8-position candidate publication on SM103.
+void runBlockSelect(BlockSelectParams const& params, cudaStream_t stream);
+
 struct SparseTopkBlocksParams
 {
     uint16_t const* logits{nullptr};      //!< BF16 [rows, 16384], 32-B aligned, stride % 16 == 0.

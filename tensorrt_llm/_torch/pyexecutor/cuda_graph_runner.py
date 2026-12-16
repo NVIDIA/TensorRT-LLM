@@ -1702,8 +1702,8 @@ class CUDAGraphRunner:
         finally:
             if prologue_pack is not None:
                 prologue_pack.on_graph_replay()
-            if prologue_copier is not None:
-                prologue_copier.on_graph_replay()
+        if prologue_copier is not None:
+            prologue_copier.on_graph_replay()
         if key in self._hostfunc_graph_keys:
             record_hostfunc_graph_replay()
         output_ref = self.graph_outputs[key]

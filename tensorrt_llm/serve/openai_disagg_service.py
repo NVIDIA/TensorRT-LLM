@@ -14,7 +14,6 @@
 
 import asyncio
 import json
-import os
 import re
 import time
 from typing import Callable, Optional
@@ -29,6 +28,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     check_output_length_prediction_schedule,
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
@@ -260,7 +260,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         self,
         config: DisaggServerConfig,
         coordinator: "DisaggCoordinator",
-        client_factory: Callable[[Router, ServerRole], OpenAIClient],
+        client_factory: Callable[[Router, ServerRole, int], OpenAIClient],
         req_timeout_secs: int = 180,
     ):
         # schedule_style may have been overridden (CLI -s, TLLM_DISAGG_SCHEDULE_STYLE) after parsing.
@@ -451,6 +451,7 @@ class OpenAIDisaggregatedService(OpenAIService):
             gen_req = request
             length_ticket = None
             if need_ctx:
+                ctx_req = None
                 try:
                     # Mark ctx-dispatch start: arrival->here is the pre-ctx wait in the
                     # orchestrator/fleet (accept queue + event loop + pipeline).
@@ -496,6 +497,13 @@ class OpenAIDisaggregatedService(OpenAIService):
                             gen_req, placed_later=not gen_server
                         )
                 except BaseException:
+                    retried_disagg_id = (
+                        ctx_req.disaggregated_params.disagg_request_id
+                        if ctx_req is not None and ctx_req.disaggregated_params is not None
+                        else None
+                    )
+                    if reply_named and retried_disagg_id is not None:
+                        rename_responses_reply(request, retried_disagg_id)
                     if gen_reservation_owned:
                         gen_reservation_owned = False
                         try:
@@ -755,7 +763,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         return None, True
 
     async def _check_gen_only_disagg(self, request: UCompletionRequest) -> bool:
-        if os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1":
+        if envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:
             # Hard-code first token, ctx_request_id for testing
             request.disaggregated_params = DisaggregatedParams(
                 request_type="generation_only",
