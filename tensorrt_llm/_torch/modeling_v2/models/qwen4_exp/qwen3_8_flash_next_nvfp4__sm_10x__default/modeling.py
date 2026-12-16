@@ -425,6 +425,14 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_no
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
     precompile as gdn_1launch_precompile,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_lowlat_fused import (
+    PLE_LOWLAT_FUSED_ENV,
+    ple_kv_proj_v8_pdl,
+    ple_lowlat_fused_enabled,
+    ple_tail_fused_pdl,
+    precompile_ple_lowlat_fused,
+    supports_ple_kv_proj,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_lm_head_argmax_pdl import (
     MAX_ROWS as _FAST_BF16_HEAD_MAX_ROWS,
 )
@@ -7229,6 +7237,13 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         )
         if self.inproj_v8:
             precompile_inproj_v8(rows=(4, 8), pdl=_DECODE_PROJ_PDL)
+        self.ple_lowlat_fused = (
+            ple_lowlat_fused_enabled()
+            and device.type == "cuda"
+            and torch.cuda.get_device_capability(device) == archs.SM_103
+        )
+        if self.ple_lowlat_fused:
+            precompile_ple_lowlat_fused(pdl=_DECODE_PROJ_PDL)
         in_wide = (3 if self.tep_proj_rows32 else 1) if self.tep_proj else 0
         _base_decode_mm = (
             _one_rank_projection
@@ -19624,6 +19639,10 @@ class DecodeTarget:
         )
         if _ple_needs_sum(core):
             ngram = core.tp_sum(ngram)
+        if getattr(core, "ple_lowlat_fused", False) and supports_ple_kv_proj(
+            ngram.shape[0], ngram.shape[1], S.ple_key.shape[1], S.ple_val.shape[1]
+        ):
+            return ple_kv_proj_v8_pdl(ngram, S.ple_key, S.ple_val, pdl=_DECODE_PROJ_PDL)
         # A tep4 rank under `TEP_PROJ_ENV`: 9-16 rows on the split-K low-M kernel.
         ple_mm = (
             _tep_wide_mm
@@ -19661,7 +19680,9 @@ class DecodeTarget:
             and not _ple_needs_sum(core)
         )
 
-    def _ple_block(self, hc, input_ids, ple_state, next_norm, stage, front=None) -> tuple:
+    def _ple_block(
+        self, hc, input_ids, ple_state, next_norm, stage, front=None, inject_block=None
+    ) -> tuple:
         """The n-gram side path on its decoder layer, added into the stream and normalized
         for the layer's attention-side site. Returns `(hc, normed)`. The same steps as the
         prefill target's `_ple_block`, over up to `rows` rows a sequence; every generation
@@ -19679,26 +19700,53 @@ class DecodeTarget:
             torch.cuda.current_stream().wait_stream(core._ple_stream)
             key, value = front
         conv_input = torch.empty_like(hc) if stage else None
-        out = ple_gate_conv_inject_norm(
-            hc,
-            key,
-            value,
-            S.ple_nk_w,
-            S.ple_nq_w,
-            S.ple_nc_w,
-            S.ple_conv_w,
-            conv_states,
-            si_all,
-            qsl,
-            next_norm,
-            core.eps,
-            core.hc_count,
-            _PLE_CLAMP_MIN,
-            core.ple_dilation,
-            _PAD_SLOT_ID,
-            rows,
-            conv_input=conv_input,
-        )
+        if getattr(core, "ple_lowlat_fused", False):
+            skip_next_norm = bool(core.hc_decode_pairs and hc.shape[0] <= _HC_DECODE_ROWS_MAX)
+            out = ple_tail_fused_pdl(
+                hc,
+                key,
+                value,
+                S.ple_nk_w,
+                S.ple_nq_w,
+                S.ple_nc_w,
+                S.ple_conv_w,
+                conv_states,
+                si_all,
+                qsl,
+                next_norm,
+                core.eps,
+                core.hc_count,
+                _PLE_CLAMP_MIN,
+                core.ple_dilation,
+                _PAD_SLOT_ID,
+                rows,
+                conv_input=conv_input,
+                inject_block=inject_block,
+                pdl=_DECODE_PROJ_PDL,
+                skip_next_norm=skip_next_norm,
+            )
+        else:
+            out = ple_gate_conv_inject_norm(
+                hc,
+                key,
+                value,
+                S.ple_nk_w,
+                S.ple_nq_w,
+                S.ple_nc_w,
+                S.ple_conv_w,
+                conv_states,
+                si_all,
+                qsl,
+                next_norm,
+                core.eps,
+                core.hc_count,
+                _PLE_CLAMP_MIN,
+                core.ple_dilation,
+                _PAD_SLOT_ID,
+                rows,
+                conv_input=conv_input,
+                inject_block=inject_block,
+            )
         if stage:
             core.spec_rollback.stage_ple_conv_input(conv_input)
         return out
@@ -19873,13 +19921,28 @@ class DecodeTarget:
         for i, L in enumerate(layers):
             normed, rs_normed = rs_normed, None
             if i == core.ple_layer:
+                _ple_inj = None
                 if block_out is not None:
-                    if moe is not None:
-                        block_out = fused_sigmoid_gate_mul_add(block_out, moe[0], moe[1])
-                    hc = qwen4_exp_post_inject(hc, block_out, inject)
+                    if getattr(core, "ple_lowlat_fused", False):
+                        _ple_inj = (
+                            block_out,
+                            inject,
+                            moe[1] if moe is not None else None,
+                            moe[0] if moe is not None else None,
+                        )
+                    else:
+                        if moe is not None:
+                            block_out = fused_sigmoid_gate_mul_add(block_out, moe[0], moe[1])
+                        hc = qwen4_exp_post_inject(hc, block_out, inject)
                     block_out = inject = moe = None
                 hc, normed = self._ple_block(
-                    hc, input_ids, ple_state, L.ahc_norm, is_verify, ple_front
+                    hc,
+                    input_ids,
+                    ple_state,
+                    L.ahc_norm,
+                    is_verify,
+                    ple_front,
+                    inject_block=_ple_inj,
                 )
             # `DP_INPROJ_RELEASE_ENV`: where the block's input projection runs on the PDL bf16
             # GEMM (`q_in`, None with the switch off), site A releases its dependents early.
