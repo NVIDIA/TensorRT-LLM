@@ -2701,8 +2701,8 @@ class _TorchLLM(BaseLLM):
         raise ValueError(bucket_config_error)
 
     def _build_model(self):
-        if (self.args.encode_only is True
-                and self._supervised_attach_info is not None):
+        if (self._supervised_attach_info is not None
+                and getattr(self.args, "encode_only", False) is True):
             raise ValueError("encode_only=True is not supported with "
                              "supervised attach info.")
         super()._build_model()

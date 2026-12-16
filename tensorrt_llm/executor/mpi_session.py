@@ -790,7 +790,7 @@ class MpiPoolSession(MpiSession):
         Returns:
             One future per worker, in arbitrary order.
         """
-        with self._get_submit_lock():
+        with MpiPoolSession._get_submit_lock(self):
             if getattr(self, '_shutting_down', False) or self.mpi_pool is None:
                 raise RuntimeError("MpiPoolSession is already shut down")
             pool = self.mpi_pool
