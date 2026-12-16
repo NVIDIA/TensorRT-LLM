@@ -1335,6 +1335,12 @@ class ModelingV2Core(DecoderModel):
         (h,) = self._dec_graph.replay(dec, (x, pre_mix), x.shape[0], dctx, None, dcounts)
         return h.clone() if rows is None else h.new_zeros(n, h.shape[-1]).index_copy_(0, rows, h)
 
+    def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
+        """Release model-owned encoder/decoder pass CUDA graphs on executor teardown."""
+        for pass_graph in (self._enc_graph, self._dec_graph):
+            if pass_graph is not None:
+                pass_graph.reset(release_nccl_window_owners=release_nccl_window_owners)
+
     def _encoder_body(self, h: torch.Tensor, live, counts, padding):
         """The encoder pass graph's body: embeddings -> the residual stream entering `decoder_replay_split`."""
         x = torch.stack([h] * self.hc, dim=1)

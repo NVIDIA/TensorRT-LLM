@@ -2249,6 +2249,12 @@ class DeepseekV41Model(DeepseekV4Model):
                     pool=pool,
                 )
 
+    def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
+        """Release model-owned encoder/decoder pass CUDA graphs on executor teardown."""
+        for pass_graph in (self._encoder_pass_graph, self._decoder_pass_graph):
+            if pass_graph is not None:
+                pass_graph.reset(release_nccl_window_owners=release_nccl_window_owners)
+
     def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
         """Compile the mHC boundary kernels eager forwards choose by their row count, which a
         request would otherwise build at the first size that reaches one. ``verify_batches``

@@ -109,8 +109,24 @@ class PassGraphPool:
         self._holders += 1
         return self._handle
 
-    def release(self) -> None:
+    def release(
+        self, *, release_nccl_window_owners: bool = True, abandon_nccl_window_owners: bool = False
+    ) -> None:
         self._holders -= 1
+        if self._holders <= 0:
+            self._holders = 0
+            pool = self._handle
+            self._handle = None
+            if pool is not None:
+                from tensorrt_llm._torch.nccl_window_graph import (
+                    abandon_nccl_window_graph_owner,
+                    release_nccl_window_graph_owner,
+                )
+
+                if abandon_nccl_window_owners:
+                    abandon_nccl_window_graph_owner(pool)
+                elif release_nccl_window_owners:
+                    release_nccl_window_graph_owner(pool)
 
     def stream(self, device: torch.device) -> torch.cuda.Stream:
         if self._stream is None:
@@ -153,14 +169,19 @@ class _PassGraph:
         self._pool = None
         self._stream: Optional[torch.cuda.Stream] = None
 
-    def reset(self) -> None:
+    def reset(
+        self, *, release_nccl_window_owners: bool = True, abandon_nccl_window_owners: bool = False
+    ) -> None:
         for captured in self._graphs.values():
             captured.graph.reset()
         self._graphs.clear()
         self._inputs = None
         self._row_ids = self._live_rows = None
         if self._pool is not None:
-            self._pool_source.release()
+            self._pool_source.release(
+                release_nccl_window_owners=release_nccl_window_owners,
+                abandon_nccl_window_owners=abandon_nccl_window_owners,
+            )
         self._pool = None
 
     def _tuning(self) -> bool:
@@ -262,8 +283,9 @@ class _PassGraph:
                         self._graphs[bucket] = _Captured(
                             graph, make_weak_ref(output.residual), make_weak_ref(output.pre_mix)
                         )
-        except Exception:
-            self.reset()
+        except BaseException:
+            # Capture failure can be rank-local; abandon NCCL window ownership rather than collective release.
+            self.reset(release_nccl_window_owners=False, abandon_nccl_window_owners=True)
             raise
         finally:
             current.wait_stream(self._stream)
