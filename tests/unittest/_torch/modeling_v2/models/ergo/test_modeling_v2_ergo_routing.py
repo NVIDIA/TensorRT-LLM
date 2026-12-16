@@ -512,6 +512,12 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
         (dict(hidden_size=4096), r"config shape \(64, 4096, 256\)"),
         (dict(num_experts=128), r"config shape \(64, 8192, 128\)"),
         (dict(num_experts=None), r"config shape \(64, 8192, None\)"),
+        # The router kernel ranks 256 experts and writes at most 256 picks.
+        (dict(num_experts_per_tok=257), r"num_experts_per_tok 257 \(8 only\)"),
+        (dict(num_experts_per_tok=0), r"num_experts_per_tok 0 \(8 only\)"),
+        # Within the kernel's range, but not a size the ops are certified at.
+        (dict(num_experts_per_tok=16), r"num_experts_per_tok 16 \(8 only\)"),
+        (dict(num_experts_per_tok=None), r"num_experts_per_tok None \(8 only\)"),
         # The q/k norm kernel takes a power-of-two head width.
         (dict(head_dim=96), r"head_dim 96 \(64, 128 or 256\)"),
         # A power of two that `fused_qk_norm_rope` has no kernel for.
@@ -522,6 +528,10 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
         "other-width",
         "other-expert-count",
         "no-experts",
+        "more-picks-than-experts",
+        "no-picks",
+        "other-pick-count",
+        "pick-count-unset",
         "head-width-not-a-power-of-two",
         "head-width-without-a-rope-kernel",
     ],

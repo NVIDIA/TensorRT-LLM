@@ -21,6 +21,14 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import (
 
 pytestmark = pytest.mark.cpu_only
 
+
+@pytest.fixture(autouse=True)
+def _default_one_shot_threshold(monkeypatch):
+    """Every test starts at the default switch, whatever `TLLM_MNNVL_ONESHOT_THRESHOLD_BYTES`
+    the process was started with."""
+    monkeypatch.setattr(ops, "_MNNVL_ONE_SHOT_THRESHOLD_BYTES", 1 << 20)
+
+
 # (hidden, world): the two default targets at their MNNVL sizes.
 _SHAPES = [(2880, 8), (2880, 16), (7168, 8), (7168, 16)]
 

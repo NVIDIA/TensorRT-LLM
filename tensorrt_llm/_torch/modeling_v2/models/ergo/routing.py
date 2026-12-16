@@ -223,6 +223,8 @@ def route(
         pretrained_config.hidden_size,
         getattr(pretrained_config, "num_experts", None),
     )
+    # The experts a token is routed to. `ergo_router` and the expert ops are certified at 8.
+    experts_per_token = getattr(pretrained_config, "num_experts_per_tok", None)
     # The head widths `fused_qk_norm_rope` runs, on the local layers. Each is a power of two,
     # which the q/k norm kernel needs to load one head without a mask.
     head_dim = getattr(pretrained_config, "head_dim", None)
@@ -318,6 +320,7 @@ def route(
                 "64 layers, hidden 8192, 256 experts",
                 shape == (64, 8192, 256),
             ),
+            (f"num_experts_per_tok {experts_per_token}", "8 only", experts_per_token == 8),
             (f"head_dim {head_dim}", "64, 128 or 256", head_dim_served),
             (
                 f"routed experts {expert_quant or 'unquantized'}",
