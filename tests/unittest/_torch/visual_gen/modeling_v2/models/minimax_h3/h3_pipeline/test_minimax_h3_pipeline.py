@@ -2197,9 +2197,32 @@ def test_parallel_encoder_start_failure_reaches_prepare_exchange(monkeypatch, tm
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    ("measured_post_denoise", "expected_post_denoise"),
+    [(None, 0.0), (0.75, 0.5)],
+    ids=["cpu-timer", "measured-post-denoise"],
+)
 def test_h3_forward_hands_audio_and_frames_to_the_stream_encoder(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    measured_post_denoise: float | None,
+    expected_post_denoise: float,
 ) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    if measured_post_denoise is not None:
+
+        def fill(self, output):
+            output.post_denoise = measured_post_denoise
+            return output
+
+        monkeypatch.setattr(family_pipeline.CudaPhaseTimer, "fill", fill)
+
+    finish_clock = iter([10.0, 10.125])
+    monkeypatch.setattr(
+        family_pipeline,
+        "time",
+        SimpleNamespace(time=family_pipeline.time.time, perf_counter=finish_clock.__next__),
+    )
     pipeline = _SyntheticMiniMaxH3Pipeline()
     audio = torch.zeros(1, 2, 32000)
     frames = torch.zeros(124, 32, 32, 3, dtype=torch.uint8)
@@ -2225,7 +2248,7 @@ def test_h3_forward_hands_audio_and_frames_to_the_stream_encoder(
         return None
 
     encoder = SimpleNamespace(
-        set_audio=set_audio, push=push, finish=finish, backpressure_seconds=0.0
+        set_audio=set_audio, push=push, finish=finish, backpressure_seconds=0.25
     )
 
     def stream_encoder(num_frames, enabled):
@@ -2250,6 +2273,8 @@ def test_h3_forward_hands_audio_and_frames_to_the_stream_encoder(
     assert events == ["audio", "frames", "finish"]
     assert output.encoded_video_path == str(encoded) and encoded.is_file()
     assert output.video is None and output.audio is None
+    assert output.encode_wait == 0.375
+    assert output.post_denoise == expected_post_denoise
 
 
 def test_pipeline_accepts_fa4_ulysses(monkeypatch: pytest.MonkeyPatch) -> None:

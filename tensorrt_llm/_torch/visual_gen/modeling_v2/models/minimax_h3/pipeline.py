@@ -1318,7 +1318,7 @@ class H3PipelineBase(BasePipeline):
             timer.mark_end()
             encoded_video_path, encode_wait = self._finish_stream_encoder(encoder)
             logger.info(f"MiniMax-H3 inference completed in {time.time() - pipeline_start:.2f}s")
-            return timer.fill(
+            output = timer.fill(
                 PipelineOutput(
                     video=video,
                     audio=audio if encoded_video_path is None else None,
@@ -1328,3 +1328,6 @@ class H3PipelineBase(BasePipeline):
                     encode_wait=encode_wait,
                 )
             )
+            if encoder is not None:
+                output.post_denoise = max(0.0, output.post_denoise - encoder.backpressure_seconds)
+            return output

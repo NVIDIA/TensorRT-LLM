@@ -75,13 +75,17 @@ class PipelineOutput:
             ``post_denoise``.
         post_denoise: Wall-clock GPU-stream time (seconds) after the
             denoising loop (VAE decode, format conversion, audio decode),
-            measured by CUDA events. ``0.0`` if not measured.
+            measured by CUDA events. For worker-encoded MP4s, this excludes
+            measured encoder staging waits and is clamped at zero.
+            ``0.0`` if not measured.
         encoded_video_path: MP4 the pipeline encoded on its decoding rank, in
             place of ``video``. Set only by a pipeline that streams frames into
             the encoder while it decodes; the consumer takes ownership of the file.
         encode_wait: Host seconds the pipeline waited for that encoder alone: while
             the decode was held back by the encoder's staging, and after the decode
-            finished. The executor leaves it out of ``generation``.
+            finished. The executor excludes both waits from ``generation``.
+            Only the staging waits fall within, and are subtracted from,
+            ``post_denoise``.
     """
 
     image: Optional[torch.Tensor] = None
