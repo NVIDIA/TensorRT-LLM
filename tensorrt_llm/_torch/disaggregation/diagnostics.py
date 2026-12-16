@@ -93,13 +93,9 @@ def get_request_id_scope(params: DisaggregatedParams | None) -> str:
 
 def get_request_id(request: LlmRequest) -> int | None:
     """Match the native session identity for diagnostics, not local table lookup."""
-    params = request.py_disaggregated_params
-    if params is not None:
-        if params.disagg_request_id is not None:
-            return params.disagg_request_id
-        if params.ctx_request_id is not None:
-            return params.ctx_request_id
-    return request.py_request_id
+    from .base.transfer import get_wire_request_id
+
+    return get_wire_request_id(request.py_disaggregated_params, request.py_request_id)
 
 
 def emit_request_event(

@@ -1491,9 +1491,10 @@ class DisaggTransferCoordinator:
         if callable(supports) and supports() is True:
             return True
         if not self._inflight_cancel_unsupported_logged:
+            owner = getattr(self._transceiver, "__wrapped__", self._transceiver)
             logger.warning(
                 "TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL=1 was requested, but "
-                f"{type(self._transceiver).__name__} does not advertise in-flight "
+                f"{type(owner).__name__} does not advertise in-flight "
                 "request cancellation support. Cancellation and transfer-buffer "
                 "quarantine are currently scoped to the C++ NIXL transceiver "
                 "with the UCX plugin; using the existing timeout and "

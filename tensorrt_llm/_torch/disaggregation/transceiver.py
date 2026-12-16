@@ -20,6 +20,7 @@ import uuid
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import chain, islice
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
 
 import numpy as np
@@ -42,7 +43,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
     GenTransferStatus,
     KvCacheTransceiver,
-    SendTerminalOutcome,
+    TransferTerminalOutcome,
     is_gen_only_no_context_benchmark,
 )
 from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
@@ -610,9 +611,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._send_reqs = {}
         self._recv_reqs = {}
         self._cancelled_receive_fences: dict[int, dict[int, _CancelledReceiveFence]] = {}
-        self._profile_send_outcomes: dict[int, SendTerminalOutcome] = {}
-        self._profile_send_observers: set[int] = set()
-        self._profile_send_failures: set[int] = set()
+        self._init_send_outcome_observation_state()
         self._wait_reqs = {}
         self._page_table = self._transfer_worker.page_table
         try:
@@ -650,6 +649,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             and mapping.pp_size == 1
             and mapping.cp_size == 1
         )
+
+    def _init_send_outcome_observation_state(self) -> None:
+        """Keep tracked send IDs, pending failures and retired outcomes local to this rank."""
+        self._profile_send_outcomes: dict[int, TransferTerminalOutcome] = {}
+        self._profile_send_observers: set[int] = set()
+        self._profile_send_failures: set[int] = set()
 
     def _init_receive_cancellation_state(self) -> None:
         """Create fresh receive ownership and peer-intent tables for this rank."""
@@ -953,8 +958,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._close_session_or_raise(session, rid, "shutdown")
         self._send_sessions.clear()
         # Preparation can release sessions before the profiler's final shutdown snapshot.
-        for rid in self._profile_send_failures.copy():
-            self._record_send_terminal_outcome(rid, "failed")
+        for rid, outcome in self.get_pending_send_shutdown_outcomes().items():
+            self._record_send_terminal_outcome(rid, outcome)
         self._send_reqs.clear()
         self._recv_sessions.clear()
         self._recv_reqs.clear()
@@ -1660,7 +1665,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if outcome == "completed":
             self._record_send_terminal_outcome(rid, "complete")
         elif outcome == "cancelled":
-            observed_outcome: SendTerminalOutcome = (
+            observed_outcome: TransferTerminalOutcome = (
                 "failed" if failed_before_cancel else "cancelled"
             )
             if (
@@ -1682,14 +1687,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                         or session.exception is not None
                     ):
                         observed_outcome = "failed"
-                except (
-                    AttributeError,
-                    LookupError,
-                    TypeError,
-                    ValueError,
-                    RuntimeError,
-                    OSError,
-                ) as error:
+                except _profiler.OBSERVATION_ERRORS as error:
                     _profiler.warn_profiler_failure(
                         "trtllm::kv_transfer", "kv", "send retirement outcome", error
                     )
@@ -1715,9 +1713,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 )
             if failed:
                 self._profile_send_failures.add(rid)
-        except (AttributeError, LookupError, TypeError, ValueError, RuntimeError, OSError) as error:
+        except _profiler.OBSERVATION_ERRORS as error:
             _profiler.warn_profiler_failure(
-                "trtllm::kv_transfer", "kv", "send cancellation outcome", error
+                "trtllm::kv_transfer", "kv", "send failure before cancellation", error
             )
 
     def stop_send_terminal_outcome_observation(self, req: LlmRequest) -> None:
@@ -1727,23 +1725,19 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._profile_send_observers.discard(rid)
         self._profile_send_failures.discard(rid)
 
-    def get_send_terminal_outcome(self, req: LlmRequest) -> SendTerminalOutcome | None:
-        """Read an opt-in outcome without polling or consuming retirement state."""
-        return self._profile_send_outcomes.get(self.status_request_id(req))
-
-    def _record_send_terminal_outcome(self, rid: int, outcome: SendTerminalOutcome) -> None:
+    def _record_send_terminal_outcome(self, rid: int, outcome: TransferTerminalOutcome) -> None:
         """Retain terminal evidence only for a send with an active observer."""
         self._profile_send_failures.discard(rid)
         if rid in self._profile_send_observers:
             self._profile_send_outcomes[rid] = outcome
 
-    def get_send_terminal_outcomes(self) -> dict[int, SendTerminalOutcome]:
-        """Return only ready observed outcomes, without scanning pending sends."""
-        return dict(self._profile_send_outcomes)
+    def get_send_terminal_outcomes(self) -> MappingProxyType[int, TransferTerminalOutcome]:
+        """Allow constant-time cancellation lookup without exposing mutable owner state."""
+        return MappingProxyType(self._profile_send_outcomes)
 
-    def get_pending_send_failures(self) -> set[int]:
-        """Snapshot failure evidence without claiming the sends have retired."""
-        return self._profile_send_failures.copy()
+    def get_pending_send_shutdown_outcomes(self) -> dict[int, TransferTerminalOutcome]:
+        """Preserve prior send failures when shutdown finally retires their resources."""
+        return dict.fromkeys(self._profile_send_failures, "failed")
 
     @staticmethod
     def _ownership_blocks_retirement(session: object) -> bool:

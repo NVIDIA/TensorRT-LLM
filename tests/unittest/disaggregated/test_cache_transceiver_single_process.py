@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 
 # Exclude UCX IB transport (avoid NIXL setup hangs without IB) and gdr_copy
@@ -40,11 +41,21 @@ from typing import Dict, Iterator, List, Optional
 
 import pytest
 import torch
+from profiler_test_utils import (
+    decode_node_metadata,
+    execution_trace_observer,
+    profiler_nodes,
+    select_regions,
+)
 
 import tensorrt_llm
 import tensorrt_llm.bindings
 import tensorrt_llm.tensorrt_llm_transfer_agent_binding  # noqa: F401
 from tensorrt_llm import DisaggregatedParams, Mapping, SamplingParams
+from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
+    KvCacheTransceiver,
+    _maybe_profile_kv_cache_transceiver,
+)
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
@@ -2005,7 +2016,7 @@ def _offload_request_pair(
 
 
 def _offload_lifecycle_executor(
-    manager: KVCacheManagerV2, transceiver: KvCacheTransceiverV2
+    manager: KVCacheManagerV2, transceiver: KvCacheTransceiver
 ) -> tuple[PyExecutor, list]:
     """Real resource/response lifecycle, without model loading or response transport.
 
@@ -2058,7 +2069,9 @@ def _offload_lifecycle_executor(
 
 
 @pytest.mark.timeout(180)
-def test_cache_transceiver_deferred_gen_receive(monkeypatch) -> None:
+def test_cache_transceiver_deferred_gen_receive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """A gen-init admission behind a step in flight does not block the host.
 
     Real V2 managers, coordinator and Python/NIXL transfer: receive_gen_init(defer=True)
@@ -2089,20 +2102,31 @@ def test_cache_transceiver_deferred_gen_receive(monkeypatch) -> None:
         _init_pool_data_v2([ctx_mgr], 1, is_mla=False, fill_random=True)
         _init_pool_data_v2([gen_mgr], 1, is_mla=False, fill_random=False)
         torch.cuda.synchronize()
-        (ctx_tc,) = create_instance_transceivers(1, 1, False, [ctx_mgr], config, False)
+        (ctx_owner,) = create_instance_transceivers(1, 1, False, [ctx_mgr], config, False)
+        select_regions(monkeypatch, "kv")
+        ctx_tc = _maybe_profile_kv_cache_transceiver(ctx_owner, "NIXL", mapping)
         cleanup.callback(ctx_tc.shutdown)
-        (gen_tc,) = create_instance_transceivers(1, 1, False, [gen_mgr], config, False)
+        (gen_owner,) = create_instance_transceivers(1, 1, False, [gen_mgr], config, False)
+        gen_tc = _maybe_profile_kv_cache_transceiver(gen_owner, "NIXL", mapping)
         cleanup.callback(gen_tc.shutdown)
         cleanup.callback(torch.cuda.synchronize)
         gen, _ = _offload_lifecycle_executor(gen_mgr, gen_tc)
         assert not gen_tc.reads_unique_tokens and not gen_mgr.enable_block_reuse
         ctx_req, gen_req = _offload_request_pair(
-            0, list(range(prompt_len)), ctx_tc._context_info_endpoint, False
+            0, list(range(prompt_len)), ctx_owner._context_info_endpoint, False
         )
         assert ctx_req.tracks_unique_tokens() and not gen_req.tracks_unique_tokens()
         with pytest.raises(RuntimeError, match="without unique tokens"):
             gen_req.get_unique_tokens(0)
         _add_sequence(ctx_mgr, ctx_req.py_request_id, prompt_len, use_v2=True)
+        # Start before the simulated step so profiler setup cannot consume the overlap window.
+        trace = tmp_path / "kv.json"
+        observer = cleanup.enter_context(execution_trace_observer(trace))
+        profile = cleanup.enter_context(
+            torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU], execution_trace_observer=observer
+            )
+        )
         ctx_tc.respond_and_send_async(ctx_req)
 
         gen.active_requests.append(gen_req)
@@ -2142,3 +2166,19 @@ def test_cache_transceiver_deferred_gen_receive(monkeypatch) -> None:
             is_mla=False,
             use_v2=True,
         )
+
+    submit, complete = "trtllm::kv_transfer_submit", "trtllm::kv_transfer_complete"
+    names = [e.name for e in profile.events() if e.name.startswith("trtllm::kv_transfer_")]
+    assert names == [submit, submit, complete, complete]
+    nodes = profiler_nodes(trace, submit, complete)
+    assert [node["name"] for node in nodes] == names
+    send, recv, sent, received = [decode_node_metadata(node)[1] for node in nodes]
+    assert send["kv.instance"] == ctx_owner._instance_name
+    assert recv["kv.instance"] == gen_owner._instance_name
+    assert send["kv.request_id_scope"] == recv["kv.request_id_scope"] == "run"
+    transfer_id = ctx_req.py_disaggregated_params.disagg_request_id
+    assert send["kv.transfer_id"] == recv["kv.transfer_id"] == transfer_id
+    assert "kv.transfer_bytes" not in send and "kv.transfer_bytes" not in recv
+    assert sent == send
+    assert gen_req.kv_cache_transfer_local_size > 0
+    assert received == {**recv, "kv.transfer_bytes": gen_req.kv_cache_transfer_local_size}

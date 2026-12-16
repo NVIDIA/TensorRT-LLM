@@ -3,6 +3,7 @@
 
 from abc import ABC, abstractmethod
 from os import getenv
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, NamedTuple, Optional
 
 if TYPE_CHECKING:
@@ -137,7 +138,7 @@ def create_kv_cache_transceiver(
         mapping: Rank and parallelism layout for the transceiver.
         dist: Distributed operations used during setup and transfers.
         kv_cache_manager: KV cache pools whose blocks are transferred.
-        attention_type: Attention implementation used by the cache manager.
+        attention_type: Attention type enum used only by the C++ runtime.
         cache_transceiver_config: Runtime, transport, and transfer settings.
         mamba_cache_manager: Optional state-cache manager for hybrid models.
 
@@ -274,7 +275,7 @@ def _maybe_profile_kv_cache_transceiver(
     return _ProfiledKvCacheTransceiver(transceiver, backend, mapping.rank)
 
 
-SendTerminalOutcome = Literal["complete", "failed", "cancelled"]
+TransferTerminalOutcome = Literal["complete", "failed", "cancelled"]
 
 
 class _CtxTransferStatusFields(NamedTuple):
@@ -422,22 +423,18 @@ class KvCacheTransceiver(ABC):
     def stop_send_terminal_outcome_observation(self, req: LlmRequest) -> None:
         """Discard outcome observation without changing transfer ownership."""
 
-    def get_send_terminal_outcome(
-            self, req: LlmRequest) -> SendTerminalOutcome | None:
-        """Return a precisely observed, safely retired send outcome, if any."""
-        return None
+    def get_send_terminal_outcomes(
+            self) -> MappingProxyType[int, TransferTerminalOutcome]:
+        """View safely retired sends by local status ID without polling.
 
-    def get_send_terminal_outcomes(self) -> Dict[int, SendTerminalOutcome]:
-        """Return ready, opt-in send outcomes keyed by local status id.
-
-        Pending observations are omitted. Reading does not poll or consume
-        the outcomes; disabling each observation retires its entry.
+        Copy before polling cleanup or shutdown can remove entries.
         """
-        return {}
+        return MappingProxyType({})
 
-    def get_pending_send_failures(self) -> set[int]:
-        """Snapshot observed send failures whose resources have not yet been released."""
-        return set()
+    def get_pending_send_shutdown_outcomes(
+            self) -> Dict[int, TransferTerminalOutcome]:
+        """Snapshot outcomes that apply only after shutdown releases ownership."""
+        return {}
 
     @property
     def receive_completion_uses_request_state(self) -> bool:

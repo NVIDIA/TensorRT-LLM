@@ -7,12 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-import torch
 
 __extra_import_path__ = ["../_torch/disaggregation"]
 
 from fake_dist import FakeDistGroup, FakeDistRank
-from profiler_test_utils import decode_profiler_metadata, select_regions
+from profiler_test_utils import decode_profiler_metadata, mock_profiler, select_regions
 from test_context_first_ownership import _KV_RESULT_REPORT_TOKEN, _native_pair, _request, _worker
 from test_transfer_ownership_regressions import _sole_piece
 
@@ -61,10 +60,8 @@ def _harness(
     """Run real coordinator/transfer-manager/reaper code with controlled engine effects."""
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._enable_pipelined_transfer = False
-    transceiver._profile_send_failures = set()
     transceiver._context_first_ownership = True
     transceiver._pending_rank_info_admissions = None
     transceiver._send_sessions = {} if session is None else {401: session}
@@ -355,17 +352,15 @@ def _profile_context_sends(
     """Observe the already-submitted sends across the fake ranks' polling threads."""
     events: list[list[str]] = [[] for _ in ranks]
 
-    def record(name: str, args: str = "") -> nullcontext[None]:
+    def record(name: str, args: str) -> None:
         if name.startswith("trtllm::kv_transfer_"):
             _, fields = decode_profiler_metadata(args)
             rank = fields["kv.rank"]
             assert isinstance(rank, int)
             events[rank].append(name)
-        return nullcontext()
 
     select_regions(monkeypatch, "kv")
-    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: True)
-    monkeypatch.setattr(torch.profiler, "record_function", record)
+    mock_profiler(monkeypatch, record)
     for rank, (harness, request) in enumerate(zip(ranks, requests)):
         request.request_id = request.py_request_id
         monkeypatch.setattr(harness.transceiver, "respond_and_send_async", lambda req: None)

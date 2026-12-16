@@ -26,7 +26,7 @@ from unittest.mock import DEFAULT, Mock
 import numpy as np
 import pytest
 import torch
-from profiler_test_utils import select_regions
+from profiler_test_utils import capture_cpu_event_names, select_regions
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
 import tensorrt_llm._torch.disaggregation.transceiver as transceiver_mod
@@ -959,9 +959,7 @@ def test_cancel_request_retains_session_when_close_refuses(direction: str) -> No
         close=Mock(return_value=False),
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
-    transceiver._profile_send_failures = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._wait_reqs = {}
     transceiver._send_sessions = {rid: session} if direction == "send" else {}
     transceiver._send_reqs = {rid: request} if direction == "send" else {}
@@ -1105,7 +1103,7 @@ def test_profiled_direct_legacy_receive_cancel(
     req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     wrapper = _profile_legacy_receive(monkeypatch, owner, rid)
 
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+    with capture_cpu_event_names("trtllm::kv_transfer_", "test::") as names:
         wrapper.request_and_receive_async(req)
         if committed_cause is not None:
             _publish_report_tokens(session, ranks=range(1))
@@ -1127,9 +1125,7 @@ def test_profiled_direct_legacy_receive_cancel(
         assert wrapper.cancel_request(req) is True
 
     terminal = "kv_transfer_failed" if committed_cause is not None else "kv_transfer_cancelled"
-    assert [
-        e.name for e in profile.events() if e.name.startswith(("trtllm::kv_transfer_", "test::"))
-    ] == ["trtllm::kv_transfer_submit", "test::direct_cancel", f"trtllm::{terminal}"]
+    assert names == ["trtllm::kv_transfer_submit", "test::direct_cancel", f"trtllm::{terminal}"]
 
 
 @pytest.mark.cpu_only
@@ -1197,7 +1193,7 @@ def test_profiled_gen_poll_preserves_two_writer_cancellation(
     owner._gen_allgather = Mock(side_effect=AssertionError("unexpected collective"))
     wrapper = _profile_legacy_receive(monkeypatch, owner, rid)
 
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+    with capture_cpu_event_names("trtllm::kv_transfer_", "test::") as names:
         wrapper.request_and_receive_async(req)
         _publish_report_tokens(session, ranks=range(2))
         assert session.mark_transferring(0)
@@ -1215,9 +1211,7 @@ def test_profiled_gen_poll_preserves_two_writer_cancellation(
         assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
         assert wrapper.check_gen_transfer_status(0).cancelled_requests == []
 
-    assert [
-        e.name for e in profile.events() if e.name.startswith(("trtllm::kv_transfer_", "test::"))
-    ] == ["trtllm::kv_transfer_submit", "test::last_writer", f"trtllm::{terminal}"]
+    assert names == ["trtllm::kv_transfer_submit", "test::last_writer", f"trtllm::{terminal}"]
 
 
 @pytest.mark.cpu_only
@@ -1250,9 +1244,7 @@ def test_direct_send_cancellation_keeps_a_committed_outcome(
         committed_failure=committed is not None,
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
-    transceiver._profile_send_failures = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._wait_reqs = {}
     transceiver._send_sessions = {rid: session}
     transceiver._send_reqs = {rid: request}
@@ -1319,9 +1311,7 @@ def test_failed_send_poll_before_cancellation_counts_once(
         disagg_request_id=rid,
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
-    transceiver._profile_send_failures = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._ever_had_send_session = True
     transceiver._ctx_need_tp_sync = False
     transceiver._ctx_need_pp_sync = False
@@ -1434,9 +1424,7 @@ def test_send_terminal_session_is_retained_when_close_refuses(
         disagg_request_id=rid,
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
-    transceiver._profile_send_failures = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._ever_had_send_session = True
     transceiver._ctx_need_tp_sync = False
     transceiver._ctx_need_pp_sync = False
@@ -1498,9 +1486,7 @@ def test_send_poll_reports_a_failure_committed_before_cancellation(
         disagg_request_id=rid,
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
-    transceiver._profile_send_failures = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._ever_had_send_session = True
     transceiver._ctx_need_tp_sync = False
     transceiver._ctx_need_pp_sync = False
@@ -1669,9 +1655,7 @@ def test_shutdown_refuses_to_drop_active_receive_owner() -> None:
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
-    transceiver._profile_send_failures = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._shutdown_complete = False
     transceiver._wait_reqs = {}
     transceiver._send_sessions = {}
@@ -1709,9 +1693,7 @@ def test_shutdown_fails_stop_when_receive_close_refuses_after_preflight() -> Non
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
-    transceiver._profile_send_failures = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._shutdown_complete = False
     transceiver._send_sessions = {rid + 1: send_session}
     transceiver._send_reqs = {rid + 1: object()}
@@ -1754,9 +1736,7 @@ def test_concurrent_shutdown_is_serialized() -> None:
 
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
-    transceiver._profile_send_failures = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._shutdown_complete = False
     shutdown_lock = _TrackingLock(lock_events)
     transceiver._shutdown_lock = shutdown_lock
@@ -2930,9 +2910,7 @@ def test_pre_cancelled_sender_does_not_publish_from_transceiver() -> None:
         set_kv_cache_transfer_start=lambda _timestamp: None,
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
-    transceiver._profile_send_failures = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._fp4_mla_bridge_enabled = True
     transceiver._enable_pipelined_transfer = False
     transceiver._ever_had_send_session = False
@@ -3449,9 +3427,7 @@ def test_legacy_send_cancellation_waits_for_active_write() -> None:
     session.kv_tasks = [task]
     request = SimpleNamespace(request_id=rid, py_disaggregated_params=params)
     ctx = object.__new__(KvCacheTransceiverV2)
-    ctx._profile_send_outcomes = {}
-    ctx._profile_send_observers = set()
-    ctx._profile_send_failures = set()
+    ctx._init_send_outcome_observation_state()
     ctx._wait_reqs = {}
     ctx._send_sessions = {rid: session}
     ctx._send_reqs = {rid: request}

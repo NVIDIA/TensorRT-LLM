@@ -82,6 +82,7 @@ class SessionArgsBase:
     prompt_len: int
 
 
+# TODO: Audit remaining request ID lookups and use the appropriate local or wire ID helper.
 def get_unique_rid(request: LlmRequest) -> Optional[int]:
     """This rank's own handle on a request, which has to equal ``py_request_id``.
 
@@ -98,7 +99,11 @@ def get_unique_rid(request: LlmRequest) -> Optional[int]:
 
 
 def get_wire_request_id(params: DisaggregatedParams | None, request_id: int) -> int:
-    """Resolve the wire ID from disaggregated ID, context ID, then local request ID."""
+    """Prefer the explicit disaggregated ID, then the context ID, then the local ID.
+
+    Without a disaggregated ID, the generation worker's RxSession needs the
+    context ID to find the TxSession registered by the context worker.
+    """
     if params is not None:
         if params.disagg_request_id is not None:
             return params.disagg_request_id

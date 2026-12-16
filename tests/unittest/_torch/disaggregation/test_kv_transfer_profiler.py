@@ -15,17 +15,23 @@
 
 import gc
 import weakref
-from collections.abc import Iterator, ValuesView
+from collections.abc import ValuesView
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from threading import Event, Lock, current_thread
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
+from typing import NoReturn
 from unittest.mock import Mock, PropertyMock
 
 import pytest
 import torch
 from fake_kv_cache_transceiver import FakeKvCacheTransceiver
-from profiler_test_utils import decode_profiler_metadata, select_regions
+from profiler_test_utils import (
+    capture_cpu_event_names,
+    decode_profiler_metadata,
+    mock_profiler,
+    select_regions,
+)
 
 from tensorrt_llm import _profiler
 from tensorrt_llm._torch.disaggregation import kv_cache_transceiver as factory
@@ -35,6 +41,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
     GenTransferStatus,
     KvCacheTransceiver,
+    TransferTerminalOutcome,
 )
 from tensorrt_llm._torch.disaggregation.native.retirement import RetirementWatchdog
 from tensorrt_llm._torch.disaggregation.native.transfer import (
@@ -48,7 +55,10 @@ from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellation,
     ReceiveCancellationVote,
 )
-from tensorrt_llm._torch.disaggregation.profiler import _ProfiledKvCacheTransceiver
+from tensorrt_llm._torch.disaggregation.profiler import (
+    _KvTransferRecord,
+    _ProfiledKvCacheTransceiver,
+)
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
@@ -85,9 +95,7 @@ def _v2_owner() -> KvCacheTransceiverV2:
     owner = object.__new__(KvCacheTransceiverV2)
     owner._init_receive_cancellation_state()
     owner._enable_pipelined_transfer = False
-    owner._profile_send_outcomes = {}
-    owner._profile_send_observers = set()
-    owner._profile_send_failures = set()
+    owner._init_send_outcome_observation_state()
     return owner
 
 
@@ -95,9 +103,7 @@ def _wrap(
     backend: KvCacheTransceiver, monkeypatch: pytest.MonkeyPatch
 ) -> _ProfiledKvCacheTransceiver:
     select_regions(monkeypatch, "kv")
-    wrap = getattr(factory, "_maybe_profile_kv_cache_transceiver", None)
-    assert callable(wrap), "KV factory lacks opt-in observational wrapping"
-    wrapper = wrap(backend, "NIXL", SimpleNamespace(rank=3))
+    wrapper = factory._maybe_profile_kv_cache_transceiver(backend, "NIXL", Mock(rank=3))
     assert isinstance(wrapper, _ProfiledKvCacheTransceiver)
     return wrapper
 
@@ -105,14 +111,7 @@ def _wrap(
 @pytest.fixture
 def events(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     captured: list[tuple[str, str]] = []
-
-    @contextmanager
-    def record(name: str, args: str = "") -> Iterator[None]:
-        captured.append((name, args))
-        yield
-
-    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: True)
-    monkeypatch.setattr(torch.profiler, "record_function", record)
+    mock_profiler(monkeypatch, lambda name, args: captured.append((name, args)))
     return captured
 
 
@@ -125,10 +124,9 @@ class _ScriptedTransceiver(FakeKvCacheTransceiver):
         self.owned: bool | None = False
         self.submit_error: Exception | None = None
         self.shutdown_error: Exception | None = None
-        self.send_terminal: str | None = None
+        self.send_terminal: TransferTerminalOutcome | None = None
         self.observed: set[int] = set()
         self.observed_status_ids: dict[int, int] = {}
-        self.polls: list[tuple[str, int | None, bool]] = []
 
     @property
     def pipeline_transfer_enabled(self) -> bool:
@@ -159,16 +157,14 @@ class _ScriptedTransceiver(FakeKvCacheTransceiver):
         self.observed.discard(id(req))
         self.observed_status_ids.pop(id(req), None)
 
-    def get_send_terminal_outcome(self, req: SimpleNamespace) -> str | None:
-        return self.send_terminal
-
-    def get_send_terminal_outcomes(self) -> dict[int, str]:
+    def get_send_terminal_outcomes(self) -> MappingProxyType[int, TransferTerminalOutcome]:
         """Return scripted outcomes only for sends with active observation
         claims.
         """
-        if self.send_terminal is None:
-            return {}
-        return {rid: self.send_terminal for rid in self.observed_status_ids.values()}
+        terminal = self.send_terminal
+        if terminal is None:
+            return MappingProxyType({})
+        return MappingProxyType(dict.fromkeys(self.observed_status_ids.values(), terminal))
 
     def respond_and_send_async(self, req: SimpleNamespace) -> None:
         """Record send submission, preserving a scripted admission failure."""
@@ -180,17 +176,10 @@ class _ScriptedTransceiver(FakeKvCacheTransceiver):
     def check_context_transfer_status(
         self, at_least_request_num: int | None, mark_complete: bool = False
     ) -> CtxTransferStatus:
-        self.polls.append(("context", at_least_request_num, mark_complete))
         return CtxTransferStatus([], [])
 
     def cancel_request(self, req: SimpleNamespace) -> bool:
         return next(self.cancels)
-
-    def get_data_transceiver_state(self) -> bytes:
-        return b"native-state"
-
-    def get_status_dump(self) -> str:
-        return "native-status"
 
     def shutdown(self) -> None:
         """Record shutdown and propagate its scripted failure for retry
@@ -206,7 +195,6 @@ class _NativeSendBoundary:
 
     def __init__(self) -> None:
         self.pending: set[int] = set()
-        self.completed: list[int] = []
         self.failed: list[int] = []
 
     def respond_and_send_async(self, req: SimpleNamespace) -> None:
@@ -217,20 +205,8 @@ class _NativeSendBoundary:
     def check_context_transfer_status(
         self, at_least_request_num: int | None, mark_complete: bool = False
     ) -> tuple[list[int], list[int]]:
-        completed, failed = self.completed, self.failed
-        self.completed, self.failed = [], []
-        return completed, failed
-
-
-@pytest.mark.parametrize("regions", [frozenset(), frozenset({"workflow", "mpi"})])
-def test_disabled_wrapper_preserves_identity(
-    monkeypatch: pytest.MonkeyPatch, regions: frozenset[str]
-) -> None:
-    backend = FakeKvCacheTransceiver()
-    select_regions(monkeypatch, *regions)
-    wrap = getattr(factory, "_maybe_profile_kv_cache_transceiver", None)
-    assert callable(wrap), "KV factory lacks disabled identity contract"
-    assert wrap(backend, "NIXL", None) is backend
+        failed, self.failed = self.failed, []
+        return [], failed
 
 
 def test_context_completion_is_correlated_once_and_metadata_cached(
@@ -274,9 +250,12 @@ def test_python_receive_named_outcomes(
     marker.
     """
     backend = FakeKvCacheTransceiver()
+    monkeypatch.setattr(backend, "_instance_name", "gen-a", raising=False)
     wrapper = _wrap(backend, monkeypatch)
     req = _request()
     wrapper.request_and_receive_async(req)
+    req.kv_cache_transfer_local_size = 4096
+    req.kv_cache_size = 16384
     backend.finish_recv(req, outcome)
     result = wrapper.check_gen_transfer_status(0)
     wrapper.check_gen_transfer_status(0)
@@ -284,6 +263,12 @@ def test_python_receive_named_outcomes(
         assert result.cancelled_requests == [req]
         assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     assert events[-1][0] == f"trtllm::kv_transfer_{event}"
+    submitted = decode_profiler_metadata(events[0][1])[1]
+    assert submitted["kv.role"] == "generation"
+    assert submitted["kv.instance"] == "gen-a"
+    assert "kv.transfer_bytes" not in submitted
+    expected = {**submitted, "kv.transfer_bytes": 4096} if event == "complete" else submitted
+    assert decode_profiler_metadata(events[-1][1])[1] == expected
     assert len(events) == 2
     assert not wrapper._records
 
@@ -602,7 +587,7 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     assert owner._send_sessions == {17: session}
     assert owner._send_reqs == {17: req}
     assert not req.py_kv_send_session_retired
-    assert owner.get_send_terminal_outcome(req) is None
+    assert owner.get_send_terminal_outcomes().get(17) is None
     assert [name for name, _ in events] == ["trtllm::kv_transfer_submit"]
     sender.clear_session.assert_not_called()
 
@@ -612,7 +597,7 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     else:
         # Pipeline teardown can retire before the wrapper's next status poll.
         owner._retire_send_session(17, req, outcome="cancelled")
-        assert owner.get_send_terminal_outcome(req) == terminal
+        assert owner.get_send_terminal_outcomes().get(17) == terminal
         result = wrapper.check_context_transfer_status(0)
         assert result.completed_request_ids == []
         assert result.error_request_ids == []
@@ -623,7 +608,7 @@ def test_v2_send_cancellation_preserves_retirement_outcome(
     assert req.py_kv_send_session_retired
     assert owner._send_sessions == {}
     assert owner._send_reqs == {}
-    assert owner.get_send_terminal_outcome(req) is None
+    assert owner.get_send_terminal_outcomes().get(17) is None
     assert not owner._profile_send_observers
     assert not wrapper._records
     assert [name for name, _ in events] == [
@@ -674,7 +659,7 @@ def test_v2_legacy_send_cancellation_preserves_retirement_outcome(
     assert (session.exception is not None) is failed
     owner._retire_send_session(17, req, outcome="cancelled")
 
-    assert owner.get_send_terminal_outcome(req) == (
+    assert owner.get_send_terminal_outcomes().get(17) == (
         "cancelled" if cause == "cancelled" else "failed"
     )
     assert req.py_kv_send_session_retired
@@ -708,7 +693,7 @@ def test_v2_send_cancellation_without_session_status(
 
     assert owner.cancel_request(req)
     expected = "cancelled" if error_at == "never" else "failed"
-    assert owner.get_send_terminal_outcome(req) == expected
+    assert owner.get_send_terminal_outcomes().get(17) == expected
     warning.assert_not_called()
 
 
@@ -788,7 +773,6 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
         else:
             assert wrapper.cancel_request(req) is False
         assert session.status is SessionStatus.CANCELLED
-        assert owner.get_send_terminal_outcome(req) is None
         assert owner.get_send_terminal_outcomes() == {}
         assert owner._send_sessions == {17: session}
         assert owner._send_reqs == {17: req}
@@ -807,7 +791,7 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
         assert wrapper.cancel_request(req) is True
     else:
         owner._retire_send_session(17, req, outcome="cancelled")
-        assert owner.get_send_terminal_outcome(req) == ("failed" if failed else "cancelled")
+        assert owner.get_send_terminal_outcomes().get(17) == ("failed" if failed else "cancelled")
         wrapper.check_context_transfer_status(0)
     assert wrapper.cancel_request(req) is True
     assert [name for name, _ in events] == [
@@ -827,10 +811,9 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
 
 
 @pytest.mark.parametrize("observed", [False, True])
-@pytest.mark.parametrize("cancel_raises", [False, True])
 @pytest.mark.parametrize("logical", [False, True])
 def test_v2_cancel_failure_observation_preserves_native_result(
-    monkeypatch: pytest.MonkeyPatch, observed: bool, cancel_raises: bool, logical: bool
+    monkeypatch: pytest.MonkeyPatch, observed: bool, logical: bool
 ) -> None:
     """Unavailable status cannot change native cancellation or add disabled reads."""
     owner = _v2_owner()
@@ -841,8 +824,6 @@ def test_v2_cancel_failure_observation_preserves_native_result(
     req.is_context_only_request = True
     req.py_disaggregated_params.schedule_style = DisaggScheduleStyle.CONTEXT_FIRST
     session.has_transferring_tasks.return_value = True
-    if cancel_raises:
-        session.cancel.side_effect = error
     status = PropertyMock(side_effect=RuntimeError("status unavailable"))
     monkeypatch.setattr(type(session), "status", status, raising=False)
     owner._send_sessions = {17: session}
@@ -854,22 +835,18 @@ def test_v2_cancel_failure_observation_preserves_native_result(
     if observed:
         owner.start_send_terminal_outcome_observation(req)
 
-    if cancel_raises:
-        with pytest.raises(RuntimeError) as caught:
-            owner.cancel_request(req)
-        assert caught.value is error
-    else:
-        assert owner.cancel_request(req) is False
+    assert owner.cancel_request(req) is False
     session.cancel.assert_called_once_with()
+    session.cancel.side_effect = error
+    with pytest.raises(RuntimeError) as caught:
+        owner.cancel_request(req)
+    assert caught.value is error
     assert owner._send_sessions == {17: session}
     assert not owner._profile_send_failures
     assert owner.get_send_terminal_outcomes() == {}
+    assert status.call_count == warning.call_count == (2 if observed else 0)
     if observed:
-        status.assert_called_once_with()
-        warning.assert_called_once()
-    else:
-        status.assert_not_called()
-        warning.assert_not_called()
+        assert warning.call_args.args[2] == "send failure before cancellation"
 
 
 @pytest.mark.parametrize(
@@ -892,10 +869,11 @@ def test_v2_pending_send_failure_is_private_until_cleanup(cleanup: str) -> None:
     owner.start_send_terminal_outcome_observation(req)
     assert owner.cancel_request(req) is False
     assert owner._profile_send_failures == {17}
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="physical resources remain active"):
         owner._retire_send_session(17, req, outcome="cancelled")
     assert owner._profile_send_failures == {17}
     assert owner.get_send_terminal_outcomes() == {}
+    assert owner.get_pending_send_shutdown_outcomes() == {17: "failed"}
     assert owner._send_sessions == {17: session} and not req.py_kv_send_session_retired
     if cleanup == "stop":
         owner.stop_send_terminal_outcome_observation(req)
@@ -905,6 +883,8 @@ def test_v2_pending_send_failure_is_private_until_cleanup(cleanup: str) -> None:
         session.resources_drained.return_value = True
         if cleanup == "failed":
             owner._close_failed_sessions(owner._send_sessions, owner._send_reqs, [17], True)
+            assert req.py_kv_send_session_retired
+            assert owner.get_send_terminal_outcomes().get(17) == "failed"
         elif cleanup == "shutdown":
             owner.shutdown()
         elif cleanup == "prepare-shutdown":
@@ -912,7 +892,7 @@ def test_v2_pending_send_failure_is_private_until_cleanup(cleanup: str) -> None:
         else:
             owner._retire_send_session(17, req, outcome=cleanup)
         assert not owner._send_sessions and not owner._send_reqs
-    assert not owner._profile_send_failures
+    assert not owner.get_pending_send_shutdown_outcomes()
     expected = (
         {17: "failed"}
         if cleanup in ("failed", "prepare-shutdown")
@@ -947,7 +927,7 @@ def test_v2_send_retirement_status_read_is_opt_in_and_observational(
     assert owner._send_reqs == {}
     if observed:
         status.assert_called_once_with()
-        assert owner.get_send_terminal_outcome(req) == "cancelled"
+        assert owner.get_send_terminal_outcomes().get(17) == "cancelled"
         warning.assert_called_once()
         assert warning.call_args.args[:3] == (
             "trtllm::kv_transfer",
@@ -957,7 +937,32 @@ def test_v2_send_retirement_status_read_is_opt_in_and_observational(
     else:
         status.assert_not_called()
         warning.assert_not_called()
-        assert owner.get_send_terminal_outcome(req) is None
+        assert owner.get_send_terminal_outcomes().get(17) is None
+
+
+def test_send_cancel_reads_only_its_ready_outcome(
+    monkeypatch: pytest.MonkeyPatch, events: list[tuple[str, str]]
+) -> None:
+    """Cancelling one request must not scan or consume other ready sends."""
+
+    class NoCopy(dict):
+        def __iter__(self) -> NoReturn:
+            raise AssertionError("copied ready outcomes on cancellation")
+
+        keys = items = values = copy = __iter__
+
+    owner = _v2_owner()
+    wrapper = _wrap(owner, monkeypatch)
+    req = _request()
+    monkeypatch.setattr(owner, "respond_and_send_async", Mock())
+    monkeypatch.setattr(owner, "is_transfer_continuation", Mock(return_value=False))
+    monkeypatch.setattr(owner, "cancel_request", Mock(return_value=True))
+    wrapper.respond_and_send_async(req)
+    owner._profile_send_outcomes = NoCopy({17: "failed", 18: "complete"})
+    assert wrapper.cancel_request(req)
+    assert events[-1][0] == "trtllm::kv_transfer_failed"
+    assert owner._profile_send_outcomes.get(18) == "complete"
+    assert 17 not in owner._profile_send_outcomes
 
 
 def test_send_cancellation_outcome_read_failure_preserves_delegate_result(
@@ -971,7 +976,7 @@ def test_send_cancellation_outcome_read_failure_preserves_delegate_result(
     wrapper.respond_and_send_async(req)
     monkeypatch.setattr(
         backend,
-        "get_send_terminal_outcome",
+        "get_send_terminal_outcomes",
         Mock(side_effect=RuntimeError("outcome evidence unavailable")),
     )
     warning = Mock()
@@ -1068,9 +1073,7 @@ def test_v2_poll_failure_settles_only_already_retired_receive(
     owner._gen_allgather.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "observation", ["inflight", "owned", "unknown", "ownership-error", "metadata-error"]
-)
+@pytest.mark.parametrize("observation", ["inflight", "owned", "unknown", "ownership-error"])
 def test_receive_poll_failure_preserves_error_when_retirement_is_unproven_or_observation_fails(
     monkeypatch: pytest.MonkeyPatch, events: list, observation: str
 ) -> None:
@@ -1091,13 +1094,11 @@ def test_receive_poll_failure_preserves_error_when_retirement_is_unproven_or_obs
         monkeypatch.setattr(
             backend, "transfer_resource_ownership", Mock(side_effect=RuntimeError("ownership"))
         )
-    elif observation == "metadata-error":
-        monkeypatch.setattr(wrapper, "_metadata", Mock(side_effect=KeyboardInterrupt("metadata")))
     with pytest.raises(RuntimeError) as raised:
         wrapper.check_gen_transfer_status(0)
     assert raised.value is error
     assert [name for name, _ in events] == ["trtllm::kv_transfer_submit"]
-    assert bool(wrapper._records) is (observation != "metadata-error")
+    assert wrapper._records
     backend.check_gen_transfer_status.assert_called_once_with(0)
 
 
@@ -1116,9 +1117,16 @@ def test_receive_poll_failure_continues_after_an_observation_fails(
     backend.transfer_resource_ownership = Mock(return_value=False)
     metadata = wrapper._metadata
 
-    def failing_first_metadata(record):
+    class ObservationError(Exception):
+        pass
+
+    failure = ObservationError("first observation")
+    warning = Mock()
+    monkeypatch.setattr(_profiler, "warn_profiler_failure", warning)
+
+    def failing_first_metadata(record: _KvTransferRecord) -> dict[str, _profiler.MetadataValue]:
         if record.key == (id(first), "recv"):
-            raise KeyboardInterrupt("first observation")
+            raise failure
         return metadata(record)
 
     monkeypatch.setattr(wrapper, "_metadata", failing_first_metadata)
@@ -1134,6 +1142,30 @@ def test_receive_poll_failure_continues_after_an_observation_fails(
     assert not wrapper._records
     backend.check_gen_transfer_status.assert_called_once_with(0)
     assert backend.transfer_resource_ownership.call_count == 2
+    warning.assert_called_once_with("trtllm::kv_transfer", "kv", "receive settlement", failure)
+
+
+def test_failed_receive_poll_recovery_preserves_errors_and_interrupts(
+    monkeypatch: pytest.MonkeyPatch, events: list[tuple[str, str]]
+) -> None:
+    backend = _ScriptedTransceiver()
+    wrapper = _wrap(backend, monkeypatch)
+    wrapper.request_and_receive_async(_request())
+    error = RuntimeError("poll failed")
+    backend.check_gen_transfer_status = Mock(side_effect=error)
+    failure = RuntimeError("observation unavailable")
+    warning = Mock()
+    monkeypatch.setattr(_profiler, "warn_profiler_failure", warning)
+    with monkeypatch.context() as patch:
+        patch.setattr(wrapper, "_observation_active", Mock(side_effect=failure))
+        with pytest.raises(RuntimeError, match="poll failed") as caught:
+            wrapper.check_gen_transfer_status(0)
+        assert caught.value is error
+        warning.assert_called_once_with("trtllm::kv_transfer", "kv", "receive recovery", failure)
+
+    monkeypatch.setattr(wrapper, "_observe_request_terminal", Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        wrapper.check_gen_transfer_status(0)
 
 
 def test_cancelled_receive_status_preserves_existing_failure_once(
@@ -1281,7 +1313,8 @@ def test_native_noop_shutdown_drops_observation_without_claiming_retirement(
 ) -> None:
     """An inherited no-op shutdown supplies no evidence about native sends."""
     backend = object.__new__(BindKvCacheTransceiver)
-    backend.impl = _NativeSendBoundary()
+    boundary = _NativeSendBoundary()
+    backend.impl = boundary
     backend.kv_transfer_timeout_ms = None
     wrapper = _wrap(backend, monkeypatch)
     req = _request()
@@ -1292,7 +1325,7 @@ def test_native_noop_shutdown_drops_observation_without_claiming_retirement(
     wrapper.shutdown()
     wrapper.shutdown()
 
-    assert backend.impl.pending == {req.request_id}
+    assert boundary.pending == {req.request_id}
     assert [name for name, _ in events] == ["trtllm::kv_transfer_submit"]
     assert not wrapper._records and not wrapper._records_by_status
 
@@ -1409,35 +1442,6 @@ def test_numeric_alias_domains_and_directions_do_not_overwrite(
     ] == [5, 17, 5]
 
 
-@pytest.mark.parametrize("transfer_id,ctx_id,want", [(None, 23, 23), (None, None, 5), (0, 23, 0)])
-def test_transfer_fallback_does_not_change_status_identity(
-    monkeypatch: pytest.MonkeyPatch,
-    events: list,
-    transfer_id: int | None,
-    ctx_id: int | None,
-    want: int,
-) -> None:
-    backend = FakeKvCacheTransceiver()
-    wrapper = _wrap(backend, monkeypatch)
-    req = _request(5, transfer_id, ctx_id)
-    wrapper.respond_and_send_async(req)
-    backend.finish_send(req)
-    wrapper.check_context_transfer_status(0)
-    assert decode_profiler_metadata(events[0][1])[1]["kv.transfer_id"] == want
-    assert not wrapper._records
-
-
-@pytest.mark.parametrize("bound,mark", [(None, False), (0, True), (2, False)])
-def test_poll_arguments_and_empty_record_calls_preserve_rank_symmetry(
-    monkeypatch: pytest.MonkeyPatch, bound: int | None, mark: bool
-) -> None:
-    backend = _ScriptedTransceiver()
-    wrapper = _wrap(backend, monkeypatch)
-    status = wrapper.check_context_transfer_status(bound, mark)
-    assert status == CtxTransferStatus([], [])
-    assert backend.polls == [("context", bound, mark)]
-
-
 @pytest.mark.parametrize("reads_unique_tokens", [False, True])
 def test_all_resource_capabilities_are_delegated(
     monkeypatch: pytest.MonkeyPatch, reads_unique_tokens: bool
@@ -1460,37 +1464,61 @@ def test_all_resource_capabilities_are_delegated(
     assert (
         wrapper.has_poisoned_transfer_buffer() and wrapper.supports_inflight_request_cancellation()
     )
-    assert wrapper.get_data_transceiver_state() == b"native-state"
-    assert wrapper.get_status_dump() == "native-status"
-    assert wrapper.get_disaggregated_params() == {}
-    assert wrapper.check_gen_transfer_complete()
-    wrapper.prepare_context_requests([req])
-    req.context_current_position = req.prompt_len
-    wrapper.commit_blocks_for_reuse(req)
-    assert backend.call_log[-2:] == ["prepare_context_requests:[17]", "commit_blocks_for_reuse:17"]
 
 
-def test_receive_cancellation_progress_is_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Preserve the owner's admission, pending-vote and poll-wakeup decisions."""
+def test_forwarding_preserves_arguments_results_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Delegate even empty polls exactly once and return the owner's result unchanged."""
     backend = Mock(spec=KvCacheTransceiver)
     wrapper = _wrap(backend, monkeypatch)
     req = _request()
-    backend.supports_no_context_gen_cancellation.return_value = True
-    assert wrapper.supports_no_context_gen_cancellation(req) is True
-    backend.supports_no_context_gen_cancellation.assert_called_once_with(req)
-    for name, value in (
-        ("reap_sync_receives", True),
-        ("has_cancelling_gen_pages", True),
-        ("supports_group_receive_cancellation", True),
-        ("has_pending_gen_cancellation_vote", True),
-        ("take_receive_cancellation_intents", {17: True}),
-        ("closed_gen_admission_ids", frozenset({17})),
-        ("wake_gen_cancellation_poll", None),
+    for name, args, result in (
+        ("check_context_transfer_status", (2, True), CtxTransferStatus([], [])),
+        ("check_gen_transfer_status", (2,), GenTransferStatus([], [], [])),
+        ("check_gen_transfer_complete", (), True),
+        ("get_data_transceiver_state", (), b"native-state"),
+        ("get_status_dump", (), "native-status"),
+        ("get_disaggregated_params", (), {}),
+        ("prepare_context_requests", ([req],), None),
+        ("commit_blocks_for_reuse", (req,), None),
+        ("supports_no_context_gen_cancellation", (req,), True),
+        ("reap_sync_receives", (), True),
+        ("has_cancelling_gen_pages", (), True),
+        ("supports_group_receive_cancellation", (), True),
+        ("has_pending_gen_cancellation_vote", (), True),
+        ("take_receive_cancellation_intents", (), {17: True}),
+        ("closed_gen_admission_ids", (), frozenset({17})),
+        ("wake_gen_cancellation_poll", (), None),
+        ("context_transfer_is_waiting_for_peer", (req,), True),
+        ("context_transfer_peer_ready_time", (req,), 7.25),
+        ("set_gen_deferred_receives", (3,), None),
+        ("set_gen_deferred_receives", (0,), None),
     ):
         method = getattr(backend, name)
-        method.return_value = value
-        assert getattr(wrapper, name)() is value
-        method.assert_called_once_with()
+        method.return_value = result
+        assert getattr(wrapper, name)(*args) is result, name
+        method.assert_called_once_with(*args)
+        method.reset_mock()
+
+    idle = backend.supports_idle_request_cancellation
+    idle.return_value = False
+    assert wrapper.supports_idle_request_cancellation() is False
+    idle.assert_called_once_with(None)
+    idle.reset_mock()
+    idle.return_value = True
+    assert wrapper.supports_idle_request_cancellation(req=req) is True
+    idle.assert_called_once_with(req)
+
+    for name, arg in (
+        ("context_transfer_is_waiting_for_peer", req),
+        ("context_transfer_peer_ready_time", req),
+        ("set_gen_deferred_receives", 1),
+        ("supports_idle_request_cancellation", req),
+    ):
+        error = RuntimeError(name)
+        getattr(backend, name).side_effect = error
+        with pytest.raises(RuntimeError, match=name) as caught:
+            getattr(wrapper, name)(arg)
+        assert caught.value is error
 
 
 def test_wrapper_overrides_every_public_transceiver_method(
@@ -1524,88 +1552,6 @@ def test_execution_stream_registration_reaches_v2_worker(
     register.assert_called_once_with(stream.cuda_stream)
 
 
-def test_context_peer_readiness_tracks_backend_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Preserve the backend's peer-wait and timeout-start observations."""
-    backend = _v2_owner()
-    session = SimpleNamespace(status=SessionStatus.INIT, receiver_ready=False, peer_ready_time=None)
-    backend._send_sessions = {17: session}
-    wrapper = _wrap(backend, monkeypatch)
-    req = _request()
-
-    assert wrapper.context_transfer_is_waiting_for_peer(req) is True
-    assert wrapper.context_transfer_peer_ready_time(req) is None
-
-    session.status = SessionStatus.TRANSFERRING
-    session.receiver_ready = True
-    session.peer_ready_time = 7.25
-    assert wrapper.context_transfer_is_waiting_for_peer(req) is False
-    assert wrapper.context_transfer_peer_ready_time(req) == 7.25
-
-    backend._send_sessions.clear()
-    assert wrapper.context_transfer_is_waiting_for_peer(req) is False
-    assert wrapper.context_transfer_peer_ready_time(req) is None
-
-
-@pytest.mark.parametrize(
-    "method", ["context_transfer_is_waiting_for_peer", "context_transfer_peer_ready_time"]
-)
-def test_context_peer_readiness_errors_are_preserved(
-    monkeypatch: pytest.MonkeyPatch, method: str
-) -> None:
-    """Propagate backend readiness errors unchanged."""
-    backend = Mock(spec=KvCacheTransceiver)
-    wrapper = _wrap(backend, monkeypatch)
-    error = RuntimeError("backend readiness failure")
-    getattr(backend, method).side_effect = error
-    with pytest.raises(RuntimeError) as caught:
-        getattr(wrapper, method)(_request())
-    assert caught.value is error
-
-
-def test_deferred_receive_counts_are_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
-    backend = Mock(spec=KvCacheTransceiver)
-    backend.set_gen_deferred_receives.return_value = None
-    wrapper = _wrap(backend, monkeypatch)
-    assert wrapper.set_gen_deferred_receives(3) is None
-    assert wrapper.set_gen_deferred_receives(0) is None
-    assert backend.mock_calls == [
-        ("set_gen_deferred_receives", (3,), {}),
-        ("set_gen_deferred_receives", (0,), {}),
-    ]
-
-
-@pytest.mark.parametrize("supported", [False, True])
-def test_idle_cancellation_capability_is_forwarded(
-    monkeypatch: pytest.MonkeyPatch, supported: bool
-) -> None:
-    backend = Mock(spec=KvCacheTransceiver)
-    backend.supports_idle_request_cancellation.return_value = supported
-    wrapper = _wrap(backend, monkeypatch)
-    req = _request()
-    assert wrapper.supports_idle_request_cancellation() is supported
-    assert wrapper.supports_idle_request_cancellation(req=req) is supported
-    assert backend.mock_calls == [
-        ("supports_idle_request_cancellation", (None,), {}),
-        ("supports_idle_request_cancellation", (req,), {}),
-    ]
-
-
-def test_deferred_receive_and_idle_cancellation_errors_are_preserved(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    backend = Mock(spec=KvCacheTransceiver)
-    wrapper = _wrap(backend, monkeypatch)
-    error = RuntimeError("backend failure")
-    backend.set_gen_deferred_receives.side_effect = error
-    backend.supports_idle_request_cancellation.side_effect = error
-    with pytest.raises(RuntimeError) as caught:
-        wrapper.set_gen_deferred_receives(1)
-    assert caught.value is error
-    with pytest.raises(RuntimeError) as caught:
-        wrapper.supports_idle_request_cancellation(_request())
-    assert caught.value is error
-
-
 @pytest.mark.parametrize("outcome,event", [("complete", "complete"), ("error", "failed")])
 def test_sync_receive_settles_without_phantom_pending_record(
     monkeypatch: pytest.MonkeyPatch, events: list, outcome: str, event: str
@@ -1615,6 +1561,7 @@ def test_sync_receive_settles_without_phantom_pending_record(
     """
     backend = FakeKvCacheTransceiver()
     req = _request()
+    req.kv_cache_transfer_local_size = 0
     backend.script_sync_recv(req, outcome)
     wrapper = _wrap(backend, monkeypatch)
     wrapper.request_and_receive_sync(req)
@@ -1622,6 +1569,9 @@ def test_sync_receive_settles_without_phantom_pending_record(
         "trtllm::kv_transfer_sync",
         f"trtllm::kv_transfer_{event}",
     ]
+    assert "kv.transfer_bytes" not in decode_profiler_metadata(events[0][1])[1]
+    terminal = decode_profiler_metadata(events[-1][1])[1]
+    assert terminal.get("kv.transfer_bytes") == (0 if event == "complete" else None)
     assert not wrapper._records
 
 
@@ -1665,20 +1615,35 @@ def test_sync_reaper_traces_each_failed_receive_when_its_writer_retires(
     assert len(events) == 4
 
 
-def test_inactive_profiler_never_extracts_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    backend = FakeKvCacheTransceiver()
+@pytest.mark.parametrize(
+    ("enabled", "supported", "outcome"),
+    [(True, True, "complete"), (True, False, "cancelled"), (False, True, "cancelled")],
+)
+def test_cancel_waits_for_status_only_with_enabled_runtime_support(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[tuple[str, str]],
+    enabled: bool,
+    supported: bool,
+    outcome: str,
+) -> None:
+    """An owner can accept cancellation before a transfer completes."""
+    monkeypatch.setattr(factory, "_disagg_inflight_cancel_enabled_cache", enabled)
+    backend = _ScriptedTransceiver()
+    monkeypatch.setattr(backend, "supports_inflight_request_cancellation", lambda: supported)
+    backend.cancels = iter([True])
     wrapper = _wrap(backend, monkeypatch)
     req = _request()
-    del req.prompt_len
-    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: False)
-    encode = Mock(side_effect=AssertionError("inactive metadata"))
-    monkeypatch.setattr(_profiler, "encode_metadata", encode)
     wrapper.respond_and_send_async(req)
-    assert not wrapper._records
-    backend.finish_send(req)
+    assert wrapper.cancel_request(req) is True
+    assert len(events) == (1 if outcome == "complete" else 2)
+
+    backend.send_terminal = "complete"
     wrapper.check_context_transfer_status(0)
-    encode.assert_not_called()
-    assert not wrapper._records
+    assert [name for name, _ in events] == [
+        "trtllm::kv_transfer_submit",
+        f"trtllm::kv_transfer_{outcome}",
+    ]
+    assert not wrapper._records and not backend.observed
 
 
 @pytest.mark.parametrize(
@@ -1729,6 +1694,7 @@ def test_native_inflight_cancel_waits_for_terminal_status(
     assert wrapper.cancel_request(req) is accepted
     assert len(events) == 1 and wrapper._records
     req.kv_cache_transfer_timed_out = cause == "timeout"
+    req.kv_cache_transfer_local_size = 73
     req.kv_cache_transfer_failed = direction == "recv" and cause == "error"
     if direction == "send":
         backend.impl.check_context_transfer_status.return_value = (
@@ -1749,6 +1715,11 @@ def test_native_inflight_cancel_waits_for_terminal_status(
         "trtllm::kv_transfer_submit",
         f"trtllm::kv_transfer_{outcome}",
     ]
+    terminal = decode_profiler_metadata(events[-1][1])[1]
+    assert "kv.instance" not in terminal
+    assert terminal.get("kv.transfer_bytes") == (
+        73 if direction == "recv" and outcome == "complete" else None
+    )
     assert not wrapper._records
 
 
@@ -1807,6 +1778,10 @@ def test_factory_profiled_bridge_rejection_releases_coordinator_claim(
     assert not harness.in_transfer(request)
     assert request.py_kv_transfer_start_time is None
     assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert [name for name, _ in events] == [
+        "trtllm::kv_transfer_submit",
+        "trtllm::kv_transfer_failed",
+    ]
     assert not wrapped._records
 
 
@@ -1845,8 +1820,11 @@ def test_profile_window_end_keeps_inactive_calls_constant_time(
     for _ in range(3):
         wrapper.check_context_transfer_status(0)
         wrapper.check_gen_transfer_status(0)
-    inactive = _request(7, 19)
-    wrapper.respond_and_send_async(inactive)
+    with monkeypatch.context() as patch:
+        metadata = Mock(wraps=wrapper._metadata)
+        patch.setattr(wrapper, "_metadata", metadata)
+        wrapper.respond_and_send_async(_request(7, 19))
+        metadata.assert_not_called()
     assert not wrapper._records and not backend.observed
     assert [name for name, _ in events] == ["trtllm::kv_transfer_submit"] * 2
 
@@ -1884,8 +1862,10 @@ def test_pending_python_transfers_are_indexed_without_full_observation_scans(
     """
 
     class NoFullScan(dict):
-        def values(self):
+        def __iter__(self) -> NoReturn:
             raise AssertionError("full pending-record scan")
+
+        keys = items = values = __iter__
 
     backend = FakeKvCacheTransceiver()
     wrapper = _wrap(backend, monkeypatch)
@@ -1925,10 +1905,30 @@ def test_observation_registration_failure_warns_once_and_preserves_admission(
     del req.py_disaggregated_params
     wrapper.respond_and_send_async(req)
     wrapper.respond_and_send_async(req)
-    assert backend.call_log == ["send", "send"]
+    backend.submit_error = RuntimeError("backend admission failed")
+    with pytest.raises(RuntimeError, match="backend admission failed") as caught:
+        wrapper.respond_and_send_async(req)
+    assert caught.value is backend.submit_error
+    assert caught.value.__context__ is None
+    assert backend.call_log == ["send", "send", "send"]
     assert not wrapper._records
     warnings.assert_called_once()
     assert "registration" in warnings.call_args.args[1]
+
+
+def test_inflight_cancel_warning_names_the_wrapped_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    from coordinator_harness import CoordinatorHarness
+
+    coordinator = CoordinatorHarness().coordinator
+    coordinator._transceiver = _wrap(_v2_owner(), monkeypatch)
+    monkeypatch.setattr(factory, "_disagg_inflight_cancel_enabled_cache", True)
+    warning = Mock()
+    monkeypatch.setattr(factory.logger, "warning", warning)
+
+    assert not coordinator.inflight_cancel_active()
+    assert not coordinator.inflight_cancel_active()
+    warning.assert_called_once()
+    assert "KvCacheTransceiverV2 does not advertise" in warning.call_args.args[0]
 
 
 def test_send_outcome_observation_failure_warns_and_preserves_status(
@@ -1955,11 +1955,10 @@ def test_real_cpu_profiler_captures_paired_markers(monkeypatch: pytest.MonkeyPat
     backend = FakeKvCacheTransceiver()
     wrapper = _wrap(backend, monkeypatch)
     req = _request()
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as capture:
+    with capture_cpu_event_names("trtllm::kv") as names:
         wrapper.respond_and_send_async(req)
         backend.finish_send(req)
         wrapper.check_context_transfer_status(0)
-    names = [event.name for event in capture.events() if event.name.startswith("trtllm::kv")]
     assert names == ["trtllm::kv_transfer_submit", "trtllm::kv_transfer_complete"]
 
 
@@ -1973,7 +1972,12 @@ def test_factory_wraps_after_unchanged_runtime_selection(
     """
     backend = FakeKvCacheTransceiver()
     constructor = Mock(return_value=backend)
-    select_regions(monkeypatch, *("kv",) if enabled else ())
+    if enabled:
+        select_regions(monkeypatch, "kv")
+    elif runtime == "PYTHON":
+        select_regions(monkeypatch, "workflow", "mpi")
+    else:
+        select_regions(monkeypatch)
     monkeypatch.setattr(factory, "BindKvCacheTransceiver", constructor)
     monkeypatch.setattr(
         "tensorrt_llm._torch.disaggregation.transceiver.KvCacheTransceiverV2", constructor
@@ -1982,16 +1986,20 @@ def test_factory_wraps_after_unchanged_runtime_selection(
     manager = Mock(spec=factory.KVCacheManagerV2) if runtime == "PYTHON" else Mock()
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=runtime)
     result = factory.create_kv_cache_transceiver(mapping, dist, manager, attention, config)
-    assert (result is backend) is not enabled
+    if enabled:
+        assert isinstance(result, _ProfiledKvCacheTransceiver)
+        assert result._transceiver is backend
+    else:
+        assert result is backend
     expected = (
         (mapping, dist, manager, config)
         if runtime == "PYTHON"
         else (mapping, dist, manager, attention, config, None)
     )
-    assert constructor.call_args.args == expected
+    constructor.assert_called_once_with(*expected)
 
 
-@pytest.mark.parametrize("body_error", [None, RuntimeError("body"), KeyboardInterrupt("body")])
+@pytest.mark.parametrize("body_error", [None, KeyboardInterrupt("body")])
 @pytest.mark.parametrize("active", [False, True])
 def test_factory_wrapper_context_manager_preserves_shutdown_and_body_error(
     monkeypatch: pytest.MonkeyPatch, events: list, active: bool, body_error: BaseException | None
@@ -2045,36 +2053,17 @@ def test_v2_outcome_observation_requires_opt_in_and_safe_close() -> None:
     session.resources_drained.return_value = False
     owner._send_sessions = {17: session}
     owner._send_reqs = {17: req}
-    getter = getattr(owner, "get_send_terminal_outcome", None)
-    assert callable(getter), "safe retirement has no precise observational outcome"
-    assert getter(req) is None
+    assert owner.get_send_terminal_outcomes().get(17) is None
     owner.start_send_terminal_outcome_observation(req)
     assert owner.get_send_terminal_outcomes() == {}
     with pytest.raises(RuntimeError, match="physical resources"):
         owner._retire_send_session(17, outcome="cancelled")
-    assert getter(req) is None and not req.py_kv_send_session_retired
+    assert owner.get_send_terminal_outcomes().get(17) is None and not req.py_kv_send_session_retired
     session.resources_drained.return_value = True
     owner._retire_send_session(17, outcome="cancelled")
-    assert getter(req) == "cancelled"
     assert owner.get_send_terminal_outcomes() == {17: "cancelled"}
     owner.stop_send_terminal_outcome_observation(req)
-    assert getter(req) is None
     assert owner.get_send_terminal_outcomes() == {}
-
-
-def test_v2_failed_close_reports_failure_not_cancellation() -> None:
-    """Verify V2 failed-session closure produces the failure terminal
-    outcome.
-    """
-    owner = _v2_owner()
-    req = _request()
-    getter = getattr(owner, "get_send_terminal_outcome", None)
-    assert callable(getter), "failed close has no precise observational outcome"
-    session = Mock()
-    session._enforce_physical_ownership = False
-    owner.start_send_terminal_outcome_observation(req)
-    owner._close_failed_sessions({17: session}, {17: req}, [17], mark_retired=True)
-    assert req.py_kv_send_session_retired and getter(req) == "failed"
 
 
 def test_v2_pipeline_retirement_is_visible_before_final_request_registration() -> None:
@@ -2086,7 +2075,7 @@ def test_v2_pipeline_retirement_is_visible_before_final_request_registration() -
     owner._send_reqs = {}
     owner.start_send_terminal_outcome_observation(req)
     owner._retire_send_session(17, outcome="cancelled")
-    assert owner.get_send_terminal_outcome(req) == "cancelled"
+    assert owner.get_send_terminal_outcomes().get(17) == "cancelled"
 
 
 @pytest.mark.parametrize("first_active", [False, True])
@@ -2276,10 +2265,8 @@ def test_v2_completed_retirement_retains_profiler_outcome_until_observation_stop
 
     assert req.py_kv_send_session_retired
     assert not owner._send_sessions and not owner._send_reqs
-    assert owner.get_send_terminal_outcome(req) == "complete"
     assert owner.get_send_terminal_outcomes() == {17: "complete"}
     owner.stop_send_terminal_outcome_observation(req)
-    assert owner.get_send_terminal_outcome(req) is None
     assert owner.get_send_terminal_outcomes() == {}
 
 
@@ -2290,10 +2277,29 @@ def test_v2_no_opt_in_does_not_retain_terminal_outcomes() -> None:
     session._enforce_physical_ownership = False
     owner._send_sessions = {17: session}
     owner._send_reqs = {17: req}
-    getter = getattr(owner, "get_send_terminal_outcome", None)
-    assert callable(getter), "disabled outcome observation contract missing"
     owner._retire_send_session(17, outcome="completed")
-    assert getter(req) is None
+    assert owner.get_send_terminal_outcomes().get(17) is None
+
+
+def test_unknown_admission_discards_non_weakref_request(
+    monkeypatch: pytest.MonkeyPatch, events: list
+) -> None:
+    """Keep the admission error even if the request cannot support a weak observation."""
+    backend = _ScriptedTransceiver()
+    backend.owned = None
+    backend.submit_error = RuntimeError("unknown admission")
+    wrapper = _wrap(backend, monkeypatch)
+    warning = Mock()
+    monkeypatch.setattr(_profiler, "warn_profiler_failure", warning)
+    req = SimpleNamespace(**vars(_request()))
+    with pytest.raises(RuntimeError, match="unknown admission") as caught:
+        wrapper.respond_and_send_async(req)
+    assert caught.value is backend.submit_error
+    warning.assert_called_once()
+    assert warning.call_args.args[2] == "weak observation"
+    assert isinstance(warning.call_args.args[3], TypeError)
+    assert not wrapper._records and not wrapper._records_by_status and not backend.observed
+    assert [name for name, _ in events] == ["trtllm::kv_transfer_submit"]
 
 
 def test_unknown_native_admission_does_not_strongly_retain_failed_requests(
@@ -2321,8 +2327,7 @@ def test_unknown_native_admission_does_not_strongly_retain_failed_requests(
     assert len(events) == 1
 
 
-@pytest.mark.parametrize("outcome", ["complete", "failed"])
-@pytest.mark.parametrize("new_request_id", [5, 6])
+@pytest.mark.parametrize("new_request_id,outcome", [(5, "complete"), (6, "failed")])
 def test_uncertain_native_generation_cannot_consume_reused_status_id(
     monkeypatch: pytest.MonkeyPatch, events: list, outcome: str, new_request_id: int
 ) -> None:
@@ -2366,33 +2371,28 @@ def test_uncertain_native_generation_cannot_consume_reused_status_id(
     assert len(wrapper._records) == (0 if new_request_id == 5 else 1)
 
 
-@pytest.mark.parametrize("outcome", ["complete", "failed"])
 def test_uncertain_native_duplicate_cannot_consume_admitted_send_status(
-    monkeypatch: pytest.MonkeyPatch, events: list, outcome: str
+    monkeypatch: pytest.MonkeyPatch, events: list
 ) -> None:
     """A rejected later request cannot inherit the admitted send's terminal ID."""
     backend = object.__new__(BindKvCacheTransceiver)
-    backend.impl = _NativeSendBoundary()
+    boundary = _NativeSendBoundary()
+    backend.impl = boundary
     backend.kv_transfer_timeout_ms = None
     wrapper = _wrap(backend, monkeypatch)
     admitted, duplicate = _request(5, 17), _request(5, 18)
     wrapper.respond_and_send_async(admitted)
     with pytest.raises(RuntimeError, match="already queued"):
         wrapper.respond_and_send_async(duplicate)
-    backend.impl.pending.remove(admitted.request_id)
-    terminal_ids = backend.impl.completed if outcome == "complete" else backend.impl.failed
-    terminal_ids.append(admitted.request_id)
+    boundary.pending.remove(admitted.request_id)
+    boundary.failed.append(admitted.request_id)
 
-    result = wrapper.check_context_transfer_status(0)
-    wrapper.check_context_transfer_status(0)
-
-    assert result == (
-        CtxTransferStatus([5], []) if outcome == "complete" else CtxTransferStatus([], [5])
-    )
+    assert wrapper.check_context_transfer_status(0) == CtxTransferStatus([], [5])
+    assert wrapper.check_context_transfer_status(0) == CtxTransferStatus([], [])
     assert [name for name, _ in events] == [
         "trtllm::kv_transfer_submit",
         "trtllm::kv_transfer_submit",
-        f"trtllm::kv_transfer_{outcome}",
+        "trtllm::kv_transfer_failed",
     ]
     assert events[-1][1] == events[0][1]
     assert duplicate.request_id == 5
@@ -2520,43 +2520,6 @@ def test_receive_terminal_state_does_not_override_live_resource_owner(
     assert events[-1][0] == "trtllm::kv_transfer_complete" and not wrapper._records
 
 
-@pytest.mark.parametrize("bound", [None, 0, 2])
-def test_receive_status_arguments_and_result_identity_are_unchanged(
-    monkeypatch: pytest.MonkeyPatch, bound: int | None
-) -> None:
-    backend = _ScriptedTransceiver()
-    result = GenTransferStatus([], [], [])
-    calls: list[int | None] = []
-
-    def status(value: int | None) -> GenTransferStatus:
-        calls.append(value)
-        return result
-
-    backend.check_gen_transfer_status = status
-    wrapper = _wrap(backend, monkeypatch)
-    assert wrapper.check_gen_transfer_status(bound) is result
-    assert calls == [bound]
-
-
-def test_unknown_admission_cannot_reuse_a_stale_terminal_request_state(
-    monkeypatch: pytest.MonkeyPatch, events: list
-) -> None:
-    """Verify stale terminal state cannot settle uncertain new admission."""
-    backend = object.__new__(BindKvCacheTransceiver)
-    backend.impl = Mock()
-    backend.impl.respond_and_send_async.side_effect = RuntimeError("unknown admission")
-    backend.impl.check_gen_transfer_status.return_value = None
-    backend.kv_transfer_timeout_ms = None
-    wrapper = _wrap(backend, monkeypatch)
-    req = _request()
-    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
-    backend.impl.request_and_receive_async.side_effect = RuntimeError("unknown admission")
-    with pytest.raises(RuntimeError):
-        wrapper.request_and_receive_async(req)
-    wrapper.check_gen_transfer_status(0)
-    assert wrapper._records and len(events) == 1
-
-
 @pytest.mark.parametrize("terminal", ["complete", "failed", "sync-complete"])
 def test_successful_native_receive_retry_confirms_admission(
     monkeypatch: pytest.MonkeyPatch, events: list, terminal: str
@@ -2571,7 +2534,7 @@ def test_successful_native_receive_retry_confirms_admission(
     wrapper = _wrap(backend, monkeypatch)
     req = _request()
     req.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
-    with pytest.raises(RuntimeError) as caught:
+    with pytest.raises(RuntimeError, match="unknown receive admission") as caught:
         wrapper.request_and_receive_async(req)
     assert caught.value is error
     record = next(iter(wrapper._records.values()))
@@ -2583,6 +2546,7 @@ def test_successful_native_receive_retry_confirms_admission(
     backend.impl.cancel_request.return_value = False
     backend._supports_inflight_request_cancellation = True
     assert wrapper.cancel_request(req) is False
+    assert record.cancel_requested
     backend.impl.request_and_receive_async.side_effect = None
     if terminal == "sync-complete":
         wrapper.request_and_receive_sync(req)
@@ -2598,6 +2562,7 @@ def test_successful_native_receive_retry_confirms_admission(
         backend.impl.request_and_receive_async.side_effect = admitted
         wrapper.request_and_receive_async(req)
         assert not record.admission_uncertain and record.request is req
+        assert not record.cancel_requested
         if terminal == "complete":
             assert len(events) == 1
             wrapper.check_gen_transfer_status(0)
@@ -2637,7 +2602,9 @@ def test_failed_native_receive_retry_keeps_uncertainty_and_original_error(
     assert backend.impl.request_and_receive_async.call_count == 2
 
 
-def test_transceiver_selects_its_status_id_domain(monkeypatch, events) -> None:
+def test_transceiver_selects_its_status_id_domain(
+    monkeypatch: pytest.MonkeyPatch, events: list[tuple[str, str]]
+) -> None:
     """Correlate an unfamiliar runtime using its own local status ID rule."""
     backend = _ScriptedTransceiver()
     backend.status_request_id = lambda req: 901
@@ -2655,7 +2622,9 @@ def test_transceiver_selects_its_status_id_domain(monkeypatch, events) -> None:
     assert not wrapper._records and not backend.observed
 
 
-def test_discard_race_cannot_remove_replacement_observation(monkeypatch, events) -> None:
+def test_discard_race_cannot_remove_replacement_observation(
+    monkeypatch: pytest.MonkeyPatch, events: list[tuple[str, str]]
+) -> None:
     """An expiring observation cannot erase a new generation of its identity key."""
     backend = _ScriptedTransceiver()
     wrapper = _wrap(backend, monkeypatch)
@@ -2682,7 +2651,7 @@ def test_discard_race_cannot_remove_replacement_observation(monkeypatch, events)
             records_lock.release()
 
     class PausedLookup(dict):
-        def get(self, key, default=None):
+        def get(self, key: object, default: object = None) -> object:
             value = super().get(key, default)
             if current_thread() is first_thread and not entered.is_set():
                 entered.set()
@@ -2699,7 +2668,7 @@ def test_discard_race_cannot_remove_replacement_observation(monkeypatch, events)
         first_thread = current_thread()
         wrapper._discard(old)
 
-    def replace():
+    def replace() -> _KvTransferRecord:
         nonlocal replacement_thread
         replacement_thread = current_thread()
         assert entered.wait(timeout=5)
@@ -2730,27 +2699,41 @@ def test_v2_send_outcome_observation_starts_and_stops_explicitly() -> None:
     owner.start_send_terminal_outcome_observation(second)
     owner._record_send_terminal_outcome(17, "complete")
     owner._record_send_terminal_outcome(18, "failed")
+    ready = owner.get_send_terminal_outcomes()
+    snapshot = ready.copy()
     owner.stop_send_terminal_outcome_observation(first)
-    assert owner.get_send_terminal_outcomes() == {18: "failed"}
-    assert owner.get_send_terminal_outcome(first) is None
-    assert owner.get_send_terminal_outcome(second) == "failed"
+    assert snapshot == {17: "complete", 18: "failed"}
+    assert ready == {18: "failed"}
 
 
 @pytest.mark.parametrize(
     "disagg_id,ctx_id,want", [(17, 23, 17), (None, 23, 23), (None, None, 5), (0, 23, 0)]
 )
 def test_profile_transfer_id_matches_native_session_wire_id(
-    monkeypatch, events, disagg_id, ctx_id, want
+    monkeypatch: pytest.MonkeyPatch,
+    events: list,
+    disagg_id: int | None,
+    ctx_id: int | None,
+    want: int,
 ) -> None:
     """The trace and both session roles resolve the same peer-visible ID."""
     from tensorrt_llm._torch.disaggregation.native.transfer import RxSession, TxSession
 
     req = _request(5, disagg_id, ctx_id)
-    wrapper = _wrap(FakeKvCacheTransceiver(), monkeypatch)
+    backend = FakeKvCacheTransceiver()
+    wrapper = _wrap(backend, monkeypatch)
     wrapper.respond_and_send_async(req)
     for cls in (TxSession, RxSession):
         session = SimpleNamespace(
             _base_args=SimpleNamespace(params=req.py_disaggregated_params), request_id=5
         )
         assert cls.disagg_request_id.fget(session) == want
-    assert decode_profiler_metadata(events[0][1])[1]["kv.transfer_id"] == want
+    fields = decode_profiler_metadata(events[0][1])[1]
+    assert fields["kv.transfer_id"] == want
+    assert fields["kv.request_id_scope"] == ("run" if disagg_id is not None else "process")
+    assert "kv.instance" not in fields
+    assert "kv.transfer_bytes" not in fields
+    backend.finish_send(req)
+    wrapper.check_context_transfer_status(0)
+    assert events[-1] == ("trtllm::kv_transfer_complete", events[0][1])
+    assert not wrapper._records

@@ -21,7 +21,7 @@ import zmq
 from _torch.pyexecutor.llm_request_factory import make_llm_request
 from coordinator_harness import CoordinatorHarness
 from fake_dist import FakeDistGroup, FakeDistRank
-from profiler_test_utils import select_regions
+from profiler_test_utils import capture_cpu_event_names, select_regions
 from test_common.interface_checks import verify_instance
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
@@ -194,9 +194,7 @@ def _make_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     )
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
-    transceiver._profile_send_outcomes = {}
-    transceiver._profile_send_observers = set()
-    transceiver._profile_send_failures = set()
+    transceiver._init_send_outcome_observation_state()
     transceiver._fp4_mla_bridge_enabled = True
     transceiver._ever_had_recv_session = False
     transceiver._gen_need_sync = False
@@ -4671,7 +4669,7 @@ def test_default_receive_traces_transport_cancel(
     executor.active_requests = [req]
     owner = _require_v2_transceiver(executor)
     owner._fp4_mla_bridge_enabled = False
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+    with capture_cpu_event_names("trtllm::kv_transfer_") as names:
         wrapper, session, aux = _profile_receive(monkeypatch, executor, req)
         executor.disagg._transceiver = wrapper
         if order == "client-first":
@@ -4690,10 +4688,7 @@ def test_default_receive_traces_transport_cancel(
         assert response.error_msg is not None
     assert req.is_finished_due_to_cancellation is (order != "peer-only")
     aux.free_slot.assert_called_once_with(0)
-    assert [e.name for e in profile.events() if e.name.startswith("trtllm::kv_transfer_")] == [
-        "trtllm::kv_transfer_submit",
-        "trtllm::kv_transfer_cancelled",
-    ]
+    assert names == ["trtllm::kv_transfer_submit", "trtllm::kv_transfer_cancelled"]
 
 
 @pytest.mark.parametrize("peer_first", [True, False], ids=["peer-first", "client-first"])
@@ -4702,7 +4697,7 @@ def test_profiled_fp4_receive_waits_for_both_writers(
 ) -> None:
     """Report a peer failure or clean cancellation only after KV and AUX have both drained."""
     req = _request(1)
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+    with capture_cpu_event_names("trtllm::kv_transfer_", "test::") as names:
         wrapper, session, aux = _profile_receive(monkeypatch, executor, req)
         assert session.cancel_local(by_peer=peer_first)
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
@@ -4719,9 +4714,11 @@ def test_profiled_fp4_receive_waits_for_both_writers(
         aux.free_slot.assert_called_once_with(0)
 
     terminal = "failed" if peer_first else "cancelled"
-    assert [
-        e.name for e in profile.events() if e.name.startswith(("trtllm::kv_transfer_", "test::"))
-    ] == ["trtllm::kv_transfer_submit", "test::last_writer", f"trtllm::kv_transfer_{terminal}"]
+    assert names == [
+        "trtllm::kv_transfer_submit",
+        "test::last_writer",
+        f"trtllm::kv_transfer_{terminal}",
+    ]
 
 
 @pytest.mark.parametrize("source", ["fail_admission", "record_recovery_failure"])
