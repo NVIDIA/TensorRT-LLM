@@ -205,48 +205,27 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # Set per instance once a helix ledger snapshot move has been logged.
     _helix_snapshot_realignment_logged = False
 
-    # ---- Cache levels (kv_cache_config.cache_levels; levels/plan.py). Nothing here runs with the feature off. ----
-    #
-    # What a hybrid manager holds, level by level:
-    #   - attention pages (full history) are what a low-precision format converts; in a low-precision GPU
-    #     level they are read where they are, through main's mixed-precision staging;
-    #   - recurrent state (the live state of a request, its snapshots) and request regions are never
-    #     converted and never read in a low-precision GPU level: they live in GPU level 0 and leave it for the
-    #     first level below the GPU levels, with their bytes as they are.
-    #
-    # Whether every attention layer of the model runs inside main's mixed-precision staging context
-    # (``AttentionMetadata.mixed_precision_kv_staging``), which is what lets today's attention kernels read the
-    # pages of a low-precision GPU level. NOT inherited: a class says it itself (``cls.__dict__``), because a
-    # subclass can bring attention code of its own (a Modeling V2 target, a sparse family).
     cache_levels_attention_enters_staging = False
-    # The share of the attention pages' bytes that GPU level 0 keeps when a low-precision GPU level is built
-    # (set per instance by _cache_levels_split_gpu_levels); 1.0 without one.
     _cache_levels_level0_attention_share = 1.0
-
-    @classmethod
-    def _cache_levels_staging_declared(cls) -> bool:
-        """Whether this very class declared that its attention layers enter main's staging context."""
-        return bool(cls.__dict__.get("cache_levels_attention_enters_staging", False))
 
     @classmethod
     @override
     def cache_levels_low_formats(cls, facts: object) -> tuple:
-        """The base manager's formats; the row records are read in gpu.lo only by a class that declared its attention
-        enters main's staging context, and on a hybrid manager not with speculative decoding or HELIX."""
         from dataclasses import replace as replace_format
 
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
+            attention_enters_staging,
             dense_staging_unsupported_reasons,
         )
 
         formats = list(super().cache_levels_low_formats(facts))
-        if not cls._cache_levels_staging_declared():
-            reasons = [f"{cls.__name__} has not declared cache_levels_attention_enters_staging"]
+        if not attention_enters_staging(cls):
+            reasons = [f"{cls.__name__} does not declare cache_levels_attention_enters_staging"]
         else:
             reasons = dense_staging_unsupported_reasons(facts)
             if facts.spec_config is not None:
                 reasons.append(
-                    "speculative decoding on a hybrid manager was not validated with gpu.lo"
+                    "speculative decoding unsupported on hybrid manager with encoded GPU level"
                 )
         return tuple(
             replace_format(
@@ -257,37 +236,25 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             for fmt in formats
         )
 
-    @override
-    def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
-        """The staging reader of the attention layers (``levels/read/staging.py``); the recurrent layers have nothing
-        in the low-precision GPU level and need no reader."""
-        if not type(self)._cache_levels_staging_declared():
-            return super().attach_cache_levels_reader(codec_provider)
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
-            attach_cache_levels_staging_reader,
-        )
-
-        return attach_cache_levels_staging_reader(self, codec_provider)
-
     def _cache_levels_split_gpu_levels(
         self, config: KVCacheManagerConfigPy
     ) -> KVCacheManagerConfigPy:
-        """Record level-0 attention share for typical-step sizing; C++ StorageManager carves GPU quotas uniformly."""
         if not self._cache_levels_active or not self.local_num_mamba_layers:
             return config
         low_level = next(
             (
                 i
-                for i, tier in enumerate(config.cache_tiers)
-                if i > 0 and isinstance(tier, GpuCacheTierConfig) and tier.codec_index is not None
+                for i, t in enumerate(config.cache_tiers)
+                if i > 0 and isinstance(t, GpuCacheTierConfig) and t.codec_index is not None
             ),
             None,
         )
         if low_level is None:
             return config
         total_gpu = int(config.cache_tiers[0].quota) + int(config.cache_tiers[low_level].quota)
-        low_fraction = int(config.cache_tiers[low_level].quota) / float(max(1, total_gpu))
-        self._cache_levels_level0_attention_share = max(0.0, 1.0 - low_fraction)
+        self._cache_levels_level0_attention_share = max(
+            0.0, 1.0 - int(config.cache_tiers[low_level].quota) / float(max(1, total_gpu))
+        )
         return config
 
     # Construction and cache configuration
@@ -1462,18 +1429,24 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._setup_model_state()
 
     def _cache_levels_warn_state_in_low_gpu_level(self) -> None:
-        """Cache levels: warn when the recurrent-state layer group holds slots in the low-precision GPU level."""
         if not self._cache_levels_active:
             return
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
             first_read_in_place_level,
             holds_layer_group,
         )
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+
+        lv = first_read_in_place_level(self.impl)
+        if lv is not None and holds_layer_group(self.impl, int(lv), int(self.ssm_layer_group_id)):
+            logger.warning(
+                "[MambaHybridCacheManagerV2] recurrent-state slots reside in encoded GPU level "
+                "(no host tier configured)."
+            )
 
         level_idx = first_read_in_place_level(self.impl)
         if level_idx is None:
             return
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
         level = CacheLevel(int(level_idx))
         group = int(self.ssm_layer_group_id)

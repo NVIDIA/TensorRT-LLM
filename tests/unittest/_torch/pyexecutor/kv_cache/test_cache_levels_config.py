@@ -274,77 +274,11 @@ def test_default_mixed_dsv4_sets_hot_window_blocks_and_explicit_share_wins():
     assert blocks_dsa is None and blocks_dense is None
 
 
-def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fits(monkeypatch):
+def _fake_reuse_manager(stats, page_levels, pools_fn=lambda _level: [0]):
     from types import SimpleNamespace
 
     import numpy as np
 
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_fit_cut
-
-    def _make_manager(lo_total, lo_free, lo_evict, hi_free, hi_evict, page_levels):
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-            AttentionLayerConfig,
-            BufferConfig,
-            CacheTier,
-            GpuCacheTierConfig,
-            HostCacheTierConfig,
-            KVCacheManagerConfig,
-        )
-
-        init_cfg = KVCacheManagerConfig(
-            tokens_per_block=32,
-            cache_tiers=[
-                GpuCacheTierConfig(quota=8 << 20, evict=[1], transfer=[1]),
-                GpuCacheTierConfig(quota=8 << 20, codec_index=0, evict=[2]),
-                HostCacheTierConfig(quota=16 << 20, codec_index=0, restore=[1]),
-            ],
-            layers=[
-                AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=1024)])
-            ],
-        )
-        stats = {
-            0: [SimpleNamespace(total=512, free=hi_free, evictable=hi_evict)],
-            1: [SimpleNamespace(total=lo_total, free=lo_free, evictable=lo_evict)],
-        }
-        native = SimpleNamespace(
-            init_config=init_cfg,
-            cache_tier_list=[CacheTier.GPU_MEM, CacheTier.GPU_MEM, CacheTier.HOST_MEM],
-            get_life_cycle_pool_group_indices=lambda lv: [0],
-            get_storage_statistics=lambda lv: stats[int(lv)],
-        )
-        mgr = SimpleNamespace(
-            impl=native,
-            tokens_per_block=32,
-            _encoded_gpu_level=1,
-        )
-        restore_levels = [1 if lv in (1, 2) else 0 for lv in page_levels]
-        kv_cache = SimpleNamespace(
-            num_committed_tokens=len(page_levels) * 32,
-            get_page_info=lambda g: {
-                "level": np.array(page_levels, dtype=np.int8),
-                "restore_level": np.array(restore_levels, dtype=np.int8),
-            },
-        )
-        return mgr, kv_cache
-
-    # 1. Contended gpu.lo (39/43 locked, 4 available) + ample gpu.hi (354 free) -> trims to 4 blocks (128 tokens).
-    mgr, kc = _make_manager(43, 0, 4, 300, 54, [2] * 39)
-    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) == 4 * 32
-
-    # 2. Uncontended gpu.lo (0 locked) -> no trim.
-    mgr, kc = _make_manager(43, 0, 43, 300, 54, [2] * 39)
-    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) is None
-
-    # 3. Contended gpu.lo but gpu.hi lacks room to recompute suffix -> no trim.
-    mgr, kc = _make_manager(43, 0, 4, 50, 50, [2] * 39)
-    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) is None
-
-    # 4. Two blocks already resident in gpu.lo + 37 incoming from host.lo, 4 avail -> keeps 2 resident + 2 incoming.
-    mgr, kc = _make_manager(43, 0, 4, 300, 54, [1, 1] + [2] * 37)
-    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) == 4 * 32
-
-    # 5. Two layer groups sharing one gpu.lo pool (3+3=6 incoming vs 4 available) -> trims to 2 blocks (64 tokens).
-    import tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse as reuse_mod
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
         AttentionLayerConfig,
         BufferConfig,
@@ -354,60 +288,7 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
         KVCacheManagerConfig,
     )
 
-    shared_cfg = KVCacheManagerConfig(
-        tokens_per_block=32,
-        cache_tiers=[
-            GpuCacheTierConfig(quota=8 << 20, evict=[1], transfer=[1]),
-            GpuCacheTierConfig(quota=8 << 20, codec_index=0, evict=[2]),
-            HostCacheTierConfig(quota=16 << 20, codec_index=0, restore=[1]),
-        ],
-        layers=[
-            AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=1024)]),
-        ],
-    )
-    shared_stats = {
-        0: [SimpleNamespace(total=512, free=300, evictable=54)],
-        1: [SimpleNamespace(total=10, free=4, evictable=0)],
-    }
-    shared_native = SimpleNamespace(
-        init_config=shared_cfg,
-        cache_tier_list=[CacheTier.GPU_MEM, CacheTier.GPU_MEM, CacheTier.HOST_MEM],
-        get_life_cycle_pool_group_indices=lambda lv: [0, 0],
-        get_storage_statistics=lambda lv: shared_stats[int(lv)],
-    )
-    shared_mgr = SimpleNamespace(
-        impl=shared_native,
-        tokens_per_block=32,
-        _encoded_gpu_level=1,
-    )
-    shared_kc = SimpleNamespace(
-        num_committed_tokens=3 * 32,
-        get_page_info=lambda g: {
-            "level": np.array([2, 2, 2], dtype=np.int8),
-            "restore_level": np.array([1, 1, 1], dtype=np.int8),
-        },
-    )
-    monkeypatch.setattr(reuse_mod, "read_in_place_layer_groups", lambda _native: frozenset({0, 1}))
-    assert reuse_fit_cut(shared_mgr, shared_kc, prompt_tokens=10 * 32) == 2 * 32
-
-
-def test_reuse_fit_cut_validates_global_cut_across_multiple_encoded_pools(monkeypatch):
-    from types import SimpleNamespace
-
-    import numpy as np
-
-    import tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse as reuse_mod
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_fit_cut
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-        AttentionLayerConfig,
-        BufferConfig,
-        CacheTier,
-        GpuCacheTierConfig,
-        HostCacheTierConfig,
-        KVCacheManagerConfig,
-    )
-
-    cfg = KVCacheManagerConfig(
+    init_cfg = KVCacheManagerConfig(
         tokens_per_block=32,
         cache_tiers=[
             GpuCacheTierConfig(quota=8 << 20, evict=[1], transfer=[1]),
@@ -416,31 +297,48 @@ def test_reuse_fit_cut_validates_global_cut_across_multiple_encoded_pools(monkey
         ],
         layers=[AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=1024)])],
     )
-    # Pool 0 of level 1 has 1 free slot (cut=1 block); pool 1 has 3 free slots (cut=3 blocks).
-    # Global min cut = 1 block -> remaining 4 prompt blocks * 2 groups = 8 native slots needed,
-    # but shared native pool 0 only has 6 free slots -> must return None!
-    stats = {
-        0: [SimpleNamespace(total=10, free=6, evictable=0)],
-        1: [
-            SimpleNamespace(total=9, free=1, evictable=0),
-            SimpleNamespace(total=9, free=3, evictable=0),
-        ],
-    }
     native = SimpleNamespace(
-        init_config=cfg,
+        init_config=init_cfg,
         cache_tier_list=[CacheTier.GPU_MEM, CacheTier.GPU_MEM, CacheTier.HOST_MEM],
-        get_life_cycle_pool_group_indices=lambda lv: [0, 0] if int(lv) == 0 else [0, 1],
-        get_storage_statistics=lambda lv: stats[int(lv)],
+        get_life_cycle_pool_group_indices=pools_fn,
+        get_storage_statistics=lambda level: stats[int(level)],
     )
-    mgr = SimpleNamespace(impl=native, tokens_per_block=32, _encoded_gpu_level=1)
-    kc = SimpleNamespace(
-        num_committed_tokens=4 * 32,
-        get_page_info=lambda g: {
-            "level": np.array([2, 2, 2, 2], dtype=np.int8),
-            "restore_level": np.array([1, 1, 1, 1], dtype=np.int8),
+    restore = [1 if lv in (1, 2) else 0 for lv in page_levels]
+    kv_cache = SimpleNamespace(
+        num_committed_tokens=len(page_levels) * 32,
+        get_page_info=lambda _g: {
+            "level": np.array(page_levels, dtype=np.int8),
+            "restore_level": np.array(restore, dtype=np.int8),
         },
     )
+    return SimpleNamespace(impl=native, tokens_per_block=32, _encoded_gpu_level=1), kv_cache
+
+
+def test_reuse_fit_cut_trims_incoming_low_blocks_and_validates_global_headroom(monkeypatch):
+    from types import SimpleNamespace
+
+    import tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse as reuse_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_fit_cut
+
+    st = lambda tot, free, ev: SimpleNamespace(total=tot, free=free, evictable=ev)  # noqa: E731
+    mgr, kc = _fake_reuse_manager({0: [st(512, 300, 54)], 1: [st(43, 0, 4)]}, [2] * 39)
+    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) == 4 * 32
+    mgr, kc = _fake_reuse_manager({0: [st(512, 300, 54)], 1: [st(43, 0, 43)]}, [2] * 39)
+    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) is None
+    mgr, kc = _fake_reuse_manager({0: [st(512, 50, 50)], 1: [st(43, 0, 4)]}, [2] * 39)
+    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) is None
+    mgr, kc = _fake_reuse_manager({0: [st(512, 300, 54)], 1: [st(43, 0, 4)]}, [1, 1] + [2] * 37)
+    assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) == 4 * 32
     monkeypatch.setattr(reuse_mod, "read_in_place_layer_groups", lambda _n: frozenset({0, 1}))
+    mgr, kc = _fake_reuse_manager(
+        {0: [st(512, 300, 54)], 1: [st(10, 4, 0)]}, [2, 2, 2], lambda _lv: [0, 0]
+    )
+    assert reuse_fit_cut(mgr, kc, prompt_tokens=10 * 32) == 2 * 32
+    mgr, kc = _fake_reuse_manager(
+        {0: [st(10, 6, 0)], 1: [st(9, 1, 0), st(9, 3, 0)]},
+        [2, 2, 2, 2],
+        lambda lv: [0, 0] if int(lv) == 0 else [0, 1],
+    )
     assert reuse_fit_cut(mgr, kc, prompt_tokens=5 * 32) is None
 
 

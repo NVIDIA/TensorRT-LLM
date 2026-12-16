@@ -71,9 +71,9 @@ class CacheLevelsRuntime:
 
         self.manager = manager
         self.choice = manager._cache_levels_choice
-        lvls = native_levels(manager.impl)
+        level_configs = native_levels(manager.impl)
         self.level_names = tuple(
-            f"{t}.{'lo' if (0 < i < len(lvls) and lvls[i].codec_index is not None) else 'hi'}"
+            f"{t}.{'lo' if (0 < i < len(level_configs) and level_configs[i].codec_index is not None) else 'hi'}"
             for i, t in enumerate(manager._stats_cache_level_tier_names())
         )
         self.tokens_per_block = int(manager.tokens_per_block)

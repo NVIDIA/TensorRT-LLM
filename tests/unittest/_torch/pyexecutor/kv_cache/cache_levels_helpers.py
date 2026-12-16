@@ -327,37 +327,9 @@ def context_batch(requests) -> ScheduledRequests:
     return batch
 
 
-def prefill(
-    b: Built, one: LlmRequest, write: Optional[Callable[[LlmRequest], None]] = None
+def prefill_in_chunks(
+    b: Built, one: LlmRequest, chunk: int, write: Optional[Callable[[LlmRequest], None]] = None
 ) -> None:
-    """One executor pass that prefills the whole prompt of ``one`` and samples its first token: the scheduler's
-    allocation, ``prepare_resources``, the forward (``write`` puts the bytes the model would write), the context
-    update of the KV cache manager, the first token, ``update_resources``."""
-    manager = b.manager
-    assert manager.prepare_context(one)
-    one.context_chunk_size = one.prompt_len - one.context_current_position
-    assert manager.resize_context(one, one.context_chunk_size)
-    batch = context_batch([one])
-    b.resource_manager.prepare_resources(batch)
-    torch.cuda.synchronize()
-    if write is not None:
-        write(one)
-        torch.cuda.synchronize()
-    one.move_to_next_context_chunk()
-    manager.update_context_resources(batch)
-    one.state = LlmRequestState.GENERATION_IN_PROGRESS
-    one.add_new_token(7, 0)
-    one.py_decoding_iter = 1
-    one.py_num_accepted_draft_tokens = 0
-    one.py_rewind_len = 0
-    b.resource_manager.update_resources(batch)
-    torch.cuda.synchronize()
-
-
-def prefill_in_chunks(b: Built, one: LlmRequest, chunk: int) -> None:
-    """Executor passes that prefill the prompt of ``one`` ``chunk`` tokens at a time (chunked prefill): each pass ends
-    with the context update and ``update_resources`` (which moves the blocks that left the window); the last one
-    samples the first token, as ``prefill``."""
     manager = b.manager
     while True:
         assert manager.prepare_context(one)
@@ -366,6 +338,9 @@ def prefill_in_chunks(b: Built, one: LlmRequest, chunk: int) -> None:
         batch = context_batch([one])
         b.resource_manager.prepare_resources(batch)
         torch.cuda.synchronize()
+        if write is not None:
+            write(one)
+            torch.cuda.synchronize()
         last = one.is_last_context_chunk
         one.move_to_next_context_chunk()
         manager.update_context_resources(batch)
@@ -375,11 +350,15 @@ def prefill_in_chunks(b: Built, one: LlmRequest, chunk: int) -> None:
         torch.cuda.synchronize()
     one.state = LlmRequestState.GENERATION_IN_PROGRESS
     one.add_new_token(7, 0)
-    one.py_decoding_iter = 1
-    one.py_num_accepted_draft_tokens = 0
-    one.py_rewind_len = 0
+    one.py_decoding_iter, one.py_num_accepted_draft_tokens, one.py_rewind_len = 1, 0, 0
     b.resource_manager.update_resources(batch)
     torch.cuda.synchronize()
+
+
+def prefill(
+    b: Built, one: LlmRequest, write: Optional[Callable[[LlmRequest], None]] = None
+) -> None:
+    prefill_in_chunks(b, one, one.prompt_len, write=write)
 
 
 def finish(b: Built, one: LlmRequest) -> None:
@@ -449,9 +428,6 @@ def random_fp8(shape, generator: torch.Generator) -> torch.Tensor:
     magnitude = torch.randint(0, 0x7F, shape, generator=generator, dtype=torch.uint8)
     sign = torch.randint(0, 2, shape, generator=generator, dtype=torch.uint8) << 7
     return (magnitude | sign).cuda()
-
-
-# ---- the extension point: a level method of a future algorithm -------------------------------------------------------
 
 
 def quantize_fp8_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

@@ -8967,9 +8967,7 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
         if self._cache_levels_active:
             # Cache levels: a block arrives in the level it is in on the context server.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.transfer import (
-                incoming_in_place_blocks,
-            )
+            from tensorrt_llm._torch.disaggregation.resource.levels import incoming_in_place_blocks
 
             in_place_blocks = incoming_in_place_blocks(
                 self,
@@ -10043,46 +10041,38 @@ class KVCacheManagerV2(BaseResourceManager):
     def _cold_pool_group_membership_per_level(
         self, level_1_mapping: Sequence[int], membership: tuple[tuple[int, frozenset[int]], ...]
     ) -> tuple[tuple[int, frozenset[int]], ...]:
-        """The cold pool groups of a manager whose cold levels number their pool groups differently."""
-        mappings = [[int(pool_group) for pool_group in level_1_mapping]]
-        for level in range(2, len(self.impl.cache_tier_list)):
-            mappings.append(
-                [
-                    int(pool_group)
-                    for pool_group in self.impl.get_life_cycle_pool_group_indices(CacheLevel(level))
-                ]
-            )
-        if all(mapping == mappings[0] for mapping in mappings[1:]):
+        mappings = [[int(pg) for pg in level_1_mapping]] + [
+            [int(pg) for pg in self.impl.get_life_cycle_pool_group_indices(CacheLevel(lv))]
+            for lv in range(2, len(self.impl.cache_tier_list))
+        ]
+        if all(m == mappings[0] for m in mappings[1:]):
             return membership
-        group_of = list(
-            range(len(mappings[0]))
-        )  # life cycle -> the smallest life cycle of its merged group
-
-        def find(life_cycle_id: int) -> int:
-            while group_of[life_cycle_id] != life_cycle_id:
-                life_cycle_id = group_of[life_cycle_id]
-            return life_cycle_id
-
+        parent = list(range(len(mappings[0])))
         for mapping in mappings:
-            first_of_pool_group: dict[int, int] = {}
-            for life_cycle_id, pool_group_id in enumerate(mapping):
-                first = first_of_pool_group.setdefault(pool_group_id, life_cycle_id)
-                low, high = sorted((find(first), find(life_cycle_id)))
-                group_of[high] = low
+            seen: dict[int, int] = {}
+            for lc, pg in enumerate(mapping):
+                a, b = seen.setdefault(pg, lc), lc
+                while parent[a] != a:
+                    a = parent[a]
+                while parent[b] != b:
+                    b = parent[b]
+                if a != b:
+                    parent[max(a, b)] = min(a, b)
         merged: dict[int, set[int]] = defaultdict(set)
-        for life_cycle_id in range(len(group_of)):
-            merged[find(life_cycle_id)].add(life_cycle_id)
-        level_ids: dict[int, tuple[tuple[int, ...], ...]] = {}
-        members: list[tuple[int, frozenset[int]]] = []
-        for life_cycles in merged.values():
-            cold_pool_group_id = min(mappings[0][life_cycle_id] for life_cycle_id in life_cycles)
-            members.append((cold_pool_group_id, frozenset(life_cycles)))
-            level_ids[cold_pool_group_id] = tuple(
-                tuple(sorted({mapping[life_cycle_id] for life_cycle_id in life_cycles}))
-                for mapping in mappings
+        for lc in range(len(parent)):
+            r = lc
+            while parent[r] != r:
+                r = parent[r]
+            merged[r].add(lc)
+        self._cold_pool_group_level_ids_cache = {
+            min(mappings[0][lc] for lc in lcs): tuple(
+                tuple(sorted({m[lc] for lc in lcs})) for m in mappings
             )
-        self._cold_pool_group_level_ids_cache = level_ids
-        return tuple(sorted(members))
+            for lcs in merged.values()
+        }
+        return tuple(
+            sorted((min(mappings[0][lc] for lc in lcs), frozenset(lcs)) for lcs in merged.values())
+        )
 
     @staticmethod
     def _stats_slot_sizes(pool_group_stats: object) -> tuple[int, ...]:

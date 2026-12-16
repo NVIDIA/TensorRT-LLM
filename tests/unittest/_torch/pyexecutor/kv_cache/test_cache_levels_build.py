@@ -22,6 +22,8 @@ from cache_levels_helpers import (
     block_levels,
     build,
     built,
+    device_bytes,
+    encode_records,
     finish,
     kv_config,
     level_bytes,
@@ -32,6 +34,7 @@ from cache_levels_helpers import (
     prefill,
     prefill_in_chunks,
     prompt,
+    random_fp8,
     read_group,
     request,
 )
@@ -393,3 +396,89 @@ def test_dsv4_groups_never_read_in_gpu_lo_keep_mains_level0_slots(feature, max_t
     for main_slots, main_bytes in mains:
         assert all(ours[g] >= main_slots[g] for g in unread), (main_slots, ours, unread)
         assert gpu_bytes <= main_bytes + MIB * 2, (gpu_bytes, main_bytes)
+
+
+@pytest.mark.parametrize("family", ["dsa", "dsv4", "dense"])
+def test_every_block_is_in_one_of_the_two_page_tables(family):
+    with built(family, _mixed(family)) as b:
+        manager, native = b.manager, b.manager.impl
+        one = request(1, prompt(family, 12 if family != "dsv4" else 6))
+        prefill(b, one)
+        group = read_group(manager)
+        cache = manager.kv_cache_map[1]
+        num_blocks = len(cache.get_page_info(group)["level"])
+        level0, level1 = manager.cache_levels_reader.page_tables([1, 999], num_blocks + 2, group)
+        assert level0.shape == level1.shape == (2, num_blocks + 2) and level0.dtype == np.int32
+        assert (level0[1] == -1).all() and (level1[1] == -1).all()
+        assert (level0[0, num_blocks:] == -1).all() and (level1[0, num_blocks:] == -1).all()
+        assert list(level0[0, :num_blocks]) == list(cache.get_base_page_indices(group))[:num_blocks]
+        assert (
+            list(level1[0, :num_blocks])
+            == list(cache.get_level_page_indices(1, group))[:num_blocks]
+        )
+        assert ((level0[0, :num_blocks] >= 0) != (level1[0, :num_blocks] >= 0)).all()
+        pages = manager.cache_levels_reader.layout.groups[group]
+        pool_base, page_bytes = native.get_level_pool(1, group)
+        assert int(pages.pool_base) == int(pool_base) and int(pages.page_bytes) == int(page_bytes)
+        assert int(pages.num_slots) > int(level1[0].max())
+        finish(b, one)
+
+
+def test_a_gpu_lo_page_of_the_dsa_family_holds_the_records_and_the_indexer_keys_of_its_block():
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import RECORD_BYTES
+
+    latent_dim, index_bytes, num_layers = 576, 132, 2
+    with built("dsa", _mixed("dsa")) as b:
+        manager = b.manager
+        generator, written = torch.Generator().manual_seed(20261204), {}
+
+        def write_level0(req):
+            block = int(manager.tokens_per_block)
+            pool = manager.get_unique_primary_pool().view(torch.uint8)
+            keys = [manager.get_indexer_k_cache_buffers(layer) for layer in range(num_layers)]
+            scale = int(manager.indexer_k_cache_page_scale)
+            cache = manager.kv_cache_map[req.py_request_id]
+            slots = list(cache.get_base_page_indices(read_group(manager)))[
+                : -(-int(cache.capacity) // block)
+            ]
+            for idx, slot in enumerate(slots):
+                for layer in range(num_layers):
+                    latent = random_fp8((block, latent_dim), generator)
+                    key = random_fp8((block, index_bytes), generator)
+                    pool[slot, layer, 0].view(block, latent_dim).copy_(latent)
+                    keys[layer][slot * scale].view(block, index_bytes).copy_(key)
+                    written[idx, layer] = (latent, key)
+
+        one = request(1, prompt("dsa", 12))
+        prefill(b, one, write_level0)
+        group, tokens = read_group(manager), int(manager.tokens_per_block)
+        pages = manager.cache_levels_reader.layout.groups[group]
+        records_bytes = num_layers * tokens * RECORD_BYTES
+        assert int(pages.page_bytes) == records_bytes + num_layers * tokens * index_bytes
+        level0, level1 = manager.cache_levels_reader.page_tables([1], 12, group)
+        moved_blocks = np.flatnonzero(level1[0] >= 0)
+        assert list(moved_blocks) == list(range(2, 10))
+        for idx in moved_blocks:
+            page = device_bytes(
+                int(pages.pool_base) + int(level1[0, idx]) * int(pages.page_bytes),
+                int(pages.page_bytes),
+            )
+            for layer in range(num_layers):
+                latent, key = written[idx, layer]
+                rec_slice = page[
+                    layer * tokens * RECORD_BYTES : (layer + 1) * tokens * RECORD_BYTES
+                ]
+                assert torch.equal(rec_slice.view(tokens, RECORD_BYTES), encode_records(latent))
+                key_start = records_bytes + layer * tokens * index_bytes
+                assert torch.equal(
+                    page[key_start : key_start + tokens * index_bytes].view(tokens, index_bytes),
+                    key,
+                )
+        pool = manager.get_unique_primary_pool().view(torch.uint8)
+        for idx in (0, 1, 10, 11):
+            for layer in range(num_layers):
+                assert torch.equal(
+                    pool[int(level0[0, idx]), layer, 0].view(tokens, latent_dim),
+                    written[idx, layer][0],
+                )
+        finish(b, one)

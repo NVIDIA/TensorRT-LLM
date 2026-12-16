@@ -46,8 +46,6 @@ def _bytes(tensor):
 
 
 def _decode_rows(records, head_dim):
-    """Independent decode of NVFP4 row records of an FP8 cache ``[..., row_bytes]`` -> ``[..., head_dim]`` FP8 (the
-    oracle of main's mixed-precision tests: E2M1 value times its E4M3 block scale, divided by 6)."""
     packed = records[..., : head_dim // 2]
     scales = records[..., head_dim // 2 : head_dim // 2 + head_dim // 16].contiguous()
     codes = torch.stack((packed & 15, packed >> 4), dim=-1).long().flatten(-2)
@@ -57,7 +55,6 @@ def _decode_rows(records, head_dim):
 
 
 def _staged(manager, request_id, prompt_len, name, new=0):
-    """The staging copy of one metadata, updated for a step of the request."""
     staging = manager.cache_levels_reader.create_staging(
         manager,
         Buffers(),
@@ -72,7 +69,6 @@ def _staged(manager, request_id, prompt_len, name, new=0):
 
 
 def _low_rows(manager, layer, slot):
-    """The NVFP4 row records of one layer in the gpu.lo page at ``slot``: ``[kv, tokens, heads, row bytes]``."""
     staged = manager.cache_levels_reader.layout.layers[layer]
     pages = manager.cache_levels_reader.layout.groups[staged.layer_group_id]
     rows = staged.kv_factor * BLOCK * staged.num_kv_heads
@@ -84,8 +80,6 @@ def _low_rows(manager, layer, slot):
 
 
 class _Written:
-    """Known FP8 values in the level-0 pages of a request (what the forward writes), per (layer, block)."""
-
     def __init__(self, manager, seed):
         self.manager, self.values = manager, {}
         self.generator = torch.Generator().manual_seed(seed)

@@ -43,8 +43,6 @@ BLOCKS = 12  # of the prompt; first N = last N = 2 blocks, blocks 2 to 9 are in 
 
 
 class _Metadata(SimpleNamespace):
-    """What the DSA read takes of a ``DSAtrtllmAttentionMetadata`` for a generation step."""
-
     beam_width, cuda_graph_buffers, _indexer_compress_ratio, _cached_kv_mgr_id = 1, None, 1, 0
     is_cuda_graph = is_ragged_verify = use_fp8_ds_mla = _pool_cache_valid = False
     nvfp4_mla_context_fp8_scratch = None
@@ -54,7 +52,6 @@ class _Metadata(SimpleNamespace):
 
 
 def _generation_metadata(manager, request_ids, kv_len, rows_per_request):
-    """A prepared metadata of a generation step of ``request_ids``: ``metadata.cache_levels`` is its two-level read."""
     num_seqs, device = len(request_ids), torch.device("cuda")
     rows = num_seqs * rows_per_request
     kv_lens = torch.full((num_seqs,), kv_len, dtype=torch.int32)

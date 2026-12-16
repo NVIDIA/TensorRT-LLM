@@ -200,8 +200,10 @@ def attach_cache_levels_read(
     groups = {int(native.get_layer_group_id(lid)) for lid in rec.layer_ids}
     if len(groups) != 1:
         raise ValueError(f"Record layers span multiple layer groups: {sorted(groups)}")
-    lg = groups.pop()
-    pool_base, page_bytes = (int(x) for x in native.get_level_pool(CacheLevel(rip_level), lg))
+    layer_group = groups.pop()
+    pool_base, page_bytes = (
+        int(x) for x in native.get_level_pool(CacheLevel(rip_level), layer_group)
+    )
     if (
         page_bytes != rec.cold_page_bytes
         or page_bytes % record_bytes
@@ -211,14 +213,14 @@ def attach_cache_levels_read(
         raise ValueError(
             f"Invalid read-in-place pool ({page_bytes} B at {pool_base:#x}) for {record_bytes} B records"
         )
-    pg = native.get_life_cycle_pool_group_indices(CacheLevel(rip_level))[lg]
-    num_slots = int(native.get_storage_statistics(CacheLevel(rip_level))[pg].total)
+    pool_group = native.get_life_cycle_pool_group_indices(CacheLevel(rip_level))[layer_group]
+    num_slots = int(native.get_storage_statistics(CacheLevel(rip_level))[pool_group].total)
     rows_per_page = page_bytes // record_bytes
     if num_slots * rows_per_page >= 2**31 - 1:
         raise ValueError(f"Pool row count {num_slots * rows_per_page} overflows int32")
     read_layout = CacheLevelsReadLayout(
         level=int(rip_level),
-        layer_group_id=lg,
+        layer_group_id=layer_group,
         tokens_per_block=rec.tokens_per_block,
         pool_base=pool_base,
         page_bytes=page_bytes,

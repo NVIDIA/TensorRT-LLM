@@ -158,32 +158,34 @@ def attach_cache_levels_staging_reader(
     if level is None:
         return None
     level = int(level)
-    tpb = int(manager.tokens_per_block)
+    tokens_per_block = int(manager.tokens_per_block)
     in_place = read_in_place_layer_groups(native)
     candidates = {
-        int(lidx): (int(local), int(native.get_layer_group_id(local)))
-        for lidx, local in manager.layer_offsets.items()
+        int(layer_idx): (int(local), int(native.get_layer_group_id(local)))
+        for layer_idx, local in manager.layer_offsets.items()
         if int(native.get_layer_group_id(local)) in in_place
     }
     reasons: list[str] = [] if candidates else ["no attention layer in a read-in-place layer group"]
     geometry: dict[int, tuple[int, int, int]] = {}
-    for lidx, (local, _) in candidates.items():
-        kv_factor = int(manager.get_layer_kv_factor(lidx))
-        heads, hdim = (
+    for layer_idx, (local, _) in candidates.items():
+        kv_factor = int(manager.get_layer_kv_factor(layer_idx))
+        heads, head_dim = (
             int(manager.num_kv_heads_per_layer[local] or 0),
             int(manager.head_dim_per_layer[local]),
         )
         if manager._get_layer_dtype_by_local_id(local) != manager.dtype or kv_factor != int(
             manager.kv_factor
         ):
-            reasons.append(f"layer {lidx} incompatible dtype/kv_factor")
-        if heads <= 0 or hdim % 16:
-            reasons.append(f"layer {lidx} unsupported geometry (heads={heads}, head_dim={hdim})")
-        geometry[local] = (kv_factor, heads, hdim)
+            reasons.append(f"layer {layer_idx} incompatible dtype/kv_factor")
+        if heads <= 0 or head_dim % 16:
+            reasons.append(
+                f"layer {layer_idx} unsupported geometry (heads={heads}, head_dim={head_dim})"
+            )
+        geometry[local] = (kv_factor, heads, head_dim)
     pages = row_page_layouts(native, codec_provider) if not reasons else {}
     groups: dict[int, LayerGroupPages] = {}
     layers: dict[int, StagedLayer] = {}
-    for lidx, (local, group) in candidates.items() if not reasons else ():
+    for layer_idx, (local, group) in candidates.items() if not reasons else ():
         page = pages.get(group)
         row_layer = None
         if page is not None:
@@ -192,9 +194,9 @@ def attach_cache_levels_staging_reader(
             except KeyError:
                 pass
         if row_layer is None:
-            reasons.append(f"layer {lidx} (group {group}) missing from row page layout")
+            reasons.append(f"layer {layer_idx} (group {group}) missing from row page layout")
             continue
-        kv_factor, heads, hdim = geometry[local]
+        kv_factor, heads, head_dim = geometry[local]
         if group not in groups:
             pool_base, page_bytes = (
                 int(x) for x in native.get_level_pool(CacheLevel(level), group)
@@ -207,12 +209,12 @@ def attach_cache_levels_staging_reader(
                 reasons.append(
                     f"group {group} pool alignment/size mismatch ({page_bytes} B at {pool_base:#x})"
                 )
-            pg = native.get_life_cycle_pool_group_indices(CacheLevel(level))[group]
+            pool_group = native.get_life_cycle_pool_group_indices(CacheLevel(level))[group]
             groups[group] = LayerGroupPages(
                 group,
                 pool_base,
                 page_bytes,
-                int(native.get_storage_statistics(CacheLevel(level))[pg].total),
+                int(native.get_storage_statistics(CacheLevel(level))[pool_group].total),
             )
         if row_layer.offset % ROW_ALIGNMENT or (
             row_layer.kv_factor,
@@ -220,24 +222,29 @@ def attach_cache_levels_staging_reader(
             row_layer.head_dim,
         ) != (
             kv_factor,
-            tpb * heads,
-            hdim,
+            tokens_per_block * heads,
+            head_dim,
         ):
-            reasons.append(f"layer {lidx} page geometry/alignment mismatch")
-        layers[lidx] = StagedLayer(
-            lidx,
+            reasons.append(f"layer {layer_idx} page geometry/alignment mismatch")
+        layers[layer_idx] = StagedLayer(
+            layer_idx,
             local,
             group,
             kv_factor,
             heads,
-            hdim,
+            head_dim,
             int(row_layer.offset),
             int(row_layer.row_bytes),
         )
     if reasons:
         raise NotImplementedError("Cache levels staging unsupported: " + "; ".join(reasons))
     return CacheLevelsStagingReader(
-        manager, level, str(getattr(codec_provider, "low_format", None)), tpb, groups, layers
+        manager,
+        level,
+        str(getattr(codec_provider, "low_format", None)),
+        tokens_per_block,
+        groups,
+        layers,
     ).attach(manager)  # type: ignore[return-value]
 
 

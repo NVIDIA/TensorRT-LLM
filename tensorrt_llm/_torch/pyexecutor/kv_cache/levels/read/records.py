@@ -462,18 +462,17 @@ class ColdPageCodecProvider:
     def _upload_indices(
         self, cold_pages: np.ndarray, hot_slots: np.ndarray, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Upload (cold_pages, hot_slots) asynchronously through an event-guarded pinned host buffer pool."""
         n = len(cold_pages)
-        buf = None
-        ev = None
-        for i, (cand_buf, cand_ev) in enumerate(self._pinned_pool):
-            if cand_buf.shape[1] >= n and cand_ev.query():
-                buf, ev = cand_buf, cand_ev
-                self._pinned_pool.pop(i)
+        buf = ev = None
+        for i, (cached_buf, cached_event) in enumerate(self._pinned_pool):
+            if cached_buf.shape[1] >= n and cached_event.query():
+                buf, ev = self._pinned_pool.pop(i)
                 break
         if buf is None:
-            buf = torch.empty((2, max(n, 256)), dtype=torch.int64, pin_memory=prefer_pinned())
-            ev = torch.cuda.Event()
+            buf, ev = (
+                torch.empty((2, max(n, 256)), dtype=torch.int64, pin_memory=prefer_pinned()),
+                torch.cuda.Event(),
+            )
         view = buf[:, :n]
         view[0].copy_(torch.from_numpy(cold_pages))
         view[1].copy_(torch.from_numpy(hot_slots))
@@ -481,13 +480,6 @@ class ColdPageCodecProvider:
         ev.record(torch.cuda.current_stream(device))
         if len(self._pinned_pool) < 8:
             self._pinned_pool.append((buf, ev))
-        else:
-            candidates = [i for i, (_, e) in enumerate(self._pinned_pool) if e.query()] or range(
-                len(self._pinned_pool)
-            )
-            smallest_i = min(candidates, key=lambda i: self._pinned_pool[i][0].shape[1])
-            if buf.shape[1] > self._pinned_pool[smallest_i][0].shape[1]:
-                self._pinned_pool[smallest_i] = (buf, ev)
         return dev[0], dev[1]
 
     def _copy_regions_parallel(

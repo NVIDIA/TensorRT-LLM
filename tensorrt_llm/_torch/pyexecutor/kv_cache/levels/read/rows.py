@@ -78,7 +78,7 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
             return None
         dtype = binding_to_torch_dtype(runtime_dtype)
         elem_bytes = torch.empty(0, dtype=dtype).element_size()
-        tpb = int(cache_config.tokens_per_block)
+        tokens_per_block = int(cache_config.tokens_per_block)
         geometry: dict[int, tuple[int, int]] = {}
         groups: dict[tuple, list[tuple[int, bool]]] = {}
         for layer in cache_config.layers:
@@ -88,23 +88,23 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
             heads = (
                 int(num_kv_heads_per_layer[lid] or 0) if lid < len(num_kv_heads_per_layer) else 0
             )
-            hdim = int(head_dim_per_layer[lid] or 0) if lid < len(head_dim_per_layer) else 0
+            head_dim = int(head_dim_per_layer[lid] or 0) if lid < len(head_dim_per_layer) else 0
             sizes = {str(b.role): int(b.size) for b in layer.buffers}
-            rbytes = tpb * heads * hdim * elem_bytes
+            rows_bytes = tokens_per_block * heads * head_dim * elem_bytes
             ok = (
                 layer.sliding_window_size is None
                 and heads > 0
-                and hdim > 0
-                and hdim % 16 == 0
-                and sizes.get(KEY_ROLE) == rbytes
-                and sizes.get(VALUE_ROLE, rbytes) == rbytes
+                and head_dim > 0
+                and head_dim % 16 == 0
+                and sizes.get(KEY_ROLE) == rows_bytes
+                and sizes.get(VALUE_ROLE, rows_bytes) == rows_bytes
                 and len(sizes) == len(layer.buffers)
                 and not any(
                     b.tokens_per_block_override is not None or b.is_sparse for b in layer.buffers
                 )
             )
             if ok:
-                geometry[lid] = (heads, hdim)
+                geometry[lid] = (heads, head_dim)
             groups.setdefault((layer.sliding_window_size, layer.num_sink_tokens), []).append(
                 (lid, ok)
             )
@@ -117,7 +117,7 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
         return self._create(
             SimpleNamespace(
                 layer_ids=tuple(layer_ids),
-                tokens_per_block=tpb,
+                tokens_per_block=tokens_per_block,
                 dtype=dtype,
                 geometry={i: geometry[i] for i in layer_ids},
                 layouts=(),
@@ -143,7 +143,7 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
 
     @staticmethod
     def build_layout(lifecycle: object, codec_state: object) -> tuple[RowPageLayout, tuple]:
-        tpb = codec_state.tokens_per_block
+        tokens_per_block = codec_state.tokens_per_block
         elem_bytes = torch.empty(0, dtype=codec_state.dtype).element_size()
         offset, layers, converted, others = 0, [], [], []
         by_layer = {
@@ -152,16 +152,18 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
         }
         for lid in sorted(by_layer):
             roles = by_layer[lid]
-            heads, hdim = codec_state.geometry[lid]
-            rows = tpb * heads
-            row_bytes = get_mixed_precision_kv_row_bytes(DataType.NVFP4, hdim)
+            heads, head_dim = codec_state.geometry[lid]
+            rows = tokens_per_block * heads
+            row_bytes = get_mixed_precision_kv_row_bytes(DataType.NVFP4, head_dim)
             data_roles = [KEY_ROLE] + ([VALUE_ROLE] if VALUE_ROLE in roles else [])
             for r in data_roles:
-                if int(roles[r].raw_bytes) != rows * hdim * elem_bytes:
+                if int(roles[r].raw_bytes) != rows * head_dim * elem_bytes:
                     raise ValueError(
-                        f"Layer {lid} {r} bytes={int(roles[r].raw_bytes)} != {rows * hdim * elem_bytes}"
+                        f"Layer {lid} {r} bytes={int(roles[r].raw_bytes)} != {rows * head_dim * elem_bytes}"
                     )
-            layer = RowLayerLayout(lid, offset, len(data_roles), rows, hdim, elem_bytes, row_bytes)
+            layer = RowLayerLayout(
+                lid, offset, len(data_roles), rows, head_dim, elem_bytes, row_bytes
+            )
             layers.append(layer)
             converted.append(
                 (
@@ -185,7 +187,7 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
         layout = RowPageLayout(
             int(getattr(lifecycle, "life_cycle_id", -1)),
             NVFP4_ROWS,
-            tpb,
+            tokens_per_block,
             -(-offset // ROW_ALIGNMENT) * ROW_ALIGNMENT,
             tuple(layers),
             tuple(other_buffers),
@@ -230,10 +232,13 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
                 layer.offset,
             )
             for start in range(0, num_pages, chunk):
-                c_idx, h_idx = all_cold[start : start + chunk], all_hot[start : start + chunk]
-                count = int(c_idx.shape[0])
+                cold_index, hot_index = (
+                    all_cold[start : start + chunk],
+                    all_hot[start : start + chunk],
+                )
+                count = int(cold_index.shape[0])
                 tables = torch.full((2, count, 1), -1, dtype=torch.int32, device=device)
-                tables[0, :, 0] = c_idx
+                tables[0, :, 0] = cold_index
                 lengths = torch.zeros((2, count), dtype=torch.int32, device=device)
                 rows = torch.empty(
                     (count, kv_n, layer.rows, 1, layer.head_dim),
@@ -242,10 +247,10 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
                 )
                 if encode:
                     rows_u8 = rows.view(torch.uint8).view(count, kv_n, hot_bytes)
-                    for idx, hr in enumerate(hot_runs):
-                        rows_u8[:, idx].copy_(hr[h_idx])
+                    for idx, hot_run in enumerate(hot_runs):
+                        rows_u8[:, idx].copy_(hot_run[hot_index])
                     if layer.row_bytes * 16 != layer.head_dim * 9:
-                        low[c_idx] = 0
+                        low[cold_index] = 0
                     lengths[1].fill_(layer.rows)
                 else:
                     lengths.fill_(layer.rows)
@@ -262,8 +267,8 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
                 )
                 if not encode:
                     rows_u8 = rows.view(torch.uint8).view(count, kv_n, hot_bytes)
-                    for idx, hr in enumerate(hot_runs):
-                        hr[h_idx] = rows_u8[:, idx]
+                    for idx, hot_run in enumerate(hot_runs):
+                        hot_run[hot_index] = rows_u8[:, idx]
         self._copy_regions_parallel(runs, id(layout), cold, page_bytes, all_cold, all_hot, encode)
 
 

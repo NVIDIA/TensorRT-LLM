@@ -26,7 +26,6 @@ from tensorrt_llm._torch.disaggregation.transceiver import (
     _chunk_bytes_by_kind,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels import transfer
 from tensorrt_llm.disaggregated_params import (
     KV_LEVEL_LIST_MAGIC,
     DisaggregatedParams,
@@ -89,7 +88,6 @@ def _chunk(block_ids, low_block_ids=None) -> Chunk:
 
 
 def _fragments(src: Chunk, dst: RecvReqInfo, here=None, there=None):
-    """The sender's real pairing function on plain tables."""
     sender = SimpleNamespace(
         _registrar=SimpleNamespace(
             self_rank_info=SimpleNamespace(low_pools=here),
@@ -216,7 +214,7 @@ def test_the_level_list_names_the_gpu_lo_blocks_of_every_rank_that_holds_the_req
     )
     blob = KvCacheTransceiverV2._level_list(rank1, chunk)
     assert blob.startswith(KV_LEVEL_LIST_MAGIC) and len(blob) < 40
-    assert transfer.decode_level_list(blob) == {0: {0: [2, 8]}, 1: {0: [2, 10]}}
+    assert lv.decode_level_list(blob) == {0: {0: [2, 8]}, 1: {0: [2, 10]}}
 
     def manager(tp_rank, read_in_place=(0,)):
         from tensorrt_llm.runtime.kv_cache_manager_v2 import (
@@ -252,7 +250,7 @@ def test_the_level_list_names_the_gpu_lo_blocks_of_every_rank_that_holds_the_req
         return SimpleNamespace(py_disaggregated_params=params)
 
     def incoming(manager, request, first_block, history_len=13 * T - 5):
-        return transfer.incoming_in_place_blocks(manager, request, first_block, history_len)
+        return lv.incoming_in_place_blocks(manager, request, first_block, history_len)
 
     # Each generation rank reads the list of the context rank that writes to it, from its first missing block.
     assert incoming(manager(1), request(blob), 0) == [list(range(2, 10)), []]
@@ -266,7 +264,6 @@ def test_the_level_list_names_the_gpu_lo_blocks_of_every_rank_that_holds_the_req
 
 
 def _answer(blob: bytes) -> DisaggregatedParams:
-    """The hand-over parameters of a context server's answer that carries a level list."""
     return DisaggregatedParams(
         request_type="context_only",
         first_gen_tokens=[7],
@@ -280,7 +277,7 @@ def _answer(blob: bytes) -> DisaggregatedParams:
 def test_the_level_list_travels_in_opaque_state_through_the_proxy_protocol():
     from tensorrt_llm.serve import openai_protocol as protocol
 
-    blob = transfer.encode_level_list({0: {0: [8, 137]}})
+    blob = lv.encode_level_list({0: {0: [8, 137]}})
     wire = protocol.to_disaggregated_params(_answer(blob))
     assert base64.b64decode(wire.encoded_opaque_state) == blob
     wire = type(wire).model_validate_json(wire.model_dump_json())  # the JSON the proxy forwards
@@ -297,7 +294,7 @@ def test_the_level_list_travels_in_opaque_state_through_the_grpc_interface():
     from tensorrt_llm.grpc.openengine import disagg as oe_disagg
     from tensorrt_llm.grpc.openengine.bindings import generation_pb2
 
-    blob = transfer.encode_level_list({0: {0: [8, 137]}})
+    blob = lv.encode_level_list({0: {0: [8, 137]}})
     response = oe_disagg.prefill_ready_response("req", _answer(blob), "NIXL")
     handoff = generation_pb2.GenerateResponse.FromString(response.SerializeToString())
     follow_up = generation_pb2.GenerateRequest()
@@ -340,7 +337,7 @@ def test_what_gpu_lo_cannot_serve_is_refused_at_start_up_or_when_a_request_arriv
 def test_malformed_level_list_runs_raise_value_error():
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.transfer import (
+    from tensorrt_llm._torch.disaggregation.resource.levels import (
         encode_level_list,
         incoming_in_place_blocks,
     )

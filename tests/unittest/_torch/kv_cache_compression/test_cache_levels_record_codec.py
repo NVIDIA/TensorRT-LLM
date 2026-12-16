@@ -43,7 +43,6 @@ def e4m3_to_float(code: np.ndarray) -> np.ndarray:
 
 
 def float_to_e4m3(value: np.ndarray) -> np.ndarray:
-    """Nearest E4M3 byte, ties to the even mantissa, saturating at 448; keeps the sign of zero."""
     value = np.asarray(value, dtype=np.float64)
     magnitude = np.abs(value)
     code = np.zeros(value.shape, dtype=np.int64)
@@ -56,7 +55,6 @@ def float_to_e4m3(value: np.ndarray) -> np.ndarray:
 
 
 def dequantize(packed: np.ndarray, scales: np.ndarray) -> np.ndarray:
-    """E2M1 pairs ``[rows, k / 2]`` (low nibble first) and E4M3 scales ``[rows, k / 16]`` -> FP8 bytes ``[rows, k]``."""
     nibbles = np.stack([packed & 0xF, packed >> 4], axis=-1).reshape(
         packed.shape[0], scales.shape[1], 16
     )
@@ -65,8 +63,6 @@ def dequantize(packed: np.ndarray, scales: np.ndarray) -> np.ndarray:
 
 
 def random_fp8_rows(rows: int, width: int, seed: int) -> torch.Tensor:
-    """FP8 rows whose blocks of 16 span most of the E4M3 range (no block scale rounds to 0; that case is tested on
-    its own), without negative zeros and NaN codes."""
     rng = np.random.default_rng(seed)
     values = rng.standard_normal((rows, width // 16, 16)) * np.exp2(
         rng.uniform(-4.0, 7.0, (rows, width // 16, 1))
@@ -77,12 +73,10 @@ def random_fp8_rows(rows: int, width: int, seed: int) -> torch.Tensor:
 
 
 def latent_rows(rows: int, seed: int) -> torch.Tensor:
-    """GLM-5.2 latents ``[rows, 576]``: 512 NoPE values and 64 RoPE bytes."""
     return torch.cat([random_fp8_rows(rows, 512, seed), random_fp8_rows(rows, 64, seed + 100)], 1)
 
 
 def mains_nvfp4(rows: torch.Tensor) -> tuple:
-    """Main's NVFP4 quantizer on the exact BF16 values of FP8 rows: (packed E2M1 bytes, E4M3 block scales)."""
     packed, scales = torch.ops.trtllm.fp4_quantize(
         rows.view(torch.float8_e4m3fn).to(torch.bfloat16),
         torch.ones(1, dtype=torch.float32, device=rows.device),
