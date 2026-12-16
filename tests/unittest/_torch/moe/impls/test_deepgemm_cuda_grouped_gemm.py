@@ -42,8 +42,13 @@ from dataclasses import dataclass
 
 import pytest
 import torch
+from transformers.configuration_utils import PretrainedConfig
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm.*)
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
+from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
+from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import (
     DeepGemmFusedMoE,
     fused_expand_group_quant_fp8,
@@ -52,7 +57,13 @@ from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import (
     triton_fused_gather_finalize,
     triton_masked_index_gather,
 )
+from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.functional import AllReduceStrategy
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.quantization.utils.fp8_utils import inverse_transform_sf
 
 skip_unsupported = pytest.mark.skipif(
     not torch.cuda.is_available() or get_sm_version() < 90,
@@ -407,3 +418,240 @@ def test_overlapping_chunks_have_independent_scratch(monkeypatch) -> None:
         assert first[key].data_ptr() != second[key].data_ptr()
         assert first[key].data_ptr() == again[0][key].data_ptr()
         assert second[key].data_ptr() == again[1][key].data_ptr()
+
+
+def _checkpoint(seed: int) -> dict[str, torch.Tensor]:
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    checkpoint = {}
+    for expert in range(8):
+        for proj in ("w1", "w2", "w3"):
+            name = f"{expert}.{proj}"
+            weight = torch.randn((512, 512), device="cuda", generator=generator)
+            checkpoint[f"{name}.weight"] = weight.to(torch.float8_e4m3fn)
+            checkpoint[f"{name}.weight_scale_inv"] = (
+                torch.rand((4, 4), device="cuda", generator=generator) + 0.5
+            ) / 32
+    return checkpoint
+
+
+def _loaded_layer(
+    checkpoint: dict[str, torch.Tensor],
+    dtype: torch.dtype,
+    mode: MoEWeightLoadingMode = MoEWeightLoadingMode.VANILLA,
+    *,
+    mapping: Mapping | None = None,
+) -> ConfigurableMoE:
+    with torch.device("cuda"):
+        moe = create_moe(
+            routing_method=RenormalizeMoeRoutingMethod(top_k=2),
+            num_experts=8,
+            hidden_size=512,
+            intermediate_size=512,
+            dtype=dtype,
+            weight_loading_mode=mode,
+            model_config=ModelConfig(
+                pretrained_config=PretrainedConfig(),
+                mapping=mapping or Mapping(),
+                # Load each TP shard on one GPU without a collective workspace.
+                allreduce_strategy=AllReduceStrategy.NCCL,
+                moe_backend="DEEPGEMM",
+                quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+            ),
+            allow_backend_degradation=False,
+        )
+    assert isinstance(moe, ConfigurableMoE) and isinstance(moe.backend, DeepGemmFusedMoE)
+    moe.load_weights([checkpoint])
+    moe.post_load_weights()
+    return moe
+
+
+def _assert_packed_equal(moe: ConfigurableMoE, fresh: ConfigurableMoE) -> None:
+    for name, param in fresh.backend.named_parameters():
+        actual = moe.backend.get_parameter(name)
+        if param.dtype == torch.float8_e4m3fn:
+            actual, param = actual.view(torch.uint8), param.view(torch.uint8)
+        assert torch.equal(actual, param), name
+
+
+requires_deepgemm = pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() not in (100, 103, 107),
+    reason="DeepGEMM FP8 block scales require SM100, SM103 or SM107",
+)
+
+
+def _assert_output_matches_fake(
+    moe: ConfigurableMoE, x: torch.Tensor, logits: torch.Tensor, output: torch.Tensor
+) -> None:
+    fake = moe.forward_fake(x, logits)
+    assert isinstance(fake, torch.Tensor)
+    assert output.dtype == fake.dtype == x.dtype
+    assert output.shape == fake.shape == x.shape
+    assert torch.isfinite(output).all()
+
+
+@requires_deepgemm
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_deepgemm_output_dtype_matches_fake(dtype: torch.dtype) -> None:
+    moe = _loaded_layer(_checkpoint(1), dtype)
+    x = torch.randn((8, 512), device="cuda", dtype=dtype)
+    logits = torch.randn((8, 8), device="cuda", dtype=torch.float32)
+    _assert_output_matches_fake(moe, x, logits, moe(x, logits))
+
+
+@requires_deepgemm
+def test_deepgemm_partial_refit_keeps_untouched_experts_and_graph() -> None:
+    from _torch.moe.moe_test_utils import refit_moe_in_buckets
+
+    initial, changed = _checkpoint(2), _checkpoint(3)
+    moe = _loaded_layer(initial, torch.bfloat16)
+    x = torch.randn((8, 512), device="cuda", dtype=torch.bfloat16)
+    logits = torch.eye(8, device="cuda", dtype=torch.float32)
+    addresses = {name: p.data_ptr() for name, p in moe.backend.named_parameters()}
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        before = moe(x, logits)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = moe(x, logits)
+    torch.cuda.current_stream().wait_stream(stream)
+    _assert_output_matches_fake(moe, x, logits, before)
+
+    expected = dict(initial)
+    fresh = None
+    target = before
+    for prefixes in (("0.w2.",), ("1.w1.", "2.w3."), ()):
+        update = {key: val for key, val in changed.items() if key.startswith(prefixes)}
+        # Deliver weights before scales and never touch the other experts.
+        refit_moe_in_buckets(moe, [{key: value} for key, value in update.items()])
+        assert {name: p.data_ptr() for name, p in moe.backend.named_parameters()} == addresses
+        # The empty refit must preserve the last full load and its output.
+        if update:
+            expected.update(update)
+            fresh = _loaded_layer(expected, torch.bfloat16)
+            previous, target = target, fresh(x, logits)
+            assert not torch.equal(previous, target)
+        assert fresh is not None
+        _assert_packed_equal(moe, fresh)
+        torch.testing.assert_close(moe(x, logits), target, rtol=0, atol=0)
+        graph.replay()
+        torch.testing.assert_close(output, target, rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="0.w1.weight_scale_inv"):
+        refit_moe_in_buckets(moe, [{"0.w1.weight": changed["0.w1.weight"]}])
+
+
+def _fuse_checkpoint(checkpoint: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    fused = {}
+    for name, projections in (("gate_up_proj", ("w1", "w3")), ("down_proj", ("w2",))):
+        for suffix, out in (("weight", ""), ("weight_scale_inv", "_weight_scale")):
+            fused[name + out] = torch.stack(
+                [
+                    torch.cat([checkpoint[f"{i}.{p}.{suffix}"] for p in projections]).T
+                    for i in range(8)
+                ]
+            )
+    return fused
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("tp_rank", [0, 1])
+@pytest.mark.parametrize(
+    "intermediate_size,projection,scale_shape,error",
+    [
+        (384, "gate_up_proj", (1, 2, 6), "intermediate_size"),
+        (512, "gate_up_proj", (1, 2, 6), "gate_up_proj_weight_scale"),
+        (512, "gate_up_proj", (1, 1, 8), "gate_up_proj_weight_scale"),
+        (512, "down_proj", (1, 1, 2), "down_proj_weight_scale"),
+    ],
+)
+def test_deepgemm_fused_gate_up_rejects_invalid_scales_before_copy(
+    tp_rank: int,
+    intermediate_size: int,
+    projection: str,
+    scale_shape: tuple[int, int, int],
+    error: str,
+) -> None:
+    backend = DeepGemmFusedMoE(
+        routing_method=RenormalizeMoeRoutingMethod(top_k=1),
+        num_experts=1,
+        hidden_size=256,
+        intermediate_size=intermediate_size,
+        dtype=torch.bfloat16,
+        weight_loading_mode=MoEWeightLoadingMode.FUSED_GATE_UP_PROJ,
+        model_config=ModelConfig(
+            mapping=Mapping(world_size=2, tp_size=2, rank=tp_rank),
+            quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+        ),
+    )
+    if projection == "down_proj":
+        weight_shape = (1, intermediate_size, 256)
+        target = backend.get_parameter("w2_weight")
+    else:
+        weight_shape = (1, 256, 2 * intermediate_size)
+        target = backend.get_parameter("w3_w1_weight")
+    target.view(torch.uint8).zero_()
+    bucket = {
+        projection: torch.ones(weight_shape).to(torch.float8_e4m3fn),
+        f"{projection}_weight_scale": torch.ones(scale_shape),
+    }
+    with pytest.raises(ValueError, match=error):
+        backend.load_weights([bucket], allow_partial_loading=True)
+    assert target.view(torch.uint8).count_nonzero() == 0
+
+
+@requires_deepgemm
+@pytest.mark.parametrize(
+    "tp_size,tp_rank,scale_first", [(1, 0, False), (2, 0, False), (2, 1, False), (2, 1, True)]
+)
+def test_deepgemm_fused_refit_gate_up(tp_size: int, tp_rank: int, scale_first: bool) -> None:
+    from _torch.moe.moe_test_utils import refit_moe_in_buckets
+
+    mapping = Mapping(world_size=tp_size, tp_size=tp_size, rank=tp_rank)
+    initial, changed = _checkpoint(6), _checkpoint(7)
+    moe = _loaded_layer(
+        _fuse_checkpoint(initial),
+        torch.bfloat16,
+        MoEWeightLoadingMode.FUSED_GATE_UP_PROJ,
+        mapping=mapping,
+    )
+    _assert_packed_equal(moe, _loaded_layer(initial, torch.bfloat16, mapping=mapping))
+
+    # Use powers of two so that resmoothing preserves the dequantized values exactly.
+    rows = torch.tensor([1.0, 2.0, 4.0, 8.0], device="cuda")
+    for proj, weight, scales in (("w1", 1.0, rows), ("w3", 2.0, 16 * rows)):
+        changed[f"0.{proj}.weight"] = torch.full((512, 512), weight, device="cuda").to(
+            torch.float8_e4m3fn
+        )
+        changed[f"0.{proj}.weight_scale_inv"].copy_(scales[:, None])
+    fused = _fuse_checkpoint(changed)
+    buckets = [
+        {"gate_up_proj": fused["gate_up_proj"]},
+        {"gate_up_proj_weight_scale": fused["gate_up_proj_weight_scale"]},
+    ]
+    refit_moe_in_buckets(moe, buckets[::-1] if scale_first else buckets)
+    expected = {k: v if ".w2." in k else changed[k] for k, v in initial.items()}
+    _assert_packed_equal(moe, _loaded_layer(expected, torch.bfloat16, mapping=mapping))
+
+    # Both formats share the shard copy. Check [up, gate] independently of that code.
+    fc1 = moe.backend.get_parameter("w3_w1_weight")[0]
+    packed = moe.backend.get_parameter("w3_w1_weight_scaling_factor")[0]
+    sf = inverse_transform_sf(packed, mn=fc1.shape[0], k=fc1.shape[1])
+    actual = fc1[::GROUP_SIZE, 0].float() * sf[:, 0]
+    local = rows.chunk(tp_size)[tp_rank]
+    torch.testing.assert_close(actual, torch.cat([32 * local, local]), rtol=0, atol=0)
+
+
+@requires_deepgemm
+def test_deepgemm_fused_refit_down_only() -> None:
+    from _torch.moe.moe_test_utils import refit_moe_in_buckets
+
+    mode = MoEWeightLoadingMode.FUSED_GATE_UP_PROJ
+    initial = _fuse_checkpoint(_checkpoint(4))
+    changed = {
+        k: v for k, v in _fuse_checkpoint(_checkpoint(5)).items() if k.startswith("down_proj")
+    }
+    moe = _loaded_layer(initial, torch.bfloat16, mode)
+    fresh = _loaded_layer({**initial, **changed}, torch.bfloat16, mode)
+    refit_moe_in_buckets(moe, [changed])
+    _assert_packed_equal(moe, fresh)

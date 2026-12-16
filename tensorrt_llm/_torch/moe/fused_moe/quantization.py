@@ -1394,13 +1394,30 @@ class DeepSeekFP8BlockScalesFusedMoEMethod(FusedMoEMethodBase):
 
         self.setup_quant_scales(module)
 
-    def load_weights(self,
-                     module: torch.nn.Module,
-                     weights: List[Dict],
-                     weight_loading_mode: MoEWeightLoadingMode,
-                     allow_partial_loading: bool = False):
-        super().load_weights(module, weights, weight_loading_mode,
-                             allow_partial_loading)
+    def _check_checkpoint_weights(self, module: torch.nn.Module, weights: dict,
+                                  allow_partial_loading: bool) -> None:
+        if module.weight_loading_mode != MoEWeightLoadingMode.FUSED_GATE_UP_PROJ:
+            return
+
+        # Each TP shard needs whole scale blocks for gate and up separately.
+        block = self.FP8_QUANT_BLOCK_SIZE
+        if module.intermediate_size % (block * module.tp_size):
+            raise ValueError("Fused FP8 gate and up require intermediate_size "
+                             f"({module.intermediate_size}) to be divisible by "
+                             f"{block} * tp_size ({module.tp_size})")
+
+        hidden_blocks = ceil_div(module.hidden_size, block)
+        intermediate_blocks = module.intermediate_size // block
+        for name, expected in (
+            ("gate_up_proj_weight_scale", (module.num_experts, hidden_blocks,
+                                           2 * intermediate_blocks)),
+            ("down_proj_weight_scale", (module.num_experts, intermediate_blocks,
+                                        hidden_blocks)),
+        ):
+            scales = weights.get(name)
+            if scales is not None and scales.shape != expected:
+                raise ValueError(f"Expected {name} shape {expected}, "
+                                 f"got {tuple(scales.shape)}")
 
     def fuse_shared_expert(self, module: torch.nn.Module,
                            shared_experts: GatedMLP, n_shared_experts: int):
@@ -1464,60 +1481,53 @@ class DeepSeekFP8BlockScalesFusedMoEMethod(FusedMoEMethodBase):
         )
 
     def load_expert_all_weight_scale_fp8_block_scale(
-            self, module: torch.nn.Module, weights: Dict,
-            load_expert_ids: List[int], dst_w3_w1_weight_scale: torch.Tensor,
-            dst_w2_weight_scale: torch.Tensor, device):
+            self,
+            module: torch.nn.Module,
+            weights: Dict,
+            load_expert_ids: List[int],
+            dst_w3_w1_weight_scale: torch.Tensor,
+            dst_w2_weight_scale: torch.Tensor,
+            device: torch.device,
+            *,
+            refit: bool = False) -> None:
         for local_slot_id, expert_id in enumerate(load_expert_ids):
             if module.weight_loading_mode == MoEWeightLoadingMode.FUSED_GATE_UP_PROJ:
-                w3_scale = weights['gate_up_proj_weight_scale'][
-                    expert_id].transpose(0, 1).contiguous(
-                    ) if "gate_up_proj_weight_scale" in weights else None
-                w2_scale = weights['down_proj_weight_scale'][
-                    expert_id].transpose(0, 1).contiguous(
-                    ) if "down_proj_weight_scale" in weights else None
-                w3_w1_scale_shard = load_weight_shard(w3_scale,
-                                                      module.tp_size,
-                                                      module.tp_rank,
-                                                      TensorParallelMode.COLUMN,
-                                                      device=device)
-                dst_w3_w1_weight_scale[local_slot_id].copy_(w3_w1_scale_shard)
+                w1_scale, w3_scale = None, None
+                gate_up = weights.get("gate_up_proj_weight_scale")
+                if gate_up is not None:
+                    # Split [gate, up] before TP sharding, as for the weights.
+                    w1_scale, w3_scale = gate_up[expert_id].transpose(
+                        0, 1).contiguous().chunk(2, dim=0)
+                elif not refit:
+                    raise ValueError("Missing gate_up_proj_weight_scale")
+                down = weights.get("down_proj_weight_scale")
+                w2_scale = down[expert_id].transpose(
+                    0, 1).contiguous() if down is not None else None
             elif module.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
-                w3_scale = weights[
-                    f"{expert_id}.w3.weight_scale_inv"] if f"{expert_id}.w3.weight_scale_inv" in weights else None
-                w1_scale = weights[
-                    f"{expert_id}.w1.weight_scale_inv"] if f"{expert_id}.w1.weight_scale_inv" in weights else None
-                w2_scale = weights[
-                    f"{expert_id}.w2.weight_scale_inv"] if f"{expert_id}.w2.weight_scale_inv" in weights else None
-                dst_w3_weight_scale, dst_w1_weight_scale = dst_w3_w1_weight_scale[
-                    local_slot_id].chunk(2, dim=0)
                 assert module.intermediate_size_per_partition % self.FP8_QUANT_BLOCK_SIZE == 0, "For DeepSeekFP8BlockScalesFusedMoEMethod, intermediate_size_per_partition should be divisible by FP8_QUANT_BLOCK_SIZE."
-                if w1_scale is not None:
-                    w1_scale_shard = load_weight_shard(
-                        w1_scale,
-                        module.tp_size,
-                        module.tp_rank,
-                        TensorParallelMode.COLUMN,
-                        device=device)
-                    dst_w1_weight_scale.copy_(w1_scale_shard)
-                if w3_scale is not None:
-                    w3_scale_shard = load_weight_shard(
-                        w3_scale,
-                        module.tp_size,
-                        module.tp_rank,
-                        TensorParallelMode.COLUMN,
-                        device=device)
-                    dst_w3_weight_scale.copy_(w3_scale_shard)
+                w1_scale = weights.get(f"{expert_id}.w1.weight_scale_inv")
+                w3_scale = weights.get(f"{expert_id}.w3.weight_scale_inv")
+                w2_scale = weights.get(f"{expert_id}.w2.weight_scale_inv")
             else:
                 raise NotImplementedError(
                     f"Unknown weight loading mode in MoE: {module.weight_loading_mode}"
                 )
-            if w2_scale is not None:
-                w2_scale_shard = load_weight_shard(w2_scale,
-                                                   module.tp_size,
-                                                   module.tp_rank,
-                                                   TensorParallelMode.ROW,
-                                                   device=device)
-                dst_w2_weight_scale[local_slot_id].copy_(w2_scale_shard)
+
+            dst_fc1 = dst_w3_w1_weight_scale[local_slot_id]
+            dst_w3, dst_w1 = dst_fc1.chunk(2, dim=0)
+            dst_w2 = dst_w2_weight_scale[local_slot_id]
+            for scale, dst, mode in (
+                (w3_scale, dst_w3, TensorParallelMode.COLUMN),
+                (w1_scale, dst_w1, TensorParallelMode.COLUMN),
+                (w2_scale, dst_w2, TensorParallelMode.ROW),
+            ):
+                if scale is not None:
+                    shard = load_weight_shard(scale,
+                                              module.tp_size,
+                                              module.tp_rank,
+                                              mode,
+                                              device=device)
+                    dst.copy_(shard)
 
     def load_quant_scales(self, module: torch.nn.Module, weights: Dict):
         self.load_expert_all_weight_scale_fp8_block_scale(
@@ -1596,6 +1606,94 @@ def resmooth_and_transform_fp8_scale(
 class DeepSeekFP8BlockScalesFusedMoEMethodDeepGemm(
         DeepSeekFP8BlockScalesFusedMoEMethod):
 
+    def __init__(self) -> None:
+        self._refit_keys: set[str] = set()
+        self._refit_scales: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def pre_reload_weights(self, module: torch.nn.Module) -> None:
+        # Keep the packed scale Parameters registered, including on layers
+        # that receive no bucket. Only incoming FP32 scales need staging.
+        self._refit_keys.clear()
+        self._refit_scales = None
+
+    def load_quant_scales(self, module: torch.nn.Module, weights: Dict) -> None:
+        if module.w3_w1_weight_scaling_factor.dtype != torch.int32:
+            super().load_quant_scales(module, weights)
+            return
+
+        if not weights:
+            return
+        if self._refit_scales is None:
+            metadata = module.rebuild_tensor_metadata
+            device = module.w3_w1_weight.device
+            self._refit_scales = (
+                torch.empty_like(
+                    metadata["w3_w1_weight_scaling_factor"]["meta"],
+                    device=device),
+                torch.empty_like(metadata["w2_weight_scaling_factor"]["meta"],
+                                 device=device),
+            )
+        self.load_expert_all_weight_scale_fp8_block_scale(
+            module,
+            weights,
+            module.initial_local_expert_ids,
+            *self._refit_scales,
+            device=module.w3_w1_weight.device,
+            refit=True)
+        self._refit_keys.update(weights)
+
+    def _finish_refit(self, module: torch.nn.Module) -> None:
+        # Weight and scale may arrive in different buckets. Resmoothing
+        # mutates both, so never reprocess an untouched slot or FC1 half.
+        assert self._refit_scales is not None
+        fc1_sf, fc2_sf = self._refit_scales
+        keys = self._refit_keys
+
+        def supplied(weight: str, scale: str) -> bool:
+            if (weight in keys) != (scale in keys):
+                raise ValueError(
+                    f"DeepGEMM FP8 refit requires both {weight} and {scale}")
+            return weight in keys
+
+        if module.weight_loading_mode == MoEWeightLoadingMode.FUSED_GATE_UP_PROJ:
+            fc1 = supplied("gate_up_proj", "gate_up_proj_weight_scale")
+            fc2 = supplied("down_proj", "down_proj_weight_scale")
+            slots = [(fc1, fc1, fc2)] * len(module.initial_local_expert_ids)
+        else:
+            slots = [
+                tuple(
+                    supplied(f"{expert}.{proj}.weight",
+                             f"{expert}.{proj}.weight_scale_inv")
+                    for proj in ("w3", "w1", "w2"))
+                for expert in module.initial_local_expert_ids
+            ]
+
+        def update(w: torch.Tensor, sf: torch.Tensor,
+                   packed: torch.Tensor) -> None:
+            # The FP8 resmooth runs in-place on the resident weight slice.
+            _, transformed = resmooth_and_transform_fp8_scale(w, sf)
+            packed.copy_(transformed)
+
+        fc1_weight = module.w3_w1_weight
+        fc2_weight = module.w2_weight
+        fc1_packed = module.w3_w1_weight_scaling_factor
+        fc2_packed = module.w2_weight_scaling_factor
+        if slots and all(all(slot) for slot in slots):
+            update(fc1_weight, fc1_sf, fc1_packed)
+            update(fc2_weight, fc2_sf, fc2_packed)
+            return
+        for slot, (up, gate, down) in enumerate(slots):
+            row = slice(slot, slot + 1)
+            if up and gate:
+                update(fc1_weight[row], fc1_sf[row], fc1_packed[row])
+            elif up or gate:
+                half = 0 if up else 1
+                update(fc1_weight[row].chunk(2, dim=1)[half],
+                       fc1_sf[row].chunk(2, dim=1)[half],
+                       fc1_packed[row].chunk(2, dim=1)[half])
+            if down:
+                update(fc2_weight[row], fc2_sf[row], fc2_packed[row])
+
     def _needs_e8m0_resmooth(self):
         return is_sm_100f() or is_sm_120f()
 
@@ -1638,6 +1736,16 @@ class DeepSeekFP8BlockScalesFusedMoEMethodDeepGemm(
 
     def transform_weights(self, module: torch.nn.Module) -> None:
         super().transform_weights(module)
+
+        if module.w3_w1_weight_scaling_factor.dtype == torch.int32:
+            if self._refit_scales is None:
+                return
+            try:
+                self._finish_refit(module)
+            finally:
+                self._refit_scales = None
+                self._refit_keys.clear()
+            return
 
         if self._needs_e8m0_resmooth():
             logger.debug("Resmoothing FP8 weights in transform_weights")

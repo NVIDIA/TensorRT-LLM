@@ -167,6 +167,7 @@ from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.planner import (
     _LiveBankLeaseProvider,
 )
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
+    DeepSeekFP8BlockScalesFusedMoEMethod,
     FusedMoEMethodBase,
     FusedMoEQuantScalesDeepSeekFP8BlockScales,
     MXFP4WeightTRTLLMGenFusedMoEMethod,
@@ -4248,6 +4249,39 @@ def test_rebalance_discard_plan_orders_release_and_allows_next_reuse():
 
     assert lease.proved_generation == 1
     assert trace[-1] == "prove_reuse"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "rank,expected_fc1,expected_fc2",
+    [
+        (0, [[5, 13], [6, 14], [1, 9], [2, 10]], [[17, 19], [18, 20]]),
+        (1, [[7, 15], [8, 16], [3, 11], [4, 12]], [[21, 23], [22, 24]]),
+    ],
+)
+def test_fp8_block_scales_fused_gate_up_tp_shards(
+    rank: int, expected_fc1: list[list[int]], expected_fc2: list[list[int]]
+) -> None:
+    """Each TP rank stores its up (w3) scales before its gate (w1) scales."""
+
+    class Experts(torch.nn.Module):
+        weight_loading_mode = MoEWeightLoadingMode.FUSED_GATE_UP_PROJ
+        tp_size = 2
+        tp_rank = rank
+
+    # The checkpoint stores four gate columns followed by four up columns.
+    weights = {
+        "gate_up_proj_weight_scale": torch.arange(1, 17, dtype=torch.float32).view(1, 2, 8),
+        "down_proj_weight_scale": torch.arange(17, 25, dtype=torch.float32).view(1, 4, 2),
+    }
+    fc1 = torch.empty(1, 4, 2, dtype=torch.float32)
+    fc2 = torch.empty(1, 2, 2, dtype=torch.float32)
+    method = DeepSeekFP8BlockScalesFusedMoEMethod()
+    method.load_expert_all_weight_scale_fp8_block_scale(
+        Experts(), weights, [0], fc1, fc2, device=torch.device("cpu")
+    )
+    assert torch.equal(fc1[0], torch.tensor(expected_fc1, dtype=torch.float32))
+    assert torch.equal(fc2[0], torch.tensor(expected_fc2, dtype=torch.float32))
 
 
 def test_megamoe_load_weights_invalidates_cached_deepgemm_views():

@@ -563,6 +563,7 @@ def triton_fused_gather_finalize(
     experts_per_token: int,
     num_experts_per_node: int,
     ep_rank: int,
+    output_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Fused gather + finalize: reads h3 directly, applies routing weights,
     and accumulates to output, eliminating the intermediate permuted_data buffer.
@@ -580,6 +581,7 @@ def triton_fused_gather_finalize(
         experts_per_token: Top-K value
         num_experts_per_node: Number of experts on this EP rank
         ep_rank: Expert parallelism rank
+        output_dtype: Result dtype. Defaults to the dtype of the expert outputs.
 
     Returns:
         output: [num_rows, unpadded_hidden_size]
@@ -590,7 +592,7 @@ def triton_fused_gather_finalize(
 
     output = torch.empty(
         (num_rows, unpadded_hidden_size),
-        dtype=h3.dtype,
+        dtype=output_dtype or h3.dtype,
         device=h3.device,
     )
 
@@ -1053,6 +1055,13 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
         assert workspace is not None, "workspace is required for DeepGemm backend"
         assert token_selected_experts is not None
         assert token_final_scales is not None
+        # Multi-rank reduction and combine use BF16 payloads. Locally
+        # the gather writes the requested activation dtype directly.
+        output_dtype = (ctx.output_dtype or
+                        x.dtype) if self.parallel_size == 1 else torch.bfloat16
+        if x.shape[0] == 0:
+            return x.new_empty((0, self.unpadded_hidden_size),
+                               dtype=output_dtype)
 
         # Permutation. skip_data_expand=True computes the permutation maps but
         # skips the data copy, so the expanded activation and scale returns come
@@ -1090,7 +1099,8 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
         # instead of the uninitialized permuted_data_tensor.
         num_permuted_tokens = permuted_row_to_unpermuted_row_tensor.shape[0]
         if num_permuted_tokens == 0:
-            return torch.zeros_like(x)
+            return x.new_zeros((x.shape[0], self.unpadded_hidden_size),
+                               dtype=output_dtype)
 
         # Preprocess after permute
         masked_m, token_to_expert_map = preprocess_after_permute(
@@ -1193,6 +1203,7 @@ class DeepgemmCudaFp8BlockScalesImpl(MoEImplBase):
             experts_per_token=topk,
             num_experts_per_node=self.expert_size_per_partition,
             ep_rank=self.ep_rank,
+            output_dtype=output_dtype,
         )
 
         return final_hidden_states
