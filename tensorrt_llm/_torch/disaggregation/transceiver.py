@@ -43,7 +43,6 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     GenTransferStatus,
     KvCacheTransceiver,
     is_gen_only_no_context_benchmark,
-    validate_transfer_mapping,
 )
 from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     supports_context_first_bf16,
@@ -75,7 +74,11 @@ from tensorrt_llm._torch.disaggregation.resource.cache_reuse import (
     CacheReuseAdapter,
     create_cache_reuse_adapter,
 )
-from tensorrt_llm._torch.disaggregation.resource.utils import get_pool_view_slot_bytes
+from tensorrt_llm._torch.disaggregation.resource.dkv import get_dkv_layout
+from tensorrt_llm._torch.disaggregation.resource.utils import (
+    get_pool_view_slot_bytes,
+    is_standalone_draft_group,
+)
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.pyexecutor import hang_detector
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -340,7 +343,7 @@ def _select_lifecycle_ownership(
 
 
 def _chunk_bytes_by_kind(page_table, chunk: Chunk) -> Tuple[int, int]:
-    """This rank's (paged, STATE) KV bytes in a chunk, as the mappers move them.
+    """This rank's (page-sharded, uniform across CP ranks) bytes in a chunk.
 
     Per view, the valid block count (one slot for STATE) times the view's transferable slot
     region. The sum is expected_write_bytes: verified-reuse admission compares the sender's
@@ -351,7 +354,7 @@ def _chunk_bytes_by_kind(page_table, chunk: Chunk) -> Tuple[int, int]:
     """
     if page_table is None:
         return 0, 0
-    paged_bytes = state_bytes = 0
+    paged_bytes = uniform_bytes = 0
     for lg_id, block_ids in enumerate(chunk.block_ids_per_layer_groups):
         if block_ids is None or block_ids.size == 0:
             continue
@@ -367,11 +370,14 @@ def _chunk_bytes_by_kind(page_table, chunk: Chunk) -> Tuple[int, int]:
             if lg.kind == CacheKind.STATE:
                 # STATE: one slot per request; the transfer covers each
                 # view region once regardless of the block count.
-                state_bytes += view_bytes
+                uniform_bytes += view_bytes
+            elif is_standalone_draft_group(lg):
+                # Equal head shards on every CP rank, even for an uneven final target block.
+                uniform_bytes += n * view_bytes
             else:
                 # Paged: n blocks, each covering the view's regions.
                 paged_bytes += n * view_bytes
-    return paged_bytes, state_bytes
+    return paged_bytes, uniform_bytes
 
 
 @dataclass
@@ -429,6 +435,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         dict[int, tuple[LlmRequest, RankInfoRegistration | str | None]] | None
     ) = None
     _rank_info_start_failures: Optional[dict[int, LlmRequest]] = None
+    # Whether the context-side consensus spans TP x CP (Ulysses CP); set by _init_sync_policy.
+    _ctx_sync_over_cp: bool = False
 
     @property
     def consumes_transfer_buffer(self) -> bool:
@@ -708,19 +716,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """
         return 1 if mapping.enable_attention_dp else max(1, mapping.tp_size)
 
-    def _request_kv_bytes(self, req: LlmRequest, paged_bytes: int, state_bytes: int) -> int:
+    def _request_kv_bytes(self, req: LlmRequest, paged_bytes: int, uniform_bytes: int) -> int:
         """KV bytes the request's transfer moves into the TP and CP ranks of this PP stage.
 
         A metric only. The C++ transceiver can sum what every rank received, PP stages
-        included. This computes that sum for this PP stage alone from this rank's paged
-        and STATE bytes (_chunk_bytes_by_kind), with no collective. Both scale by the
-        TP factor. Each CP rank also holds a STATE (recurrent) slot of the same size, so
-        STATE bytes scale by the CP size too. Paged bytes follow the prompt blocks each
-        CP rank holds instead (_request_paged_bytes).
+        included. Recurrent state and complete draft head shards contribute equally on
+        each CP rank. Only the target cache scales with this rank's share of prompt blocks.
         """
         tp_paged = paged_bytes * self._kv_size_rank_factor
-        tp_state = state_bytes * self._kv_size_rank_factor
-        return self._request_paged_bytes(req, tp_paged) + tp_state * self._mapping.cp_size
+        tp_uniform = uniform_bytes * self._kv_size_rank_factor
+        return self._request_paged_bytes(req, tp_paged) + tp_uniform * self._mapping.cp_size
 
     def _request_paged_bytes(self, req: LlmRequest, paged_bytes: int) -> int:
         """Request-total paged bytes, given this CP rank's paged bytes times the TP factor.
@@ -742,10 +747,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     def _init_sync_policy(self):
         m = self._mapping
-        # The ctx side never syncs over CP: helix pairs a cp=1 context instance
-        # with a cp=N generation instance (see attention/peer.py check_peer_compatible),
-        # so on the context side the CP group is always a single rank.
-        self._ctx_need_tp_sync = m.tp_size > 1 and not m.enable_attention_dp
+        # The ctx side never syncs over helix CP: helix pairs a cp=1 context instance
+        # with a cp=N generation instance (see attention/peer.py check_peer_compatible).
+        # Ulysses CP ranks hold TP shares of every request, so they sync with the TP ranks.
+        self._ctx_sync_over_cp = m.cp_size > 1 and m.has_cp_ulysses()
+        ctx_sync_size = m.tp_size * (m.cp_size if self._ctx_sync_over_cp else 1)
+        self._ctx_need_tp_sync = ctx_sync_size > 1 and not m.enable_attention_dp
         self._ctx_need_pp_sync = m.pp_size > 1
         if m.enable_attention_dp:
             # DP groups schedule independently, but the PP or helix CP ranks of
@@ -1006,8 +1013,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         empty = np.array([], dtype=np.int64)
         groups = []
         kinds = [lg.kind for lg in layer_groups]
+        dkv = get_dkv_layout(self._kv_cache_manager)
         for idx, lg in enumerate(layer_groups):
-            if lg.kind == CacheKind.STATE:
+            if is_standalone_draft_group(lg):
+                length = req.total_input_len_cp if self._mapping.has_cp_helix() else req.prompt_len
+                group = self._positional_window(
+                    adapter.get_block_ordinals(req, idx, lg),
+                    (length + tpb - 1) // tpb,
+                    cached_per_lg[idx] // tpb,
+                )
+            elif lg.kind == CacheKind.STATE:
                 if lg.pool_views:
                     slot = self._kv_cache_manager.get_request_state_slot(
                         req.py_request_id, layer_group_id=idx
@@ -1025,7 +1040,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # prompt positions through beam 0's block table), so the
                 # positional path applies to every beam width.
                 ordinals = adapter.get_block_ordinals(req, idx, lg)
-                group = self._positional_window(ordinals, prompt_blocks, cached_per_lg[idx] // tpb)
+                if dkv is not None and idx in dkv.life_cycles:
+                    group = self._positional_window(
+                        ordinals, prompt_blocks, 0, rank=dkv.rank, stride=dkv.size
+                    )
+                else:
+                    group = self._positional_window(
+                        ordinals, prompt_blocks, cached_per_lg[idx] // tpb
+                    )
             groups.append(group)
 
         return Chunk(
@@ -1038,7 +1060,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     @staticmethod
     def _positional_window(
-        ordinals: np.ndarray, prompt_blocks: int, cached_blocks: int
+        ordinals: np.ndarray,
+        prompt_blocks: int,
+        cached_blocks: int,
+        *,
+        rank: int = 0,
+        stride: int = 1,
     ) -> np.ndarray:
         """Fit a manager block table into the prompt's ordinal range.
 
@@ -1047,8 +1074,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         tail, and masks the receiver's cached prefix.
         """
         window = np.full(prompt_blocks, -1, dtype=np.int64)
-        n = min(int(ordinals.size), prompt_blocks)
-        window[:n] = ordinals[:n]
+        # Each DKV rank owns one page per stride. Other positions stay empty.
+        owned = window[rank::stride]
+        n = min(int(ordinals.size), owned.size)
+        owned[:n] = ordinals[:n]
         window[: min(cached_blocks, prompt_blocks)] = -1
         return window
 
@@ -1098,11 +1127,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._context_first_ownership_logged = True
         return True
 
+    def _ctx_sync_allgather(self, obj) -> list:
+        """Allgather over the context-side sync group: TP, or TP x CP under Ulysses."""
+        if self._ctx_sync_over_cp:
+            return self._dist.tp_cp_allgather(obj)
+        return self._dist.tp_allgather(obj)
+
     def _ctx_consensus(self, local_ids: list) -> list:
         # TP consensus: ensure all TP ranks have peer info
-        sync_size = self._dist.tp_size if self._ctx_need_tp_sync else 1
-        all_ranks = self._dist.tp_allgather(local_ids) if self._ctx_need_tp_sync else [local_ids]
-        ready_ids = _find_consensus_request_ids(all_ranks, sync_size)
+        all_ranks = self._ctx_sync_allgather(local_ids) if self._ctx_need_tp_sync else [local_ids]
+        ready_ids = _find_consensus_request_ids(all_ranks, len(all_ranks))
 
         # PP consensus: ensure all PP ranks have peer info before promoting.
         # In PP, the first PP rank schedules and propagates to others. If a
@@ -1451,7 +1485,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             cancelled,
             failed,
             completed,
-            self._dist.tp_allgather,
+            self._ctx_sync_allgather,
             self._ctx_need_tp_sync,
             quiesced,
             locally_timed_out=timed_out,
@@ -2030,18 +2064,18 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         settlement_outcome = None
         try:
             extent = self._create_cache_extent(req)
-            paged_bytes, state_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
+            paged_bytes, uniform_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
             fetches = self._open_peer_source(req)
             if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                 with disagg_diagnostics.suppress_diagnostic_errors():
                     diagnostic_transfer_bytes = self._request_kv_bytes(
-                        req, paged_bytes, state_bytes
+                        req, paged_bytes, uniform_bytes
                     )
                     self._emit_receive_start(req, diagnostic_transfer_bytes, timeout_expected=False)
             receive_started = True
             # Same submission the asynchronous entry makes; what differs is who waits. The session
             # underneath is read back for the blocking wait, the auxiliary buffer and the close.
-            fetches.fetch(extent, expected_write_bytes=paged_bytes + state_bytes)
+            fetches.fetch(extent, expected_write_bytes=paged_bytes + uniform_bytes)
             session = self._legacy_session(fetches)
             self._recv_sessions[rid] = session
             self._recv_reqs[rid] = req
@@ -2053,7 +2087,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 req.py_kv_transfer_verified = session.kv_write_verified()
                 # KV-transfer timing setters deferred to #15871 (clock-source consistency); size only.
                 req.set_kv_cache_transfer_local_size(session.kv_cache_size_bytes)
-                req.set_kv_cache_size(self._request_kv_bytes(req, paged_bytes, state_bytes))
+                req.set_kv_cache_size(self._request_kv_bytes(req, paged_bytes, uniform_bytes))
                 if self._need_aux_transfer(req):
                     self._apply_aux(session, req)
                 self._assert_disagg_history_declared(req)
@@ -2291,8 +2325,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def _start_async_receive(self, req: LlmRequest) -> None:
         rid = get_unique_rid(req)
         extent = self._create_cache_extent(req)
-        paged_bytes, state_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
-        req.py_kv_cache_xfer_bytes = self._request_kv_bytes(req, paged_bytes, state_bytes)
+        paged_bytes, uniform_bytes = _chunk_bytes_by_kind(self._page_table, extent.local)
+        req.py_kv_cache_xfer_bytes = self._request_kv_bytes(req, paged_bytes, uniform_bytes)
         fetches = self._open_peer_source(req)
         # Claimed to be transferring only once there is something to transfer: a builder that
         # raises above leaves the request where it was, not in a state nothing advances.
@@ -2310,7 +2344,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     )
             # The handle that comes back is the contract's answer about this piece. What retires
             # the request is the sweep over the session tables, as it was before.
-            fetches.fetch(extent, expected_write_bytes=paged_bytes + state_bytes)
+            fetches.fetch(extent, expected_write_bytes=paged_bytes + uniform_bytes)
         except Exception:
             # No session means no publication and nothing the sweep could ever pair the request
             # with, so the registration made here is undone here and the request goes terminal.
@@ -2715,6 +2749,17 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             for session in sessions.values():
                 session.wait_complete(blocking=False)
             time.sleep(min(0.001, remaining_s))
+
+    def has_pending_gen_receives(self) -> bool:
+        # A receive can wait for peer registration or fail before it has a session.
+        return bool(
+            self._gen_deferred_receives
+            or self._pending_rank_info_admissions
+            or self._rank_info_start_failures
+            or self._recv_reqs
+            or self._receive_cancellation_intents
+            or not self.check_gen_transfer_complete()
+        )
 
     def check_gen_transfer_complete(self):
         return (
@@ -3400,9 +3445,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._wait_reqs[rid].state = LlmRequestState.CONTEXT_INIT
             del self._wait_reqs[rid]
 
-    def _check_compatible(self):
+    def _check_compatible(self) -> None:
         m = self._mapping
-        validate_transfer_mapping(m)
+        if m.cp_size != 1 and not (m.has_cp_helix() or m.has_cp_ulysses()):
+            raise ValueError(
+                f"Unsupported context parallelism for Python KV transfer "
+                f"(cp_size={m.cp_size}, cp_type={m.cp_config.get('cp_type')}). "
+                "Python transfer supports only cp_size == 1, Helix or Ulysses CP."
+            )
         # Under attention-DP the gen-side completion consensus spans the helix CP
         # ranks of a DP group, so they must admit the same gen-init requests in
         # the same iteration. The pp=1 executor loops align that admission
@@ -3422,6 +3472,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 f"context parallelism when pp_size > 1 (got pp_size={m.pp_size}). "
                 "Set pipeline_parallel_size=1 or enable_attention_dp=False."
             )
+        if m.has_cp_helix() and m.enable_attention_dp and m.tp_size > 1 and m.helix_adp_local_tp:
+            # Without a declared head group the peer assumes replicated recurrent state.
+            get_head_tp = getattr(self._kv_cache_manager, "get_disagg_head_tp", None)
+            if get_head_tp is None or get_head_tp() != (m.cp_size, m.cp_rank):
+                raise ValueError(
+                    "Helix KV transfer with helix_adp_local_tp=True requires the cache manager "
+                    "to declare the local CP group size and rank with get_disagg_head_tp()."
+                )
 
     def _resolve_pipelined_transfer(self, cfg: CacheTransceiverConfig) -> bool:
         """Return whether this rank supports pipelined KV transfer."""

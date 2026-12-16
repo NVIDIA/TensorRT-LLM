@@ -28,6 +28,12 @@ from .page import (
     PoolView,
 )
 
+
+def is_standalone_draft_group(layer_group: object) -> bool:
+    """Whether the layer group transfers standalone drafter KV on its own rank grid."""
+    return isinstance(layer_group, AttentionLayerGroup) and layer_group.cp_as_tp is True
+
+
 # -------------------------------------------------------------------------
 # PhysicalPool helpers
 # -------------------------------------------------------------------------

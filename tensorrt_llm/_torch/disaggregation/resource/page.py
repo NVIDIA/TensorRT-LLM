@@ -339,9 +339,20 @@ class AttentionLayerGroup(LayerGroup):
 
     kv_head_num_per_rank: int = 0
     sliding_window_size: Optional[int] = None
+    # A standalone draft head owns the whole retained window, including under CP.
+    cp_as_tp: bool = False
+    total_kv_head_num: Optional[int] = None
+    draft_window_size: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.cp_as_tp:
+            if self.draft_window_size is None or self.draft_window_size <= 0:
+                raise ValueError("Standalone draft KV requires a positive history window")
+            if self.total_kv_head_num is None or self.total_kv_head_num <= 0:
+                raise ValueError("Standalone draft KV requires a positive global head count")
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "kind": int(self.kind),
             "pool_group_idx": int(self.pool_group_idx),
             "kv_head_num_per_rank": int(self.kv_head_num_per_rank),
@@ -349,15 +360,29 @@ class AttentionLayerGroup(LayerGroup):
             "local_layers": [ll.to_dict() for ll in self.local_layers],
             "pool_views": [pv.to_dict() for pv in self.pool_views],
         }
+        if self.cp_as_tp:
+            # Only standalone draft groups carry these keys, so every other
+            # group serializes exactly as before.
+            data.update(
+                cp_as_tp=True,
+                total_kv_head_num=self.total_kv_head_num,
+                draft_window_size=self.draft_window_size,
+            )
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "AttentionLayerGroup":
+        if data.get("cp_as_tp_shards", 1) != 1:
+            raise ValueError("Page-sharded draft KV cannot be transferred as complete heads")
         return cls(
             pool_group_idx=int(data["pool_group_idx"]),
             local_layers=[LocalLayer.from_dict(x) for x in data.get("local_layers", [])],
             pool_views=[PoolView.from_dict(pv) for pv in data.get("pool_views", [])],
             kv_head_num_per_rank=int(data["kv_head_num_per_rank"]),
             sliding_window_size=data.get("sliding_window_size"),
+            cp_as_tp=bool(data.get("cp_as_tp", False)),
+            total_kv_head_num=data.get("total_kv_head_num"),
+            draft_window_size=data.get("draft_window_size"),
         )
 
 

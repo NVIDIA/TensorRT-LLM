@@ -1865,6 +1865,33 @@ def test_peer_registrar_get_kv_map_head_mismatch():
     assert isinstance(mapper, HNDHeadMismatchMapper)
 
 
+@pytest.mark.parametrize("kind", [MapperKind.INDEXED, MapperKind.NHD])
+def test_peer_registrar_rejects_head_range_past_local_buffer(kind: MapperKind) -> None:
+    # The first view matches the rank-wide geometry. Only the second view overflows.
+    local = make_rankinfo(
+        tp_size=2,
+        tp_rank=0,
+        kv_heads_per_rank=4,
+        tokens_per_block=2,
+        dims_per_head=2,
+        page_table=_make_per_view_page_table([4, 2], kind),
+    )
+    peer = make_rankinfo(
+        instance_name="peer",
+        instance_rank=1,
+        tp_size=4,
+        tp_rank=1,
+        kv_heads_per_rank=2,
+        tokens_per_block=2,
+        dims_per_head=2,
+        page_table=_make_per_view_page_table([2, 4], kind),
+    )
+    registrar = _make_peer_registrar(local)
+    # The peer would read two heads starting at local head 1, crossing the K/V boundary.
+    with pytest.raises(ValueError, match=r"HND head range \[1, 3\) leaves the local side"):
+        registrar.register(peer.instance_name, peer.instance_rank, peer)
+
+
 def test_peer_registrar_get_kv_map_uses_physical_offset_order():
     """The layer byte offset must follow physical buffer order, not sorted global id.
 
@@ -2018,7 +2045,7 @@ def test_nhd_head_mismatch_mapper_slices_each_token():
 
 def test_nhd_head_mismatch_mapper_uses_scale_pool_geometry():
     self_ri = make_rankinfo(
-        tp_size=2,
+        tp_size=1,
         kv_heads_per_rank=2,
         tokens_per_block=2,
         dims_per_head=128,
@@ -2026,7 +2053,7 @@ def test_nhd_head_mismatch_mapper_uses_scale_pool_geometry():
     )
     peer_ri = make_rankinfo(
         instance_name="peer",
-        tp_size=1,
+        tp_size=2,
         kv_heads_per_rank=1,
         tokens_per_block=2,
         dims_per_head=128,

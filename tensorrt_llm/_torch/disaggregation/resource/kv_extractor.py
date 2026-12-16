@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from collections import defaultdict
+from dataclasses import replace
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -24,6 +25,7 @@ from tensorrt_llm._torch.disaggregation.base.region import (
     RegionExtractorBase,
     SpecRegion,
 )
+from tensorrt_llm._torch.disaggregation.resource.dkv import get_dkv_layout
 from tensorrt_llm._torch.disaggregation.resource.page import (
     BUFFER_ENTRY_DTYPE,
     AttentionLayerGroup,
@@ -238,6 +240,7 @@ def _build_pool_views_for_variant(
     ignored_roles: frozenset[DataRole] = frozenset(),
     view_partition: Optional[Callable] = None,
     kv_heads_for_layer: Optional[Callable[[int], int]] = None,
+    pages_per_buffer: int = 1,
 ) -> List[PoolView]:
     """Bucket one slot-desc variant's coalesced buffers into pool views.
 
@@ -256,6 +259,8 @@ def _build_pool_views_for_variant(
     bucket_layouts: Dict[tuple, set] = defaultdict(set)
     for pool_idx, coalesced_buffer in enumerate(variant.coalesced_buffers):
         single_buffer_size = int(coalesced_buffer.single_buffer_size)
+        # Expanded views copy one physical page. Offsets still span the whole buffer.
+        page_bytes = single_buffer_size // pages_per_buffer
         offset = 0
         for buffer_id in coalesced_buffer.buffer_ids:
             # Local-only buffers still occupy physical slot offsets,
@@ -274,9 +279,7 @@ def _build_pool_views_for_variant(
                     else None
                 )
                 bucket_key = (pool_idx, kind, partition, num_kv_heads)
-                bucket_entries[bucket_key].append(
-                    (int(buffer_id.layer_id), offset, single_buffer_size)
-                )
+                bucket_entries[bucket_key].append((int(buffer_id.layer_id), offset, page_bytes))
                 bucket_roles[bucket_key].add(str(buffer_id.role))
                 bucket_layouts[bucket_key].add(role_layouts.get(buffer_id.role))
             offset += single_buffer_size
@@ -356,6 +359,60 @@ def _mapped_ranges_of(pool) -> Optional[Tuple[Tuple[int, int], ...]]:
     if not ranges:
         return None
     return tuple((int(start), int(end)) for start, end in ranges)
+
+
+def _build_draft_pool_views(
+    manager, variant, physical_group: PhysicalPoolGroup, pages_per_block: int
+):
+    """Expose a standalone draft layer group's buffers as physical-token pages.
+
+    A draft slot holds ``pages_per_block`` physical pages per buffer
+    (one per ledger subpage), K subpages then V subpages. The transfer
+    addresses single physical pages, so the pool is re-described with one
+    page per slot, and each role gets its own view: the head mapper then
+    copies one physical page per block without treating the intervening
+    subpages as part of its payload. Block ids for this group are the
+    expanded page indices (``CacheReuseAdapter.get_block_ordinals``).
+    """
+    if len(variant.coalesced_buffers) != 1 or len(physical_group.pools) != 1:
+        raise ValueError("Standalone draft layers must share one equal-sized K/V pool")
+    buffer = variant.coalesced_buffers[0]
+    # A draft head owns all positions in a ledger block, possibly across several pages.
+    if (
+        pages_per_block < 1
+        or pages_per_block * manager.tokens_per_block != manager.impl.init_config.tokens_per_block
+    ):
+        raise ValueError("Draft heads must hold all positions in each ledger block")
+    buffer_size = int(buffer.single_buffer_size)
+    if buffer_size <= 0 or buffer_size % pages_per_block:
+        raise ValueError("Draft buffers must contain whole physical pages")
+    page_bytes = buffer_size // pages_per_block
+    physical_pool = physical_group.pools[0]
+    slot_bytes = int(physical_pool.slot_bytes)
+    if slot_bytes % page_bytes:
+        raise ValueError("Draft pool slots must contain whole physical-token pages")
+    pool_group = PhysicalPoolGroup(
+        pools=[
+            replace(
+                physical_pool,
+                slot_bytes=page_bytes,
+                num_slots=physical_pool.num_slots * (slot_bytes // page_bytes),
+                slot_stride_bytes=page_bytes,
+            )
+        ]
+    )
+    if any(b.role not in (Role.KEY, Role.VALUE) for b in buffer.buffer_ids):
+        raise ValueError("Standalone draft transfer expects only K/V buffers")
+    views = _build_pool_views_for_variant(
+        variant,
+        {},
+        MapperKind.INDEXED,
+        int(variant.layer_group_id),
+        view_partition=lambda layer, role: role,
+        kv_heads_for_layer=lambda layer: int(manager.num_kv_heads_per_layer[layer]),
+        pages_per_buffer=pages_per_block,
+    )
+    return pool_group, views
 
 
 def _build_page_table_v2(manager) -> KVCachePageTable:
@@ -479,6 +536,12 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
     storage_pg_to_list_idx: Dict[int, int] = {}
     layer_groups_by_id: List[LayerGroup | None] = [None] * len(manager.impl.buffer_grouping)
 
+    get_layout = getattr(manager, "get_disagg_draft_layout", None)
+    draft = get_layout() if get_layout is not None else None
+    draft_ids = frozenset(draft.layer_ids) if draft is not None else frozenset()
+
+    dkv = get_dkv_layout(manager)
+    dkv_life_cycles = dkv.life_cycles if dkv is not None else ()
     for pg_desc in pool_group_descs:
         storage_pg_idx = int(pg_desc.pool_group_index)
         storage_pg_to_list_idx[storage_pg_idx] = len(pool_groups)
@@ -517,11 +580,42 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                     int(buffer.layer_id) for buffer in manager.impl.buffer_grouping[layer_group_id]
                 )
             )
+            is_draft = not draft_ids.isdisjoint(all_internal_layer_ids)
             all_global_layer_ids = _compute_global_layer_ids(manager, layer_group_id)
             local_layers = [
                 LocalLayer(local_layer_id=int(iid), global_layer_id=int(gid))
                 for iid, gid in zip(all_internal_layer_ids, all_global_layer_ids)
             ]
+
+            first_layer_id = int(all_internal_layer_ids[0])
+            if is_draft:
+                # The drafter addresses its pages on its own rank grid.
+                assert draft is not None
+                draft_pool_group, pool_views = _build_draft_pool_views(
+                    manager,
+                    variant,
+                    pool_groups[storage_pg_to_list_idx[storage_pg_idx]],
+                    draft.pages_per_block,
+                )
+                draft_pool_group_idx = len(pool_groups)
+                pool_groups.append(draft_pool_group)
+                layer_groups_by_id[layer_group_id] = AttentionLayerGroup(
+                    pool_group_idx=draft_pool_group_idx,
+                    local_layers=local_layers,
+                    pool_views=pool_views,
+                    kv_head_num_per_rank=int(manager.num_kv_heads_per_layer[first_layer_id]),
+                    sliding_window_size=_window_size_for_layer(first_layer_id),
+                    cp_as_tp=True,
+                    total_kv_head_num=draft.num_kv_heads,
+                    draft_window_size=draft.window_size,
+                )
+                continue
+
+            if layer_group_id in dkv_life_cycles:
+                for buffer in manager.impl.buffer_grouping[layer_group_id]:
+                    converter = manager.impl.get_page_index_converter(buffer.layer_id, buffer.role)
+                    if converter.expansion != 1:
+                        raise ValueError("DKV target buffers must hold one physical page per slot")
 
             # A life cycle is recurrent when its layers carry SsmLayerConfig.
             # Recurrent and attention layers never share a life cycle: their
@@ -601,7 +695,8 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
         layer_groups.append(layer_group)
 
     return KVCachePageTable(
-        tokens_per_block=config.tokens_per_block,
+        # Peers address physical pages even when a logical block spans several ranks.
+        tokens_per_block=dkv.tokens_per_block if dkv is not None else config.tokens_per_block,
         layer_groups=layer_groups,
         pool_groups=pool_groups,
     )
