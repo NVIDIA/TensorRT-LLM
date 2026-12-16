@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualified names and removes safe entries. It also reports duplicate GPU hits. Infra can enable their removal separately. If the safety checks fail, CI keeps the baseline. See `cbts/coverage/selection/SELECTION.md`. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualified names and removes safe entries. It deduplicates eligible GPU hits as part of Tier 2. If the safety checks fail, CI keeps the baseline. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -26,12 +26,8 @@ case counts, and skip rate are reported, and the baseline filter chain remains
 active. The candidate decision and narrowed test DB are saved as an artifact.
 Tier 1 decisions continue to apply to all users.
 
-GPU deduplication has its own switch. By default, Jenkins reports the entries
-that it could remove and keeps them in the test list. To apply the plan, infra
-must enable `CBTS_APPLY_GPU_DEDUP` for coverage pilots. An explicit
-`--stage-list` run always keeps the duplicates because it can omit a shard
-that contains the representative. An `--extra-stage` run keeps the full shard
-set. Each group keeps at least 50% of its entries, rounded up. See
+Tier 2 automatically deduplicates GPU entries selected only by coverage.
+Each group keeps at least 50% of its entries, rounded up. See
 [GPU deduplication](cbts/coverage/selection/SELECTION.md#gpu-deduplication-of-tier-2-hits)
 for the grouping and protection rules.
 
@@ -146,7 +142,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │           ├── selection/
 │           │   ├── artifact.py `coverage selection artifact` — resolve and merge the x86/SBSA post-merge touch DBs
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
-│           │   └── explain.py  `coverage selection explain` — show impact before GPU deduplication (see coverage_dedup for proposals)
+│           │   └── explain.py  `coverage selection explain` — show impact before GPU deduplication (see coverage_dedup for removals)
 │           └── collection/
 │               ├── pystart_report.py    `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
 │               └── compact_touch_db.py  `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)
@@ -263,13 +259,12 @@ After Jenkins prepares the merged waive list, `getCbtsResult` calls `cbts.comman
 3. For eligible residual files, Jenkins repeats the selection with
    `--coverage-db-meta` and the available `--coverage-db`. It passes
    `--merged-waives "$WORKSPACE/waives.txt"` when the merge succeeds. The
-   selector also reads the checkout waive list. For a local replay, add
-   `--apply-gpu-dedup` to apply the proposal to the output YAMLs.
+   selector also reads the checkout waive list. Local replays and Jenkins
+   apply the same GPU deduplication when generating the Tier 2 test DB.
 
 The console and the dry-run summary show `coverage_dedup`. Its `groups` list
-contains proposed removals even in shadow mode. Check `applied` before you
-interpret the removals. Jenkins sends only the summary in `reasons` to
-downstream jobs.
+identifies the representatives and the entries removed from the generated
+YAMLs. Jenkins sends only the summary in `reasons` to downstream jobs.
 
 INPUT_JSON:
 

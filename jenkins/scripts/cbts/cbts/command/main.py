@@ -449,11 +449,6 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     "--coverage-db is. Its topology and compatibility metadata are recorded.",
 )
 @click.option(
-    "--apply-gpu-dedup",
-    is_flag=True,
-    help="Apply the proposed GPU duplicate removals. By default only report them.",
-)
-@click.option(
     "--merged-waives",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="Additional merged SKIP list used by the test runner.",
@@ -477,7 +472,6 @@ def main(
     coverage_db,
     coverage_db_meta,
     no_data_policy,
-    apply_gpu_dedup,
     merged_waives,
 ):
     """CBTS — Change-Based Testing Selection for TRT-LLM CI."""
@@ -490,7 +484,6 @@ def main(
         coverage_db=coverage_db,
         coverage_db_meta=coverage_db_meta,
         no_data_policy=no_data_policy,
-        apply_gpu_dedup=apply_gpu_dedup,
         merged_waives=merged_waives,
     )
     sys.exit(_run(args))
@@ -506,7 +499,6 @@ class _Args:
     coverage_db: Optional[str]
     coverage_db_meta: Optional[str]
     no_data_policy: str
-    apply_gpu_dedup: bool = False
     merged_waives: Path | None = None
 
 
@@ -590,7 +582,6 @@ def _run(args: _Args) -> int:
                 repo_root,
                 db,
                 no_data_policy=args.no_data_policy,
-                apply_gpu_dedup=args.apply_gpu_dedup,
                 merged_waives=args.merged_waives,
             )
         except Exception as e:  # noqa: BLE001 — CBTS must never break CI

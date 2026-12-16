@@ -271,8 +271,8 @@ serve is ever pruned.
 ## 7. From test sets to a narrowed test-db
 
 `_build_narrowing` classifies entries in eligible blocks. Tier 2 removes safe
-entries. [GPU deduplication](#gpu-deduplication-of-tier-2-hits) can also
-remove some impacted entries when infra enables it.
+entries. It then [deduplicates eligible GPU hits](#gpu-deduplication-of-tier-2-hits)
+before writing the narrowed test DB.
 
 | Verdict | Meaning |
 |---|---|
@@ -343,12 +343,11 @@ of seven keeps four. The selector sorts by the raw entry string, then the
 YAML context and block index. It pins all representatives before it removes
 any entry. Every family that shares a block must agree on a removal.
 
-The default mode reports proposals and keeps all impacted entries.
-`--apply-gpu-dedup` applies the plan. Jenkins requires the infra switch
-`CBTS_APPLY_GPU_DEDUP`, a coverage pilot and no explicit `--stage-list`.
-An `--extra-stage` run still runs all original shards. The console, decision
-JSON and dry-run summary show the full `coverage_dedup` record, including
-waive sources, group members, representatives and proposed removals.
+Tier 2 applies GPU deduplication automatically. The console, decision JSON
+and dry-run summary show the `coverage_dedup` record, including waive
+sources, representatives and removed entries. The quota applies to the
+family before Jenkins intersects the selection with any requested shards.
+A run limited to specific shards can omit a group's representatives.
 `coverage selection explain` shows impact before deduplication.
 
 Matching projections do not guarantee equal branch, input, assertion or
@@ -498,7 +497,7 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
   "affected_stage_split_counts": {...},
   "test_db_dir_override": "cbts_test_db",
   "enable_multi_gpu": false,
-  "coverage_dedup": {"applied": false, "keep_ratio": 0.5, "proposed_cases": 4, "removed_cases": 0, "groups": [...]},
+  "coverage_dedup": {"applied": true, "keep_ratio": 0.5, "removed_cases": 4, "groups": [...]},
   "coverage_dropped_stages": [...],
   "coverage_db_build": 2887,
   "coverage_db_commit": "50edd738...",

@@ -228,9 +228,6 @@ def INFRA_DRY_RUN = "infra_dry_run"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
-// Record candidate removals first. Infra can enable application for full-family pilot runs.
-@Field
-def CBTS_APPLY_GPU_DEDUP = false
 // Version-controlled Tier 2 application policy. Coverage decisions are evaluated
 // for every eligible PR, but only these authors receive coverage-based narrowing.
 // Keep the policy in the infra-owned Groovy boundary so rollout requires infra review.
@@ -1505,11 +1502,6 @@ def getCbtsResult(pipeline, testFilter, globalVars, boolean mergedWaives)
                     coverageCmd += " --coverage-db ${coverageDb.path}"
                     if (mergedWaives) {
                         coverageCmd += ' --merged-waives "$WORKSPACE/waives.txt"'
-                    }
-                    // --stage-list may run a single shard without its representative.
-                    // --extra-stage still schedules every original shard.
-                    if (CBTS_APPLY_GPU_DEDUP && coveragePilotEligible && testFilter[(TEST_STAGE_LIST)] == null) {
-                        coverageCmd += " --apply-gpu-dedup"
                     }
                 }
                 output = sh(script: coverageCmd, returnStdout: true)

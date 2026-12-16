@@ -43,7 +43,7 @@ def test_projection_uses_exact_sets_and_pins_one_trusted_representative() -> Non
         },
     )
     assert removed == {("gpu", 0): {b}}
-    assert result["proposed_cases"] == 1
+    assert result["removed_cases"] == 1
     assert result["groups"] == [
         {
             "family": family,
@@ -82,7 +82,7 @@ def test_shared_block_requires_a_supported_signature_in_every_family(other: str)
         models={(stage_family(n), entry): frozenset({_MODEL}) for n in stages for entry in [a, b]},
     )
     assert removed == {}
-    assert result["proposed_cases"] == 0
+    assert result["removed_cases"] == 0
     assert result["unknown_model_entries"] == 0
 
 
@@ -121,7 +121,7 @@ def test_shared_representatives_are_pinned_before_any_removal() -> None:
     )
     # A is H100's representative; B has a unique signature on B200.
     assert removed == {}
-    assert result["proposed_cases"] == 0
+    assert result["removed_cases"] == 0
 
 
 @pytest.mark.parametrize(("size", "kept"), [(1, 1), (2, 1), (7, 4), (10, 5)])
@@ -138,7 +138,7 @@ def test_half_of_each_group_rounds_up_with_a_one_entry_floor(size: int, kept: in
         models={("H100-PyTorch", entry): frozenset({_MODEL}) for entry in entries},
     )
     assert result["keep_ratio"] == 0.5
-    assert result["proposed_cases"] == size - kept
+    assert result["removed_cases"] == size - kept
     assert removed.get(("gpu", 0), set()) == set(entries[kept:])
 
 

@@ -237,7 +237,6 @@ def build_document(
         # A coverage decision may be evaluated in shadow mode without changing
         # the stages or test DB used by this CI run.
         "b_cbts_applied": cbts_applied,
-        "l_gpu_dedup_proposed": int(dedup.get("proposed_cases") or 0),
         "b_gpu_dedup_applied": cbts_applied and bool(dedup.get("applied")),
         "l_gpu_dedup_removed": int(dedup.get("removed_cases") or 0) if cbts_applied else 0,
         "b_coverage_pilot_eligible": coverage_pilot_eligible,

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from click.testing import CliRunner
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
 from cbts import blocks as block_utils
@@ -106,7 +107,6 @@ def test_projection_distinguishes_file_bounds_from_runtime_consumers(
         SimpleNamespace(blocks=[block_utils.Block("gpu", 0, {}, [a, b, overlap, fallback, twin])]),
         tmp_path,
         db,
-        apply_gpu_dedup=True,
     )
     assert result is not None
     if bound == "consumer_only":
@@ -195,7 +195,6 @@ def test_dedup_only_removes_tier2_only_hits(
                 for entry in entries
             },
         ),
-        apply_gpu_dedup=True,
     )
     assert result is not None
     assert result.removed == ({("gpu", 0): {b}} if tier1_mode == "filtered" else {})
@@ -333,12 +332,10 @@ def test_main_does_not_force_dropped_multi_gpu_back_to_baseline(
     assert decision["enable_multi_gpu"] is False
 
 
-@pytest.mark.parametrize(("apply", "merged"), [(False, False), (True, False), (True, True)])
-def test_main_separates_declaration_evidence_and_reports_proposals(
+@pytest.mark.parametrize("merged", [False, True])
+def test_main_deduplicates_by_default_and_preserves_declaration_evidence(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    capfd: pytest.CaptureFixture[str],
-    apply: bool,
     merged: bool,
 ) -> None:
     stage = "H100-1"
@@ -388,44 +385,39 @@ def test_main_separates_declaration_evidence_and_reports_proposals(
             },
         ),
     )
-    assert (
-        main_module._run(
-            main_module._Args(
-                input_json=str(inputs),
-                repo_root=str(tmp_path),
-                test_db=str(test_db),
-                groovy_file=str(groovy),
-                coverage_db="test.sqlite",
-                coverage_db_meta=None,
-                list_needed_diffs=False,
-                no_data_policy="file",
-                apply_gpu_dedup=apply,
-                merged_waives=merged_path if merged else None,
-            )
-        )
-        == 0
-    )
-    output = capfd.readouterr()
-    decision = json.loads(output.out)
+    args = [
+        str(inputs),
+        "--repo-root",
+        str(tmp_path),
+        "--test-db",
+        str(test_db),
+        "--groovy-file",
+        str(groovy),
+        "--coverage-db",
+        "test.sqlite",
+    ]
+    if merged:
+        args.extend(["--merged-waives", str(merged_path)])
+    output = CliRunner().invoke(main_module.main, args)
+    assert output.exit_code == 0, output.output
+    decision = json.loads(output.stdout)
+    assert decision["scope"] == "coverage"
     record = decision["coverage_dedup"]
     summary = decision["reasons"][-1]["dedup"]
-    assert "coverage_dedup" in output.err
+    assert "coverage_dedup" in output.stderr
     assert all(not isinstance(v, (list, dict)) for v in summary.values())
-    assert record["applied"] is apply
+    assert record["applied"] is True
     assert record["waive_sources"] == (["checkout", "merged"] if merged else ["checkout"])
     assert record["waived_entries"] == (2 if merged else 1)
-    assert record["proposed_cases"] == (0 if merged else 1)
-    assert record["removed_cases"] == (1 if apply and not merged else 0)
+    assert summary["removed_cases"] == record["removed_cases"] == (0 if merged else 1)
     if merged:
         assert not record["groups"]
+        assert not decision["test_db_dir_override"]
     else:
         (group,) = record["groups"]
         assert group["representatives"] == [a]
         assert group["removed"] == [b]
         assert group["group_size"] == 2
         assert group["functions"] == [f"{config}::Config", f"{helper}::f"]
-    if apply and not merged:
         rendered = yaml.safe_load((tmp_path / "cbts_test_db/l0_gpu.yml").read_text())
         assert rendered["l0_gpu"][0]["tests"] == [a, c, d]
-    else:
-        assert not decision["test_db_dir_override"]

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Plan GPU deduplication by models, changed functions, consumers and declarations."""
+"""Deduplicate GPU entries by models, changed functions, consumers and declarations."""
 
 from __future__ import annotations
 
@@ -91,7 +91,7 @@ def deduplicate_gpu_entries(
     waive_ids: set[str] | None = None,
     keep_ratio: float = DEFAULT_DEDUP_KEEP_RATIO,
 ) -> tuple[dict[tuple[str, int], set[str]], dict[str, Any]]:
-    """Plan GPU removals without changing the caller's selection.
+    """Identify GPU duplicates without changing the caller's selection.
 
     Args:
         projection: Changed functions, binding consumers and declarations by test.
@@ -104,8 +104,8 @@ def deduplicate_gpu_entries(
         keep_ratio: Minimum fraction to keep in each exact group, rounded up.
 
     Returns:
-        Proposed removals by block and a JSON audit record. The caller decides
-        whether to apply them. All families must agree before an entry can go.
+        Removals by block and a JSON audit record. All families that share a
+        block must agree on each removal.
     """
     if not 0 < keep_ratio <= 1:
         raise ValueError("dedup keep ratio must be in (0, 1]")
@@ -194,7 +194,7 @@ def deduplicate_gpu_entries(
             )
     return removed, {
         "keep_ratio": keep_ratio,
-        "proposed_cases": len(redundant),
+        "removed_cases": len(redundant),
         "waived_entries": len(waived_entries),
         "unknown_model_entries": len(unknown_models),
         "groups": details,

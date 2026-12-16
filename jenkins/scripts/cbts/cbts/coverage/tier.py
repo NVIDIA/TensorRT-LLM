@@ -196,7 +196,6 @@ def apply_coverage_tier(
     db: TouchDB,
     no_data_policy: str = DEFAULT_NO_DATA_POLICY,
     *,
-    apply_gpu_dedup: bool = False,
     merged_waives: Path | None = None,
 ) -> tuple[CoverageTierResult | None, str]:
     """Return (narrowing, note); narrowing is None when the tier keeps the Tier-1 result."""
@@ -232,28 +231,41 @@ def apply_coverage_tier(
     removed, tier2_entries, must_run_reasons = _build_narrowing(
         cov, stages, yaml_index, pairs, known, untrusted
     )
-    # Declaration-only hits stay protected. Mixed hits must match the same
-    # declaration evidence, even when their runtime hit comes from another file.
-    projection = (
-        cov.changed_function_tests | cov.consumer_function_tests | cov.declaration_function_tests
-    )
-    waive_ids, sources = read_waives(repo_root, merged_waives)
-    proposed, dedup = deduplicate_gpu_entries(
-        projection,
-        stages,
-        yaml_index,
-        tier2_entries,
-        untrusted,
-        models=model_identities(db) if projection and tier2_entries else {},
-        waive_ids=waive_ids,
-    )
+    dedup = {}
+    dedup_summary = {}
+    n_deduplicated = 0
     # Future native tiers must contribute their own evidence before participating.
-    apply_gpu_dedup = apply_gpu_dedup and all(path.endswith(".py") for path in residual)
-    if apply_gpu_dedup:
-        for key, entries in proposed.items():
+    if all(path.endswith(".py") for path in residual):
+        # Mixed hits must match the same declaration evidence, even when their
+        # runtime hit comes from another file. Declaration-only hits stay protected.
+        projection = (
+            cov.changed_function_tests
+            | cov.consumer_function_tests
+            | cov.declaration_function_tests
+        )
+        waive_ids, sources = read_waives(repo_root, merged_waives)
+        duplicates, dedup = deduplicate_gpu_entries(
+            projection,
+            stages,
+            yaml_index,
+            tier2_entries,
+            untrusted,
+            models=model_identities(db) if projection and tier2_entries else {},
+            waive_ids=waive_ids,
+        )
+        for key, entries in duplicates.items():
             removed.setdefault(key, set()).update(entries)
-    n_deduplicated = sum(map(len, proposed.values())) if apply_gpu_dedup else 0
-    dedup.update(applied=apply_gpu_dedup, removed_cases=n_deduplicated, waive_sources=sources)
+        n_deduplicated = dedup["removed_cases"]
+        dedup.update(applied=True, waive_sources=sources)
+        # Only scalar fields may travel in the Jenkins testFilter parameter.
+        dedup_summary = {
+            "keep_ratio": dedup["keep_ratio"],
+            "applied": True,
+            "removed_cases": n_deduplicated,
+            "unknown_model_entries": dedup["unknown_model_entries"],
+            "waived_entries": dedup["waived_entries"],
+            "group_count": len(dedup["groups"]),
+        }
     dropped = _empty_stages(stages, yaml_index, removed)
     if tier2_entries:
         must_run_reasons[_R_IMPACTED] = sum(map(len, tier2_entries.values())) - n_deduplicated
@@ -292,15 +304,7 @@ def apply_coverage_tier(
             ),
             "untrusted": cov.n_untrusted,
             "removed_cases": n_removed,
-            "dedup": {
-                "keep_ratio": dedup["keep_ratio"],
-                "applied": apply_gpu_dedup,
-                "proposed_cases": dedup["proposed_cases"],
-                "removed_cases": n_deduplicated,
-                "unknown_model_entries": dedup["unknown_model_entries"],
-                "waived_entries": dedup["waived_entries"],
-                "group_count": len(dedup["groups"]),
-            },
+            **({"dedup": dedup_summary} if dedup_summary else {}),
             "dropped_stages": len(dropped),
             "outcome": "narrowed" if narrowed else "nothing_removable",
             "no_data_policy": no_data_policy,
