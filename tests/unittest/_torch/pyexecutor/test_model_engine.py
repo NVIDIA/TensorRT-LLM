@@ -304,6 +304,7 @@ class GraphOwnerTeardownTestCase(unittest.TestCase):
 
         # 2. DeepseekV41Model.clear_blocks_cuda_graph resets encoder/decoder pass graphs and releases pool.
         released_owners: list[object] = []
+        abandoned_owners: list[object] = []
         pool = PassGraphPool()
         pool._handle = (9, 1)
         pool._holders = 2
@@ -331,6 +332,38 @@ class GraphOwnerTeardownTestCase(unittest.TestCase):
             self.assertEqual(g._graphs, {})
             self.assertIsNone(g._inputs)
             self.assertIsNone(g._pool)
+
+        # Sticky abandonment: if one holder abandons while another still holds the pool,
+        # the final normal release must abandon rather than collectively release the owner.
+        from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.prefill_graphs import (
+            PassGraphPool as Dep2PassGraphPool,
+        )
+
+        for pool_cls, handle in ((PassGraphPool, (9, 2)), (Dep2PassGraphPool, (9, 3))):
+            released_owners.clear()
+            abandoned_owners.clear()
+            shared_pool = pool_cls()
+            shared_pool._handle = handle
+            shared_pool._holders = 2
+            with (
+                patch(
+                    "tensorrt_llm._torch.nccl_window_graph.release_nccl_window_graph_owner",
+                    side_effect=released_owners.append,
+                ),
+                patch(
+                    "tensorrt_llm._torch.nccl_window_graph.abandon_nccl_window_graph_owner",
+                    side_effect=abandoned_owners.append,
+                ),
+            ):
+                shared_pool.release(
+                    release_nccl_window_owners=False, abandon_nccl_window_owners=True
+                )
+                self.assertEqual(released_owners, [])
+                self.assertEqual(abandoned_owners, [])
+                shared_pool.release(release_nccl_window_owners=True)
+            self.assertEqual(released_owners, [])
+            self.assertEqual(abandoned_owners, [handle])
+            self.assertFalse(shared_pool._abandoned)
 
         # 3. PeftCacheManager, Eagle3, and MTP shutdown() explicitly drop GPU/C++ resource handles.
         peft = object.__new__(PeftCacheManager)

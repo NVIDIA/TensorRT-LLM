@@ -80,29 +80,35 @@ class PassGraphPool:
     def __init__(self):
         self._handle = None
         self._holders = 0
+        self._abandoned = False
         self._stream: Optional[torch.cuda.Stream] = None
 
     def acquire(self):
         if not self._holders:  # a pool whose graphs are all gone cannot be shared again
             self._handle = torch.cuda.graph_pool_handle()
+            self._abandoned = False
         self._holders += 1
         return self._handle
 
     def release(
         self, *, release_nccl_window_owners: bool = True, abandon_nccl_window_owners: bool = False
     ) -> None:
+        if abandon_nccl_window_owners:
+            self._abandoned = True
         self._holders -= 1
         if self._holders <= 0:
             self._holders = 0
             pool = self._handle
             self._handle = None
+            abandoned = self._abandoned
+            self._abandoned = False
             if pool is not None:
                 from tensorrt_llm._torch.nccl_window_graph import (
                     abandon_nccl_window_graph_owner,
                     release_nccl_window_graph_owner,
                 )
 
-                if abandon_nccl_window_owners:
+                if abandoned:
                     abandon_nccl_window_graph_owner(pool)
                 elif release_nccl_window_owners:
                     release_nccl_window_graph_owner(pool)
