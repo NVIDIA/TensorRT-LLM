@@ -46,15 +46,17 @@ from transformers.configuration_utils import PretrainedConfig
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm.*)
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.moe.core.deepgemm_fp8_block_scales import (
+    fused_expand_group_quant_fp8,
+    preprocess_after_permute,
+    triton_fused_gather_finalize,
+)
 from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import (
     DeepGemmFusedMoE,
-    fused_expand_group_quant_fp8,
     masked_index_copy_group_quant_fp8,
-    preprocess_after_permute,
-    triton_fused_gather_finalize,
     triton_masked_index_gather,
 )
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode

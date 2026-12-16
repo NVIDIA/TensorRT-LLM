@@ -19,12 +19,14 @@ layers stored past the original count (MTP / next-n modules at ``L..L+k-1``) mov
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import re
 from typing import Any, List, Optional, Tuple
 
 _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
+_BUILD_FIELDS_ATTR = "_lwb_build_fields"
 # Decoder layers sit under ``model.``, ``language_model.model.`` or ``model.language_model.``;
 # other towers (``vision_tower.encoder.layers.``) are left alone.
 _LAYER_KEY = re.compile(r"^((?:.*\b(?:language_)?model\.)?layers\.)(\d+)(\..*)$")
@@ -76,19 +78,39 @@ def truncate_config(config: Any, n: int) -> List[str]:
     return cut
 
 
+class _BuildFields(dict[str, Any]):
+    """Only a benchmark retry can supply these fields. Ignore ordinary checkpoint metadata."""
+
+
+def build_config(config: Any) -> Any:
+    """Read a decoder config with its active layer count and schedules during a shape check."""
+    fields = getattr(config, _BUILD_FIELDS_ATTR, None)
+    if not isinstance(fields, _BuildFields):
+        return config
+    view = copy.copy(config)
+    for name, value in fields.items():
+        setattr(view, name, value)
+    return view
+
+
 @contextlib.contextmanager
 def untruncated(config: Any):
     """Show the fields ``truncate_config`` changed on ``config`` and its nested configs as they were."""
     swapped = []
-    for c in _with_nested(config):
-        original = getattr(c, _ORIGINAL_FIELDS_ATTR, None) or {}
-        swapped.append((c, {name: getattr(c, name) for name in original}))
-        for name, value in original.items():
-            setattr(c, name, value)
     try:
+        for c in _with_nested(config):
+            original = getattr(c, _ORIGINAL_FIELDS_ATTR, None)
+            if not original or hasattr(c, _BUILD_FIELDS_ATTR):
+                continue
+            truncated = _BuildFields((name, getattr(c, name)) for name in original)
+            setattr(c, _BUILD_FIELDS_ATTR, truncated)
+            swapped.append((c, truncated))
+            for name, value in original.items():
+                setattr(c, name, value)
         yield
     finally:
         for c, truncated in swapped:
+            delattr(c, _BUILD_FIELDS_ATTR)
             for name, value in truncated.items():
                 setattr(c, name, value)
 

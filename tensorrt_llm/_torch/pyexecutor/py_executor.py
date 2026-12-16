@@ -3202,20 +3202,33 @@ class PyExecutor:
         from tensorrt_llm._torch.moe.fused_moe.communication.base import \
             CheckpointBlockable
 
-        blockers = []
-        for resource in self._mnnvl_checkpoint_resources(
-                list(ExecutorMemoryType)):
+        blockers: set[str] = set()
+
+        def check(resource: object) -> None:
             if not isinstance(resource, CheckpointBlockable):
-                continue
+                return
             reason = resource.checkpoint_blocked_reason()
             if reason is not None:
-                blockers.append(reason)
+                blockers.add(reason)
+
+        for resource in self._mnnvl_checkpoint_resources(
+                list(ExecutorMemoryType)):
+            check(resource)
+
+        # Fused MoE workspaces can veto sleep without MNNVL hooks.
+        for engine in (self.model_engine, self.draft_model_engine):
+            model = getattr(engine, "model", None)
+            if model is None:
+                continue
+            for module in model.modules():
+                workspace = getattr(module, "workspace", None)
+                if workspace is not None:
+                    check(workspace)
 
         if blockers:
             raise ValueError(
                 "sleep_config was requested, but the engine holds a resource that "
-                "cannot be checkpointed: " + "; ".join(sorted(set(blockers))) +
-                ". "
+                "cannot be checkpointed: " + "; ".join(sorted(blockers)) + ". "
                 "Remove sleep_config to keep the current configuration.")
 
     def start_worker(self):
@@ -4190,11 +4203,16 @@ class PyExecutor:
         self._terminal_model_engines = ()
 
     def local_cleanup(self) -> None:
-        """Rank-local teardown for executors without collective EP resources.
+        """Finish worker teardown without a collective load balancer.
 
-        Drops the terminal model snapshot so the engines release their model
-        state through their own finalizers, as before collective cleanup.
+        Only a completed executor loop can coordinate model-owned teardown.
+        Keep the snapshot if the model cannot safely release its resources.
         """
+        for engine in getattr(self, "_terminal_model_engines", ()):
+            model = getattr(engine, "model", None)
+            release = runtime_hooks_of(model).release_model_resources
+            if release is not None:
+                release(self._closed and self._event_loop_completed)
         try:
             self.release_rank_local_caches()
         finally:

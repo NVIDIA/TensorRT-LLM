@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -2455,17 +2455,97 @@ def _m31_route(monkeypatch):
 
 def _m31_model_config(topology="tp2", spec_config=None, layout=None, kv_checkpoint=None):
     """The M3.1 checkpoint as ``route`` reads it: text shape, layout, declared expert quantization and mapping."""
-    from types import SimpleNamespace
+    text_config = _m3_text_config(**(layout or _M31_LAYOUT))
+    quant_config_dict = None
+    if topology == "dep":
+        experts = QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
+        quant_config_dict = {
+            f"model.layers.{idx}.block_sparse_moe.experts": experts
+            for idx in range(text_config["num_hidden_layers"])
+        }
 
     return SimpleNamespace(
         pretrained_config=SimpleNamespace(
-            text_config=_m3_text_config(**(layout or _M31_LAYOUT)),
+            text_config=text_config,
             quantization_config=_M31_QUANTIZATION,
         ),
         mapping=Mapping(**(topology if isinstance(topology, dict) else _M31_LAYOUTS[topology])),
+        lora_config=None,
+        quant_config_dict=quant_config_dict,
+        moe_backend="MEGAMOE_CUTEDSL" if topology == "dep" else "AUTO",
         spec_config=spec_config,
         quant_config=QuantConfig(kv_cache_quant_algo=kv_checkpoint),
     )
+
+
+@pytest.mark.parametrize(
+    "name, value, reason",
+    [
+        ("ENABLE_PERFECT_ROUTER", "1", "checkpoint router"),
+        ("ENABLE_PERFECT_ROUTER", "expert_ids", "checkpoint router"),
+        ("MEGAMOE_TACTIC_AUTOTUNE", "1", "fixed MegaMoE tactics"),
+        ("MEGAMOE_UGPU_LAYOUT", "expert_half", "UGPU_LAYOUT"),
+    ],
+)
+def test_minimax_m3_1_dep_rejects_unsupported_launches(
+    _m31_route, monkeypatch, name, value, reason
+):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(NoTarget, match=reason):
+        _m31_route.route(_m31_model_config("dep"), _m3_llm_args("auto", "nvfp4"), (10, 7))
+
+
+@pytest.mark.parametrize(
+    "backend, sharded_head, reason",
+    [
+        ("CUTLASS", False, "MEGAMOE_CUTEDSL"),
+        ("megamoe_cutedsl", False, "MEGAMOE_CUTEDSL"),
+        ("MEGAMOE_CUTEDSL", True, "replicated lm_head"),
+    ],
+)
+def test_minimax_m3_1_dep_checks_backend_and_lm_head(
+    _m31_route: ModuleType, backend: str, sharded_head: bool, reason: str
+) -> None:
+    config = _m31_model_config("dep")
+    config.moe_backend = backend
+    config.mapping.enable_lm_head_tp_in_adp = sharded_head
+    with pytest.raises(NoTarget, match=reason):
+        _m31_route.route(config, _m3_llm_args("auto", "nvfp4"), (10, 7))
+
+
+def test_minimax_m3_1_dep_requires_static_experts_and_no_capture(_m31_route):
+    config = _m31_model_config("dep")
+    args = _m3_llm_args("auto", "nvfp4")
+    config.moe_load_balancer = object()
+    with pytest.raises(NoTarget, match="load balancer"):
+        _m31_route.route(config, args, (10, 7))
+    config.moe_load_balancer = None
+    with pytest.raises(NoTarget, match="routed expert capture"):
+        _m31_route.route(
+            config, _m3_llm_args("auto", "nvfp4", enable_return_routed_experts=True), (10, 7)
+        )
+
+
+def test_minimax_m3_1_sleep_declines_only_the_symmetric_workspace(_m31_route) -> None:
+    args = _m3_llm_args("auto", "nvfp4", sleep_config={})
+    with pytest.raises(NoTarget, match="sleep_config.*MegaMoE symmetric workspace"):
+        _m31_route.route(_m31_model_config("dep"), args, (10, 7))
+    other = _m31_route.route(_m31_model_config("tp4"), args, (10, 7))
+    assert other.__name__ == _M31_TARGETS["tp4"][1]
+
+
+@pytest.mark.parametrize("changed", ["expert_format", "excluded", "lora"])
+def test_minimax_m3_1_dep_checks_each_routed_layer(_m31_route, changed):
+    config = _m31_model_config("dep")
+    prefix = "model.layers.3.block_sparse_moe.experts"
+    if changed == "expert_format":
+        config.quant_config_dict[prefix] = QuantConfig(quant_algo=QuantAlgo.MXFP8)
+    elif changed == "excluded":
+        config.quant_config.exclude_modules = [prefix]
+    else:
+        config.lora_config = SimpleNamespace(lora_target_modules=["moe_gate"])
+    with pytest.raises(NoTarget, match="LoRA on routed experts" if changed == "lora" else prefix):
+        _m31_route.route(config, _m3_llm_args("auto", "nvfp4"), (10, 7))
 
 
 def _m31_dspark(tmp_path, **drafter):

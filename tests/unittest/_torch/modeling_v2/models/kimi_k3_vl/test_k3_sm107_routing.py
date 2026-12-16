@@ -380,8 +380,9 @@ def test_fp8_kv_no_spec_and_non_nvfp4_experts_get_no_target():
             {"enable_locality_domains": True},
             "locality domains",
         ),
+        ({}, {"sleep_config": {}}, "sleep_config.*MegaMoE symmetric workspace"),
     ],
-    ids=("attention", "sparse", "eplb", "deterministic", "locality"),
+    ids=("attention", "sparse", "eplb", "deterministic", "locality", "sleep"),
 )
 def test_constructor_unsupported_configs_get_no_target(model_fields, llm_fields, message):
     """The constructor's rejections happen at route time, so modeling_v2=auto can fall back to V1."""
@@ -403,6 +404,20 @@ def test_route_returns_the_target_class_only_on_sm107():
     assert cls.__module__ == f"{_FAMILY}.kimi_k3_nvfp4__sm_107__helix8_moeep8.modeling"
     with pytest.raises(NoTarget):
         routing.route(model_config, llm_args, (10, 3))
+
+
+def test_dep16_declines_perfect_router_in_worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = _worker(_DEP16_RECIPE, "gen")
+    config = _model_config(_mapping(worker))
+    name = "ENABLE_PERFECT_ROUTER"
+    monkeypatch.setenv(name, "0")
+    with pytest.raises(NoTarget, match="ENABLE_PERFECT_ROUTER='expert_ids'"):
+        _route_name(config, _llm_args(worker, env_overrides={name: "expert_ids"}))
+    monkeypatch.setenv(name, "1")
+    with pytest.raises(NoTarget, match="ENABLE_PERFECT_ROUTER='1'"):
+        _route_name(config, _llm_args(worker))
+    args = _llm_args(worker, env_overrides={name: "0"})
+    assert _route_name(config, args) == _RECIPE_TARGETS[_DEP16_RECIPE][1]
 
 
 def test_pdl_off_gets_no_target(monkeypatch):

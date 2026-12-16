@@ -1917,14 +1917,14 @@ def _verify_megamoe_barrier_protocol_consensus(
     *,
     device: Optional[torch.device] = None,
     group: Optional[Any] = None,
-) -> None:
+) -> torch.Tensor | None:
     """Fail fast if ranks in an EP group resolved incompatible barrier protocols.
 
-    Exchanges a fixed-width int64 ``[code, -code]`` MAX all-reduce rather than
-    an object collective so no peer Python object deserialization occurs.
+    Return the int64 ``[code, -code]`` MAX probe so the allocator can signal
+    failure on the same process group without allocating after an OOM.
     """
     if world_size <= 1:
-        return
+        return None
     code = _megamoe_protocol_tag_code(barrier_protocol)
     backend = ""
     if hasattr(dist_mod, "get_backend"):
@@ -1950,6 +1950,7 @@ def _verify_megamoe_barrier_protocol_consensus(
             f"workspace layouts (local={barrier_protocol!r}). Set "
             f"{_NVLINK_BARRIER_MODE_ENV} identically across all ranks in the EP group."
         )
+    return probe
 
 
 def _require_megamoe_shared_workspace(
@@ -2578,6 +2579,33 @@ if IS_CUTLASS_DSL_AVAILABLE:
         IS_MEGAMOE_OP_AVAILABLE = False
 
 
+def get_megamoe_symm_providers(
+    workspace_bytes: dict[int, int], **layout: Any
+) -> dict[int, MegaMoeSymmMemProvider]:
+    """Acquire the ordered capacity-to-workspace-size map as one batch.
+
+    A later bucket can fail the allocation vote. Publish new providers only after
+    every rendezvous succeeds, leaving earlier layers' cache entries untouched.
+    """
+    pending: dict[tuple, MegaMoeSymmMemProvider] = {}
+    try:
+        providers = {
+            capacity: get_megamoe_symm_provider(
+                max_tokens_per_rank=capacity,
+                shared_workspace_bytes=size,
+                _pending=pending,
+                **layout,
+            )
+            for capacity, size in workspace_bytes.items()
+        }
+        if pending:
+            _MEGAMOE_SYMM_PROVIDER_CACHE.update(pending)
+        return providers
+    finally:
+        # The exception traceback can outlive a failed model construction.
+        pending.clear()
+
+
 if IS_MEGAMOE_OP_AVAILABLE:
     # Validate default tactics before enabling identity-based validation bypass.
     # If validation fails, retain normal per-call checks rather than failing import.
@@ -2886,6 +2914,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 )
 
             self.process_group = process_group
+            self.world_group = dist.group.WORLD
+            self.primed_ladders: set = set()
             self.group_name = str(process_group.group_name)
             self.world_size = int(world_size)
             self.rank = int(rank)
@@ -2931,29 +2961,39 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 cursor += region
             total_bytes = cursor
 
-            # Enable symm mem on the group exactly once (idempotent).
-            torch_symm_mem.enable_symm_mem_for_group(self.group_name)
-
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
             protocol = f"symm-{total_bytes}-{_megamoe_nvlink_barrier_mode(get_sm_version(), self.world_size)}"
+            status = None
             if not coordinate_profile:
-                _verify_megamoe_barrier_protocol_consensus(
+                status = _verify_megamoe_barrier_protocol_consensus(
                     dist, self.world_size, protocol, device=device, group=self.process_group
                 )
-            self._buf = torch_symm_mem.empty(total_bytes, device=device, dtype=torch.uint8)
-            # Zero the symmetric buffer once at construction so peers
-            # read deterministic 0 in the TMA OOB-fill region (the
-            # padded per-row tail). Without this, peers see whatever
-            # cuMem mapped, producing silently non-deterministic runs.
-            self._buf.zero_()
+            # Every peer must finish allocating before any enters the collective rendezvous.
+            allocation_error = None
+            buffer = None
+            try:
+                buffer = torch_symm_mem.empty(total_bytes, device=device, dtype=torch.uint8)
+                buffer.zero_()  # Peers can read the padded per-row tail via TMA.
+            except RuntimeError as error:
+                allocation_error = error
+            if status is not None:
+                status.fill_(int(allocation_error is not None))
+                dist.all_reduce(status, op=dist.ReduceOp.MAX, group=self.process_group)
+                if status[0].item() and allocation_error is None:
+                    del buffer
+                    raise RuntimeError(
+                        f"A peer failed to allocate the {total_bytes}-byte MegaMoE workspace"
+                    )
+            if allocation_error is not None:
+                del buffer
+                raise allocation_error
+            assert buffer is not None
+            self._buf = buffer
             if coordinate_profile:
                 # Confirm allocation and layout before any peer starts the rendezvous.
                 torch.cuda.current_stream().synchronize()
                 _agree_return_profile(protocol)
-            # Collective: every rank in the group must call rendezvous
-            # in lockstep. Safe at construction because the backend
-            # resolves the EP PG before the first run_moe.
-            self._handle = torch_symm_mem.rendezvous(self._buf, self.group_name)
+            self._handle = torch_symm_mem.rendezvous(self._buf, process_group)
             _register_megamoe_symm_buffer(self._buf)
             local_base = int(self._buf.data_ptr())
             self.peer_offsets: List[int] = []
@@ -3081,6 +3121,23 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 if isinstance(buf, torch.Tensor):
                     _register_megamoe_symm_buffer(buf)
 
+    def release_megamoe_symm_providers() -> None:
+        """Drop this native world's cache ownership after its workers release their graphs."""
+        world = dist.group.WORLD
+        if world is None:
+            return
+        retired_ptrs = set()
+        for cache in (_MEGAMOE_SYMM_PROVIDER_CACHE, _MEGAMOE_PROFILING_SCRATCH_CACHE):
+            for key, provider in list(cache.items()):
+                if provider.world_group is world:
+                    ptr = provider._buf.data_ptr() + provider._region_offsets["shared_workspace"]
+                    retired_ptrs.add(ptr)
+                    del cache[key]
+        _megamoe_prune_fenced_keys({k for k in _MEGAMOE_FENCED_KEYS if k[1] in retired_ptrs})
+        _MEGAMOE_CAPTURED_SHARED_PTRS.difference_update(retired_ptrs)
+        for ptr in retired_ptrs:
+            _MEGAMOE_LAUNCH_EPOCH.pop(ptr, None)
+
     def get_megamoe_symm_provider(
         *,
         process_group,
@@ -3095,9 +3152,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ugpu_weight_layout: str = "none",
         num_experts_per_rank: Optional[int] = None,
         adaptive_route: bool = False,
+        _pending: dict[tuple, MegaMoeSymmMemProvider] | None = None,
     ) -> MegaMoeSymmMemProvider:
         """Return a cached provider for (group, layout). The cache is
-        keyed on the group ``group_name`` plus every layout knob that
+        keyed on the live group object plus every layout knob that
         affects allocation size so two MoE layers with the same shape
         share the same symmetric buffer. ``adaptive_route`` (a layer whose
         dispatch router applies an adaptive balancer's route) is part of the
@@ -3114,7 +3172,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 "with mapping.moe_ep_group_pg."
             )
         cache_key = (
-            str(process_group.group_name),
+            id(process_group),  # The cached provider retains the group.
             int(hidden_size),
             int(max_tokens_per_rank),
             int(num_topk),
@@ -3145,7 +3203,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
             output_dtype=output_dtype,
             shared_workspace_bytes=shared_workspace_bytes,
         )
-        _MEGAMOE_SYMM_PROVIDER_CACHE[cache_key] = provider
+        destination = _MEGAMOE_SYMM_PROVIDER_CACHE if _pending is None else _pending
+        destination[cache_key] = provider
         return provider
 
     # ---- AutoTuner profiling scratch (symmetric, transient) ---------------
@@ -3186,7 +3245,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 ".group_name (mapping.moe_ep_group_pg)."
             )
         cache_key = (
-            str(process_group.group_name),
+            id(process_group),  # The cached provider retains the group.
             int(hidden_size),
             int(max_tokens_per_rank),
             int(num_topk),
@@ -3224,16 +3283,16 @@ if IS_MEGAMOE_OP_AVAILABLE:
         global _ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE
         _ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE = cache
 
-    # Cute views of the symmetric launch buffers, set by the backend only
-    # when activation, activation_sf, topk_weights and the combine output are
-    # its provider's regions and topk_idx is its own staging buffer. The
-    # provider owns the dict; topk_idx views go to the module's weight cache.
-    _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE: Optional[dict] = None
+    # The provider owns the activation planes and combine output. External
+    # routes can change address each step, so keep only their latest views.
+    _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE: tuple[dict, bool] | None = None
 
-    def set_active_megamoe_cute_buffer_cache(cache: Optional[dict]) -> None:
+    def set_active_megamoe_cute_buffer_cache(
+        cache: Optional[dict], *, external_routes: bool = False
+    ) -> None:
         """Set (``None`` clears) the active provider's cute launch-buffer cache."""
         global _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE
-        _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE = cache
+        _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE = (cache, external_routes) if cache is not None else None
 
     # The runner class the op builds on this thread, set by a backend around its op
     # calls and workspace probes; unset (None) selects ``Sm100MegaMoENvfp4Runner``.
@@ -4449,7 +4508,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # launch buffers the active provider's; tuning launches convert afresh.
             tuning = AutoTuner.get().is_tuning_mode
             weight_cache = None if tuning else _ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE
-            buffer_cache = None if tuning else _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE
+            active_buffers = None if tuning else _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE
             if weight_cache is None:
                 _to_cute_w = _to_cute
             else:
@@ -4462,22 +4521,27 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # The top-k reduce stores 256-bit rows: the kernel requires the
             # output declared 32 B aligned (from_dlpack checks the pointer).
             output_align = 32
-            if buffer_cache is None:
+            if active_buffers is None:
                 cute_activation = _to_cute(activation)
                 cute_activation_sf = _to_cute(activation_sf)
                 cute_topk_weights = _to_cute(topk_weights)
                 cute_output = _to_cute(output_activation, output_align)
                 cute_topk_idx = _to_cute(topk_idx)
             else:
+                buffer_cache, external_routes = active_buffers
                 cute_activation = _to_cute_cached(buffer_cache, activation)
                 cute_activation_sf = _to_cute_cached(buffer_cache, activation_sf)
-                cute_topk_weights = _to_cute_cached(buffer_cache, topk_weights)
+                if external_routes:
+                    cute_topk_weights = _to_cute_slot(buffer_cache, "topk_weights", topk_weights)
+                    cute_topk_idx = _to_cute_slot(buffer_cache, "topk_idx", topk_idx)
+                else:
+                    # The provider owns the weights, but each layer owns its staging IDs.
+                    cute_topk_weights = _to_cute_cached(buffer_cache, topk_weights)
+                    cute_topk_idx = _to_cute_w(topk_idx)
                 # Its live rows change per iteration, not between the layers of one.
                 cute_output = _to_cute_slot(
                     buffer_cache, "output_activation", output_activation, output_align
                 )
-                # topk_idx is the calling module's own staging buffer.
-                cute_topk_idx = _to_cute_w(topk_idx)
             runtime_kwargs = dict(
                 activation=cute_activation,
                 activation_sf=cute_activation_sf,

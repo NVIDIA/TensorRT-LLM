@@ -843,6 +843,16 @@ def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
             raise NoTarget(f"{target}: {exc}") from exc
     if target == "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1":
         _check_sm107_ull(model_config, llm_args, mapping)
+    if target == "kimi_k3_nvfp4__sm_107__dep16":
+        if getattr(llm_args, "sleep_config", None) is not None:
+            from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
+
+            raise NoTarget(f"Cannot use sleep_config: {SymmWorkspace.CHECKPOINT_BLOCKED_REASON}")
+        value = _worker_env(llm_args, "ENABLE_PERFECT_ROUTER")
+        if not _perfect_router_off(value):
+            raise NoTarget(
+                f"Kimi K3 DEP16 uses the checkpoint router, got ENABLE_PERFECT_ROUTER={value!r}"
+            )
     logger.info(
         f"modeling_v2 kimi_k3_vl: {target} rank={mapping.rank} {seen} kv={kv_algo} "
         f"spec={spec_config.spec_dec_mode.name}"

@@ -52,6 +52,10 @@ def test_cuts_per_layer_lists_inside_dicts_and_restores():
     with lt.untruncated(cfg):
         assert cfg.num_hidden_layers == 10 and cfg.sparse_attention_config is sparse
         assert cfg.layer_types == list("abcdefghij")
+        active = lt.build_config(cfg)
+        assert active.num_hidden_layers == 4 and active.layer_types == list("abcd")
+        assert cfg.num_hidden_layers == 10
+    assert lt.build_config(cfg) is cfg
     assert cfg.num_hidden_layers == 4 and cfg.layer_types == list("abcd")
     assert cfg.sparse_attention_config["sparse_attention_freq"] == [1, 0, 1, 0]
 

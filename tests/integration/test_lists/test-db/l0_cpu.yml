@@ -144,7 +144,6 @@ l0_cpu:
   - unittest/_torch/models/checkpoints
   - unittest/_torch/modules
   - unittest/_torch/moe
-  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/ops/moe/test_modeling_v2_megamoe_staging.py
   - unittest/_torch/multimodal
   - unittest/_torch/speculative
   - unittest/_torch/flashinfer/test_flashinfer_cubin_pool.py
@@ -286,9 +285,10 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_switches.py
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/spec/test_modeling_v2_spec_tail_contracts.py
   - unittest/_torch/modeling_v2/models/minimax_m3/kernels/gemm/test_modeling_v2_m3_lowm_splitk_sync.py
-  # MiniMax-M3 family code shared with MiniMax-M3.1-Flash: the MegaMoE local leaf resolution,
+  # MiniMax-M3 family code shared with MiniMax-M3.1-Flash: the MegaMoE local leaf resolution and handoff,
   # the CuTe DSL object cache, the draft prob1 worker and the MSA backend's host logic.
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/moe/megamoe_local/test_megamoe_local_runner.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/moe/megamoe_local/test_megamoe_local_handoff.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_cute_aot.py
   - unittest/_torch/modeling_v2/models/minimax_m3/kernels/m3ll/prob1
   - unittest/_torch/modeling_v2/models/minimax_m3/msa
@@ -321,6 +321,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/spec/test_modeling_v2_draft_exchange.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/test_modeling_v2_mtp_draft_moe.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/spec/test_modeling_v2_small_batch_mtp.py
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/test_mtp_shutdown.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/test_routing.py
   # The GLM TEP4 TGV GEMM and grouped-GEMM synchronization source checks: AST reads
   # of the kernel sources against the DSL's primitives, no device.
@@ -407,6 +408,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/weight_layout/test_weight_transform.py
   - unittest/_torch/modeling_v2/test_modeling_v2_routing.py
   - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_eplb.py
+  - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_megamoe_cutedsl_nvfp4.py
   - unittest/_torch/modeling_v2/test_modeling_v2_mnnvl_workspace.py
   - unittest/_torch/modeling_v2/comm/test_modeling_v2_rank_equality.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_modeling_v2_mnnvl_mcast_workspace.py

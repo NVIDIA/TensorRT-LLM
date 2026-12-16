@@ -56,6 +56,7 @@ class _EpCommState(NamedTuple):
     comm: "Communicator | None" = None
     mpi: "MpiComm | None" = None
     reason: str | None = None
+    shutdown_failed: bool = False
 
 
 _ep_comm_cache: dict[_EpCommKey, _EpCommState] = {}
@@ -65,7 +66,7 @@ def _ep_comm_key(mapping: Mapping) -> _EpCommKey:
     return (tuple(mapping.moe_ep_group), torch.cuda.current_device())
 
 
-def _release_ep_nccl_comm(comm: "Communicator | None", ep_mpi_comm: "MpiComm | None") -> None:
+def _release_ep_nccl_comm(comm: "Communicator | None", ep_mpi_comm: "MpiComm | None") -> bool:
     """Release resources during coordinated teardown on all EP ranks.
 
     NCCL and MPI bindings use unrelated exception classes, so each native release
@@ -74,11 +75,14 @@ def _release_ep_nccl_comm(comm: "Communicator | None", ep_mpi_comm: "MpiComm | N
     cleanup = [] if comm is None else [comm.finalize, comm.destroy]
     if ep_mpi_comm is not None:
         cleanup.append(ep_mpi_comm.Free)
+    complete = True
     for release in cleanup:
         try:
             release()
         except Exception as e:
+            complete = False
             logger.warning(f"NCCL EP communicator cleanup failed: {e!r}")
+    return complete
 
 
 def _abort_ep_nccl_comm(comm: "Communicator | None", ep_mpi_comm: "MpiComm | None") -> None:
@@ -236,11 +240,19 @@ def get_nccl_ep_unavailable_reason(mapping: Mapping) -> str:
     return state.reason if state is not None and state.reason else "nccl.ep is unavailable"
 
 
+def require_nccl_ep(mapping: Mapping) -> None:
+    """Allow capability fallback, but never select a different transport after unsafe shutdown."""
+    if is_nccl_ep_installed(mapping):
+        return
+    state = _ep_comm_cache.get(_ep_comm_key(mapping))
+    error = RuntimeInitError if state is not None and state.shutdown_failed else RuntimeError
+    raise error(f"NCCL EP unavailable: {get_nccl_ep_unavailable_reason(mapping)}")
+
+
 def _take_ep_nccl_comm(mapping: Mapping) -> tuple["Communicator", "MpiComm | None"]:
     """Transfer a retained communicator, creating one only for another distinct context."""
     key = _ep_comm_key(mapping)
-    if not is_nccl_ep_installed(mapping):
-        raise RuntimeError(f"NCCL EP unavailable: {get_nccl_ep_unavailable_reason(mapping)}")
+    require_nccl_ep(mapping)
     state = _ep_comm_cache[key]
     if state.comm is None:
         state = _create_ep_nccl_comm(mapping)
@@ -251,7 +263,7 @@ def _take_ep_nccl_comm(mapping: Mapping) -> tuple["Communicator", "MpiComm | Non
     return state.comm, state.mpi
 
 
-def release_pending_nccl_ep_comm(key: _EpCommKey) -> None:
+def release_pending_nccl_ep_comm(key: _EpCommKey) -> bool:
     """Release the shared pending communicator during coordinated EP-rank teardown.
 
     Args:
@@ -259,8 +271,18 @@ def release_pending_nccl_ep_comm(key: _EpCommKey) -> None:
     """
     state = _ep_comm_cache.get(key)
     if state is not None and state.comm is not None:
-        _release_ep_nccl_comm(state.comm, state.mpi)
-        _ep_comm_cache[key] = _EpCommState()
+        complete = _release_ep_nccl_comm(state.comm, state.mpi)
+        _ep_comm_cache[key] = state._replace(comm=None, mpi=None)
+        return complete
+    return True
+
+
+def block_nccl_ep_reuse(key: _EpCommKey) -> None:
+    """Keep new strategies off an EP group after an unsafe shutdown."""
+    state = _ep_comm_cache.get(key, _EpCommState())
+    _ep_comm_cache[key] = state._replace(
+        reason="NCCL EP shutdown failed. Restart the worker.", shutdown_failed=True
+    )
 
 
 def get_nccl_ep_version() -> Optional[Version]:
@@ -607,7 +629,7 @@ class NcclEpContext:
         self.ep_group = self.comm = self._ep_mpi_comm = None
         self._clear_buffers()
 
-    def destroy(self) -> None:
+    def destroy(self) -> bool:
         """Release EP group, NCCL comm, and MPI sub-comm collectively on all EP ranks.
 
         Avoids relying on Python GC ordering between the group, the comm it
@@ -615,6 +637,7 @@ class NcclEpContext:
         first (uses the comm), then ``finalize`` + ``destroy`` on the comm
         (the recommended nccl4py pattern), then ``Free`` on the MPI comm.
         """
+        complete = True
         if self.ep_group is not None:
             if self._timeout_proxy is not None:
                 unregister_moe_comm_timeout_proxy(self._timeout_proxy)
@@ -622,13 +645,15 @@ class NcclEpContext:
                 self.ep_group.destroy()
             except Exception as e:
                 # Native cleanup failures must not prevent communicator release.
+                complete = False
                 logger.warning(f"NCCL EP group destroy error: {e}")
             self.ep_group = self._timeout_proxy = None
 
         self._clear_buffers()
 
-        _release_ep_nccl_comm(self.comm, self._ep_mpi_comm)
+        comm_released = _release_ep_nccl_comm(self.comm, self._ep_mpi_comm)
         self.comm = self._ep_mpi_comm = None
+        return complete and comm_released
 
 
 def get_nccl_ep_context(
@@ -647,8 +672,12 @@ def get_nccl_ep_context(
 
     if layout is None:
         layout = Layout.RANK_MAJOR
+    comm_key = _ep_comm_key(mapping)
+    state = _ep_comm_cache.get(comm_key)
+    if state is not None and state.reason is not None:
+        require_nccl_ep(mapping)
     key = (
-        _ep_comm_key(mapping),
+        comm_key,
         mapping.moe_ep_size,
         mapping.moe_ep_rank,
         max_tokens_per_rank,
@@ -676,26 +705,36 @@ def get_nccl_ep_context(
     return _ep_group_cache[key]
 
 
-def release_nccl_ep_context(ctx: Optional[NcclEpContext]) -> None:
+def nccl_ep_release_state(key: _EpCommKey, ctx: NcclEpContext | None) -> tuple[bool, int | None]:
+    """Report a pending communicator and the number of references to this owner's context."""
+    pending = _ep_comm_cache.get(key, _EpCommState()).comm is not None
+    if ctx is None:
+        return pending, None
+    group = next((k for k, cached in _ep_group_cache.items() if cached is ctx), None)
+    return pending, _ep_group_refcounts.get(group, 0)
+
+
+def release_nccl_ep_context(ctx: Optional[NcclEpContext]) -> bool:
     """Release one reference to a cached :class:`NcclEpContext`."""
     if ctx is None:
-        return
+        return True
 
     key = next((key for key, cached_ctx in _ep_group_cache.items() if cached_ctx is ctx), None)
     if key is None:
-        return
+        return False
 
     refcount = _ep_group_refcounts.get(key, 0) - 1
     if refcount > 0:
         _ep_group_refcounts[key] = refcount
-        return
+        return True
 
     _ep_group_refcounts.pop(key, None)
     cached_ctx = _ep_group_cache.pop(key)
     try:
-        cached_ctx.destroy()
+        return cached_ctx.destroy()
     except _NCCL_RUNTIME_ERRORS as e:
         logger.warning(f"Error destroying NCCL EP context: {e}")
+        return False
 
 
 def destroy_all_nccl_ep_contexts() -> None:

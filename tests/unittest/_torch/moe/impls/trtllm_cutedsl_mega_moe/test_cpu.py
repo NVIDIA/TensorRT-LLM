@@ -861,7 +861,7 @@ def test_a_fused_shared_expert_launch_allocates_its_output_before_the_vote(
         **shared,
     ).items():
         setattr(preparation_backend, name, value)
-    preparation_backend._build_weight_view = lambda: SimpleNamespace(
+    preparation_backend._build_weight_view = lambda: mm.MegaMoECuteDslWeightView(
         **{
             n: torch.zeros(2, 32, dtype=torch.uint8)
             for n in ("fc1_weight", "fc1_weight_sf", "fc2_weight", "fc2_weight_sf")
@@ -1244,6 +1244,344 @@ def test_the_megamoe_runner_calls_the_enqueue_hook_right_before_its_kernel():
         if isinstance(n, ast.Call) and ast.unparse(n) == "_dist.barrier()"
     ]
     assert len(barriers) == 2 and all(b in list(ast.walk(fence)) for b in barriers)
+
+
+def test_fused_comm_rank_plan_preserves_idle_launches_and_skips_padding():
+    from tensorrt_llm._torch.moe.core.mega_moe.workspace import FusedCommChunk, plan_fused_comm
+
+    # The largest rank fills three chunks. Even rank 2's two empty tails take part.
+    counts = [7, 0, 1, 5]
+    plans = [plan_fused_comm(7, counts, ep_size=4, ep_rank=rank, max_tokens=3) for rank in range(4)]
+    for plan, sizes in zip(plans, ((3, 2, 2), (0, 0, 0), (1, 0, 0), (2, 2, 1)), strict=True):
+        assert plan == tuple(
+            FusedCommChunk(sum(sizes[:i]), sizes[i], largest) for i, largest in enumerate((3, 2, 2))
+        )
+    for local, rows in ((None, 3), ([2], 2)):
+        assert plan_fused_comm(3, local, ep_size=4, ep_rank=3, max_tokens=3) == (
+            FusedCommChunk(0, rows, None),
+        )
+    for invalid, reason in (
+        ([2, 1], "per EP rank"),
+        ([2, -1, 2, 2], "counts"),
+        ([4] * 4, "counts"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            plan_fused_comm(3, invalid, ep_size=4, ep_rank=0, max_tokens=3)
+
+
+def test_symmetric_workspace_sizes_and_primes_each_process_group_once(monkeypatch):
+    """Probe/launch must agree, and sibling layers must not retire each other's providers."""
+    from tensorrt_llm._torch.moe.core.mega_moe import workspace
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    mapping = SimpleNamespace(moe_ep_size=2, moe_ep_rank=0, moe_tp_size=1, moe_cluster_size=1)
+    problem = workspace.MegaMoeProblem(
+        world_size=2,
+        local_rank=0,
+        top_k=2,
+        hidden=64,
+        intermediate=32,
+        local_experts=2,
+        apply_topk_in_fc1=True,
+    )
+    providers = {}
+    launches = []
+    monkeypatch.setattr(op, "IS_MEGAMOE_OP_AVAILABLE", True)
+    monkeypatch.setattr(workspace, "_ep_group", lambda m: m.group)
+
+    def provider(*, process_group, max_tokens_per_rank, shared_workspace_bytes, **kwargs):
+        cap = max_tokens_per_rank
+        regions = SimpleNamespace(
+            activation=torch.zeros(cap, 32, dtype=torch.uint8),
+            activation_sf=torch.zeros(cap, 4, dtype=torch.uint8),
+            topk_weights=torch.ones(cap, 2),
+            combine_output=torch.empty(cap, 1, 64, dtype=torch.bfloat16),
+            shared_workspace=torch.empty(shared_workspace_bytes, dtype=torch.uint8),
+            peer_offsets=(0, 4096),
+        )
+        return providers.setdefault(
+            (process_group, cap),
+            SimpleNamespace(get_regions=lambda: regions, primed_ladders=set(), cute_views={}),
+        )
+
+    def bind(problem, capacity, reduce):
+        props = op.MegaMoeKernelProperties(capacity * 16, True, False)
+        return workspace.MegaMoeKernel(problem, capacity, reduce, props, launch)
+
+    def launch(kernel, bufs, weights, rows, deferred):
+        assert bufs.shared_workspace.numel() == kernel.properties.shared_workspace_bytes
+        assert (bufs.topk_idx_local == -1).all() and (bufs.topk_weights == 0).all()
+        launches.append((kernel.capacity, rows))
+
+    monkeypatch.setattr(op, "get_megamoe_symm_provider", provider, raising=False)
+    for name in ("set_active_megamoe_cute_weight_cache", "set_active_megamoe_cute_buffer_cache"):
+        monkeypatch.setattr(op, name, lambda cache: None, raising=False)
+    first_group = object()
+    for group, generation in ((first_group, 1), (first_group, 1), (object(), 2)):
+        mapping.group = group
+        ws = workspace.SymmWorkspace(
+            mapping, problem=problem, max_num_tokens=128, sm=107, bind_kernel=bind
+        )
+        live = ws.select_bucket(37)
+        assert live.kernel.capacity == 64
+        assert ws.select_bucket(None).kernel.capacity == 128
+        with pytest.raises(RuntimeError, match="exceeds"):
+            ws.select_bucket(129)
+        ws.prime(live, object())
+        assert launches == [(32, 0), (128, 0)] * generation
+        ws.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            ws.select_bucket(37)
+
+
+@pytest.fixture
+def symmetric_providers(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(op.MEGAMOE_OP_UNAVAILABLE_REASON)
+
+    group = SimpleNamespace(WORLD=None)
+    monkeypatch.setattr(
+        op,
+        "dist",
+        SimpleNamespace(
+            group=group,
+            is_available=lambda: True,
+            is_initialized=lambda: True,
+            ReduceOp=torch.distributed.ReduceOp,
+            # Both simulated ranks use the same barrier protocol, so MAX preserves the probe.
+            all_reduce=lambda tensor, *, op, group: None,
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(op, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(
+        op.torch_symm_mem, "empty", lambda n, **kw: torch.empty(n, dtype=kw["dtype"])
+    )
+    rendezvous = []
+
+    def map_peers(buffer, pg):
+        rendezvous.append(pg)
+        return SimpleNamespace(buffer_ptrs=[buffer.data_ptr(), buffer.data_ptr() + len(rendezvous)])
+
+    monkeypatch.setattr(op.torch_symm_mem, "rendezvous", map_peers)
+    for name in (
+        "_MEGAMOE_SYMM_PROVIDER_CACHE",
+        "_MEGAMOE_PROFILING_SCRATCH_CACHE",
+        "_MEGAMOE_FENCED_KEY_WS_REFS",
+        "_MEGAMOE_LAUNCH_EPOCH",
+    ):
+        monkeypatch.setattr(op, name, {})
+    monkeypatch.setattr(op, "_MEGAMOE_FENCED_KEYS", set())
+    monkeypatch.setattr(op, "_MEGAMOE_CAPTURED_SHARED_PTRS", set())
+
+    def allocate(pg):
+        group.WORLD = pg
+        args = dict(
+            process_group=pg,
+            world_size=2,
+            rank=0,
+            hidden_size=128,
+            max_tokens_per_rank=4,
+            num_topk=2,
+            output_dtype=torch.bfloat16,
+            combine_format="bf16",
+            shared_workspace_bytes=128,
+        )
+        provider = op.get_megamoe_symm_provider(**args)
+        scratch = op.get_megamoe_profiling_scratch(**args)
+        keys = set()
+        for p in (provider, scratch):
+            ptr = p.get_regions().shared_workspace.data_ptr()
+            key = (42, ptr, 2, "barrier")
+            keys.add(key)
+            op._MEGAMOE_FENCED_KEYS.add(key)
+            op._MEGAMOE_FENCED_KEY_WS_REFS[key] = (None, None)
+            op._MEGAMOE_CAPTURED_SHARED_PTRS.add(ptr)
+            op._MEGAMOE_LAUNCH_EPOCH[ptr] = 1
+        return provider, keys
+
+    return SimpleNamespace(op=op, allocate=allocate, rendezvous=rendezvous, group=group)
+
+
+def test_deepgemm_reuses_symmetric_buffer_only_in_the_same_process_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_deepgemm as dg
+    from tensorrt_llm.executor import worker
+
+    # Only the DeepGEMM cache should make the worker report live buffers.
+    if op.IS_MEGAMOE_OP_AVAILABLE:
+        monkeypatch.setattr(op, "_MEGAMOE_SYMM_PROVIDER_CACHE", {})
+        monkeypatch.setattr(op, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {})
+    monkeypatch.setattr(dg, "_MEGA_MOE_SYMM_BUFFER_CACHE", {})
+    first = SimpleNamespace(buffer=torch.empty(1), destroy=Mock())
+    second = SimpleNamespace(buffer=torch.empty(1), destroy=Mock())
+    allocate = Mock(side_effect=[first, second])
+
+    def acquire(group: object, layer_idx: int) -> object:
+        layer = dg.MegaMoEDeepGemm.__new__(dg.MegaMoEDeepGemm)
+        torch.nn.Module.__init__(layer)
+        layer._dg = SimpleNamespace(get_symm_buffer_for_mega_moe=allocate)
+        layer._symm_buffer = None
+        layer._ep_pg = group
+        layer.layer_idx = layer_idx
+        layer.ep_size = 2
+        layer.num_experts = layer.num_slots = 8
+        layer.max_num_tokens = 4
+        layer.routing_method = SimpleNamespace(experts_per_token=2)
+        layer.hidden_size = 512
+        layer.intermediate_size = 128
+        layer.dg_activation = "swiglu"
+        layer._alloc_symm_buffer()
+        return layer._symm_buffer
+
+    first_group = SimpleNamespace(group_name="0")
+    assert acquire(first_group, 0) is first
+    assert acquire(first_group, 1) is first
+    allocate.assert_called_once()
+    assert allocate.call_args.args[0] is first_group
+    first.destroy.assert_not_called()
+
+    # A new group can reuse the old name, but its peer mappings differ.
+    second_group = SimpleNamespace(group_name="0")
+    assert acquire(second_group, 0) is second
+    assert allocate.call_args.args[0] is second_group
+    first.destroy.assert_called_once_with()
+    second.destroy.assert_not_called()
+    assert worker._has_megamoe_symm_buffers()
+    worker._release_megamoe_symm_buffers()
+    second.destroy.assert_called_once_with()
+    assert not worker._has_megamoe_symm_buffers()
+
+
+@pytest.mark.parametrize("failure", ["local", "peer"])
+def test_allocation_failure_stops_rendezvous(
+    symmetric_providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    op = symmetric_providers.op
+    pg = SimpleNamespace(group_name="ep")
+    empty = op.torch_symm_mem.empty
+    attempted = False
+    notified = False
+
+    def allocate(n: int, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        nonlocal attempted
+        attempted = True
+        if failure == "local":
+            raise torch.OutOfMemoryError("local OOM")
+        return empty(n, device=device, dtype=dtype)
+
+    def reduce(tensor: torch.Tensor, *, op: object, group: object) -> None:
+        nonlocal notified
+        assert group is pg
+        if attempted:
+            notified = True
+            assert bool(tensor[0]) == (failure == "local")
+            if failure == "peer":
+                tensor.fill_(1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(op.torch_symm_mem, "empty", allocate)
+        patch.setattr(op.dist, "all_reduce", reduce)
+        with pytest.raises(RuntimeError, match="local OOM" if failure == "local" else "peer"):
+            symmetric_providers.allocate(pg)
+    assert notified
+    assert not symmetric_providers.rendezvous
+    assert not op._MEGAMOE_SYMM_PROVIDER_CACHE
+
+    symmetric_providers.allocate(pg)
+    assert symmetric_providers.rendezvous == [pg, pg]
+
+
+@pytest.mark.parametrize("failure", ["local", "peer"])
+def test_failed_bucket_batch_keeps_only_existing_providers(
+    symmetric_providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    op = symmetric_providers.op
+    pg = SimpleNamespace(group_name="ep")
+    first, _ = symmetric_providers.allocate(pg)
+    layout = dict(
+        process_group=pg,
+        world_size=2,
+        rank=0,
+        hidden_size=128,
+        num_topk=2,
+        output_dtype=torch.bfloat16,
+        combine_format="bf16",
+    )
+    empty = op.torch_symm_mem.empty
+    attempts = 0
+
+    def allocate(n: int, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2 and failure == "local":
+            raise torch.OutOfMemoryError("second allocation failed")
+        return empty(n, device=device, dtype=dtype)
+
+    def reduce(tensor: torch.Tensor, *, op: object, group: object) -> None:
+        if attempts == 2 and failure == "peer":
+            tensor.fill_(1)
+
+    # Capacity 4 belongs to a previous layer. Capacity 8 succeeds, then 16 fails.
+    sizes = {4: 128, 8: 256, 16: 512}
+    with monkeypatch.context() as patch:
+        patch.setattr(op.torch_symm_mem, "empty", allocate)
+        patch.setattr(op.dist, "all_reduce", reduce)
+        with pytest.raises(RuntimeError, match="second allocation failed|A peer failed"):
+            op.get_megamoe_symm_providers(sizes, **layout)
+
+    assert attempts == 2
+    assert list(op._MEGAMOE_SYMM_PROVIDER_CACHE.values()) == [first]
+    before_retry = len(symmetric_providers.rendezvous)
+    providers = op.get_megamoe_symm_providers(sizes, **layout)
+    assert providers[4] is first
+    assert len(symmetric_providers.rendezvous) == before_retry + 2
+    assert op.get_megamoe_symm_providers(sizes, **layout) == providers
+    assert len(symmetric_providers.rendezvous) == before_retry + 2
+
+
+def test_recreated_process_group_retires_only_its_own_symmetric_workspaces(
+    symmetric_providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_deepgemm as dg
+    from tensorrt_llm.executor import worker
+
+    monkeypatch.setattr(dg, "_MEGA_MOE_SYMM_BUFFER_CACHE", {})
+    op, allocate = symmetric_providers.op, symmetric_providers.allocate
+    group, rendezvous = symmetric_providers.group, symmetric_providers.rendezvous
+    first_group, second_group = SimpleNamespace(group_name="0"), SimpleNamespace(group_name="0")
+    first, first_keys = allocate(first_group)
+    reused, reused_keys = allocate(first_group)
+    assert reused is first and reused_keys == first_keys
+    assert len(rendezvous) == 2
+
+    second, second_keys = allocate(second_group)
+    assert first is not second and first.peer_offsets != second.peer_offsets
+    assert all(pg is first_group for pg in rendezvous[:2])
+    assert all(pg is second_group for pg in rendezvous[2:])
+    assert len(rendezvous) == 4
+
+    group.WORLD = first_group
+    assert worker._has_megamoe_symm_buffers()
+    worker._release_megamoe_symm_buffers()
+    assert list(op._MEGAMOE_SYMM_PROVIDER_CACHE.values()) == [second]
+    assert len(op._MEGAMOE_PROFILING_SCRATCH_CACHE) == 1
+    assert op._MEGAMOE_FENCED_KEYS == set(op._MEGAMOE_FENCED_KEY_WS_REFS) == second_keys
+    assert (
+        op._MEGAMOE_CAPTURED_SHARED_PTRS
+        == set(op._MEGAMOE_LAUNCH_EPOCH)
+        == {k[1] for k in second_keys}
+    )
+    assert not (first_keys & second_keys)
+    group.WORLD = second_group
+    assert worker._has_megamoe_symm_buffers()
+    worker._release_megamoe_symm_buffers()
+    assert not worker._has_megamoe_symm_buffers()
+    assert not op._MEGAMOE_SYMM_PROVIDER_CACHE and not op._MEGAMOE_PROFILING_SCRATCH_CACHE
 
 
 # uGPU layout dispatch

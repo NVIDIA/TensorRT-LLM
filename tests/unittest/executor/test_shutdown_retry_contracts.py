@@ -8,6 +8,8 @@ import sys
 import threading
 import types
 import weakref
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,6 +59,11 @@ _uses_collective_shutdown = _extract_function(
     _ROOT / "tensorrt_llm/executor/_load_balance_env.py",
     "uses_collective_shutdown",
     {"Any": object},
+)
+_guard_model_shutdown = _extract_function(
+    _ROOT / "tensorrt_llm/executor/worker.py",
+    "_guard_model_shutdown",
+    {"Callable": Callable, "Iterator": Iterator, "contextmanager": contextmanager},
 )
 
 
@@ -492,9 +499,7 @@ def test_mpi_worker_retries_symm_release_before_destroying_process_group():
                 "mpi_rank": lambda: 0,
                 "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
                 "sys": sys,
-                "_MEGA_MOE_DEEPGEMM_MODULE": module_name,
-                "_MEGA_MOE_CUTEDSL_MODULE": "missing_symm_retry_cutedsl",
-                "_PY_EXECUTOR_MODULE": "missing_symm_retry_py_exec",
+                "_release_megamoe_symm_buffers": release_symm_buffer_cache,
                 "gc": SimpleNamespace(collect=lambda: events.append("gc")),
             },
         )
@@ -576,9 +581,7 @@ def test_mpi_worker_peer_cleanup_failure_blocks_later_collectives():
                 "mpi_rank": lambda: 0,
                 "mpi_comm": lambda: Comm(),
                 "sys": sys,
-                "_MEGA_MOE_DEEPGEMM_MODULE": "missing_peer_failure_megamoe",
-                "_MEGA_MOE_CUTEDSL_MODULE": "missing_peer_failure_cutedsl",
-                "_PY_EXECUTOR_MODULE": "missing_peer_failure_py_exec",
+                "_release_megamoe_symm_buffers": lambda: None,
                 "gc": SimpleNamespace(collect=lambda: events.append("gc")),
             },
         )
@@ -648,9 +651,7 @@ def test_mpi_worker_background_error_keeps_shutdown_committed(monkeypatch):
             "mpi_rank": lambda: 0,
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
-            "_MEGA_MOE_DEEPGEMM_MODULE": "missing_background_error_megamoe",
-            "_MEGA_MOE_CUTEDSL_MODULE": "missing_background_error_cutedsl",
-            "_PY_EXECUTOR_MODULE": "missing_background_error_py_exec",
+            "_release_megamoe_symm_buffers": lambda: None,
             "gc": SimpleNamespace(collect=lambda: None),
         },
     )
@@ -678,9 +679,17 @@ def test_mpi_worker_background_error_keeps_shutdown_committed(monkeypatch):
     assert cleanups == [True]
 
 
-def test_mpi_worker_without_per_layer_eplb_keeps_best_effort_teardown(monkeypatch):
+@pytest.mark.parametrize("failure", ["local_cleanup", "provider"])
+def test_rank_local_worker_without_model_hook(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
     events = []
     module_name = "test_best_effort_megamoe_symm_release"
+
+    def local_cleanup() -> None:
+        events.append("local_cleanup")
+        if failure == "local_cleanup":
+            raise TimeoutError("local cleanup timed out")
 
     def release_symm_buffer_cache():
         events.append("release_symm")
@@ -703,31 +712,38 @@ def test_mpi_worker_without_per_layer_eplb_keeps_best_effort_teardown(monkeypatc
     worker_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/worker.py",
         "GenerationExecutorWorker",
-        {"shutdown", "_shutdown_rank_local"},
+        {"shutdown", "_shutdown_rank_local", "_release_rank_local_resources"},
         {
+            "Callable": Callable,
+            "_guard_model_shutdown": _guard_model_shutdown,
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *args, **kwargs: None,
             "logger": SimpleNamespace(error=lambda *args, **kwargs: events.append("logged")),
             "mpi_rank": lambda: 0,
             "mpi_comm": no_collectives,
             "sys": sys,
-            "_MEGA_MOE_DEEPGEMM_MODULE": module_name,
-            "_MEGA_MOE_CUTEDSL_MODULE": "missing_best_effort_cutedsl",
-            "_PY_EXECUTOR_MODULE": "missing_best_effort_py_exec",
+            "_release_megamoe_symm_buffers": release_symm_buffer_cache,
             "gc": SimpleNamespace(collect=lambda: events.append("gc")),
         },
     )
     worker = worker_cls()
     worker.doing_shutdown = False
     worker.rpc_server = None
-    worker.engine = SimpleNamespace(
+    engine = worker.engine = SimpleNamespace(
         can_enqueue_requests=lambda: False,
         shutdown=lambda: events.append("engine_shutdown"),
-        local_cleanup=lambda: events.append("local_cleanup"),
+        local_cleanup=local_cleanup,
         terminal_cleanup=lambda **kwargs: events.append("terminal_cleanup"),
     )
     worker.llm_args = _llm_args(per_layer_dynamic=False, backend="pytorch")
     worker._handle_background_error = lambda: events.append("background")
+
+    if failure == "local_cleanup":
+        with pytest.raises(TimeoutError, match="local cleanup timed out"):
+            worker.shutdown()
+        assert events == ["engine_shutdown", "local_cleanup"]
+        assert worker.engine is engine
+        return
 
     worker.shutdown()
 
@@ -801,16 +817,16 @@ def test_mpi_worker_teardown_frees_engine_before_empty_cache(
     worker_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/worker.py",
         "GenerationExecutorWorker",
-        {"shutdown", "_shutdown_rank_local"},
+        {"shutdown", "_shutdown_rank_local", "_release_rank_local_resources"},
         {
+            "Callable": Callable,
+            "_guard_model_shutdown": _guard_model_shutdown,
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *args, **kwargs: None,
             "mpi_rank": lambda: 0,
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
-            "_MEGA_MOE_DEEPGEMM_MODULE": "missing_teardown_gc_megamoe",
-            "_MEGA_MOE_CUTEDSL_MODULE": "missing_teardown_gc_cutedsl",
-            "_PY_EXECUTOR_MODULE": "missing_teardown_gc_py_exec",
+            "_release_megamoe_symm_buffers": lambda: None,
             "gc": gc,
         },
     )

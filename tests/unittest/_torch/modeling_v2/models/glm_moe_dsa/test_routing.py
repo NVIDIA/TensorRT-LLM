@@ -5,8 +5,10 @@
 import json
 import re
 import sys
+from importlib.util import find_spec, module_from_spec
 from pathlib import Path
 from types import ModuleType
+from typing import Literal
 
 import pytest
 import torch
@@ -16,6 +18,7 @@ from tensorrt_llm._torch.attention import mla_rope_hadamard
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
+from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
     KvCacheConfig,
@@ -205,21 +208,388 @@ _GLM52_HIGH_THROUGHPUT_TARGET = (
 _DEP16 = dict(world_size=16, tp_size=16, moe_ep_size=16, moe_tp_size=1, enable_attention_dp=True)
 
 
+@pytest.fixture
+def _high_throughput_target(_on_sm107, monkeypatch):
+    # Import the target's real quantization checks without running the package's
+    # native library loader or constructing any GPU modules.
+    package = "tensorrt_llm._torch.modeling_v2." + _GLM52_HIGH_THROUGHPUT_TARGET.rsplit(".", 2)[0]
+    spec = find_spec(package)
+    assert spec is not None
+    monkeypatch.setitem(sys.modules, package, module_from_spec(spec))
+    _stub_target(monkeypatch, _GLM52_HIGH_THROUGHPUT_TARGET)
+
+
+def _high_throughput_config(spec_config=None, world_size=16, exclude=("model.layers.78*",)):
+    config = _model_config(
+        _glm52_config(
+            first_k_dense_replace=3,
+            moe_layer_freq=1,
+            moe_intermediate_size=2048,
+            n_group=1,
+            topk_group=1,
+            num_experts_per_tok=8,
+            num_nextn_predict_layers=1,
+            torch_dtype=torch.bfloat16,
+        ),
+        spec_config=spec_config,
+        **dict(_DEP16, world_size=world_size, tp_size=world_size, moe_ep_size=world_size),
+    )
+    config.quant_config = QuantConfig(
+        quant_algo=QuantAlgo.NVFP4, kv_cache_quant_algo=QuantAlgo.FP8, exclude_modules=list(exclude)
+    )
+    config.moe_backend = "MEGAMOE_CUTEDSL"
+    return config
+
+
 @pytest.mark.parametrize("mode", ["auto", "require"])
 @pytest.mark.parametrize("draft_len", [None, 5, 7])
 @pytest.mark.parametrize("world_size", [4, 16])
-def test_glm52_high_throughput_matches(_on_sm107, monkeypatch, mode, draft_len, world_size):
-    # Exercise the real routing predicates on CPU without requiring the target's
-    # native library. Native loading and execution are covered by GPU tests.
-    _stub_target(monkeypatch, _GLM52_HIGH_THROUGHPUT_TARGET)
-    config = _model_config(
-        _glm52_config(index_n_heads=32),
-        spec_config=MTPDecodingConfig(max_draft_len=draft_len) if draft_len is not None else None,
-        **dict(_DEP16, world_size=world_size, tp_size=world_size, moe_ep_size=world_size),
-    )
-    config.moe_backend = "MEGAMOE_CUTEDSL"
+def test_glm52_high_throughput_matches(_high_throughput_target, mode, draft_len, world_size):
+    spec = MTPDecodingConfig(max_draft_len=draft_len) if draft_len is not None else None
+    config = _high_throughput_config(spec, world_size)
     args = _llm_args(mode, kv_cache_config=KvCacheConfig(dtype="nvfp4"))
     assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+
+
+@pytest.mark.parametrize(
+    "options, reason",
+    [
+        ({"enable_return_routed_experts": True}, "enable_return_routed_experts"),
+        ({"sleep_config": {}}, "sleep_config.*MegaMoE symmetric workspace"),
+    ],
+)
+def test_glm52_high_throughput_declines_unsupported_features(
+    _high_throughput_target, options, reason
+) -> None:
+    config = _high_throughput_config()
+    kwargs = dict(kv_cache_config=KvCacheConfig(dtype="nvfp4"), **options)
+    assert modeling_v2_resolve(config, _llm_args("auto", **kwargs)) is None
+    with pytest.raises(ValueError, match=reason):
+        modeling_v2_resolve(config, _llm_args("require", **kwargs))
+
+
+def test_glm52_high_throughput_compiled_decoder(_high_throughput_target: None) -> None:
+    from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
+    from tensorrt_llm._torch.models.modeling_deepseekv3 import GlmMoeDsaForCausalLM
+
+    config = _high_throughput_config(world_size=4)
+    kv = KvCacheConfig(dtype="nvfp4")
+    auto = _llm_args("auto", kv_cache_config=kv, torch_compile_config={})
+    target = modeling_v2_resolve(config, auto)
+    assert target is None
+    fallback = config.copy_with(modeling_v2_target=target)
+    assert AutoModelForCausalLM._resolve_class(fallback) is GlmMoeDsaForCausalLM
+    require = _llm_args("require", kv_cache_config=kv, torch_compile_config={})
+    with pytest.raises(ValueError, match=r"torch_compile_config\.enable_fullgraph=True"):
+        modeling_v2_resolve(config, require)
+    piecewise = _llm_args("require", kv_cache_config=kv, prefill_cuda_graph_backend="piecewise")
+    with pytest.raises(ValueError, match="prefill_cuda_graph_backend='piecewise'"):
+        modeling_v2_resolve(config, piecewise)
+
+    for compile_config in (None, {"enable_fullgraph": False}):
+        args = _llm_args("require", kv_cache_config=kv, torch_compile_config=compile_config)
+        assert args.cuda_graph_config is not None
+        assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+
+
+def test_glm52_high_throughput_combine_format(
+    _high_throughput_target: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _high_throughput_config(world_size=4)
+    config.use_low_precision_moe_combine = True
+    config.max_num_tokens = config.moe_max_num_tokens = 32
+    kv = KvCacheConfig(dtype="nvfp4")
+    auto = _llm_args("auto", kv_cache_config=kv)
+    require = _llm_args("require", kv_cache_config=kv)
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
+    assert _qualified(modeling_v2_resolve(config, require)) == _GLM52_HIGH_THROUGHPUT_TARGET
+    for combine in ("16e2m1xbf16", "32e4m3xe8m0"):
+        monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", combine)
+        assert modeling_v2_resolve(config, auto) is None
+        with pytest.raises(ValueError, match=f"MEGAMOE_COMBINE_FORMAT=bf16, got {combine}"):
+            modeling_v2_resolve(config, require)
+    # The workspace also builds the 32-row kernel below a generic top bucket.
+    large = config.copy_with(max_num_tokens=256, moe_max_num_tokens=256)
+    with pytest.raises(ValueError, match="MEGAMOE_COMBINE_FORMAT=bf16"):
+        modeling_v2_resolve(large, require)
+    for field in ("max_num_tokens", "moe_max_num_tokens"):
+        small = config.copy_with(**{field: 31})
+        assert _qualified(modeling_v2_resolve(small, require)) == _GLM52_HIGH_THROUGHPUT_TARGET
+    monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", "32e5m2xe8m0")
+    with pytest.raises(ValueError, match="Unsupported MEGAMOE_COMBINE_FORMAT"):
+        modeling_v2_resolve(config.copy_with(max_num_tokens=31), require)
+
+
+def test_glm52_high_throughput_grouped_routing(_high_throughput_target) -> None:
+    config = _high_throughput_config()
+    config.pretrained_config.n_group = 8
+    config.pretrained_config.topk_group = 4
+    args = _llm_args("require", kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+
+
+@pytest.mark.parametrize(
+    "backend, exclude",
+    [
+        ("AUTO", ["mtp.layers.0.mlp.experts"]),
+        ("CUTLASS", ["model.layers.78*"]),
+        (
+            "CUTLASS",
+            [
+                "mtp.layers.0.mlp.experts.*.gate_proj",
+                "model.layers.78.mlp.experts.*.up_proj",
+                "model.layers.78.mlp.experts.*.down_proj",
+            ],
+        ),
+        ("MEGAMOE_CUTEDSL", ["model.layers.78*"]),
+        ("MEGAMOE_CUTEDSL", []),
+    ],
+)
+def test_glm52_high_throughput_draft_selection(_high_throughput_target, backend, exclude):
+    spec = MTPDecodingConfig(max_draft_len=5, moe_backend=backend)
+    config = _high_throughput_config(spec, exclude=exclude)
+    args = _llm_args("require", kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+    assert config.moe_backend == "MEGAMOE_CUTEDSL"
+
+
+def test_glm52_high_throughput_mixed_precision_bf16_mtp(_high_throughput_target) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__high_throughput._mtp_config import (  # noqa: E501
+        resolve_experts_quant_config,
+    )
+
+    spec = MTPDecodingConfig(max_draft_len=5, moe_backend="CUTLASS")
+    config = _high_throughput_config(spec, world_size=4, exclude=())
+    config.quant_config.quant_algo = QuantAlgo.MIXED_PRECISION
+    config.quant_config_dict = {
+        f"model.layers.{i}.mlp.experts": QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
+        for i in range(3, 78)
+    }
+    args = _llm_args("require", kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+    implicit = resolve_experts_quant_config(config, 78)
+    config.quant_config_dict["model.layers.78.mlp.experts"] = QuantConfig(
+        quant_algo=QuantAlgo.NO_QUANT
+    )
+    assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+    assert resolve_experts_quant_config(config, 78) == implicit
+    assert implicit.quant_algo is None and implicit.kv_cache_quant_algo == QuantAlgo.FP8
+    with pytest.raises(ValueError, match="moe_max_num_tokens >= moe_ep_size"):
+        modeling_v2_resolve(config.copy_with(moe_max_num_tokens=3), args)
+    projection = "mtp.layers.0.mlp.experts.0.gate_proj"
+    config.quant_config_dict[projection] = implicit
+    assert resolve_experts_quant_config(config, 78) == implicit
+    config.quant_config_dict[projection] = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    with pytest.raises(ValueError, match="layer 78 mixes expert formats"):
+        modeling_v2_resolve(config, args)
+
+
+@pytest.mark.parametrize(
+    "layers, draft",
+    [(3, None), (3, "bf16"), (3, "nvfp4"), (4, None), (4, "bf16"), (78, "bf16")],
+)
+def test_glm52_high_throughput_benchmark_prefix(
+    _high_throughput_target: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layers: int,
+    draft: Literal["bf16", "nvfp4"] | None,
+) -> None:
+    from tensorrt_llm._torch import model_config as model_config_module
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__high_throughput._mtp_config import (  # noqa: E501
+        resolve_experts_quant_config,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__high_throughput.weights import (  # noqa: E501
+        normalize_model_config,
+    )
+    from tensorrt_llm.tools.layer_wise_benchmarks.runner import Runner
+
+    base = _high_throughput_config(world_size=4)
+    pretrained = base.pretrained_config
+    if layers == 3:
+        # Standalone compilation sees only the three dense decoder layers.
+        monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", "16e2m1xbf16")
+        if draft is None:
+            pretrained.moe_intermediate_size = 2049
+    pretrained.index_head_dim = 128
+    pretrained.index_topk = 2048
+    monkeypatch.setattr(model_config_module, "load_pretrained_config", lambda *a, **kw: pretrained)
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 78}))
+    spec = None
+    if draft is not None:
+        spec = MTPDecodingConfig(
+            max_draft_len=5, moe_backend="CUTLASS" if draft == "bf16" else "MEGAMOE_CUTEDSL"
+        )
+    if draft == "nvfp4":
+        # The MTP layer takes the index of a removed BF16 layer, not its format.
+        quant = {
+            "quant_algo": "MIXED_PRECISION",
+            "exclude_modules": [f"model.layers.{layers}.mlp.experts"],
+            "quantized_layers": {
+                "model.layers.78.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+            },
+        }
+    else:
+        excluded = [r"re:model\.layers\.78\.mlp\.experts" if layers == 4 else "model.layers.78*"]
+        if layers < 78:
+            # A removed decoder layer must not affect the benchmark.
+            excluded.append("model.layers.64.mlp.experts")
+        quant = {"quant_algo": "NVFP4", "group_size": 16, "exclude_modules": excluded}
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": quant}))
+    args = _llm_args(
+        "require",
+        kv_cache_config=KvCacheConfig(dtype="nvfp4"),
+        torch_compile_config={} if layers == 3 else None,
+        sleep_config={} if layers == 3 and draft != "nvfp4" else None,
+    )
+    prefix = layers if layers < 78 else None
+    with Runner.truncate_layers_ctx(str(tmp_path), prefix, reads_checkpoint=False):
+        config = ModelConfig.from_pretrained(
+            str(tmp_path),
+            mapping=base.mapping,
+            moe_backend="MEGAMOE_CUTEDSL",
+            spec_config=spec,
+        )
+        if draft == "nvfp4":
+            # Only the draft builds a MegaMoE workspace.
+            with pytest.raises(ValueError, match="MEGAMOE_COMBINE_FORMAT=bf16"):
+                modeling_v2_resolve(config, args)
+            monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", "bf16")
+        assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+        assert config.pretrained_config.num_hidden_layers == layers
+        if draft == "bf16":
+            with pytest.raises(ValueError, match="moe_max_num_tokens >= moe_ep_size"):
+                modeling_v2_resolve(config.copy_with(moe_max_num_tokens=3), args)
+        if layers == 4:
+            excluded_trunk = QuantConfig(
+                quant_algo=QuantAlgo.NVFP4, exclude_modules=["model.layers.3.mlp.experts"]
+            )
+            with pytest.raises(ValueError, match="layer 3 .*BF16"):
+                modeling_v2_resolve(config.copy_with(quant_config=excluded_trunk), args)
+    assert config.pretrained_config.num_hidden_layers == layers
+    if draft is not None:
+        # Construction runs after the route has restored the truncated layer count.
+        loaded = normalize_model_config(config)
+        expected = QuantAlgo.NVFP4 if draft == "nvfp4" else None
+        assert resolve_experts_quant_config(loaded, layers).quant_algo == expected
+
+
+@pytest.mark.parametrize(
+    "draft, exclude, reason",
+    [
+        (None, ["model.layers.3.mlp.experts"], "layer 3 .*BF16"),
+        (None, [r"re:model\.layers\.3\.mlp\.experts\.255"], "layer 3 mixes expert formats"),
+        (dict(), ["model.layers.78.mlp.experts.0.down_proj"], "layer 78 mixes expert formats"),
+        (dict(), ["mtp.layers.0.mlp.experts.1.up_proj"], "layer 78 mixes expert formats"),
+        (dict(moe_backend="TRTLLM"), ["model.layers.78*"], "layer 78 .*BF16.*TRTLLM"),
+        (dict(moe_backend="CUTLASS"), [], "layer 78 .*NVFP4.*CUTLASS"),
+        (dict(moe_tactic="cutlass"), ["model.layers.78*"], "speculative_config.moe_tactic"),
+    ],
+)
+def test_glm52_high_throughput_declines_unsupported_experts(
+    _high_throughput_target, draft, exclude, reason
+):
+    spec = MTPDecodingConfig(max_draft_len=5, **draft) if draft is not None else None
+    config = _high_throughput_config(spec, exclude=exclude)
+    kwargs = dict(kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert modeling_v2_resolve(config, _llm_args("auto", **kwargs)) is None
+    with pytest.raises(ValueError, match=reason):
+        modeling_v2_resolve(config, _llm_args("require", **kwargs))
+
+
+@pytest.mark.parametrize("width", [0, 2049])
+def test_glm52_high_throughput_declines_invalid_nvfp4_width(
+    _high_throughput_target: None, width: int
+) -> None:
+    config = _high_throughput_config(world_size=4)
+    config.pretrained_config.moe_intermediate_size = width
+    kwargs = dict(kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert modeling_v2_resolve(config, _llm_args("auto", **kwargs)) is None
+    with pytest.raises(ValueError, match=rf"moe_intermediate_size .*multiple of 16, got {width}"):
+        modeling_v2_resolve(config, _llm_args("require", **kwargs))
+
+
+def test_glm52_high_throughput_declines_routed_lora(_high_throughput_target):
+    config = _high_throughput_config(MTPDecodingConfig(max_draft_len=5))
+    config.lora_config = LoraConfig(lora_target_modules=["moe_gate"])
+    kwargs = dict(kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert modeling_v2_resolve(config, _llm_args("auto", **kwargs)) is None
+    with pytest.raises(ValueError, match="LoRA on routed experts"):
+        modeling_v2_resolve(config, _llm_args("require", **kwargs))
+
+
+def test_glm52_high_throughput_only_checks_active_mtp_experts(_high_throughput_target):
+    config = _high_throughput_config(exclude=())
+    config.quant_config_dict = {
+        "mtp.layers.0.mlp.experts.0.gate_proj": QuantConfig(
+            quant_algo=QuantAlgo.W4A16_NVFP4, group_size=16
+        )
+    }
+    args = _llm_args("require", kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+    config.spec_config = MTPDecodingConfig(max_draft_len=5)
+    with pytest.raises(ValueError, match="layer 78 .*W4A16_NVFP4"):
+        modeling_v2_resolve(config, args)
+    config.quant_config_dict["model.layers.78.mlp.experts"] = QuantConfig(
+        quant_algo=QuantAlgo.NVFP4
+    )
+    with pytest.raises(ValueError, match="layer 78 mixes expert formats"):
+        modeling_v2_resolve(config, args)
+
+
+def test_glm52_high_throughput_bf16_mtp_receive_limit(_high_throughput_target):
+    config = _high_throughput_config(world_size=4)
+    args = _llm_args("require", kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    config.moe_max_num_tokens = 3
+    assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+    config.spec_config = MTPDecodingConfig(max_draft_len=5)
+    with pytest.raises(ValueError, match=r"moe_max_num_tokens >= moe_ep_size \(4\), got 3"):
+        modeling_v2_resolve(config, args)
+    config.moe_max_num_tokens = 4
+    assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
+
+
+def test_glm52_high_throughput_bf16_mtp_chunk_rows(_high_throughput_target):
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__high_throughput._mtp_config import (  # noqa: E501
+        cutlass_rows_per_rank,
+        plan_external_comm_dp_chunks,
+    )
+
+    config = _high_throughput_config(world_size=4)
+    config.moe_max_num_tokens = 11
+    capacity = cutlass_rows_per_rank(config)
+    # Two chunks would let a sender contribute three rows, requiring 12 receive rows.
+    counts = [5, 0, 1, 4]
+    for rank, n in enumerate(counts):
+        steps = plan_external_comm_dp_chunks(counts, rank, capacity)
+        assert [sizes for _, sizes in steps] == [[2, 1, 1, 2], [2, 1, 1, 1], [1, 1, 1, 1]]
+        assert [row for s, _ in steps for row in range(s.start, s.stop)] == list(range(n))
+    assert not plan_external_comm_dp_chunks([0] * 4, 0, capacity)
+
+
+@pytest.mark.parametrize(
+    "env, value, fields, reason",
+    [
+        ("MEGAMOE_UGPU_LAYOUT", "expert_half", {}, "MEGAMOE_UGPU_LAYOUT"),
+        ("ENABLE_PERFECT_ROUTER", "1", {}, "ENABLE_PERFECT_ROUTER"),
+        ("ENABLE_PERFECT_ROUTER", "expert_ids", {}, "ENABLE_PERFECT_ROUTER"),
+        (None, None, dict(n_group=4, topk_group=2, num_experts_per_tok=8), "n_group=4"),
+        (None, None, dict(n_group=16, topk_group=4, num_experts_per_tok=8), "n_group=16"),
+        (None, None, dict(n_group=8, topk_group=4, num_experts_per_tok=16), "top_k=16"),
+    ],
+)
+def test_glm52_high_throughput_declines_unsupported_routing(
+    _on_sm107, monkeypatch, env, value, fields, reason
+):
+    _stub_target(monkeypatch, _GLM52_HIGH_THROUGHPUT_TARGET)
+    if env:
+        monkeypatch.setenv(env, value)
+    config = _model_config(_glm52_config(**fields), **_DEP16)
+    config.moe_backend = "MEGAMOE_CUTEDSL"
+    kwargs = dict(kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert modeling_v2_resolve(config, _llm_args("auto", **kwargs)) is None
+    with pytest.raises(ValueError, match=reason):
+        modeling_v2_resolve(config, _llm_args("require", **kwargs))
 
 
 @pytest.mark.parametrize(
@@ -281,21 +651,20 @@ def test_glm52_high_throughput_prefill_cuda_graph(_on_sm107, monkeypatch) -> Non
     from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
     from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 
-    config = _model_config(_glm52_config(index_n_heads=32), **_DEP16)
-    config.moe_backend = "MEGAMOE_CUTEDSL"
-    piecewise_args = dict(
-        kv_cache_config=KvCacheConfig(dtype="nvfp4"), prefill_cuda_graph_backend="piecewise"
-    )
-    assert modeling_v2_resolve(config, _llm_args("auto", **piecewise_args)) is None
-    with pytest.raises(ValueError, match="piecewise"):
-        modeling_v2_resolve(config, _llm_args("require", **piecewise_args))
-
     try:
         from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__high_throughput.modeling import (
             ModelingV2Glm52Nvfp4Sm107HighThroughput,
         )
     except NoTarget:
         pytest.skip("requires libth_modeling_v2_glm_moe_dsa")
+
+    config = _high_throughput_config()
+    piecewise_args = dict(
+        kv_cache_config=KvCacheConfig(dtype="nvfp4"), prefill_cuda_graph_backend="piecewise"
+    )
+    assert modeling_v2_resolve(config, _llm_args("auto", **piecewise_args)) is None
+    with pytest.raises(ValueError, match="piecewise"):
+        modeling_v2_resolve(config, _llm_args("require", **piecewise_args))
 
     warnings = []
     monkeypatch.setattr(
@@ -835,14 +1204,6 @@ def _sm107_low_latency(monkeypatch, tmp_path: Path):
     return _model_config(_glm52_config(), **_TP16), {}, _GLM52_TARGET
 
 
-def _sm107_high_throughput(monkeypatch, tmp_path: Path):
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
-    _stub_target(monkeypatch, _GLM52_HIGH_THROUGHPUT_TARGET)
-    config = _model_config(_glm52_config(index_n_heads=32), **_DEP16)
-    config.moe_backend = "MEGAMOE_CUTEDSL"
-    return config, {"kv_cache_config": KvCacheConfig(dtype="nvfp4")}, _GLM52_HIGH_THROUGHPUT_TARGET
-
-
 def _sm103_tep4(monkeypatch, tmp_path: Path):
     _stub_target(monkeypatch, _TEP4_TARGET)
     quant_config, quant_config_dict = _load_tep4_quantization(tmp_path, [], {})
@@ -888,9 +1249,12 @@ def test_mla_rope_mixing_declines_targets_with_their_own_rope(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])
-def test_mla_rope_mixing_keeps_the_high_throughput_target(monkeypatch, tmp_path, mode):
+def test_mla_rope_mixing_keeps_the_high_throughput_target(
+    _high_throughput_target, monkeypatch, mode
+):
     """The sm107 high-throughput target applies the MLA RoPE only with the built-in kernels, so it
     follows the switch and stays routed."""
-    config, kwargs, target = _sm107_high_throughput(monkeypatch, tmp_path)
+    config = _high_throughput_config()
     _set_mla_rope_mixing(monkeypatch, True)
-    assert _qualified(modeling_v2_resolve(config, _llm_args(mode, **kwargs))) == target
+    args = _llm_args(mode, kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET

@@ -20,8 +20,8 @@ cannot grow unbounded during weight load on host-memory-constrained nodes,
 fault a file's pages into the page cache ahead of use (`populate_file_pages`),
 or drop a file's page cache once its data is no longer needed
 (`release_file_page_cache`) and wait for the page migration that the freed
-memory triggers (`wait_for_page_migration_to_settle`). Callers must establish
-that a tensor is file-backed before using `advise_tensor_pageout`.
+memory triggers (`wait_for_page_migration_to_settle`). Only use ``MADV_DONTNEED``
+on tensors with known, reloadable file backing.
 """
 
 import ctypes
@@ -30,12 +30,17 @@ import mmap
 import os
 import time
 from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 __all__ = [
     "madvise_range",
     "populate_file_pages",
     "pageout_file_backed_regions",
     "advise_tensor_pageout",
+    "pageout_copied_weights",
     "release_file_page_cache",
     "page_cache_bytes",
     "wait_for_page_migration_to_settle",
@@ -229,7 +234,6 @@ def pageout_file_backed_regions(path_substring: str, mode: str = "dontneed") -> 
 def advise_tensor_pageout(tensor, mode: str = "dontneed"):
     """
     Advise the OS to page out or discard the physical memory pages backing a CPU tensor.
-    This works only for tensors backed by an mmap'ed file or shared memory.
 
     Parameters
     ----------
@@ -250,10 +254,9 @@ def advise_tensor_pageout(tensor, mode: str = "dontneed"):
     -----
     - Works only on Linux systems.
     - This call only gives a *hint* to the kernel: the OS may decide to ignore it.
-    - Safe to call on file-backed mmap tensors (data will be reloaded on next
-      access).
-    - Do not call this on malloc-based tensors. ``MADV_DONTNEED`` may discard
-      anonymous pages, and later accesses can observe zero-filled memory.
+    - Shared file mappings reload their data on the next access.
+    - Use only ``MADV_PAGEOUT`` for anonymous or private writable mappings.
+      ``MADV_DONTNEED`` can discard their contents.
     """
 
     if not tensor.device.type == "cpu":
@@ -275,6 +278,52 @@ def advise_tensor_pageout(tensor, mode: str = "dontneed"):
 
     # madvise only the complete pages fully inside the tensor's bounds.
     madvise_range(start_aligned, end_aligned - start_aligned, mode)
+
+
+def pageout_copied_weights(device: "torch.device", weights: Iterable["torch.Tensor"]) -> None:
+    """Ask the OS to reclaim host pages after the last copy of each projection.
+
+    Queue all copies on the current stream before calling this function.
+    Discrete GPUs reuse cached pages by default. Set ``TLLM_PAGEOUT_HOST_WEIGHTS=1``
+    to reduce host memory pressure. Integrated GPUs request release only for shared file mappings.
+    """
+    if device.type != "cuda":
+        return
+
+    import torch
+
+    from tensorrt_llm._utils import is_device_integrated
+
+    if is_device_integrated():
+        mode = "dontneed"
+    elif os.environ.get("TLLM_PAGEOUT_HOST_WEIGHTS") in ("True", "true", "1", "yes", "y"):
+        mode = "pageout"
+    else:
+        return
+
+    projections = {}
+    for weight in weights:
+        if not isinstance(weight, torch.Tensor) or weight.device.type != "cpu":
+            continue
+        if not weight.is_contiguous():
+            continue
+        # PyTorch exposes a filename only for shared file mappings. DONTNEED
+        # can destroy anonymous data and private changes to a mapped file.
+        if mode == "dontneed" and not weight.untyped_storage().filename:
+            continue
+        projections[weight.data_ptr(), weight.nbytes] = weight
+
+    if not projections:
+        return
+
+    # A projection can alias another projection or a scale in the same layer.
+    torch.cuda.current_stream(device).synchronize()
+    for weight in projections.values():
+        try:
+            advise_tensor_pageout(weight, mode=mode)
+        except OSError:
+            # The kernel can reject the hint for locked pages.
+            continue
 
 
 _MEMINFO_PATH = "/proc/meminfo"
