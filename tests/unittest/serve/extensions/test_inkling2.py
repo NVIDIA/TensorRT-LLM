@@ -100,9 +100,22 @@ class TestChatCompletionsEffort:
     def test_explicit_null_effort_is_not_derived(self) -> None:
         assert apply(reasoning_effort=None).chat_template_kwargs is None
 
-    def test_client_kwarg_wins_and_stays_verbatim(self) -> None:
-        request = apply(reasoning_effort="none", chat_template_kwargs={"reasoning_effort": 0.5})
-        assert request.chat_template_kwargs == {"reasoning_effort": 0.5}
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            dict(reasoning_effort="none", chat_template_kwargs={"reasoning_effort": 0.5}),
+            # Nor does the flag a serve adapter injects for `thinking: disabled` replace it.
+            dict(
+                chat_template_kwargs={"enable_thinking": False, "reasoning_effort": 0.5},
+                injected_chat_template_kwargs=["enable_thinking"],
+            ),
+        ],
+        ids=["top_level_effort", "injected_disabled_thinking"],
+    )
+    def test_client_kwarg_wins_and_stays_verbatim(self, fields: dict) -> None:
+        expected = dict(fields["chat_template_kwargs"])
+        request = apply(**fields)
+        assert request.chat_template_kwargs == expected
         assert "reasoning_effort" not in (request.injected_chat_template_kwargs or [])
 
     def test_other_client_kwargs_are_kept(self) -> None:
