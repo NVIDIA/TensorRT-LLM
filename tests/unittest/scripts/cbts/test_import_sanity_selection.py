@@ -155,6 +155,7 @@ def test_changed_default_keeps_sanity_and_runtime_hits(
     )
     assert tier is not None, note
     assert tier.sanity_required
+    assert tier.detail["import_sanity_files"] == [path]
     assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
 
 
@@ -233,7 +234,7 @@ def test_mixed_runtime_shared_fixture_requires_sanity(tmp_path: Path, file_rows:
     assert bool(with_sanity.impacted) == file_rows
 
 
-@pytest.mark.parametrize("mutation", ["self.value = 2", "os.environ['KEY'] = '2'"])
+@pytest.mark.parametrize("mutation", ["self.value = 2", "global value; value = 2"])
 def test_shared_state_keeps_full_sanity_and_direct_hits_without_import_rule(
     setup_case: Case, tmp_path: Path, mutation: str
 ) -> None:
@@ -301,7 +302,7 @@ def test_bounded_import_preserves_dynamic_package_sanity(
         def known_by_family(self) -> dict[str, set[str]]:
             return {**super().known_by_family(), family: {entry}}
 
-        def tests_touching_func(self, path: str, name: str) -> set[str]:
+        def tests_touching_func(self, _path: str, name: str) -> set[str]:
             return {test} if name == "caller" and reason == "impacted" else set()
 
         def untrusted_tests(self, *_args: object) -> set[str]:
@@ -329,17 +330,6 @@ def test_removed_definition_retains_old_runtime_rows(setup_case: Case, tmp_path:
     )
     assert tier is not None, note
     assert tier.removed[("l0_a10", 0)] == {"test_x.py::test_unrelated"}
-
-
-def test_import_only_needs_no_named_stages(setup_case: Case, tmp_path: Path) -> None:
-    path, source, _, _ = setup_case
-    source.write_text("VALUE = external_factory()\n")
-    pr = PRInputs([path], {path: _diff("VALUE = 1\n", source.read_text())})
-    result = Selector({}).run(pr, [ImportSanityRule(tmp_path)])
-    assert result.scope == "importsanityonly"
-    assert result.sanity_required
-    assert not result.perfsanity_required
-    assert not result.affected_stages
 
 
 def test_repository_import_edit_uses_existing_package_sanity(

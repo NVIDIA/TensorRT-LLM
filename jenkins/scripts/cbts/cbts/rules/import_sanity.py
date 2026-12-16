@@ -31,6 +31,8 @@ from .base import PRInputs, Rule, RuleResult
 
 
 class ImportSanityRule(Rule):
+    """Classify import edits and leave runtime changes for coverage selection."""
+
     name = "import_sanity"
     needs_diff_for = ("**/*.py",)
 

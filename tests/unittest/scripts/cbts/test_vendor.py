@@ -12,8 +12,8 @@ __extra_import_path__ = ["~/jenkins/scripts/cbts"]
 from cbts.blocks import Block, Stage, YAMLIndex
 from cbts.command.main import Selector
 from cbts.coverage.collection.compact_db import write_leaf_database
-from cbts.coverage.selection.touch_db import TouchDB
-from cbts.coverage.tier import apply_coverage_tier, coverage_preflight
+from cbts.coverage.selection.touch_db import TouchDB, db_key
+from cbts.coverage.tier import CoverageTierResult, apply_coverage_tier, coverage_preflight
 from cbts.rules.base import PRInputs, RuleResult
 from cbts.rules.vendor import VendorRule
 
@@ -30,9 +30,9 @@ def _vendor_pr(
     *,
     include: str = "**/*.py",
     old_include: str | None = None,
-    **updates,
+    **updates: object,
 ) -> PRInputs:
-    def lock(digit: str, **fields) -> str:
+    def lock(digit: str, **fields: object) -> str:
         entry = {
             "url": "https://example.org/vendor.git",
             "commit": "a" * 40,
@@ -51,7 +51,7 @@ def _vendor_pr(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(new, encoding="utf-8")
     diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True)))
-    # Jenkins only needs to collect the lock diff. Neither patch nor source is read.
+    # Vendor metadata resolution needs only the lock diff.
     return PRInputs([scope + p for p in (_LOCK, _PATCH, _SOURCE)], {scope + _LOCK: diff})
 
 
@@ -126,7 +126,9 @@ def test_vendor_declines_new_entry_and_duplicate_key(tmp_path: Path) -> None:
     assert VendorRule(tmp_path).apply(PRInputs([_PATCH], {})) is None
 
 
-def _select(tmp_path: Path, pr: PRInputs, touches: dict, *, keep: str = ""):
+def _select(
+    tmp_path: Path, pr: PRInputs, touches: dict, *, keep: str = ""
+) -> tuple[CoverageTierResult | None, str]:
     rule = VendorRule(tmp_path)
     selector = Selector({})
     assert selector.run(pr, [rule]).scope is None
@@ -144,12 +146,17 @@ def _select(tmp_path: Path, pr: PRInputs, touches: dict, *, keep: str = ""):
     # Give each test enough rows to pass the incomplete-capture check.
     common = {("src/other.py", f"other{i}") for i in range(30)}
     path = tmp_path / "coverage.sqlite"
+    rows = {}
+    for test, row in touches.items():
+        key = db_key(test)
+        assert key is not None
+        rows[key] = common | {row}
     write_leaf_database(
         path,
         stage=name,
         process_uid="test",
-        touches={test: common | {row} for test, row in touches.items()},
-        outcomes={test: "passed" for test in touches},
+        touches=rows,
+        outcomes=dict.fromkeys(rows, "passed"),
     )
     with TouchDB.open(path) as db:
         return apply_coverage_tier(
@@ -199,6 +206,38 @@ def test_vendor_unions_moved_sources_with_other_changes(tmp_path: Path, new_rows
     result, note = _select(tmp_path, pr, touches, keep="test_rule")
     assert result is not None, note
     assert result.removed == {("l0_h100", 0): {"test_safe"}}
+
+
+def test_vendor_keeps_static_importers_without_local_rows(tmp_path: Path) -> None:
+    pr = _vendor_pr(tmp_path, commit="b" * 40)
+    config = "src/vendor/config.py"
+    pr.changed_files[-1] = config
+    pr.diffs[config] = "@@ -1 +1 @@\n-BLOCK = 16\n+BLOCK = 32\n"
+    (tmp_path / config).parent.mkdir(parents=True)
+    (tmp_path / config).write_text("BLOCK = 32\n")
+    for path, source in {
+        "tests/unittest/pkg/test_block.py": "from src.vendor.config import BLOCK\n",
+        "tests/integration/defs/ops/test_block.py": "from src.vendor import config as cfg\n",
+        "tests/unittest/test_other.py": "from other.vendor.config import BLOCK\n",
+    }.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(source)
+    unrelated = ("src/other.py", "run")
+    ignored = "unittest/pkg --ignore=unittest/pkg/test_block.py"
+    result, note = _select(
+        tmp_path,
+        pr,
+        {
+            "test_kernel": (_SOURCE, "run"),
+            "unittest/pkg": unrelated,
+            "unittest/pkg/test_block.py::test_size": unrelated,
+            "ops/test_block.py::test_config": unrelated,
+            ignored: unrelated,
+            "unittest/test_other.py": unrelated,
+        },
+    )
+    assert result is not None, note
+    assert result.removed == {("l0_h100", 0): {ignored, "unittest/test_other.py"}}
 
 
 def test_uncovered_vendor_cannot_borrow_another_tree(tmp_path: Path) -> None:
