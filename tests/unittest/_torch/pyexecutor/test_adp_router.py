@@ -2500,6 +2500,17 @@ class TestDefaultADPRouterKVBalance:
         )
         assert (_ids(chosen), placement) == (([2], {2: 1}) if enabled else ([0], {}))
 
+    _cfg = AttentionDpConfig(
+        enable_kv_balanced_admission=True, kv_balance_window=2, kv_balance_max_skipped_rounds=1
+    )
+
+    def test_configured_window_and_skip_limit(self) -> None:
+        router = ADPRouter.create(_mock_dist(tp_size=2), False, attention_dp_config=self._cfg)
+        queue = _gen_queue([8000, 300, 400])
+        states = _states([20000, 21000], [8, 7])
+        assert _ids(router.pop_requests(queue, states, 1, 8)[0]) == [1]
+        assert _ids(router.pop_requests(queue, states, 1, 8)[0]) == [0]
+
     def test_pop_plans_the_rank_and_ages_the_rest(self):
         router = _kv_router(2)
         queue = _gen_queue([8000, 300, 400])
@@ -2526,7 +2537,7 @@ class TestDefaultADPRouterKVBalance:
         router = ADPRouter.create(
             dist=_mock_dist(tp_size=2),
             has_seq_slot_headroom=False,
-            attention_dp_config=AttentionDpConfig(enable_kv_balanced_admission=True),
+            attention_dp_config=self._cfg,
             kv_balanced_admission_planner=Planner(),
         )
         queue = _gen_queue([8000, 300, 400])
@@ -2546,6 +2557,8 @@ class TestDefaultADPRouterKVBalance:
         assert len(calls["plan"]["candidate_groups"]) == 2
         assert isinstance(router, DefaultADPRouter)
         assert router._kv_balance_skipped_rounds == {0: 1}
+        router.pop_requests(queue, _states([20000, 21000], [6, 7]), 4, 8)
+        assert calls["plan"]["candidate_forced"] == [False, False]
 
     def test_request_passed_over_too_often_is_admitted_next(self):
         router = _kv_router(2)

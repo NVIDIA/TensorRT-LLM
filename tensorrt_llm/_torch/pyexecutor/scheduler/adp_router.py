@@ -359,6 +359,7 @@ class ADPRouter(ABC):
                 attention_dp_config is not None and attention_dp_config.enable_kv_balanced_admission
             ),
             kv_balanced_admission_planner=kv_balanced_admission_planner,
+            admission_config=attention_dp_config,
         )
 
     @abstractmethod
@@ -670,7 +671,7 @@ class DefaultADPRouter(ADPRouter):
 
     With ``kv_balanced_admission`` (``AttentionDpConfig.enable_kv_balanced_admission``),
     generation-only requests are admitted by KV load: while the first
-    ``KV_BALANCE_WINDOW`` queued requests (or all that fit) are all such requests,
+    ``kv_balance_window`` queued requests (or all that fit) are all such requests,
     ``pop_requests`` plans admission and placement together
     (``plan_kv_balanced_admission``, ordered by ``WaitingQueue.admission_groups``)
     and returns the planned ranks, which ``route_requests`` follows. A single
@@ -683,9 +684,12 @@ class DefaultADPRouter(ADPRouter):
         has_seq_slot_headroom: bool = False,
         kv_balanced_admission: bool = False,
         kv_balanced_admission_planner=None,
+        admission_config=None,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self.kv_balanced_admission = kv_balanced_admission
+        self._window = KV_BALANCE_WINDOW
+        self._skip_limit = KV_BALANCE_MAX_SKIPPED_ROUNDS
         # A model's RuntimeHooks.kv_balanced_admission_planner; None: the window
         # and plan_kv_balanced_admission below.
         self._kv_balanced_admission_planner = kv_balanced_admission_planner
@@ -694,6 +698,9 @@ class DefaultADPRouter(ADPRouter):
                 "Attention DP: KV-balanced admission uses the model's planner "
                 f"{type(kv_balanced_admission_planner).__name__}"
             )
+        elif kv_balanced_admission and admission_config is not None:
+            self._window = admission_config.kv_balance_window
+            self._skip_limit = admission_config.kv_balance_max_skipped_rounds
         # Request id -> admitting rounds it was passed over in the window.
         self._kv_balance_skipped_rounds: Dict[int, int] = {}
 
@@ -736,7 +743,7 @@ class DefaultADPRouter(ADPRouter):
         window = waiting_queue.peek_requests(
             planner.window(max_new_requests, free_slots)
             if planner is not None
-            else max(KV_BALANCE_WINDOW, min(max_new_requests, free_slots))
+            else min(len(waiting_queue), max(self._window, min(max_new_requests, free_slots)))
         )
         if not window or not all(_is_kv_balanced_request(item) for item in window):
             return super().pop_requests(
@@ -747,7 +754,7 @@ class DefaultADPRouter(ADPRouter):
         plan = (planner.plan if planner is not None else plan_kv_balanced_admission)(
             candidate_tokens=[_item_num_input_tokens(item) for item in window],
             candidate_forced=[
-                skipped_rounds.get(item.id, 0) >= KV_BALANCE_MAX_SKIPPED_ROUNDS for item in window
+                skipped_rounds.get(item.id, 0) >= self._skip_limit for item in window
             ],
             rank_tokens=[s.num_active_tokens for s in all_rank_states],
             rank_num_requests=[s.num_active_requests for s in all_rank_states],

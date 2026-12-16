@@ -2979,16 +2979,24 @@ class AttentionDpConfig(StrictBaseModel):
         default=False,
         description=
         "Admit generation-only requests by per-rank KV load. When True and "
-        "the first 32 queued requests are all generation-only requests "
+        "the admission window contains only generation requests "
         "without an attention_dp_rank, the attention DP router chooses which "
         "of them to admit and which rank takes each, keeping the largest "
         "per-rank request count and KV token count low, instead of admitting "
         "them in queue order. Request priorities are respected, and a request "
-        "passed over in 64 admitting rounds is admitted next. Useful on "
+        "at the skip limit gets priority in its group. Useful on "
         "disaggregated generation workers. Has no effect with "
         "kv_cache_routing_conversation_affinity, or with "
         "enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
         status="prototype")
+    kv_balance_window: PositiveInt = Field(
+        default=32,
+        description="Minimum number of queued requests the default KV planner "
+        "considers. It also considers all requests that fit this round.")
+    kv_balance_max_skipped_rounds: PositiveInt = Field(
+        default=64,
+        description="After this many skips in the window, the default KV "
+        "planner prioritizes the request within its group.")
     enable_kv_cache_aware_routing: bool = Field(
         default=False,
         description="Enable internal KV cache-aware routing for attention DP. "

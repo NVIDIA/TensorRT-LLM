@@ -1828,6 +1828,9 @@ _GIB = 1 << 30
             False,
         ),
         # AttentionDpConfig
+        ("attention_dp_config", {"kv_balance_window": 1, "kv_balance_max_skipped_rounds": 2}, True),
+        ("attention_dp_config", {"kv_balance_window": 0}, False),
+        ("attention_dp_config", {"kv_balance_max_skipped_rounds": -1}, False),
         (
             "attention_dp_config",
             {

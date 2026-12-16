@@ -748,7 +748,10 @@ def _set_affinity_all_threads(cpus: list[int]) -> tuple[int, int]:
     if not os.path.isdir("/proc/self/task"):
         # No procfs to enumerate TIDs. psutil is process-wide on Windows and
         # FreeBSD; on Linux it degrades to the main thread, as before.
-        psutil.Process().cpu_affinity(cpus)
+        try:
+            psutil.Process().cpu_affinity(cpus)
+        except (OSError, psutil.Error, ValueError):
+            return 0, 1
         return 1, 1
 
     try:
@@ -839,6 +842,7 @@ def configure_cpu_affinity(device_id: int) -> None:
 
     all_cpus = list(range(psutil.cpu_count()))
 
+    split = os.getenv("TLLM_WORKER_SPLIT_SOCKET_CPUS") == "1"
     constrained_affinity = (cpu_affinity != all_cpus)
     numa_aware_affinity = os.environ.get("TLLM_NUMA_AWARE_WORKER_AFFINITY")
 
@@ -849,7 +853,7 @@ def configure_cpu_affinity(device_id: int) -> None:
             f"Worker process {pid} is affined to run on the following CPUs: "
             f"{cpu_affinity} (subset of all logical CPUs). This may harm "
             f"performance if set incorrectly.")
-        if numa_aware_affinity is None:
+        if numa_aware_affinity is None and not split:
             logger.warning(f"Worker process {pid} has constrained CPU affinity "
                            f"but `TLLM_NUMA_AWARE_WORKER_AFFINITY` is not set. "
                            f"Removing CPU affinity constraints.")
@@ -872,6 +876,11 @@ def configure_cpu_affinity(device_id: int) -> None:
         # 2-3x slower than the other ranks', so every all-reduce waits for them.
         exclude_spec = os.environ.get(WORKER_AFFINITY_EXCLUDE_ENV, "")
         numa_cpus, dropped = exclude_cpus_from_affinity(numa_cpus, exclude_spec)
+        if split:
+            from tensorrt_llm._torch.pyexecutor import host_stall
+            numa_cpus = host_stall.split_worker_cpus(device_id, numa_cpus)
+            if not numa_cpus:
+                return
         bound, attempted = _set_affinity_all_threads(numa_cpus)
         if bound == 0:
             logger.warning(

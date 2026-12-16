@@ -9,6 +9,8 @@ other thread of the process tree off all local ranks' dedicated cores. Unset, th
 The model-driven pin honors the affinity opt-out ``TLLM_NUMA_AWARE_WORKER_AFFINITY`` (any value but 1) unless
 ``TRTLLM_EXECUTOR_THREAD_PIN_CORES`` is set. Slots are assigned per physical GPU on the node, so ranks on one NUMA
 node never share cores, and the plan is reused when the executor loop is entered again.
+Set ``TRTLLM_EXECUTOR_THREAD_PIN_CORES=rank0`` to reserve the first complete core for rank 0 only.
+Set ``TLLM_WORKER_SPLIT_SOCKET_CPUS=1`` to give each GPU a separate pool on its NUMA node.
 ``TRTLLM_EXECUTOR_THREAD_PIN_RESERVE_TAIL=<k>`` (default 8) leaves the last k physical cores of each NUMA node to
 other processes (e.g. a frontend).
 """
@@ -18,6 +20,7 @@ import threading
 import time
 from typing import Dict, Optional, Set, Tuple
 
+from tensorrt_llm.llmapi.utils import WORKER_AFFINITY_MIN_CPUS
 from tensorrt_llm.logger import logger
 
 PIN_CORES_ENV = "TRTLLM_EXECUTOR_THREAD_PIN_CORES"
@@ -130,8 +133,34 @@ def _topology():
                     _read(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list")
                 )
             except OSError:
-                sib[c] = {c}
+                continue
     return numa, sib
+
+
+def _physical_cores(cpus: set[int], siblings: dict[int, set[int]]) -> list[set[int]]:
+    groups = {frozenset(g) for g in siblings.values() if g and g <= cpus}
+    return [set(g) for g in sorted(groups, key=min) if all(siblings.get(c) == g for c in g)]
+
+
+def split_worker_cpus(device_id: int, cpus: list[int]) -> list[int]:
+    """Partition before intersecting with the launcher mask so repeated calls are stable."""
+    try:
+        nodes, gpu = _node_gpu_numa(device_id)
+        node = nodes[gpu]
+        peers = sorted(i for i in nodes if nodes[i] == node)
+        numa, siblings = _topology()
+        cores = _physical_cores(set(cpus) & numa[node], siblings)
+        allowed = os.sched_getaffinity(0)
+    except (AttributeError, KeyError, OSError, ValueError):
+        return []
+    index = peers.index(gpu)
+    start = len(cores) * index // len(peers)
+    end = len(cores) * (index + 1) // len(peers)
+    pool = [core for core in cores[start:end] if core <= allowed]
+    if min(len(cores) // len(peers), len(pool)) < WORKER_AFFINITY_MIN_CPUS:
+        return []
+    _WORKER_POOLS[device_id] = set().union(*pool)
+    return sorted(_WORKER_POOLS[device_id])
 
 
 def _gpu_numa(dev_index: int) -> Optional[int]:
@@ -255,6 +284,8 @@ def _remask_loop(
 def pin_cores(model_cores: int = 0) -> int:
     """Dedicated cores for the executor thread: TRTLLM_EXECUTOR_THREAD_PIN_CORES when set, else ``model_cores``."""
     raw = os.environ.get(PIN_CORES_ENV, "").strip()
+    if raw == "rank0":
+        return 1
     return max(0, int(raw) if raw else int(model_cores))
 
 
@@ -300,6 +331,7 @@ def _node_gpu_numa(own_dev: int) -> tuple:
 # The first plan of this process, reused when the executor loop is entered again: the pinned thread's
 # own mask is then already reduced, and planning from it would take another set of cores.
 _PIN_STATE: Dict[tuple, tuple] = {}
+_WORKER_POOLS: dict[int, set[int]] = {}
 
 
 def _plan_executor_pin(ncores: int, reserve_tail: int) -> tuple:
@@ -307,11 +339,19 @@ def _plan_executor_pin(ncores: int, reserve_tail: int) -> tuple:
     import torch
 
     own_dev = torch.cuda.current_device()
-    cached = _PIN_STATE.get((ncores, reserve_tail, own_dev))
-    if cached is not None:
+    first = os.getenv(PIN_CORES_ENV, "").strip() == "rank0"
+    key = (ncores, reserve_tail, own_dev, first)
+    cached = _PIN_STATE.get(key)
+    if cached is not None and (not first or os.sched_getaffinity(0) == cached[0]):
         return cached
     allowed = os.sched_getaffinity(0)
     numa, sib = _topology()
+    if first:
+        cores = _physical_cores(allowed, sib)
+        if len(cores) < WORKER_AFFINITY_MIN_CPUS:
+            return set(), set(), allowed, "skipped (too few worker cores)"
+        _PIN_STATE[key] = (cores[0], cores[0], allowed, "rank 0 only")
+        return _PIN_STATE[key]
     online = set().union(*numa.values()) if numa else set()
     nodes = sorted(numa)
     if not nodes:
@@ -341,6 +381,8 @@ def _plan_executor_pin(ncores: int, reserve_tail: int) -> tuple:
         # Per-rank CPU masks: plan inside this rank's own allowed set, over every GPU on its node,
         # so each local GPU gets its own slot.
         same_node = {r: n for r, n in rank_numa.items() if n == own_node}
+        if allowed == _WORKER_POOLS.get(own_dev):
+            same_node = {own_gpu: own_node}
         same_node.setdefault(own_gpu, own_node)
         plan = plan_pin(
             allowed,
@@ -360,7 +402,7 @@ def _plan_executor_pin(ncores: int, reserve_tail: int) -> tuple:
     )
     state = (dedicated, exclude, allowed, description)
     if dedicated:
-        _PIN_STATE[(ncores, reserve_tail, own_dev)] = state
+        _PIN_STATE[key] = state
     return state
 
 
@@ -395,7 +437,11 @@ def pin_executor_thread(
         name="executor-pin-remask",
         daemon=True,
     )
-    t.start()
+    try:
+        t.start()
+    except RuntimeError:
+        os.sched_setaffinity(0, allowed)
+        raise
     return f"cpus={format_cpulist(dedicated)} {description}", t
 
 
@@ -418,6 +464,9 @@ def arm_executor_thread(executor) -> None:
         return
     from tensorrt_llm.llmapi.utils import worker_affinity_managed
 
+    rank0 = os.getenv(PIN_CORES_ENV, "").strip() == "rank0"
+    if rank0 and (rank != 0 or not worker_affinity_managed()):
+        return
     if not os.environ.get(PIN_CORES_ENV, "").strip() and not worker_affinity_managed():
         logger.info(
             f"Executor thread pinning skipped on rank {rank}: TLLM_NUMA_AWARE_WORKER_AFFINITY="
@@ -443,7 +492,7 @@ def arm_executor_thread(executor) -> None:
         pin, executor._pin_remask_thread = pin_executor_thread(
             ncores, stop=executor._pin_remask_stop
         )
-    except (OSError, RuntimeError, ValueError) as error:
+    except (AttributeError, OSError, RuntimeError, ValueError) as error:
         logger.warning(f"Executor thread pinning failed on rank {rank}: {error}")
         return
     logger.info(f"Executor thread pinning on rank {rank}: {pin}")
