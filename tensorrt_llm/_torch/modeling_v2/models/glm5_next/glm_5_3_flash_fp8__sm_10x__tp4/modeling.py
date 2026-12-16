@@ -81,8 +81,11 @@ from .ops.comm.sp_collectives import (
     sp_reducescatter,
     sp_vocab_allgather,
 )
+from .ops.gemm.fp8_head_gemm import MAX_ROWS as _FP8_HEAD_MAX_ROWS
+from .ops.gemm.fp8_head_gemm import fp8_head_gemm
 from .ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
 from .ops.moe.prefill_moe import PrefillMoeWorkspace
+from .ops.quantization.fp8_head import empty_head_copy, quantize_head_into
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
 from .ops.spec.window_embedding import window_embedding
 from .refit import WeightRefit
@@ -671,6 +674,17 @@ def _head_logits(x: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
     return lm_head.local_logits(x)
 
 
+def _draft_logits(
+    core: "Glm53FlashFp8Sm10xTp4Core", x: torch.Tensor, lm_head: nn.Module
+) -> torch.Tensor:
+    """This rank's vocabulary shard of the draft logits of ``x``: BF16 from the head's FP8 copy
+    (``draft_lm_head_dtype: mxfp8``) for up to ``fp8_head_gemm``'s rows, the head's own logits
+    otherwise."""
+    if core.draft_head is not None and x.shape[0] <= _FP8_HEAD_MAX_ROWS:
+        return fp8_head_gemm(x.contiguous(), *core.draft_head)
+    return _head_logits(x, lm_head)
+
+
 def _mtp_own_columns(
     core: "Glm53FlashFp8Sm10xTp4Core", input_ids: torch.Tensor, hidden_states: torch.Tensor
 ) -> torch.Tensor:
@@ -711,6 +725,10 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         mtp = spec is not None and spec.spec_dec_mode.is_mtp_one_model()
         self.text_config = text_config
         self.use_rejection_sampling = mtp and spec.use_rejection_sampling
+        # draft_lm_head_dtype: mxfp8 gives the draft passes an FP8 copy of the head shard:
+        # (codes, scales) of ``ops/quantization/fp8_head``, made at load and kept current by refit.
+        self._fp8_draft_head = mtp and spec.draft_lm_head_dtype == "mxfp8"
+        self.draft_head: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self.dims = Dims.from_config(
             text_config,
             model_config.mapping,
@@ -733,6 +751,9 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
     def load(self, weights: Mapping[str, Any], lm_head_weight: torch.Tensor) -> None:
         device = torch.device("cuda", torch.cuda.current_device())
         self.w = _weights.load_model_weights(weights, self.dims, lm_head_weight, device)
+        if self._fp8_draft_head:
+            self.draft_head = empty_head_copy(*lm_head_weight.shape, device)
+            quantize_head_into(lm_head_weight, *self.draft_head)
 
     @torch.no_grad()
     def post_load_weights(self) -> None:
@@ -785,6 +806,12 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
             )
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
+        if self.draft_head is not None:
+            # A draft pass has one row per request; compile its kernels now rather than at the
+            # first step of a new request count.
+            config = self.model_config
+            rows = max([config.max_batch_size or 0, *config.cuda_graph_batch_sizes])
+            fp8_head_gemm.precompile(*self.draft_head, rows or _FP8_HEAD_MAX_ROWS)
 
     def select_target(self, attn_metadata: AttentionMetadata) -> "PrefillTarget | DecodeTarget":
         """A step with any context row is the prefill target's (mixed steps included); a
@@ -913,10 +940,11 @@ class MTPLayer:
     """The checkpoint's MTP layer as the speculative worker drives it: ``__call__`` runs the
     layer (whose output is already ``shared_head.norm``-ed, unlike DeepSeek's) and
     ``shared_head`` projects it, without another norm, to this rank's vocabulary shard of
-    the draft logits. The worker gathers the vocabulary for rejection sampling and only
-    the local maxima for greedy drafts. The draft loop's first step hands the rows it reads
-    as ``pick_rows`` (``draft_layer_picks_rows``): the attention runs on every row, the FFN and
-    the norms on those rows."""
+    the draft logits: through the head, or with ``draft_lm_head_dtype: mxfp8`` through the
+    head's FP8 copy (``_draft_logits``). The worker gathers the vocabulary for rejection sampling
+    and only the local maxima for greedy drafts. The draft loop's first step hands the rows it
+    reads as ``pick_rows`` (``draft_layer_picks_rows``): the attention runs on every row, the FFN
+    and the norms on those rows."""
 
     #: The layer takes ``pick_rows`` (``speculative.interface.draft_layer_picks_rows``).
     supports_pick_rows = True
@@ -955,7 +983,7 @@ class MTPLayer:
         if not return_context_logits:
             last = torch.cumsum(attn_metadata.seq_lens_cuda, dim=0, dtype=torch.long) - 1
             hidden_states = hidden_states[last]
-        return _head_logits(hidden_states, lm_head)
+        return _draft_logits(self.core, hidden_states, lm_head)
 
 
 class DraftModel:
@@ -1100,7 +1128,9 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
             self.model.load(weights, self.lm_head.weight)
             return
         if self._refit is None:
-            self._refit = WeightRefit(self.model.w, self.model.dims, self.lm_head.weight)
+            self._refit = WeightRefit(
+                self.model.w, self.model.dims, self.lm_head.weight, self.model.draft_head
+            )
         self._refit.load(weights, partial=allow_partial_loading)
 
     def post_load_weights(self) -> None:

@@ -15,6 +15,12 @@ from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x_
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.layers.ffn import (  # noqa: E501
     MoeWeights,
 )
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.quantization.fp8_head import (  # noqa: E501
+    dequantize_head,
+    empty_head_copy,
+    quantize_head_into,
+    scale_bytes,
+)
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.quantization.refit import (  # noqa: E501
     quantize_into,
 )
@@ -277,6 +283,73 @@ def test_refit_keeps_frozen_draft_and_accepts_explicit_draft_weights() -> None:
     refit.load({draft + "eh_proj.weight": new})
     refit.finalize()
     assert torch.equal(model.mtp.eh_proj, new[:, 128:192])
+
+
+def _bytes(copy: tuple[torch.Tensor, torch.Tensor]) -> list[torch.Tensor]:
+    codes, scales = copy
+    return [codes.view(torch.uint8).clone(), scale_bytes(scales)]
+
+
+@pytest.mark.cpu_only
+def test_lm_head_refit_requantizes_the_fp8_draft_head_in_place() -> None:
+    """The draft passes' FP8 copy of the head follows a refit of ``lm_head.weight``, in the storage
+    CUDA graphs captured, and is left alone by a refit of other tensors."""
+    head = torch.empty((4, 128), dtype=torch.bfloat16)
+    model = load_model_weights(_checkpoint(0), _DIMS, head, head.device)
+    copy = empty_head_copy(*head.shape, head.device)
+    quantize_head_into(head, *copy)
+    pointers = [t.data_ptr() for t in copy]
+    refit = WeightRefit(model, _DIMS, head, copy)
+    before = _bytes(copy)
+    refit.load({TEXT_PREFIX + "norm.weight": torch.zeros_like(model.final_norm)})
+    refit.finalize()
+    assert all(torch.equal(a, b) for a, b in zip(_bytes(copy), before))
+    new = (4 * torch.randn(16, 128, generator=torch.Generator().manual_seed(5))).bfloat16()
+    refit.begin()
+    refit.load({"lm_head.weight": new})
+    refit.finalize()
+    shard = new[8:12]
+    assert torch.equal(head, shard)
+    assert [t.data_ptr() for t in copy] == pointers
+    expected = empty_head_copy(*head.shape, head.device)
+    quantize_head_into(shard, *expected)
+    assert all(torch.equal(a, b) for a, b in zip(_bytes(copy), _bytes(expected)))
+    assert not all(torch.equal(a, b) for a, b in zip(_bytes(copy), before))
+    torch.testing.assert_close(dequantize_head(*copy), shard.float(), rtol=2**-4, atol=2**-14)
+
+
+@pytest.mark.cpu_only
+def test_fp8_head_copy_takes_the_smallest_power_of_two_per_block() -> None:
+    """Each 128 x 128 block is scaled by the smallest power of two s with amax <= 448 s, its codes
+    are e4m3(w / s) without saturation, and the scale bytes repeat over the block's rows, four K
+    blocks per word: a partial last row block, a fifth K block in a second word, an all-zero block,
+    and block maxima at and just above 448 times a power of two."""
+    g = torch.Generator().manual_seed(3)
+    w = torch.randn(208, 640, generator=g).bfloat16()
+    w[128:, 128:256] = 0
+    w[0, 0] = 448 * 2.0**-3
+    w[0, 300] = 448 * 2.0**-3 * (1 + 2.0**-7)
+    codes, scales = empty_head_copy(208, 640, w.device)
+    quantize_head_into(w, codes, scales)
+    assert scales.shape == (208, 2) and scales.stride() == (1, 208)
+    raw = scale_bytes(scales)
+    assert not raw[:, 5:].any()
+    exponents = raw[:, :5].to(torch.int32) - 127
+    assert torch.equal(exponents, exponents[::128].repeat_interleave(128, dim=0)[:208])
+    assert exponents[0, 0] == -3 and exponents[0, 2] == -2 and exponents[128, 1] == -127
+    blocks = torch.nn.functional.pad(w.float(), (0, 0, 0, 48)).view(2, 128, 5, 128)
+    amax = blocks.abs().amax(dim=(1, 3))
+    scale = torch.pow(2.0, exponents[::128].double())
+    live = amax > 0
+    assert torch.all(amax.double() <= 448 * scale)
+    assert torch.all(amax.double()[live] > 224 * scale[live])
+    per_element = scale.float().repeat_interleave(128, 0)[:208].repeat_interleave(128, 1)
+    expected = (w.float() / per_element).to(torch.float8_e4m3fn)
+    assert torch.equal(codes.view(torch.uint8), expected.view(torch.uint8))
+    assert codes.float().abs().max() <= 448
+    # E4M3 rounds to 2^-4 relative; below its normal range to half a subnormal step, 2^-10 s with
+    # s <= 2^-2 here.
+    torch.testing.assert_close(dequantize_head(codes, scales), w.float(), rtol=2**-4, atol=2**-12)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device")

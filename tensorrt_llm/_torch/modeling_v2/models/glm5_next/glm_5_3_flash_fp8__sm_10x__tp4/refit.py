@@ -19,6 +19,7 @@ from .dims import TEXT_PREFIX, Dims
 from .layers.ffn import DenseMlpWeights, GatedWeights, MoeWeights
 from .layers.kda import KdaWeights
 from .layers.mla import MlaWeights
+from .ops.quantization.fp8_head import quantize_head_into
 from .ops.quantization.refit import quantize_into
 from .weights import VISION_PREFIX, ModelWeights
 
@@ -34,10 +35,22 @@ class _Operand:
 
 
 class WeightRefit:
-    """Write HF buckets to the live TP shard and refresh derived operands at finalization."""
+    """Write HF buckets to the live TP shard and refresh derived operands at finalization.
 
-    def __init__(self, weights: ModelWeights, dims: Dims, lm_head: torch.Tensor) -> None:
+    ``draft_head``: the FP8 copy of ``lm_head`` the draft passes read (``ops/quantization/fp8_head``),
+    quantized again in place when ``lm_head.weight`` was written."""
+
+    def __init__(
+        self,
+        weights: ModelWeights,
+        dims: Dims,
+        lm_head: torch.Tensor,
+        draft_head: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> None:
         self.dims = dims
+        self._lm_head = lm_head
+        self._draft_head = draft_head
+        self._head_dirty = False
         self._operands: dict[str, _Operand] = {
             TEXT_PREFIX + "embed_tokens.weight": _Operand(weights.embed),
             TEXT_PREFIX + "norm.weight": _Operand(weights.final_norm),
@@ -243,6 +256,8 @@ class WeightRefit:
             owner = self._derived.get(name)
             if owner is not None:
                 self._dirty[id(owner)] = owner
+            elif name == "lm_head.weight":
+                self._head_dirty = True
 
     @torch.inference_mode()
     def finalize(self) -> None:
@@ -274,3 +289,6 @@ class WeightRefit:
                     first.copy_(up)
                     second.copy_(gate)
         self._dirty.clear()
+        if self._head_dirty and self._draft_head is not None:
+            quantize_head_into(self._lm_head, *self._draft_head)
+        self._head_dirty = False

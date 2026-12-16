@@ -439,8 +439,9 @@ def _fp8_speculation_refused(spec_config: Optional[DecodingBaseConfig]) -> list[
 
     It drafts with the checkpoint's own MTP layer, driven by the engine's one-model MTP-Eagle
     worker with a fixed linear chain of three or four drafts. Both strict acceptance and
-    rejection sampling score the emitted tokens from the target distribution. A separate
-    checkpoint, a draft tree and alternate draft weight formats require different operands.
+    rejection sampling score the emitted tokens from the target distribution. Its draft passes
+    project with the target's LM head or, with ``draft_lm_head_dtype: mxfp8``, with an FP8 copy
+    of it. A separate checkpoint, a draft tree and an NVFP4 draft MoE require different operands.
     """
     if spec_config is None:
         return []
@@ -462,9 +463,6 @@ def _fp8_speculation_refused(spec_config: Optional[DecodingBaseConfig]) -> list[
         and spec_config.acceptance_rate_threshold is not None,
         "relaxed acceptance": spec_config.use_relaxed_acceptance_for_thinking,
         "a separate speculative checkpoint": spec_config.speculative_model is not None,
-        f"draft_lm_head_dtype={spec_config.draft_lm_head_dtype} (only auto)": (
-            spec_config.draft_lm_head_dtype != "auto"
-        ),
         f"draft_moe_dtype={spec_config.draft_moe_dtype} (only auto)": spec_config.draft_moe_dtype
         != "auto",
         f"draft MoE backend {spec_config.moe_backend}": spec_config.moe_backend is not None,

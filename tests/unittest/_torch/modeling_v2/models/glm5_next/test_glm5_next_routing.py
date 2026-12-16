@@ -411,7 +411,6 @@ def test_fp8_target_is_built_only_when_modeling_v2_is_set():
         (_mtp3(use_dynamic_tree=True), "a dynamic draft tree"),
         (_mtp3(max_total_draft_tokens=6), "draft trees"),
         (_mtp3(speculative_model="/draft"), "a separate speculative checkpoint"),
-        (_mtp3(draft_lm_head_dtype="mxfp8"), r"draft_lm_head_dtype=mxfp8 \(only auto\)"),
         (_mtp3(moe_backend="CUTLASS"), "draft MoE backend CUTLASS"),
         (_mtp3(draft_len_schedule={8: 3, 32: 2}), "a draft-length schedule"),
         (MTPDecodingConfig(max_draft_len=3, max_concurrency=16), "a draft-length schedule"),
@@ -434,7 +433,6 @@ def test_fp8_target_is_built_only_when_modeling_v2_is_set():
         "dynamic-tree",
         "static-tree",
         "draft-checkpoint",
-        "mxfp8-draft-head",
         "draft-moe-backend",
         "draft-length-schedule",
         "max-concurrency",
@@ -447,6 +445,14 @@ def test_fp8_target_is_built_only_when_modeling_v2_is_set():
 )
 def test_fp8_drafter_options_it_does_not_build_are_declined(spec_config, missed):
     _fp8_declined(_fp8_config(spec_config), _fp8_llm_args, missed)
+
+
+@pytest.mark.parametrize("rejection", [False, True], ids=["strict", "rejection-sampling"])
+def test_fp8_mxfp8_draft_head_routes_to_the_fp8_target(rejection: bool) -> None:
+    """The draft passes project with the target's FP8 copy of its LM head."""
+    spec = _mtp3(draft_lm_head_dtype="mxfp8", use_rejection_sampling=rejection)
+    llm_args = _fp8_llm_args("require")
+    assert _qualified(modeling_v2_resolve(_fp8_config(spec), llm_args)) == _FP8
 
 
 @pytest.mark.parametrize(

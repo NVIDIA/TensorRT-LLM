@@ -117,7 +117,7 @@ speculative_config:
   use_relaxed_acceptance_for_thinking: false
 ```
 
-Leave both draft weight formats on `auto`. For each generated token, request the
+Leave `draft_moe_dtype` on `auto`. For each generated token, request the
 target model's log probability with `logprobs=0` and `logprobs_simple_format=True`.
 At temperature 1 without filters, the raw log probability matches the sampling
 distribution. If only temperature changes, use `logprobs_mode="processed"` and apply
@@ -128,6 +128,19 @@ does not support processed log probabilities with top-k or top-p filtering.
 accumulator, so the logits that the log probabilities come from are never rounded to
 BF16. On 4x GB300 it leaves the step times unchanged within noise, and greedy outputs
 of a set of long prompts match the BF16 head token for token.
+
+`draft_lm_head_dtype: mxfp8` projects the draft passes with an FP8 copy of each GPU's
+LM head shard instead of the head itself: E4M3 with one power-of-two scale per 128 x 128
+block (an MXFP8 weight whose 32-wide scales are uniform over each block), about 160 MB per
+GPU. The copy is made at load and written again in place after every weight update of
+`lm_head.weight`. The GEMM quantizes the draft rows to MXFP8 and returns BF16 logits.
+A draft pass then reads half the bytes: on 4x GB300 its GEMM takes 25 to 28 us for up to
+96 requests instead of the BF16 head's 44 to 54 us. The drafts come from slightly
+different logits, which changes which drafts are proposed and how many are accepted, but
+not the distribution of the emitted tokens or the greedy outputs: the target head and its
+log probabilities stay as they are. In multi-turn rollouts at temperature 1, the expected
+acceptance of each draft position, computed for both heads on the same positions, differed
+by less than 1e-4. Draft passes of more than 256 requests use the head.
 
 With rejection sampling, the MTP worker samples and verifies with this target's kernels:
 
@@ -216,6 +229,8 @@ either a BF16 or FP32 weight, or an E4M3 weight and its FP32 `weight_scale_inv`.
 EP1 slices the intermediate before quantizing. EP4 accepts full expert tensors on the
 owning rank and skips the other ranks' expert keys. Shared projections keep their TP split. Weight and scale may arrive in
 separate buckets. Omitted projections, including a frozen MTP layer, keep their values.
+With `draft_lm_head_dtype: mxfp8`, `finalize_weight_update()` also writes the FP8 copy
+of an updated `lm_head.weight` in place.
 
 Use the worker's weight-update lifecycle on all ranks inside one executor control
 action. Call `begin_weight_update()` once, `model_loader.reload(model, bucket,
