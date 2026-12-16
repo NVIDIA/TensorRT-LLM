@@ -93,6 +93,14 @@ class PassGraphPool:
     def release(
         self, *, release_nccl_window_owners: bool = True, abandon_nccl_window_owners: bool = False
     ) -> None:
+        """Release one pass holder and finalize NCCL window ownership on the last release.
+
+        Args:
+            release_nccl_window_owners: Release shared NCCL window ownership on
+                the final holder release unless the pool was abandoned.
+            abandon_nccl_window_owners: Mark the pool abandoned so the final
+                holder release drops ownership without collective release.
+        """
         if abandon_nccl_window_owners:
             self._abandoned = True
         self._holders -= 1
@@ -165,6 +173,12 @@ class _PassGraph:
     def reset(
         self, *, release_nccl_window_owners: bool = True, abandon_nccl_window_owners: bool = False
     ) -> None:
+        """Reset captured graphs and release this pass's hold on the shared pool.
+
+        Args:
+            release_nccl_window_owners: Forwarded to ``PassGraphPool.release``.
+            abandon_nccl_window_owners: Forwarded to ``PassGraphPool.release``.
+        """
         for captured in self._graphs.values():
             captured.graph.reset()
         self._graphs.clear()

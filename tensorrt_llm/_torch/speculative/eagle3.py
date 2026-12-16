@@ -165,8 +165,6 @@ class Eagle3ResourceManager(BaseResourceManager):
     def shutdown(self):
         if self.sa_manager is not None:
             self.sa_manager.shutdown()
-        self.hidden_states = None
-        self.batch_indices_cuda = None
 
     def get_max_resource_count(self) -> int:
         return self.max_num_requests
@@ -221,11 +219,6 @@ class Eagle3OneModelDynamicTreeResourceManager(BaseResourceManager):
 
     def get_needed_resource_to_completion(self, request: LlmRequest):
         return 0
-
-    def shutdown(self):
-        self.hidden_states = None
-        self.batch_indices_cuda = None
-        self.spec_tree_manager = None
 
 
 def _get_eagle3_default_capture_layers(num_layers: int):

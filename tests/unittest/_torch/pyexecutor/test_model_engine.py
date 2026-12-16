@@ -260,7 +260,7 @@ class GraphOwnerTeardownTestCase(unittest.TestCase):
                 self.assertEqual(engine.method_calls, expected)
 
     @pytest.mark.cpu_only
-    def test_teardown_releases_dflash_dsv41_peft_and_spec_manager_resources(self) -> None:
+    def test_teardown_releases_dflash_dsv41_peft_and_preserves_reusable_spec_managers(self) -> None:
         from tensorrt_llm._torch.models.deepseekv41_decoder_graph import PassGraphPool, _PassGraph
         from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41Model
         from tensorrt_llm._torch.pyexecutor.resource_manager import PeftCacheManager
@@ -365,7 +365,7 @@ class GraphOwnerTeardownTestCase(unittest.TestCase):
             self.assertEqual(abandoned_owners, [handle])
             self.assertFalse(shared_pool._abandoned)
 
-        # 3. PeftCacheManager, Eagle3, and MTP shutdown() explicitly drop GPU/C++ resource handles.
+        # 3. PeftCacheManager drops C++ handles on shutdown; cross-phase spec managers stay reusable.
         peft = object.__new__(PeftCacheManager)
         peft.impl = object()
         peft._batch_peft_table = {1: []}
@@ -377,32 +377,38 @@ class GraphOwnerTeardownTestCase(unittest.TestCase):
         self.assertIsNone(peft._batch_peft_table)
         self.assertIsNone(lora_mgr._cpp_peft_cache_manager)
 
+        e3_hidden = torch.empty(4)
+        e3_indices = torch.empty(4)
         e3 = object.__new__(Eagle3ResourceManager)
         e3.sa_manager = Mock()
-        e3.hidden_states = torch.empty(4)
-        e3.batch_indices_cuda = torch.empty(4)
+        e3.hidden_states = e3_hidden
+        e3.batch_indices_cuda = e3_indices
         e3.shutdown()
         e3.sa_manager.shutdown.assert_called_once_with()
-        self.assertIsNone(e3.hidden_states)
-        self.assertIsNone(e3.batch_indices_cuda)
+        self.assertIs(e3.hidden_states, e3_hidden)
+        self.assertIs(e3.batch_indices_cuda, e3_indices)
 
+        e3_tree_hidden = torch.empty(4)
+        e3_tree_indices = torch.empty(4)
+        e3_tree_mgr = object()
         e3_tree = object.__new__(Eagle3OneModelDynamicTreeResourceManager)
-        e3_tree.hidden_states = torch.empty(4)
-        e3_tree.batch_indices_cuda = torch.empty(4)
-        e3_tree.spec_tree_manager = object()
+        e3_tree.hidden_states = e3_tree_hidden
+        e3_tree.batch_indices_cuda = e3_tree_indices
+        e3_tree.spec_tree_manager = e3_tree_mgr
         e3_tree.shutdown()
-        self.assertIsNone(e3_tree.hidden_states)
-        self.assertIsNone(e3_tree.batch_indices_cuda)
-        self.assertIsNone(e3_tree.spec_tree_manager)
+        self.assertIs(e3_tree.hidden_states, e3_tree_hidden)
+        self.assertIs(e3_tree.batch_indices_cuda, e3_tree_indices)
+        self.assertIs(e3_tree.spec_tree_manager, e3_tree_mgr)
 
+        mtp_pool = torch.empty(4)
         mtp = object.__new__(MTPHiddenStatesManager)
         mtp.slot_manager = Mock()
         mtp.sa_manager = Mock()
-        mtp.mtp_past_hidden_states_pool = torch.empty(4)
+        mtp.mtp_past_hidden_states_pool = mtp_pool
         mtp.shutdown()
         mtp.slot_manager.shutdown.assert_called_once_with()
         mtp.sa_manager.shutdown.assert_called_once_with()
-        self.assertIsNone(mtp.mtp_past_hidden_states_pool)
+        self.assertIs(mtp.mtp_past_hidden_states_pool, mtp_pool)
 
 
 class DecoderForwardTestCase(unittest.TestCase):
@@ -1138,9 +1144,11 @@ class ModelEngineTestCase(unittest.TestCase):
             context_promotion_supported=True,
         )
         decoder._metadata = SimpleNamespace(attn_metadata=Mock(), spec_metadata=Mock())
+        from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
         h2d_cache = Mock()
         host_uploader = Mock()
-        spec_worker = Mock()
+        spec_worker = Mock(spec=DFlashWorker)
         decoder._h2d_cache = h2d_cache
         decoder._host_uploader = host_uploader
         decoder._model = SimpleNamespace(spec_worker=spec_worker)
@@ -1160,8 +1168,7 @@ class ModelEngineTestCase(unittest.TestCase):
         self.assertIsNone(decoder.spec_metadata)
         spec_worker.release_ctx_buffers.assert_not_called()
 
-        # Terminal release (release_model_owned_graphs=True) also releases spec worker ctx buffers
-        # and model-owned DeepSeek-V4.1 PassGraphPool graphs.
+        # Terminal release (release_model_owned_graphs=True) also releases spec worker ctx buffers.
         engine.release_executor_resources(release_model_owned_graphs=True)
         spec_worker.release_ctx_buffers.assert_called_once_with()
 

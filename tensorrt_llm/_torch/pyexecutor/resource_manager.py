@@ -345,7 +345,12 @@ class BaseResourceManager(ABC):
         pass
 
     def shutdown(self):
-        pass
+        """Release per-phase state while keeping cross-phase managers reusable.
+
+        Called both after KV-cache estimation (``release_resources()``) and on
+        terminal executor close; cross-phase managers such as speculative
+        resource managers are reused across phases and must stay usable.
+        """
 
 
 def get_pp_layers(
@@ -3586,7 +3591,7 @@ class PeftCacheManager(BaseResourceManager):
 
     def shutdown(self):
         self._batch_peft_table = None
-        if getattr(self, "_lora_manager", None) is not None:
+        if self._lora_manager is not None:
             self._lora_manager._cpp_peft_cache_manager = None
             self._lora_manager = None
         self.impl = None

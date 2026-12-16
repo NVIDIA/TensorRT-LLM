@@ -1190,11 +1190,12 @@ class ModelEngine:
             )
 
     def release_executor_resources(self, *, release_model_owned_graphs: bool) -> None:
-        """Release CUDA graphs and attention metadata bound to the executor's
-        resource managers, before those managers shut down.
+        """Release CUDA graphs and metadata bound to the executor's resource managers.
 
-        ``release_model_owned_graphs`` also clears graphs captured inside the
-        model's own modules; the KV cache estimation shutdown keeps them.
+        Clears ``attn_metadata`` and ``spec_metadata`` on the decoder runner.
+        When ``release_model_owned_graphs`` is True, also clears graphs owned by
+        model modules and releases spec-worker context buffers; the KV-cache
+        estimation shutdown passes False to keep them.
         """
         if release_model_owned_graphs:
             self._release_model_owned_cuda_graphs()
@@ -1202,11 +1203,10 @@ class ModelEngine:
         if isinstance(self._runner, DecoderRunner):
             self._runner.attn_metadata = None
             self._runner.spec_metadata = None
-            if release_model_owned_graphs and getattr(self._runner, "_model", None) is not None:
+            if release_model_owned_graphs:
                 spec_worker = self._get_spec_worker()
-                release_ctx = getattr(spec_worker, "release_ctx_buffers", None)
-                if callable(release_ctx):
-                    release_ctx()
+                if spec_worker is not None:
+                    spec_worker.release_ctx_buffers()
 
     def unwrap_compiled_model_for_refit(self) -> None:
         """Release compiled state before refit.

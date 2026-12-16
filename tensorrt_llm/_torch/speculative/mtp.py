@@ -122,7 +122,6 @@ class MTPHiddenStatesManager(BaseResourceManager):
         self.slot_manager.shutdown()
         if self.sa_manager is not None:
             self.sa_manager.shutdown()
-        self.mtp_past_hidden_states_pool = None
 
     def get_max_resource_count(self) -> int:
         return self.max_num_requests
