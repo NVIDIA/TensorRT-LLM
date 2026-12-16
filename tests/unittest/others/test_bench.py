@@ -1027,6 +1027,13 @@ def test_mistral_native_checkpoint_leaves_avg_seq_len_unset(tmp_path: Path) -> N
     assert "avg_seq_len" not in kv_cache_config
 
 
+def test_model_kwargs_leave_avg_seq_len_unset(tmp_path: Path) -> None:
+    kv_cache_config = _kv_cache_config(
+        tmp_path, _QWEN3_5_CONFIG, "model_kwargs:\n  max_position_embeddings: 400\n"
+    )
+    assert "avg_seq_len" not in kv_cache_config
+
+
 def test_hybrid_model_with_pool_ratio_leaves_avg_seq_len_unset(tmp_path: Path) -> None:
     kv_cache_config = _kv_cache_config(
         tmp_path, _QWEN3_5_CONFIG, "kv_cache_config:\n  pool_ratio: [1.0]\n"
@@ -1092,3 +1099,29 @@ def test_allow_long_max_model_len_keeps_the_context_cap_without_a_max_seq_len(
     pretrained_config = SimpleNamespace(**{**vars(_QWEN3_5_CONFIG), "max_position_embeddings": 400})
     kv_cache_config = _kv_cache_config(tmp_path, pretrained_config, "max_seq_len: null\n")
     assert kv_cache_config["avg_seq_len"] == 400
+
+
+@pytest.mark.parametrize(
+    "process_value,override_value,expected",
+    [
+        (None, "1", 456),
+        ("1", "0", 400),
+    ],
+    ids=["override_allows", "override_disallows"],
+)
+def test_env_overrides_decide_the_model_context_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_value: str | None,
+    override_value: str,
+    expected: int,
+) -> None:
+    # The runtime applies the YAML's env_overrides before it clamps max_seq_len.
+    if process_value is None:
+        monkeypatch.delenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+    else:
+        monkeypatch.setenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", process_value)
+    pretrained_config = SimpleNamespace(**{**vars(_QWEN3_5_CONFIG), "max_position_embeddings": 400})
+    yaml_text = f"env_overrides:\n  TLLM_ALLOW_LONG_MAX_MODEL_LEN: '{override_value}'\n"
+    kv_cache_config = _kv_cache_config(tmp_path, pretrained_config, yaml_text, max_seq_len=4096)
+    assert kv_cache_config["avg_seq_len"] == expected

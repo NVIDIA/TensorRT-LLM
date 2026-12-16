@@ -183,11 +183,16 @@ def dspark_layer_window_size(use_swa: bool, swa_window: int,
     return (swa_window - 1, swa_window - 1)
 
 
-def allow_long_max_model_len() -> bool:
+def allow_long_max_model_len(value: Optional[str] = None) -> bool:
     """Whether ``TLLM_ALLOW_LONG_MAX_MODEL_LEN`` keeps a ``max_seq_len`` above
-    the model's context instead of clamping it."""
-    return os.getenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN",
-                     "0").lower() in ("1", "true", "yes", "y")
+    the model's context instead of clamping it.
+
+    Args:
+        value: The variable's value to check; None reads the environment.
+    """
+    if value is None:
+        value = os.getenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", "0")
+    return str(value).lower() in ("1", "true", "yes", "y")
 
 
 def infer_max_seq_len_from_config(pretrained_config) -> int:

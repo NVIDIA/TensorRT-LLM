@@ -93,7 +93,9 @@ def _effective_max_seq_len(llm_args_dict: dict, params: dict,
     The bench passes the CLI value, else the dataset's longest sequence; a
     YAML ``max_seq_len`` overrides the latter. The runtime then uses the
     model's context length when the value is None, and clamps a larger value
-    to it unless ``TLLM_ALLOW_LONG_MAX_MODEL_LEN`` keeps it.
+    to it unless ``TLLM_ALLOW_LONG_MAX_MODEL_LEN`` keeps it. The YAML's
+    ``env_overrides`` sets that variable for the run, so its value there
+    takes precedence over this process's environment.
     """
     if params.get("max_seq_len") is not None:
         max_seq_len = params["max_seq_len"]
@@ -105,7 +107,10 @@ def _effective_max_seq_len(llm_args_dict: dict, params: dict,
     if max_seq_len is None:
         return context_len
     max_seq_len = int(max_seq_len)
-    if max_seq_len > context_len and not allow_long_max_model_len():
+    env_overrides = llm_args_dict.get("env_overrides") or {}
+    allow_long = allow_long_max_model_len(
+        env_overrides.get("TLLM_ALLOW_LONG_MAX_MODEL_LEN"))
+    if max_seq_len > context_len and not allow_long:
         return context_len
     return max_seq_len
 
@@ -123,7 +128,9 @@ def _default_avg_seq_len(
     ``pool_ratio``. It is capped at the ``max_seq_len`` the runtime will
     use, since KV cache manager v2 rejects a larger value. Mistral-native
     checkpoints hold no hybrid model, and multimodal datasets have no known
-    input lengths, so neither gets a default.
+    input lengths, so neither gets a default. Nor does a YAML that sets
+    ``model_kwargs``, which can change the model's context length after the
+    checkpoint config read here.
 
     Returns:
         The default ``avg_seq_len``, or None when no default applies.
@@ -145,6 +152,11 @@ def _default_avg_seq_len(
         logger.info(
             "Leaving kv_cache_config.avg_seq_len to the runtime: the input "
             "lengths of a multimodal dataset are not known before the run.")
+        return None
+    if llm_args_dict.get("model_kwargs"):
+        logger.info(
+            "Leaving kv_cache_config.avg_seq_len to the runtime: model_kwargs "
+            "can change the model's context length.")
         return None
     max_seq_len = _effective_max_seq_len(llm_args_dict, params,
                                          dataset_metadata, pretrained_config)
