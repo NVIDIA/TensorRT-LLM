@@ -1360,6 +1360,16 @@ def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager()
         worst = 0.0
         for r in sorted({*range(0, rows, 7), 1}):  # a spread of rows from both groups, and row 1
             pages = torch.tensor(page_tables[r], device=dev)
+            # The step writes the new token's K and V (no RoPE here) into the last slot.
+            slot_page, slot = page_tables[r][(kv_lens[r] - 1) // tpb], (kv_lens[r] - 1) % tpb
+            k_cols = qkv[r, heads * head_dim : (heads + kv_heads) * head_dim]
+            v_cols = qkv[r, (heads + kv_heads) * head_dim :]
+            assert torch.equal(draft_pool[slot_page, 0, :, slot], k_cols.view(kv_heads, head_dim)), (
+                f"row {r}: the new token's K was not written"
+            )
+            assert torch.equal(draft_pool[slot_page, 1, :, slot], v_cols.view(kv_heads, head_dim)), (
+                f"row {r}: the new token's V was not written"
+            )
             kv = draft_pool[pages].permute(0, 3, 1, 2, 4).reshape(-1, 2, kv_heads, head_dim)
             kv = kv[: kv_lens[r]].float()
             qr = q[r].float().view(kv_heads, -1, head_dim)
@@ -1609,29 +1619,48 @@ def _eagle3_llm(model, prompts, n, max_tokens, draft_len, block_reuse=True):
 @pytest.mark.threadleak(enabled=False)
 def test_eagle3_n_sampling_with_library_keeps_acceptance_e2e(model):
     """EAGLE-3 (3 draft tokens) with n-sample requests, CUDA graphs on: with the library forced open
-    every child produces its tokens and the mean accepted length stays within 5% of the run without
-    the library."""
+    every child produces its tokens and the mean accepted length matches the run without the library.
+
+    At temperature 1 the two kernels round differently in bf16, so the sampled streams diverge and
+    the accepted length of one run is dominated by how many of its few sequences fall into
+    repetitive text. It varies by about 9% between seeds, so a single run cannot be held to 5%. The
+    comparison pools the seeds of one engine and allows the larger of 5% and three standard errors
+    of the difference of the two means.
+    """
     from tensorrt_llm import SamplingParams
 
     prompts = [[1024 + ((29 * i + 7 * p) % 50000) for p in range(900 - 100 * i)] for i in range(2)]
-    n, max_tokens = 8, 96
+    n, max_tokens, seeds = 8, 96, range(1, 9)
 
     def run(env):
+        """The accepted length (accepted drafts + 1 per request) of each seed on one engine."""
+        per_seed = []
         with _env(env):
             llm = _eagle3_llm(model, prompts, n, max_tokens, 3, block_reuse=False)
             with _accepted_drafts() as counts, llm:
-                sampling = SamplingParams(
-                    n=n, temperature=1.0, max_tokens=max_tokens, ignore_eos=True, end_id=-1
-                )
-                outputs = llm.generate(prompts, sampling_params=sampling)
-        assert all(len(c.token_ids) == max_tokens for o in outputs for c in o.outputs)
-        accepted, requests = counts["accepted"], counts["requests"]
-        return (accepted + requests) / requests if requests else None
+                for seed in seeds:
+                    before = dict(counts)
+                    sampling = SamplingParams(
+                        n=n, temperature=1.0, max_tokens=max_tokens, ignore_eos=True, end_id=-1,
+                        seed=seed,
+                    )  # fmt: skip
+                    outputs = llm.generate(prompts, sampling_params=sampling)
+                    assert all(len(c.token_ids) == max_tokens for o in outputs for c in o.outputs)
+                    accepted = counts["accepted"] - before["accepted"]
+                    requests = counts["requests"] - before["requests"]
+                    assert requests > 0, "no speculative-decoding stats reported"
+                    per_seed.append((accepted + requests) / requests)
+        return per_seed
 
-    off = run({})
+    off = run({"TLLM_FMHA_LIBS": f"-{lib.LIB_NAME}"})  # not the opt-in of the calling process
     on = run(_LIBRARY_ENV)
-    assert off is not None and on is not None, "no speculative-decoding stats reported"
-    assert abs(on - off) <= 0.05 * off, (on, off)
+    mean_off, mean_on = float(np.mean(off)), float(np.mean(on))
+    std_error = math.sqrt(np.var(off, ddof=1) / len(off) + np.var(on, ddof=1) / len(on))
+    allowed = max(0.05 * mean_off, 3.0 * std_error)
+    print(f"accepted length without {mean_off:.4f} {np.round(off, 3).tolist()}")
+    print(f"accepted length with    {mean_on:.4f} {np.round(on, 3).tolist()}")
+    print(f"difference {mean_on - mean_off:+.4f}, allowed {allowed:.4f} (std error {std_error:.4f})")
+    assert abs(mean_on - mean_off) <= allowed, (mean_on, mean_off, allowed)
 
 
 @needs_kernel
@@ -1666,10 +1695,12 @@ def test_eagle3_greedy_n_sampling_matches_regular_attention_e2e(model):
         return [[tuple(c.token_ids) for c in out.outputs] for out in outputs]
 
     fa4_decode = ",+flash_attn4_generation" if _fa4_available() else ""
-    reference = run({"TLLM_FMHA_LIBS": fa4_decode.lstrip(",")} if fa4_decode else {})
+    # The reference opts the library out, whatever the calling process has set.
+    reference = run({"TLLM_FMHA_LIBS": f"-{lib.LIB_NAME}{fa4_decode}"})
     candidate = run({**_LIBRARY_ENV, "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME}{fa4_decode}"})
+    assert len(reference) == len(candidate) == len(prompts)
     for ref_samples, cand_samples in zip(reference, candidate):
-        assert len(cand_samples) == n
+        assert len(ref_samples) == len(cand_samples) == n
         for ref_tokens, cand_tokens in zip(ref_samples, cand_samples):
             assert len(cand_tokens) == len(ref_tokens) == max_tokens
             assert cand_tokens == ref_tokens

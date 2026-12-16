@@ -33,7 +33,8 @@ This feature is a prototype: its settings and metrics may change.
   one-model speculative decoding on the Triton kernels, the draft layer's single-token steps also
   share the prompt when the draft model has its own V2 KV cache manager with the same page size as
   the target's and its layer has the same number of query heads, number of KV heads and head size
-  as the target's layers; otherwise they use the regular kernel.
+  as the target's layers. In an eager step they also need a target batch with at least one sharing
+  group; a CUDA graph step does not. Otherwise they use the regular kernel.
 - CUDA graphs and the overlap scheduler.
 - Decode-only steps. A step that also carries a prefill does not use shared-prefix attention.
 
