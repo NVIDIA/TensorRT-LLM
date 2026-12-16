@@ -1,4 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+
 from tensorrt_llm.serve.chat_utils import _parse_assistant_message_content
+
+pytestmark = pytest.mark.cpu_only
 
 
 def test_parse_assistant_message_drops_empty_tool_calls_list():
