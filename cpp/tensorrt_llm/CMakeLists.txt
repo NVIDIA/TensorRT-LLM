@@ -283,6 +283,8 @@ endif()
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 add_library(${SHARED_TARGET} SHARED)
+include(tllm_cuda_elf)
+tllm_configure_cuda_elf(${SHARED_TARGET})
 
 set_target_properties(
   ${SHARED_TARGET}

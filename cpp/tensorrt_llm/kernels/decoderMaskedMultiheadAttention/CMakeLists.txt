@@ -79,6 +79,8 @@ if(NOT WIN32)
                PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
   foreach(target ${DECODER_SHARED_TARGET_0} ${DECODER_SHARED_TARGET_1})
     target_link_libraries(${target} PUBLIC tllm::common_environment)
+    include(tllm_cuda_elf)
+    tllm_configure_cuda_elf(${target})
   endforeach()
   # Export cascade workspace helpers even without MMHA references.
   target_link_libraries(
