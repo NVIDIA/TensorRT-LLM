@@ -1435,35 +1435,15 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             first_read_in_place_level,
             holds_layer_group,
         )
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
-        lv = first_read_in_place_level(self.impl)
-        if lv is not None and holds_layer_group(self.impl, int(lv), int(self.ssm_layer_group_id)):
+        encoded_level = first_read_in_place_level(self.impl)
+        if encoded_level is not None and holds_layer_group(
+            self.impl, int(encoded_level), int(self.ssm_layer_group_id)
+        ):
             logger.warning(
                 "[MambaHybridCacheManagerV2] recurrent-state slots reside in encoded GPU level "
                 "(no host tier configured)."
             )
-
-        level_idx = first_read_in_place_level(self.impl)
-        if level_idx is None:
-            return
-
-        level = CacheLevel(int(level_idx))
-        group = int(self.ssm_layer_group_id)
-        if not holds_layer_group(self.impl, int(level_idx), group):
-            return
-        stats = self.impl.get_storage_statistics(level)[
-            self.impl.get_life_cycle_pool_group_indices(level)[group]
-        ]
-        state_bytes = int(stats.total) * sum(int(size) for size in stats.slot_sizes)
-        quota = int(self.impl.get_quota(level))
-        logger.warning(
-            "[MambaHybridCacheManagerV2] cache-levels: no cache level is built below the low-precision GPU "
-            "level, so recurrent-state pages that leave GPU level 0 (snapshots, the state of a suspended "
-            f"request) are kept in it as plain copies: {int(stats.total)} state slot(s) take {state_bytes} "
-            f"of its {quota} bytes, which the attention pages that are read there do not get. Configure a "
-            "host cache (kv_cache_config.host_cache_size): recurrent state then passes the low GPU level by."
-        )
 
     def _get_state_buffer(
         self, local_layer_idx: int, role, dtype: torch.dtype, state_shape: List[int]

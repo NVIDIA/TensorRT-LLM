@@ -209,7 +209,7 @@ def test_dsv4_selected_rows_come_from_the_level_of_their_block(generation):
     )
     batch = object.__new__(sparse.Dsv4CacheLevelsBatch)
     batch.reader = SimpleNamespace(layout=layout, views={}, pool_bytes=lambda: pool)
-    batch.block_table, batch.pair_ids = table1.cuda(), {}
+    batch.block_table = table1.cuda()
     batch.gen_has_level1 = batch.ctx_has_level1 = True
     raw_tokens = 2 * blocks * rows * ratio
     metadata = SimpleNamespace(
