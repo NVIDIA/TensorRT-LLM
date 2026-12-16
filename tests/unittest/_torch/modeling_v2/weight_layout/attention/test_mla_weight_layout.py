@@ -223,6 +223,17 @@ def test_mla_validation_rejects_bad_bundles_strides_and_fingerprints() -> None:
             replace(bundle, v_b_proj_trans=bundle.v_b_proj_trans.contiguous()),
             layout,
         )
+    # Equal K/V widths must still alias kv_b_proj at K=base and V=+kb.numel().
+    with pytest.raises(AssertionError, match="k_b_proj_trans must alias the leading K block"):
+        assert_mla_attention_weights_match_layout(
+            replace(bundle, k_b_proj_trans=bundle.k_b_proj_trans.clone()),
+            layout,
+        )
+    with pytest.raises(AssertionError, match="v_b_proj_trans must alias the trailing V block"):
+        assert_mla_attention_weights_match_layout(
+            replace(bundle, v_b_proj_trans=bundle.k_b_proj_trans.transpose(1, 2)),
+            layout,
+        )
 
     # Interleaved vs k_then_v kv_b_proj shares identical tensor shapes; only the attached
     # MlaWeightLayout fingerprint catches the regrouping mismatch, and untagged bundles

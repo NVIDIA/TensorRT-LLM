@@ -237,12 +237,19 @@ def validate_mla_attention_packed_layout(weights: MlaAttentionWeights) -> None:
         )
         assert tensor.is_contiguous(), f"{name} must be contiguous"
 
+    kvb = weights.kv_b_proj
+    kvb_storage_ptr = kvb.untyped_storage().data_ptr()
+    kvb_offset = kvb.storage_offset()
+
     kb = weights.k_b_proj_trans
     assert kb.dtype == dtype and tuple(kb.shape) == (heads, nope, kv_lora), (
         f"k_b_proj_trans must be {dtype} with shape {(heads, nope, kv_lora)}, "
         f"got {kb.dtype} {tuple(kb.shape)}"
     )
     assert kb.is_contiguous(), "k_b_proj_trans must be contiguous"
+    assert (
+        kb.untyped_storage().data_ptr() == kvb_storage_ptr and kb.storage_offset() == kvb_offset
+    ), "k_b_proj_trans must alias the leading K block of kv_b_proj"
 
     vb = weights.v_b_proj_trans
     assert vb.dtype == dtype and tuple(vb.shape) == (heads, kv_lora, v_dim), (
@@ -252,6 +259,10 @@ def validate_mla_attention_packed_layout(weights: MlaAttentionWeights) -> None:
     assert vb.transpose(1, 2).is_contiguous(), (
         "v_b_proj_trans must be a transposed contiguous [H, v_dim, kv_lora] view"
     )
+    assert (
+        vb.untyped_storage().data_ptr() == kvb_storage_ptr
+        and vb.storage_offset() == kvb_offset + kb.numel()
+    ), "v_b_proj_trans must alias the trailing V block of kv_b_proj"
 
 
 __all__ = [
