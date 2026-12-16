@@ -244,3 +244,52 @@ def test_cuda_graph_capture_and_replay() -> None:
     _compare(out, op.reference(*args))
     assert torch.equal(again, out)
     assert_within_ulp(small_out, decode_moe.reference(*small), element_ulp=4.0, rms_ulp=2.0)
+
+
+@pytest.mark.parametrize("engine", [True, False], ids=["with_engine", "without_engine"])
+def test_moe_layer_takes_the_engine_from_eight_rows(engine: bool) -> None:
+    """MoeLayer.partial (MTP rejection sampling) runs decode_moe up to seven rows and the engine
+    from eight rows; without the engine's workspace decode_moe keeps up to eight rows."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.layers import (  # noqa: E501
+        ffn,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.layers.streams import (  # noqa: E501
+        AuxStream,
+    )
+
+    g = torch.Generator(device="cuda").manual_seed(83)
+    w31, s31, w2, s2, sw31, ss31, sw2, ss2 = _weights(g, SPEC)
+    e, h, i = SPEC["e"], SPEC["h"], SPEC["i"]
+    router = (torch.randn(e, h, generator=g, device="cuda") * 0.03).to(torch.bfloat16)
+    bias = (torch.rand(e, generator=g, device="cuda") - 0.5) * 0.1
+    shared = ffn.GatedWeights(
+        torch.cat([sw31[i:], sw31[:i]]).contiguous(),
+        torch.cat([ss31[4:], ss31[:4]]).contiguous(),
+        sw2,
+        ss2,
+    )
+    weights = ffn.MoeWeights(router, bias, w31, s31, w2, s2, shared, (sw31, ss31, sw2, ss2))
+    dims = SimpleNamespace(
+        hidden=h,
+        swiglu_limit=10.0,
+        routed_scaling=2.5,
+        num_experts=e,
+        expert_ids=range(e),
+        top_k=8,
+        moe_intermediate_local=i,
+        max_num_tokens=8192,
+    )
+    workspace = _workspace() if engine else None
+    layer = ffn.MoeLayer(
+        weights, dims, 3, AuxStream(), engine_workspace=workspace, use_rejection_sampling=True
+    )
+    for m in (4, 7, 8):
+        x = torch.randn(m, h, generator=g, device="cuda").to(torch.bfloat16)
+        args = (x, layer.router_logits(x), bias, 2.5, 10.0, w31, s31, w2, s2, sw31, ss31, sw2, ss2)
+        if engine and m > 7:
+            want = op(*args, workspace)
+        else:
+            want = decode_moe(*args)
+        assert torch.equal(layer.partial(x), want), m

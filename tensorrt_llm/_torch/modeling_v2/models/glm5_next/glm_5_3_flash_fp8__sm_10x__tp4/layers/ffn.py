@@ -18,8 +18,9 @@ kernel also takes the shared expert in that layout, so the shared expert is kept
 EP4 uses the grouped runner with a local expert window for every step. TP4 takes
 one of four paths by row count:
 
-* up to four rows, or eight with MTP rejection sampling: ``decode_moe``, routing, the routed
-  experts and the shared expert in persistent launches of up to four rows.
+* up to four rows, or with MTP rejection sampling seven (eight without ``decode_moe_engine``):
+  ``decode_moe``, routing, the routed experts and the shared expert in persistent launches of
+  up to four rows on the BF16 rows.
 * up to 128 rows: ``decode_moe_engine``, the same in one persistent launch on tcgen05 tensor
   cores whose experts run on only the rows that select them, from the rows' 1 x 128 FP8
   quantization.
@@ -210,9 +211,13 @@ class MoeLayer:
         # stream order); None under expert parallelism, which does not run it. Without it, steps
         # past decode_moe's rows run on the TRTLLM-gen runner.
         self.engine_workspace = engine_workspace
-        # Rows for decode_moe's launches of four (BF16 rows, the most accurate path): two launches
-        # with rejection sampling.
-        self._decode_rows = 2 * DECODE_MOE_ROWS if use_rejection_sampling else DECODE_MOE_ROWS
+        # Rows for decode_moe (BF16 rows, the most accurate path): one launch of four, or two with
+        # rejection sampling, except that eight rows take one engine launch when it exists.
+        self._decode_rows = DECODE_MOE_ROWS
+        if use_rejection_sampling:
+            self._decode_rows = 2 * DECODE_MOE_ROWS
+            if engine_workspace is not None:
+                self._decode_rows -= 1
         self.aux = aux
         self.w = w
         self.hidden = dims.hidden
