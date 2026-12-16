@@ -654,6 +654,7 @@ class CoverageSelector:
         diffs: dict[str, str],
         *,
         selection_diffs: dict[str, str] | None = None,
+        whole_files: set[str] | None = None,
     ) -> CoverageResult:
         """Resolve impact from raw source images and optional executable selection diffs."""
         for path in residual_files:
@@ -668,6 +669,9 @@ class CoverageSelector:
             return CoverageResult(ok=False, reason=f"shared test infrastructure change: {exc}")
         if decline is not None:
             return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
+
+        for path in whole_files or ():
+            impacted_tests.update(self.db.tests_touching_file(path))
 
         impacted: dict[str, set[str]] = {}
         for test in impacted_tests:
@@ -699,5 +703,5 @@ class CoverageSelector:
             caller_bounded_funcs=caller_bounded_funcs,
             import_sanity_files=set(self._sanity_fallbacks),
             shared_state_sanity=dict(self._shared_state_sanity),
-            has_runtime_changes=self._has_runtime_changes,
+            has_runtime_changes=self._has_runtime_changes or bool(whole_files),
         )

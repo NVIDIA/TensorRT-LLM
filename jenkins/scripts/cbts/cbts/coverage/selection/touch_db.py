@@ -176,6 +176,10 @@ class TouchDB:
 
     # -- reverse lookup (the core of selection); always `test != ''` --
 
+    def file_paths(self) -> set[str]:
+        """Return recorded paths, including files absent from the PR checkout."""
+        return {row[0] for row in self._conn.execute("SELECT path FROM file")}
+
     def tests_touching_file(self, file: str) -> set[str]:
         """Stage-prefixed tests that entered any function in `file` (file-level)."""
         return {

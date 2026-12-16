@@ -13,7 +13,7 @@ for the overall CBTS architecture.
 |---|---|---|---|
 | `python_formatting.py` | `PythonFormattingRule` | `noop` | Python files with verified equivalent complete ASTs and unchanged comments |
 | `waives.py` | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
-| `vendor.py` | `VendorRule` | `noop` | Digest-only vendor lock updates paired with patch and managed source changes |
+| `vendor.py` | `VendorRule` | `noop` / `coverage` | Scoped vendor lock and patch changes |
 | `tests_def.py` | `TestsDefRule` | `testdefonly` | `tests/**/*` (any file under tests/) |
 | `test_list.py` | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), the exact VisualGen serve schema, `cpp/cmake/modules/modeling_v2.cmake` and `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version` |
@@ -27,17 +27,20 @@ for the overall CBTS architecture.
 
 ## VendorRule
 
-Compare each root or scoped `3rdparty/vendor_sources.lock.yaml` with its
-pre-image. Each changed entry must update both `digest` and `patch_digest`
-and keep every other field unchanged. The PR must also change the named
-patch and at least one file matching that entry's `destination` and `include`.
-An incomplete lock diff, changed revision or unpaired patch leaves the
-metadata unclaimed.
+Read `destination`, `include`, and `patch` relative to the scope of each
+`3rdparty/vendor_sources.lock.yaml`. A patch-only change uses the unchanged lock.
+The `**` pattern matches zero or more path components.
 
-CBTS claims only the lock and patch paths. Source edits still go through
-normal selection and coverage compatibility checks. The rule reads only the
-lock diff and current lock file. The vendor tooling remains responsible for
-checking file contents against the digests.
+When both digests change and all other fields stay fixed, check for the named patch
+and at least one matching source edit. If both are present, claim only the metadata.
+Normal selection handles the source edits. The vendor tool checks content integrity.
+
+For other mapped updates, retain the metadata in the compatibility check and request
+Tier 2 even when no Python file changed. Combine all tests that touched either the
+old or new managed paths with the tests from other rules and Python changes.
+Include module imports and single-node multi-GPU tests. Each vendor needs at least
+one test-attributed row across its two scopes. Unknown patches, missing lock images,
+changes to the vendor key set, and ambiguous mappings leave metadata unclaimed.
 
 ## ImportSanityRule
 

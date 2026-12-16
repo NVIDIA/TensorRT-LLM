@@ -302,6 +302,9 @@ class Selector:
         handled: set[str] = set()
         for _, r in pairs:
             handled |= r.handled_files
+        # Keep vendor metadata in the compatibility check even if another rule claims it.
+        for _, r in pairs:
+            handled.difference_update(r.vendor_metadata)
         # Expose for the coverage tier (Tier 2), which unions over the residual.
         self.pairs = pairs
         self.handled = handled

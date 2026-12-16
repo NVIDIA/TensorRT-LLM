@@ -17,7 +17,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from .vendor import VendorScope
 
 
 def format_reason(reason: object) -> str:
@@ -81,6 +84,9 @@ class RuleResult:
     import_sanity_files: set[str] = field(default_factory=set)
     # Statically supported imports still need coverage and reference validation.
     import_coverage_files: set[str] = field(default_factory=set)
+
+    vendor_scopes: set[tuple[VendorScope, VendorScope]] = field(default_factory=set)
+    vendor_metadata: set[str] = field(default_factory=set)
 
 
 class Rule(ABC):

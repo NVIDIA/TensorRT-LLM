@@ -11,12 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Leave managed sources in normal selection when their vendor metadata changes."""
+"""Map vendor metadata to changed sources or whole managed trees."""
 
 from __future__ import annotations
 
 import re
-from pathlib import Path, PurePosixPath
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from pathlib import Path
 
 import yaml
 
@@ -28,13 +30,21 @@ _PATCH = "3rdparty/vendor_patches/*.patch"
 _DIGESTS = {"digest": r"sha256-tree-v1:[0-9a-f]{64}", "patch_digest": r"sha256:[0-9a-f]{64}"}
 
 
+class _LockLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise ValueError("Duplicate vendor lock key")
+        return mapping
+
+
 def _vendors(text: str) -> dict[str, dict]:
     if any(
         isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken))
         for token in yaml.scan(text)
     ):
         raise ValueError("Unexpected YAML references in vendor lock")
-    lock = yaml.safe_load(text)
+    lock = yaml.load(text, Loader=_LockLoader)
     if not isinstance(lock, dict) or set(lock) != {"schema_version", "vendors"}:
         raise ValueError("Unexpected vendor lock")
     entries = lock["vendors"]
@@ -45,32 +55,75 @@ def _vendors(text: str) -> dict[str, dict]:
         for entry in entries.values()
     ):
         raise ValueError("Invalid vendor entry")
+    for entry in entries.values():
+        if ("patch" in entry) != ("patch_digest" in entry):
+            raise ValueError("Incomplete vendor patch metadata")
+        for key, pattern in _DIGESTS.items():
+            if key == "patch_digest" and key not in entry:
+                continue
+            if not re.fullmatch(pattern, str(entry.get(key))):
+                raise ValueError("Invalid vendor digest")
     return entries
 
 
-def _has_source(scope: Path, entry: dict, changed: set[str]) -> bool:
-    destination = entry.get("destination")
-    patterns = entry.get("include")
-    if not isinstance(destination, str) or not destination or not isinstance(patterns, list):
-        return False
-    prefix = (scope / destination).as_posix() + "/"
-    if any(not isinstance(p, str) or not p for p in patterns):
-        return False
-    for path in changed:
+def _relative(value: object) -> str:
+    if not isinstance(value, str) or not value or "\\" in value or "\x00" in value:
+        raise ValueError("Invalid vendor path")
+    if any(part in {"", ".", "..", ".git"} for part in value.split("/")):
+        raise ValueError("Unsafe vendor path")
+    return value
+
+
+@dataclass(frozen=True)
+class VendorScope:
+    destination: str
+    include: tuple[str, ...]
+
+    @classmethod
+    def from_entry(cls, root: Path, entry: dict) -> VendorScope:
+        destination = root / _relative(entry.get("destination"))
+        patterns = entry.get("include")
+        if not isinstance(patterns, list) or not patterns:
+            raise ValueError("Missing vendor include patterns")
+        return cls(destination.as_posix(), tuple(_relative(p) for p in patterns))
+
+    def matches(self, path: str) -> bool:
+        prefix = self.destination + "/"
         if not path.startswith(prefix):
-            continue
-        relative = PurePosixPath("/" + path[len(prefix) :])
-        for pattern in patterns:
-            # Anchor literal paths and single-level globs at the destination.
-            # A leading **/ also includes files directly under the destination.
-            local = pattern[3:] if pattern.startswith("**/") else "/" + pattern
-            if relative.match(local):
+            return False
+        # Match complete path components. A ** component consumes zero or more levels.
+        parts = path[len(prefix) :].split("/")
+        for pattern in self.include:
+            positions = {0}
+            for part in pattern.split("/"):
+                if not positions:
+                    break
+                if part == "**":
+                    positions = set(range(min(positions), len(parts) + 1))
+                else:
+                    positions = {
+                        i + 1 for i in positions if i < len(parts) and fnmatchcase(parts[i], part)
+                    }
+            if len(parts) in positions:
                 return True
-    return False
+        return False
+
+
+def _patch(root: Path, entry: dict) -> str | None:
+    if "patch" not in entry:
+        return None
+    patch = Path(_relative(entry["patch"]))
+    if patch.parent != Path(_PATCH).parent or not patch.match(_PATCH):
+        raise ValueError("Invalid vendor patch")
+    return (root / patch).as_posix()
+
+
+def _digest_only(old: dict, new: dict) -> bool:
+    return old.keys() == new.keys() and {k for k in old if old[k] != new[k]} == _DIGESTS.keys()
 
 
 class VendorRule(Rule):
-    """Pair digest-only updates with their patch and source in the same lock scope."""
+    """Resolve each changed lock or patch against the lock in the same repository scope."""
 
     name = "vendor"
     needs_diff_for = (f"**/{_LOCK}",)
@@ -79,67 +132,74 @@ class VendorRule(Rule):
     def __init__(self, repo_root: Path) -> None:
         self._root = repo_root.resolve()
 
-    def _patches(self, lock: str, diff: str, changed: set[str]) -> set[str]:
+    def _resolve(
+        self, lock: str, pr: PRInputs, patches: set[str]
+    ) -> set[tuple[VendorScope, VendorScope]]:
         file = self._root / lock
         if file.resolve() != file or not file.is_relative_to(self._root):
-            return set()
+            raise ValueError("Unsafe vendor lock")
         text = file.read_text(encoding="utf-8")
-        previous = reconstruct_diff_pre_image(text, diff)
-        if not previous:
-            return set()
-        before, after = _vendors(previous), _vendors(text)
-        if before.keys() != after.keys():
-            return set()
+        after = before = _vendors(text)
+        if lock in pr.changed_files:
+            previous = reconstruct_diff_pre_image(text, (pr.raw_diffs or pr.diffs).get(lock, ""))
+            if not previous:
+                raise ValueError("Missing vendor lock pre-image")
+            before = _vendors(previous)
+            if before.keys() != after.keys() or before == after:
+                raise ValueError("No stable vendor mapping")
 
-        scope = Path(lock).parent.parent
-        patches = set()
+        root = Path(lock).parent.parent
+        owners: dict[str, str] = {}
+        scopes = set()
         for name, entry in after.items():
             old = before[name]
-            if entry == old:
+            paths = {p for p in (_patch(root, old), _patch(root, entry)) if p and p in patches}
+            for path in paths:
+                if owners.setdefault(path, name) != name:
+                    raise ValueError("Ambiguous vendor patch")
+            if entry == old and not paths:
                 continue
-            # Content validation belongs to the vendor tool. CBTS only checks
-            # that both digests changed and all other lock fields stayed fixed.
-            for key, pattern in _DIGESTS.items():
-                if old.get(key) == entry.get(key) or not all(
-                    re.fullmatch(pattern, str(v.get(key))) for v in (old, entry)
-                ):
-                    return set()
-            if old | {k: entry[k] for k in _DIGESTS} != entry:
-                return set()
-            patch = entry.get("patch")
-            if not isinstance(patch, str) or Path(patch).parent != Path(_PATCH).parent:
-                return set()
-            if not _has_source(scope, entry, changed):
-                return set()
-            patches.add((scope / patch).as_posix())
-        return patches
+            current = VendorScope.from_entry(root, entry)
+            if (
+                paths
+                and _digest_only(old, entry)
+                and any(
+                    current.matches(p) for p in pr.changed_files if p != lock and p not in patches
+                )
+            ):
+                continue
+            scopes.add((VendorScope.from_entry(root, old), current))
+        if owners.keys() != patches:
+            raise ValueError("Unknown vendor patch")
+        return scopes
 
     def apply(self, pr: PRInputs) -> RuleResult | None:
         changed = set(pr.changed_files)
-        locks = {path for path in changed if Path(path).match(_LOCK)}
-        if not locks:
+        locks = {p for p in changed if Path(p).match(_LOCK)}
+        patches = {p for p in changed if Path(p).match(_PATCH)}
+        if not locks and not patches:
             return None
-        patches = {path for path in changed if Path(path).match(_PATCH)}
-        if not patches:
-            return None
-        paired = set()
-        for lock in locks:
-            diff = (pr.raw_diffs or pr.diffs).get(lock, "")
+        # A patch can change without a lock diff. Read its scope's unchanged lock too.
+        candidates = locks | {(Path(p).parents[2] / _LOCK).as_posix() for p in patches}
+        scopes: set[tuple[VendorScope, VendorScope]] = set()
+        audit = set()
+        for lock in candidates:
+            local = {p for p in patches if Path(p).parents[2] == Path(lock).parent.parent}
             try:
-                updates = self._patches(lock, diff, changed - locks - patches)
+                trees = self._resolve(lock, pr, local)
             except (OSError, ValueError, yaml.YAMLError):
                 return None
-            if not updates:
-                return None
-            paired.update(updates)
-        if paired != patches:
-            return None
+            if trees:
+                scopes.update(trees)
+                audit.update(({lock} & locks) | local)
 
         return RuleResult(
-            handled_files=locks | patches,
+            handled_files=(locks | patches) - audit,
             affected_stages=set(),
-            scope="noop",
-            reason="vendor: digest-only lock updates paired with patch and source changes",
-            sanity_relevant=False,
-            perfsanity_relevant=False,
+            scope="coverage" if scopes else "noop",
+            reason="vendor: select managed trees" if scopes else "vendor: paired source changes",
+            sanity_relevant=bool(scopes),
+            perfsanity_relevant=bool(scopes),
+            vendor_scopes=scopes,
+            vendor_metadata=audit,
         )
