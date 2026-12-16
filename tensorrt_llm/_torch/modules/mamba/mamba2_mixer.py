@@ -16,7 +16,7 @@
 import functools
 import os
 import weakref
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 from einops import rearrange, repeat
@@ -643,6 +643,7 @@ class Mamba2Mixer(nn.Module):
             is_target_verify = attn_metadata.kv_cache_manager.is_speculative(
             ) and spec_metadata is not None
             if is_target_verify:
+                kv_cache_manager: Any = attn_metadata.kv_cache_manager
                 # Speculative decoding only supported with Python path
                 assert layer_cache is not None, \
                     "Speculative decoding requires Python MambaCacheManager"
@@ -651,8 +652,8 @@ class Mamba2Mixer(nn.Module):
                               is Mamba2VerifyMode.REPLAY)
                 draft_token_num = spec_metadata.runtime_draft_len + 1
                 if use_replay:
-                    replay_metadata = (attn_metadata.kv_cache_manager.
-                                       get_replay_state_update_metadata())
+                    replay_metadata = (
+                        kv_cache_manager.get_replay_state_update_metadata())
                     replay_step_width = replay_metadata.replay_step_width
                     if draft_token_num != replay_step_width:
                         raise RuntimeError(
@@ -688,12 +689,12 @@ class Mamba2Mixer(nn.Module):
 
                 # Prefer the cache_manager-owned arange; cached fallback storage
                 # can be recycled by CUDA graph warmup.
-                _km_isi = attn_metadata.kv_cache_manager.intermediate_state_indices
+                _km_isi = kv_cache_manager.intermediate_state_indices
                 if _km_isi is not None:
                     intermediate_state_indices = _km_isi[:num_decodes]
                 else:
                     intermediate_state_indices = _cached_arange(
-                        attn_metadata.kv_cache_manager.get_max_resource_count(),
+                        kv_cache_manager.get_max_resource_count(),
                         state_indices_d.device)[:num_decodes]
 
                 # Use reshape because dynamic-tree tokens may be non-contiguous.

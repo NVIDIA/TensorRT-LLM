@@ -315,7 +315,7 @@ class GDNIntermediateState:
 
     def make_layer_cache(
         self, layer_offset: int, conv: torch.Tensor, temporal: torch.Tensor
-    ) -> MambaLayerCache:
+    ) -> GDNLayerCache:
         return GDNLayerCache(
             conv=conv,
             temporal=temporal,
@@ -460,7 +460,7 @@ class GDNReplayState(ABC):
         layer_offset: int,
         conv: torch.Tensor,
         temporal: torch.Tensor,
-    ) -> MambaLayerCache:
+    ) -> GDNLayerCache:
         return GDNLayerCache(
             conv=conv,
             temporal=temporal,
@@ -1376,7 +1376,7 @@ def _use_flashinfer_ring_replay(manager: MambaHybridCacheManagerV2, replay_enabl
 
 
 def create_gdn_state(
-    manager: MambaHybridCacheManagerV2,
+    manager: GDNReplayManagerMixin,
     use_replay: bool | None,
     allow_flashinfer_ring: bool = False,
 ) -> GDNIntermediateState | GDNReplayState:
@@ -1503,7 +1503,13 @@ def _first_gdn_mtp_layer_unsupported_reason(model: torch.nn.Module | None) -> Op
     return None
 
 
-class GDNReplayManagerMixin:
+if TYPE_CHECKING:
+    _GDNReplayManagerMixinBase = MambaHybridCacheManagerV2
+else:
+    _GDNReplayManagerMixinBase = object
+
+
+class GDNReplayManagerMixin(_GDNReplayManagerMixinBase):
     """Shared GDN replay queries and pool helpers for Qwen3.5 and Qwen4Exp cache managers."""
 
     spec_config: object | None = None
@@ -1583,7 +1589,9 @@ class GDNReplayManagerMixin:
         if self.spec_config is None:
             return None
         state = self._speculative_state
-        return state.verify_mode if state is not None else None
+        if isinstance(state, (GDNIntermediateState, GDNReplayState)):
+            return state.verify_mode
+        return None
 
     @property
     def use_gdn_cached_replay_all_layer_commit(self) -> bool:

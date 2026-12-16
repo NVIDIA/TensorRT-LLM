@@ -297,7 +297,7 @@ class Mamba2State:
 
     def make_layer_cache(
         self, layer_offset: int, conv: torch.Tensor, temporal: torch.Tensor
-    ) -> MambaLayerCache:
+    ) -> Mamba2LayerCache:
         return Mamba2LayerCache(
             conv=conv,
             temporal=temporal,
@@ -475,7 +475,7 @@ class ReplayHistory:
         layer_offset: int,
         conv: torch.Tensor,
         temporal: torch.Tensor,
-    ) -> MambaLayerCache:
+    ) -> Mamba2LayerCache:
         return Mamba2LayerCache(
             conv=conv,
             temporal=temporal,

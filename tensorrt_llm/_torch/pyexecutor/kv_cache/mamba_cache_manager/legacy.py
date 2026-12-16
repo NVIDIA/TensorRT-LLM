@@ -1462,6 +1462,7 @@ class _LegacyMambaHybridCacheManager(MambaHybridCacheManager):
 
     inforward_snapshot_plan = None
     replay_layer_group_id = None
+    _use_kda_replay_update: bool = False
 
     def all_layer_state_pools(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         ssm = getattr(self, "all_ssm_states", None)

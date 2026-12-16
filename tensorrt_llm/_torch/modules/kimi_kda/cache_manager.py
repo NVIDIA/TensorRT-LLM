@@ -437,7 +437,7 @@ class KDAIntermediateState:
 
     def make_layer_cache(
         self, layer_offset: int, conv: torch.Tensor, temporal: torch.Tensor
-    ) -> MambaLayerCache:
+    ) -> KDAIntermediateLayerCache:
         return KDAIntermediateLayerCache(
             conv=conv,
             temporal=temporal,
@@ -838,7 +838,7 @@ class KDAReplayState:
         layer_offset: int,
         conv: torch.Tensor,
         temporal: torch.Tensor,
-    ) -> MambaLayerCache:
+    ) -> KDAReplayLayerCache:
         return KDAReplayLayerCache(
             conv=conv,
             temporal=temporal,
@@ -1265,7 +1265,7 @@ class KDAMtpReplayState(KDAReplayState):
         layer_offset: int,
         conv: torch.Tensor,
         temporal: torch.Tensor,
-    ) -> MambaLayerCache:
+    ) -> KDAMtpReplayLayerCache:
         return KDAMtpReplayLayerCache(
             conv=conv,
             temporal=temporal,
@@ -1593,7 +1593,13 @@ def _insert_draft_pool_ratio(
     return ratio
 
 
-class KDAReplayManagerMixin:
+if TYPE_CHECKING:
+    _KDAReplayManagerMixinBase = MambaHybridCacheManagerV2
+else:
+    _KDAReplayManagerMixinBase = object
+
+
+class KDAReplayManagerMixin(_KDAReplayManagerMixinBase):
     """Shared KDA replay lifecycle, region hooks, and variant-mode queries."""
 
     spec_config: object | None = None
@@ -1601,6 +1607,9 @@ class KDAReplayManagerMixin:
     _kda_replay: KDAReplayState | None = None
     _kda_replay_region: KDAReplayRegion | None = None
     _kda_mtp_replay = False
+    _requested_num_spec: int | None = None
+    _mamba_ssm_stochastic_rounding: bool = False
+    _requested_draft_records: bool = False
 
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
         num_spec = self._requested_num_spec

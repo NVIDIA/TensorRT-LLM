@@ -7,7 +7,7 @@ import functools
 import math
 import os
 import weakref
-from typing import NamedTuple, Optional, Tuple
+from typing import Any, NamedTuple, Optional, Tuple
 
 import torch
 import triton
@@ -1380,7 +1380,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             or attn_metadata.num_contexts != 0
         ):
             return None
-        kv_cache_manager = attn_metadata.kv_cache_manager
+        kv_cache_manager: Any = attn_metadata.kv_cache_manager
         num_decodes = attn_metadata.seq_lens.shape[0]
         if (
             num_decodes == 0
@@ -2818,7 +2818,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             return
         if mamba_metadata.state_reset_done:
             return
-        pools = attn_metadata.kv_cache_manager.all_layer_state_pools()
+        kv_cache_manager: Any = attn_metadata.kv_cache_manager
+        pools = kv_cache_manager.all_layer_state_pools()
         if pools is None:
             reset_recurrent_state_rows(
                 ssm_states, state_indices_p, has_initial_states_p, conv_states
@@ -2929,7 +2930,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         replay_state_indices_d = mamba_metadata.replay_state_indices[
             num_prefills : num_prefills + num_decodes
         ]
-        kv_cache_manager = attn_metadata.kv_cache_manager
+        kv_cache_manager: Any = attn_metadata.kv_cache_manager
         is_target_verify = (
             num_decodes > 0
             and spec_metadata is not None

@@ -2401,7 +2401,7 @@ def test_v2_hybrid_fused_replay_promotion_matches_unfused_path():
     try:
         assert isinstance(mgr, Qwen35HybridCacheManager)
         state = mgr._speculative_state
-        assert isinstance(state, GDNReplayState)
+        assert isinstance(state, GDNCachedReplayState)
         assert state._stacked_conv is not None
         torch.manual_seed(0)
         state.intermediate_conv.normal_()
