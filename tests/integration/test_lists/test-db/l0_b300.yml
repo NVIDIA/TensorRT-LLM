@@ -64,6 +64,9 @@ l0_b300:
   # ------------- FLUX 3 (sm103): Prims-TS GEMMs, fused per-token AdaLN ---------------
   - unittest/_torch/visual_gen/test_pertoken_adaln.py
   - unittest/_torch/visual_gen/test_flux3_quantization.py -k "prims_ts"
+  # ------------- MiniMax-H3 QKV kernels: exact against the unfused path (sm103) ---------------
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_qkv_qk_rope.py::test_h3_qkv_qk_norm_rope_exact_kernel_is_byte_identical_to_unfused_path
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_qkv_qk_rope.py::test_h3_qkv_push_stores_the_local_kernel_bits_into_each_owner
   # unittest/_torch/pyexecutor runs before merge on H100 (l0_h100) and post-merge in l0_dgx_b300 and
   # l0_gb300_multi_gpus. Here only the files with cases H100 skips: Blackwell-only paths and
   # GPUDirect RDMA. l0_b200 lists the other Blackwell-only files.
@@ -210,6 +213,7 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_step_positions.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_target_select.py
   # K3 single-GPU kernel and wrapper checks.
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__tp1/test_kda_graph_replay.py TIMEOUT (5)
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_ctm_gemv/test_k3_ctm_gemv.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_ctx_kv/test_k3_ctx_kv.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_decode_gemv/test_k3_decode_gemv.py
