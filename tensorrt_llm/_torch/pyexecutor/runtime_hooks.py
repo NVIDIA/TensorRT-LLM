@@ -498,6 +498,10 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_oop_retry_gate: replays a failed first chunk's outcome while pool
     # page counts are unchanged; admission retries are the scheduler's.
     ctx_oop_retry_gate: bool = False
+    # TLLM_V2_GEN_HOST_CPP overrides the model default at scheduler construction.
+    # MV2-EXCEPTION(modelcore): engine scheduler - native_generation_admission: the V2 scheduler
+    # admits a prefix of single-beam generation requests within its token and request budgets.
+    native_generation_admission: bool = field(default=False, kw_only=True)
     # The KV cache manager V2 runs probe_reuse and resizes that need no new block with the GIL held when its API lock
     # is free, instead of releasing the GIL (set on this model's managers at construction); kill switch
     # TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1.

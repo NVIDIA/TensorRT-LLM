@@ -63,8 +63,10 @@ The document [scheduler.md](./scheduler.md) explains how to implement customized
 
 ### Native generation admission with KV Cache Manager V2
 
-Set `TLLM_V2_GEN_HOST_CPP=1` before you start the engine to enable native generation admission.
-The option defaults to off. It requires the `gen_host` binding, single-beam requests and a scheduler without PEFT.
+Native generation admission defaults to off. Models can opt in with `RuntimeHooks.native_generation_admission`.
+Set `TLLM_V2_GEN_HOST_CPP=1` to enable it or `TLLM_V2_GEN_HOST_CPP=0` to disable it before engine startup.
+If you leave the variable unset, the scheduler uses the model default.
+Native generation admission requires the `gen_host` binding, single-beam requests and a scheduler without PEFT.
 The startup log reports whether the scheduler can use native generation admission.
 
 Python schedules the first request. Native generation admission can then process consecutive generation requests within the remaining budget.

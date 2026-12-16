@@ -315,6 +315,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         ctx_oop_retry_gate: Optional[bool] = None,
         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
         context_demotion_probe: bool = False,
+        native_generation_admission: bool = False,
     ) -> None:
         """``recover_lost_kv_per_rank`` False is for ranks that schedule in lock step (TP without attention DP, CP,
         PP): a failed remote cache level then raises RemoteMemError out of ``schedule_request`` instead of re-matching,
@@ -452,7 +453,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._single_beam = kv_cache_manager.max_beam_width == 1
         self._generation_in_progress_state_value = LlmRequestState.GENERATION_IN_PROGRESS.value
         self._schedule_generation_prefix = None
-        if _env_switch("TLLM_V2_GEN_HOST_CPP", False):
+        if _env_switch("TLLM_V2_GEN_HOST_CPP", native_generation_admission):
             if type(self) is not KVCacheV2Scheduler:
                 reason = "custom scheduler"
             elif not self._single_beam:
@@ -475,7 +476,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     reason = None
             if reason is not None:
                 logger.warning_once(
-                    f"TLLM_V2_GEN_HOST_CPP requested but unavailable ({reason}). Using Python.",
+                    f"Native generation admission unavailable ({reason}). Using Python.",
                     key=f"native_generation_prefix_{reason}",
                 )
             else:

@@ -797,6 +797,23 @@ def test_native_generation_prefix_scheduler_parity(
         assert baseline[3][-1] == [draft_refusal] * (count - draft_refusal)
 
 
+@pytest.mark.parametrize(
+    "model_default,override,enabled",
+    [(False, None, False), (True, None, True), (True, "0", False), (False, "1", True)],
+)
+def test_native_generation_admission_override(
+    monkeypatch: pytest.MonkeyPatch, model_default: bool, override: str | None, enabled: bool
+) -> None:
+    if override is None:
+        monkeypatch.delenv("TLLM_V2_GEN_HOST_CPP", raising=False)
+    else:
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", override)
+    manager = make_kv_cache_manager()
+    manager.max_beam_width = 1
+    scheduler = make_scheduler(manager, native_generation_admission=model_default)
+    assert (scheduler._schedule_generation_prefix is not None) == enabled
+
+
 @pytest.mark.parametrize("beam_width,peft", [(2, False), (1, True)])
 def test_generation_prefix_excludes_beam_search_and_peft(
     monkeypatch: pytest.MonkeyPatch, beam_width: int, peft: bool
