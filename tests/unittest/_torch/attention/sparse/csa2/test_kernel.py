@@ -3671,7 +3671,7 @@ def test_prefix_gather_matches_reference(visible_dtype, monkeypatch):
         pages.bitwise_xor_(0x3C)
         g.replay()
         with monkeypatch.context() as mp:
-            mp.setattr(csa2_kernel, "_SM103_PREFIX_GATHER_MAX_KEYS", keys - 1)
+            mp.setattr(csa2_kernel, "sm103_aux_supported", lambda _: False)
             gather_prefix_keys_(pages, table, visible, descriptors, page_size, 90, *fb)
         assert len(pg_calls) == 1
         assert all(torch.equal(a, b) for a, b in zip((data, scales, valid, bounds), fb))

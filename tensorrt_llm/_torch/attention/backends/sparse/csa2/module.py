@@ -1523,11 +1523,13 @@ class DeepseekV41Attention(nn.Module):
                 and query.data_ptr() % 32 == 0
                 and positions.dtype == torch.int32
                 and sm103_aux_supported(query.device)
+                and (pack := getattr(torch.ops.trtllm, "csa2_index_rope_pack_sm103", None))
+                is not None
             ):
                 from .quantization import _query_outputs
 
                 data, scales, _ = _query_outputs(query)
-                torch.ops.trtllm.csa2_index_rope_pack_sm103(
+                pack(
                     query,
                     positions.reshape(-1).contiguous(),
                     self.rotary_emb.rotary_cos_sin,

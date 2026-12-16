@@ -1888,15 +1888,20 @@ def test_sm103_context_index_rope_pack(monkeypatch: pytest.MonkeyPatch) -> None:
     assert torch.equal(data, reference[0])
     assert torch.equal(scales.view(torch.uint8), reference[1].view(torch.uint8))
 
-    monkeypatch.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
-    monkeypatch.setattr(
-        torch.ops.trtllm,
-        "csa2_index_rope_pack_sm103",
-        lambda *args: pytest.fail("disabled SM103 index packing"),
-    )
-    fallback, scales = model._project_index_q((q, q), positions)
-    assert scales is None
-    assert torch.equal(fallback.view(torch.uint8), rotated.view(torch.uint8))
+    # Separate RoPE rotates its input in place. Give each fallback the original projection.
+    monkeypatch.setattr(projection, "mxfp8_linear_quantized", lambda *args: q.clone())
+    for disabled in (False, True):
+        with monkeypatch.context() as mp:
+            if disabled:
+                mp.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+            mp.setattr(
+                torch.ops.trtllm,
+                "csa2_index_rope_pack_sm103",
+                (lambda *args: pytest.fail("disabled SM103 index packing")) if disabled else None,
+            )
+            fallback, scales = model._project_index_q((q, q), positions)
+            assert scales is None
+            assert torch.equal(fallback.view(torch.uint8), rotated.view(torch.uint8))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -1908,6 +1913,8 @@ def test_sm103_prefill_uses_mhc_mxfp8(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.modules import linear
     from tensorrt_llm._torch.modules.mhc import mhc_cuda
 
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
     if not is_sm103_device() or mhc_cuda._get_mega_mhc() is None:
         pytest.skip("Requires SM103 and mega_mhc")
     model, _ = _native_model(hidden_size=5120, q_lora_rank=1280)
