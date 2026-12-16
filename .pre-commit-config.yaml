@@ -458,7 +458,20 @@ common-files: &common_files |
         tensorrt_llm/serve/middleware/arrival_time.py |
         tensorrt_llm/serve/middleware/user_middleware.py |
         tensorrt_llm/serve/openai_disagg_server.py |
-        tensorrt_llm/serve/openai_protocol.py |
+        tensorrt_llm/serve/openai_protocol/chat.py |
+        tensorrt_llm/serve/openai_protocol/common.py |
+        tensorrt_llm/serve/openai_protocol/completions.py |
+        tensorrt_llm/serve/openai_protocol/control.py |
+        tensorrt_llm/serve/openai_protocol/disagg.py |
+        tensorrt_llm/serve/openai_protocol/embeddings.py |
+        tensorrt_llm/serve/openai_protocol/kv_cache.py |
+        tensorrt_llm/serve/openai_protocol/models.py |
+        tensorrt_llm/serve/openai_protocol/rerank.py |
+        tensorrt_llm/serve/openai_protocol/responses.py |
+        tensorrt_llm/serve/openai_protocol/sampling.py |
+        tensorrt_llm/serve/openai_protocol/tokenize.py |
+        tensorrt_llm/serve/openai_protocol/tools.py |
+        tensorrt_llm/serve/openai_protocol/visual_gen.py |
         tensorrt_llm/serve/openai_server.py |
         tensorrt_llm/serve/parsers/tool/base_tool_parser.py |
         tensorrt_llm/serve/parsers/tool/qwen3_tool_parser.py |
@@ -1195,7 +1208,20 @@ legacy-files: &legacy_files |
         tensorrt_llm/serve/middleware/arrival_time.py |
         tensorrt_llm/serve/middleware/user_middleware.py |
         tensorrt_llm/serve/openai_disagg_server.py |
-        tensorrt_llm/serve/openai_protocol.py |
+        tensorrt_llm/serve/openai_protocol/chat.py |
+        tensorrt_llm/serve/openai_protocol/common.py |
+        tensorrt_llm/serve/openai_protocol/completions.py |
+        tensorrt_llm/serve/openai_protocol/control.py |
+        tensorrt_llm/serve/openai_protocol/disagg.py |
+        tensorrt_llm/serve/openai_protocol/embeddings.py |
+        tensorrt_llm/serve/openai_protocol/kv_cache.py |
+        tensorrt_llm/serve/openai_protocol/models.py |
+        tensorrt_llm/serve/openai_protocol/rerank.py |
+        tensorrt_llm/serve/openai_protocol/responses.py |
+        tensorrt_llm/serve/openai_protocol/sampling.py |
+        tensorrt_llm/serve/openai_protocol/tokenize.py |
+        tensorrt_llm/serve/openai_protocol/tools.py |
+        tensorrt_llm/serve/openai_protocol/visual_gen.py |
         tensorrt_llm/serve/openai_server.py |
         tensorrt_llm/serve/parsers/tool/base_tool_parser.py |
         tensorrt_llm/serve/parsers/tool/qwen3_tool_parser.py |
@@ -1668,7 +1694,9 @@ repos:
         - PyYAML
         pass_filenames: false
         files: >-
-          ^(\.claude/skills/[^/]+/SKILL\.md|skills/[^/]+/SKILL\.md|\.claude/agents/.*\.md|scripts/check_skill_naming_convention\.py)$
+          (?x)^(\.agents/skills/trtllm-invalid-case-cleanup/SKILL\.md|
+          \.claude/skills/[^/]+/SKILL\.md|skills/[^/]+/SKILL\.md|
+          \.claude/agents/.*\.md|scripts/check_skill_naming_convention\.py)$
     -   id:  type-check
         name: Record advisory Pyrefly and mock-interface report
         entry: scripts/run_pyrefly.sh

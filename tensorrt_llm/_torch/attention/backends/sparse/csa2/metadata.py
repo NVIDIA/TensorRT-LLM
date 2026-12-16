@@ -26,6 +26,7 @@ from tensorrt_llm._utils import (
 )
 from tensorrt_llm.math_utils import ceil_div
 
+from . import host_prep
 from .block_select import PUBLISH_BLOCK, block_select_supported
 from .page_table_bounds import PageTableBounds
 from .params import (
@@ -319,9 +320,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     # context phase, or None to decode each selected row inside the kernel.
     prims_ts_main_bank: CSA2PrimsTSMainBank | None = None
     kv_input_mode: Literal["staged", "packed"] = "staged"
+    _csa2_shared_format: str | None = None
+    _csa2_shared_owner_serial: tuple | None = None
+    _csa2_wl_rows: torch.Tensor | None = None
+    _csa2_wl_slots: torch.Tensor | None = None
+    _csa2_wl_meta: torch.Tensor | None = None
     _csa2_defer_decode_outputs: bool = False
     _csa2_deferred_decode_outputs: bool = False
     _csa2_pending_owner_tables: tuple | None = None
+    _csa2_main_domain_matrix: np.ndarray | None = None
     _csa2_pending_prepare: tuple | None = None
     _csa2_model_driven: bool = False
     _csa2_graph_reserved: bool = False
@@ -781,16 +788,34 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         requests = self.csa2_num_context_requests
         lengths = self.csa2_request_lengths[:requests]
         window = self.kv_cache_manager.layout.window_size
+        # SWA-only plans and a single request with one owner are cheap to build directly.
+        counts_by_owner = self._csa2_main_domain_counts
+        if requests and counts_by_owner and (requests > 1 or len(counts_by_owner) > 1):
+            matrix = self._csa2_main_domain_matrix
+            counts = tuple(counts_by_owner.values()) if matrix is None else matrix
+            native = host_prep.shared_tables(lengths, counts, window)
+            if native is not None:
+                packed_rows, swa_rows, main_rows = native
+                for owner, packed_row, main_total in zip(
+                    (None, *counts_by_owner), packed_rows, main_rows
+                ):
+                    packed = copy(f"shared_plan:{owner}", packed_row)
+                    self._csa2_shared_tables[owner] = (
+                        *packed.split((requests, requests + 1, requests + 1)),
+                        swa_rows,
+                        main_total,
+                    )
+                return
         ends = accumulate(lengths)
         first = [end - length if length else 0 for end, length in zip(ends, lengths)]
         swa_offsets = list(
             accumulate((length + window - 1 if length else 0 for length in lengths), initial=1)
         )
-        for owner in (None, *self._csa2_main_domain_counts):
-            counts = [0] * requests if owner is None else self._csa2_main_domain_counts[owner]
+        for owner in (None, *counts_by_owner):
+            counts = [0] * requests if owner is None else counts_by_owner[owner]
             main_offsets = list(
                 accumulate(
-                    (end if length else 0 for end, length in zip(counts, lengths)),
+                    (int(end) if length else 0 for end, length in zip(counts, lengths)),
                     initial=swa_offsets[-1],
                 )
             )
@@ -1415,23 +1440,46 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 or main_logical.device != inputs.topk_indices.device
             ):
                 raise ValueError("CSA2 shared MAIN logical indices must match selected indices")
-            from .kernel import stage_shared_rows
+            from .kernel import _SM103_SHARED_FORMAT, can_use_sm103_shared_stage, stage_shared_rows
 
             # Layers sharing a KV owner and an index source select the same bank
             # rows, so only the group's first layer of a forward compacts. Every
             # forward and prepare publishes a fresh ``csa2_indices``.
             source = inputs.state.metadata if inputs.state is not None else None
-            serial = None
+            serial = owner_serial = None
             if source is not None and inputs.stage_group is not None:
-                serial = (
-                    inputs.stage_group,
-                    swa_cache_format,
-                    *selection_forward_key(source),
-                    count,
-                )
+                sg, fwd_key = inputs.stage_group, selection_forward_key(source)
+                mp = inputs.main_pool
+                serial = (sg, swa_cache_format, *fwd_key, count)
+                has_kv_owner = isinstance(sg, tuple) and len(sg) >= 3 and sg[0] is not None
+                if has_kv_owner and self.shared_plan.main_rows > 0 and mp is not None:
+                    mr = self.shared_plan.main_rows
+                    owner_serial = (
+                        sg[0],
+                        sg[2],
+                        swa_cache_format,
+                        *fwd_key,
+                        count,
+                        mp.data_ptr(),
+                        mr,
+                    )
             compact = serial is None or serial != getattr(self, "_csa2_shared_serial", None)
-            self._csa2_shared_serial = serial
-            self._csa2_shared_parity = 0 if compact else 1 - self._csa2_shared_parity
+            plan, sp = self.shared_plan, self.shared_pool
+            use_sm103 = can_use_sm103_shared_stage(
+                sp, inputs.swa_pool, inputs.main_pool, plan, self, count, swa_cache_format
+            )
+            prev_fmt = self._csa2_shared_format
+            prev_own = self._csa2_shared_owner_serial
+            reuse_main = (
+                compact
+                and use_sm103
+                and prev_fmt == _SM103_SHARED_FORMAT
+                and owner_serial == prev_own
+                and owner_serial is not None
+            )
+            prev_p = getattr(self, "_csa2_shared_parity", 0)
+            next_p = 0 if (compact and not reuse_main) else 1 - prev_p
+            self._csa2_shared_serial = self._csa2_shared_owner_serial = None
             stage_shared_rows(
                 inputs.swa_pool,
                 inputs.swa_indices,
@@ -1448,8 +1496,12 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 softmax_scale=softmax_scale,
                 scale=self.__dict__.pop("_csa2_deferred_scale", None),
                 compact=compact,
-                parity=self._csa2_shared_parity,
+                parity=next_p,
+                reuse_main=reuse_main,
+                use_sm103_worklist=use_sm103,
             )
+            self._csa2_shared_serial, self._csa2_shared_owner_serial = serial, owner_serial
+            self._csa2_shared_parity = next_p
             return
         bank_extra = 0
         if bank:
@@ -1655,6 +1707,18 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         ]
         self.set_source_batch([0] * len(ends), ends)
         self._csa2_pending_query_layer_start = first_layer
+
+    def global_source_gather_indices(
+        self,
+        owner: int,
+        x: torch.Tensor,
+        g: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Return replay gather indices when ``select_global_source`` would index-select ``x``."""
+        if self.csa2_replay_mode is None or g is not None:
+            return None
+        idx = self.csa2_global_source_indices[owner]
+        return idx if idx.numel() > 0 and x.shape[0] == self.csa2_positions.numel() else None
 
     def select_global_source(
         self,
@@ -2510,6 +2574,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self.csa2_kv_sources = {}
         self._csa2_source_geometry = {}
         self._csa2_main_domain_counts = {}
+        self._csa2_main_domain_matrix = None
         self._csa2_shared_tables = {}
         self._csa2_swa_page_tables = {}
         self._csa2_compression = {}
@@ -2534,7 +2599,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             and getattr(self, "csa2_remote_tail_mode", None) is None
         )
         owner_inputs = (
-            request_ids,
             starts,
             lengths,
             source_starts,
@@ -2627,7 +2691,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     def _prepare_owner_tables(
         self,
         copy,
-        request_ids,
         starts,
         lengths,
         source_starts,
@@ -2644,6 +2707,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         page_count = (manager.max_seq_len + block - 1) // block
         query_ranges = self.csa2_request_query_ranges
         owners = manager.layout.kv_source_layer_ids
+        context_requests = self.num_contexts
         if self.csa2_replay_mode is None:
             # Every owner reads the same source rows.
             shared_geometry = (
@@ -2655,13 +2719,26 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             )
             self._check_owner_pages(owners, source_starts, ends, allocated_until, page_count)
         table_live = manager.batch_table_live()
-        if self.num_contexts:
-            # Reserve every currently addressable logical row, including
-            # upward live-end corrections within already published pages.
-            # This is capacity only; selected indices retain visibility.
+        self._csa2_main_domain_matrix = None
+        numeric_counts = False
+        if context_requests:
+            # Shared prefill staging only uses the leading context rows. Include
+            # their published pages so upward live-end corrections fit.
             last_pages = manager.batch_last_pages(
-                [(owner, CSA2CacheRole.GLOBAL) for owner in owners], len(request_ids), page_count
-            ).tolist()
+                [(owner, CSA2CacheRole.GLOBAL) for owner in owners], context_requests, page_count
+            )
+            # Keep larger scans numeric through packing. Small plans cost less
+            # to scale in the owner loop than to set up the NumPy operations.
+            numeric_counts = last_pages.size >= 32 and page_count * block < 1 << 63
+            if numeric_counts:
+                ratios = np.asarray([manager.layout.compress_ratios[owner] for owner in owners])
+                ratios = ratios[:, None]
+                np.multiply(last_pages, block // ratios, out=last_pages)
+                np.minimum(last_pages, manager.max_seq_len // ratios, out=last_pages)
+                self._csa2_main_domain_matrix = last_pages
+                self._csa2_main_domain_counts.update(zip(owners, last_pages))
+            else:
+                last_pages = last_pages.tolist()
         for index, owner in enumerate(owners):
             ratio = manager.layout.compress_ratios[owner]
             owner_starts, owner_lengths, owner_ends = source_starts, source_lengths, ends
@@ -2700,7 +2777,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             )
             capacity = int(np.sum(owner_lengths, dtype=np.int64))
             global_spec = (owner, CSA2CacheRole.GLOBAL)
-            if self.num_contexts:
+            if context_requests and not numeric_counts:
                 self._csa2_main_domain_counts[owner] = tuple(
                     min(page * (block // ratio), manager.max_seq_len // ratio)
                     for page in last_pages[index]
@@ -4021,10 +4098,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
     @staticmethod
     def context_workspace_bytes_per_token(model_config) -> int:
-        """Context bytes per attended raw source token beyond the profiling step: the staged rows and
-        selection words of one KV owner's shared bank at a time, and one indexer group's gathered
-        compressed prefixes (E2M1 data, scale word and validity byte per key; 512 bytes per key on the
-        decoded fallback)."""
+        """Context bytes per attended raw source token beyond the profiling step: the staged rows,
+        selection words (plus SM103 FP8 worklist entries) of one KV owner's shared bank at a time,
+        and one indexer group's gathered compressed prefixes (E2M1 data, scale word and validity
+        byte per key; 512 bytes per key on the decoded fallback)."""
         from tensorrt_llm._utils import get_sm_version
 
         from .params import CSA2Layout
@@ -4041,10 +4118,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         )
         if getattr(sparse, "use_fp8_staging", None) is False:
             fp8 = False
-        staged = _HEAD_DIM * (1 if fp8 else 2) + 4
+        # SM103 FP8 worklist allocates at most 8 bytes/row (wl_rows + wl_slots) plus 16-byte meta.
+        from .sm103_support import sm103_indexer_disabled
+
+        sm = get_sm_version()
+        wl_bytes = 8 if fp8 and sm == 103 and not sm103_indexer_disabled() else 0
+        staged = _HEAD_DIM * (1 if fp8 else 2) + 4 + wl_bytes
         key = (
             512
-            if layout.index_head_dim != 128 or get_sm_version() < 100
+            if layout.index_head_dim != 128 or sm < 100
             else INDEX_DATA_BYTES + INDEX_SCALE_BYTES + 1
         )
         bank = max(-(-staged // layout.compress_ratios[o]) for o in layout.kv_source_layer_ids)

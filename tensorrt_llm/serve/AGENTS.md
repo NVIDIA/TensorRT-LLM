@@ -23,9 +23,11 @@ Name files and symbols here, never line numbers.
 - Model-specific behavior: a hook on `ServingExtension` (`serve/serving_extensions.py`,
   `serve/extensions/`). Do not branch on a model name in a handler.
 - Prompt rendering: `serve/render/` only. Handlers do not call `apply_chat_template`.
-- Request and response models: a new field needs a row in
+- Request and response models: `serve/openai_protocol/<api>.py`. Import the submodule, not the
+  package; the package's name table is frozen. A new field needs a row in
   `tests/unittest/api_stability/references/trtllm_serve_api.yaml`.
-  Check: `tests/unittest/api_stability/test_serve_api.py`.
+  Check: `tests/unittest/api_stability/test_serve_api.py` and
+  `tests/unittest/serve/openai_protocol/test_openai_protocol_facade.py`.
 - Register tool parsers under `serve/parsers/tool/` using
   `@register_tool_parser("<name>", model_types=(...))`. Add the module to
   `_BUILTIN_MODULES` in CLI order. The registry supplies choices and auto detection.
