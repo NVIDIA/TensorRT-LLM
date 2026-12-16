@@ -7092,7 +7092,7 @@ class _NoModelDefaults:
 class TestMambaSnapshotConfigResolution:
 
     @staticmethod
-    def _load_config(monkeypatch, args, architecture):
+    def _load_config(monkeypatch, args, architecture, *, declares_state=True):
         from unittest.mock import MagicMock
 
         from tensorrt_llm._torch.pyexecutor import \
@@ -7106,7 +7106,7 @@ class TestMambaSnapshotConfigResolution:
         fake_loader = MagicMock()
         fake_config = MagicMock()
         fake_config.pretrained_config.architectures = [architecture]
-        fake_config.pretrained_config.hybrid_override_pattern = None
+        fake_config.declares_recurrent_state.return_value = declares_state
         fake_loader.load_config.return_value = fake_config
         return model_loader_mod.ModelLoader.load_config_and_apply_defaults(
             "/tmp/dummy_model", args, (fake_loader))
@@ -7202,7 +7202,10 @@ class TestMambaSnapshotConfigResolution:
         args = TorchLlmArgs(model="/tmp/dummy_model")
         warnings = self._capture_warnings(monkeypatch)
 
-        self._load_config(monkeypatch, args, "LlamaForCausalLM")
+        self._load_config(monkeypatch,
+                          args,
+                          "LlamaForCausalLM",
+                          declares_state=False)
 
         assert args.kv_cache_config.enable_block_reuse is True
         assert warnings == []
@@ -7442,6 +7445,7 @@ class TestTransceiverRuntimeAutoResolution:
         fake_loader = MagicMock()
         fake_config = MagicMock()
         fake_config.pretrained_config.architectures = architectures
+        fake_config.declares_recurrent_state.return_value = False
         fake_loader.load_config.return_value = fake_config
         return fake_loader
 
