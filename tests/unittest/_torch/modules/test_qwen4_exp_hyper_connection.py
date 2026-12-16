@@ -7,6 +7,11 @@ import torch
 
 from tensorrt_llm._torch.modules.qwen4_exp.hyper_connection import Qwen4ExpHyperConnection
 from tensorrt_llm._torch.modules.qwen4_exp.hyper_connection_kernels import (
+    _hc_combine_kernel,
+    _hc_combine_norm_kernel,
+    _hc_gate_mix_kernel,
+    _hc_moe_finalize_combine_norm_kernel,
+    _hc_silu_kernel,
     hc_combine_norm,
     hc_moe_finalize_combine_norm,
 )
@@ -424,3 +429,331 @@ def test_deferred_moe_finalize_matches_staged_combine_norm_and_graph(
             eps,
             hc_count,
         )
+
+
+@pytest.mark.no_xdist
+def test_qwen4_exp_hc_kernels_int64_row_offsets():
+    """Verify all five Qwen4-Exp HC Triton kernels avoid int32 row-offset wrap at >= 2^31."""
+    if not torch.cuda.is_available():
+        pytest.skip("Qwen4-Exp HC Triton kernels require CUDA")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 10 * (1 << 30):
+        pytest.skip("Need >= 10 GiB free CUDA memory for >= 2^31 element offset test")
+
+    half_elems = 1 << 31
+    stride_row = 1 << 30
+    hidden_size = 64
+    hc_count = 4
+    width = hidden_size * hc_count
+    # Place base at slab[2^31:] so an int32 wrap of 2 * 2^30 -> -2^31 hits slab[0:width]
+    # instead of faulting, while the true int64 offset hits slab[2^32:2^32 + width].
+    slab = torch.empty(2 * half_elems + 512, dtype=torch.bfloat16, device="cuda")
+    try:
+        view_w = torch.as_strided(slab[half_elems:], (3, width), (stride_row, 1))
+        view_h = torch.as_strided(slab[half_elems:], (3, hidden_size), (stride_row, 1))
+        row2_w = slab[2 * half_elems : 2 * half_elems + width]
+        row2_h = slab[2 * half_elems : 2 * half_elems + hidden_size]
+
+        def _reset_slab(val: float, buf: torch.Tensor = slab) -> None:
+            buf[:width].fill_(7.0)
+            for row_idx in range(3):
+                offset = half_elems + row_idx * stride_row
+                buf[offset : offset + width].fill_(val)
+
+        compact_w = torch.full((3, width), 2.0, dtype=torch.bfloat16, device="cuda")
+        gate = torch.zeros((3, width), dtype=torch.bfloat16, device="cuda")
+        block = torch.ones((3, hidden_size), dtype=torch.bfloat16, device="cuda")
+        inj = torch.zeros((3, hc_count), dtype=torch.bfloat16, device="cuda")
+        weight = torch.zeros((width,), dtype=torch.bfloat16, device="cuda")
+        shared_out = torch.ones((3, hidden_size), dtype=torch.bfloat16, device="cuda")
+        shared_gate = torch.zeros((3, 1), dtype=torch.bfloat16, device="cuda")
+
+        # Expected values for row 2:
+        # silu(2.0 / 4) = 0.5 * sigmoid(0.5)
+        expected_silu = torch.full(
+            (width,),
+            (0.5 * torch.sigmoid(torch.tensor(0.5))).item(),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        # gate_mix: mean over 4 streams of sigmoid(0.0) * 2.0 = 1.0
+        expected_mix = torch.full((hidden_size,), 1.0, dtype=torch.bfloat16, device="cuda")
+        # combine: 2.0 + (2.0 * sigmoid(0.0)) * 1.0 = 3.0; rmsnorm(3.0) with weight=0 -> 1.0
+        expected_combine = torch.full((width,), 3.0, dtype=torch.bfloat16, device="cuda")
+        expected_norm = torch.full((width,), 1.0, dtype=torch.bfloat16, device="cuda")
+        # moe_finalize: block = 1.0 + sigmoid(0.0) * 1.0 = 1.5; output = 2.0 + 1.0 * 1.5 = 3.5
+        expected_moe = torch.full((width,), 3.5, dtype=torch.bfloat16, device="cuda")
+
+        # 1. _hc_silu_kernel: large-stride input, then large-stride output
+        _reset_slab(2.0)
+        out_w = torch.full((3, width), -99.0, dtype=torch.bfloat16, device="cuda")
+        _hc_silu_kernel[(3,)](
+            view_w,
+            out_w,
+            stride_row,
+            out_w.stride(0),
+            width=width,
+            hc_count=hc_count,
+            block_size=width,
+            launch_with_pdl=False,
+        )
+        torch.testing.assert_close(out_w[2], expected_silu, rtol=1e-2, atol=1e-2)
+
+        _reset_slab(-99.0)
+        _hc_silu_kernel[(3,)](
+            compact_w,
+            view_w,
+            compact_w.stride(0),
+            stride_row,
+            width=width,
+            hc_count=hc_count,
+            block_size=width,
+            launch_with_pdl=False,
+        )
+        assert torch.all(slab[:width] == 7.0)
+        torch.testing.assert_close(row2_w, expected_silu, rtol=1e-2, atol=1e-2)
+
+        # 2. _hc_gate_mix_kernel: large-stride input, then large-stride output
+        _reset_slab(2.0)
+        out_h = torch.full((3, hidden_size), -99.0, dtype=torch.bfloat16, device="cuda")
+        _hc_gate_mix_kernel[(3, 1)](
+            view_w,
+            gate,
+            out_h,
+            stride_row,
+            gate.stride(0),
+            out_h.stride(0),
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            block_size=hidden_size,
+            launch_with_pdl=False,
+        )
+        torch.testing.assert_close(out_h[2], expected_mix, rtol=0.0, atol=0.0)
+
+        _reset_slab(-99.0)
+        _hc_gate_mix_kernel[(3, 1)](
+            compact_w,
+            gate,
+            view_h,
+            compact_w.stride(0),
+            gate.stride(0),
+            stride_row,
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            block_size=hidden_size,
+            launch_with_pdl=False,
+        )
+        assert torch.all(slab[:width] == 7.0)
+        torch.testing.assert_close(row2_h, expected_mix, rtol=0.0, atol=0.0)
+
+        # 3. _hc_combine_kernel: large-stride input, then large-stride output
+        _reset_slab(2.0)
+        out_w = torch.full((3, width), -99.0, dtype=torch.bfloat16, device="cuda")
+        _hc_combine_kernel[(3, 1)](
+            view_w,
+            block,
+            inj,
+            out_w,
+            stride_row,
+            block.stride(0),
+            inj.stride(0),
+            out_w.stride(0),
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            block_size=hidden_size,
+            launch_with_pdl=False,
+        )
+        torch.testing.assert_close(out_w[2], expected_combine, rtol=0.0, atol=0.0)
+
+        _reset_slab(-99.0)
+        _hc_combine_kernel[(3, 1)](
+            compact_w,
+            block,
+            inj,
+            view_w,
+            compact_w.stride(0),
+            block.stride(0),
+            inj.stride(0),
+            stride_row,
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            block_size=hidden_size,
+            launch_with_pdl=False,
+        )
+        assert torch.all(slab[:width] == 7.0)
+        torch.testing.assert_close(row2_w, expected_combine, rtol=0.0, atol=0.0)
+
+        # 4. _hc_combine_norm_kernel: large-stride input, then large-stride output & normed
+        _reset_slab(2.0)
+        out_w = torch.full((3, width), -99.0, dtype=torch.bfloat16, device="cuda")
+        normed_w = torch.full((3, width), -99.0, dtype=torch.bfloat16, device="cuda")
+        _hc_combine_norm_kernel[(3, hc_count)](
+            view_w,
+            block,
+            inj,
+            weight,
+            out_w,
+            normed_w,
+            stride_row,
+            block.stride(0),
+            inj.stride(0),
+            out_w.stride(0),
+            normed_w.stride(0),
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            shared_weight=False,
+            eps=1e-6,
+            block_size=hidden_size,
+            padded_tiles=1,
+            launch_with_pdl=False,
+            num_warps=4,
+        )
+        torch.testing.assert_close(out_w[2], expected_combine, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(normed_w[2], expected_norm, rtol=1e-2, atol=1e-2)
+
+        _reset_slab(-99.0)
+        normed_w.fill_(-99.0)
+        _hc_combine_norm_kernel[(3, hc_count)](
+            compact_w,
+            block,
+            inj,
+            weight,
+            view_w,
+            normed_w,
+            compact_w.stride(0),
+            block.stride(0),
+            inj.stride(0),
+            stride_row,
+            normed_w.stride(0),
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            shared_weight=False,
+            eps=1e-6,
+            block_size=hidden_size,
+            padded_tiles=1,
+            launch_with_pdl=False,
+            num_warps=4,
+        )
+        assert torch.all(slab[:width] == 7.0)
+        torch.testing.assert_close(row2_w, expected_combine, rtol=0.0, atol=0.0)
+
+        _reset_slab(-99.0)
+        out_w.fill_(-99.0)
+        _hc_combine_norm_kernel[(3, hc_count)](
+            compact_w,
+            block,
+            inj,
+            weight,
+            out_w,
+            view_w,
+            compact_w.stride(0),
+            block.stride(0),
+            inj.stride(0),
+            out_w.stride(0),
+            stride_row,
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            shared_weight=False,
+            eps=1e-6,
+            block_size=hidden_size,
+            padded_tiles=1,
+            launch_with_pdl=False,
+            num_warps=4,
+        )
+        assert torch.all(slab[:width] == 7.0)
+        torch.testing.assert_close(row2_w, expected_norm, rtol=1e-2, atol=1e-2)
+
+        # 5. _hc_moe_finalize_combine_norm_kernel: large-stride input, then output & normed
+        _reset_slab(2.0)
+        out_w.fill_(-99.0)
+        normed_w.fill_(-99.0)
+        _hc_moe_finalize_combine_norm_kernel[(3, hc_count)](
+            view_w,
+            block,
+            shared_out,
+            shared_gate,
+            inj,
+            weight,
+            out_w,
+            normed_w,
+            stride_row,
+            block.stride(0),
+            shared_out.stride(0),
+            shared_gate.stride(0),
+            inj.stride(0),
+            out_w.stride(0),
+            normed_w.stride(0),
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            shared_weight=False,
+            eps=1e-6,
+            block_size=hidden_size,
+            padded_tiles=1,
+            launch_with_pdl=False,
+            num_warps=4,
+        )
+        torch.testing.assert_close(out_w[2], expected_moe, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(normed_w[2], expected_norm, rtol=1e-2, atol=1e-2)
+
+        _reset_slab(-99.0)
+        normed_w.fill_(-99.0)
+        _hc_moe_finalize_combine_norm_kernel[(3, hc_count)](
+            compact_w,
+            block,
+            shared_out,
+            shared_gate,
+            inj,
+            weight,
+            view_w,
+            normed_w,
+            compact_w.stride(0),
+            block.stride(0),
+            shared_out.stride(0),
+            shared_gate.stride(0),
+            inj.stride(0),
+            stride_row,
+            normed_w.stride(0),
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            shared_weight=False,
+            eps=1e-6,
+            block_size=hidden_size,
+            padded_tiles=1,
+            launch_with_pdl=False,
+            num_warps=4,
+        )
+        assert torch.all(slab[:width] == 7.0)
+        torch.testing.assert_close(row2_w, expected_moe, rtol=0.0, atol=0.0)
+
+        _reset_slab(-99.0)
+        out_w.fill_(-99.0)
+        _hc_moe_finalize_combine_norm_kernel[(3, hc_count)](
+            compact_w,
+            block,
+            shared_out,
+            shared_gate,
+            inj,
+            weight,
+            out_w,
+            view_w,
+            compact_w.stride(0),
+            block.stride(0),
+            shared_out.stride(0),
+            shared_gate.stride(0),
+            inj.stride(0),
+            out_w.stride(0),
+            stride_row,
+            hidden_size=hidden_size,
+            hc_count=hc_count,
+            shared_weight=False,
+            eps=1e-6,
+            block_size=hidden_size,
+            padded_tiles=1,
+            launch_with_pdl=False,
+            num_warps=4,
+        )
+        assert torch.all(slab[:width] == 7.0)
+        torch.testing.assert_close(row2_w, expected_norm, rtol=1e-2, atol=1e-2)
+    finally:
+        del slab
+        torch.cuda.empty_cache()

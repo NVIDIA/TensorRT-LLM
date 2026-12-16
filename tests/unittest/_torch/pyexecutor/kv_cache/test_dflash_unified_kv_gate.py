@@ -33,6 +33,7 @@ from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization import QuantAlgo
 from tensorrt_llm.quantization.mode import QuantMode
 
@@ -105,13 +106,7 @@ def _creator(*, is_disagg, target, draft, tp_size=1, draft_windows=None):
         draft_len_schedule=None,
     )
     creator._draft_config = draft
-    creator._mapping = SimpleNamespace(
-        pp_size=1,
-        cp_size=1,
-        tp_size=tp_size,
-        enable_attention_dp=False,
-        pp_layers=lambda num_layers: list(range(num_layers)),
-    )
+    creator._mapping = Mapping(world_size=tp_size, tp_size=tp_size)
     creator._max_seq_len = 4096
     creator._get_draft_max_attention_window = lambda max_seq_len, kv_cache_config: draft_windows
     creator._llm_args = SimpleNamespace(attn_backend="TRTLLM", kv_cache_compression_config=None)

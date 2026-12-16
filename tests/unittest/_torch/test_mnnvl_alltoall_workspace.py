@@ -29,6 +29,7 @@ from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_two_sided import (
     MnnvlMoe,
     NVLinkTwoSided,
 )
+from tensorrt_llm.mapping import Mapping
 
 
 class _Client:
@@ -807,12 +808,7 @@ def test_one_sided_failed_registration_does_not_publish_new_workspace(
         "moe_a2a_initialize",
         Mock(return_value=torch.tensor([1])),
     )
-    mapping = SimpleNamespace(
-        world_size=2,
-        moe_ep_size=2,
-        moe_ep_rank=0,
-        has_cp_helix=Mock(return_value=False),
-    )
+    mapping = Mapping(world_size=2, tp_size=2, moe_ep_size=2, enable_attention_dp=True)
 
     with pytest.raises(RuntimeError, match="registration failed"):
         NVLinkOneSided(
