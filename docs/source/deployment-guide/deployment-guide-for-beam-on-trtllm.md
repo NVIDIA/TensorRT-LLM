@@ -49,7 +49,7 @@ or pass an empty list for text-only requests.
 
   To run the eager BF16-KV baseline on one four-GB300 node, use
   `trtllm-serve <TARGET_CHECKPOINT> --config examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml`
-  from the repository root. Its batch size of one is the accuracy baseline setting.
+  from the repository root. The recipe sets `max_batch_size: 1` and leaves `kv_cache_config.max_tokens` unset.
 
 The bundled table uses `"scale": 1.0` for all 52 target layers. The drafter uses a
 `scales` map with a separate entry for each of its five layers. The target also accepts
@@ -284,10 +284,10 @@ Check that every rank reports the same scale-table digest.
 
 ## Accuracy and limitations
 
-The accuracy of this combined configuration (NVFP4 target, DFlash2, FP8 target and draft KV
-caches) is measured separately and is not established by this
-guide. An earlier full GSM8K evaluation of the ordinary configuration (BF16 KV cache, no
-speculative decoding) does not qualify this configuration.
+The full 1,319-question GSM8K evaluation used BF16 KV without speculative decoding.
+That run set `max_batch_size: 128` and `kv_cache_config.max_tokens: 1048576`.
+The [first-100 regression](#first-100-gsm8k-regression) evaluates DFlash2 with FP8 KV
+on a smaller set of questions.
 
 - FP8 KV-cache quantization changes attention numerics relative to the BF16 KV cache.
 - Speculative decoding commits only tokens that match the target's own greedy choices; the
@@ -331,23 +331,35 @@ python examples/llm-api/eval_gsm8k.py \
   --dataset-dir <DATASET> --num-questions 100 --output-dir <RESULTS>
 ```
 
-Each run writes `results.jsonl` (one record per answered question; rerunning with the same output
-directory resumes) and `summary.json` (score, failures, timing and GPU memory).
+The evaluator records each question attempt in `results.jsonl` and summarizes the run in
+`summary.json`. To resume with unchanged settings, reuse the output directory.
+
+Use a fresh output directory if you change the FP8 scales, even at the same path.
+Managed mode checks the SHA-256 digest of the scale file the server uses.
+It also requires a fresh directory for older calibrated runs that lack this digest.
+Endpoint mode cannot detect changes to the server's calibration.
 
 ## First-100 GSM8K regression
 
-The QA/LR functional list selects the first 100 GSM8K questions on one four-GB300 node,
-with a 45-minute timeout and a minimum score of 95/100. A completed reply with empty
-final content or no parseable number counts as an incorrect answer. A missing reply,
-execution error, timeout, or truncated reply fails the run regardless of score.
+The QA/LR functional test runs the eager recipe on one node with four GB300 GPUs.
+It evaluates the first 100 GSM8K questions with a 45-minute timeout.
+The test requires **at least 95 correct answers** and a mean DFlash acceptance length
+of **at least 4.75** tokens per verification step across those same replies.
 
-Two historical runs of TensorRT LLM `1.4.0rc2+6512e5d7fc` used the eager
-`beam-nvfp4-dflash2-fp8kv-aggregated.yaml` recipe. Each ran one native TP4 server
-on a different four-GB300 node. The first scored **97/100** in 24 min 53 s and the
-second **98/100** in 30 min 13 s, including model startup. Both scores are for
-aggregated serving.
+The test counts a completed reply with an empty final answer or no parseable number as incorrect.
+Missing replies, execution errors, timeouts, truncated replies or missing speculative decoding
+counters fail the test.
 
-Neither this job nor full GSM8K runs in L0. Full GSM8K is excluded from all CI lists.
+The manual commands above report accuracy. Only the QA test checks both thresholds.
+
+The eager run used the Beam Python sources with the TensorRT LLM
+`1.4.0rc8` native wheel on four GB300 GPUs.
+
+| DFlash2 recipe with FP8 KV | Correct answers | Mean acceptance length |
+|---|---:|---:|
+| Eager | 98/100 | 4.936 |
+
+The first-100 test runs outside L0. Full GSM8K evaluation is manual only.
 
 See the [nightly staging layout and environment overrides](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/gsm8k_eval/README.md#optimized-aggregated-recipe-test).
 Nightly reads the scale file from the recipe unless QA stages a `kv_cache_scales.json`
