@@ -484,9 +484,9 @@ class DirectWorkerAdapter:
                     if not _emit(step):
                         break
             except Exception as exc:
-                self._finish(e, str(exc), pop_worker=True)
+                self._finish(e, str(exc), pop_worker=isinstance(exc, RequestError))
             finally:
-                self._finish(e, pop_worker=True)
+                self._finish(e)
 
         def _srun() -> None:
             try:
@@ -494,9 +494,9 @@ class DirectWorkerAdapter:
                     if not _emit(step):
                         break
             except Exception as exc:
-                self._finish(e, str(exc), pop_worker=True)
+                self._finish(e, str(exc), pop_worker=isinstance(exc, RequestError))
             finally:
-                self._finish(e, pop_worker=True)
+                self._finish(e)
                 with self._lock:
                     self._sync_threads.discard(threading.current_thread())
 
@@ -525,5 +525,5 @@ class DirectWorkerAdapter:
                 if t is not None:
                     self._sync_threads.discard(t)
             self._abort_many((e.cid,))
-            self._finish(e, str(exc), pop_worker=True)
+            self._finish(e, str(exc))
             raise
