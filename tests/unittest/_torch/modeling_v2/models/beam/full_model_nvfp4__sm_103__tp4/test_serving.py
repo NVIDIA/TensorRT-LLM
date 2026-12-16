@@ -546,6 +546,8 @@ def test_read_kv_cache_scales_returns_validated_per_layer_scales(tmp_path):
     path = _scale_table(tmp_path / "scales.json", format="note")
     table = read_kv_cache_scales(path)
     assert table["target"] == (1.0,) * 52
+    uniform = _scale_table(tmp_path / "uniform.json", target={"layers": 52, "scale": 0.5})
+    assert read_kv_cache_scales(uniform)["target"] == (0.5,) * 52
     assert table["draft"] == (2.0, 2.0, 2.0, 8.0, 4.0)
     assert table["sha256"] == hashlib.sha256((tmp_path / "scales.json").read_bytes()).hexdigest()
     assert read_kv_cache_scales(_scale_table(tmp_path / "t.json", draft=False))["draft"] is None
@@ -562,8 +564,25 @@ def test_read_kv_cache_scales_returns_validated_per_layer_scales(tmp_path):
         (None, {"layers": 5, "scales": {"0": "2", "1": 2, "2": 2, "3": 8, "4": 4}}, "> 0"),
         (None, {"scales": {"0": 2.0}}, "'layers'"),
         ({}, None, "no 'target'"),
+        ({"layers": 52, "scale": 1.0, "scales": {}}, None, "cannot specify both"),
+        ({"layers": 51, "scale": 1.0}, None, "52 layers"),
+        ({"layers": 52, "scale": 1e-40}, None, "unusable in FP32"),
+        (None, {"layers": 5, "scale": 1.0}, "only 'target'"),
     ],
-    ids=["missing", "shifted", "zero", "negative", "bool", "string", "no-layers", "no-target"],
+    ids=[
+        "missing",
+        "shifted",
+        "zero",
+        "negative",
+        "bool",
+        "string",
+        "no-layers",
+        "no-target",
+        "ambiguous",
+        "wrong-count",
+        "uniform-underflow",
+        "uniform-draft",
+    ],
 )
 def test_read_kv_cache_scales_refuses_unusable_tables(tmp_path, target, draft, reason):
     path = tmp_path / "scales.json"

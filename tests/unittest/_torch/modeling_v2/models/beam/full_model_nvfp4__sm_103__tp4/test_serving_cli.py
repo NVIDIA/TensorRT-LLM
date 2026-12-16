@@ -335,6 +335,9 @@ def test_recipe_scale_validation_and_override(tmp_path, cuda_shape, monkeypatch)
         weights.validate_scale_selection(table, fp8=True, has_drafter=True)
         return table
 
+    bundled = resolve()
+    assert bundled["target"] == (1.0,) * 52
+    assert bundled["draft"] == (2.0, 2.0, 2.0, 8.0, 4.0)
     scale_file.unlink()
     with pytest.raises(ValueError, match="beam_kv_cache_scale_file"):
         resolve()

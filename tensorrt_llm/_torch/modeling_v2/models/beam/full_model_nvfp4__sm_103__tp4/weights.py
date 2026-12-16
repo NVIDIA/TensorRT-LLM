@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Read the numbered layer scales in a Beam calibration table."""
+"""Read the FP8 KV-cache scales in a Beam calibration table."""
 
 import hashlib
 import json
@@ -11,23 +11,39 @@ from typing import Any, Optional
 
 from tensorrt_llm._torch.kv_cache_scales import fp8_kv_scale_pairs
 
+from .._constants import SUPPORTED_CONFIG
+
 
 def scale_section(table: Mapping[str, Any], section: str, path: str) -> tuple[float, ...] | None:
     entry = table.get(section)
     if entry is None:
         return None
-    scales = entry.get("scales") if isinstance(entry, dict) else None
-    layers = entry.get("layers") if isinstance(entry, dict) else None
-    if not isinstance(scales, dict) or type(layers) is not int or layers < 1:
-        raise ValueError(f"{path}: {section!r} must hold 'layers' and a 'scales' map")
-    if sorted(scales) != sorted(str(i) for i in range(layers)):
-        raise ValueError(
-            f"{path}: {section!r} scales must name logical layers 0..{layers - 1}, got "
-            f"{sorted(scales)}"
-        )
+    if not isinstance(entry, dict):
+        raise ValueError(f"{path}: {section!r} must be an object")
+    layers = entry.get("layers")
+    if type(layers) is not int or layers < 1:
+        raise ValueError(f"{path}: {section!r} needs a positive integer 'layers' count")
+    if "scale" in entry:
+        if section != "target":
+            raise ValueError(f"{path}: only 'target' accepts a uniform 'scale'")
+        if "scales" in entry:
+            raise ValueError(f"{path}: 'target' cannot specify both 'scale' and 'scales'")
+        expected = SUPPORTED_CONFIG["num_hidden_layers"]
+        if layers != expected:
+            raise ValueError(f"{path}: a uniform target scale requires {expected} layers")
+        raw = [entry["scale"]] * layers
+    else:
+        scales = entry.get("scales")
+        if not isinstance(scales, dict):
+            raise ValueError(f"{path}: {section!r} needs a 'scales' map")
+        if len(scales) != layers or any(str(i) not in scales for i in range(layers)):
+            raise ValueError(
+                f"{path}: {section!r} scales must name logical layers 0..{layers - 1}, got "
+                f"{sorted(scales)}"
+            )
+        raw = [scales[str(i)] for i in range(layers)]
     values = []
-    for i in range(layers):
-        value = scales[str(i)]
+    for i, value in enumerate(raw):
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
@@ -46,11 +62,11 @@ KV_CACHE_SCALES_ENV = "TRTLLM_MODELING_V2_KV_CACHE_SCALES"
 def read_kv_cache_scales(path: str) -> dict:
     """The FP8 KV-cache scale table in the JSON file `path`, validated.
 
-    The file maps `"target"` and optionally `"draft"` to `{"layers": n, "scales": {"0": s0,
-    ..., "n-1": s}}`: one finite positive scale per logical layer whose FP32 value and
-    reciprocal are finite and normal, shared by K and V (a value `x` is stored as
-    `e4m3(x / s)`, read as `code * s`). Returns `{"target":
-    (...), "draft": (...) or None, "source": path, "sha256": <file digest>}`.
+    Each section gives a layer count and a `scales` map indexed by logical layer.
+    The target can instead specify one `scale` for all layers.
+    Each layer uses the same positive scale for K and V. Both the scale and its
+    reciprocal must be finite and normal in FP32. The cache stores `e4m3(x / s)`
+    and reads `code * s`. The result includes the expanded scales, path and file digest.
     """
     with open(path, "rb") as f:
         data = f.read()
