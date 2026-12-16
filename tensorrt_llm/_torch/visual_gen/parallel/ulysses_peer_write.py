@@ -231,6 +231,7 @@ _CHANNELS = 2
 # one node with peer access. Widen a tuple together with a multi-GPU run of the exchange on
 # the new size or architecture; a caller with kernels of its own gates those itself.
 _SUPPORTED_SIZES = (2, 4, 8)
+# SM107 (10, 7) has no multi-GPU CI stage: its coverage is manual until one exists.
 _SUPPORTED_ARCHS = ((10, 0), (10, 3), (10, 7))
 
 
