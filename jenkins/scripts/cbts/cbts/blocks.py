@@ -492,6 +492,20 @@ def derive_mako_from_stage(stage_name: str) -> dict[str, str]:
     return mako
 
 
+def stage_mako(stage_name: str, arch: str) -> dict[str, str]:
+    """Mako of a stage: its name-derived values plus `cpu`, the architecture its list renders with.
+
+    `arch` is a stage spec's `arch` ("x86" or "SBSA"). `parse_stages` and the dynamic sizing in
+    scripts/test_to_stage_mapping.py both build a stage's mako here, so a block conditioned on
+    `cpu` matches the same stages in both.
+    """
+    return {**derive_mako_from_stage(stage_name), "cpu": _RENDER_CPU[_arch_bucket(arch)]}
+
+
+def _arch_bucket(arch: str) -> str:
+    return "sbsa" if arch.lower() == "sbsa" else "x86"
+
+
 def stage_key_for_split(name: str, k: int, split_count: int) -> str:
     """Stage name of shard k of a family spec named `name`.
 
@@ -533,7 +547,7 @@ def parse_stages(
         if not include_post_merge and "Post-Merge" in name:
             continue
         splits = int(split_counts.get(name, spec["splits"]))
-        arch = "sbsa" if str(spec["arch"]).lower() == "sbsa" else "x86"
+        arch = _arch_bucket(spec["arch"])
         for k in range(1, splits + 1):
             stage_name = stage_key_for_split(name, k, splits)
             stages[stage_name] = Stage(
@@ -542,7 +556,7 @@ def parse_stages(
                 cpu_arch=arch,
                 split_id=k,
                 total_splits=splits,
-                mako={**derive_mako_from_stage(stage_name), "cpu": _RENDER_CPU[arch]},
+                mako=stage_mako(stage_name, arch),
             )
     return stages
 

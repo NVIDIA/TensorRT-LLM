@@ -557,6 +557,55 @@ def test_dynamic_split_sizing_prefers_exact_key_with_options(tmp_path):
     assert shards == ['ExactK-PyTorch-1', 'ExactK-PyTorch-2']
 
 
+def test_dynamic_split_sizing_matches_blocks_on_cpu_arch(tmp_path):
+    """A block conditioned on `cpu` counts only toward the arch it runs on.
+
+    Sizing must build a family's mako with the same `cpu` value CBTS gives its
+    shards (cbts.blocks.stage_mako). Without it the `cpu: x86_64` block below
+    also counts toward the SBSA family, which then gets an extra shard.
+    """
+    (tmp_path / 'jenkins' / 'scripts').mkdir(parents=True)
+    config = tmp_path / 'jenkins' / 'scripts' / 'test_stage_configs.json'
+    config.write_text(
+        json.dumps({
+            'configs': [{
+                'name': f'Cpu{arch}-Generic',
+                'arch': arch,
+                'slurm': False,
+                'platform': 'x',
+                'testDB': 'l0_cpu_arch',
+                'splits': 1,
+            } for arch in ('x86', 'SBSA')]
+        }))
+    db_dir = tmp_path / 'tests' / 'integration' / 'test_lists' / 'test-db'
+    db_dir.mkdir(parents=True)
+    (db_dir / 'l0_cpu_arch.yml').write_text(
+        'version: 0.0.1\nl0_cpu_arch:\n'
+        '- condition:\n    terms:\n'
+        '      stage: pre_merge\n      backend: generic\n'
+        '  tests:\n  - unittest/common.py\n'
+        '- condition:\n    wildcards:\n      cpu: x86_64\n    terms:\n'
+        '      stage: pre_merge\n      backend: generic\n'
+        '  tests:\n  - unittest/x86_only.py\n')
+    durations_path = tmp_path / 'tests' / 'integration' / 'defs' / '.test_durations'
+    durations_path.parent.mkdir(parents=True)
+    durations_path.write_text(
+        json.dumps({
+            'unittest/common.py': 1000.0,
+            'unittest/x86_only.py': 5000.0,
+        }))
+    query = StageQuery(str(config), str(db_dir), str(durations_path))
+
+    def shards(family):
+        return sorted(s for s in query.stage_to_yaml
+                      if s.startswith(f'{family}-Generic-'))
+
+    # x86 runs both blocks: 6000s -> 2 shards. SBSA skips the x86-only block:
+    # 1000s -> 1 shard.
+    assert shards('Cpux86') == ['Cpux86-Generic-1', 'Cpux86-Generic-2']
+    assert shards('CpuSBSA') == ['CpuSBSA-Generic-1']
+
+
 @pytest.mark.parametrize(
     "gpu_count,expected_shards",
     [
