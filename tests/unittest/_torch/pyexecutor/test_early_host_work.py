@@ -211,7 +211,9 @@ def test_early_host_work_votes_and_aligns_peer_failure_and_fatal(monkeypatch):
     assert len(sync_fatal_handled) == 1
     assert sync_fatal_handled[0][1] is False and sync_fatal_handled[0][2] is True
 
-    # A non-fatal sync error cleans up and returns False without escalating _fatal_error.
+    # Any sync error from sampler_event.synchronize() — even one not classified as
+    # immediate_fatal — must also fail-stop because completion of the launched sample
+    # and its side-stream D2H copy cannot be confirmed before tearing down resources.
     ex_sync_rec = _executor()
     ex_sync_rec.dist = SimpleNamespace(rank=0, world_size=2, tp_size=2, cp_size=1)
     ex_sync_rec._fatal_error = None
@@ -229,12 +231,11 @@ def test_early_host_work_votes_and_aligns_peer_failure_and_fatal(monkeypatch):
             synchronize=lambda: (_ for _ in ()).throw(RuntimeError("transient sync hiccup"))
         )
     )
-    assert (
-        ex_sync_rec._early_host_work_before_wait(forward_ok=True, sample_state=rec_sample) is False
-    )
-    assert ex_sync_rec._fatal_error is None
+    with pytest.raises(RuntimeError, match="Fatal error waiting for sampler event") as rec_exc:
+        ex_sync_rec._early_host_work_before_wait(forward_ok=True, sample_state=rec_sample)
+    assert ex_sync_rec._fatal_error is rec_exc.value
     assert len(sync_rec_handled) == 1
-    assert sync_rec_handled[0][1] is False and sync_rec_handled[0][2] is False
+    assert sync_rec_handled[0][1] is False and sync_rec_handled[0][2] is True
 
     # Shutdown / control pending on one rank votes (True, False, False): skips early work without failing batch.
     executor2 = _executor()

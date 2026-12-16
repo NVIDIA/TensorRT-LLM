@@ -2309,20 +2309,30 @@ class PyExecutor:
         if (self.kv_cache_transceiver is not None
                 and isinstance(getattr(self.dist, "world_size", 1), int)
                 and self.dist.world_size > 1):
-            # Agree on rank-local feature switches at startup so mismatched
-            # per-worker env vars cannot split collective participation.
-            switch_votes = self._allgather_mp_flags(
-                self._early_host_work, self._overlap_ctx_finish_first)
-            agreed_early = all(e for e, _ in switch_votes)
-            agreed_ff = all(f for _, f in switch_votes)
-            if (agreed_early != self._early_host_work
-                    or agreed_ff != self._overlap_ctx_finish_first):
-                logger.warning(
-                    "Mismatched disagg executor switch env vars across ranks; "
-                    f"aligning early_host_work={agreed_early}, "
-                    f"overlap_ctx_finish_first={agreed_ff}")
-            self._early_host_work = agreed_early
-            self._overlap_ctx_finish_first = agreed_ff
+            cp_size = self._dist_size(self.dist, "cp_size")
+            tp_size = self._dist_size(self.dist, "tp_size")
+            has_mp_gather = ("_allgather_model_parallel_status" in self.__dict__
+                             or (cp_size > 1 and
+                                 (hasattr(self.dist, "tp_cp_allgather_int64")
+                                  or hasattr(self.dist, "tp_cp_allgather")))
+                             or (cp_size <= 1 and tp_size > 1 and
+                                 (hasattr(self.dist, "tp_allgather_int64")
+                                  or hasattr(self.dist, "tp_allgather"))))
+            if has_mp_gather:
+                # Agree on rank-local feature switches at startup so mismatched
+                # per-worker env vars cannot split collective participation.
+                switch_votes = self._allgather_mp_flags(
+                    self._early_host_work, self._overlap_ctx_finish_first)
+                agreed_early = all(e for e, _ in switch_votes)
+                agreed_ff = all(f for _, f in switch_votes)
+                if (agreed_early != self._early_host_work
+                        or agreed_ff != self._overlap_ctx_finish_first):
+                    logger.warning(
+                        "Mismatched disagg executor switch env vars across ranks; "
+                        f"aligning early_host_work={agreed_early}, "
+                        f"overlap_ctx_finish_first={agreed_ff}")
+                self._early_host_work = agreed_early
+                self._overlap_ctx_finish_first = agreed_ff
         if self._overlap_ctx_finish_first:
             logger.info(
                 f"{OVERLAP_CTX_FINISH_FIRST_ENV}=1: the overlap loop finishes "
@@ -13589,14 +13599,14 @@ class PyExecutor:
                         sampler_event.synchronize()
                     except Exception as sync_error:
                         sync_msg = str(sync_error)
-                        logger.warning(
+                        logger.error(
                             "Sampler-event wait before peer-failure cleanup "
-                            f"failed: {sync_msg}")
-                        if classify_error(sync_msg) == "immediate_fatal":
-                            sync_fatal_error = RuntimeError(
-                                f"Fatal error waiting for sampler event: "
-                                f"{sync_msg}")
-                            self._fatal_error = sync_fatal_error
+                            "failed; fail-stopping to avoid recycling "
+                            f"in-flight sampler resources: {sync_msg}")
+                        sync_fatal_error = RuntimeError(
+                            "Fatal error waiting for sampler event: "
+                            f"{sync_msg}")
+                        self._fatal_error = sync_fatal_error
             if need_teardown and hasattr(self, "_handle_errors"):
                 err_text = (
                     "Peer rank failed during forward/sampling in non-overlap loop"
@@ -13609,10 +13619,7 @@ class PyExecutor:
                 else:
                     handle_fn(err_text)
             if sync_fatal_error is not None:
-                world_size = getattr(getattr(self, "dist", None), "world_size",
-                                     1)
-                if isinstance(world_size, int) and world_size > 1:
-                    raise sync_fatal_error
+                raise sync_fatal_error
             return False
         if not all_can_early:
             return True
