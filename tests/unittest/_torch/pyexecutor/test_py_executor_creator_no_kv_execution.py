@@ -50,7 +50,7 @@ def _encoder_args(**overrides):
         sleep_config=None,
         store_host_donor=None,
         orchestrator_type=None,
-        generation_host_config=None,
+        executor_runtime_config=None,
         enable_client_io_during_gpu_wait=False,
     )
     args.update(overrides)
@@ -87,7 +87,7 @@ def test_scheduled_encoder_rejects_unsupported_parallelism(mapping, error):
         (dict(sleep_config=object()), "sleep_config"),
         (dict(store_host_donor=object()), "store_host_donor"),
         (dict(orchestrator_type="ray"), "orchestrator_type='ray'"),
-        (dict(generation_host_config=object()), "generation_host_config"),
+        (dict(executor_runtime_config=object()), "executor_runtime_config"),
         (dict(enable_client_io_during_gpu_wait=True), "enable_client_io_during_gpu_wait"),
     ],
 )

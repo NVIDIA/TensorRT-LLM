@@ -784,7 +784,8 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         ("sleep_config", llm_args.sleep_config is not None),
         ("store_host_donor", llm_args.store_host_donor is not None),
         ("orchestrator_type='ray'", llm_args.orchestrator_type == "ray"),
-        ("generation_host_config", llm_args.generation_host_config is not None),
+        ("executor_runtime_config", llm_args.executor_runtime_config
+         is not None),
         ("enable_client_io_during_gpu_wait",
          llm_args.enable_client_io_during_gpu_wait),
     )

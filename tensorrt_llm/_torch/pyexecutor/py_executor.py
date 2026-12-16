@@ -1478,14 +1478,15 @@ class PyExecutor:
         self.max_num_tokens = self.llm_args.max_num_tokens
         self.print_log = self.llm_args.print_iter_log
         self.client_io_during_gpu_wait = self.llm_args.enable_client_io_during_gpu_wait
-        host = self.llm_args.generation_host_config
-        self._stagger_stream_interval = host is not None and host.stagger_stream_interval
-        self._stage_during_gpu_wait = (host is not None and host.stage_responses
+        runtime_config = self.llm_args.executor_runtime_config
+        self._stagger_stream_interval = runtime_config is not None and runtime_config.stagger_stream_interval
+        self._stage_during_gpu_wait = (runtime_config is not None
+                                       and runtime_config.stage_responses
                                        and self.dist.rank == 0)
-        self._r0_io_gate = (RankZeroIOGate(host.rank0_io_gate_ms)
-                            if host is not None and host.rank0_io_gate_ms
-                            and self.dist.rank == 0
-                            and not disable_overlap_scheduler else None)
+        self._r0_io_gate = (
+            RankZeroIOGate(runtime_config.rank0_io_gate_ms)
+            if runtime_config is not None and runtime_config.rank0_io_gate_ms
+            and self.dist.rank == 0 and not disable_overlap_scheduler else None)
         # Responses held for the next GPU wait.
         self._staged_responses = []
         self._staged_retirements: List[int] = []
