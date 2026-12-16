@@ -44,6 +44,12 @@
                   "required": [
                     "algorithm"
                   ]
+                },
+                {
+                  "$ref": "#/$defs/PlpQuantAttentionConfig",
+                  "required": [
+                    "algorithm"
+                  ]
                 }
               ]
             },
@@ -783,6 +789,62 @@
         }
       },
       "title": "ParallelConfig",
+      "type": "object"
+    },
+    "PlpQuantAttentionConfig": {
+      "additionalProperties": false,
+      "description": "PLP attention recipe of the CUTEDSL backend (``algorithm: plp_attention``).\n\nFull attention on Q, K and V quantized inside the call. nvfp4 stores every Q and K row as\ntwo NVFP4 blocks, the second correcting the rounding error of the first, and computes the\nscores in one product of twice the width. fp8 stores rotated Q and K as 8-bit codes, or as\n6-bit codes on large calls. V is fp8. A call the kernels do not take raises an error.",
+      "properties": {
+        "algorithm": {
+          "const": "plp_attention",
+          "default": "plp_attention",
+          "description": "Quantized attention algorithm discriminator.",
+          "status": "prototype",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "ignore": {
+          "description": "Attention module paths excluded from attention quantization at every step. Uses the same glob and re: patterns as Linear exclude_modules; paths may be relative to a transformer or qualified by its component name. Cannot be combined with nonempty Linear or attention ignore_steps lists.",
+          "items": {
+            "type": "string"
+          },
+          "status": "prototype",
+          "title": "Ignore",
+          "type": "array"
+        },
+        "ignore_steps": {
+          "description": "Denoising step numbers at which attention runs without quantization, using the selected backend's BF16/FP16 path; 0 is the first step. Linear and attention can specify different steps. Cannot be combined with layer exclusions.",
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": "prototype",
+          "title": "Ignore Steps",
+          "type": "array"
+        },
+        "qk_dtype": {
+          "description": "Q/K quantization format; required. nvfp4 is a block-scaled format; fp8 is the 8-bit floating-point element format, replaced by 6-bit codes on large calls.",
+          "enum": [
+            "nvfp4",
+            "fp8"
+          ],
+          "status": "prototype",
+          "title": "Qk Dtype",
+          "type": "string"
+        },
+        "v_dtype": {
+          "const": "fp8",
+          "default": "fp8",
+          "description": "V quantization format. fp8 is the 8-bit floating-point element format.",
+          "status": "prototype",
+          "title": "V Dtype",
+          "type": "string"
+        }
+      },
+      "required": [
+        "qk_dtype"
+      ],
+      "title": "PlpQuantAttentionConfig",
       "type": "object"
     },
     "QuantAlgo": {
