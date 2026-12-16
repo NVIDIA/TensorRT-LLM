@@ -189,6 +189,16 @@ def test_gdn_layer_tiles_checkpoint(reader, dims):
     )
 
 
+def _block_dequant(weight, scale, block=128):
+    """fp32 ``weight * scale`` block by block, written out directly (independent of the loader's helper)."""
+    out = torch.empty(weight.shape, dtype=torch.float32)
+    for i in range(scale.shape[0]):
+        for j in range(scale.shape[1]):
+            rows, cols = slice(i * block, (i + 1) * block), slice(j * block, (j + 1) * block)
+            out[rows, cols] = weight[rows, cols].float() * scale[i, j]
+    return out
+
+
 def test_default_qkvz_is_bf16_dequant(reader, dims):
     """Rank 1's default (bf16) in_proj_qkvz is [q; k; v; z], each the dequantized checkpoint slice."""
     d = dims
@@ -210,8 +220,11 @@ def test_default_qkvz_is_bf16_dequant(reader, dims):
         sc = reader.read(
             f"{la}.{name}.weight_scale_inv", slice(row // 128, (row + n) // 128)
         ).float()
-        ref = fp8mm.dequantize_weight(ck.to(DEV), sc.to(DEV)).to(torch.bfloat16)
-        assert torch.equal(w[off : off + n].cpu(), ref.cpu()), (name, row)
+        assert sc.shape[1] >= 2 and not torch.equal(sc[:, 0], sc[:, 1]), (
+            "two column blocks need different scales"
+        )
+        ref = _block_dequant(ck, sc).to(torch.bfloat16)
+        assert torch.equal(w[off : off + n].cpu(), ref), (name, row)
 
 
 def test_attention_layer_tiles_checkpoint(reader, dims):
@@ -232,6 +245,10 @@ def test_attention_layer_tiles_checkpoint(reader, dims):
             _full(reader, f"{a}.{key}.weight_scale_inv").float(),
         )
     _same(_cat(ranks, f"{base}.o_proj.weight", 1), _full(reader, f"{a}.o_proj.weight"))
+    assert torch.equal(
+        _cat(ranks, f"{base}.o_proj.weight_scale", 1),
+        _full(reader, f"{a}.o_proj.weight_scale_inv").float(),
+    )
     _same(ranks[0][f"{base}.q_norm.weight"].cpu(), _full(reader, f"{a}.q_norm.weight"))
     _same(ranks[0][f"{base}.k_norm.weight"].cpu(), _full(reader, f"{a}.k_norm.weight"))
     assert d.q_heads // TP == 6 and d.kv_heads // TP == 1
@@ -252,6 +269,10 @@ def test_mtp_tiles_checkpoint(reader, dims):
     a = "mtp.layers.0.self_attn"
     _same(
         _cat(ranks, "mtp.layers.0.self_attn.o_proj.weight", 1), _full(reader, f"{a}.o_proj.weight")
+    )
+    assert torch.equal(
+        _cat(ranks, "mtp.layers.0.self_attn.o_proj.weight_scale", 1),
+        _full(reader, f"{a}.o_proj.weight_scale_inv").float(),
     )
     gate = torch.cat([r["mtp.layers.0.mlp.gate_up.weight"][: dims.inter_r].cpu() for r in ranks])
     _same(gate, _full(reader, "mtp.layers.0.mlp.gate_proj.weight"))

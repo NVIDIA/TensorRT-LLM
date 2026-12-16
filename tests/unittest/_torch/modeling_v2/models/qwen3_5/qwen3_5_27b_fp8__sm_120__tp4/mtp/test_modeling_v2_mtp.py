@@ -410,18 +410,46 @@ def test_embed_tokens_reads_the_target_table():
     assert not torch.equal(live(ids), table[ids.long()])
 
 
+def _engine_like_md(env, cached, new, context, kv_lens_cuda):
+    """What the production step builder reads off the engine's ``AttentionMetadata``: the host-side fields of the
+    pass, and ``kv_lens_cuda_runtime`` as a view of the same device buffer as ``kv_lens_cuda`` (as the TRTLLM
+    backend sets it), so an in-place ``kv_lens_cuda += 1`` reaches the step."""
+    b = env.step(cached, new, context).batch
+    return SimpleNamespace(
+        num_tokens=new,
+        num_seqs=1,
+        num_contexts=1 if context else 0,
+        num_ctx_tokens=new if context else 0,
+        kv_lens_cuda=kv_lens_cuda,
+        kv_lens_cuda_runtime=None if kv_lens_cuda is None else kv_lens_cuda[:1],
+        kv_lens_runtime=b.host_kv_lens,
+        host_total_kv_lens=b.host_total_kv_lens,
+        prompt_lens_cuda_runtime=b.context_lengths,
+        prompt_lens_cpu_runtime=b.host_context_lengths,
+        host_request_types=b.request_types,
+        kv_cache_block_offsets=b.block_offsets,
+        host_kv_cache_pool_pointers=b.pool_pointers,
+        host_kv_cache_pool_mapping=b.pool_mapping,
+        effective_workspace=b.workspace,
+        max_num_requests=b.max_num_requests,
+        max_seq_len=b.max_seq_len,
+        tokens_per_block=b.tokens_per_block,
+    )
+
+
 def test_forward_applies_kv_lens_increment_before_attention_reads_the_lengths():
-    """The draft loop's deferred `kv_lens += 1` is done before the attention step is built: a pass that starts at
-    length N_CTX with kv_lens_increment=1 attends over N_CTX + 1, and a row outside the count is unchanged."""
+    """The draft loop's deferred `kv_lens += 1` is done before the attention step is built: the step the production
+    builder hands to attention sees N_CTX + 1 for a pass that starts at length N_CTX with kv_lens_increment=1,
+    and a row outside the count (the second buffer entry) is unchanged."""
     cs = _cos_sin(N_ALL)
     w = _rank_weights(0, _replicated())
     env = RankEnv()
     seen = []
 
     def step_builder(md):
-        if md.kv_lens_cuda is not None:
-            seen.append(md.kv_lens_cuda.clone())  # what the step builder reads at attention time
-        return md.step
+        step = M.build_attention_step(md, None)  # the production builder, on engine-like metadata
+        seen.append(step.batch.kv_lens.clone())  # the lengths attention receives
+        return step
 
     layer = _layer(_services(w, env, 1, 0, cs, lambda x: x, attention_step=step_builder))
     g = torch.Generator(device="cuda").manual_seed(8)
@@ -436,10 +464,12 @@ def test_forward_applies_kv_lens_increment_before_attention_reads_the_lengths():
             .contiguous()
         )
 
-    ctx = SimpleNamespace(step=env.step(0, N_CTX, True), kv_lens_cuda=None)
+    ctx_lens = torch.tensor([N_CTX], dtype=torch.int32, device="cuda")
+    ctx = _engine_like_md(env, 0, N_CTX, True, None)
+    ctx.kv_lens_cuda_runtime = ctx_lens
     layer(ids[:N_CTX].contiguous(), pos(0, N_CTX), hidden[:N_CTX].contiguous(), None, ctx)
     kv_lens = torch.tensor([N_CTX, 5], dtype=torch.int32, device="cuda")
-    dec = SimpleNamespace(step=env.step(N_CTX, 1, False), kv_lens_cuda=kv_lens)
+    dec = _engine_like_md(env, N_CTX, 1, False, kv_lens)
     seen.clear()
     layer(
         ids[N_CTX : N_CTX + 1].contiguous(),
@@ -450,5 +480,5 @@ def test_forward_applies_kv_lens_increment_before_attention_reads_the_lengths():
         kv_lens_increment=1,
     )
     torch.cuda.synchronize()
-    assert seen[0].tolist() == [N_CTX + 1, 5]
-    assert kv_lens.tolist() == [N_CTX + 1, 5]
+    assert seen[0].tolist() == [N_CTX + 1]  # what attention received
+    assert kv_lens.tolist() == [N_CTX + 1, 5]  # and the entry outside the count is untouched

@@ -134,6 +134,19 @@ def _has_checkpoint() -> bool:
     )
 
 
+class _OnlyLayers:
+    """A reader that serves layers 0 and 4 and an empty tensor for every other name, so a rank that is only
+    compared on those layers does not read the rest of the checkpoint."""
+
+    def __init__(self, reader):
+        self._reader = reader
+
+    def read(self, key, rows=None, cols=None):
+        if key.startswith(("layers.0.", "layers.4.")):
+            return self._reader.read(key, rows=rows, cols=cols)
+        return torch.empty(0)
+
+
 @pytest.mark.skipif(not _has_checkpoint(), reason="DFlash checkpoint not found")
 def test_real_checkpoint_dims_and_tiles():
     with open(os.path.join(CKPT, "config.json")) as f:
@@ -144,7 +157,9 @@ def test_real_checkpoint_dims_and_tiles():
     assert dims.layer_windows == ((2047, 2047),) * 4 + ((-1, -1),)
     assert dims.layer_causal == (True,) * 4 + (False,)
     reader = W.CheckpointReader(CKPT)
-    per_rank = [dict(W.iter_rank_weights(reader, dims, r)) for r in range(TP)]
+    # Rank 0 loads every tensor for the manifest; the other ranks read only the two layers that are compared.
+    per_rank = [dict(W.iter_rank_weights(reader, dims, 0))]
+    per_rank += [dict(W.iter_rank_weights(_OnlyLayers(reader), dims, r)) for r in range(1, TP)]
     assert {k: (tuple(v.shape), v.dtype) for k, v in per_rank[0].items()} == W.weight_manifest(dims)
     full = {k: reader.read(k) for k in reader.keys() if k.startswith(("layers.0.", "layers.4."))}
     for li in (0, 4):
