@@ -310,9 +310,8 @@ def test_mpi_pool_session_does_not_resurrect_unset_forwarded_env(
         timeout=300,
         env=env,
     )
-    assert json.loads(worker_env.read_text()) == [
-        first, dict.fromkeys(settings), second
-    ]
+    expected = [first, dict.fromkeys(settings), second]
+    assert json.loads(worker_env.read_text()) == expected
 
 
 def flashinfer_environment_probe():
