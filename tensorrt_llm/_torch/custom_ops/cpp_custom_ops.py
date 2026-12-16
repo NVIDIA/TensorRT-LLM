@@ -331,6 +331,16 @@ def _register_fake():
             shape, dtype=out_dtype if out_dtype is not None else mat_a.dtype)
         return ret
 
+    if hasattr(torch.ops.trtllm, "sm103_fast_shared_fc2_ab"):
+
+        @torch.library.register_fake("trtllm::sm103_fast_shared_fc2_ab")
+        def _(hidden: torch.Tensor,
+              w2: torch.Tensor,
+              s2: torch.Tensor,
+              ctas: int,
+              enable_pdl: bool = True) -> torch.Tensor:
+            return hidden.new_empty((hidden.shape[0], w2.shape[0]))
+
     @torch.library.register_fake("trtllm::dsv3_router_gemm_op")
     def _(mat_a, mat_b, bias, out_dtype):
         shape = list(mat_a.shape)
