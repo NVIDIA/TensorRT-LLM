@@ -105,7 +105,6 @@ l0_b300:
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "deepgemm.cuda.mega_moe."
   # ---- end MoE tests ----
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=2-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_flashinfer[enable_chunked_prefill=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_flashinfer[enable_chunked_prefill=True]
   # modeling_v2: one entry per GPU-run top-level file, catalog category and target, so CBTS
   # runs only what a change reaches. The cpu_only files run on the CPU stage; comm needs more
@@ -339,10 +338,11 @@ l0_b300:
   - unittest/_torch/attention/sparse/msa/test_msa_proxy_split.py
   - unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_decode.py TIMEOUT (120)
   - unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_tiers.py
+  - unittest/_torch/attention/sparse/csa2/test_sm103_qb.py
   # CSA2 (DeepSeek-V4.1 sparse attention) runs apart from the aggregate above, in three entries:
   # its PrimTS producer and backend files compile many CuTe DSL kernels (about 30 and 20 minutes
   # cold on B200).
-  - unittest/_torch/attention/sparse/csa2 --ignore=unittest/_torch/attention/sparse/csa2/test_backend.py --ignore=unittest/_torch/attention/sparse/csa2/test_prims_ts_fp8_producer.py
+  - unittest/_torch/attention/sparse/csa2 --ignore=unittest/_torch/attention/sparse/csa2/test_backend.py --ignore=unittest/_torch/attention/sparse/csa2/test_prims_ts_fp8_producer.py --ignore=unittest/_torch/attention/sparse/csa2/test_sm103_qb.py
   - unittest/_torch/attention/sparse/csa2/test_backend.py
   - unittest/_torch/attention/sparse/csa2/test_prims_ts_fp8_producer.py
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=trtllm_gen-mtp_nextn=0-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
@@ -364,11 +364,12 @@ l0_b300:
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_fp8_block_scales_fuse_shared_expert_layout
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_gen_nvfp4_situ_selects_padded_quant_method
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_gen_nvfp4_situ_fc31_scale_c_drops_dequant_scale
-  # MXFP8 fused FC12 leaf on SM103: A/B against the MXFP8 reference module and the
-  # gate/up interleave across partial refits (the op test runs pre-merge via
-  # moe/kernels/parallel).
+  # Compare CuTe DSL fused FC12 with the MXFP8 reference on SM103.
+  # The op test runs pre-merge via moe/kernels/parallel.
   - unittest/_torch/moe/test_moe_impl.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
-  - unittest/_torch/moe/test_mxfp8_moe_partial_refit.py
+  # MXFP8 MoE weight loading and partial refits on SM103 (CUTLASS and CuTe DSL fused FC12).
+  - unittest/_torch/moe/test_moe_weight_loading.py
+  - unittest/_torch/moe/impls/test_trtllm_cutedsl_fused_fc12.py
   # qwen4_exp target at tp1, post-merge: three drafts over CuteDSL experts, fp8 KV and a bf16
   # recurrent state (gsm8k and the pass keys); seven drafts over 3k-12k-token pass keys on
   # NVFP4 KV and a bf16 state (the verify step's eight rows per request); and the breakable

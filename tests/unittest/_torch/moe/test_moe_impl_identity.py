@@ -19,8 +19,9 @@ the registry as the only map from an id to its class, resolution by a pinned id
 -- which fails rather than degrading to another implementation -- and the
 parsing rules for partial id queries.
 
-Tests that merely *use* an implementation, such as weight loading, staged hooks,
-or numerical parity across backends, belong in ``test_moe_impl.py``.
+Add shared weight loading, refit and quantization format tests to
+``test_moe_weight_loading.py``.
+Use ``test_moe_impl.py`` for shared execution contracts.
 """
 
 import contextlib
