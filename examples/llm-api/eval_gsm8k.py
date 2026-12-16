@@ -221,6 +221,18 @@ def _managed(args: argparse.Namespace) -> tuple[runner.ManagedServer, Optional[i
         else None,
         "server_env_names": sorted({name for name, _ in args.server_env}),
     }
+    # The server resolves recipe paths from the YAML directory and overrides from its cwd.
+    scale_path = env.get("TRTLLM_MODELING_V2_KV_CACHE_SCALES")
+    if not scale_path and config.get("beam_kv_cache_scale_file") is not None:
+        configured = config["beam_kv_cache_scale_file"]
+        if not isinstance(configured, str) or not configured:
+            raise runner.EvaluationError("beam_kv_cache_scale_file must be a nonempty path")
+        scale_path = os.path.join(os.path.dirname(os.path.abspath(args.config)), configured)
+    if scale_path:
+        try:
+            settings["kv_scales_sha256"] = protocol.sha256_file(scale_path)
+        except OSError as error:
+            raise runner.EvaluationError(f"cannot read KV-cache scales: {error.strerror}") from None
     batch, seq = config.get("max_batch_size"), config.get("max_seq_len")
     runner.check_max_seq_len(seq)
     return (
