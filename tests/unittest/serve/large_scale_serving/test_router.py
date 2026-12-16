@@ -4832,6 +4832,300 @@ class ReviewHardeningTests(PoolFixture):
         finally:
             gateway.run_serve_sh = saved
 
+    def test_reclaim_quit_state_shared_across_hot_handover(self):
+        import gateway.supervisor as sup_mod
+
+        clock = [4000.0]
+        outgoing = self.fleet()
+        outgoing.args.no_relay = False
+        outgoing.args.reclaim_after = 0.0
+        self.register(self.fleet_dir, "630")
+        self.register(self.fleet_dir, "631")
+        outgoing.discover()
+        outgoing.active = "631"
+        outgoing.backends["630"].healthy = True
+        outgoing.backends["631"].healthy = True
+        outgoing.backends["630"].end_time = clock[0] + 7200.0
+        outgoing.backends["631"].end_time = clock[0] + 3600.0
+        outgoing.draining["630"] = clock[0] + 3000.0
+
+        async def ok_serve_sh(_view, *argv):
+            return 0, "ok"
+
+        saved = gateway.run_serve_sh
+        gateway.run_serve_sh = ok_serve_sh
+        try:
+            with mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]):
+                asyncio.run(gateway.supervise(outgoing))
+                self.assertIn("630", outgoing.quitting)
+                relay_path = sup_mod.relay_jobs_path(outgoing.args)
+                self.assertTrue(os.path.exists(relay_path))
+
+                # Incoming gateway boots before 630 stops answering /health:
+                # loading relay_jobs.json restores quitting + clamped draining
+                # so 630 is never elected or given new, manual, or pinned traffic.
+                incoming = self.fleet()
+                incoming.args.request_margin = 0.0
+                incoming.discover()
+                incoming.backends["630"].healthy = True
+                incoming.backends["631"].healthy = True
+                incoming.backends["630"].end_time = clock[0] + 7200.0
+                incoming.backends["631"].end_time = clock[0] + 3600.0
+                sup_mod.load_relay_jobs(incoming, now=clock[0] + 1.0)
+                incoming.elect()
+                self.assertEqual("631", incoming.active)
+                self.assertIn("630", incoming.quitting)
+                self.assertIn("630", incoming.draining)
+                self.assertLessEqual(incoming.draining["630"], clock[0])
+                self.assertNotIn("630", incoming.serving())
+                self.assertNotIn("630", incoming.accepting())
+                self.assertNotIn("630", incoming.last_resort())
+                # Actual Router.route() calls must not send pinned or manual
+                # traffic to 630 even with --request-margin 0 or no fallback.
+                incoming.router._set_pin("convo-pinned", "630", clock[0])
+                incoming.router.manual["convo-manual"] = "630"
+                pool_of = {j: b.pool for j, b in incoming.backends.items()}
+                self.assertEqual(
+                    "631",
+                    incoming.router.route(
+                        "convo-pinned",
+                        incoming.accepting(),
+                        incoming.serving(),
+                        now=clock[0] + 1.0,
+                        expiring=incoming.expiring(now=clock[0] + 1.0),
+                        pool_of=pool_of,
+                        last_resort=incoming.last_resort(),
+                    ),
+                )
+                self.assertEqual(
+                    "631",
+                    incoming.router.route(
+                        "convo-manual",
+                        incoming.accepting(),
+                        incoming.serving(),
+                        now=clock[0] + 1.0,
+                        expiring=incoming.expiring(now=clock[0] + 1.0),
+                        pool_of=pool_of,
+                        last_resort=incoming.last_resort(),
+                    ),
+                )
+                incoming.backends["631"].healthy = False
+                incoming.router._set_pin("convo-sole", "630", clock[0])
+                self.assertIsNone(
+                    incoming.router.route(
+                        "convo-sole",
+                        incoming.accepting(),
+                        incoming.serving(),
+                        now=clock[0] + 1.0,
+                        expiring=incoming.expiring(now=clock[0] + 1.0),
+                        pool_of=pool_of,
+                        last_resort=incoming.last_resort(),
+                    )
+                )
+                incoming.backends["631"].healthy = True
+
+                # Once 630 disappears and the new supervisor sweeps, the shared
+                # quitting entry is pruned from relay_jobs.json too.
+                os.unlink(os.path.join(self.fleet_dir, "630.json"))
+                incoming.discover()
+                self.assertNotIn("630", incoming.quitting)
+                incoming.args.no_relay = False
+                asyncio.run(gateway.supervise(incoming))
+                on_disk = sup_mod.read_relay_jobs(relay_path)
+                self.assertFalse((on_disk or {}).get("quitting"))
+        finally:
+            gateway.run_serve_sh = saved
+
+    def test_standby_gateway_syncs_mid_handover_quit_and_rollback(self):
+        import gateway.supervisor as sup_mod
+
+        clock = [5000.0]
+        outgoing = self.fleet()
+        outgoing.args.no_relay = False
+        outgoing.args.reclaim_after = 0.0
+        incoming = self.fleet()
+        incoming_takeover = self.fleet()
+        self.register(self.fleet_dir, "640")
+        self.register(self.fleet_dir, "641")
+        for fl in (outgoing, incoming, incoming_takeover):
+            fl.discover()
+            fl.backends["640"].healthy = True
+            fl.backends["641"].healthy = True
+            fl.backends["640"].end_time = clock[0] + 7200.0
+            fl.backends["641"].end_time = clock[0] + 3600.0
+        outgoing.active = "641"
+        outgoing.draining["640"] = clock[0] + 2000.0
+        incoming.elect()
+        # Give incoming an existing local drain on 640 to verify rollback
+        # restores the local deadline rather than wiping it.
+        incoming.draining["640"] = clock[0] + 150.0
+        self.assertEqual("640", incoming.active)
+
+        path = sup_mod.relay_jobs_path(incoming.args)
+        seen_during_quit = {}
+
+        async def failing_quit(_view, *argv):
+            # Outgoing persisted quitting before invoking serve.sh quit.
+            # Standby gateway mirrors it; another gateway booting during quit
+            # loads it via full load_relay_jobs().
+            status, data = sup_mod.read_relay_jobs_status(path)
+            self.assertEqual("ok", status)
+            sup_mod._apply_relay_jobs(
+                incoming, data, now=clock[0], path=path, sync_quitting_only=True
+            )
+            sup_mod.load_relay_jobs(incoming_takeover, now=clock[0])
+            seen_during_quit["active"] = incoming.active
+            seen_during_quit["serving"] = set(incoming.serving())
+            seen_during_quit["quitting"] = set(incoming.quitting)
+            seen_during_quit["takeover_quitting"] = set(incoming_takeover.quitting)
+            return 1, "busy"
+
+        saved = gateway.run_serve_sh
+        gateway.run_serve_sh = failing_quit
+        try:
+            with mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]):
+                asyncio.run(gateway.supervise(outgoing))
+                self.assertEqual("641", seen_during_quit["active"])
+                self.assertNotIn("640", seen_during_quit["serving"])
+                self.assertIn("640", seen_during_quit["quitting"])
+                self.assertIn("640", seen_during_quit["takeover_quitting"])
+                # Outgoing rolled back after rc=1 and updated relay_jobs.json;
+                # standby sync restores incoming's original local drain deadline,
+                # and direct takeover (full load_relay_jobs) also clears 640.
+                status, data = sup_mod.read_relay_jobs_status(path)
+                self.assertEqual("ok", status)
+                sup_mod._apply_relay_jobs(
+                    incoming, data, now=clock[0], path=path, sync_quitting_only=True
+                )
+                self.assertNotIn("640", incoming.quitting)
+                self.assertEqual(clock[0] + 150.0, incoming.draining.get("640"))
+
+                sup_mod.load_relay_jobs(incoming_takeover, now=clock[0])
+                self.assertNotIn("640", incoming_takeover.quitting)
+                self.assertNotIn("640", incoming_takeover.draining)
+                # Failed first quit also records exponential retry backoff so
+                # the next immediate sweep does not re-attempt quit.
+                self.assertIn("640", outgoing.reclaim_retry)
+                attempts, next_retry = outgoing.reclaim_retry["640"]
+                self.assertEqual(1, attempts)
+                self.assertGreater(next_retry, clock[0])
+        finally:
+            gateway.run_serve_sh = saved
+
+    def test_reclaim_persist_failure_defers_quit_and_keeps_snapshot_dirty(self):
+        import gateway.supervisor as sup_mod
+
+        clock = [6000.0]
+        fleet = self.fleet()
+        fleet.args.no_relay = False
+        fleet.args.reclaim_after = 0.0
+        self.register(self.fleet_dir, "650")
+        self.register(self.fleet_dir, "651")
+        fleet.discover()
+        fleet.active = "651"
+        fleet.backends["650"].healthy = True
+        fleet.backends["651"].healthy = True
+        fleet.draining["650"] = clock[0] + 1000.0
+        quit_calls = []
+
+        async def record_quit(_view, *argv):
+            quit_calls.append(argv)
+            return 0, "ok"
+
+        saved = gateway.run_serve_sh
+        gateway.run_serve_sh = record_quit
+        try:
+            with (
+                mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]),
+                mock.patch.object(sup_mod, "write_relay_jobs", side_effect=OSError("disk full")),
+            ):
+                asyncio.run(gateway.supervise(fleet))
+                self.assertEqual([], quit_calls)
+                self.assertNotIn("650", fleet.quitting)
+                self.assertEqual(clock[0] + 1000.0, fleet.draining.get("650"))
+                self.assertEqual({}, getattr(fleet, "_last_saved_quitting", {}))
+            # Once disk writes recover and retry backoff elapses, reclaim proceeds.
+            clock[0] += 35.0
+            with mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]):
+                asyncio.run(gateway.supervise(fleet))
+                self.assertEqual(1, len(quit_calls))
+                self.assertIn("650", fleet.quitting)
+                self.assertIn("650", fleet._last_saved_quitting.get("default", {}))
+        finally:
+            gateway.run_serve_sh = saved
+
+    def test_reclaim_gate_pauses_new_reclaims_and_waits_for_inflight(self):
+        import gateway.supervisor as sup_mod
+
+        clock = [7000.0]
+        fleet = self.fleet()
+        fleet.args.no_relay = False
+        fleet.args.reclaim_after = 0.0
+        self.register(self.fleet_dir, "660")
+        self.register(self.fleet_dir, "661")
+        self.register(self.fleet_dir, "662")
+        fleet.discover()
+        fleet.active = "662"
+        for j in ("660", "661", "662"):
+            fleet.backends[j].healthy = True
+        fleet.draining["660"] = clock[0] + 1000.0
+        fleet.draining["661"] = clock[0] + 1000.0
+        quit_calls = []
+
+        async def scenario():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def slow_quit(_view, *argv):
+                quit_calls.append(argv)
+                started.set()
+                await release.wait()
+                return 0, "ok"
+
+            saved = gateway.run_serve_sh
+            gateway.run_serve_sh = slow_quit
+            try:
+                sup_task = asyncio.create_task(gateway.supervise(fleet))
+                await started.wait()
+                pause_task = asyncio.create_task(sup_mod.pause_reclaims(fleet, timeout=5.0))
+                await asyncio.sleep(0.02)
+                self.assertFalse(pause_task.done())
+                release.set()
+                self.assertTrue(await pause_task)
+                await sup_task
+                # 660 finished its in-flight quit; 661 was paused and NOT quit.
+                self.assertEqual(1, len(quit_calls))
+                self.assertIn("660", fleet.quitting)
+                self.assertNotIn("661", fleet.quitting)
+                sup_mod.resume_reclaims(fleet)
+                await gateway.supervise(fleet)
+                self.assertEqual(2, len(quit_calls))
+                self.assertIn("661", fleet.quitting)
+
+                # If Handover.start() is cancelled during pre-spawn flush,
+                # reclaim gate is resumed and handover resets to aborted.
+                from gateway.handover import Handover
+
+                handover = Handover(fleet)
+                handover.attach(mock.Mock())
+                self.assertTrue(fleet.supervisor_lock.acquire())
+                try:
+                    with mock.patch.object(
+                        handover, "_flush_relay_jobs", side_effect=asyncio.CancelledError
+                    ) as mock_flush:
+                        with self.assertRaises(asyncio.CancelledError):
+                            await handover.start()
+                    mock_flush.assert_awaited_once()
+                finally:
+                    fleet.supervisor_lock.release()
+                self.assertEqual("aborted", handover.phase)
+                self.assertFalse(sup_mod._reclaim_gate(fleet).paused)
+            finally:
+                gateway.run_serve_sh = saved
+
+        with mock.patch.object(sup_mod.time, "time", side_effect=lambda: clock[0]):
+            asyncio.run(scenario())
+
     def test_accepting_fallback_excludes_draining_backends(self):
         fleet = self.fleet()
         self.register(self.fleet_dir, "801")

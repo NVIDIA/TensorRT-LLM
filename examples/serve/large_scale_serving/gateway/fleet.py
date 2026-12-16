@@ -210,6 +210,8 @@ class Pool:
         self.superseded = set()
         self.draining = {}
         self.quitting = set()
+        self.quitting_at = {}
+        self._synced_quitting = {}
         self.reclaim_retry = {}
         self.relaying = {}
         self.relay_jobs = {}
@@ -252,6 +254,8 @@ class Fleet:
         self.active = None  # job_id currently taking new requests
         self.draining = {}  # job_id -> reclaim deadline (unix ts)
         self.quitting = set()  # job_ids already sent `serve.sh quit` (rc=0)
+        self.quitting_at = {}  # job_id -> unix ts when quit state was recorded
+        self._synced_quitting = {}  # job_id -> prior local drain deadline (or None)
         self.reclaim_retry = {}  # job_id -> (attempts, next_retry_ts)
         # A default dict on purpose. Requests outlive their backend's entry --
         # discovery can retire a job while its streams are still draining -- and
@@ -658,6 +662,8 @@ class Fleet:
             self.backends.pop(job_id, None)
             state.draining.pop(job_id, None)
             state.quitting.discard(job_id)
+            state.quitting_at.pop(job_id, None)
+            state._synced_quitting.pop(job_id, None)
             state.reclaim_retry.pop(job_id, None)
             state.superseded.discard(job_id)
             # Keep the counter while anything is still streaming off this
@@ -684,9 +690,15 @@ class Fleet:
         A conversation pinned to a draining backend keeps going there. Moving
         it would throw away the KV cache the pin exists to preserve. That holds
         only while the backend can still finish what it is sent, which
-        expiring() bounds.
+        expiring() bounds. Backends already told to quit are excluded so
+        neither manual pins nor last-backend fallback keep sending requests to
+        a shutting-down server.
         """
-        return {j for j, b in self.backends.items() if b.healthy}
+        return {
+            j
+            for j, b in self.backends.items()
+            if b.healthy and j not in self.state_for(b.pool).quitting
+        }
 
     def last_resort(self):
         """Backends that may still continue a conversation already placed in their pool.
@@ -940,6 +952,8 @@ class PoolView:
         "superseded",
         "draining",
         "quitting",
+        "quitting_at",
+        "_synced_quitting",
         "reclaim_retry",
         "relaying",
         "relay_jobs",

@@ -518,15 +518,58 @@ class Handover:
         # Awaited to completion here rather than alongside the spawn: "before"
         # is the guarantee, and a flush racing the successor's startup read is
         # not one.
-        await self._flush_router()
+        # Pause new backend reclaims and wait for any in-flight `serve.sh quit`
+        # before flushing state and spawning the successor so outgoing and
+        # incoming gateways cannot disagree on quitting state during overlap.
+        from .supervisor import pause_reclaims, resume_reclaims
 
-        # -- step 3 --------------------------------------------------------
+        reclaim_timeout = min(
+            30.0, max(5.0, float(getattr(self.fleet.args, "probe_timeout", 5.0)) * 2.0)
+        )
         try:
-            self.successor = await self._spawn()
-        except OSError as exc:
-            self._set("aborted", "could not spawn a successor: %s" % exc)
-            LOG.error("handover: %s", self.detail)
-            return 503, {"status": "spawn_failed", "successor_pid": None, "detail": self.detail}
+            if not await pause_reclaims(self.fleet, timeout=reclaim_timeout):
+                resume_reclaims(self.fleet)
+                self._set(
+                    "aborted",
+                    "in-flight backend reclaim did not finish within %.1fs" % reclaim_timeout,
+                )
+                LOG.error("handover: %s", self.detail)
+                return 503, {
+                    "status": "reclaim_busy",
+                    "successor_pid": None,
+                    "detail": self.detail,
+                }
+
+            await self._flush_router()
+            if not await self._flush_relay_jobs():
+                resume_reclaims(self.fleet)
+                self._set(
+                    "aborted",
+                    "could not flush relay/quitting state before spawning successor",
+                )
+                LOG.error("handover: %s", self.detail)
+                return 503, {
+                    "status": "relay_flush_failed",
+                    "successor_pid": None,
+                    "detail": self.detail,
+                }
+
+            # -- step 3 --------------------------------------------------------
+            try:
+                self.successor = await self._spawn()
+            except OSError as exc:
+                resume_reclaims(self.fleet)
+                self._set("aborted", "could not spawn a successor: %s" % exc)
+                LOG.error("handover: %s", self.detail)
+                return 503, {
+                    "status": "spawn_failed",
+                    "successor_pid": None,
+                    "detail": self.detail,
+                }
+        except BaseException:
+            resume_reclaims(self.fleet)
+            self._set("aborted", "handover interrupted before spawning successor")
+            raise
         self.successor_pid = self.successor.pid
         self._set(
             "waiting_ready",
@@ -714,6 +757,9 @@ class Handover:
         # job script waits on whichever generation it names; leaving a dead pid
         # there ends the SLURM job while this gateway is still serving, which
         # turns a handover that failed safely into an outage.
+        from .supervisor import resume_reclaims
+
+        resume_reclaims(self.fleet)
         write_pid_file(self.fleet.args)
         self._set("aborted", why)
         LOG.warning("handover aborted: %s; still serving on the original listener", why)
@@ -742,6 +788,28 @@ class Handover:
             return
         if written is False:
             LOG.info("handover: --router-state is disabled; nothing to flush")
+
+    async def _flush_relay_jobs(self):
+        """Step 2b: persist quitting/relay state before spawning the successor."""
+        from .supervisor import (
+            _pool_states,
+            _quitting_snapshot,
+            save_relay_jobs,
+            wait_pending_relay_saves,
+        )
+
+        has_state = any(
+            getattr(state, "quitting", None) or getattr(state, "relay_jobs", None)
+            for _, state in _pool_states(self.fleet)
+        )
+        dirty_quitting = _quitting_snapshot(self.fleet) != getattr(
+            self.fleet, "_last_saved_quitting", {}
+        )
+        ok = True
+        if has_state or dirty_quitting:
+            ok = await save_relay_jobs(self.fleet)
+        drained = await wait_pending_relay_saves(self.fleet, timeout=5.0)
+        return bool(ok and drained)
 
     async def _release_lock(self):
         """Step 7, via the SupervisorLock on the fleet."""

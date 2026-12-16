@@ -16,6 +16,7 @@
 
 import asyncio
 import json
+import math
 import os
 import re
 import signal
@@ -375,13 +376,18 @@ async def stop_server(fleet):
     fleet.stopped = True
 
     inflight = sum(fleet.inflight.get(job_id, 0) for job_id, _ in targets)
+    had_quitting = bool(fleet.quitting)
     fleet.draining.clear()
     fleet.quitting.clear()
+    fleet.quitting_at.clear()
+    fleet._synced_quitting.clear()
     fleet.reclaim_retry.clear()
     fleet.superseded.clear()
     # Stop routing before the servers go down: a clean 503 beats a truncated
     # response mid-stream.
     fleet.active = None
+    if had_quitting:
+        await save_relay_jobs(fleet)
 
     outcomes = await asyncio.gather(
         *[release_job(fleet, job_id, run_dir) for job_id, run_dir in targets],
@@ -552,11 +558,24 @@ async def supervisor_loop(fleet):
                 # filesystem every serving job writes to, and an open() there
                 # can stall long enough to be felt on the request path.
                 acquired = await in_thread(lock.acquire)
+                path = relay_jobs_path(fleet.args)
+                status, data = await in_thread(read_relay_jobs_status, path)
                 if acquired:
-                    # Reload the relay ledger after takeover so any successor
-                    # submitted by the predecessor after this process booted is
-                    # visible before the first supervisor sweep runs.
-                    await in_thread(load_relay_jobs, fleet)
+                    # Reload and reconcile the relay ledger and quitting state
+                    # after takeover so any successor submitted or backend quit
+                    # (or rolled back) by the predecessor after this process
+                    # booted is visible before the first supervisor sweep runs.
+                    if status == "ok":
+                        _apply_relay_jobs(fleet, data, path=path, sync_quitting_only=False)
+                    elif status == "missing":
+                        _apply_relay_jobs(fleet, {"pools": {}}, path=path, sync_quitting_only=False)
+                elif status == "ok":
+                    # While waiting to take over, mirror the active supervisor's
+                    # quitting state so this process stops routing to backends
+                    # already told to shut down.
+                    _apply_relay_jobs(fleet, data, path=path, sync_quitting_only=True)
+                elif status == "missing":
+                    _apply_relay_jobs(fleet, {}, path=path, sync_quitting_only=True)
             if lock.held:
                 await supervise(fleet)
         except Exception:
@@ -689,42 +708,191 @@ def _pool_states(root):
         yield name, pool
 
 
-def load_relay_jobs(root, now=None):
-    """Restore the successors a predecessor gateway submitted and saw no registration for.
+def _quitting_snapshot(root):
+    """Per-pool snapshot of quitting backends and their draining deadlines."""
+    return {
+        name: {job_id: state.draining.get(job_id) for job_id in sorted(state.quitting)}
+        for name, state in _pool_states(root)
+        if getattr(state, "quitting", None)
+    }
 
-    Without this a handed-over gateway starts with nothing recorded and, for a
-    label whose successor is still queued, submits another at once: on 10-14
-    13:21Z it resubmitted hs1 within a second of taking over, and only the
-    external dedupe pass cancelled the copy.
-    """
-    path = relay_jobs_path(root.args)
+
+def read_relay_jobs_status(path):
+    """Read and decode `relay_jobs.json`, returning ('ok'|'missing'|'error', data)."""
     try:
         with open(path) as handle:
-            data = json.load(handle)
+            return "ok", json.load(handle)
     except FileNotFoundError:
-        return
+        return "missing", None
     except (OSError, ValueError) as exc:
         LOG.warning("ignoring %s: %s", path, exc)
+        return "error", None
+
+
+def read_relay_jobs(path):
+    """Read and decode `relay_jobs.json`, or return None when absent/unreadable."""
+    _, data = read_relay_jobs_status(path)
+    return data
+
+
+def _apply_relay_jobs(root, data, now=None, path=None, sync_quitting_only=False):
+    """Apply decoded `relay_jobs.json` data on the event loop."""
+    if data is None:
+        return
+    if not isinstance(data, dict):
+        if path and not sync_quitting_only:
+            LOG.warning("ignoring %s: no pools mapping", path)
         return
     now = time.time() if now is None else now
-    pools = data.get("pools") if isinstance(data, dict) else None
-    if not isinstance(pools, dict):
-        LOG.warning("ignoring %s: no pools mapping", path)
-        return
-    for name, state in _pool_states(root):
-        entries = pools.get(name)
-        if not isinstance(entries, dict):
-            continue
-        for label, entry in entries.items():
-            try:
-                job_id, submitted = str(entry[0]), float(entry[1])
-            except (TypeError, ValueError, IndexError, KeyError):
+    if not sync_quitting_only:
+        pools = data.get("pools")
+        if not isinstance(pools, dict):
+            if path:
+                LOG.warning("ignoring %s: no pools mapping", path)
+            return
+        for name, state in _pool_states(root):
+            entries = pools.get(name)
+            if not isinstance(entries, dict):
                 continue
-            if now - submitted <= RELAY_JOB_MAX_AGE:
-                state.relay_jobs[label] = (job_id, submitted)
-    restored = sum(len(state.relay_jobs) for _, state in _pool_states(root))
-    if restored:
-        LOG.info("relay: %d submitted successor(s) restored from %s", restored, path)
+            for label, entry in entries.items():
+                try:
+                    job_id, submitted = str(entry[0]), float(entry[1])
+                except (TypeError, ValueError, IndexError, KeyError):
+                    continue
+                if math.isfinite(submitted) and now - submitted <= RELAY_JOB_MAX_AGE:
+                    state.relay_jobs[label] = (job_id, submitted)
+        restored = sum(len(state.relay_jobs) for _, state in _pool_states(root))
+        if restored and path:
+            LOG.info("relay: %d submitted successor(s) restored from %s", restored, path)
+
+    quitting_map = data.get("quitting")
+    quitting_restored = 0
+    disk_quitting_snapshot = {}
+    reelect = False
+    for name, state in _pool_states(root):
+        if not hasattr(state, "quitting"):
+            continue
+        quitting_at = getattr(state, "quitting_at", None)
+        synced = getattr(state, "_synced_quitting", None)
+        raw_entries = quitting_map.get(name) if isinstance(quitting_map, dict) else None
+        disk_entries = {}
+        if isinstance(raw_entries, dict):
+            for job_id, entry in raw_entries.items():
+                try:
+                    deadline, recorded_at = float(entry[0]), float(entry[1])
+                except (TypeError, ValueError, IndexError, KeyError):
+                    continue
+                if (
+                    math.isfinite(deadline)
+                    and math.isfinite(recorded_at)
+                    and now - recorded_at <= RELAY_JOB_MAX_AGE
+                ):
+                    disk_entries[str(job_id)] = (deadline, recorded_at)
+        if disk_entries:
+            disk_quitting_snapshot[name] = {
+                job_id: deadline for job_id, (deadline, _) in sorted(disk_entries.items())
+            }
+        for job_id, (deadline, recorded_at) in disk_entries.items():
+            if synced is not None and job_id not in synced and job_id not in state.quitting:
+                synced[job_id] = state.draining.get(job_id)
+            state.quitting.add(job_id)
+            if quitting_at is not None:
+                quitting_at[job_id] = recorded_at
+            clamped = deadline if deadline > 0 else now
+            existing = state.draining.get(job_id)
+            if existing is not None and existing > 0:
+                state.draining[job_id] = min(existing, clamped)
+            else:
+                state.draining[job_id] = clamped
+            quitting_restored += 1
+            if getattr(state, "active", None) == job_id:
+                reelect = True
+        if synced is not None:
+            for job_id, prev_deadline in list(synced.items()):
+                if job_id not in disk_entries:
+                    synced.pop(job_id, None)
+                    state.quitting.discard(job_id)
+                    if quitting_at is not None:
+                        quitting_at.pop(job_id, None)
+                    if prev_deadline is None:
+                        state.draining.pop(job_id, None)
+                    else:
+                        state.draining[job_id] = prev_deadline
+    if not sync_quitting_only:
+        root._last_saved_quitting = disk_quitting_snapshot
+        if quitting_restored and path:
+            LOG.info("reclaim: %d quitting backend(s) restored from %s", quitting_restored, path)
+    if reelect and callable(getattr(root, "elect", None)):
+        root.elect()
+
+
+def load_relay_jobs(root, now=None):
+    """Restore submitted relay successors and quitting backends written by a predecessor."""
+    path = relay_jobs_path(root.args)
+    status, data = read_relay_jobs_status(path)
+    if status == "ok":
+        _apply_relay_jobs(root, data, now=now, path=path, sync_quitting_only=False)
+    elif status == "missing":
+        _apply_relay_jobs(root, {"pools": {}}, now=now, path=path, sync_quitting_only=False)
+
+
+class _ReclaimGate:
+    """Pauses new backend reclaims and waits for in-flight quits during handover."""
+
+    def __init__(self):
+        self.paused = False
+        self.active = 0
+        self._idle_events = weakref.WeakKeyDictionary()
+
+    def _idle_event(self):
+        loop = asyncio.get_running_loop()
+        event = self._idle_events.get(loop)
+        if event is None:
+            event = asyncio.Event()
+            if self.active == 0:
+                event.set()
+            self._idle_events[loop] = event
+        return event
+
+    def enter(self):
+        self.active += 1
+        self._idle_event().clear()
+
+    def leave(self):
+        self.active = max(0, self.active - 1)
+        if self.active == 0:
+            for event in list(self._idle_events.values()):
+                event.set()
+
+    async def wait_idle(self, timeout=10.0):
+        if self.active == 0:
+            return True
+        try:
+            await asyncio.wait_for(self._idle_event().wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return self.active == 0
+
+
+def _reclaim_gate(fleet):
+    root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    gate = getattr(root, "_reclaim_gate", None)
+    if gate is None:
+        gate = _ReclaimGate()
+        root._reclaim_gate = gate
+    return gate
+
+
+async def pause_reclaims(fleet, timeout=10.0):
+    """Pause new backend reclaims and wait for any in-flight quit to finish."""
+    gate = _reclaim_gate(fleet)
+    gate.paused = True
+    return await gate.wait_idle(timeout=timeout)
+
+
+def resume_reclaims(fleet):
+    """Re-enable backend reclaims after an aborted handover."""
+    _reclaim_gate(fleet).paused = False
 
 
 class _RelayWriteFence:
@@ -733,6 +901,8 @@ class _RelayWriteFence:
     def __init__(self):
         self._lock = threading.Lock()
         self._fenced = False
+        self._next_seq = 0
+        self._written_seq = 0
         self._pending = 0
         self._tasks = set()
         self._idle_events = weakref.WeakKeyDictionary()
@@ -799,7 +969,7 @@ def fence_relay_commits(fleet, timeout=None):
     return _relay_write_fence(fleet).fence(timeout=timeout)
 
 
-def write_relay_jobs(path, data, fence=None):
+def write_relay_jobs(path, data, fence=None, seq=None):
     """Replace the record in one rename, so a reader never sees half of it."""
     temporary = "%s.tmp.%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
     try:
@@ -811,7 +981,11 @@ def write_relay_jobs(path, data, fence=None):
         with fence._lock:
             if fence._fenced:
                 return False
+            if seq is not None and seq < fence._written_seq:
+                return False
             os.replace(temporary, path)
+            if seq is not None:
+                fence._written_seq = seq
         return True
     finally:
         if os.path.exists(temporary):
@@ -822,13 +996,31 @@ def write_relay_jobs(path, data, fence=None):
 
 
 async def save_relay_jobs(fleet):
-    """Write every pool's submitted successors, whichever pool's sweep changed them."""
+    """Write every pool's submitted successors and quitting backends.
+
+    Returns True iff the atomic rename succeeded; False if retired, fenced,
+    superseded by a newer write, or failed with OSError.
+    """
     root = fleet.fleet if isinstance(fleet, PoolView) else fleet
     if _supervisor_lock_retired(root):
-        return
+        return False
     fence = _relay_write_fence(root)
     if fence._fenced:
-        return
+        return False
+    now = time.time()
+    quitting = {}
+    for name, state in _pool_states(root):
+        qset = getattr(state, "quitting", None)
+        if not qset:
+            continue
+        qat = getattr(state, "quitting_at", {})
+        quitting[name] = {
+            job_id: [
+                state.draining.get(job_id, qat.get(job_id, now)),
+                qat.get(job_id, now),
+            ]
+            for job_id in sorted(qset)
+        }
     data = {
         "version": 1,
         "pools": {
@@ -836,12 +1028,17 @@ async def save_relay_jobs(fleet):
             for name, state in _pool_states(root)
         },
     }
+    if quitting:
+        data["quitting"] = quitting
+    saved_quitting = _quitting_snapshot(root)
     path = relay_jobs_path(root.args)
+    fence._next_seq += 1
+    seq = fence._next_seq
     fence._pending += 1
     fence._idle_event().clear()
 
     def _run():
-        return write_relay_jobs(path, data, fence=fence)
+        return write_relay_jobs(path, data, fence=fence, seq=seq)
 
     _run.__name__ = "write_relay_jobs"
     write_task = asyncio.create_task(in_thread(_run))
@@ -853,6 +1050,9 @@ async def save_relay_jobs(fleet):
             exc = fut.exception()
             if exc is not None:
                 LOG.warning("cannot record relay jobs: %s", exc)
+            elif fut.result() and seq >= getattr(root, "_last_saved_quitting_seq", 0):
+                root._last_saved_quitting = saved_quitting
+                root._last_saved_quitting_seq = seq
         fence._pending -= 1
         if fence._pending == 0:
             for ev in list(fence._idle_events.values()):
@@ -860,10 +1060,12 @@ async def save_relay_jobs(fleet):
 
     write_task.add_done_callback(_on_done)
     try:
-        await asyncio.shield(write_task)
+        written = await asyncio.shield(write_task)
     except OSError as exc:
         # Only a handover loses by this: the running process keeps its record.
         LOG.warning("cannot record relay jobs: %s", exc)
+        return False
+    return bool(written)
 
 
 def reclaim_due(fleet, inflight, deadline, now):
@@ -1271,12 +1473,17 @@ async def supervise(fleet):
     """
     if not getattr(fleet, "pools", None):
         await _supervise_pool(fleet)
-        return
-    for view in fleet.supervised_views():
-        try:
-            await _supervise_pool(view)
-        except Exception:
-            LOG.exception("%ssupervisor failed", pool_tag(view))
+    else:
+        for view in fleet.supervised_views():
+            try:
+                await _supervise_pool(view)
+            except Exception:
+                LOG.exception("%ssupervisor failed", pool_tag(view))
+    root = fleet.fleet if isinstance(fleet, PoolView) else fleet
+    if not _supervisor_lock_retired(root) and _quitting_snapshot(root) != getattr(
+        root, "_last_saved_quitting", {}
+    ):
+        await save_relay_jobs(root)
 
 
 async def _supervise_pool(fleet):
@@ -1396,17 +1603,23 @@ async def _supervise_pool(fleet):
             LOG.warning("%scancelled stale drain of active backend %s", tag, job_id)
             fleet.draining.pop(job_id, None)
             fleet.quitting.discard(job_id)
+            fleet.quitting_at.pop(job_id, None)
+            fleet._synced_quitting.pop(job_id, None)
             reclaim_retry.pop(job_id, None)
             continue
         backend = fleet.backends.get(job_id)
         if backend is None:
             fleet.draining.pop(job_id, None)
             fleet.quitting.discard(job_id)
+            fleet.quitting_at.pop(job_id, None)
+            fleet._synced_quitting.pop(job_id, None)
             reclaim_retry.pop(job_id, None)
             continue
         if getattr(backend, "manual", False):
             fleet.draining.pop(job_id, None)
             fleet.quitting.discard(job_id)
+            fleet.quitting_at.pop(job_id, None)
+            fleet._synced_quitting.pop(job_id, None)
             reclaim_retry.pop(job_id, None)
             continue
         inflight = fleet.inflight.get(job_id, 0)
@@ -1416,46 +1629,104 @@ async def _supervise_pool(fleet):
         attempts, next_retry = reclaim_retry.get(job_id, (0, 0.0))
         if now < next_retry:
             continue
+        gate = _reclaim_gate(fleet)
+        if gate.paused:
+            return
         LOG.info("%sreclaiming %s (%s, inflight=%d)", tag, job_id, why, inflight)
         run_dir = trusted_run_dir(fleet, backend)
         if run_dir:
-            was_quitting = job_id in fleet.quitting
-            fleet.quitting.add(job_id)
-            try:
-                code, out = await run_serve_sh(fleet, "quit", run_dir)
-            except BaseException:
-                if not was_quitting:
-                    fleet.quitting.discard(job_id)
-                raise
-            if code != 0 and not was_quitting:
-                fleet.quitting.discard(job_id)
             if _supervisor_lock_retired(fleet):
-                if (
-                    code == 0
-                    and job_id in fleet.backends
-                    and fleet.draining.get(job_id) == deadline
-                    and job_id != fleet.active
-                ):
-                    fleet.draining[job_id] = min(deadline, now) if deadline > 0 else now
-                elif not was_quitting:
-                    fleet.quitting.discard(job_id)
                 return
-            if (
-                fleet.draining.get(job_id) != deadline
-                or job_id == fleet.active
-                or job_id not in fleet.backends
-            ):
-                if (
-                    job_id not in fleet.backends
-                    or job_id == fleet.active
-                    or fleet.draining.get(job_id) is None
-                ):
+            gate.enter()
+            try:
+                was_quitting = job_id in fleet.quitting
+                prev_deadline = fleet.draining.get(job_id)
+                clamped_deadline = min(deadline, now) if deadline > 0 else now
+                fleet.quitting.add(job_id)
+                fleet.quitting_at.setdefault(job_id, now)
+                fleet.draining[job_id] = clamped_deadline
+                if not was_quitting or prev_deadline != clamped_deadline:
+                    try:
+                        persisted = await save_relay_jobs(fleet)
+                    except BaseException:
+                        if not was_quitting:
+                            fleet.quitting.discard(job_id)
+                            fleet.quitting_at.pop(job_id, None)
+                            if fleet.draining.get(job_id) == clamped_deadline:
+                                fleet.draining[job_id] = prev_deadline
+                        raise
+                    if not persisted and not was_quitting:
+                        fleet.quitting.discard(job_id)
+                        fleet.quitting_at.pop(job_id, None)
+                        if fleet.draining.get(job_id) == clamped_deadline:
+                            fleet.draining[job_id] = prev_deadline
+                        if _supervisor_lock_retired(fleet):
+                            return
+                        LOG.warning(
+                            "%sdeferring quit for %s: failed to persist quitting state",
+                            tag,
+                            job_id,
+                        )
+                        delay = min(300.0, 30.0 * (2 ** min(attempts, 10)))
+                        reclaim_retry[job_id] = (attempts + 1, now + delay)
+                        continue
+                    if _supervisor_lock_retired(fleet):
+                        return
+                    if (
+                        fleet.draining.get(job_id) != clamped_deadline
+                        or job_id == fleet.active
+                        or job_id not in fleet.backends
+                    ):
+                        if (
+                            job_id not in fleet.backends
+                            or job_id == fleet.active
+                            or fleet.draining.get(job_id) is None
+                        ):
+                            fleet.quitting.discard(job_id)
+                            fleet.quitting_at.pop(job_id, None)
+                            fleet._synced_quitting.pop(job_id, None)
+                        continue
+                try:
+                    code, out = await run_serve_sh(fleet, "quit", run_dir)
+                except BaseException as exc:
+                    if not was_quitting and not _supervisor_lock_retired(fleet):
+                        fleet.quitting.discard(job_id)
+                        fleet.quitting_at.pop(job_id, None)
+                        if fleet.draining.get(job_id) == clamped_deadline:
+                            fleet.draining[job_id] = prev_deadline
+                        if isinstance(exc, Exception):
+                            await save_relay_jobs(fleet)
+                    raise
+                if code != 0 and not was_quitting:
                     fleet.quitting.discard(job_id)
-                continue
-            if code == 0:
-                fleet.draining[job_id] = min(deadline, now) if deadline > 0 else now
-            else:
-                LOG.error("%squit %s failed (rc=%s): %s", tag, job_id, code, out)
+                    fleet.quitting_at.pop(job_id, None)
+                    if fleet.draining.get(job_id) == clamped_deadline:
+                        fleet.draining[job_id] = prev_deadline
+                    if not _supervisor_lock_retired(fleet):
+                        await save_relay_jobs(fleet)
+                if _supervisor_lock_retired(fleet):
+                    return
+                expected_deadline = (
+                    prev_deadline if (code != 0 and not was_quitting) else clamped_deadline
+                )
+                if (
+                    fleet.draining.get(job_id) != expected_deadline
+                    or job_id == fleet.active
+                    or job_id not in fleet.backends
+                ):
+                    if (
+                        job_id not in fleet.backends
+                        or job_id == fleet.active
+                        or fleet.draining.get(job_id) is None
+                    ):
+                        fleet.quitting.discard(job_id)
+                        fleet.quitting_at.pop(job_id, None)
+                        fleet._synced_quitting.pop(job_id, None)
+                    continue
+                if code != 0:
+                    LOG.error("%squit %s failed (rc=%s): %s", tag, job_id, code, out)
+            finally:
+                gate.leave()
         else:
             LOG.warning("%sskipping quit for %s: no trusted run_dir", tag, job_id)
         delay = min(300.0, 30.0 * (2 ** min(attempts, 10)))
