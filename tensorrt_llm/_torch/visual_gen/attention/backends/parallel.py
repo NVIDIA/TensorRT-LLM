@@ -42,7 +42,6 @@ from ...parallel.ulysses_head_plan import plan_head_groups, resolve_ulysses_head
 from ...ulysses_ce_context import HeadChunkedUlysses, log_ulysses_ce_fallback
 from .cudnn import CuDNNAttention
 from .cute_dsl import CuTeDSLAttention
-from .flash_attn4 import _install_cutlass_dsl_compatibility
 from .interface import AttentionBackend, AttentionTensorLayout
 from .vanilla import VanillaAttention
 
