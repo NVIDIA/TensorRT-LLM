@@ -688,7 +688,7 @@ void MHA::enqueueFusedContext(
         // Sparse context reuses generation-style trtllm-gen kernels; provide the scratch pool
         // and per-CTA counter so the autotuner can select MultiCtasKv variants.
         fmhaParams.multiCtasKvScratchPtr = workspaceViews.fmhaMultiCtasKvScratch;
-        fmhaParams.multiCtasKvCounterPtr = getMultiCtasKvCounter(p.getMaxNumSequences(), p.getQueryInput().device());
+        fmhaParams.multiCtasKvCounterPtr = getMultiCtasKvCounter(p);
     }
     applyFeatures(fmhaParams);
 
@@ -707,16 +707,6 @@ void MHA::enqueueFusedContext(
     if (p.attn.attention_chunk_size)
     {
         fmhaParams.chunkedAttentionSize = *p.attn.attention_chunk_size;
-    }
-
-    // The layer's staged trtllm-gen kernel for FP8 paged causal context attention with a BF16 output.
-    if (p.attn.context_fmha_head_dim_per_stage_kv > 0 && mFP8ContextFMHA && enablePagedKVContextFMHA
-        && quant_mode.hasFp8KvCache() && !cross_attention && mask_type == AttentionMaskType::CAUSAL
-        && p.getAttentionSinks() == nullptr && p.cyclic_attention_window_size >= p.max_past_kv_length
-        && p.getType() == tensorrt_llm::DataType::kBF16 && !is_fp8_out && !is_fp4_out && !useTllmGenSparseAttention()
-        && !use_variable_window)
-    {
-        fmhaParams.headDimPerStageKv = static_cast<int>(p.attn.context_fmha_head_dim_per_stage_kv);
     }
 
     // A context-only step of a layer whose callers read only each request's last output row: attend from those
@@ -1109,6 +1099,46 @@ bool MHA::supportsVariableWindow(bool useTrtllmGen, bool useFmhaV2)
         || (useFmhaV2 && mFmhaV2 != nullptr && mFmhaV2->hasKernels(/*isGen=*/false));
 }
 
+void FmhaParams::validateQueryAndStats(bool isGen, int64_t headSize) const
+{
+    if (is_prepared_query)
+    {
+        TORCH_CHECK(isGen && query_input.has_value() && !qkv_input.has_value() && !fwd.is_fused_qkv,
+            "Prepared decode requires a separate query_input.");
+        auto const& query = *query_input;
+        TORCH_CHECK(query.dim() == 3 && query.size(0) == num_tokens && query.size(1) > 0 && query.size(2) == headSize
+                && query.is_contiguous(),
+            "The prepared query must be contiguous with shape [num_tokens, num_heads_q, head_size].");
+        TORCH_CHECK(output->is_contiguous() && output->device() == query.device(),
+            "Prepared decode requires contiguous output on the query device.");
+        TORCH_CHECK(output->scalar_type() == getActivationType()
+                || (!attn.is_mla_enable && (isFp8Out() || (isFp4Out() && fwd.output_sf.has_value()))),
+            "Prepared decode output must match the activation dtype or use supported output quantization.");
+        TORCH_CHECK(sequence_lengths->scalar_type() == at::kInt && sequence_lengths->is_contiguous()
+                && sequence_lengths->device() == query.device() && sequence_lengths->numel() >= batch_size,
+            "Prepared decode requires contiguous int32 sequence lengths on the query device.");
+    }
+    if (!fwd.softmax_stats_tensor.has_value())
+    {
+        return;
+    }
+    auto const& stats = *fwd.softmax_stats_tensor;
+    auto const numHeads = getNumQueryHeads();
+    if (fwd.softmax_stats_is_lse)
+    {
+        TORCH_CHECK(isGen && stats.is_cuda() && stats.device() == getQueryInput().device()
+                && stats.scalar_type() == at::kFloat && stats.is_contiguous() && stats.dim() == 2
+                && stats.size(0) == num_tokens && stats.size(1) == numHeads,
+            "Softmax LSE must be a contiguous [num_tokens, num_heads_q] float32 tensor on the query's CUDA device.");
+        return;
+    }
+    TORCH_CHECK(stats.scalar_type() == at::kFloat, "softmax_stats_tensor must have float type");
+    TORCH_CHECK(stats.dim() == 3, "softmax_stats_tensor must have shape [num_tokens, num_heads, 2]");
+    TORCH_CHECK(stats.size(0) >= num_tokens, "softmax_stats_tensor must have first dimension >= num_tokens");
+    TORCH_CHECK(stats.size(1) >= numHeads, "softmax_stats_tensor must have second dimension >= num_heads");
+    TORCH_CHECK(stats.size(2) == 2, "softmax_stats_tensor must have third dimension == 2");
+}
+
 void MHA::prepareInputs(FmhaParams& p, bool isGen)
 {
     TORCH_CHECK(!isGen || !use_variable_window, "variable-window bounds are supported only for context attention");
@@ -1127,7 +1157,8 @@ void MHA::prepareInputs(FmhaParams& p, bool isGen)
                 "variable-window bounds must have one element per packed context query token");
         }
     }
-    TLLM_CHECK_WITH_INFO(p.fwd.is_fused_qkv || sageAttnRequested() || p.is_cross || p.isQOnlyCachedKv(),
+    TLLM_CHECK_WITH_INFO(p.fwd.is_fused_qkv || (isGen && p.is_prepared_query) || sageAttnRequested() || p.is_cross
+            || p.isQOnlyCachedKv(),
         "For non-cross, non-SageAttention attention, only fused QKV or Q-only input over cached K/V is supported "
         "now.");
 
@@ -1145,15 +1176,7 @@ void MHA::prepareInputs(FmhaParams& p, bool isGen)
         }
     }
 
-    if (p.fwd.softmax_stats_tensor.has_value())
-    {
-        auto const& stats = p.fwd.softmax_stats_tensor.value();
-        TORCH_CHECK(stats.scalar_type() == at::ScalarType::Float, "softmax_stats_tensor must have float type");
-        TORCH_CHECK(stats.dim() == 3, "softmax_stats_tensor must have shape [num_tokens, num_heads, 2]");
-        TORCH_CHECK(stats.size(0) >= p.num_tokens, "softmax_stats_tensor must have first dimension >= num_tokens");
-        TORCH_CHECK(stats.size(1) >= num_heads, "softmax_stats_tensor must have second dimension >= num_heads");
-        TORCH_CHECK(stats.size(2) == 2, "softmax_stats_tensor must have third dimension == 2");
-    }
+    p.validateQueryAndStats(isGen, head_size);
 
 #ifdef SKIP_SOFTMAX_STAT
     if (!p.attn.skip_softmax_stat.defined())
@@ -1230,7 +1253,7 @@ void MHA::prepareInputs(FmhaParams& p, bool isGen)
 
 void MHA::enqueueContext(FmhaParams& p, PhasedFmha<MHA>& fmha)
 {
-    TORCH_CHECK(!p.prepared_query.has_value(), "A prepared query is a generation-phase input.");
+    TORCH_CHECK(!p.is_prepared_query, "A prepared query is a generation-phase input.");
     auto const stream = at::cuda::getCurrentCUDAStream(p.getQueryInput().get_device());
     fmha.runContext(*this, p, stream);
     sync_check_cuda_error(stream);
@@ -1238,18 +1261,20 @@ void MHA::enqueueContext(FmhaParams& p, PhasedFmha<MHA>& fmha)
 
 void MHA::enqueueGeneration(FmhaParams& p, PhasedFmha<MHA>& fmha)
 {
-    TORCH_CHECK((!p.prepared_query.has_value() && !p.softmax_lse.has_value())
-            || &fmha == static_cast<PhasedFmha<MHA>*>(trtllmGen()),
-        "Only the trtllm-gen generation kernels take a prepared query or return softmax_lse.");
+    TORCH_CHECK((!p.is_prepared_query && !p.returnsLse()) || &fmha == static_cast<PhasedFmha<MHA>*>(trtllmGen()),
+        "Only the trtllm-gen generation kernels take a prepared query or return softmax LSE.");
     auto const stream = at::cuda::getCurrentCUDAStream(p.getQueryInput().get_device());
     TLLM_CHECK_WITH_INFO(
         !p.attn.attention_chunk_size.has_value() || p.cyclic_attention_window_size >= p.max_past_kv_length,
         "Chunked-attention and sliding-window-attention should not be enabled at the same time.");
     fmha.runGeneration(*this, p, stream);
+    if (!p.isFp4Out())
     {
         std::string const afterGenStr = "gen attention at layer " + std::to_string(p.attn.layer_idx);
-        TLLM_CHECK_DEBUG_WITH_INFO(tensorrt_llm::runtime::utils::tensorHasInvalid(p.num_tokens, num_heads * head_size,
-                                       p.getType(), p.getOutput(), stream, afterGenStr)
+        TLLM_CHECK_DEBUG_WITH_INFO(
+            tensorrt_llm::runtime::utils::tensorHasInvalid(p.num_tokens, p.getNumQueryHeads() * head_size,
+                tensorrt_llm::runtime::TorchUtils::dataType(p.output->scalar_type()), p.getOutput(), stream,
+                afterGenStr)
                 == false,
             "Found invalid number (NaN or Inf) in " + afterGenStr);
     }
@@ -1405,15 +1430,7 @@ void MLA::prepareInputs(FmhaParams& p, bool isGen)
             ", num_seqs=", p.batch_size);
     }
 
-    if (p.fwd.softmax_stats_tensor.has_value())
-    {
-        auto const& stats = p.fwd.softmax_stats_tensor.value();
-        TORCH_CHECK(stats.scalar_type() == at::ScalarType::Float, "softmax_stats_tensor must have float type");
-        TORCH_CHECK(stats.dim() == 3, "softmax_stats_tensor must have shape [num_tokens, num_heads, 2]");
-        TORCH_CHECK(stats.size(0) >= p.num_tokens, "softmax_stats_tensor must have first dimension >= num_tokens");
-        TORCH_CHECK(stats.size(1) >= num_heads, "softmax_stats_tensor must have second dimension >= num_heads");
-        TORCH_CHECK(stats.size(2) == 2, "softmax_stats_tensor must have third dimension == 2");
-    }
+    p.validateQueryAndStats(isGen, mMLAParams.kv_lora_rank + mMLAParams.qk_rope_head_dim);
 
 #ifdef SKIP_SOFTMAX_STAT
     if (!mDefaultSkipSoftmaxStat.defined())
@@ -1546,7 +1563,7 @@ void MLA::prepareInputs(FmhaParams& p, bool isGen)
             }
         }
     }
-    else if (!p.prepared_query.has_value())
+    else if (!p.is_prepared_query)
     {
         TORCH_CHECK(p.fwd.latent_cache.has_value());
         TORCH_CHECK(p.fwd.q_pe.has_value());
@@ -1557,8 +1574,8 @@ void MLA::prepareInputs(FmhaParams& p, bool isGen)
         if (mFP8GenerationMLA)
         {
             TLLM_CHECK_WITH_INFO(p.getQuantQBuffer() != nullptr, "quant_q_buf is nullptr.");
-            TLLM_CHECK_WITH_INFO(p.getMlaBmm1Scale() != nullptr, "bmm1_scale is nullptr.");
-            TLLM_CHECK_WITH_INFO(p.getMlaBmm2Scale() != nullptr, "bmm2_scale is nullptr.");
+            TLLM_CHECK_WITH_INFO(p.getBmm1Scale() != nullptr, "bmm1_scale is nullptr.");
+            TLLM_CHECK_WITH_INFO(p.getBmm2Scale() != nullptr, "bmm2_scale is nullptr.");
         }
     }
     if (p.fwd.enable_dsv4_epilogue_fusion)
@@ -1721,11 +1738,9 @@ size_t MLA::getGenerationWorkspaceSize(
 
     size_t const cu_seqlens_size = sizeof(int) * (max_num_seq + 1);
     size_t const fmha_scheduler_counter = sizeof(uint32_t);
-    int const smCount = p.prepared_query.has_value() && p.multi_processor_count > 0
-        ? std::max(mMultiProcessorCount, static_cast<int>(p.multi_processor_count))
-        : mMultiProcessorCount;
-    size_t const fmha_multi_ctas_kv_scratch_size
-        = needsMultiCtasKvScratch ? TrtllmGenFmha<MLA>::getMultiCtasKvScratchSize(mMLAParams.kv_lora_rank, smCount) : 0;
+    size_t const fmha_multi_ctas_kv_scratch_size = needsMultiCtasKvScratch
+        ? TrtllmGenFmha<MLA>::getMultiCtasKvScratchSize(mMLAParams.kv_lora_rank, getGenerationSmCount(p))
+        : 0;
 
     int const NUM_BUFFERS = 5;
     size_t workspaces[NUM_BUFFERS];
@@ -2010,7 +2025,7 @@ void MLA::enqueueFusedContext(
         // Sparse context reuses generation-style trtllm-gen kernels; provide the scratch pool
         // and per-CTA counter so the autotuner can select MultiCtasKv variants.
         fmhaParams.multiCtasKvScratchPtr = workspaceViews.fmhaMultiCtasKvScratch;
-        fmhaParams.multiCtasKvCounterPtr = getMultiCtasKvCounter(p.getMaxNumSequences(), p.getQueryInput().device());
+        fmhaParams.multiCtasKvCounterPtr = getMultiCtasKvCounter(p);
     }
     applyFeatures(fmhaParams);
 
@@ -2056,8 +2071,8 @@ MlaParams<T> MLA::getGenerationParams(FmhaParams const& p) const
     params.seqQOffset = const_cast<int*>(p.getCuQSeqlens());
     params.cu_kv_seqlens = const_cast<int*>(p.getCuKvSeqlens());
     params.fmha_tile_counter = p.getFmhaSchedulerCounter();
-    params.bmm1_scale = p.getMlaBmm1Scale();
-    params.bmm2_scale = p.getMlaBmm2Scale();
+    params.bmm1_scale = p.getBmm1Scale();
+    params.bmm2_scale = p.getBmm2Scale();
     params.quant_q_buf = p.getQuantQBuffer();
     params.quant_scale_qkv = p.getQuantScaleQkv();
     params.fuse_q_fp8_in_rope = (p.fwd.quant_q_buffer.has_value() && p.fwd.quant_scale_qkv.has_value());
@@ -2119,7 +2134,7 @@ INSTANTIATE_MLA_GENERATION_HELPERS(__nv_bfloat16)
 
 void MLA::enqueueContext(FmhaParams& p, PhasedFmha<MLA>& fmha)
 {
-    TORCH_CHECK(!p.prepared_query.has_value(), "MLA attention does not take a prepared query.");
+    TORCH_CHECK(!p.is_prepared_query, "MLA attention does not take a prepared query.");
     auto const stream = at::cuda::getCurrentCUDAStream(p.getQueryInput().get_device());
     fmha.runContext(*this, p, stream);
     sync_check_cuda_error(stream);
@@ -2127,11 +2142,11 @@ void MLA::enqueueContext(FmhaParams& p, PhasedFmha<MLA>& fmha)
 
 void MLA::enqueueGeneration(FmhaParams& p, PhasedFmha<MLA>& fmha)
 {
-    TORCH_CHECK((!p.prepared_query.has_value() && !p.softmax_lse.has_value()) || &fmha == mTrtllmGen.get(),
-        "Only trtllm-gen MLA generation takes a prepared query or returns softmax_lse.");
+    TORCH_CHECK((!p.is_prepared_query && !p.returnsLse()) || &fmha == mTrtllmGen.get(),
+        "Only trtllm-gen MLA generation takes a prepared query or returns softmax LSE.");
     auto const stream = at::cuda::getCurrentCUDAStream(p.getQueryInput().get_device());
     fmha.runGeneration(*this, p, stream);
-    if (!p.prepared_query.has_value())
+    if (!p.is_prepared_query)
     {
         std::string const afterGenStr = "mla gen attention at layer " + std::to_string(p.attn.layer_idx);
         TLLM_CHECK_DEBUG_WITH_INFO(tensorrt_llm::runtime::utils::tensorHasInvalid(p.num_tokens, num_heads * head_size,

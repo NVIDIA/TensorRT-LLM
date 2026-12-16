@@ -360,6 +360,8 @@ class FallbackFmha(NativeFmha):
         )
         fwd = _legacy_forward_args(
             arguments,
+            bmm1_scale=mla_bmm1_scale,
+            bmm2_scale=mla_bmm2_scale,
             chunked_prefill_buffer_batch_size=chunked_prefill_buffer_batch_size or 1,
         )
 

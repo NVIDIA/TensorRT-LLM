@@ -21,6 +21,7 @@ At small batch the trtllm-gen in-kernel split-KV reduction dominates. Instead:
   3. merge (Triton): LSE-weighted combine of the S segments plus the causal draft block KV[L - q_len, L) in fp32.
 """
 
+import copy
 import dataclasses
 import math
 from typing import Optional
@@ -297,7 +298,6 @@ def segment_attention(
     max_seg_len: int,
     bmm1_scale: torch.Tensor,
     bmm2_scale: torch.Tensor,
-    counter: torch.Tensor,
     seg_out: torch.Tensor,
     seg_lse: torch.Tensor,
 ) -> None:
@@ -308,21 +308,28 @@ def segment_attention(
     own dependency wait, ``pdl_wait_barrier`` waits on the preceding prep grid first so those writes are visible.
     """
     num_requests, num_heads, _ = seg_q.shape
-    assert counter.numel() * counter.element_size() >= 4 * num_requests * num_heads, (
-        "multi-CTA counter buffer too small for the segment attention call"
+    assert num_requests * num_heads <= params.max_num_segment_rows, (
+        "segment attention exceeds the reserved row count"
     )
+    meta = copy.copy(params.meta)
+    meta.kv_cache_block_offsets = seg_table
     pdl_wait_barrier(seg_lens)
     thop.trtllm_gen_run_generation(
         dataclasses.replace(
             params,
-            prepared_query=seg_q,
-            num_heads_q=num_heads,
-            prepared_bmm1_scale=bmm1_scale,
-            prepared_bmm2_scale=bmm2_scale,
-            kv_block_table=seg_table,
-            multi_ctas_kv_counter=counter,
-            multi_processor_count=0,
-            softmax_lse=seg_lse,
+            meta=meta,
+            qkv_input=None,
+            query_input=seg_q,
+            is_prepared_query=True,
+            fwd=dataclasses.replace(
+                params.fwd,
+                is_fused_qkv=False,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                softmax_stats_tensor=seg_lse,
+                softmax_stats_is_lse=True,
+            ),
+            min_kv_splits=0,
             output=seg_out,
             sequence_lengths=seg_lens,
             context_lengths=None,
@@ -385,7 +392,6 @@ def segmented_decode(
     num_segments: int,
     bmm1_scale: torch.Tensor,
     bmm2_scale: torch.Tensor,
-    counter: torch.Tensor,
     out: torch.Tensor,
     enable_pdl: bool,
     gate: Optional[torch.Tensor] = None,
@@ -397,7 +403,6 @@ def segmented_decode(
         q: [b * q_len, Hq, D] FP8 query; kv_pool: [blocks, Hkv, page, D] FP8.
         block_tables: [b, 2, max_pages] K / V page indices; seq_lens: [b] KV lengths including the new tokens.
         bmm1_scale: the trtllm-gen [raw, log2] scale tensor; bmm2_scale: the output scale tensor.
-        counter: zero-initialized trtllm-gen multi-CTA counters for b * num_segments requests of the folded heads.
         gate: [b * q_len, Hq, D] or [b * q_len, Hq * D]; the output is multiplied by sigmoid(gate).
     """
     S = num_segments
@@ -450,7 +455,6 @@ def segmented_decode(
         p_seg * page,
         bmm1_scale,
         bmm2_scale,
-        counter,
         seg_out,
         seg_lse,
     )

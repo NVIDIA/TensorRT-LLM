@@ -19,7 +19,7 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, Optional, Tuple, Union
 
 import torch
 
@@ -38,17 +38,12 @@ from .utils import pdl_wait_barrier
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
-_COUNTER_ALIGNMENT = 8
 _LOG2E = math.log2(math.e)
-_MIN_MLA_WORKSPACE_BYTES = 32 * 1024 * 1024
 _POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32)
 _KV_TOTALS = torch.zeros(2, dtype=torch.int32)
 
-_SM_COUNTS: Dict[int, int] = {}
 _FP8_BMM1_SCALES: Dict[Tuple[float, int], torch.Tensor] = {}
 _FP8_BMM2_SCALES: Dict[Tuple[float, int], torch.Tensor] = {}
-_COUNTERS: Dict[int, torch.Tensor] = {}
-_RETIRED_COUNTERS: List[torch.Tensor] = []
 
 
 def _byte_workspace(workspace_buffer: torch.Tensor) -> torch.Tensor:
@@ -79,47 +74,6 @@ def _sync_resized_workspace(workspace_buffer: torch.Tensor, workspace: torch.Ten
 
 def _device_index(device: torch.device) -> int:
     return torch.cuda.current_device() if device.index is None else int(device.index)
-
-
-def _sm_count(device_index: int) -> int:
-    count = _SM_COUNTS.get(device_index)
-    if count is None:
-        count = torch.cuda.get_device_properties(device_index).multi_processor_count
-        _SM_COUNTS[device_index] = count
-    return count
-
-
-def trtllm_gen_multi_ctas_kv_counter_bytes(num_requests: int, num_heads: int, sm_count: int) -> int:
-    """Bytes of int32 multi-CTA KV counters matching AttentionVariant::getMultiCtasKvCounter."""
-    n = max(num_heads * num_requests, sm_count)
-    aligned = ((n + _COUNTER_ALIGNMENT - 1) // _COUNTER_ALIGNMENT) * _COUNTER_ALIGNMENT
-    return aligned * 4
-
-
-def trtllm_gen_mla_workspace_bytes(kv_lora_rank: int, sm_count: int) -> int:
-    """Bytes of generation workspace required by TrtllmGenFmha<MLA> on ``sm_count`` SMs."""
-    max_rows = 256 * sm_count
-    scratch = max_rows * (8 + 2 * kv_lora_rank)
-    aligned = ((scratch + 255) // 256) * 256
-    return max(_MIN_MLA_WORKSPACE_BYTES, aligned)
-
-
-def _default_counter(device_index: int, num_heads: int, max_num_requests: int) -> torch.Tensor:
-    needed = (
-        trtllm_gen_multi_ctas_kv_counter_bytes(max_num_requests, num_heads, _sm_count(device_index))
-        // 4
-    )
-    counter = _COUNTERS.get(device_index)
-    if counter is None or counter.numel() < needed:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "TRTLLM-Gen multi-CTA KV counter must be allocated before CUDA graph capture."
-            )
-        if counter is not None:
-            _RETIRED_COUNTERS.append(counter)
-        counter = torch.zeros(needed, dtype=torch.int32, device=torch.device("cuda", device_index))
-        _COUNTERS[device_index] = counter
-    return counter
 
 
 def _fp8_bmm1_scale_tensor(scale: Union[float, torch.Tensor], device_index: int) -> torch.Tensor:
@@ -341,7 +295,8 @@ def trtllm_gen_gqa_decode(
     """Run native TrtllmGenFmha<MHA> generation on a prepared query over an HND paged KV cache.
 
     Supports both single-token (including folded-head) and multi-token causal/windowed decode,
-    returning base-2 LSE when ``return_lse`` is True.
+    returning base-2 LSE when ``return_lse`` is True. Caller-provided ``out`` must be contiguous.
+    An optional ``lse`` buffer must be contiguous FP32 [num_tokens, num_heads] on the query device.
     """
     kv_pool_ptr, num_kv_heads, tokens_per_block, kv_dtype, page_mult, v_offset = _gqa_pool_layout(
         kv_cache
@@ -357,20 +312,22 @@ def trtllm_gen_gqa_decode(
     if out is None:
         out_dtype = torch.bfloat16 if kv_dtype == torch.float8_e4m3fn else q_3d.dtype
         out = torch.empty(query.shape, dtype=out_dtype, device=q_3d.device)
+    elif not out.is_contiguous():
+        raise ValueError("trtllm_gen_gqa_decode requires a contiguous out tensor.")
     out_3d = out.view(num_tokens, num_heads_q, head_dim)
 
     fp8_kv = kv_dtype == torch.float8_e4m3fn
     if fp8_kv:
-        prepared_bmm1_scale = _fp8_bmm1_scale_tensor(bmm1_scale, device_index)
-        prepared_bmm2_scale = _fp8_bmm2_scale_tensor(bmm2_scale, device_index)
+        bmm1_scale_tensor = _fp8_bmm1_scale_tensor(bmm1_scale, device_index)
+        bmm2_scale_tensor = _fp8_bmm2_scale_tensor(bmm2_scale, device_index)
         q_scaling = 1.0
     else:
         if isinstance(bmm1_scale, torch.Tensor) or isinstance(bmm2_scale, torch.Tensor):
             raise ValueError(
                 "trtllm_gen_gqa_decode requires Python float bmm1_scale/bmm2_scale for non-FP8 caches."
             )
-        prepared_bmm1_scale = None
-        prepared_bmm2_scale = None
+        bmm1_scale_tensor = None
+        bmm2_scale_tensor = None
         q_scaling = 1.0 / (float(bmm1_scale) * math.sqrt(head_dim))
 
     built_metadata = False
@@ -380,12 +337,12 @@ def trtllm_gen_gqa_decode(
     else:
         kv_table = block_tables.to(torch.int32).contiguous()
         built_metadata = kv_table is not block_tables
-    seq_lens_i32 = seq_lens.to(torch.int32)
+    seq_lens_i32 = seq_lens.to(torch.int32).contiguous()
     if seq_lens_i32 is not seq_lens:
         built_metadata = True
 
-    # Keep the op key's base head count within the generation probe's 32x ratio; pass the actual
-    # (possibly folded) head count via FmhaParams.num_heads_q.
+    # Keep the op key within the generation probe's 32x ratio. The kernel reads the
+    # actual (possibly folded) head count from the prepared query.
     base_num_heads = num_heads_q if num_heads_q // num_kv_heads <= 32 else num_kv_heads
     attn, fmha = _gqa_attention(
         device_index, base_num_heads, num_kv_heads, head_dim, fp8_kv, q_scaling
@@ -405,11 +362,10 @@ def trtllm_gen_gqa_decode(
     counter = (
         multi_ctas_kv_counter_buffer.view(torch.int32)
         if multi_ctas_kv_counter_buffer is not None
-        else _default_counter(device_index, num_heads_q, batch)
+        else None
     )
     max_window = max(int(kv_table.shape[-1]) * tokens_per_block, int(max_seq_len), 1)
     cyclic_window = int(window_left) + 1 if int(window_left) >= 0 else max_window
-    activation = q_3d if q_3d.dtype in (torch.bfloat16, torch.float16) else out_3d
 
     if built_metadata:
         pdl_wait_barrier(kv_table)
@@ -422,10 +378,15 @@ def trtllm_gen_gqa_decode(
             fwd=AttentionForwardArgs(
                 output=out_3d,
                 attention_input_type=AttentionInputType.generation_only,
-                is_fused_qkv=True,
+                is_fused_qkv=False,
+                bmm1_scale=bmm1_scale_tensor,
+                bmm2_scale=bmm2_scale_tensor,
+                softmax_stats_tensor=lse_buf,
+                softmax_stats_is_lse=lse_buf is not None,
             ),
             workspace=workspace,
-            qkv_input=activation.reshape(num_tokens, -1),
+            query_input=q_3d,
+            is_prepared_query=True,
             output=out_3d,
             sequence_lengths=seq_lens_i32,
             context_lengths=seq_lens_i32,
@@ -441,13 +402,7 @@ def trtllm_gen_gqa_decode(
             num_requests=batch,
             num_gen_tokens=num_tokens,
             local_layer_idx=0,
-            prepared_query=q_3d,
-            num_heads_q=num_heads_q,
-            prepared_bmm1_scale=prepared_bmm1_scale,
-            prepared_bmm2_scale=prepared_bmm2_scale,
-            kv_block_table=kv_table,
             multi_ctas_kv_counter=counter,
-            softmax_lse=lse_buf,
         )
     )
     _sync_resized_workspace(workspace_buffer, workspace)
@@ -483,6 +438,8 @@ def trtllm_gen_mla_decode(
 
     Supports dense paged MLA and static/dynamic token-sparse MLA (both 576/512 RoPE+NoPE and
     512/512 NoPE), BF16 or FP8 KV caches, and optional base-2 LSE output.
+    Caller-provided ``out`` must be contiguous. An optional ``lse`` buffer must be contiguous
+    FP32 [num_tokens, num_heads] on the query device.
     """
     if query.dim() == 4:
         batch, q_len_per_req, num_heads, head_dim = (int(x) for x in query.shape)
@@ -505,19 +462,21 @@ def trtllm_gen_mla_decode(
     if out is None:
         out_dtype = torch.bfloat16 if fp8_kv else q_3d.dtype
         out = torch.empty(out_shape, dtype=out_dtype, device=q_3d.device)
+    elif not out.is_contiguous():
+        raise ValueError("trtllm_gen_mla_decode requires a contiguous out tensor.")
     out_3d = out.view(num_tokens, num_heads, int(kv_lora_rank))
 
     if fp8_kv:
-        prepared_bmm1_scale = _fp8_bmm1_scale_tensor(bmm1_scale, device_index)
-        prepared_bmm2_scale = _fp8_bmm2_scale_tensor(bmm2_scale, device_index)
+        bmm1_scale_tensor = _fp8_bmm1_scale_tensor(bmm1_scale, device_index)
+        bmm2_scale_tensor = _fp8_bmm2_scale_tensor(bmm2_scale, device_index)
         q_scaling = 1.0
     else:
         if isinstance(bmm1_scale, torch.Tensor) or isinstance(bmm2_scale, torch.Tensor):
             raise ValueError(
                 "trtllm_gen_mla_decode requires Python float bmm1_scale/bmm2_scale for non-FP8 caches."
             )
-        prepared_bmm1_scale = None
-        prepared_bmm2_scale = None
+        bmm1_scale_tensor = None
+        bmm2_scale_tensor = None
         q_scaling = 1.0 / (
             float(bmm1_scale) * math.sqrt(int(qk_nope_head_dim) + int(qk_rope_head_dim))
         )
@@ -526,7 +485,7 @@ def trtllm_gen_mla_decode(
     bt_i32 = block_tables.to(torch.int32).contiguous()
     if bt_i32 is not block_tables:
         built_metadata = True
-    seq_lens_i32 = seq_lens.to(torch.int32)
+    seq_lens_i32 = seq_lens.to(torch.int32).contiguous()
     if seq_lens_i32 is not seq_lens:
         built_metadata = True
     if int(sparse_mla_top_k) > 0:
@@ -581,10 +540,9 @@ def trtllm_gen_mla_decode(
     counter = (
         multi_ctas_kv_counter_buffer.view(torch.int32)
         if multi_ctas_kv_counter_buffer is not None
-        else _default_counter(device_index, num_heads, batch)
+        else None
     )
     max_window = max(int(kv_table.shape[-1]) * tokens_per_block, int(max_seq_len), 1)
-    activation = q_3d if q_3d.dtype in (torch.bfloat16, torch.float16) else out_3d
 
     if built_metadata:
         pdl_wait_barrier(kv_table)
@@ -597,11 +555,16 @@ def trtllm_gen_mla_decode(
             fwd=AttentionForwardArgs(
                 output=out_3d,
                 attention_input_type=AttentionInputType.generation_only,
-                is_fused_qkv=True,
+                is_fused_qkv=False,
+                bmm1_scale=bmm1_scale_tensor,
+                bmm2_scale=bmm2_scale_tensor,
+                softmax_stats_tensor=lse_buf,
+                softmax_stats_is_lse=lse_buf is not None,
                 sparse_runtime_params=sparse_runtime,
             ),
             workspace=workspace,
-            qkv_input=activation.reshape(num_tokens, -1),
+            query_input=q_3d,
+            is_prepared_query=True,
             output=out_3d,
             sequence_lengths=seq_lens_i32,
             context_lengths=seq_lens_i32,
@@ -617,13 +580,7 @@ def trtllm_gen_mla_decode(
             num_requests=batch,
             num_gen_tokens=num_tokens,
             local_layer_idx=0,
-            prepared_query=q_3d,
-            num_heads_q=num_heads,
-            prepared_bmm1_scale=prepared_bmm1_scale,
-            prepared_bmm2_scale=prepared_bmm2_scale,
-            kv_block_table=kv_table,
             multi_ctas_kv_counter=counter,
-            softmax_lse=lse_buf,
         )
     )
     _sync_resized_workspace(workspace_buffer, workspace)
@@ -736,6 +693,4 @@ __all__ = [
     "trtllm_gen_batch_decode_with_kv_cache_mla",
     "trtllm_gen_gqa_decode",
     "trtllm_gen_mla_decode",
-    "trtllm_gen_mla_workspace_bytes",
-    "trtllm_gen_multi_ctas_kv_counter_bytes",
 ]

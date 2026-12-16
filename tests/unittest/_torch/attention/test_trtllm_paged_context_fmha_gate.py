@@ -120,32 +120,29 @@ def test_paged_context_without_fused_kernel_is_declined():
 
 
 @_NEEDS_GPU
-def test_no_library_error_names_tllm_fmha_libs_when_trtllm_gen_excluded(
+def test_no_library_error_when_trtllm_gen_is_enabled_but_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "-fallback")
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "trtllm_gen")
+    monkeypatch.setattr(TrtllmGenFmha, "is_available", lambda attn: False)
     with native_batch(
         torch.bfloat16, num_contexts=1, num_generations=0, chunked_prefill=True
     ) as batch:
         attn, metadata, qkv = batch
         with pytest.raises(
             RuntimeError,
-            match=(
-                "chunked_prefill requires a fused paged-context FMHA kernel.*"
-                "TLLM_FMHA_LIBS='-fallback' excludes 'trtllm_gen'"
-            ),
-        ):
+            match="chunked_prefill requires a fused paged-context FMHA kernel",
+        ) as exc:
             attn.forward(qkv, None, None, metadata)
+        assert "TLLM_FMHA_LIBS" not in str(exc.value)
     with native_batch(torch.bfloat16, num_contexts=0, num_generations=2) as batch:
         attn, metadata, qkv = batch
         with pytest.raises(
             RuntimeError,
-            match=(
-                "No TRT-LLM attention FMHA library supports this request.*"
-                "TLLM_FMHA_LIBS='-fallback' excludes 'trtllm_gen'"
-            ),
-        ):
+            match="No TRT-LLM attention FMHA library supports this request",
+        ) as exc:
             attn.forward(qkv, None, None, metadata)
+        assert "TLLM_FMHA_LIBS" not in str(exc.value)
 
 
 @_NEEDS_GPU

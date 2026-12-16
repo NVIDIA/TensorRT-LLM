@@ -48,9 +48,7 @@ def _has_absorbed_mla_kernel() -> bool:
 
     This directory is mapped to the CPU and H100 stages, so a plain
     torch.cuda.is_available() gate sends the paged variant to sm90, where the
-    kernel does not exist -- it either raises inside flashinfer or falls back
-    to eager and trips the branch assertion. Either way the failure is about
-    the stage, not the code.
+    kernel does not exist.
     """
     if not torch.cuda.is_available():
         return False
@@ -1916,44 +1914,19 @@ def test_mla_drafter_rejects_a_partial_fused_component_set():
         drafter.load_weights(truncated)
 
 
-def test_mla_dspark_raises_when_the_requested_backend_cannot_run(monkeypatch):
-    """An explicit backend the build cannot serve must not degrade silently.
-
-    The old behaviour fell through ``_mla_block_decode_variant`` to the eager
-    reference: identical output, orders slower, nothing raised. Only a log line
-    distinguished it, and that line named the GQA op set this drafter never
-    loads.
-    """
-    from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm._torch.models.modeling_dspark import MLADSparkForCausalLM
-
-    monkeypatch.setattr(MLADSparkForCausalLM, "_mla_decode_op", staticmethod(lambda: None))
-    model_config = ModelConfig(pretrained_config=_tiny_mla_config(), attn_backend="VANILLA")
-    with pytest.raises(ValueError, match="trtllm_batch_decode_with_kv_cache_mla"):
-        MLADSparkForCausalLM(model_config, dflash_attention_backend="TRTLLM")
-
-
-def test_mla_dspark_auto_does_not_degrade_to_the_eager_reference(monkeypatch):
-    """AUTO on this family propagates the reason instead of falling back.
-
-    The GQA drafter degrades because VANILLA/FlashAttention is a real path on a
-    smaller part. This drafter needs a 288 GB Blackwell part to hold the target
-    at all, so the eager reference is never the answer -- see
-    ``_auto_fallback_attention_backend = None``.
-    """
-    from tensorrt_llm._torch.model_config import ModelConfig
+def test_mla_dspark_backend_availability(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing CuTe DSL prevents both explicit and AUTO selection but leaves TRTLLM usable."""
     from tensorrt_llm._torch.models import modeling_dspark
     from tensorrt_llm._torch.models.modeling_dspark import MLADSparkForCausalLM
 
-    # AUTO's pick is CUTEDSL; make it unavailable, and TRTLLM too, so a
-    # degrade to either kernel backend would also be caught.
     monkeypatch.setattr(
         modeling_dspark, "cute_dsl_mla_decode_unavailability_reason", lambda: "probe says no"
     )
-    monkeypatch.setattr(MLADSparkForCausalLM, "_mla_decode_op", staticmethod(lambda: None))
-    model_config = ModelConfig(pretrained_config=_tiny_mla_config(), attn_backend="VANILLA")
+    MLADSparkForCausalLM.check_valid_attention_backend("TRTLLM")
+    with pytest.raises(ValueError, match="probe says no"):
+        MLADSparkForCausalLM.check_valid_attention_backend("CUTEDSL")
     with pytest.raises(ValueError, match="does not degrade"):
-        MLADSparkForCausalLM(model_config, dflash_attention_backend="AUTO")
+        MLADSparkForCausalLM._resolve_auto_attention_backend()
 
 
 def test_gqa_dspark_auto_still_degrades(monkeypatch):

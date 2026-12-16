@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Sparse MLA over the FP8 latent cache: FlashInfer's TRTLLM-GEN native NoPE MLA decode kernel.
+"""Sparse MLA over the FP8 latent cache with the native TRTLLM-Gen NoPE MLA decode kernel.
 
 Every query row ``r`` (a decode, verify or context row alike) is its own sequence of one token:
 it attends, with all its heads, to the latent rows ``packed[r, :lengths[r]]`` of the cache,
@@ -27,10 +27,10 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
     trtllm_gen_mla_decode,
-    trtllm_gen_multi_ctas_kv_counter_bytes,
 )
+from tensorrt_llm._torch.attention.backends.fmha.utils import get_multi_ctas_kv_counter_size
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 #: Workspace bytes the native TrtllmGenFmha<MLA> kernel needs (covers multi-CTA scratch up to 192 SMs).
@@ -46,7 +46,7 @@ PAGE_ROWS = 32
 def counter_bytes(rows: int, num_heads: int, sm_count: int) -> int:
     """Bytes of multi-CTA semaphores a call of ``rows`` query rows of ``num_heads`` heads needs:
     one 4-byte counter per (row, head), at least one per SM, rounded up to 8 counters."""
-    return trtllm_gen_multi_ctas_kv_counter_bytes(rows, num_heads, sm_count)
+    return get_multi_ctas_kv_counter_size(num_heads, rows, sm_count)
 
 
 class SparseMlaDecode(OpWrapper):

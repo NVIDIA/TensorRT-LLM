@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Latent MQA decode over the paged bf16 MLA cache on FlashInfer's TRTLLM-Gen MLA kernel: what the built-in MLA runs the
-generation rows of Kimi K3's mixed steps (context and generation requests in one step) on (the stock FlashInfer
-TRTLLM-Gen FMHA library)."""
+"""Native TRTLLM-Gen MLA decode over the paged bf16 latent cache for generation rows of mixed Kimi K3 steps."""
 
 from __future__ import annotations
 
@@ -14,14 +12,12 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-#: The fused nanobind ops the FlashInfer TRTLLM-Gen library needs from this build.
+#: Fused nanobind ops for workspace sizing and KV cache metadata.
 _REQUIRED_THOP = (
     "get_trtllm_gen_context_workspace_layout",
     "get_trtllm_gen_generation_workspace_layout",
     "build_trtllm_gen_kv_cache_metadata",
 )
-# The trtllm-gen kernels index the multi-CTA KV counters in groups of eight.
-_COUNTER_ALIGNMENT = 8
 
 
 def _thop():
@@ -33,9 +29,7 @@ def _thop():
 def available() -> bool:
     """This build has the fused native ops TrtllmGenFmha<MLA> needs."""
     thop = _thop()
-    return hasattr(thop, "trtllm_gen_run_generation") and all(
-        hasattr(thop, name) for name in _REQUIRED_THOP
-    )
+    return all(hasattr(thop, name) for name in _REQUIRED_THOP)
 
 
 def enable_pdl() -> bool:
@@ -53,7 +47,8 @@ def workspace_bytes(
     rope_dim: int,
 ) -> int:
     """Bytes of the attention workspace the native TrtllmGenFmha<MLA> library requires."""
-    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+    from tensorrt_llm._torch.attention.backends.fmha.utils import (
+        get_multi_processor_count_for_device,
         trtllm_gen_mla_workspace_bytes,
     )
 
@@ -67,7 +62,7 @@ def workspace_bytes(
         dtype, max_num_sequences, max_gen_tokens, num_heads, head_size, rope_dim, 1
     )
     sm_count = (
-        torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        get_multi_processor_count_for_device(torch.cuda.current_device())
         if torch.cuda.is_available()
         else 148
     )
@@ -80,8 +75,9 @@ def workspace_bytes(
 
 def counter_bytes(num_heads: int, max_num_sequences: int, multi_processor_count: int) -> int:
     """Bytes of the multi-CTA KV counter: one int32 per head per sequence, at least the SM count, in groups of 8."""
-    n = max(num_heads * max_num_sequences, multi_processor_count)
-    return (n + _COUNTER_ALIGNMENT - 1) // _COUNTER_ALIGNMENT * _COUNTER_ALIGNMENT * 4
+    from tensorrt_llm._torch.attention.backends.fmha.utils import get_multi_ctas_kv_counter_size
+
+    return get_multi_ctas_kv_counter_size(num_heads, max_num_sequences, multi_processor_count)
 
 
 def paged_cache(
@@ -163,7 +159,7 @@ class FlashinferMlaDecode(OpWrapper):
         enable_pdl: bool,
         counter: torch.Tensor,
     ) -> torch.Tensor:
-        from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+        from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
             trtllm_gen_mla_decode,
         )
 

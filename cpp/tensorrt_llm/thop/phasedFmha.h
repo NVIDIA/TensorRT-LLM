@@ -155,7 +155,8 @@ public:
 private:
     template <typename T>
     void runGenerationImpl(AttentionVariant const& op, FmhaParams const& p, cudaStream_t stream);
-    void launchContext(kernels::MHARunnerParams const& runnerParams);
+    void launchContext(kernels::MHARunnerParams const& runnerParams, int headDimPerStageKv);
+    void launchGeneration(FmhaParams const& p, kernels::TllmGenFmhaRunnerParams& runnerParams);
 
     kernels::MHARunnerFixedParams mContextParams{};
     std::unique_ptr<kernels::TllmGenFmhaRunner> mContextRunner;

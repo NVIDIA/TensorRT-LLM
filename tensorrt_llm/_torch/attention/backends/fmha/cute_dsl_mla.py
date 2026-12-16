@@ -198,15 +198,15 @@ class CuteDslMlaFmha(PhasedFmha):
         never need a host read: not on the first call and not under CUDA graph
         capture.
         """
-        softmax_scale = fwd.mla_bmm1_scale
-        output_scale = fwd.mla_bmm2_scale
+        softmax_scale = fwd.bmm1_scale
+        output_scale = fwd.bmm2_scale
         if softmax_scale is None or output_scale is None:
             raise RuntimeError(
-                "CuTe DSL FP8 MLA decode requires mla_bmm1_scale and mla_bmm2_scale device tensors."
+                "CuTe DSL FP8 MLA decode requires bmm1_scale and bmm2_scale device tensors."
             )
         for name, scale in (
-            ("mla_bmm1_scale", softmax_scale),
-            ("mla_bmm2_scale", output_scale),
+            ("bmm1_scale", softmax_scale),
+            ("bmm2_scale", output_scale),
         ):
             if scale.dtype != torch.float32 or scale.numel() < 1:
                 raise RuntimeError(f"{name} must contain at least one float32 value.")

@@ -78,14 +78,11 @@ def _dense_call_metadata(
 
     A shallow copy, so the step's own metadata and buffers are untouched. Its
     manager is the layer's one-pool view and its block offsets are the sub-page
-    table, which kv_block_table also names. The verify rows of a step form a
-    causal chain over the trailing KV that the generation kernel's causal mask
-    covers, so the speculative-decoding state of the step, which describes the
-    layer's own call, is cleared.
+    table. The generation kernel's causal mask covers the verify rows over
+    the trailing KV, so this call clears the step's speculative-decoding state.
     """
     call_metadata = copy.copy(metadata)
     call_metadata.kv_cache_manager = _LayerKvPool(metadata.kv_cache_manager, kv_pool)
-    # Present so the op sees a paged KV cache; kv_block_table replaces its rows.
     call_metadata.kv_cache_block_offsets = subpage_table
     call_metadata.is_spec_decoding_enabled = False
     call_metadata.is_spec_dec_tree = False
@@ -137,40 +134,6 @@ def _dense_attention(
 
 
 _FP8_SCALES: Dict[Tuple[float, int], Tuple[torch.Tensor, torch.Tensor]] = {}
-
-
-# Per device: cached SM count and graph-safe multi-CTA KV counters (retired tensors stay alive for captured graphs).
-_SM_COUNTS: Dict[int, int] = {}
-_MULTI_CTAS_KV_COUNTERS: Dict[int, torch.Tensor] = {}
-_RETIRED_MULTI_CTAS_KV_COUNTERS: list[torch.Tensor] = []
-
-
-def _multi_ctas_kv_counter(
-    device_index: int, num_heads: int, max_num_sequences: int
-) -> torch.Tensor:
-    """Zero-initialized int32 multi-CTA KV counters sized like AttentionVariant::getMultiCtasKvCounter.
-
-    Allocated only outside CUDA graph capture so it never lives in a graph's private memory pool;
-    when a larger eager call grows the counter, the previous tensor stays alive for captured graphs
-    that recorded its address.
-    """
-    sm_count = _SM_COUNTS.get(device_index)
-    if sm_count is None:
-        sm_count = torch.cuda.get_device_properties(device_index).multi_processor_count
-        _SM_COUNTS[device_index] = sm_count
-    needed = ((max(num_heads * max_num_sequences, sm_count) + 7) // 8) * 8
-    counter = _MULTI_CTAS_KV_COUNTERS.get(device_index)
-    if counter is None or counter.numel() < needed:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "The MiniMax-M3 dense decode multi-CTA KV counter must be allocated before CUDA "
-                "graph capture: run the call eagerly first."
-            )
-        if counter is not None:
-            _RETIRED_MULTI_CTAS_KV_COUNTERS.append(counter)
-        counter = torch.zeros(needed, dtype=torch.int32, device=torch.device("cuda", device_index))
-        _MULTI_CTAS_KV_COUNTERS[device_index] = counter
-    return counter
 
 
 def _fp8_scales(sm_scale: float, device_index: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -333,11 +296,14 @@ def minimax_m3_trtllm_gen_dense_decode(
         AttentionInputType,
     )
 
+    seq_lens_i32 = seq_lens.to(torch.int32).contiguous()
     if staged_subpage_table is None or staged_subpages_per_slot != subpages_per_slot:
         staged_subpage_table = subpage_block_table(
             block_table, subpages_per_slot, torch.cuda.is_current_stream_capturing()
         )
         pdl_wait_barrier(staged_subpage_table)
+    elif seq_lens_i32 is not seq_lens:
+        pdl_wait_barrier(seq_lens_i32)
 
     # BF16/FP16 runs take the softmax scale from q_scaling; FP8 runs read the device scales.
     attn, fmha = _dense_attention(
@@ -348,11 +314,6 @@ def minimax_m3_trtllm_gen_dense_decode(
         fp8_kv,
         1.0 / (float(sm_scale) * math.sqrt(head_dim)),
     )
-    # The op names the activation dtype by its fused-QKV input; the kernel reads
-    # only the prepared query, so a query already in FP8 is named by the output.
-    activation = q if q.dtype in (torch.bfloat16, torch.float16) else output
-    max_num_sequences = max(int(metadata.max_num_sequences or metadata.max_num_requests), batch)
-    counter = _multi_ctas_kv_counter(device_index, num_heads, max_num_sequences)
     # M3 dense layers are fully causal: a window covering both the page table
     # and the length bound never slides.
     window = max(int(staged_subpage_table.shape[-1]) * tokens_per_block, int(max_seq_len))
@@ -363,13 +324,16 @@ def minimax_m3_trtllm_gen_dense_decode(
             fwd=AttentionForwardArgs(
                 output=output,
                 attention_input_type=AttentionInputType.generation_only,
-                is_fused_qkv=True,
+                is_fused_qkv=False,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
             ),
             workspace=workspace,
-            qkv_input=activation.reshape(num_tokens, num_heads * head_dim),
+            query_input=prepared_query.contiguous(),
+            is_prepared_query=True,
             output=output.view(num_tokens, num_heads, head_dim),
-            sequence_lengths=seq_lens,
-            context_lengths=seq_lens,
+            sequence_lengths=seq_lens_i32,
+            context_lengths=seq_lens_i32,
             input_seq_length=decode_query_len,
             max_past_kv_length=int(max_seq_len),
             max_attention_window_size=window,
@@ -381,11 +345,6 @@ def minimax_m3_trtllm_gen_dense_decode(
             num_requests=batch,
             num_gen_tokens=num_tokens,
             local_layer_idx=0,
-            prepared_query=prepared_query.contiguous(),
-            prepared_bmm1_scale=bmm1_scale,
-            prepared_bmm2_scale=bmm2_scale,
-            kv_block_table=staged_subpage_table,
-            multi_ctas_kv_counter=counter,
         )
     )
 

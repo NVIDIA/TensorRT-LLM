@@ -516,53 +516,40 @@ def test_min_kv_splits_need_one_q_tile_and_the_counters(
 
 
 def test_min_kv_split_decode_matches_unforced(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A prepared-query decode planned for more SMs than the device has (FmhaParams.multi_processor_count: more KV
-    splits per sequence, a larger multi-CTA scratch) writes what the device's own split writes, up to the order of
-    the FP32 partial sums."""
-    cached, q_len = [900, 3000, 4100, 70, 8000], 7
-    reference, reference_cache = _generation_step(True, cached, q_len)
-    sms = torch.cuda.get_device_properties(0).multi_processor_count
-    planned = []
-
-    def forced(self, batch: int) -> int:
-        planned.append(_ATTENTION_DP_MIN_KV_SPLITS * self.attn.num_kv_heads * batch + sms)
-        return planned[-1]
-
+    """Extra KV splits preserve decode results up to the order of the FP32 partial sums."""
     from tensorrt_llm._torch.attention.backends.fmha import gqa_decode
 
+    cached, q_len = [900, 3000, 4100, 70, 8000], 7
+    reference, reference_cache = _generation_step(True, cached, q_len)
+    # This layer has one KV head. Force enough splits to exceed the device's SM count.
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    splits = sms // len(cached) + _ATTENTION_DP_MIN_KV_SPLITS
+    monkeypatch.setattr(GqaDecodeFmha, "_min_kv_splits", splits)
+    monkeypatch.setattr(GqaDecodeFmha, "_min_kv_split_batch", len(cached))
     run_generation = gqa_decode.thop.trtllm_gen_run_generation
     dispatched = []
 
     def recording_run_generation(params) -> None:
-        if params.prepared_query is not None:
-            dispatched.append(params.multi_processor_count)
+        if params.is_prepared_query:
+            assert params.qkv_input is None and params.query_input.ndim == 3
+            assert params.fwd.bmm1_scale is not None and params.fwd.bmm2_scale is not None
+            dispatched.append(params.min_kv_splits)
         run_generation(params)
 
-    monkeypatch.setattr(GqaDecodeFmha, "_min_kv_split_sm_count", forced)
     monkeypatch.setattr(gqa_decode.thop, "trtllm_gen_run_generation", recording_run_generation)
     output, cache = _generation_step(True, cached, q_len)
-    assert planned and all(n > sms for n in planned)
-    # The prepared-query dispatch carries the forced SM count, not the device's.
-    assert dispatched == planned
+    assert dispatched == [splits]
     assert torch.equal(cache.view(torch.uint8), reference_cache.view(torch.uint8))
     torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
 
 
 def test_min_kv_split_stops_above_the_largest_graph_batch() -> None:
-    """Batches above the largest CUDA-graph decode batch keep the kernel selection's split (no planned SM count), so
-    the forced split's multi-CTA scratch is bounded by that batch; so do batches the device's SMs already split."""
-    kv_heads, sms = 2, 148
-    fmha = SimpleNamespace(
-        _min_kv_splits=8,
-        _multi_processor_count=sms,
-        _min_kv_split_batch=16,
-        attn=SimpleNamespace(num_kv_heads=kv_heads),
-    )
+    """The largest CUDA graph batch bounds scratch reserved for additional KV splits."""
+    fmha = SimpleNamespace(_min_kv_splits=8, _min_kv_split_batch=16)
     batch = fmha._min_kv_split_batch
-    assert GqaDecodeFmha._min_kv_split_sm_count(fmha, batch) == 8 * kv_heads * batch
-    assert GqaDecodeFmha._min_kv_split_sm_count(fmha, batch + 1) == 0
-    assert 8 * kv_heads * 8 <= sms
-    assert GqaDecodeFmha._min_kv_split_sm_count(fmha, 8) == 0
+    assert GqaDecodeFmha._min_kv_splits_for_batch(fmha, batch) == 8
+    assert GqaDecodeFmha._min_kv_splits_for_batch(fmha, batch + 1) == 0
+    assert GqaDecodeFmha._min_kv_splits_for_batch(fmha, 8) == 8
 
 
 def test_segmented_declines_calls_its_counters_cannot_hold() -> None:
@@ -628,35 +615,60 @@ def test_gqa_decode_declines_spec_dec_tree() -> None:
 def test_run_preprocessed_grows_workspace_before_preprocess(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Plan-less calls grow params.workspace to the full native generation size before preprocess builds from_blob
-    views into it, so the subsequent native launch does not resize and free the backing storage."""
+    """Segmented decode reserves its softmax stats before preprocess takes views of the workspace."""
     from tensorrt_llm._torch.attention.backends.fmha import gqa_decode
 
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "-gqa_split_kv")
     monkeypatch.setattr(GqaDecodeFmha, "kv_append_plan", lambda self, metadata, num_tokens: None)
+    prepare_fn = gqa_decode.thop.trtllm_gen_prepare_generation_workspace
     prep_fn = gqa_decode.thop.trtllm_gen_generation_preprocess
     run_fn = gqa_decode.thop.trtllm_gen_run_generation
     workspace_ptrs: list[tuple[int, int]] = []
+    launched: list[tuple[int, int]] = []
+
+    def recording_prepare(params) -> None:
+        # Start empty so a larger workspace from a previous call cannot mask missing reservations.
+        params.workspace = params.workspace.new_empty((0,))
+        plain = copy.copy(params)
+        plain.max_num_segment_rows = 0
+        prepare_fn(plain)
+        base_bytes = params.workspace.nbytes
+        prepare_fn(params)
+        # One float2 per segment row plus the kernel's 1 MiB guard.
+        assert params.max_num_segment_rows > 0
+        stats_bytes = params.max_num_segment_rows * 8 + (1 << 20)
+        assert params.workspace.nbytes >= base_bytes + stats_bytes
 
     def recording_preprocess(qkv_input, workspace, *args):
         workspace_ptrs.append((workspace.data_ptr(), workspace.numel()))
         return prep_fn(qkv_input, workspace, *args)
 
     def recording_run(params) -> None:
-        assert workspace_ptrs
+        assert params.is_prepared_query and params.fwd.softmax_stats_is_lse
+        rows = (params.num_tokens, params.query_input.size(1))
+        assert params.fwd.softmax_stats_tensor.shape == rows
+        assert params.fwd.softmax_stats.shape == (*rows, 1)
+        assert params.meta.kv_cache_block_offsets.shape[:2] == (params.num_requests, 2)
         run_fn(params)
-        assert (params.workspace.data_ptr(), params.workspace.numel()) == workspace_ptrs[-1]
+        launched.append((params.workspace.data_ptr(), params.workspace.numel()))
 
+    monkeypatch.setattr(
+        gqa_decode.thop, "trtllm_gen_prepare_generation_workspace", recording_prepare
+    )
     monkeypatch.setattr(gqa_decode.thop, "trtllm_gen_generation_preprocess", recording_preprocess)
     monkeypatch.setattr(gqa_decode.thop, "trtllm_gen_run_generation", recording_run)
     _generation_step(True, [900, 3000], 1)
-    assert workspace_ptrs
+    assert launched and launched == workspace_ptrs
 
 
 def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
-    """trtllm_gen_gqa_decode and trtllm_gen_mla_decode honor page-major V1 pool strides without copying."""
-    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+    """Prepared decode honors V1 pool and length strides and rejects unsafe output buffers."""
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
         trtllm_gen_gqa_decode,
         trtllm_gen_mla_decode,
+    )
+    from tensorrt_llm._torch.attention.backends.fmha.utils import (
+        get_multi_processor_count_for_device,
         trtllm_gen_mla_workspace_bytes,
     )
 
@@ -664,14 +676,14 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
     num_pages, num_layers, layer_idx = 12, 4, 2
     batch, h_q, h_kv, page_size, head_dim = 2, 8, 1, 32, 128
     ws = torch.zeros(
-        trtllm_gen_mla_workspace_bytes(
-            512, torch.cuda.get_device_properties(0).multi_processor_count
-        ),
+        trtllm_gen_mla_workspace_bytes(512, get_multi_processor_count_for_device(0)),
         dtype=torch.uint8,
         device="cuda",
     )
     block_tables = torch.tensor([[1, 5, 9], [2, 6, 10]], dtype=torch.int32, device="cuda")
-    seq_lens = torch.tensor([70, 90], dtype=torch.int32, device="cuda")
+    # A kernel reading lengths with unit stride would see 1 for the second request.
+    strided_lens = torch.tensor([70, 1, 90], dtype=torch.int32, device="cuda")[::2]
+    seq_lens = strided_lens.contiguous()
 
     # GQA: page-major [P, L, 2, Hkv, page, D] strided slice vs packed copy.
     gqa_pool = torch.randn(
@@ -683,16 +695,17 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
     strided_gqa = gqa_pool[:, layer_idx]
     packed_gqa = strided_gqa.contiguous()
     q_gqa = torch.randn((batch, h_q, head_dim), generator=gen, device="cuda", dtype=torch.bfloat16)
-    out_strided = trtllm_gen_gqa_decode(
+    gqa_strided = trtllm_gen_gqa_decode(
         q_gqa,
         (strided_gqa[:, 0], strided_gqa[:, 1]),
         ws,
         block_tables,
-        seq_lens,
+        strided_lens,
         max_seq_len=96,
         bmm1_scale=head_dim**-0.5,
     )
-    out_packed = trtllm_gen_gqa_decode(
+    decode_gqa = functools.partial(
+        trtllm_gen_gqa_decode,
         q_gqa,
         (packed_gqa[:, 0], packed_gqa[:, 1]),
         ws,
@@ -701,8 +714,6 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
         max_seq_len=96,
         bmm1_scale=head_dim**-0.5,
     )
-    assert isinstance(out_strided, torch.Tensor) and isinstance(out_packed, torch.Tensor)
-    torch.testing.assert_close(out_strided, out_packed, rtol=1e-3, atol=1e-3)
 
     # Separate K/V storages must raise rather than silently reading V from K.
     with pytest.raises(ValueError, match="one pool"):
@@ -725,7 +736,7 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
     )
     strided_mla = mla_pool[:, layer_idx]
     packed_mla = strided_mla.contiguous()
-    q_mla = torch.randn((batch, 1, 8, 576), generator=gen, device="cuda", dtype=torch.bfloat16)
+    q_mla = torch.randn((batch, 1, h_q, 576), generator=gen, device="cuda", dtype=torch.bfloat16)
     mla_strided = trtllm_gen_mla_decode(
         q_mla,
         strided_mla,
@@ -734,11 +745,12 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
         512,
         64,
         block_tables,
-        seq_lens,
+        strided_lens,
         max_seq_len=96,
         bmm1_scale=192**-0.5,
     )
-    mla_packed = trtllm_gen_mla_decode(
+    decode_mla = functools.partial(
+        trtllm_gen_mla_decode,
         q_mla,
         packed_mla,
         ws,
@@ -750,8 +762,24 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
         max_seq_len=96,
         bmm1_scale=192**-0.5,
     )
-    assert isinstance(mla_strided, torch.Tensor) and isinstance(mla_packed, torch.Tensor)
-    torch.testing.assert_close(mla_strided, mla_packed, rtol=1e-3, atol=1e-3)
+    for decode, strided in ((decode_gqa, gqa_strided), (decode_mla, mla_strided)):
+        packed = decode()
+        assert isinstance(strided, torch.Tensor) and isinstance(packed, torch.Tensor)
+        torch.testing.assert_close(strided, packed, rtol=1e-3, atol=1e-3)
+
+        strided_out = packed.new_empty((*packed.shape, 2))[..., 0]
+        with pytest.raises(ValueError, match="contiguous out"):
+            decode(out=strided_out)
+        with pytest.raises(RuntimeError, match="output must match the activation dtype"):
+            decode(out=packed.new_empty(packed.shape, dtype=torch.int8))
+        with pytest.raises(RuntimeError, match="(?i)LSE"):
+            decode(
+                return_lse=True, lse=torch.empty((batch, h_q), device="cuda", dtype=torch.float16)
+            )
+        with pytest.raises(RuntimeError, match="(?i)LSE"):
+            decode(
+                return_lse=True, lse=torch.empty((batch, h_q), device="cpu", dtype=torch.float32)
+            )
 
 
 def test_min_kv_split_batch_is_the_largest_captured_graph_batch() -> None:

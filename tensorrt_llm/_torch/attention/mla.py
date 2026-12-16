@@ -2122,8 +2122,8 @@ class MLA(nn.Module):
             cu_q_seqlens=cu_q_seqlens,  # used by `mlaGeneration`
             cu_kv_seqlens=cu_kv_seqlens,  # used by `mlaGeneration`
             fmha_scheduler_counter=fmha_scheduler_counter,  # used by `mlaGeneration`
-            mla_bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
-            mla_bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
+            bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
+            bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
             quant_q_buffer=quant_q_buffer,  # used by `mlaGeneration`
             helix_v_up=helix_v_up,
             **kwargs,

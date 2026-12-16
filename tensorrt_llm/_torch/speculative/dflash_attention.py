@@ -34,7 +34,7 @@ DFLASH_FOLDED_DECODE_LOWERING = "non-causal folded decode"
 # This is a selected launch range, not a native or model block-size limit.
 DFLASH_FOLDED_DECODE_MAX_RATIO_PER_LAUNCH = 128
 
-# Shapes the FlashInfer TRTLLM-Gen context and decode kernels DFlash calls take.
+# Shapes supported by the TRTLLM-Gen kernels used by DFlash.
 _TRTLLM_GEN_INPUT_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float8_e4m3fn})
 _TRTLLM_GEN_MAX_HEADS_RATIO = 32
 _TRTLLM_GEN_TOKENS_PER_BLOCK = frozenset({16, 32, 64})
@@ -129,7 +129,6 @@ def dflash_trtllm_gen_unavailability_reason() -> Optional[str]:
         "get_trtllm_gen_context_workspace_layout",
         "get_trtllm_gen_generation_workspace_layout",
         "trtllm_gen_is_supported",
-        "trtllm_gen_run_generation",
     )
     missing_ops = [op for op in required_ops if not hasattr(thop, op)]
     if missing_ops:
@@ -161,7 +160,7 @@ def _native_batch_context_with_kv_cache(
     multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None,
     **_unused: object,
 ) -> torch.Tensor:
-    from ..attention.backends.fmha.trtllm_gen_prepared import trtllm_gen_gqa_decode
+    from ..attention.backends.fmha.trtllm_gen_prepared_decode import trtllm_gen_gqa_decode
 
     if causal:
         result = trtllm_gen_gqa_decode(
@@ -236,7 +235,9 @@ def get_dflash_trtllm_gen_ops() -> DFlashTrtllmGenOps:
 
     import flashinfer
 
-    from ..attention.backends.fmha.trtllm_gen_prepared import trtllm_gen_batch_decode_with_kv_cache
+    from ..attention.backends.fmha.trtllm_gen_prepared_decode import (
+        trtllm_gen_batch_decode_with_kv_cache,
+    )
     from ..attention.backends.fmha.utils import (
         get_multi_ctas_kv_counter_size,
         get_trtllm_gen_workspace_size,

@@ -14,10 +14,9 @@
 # limitations under the License.
 """GQA decode FMHA libraries: trtllm-gen plus dedicated generation kernels, for the layers built with a GqaDecodeSetup.
 
-``gqa_decode`` is the native trtllm-gen library for such a layer that also consumes the FP8 query / K / V the attention
-module already wrote (``AttentionForwardArgs.kv_append``, run as ``FmhaParams.prepared_query``) and runs a prologue the
-module deferred to it (``kv_append.fold``). The libraries registered ahead of it take the generation calls their
-``_is_supported`` declares, with an FP8 KV cache:
+``gqa_decode`` runs native trtllm-gen on the FP8 query / K / V written by the attention module
+(``AttentionForwardArgs.kv_append``) and runs a prologue the module deferred to it (``kv_append.fold``).
+The libraries registered ahead of it take the generation calls their ``_is_supported`` declares, with an FP8 KV cache:
 
 * ``gqa_kv_replica_fused`` / ``gqa_kv_replica`` (gqa_kv_replica.py): TP replicates this rank's one KV head over a group
   of ranks, which split the pages of each request and merge their partial results; partials from the fused kernel or
@@ -30,7 +29,7 @@ decode kernel for a call whose runtime layout their kernel does not take.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
@@ -41,6 +40,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._utils import torch_dtype_to_binding
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantMode
@@ -69,7 +69,7 @@ from .utils import (
     get_attention_chunk_size,
     get_bmm1_scale,
     get_multi_processor_count_for_device,
-    get_trtllm_gen_generation_workspace_layout,
+    prepare_generation_preprocess_workspace,
 )
 
 if TYPE_CHECKING:
@@ -175,7 +175,7 @@ class GqaDecodeFmha(TrtllmGenFmha):
     """Native trtllm-gen for a layer built with a ``GqaDecodeSetup``; base of the dedicated GQA decode libraries.
 
     A generation call whose FP8 query / K / V the module already wrote (a matching ``KvAppendPlan``) runs a dedicated
-    kernel, or the trtllm-gen kernels on that prepared query (``FmhaParams.prepared_query``); every other call is the
+    kernel, or the trtllm-gen kernels on that prepared query (``FmhaParams.is_prepared_query``); every other call is the
     native generation.
     """
 
@@ -188,6 +188,7 @@ class GqaDecodeFmha(TrtllmGenFmha):
     # Whether _run_dedicated runs a kernel; a call without a matching plan then runs the C++ generation
     # preprocess for it.
     HAS_DEDICATED_KERNEL = False
+    USES_SEGMENT_ATTENTION = False
     # Minimum KV splits per sequence of a trtllm-gen decode call; 0: the kernel selection's own.
     _min_kv_splits: int = 0
     # Largest decode batch that takes the minimum (the largest CUDA-graph decode batch).
@@ -199,7 +200,6 @@ class GqaDecodeFmha(TrtllmGenFmha):
         self._enable_pdl = get_env_enable_pdl()
         # Lazily set from the first query device.
         self._multi_processor_count: Optional[int] = None
-        self._counter_buffer: Optional[torch.Tensor] = None
         setup = attn.gqa_decode
         if (
             setup.mapping is not None
@@ -273,28 +273,8 @@ class GqaDecodeFmha(TrtllmGenFmha):
         super().prepare_workspace(q, k, v, metadata, forward_args, workspace)
         if self._multi_processor_count is None:
             self._multi_processor_count = self._get_multi_processor_count(q.device)
-        if not self.HAS_DEDICATED_KERNEL:
-            return
-        # The C++ generation preprocess of a call without a matching plan works in the workspace before the op
-        # grows it.
-        attn = self.attn
-        max_num_sequences = metadata.max_num_sequences or metadata.max_num_requests
-        layout = get_trtllm_gen_generation_workspace_layout(
-            q.dtype,
-            max_num_sequences,
-            max(q.size(0), max_num_sequences),
-            attn.num_heads,
-            attn.head_dim,
-            attn.num_kv_heads,
-            attn.rope_dim,
-        )
-        required = int(layout["total_size"])
-        if workspace.numel() * workspace.element_size() < required:
-            if metadata.is_cuda_graph and torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "Attention CUDA graph workspace is smaller than the GQA decode preprocess needs."
-                )
-            workspace.resize_((-(-required // workspace.element_size()),))
+        if self.HAS_DEDICATED_KERNEL:
+            prepare_generation_preprocess_workspace(self.attn, q, metadata, workspace)
 
     def _decode_cell(
         self,
@@ -335,6 +315,7 @@ class GqaDecodeFmha(TrtllmGenFmha):
             and plan.scales is not None
             and self._plan_matches(params, plan)
         ):
+            self._set_decode_params(params)
             bmm1_scale = plan.scales.narrow(0, 0, 2)
             bmm2_scale = plan.scales.narrow(0, 4, 1)
             if not self._run_dedicated(
@@ -368,9 +349,8 @@ class GqaDecodeFmha(TrtllmGenFmha):
             or not self._use_fp8_context_fmha(fwd.output, fwd.attention_input_type)
         ):
             return False
-        params.multi_processor_count = self._min_kv_split_sm_count(params.batch_size)
-        # Grow params.workspace to the native generation requirement before preprocess takes non-owning
-        # from_blob views into it.
+        # Reserve the segment statistics before preprocess takes non-owning workspace views.
+        self._set_decode_params(params)
         thop.trtllm_gen_prepare_generation_workspace(params)
         rope_params = attn.rope_params
         q, kv_pool, block_tables, kv_scale_pool, bmm1_scale, bmm2_scale, *_ = (
@@ -443,11 +423,20 @@ class GqaDecodeFmha(TrtllmGenFmha):
         bmm2_scale: torch.Tensor,
     ) -> None:
         """The trtllm-gen kernels on the FP8 query whose K / V the module already appended."""
-        params.prepared_query = q
-        params.prepared_bmm1_scale = bmm1_scale
-        params.prepared_bmm2_scale = bmm2_scale
-        params.multi_processor_count = self._min_kv_split_sm_count(params.batch_size)
-        thop.trtllm_gen_run_generation(params)
+        thop.trtllm_gen_run_generation(
+            replace(
+                params,
+                qkv_input=None,
+                query_input=q,
+                is_prepared_query=True,
+                fwd=replace(
+                    params.fwd,
+                    is_fused_qkv=False,
+                    bmm1_scale=bmm1_scale,
+                    bmm2_scale=bmm2_scale,
+                ),
+            )
+        )
 
     def _run_dedicated(
         self,
@@ -462,15 +451,17 @@ class GqaDecodeFmha(TrtllmGenFmha):
         trtllm-gen kernels."""
         return False
 
-    def _min_kv_split_sm_count(self, batch: int) -> int:
-        """SM count a prepared-query decode of ``batch`` sequences plans for so that each sequence's KV splits over
-        _min_kv_splits CTAs where the device's count gives fewer (FmhaParams.multi_processor_count); 0: the
-        device's (no minimum, enough SMs, or a batch above _min_kv_split_batch)."""
-        splits = self._min_kv_splits
-        if splits == 0 or self._multi_processor_count is None or batch > self._min_kv_split_batch:
-            return 0
-        sm_count = splits * self.attn.num_kv_heads * batch
-        return sm_count if sm_count > self._multi_processor_count else 0
+    def _set_decode_params(self, params: FmhaParams) -> None:
+        """Keep the layer's activation type and size native scratch for the prepared query."""
+        assert params.qkv_input is not None
+        params.activation_dtype = torch_dtype_to_binding(params.qkv_input.dtype)
+        params.min_kv_splits = self._min_kv_splits_for_batch(params.batch_size)
+        if self.USES_SEGMENT_ATTENTION:
+            params.max_num_segment_rows = self._counter_slots(params.meta)
+
+    def _min_kv_splits_for_batch(self, batch: int) -> int:
+        """Larger eager batches keep the kernel selection's own split."""
+        return self._min_kv_splits if batch <= self._min_kv_split_batch else 0
 
     @staticmethod
     def _plan_matches(params: FmhaParams, plan: KvAppendPlan) -> bool:
@@ -511,22 +502,8 @@ class GqaDecodeFmha(TrtllmGenFmha):
 
     @staticmethod
     def _counter_slots(metadata: "TrtllmAttentionMetadata") -> int:
-        """Size of the counter buffer (_ensure_counter_buffer)."""
+        """Maximum number of (segment request, folded head) rows to reserve in the native op."""
         return max(64, metadata.max_num_requests) * _COUNTER_SLOTS_PER_REQUEST
-
-    def _ensure_counter_buffer(
-        self, metadata: "TrtllmAttentionMetadata", device: torch.device
-    ) -> None:
-        """Counters of the segmented trtllm-gen calls: max(b * segments * heads, SMs) of them, more than the regular
-        buffer holds. Zeroed once; the kernel resets them at the end of every launch."""
-        slots = self._counter_slots(metadata)
-        buf = self._counter_buffer
-        if buf is None or buf.device != device or buf.numel() < slots:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "The GQA decode counter buffer must be allocated before CUDA graph capture."
-                )
-            self._counter_buffer = torch.zeros(slots, dtype=torch.int32, device=device)
 
     def run_prologue(
         self,
@@ -794,7 +771,6 @@ class _GqaKvReplicaFmha(GqaDecodeFmha):
         workspace: torch.Tensor,
     ) -> None:
         super().prepare_workspace(q, k, v, metadata, forward_args, workspace)
-        self._ensure_counter_buffer(metadata, q.device)
         self._ensure_exchange(metadata)
 
     def _ensure_exchange(self, metadata: "TrtllmAttentionMetadata") -> None:
@@ -1055,6 +1031,8 @@ class GqaKvReplicaFusedFmha(_GqaKvReplicaFmha):
 class GqaKvReplicaFmha(_GqaKvReplicaFmha):
     """KV-replica split with partials from the segmented trtllm-gen decode."""
 
+    USES_SEGMENT_ATTENTION = True
+
     @staticmethod
     def _num_segments(num_requests: int, q_len: int) -> int:
         """Local segments per member: two when the batch alone gives the KV-replica group too few CTAs."""
@@ -1096,7 +1074,6 @@ class GqaKvReplicaFmha(_GqaKvReplicaFmha):
             num_segments,
             bmm1_scale,
             bmm2_scale,
-            self._counter_buffer,
             params.output.view(rows, hq, d),
             self._enable_pdl,
             gate=gate,
@@ -1298,6 +1275,7 @@ class GqaSegmentedFmha(GqaDecodeFmha):
     (gqa_segmented_decode.py)."""
 
     HAS_DEDICATED_KERNEL = True
+    USES_SEGMENT_ATTENTION = True
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
@@ -1343,18 +1321,6 @@ class GqaSegmentedFmha(GqaDecodeFmha):
         requests = min(batch, _SEGMENTED_MAX_BATCH, metadata.max_num_requests)
         return requests * _SEGMENTS * q_len * num_heads <= cls._counter_slots(metadata)
 
-    def prepare_workspace(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        v: Optional[torch.Tensor],
-        metadata: "TrtllmAttentionMetadata",
-        forward_args: AttentionForwardArgs,
-        workspace: torch.Tensor,
-    ) -> None:
-        super().prepare_workspace(q, k, v, metadata, forward_args, workspace)
-        self._ensure_counter_buffer(metadata, q.device)
-
     def _run_dedicated(
         self,
         params: FmhaParams,
@@ -1378,7 +1344,6 @@ class GqaSegmentedFmha(GqaDecodeFmha):
             _SEGMENTS,
             bmm1_scale,
             bmm2_scale,
-            self._counter_buffer,
             params.output,
             self._enable_pdl,
             gate=gate,

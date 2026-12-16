@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The DFlash2 drafter's window attention on the TRTLLM-Gen sparse MLA decode kernel.
 
-Not a CuTe DSL kernel: flashinfer's TRTLLM-Gen sparse MLA generation kernel (the one the DSA
-targets decode with) run over the drafter's per-query window index lists, every query row as
-its own request of one token.
+The native TRTLLM-Gen sparse MLA generation kernel runs over the drafter's per-query window
+index lists, with every query row as its own request of one token.
 """
 
 from __future__ import annotations
@@ -33,21 +32,24 @@ def padded_heads(num_heads: int) -> int:
 
 
 def dflash2_window_attention_buffers(
-    max_rows: int, num_heads: int, query_dtype: torch.dtype, device: torch.device
+    max_rows: int, num_heads: int, query_dtype: torch.dtype, device: torch.device | str
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``(workspace, counter)`` for up to ``max_rows`` query rows: allocate once, before capture.
 
     Both are zero-initialized; the kernel leaves its multi-CTA counters at zero after every
     launch, so they are reused as they are.
     """
-    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+    from tensorrt_llm._torch.attention.backends.fmha.utils import (
+        get_multi_ctas_kv_counter_size,
+        get_multi_processor_count_for_device,
         trtllm_gen_mla_workspace_bytes,
-        trtllm_gen_multi_ctas_kv_counter_bytes,
     )
     from tensorrt_llm.bindings.internal import thop
 
     heads = padded_heads(num_heads)
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    device = torch.device(device)
+    device_index = device.index if device.index is not None else torch.cuda.current_device()
+    sm_count = get_multi_processor_count_for_device(device_index)
     # Arguments: dtype, batch, tokens, heads, head size, rotary dim, KV heads.
     size = max(
         trtllm_gen_mla_workspace_bytes(_LATENT, sm_count),
@@ -60,7 +62,7 @@ def dflash2_window_attention_buffers(
             for d, r in ((_LATENT, 0), (_LATENT + _ROPE, _ROPE))
         ),
     )
-    counter = trtllm_gen_multi_ctas_kv_counter_bytes(max_rows, heads, sm_count)
+    counter = get_multi_ctas_kv_counter_size(heads, max_rows, sm_count)
     return (
         torch.zeros(size, dtype=torch.uint8, device=device),
         torch.zeros(counter, dtype=torch.uint8, device=device),
@@ -115,8 +117,8 @@ class K31DFlash2WindowAttention(OpWrapper):
     )
 
     note = """
-    Not CuTe DSL and not bitwise: the TRTLLM-Gen kernel (flashinfer, `backend="trtllm-gen"`)
-    multiplies BF16 Q and K into FP32 scores, rounds the probabilities to BF16 for P.V and the
+    The native TRTLLM-Gen kernel multiplies BF16 Q and K into FP32 scores,
+    rounds the probabilities to BF16 for P.V and the
     output to BF16, where the reference (`sparse_mla_rows_eager`) stays in FP32 until the
     output. The test bounds the difference. Whether that moves the drafter's acceptance
     length has to be checked end to end before the call site switches.
@@ -138,7 +140,7 @@ class K31DFlash2WindowAttention(OpWrapper):
         workspace: torch.Tensor,
         counter: torch.Tensor,
     ) -> torch.Tensor:
-        from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+        from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
             trtllm_gen_mla_decode,
         )
         from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier

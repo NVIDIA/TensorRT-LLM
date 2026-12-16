@@ -825,7 +825,7 @@ The FMHA package is split by role:
   `TrtllmAttention` can pair it with a later causal-generation provider through
   `CombinedFmha`.
 - `fmha/cute_dsl_mla.py` implements the CuTe DSL MLA decode FMHA library.
-  With an FP8 KV cache it passes `mla_bmm1_scale` / `mla_bmm2_scale` to the
+  With an FP8 KV cache it passes `bmm1_scale` / `bmm2_scale` to the
   kernel as device tensors (element 0 of each), so the scales need no host
   read and stay valid under CUDA graph replay. The kernel is compiled with a
   16-byte `assumed_align` for the page table and the KV lengths; slices of
@@ -894,14 +894,17 @@ The FMHA package is split by role:
   `_is_supported` declares with dedicated kernels (`fmha/gqa_*.py`). Their
   size conditions are evaluated at the upper bound of the selection-cache
   cell (`generation_selection_cell`).
-- The native trtllm-gen generation also takes a prepared query
-  (`FmhaParams.prepared_query`): RoPE applied, in the kernels' query dtype, K/V
-  already in the cache. The op then skips its decoder info and QKV
-  preprocessing and runs only the kernel, optionally over the call's own page
-  table (`kv_block_table`) and with folded heads (`num_heads_q`). With
-  `softmax_lse` it also returns the base-2 LSE of every row. The GQA decode
-  libraries run the module's KV-append plan this way, and the segmented and
-  KV-replica decodes run their per-segment attention this way.
+- `fmha/trtllm_gen_prepared_decode.py` exposes GQA and MLA generation for
+  queries with RoPE applied and K/V already cached. Set `is_prepared_query`
+  and pass `query_input` as `[tokens, heads, head_dim]`. Native trtllm-gen
+  skips preprocessing and reads the head count, including folded draft tokens,
+  from the query. For FP8 queries, pass the activation dtype separately when
+  the output is quantized. The page table in `meta.kv_cache_block_offsets`
+  can be a phase-local 3D table or the usual 4D table indexed by pool.
+  For compact base-2 LSE, set `fwd.softmax_stats_is_lse` and supply a contiguous
+  CUDA float32 `fwd.softmax_stats_tensor` of shape `[tokens, heads]`.
+  Segmented and KV-replica decodes reserve native workspace and counters
+  for up to `max_num_segment_rows` rows before preprocessing.
 - The native op's libraries live one per module (`fmha/trtllm_gen.py`,
   `flash_mla.py`, `xqa.py`, `fmha_v2.py`, `mmha.py`, `unfused.py`);
   `NativeFmha` in `fmha/native.py` holds the checks they share, and

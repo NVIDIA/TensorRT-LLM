@@ -40,11 +40,12 @@ class GlmKpoolNativeDecode:
         max_query_rows: int = 8,
         query_dtype: torch.dtype | None = None,
     ) -> None:
-        from ...fmha.trtllm_gen_prepared import (
+        from ...fmha.utils import (
+            get_multi_ctas_kv_counter_size,
+            get_multi_processor_count_for_device,
+            get_trtllm_gen_generation_workspace_layout,
             trtllm_gen_mla_workspace_bytes,
-            trtllm_gen_multi_ctas_kv_counter_bytes,
         )
-        from ...fmha.utils import get_trtllm_gen_generation_workspace_layout
 
         capturing = torch.cuda.is_current_stream_capturing()
         rows = max(max_query_rows, self._covered_rows)
@@ -54,12 +55,12 @@ class GlmKpoolNativeDecode:
             layout = get_trtllm_gen_generation_workspace_layout(
                 query_dtype or q.dtype, rows, rows, heads, 512, 1, 0
             )
-            sm_count = torch.cuda.get_device_properties(q.device).multi_processor_count
+            sm_count = get_multi_processor_count_for_device(q.get_device())
             self._workspace_size = max(
                 int(layout["trtllm_gen_workspace_size"]),
                 trtllm_gen_mla_workspace_bytes(512, sm_count),
             )
-            self._counter_size = trtllm_gen_multi_ctas_kv_counter_bytes(rows, heads, sm_count)
+            self._counter_size = get_multi_ctas_kv_counter_size(heads, rows, sm_count)
             self._covered_rows, self._covered_heads = rows, heads
         workspace = metadata.effective_workspace
         if workspace is None:
@@ -93,7 +94,7 @@ class GlmKpoolNativeDecode:
         kv_scale: float | torch.Tensor = 1.0,
         bmm1_scale: float | torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from ...fmha.trtllm_gen_prepared import trtllm_gen_mla_decode
+        from ...fmha.trtllm_gen_prepared_decode import trtllm_gen_mla_decode
         from ...fmha.utils import pdl_wait_barrier
 
         packed, lengths, nonempty = compact_sparse_rows(topk_rows)

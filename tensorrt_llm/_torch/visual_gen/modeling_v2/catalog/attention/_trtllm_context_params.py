@@ -33,8 +33,8 @@ class _ContextForwardArgs(SimpleNamespace):
     cu_kv_seqlens = None
     fmha_scheduler_counter = None
     locality_domain_id = -1
-    mla_bmm1_scale = None
-    mla_bmm2_scale = None
+    bmm1_scale = None
+    bmm2_scale = None
     quant_q_buffer = None
     cross_kv = None
     relative_attention_bias = None
@@ -76,14 +76,11 @@ class _ContextParams(SimpleNamespace):
     spec_bl_tree_first_sparse_mask_offset_kv = None
     is_cross = False
     num_gen_tokens = 0
-    prepared_query = None
-    num_heads_q = 0
-    prepared_bmm1_scale = None
-    prepared_bmm2_scale = None
-    kv_block_table = None
+    is_prepared_query = False
+    activation_dtype = None
     multi_ctas_kv_counter = None
-    multi_processor_count = 0
-    softmax_lse = None
+    max_num_segment_rows = 0
+    min_kv_splits = 0
 
 
 class _ContextRope(SimpleNamespace):

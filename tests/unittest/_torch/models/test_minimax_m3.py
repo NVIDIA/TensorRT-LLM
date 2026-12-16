@@ -3721,9 +3721,7 @@ def test_minimax_m3_dense_backend_library_order(
 
     monkeypatch.setattr(modeling_minimaxm3.TrtllmGenFmha, "_is_available", _is_available)
     monkeypatch.setattr(
-        modeling_minimaxm3,
-        "get_sm_version",
-        (lambda: 107 if extra_pages_only else 100),
+        "tensorrt_llm._utils.get_sm_version", lambda: 107 if extra_pages_only else 100
     )
     layer = SimpleNamespace(
         attn=legacy,

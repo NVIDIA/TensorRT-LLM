@@ -360,7 +360,6 @@ def kv_replica_partial_merge_free(
     num_segments: int,
     bmm1_scale: torch.Tensor,
     bmm2_scale: torch.Tensor,
-    counter: torch.Tensor,
     enable_pdl: bool,
     out_dtype: torch.dtype = torch.bfloat16,
     q_local: Optional[torch.Tensor] = None,
@@ -369,6 +368,8 @@ def kv_replica_partial_merge_free(
     segmented decode (gqa_segmented_decode.py) of the pages this rank owns, for every head of the KV group.
 
     Args:
+        params: The layer's generation call. Its ``max_num_segment_rows`` must cover all segments
+            and folded heads across the replica group so the native workspace stays valid.
         q_local: [b * q_len, Hq_local, D], this rank's own q, read by the draft programs BEFORE the prep kernel's
             wait. Only valid when the q all-gather releases its dependents after its own wait on the QKV preprocess.
 
@@ -457,7 +458,6 @@ def kv_replica_partial_merge_free(
         p_seg * page,
         bmm1_scale,
         bmm2_scale,
-        counter,
         seg_out,
         seg_lse,
     )
@@ -597,7 +597,6 @@ def kv_replica_decode(
     num_segments: int,
     bmm1_scale: torch.Tensor,
     bmm2_scale: torch.Tensor,
-    counter: torch.Tensor,
     out: torch.Tensor,
     enable_pdl: bool,
     gate: Optional[torch.Tensor] = None,
@@ -623,7 +622,6 @@ def kv_replica_decode(
         num_segments,
         bmm1_scale,
         bmm2_scale,
-        counter,
         enable_pdl,
         out_dtype=out.dtype,
         q_local=q if enable_pdl else None,

@@ -3936,8 +3936,8 @@ def _prepare_locality_domain_mla_gen_state_from_full(
             'cu_q_seqlens': cu_q_seqlens_locality_domain,
             'cu_kv_seqlens': cu_kv_seqlens_locality_domain,
             'fmha_scheduler_counter': counter,
-            'mla_bmm1_scale': mla_bmm1_scale,
-            'mla_bmm2_scale': mla_bmm2_scale,
+            'bmm1_scale': mla_bmm1_scale,
+            'bmm2_scale': mla_bmm2_scale,
         }
 
 
@@ -5068,15 +5068,6 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                             "SageAttention V smoothing needs the PrimTS FMHA library "
                             "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not "
                             "enabled or does not support this request.")
-                    fmha_libs_hint = ""
-                    fmha_libs_env = os.environ.get("TLLM_FMHA_LIBS", "")
-                    if fmha_libs_env and not any(
-                            isinstance(lib, TrtllmGenFmha)
-                            for lib in self._fmha_manager.fmha_libs):
-                        fmha_libs_hint = (
-                            f" TLLM_FMHA_LIBS={fmha_libs_env!r} excludes "
-                            "'trtllm_gen'; unset TLLM_FMHA_LIBS or include "
-                            "'trtllm_gen'.")
                     if (metadata.num_contexts > 0
                             and metadata.use_paged_context_fmha
                             and metadata.kv_cache_manager is not None
@@ -5103,10 +5094,10 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                             "corrupting the prefix. Check that --cuda_architectures "
                             f"includes SM{get_sm_version()}, use the FLASHINFER "
                             "attention backend, or disable chunked prefill, KV block "
-                            f"reuse and speculative decoding.{fmha_libs_hint}")
+                            "reuse and speculative decoding.")
                     raise RuntimeError(
-                        "No TRT-LLM attention FMHA library supports this "
-                        f"request.{fmha_libs_hint}")
+                        "No TRT-LLM attention FMHA library supports this request."
+                    )
                 if metadata.is_cuda_graph or not fmha.supports_workspace_reclamation:
                     # Conservatively disable reclamation for metadata used by graphs
                     # or backends that can retain staged workspace state.

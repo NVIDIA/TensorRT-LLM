@@ -28,6 +28,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.bindings import DataType
 
 from .interface import Fmha
 
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
 class FmhaParams:
     """Phase inputs with exactly one of packed QKV or a separate query tensor.
 
-    MLA uses ``query_input`` with ``is_fused_qkv=False``.
+    MLA and prepared decode use ``query_input`` with ``is_fused_qkv=False``.
 
     This class also defines the native schema. Device token/sequence tensors are
     phase-local views; host tensors, block offsets and FP4 scaling factors remain
@@ -97,31 +98,17 @@ class FmhaParams:
     num_gen_tokens: int = 0
     # This layer's index within its KV-cache manager, from `attn.get_local_layer_idx(meta)`.
     local_layer_idx: int = 0
-    # Generation only, trtllm-gen only: the kernel query [num_tokens, num_heads_q, head_dim]
-    # with RoPE applied, in the generation kernels' query dtype, whose K/V the caller already
-    # appended to the cache. The op skips its decoder info and QKV preprocessing and runs only
-    # the kernel; qkv_input still names the layer's activation dtype.
-    prepared_query: Optional[torch.Tensor] = None
-    # Query heads of a prepared query; 0: the layer's. A segmented decode folds its draft
-    # tokens into the heads.
-    num_heads_q: int = 0
-    # Device scales of an FP8 prepared query: BMM1 [softmax scale, softmax scale * log2(e)]
-    # and the BMM2 output scale.
-    prepared_bmm1_scale: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
-    prepared_bmm2_scale: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
-    # The call's own page table [num_requests, 2, max_pages] (K and V pages of each request),
-    # in place of the layer's rows of `meta.kv_cache_block_offsets`.
-    kv_block_table: Optional[torch.Tensor] = cpp_field(dtype=torch.int32)
-    # Zero-initialized multi-CTA KV counters of a prepared-query call; None: the op's own.
+    # A prepared query is [tokens, heads, head_dim] with RoPE applied and K/V already cached.
+    # Its heads may include folded draft tokens. FP8 queries default to the output's activation
+    # dtype unless the caller supplies the unquantized input dtype.
+    is_prepared_query: bool = False
+    activation_dtype: Optional[DataType] = None
+    # Optional caller-owned semaphores for a prepared launch. Otherwise the native op owns them.
     multi_ctas_kv_counter: Optional[torch.Tensor] = cpp_field(dtype=torch.int32)
-    # Generation only, trtllm-gen only: the SM count the generation kernel selection plans
-    # for (its KV split per sequence follows it), and its multi-CTA scratch is sized for;
-    # 0: the device's. A count above the device's forces more KV splits per sequence.
-    multi_processor_count: int = 0
-    # Generation with one query token per request: receives the base-2 log-sum-exp
-    # [num_tokens, num_heads_q] of every (token, head) row, computed from the kernel's softmax
-    # statistics.
-    softmax_lse: Optional[torch.Tensor] = cpp_field(dtype=torch.float32)
+    # Upper bound on segment requests times folded heads, for preallocating counters and stats.
+    max_num_segment_rows: int = 0
+    # Minimum number of KV splits per (sequence, KV head). Zero keeps the device default.
+    min_kv_splits: int = 0
 
 
 def get_spec_decoding_position_offsets(

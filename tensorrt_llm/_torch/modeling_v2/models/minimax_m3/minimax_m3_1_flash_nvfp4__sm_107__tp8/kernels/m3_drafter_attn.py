@@ -305,6 +305,7 @@ class M3DrafterFullCtxFmha(GenerationPreprocessFmha):
             params.kv_factor,
             True,
             params.is_cross,
+            skip_fmha_workspace=True,
         )
         qlen, nreq = params.input_seq_length, params.batch_size
         plan = fullctx.plan_for(attention_input.device, qlen, nreq, self._own_reducer)

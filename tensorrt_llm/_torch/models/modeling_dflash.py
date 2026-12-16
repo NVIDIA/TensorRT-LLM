@@ -732,10 +732,8 @@ class DFlashForCausalLM(nn.Module):
     def _attention_backend_unavailability_reason(cls, backend: str) -> Optional[str]:
         """Why this build cannot run ``backend``, or None. Overridden per family.
 
-        The same backend NAME resolves to different kernels per drafter family
-        -- GQA TRTLLM is the trtllm-gen FMHA op set, MLA TRTLLM is flashinfer's
-        absorbed-MLA paged decode -- so the probe belongs to the class rather
-        than to the resolver, which only knows the name.
+        The GQA and absorbed-MLA drafters use different kernels for the same
+        backend name, so each family checks its own dependencies.
         """
         if backend == "TRTLLM":
             return dflash_trtllm_gen_unavailability_reason()

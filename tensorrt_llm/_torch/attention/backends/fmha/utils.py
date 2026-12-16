@@ -26,6 +26,7 @@ from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings.internal import thop
+from tensorrt_llm.math_utils import ceil_div
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -134,6 +135,8 @@ def get_trtllm_gen_generation_workspace_layout(
     head_size: int,
     num_kv_heads: int,
     rotary_embedding_dim: int,
+    *,
+    skip_fmha_workspace: bool = False,
 ) -> dict[str, int]:
     """Offsets and sizes of the fused generation-preprocessing workspace."""
     return thop.get_trtllm_gen_generation_workspace_layout(
@@ -144,7 +147,40 @@ def get_trtllm_gen_generation_workspace_layout(
         head_size,
         rotary_embedding_dim,
         num_kv_heads,
+        skip_fmha_workspace=skip_fmha_workspace,
     )
+
+
+def prepare_generation_preprocess_workspace(
+    attn: "TrtllmAttention",
+    q: torch.Tensor,
+    metadata: "TrtllmAttentionMetadata",
+    workspace: torch.Tensor,
+    *,
+    skip_fmha_workspace: bool = False,
+) -> None:
+    """Grow the shared workspace for generation preprocessing before CUDA graph capture.
+
+    The layout must use the same ``skip_fmha_workspace`` setting as the preprocess call.
+    """
+    max_num_sequences = metadata.max_num_sequences or metadata.max_num_requests
+    layout = get_trtllm_gen_generation_workspace_layout(
+        q.dtype,
+        max_num_sequences,
+        max(q.size(0), max_num_sequences),
+        attn.num_heads,
+        attn.head_dim,
+        attn.num_kv_heads,
+        attn.rope_dim,
+        skip_fmha_workspace=skip_fmha_workspace,
+    )
+    required = int(layout["total_size"])
+    if workspace.numel() * workspace.element_size() < required:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "Generation preprocessing workspace must be sized before CUDA graph capture."
+            )
+        workspace.resize_((ceil_div(required, workspace.element_size()),))
 
 
 @lru_cache(maxsize=128)
@@ -181,6 +217,17 @@ def get_trtllm_gen_workspace_size(
         rotary_embedding_dim,
     )
     return max(context_size, int(layout["total_size"]))
+
+
+_MIN_MLA_WORKSPACE_BYTES = 32 * 1024 * 1024
+
+
+def trtllm_gen_mla_workspace_bytes(kv_lora_rank: int, sm_count: int) -> int:
+    """Bytes of generation workspace required by TrtllmGenFmha<MLA> on ``sm_count`` SMs."""
+    max_rows = 256 * sm_count
+    scratch = max_rows * (8 + 2 * kv_lora_rank)
+    aligned = ceil_div(scratch, 256) * 256
+    return max(_MIN_MLA_WORKSPACE_BYTES, aligned)
 
 
 # The trtllm-gen kernels index the counters in groups of eight.

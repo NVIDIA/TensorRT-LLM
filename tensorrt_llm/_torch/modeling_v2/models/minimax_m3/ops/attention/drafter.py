@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.fmha.utils import (
     get_attention_chunk_size,
     get_bmm1_scale,
     get_multi_processor_count_for_device,
+    prepare_generation_preprocess_workspace,
 )
 from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
@@ -47,24 +48,9 @@ class GenerationPreprocessFmha(TrtllmGenFmha):
         if self._multi_processor_count is None:
             index = q.device.index if q.device.index is not None else torch.cuda.current_device()
             self._multi_processor_count = get_multi_processor_count_for_device(index)
-        attn = self.attn
-        max_num_sequences = metadata.max_num_sequences or metadata.max_num_requests
-        layout = thop.get_trtllm_gen_generation_workspace_layout(
-            q.dtype,
-            max_num_sequences,
-            max(q.size(0), max_num_sequences),
-            attn.num_heads,
-            attn.head_dim,
-            attn.rope_dim,
-            attn.num_kv_heads,
+        prepare_generation_preprocess_workspace(
+            self.attn, q, metadata, workspace, skip_fmha_workspace=True
         )
-        required = int(layout["total_size"])
-        if workspace.numel() * workspace.element_size() < required:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "The drafter workspace is smaller than the generation preprocess needs."
-                )
-            workspace.resize_((-(-required // workspace.element_size()),))
 
 
 class DrafterFullCtxBase(GenerationPreprocessFmha):
@@ -269,6 +255,7 @@ class DrafterFullCtxBase(GenerationPreprocessFmha):
             params.kv_factor,
             True,
             params.is_cross,
+            skip_fmha_workspace=True,
         )
         qlen, nreq = params.input_seq_length, params.batch_size
         plan = self.FULLCTX.plan_for(attention_input.device, qlen, nreq, self._own_reducer)

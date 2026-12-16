@@ -350,36 +350,13 @@ def mla_tp_declines(pretrained_config: PretrainedConfig, mapping: MappingBase) -
 
 
 def mla_unknown_attention_backend(backend: str) -> str | None:
-    """Why `K3MLADSparkDrafter` does not run the block decode ``backend`` (AUTO resolved to
-    `MLA_DEFAULT_ATTENTION_BACKEND`), or None (``ValueError`` in the constructor)."""
-    if backend not in MLA_ATTENTION_BACKENDS:
+    """Validate the MLA backend name. The constructor checks CuTe DSL availability."""
+    if backend != "AUTO" and backend not in MLA_ATTENTION_BACKENDS:
         return (
             f"K3MLADSparkDrafter attention backend must be one of {list(MLA_ATTENTION_BACKENDS)}, got "
             f"{backend!r}."
         )
     return None
-
-
-def mla_paged_decode_unavailability_reason() -> str | None:
-    """Why this build cannot run `K3MLADSparkDrafter`'s TRTLLM block decode, or None."""
-    from tensorrt_llm.bindings.internal import thop
-
-    if not hasattr(thop, "trtllm_gen_run_generation"):
-        return "native thop.trtllm_gen_run_generation is not available"
-    return None
-
-
-def mla_attention_backend_refusal(requested: str) -> str | None:
-    """Why `K3MLADSparkDrafter` refuses ``attention_backend`` ``requested``, or None, as far as this module can tell:
-    an unknown name, or an explicit TRTLLM without flashinfer's MLA decode. CUTEDSL (AUTO's pick) needs the CuTe DSL
-    MLA decode registered with per-token KV bounds; only the constructor probes it, through the target's op."""
-    backend = MLA_DEFAULT_ATTENTION_BACKEND if requested == "AUTO" else requested
-    reason = mla_unknown_attention_backend(backend)
-    if reason is None and backend == "TRTLLM":
-        unavailable = mla_paged_decode_unavailability_reason()
-        if unavailable is not None:
-            reason = requested_backend_unavailable("K3MLADSparkDrafter", backend, unavailable)
-    return reason
 
 
 def mla_markov_head_declines(pretrained_config: PretrainedConfig) -> str | None:
@@ -454,7 +431,7 @@ def declines(
             or quantized_weights_declines(quant_algo)
             or mla_cp_declines(mapping)
             or mla_tp_declines(cfg, mapping)
-            or mla_attention_backend_refusal(attention_backend)
+            or mla_unknown_attention_backend(attention_backend)
             or logit_transform_declines(cfg)
             or mla_markov_head_declines(cfg)
             or mla_causal_declines(cfg)
