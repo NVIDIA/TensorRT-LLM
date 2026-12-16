@@ -250,6 +250,12 @@ the target uses NCCL. The target and draft heads all-gather their vocabulary sha
 the same kind of kernel and workspace, the target's straight into FP32, bit for bit NCCL's
 gather and the widening after it. `TRTLLM_GLM53_SP_PUSH=0` keeps every step on NCCL.
 
+The MoE layers of these steps combine each row's experts' outputs with the shared expert's
+inside the reduce-scatter: each CTA combines its rows of every rank's block and stores them
+straight into that rank's receive slot, with the order and roundings of the separate combine
+kernel, so the result is unchanged. The kernel leaves four SMs free for the executor's
+collectives.
+
 ## Updating the rollout policy
 
 Start with the block-FP8 checkpoint and `load_format: auto`. Set `modeling_v2: require`,

@@ -531,6 +531,73 @@ def _check_experts(
     assert isinstance(workspace, PrefillMoeWorkspace)
 
 
+def prefill_experts(
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    routes: torch.Tensor,
+    limit: float,
+    w31: torch.Tensor,
+    s31: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    workspace: PrefillMoeWorkspace,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``prefill_moe_routed`` up to its combine: ``(y, dest, wts)``, the experts' BF16 outputs by pair (a view of
+    ``workspace``, valid until its next call, with a zero row in front), each (row, slot) pair's Int32 row of ``y``
+    (-1 for a row without experts) and its FP32 weight (0 there), ``[rows * 8]`` in row-major slot order. The
+    combine of a row is ``addend + sum_k wts[8 r + k] * y[dest[8 r + k]]``, as ``_combine_kernel`` computes it."""
+    rows, h = x.shape
+    num_experts = w31.shape[0]
+    inter = w2.shape[2]
+    dev = x.device
+    ids = routes.view(torch.int32)
+    pairs = rows * _TOPK
+    cap = triton.cdiv(pairs + num_experts * (_ALIGN - 1), _ALIGN) * _ALIGN
+    ws = workspace.get(cap, h, inter, dev, num_experts)
+    cursor, tile_expert, tile_rows = _expert_layout(
+        ids, num_experts, cap, pairs, ROUTE_WORDS, ws["counts"]
+    )
+    row_index = ws["row_index"].fill_(-1)
+    dest = torch.empty(pairs, dtype=torch.int32, device=dev)
+    wts = torch.empty(pairs, dtype=torch.float32, device=dev)
+    _place_kernel[(triton.cdiv(pairs, _PLACE_BLOCK),)](
+        ids,
+        routes[:, _TOPK:],
+        cursor,
+        dest,
+        wts,
+        row_index,
+        pairs,
+        num_experts,
+        _TOPK,
+        ROUTE_WORDS,
+        _PLACE_BLOCK,
+        num_warps=4,
+    )
+    fc1_tactic, fc1_slabs, fc2_tactic, fc2_slabs = _gemm_plan(rows)
+    h1 = ws["h1"]
+    grouped_blockwise_fp8_gemm_gathered(
+        x,
+        x_scale,
+        row_index,
+        w31,
+        s31,
+        tile_expert,
+        h1,
+        fc1_tactic,
+        tile_rows if fc1_slabs else None,
+    )
+    act, act_scale = ws["act"], ws["act_scale"]
+    _act_kernel[(triton.cdiv(pairs, _ACT_ROWS),)](
+        h1, dest, act, act_scale, pairs, cap, limit, inter, inter // 128, _ACT_ROWS, num_warps=4
+    )
+    y = ws["y"]
+    grouped_blockwise_fp8_gemm(
+        act, act_scale, w2, s2, tile_expert, y, fc2_tactic, tile_rows if fc2_slabs else None
+    )
+    return y, dest, wts
+
+
 class PrefillMoeRouted(OpWrapper):
     """``addend + sum_i w_i * expert_{e_i}(x)`` for every row of a prefill step, from routes made
     before the call (``route_rows``).
@@ -581,56 +648,9 @@ class PrefillMoeRouted(OpWrapper):
         addend: torch.Tensor,
         workspace: PrefillMoeWorkspace,
     ) -> torch.Tensor:
+        y, dest, wts = prefill_experts(x, x_scale, routes, limit, w31, s31, w2, s2, workspace)
         rows, h = x.shape
-        num_experts = w31.shape[0]
-        inter = w2.shape[2]
-        dev = x.device
-        ids = routes.view(torch.int32)
-        pairs = rows * _TOPK
-        cap = triton.cdiv(pairs + num_experts * (_ALIGN - 1), _ALIGN) * _ALIGN
-        ws = workspace.get(cap, h, inter, dev, num_experts)
-        cursor, tile_expert, tile_rows = _expert_layout(
-            ids, num_experts, cap, pairs, ROUTE_WORDS, ws["counts"]
-        )
-        row_index = ws["row_index"].fill_(-1)
-        dest = torch.empty(pairs, dtype=torch.int32, device=dev)
-        wts = torch.empty(pairs, dtype=torch.float32, device=dev)
-        _place_kernel[(triton.cdiv(pairs, _PLACE_BLOCK),)](
-            ids,
-            routes[:, _TOPK:],
-            cursor,
-            dest,
-            wts,
-            row_index,
-            pairs,
-            num_experts,
-            _TOPK,
-            ROUTE_WORDS,
-            _PLACE_BLOCK,
-            num_warps=4,
-        )
-        fc1_tactic, fc1_slabs, fc2_tactic, fc2_slabs = _gemm_plan(rows)
-        h1 = ws["h1"]
-        grouped_blockwise_fp8_gemm_gathered(
-            x,
-            x_scale,
-            row_index,
-            w31,
-            s31,
-            tile_expert,
-            h1,
-            fc1_tactic,
-            tile_rows if fc1_slabs else None,
-        )
-        act, act_scale = ws["act"], ws["act_scale"]
-        _act_kernel[(triton.cdiv(pairs, _ACT_ROWS),)](
-            h1, dest, act, act_scale, pairs, cap, limit, inter, inter // 128, _ACT_ROWS, num_warps=4
-        )
-        y = ws["y"]
-        grouped_blockwise_fp8_gemm(
-            act, act_scale, w2, s2, tile_expert, y, fc2_tactic, tile_rows if fc2_slabs else None
-        )
-        out = torch.empty((rows, h), dtype=torch.bfloat16, device=dev)
+        out = torch.empty((rows, h), dtype=torch.bfloat16, device=x.device)
         _combine_kernel[(rows, h // 512)](y, dest, wts, addend, out, h, _TOPK, 512, num_warps=4)
         return out
 

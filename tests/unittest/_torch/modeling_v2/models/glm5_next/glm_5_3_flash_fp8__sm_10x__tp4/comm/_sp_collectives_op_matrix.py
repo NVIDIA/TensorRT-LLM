@@ -40,6 +40,7 @@ DEADLINE_S = 900
 entries: Any = None
 nccl_allgather: Any = None
 nccl_reducescatter: Any = None
+moe_combine_kernel: Any = None
 validating: Any = None
 WORKSPACE: Any = None
 PG: Any = None
@@ -174,6 +175,90 @@ def _ffn(spec: dict, seed: int) -> None:
             continue
         _bitwise(o, r, f"FFN gather {name} {spec} seed {seed} vs reference")
         _bitwise(o, n, f"FFN gather {name} {spec} seed {seed} vs the packed NCCL path")
+
+
+def _combine_inputs(rank: int, spec: dict, seed: int) -> tuple:
+    """Rank ``rank``'s MoE combine inputs of a step: experts' outputs ``y`` (a view with a zero row in front, as the
+    prefill MoE workspace keeps), each pair's row of ``y`` and weight (the last tenth of the rows without experts:
+    row -1, weight 0) and the addend, over 20 binades so the order of the sums decides their rounding."""
+    gen = torch.Generator(device="cuda").manual_seed(seed * 6007 + rank + 1)
+    num_rows, hidden = spec["num_rows"], spec["hidden"]
+    y_store = _wide((spec["pairs_rows"] + 1, hidden), gen)
+    y_store[0].zero_()
+    dest = torch.randint(0, spec["pairs_rows"], (num_rows * 8,), generator=gen, device="cuda").int()
+    wts = torch.rand(num_rows * 8, generator=gen, device="cuda")
+    pad = num_rows // 10
+    if pad:
+        dest.view(num_rows, 8)[-pad:] = -1
+        wts.view(num_rows, 8)[-pad:] = 0.0
+    return y_store[1:], dest, wts, _wide((num_rows, hidden), gen)
+
+
+def _separate_combine(inputs: tuple, rows: int, workspace: Any) -> torch.Tensor:
+    """The path the fused op replaces: the prefill MoE's combine kernel, then the reduce-scatter."""
+    y, dest, wts, addend = inputs
+    num_rows, hidden = addend.shape
+    combined = torch.empty_like(addend)
+    moe_combine_kernel[(num_rows, hidden // 512)](
+        y, dest, wts, addend, combined, hidden, 8, 512, num_warps=4
+    )
+    return entries.sp_reducescatter(combined, rows, workspace, GROUP, PG)
+
+
+def _combine(spec: dict, seed: int, workspace: Any = None, use_workspace: bool = True) -> None:
+    op = entries.sp_combine_reducescatter
+    ws = WORKSPACE if use_workspace else workspace
+    inputs = _combine_inputs(RANK, spec, seed)
+    with validating(op):
+        out = op(*inputs, spec["rows"], ws, GROUP, PG)
+    _bitwise(
+        out,
+        _separate_combine(inputs, spec["rows"], ws),
+        f"combine reduce-scatter {spec} seed {seed}",
+    )
+    every = [_combine_inputs(r, spec, seed) for r in range(WORLD)]
+    ref = op.reference(*zip(*every), spec["rows"], WORKSPACE)
+    err = (out.float() - ref.float()).norm() / ref.float().norm().clamp(min=1e-30)
+    assert err < 1e-2, f"combine reduce-scatter {spec} seed {seed}: relative L2 error {err:.2e}"
+
+
+def check_combine_reducescatter_cells() -> None:
+    """Every fused combine and reduce-scatter cell, two seeds: bitwise the combine kernel then the reduce-scatter,
+    and near the FP64 combine's chain."""
+    for cell in entries.sp_combine_reducescatter.CELLS:
+        for seed in (0, 1):
+            _combine(cell.spec, seed)
+
+
+def check_combine_reducescatter_graph_replay_and_fallback() -> None:
+    """The fused op captured at a bucket and replayed on new inputs with eager calls of other shapes and the
+    reduce-scatter between the replays; and the op without a workspace (the combine, then NCCL)."""
+    op = entries.sp_combine_reducescatter
+    spec = dict(rows=256, num_rows=1024, hidden=4096, pairs_rows=44800)
+    inputs = _combine_inputs(RANK, spec, 40)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        op(*inputs, 256, WORKSPACE, GROUP, PG)
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+    dist.barrier(group=HOST_GROUP)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = op(*inputs, 256, WORKSPACE, GROUP, PG)
+    for seed in (41, 42, 43):
+        for dst, src in zip(inputs, _combine_inputs(RANK, spec, seed)):
+            dst.copy_(src)
+        graph.replay()
+        _combine(dict(rows=3, num_rows=10, hidden=4096, pairs_rows=36736), seed)
+        _scatter(dict(rows=3, num_rows=10, row_shape=(4096,)), seed)
+        torch.cuda.synchronize()
+        _bitwise(
+            out,
+            _separate_combine(inputs, 256, WORKSPACE),
+            f"replayed combine reduce-scatter seed {seed}",
+        )
+    _combine(dict(spec, num_rows=1021), 44, workspace=None, use_workspace=False)
 
 
 def check_allgather_cells() -> None:
@@ -423,6 +508,8 @@ def check_vocab_gather_cuda_graph_replay() -> None:
 CHECKS = (
     check_allgather_cells,
     check_reducescatter_cells,
+    check_combine_reducescatter_cells,
+    check_combine_reducescatter_graph_replay_and_fallback,
     check_ffn_gather_cells,
     check_every_step_size_of_a_small_range,
     check_the_reference_tells_the_ring_order_from_an_fp32_sum,
@@ -449,6 +536,7 @@ def _run_one_rank() -> int:
         entries, \
         nccl_allgather, \
         nccl_reducescatter, \
+        moe_combine_kernel, \
         validating
     os.environ.setdefault("TLLM_DISABLE_MPI", "1")
     rank = int(os.environ["RANK"])
@@ -467,6 +555,9 @@ def _run_one_rank() -> int:
     from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.comm import (  # noqa: E501
         sp_collectives,
     )
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.moe import (  # noqa: E501
+        prefill_moe,
+    )
     from tensorrt_llm.mapping import Mapping
 
     assert world == sp_collectives.WORLD, (
@@ -476,6 +567,7 @@ def _run_one_rank() -> int:
     mapping = Mapping(world_size=world, rank=rank, gpus_per_node=world, tp_size=world)
     entries = sp_collectives
     nccl_allgather, nccl_reducescatter = allgather, reducescatter
+    moe_combine_kernel = prefill_moe._combine_kernel
     WORKSPACE = sp_collectives.SpWorkspace(mapping, MAX_TOKENS)
 
     # Spawned worker, not a pytest module: reach the modeling_v2 test helpers directly.

@@ -77,6 +77,7 @@ from .ops.comm.sp_collectives import WORLD as _SP_WORLD
 from .ops.comm.sp_collectives import (
     SpWorkspace,
     sp_allgather,
+    sp_combine_reducescatter,
     sp_gather_ffn_inputs,
     sp_reducescatter,
     sp_vocab_allgather,
@@ -202,6 +203,20 @@ class _Comm:
         """This rank's ``rows`` rows of the sum of every rank's ``partial`` (rows past the
         step's, the padding of the last blocks, sum to zero)."""
         return sp_reducescatter(partial, rows, self.sp, self.group, self.process_group)
+
+    def scatter_combine(
+        self,
+        y: torch.Tensor,
+        dest: torch.Tensor,
+        wts: torch.Tensor,
+        addend: torch.Tensor,
+        rows: int,
+    ) -> torch.Tensor:
+        """``scatter`` of the MoE combine of every row (``prefill_experts``' outputs and the
+        shared expert's ``addend``), the combine computed in the reduce-scatter."""
+        return sp_combine_reducescatter(
+            y, dest, wts, addend, rows, self.sp, self.group, self.process_group
+        )
 
     def gather_vocab(
         self, local: torch.Tensor, out_dtype: Optional[torch.dtype] = None
@@ -361,9 +376,7 @@ class PrefillTarget:
                 comm.scatter(partial, rows), residual, post, comb, layer.post_norm, eps
             )
             del partial
-            mlp_out = comm.scatter(
-                self._ffn_partial(layer.mlp, x, num_tokens, first_row, live), rows
-            )
+            mlp_out = self._ffn(layer.mlp, x, num_tokens, first_row, rows, live)
             if i + 1 < len(layers):
                 nxt = layers[i + 1]
                 residual, post, comb, x = nxt.hc_attn.fused_hc(
@@ -444,40 +457,44 @@ class PrefillTarget:
             picked = picked + comm.allreduce(mtp.mlp.partial(x))
             return flashinfer_rmsnorm(picked, mtp.w.head_norm, eps)
         x = flashinfer_rmsnorm(residual, mtp.w.post_norm, eps)
-        partial = self._ffn_partial(mtp.mlp, x, num_tokens, comm.tp_rank * rows)
-        residual = residual + comm.scatter(partial, rows)
+        residual = residual + self._ffn(mtp.mlp, x, num_tokens, comm.tp_rank * rows, rows)
         return comm.gather(flashinfer_rmsnorm(residual, mtp.w.head_norm, eps), num_tokens)
 
-    def _ffn_partial(
+    def _ffn(
         self,
         mlp: Union[DenseMlp, MoeLayer],
         x: torch.Tensor,
         num_tokens: int,
         first_row: int,
+        rows: int,
         live: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """The FFN's intermediate-split output for every row, from this rank's rows ``x`` (step
-        rows ``first_row`` on).
+        """This rank's ``rows`` rows of the FFN output of every row: the reduce-scatter of the
+        ranks' intermediate-split partials, from this rank's rows ``x`` (step rows ``first_row``
+        on).
 
         Every FFN GEMM input is the 1 x 128 block-FP8 quantization of the row, a per-row
         function, and so is a MoE row's route: each rank quantizes its own rows and runs the
         router and the top-8 routing on them, and the gather moves FP8 rows, their scales and the
         routes (64 bytes a row) instead of BF16 rows every rank would quantize again, all three
         in one collective that writes the layouts the GEMMs read. Rows at or past the device
-        count ``live`` (a graph bucket's padding) route to no experts. Where the MoE reads the
-        router logits instead (``MoeLayer.routes_before_gather``), the gather moves those.
+        count ``live`` (a graph bucket's padding) route to no experts. The routed MoE's combine
+        runs inside the reduce-scatter. Where the MoE reads the router logits instead
+        (``MoeLayer.routes_before_gather``), the gather moves those.
         """
+        comm = self.comm
         x_fp8, x_scale = fp8_quantize_1x128(x)
         if not isinstance(mlp, MoeLayer):
-            x_fp8, x_scale, _ = self.comm.gather_ffn(x_fp8, x_scale, None, num_tokens)
-            return mlp.partial_from_fp8(x_fp8, x_scale)
+            x_fp8, x_scale, _ = comm.gather_ffn(x_fp8, x_scale, None, num_tokens)
+            return comm.scatter(mlp.partial_from_fp8(x_fp8, x_scale), rows)
         if mlp.routes_before_gather():
             routes = mlp.prefill_routes(x, live, first_row)
-            x_fp8, x_scale, routes = self.comm.gather_ffn(x_fp8, x_scale, routes, num_tokens)
-            return mlp.prefill_partial_routed(x_fp8, x_scale, routes, self.moe_workspace)
+            x_fp8, x_scale, routes = comm.gather_ffn(x_fp8, x_scale, routes, num_tokens)
+            combine = mlp.prefill_experts_routed(x_fp8, x_scale, routes, self.moe_workspace)
+            return comm.scatter_combine(*combine, rows)
         logits = mlp.router_logits(x)
-        x_fp8, x_scale, logits = self.comm.gather_ffn(x_fp8, x_scale, logits, num_tokens)
-        return mlp.prefill_partial(x_fp8, x_scale, logits, self.moe_workspace)
+        x_fp8, x_scale, logits = comm.gather_ffn(x_fp8, x_scale, logits, num_tokens)
+        return comm.scatter(mlp.prefill_partial(x_fp8, x_scale, logits, self.moe_workspace), rows)
 
     def _mla_partial(
         self,

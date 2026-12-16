@@ -322,6 +322,122 @@ def _reducescatter_kernel(
 
 
 @triton.jit
+def _moe_combine(y, dest, wts, addend, row, live, n, H: tl.constexpr, TOPK: tl.constexpr):
+    """Rows ``row`` (``[R]``, those with ``live``) of the MoE combine at columns ``n``, in FP32 ``[R, len(n)]``:
+    ``addend + w_0 * y[dest_0] + ...`` in slot order, each slot an FMA except slot 6 of the first column of every
+    four, a product and a separate add. That is the arithmetic the separate combine kernel (``_combine_kernel`` of
+    ``ops/moe/prefill_moe.py``) compiles to, so the two agree bit for bit. The kernel that calls this launches with FP
+    fusion off, which keeps the one unfused product unfused."""
+    m = live[:, None]
+    acc = tl.load(addend + row[:, None] * H + n[None, :], mask=m, other=0.0).to(tl.float32)
+    first = (n % 4 == 0)[None, :]
+    for k in tl.static_range(TOPK):
+        d = tl.load(dest + row * TOPK + k, mask=live, other=0).to(tl.int64)
+        w = tl.load(wts + row * TOPK + k, mask=live, other=0.0)[:, None]
+        v = tl.load(y + d[:, None] * H + n[None, :], mask=m, other=0.0).to(tl.float32)
+        if k == 6:
+            acc = tl.where(first, acc + w * v, tl.fma(w, v, acc))
+        else:
+            acc = tl.fma(w, v, acc)
+    return acc
+
+
+@triton.jit(do_not_specialize=["rows", "num_rows"])
+def _combine_reducescatter_kernel(
+    y,  # BF16 [*, H]: the experts' outputs of the step's (row, slot) pairs
+    dest,  # Int32 [num_rows * TOPK]: each pair's row of y (-1: the zero row in front of y)
+    wts,  # FP32 [num_rows * TOPK]: each pair's weight
+    addend,  # BF16 [num_rows, H]
+    out,  # int32 words of this rank's block of the sum, [rows, H / 2]
+    base,
+    p1,
+    p2,
+    p3,
+    ctrl,
+    rank,
+    rows,
+    num_rows,
+    region_words,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    R: tl.constexpr,
+    VB: tl.constexpr,
+    NT: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    grid = tl.num_programs(0)
+    epoch = tl.load(ctrl, volatile=True)
+    region = _DATA_OFFSET + (epoch & 1) * region_words
+    target = epoch + 1
+    row_words = H // 2
+    n = rows * row_words
+    # Each CTA owns the same rows of every block, so its share of the sum is the rows its peers' same-index CTAs push.
+    r_lo = pid * rows // grid
+    r_hi = (pid + 1) * rows // grid
+    slot = region + rank * n
+    cols = tl.arange(0, H)
+    rr = tl.arange(0, R)
+    # Push: this CTA's combined rows of each peer's block into this rank's slot of the peer's region, and of this
+    # rank's own block into the same slot of its own region, which no peer writes.
+    for k in tl.static_range(_WORLD):
+        owner = (rank + 1 + k) % _WORLD
+        if k == 0:
+            dst = p1
+        elif k == 1:
+            dst = p2
+        elif k == 2:
+            dst = p3
+        else:
+            dst = base
+        rows_dst = (dst + slot).to(tl.pointer_type(tl.bfloat16))
+        for r0 in range(r_lo, r_hi, R):
+            r = r0 + rr
+            row = owner * rows + r
+            live = (r < r_hi) & (row < num_rows)
+            acc = _moe_combine(y, dest, wts, addend, row, live, cols, H, TOPK)
+            tl.store(
+                rows_dst + r[:, None] * H + cols[None, :], acc.to(tl.bfloat16), mask=live[:, None]
+            )
+    tl.debug_barrier()
+    flag = rank * _MAX_GRID + pid
+    _publish(p1 + flag, p2 + flag, p3 + flag, target, NT)
+    _wait_peers(base, rank, pid, target)
+    # The reducescatter kernel's chain for this CTA's rows of this rank's block: d1 + d2, + d3, + this rank, a BF16
+    # rounding after each add. Rows past the step read as zero and sum to +0.
+    d1 = (rank + 1) % _WORLD
+    d2 = (rank + 2) % _WORLD
+    d3 = (rank + 3) % _WORLD
+    lo = r_lo * row_words
+    hi = r_hi * row_words
+    own = _valid_end(hi, num_rows, rank, rows, row_words)
+    i = tl.arange(0, VB)[:, None] * 4 + tl.arange(0, 4)[None, :]
+    for off in range(lo, hi, VB * 4):
+        o = off + i
+        m = o < own
+        w1 = tl.load(base + region + d1 * n + o, mask=m, other=0, cache_modifier=".cg")
+        w2 = tl.load(base + region + d2 * n + o, mask=m, other=0, cache_modifier=".cg")
+        w3 = tl.load(base + region + d3 * n + o, mask=m, other=0, cache_modifier=".cg")
+        w0 = tl.load(base + slot + o, mask=m, other=0, cache_modifier=".cg")
+        a_lo, a_hi = _bf16_pair(w1)
+        a_lo, a_hi = _add_rounded(a_lo, a_hi, w2)
+        a_lo, a_hi = _add_rounded(a_lo, a_hi, w3)
+        a_lo, a_hi = _add_rounded(a_lo, a_hi, w0)
+        tl.store(out + o, _pack_pair(a_lo, a_hi), mask=o < hi)
+    _finish(ctrl, epoch, grid)
+
+
+@triton.jit
+def _moe_combine_kernel(
+    y, dest, wts, addend, out, H: tl.constexpr, TOPK: tl.constexpr, BH: tl.constexpr
+):
+    """``_moe_combine`` of every row into ``out``, one row and BH columns a program (FP fusion off)."""
+    row = tl.program_id(0).to(tl.int64) + tl.zeros((1,), dtype=tl.int64)
+    n = tl.program_id(1) * BH + tl.arange(0, BH)
+    acc = _moe_combine(y, dest, wts, addend, row, row >= 0, n, H, TOPK)
+    tl.store(out + row[:, None] * H + n[None, :], acc.to(tl.bfloat16))
+
+
+@triton.jit
 def _push_columns(src, out, d1, d2, d3, lo, hi, rows, live, num_rows, col, WB: tl.constexpr):
     """Words ``[lo, hi)`` of a ``[blocks, rows]`` K-block-major block: the columns ``< live`` to ``d1``, ``d2``,
     ``d3`` (same layout) and to columns ``col + i`` of the ``[blocks, num_rows]`` result ``out``."""
@@ -829,6 +945,179 @@ class SpReducescatter(OpWrapper):
         )
 
 
+#: Slots of a row the MoE combine sums: the routed top-8.
+COMBINE_TOPK = 8
+#: CTAs of a fused combine and reduce-scatter (at most), and the rows each combines at a time. Measured on 4x GB300
+#: against the combine kernel then ``sp_reducescatter``: at 1,024-16,384 step rows, 144-152 CTAs of two rows are
+#: 20-25% faster than 128, 4-8 rows no faster.
+COMBINE_GRID = 144
+COMBINE_ROWS = 2
+#: SMs a fused combine and reduce-scatter leaves free: the executor's NCCL object collectives can hold up to four
+#: SMs while they wait for another rank, and every CTA of the kernel waits for its peers' same-index CTAs, so the
+#: kernel's CTAs must all find an SM while those wait.
+COMBINE_FREE_SMS = 4
+
+
+def _combine_grid(rows: int) -> int:
+    """CTAs of a fused combine and reduce-scatter: a function of the device only, the same on every rank of the
+    group (one device type)."""
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    return max(1, min(COMBINE_GRID, sms - COMBINE_FREE_SMS))
+
+
+class SpCombineReducescatter(OpWrapper):
+    """The MoE combine of every row of a sequence-parallel step, reduce-scattered over the row split: this rank's
+    ``rows`` rows of the sum over the ranks of each rank's ``addend + w_0 * y[dest_0] + ... + w_7 * y[dest_7]``.
+
+    ``y`` is BF16 ``[*, H]``, the experts' outputs by (row, slot) pair, with a readable row in front of it for the
+    pairs whose ``dest`` is -1 (the prefill MoE workspace keeps a zero row there, and gives those pairs weight 0);
+    ``dest`` (Int32) and ``wts`` (FP32), ``[num_rows * 8]``, are each pair's row of ``y`` and weight in row-major
+    slot order; ``addend`` is BF16 ``[num_rows, H]``. Returns a new BF16 ``[rows, H]``. A collective, as
+    ``SpReducescatter``. Each CTA computes the combine of its rows of every rank's block and pushes them straight
+    into that rank's receive slot, so the combine's reads of ``y`` and the pushes overlap and the combined rows are
+    never stored locally; then the ``SpReducescatter`` kernel's flags, wait and sum. Blocks the workspace does not
+    hold run the combine into a tensor, then ``sp_reducescatter``.
+    """
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="the MoE of a 3072-token bucket: 768 rows per rank, 288 experts' outputs",
+            spec=dict(rows=768, num_rows=3072, hidden=4096, pairs_rows=61184),
+        ),
+        Cell(
+            why="eager 2367-token step: blocks of 592 rows, the last one 591",
+            spec=dict(rows=592, num_rows=2367, hidden=4096, pairs_rows=55424),
+        ),
+        Cell(
+            why="eager 5-token step: blocks of 2 rows, rank 3's block all padding",
+            spec=dict(rows=2, num_rows=5, hidden=4096, pairs_rows=36736),
+        ),
+        Cell(
+            why="the largest bucket: 4096 rows per rank",
+            spec=dict(rows=4096, num_rows=16384, hidden=4096, pairs_rows=167680),
+        ),
+    )
+
+    note = """
+    The combine's element order and roundings are the separate combine kernel's (``_moe_combine``), and the sum
+    over ranks is ``SpReducescatter``'s chain, so the result is bit for bit ``sp_reducescatter`` of that kernel's
+    output. CUDA-graph behavior as ``SpAllgather``.
+    """
+
+    def __call__(
+        self,
+        y: torch.Tensor,
+        dest: torch.Tensor,
+        wts: torch.Tensor,
+        addend: torch.Tensor,
+        rows: int,
+        workspace: Optional[SpWorkspace],
+        group: List[int],
+        process_group: Optional[object] = None,
+    ) -> torch.Tensor:
+        num_rows, hidden = addend.shape
+        if not _takes(addend, rows, workspace):
+            combined = torch.empty_like(addend)
+            _moe_combine_kernel[(num_rows, hidden // 512)](
+                y,
+                dest,
+                wts,
+                addend,
+                combined,
+                hidden,
+                COMBINE_TOPK,
+                512,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            return sp_reducescatter(combined, rows, workspace, group, process_group)
+        out = addend.new_empty((rows, hidden))
+        _combine_reducescatter_kernel[(_combine_grid(rows),)](
+            y,
+            dest,
+            wts,
+            addend,
+            out.view(-1).view(torch.int32),
+            *workspace.args(),
+            rows,
+            num_rows,
+            workspace.region_words,
+            H=hidden,
+            TOPK=COMBINE_TOPK,
+            R=COMBINE_ROWS,
+            VB=VECTORS,
+            NT=32 * WARPS,
+            num_warps=WARPS,
+            enable_fp_fusion=False,
+        )
+        return out
+
+    def reference(
+        self,
+        y: Sequence[torch.Tensor],
+        dest: Sequence[torch.Tensor],
+        wts: Sequence[torch.Tensor],
+        addend: Sequence[torch.Tensor],
+        rows: int,
+        workspace: Optional[SpWorkspace] = None,
+        group: Optional[List[int]] = None,
+        process_group: Optional[object] = None,
+        rank: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Each rank's combine in FP64 rounded once to BF16, then ``SpReducescatter``'s chain for this rank's block.
+        The kernel's combine rounds in FP32 after every slot (within an FP32 ulp of each partial sum), so it can land
+        on the other side of a BF16 rounding boundary: the test bounds the distance. The collective exception: the
+        tensor arguments are every rank's in rank order; ``rank`` (default: the workspace's) picks the block."""
+        combined = []
+        for y_r, dest_r, wts_r, addend_r in zip(y, dest, wts, addend):
+            num_rows = addend_r.shape[0]
+            idx = dest_r.long().view(num_rows, COMBINE_TOPK)
+            rows_y = torch.where(
+                (idx >= 0)[..., None],
+                y_r[idx.clamp(min=0)].double(),
+                torch.zeros((), dtype=torch.float64),
+            )
+            acc = addend_r.double() + (wts_r.double().view(num_rows, COMBINE_TOPK, 1) * rows_y).sum(
+                1
+            )
+            combined.append(acc.to(torch.bfloat16))
+        return sp_reducescatter.reference(combined, rows, workspace, group, process_group, rank)
+
+    def is_valid(
+        self,
+        y: torch.Tensor,
+        dest: torch.Tensor,
+        wts: torch.Tensor,
+        addend: torch.Tensor,
+        rows: int,
+        workspace: Optional[SpWorkspace],
+        group: List[int],
+        process_group: Optional[object] = None,
+    ) -> None:
+        assert len(group) == WORLD, f"the op serves {WORLD} ranks, got {len(group)}"
+        num_rows, hidden = addend.shape
+        assert 0 < num_rows <= WORLD * rows, (
+            f"{num_rows} rows past the {WORLD} blocks of {rows} rows"
+        )
+        assert addend.dtype == torch.bfloat16 and addend.is_contiguous()
+        assert y.dtype == torch.bfloat16 and y.is_contiguous() and y.shape[1] == hidden
+        # The kernels address a row as one power-of-two block of columns.
+        assert hidden >= 512 and hidden & (hidden - 1) == 0, f"hidden {hidden}"
+        assert (
+            dest.dtype == torch.int32
+            and dest.is_contiguous()
+            and dest.numel() == num_rows * COMBINE_TOPK
+        )
+        assert (
+            wts.dtype == torch.float32
+            and wts.is_contiguous()
+            and wts.numel() == num_rows * COMBINE_TOPK
+        )
+        # A destination past y reads past its storage; -1 reads the row in front of it.
+        assert bool(((dest >= -1) & (dest < y.shape[0])).all()), "a destination row out of range"
+
+
 class SpGatherFfnInputs(OpWrapper):
     """Every rank's 1 x 128 block-FP8 rows, their FP32 scales and (for a MoE layer) its FP32 router logits,
     gathered over the sequence-parallel row split into the layouts the FFN GEMMs and the MoE read.
@@ -1079,5 +1368,6 @@ class SpVocabAllgather(OpWrapper):
 
 sp_allgather = SpAllgather()
 sp_reducescatter = SpReducescatter()
+sp_combine_reducescatter = SpCombineReducescatter()
 sp_gather_ffn_inputs = SpGatherFfnInputs()
 sp_vocab_allgather = SpVocabAllgather()
