@@ -30,12 +30,14 @@ queued behind a hold of its GPU. The ranks release their holds together.
 
 Each case starts from the same cache contents and feeds seeded random token ids. The cache
 contents are seeded random bytes in each cache pool, then seeded Gaussian DSA index keys. The
-tool quantizes these keys as the indexer quantizes its keys. Thus the data-dependent kernels (MoE
-routing, sparse attention selection) see different inputs. The tool checks that each forward ran
-those ids. The ranks of a tensor-parallel group run the same ids. Under attention DP, each rank
-runs the batch of the case as its own batch, with ids of its own. Thus the experts see the tokens
-of all the ranks, as in serving. A DFlash2 drafter maps each dummy request to its dummy slot,
-whose history is zero. Thus the drafter part of a step costs less than in serving.
+tool quantizes these keys as the indexer quantizes its keys. Then the tool sets the accepted-draft
+counts of the recurrent state slots as the forced acceptance sets them (``_AcceptedDrafts``).
+Thus the data-dependent kernels (MoE routing, sparse attention selection) see different inputs.
+The tool checks that each forward ran those ids. The ranks of a tensor-parallel group run the
+same ids. Under attention DP, each rank runs the batch of the case as its own batch, with ids of
+its own. Thus the experts see the tokens of all the ranks, as in serving. A DFlash2 drafter maps
+each dummy request to its dummy slot, whose history is zero. Thus the drafter part of a step costs
+less than in serving.
 
 Under one-engine speculative decoding, the random draft tokens match none of the tokens of the
 target. Thus the decode cases need a pinned acceptance of their steps
@@ -568,6 +570,44 @@ class _IndexKeys:
                 view[:, key_bytes:].copy_(scale.view(n, tokens * groups).view(torch.uint8))
 
 
+class _AcceptedDrafts:
+    """The accepted-draft counts of the recurrent state slots, as a served step sets them.
+
+    Under speculative decoding, a recurrent cache manager can keep the number of drafts that the
+    last verify step of each state slot accepted (``prev_num_accepted_tokens``). The next verify
+    step of the slot first applies the cached updates of these drafts to its state. The counts are
+    int32 values in the cache pools, thus the random fill gives counts that no step writes. The
+    engine does not write the counts of dummy requests, which the tool's requests are. ``fill_``
+    sets each count as a served step under the forced acceptance ``forced`` does: ``int(forced)``,
+    plus one with the probability ``forced - int(forced)``, and a maximum of ``draft_len``. Without
+    a forced acceptance, the tool runs no decode case, and the counts are 0, as for new requests.
+    """
+
+    def __init__(self, kv_cache_manager: Any) -> None:
+        self.counts: List[torch.Tensor] = []
+        layer_cache = getattr(kv_cache_manager, "mamba_layer_cache", None)
+        if layer_cache is None:
+            return
+        for layer in getattr(kv_cache_manager, "mamba_pp_layers", None) or ():
+            counts = getattr(layer_cache(layer), "prev_num_accepted_tokens", None)
+            # The layers can share one count for each slot.
+            if counts is not None and all(c.data_ptr() != counts.data_ptr() for c in self.counts):
+                self.counts.append(counts)
+
+    def fill_(self, seed: int, forced: Optional[float], draft_len: int) -> None:
+        """Set each count as a served step under the forced acceptance ``forced`` sets it."""
+        if not forced or forced <= 0:
+            for counts in self.counts:
+                counts.zero_()
+            return
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        whole = int(forced)
+        for counts in self.counts:
+            draws = torch.rand(counts.shape, device=counts.device, generator=generator)
+            more = (draws < forced - whole).to(counts.dtype)
+            counts.copy_((more + whole).clamp_(max=draft_len))
+
+
 def allocator_releases() -> Dict[str, int]:
     """This device's ``ALLOCATOR_RELEASE_STATS``."""
     stats = torch.cuda.memory_stats()
@@ -737,6 +777,7 @@ class BreakdownRunner:
         self._vocab_size = _vocab_size(self.model_engine.model)
         self._cache_regions = cache_regions(self.kv_cache_manager)
         self._index_keys = _IndexKeys(self.kv_cache_manager)
+        self._accepted_drafts = _AcceptedDrafts(self.kv_cache_manager)
         self._batch_stack = contextlib.ExitStack()
         self._unchecked_input_ids = False
         # The segments of the ModelCore's forward and the calls where they start.
@@ -758,7 +799,9 @@ class BreakdownRunner:
         logger.info(
             f"E2E breakdown: {len(self._cache_regions)} cache pools, "
             f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, seeded random fill, "
-            f"Gaussian index keys in {len(self._index_keys.pages)} DSA layers; module probes in "
+            f"Gaussian index keys in {len(self._index_keys.pages)} DSA layers, forced "
+            f"accepted-draft counts in {len(self._accepted_drafts.counts)} recurrent caches; "
+            "module probes in "
             + (
                 "every layer"
                 if self.module_layers is None
@@ -1242,17 +1285,20 @@ class BreakdownRunner:
         return batch, ids[:, case.kv_len :].reshape(-1)
 
     def _fill_caches(self) -> None:
-        """Fill every cache pool with seeded random bytes, then the DSA index keys.
+        """Fill every cache pool with seeded random bytes, then the DSA index keys and draft counts.
 
-        The index keys are seeded keys as the indexer writes them (``_IndexKeys``). Both fills run
-        on the stream of the forwards that read the caches. That stream first waits for the stream
-        of the caller, where the requests of the batch set up their resources.
+        The index keys are seeded keys as the indexer writes them (``_IndexKeys``). The
+        accepted-draft counts of the recurrent state slots are those of the forced acceptance
+        (``_AcceptedDrafts``). The fills run on the stream of the forwards that read the caches.
+        That stream first waits for the stream of the caller, where the requests of the batch set
+        up their resources.
         """
         stream = self.executor.execution_stream
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             fill_random_(self._cache_regions, self.seed)
             self._index_keys.fill_(self.seed)
+            self._accepted_drafts.fill_(self.seed, self.forced_acceptance, self.draft_len)
 
     def _capture_decode_graphs(self, *, bracket: bool) -> Recording:
         """Capture the decode cases' CUDA graphs in place of any captured before.
