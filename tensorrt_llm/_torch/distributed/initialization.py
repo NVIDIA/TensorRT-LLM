@@ -11,6 +11,7 @@ import socket
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+import psutil
 import torch
 import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
@@ -72,7 +73,7 @@ def _create_mpi_tcp_store(
     if rank == 0:
         try:
             launcher_endpoint = (
-                _matching_launcher_endpoint(rank, world_size) if prefer_launcher_addr else None
+                _select_root_launcher_endpoint(world_size) if prefer_launcher_addr else None
             )
             addr = launcher_endpoint[0] if launcher_endpoint is not None else resolve_host()
             launcher_port = launcher_endpoint[1] if launcher_endpoint is not None else None
@@ -141,8 +142,8 @@ def _create_mpi_tcp_store(
     return store, host, port
 
 
-def _matching_launcher_endpoint(rank: int, world: int) -> tuple[str, int] | None:
-    """Return ``(master_addr, master_port)`` when env matches ``(rank, world)``, else None."""
+def _parse_launcher_env() -> tuple[str, int, int, int] | None:
+    """Parse ``(master_addr, master_port, rank, world_size)`` from launcher env, else None."""
     master_addr = os.environ.get("MASTER_ADDR", "").strip()
     master_port = os.environ.get("MASTER_PORT", "").strip()
     env_rank = os.environ.get("RANK", "").strip()
@@ -155,9 +156,79 @@ def _matching_launcher_endpoint(rank: int, world: int) -> tuple[str, int] | None
         parsed_world = int(env_world)
     except ValueError:
         return None
-    if not (0 < port <= 65535 and parsed_rank == rank and parsed_world == world):
+    if not (0 < port <= 65535 and 0 <= parsed_rank < parsed_world):
+        return None
+    return master_addr, port, parsed_rank, parsed_world
+
+
+def _matching_launcher_endpoint(rank: int, world: int) -> tuple[str, int] | None:
+    """Return ``(master_addr, master_port)`` when env matches ``(rank, world)``, else None."""
+    parsed = _parse_launcher_env()
+    if parsed is None:
+        return None
+    master_addr, port, parsed_rank, parsed_world = parsed
+    if parsed_rank != rank or parsed_world != world:
         return None
     return master_addr, port
+
+
+def _parse_routable_unicast_ip(
+    host: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse ``host`` into a routable unicast IP object, else None."""
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        return None
+    return ip
+
+
+def _resolve_verified_local_unicast_addr(addr: str) -> str | None:
+    """Resolve ``addr`` to an assigned local routable unicast IP literal, else None."""
+    try:
+        infos = socket.getaddrinfo(addr, 0, type=socket.SOCK_STREAM)
+        if_addrs = psutil.net_if_addrs()
+    except (OSError, UnicodeError):
+        return None
+    local_addrs: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    for nic_addrs in if_addrs.values():
+        for nic_addr in nic_addrs:
+            if nic_addr.family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            ip = _parse_routable_unicast_ip(nic_addr.address)
+            if ip is not None:
+                local_addrs.add(ip)
+    if not local_addrs:
+        return None
+    for _family, _socktype, _proto, _canonname, sockaddr in infos:
+        host = sockaddr[0]
+        if not isinstance(host, str):
+            continue
+        ip = _parse_routable_unicast_ip(host)
+        if ip is not None and ip in local_addrs:
+            return str(ip)
+    return None
+
+
+def _select_root_launcher_endpoint(world_size: int) -> tuple[str, int | None] | None:
+    """Return ``(addr, peer_match_port)`` for rank 0 when launcher env identifies this root."""
+    parsed = _parse_launcher_env()
+    if parsed is None:
+        return None
+    master_addr, port, parsed_rank, parsed_world = parsed
+    if parsed_rank != 0:
+        return None
+    if parsed_world == world_size:
+        return master_addr, port
+    if 1 < parsed_world < world_size:
+        verified_addr = _resolve_verified_local_unicast_addr(master_addr)
+        if verified_addr is not None:
+            return verified_addr, None
+    return None
 
 
 def init_torch_distributed(
@@ -345,7 +416,9 @@ def ensure_lamport_torch_distributed(
       uninitialized.
     * Otherwise, verify the configured model MPI communicator matches
       ``(rank, world)`` and host a fresh OS-assigned ``TCPStore`` on rank 0,
-      preserving a matching launcher ``MASTER_ADDR`` when present.
+      preserving a matching launcher ``MASTER_ADDR`` or a verified local
+      unicast ``MASTER_ADDR`` from a multi-node launcher
+      (``1 < WORLD_SIZE < world``) when present.
 
     Args:
         rank: Rank of this worker in the Lamport collective group.

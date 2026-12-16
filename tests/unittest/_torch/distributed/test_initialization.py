@@ -10,6 +10,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import psutil
 import pytest
 import torch
 import torch.distributed as dist
@@ -285,6 +286,144 @@ def test_rank_zero_mpi_launcher_addr_selection(
         device_id=torch.device("cuda", 0),
         store=fake_store,
     )
+
+
+def test_multinode_mpi_root_broadcasts_verified_unicast_addr_on_fresh_port(monkeypatch):
+    """Multi-node rank 0 resolves and broadcasts a verified numeric unicast IP on port 0."""
+    _apply_env(
+        monkeypatch,
+        {
+            "MASTER_ADDR": "node0.cluster",
+            "MASTER_PORT": "29500",
+            "RANK": "0",
+            "WORLD_SIZE": "2",
+        },
+    )
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(native_utils, "get_local_ip", lambda: "172.17.0.1")
+    monkeypatch.setattr(
+        psutil,
+        "net_if_addrs",
+        lambda: {
+            "lo": [SimpleNamespace(family=socket.AF_INET, address="127.0.0.1", broadcast=None)],
+            "eth0": [
+                SimpleNamespace(
+                    family=socket.AF_INET, address="10.20.30.50", broadcast="10.20.30.255"
+                )
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.1.1", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.20.30.50", 0)),
+        ],
+    )
+
+    broadcast_payload: list[object] = []
+
+    def _bcast_root(value, root):
+        broadcast_payload.append(value)
+        return value
+
+    _set_mock_mpi_comm(monkeypatch, _mock_comm(rank=0, world=8, bcast=_bcast_root))
+    root_store = Mock(port=45123)
+    peer_store = Mock()
+    tcp_store = Mock(side_effect=[root_store, peer_store])
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
+    monkeypatch.setattr(dist, "init_process_group", Mock())
+
+    mistral_lamport.ensure_process_group(rank=0, world=8)
+
+    assert tcp_store.call_args_list[0].args == ("10.20.30.50", 0, 8)
+    assert tcp_store.call_args_list[0].kwargs["is_master"] is True
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", 0)),
+        ],
+    )
+    _apply_env(monkeypatch, {"RANK": "1", "WORLD_SIZE": "2"})
+    _set_mock_mpi_comm(
+        monkeypatch, _mock_comm(rank=4, world=8, bcast=lambda _val, root: broadcast_payload[0])
+    )
+    mistral_lamport.ensure_process_group(rank=4, world=8)
+
+    assert tcp_store.call_args_list[1].args == ("10.20.30.50", 45123, 8)
+    assert tcp_store.call_args_list[1].kwargs["is_master"] is False
+
+
+@pytest.mark.parametrize(
+    ("master_addr", "env_rank", "env_world", "world"),
+    [
+        ("10.20.30.255", "0", "2", 8),
+        ("10.20.30.99", "0", "2", 8),
+        ("127.0.0.1", "0", "2", 8),
+        ("0.0.0.0", "0", "2", 8),
+        ("224.0.0.1", "0", "2", 8),
+        ("255.255.255.255", "0", "2", 8),
+        ("a" * 64 + ".example", "0", "2", 8),
+        ("10.20.30.50", "1", "2", 8),
+        ("10.20.30.50", "0", "1", 8),
+        ("10.20.30.50", "0", "8", 4),
+    ],
+    ids=[
+        "subnet_broadcast_addr",
+        "non_local_addr",
+        "loopback_addr",
+        "unspecified_addr",
+        "multicast_addr",
+        "limited_broadcast_addr",
+        "overlong_dns_label",
+        "non_root_launcher_rank",
+        "stale_singleton_world",
+        "split_outer_world",
+    ],
+)
+def test_multinode_mpi_root_rejects_unverified_or_split_launcher_addr(
+    monkeypatch, master_addr, env_rank, env_world, world
+):
+    """Mismatched launcher envs fall back to resolve_host unless verified local unicast with 1 < WORLD_SIZE < world."""
+    _apply_env(
+        monkeypatch,
+        {
+            "MASTER_ADDR": master_addr,
+            "MASTER_PORT": "29500",
+            "RANK": env_rank,
+            "WORLD_SIZE": env_world,
+        },
+    )
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(native_utils, "get_local_ip", lambda: "172.17.0.1")
+    monkeypatch.setattr(
+        psutil,
+        "net_if_addrs",
+        lambda: {
+            "lo": [SimpleNamespace(family=socket.AF_INET, address="127.0.0.1", broadcast=None)],
+            "eth0": [
+                SimpleNamespace(
+                    family=socket.AF_INET, address="10.20.30.50", broadcast="10.20.30.255"
+                )
+            ],
+        },
+    )
+
+    _set_mock_mpi_comm(monkeypatch, _mock_comm(rank=0, world=world))
+    tcp_store = Mock(return_value=Mock(port=45123))
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
+    monkeypatch.setattr(dist, "init_process_group", Mock())
+
+    mistral_lamport.ensure_process_group(rank=0, world=world)
+
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("172.17.0.1", 0, world)
+    assert tcp_store.call_args.kwargs["is_master"] is True
 
 
 @pytest.mark.parametrize(
