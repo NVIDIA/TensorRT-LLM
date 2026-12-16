@@ -377,7 +377,9 @@ def _log_value(value: Any, annotation: Any) -> Any:
     if isinstance(value, dict):
         return len(value)
     if isinstance(value, (list, tuple, set, frozenset)):
-        return list(value) if _is_numeric(list(value)) else len(value)
+        if not _is_numeric(list(value)):
+            return len(value)
+        return [_log_value(item, None) for item in value]
     if isinstance(value, Enum) and isinstance(value.value, (str, int, float)):
         return value.value
     if isinstance(value, str) and _is_closed(annotation):
