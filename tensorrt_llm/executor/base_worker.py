@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import dataclasses
 import datetime
 import enum
@@ -1858,10 +1859,12 @@ class AwaitResponseHelper:
         handler: Optional[_DirectBatchCallback],
         error_handler: Optional[Callable[[BaseException], bool]] = None,
     ) -> None:
-        self.direct_batch_handler, self.direct_error_handler = (handler,
-                                                                error_handler)
-        self.handler_kind = (self.HandlerKind.direct_batched
-                             if handler else self.HandlerKind.unknown)
+        self.direct_batch_handler = handler
+        self.direct_error_handler = error_handler
+        if handler is not None:
+            self.handler_kind = self.HandlerKind.direct_batched
+        elif self.handler_kind is self.HandlerKind.direct_batched:
+            self.handler_kind = self.HandlerKind.unknown
 
     def _resolve_handler_kind(self) -> "AwaitResponseHelper.HandlerKind":
         """Determine (and memoise) which side of the IPC boundary we are on.
@@ -1992,22 +1995,28 @@ class AwaitResponseHelper:
         clear and the kill fires, which is the safe direction: a spurious
         world-kill costs a traceback, a missed one costs the job.
         """
-        error_msg = f"Event loop terminated with error: {error}"
         handler_kind = self._resolve_handler_kind()
-        if handler_kind is AwaitResponseHelper.HandlerKind.direct_batched:
+        err_cb = self.direct_error_handler
+        if (handler_kind is AwaitResponseHelper.HandlerKind.direct_batched
+                or err_cb is not None):
             woken_direct = False
             try:
-                if self.direct_error_handler is not None:
-                    woken_direct = bool(self.direct_error_handler(error))
+                if err_cb is not None:
+                    woken_direct = bool(err_cb(error))
             except Exception as cb_err:
                 logger.error(f"Direct error handler failed: {cb_err}")
             finally:
-                for cid in list(self.worker._results.keys()):
+                with (getattr(self.worker, "_results_lock", None)
+                      or contextlib.nullcontext()):
+                    pending_ids = list(self.worker._results)
+                for cid in pending_ids:
                     self.worker._pop_result(cid)
             if woken_direct and (gate := getattr(
                     self.worker.engine, "_event_loop_error_delivered", None)):
                 gate.set()
             return False
+
+        error_msg = f"Event loop terminated with error: {error}"
 
         can_reach_client = (
             handler_kind
@@ -2112,7 +2121,7 @@ class AwaitResponseHelper:
             _SyncQueue.notify_many(event_loop, async_queues)
 
     def handle_for_direct_batched(self, responses: List[tllm.Response]) -> None:
-        assert self.direct_batch_handler is not None
+        handler = self.direct_batch_handler
         prepared: List[_DirectResponse] = []
         terminal_ids: List[int] = []
         for rsp in responses:
@@ -2120,21 +2129,24 @@ class AwaitResponseHelper:
             if not isinstance(rsp, ErrorResponse):
                 if _drop_refused_response(self.worker, rsp):
                     continue
-                if self.worker._has_background_error():
+                if handler is None or self.worker._has_background_error():
                     release_undelivered_response(rsp)
-                    rsp = self.worker._create_error_response(rsp)
+                    if handler is not None:
+                        rsp = self.worker._create_error_response(rsp)
                 elif not rsp.has_error():
                     rsp = _maybe_wrap_response(self.worker, rsp)
-            prepared.append(rsp)
-            if (isinstance(rsp, ErrorResponse) or rsp.has_error()
-                    or (rsp.result is not None and rsp.result.is_final)):
+            if (rsp.client_id is not None
+                    and (isinstance(rsp, ErrorResponse) or rsp.has_error() or
+                         (rsp.result is not None and rsp.result.is_final))):
                 terminal_ids.append(rsp.client_id)
-        if prepared:
-            try:
-                self.direct_batch_handler(prepared)
-            finally:
-                for cid in terminal_ids:
-                    self.worker._pop_result(cid)
+            if handler is not None:
+                prepared.append(rsp)
+        try:
+            if prepared and handler is not None:
+                handler(prepared)
+        finally:
+            for cid in terminal_ids:
+                self.worker._pop_result(cid)
 
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''

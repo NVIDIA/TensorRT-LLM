@@ -435,6 +435,7 @@ def worker_main(
     control_addr: Optional[str] = None,
     direct_leader_runner: Optional[Callable[[GenerationExecutorWorker],
                                             None]] = None,
+    direct_mode: bool = False,
 ) -> None:
 
     launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
@@ -502,30 +503,35 @@ def worker_main(
 
     set_mpi_session_cpp(mpi_comm())
 
-    if direct_leader_runner is not None:
+    if direct_mode or direct_leader_runner is not None:
         if is_leader:
             logger.set_level(log_level)
-        if postproc_worker_config.enabled:
-            raise ValueError(
-                "Direct worker mode does not support postprocess workers.")
+        err = ("Direct worker mode does not support postprocess workers."
+               if postproc_worker_config.enabled else
+               "Direct worker mode does not support rpc_addr."
+               if rpc_addr is not None else
+               "Direct worker mode requires a callable direct_leader_runner."
+               if is_leader and not callable(direct_leader_runner) else None)
+        if errs := [e for e in mpi_comm().allgather(err) if e]:
+            raise ValueError(errs[0])
         mpi_comm().barrier()
         worker = worker_cls(postproc_worker_config=postproc_worker_config,
                             is_llm_executor=is_llm_executor,
                             hf_model_dir=hf_model_dir,
                             tokenizer=tokenizer,
                             llm_args=llm_args,
-                            rpc_addr=rpc_addr,
-                            hmac_key=hmac_key)
+                            rpc_addr=None,
+                            hmac_key=b"")
         worker.proxy_holds_results = False
         if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") == "1":
             gc.disable()
         with worker:
             worker.block_subordinates()
-            if is_leader:
+            if is_leader and direct_leader_runner is not None:
                 direct_leader_runner(worker)
         return
     if worker_queues is None:
-        raise ValueError("worker_queues is required unless "
+        raise ValueError("worker_queues is required unless direct_mode or "
                          "direct_leader_runner is provided.")
 
     # Multi-frontend serving: the worker binds the request ingress (PULL)
