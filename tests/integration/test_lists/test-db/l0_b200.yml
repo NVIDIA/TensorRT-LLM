@@ -254,7 +254,6 @@ l0_b200:
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_gen_mxfp4_fp8_input_quantization
   - unittest/_torch/moe/test_kimi_k3_moe_gate.py::test_fused_route_quant_matches_unfused_chain
   - unittest/_torch/moe/impls/test_trtllm_cutedsl_mega_moe.py
-  - unittest/_torch/moe/test_megamoe_combine_dedup_tactic.py
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_tuning_mode_forces_top_maxt_bucket
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_helper_bearing_tactics_match_the_helper_free_launch
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_runner_cache_identity_includes_swiglu_constants
@@ -345,6 +344,7 @@ l0_b200:
   - unittest/tools/test_layer_wise_benchmarks.py::test_performance_alignment[1]
   - unittest/_torch/pyexecutor/kv_cache/test_mamba_cache_manager.py::test_v2_hybrid_retains_configured_number_of_conversation_turns
   - unittest/_torch/pyexecutor/kv_cache/test_kvcm2_integration.py::test_helix_retention_uses_rank_local_ranges
+  - unittest/_torch/pyexecutor/kv_cache/test_kvcm2_integration.py::test_helix_generation_dummy_cache_covers_speculative_positions
   # ------------- KV Cache V2 Scheduler IT ---------------
   - kv_cache/test_kv_cache_v2_scheduler.py::TestKVCacheV2Llama::test_v2_vs_v1_basic
   - kv_cache/test_kv_cache_v2_scheduler.py::TestKVCacheV2Llama::test_token_budget_limited

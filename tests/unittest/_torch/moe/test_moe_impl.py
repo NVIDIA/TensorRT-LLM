@@ -4502,43 +4502,55 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     assert all(layer._kernels_primed for layer in (first, same_geometry, other_geometry))
 
 
+@pytest.mark.cpu_only
 def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatch):
     """A launcher env describing another world must not seed this MPI world.
 
     A disaggregated launcher can export its outer RANK/WORLD_SIZE into each
-    server, whose model runs in its own MPI world. The bootstrap must then
-    rendezvous over MPI and overwrite the stale variables.
+    server, whose model runs in its own split MPI communicator. The bootstrap
+    must rendezvous over that model communicator with a fresh TCPStore without
+    mutating the process environment and bind NCCL to the executor's selected GPU.
     """
+    import tensorrt_llm._utils as utils
+
     mpi_comm = MagicMock()
-    mpi_comm.Get_rank.return_value = 2
+    mpi_comm.Get_rank.return_value = 1
     mpi_comm.Get_size.return_value = 4
-    mpi_comm.bcast.return_value = ("model-host", 29501)
-    local_mpi_comm = MagicMock()
-    local_mpi_comm.Get_rank.return_value = 2
-    mpi_comm.Split_type.return_value = local_mpi_comm
-    mpi = SimpleNamespace(COMM_WORLD=mpi_comm, COMM_TYPE_SHARED=1)
+    mpi_comm.bcast.return_value = ("model-host", 29501, False, None, None)
+    store = MagicMock()
+    tcp_store = MagicMock(return_value=store)
     init_process_group = MagicMock()
 
-    monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
+    monkeypatch.setattr(utils, "mpi_comm", lambda: mpi_comm)
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
     monkeypatch.setattr(dist, "init_process_group", init_process_group)
-    monkeypatch.setattr(torch.cuda, "is_available", (lambda: False))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 5)
     monkeypatch.setenv("MASTER_ADDR", "outer-host")
     monkeypatch.setenv("MASTER_PORT", "29400")
-    monkeypatch.setenv("RANK", "1")
-    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "5")
+    monkeypatch.setenv("WORLD_SIZE", "8")
 
     MegaMoEDeepGemm._maybe_init_dist_from_mpi()
 
     mpi_comm.bcast.assert_called_once_with(None, root=0)
-    assert os.environ["MASTER_ADDR"] == "model-host"
-    assert os.environ["MASTER_PORT"] == "29501"
-    assert os.environ["RANK"] == "2"
-    assert os.environ["WORLD_SIZE"] == "4"
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("model-host", 29501, 4)
+    assert tcp_store.call_args.kwargs["is_master"] is False
+    assert tcp_store.call_args.kwargs["timeout"] == ANY
+    assert os.environ["MASTER_ADDR"] == "outer-host"
+    assert os.environ["MASTER_PORT"] == "29400"
+    assert os.environ["RANK"] == "5"
+    assert os.environ["WORLD_SIZE"] == "8"
     init_process_group.assert_called_once_with(
         backend="nccl",
-        rank=2,
+        store=store,
+        rank=1,
         world_size=4,
-        device_id=None,
+        device_id=torch.device("cuda", 5),
     )
 
 
@@ -6044,6 +6056,7 @@ def test_megamoe_refused_decode_default_runs_its_phase_interleave_twin(
     warnings.clear()
     properties = megamoe_op.query_megamoe_kernel_properties(**query)
     assert (properties.shared_workspace_bytes, properties.supports_direct_inputs) == (4096, False)
+    assert properties.resolved_tactic == twin
     assert built == [("genphase", tuple(default[3])), ("generic", ("phase_interleave", None))]
     assert len(warnings) == 1 and "cluster refused here" in warnings[0][0]
     # A quantized combine defaults to a grouped tactic, which never tries the decode-only kernel.
@@ -6104,6 +6117,35 @@ def test_megamoe_blackwell_refuses_the_persistent_reduce_with_the_in_kernel_redu
     else:
         megamoe_op.query_megamoe_kernel_properties(**query)
         assert built and all(kernel.topk_reduce_persistent for kernel in built)
+
+
+@pytest.mark.cpu_only
+def test_megamoe_large_prefill_avoids_local_fc2_staging(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    monkeypatch.setattr(op, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(op, "_max_active_clusters", lambda size, *args: 184 // size)
+    query = dict(
+        world_size=4,
+        num_topk=6,
+        num_experts_per_rank=128,
+        hidden_size=7168,
+        intermediate_size_per_partition=3072,
+        expand_intermediate_size_per_partition=6144,
+        max_tokens_per_rank=16384,
+        gate_up_clamp=10.0,
+    )
+    runner = op.Sm100MegaMoENvfp4Runner(local_rank=0, output_dtype=torch.bfloat16, **query)
+    selected = runner._default_tactic(16384)
+    properties = op.query_megamoe_kernel_properties(**query)
+    assert properties.routes_adaptive and properties.resolved_tactic == selected
+    assert selected in runner.get_valid_tactics([torch.empty(16384, device="meta")], None)
+    kernel = runner._build_kernel_once(selected)
+    grouped = runner._build_kernel_once(op.default_megamoe_tactic(16384))
+    assert kernel.get_tmp_buffer_bytes() < grouped.get_tmp_buffer_bytes()
+    assert properties.shared_workspace_bytes == grouped.get_workspace_sizes()[1]
 
 
 @pytest.mark.gpu

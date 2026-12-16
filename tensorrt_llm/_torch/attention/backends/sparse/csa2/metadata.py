@@ -27,7 +27,7 @@ from tensorrt_llm._utils import (
 from tensorrt_llm.math_utils import ceil_div
 
 from . import host_prep
-from .block_select import PUBLISH_BLOCK, block_select_supported
+from .block_select import PUBLISH_BLOCK, block_select_backend
 from .page_table_bounds import PageTableBounds
 from .params import (
     CSA2BackendForwardArgs,
@@ -51,22 +51,36 @@ _BATCHED_DECODE_NEXT_N = range(2, 9)
 
 # Below this many decode requests DeepGEMM's two 3-row passes cost less than one split-row pass.
 _SPLIT_ROW_MIN_REQUESTS = 4
-# Decode batches block-select from the split-row scorer's block maxima (SM100/103/107) on the candidate
-# source above this many rows, where the selection also absorbs the candidate publication,
+# CuTe block selection pays off above this many source rows, or from the FULL floor without publication.
 BLOCK_SELECT_SOURCE_MIN_ROWS = 64
-# and on other FULL layers from this many, where it beats mask + Top-K + finalize.
 BLOCK_SELECT_FULL_MIN_ROWS = 256
 
 
-def block_select_batch(rows: int, width: int, top_k: int, publish_k: int) -> bool:
-    """Whether a decode batch of ``rows`` split rows over ``width`` logits columns can select with
-    ``block_select_``; ``publish_k`` is a candidate source's published block count, else 0."""
-    return (
-        rows > BLOCK_SELECT_SOURCE_MIN_ROWS
-        and (publish_k > 0 or rows >= BLOCK_SELECT_FULL_MIN_ROWS)
-        and (is_blackwell_datacenter() or get_sm_version() == 107)
-        and block_select_supported(width, top_k, publish_k)
-    )
+def _indexer_sm_version(device: torch.device | None) -> int:
+    if device is None:
+        return get_sm_version()
+    major, minor = torch.cuda.get_device_capability(device)
+    return 10 * major + minor
+
+
+def block_select_batch(
+    rows: int, width: int, top_k: int, publish_k: int, device: torch.device | None = None
+) -> bool:
+    """Whether to select from block maxima for this shape on the logit tensor's CUDA ``device``.
+
+    ``publish_k`` is a candidate source's published block count, or 0 for a non-publishing layer.
+    """
+    backend = block_select_backend(rows, width, top_k, publish_k, device)
+    if backend == "sm103":
+        return True
+    if (
+        backend is None
+        or rows <= BLOCK_SELECT_SOURCE_MIN_ROWS
+        or (publish_k == 0 and rows < BLOCK_SELECT_FULL_MIN_ROWS)
+    ):
+        return False
+    sm = _indexer_sm_version(device)
+    return is_blackwell_datacenter(sm) or sm == 107
 
 
 # DeepGEMM SM100-family paged MQA logits schedule granularity: 64-row index pages
@@ -76,19 +90,29 @@ _DEEPGEMM_SCHEDULE_SPLIT_KV = 4 * _DEEPGEMM_SCHEDULE_BLOCK_KV
 
 
 def split_row_logits_heads(
-    next_n: int, heads: int, requests: int, width: int, top_k: int, publish_k: int
+    next_n: int,
+    heads: int,
+    requests: int,
+    width: int,
+    top_k: int,
+    publish_k: int,
+    device: torch.device | None = None,
 ) -> int:
-    """Heads per query row when a decode batch's paged MQA logits run split rows, else 0.
+    """Heads per query row for split-row logits on the input tensor's CUDA ``device``, else 0.
 
     A 6-query x 32-head request, passed as 3 rows of 64 heads, runs the CuTe DSL kernel in one
     pass over its KV (DeepGEMM takes two 3-row passes), with DeepGEMM's bits. Four-query requests
     run it as two rows when the batch can block-select (``block_select_batch``), whose selection
     reads the kernel's block maxima.
     """
-    if heads != 32 or requests < _SPLIT_ROW_MIN_REQUESTS or not is_sm_100f():
+    if (
+        heads != 32
+        or requests < _SPLIT_ROW_MIN_REQUESTS
+        or not is_sm_100f(_indexer_sm_version(device))
+    ):
         return 0
     if next_n != 6 and not (
-        next_n == 4 and block_select_batch(requests * next_n, width, top_k, publish_k)
+        next_n == 4 and block_select_batch(requests * next_n, width, top_k, publish_k, device)
     ):
         return 0
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -3680,6 +3704,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             max_positions,
             layout.index_topk,
             layout.candidate_topk_blocks if publishes else 0,
+            device,
         )
         request_context = scratch["request_context"][: count // next_n]
         # Owners of one compression ratio see identical decode context lengths,

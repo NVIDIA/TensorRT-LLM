@@ -3832,17 +3832,20 @@ def mxfp8_gemm_backend_override() -> Optional[str]:
     return backend
 
 
-# FlashInfer's CuTe DSL quantizer writes the same bytes as the native op and
-# takes less GPU time at every size, but about 9 us more host time per call;
-# from this many rows on, the GPU saving outweighs it.
+# Above this threshold, the GPU savings cover about 9 us of extra host time.
 _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS = 8192
+
+
+def uses_cute_dsl_mxfp8_quantization(rows: int) -> bool:
+    """Select the eager activation quantizer. Native scaling can flush subnormal values."""
+    return (IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE and not is_torch_compiling()
+            and rows >= _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS)
 
 
 def mxfp8_quantize_activation(
         input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """MXFP8-quantize an eager 2-D activation with swizzled scales."""
-    if (IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE and not is_torch_compiling()
-            and input.shape[0] >= _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS):
+    if uses_cute_dsl_mxfp8_quantization(input.shape[0]):
         return MXFP8QuantizeRunner(
             input.dtype)([input], tactic=MXFP8QuantizeRunner.CUTE_DSL)
     return torch.ops.trtllm.mxfp8_quantize(input, True)
