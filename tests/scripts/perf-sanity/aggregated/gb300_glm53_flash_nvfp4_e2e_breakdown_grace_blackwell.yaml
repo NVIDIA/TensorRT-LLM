@@ -133,9 +133,10 @@ server_configs:
     kv_len: 196608
     sampling: {temperature: 1.0, top_p: 1.0}
 
-# tp4 + ep4 (glm_5_3_flash_nvfp4__sm_10x__tp4): the AgentX con16 and con32 servers, which decode up to
-# 16 or 32 sessions in a step. In most of the other steps, the turn of a session prefills beside
-# the decode of the others.
+# tp4 + ep4 (glm_5_3_flash_nvfp4__sm_10x__tp4): the AgentX con16 and con32 servers. The cases are the
+# usual batches of the con16 server. In 64% of its decode steps, one request decodes, on 64k to 208k
+# cached tokens. In 25% and 8% of them, two or three requests decode, on about 128k cached tokens
+# each. Its prefill steps prefill a chunk of 8192 tokens of one turn.
 - name: glm53_flash_nvfp4_tep4_mtp3_agentx_breakdown
   model_name: glm_5.3_flash_nvfp4
   gpus: 4
@@ -176,35 +177,25 @@ server_configs:
     decoding_type: MTP
     max_draft_len: 3
   breakdown_configs:
-  - name: decode_b16_kv65536
-    batch_size: 16
+  - name: decode_b1_kv98304
+    batch_size: 1
     input_len: 1
-    kv_len: 65536
+    kv_len: 98304
     sampling: {temperature: 1.0, top_p: 1.0}
-  - name: decode_b16_kv131072
-    batch_size: 16
+  - name: decode_b1_kv196608
+    batch_size: 1
+    input_len: 1
+    kv_len: 196608
+    sampling: {temperature: 1.0, top_p: 1.0}
+  - name: decode_b2_kv131072
+    batch_size: 2
     input_len: 1
     kv_len: 131072
     sampling: {temperature: 1.0, top_p: 1.0}
-  - name: decode_b16_kv196608
-    batch_size: 16
+  - name: decode_b3_kv131072
+    batch_size: 3
     input_len: 1
-    kv_len: 196608
-    sampling: {temperature: 1.0, top_p: 1.0}
-  - name: decode_b16_kv262144
-    batch_size: 16
-    input_len: 1
-    kv_len: 262144
-    sampling: {temperature: 1.0, top_p: 1.0}
-  - name: decode_b12_kv196608
-    batch_size: 12
-    input_len: 1
-    kv_len: 196608
-    sampling: {temperature: 1.0, top_p: 1.0}
-  - name: decode_b8_kv196608
-    batch_size: 8
-    input_len: 1
-    kv_len: 196608
+    kv_len: 131072
     sampling: {temperature: 1.0, top_p: 1.0}
   - name: prefill_b1_8k_on_98304
     batch_size: 1

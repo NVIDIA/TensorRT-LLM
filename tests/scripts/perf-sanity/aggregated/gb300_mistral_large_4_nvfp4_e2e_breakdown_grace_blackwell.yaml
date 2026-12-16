@@ -27,8 +27,10 @@
 #
 # The decode cases run at kv_len 8704 (8192 + 1024 / 2). The aggregated server decodes 16 requests
 # (con16) or 1 (con1). It prefills two 8k prompts per 16k-token step (con16) or one (con1). Each
-# DEP4 rank decodes 64 / 4 or 1024 / 4 requests, and the context server prefills one or two 8k
-# prompts per rank and step.
+# DEP4 rank of the con64 generation server decodes 64 / 4 requests. Each rank of the con1024
+# generation server first decodes about 205 requests, which fill its KV cache, in its CUDA graph of
+# 256. Then it decodes the other 48 requests in its graph of 48. The context server prefills one or
+# two 8k prompts per rank and step.
 metadata:
   model_name: mistral_large_4_nvfp4
   supported_gpus:
@@ -156,7 +158,8 @@ server_configs:
     kv_len: 8704
 
 # DEP4 disaggregated generation server (mistral_large_4_nvfp4__sm_103__dep): of the 8k1k con1024
-# case.
+# case. A decode case replays the CUDA graph of its own batch size, so the case is the batch of 48,
+# which the server runs without padding requests.
 - name: mistral_large_4_nvfp4_dep4_gen1024_dspark3_breakdown
   model_name: mistral_large_4_nvfp4
   gpus: 4
@@ -188,7 +191,7 @@ server_configs:
     max_draft_len: 3
     speculative_model: Mistral-Large-4-1T-A52B-NVFP4
   breakdown_configs:
-  - name: decode_b256_kv8704
-    batch_size: 256
+  - name: decode_b48_kv8704
+    batch_size: 48
     input_len: 1
     kv_len: 8704
