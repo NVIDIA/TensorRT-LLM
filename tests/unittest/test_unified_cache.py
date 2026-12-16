@@ -4,6 +4,7 @@
 import os
 import shlex
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,19 +47,30 @@ def test_unified_cache_configures_trtllm_kernel_caches(
     assert os.environ["TRTLLM_GEN_JIT_CACHE_DIR"] == str(cache_root / "trtllm_gen")
 
 
-def test_flashinfer_ccache_configures_nvcc_for_private_slot(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    root = tmp_path.resolve() / "cache root"
+@pytest.fixture
+def flashinfer_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
     env = {
         "TRTLLM_FLASHINFER_CCACHE": "1",
-        "TRTLLM_CACHE_DIR": str(root),
-        "FLASHINFER_WORKSPACE_BASE": str(root / "flashinfer" / "rank-1"),
+        "TRTLLM_CACHE_DIR": str(tmp_path),
         "FLASHINFER_EXTRA_CUDAFLAGS": "-lineinfo",
         "CCACHE_DIR": "/other/builds",
     }
     monkeypatch.setattr(os, "environ", env)
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/ccache")
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: b"ccache version 4.8.0\n")
+    return env
+
+
+def test_flashinfer_ccache_configures_nvcc_for_private_slot(
+    flashinfer_env: dict[str, str], tmp_path: Path
+) -> None:
+    env = flashinfer_env
+    root = tmp_path.resolve() / "cache root"
+    root.mkdir()
+    link = tmp_path / "linked"
+    link.symlink_to(root, target_is_directory=True)
+    env["TRTLLM_CACHE_DIR"] = str(link)
+    env["FLASHINFER_WORKSPACE_BASE"] = str(link / "flashinfer" / "rank-1")
 
     _bootstrap._setup_flashinfer_ccache()
 
@@ -69,30 +81,68 @@ def test_flashinfer_ccache_configures_nvcc_for_private_slot(
     assert {"depend_mode=true", "hash_dir=false"}.issubset(launcher)
     assert env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo -MD"
     assert env["CCACHE_DIR"] == "/other/builds"
-    assert env["FLASHINFER_WORKSPACE_BASE"] == str(root / "flashinfer" / "rank-1")
+    assert env["FLASHINFER_WORKSPACE_BASE"] == str(link / "flashinfer" / "rank-1")
+
+
+@pytest.mark.parametrize("denied", ["create", "write"])
+def test_flashinfer_ccache_unavailable_directory(
+    monkeypatch: pytest.MonkeyPatch, flashinfer_env: dict[str, str], tmp_path: Path, denied: str
+) -> None:
+    if denied == "create":
+        (tmp_path / "flashinfer_ccache").touch()
+    else:
+        monkeypatch.setattr(os, "access", lambda path, mode: False)
+    before = flashinfer_env.copy()
+    with pytest.warns(UserWarning, match="FlashInfer ccache directory"):
+        _bootstrap._setup_flashinfer_ccache()
+    assert flashinfer_env == before
 
 
 @pytest.mark.parametrize(
-    "settings,ccache",
+    "output", [None, b"ccache version 4.7.5", b"unknown version"], ids=["missing", "old", "unknown"]
+)
+def test_flashinfer_ccache_unavailable_version(
+    monkeypatch: pytest.MonkeyPatch, flashinfer_env: dict[str, str], output: bytes | None
+) -> None:
+    if output is None:
+        monkeypatch.setattr(shutil, "which", lambda name: None)
+    else:
+        monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: output)
+    before = flashinfer_env.copy()
+    with pytest.warns(UserWarning, match="ccache 4.8"):
+        _bootstrap._setup_flashinfer_ccache()
+    assert flashinfer_env == before
+
+
+def test_flashinfer_ccache_worker_opt_out(flashinfer_env: dict[str, str]) -> None:
+    _bootstrap._setup_flashinfer_ccache()
+    assert flashinfer_env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo -MD"
+
+    flashinfer_env["TRTLLM_FLASHINFER_CCACHE"] = "0"
+    _bootstrap._setup_flashinfer_ccache()
+    assert "FLASHINFER_NVCC_LAUNCHER" not in flashinfer_env
+    assert flashinfer_env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo"
+
+
+@pytest.mark.parametrize(
+    "settings",
     [
-        pytest.param({}, "/usr/bin/ccache", id="default-off"),
-        pytest.param({"TRTLLM_FLASHINFER_CCACHE": "1"}, None, id="missing-ccache"),
+        pytest.param({}, id="default-off"),
+        pytest.param({"TRTLLM_FLASHINFER_CCACHE": "1", "CCACHE_DISABLE": "1"}, id="disabled"),
         pytest.param(
             {"TRTLLM_FLASHINFER_CCACHE": "1", "FLASHINFER_NVCC_LAUNCHER": "sccache"},
-            "/usr/bin/ccache",
             id="explicit-launcher",
         ),
     ],
 )
 def test_flashinfer_ccache_preserves_native_build(
-    monkeypatch: pytest.MonkeyPatch, settings: dict[str, str], ccache: str | None
+    flashinfer_env: dict[str, str], settings: dict[str, str]
 ) -> None:
-    monkeypatch.setattr(os, "environ", settings.copy())
-    monkeypatch.setattr(shutil, "which", lambda name: ccache)
-
+    del flashinfer_env["TRTLLM_FLASHINFER_CCACHE"]
+    flashinfer_env.update(settings)
+    before = flashinfer_env.copy()
     _bootstrap._setup_flashinfer_ccache()
-
-    assert os.environ == settings
+    assert flashinfer_env == before
 
 
 def test_explicit_trtllm_deep_gemm_cache_enables_cubin_dump(
@@ -222,6 +272,9 @@ def test_mpi_pool_environment_forwards_unified_cache_variables(
     for name in _bootstrap._UNIFIED_CACHE_ENV_VARS:
         monkeypatch.setenv(name, f"/cache/{name.lower()}")
     monkeypatch.setenv(_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV, "1")
+    monkeypatch.setenv("FLASHINFER_NVCC_LAUNCHER", "sccache")
+    monkeypatch.setenv("FLASHINFER_EXTRA_CUDAFLAGS", "-lineinfo")
+    monkeypatch.setenv("CCACHE_DISABLE", "1")
     monkeypatch.setenv("UNRELATED_CACHE_DIR", "/not-forwarded")
     monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakeMpiPoolExecutor, raising=False)
     session = SimpleNamespace(mpi_pool=None, n_workers=1, _env_overrides={}, _mpi_info=None)
@@ -232,6 +285,9 @@ def test_mpi_pool_environment_forwards_unified_cache_variables(
     assert isinstance(worker_env, dict)
     assert worker_env[_bootstrap._UNIFIED_CACHE_ROOT_ENV] == "/cache"
     assert worker_env[_bootstrap._TRTLLM_DG_DUMP_CUBIN_ENV] == "1"
+    assert worker_env["FLASHINFER_NVCC_LAUNCHER"] == "sccache"
+    assert worker_env["FLASHINFER_EXTRA_CUDAFLAGS"] == "-lineinfo"
+    assert worker_env["CCACHE_DISABLE"] == "1"
     assert all(worker_env[name] == os.environ[name] for name in _bootstrap._UNIFIED_CACHE_ENV_VARS)
     assert "UNRELATED_CACHE_DIR" not in worker_env
 

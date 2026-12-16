@@ -39,13 +39,15 @@ import contextlib
 import functools
 import os
 import platform
+import re
 import shlex
 import shutil
+import subprocess
 import sys
 import threading
 import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
 from pathlib import Path
 
 # Disable UCC to WAR allgather issue before NGC PyTorch 25.12 upgrade.
@@ -105,20 +107,52 @@ def _setup_unified_cache() -> None:
         os.environ.setdefault(_TRTLLM_DG_DUMP_CUBIN_ENV, "1")
 
 
+def _clear_inherited_flashinfer_ccache(env: MutableMapping[str, str]) -> None:
+    """Let child processes reapply the opt-in without discarding user overrides."""
+    launcher = env.pop("TRTLLM_FLASHINFER_CCACHE_MANAGED_LAUNCHER", None)
+    if launcher and env.get("FLASHINFER_NVCC_LAUNCHER") == launcher:
+        del env["FLASHINFER_NVCC_LAUNCHER"]
+
+    flags = env.pop("TRTLLM_FLASHINFER_CCACHE_MANAGED_FLAGS", None)
+    if flags and env.get("FLASHINFER_EXTRA_CUDAFLAGS") == flags:
+        if flags == "-MD":
+            del env["FLASHINFER_EXTRA_CUDAFLAGS"]
+        else:
+            env["FLASHINFER_EXTRA_CUDAFLAGS"] = flags.removesuffix(" -MD")
+
+
+def _supports_ccache_options(executable: str) -> bool:
+    """ccache 4.8 added per-compilation options on the command line."""
+    try:
+        version = subprocess.check_output(
+            [executable, "--version"], stderr=subprocess.STDOUT, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.search(rb"^ccache version (\d+)\.(\d+)\b", version, re.MULTILINE)
+    return match is not None and (int(match[1]), int(match[2])) >= (4, 8)
+
+
 def _setup_flashinfer_ccache() -> None:
     """Let FlashInfer reuse NVCC objects across private workspace slots."""
+    _clear_inherited_flashinfer_ccache(os.environ)
     if (
         os.environ.get("TRTLLM_FLASHINFER_CCACHE") != "1"
         or "FLASHINFER_NVCC_LAUNCHER" in os.environ
         or "CCACHE_DISABLE" in os.environ
-        or shutil.which("ccache") is None
     ):
+        return
+
+    executable = shutil.which("ccache")
+    if not executable or not _supports_ccache_options(executable):
+        warnings.warn("FlashInfer ccache requires ccache 4.8 or later on PATH.", stacklevel=2)
         return
 
     root = os.environ.get(_UNIFIED_CACHE_ROOT_ENV) or "~/.cache/tensorrt_llm"
     root = os.path.realpath(os.path.expanduser(root))
     # FlashInfer inserts the launcher into a Ninja variable before the shell reads it.
     if any(char in root for char in "$\r\n"):
+        warnings.warn(f"Unsupported FlashInfer ccache path: {root!r}", stacklevel=2)
         return
     cache_dir = Path(root) / "flashinfer_ccache"
     try:
@@ -129,10 +163,11 @@ def _setup_flashinfer_ccache() -> None:
         )
         return
     if not os.access(cache_dir, os.W_OK | os.X_OK):
+        warnings.warn(f"Cannot write to FlashInfer ccache directory {cache_dir}", stacklevel=2)
         return
 
     # Use relative paths for generated sources. Each slot still links its own library.
-    os.environ["FLASHINFER_NVCC_LAUNCHER"] = shlex.join(
+    launcher = shlex.join(
         [
             "ccache",
             "depend_mode=true",
@@ -141,11 +176,15 @@ def _setup_flashinfer_ccache() -> None:
             f"cache_dir={cache_dir}",
         ]
     )
+    os.environ["FLASHINFER_NVCC_LAUNCHER"] = launcher
+    os.environ["TRTLLM_FLASHINFER_CCACHE_MANAGED_LAUNCHER"] = launcher
     # ccache 4.9 needs the short form of NVCC's --generate-dependencies-with-compile
     # to use the dependency file instead of running a separate preprocessor.
-    flags = os.environ.get("FLASHINFER_EXTRA_CUDAFLAGS", "")
-    if "-MD" not in flags.split():
-        os.environ["FLASHINFER_EXTRA_CUDAFLAGS"] = f"{flags} -MD".strip()
+    flags = os.environ.get("FLASHINFER_EXTRA_CUDAFLAGS")
+    if "-MD" not in (flags or "").split():
+        flags = f"{flags} -MD" if flags is not None else "-MD"
+        os.environ["FLASHINFER_EXTRA_CUDAFLAGS"] = flags
+        os.environ["TRTLLM_FLASHINFER_CCACHE_MANAGED_FLAGS"] = flags
 
 
 def _setup_jit_share() -> None:

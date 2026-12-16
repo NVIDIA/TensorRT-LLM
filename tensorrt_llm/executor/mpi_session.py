@@ -18,7 +18,8 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TypeVar
 
 import zmq
 
-from tensorrt_llm._bootstrap import _UNIFIED_CACHE_ENV_VARS
+from tensorrt_llm._bootstrap import (_UNIFIED_CACHE_ENV_VARS,
+                                     _clear_inherited_flashinfer_ccache)
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.logger import logger
 
@@ -45,6 +46,9 @@ _FORWARDED_ENV_PREFIXES = ("TRTLLM", "TLLM")
 _FORWARDED_ENV_NAMES = (
     *_UNIFIED_CACHE_ENV_VARS,
     "FLASHINFER_CUBIN_DIR",
+    "FLASHINFER_NVCC_LAUNCHER",
+    "FLASHINFER_EXTRA_CUDAFLAGS",
+    "CCACHE_DISABLE",
     "MASTER_ADDR",
     "MASTER_PORT",
     # MPI may use an environment snapshot from MPI_Init.
@@ -702,6 +706,8 @@ class MpiPoolSession(MpiSession):
             for key, value in os.environ.items() if _is_forwarded_env(key)
         }
         workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
+        # Apply explicit worker overrides after removing the parent's generated settings.
+        _clear_inherited_flashinfer_ccache(env)
         env.update(self._env_overrides)
         explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV
                                        in self._env_overrides)

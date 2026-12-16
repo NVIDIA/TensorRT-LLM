@@ -456,10 +456,12 @@ to keep using the shared workspace.
 
 Set `TRTLLM_FLASHINFER_CCACHE=1` before importing TensorRT-LLM to reuse
 FlashInfer NVCC object files across slots. This option is off by default.
-It requires `ccache` on `PATH` (tested with version 4.9.1). An explicit
-`FLASHINFER_NVCC_LAUNCHER` takes precedence. Each slot keeps its own sources,
-headers and build files. On a cache hit, the slot still links its own shared
-library. Concurrent builds can both miss an empty cache.
+It requires `ccache` 4.8 or later on `PATH`. If the version check fails,
+FlashInfer uses its usual NVCC command. Setting `CCACHE_DISABLE` disables this
+integration. An explicit `FLASHINFER_NVCC_LAUNCHER` takes precedence.
+Each slot keeps its own sources, headers and build files. On a cache hit,
+the slot still links its own shared library. Concurrent builds can both
+miss an empty cache.
 
 TensorRT-LLM uses `~/.cache/tensorrt_llm/flashinfer_ccache` or
 `$TRTLLM_CACHE_DIR/flashinfer_ccache` for these objects. Only trusted users
