@@ -110,6 +110,7 @@ def test_v1_1_additions_and_reserved_fields() -> None:
     assert "queue_us" not in rt_fields
 
     # OutputTensorKind omits unused OUTPUT_TENSOR_KIND_FIRST_GEN_LOGITS.
+    # pyrefly: ignore [missing-attribute]
     otk_values = pb.output_pb2.OutputTensorKind.DESCRIPTOR.values_by_name
     assert "OUTPUT_TENSOR_KIND_FIRST_GEN_LOGITS" not in otk_values
 
@@ -146,6 +147,7 @@ def test_v1_1_additions_and_reserved_fields() -> None:
     ):
         assert fname in mi_fields
         assert mi_fields[fname].number == fnum
+    # pyrefly: ignore [missing-attribute]
     mi_enum = pb.capabilities_pb2.ModelInputValueKind.DESCRIPTOR.values_by_name
     for ename, enum_val in (
         ("MODEL_INPUT_VALUE_KIND_BOOL", 4),
@@ -168,6 +170,7 @@ def test_v1_1_additions_and_reserved_fields() -> None:
 
     # RowFlag defines ROW_FLAG_HAS_LOGPROBS (16), ROW_FLAG_OMIT_FIRST_LOGPROB (32),
     # and ROW_FLAG_HAS_CUM_LOGPROB (64).
+    # pyrefly: ignore [missing-attribute]
     rf_values = pb.common_pb2.RowFlag.DESCRIPTOR.values_by_name
     assert rf_values["ROW_FLAG_HAS_LOGPROBS"].number == 16
     assert rf_values["ROW_FLAG_OMIT_FIRST_LOGPROB"].number == 32
@@ -369,7 +372,7 @@ def test_columnar_frame_encode_decode_roundtrip() -> None:
     assert r0.cached_tokens == 8
     assert r0.lp_rank == [1, 2]
     assert r0.lp_topk[0][0][0] == 10
-    assert r0.extra is not None
+    assert isinstance(r0.extra, pb.output_pb2.RowExtra)
     assert r0.extra.prompt_info.prompt_len == 16
 
     assert r1.handle == 102
@@ -450,6 +453,7 @@ def test_generated_bindings_not_checked_in_and_manifest_check(tmp_path: Path) ->
             capture_output=True,
             text=True,
             check=True,
+            timeout=60,
         )
         assert tracked.stdout.strip() == "", f"_generated/ must not be tracked: {tracked.stdout}"
 
@@ -532,6 +536,7 @@ def test_generator_roundtrip_and_import_isolation(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert probe.returncode == 0, f"Fresh import of generated bindings failed:\n{probe.stderr}"
 
