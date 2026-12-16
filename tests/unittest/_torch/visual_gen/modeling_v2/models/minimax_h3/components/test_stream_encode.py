@@ -37,6 +37,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.til
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.pipeline import H3PipelineBase
 from tensorrt_llm._torch.visual_gen.stream_encode import StreamingMp4Encoder
+from tensorrt_llm.media.encoding import _PIPE_CAPACITY_BYTES
 from tensorrt_llm.visual_gen.params import VisualGenParams
 
 pytestmark = pytest.mark.cpu_only
@@ -349,6 +350,9 @@ def test_writer_failure_of_any_kind_stops_the_encoder_and_is_reported(monkeypatc
             self.stdin = stdin
             self.closed = False
 
+        def fileno(self) -> int:
+            return self.stdin.fileno()
+
         def write(self, data) -> None:
             raise TypeError("unexpected frame buffer 7c1e")
 
@@ -634,12 +638,15 @@ def test_push_waits_while_the_staged_frames_exceed_the_budget(monkeypatch) -> No
 
 
 def test_a_failed_write_reaches_a_producer_waiting_on_the_budget(monkeypatch) -> None:
-    frame_bytes = 256 * 256 * 3
+    width = 512
+    height = _PIPE_CAPACITY_BYTES // (width * 3) + 1
+    frame = torch.zeros(1, height, width, 3, dtype=torch.uint8)
+    frame_bytes = frame.numel()
     monkeypatch.setattr(stream_encode, "_STAGING_BUDGET_BYTES", frame_bytes)
     monkeypatch.setattr(stream_encode, "_STALL_TIMEOUT_SECONDS", 30.0)
     monkeypatch.setattr(stream_encode, "_PROGRESS_POLL_SECONDS", 0.02)
     encoder = StreamingMp4Encoder(2, 24.0, 24000)
-    # Never reads: the first frame (larger than a pipe buffer) stays in the write until the kill.
+    # The child never reads, so a frame larger than the requested pipe holds the write open.
     encoder._encoder.command = lambda *args: [sys.executable, "-c", "import time; time.sleep(30)"]
     waiting, spawned = threading.Event(), threading.Event()
     wait = encoder._wait
@@ -657,7 +664,6 @@ def test_a_failed_write_reaches_a_producer_waiting_on_the_budget(monkeypatch) ->
 
     encoder._wait = observed_wait
     monkeypatch.setattr(stream_encode.subprocess, "Popen", observe_spawn)
-    frame = torch.zeros(1, 256, 256, 3, dtype=torch.uint8)
     pool = ThreadPoolExecutor(max_workers=1)
     try:
         encoder.set_audio(None)
