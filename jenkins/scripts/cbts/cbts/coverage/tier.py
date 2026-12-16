@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 import shutil
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -34,13 +34,28 @@ from cbts.blocks import (
     _estimate_entries_seconds,
     block_matches_stage,
     find_context_files,
+    normalize_test_id,
     write_context_file,
 )
-from cbts.coverage.selection.selector import (  # noqa: F401
+from cbts.coverage.selection.native_file_selector import DEFAULT_NATIVE_MODE
+from cbts.coverage.selection.selector import (
     DEFAULT_NO_DATA_POLICY,
     NO_DATA_POLICIES,
     CoverageSelector,
 )
+
+__all__ = [
+    "CoverageSelector",
+    "CoverageTierResult",
+    "DEFAULT_NATIVE_MODE",
+    "DEFAULT_NO_DATA_POLICY",
+    "NO_DATA_POLICIES",
+    "apply_coverage_tier",
+    "compute_coverage_stage_counts",
+    "coverage_preflight",
+    "open_db",
+    "write_coverage_test_db",
+]
 from cbts.coverage.selection.touch_db import TouchDB, db_key, stage_family
 from cbts.rules.base import PRInputs, RuleResult
 
@@ -79,6 +94,13 @@ _R_UNTRUSTED = "untrusted"
 _R_NO_DATA = "no_data"
 _R_RULE_KEPT = "rule_kept"
 _R_COARSE = "coarse"
+_ARM_STAGE_TOKENS: tuple[str, ...] = ("GH200", "GB200", "GB300", "SBSA", "-arm-", "aarch64")
+
+
+def _stage_host_arch(stage: Stage) -> str:
+    if stage.cpu_arch == "sbsa" or any(tok in stage.name for tok in _ARM_STAGE_TOKENS):
+        return "aarch64"
+    return "x86_64"
 
 
 def _entry_reason(
@@ -88,10 +110,20 @@ def _entry_reason(
     cov,
     known: dict[str, set[str]],
     untrusted: set[str],
+    *,
+    has_native_residual: bool = False,
 ) -> str:
     """Return SAFE or the must-run cause for a candidate YAML entry, keyed by stage family."""
     if entry in keep_rule:
         return _R_RULE_KEPT
+    if has_native_residual:
+        norm_e = normalize_test_id(entry)
+        if norm_e == "cpp" or norm_e.startswith(
+            ("cpp/test_unit_tests.py", "cpp/test_multi_gpu.py")
+        ):
+            # Pure-C++ GoogleTest child executables call CPU C++ symbols directly without
+            # crossing Python bindings; keep C++ wrapper entries unpruned on C++ product edits.
+            return _R_UNTRUSTED
     dbk = db_key(entry)
     if dbk is None:
         return _R_COARSE
@@ -112,6 +144,8 @@ def _build_narrowing(
     rule_block_filters: dict[tuple[str, int], dict[str, set[str]]],
     known: dict[str, set[str]],
     untrusted: set[str],
+    *,
+    has_native_residual: bool = False,
 ) -> tuple[dict[tuple[str, int], set[str]], set[str], Counter]:
     """Classify every candidate entry; return (removed per block, emptied stages, must-run tally)."""
     # Dropping always-run families here keeps every block they serve out of pruning.
@@ -142,7 +176,15 @@ def _build_narrowing(
         keep_rule = rule_kept.get(key, set())
         rm: set[str] = set()
         for entry in block.tests:
-            reason = _entry_reason(entry, served_families, keep_rule, cov, known, untrusted)
+            reason = _entry_reason(
+                entry,
+                served_families,
+                keep_rule,
+                cov,
+                known,
+                untrusted,
+                has_native_residual=has_native_residual,
+            )
             if reason == _R_SAFE:
                 rm.add(entry)
             else:
@@ -172,6 +214,8 @@ def coverage_preflight(
     pr: PRInputs,
     pairs: list[tuple[object, RuleResult]],
     handled: set[str],
+    *,
+    native_mode: str = DEFAULT_NATIVE_MODE,
 ) -> tuple[list[str], str]:
     """Return the Tier-2 residual and any reason it cannot be audited."""
     residual = sorted(set(pr.changed_files) - handled)
@@ -179,9 +223,10 @@ def coverage_preflight(
         return residual, "coverage tier skipped: a rule forced fallback (scope=null)"
     if not residual:
         return residual, "coverage tier skipped: no residual (all files handled by rules)"
-    for path in residual:
-        if not path.endswith(".py"):
-            return residual, f"coverage tier declined: non-Python residual file: {path}"
+    if native_mode == "off":
+        for path in residual:
+            if not path.endswith(".py"):
+                return residual, f"coverage tier declined: non-Python residual file: {path}"
     return residual, ""
 
 
@@ -194,13 +239,22 @@ def apply_coverage_tier(
     repo_root: Path,
     db: TouchDB,
     no_data_policy: str = DEFAULT_NO_DATA_POLICY,
+    *,
+    native_mode: str = DEFAULT_NATIVE_MODE,
+    drift_changed_files: set[str] | None = None,
 ) -> tuple[CoverageTierResult | None, str]:
     """Return (narrowing, note); narrowing is None when the tier keeps the Tier-1 result."""
-    residual, note = coverage_preflight(pr, pairs, handled)
+    residual, note = coverage_preflight(pr, pairs, handled, native_mode=native_mode)
     if note:
         return None, note
 
-    selector = CoverageSelector(db, repo_root, no_data_policy=no_data_policy)
+    selector = CoverageSelector(
+        db,
+        repo_root,
+        no_data_policy=no_data_policy,
+        native_mode=native_mode,
+        drift_changed_files=drift_changed_files,
+    )
     cov = selector.decide(residual, pr.raw_diffs or pr.diffs, selection_diffs=pr.diffs)
     if not cov.ok:
         return None, f"coverage tier declined: {cov.reason}"
@@ -232,8 +286,34 @@ def apply_coverage_tier(
 
     known = db.known_by_family()
     untrusted = selector.untrusted_families()
+    has_native_residual = any(not p.endswith(".py") for p in residual)
+    cov_for_narrowing = cov
+    if has_native_residual:
+        # 1) GPU independence + cautious probe-health guard: only prune GPU stage families
+        #    that actually recorded `<native>` runtime rows in `TouchDB`.
+        eligible_fams = set(db.native_covered_stage_families())
+        # 2) CPU host-arch guard: if only one host CPU build graph was fused (e.g. `x86_64`
+        #    without `aarch64`), keep the uncovered CPU architecture's stages in full.
+        covered_host_archs = db.native_host_archs()
+        if covered_host_archs:
+            uncovered_fams = {
+                stage_family(s.name)
+                for s in stages.values()
+                if _stage_host_arch(s) not in covered_host_archs
+            }
+            eligible_fams -= uncovered_fams
+        cov_for_narrowing = replace(
+            cov,
+            skippable={f: sset for f, sset in cov.skippable.items() if f in eligible_fams},
+        )
     removed, dropped, must_run_reasons = _build_narrowing(
-        cov, stages, yaml_index, rule_block_filters, known, untrusted
+        cov_for_narrowing,
+        stages,
+        yaml_index,
+        rule_block_filters,
+        known,
+        untrusted,
+        has_native_residual=has_native_residual,
     )
     n_impacted = sum(len(v) for v in cov.impacted.values())
     n_removed = sum(len(v) for v in removed.values())

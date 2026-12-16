@@ -22,13 +22,22 @@ Implements the TOUCH_DB_CONTRACT.md queries. Two real-data details:
 
 from __future__ import annotations
 
+import json
+import posixpath
 import re
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
 from cbts.blocks import normalize_test_id
 from cbts.coverage.collection.compact_db import canonicalize_path
+
+NATIVE_SCHEMA_VERSION = "file-v1"
+_NATIVE_EXT_RE = re.compile(
+    r"\.(?:c|cc|cpp|cxx|cu|h|hh|hpp|hxx|cuh|inl|inc|tpp|ipp|cubin|ptx|fatbin)$"
+    r"|\.cubin\.tar\.zst$"
+)
 
 # A DB test value is `<stage>/<nodeid>`; unit tests wrap the inner entry.
 _UNITTEST_WRAP_RE = re.compile(r"::test_unittests_v2\[(?P<inner>.+)\]$")
@@ -101,6 +110,14 @@ class TouchDB:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+        self._known_native_files: Optional[frozenset[str]] = None
+        self._native_host_archs: Optional[frozenset[str]] = None
+        self._native_covered_stages: Optional[frozenset[str]] = None
+        self._native_covered_families: Optional[frozenset[str]] = None
+        self._native_dlopen_files: Optional[frozenset[str]] = None
+        self._native_target_cones: Optional[dict[str, tuple[frozenset[str], frozenset[str]]]] = None
+        self._native_mv2_files: Optional[dict[str, tuple[str, ...]]] = None
+        self._native_weak_hooks: Optional[frozenset[str]] = None
 
     @classmethod
     def open(cls, sqlite_path: Path | str) -> "TouchDB":
@@ -368,3 +385,116 @@ class TouchDB:
                 if any(marker in split_stage(test)[0] for marker in untrusted_stage_markers)
             }
         return missing_worker | tiny | on_untrusted_stage | self.incomplete_capture_tests()
+
+    # -- native file-v1 metadata and reverse lookups --
+
+    def has_native_file_v1(self) -> bool:
+        """True iff this TouchDB carries `file-v1` Post-Merge native coverage rows."""
+        return self.meta("native_schema") == NATIVE_SCHEMA_VERSION
+
+    def native_host_archs(self) -> frozenset[str]:
+        """Host CPU architectures (`'x86_64'`, `'aarch64'`) fused into this TouchDB."""
+        if self._native_host_archs is None:
+            raw = self.meta("native_host_archs_json")
+            self._native_host_archs = frozenset(json.loads(raw)) if raw else frozenset()
+        return self._native_host_archs
+
+    def native_covered_stages(self) -> frozenset[str]:
+        """Exact stage shard names (e.g. `'A10-PyTorch-1'`) that recorded `>= 1` `<native>` touch row."""
+        if self._native_covered_stages is None:
+            rows = self._conn.execute(
+                "SELECT DISTINCT stage.name "
+                "FROM touch "
+                "JOIN symbol ON symbol.id=touch.symbol_id "
+                "JOIN case_stage ON case_stage.id=touch.case_stage_id "
+                "JOIN stage ON stage.id=case_stage.stage_id "
+                "WHERE symbol.qualname='<native>' AND case_stage.test!='' AND stage.name!=''"
+            )
+            self._native_covered_stages = frozenset(r[0] for r in rows)
+        return self._native_covered_stages
+
+    def native_covered_stage_families(self) -> frozenset[str]:
+        """GPU stage families where EVERY instrumented shard recorded `>= 1` `<native>` touch row."""
+        if self._native_covered_families is None:
+            cov_stages = self.native_covered_stages()
+            inst_stages = self.instrumented_stages()
+            blind_families = {stage_family(st) for st in inst_stages if st not in cov_stages}
+            self._native_covered_families = (
+                frozenset(stage_family(st) for st in cov_stages) - blind_families
+            )
+        return self._native_covered_families
+
+    def known_native_files(self) -> frozenset[str]:
+        """Controlled native repository files tracked in `native_known_files_json`."""
+        if self._known_native_files is None:
+            raw = self.meta("native_known_files_json")
+            self._known_native_files = frozenset(json.loads(raw)) if raw else frozenset()
+        return self._known_native_files
+
+    def native_dlopen_initializer_files(self) -> frozenset[str]:
+        """Native files reachable from non-registration `.init_array` static constructors."""
+        if self._native_dlopen_files is None:
+            raw = self.meta("native_dlopen_files_json")
+            self._native_dlopen_files = frozenset(json.loads(raw)) if raw else frozenset()
+        return self._native_dlopen_files
+
+    def native_weak_hook_symbols(self) -> frozenset[str]:
+        """Non-COMDAT `STB_WEAK` hook symbols (`__attribute__((weak))`) preemptible across TUs."""
+        if self._native_weak_hooks is None:
+            raw = self.meta("native_weak_hooks_json")
+            self._native_weak_hooks = frozenset(json.loads(raw)) if raw else frozenset()
+        return self._native_weak_hooks
+
+    def _target_cones_map(self) -> dict[str, tuple[frozenset[str], frozenset[str]]]:
+        if self._native_target_cones is None:
+            raw = self.meta("native_target_cones_json")
+            parsed = json.loads(raw) if raw else {}
+            self._native_target_cones = {
+                k: (frozenset(v[0]), frozenset(v[1])) for k, v in parsed.items()
+            }
+        return self._native_target_cones
+
+    def has_target_cone_drift_conflict(self, path: str, drift_files: Iterable[str]) -> bool:
+        """True if `db_commit..merge_base` `drift_files` intersect `path`'s CMake target cone or parent CMake scope."""
+        cones = self._target_cones_map()
+        entry = cones.get(path)
+        drift_list = list(drift_files)
+        if entry is None:
+            return bool(drift_list)
+        f_direct, f_rev = entry
+        for raw_g in drift_list:
+            g = canon(raw_g)
+            if g == path:
+                return True
+            if g.startswith(("docs/", "docker/", "enroot/", "cpp/micro_benchmarks/")):
+                continue
+            if g == "scripts/build_wheel.py":
+                return True
+            if g.endswith("CMakeLists.txt"):
+                cm_dir = posixpath.dirname(g)
+                if cm_dir in ("", ".") or path.startswith(f"{cm_dir}/"):
+                    return True
+            g_entry = cones.get(g)
+            if g_entry is None:
+                if (
+                    g.endswith(("CMakeLists.txt", ".cmake", "Makefile"))
+                    or _NATIVE_EXT_RE.search(g)
+                    or (g.startswith("cpp/") and not g.startswith("cpp/tests/"))
+                ):
+                    return True
+                continue
+            g_direct, g_rev = g_entry
+            if (g_direct & f_rev) or (f_direct & g_rev):
+                return True
+        return False
+
+    def tests_touching_mv2_family(self, family: str) -> set[str]:
+        """Stage-prefixed tests touching any native source in `modeling_v2/models/<family>/csrc/`."""
+        if self._native_mv2_files is None:
+            raw = self.meta("native_mv2_files_json")
+            parsed = json.loads(raw) if raw else {}
+            self._native_mv2_files = {k: tuple(v) for k, v in parsed.items()}
+        out: set[str] = set()
+        for fpath in self._native_mv2_files.get(family, ()):
+            out |= self.tests_touching_file(fpath)
+        return out

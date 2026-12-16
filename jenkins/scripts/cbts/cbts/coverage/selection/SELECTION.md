@@ -446,3 +446,64 @@ so the decline rate is queryable per verdict rather than only readable in `s_rea
 Groovy filters stages by `affected_stages` and renders each stage's test list from
 `test_db_dir_override`; when that YAML is absent the stage falls back to the source test-db, i.e.
 runs in full.
+
+---
+
+## 10. Native C/C++/CUDA selection (`--native-mode enabled`, `file-v1`)
+
+When `--native-mode enabled` is passed to `cbts.command main`, Tier 2 also audits non-Python C/C++/CUDA
+residual files (`native_file_selector.py`) without static C++ or Python call-graph heuristics:
+
+- **Post-Merge ground truth (`file-v1`)**: `L0_PostMerge` extracts CMake `codemodel-v2`, `ninja -t deps`
+  preprocessor include cones, in-process `libzstd.so.1` `.cubin.tar.zst` archives, and parallel ELF
+  `.o`/precompiled `.a`/`.so`/`.cubin` symbols + `<sym>#`/`<poly>#`/`<obj>#<shared>` hubs + dynamic
+  `so_sym:` intersection + Tarjan SCC bitmasks + `_ZTI` virtual inheritance + `.init_array` direct/indirect
+  (`.data*` / vtable) constructor reachability (`native_build_graph.py`, `native-build-graph-v2`),
+  joins them with four-way runtime portal and CUDA kernel/graph probes (`native_runtime.py`,
+  `cbts_cuda_hook.c`), and flattens them into `(file = <repo_rel_path>, qualname = "<native>")` rows in
+  `cbts_touchmap.sqlite`. Any CUDA hook table/symbol overflow records a stage-scoped `incomplete` taint
+  (`native_cuda_hook_overflow`) so affected stages are never under-run.
+- **Five fail-closed mechanical gates**:
+  1. `native_untracked_or_build_file`: files absent from `known_native_files` (`CMakeLists.txt`, `.cmake`,
+     `.a`/`.so`, newly added/deleted sources) decline;
+  2. `native_include_topology_changed` / `native_preprocessor_changed` / `native_unparsable`: adding
+     or editing `#include` of unknown, external, computed-macro, or `dlopen`-initializer headers,
+     adding/removing header `#define` macro names or changing object-like `#define` values, modifying
+     ABI pragmas (`#pragma pack`, `#line`, or `#undef`), or unbalanced brackets declines (whereas
+     `#include` changes whose homonymous/suffix-unioned repository headers are all known and
+     `dlopen`-clean degrade to the `TU ∪ Header` union box);
+  3. `native_dlopen_initializer` / `native_binding_or_ctor_changed`: files with Post-Merge `.init_array`
+     non-registration constructors decline, and a closed-world structural C++/CUDA scanner declines any
+     diff touching `TORCH_LIBRARY*` / `NB_MODULE` / `PYBIND11_MODULE` / `RegisterOperators`,
+     `__attribute__` / `[[gnu::...]]` / `_Pragma(...)` / ELF-directive `asm(...)`, non-COMDAT
+     `STB_WEAK` hook symbol overrides, unrecognized macro blocks, pure deletions of top-level
+     initializers, or non-`constexpr` namespace-scope / in-class `static` definitions (including
+     `{...}` uniform initialization, IIFE lambdas, `constinit` objects, and `[dcl.ambig.res]`
+     direct-initialized variables);
+  4. `native_db_drift_conflict`: `db_commit..merge_base` drift intersecting the file's directed CMake
+     target dependency cone (including `codemodel-v2` `backtraceGraph` / `compileGroups` build scripts,
+     parent `CMakeLists.txt` directory scopes, `scripts/build_wheel.py`, and `cpp/` codegen files) or
+     unverifiable non-zero drift on shallow checkouts declines fail-closed;
+  5. `native_zero_recorded_tests`: empty `db.tests_touching_file(path)` declines.
+- **Physical outer black-box degradation**:
+  - Translation units and headers resolve directly to `db.tests_touching_file(path)` (already closed over
+    `ninja -t deps` include cones and ELF `_ZTI` derived clusters);
+  - Isolated `modeling_v2/models/<family>/csrc/` native edits degrade to `db.tests_touching_mv2_family(family)`
+    even when adding `.cu` files or editing `#include` / op registrations inside that isolated `.so`.
+  - Uninstrumented `*-CPP-*` GoogleTest stages remain outside `cov.skippable` and always run in full,
+    and any `cpp/test_unit_tests.py` / `cpp/test_multi_gpu.py` wrapper entry without its own `<native>`
+    rows inside an instrumented stage is kept un-pruned whenever C/C++/CUDA product files are modified.
+- **Multi-architecture policy (CPU fusion-first + GPU independent-first with cautious fusion)**:
+  - **CPU host architectures (`x86_64` + `SBSA/aarch64`)**: `pystart-report` fuses both canonical
+    `NativeBuildGraph` artifacts into a unified spine (`known_files`, `file_target_cones`,
+    `dlopen_initializer_files`) while expanding each stage's `<native_portal>` hits through its own
+    `<host_arch>@*` `.o` subgraph so `#ifdef __x86_64__` vs `#ifdef __aarch64__` headers stay faithful.
+    If one CPU architecture's build graph is absent from `native_host_archs`, stages on the missing CPU
+    architecture remain un-pruned (run in full) instead of borrowing the other CPU's graph.
+  - **GPU SM architectures (`SM80`/`86`/`89`/`90`/`100`/`120`)**: each GPU stage family narrows
+    independently from its own `<native>` runtime rows (never borrowing `safe` skips across SM
+    generations), with three cautious guards: (i) multi-SM fatbin `.cu` sources act as file-level boxes
+    without guessing `#if __CUDA_ARCH__` branches; (ii) YAML blocks shared across multiple GPU stage
+    families cautiously union `impacted` across all serving families; and (iii) any GPU stage family
+    where even a single instrumented shard recorded zero `<native>` rows in `TouchDB` is kept un-pruned
+    in full.
