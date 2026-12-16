@@ -25,8 +25,9 @@ _HASH_INTS = (1, 2, 3, 4, 5, 6, 7, 8)
 _OTHER_HASH_INTS = (8, 7, 6, 5, 4, 3, 2, 1)
 
 
-def _make_manager(vocab_size: int):
-    manager = KVCacheManagerV2.__new__(KVCacheManagerV2)
+def _make_manager(vocab_size: int, *, hybrid: bool = False) -> KVCacheManagerV2:
+    manager_cls = MambaHybridCacheManagerV2 if hybrid else KVCacheManagerV2
+    manager = object.__new__(manager_cls)
     manager.vocab_size = vocab_size
     manager.event_manager = None
     return manager
@@ -299,7 +300,7 @@ def test_augment_tokens_for_block_reuse_canonicalizes_adjacent_runs():
 
 
 @pytest.mark.parametrize("hybrid", [False, True])
-def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
+def test_multimodal_events_keep_chunked_commit_incremental(hybrid: bool) -> None:
     """Preserve UUID context while committing each prefill chunk only once."""
     tokens = list(range(12))
     req = _make_request(
@@ -312,7 +313,7 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
         multimodal_run_positions=None,
         multimodal_run_lengths=None,
     )
-    manager = _make_manager(1000)
+    manager = _make_manager(1000, hybrid=hybrid)
     calls = []
     kv_cache = SimpleNamespace(num_committed_tokens=0, stop_committing=Mock())
 
@@ -328,10 +329,12 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
     manager.kv_cache_map = {req.py_request_id: kv_cache}
     manager._reuse_token_source = lambda request: tokens
     manager._augment_tokens_for_block_reuse = Mock(wraps=manager._augment_tokens_for_block_reuse)
-    manager.local_num_mamba_layers = 0
-    manager._mark_context_position_as_history = Mock()
-    # Prompt-only commit: the cache stops at the last context chunk.
-    manager._can_commit_generation_blocks = lambda request: False
+    if isinstance(manager, MambaHybridCacheManagerV2):
+        manager.local_num_mamba_layers = 0
+        manager._mark_context_position_as_history = Mock()
+    else:
+        # Stop committing at the last context chunk.
+        manager._can_commit_generation_blocks = lambda request: False
 
     request = SimpleNamespace(
         py_request_id=req.py_request_id,
@@ -348,15 +351,10 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
         get_tokens=lambda beam: tokens,
         get_tokens_view=lambda beam: tokens,
     )
-    commit_blocks = (
-        MambaHybridCacheManagerV2.try_commit_blocks
-        if hybrid
-        else KVCacheManagerV2.try_commit_blocks
-    )
     for end in (4, 8, 12):
         request.context_current_position = end
         request.context_remaining_length = len(tokens) - end
-        commit_blocks(manager, request)
+        manager.try_commit_blocks(request)
 
     digest = resource_manager._hash_to_digest(_HASH_INTS)
     assert calls == [[0, digest, 1001, 1002], [1003, 1004, 1005, 1006], [1007, 9, 10, 11]]
@@ -409,6 +407,7 @@ def test_native_uuid_context_survives_text_only_first_prefill_chunk(exact_runs):
         for start in range(0, len(tokens), 2)
     ]
     assert chunks[0] == tokens[:2]
+    assert isinstance(chunks[1][0], MmItemContext)
     assert chunks[1][0].uuid == "later-image"
     assert chunks[2] == [1002, 1003]
     assert sum(chunks, []) == manager._augment_tokens_for_block_reuse(tokens, request)
