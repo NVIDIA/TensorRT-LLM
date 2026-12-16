@@ -26,7 +26,7 @@ from unittest import mock
 
 import pytest
 from fastapi import FastAPI
-from starlette.routing import Match
+from starlette.routing import Match, Route
 from test_common.serve.routes import effective_routes
 
 from tensorrt_llm._torch.memory.monitor import configure
@@ -102,7 +102,7 @@ def _llm_server_routes() -> list[tuple[str, str]]:
     return sorted(
         (method, path)
         for path, route in effective_routes(server.app)
-        if getattr(route, "methods", None)
+        if isinstance(route, Route) and route.methods
         for method in route.methods
         if method != "HEAD"
     )

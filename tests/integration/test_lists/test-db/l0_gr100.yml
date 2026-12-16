@@ -118,6 +118,9 @@ l0_gr100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_spcompress_attention[uses_spcompress=True]
   - unittest/_torch/attention/test_fp4_mla.py
   - unittest/_torch/attention/test_fp4_mla_packed.py
+  # PrimTS E4M3 192/128 MLA context: the SM107 route and its adapter.
+  - unittest/_torch/attention/test_prims_ts_attention_backend.py -k "kimi_k3 or mla_context or mla_preprocessing"
+  - unittest/_torch/attention/test_prims_ts_mla_context_geometry.py
   - unittest/_torch/speculative/test_dspark_cute_dsl_attention.py
   - unittest/_torch/speculative/test_dspark_cute_dsl_rmsnorm_rope.py
   # DeepSeek-V4.1 on SM107: query/prefill GEMMs, Top-K routing and packed schedules in CUDA graphs.
@@ -125,6 +128,11 @@ l0_gr100:
   - unittest/_torch/attention/sparse/csa2/test_indexer.py::test_topk_opt_in_native_and_graph
   - unittest/_torch/attention/sparse/csa2/test_indexer.py::test_sm107_capped_gvr_masks_holes_during_graph_replay
   - unittest/_torch/attention/sparse/csa2/test_indexer.py::test_packed_prefill_logits_schedule_matches_grid_stride
+  # CSA2 PrimTS, the SM107 default provider: its producer, gather and NVFP4 MAIN kernels,
+  # and the backend and module paths that select it.
+  - unittest/_torch/attention/sparse/csa2/test_prims_ts_fp8_producer.py
+  - unittest/_torch/attention/sparse/csa2/test_backend.py -k "prims_ts"
+  - unittest/_torch/attention/sparse/csa2/test_module.py -k "prims_ts"
   - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py TIMEOUT (90)
   - unittest/_torch/modules/test_mxfp8_linear.py::test_sm107_mxfp8_prefill_linear_matches_reference
   - unittest/_torch/modules/test_mxfp8_linear.py::test_sm107_mxfp8_o_b_loaded_tactic_graph
@@ -234,6 +242,7 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention/test_modeling_v2_cute_dsl_ds_mla_sparse_decode.py
   - unittest/_torch/visual_gen/kernels/parallel/test_fmha_dense_fp8.py
   - unittest/_torch/visual_gen/kernels/parallel/test_fused_dit_qk_norm_rope_fp8.py
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_flash_attention_4.py -k test_two_cta_forward_runs_a_2cta_kernel_and_matches
   - unittest/_torch/visual_gen/test_attention_deco.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput
   # Kimi K3 MXFP8 shared experts (fused FC12 and two-GEMM path).

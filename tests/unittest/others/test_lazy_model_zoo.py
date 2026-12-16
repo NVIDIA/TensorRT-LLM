@@ -252,7 +252,11 @@ def test_class_index_matches_package_all():
     all_names, eager_names = set(), set()
     for node in init_tree.body:
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "__all__":
-            all_names = {elt.value for elt in node.value.elts}
+            assert isinstance(node.value, (ast.List, ast.Tuple))
+            all_names = set()
+            for elt in node.value.elts:
+                assert isinstance(elt, ast.Constant)
+                all_names.add(elt.value)
         elif isinstance(node, ast.ImportFrom):
             eager_names |= {alias.asname or alias.name for alias in node.names}
 

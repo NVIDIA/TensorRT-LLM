@@ -3075,7 +3075,7 @@ def test_runtime_only_fields_are_preserved(nullable: bool, union: bool) -> None:
         hook=(annotation, Field(alias="external_hook")),
     )
     value = None if nullable else RuntimeObject()
-    assert config_model(external_hook=value).hook is value
+    assert vars(config_model(external_hook=value))["hook"] is value
     schema = generator._schema_for(config_model)
     Draft202012Validator.check_schema(schema)
     _assert_model_fields_in_schema(config_model, schema["properties"])
