@@ -7875,12 +7875,14 @@ def _head_rows(core, gather_ids: torch.Tensor, final: torch.Tensor) -> torch.Ten
         and final.stride(1) == 1
     ):
         return nn.functional.embedding(gather_ids, final)
+    _dp_sz = getattr(core, "dp_size", 1)
     dp = (
-        getattr(core, "dp_size", 1) > 1
+        type(_dp_sz) is int
+        and _dp_sz > 1
         and gather_ids.shape[0] <= _VERIFY_ROWS_GATHER_MAX
         and final.is_cuda
     )
-    if dp or getattr(core, "tep_fast", False):
+    if dp or (getattr(core, "tep_fast", False) is True and final.is_cuda):
         return embed_rows(gather_ids, final, 1, False)
     return nn.functional.embedding(gather_ids, final)
 
@@ -11690,13 +11692,18 @@ def _dp_a2a_routed(
             )
 
             _pbuf = get_part_buf(x.device, core.local_experts, 64)
-        _li_f = a2a.states[core.dp_size * padded].layers[L.fc1_w.data_ptr()]
+        _fc1_w = getattr(L, "fc1_w", None)
+        _states = getattr(a2a, "states", None)
+        _st = _states.get(core.dp_size * padded) if _states is not None else None
+        _li_f = _st.layers[_fc1_w.data_ptr()] if (_st is not None and _fc1_w is not None) else 0
         _lbuf = (
             core._eplb544_luts[_li_f] if getattr(core, "_eplb544_luts", None) is not None else None
         )
         _pf_l = _DISP_PF_LINES
-        _pf_ptr = L.fc1_w.data_ptr() if _pf_l > 0 else 0
-        _pf_nb = (L.fc1_w.numel() * L.fc1_w.element_size()) if _pf_l > 0 else 0
+        _pf_ptr = _fc1_w.data_ptr() if (_pf_l > 0 and _fc1_w is not None) else 0
+        _pf_nb = (
+            (_fc1_w.numel() * _fc1_w.element_size()) if (_pf_l > 0 and _fc1_w is not None) else 0
+        )
         got_x, got_sf, got_ids, got_w = a2a.fused_disp.run_fused(
             logits,
             x,
@@ -20826,7 +20833,7 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             lora_params=lora_params,
             spec_metadata=spec_metadata,
         )
-        if attn_metadata.num_contexts == 0:
+        if getattr(attn_metadata, "num_contexts", 1) == 0:
             # Decode runs PLE in the body. Prefill reads IDs from the step prepared above.
             input_ids = raw_input_ids
         if self.spec_worker is None:
