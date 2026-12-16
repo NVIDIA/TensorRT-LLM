@@ -1939,6 +1939,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
         "cpp/tests/unit_tests/multi_gpu/",
         "jenkins/L0_Test.groovy",
+        "jenkins/scripts/test_stage_configs.json",
         "requirements.txt",
         "security_scanning/pyproject.toml",
         "tensorrt_llm/_ipc_utils.py",
