@@ -111,10 +111,11 @@ def test_graph_decode_comparator_guards_near_tie_flips(monkeypatch: pytest.Monke
     with pytest.raises(AssertionError):
         compare([0, 0], swing_eager, [0, 1], swing_replay, allow_near_tie_flip=True)
 
-    # A flip whose replay token shifts by >= _LOGPROB_TOLERANCE across runs must fail even
-    # when the competing pair stays near-tied in both runs.
-    shift_eager = torch.tensor([[5.0, 0.0, 0.0], [1.2, 1.0, 5.0]], dtype=torch.bfloat16)
-    shift_replay = torch.tensor([[5.0, 0.0, 0.0], [1.0, 1.2, -5.0]], dtype=torch.bfloat16)
+    # A flip whose replay token shifts by >= _LOGPROB_TOLERANCE (~2.58) while the eager token
+    # stays below _LOGPROB_TOLERANCE (~2.18) and margins stay near-tied (0.20 each) must fail.
+    prefill = [5.0] + [0.0] * 25
+    shift_eager = torch.tensor([prefill, [0.0, -0.2] + [-0.3] * 24], dtype=torch.bfloat16)
+    shift_replay = torch.tensor([prefill, [-0.2, 0.0] + [-10.0] * 24], dtype=torch.bfloat16)
     with pytest.raises(AssertionError):
         compare([0, 0], shift_eager, [0, 1], shift_replay, allow_near_tie_flip=True)
 
