@@ -76,6 +76,20 @@ def _mock_cuda_capture(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 
 @pytest.mark.cpu_only
+def test_ce_replay_hook_rejects_registration_after_graph_capture() -> None:
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    original_hook = MagicMock()
+    runner.set_ce_replay_hook(original_hook)
+    runner.graphs[()] = MagicMock()
+
+    with pytest.raises(RuntimeError, match="before graph capture"):
+        runner.set_ce_replay_hook(lambda: None, use_counts=lambda: {})
+
+    assert runner._ce_replay_hook is original_hook
+    assert runner._ce_use_counts is None
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("runner_kind", ("standard", "block", "ltx2"))
 def test_ce_replay_tracks_only_exchanges_used_by_capture_key(
     monkeypatch: pytest.MonkeyPatch, runner_kind: str
