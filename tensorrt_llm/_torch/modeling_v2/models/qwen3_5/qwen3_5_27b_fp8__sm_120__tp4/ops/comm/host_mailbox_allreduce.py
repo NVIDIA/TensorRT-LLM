@@ -14,6 +14,12 @@ caller's NCCL sum). A peer that does not publish within the bounded poll (``_MAX
 ``__trap()``: the CUDA context dies, the next synchronization on any stream raises, and the step fails
 instead of the forward consuming a stale partial sum. A lost collective is fatal for the group, so there is
 no flag to poll and no per-layer host synchronization: the check costs one predicted branch in the kernel.
+
+Limit: the sequence tag is 32 bits and restarts at 0 after 2**32 - 1 rounds. A mailbox word that no round has
+rewritten for a whole cycle (rounds above ``max_tokens`` rows run NCCL, rounds of fewer rows leave the upper words
+alone) keeps the tag of the round that last wrote it, and a peer polling it accepts that value only when the
+current round carries exactly that tag: one chance in 2**32 for each large round that follows such a gap. The
+timeout trap cannot see it (the tag matches).
 """
 
 import ctypes
@@ -70,9 +76,10 @@ class HostMailbox:
     ) -> "HostMailbox":
         """Build the mailbox; every TP rank must call this collectively after weights are loaded.
 
-        ``broadcast(obj)`` returns rank 0's ``obj`` on every rank; ``barrier()`` syncs the
-        TP group; ``fallback(x)`` is the TP sum the op runs for more than ``max_tokens`` rows.
-        Raises ``RuntimeError`` when the topology is unsupported.
+        ``broadcast(obj)`` returns rank 0's ``obj`` on every rank; ``barrier()`` is not used (the startup is
+        ordered by ``broadcast`` and by the failure sum); ``fallback(x)`` is the TP sum the op runs for more than
+        ``max_tokens`` rows and for the startup check. Raises ``RuntimeError`` when the topology is unsupported,
+        and on every rank when the mailbox cannot be created, mapped or registered on any rank.
         """
         reason = is_supported(mapping, enable_attention_dp)
         if reason is not None:
@@ -80,13 +87,19 @@ class HostMailbox:
         if hidden_size % 2 or max_tokens < 1 or num_blocks < 1:
             raise ValueError("invalid host all-reduce sizes")
         self = object.__new__(cls)
-        self._init(
-            mapping, hidden_size, max_tokens, num_blocks, broadcast(uuid.uuid4().hex), barrier
-        )
         self.fallback = fallback
+        self._init(
+            mapping, hidden_size, max_tokens, num_blocks, broadcast(uuid.uuid4().hex), broadcast
+        )
         return self
 
-    def _init(self, mapping, hidden_size, max_tokens, num_blocks, key, barrier):
+    def _any_rank_failed(self, failed: bool) -> bool:
+        """True when any rank of the group passes ``failed``: one TP sum of a flag (the group's own fallback)."""
+        flag = torch.zeros(1, self.hidden, dtype=torch.bfloat16, device="cuda")
+        flag[0, 0] = float(failed)
+        return bool(self.fallback(flag)[0, 0].item() > 0)
+
+    def _init(self, mapping, hidden_size, max_tokens, num_blocks, key, broadcast):
         from torch.utils.cpp_extension import load_inline
 
         self.rank = mapping.tp_rank
@@ -110,13 +123,24 @@ class HostMailbox:
         self.rank_stride = 3 * self.slot_stride
         total = self.rank_stride * self.world
         path = f"/dev/shm/trtllm_v2_hostmail_ar_{key}"
+        # Startup is agreed by the group: rank 0 reports whether the file exists at its size (the broadcast is
+        # also the barrier that orders the opens after the creation), and every rank reports whether it mapped
+        # and registered it. A rank that fails makes every rank raise: no rank keeps a mailbox its peers lack.
+        create_error = None
         if self.rank == 0:
-            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
             try:
-                os.ftruncate(fd, total)
-            finally:
-                os.close(fd)
-        barrier()
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.ftruncate(fd, total)
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                create_error = f"{type(exc).__name__}: {exc}"
+                self._unlink(path)
+        create_error = broadcast(create_error)
+        if create_error is not None:
+            raise RuntimeError(f"host all-reduce shared file was not created: {create_error}")
+        local_error = None
         try:
             fd = os.open(path, os.O_RDWR)
             try:
@@ -134,16 +158,28 @@ class HostMailbox:
             self._registered = True
             self.ctr = torch.zeros(1, dtype=torch.int32, device="cuda")
             self.done = torch.zeros(1, dtype=torch.int32, device="cuda")
-        except BaseException:
-            self.close()
-            raise
+        except (
+            Exception
+        ) as exc:  # reported to the group below; KeyboardInterrupt and the like propagate
+            local_error = exc
+        try:
+            group_failed = self._any_rank_failed(local_error is not None)
         finally:
-            barrier()
+            # Every rank has mapped the file (or failed) once the sum returns: the name is not needed any more.
             if self.rank == 0:
-                try:
-                    os.unlink(path)
-                except FileNotFoundError:
-                    pass
+                self._unlink(path)
+        if group_failed:
+            self.close()
+            if local_error is not None:
+                raise local_error
+            raise RuntimeError("host all-reduce startup failed on another rank")
+
+    @staticmethod
+    def _unlink(path: str) -> None:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
 
     @staticmethod
     def _build_dir() -> str:
