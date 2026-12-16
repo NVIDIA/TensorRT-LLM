@@ -140,11 +140,13 @@ def measure_candidate_libraries_gpu(
     import torch
 
     import tensorrt_llm
-    from tensorrt_llm._torch.attention.backends.fmha import FmhaManager, bypass_fmha_perf_gates
+    from tensorrt_llm._torch.attention.backends.fmha import bypass_fmha_perf_gates
     from tensorrt_llm._torch.attention.backends.interface import (
-        AttentionForwardArgs,
         AttentionInputType,
         AttentionRuntimeFeatures,
+        MLAParams,
+        PositionalEmbeddingParams,
+        RopeParams,
     )
     from tensorrt_llm._torch.attention.backends.trtllm import (
         TrtllmAttention,
@@ -152,10 +154,12 @@ def measure_candidate_libraries_gpu(
     )
     from tensorrt_llm._torch.metadata import KVCacheParams
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
-    from tensorrt_llm._utils import torch_dtype_to_binding
+    from tensorrt_llm._utils import str_dtype_to_binding, torch_dtype_to_str
+    from tensorrt_llm.functional import PositionEmbeddingType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
 
     phase = sweep["phase"]
     is_mla = bool(sweep.get("is_mla", False))
@@ -165,19 +169,22 @@ def measure_candidate_libraries_gpu(
     candidate_libs: list[str] = list(sweep["candidate_libs"])
 
     is_generation = phase == "generation"
-    q_dtype = torch.float8_e4m3fn if (is_mla and has_fp8_kv and is_generation) else torch.bfloat16
     kv_dtype = torch.float8_e4m3fn if has_fp8_kv else torch.bfloat16
-    out_dtype = torch.bfloat16
     tokens_per_block = 64 if is_mla else 32
+    q_lora_rank = int(sweep.get("q_lora_rank", 1536))
     kv_lora_rank = int(sweep.get("kv_lora_rank", 512))
     qk_rope_head_dim = int(sweep.get("qk_rope_head_dim", 64))
     qk_nope_head_dim = int(sweep.get("qk_nope_head_dim", 128))
     v_head_dim = int(sweep.get("v_head_dim", 128))
     head_dim = int(sweep.get("head_dim", 128))
-    num_kv_heads = 1 if is_mla else int(sweep.get("num_kv_heads", max(1, num_heads // 4)))
+    num_kv_heads = (
+        (1 if is_generation else num_heads)
+        if is_mla
+        else int(sweep.get("num_kv_heads", max(1, num_heads // 4)))
+    )
 
     max_seq_len = kv_seq_len + seq_len_q + tokens_per_block
-    blocks_per_req = (max_seq_len + tokens_per_block - 1) // tokens_per_block
+    blocks_per_req = (max_seq_len + tokens_per_block - 1) // tokens_per_block + 1
     max_tokens = max(blocks_per_req * tokens_per_block * batch_size, tokens_per_block * 16)
 
     cache_type = (
@@ -192,24 +199,32 @@ def measure_candidate_libraries_gpu(
         KvCacheConfig(max_tokens=max_tokens, enable_block_reuse=False),
         cache_type,
         num_layers=1,
-        num_kv_heads=num_kv_heads,
+        num_kv_heads=1 if is_mla else num_kv_heads,
         head_dim=kv_head_dim,
         tokens_per_block=tokens_per_block,
         max_seq_len=max_seq_len,
         max_batch_size=batch_size,
         mapping=mapping,
-        dtype=torch_dtype_to_binding(kv_dtype),
+        dtype=str_dtype_to_binding(torch_dtype_to_str(kv_dtype)),
     )
 
     results: dict[str, dict[str, Any]] = {}
+    dummy_requests = None
     try:
-        seq_total = [kv_seq_len + seq_len_q if is_generation else seq_len_q] * batch_size
-        kv_cache_manager.add_dummy_requests(list(range(batch_size)), seq_total)
+        token_nums = [kv_seq_len + 1 if is_generation else seq_len_q] * batch_size
+        dummy_requests = kv_cache_manager.add_dummy_requests(
+            list(range(batch_size)),
+            token_nums=token_nums,
+            is_gen=is_generation,
+            max_num_draft_tokens=(seq_len_q - 1) if (is_generation and seq_len_q > 1) else 0,
+        )
         seq_lens = [seq_len_q] * batch_size
         cached_tokens = [kv_seq_len if is_generation else 0] * batch_size
         metadata = TrtllmAttentionMetadata(
             max_num_requests=batch_size,
-            max_num_tokens=batch_size * seq_len_q,
+            max_num_tokens=max(
+                batch_size * seq_len_q, batch_size * kv_seq_len if is_generation else 0
+            ),
             kv_cache_manager=kv_cache_manager,
             runtime_features=AttentionRuntimeFeatures(),
             num_contexts=0 if is_generation else batch_size,
@@ -222,94 +237,172 @@ def measure_candidate_libraries_gpu(
             ),
             mapping=mapping,
         )
-        if is_generation and seq_len_q > 1:
-            metadata.use_spec_decoding = True
         metadata.prepare()
+        if is_generation and seq_len_q > 1:
+            metadata.update_spec_dec_param(
+                batch_size=batch_size,
+                is_spec_decoding_enabled=True,
+                is_spec_dec_tree=False,
+                is_spec_dec_dynamic_tree=False,
+                max_draft_len=seq_len_q - 1,
+                max_total_draft_tokens=seq_len_q - 1,
+            )
 
-        quant_config = QuantConfig(kv_cache_quant_algo="FP8") if has_fp8_kv else None
+        quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8.value) if has_fp8_kv else None
+        attn_head_dim = (
+            (
+                kv_lora_rank + qk_rope_head_dim
+                if is_generation
+                else qk_nope_head_dim + qk_rope_head_dim
+            )
+            if is_mla
+            else head_dim
+        )
         attn_kwargs: dict[str, Any] = {
             "layer_idx": 0,
             "num_heads": num_heads,
-            "head_dim": head_dim,
+            "head_dim": attn_head_dim,
             "num_kv_heads": num_kv_heads,
             "quant_config": quant_config,
+            "q_scaling": 1.0,
+            "use_fmha_libs_env": False,
         }
         if is_mla:
-            attn_kwargs.update(
-                {
-                    "is_mla_enable": True,
-                    "q_lora_rank": None,
-                    "kv_lora_rank": kv_lora_rank,
-                    "qk_nope_head_dim": qk_nope_head_dim,
-                    "qk_rope_head_dim": qk_rope_head_dim,
-                    "v_head_dim": v_head_dim,
-                    "predicted_tokens_per_seq": seq_len_q if is_generation else 1,
-                }
+            attn_kwargs["pos_embd_params"] = PositionalEmbeddingParams(
+                type=PositionEmbeddingType.yarn,
+                rope=RopeParams(
+                    dim=qk_rope_head_dim,
+                    max_positions=max(163840, max_seq_len + 64),
+                    theta=10000.0,
+                ),
+                is_neox=False,
+            )
+            attn_kwargs["mla_params"] = MLAParams(
+                q_lora_rank=q_lora_rank,
+                kv_lora_rank=kv_lora_rank,
+                qk_nope_head_dim=qk_nope_head_dim,
+                qk_rope_head_dim=qk_rope_head_dim,
+                v_head_dim=v_head_dim,
+                predicted_tokens_per_seq=seq_len_q if is_generation else 1,
             )
         attn = TrtllmAttention(**attn_kwargs)
-        attn.local_layer_idx = attn.get_local_layer_idx(metadata)
 
         total_tokens = batch_size * seq_len_q
-        if is_mla and is_generation:
-            q = torch.randn(
-                total_tokens, num_heads * (kv_lora_rank + qk_rope_head_dim), device="cuda"
-            ).to(q_dtype)
-            output = torch.empty(
-                (total_tokens, num_heads * kv_lora_rank), dtype=out_dtype, device="cuda"
-            )
-            k, v = None, None
-            is_fused_qkv = False
-        elif is_mla:
-            q = torch.randn(
-                total_tokens, num_heads * (qk_nope_head_dim + qk_rope_head_dim), device="cuda"
-            ).to(q_dtype)
-            k = torch.randn(
-                total_tokens, num_heads * (qk_nope_head_dim + qk_rope_head_dim), device="cuda"
-            ).to(q_dtype)
-            v = torch.randn(total_tokens, num_heads * v_head_dim, device="cuda").to(q_dtype)
-            output = torch.empty(
-                (total_tokens, num_heads * v_head_dim), dtype=out_dtype, device="cuda"
-            )
-            is_fused_qkv = False
-        else:
-            q = torch.randn(
-                total_tokens, (num_heads + 2 * num_kv_heads) * head_dim, device="cuda"
-            ).to(q_dtype)
-            output = torch.empty(
-                (total_tokens, num_heads * head_dim), dtype=out_dtype, device="cuda"
-            )
-            k, v = None, None
-            is_fused_qkv = True
-
-        fwd_args = AttentionForwardArgs(
-            attention_input_type=(
+        fwd_kwargs: dict[str, Any] = {
+            "attention_input_type": (
                 AttentionInputType.generation_only
                 if is_generation
                 else AttentionInputType.context_only
             ),
-            attention_window_size=max_seq_len,
-            output=output,
-            is_fused_qkv=is_fused_qkv,
-        )
+        }
+        if is_mla and is_generation:
+            q = torch.randn(
+                total_tokens,
+                num_heads * (kv_lora_rank + qk_rope_head_dim),
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            q_pe = torch.randn(
+                total_tokens,
+                num_heads,
+                qk_rope_head_dim,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            latent_cache = torch.randn(
+                total_tokens,
+                kv_lora_rank + qk_rope_head_dim,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            k, v = None, None
+            cu_q_seqlens = torch.empty(batch_size + 1, dtype=torch.int32, device="cuda")
+            cu_kv_seqlens = torch.empty(batch_size + 1, dtype=torch.int32, device="cuda")
+            fmha_scheduler_counter = torch.empty(1, dtype=torch.uint32, device="cuda")
+            if has_fp8_kv:
+                mla_bmm1_scale = torch.empty(2, dtype=torch.float32, device="cuda")
+                mla_bmm2_scale = torch.empty(1, dtype=torch.float32, device="cuda")
+                quant_q_buffer = torch.empty(
+                    total_tokens,
+                    num_heads * (kv_lora_rank + qk_rope_head_dim),
+                    dtype=torch.uint8,
+                    device="cuda",
+                )
+            else:
+                mla_bmm1_scale = None
+                mla_bmm2_scale = None
+                quant_q_buffer = None
+
+            attn.mla_rope_generation(
+                q,
+                q_pe,
+                latent_cache,
+                metadata,
+                cu_q_seqlens,
+                cu_kv_seqlens,
+                fmha_scheduler_counter,
+                mla_bmm1_scale,
+                mla_bmm2_scale,
+                quant_q_buffer,
+            )
+            fwd_kwargs.update(
+                {
+                    "latent_cache": latent_cache,
+                    "q_pe": q_pe,
+                    "cu_q_seqlens": cu_q_seqlens,
+                    "cu_kv_seqlens": cu_kv_seqlens,
+                    "fmha_scheduler_counter": fmha_scheduler_counter,
+                    "mla_bmm1_scale": mla_bmm1_scale,
+                    "mla_bmm2_scale": mla_bmm2_scale,
+                    "quant_q_buffer": quant_q_buffer,
+                }
+            )
+        elif is_mla:
+            qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
+            q = torch.randn(
+                total_tokens, num_heads * qk_head_dim, dtype=torch.bfloat16, device="cuda"
+            )
+            k = torch.randn(
+                total_tokens, num_kv_heads * qk_head_dim, dtype=torch.bfloat16, device="cuda"
+            )
+            v = torch.randn(
+                total_tokens, num_kv_heads * v_head_dim, dtype=torch.bfloat16, device="cuda"
+            )
+            latent_cache = torch.randn(
+                total_tokens,
+                kv_lora_rank + qk_rope_head_dim,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            fwd_kwargs["latent_cache"] = latent_cache
+        else:
+            q = torch.randn(
+                total_tokens,
+                (num_heads + 2 * num_kv_heads) * head_dim,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            k, v = None, None
 
         with bypass_fmha_perf_gates(bypass_perf_gates):
             for lib in candidate_libs:
                 try:
-                    mgr = FmhaManager(attn, fmha_libs=[lib], use_fmha_libs_env=False)
-                    selected = mgr.select(attn, q, k, v, metadata, fwd_args)
-                    if selected is None:
+                    attn._fmha_libs = (lib,)
+                    attn._rebuild_fmha_manager()
+                    assert attn._fmha_manager is not None
+                    if not attn._fmha_manager.fmha_libs:
                         results[lib] = {"status": "unsupported"}
                         continue
 
                     def _run_once(
-                        fmha=selected,
+                        layer=attn,
                         q_t=q,
                         k_t=k,
                         v_t=v,
                         meta=metadata,
-                        fargs=fwd_args,
+                        fkwargs=fwd_kwargs,
                     ) -> None:
-                        fmha.forward(q_t, k_t, v_t, meta, fargs)
+                        layer.forward(q_t, k_t, v_t, meta, **fkwargs)
 
                     stats, graphed = _time_callable_cuda(
                         _run_once,
@@ -322,12 +415,23 @@ def measure_candidate_libraries_gpu(
                         "cuda_graph": graphed,
                         **stats,
                     }
+                except RuntimeError as exc:
+                    if "No TRT-LLM attention FMHA library supports this request" in str(exc):
+                        results[lib] = {"status": "unsupported"}
+                    else:
+                        results[lib] = {
+                            "status": "error",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
                 except Exception as exc:
                     results[lib] = {
                         "status": "error",
                         "error": f"{type(exc).__name__}: {exc}",
                     }
     finally:
+        if dummy_requests is not None:
+            for req in dummy_requests:
+                kv_cache_manager.free_resources(req)
         kv_cache_manager.shutdown()
 
     return results
