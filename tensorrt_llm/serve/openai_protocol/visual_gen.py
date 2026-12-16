@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from fastapi import UploadFile
 from pydantic import AliasChoices, Field, field_validator, model_validator
 
+from tensorrt_llm.media.encoding import X264Preset
 from tensorrt_llm.serve.openai_protocol.common import OpenAIBaseModel
 from tensorrt_llm.visual_gen.params import MediaRole
 
@@ -322,6 +323,23 @@ class VideoGenerationRequest(OpenAIBaseModel):
     guidance_scale: Optional[float] = Field(default=None, gt=0)
     max_sequence_length: Optional[int] = Field(default=None, gt=0)
     negative_prompt: Optional[str] = None
+
+    # MP4 encoder settings of this request; unset fields keep the server's
+    # ``video_encoding_config``.
+    x264_preset: Optional[X264Preset] = Field(
+        default=None,
+        description=("libx264 preset of this request's MP4. Defaults to the "
+                     "server's video_encoding_config.x264_preset."),
+    )
+    x264_crf: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=51,
+        strict=True,
+        description=("libx264 constant rate factor of this request's MP4, 0 to "
+                     "51. Defaults to the server's "
+                     "video_encoding_config.x264_crf."),
+    )
 
     # Model-specific overflow
     extra_params: Optional[Dict[str, Any]] = Field(

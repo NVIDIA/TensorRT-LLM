@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import time
 import traceback
 import uuid
@@ -61,6 +62,11 @@ _KNOWN_VIDEO_OUTPUT_SUFFIXES = (".mp4", ".avi", ".safetensors", ".pt")
 # The reference fields of a video request. Their multipart text form is a JSON
 # object, not a scalar.
 _REFERENCE_FIELDS = ("image_reference", "video_reference", "audio_reference")
+
+# Strict integer fields of a video request. A multipart form carries them as
+# text, so the parser converts integer text and leaves anything else to fail
+# validation as it would in JSON.
+_MULTIPART_STRICT_INT_FIELDS = ("x264_crf",)
 
 
 def _resolve_tensor_only_format(fmt, extra_params, extra_param_specs):
@@ -118,6 +124,26 @@ def _preflight_encoder_format(fmt):
 
 
 _DEFAULT_TENSOR_FORMAT = "safetensors"
+
+
+def _check_request_x264(request: VideoGenerationRequest, encoder_format: Optional[str]) -> None:
+    """Reject libx264 settings on a request whose output is not an MP4.
+
+    ``encoder_format`` is the format :func:`_preflight_encoder_format` resolved:
+    ``None`` for a tensor payload, ``avi`` when ``auto`` finds no ffmpeg.
+    """
+    if (
+        request.x264_preset is not None or request.x264_crf is not None
+    ) and encoder_format != "mp4":
+        raise ValueError(
+            f"x264_preset and x264_crf apply to MP4 output only; this request's output is "
+            f"{encoder_format or request.format!r}."
+        )
+
+
+def _x264_save_kwargs(request: VideoGenerationRequest) -> dict:
+    """The request's libx264 settings as ``VisualGenOutput.save`` keywords."""
+    return dict(x264_preset=request.x264_preset, x264_crf=request.x264_crf)
 
 
 def _path_json_video_response(
@@ -184,6 +210,7 @@ class _VideoRoutesMixin:
                     request.format, params.extra_params, self.generator.extra_param_specs
                 )
                 resolved_encoder_fmt = _preflight_encoder_format(request_format)
+                _check_request_x264(request, resolved_encoder_fmt)
                 logger.info(
                     f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
                 )
@@ -255,6 +282,7 @@ class _VideoRoutesMixin:
             _save_kwargs = dict(
                 format=resolved_fmt,
                 frame_rate=output.frame_rate or request.frame_rate or params.frame_rate,
+                **_x264_save_kwargs(request),
             )
             # Offload the blocking ffmpeg encode to a thread-pool executor so
             # the event loop can start the next request's diffusion while this
@@ -371,6 +399,10 @@ class _VideoRoutesMixin:
                     continue
                 if value == "":
                     continue
+                if key in _MULTIPART_STRICT_INT_FIELDS and re.fullmatch(
+                    r"\s*[+-]?[0-9]+\s*", value
+                ):
+                    value = int(value)
                 data[key] = value
             return VideoGenerationRequest(**data)
 
@@ -419,7 +451,7 @@ class _VideoRoutesMixin:
             request_format = _resolve_tensor_only_format(
                 request.format, params.extra_params, self.generator.extra_param_specs
             )
-            _preflight_encoder_format(request_format)
+            _check_request_x264(request, _preflight_encoder_format(request_format))
             logger.info(
                 f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
             )
@@ -531,6 +563,7 @@ class _VideoRoutesMixin:
                 _save_kwargs = dict(
                     format=resolved_fmt,
                     frame_rate=output.frame_rate or request.frame_rate or params.frame_rate,
+                    **_x264_save_kwargs(request),
                 )
                 # Offload the blocking encode to a thread so the event loop
                 # stays responsive during ``postprocessing`` — pollers can

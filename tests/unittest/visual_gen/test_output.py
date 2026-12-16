@@ -1013,6 +1013,13 @@ def test_mp4_settings_come_from_the_client_video_encoding_config(tmp_path, batch
         "medium", 23
     )
 
+    assert _saved_x264(output, tmp_path / "out.mp4") == ("ultrafast", "18")
+    # The settings apply to that save only.
+    assert encoding._x264_settings.get() == encoding.X264Settings()
+
+
+def _saved_x264(output, path, **save_kwargs):
+    """The libx264 preset and CRF of the ffmpeg command one ``save`` runs."""
     commands = []
     process = MagicMock(returncode=0)
     process.communicate.return_value = (b"", b"")
@@ -1028,9 +1035,42 @@ def test_mp4_settings_come_from_the_client_video_encoding_config(tmp_path, batch
         stack.enter_context(patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"))
         stack.enter_context(patch.object(encoding.subprocess, "Popen", side_effect=popen))
         stack.enter_context(patch.dict("os.environ", {encoding._PIPE_MODE_ENV: "serial"}))
-        output.save(tmp_path / "out.mp4")
-    assert len(commands) == 1
-    assert commands[0][commands[0].index("-preset") + 1] == "ultrafast"
-    assert commands[0][commands[0].index("-crf") + 1] == "18"
-    # The settings apply to that save only.
+        output.save(path, **save_kwargs)
+    (cmd,) = commands
+    return cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]
+
+
+@pytest.mark.parametrize(
+    ("save_kwargs", "expected"),
+    [
+        ({}, ("ultrafast", "18")),
+        ({"x264_preset": "veryslow"}, ("veryslow", "18")),
+        ({"x264_crf": 30}, ("ultrafast", "30")),
+        ({"x264_preset": "fast", "x264_crf": 0}, ("fast", "0")),
+    ],
+    ids=["server", "preset", "crf", "both"],
+)
+def test_save_keywords_override_the_mp4_settings_of_that_save(tmp_path, save_kwargs, expected):
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    output._x264 = encoding.X264Settings("ultrafast", 18)
+    assert _saved_x264(output, tmp_path / "out.mp4", **save_kwargs) == expected
+    # The output keeps its own settings for the next save.
+    assert output._x264 == encoding.X264Settings("ultrafast", 18)
     assert encoding._x264_settings.get() == encoding.X264Settings()
+
+
+@pytest.mark.parametrize(
+    "save_kwargs",
+    [
+        {"x264_preset": "turbo"},
+        {"x264_crf": 52},
+        {"x264_crf": -1},
+        {"x264_crf": True},
+        {"x264_crf": "18"},
+    ],
+    ids=["preset", "crf-high", "crf-low", "crf-bool", "crf-str"],
+)
+def test_save_rejects_invalid_mp4_settings(tmp_path, save_kwargs):
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    with pytest.raises(ValueError, match="x264_"):
+        output.save(tmp_path / "out.mp4", **save_kwargs)

@@ -29,6 +29,7 @@ from pydantic import Discriminator, Tag, field_validator, model_serializer, mode
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import Field
 from tensorrt_llm.llmapi.utils import StrictBaseModel, set_api_status
+from tensorrt_llm.media.encoding import X264Preset
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from .sparse_attention import (
@@ -730,18 +731,7 @@ class VAEConfig(StrictBaseModel):
 class VideoEncodingConfig(StrictBaseModel):
     """libx264 settings of every MP4 that the server encodes from a finished video."""
 
-    x264_preset: Literal[
-        "ultrafast",
-        "superfast",
-        "veryfast",
-        "faster",
-        "fast",
-        "medium",
-        "slow",
-        "slower",
-        "veryslow",
-        "placebo",
-    ] = Field(
+    x264_preset: X264Preset = Field(
         "medium",
         status="prototype",
         description="libx264 preset of every MP4 VisualGen encodes; faster presets give larger files.",

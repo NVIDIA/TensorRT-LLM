@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
-from typing import IO, Any, List, NamedTuple, Optional, Tuple, Union
+from typing import IO, Any, List, Literal, NamedTuple, Optional, Tuple, Union
 
 import torch
 from PIL import Image
@@ -55,6 +55,20 @@ def _check_ffmpeg_available() -> bool:
         else:
             _FFMPEG_PATH = ""
     return bool(_FFMPEG_PATH)
+
+
+X264Preset = Literal[
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+    "placebo",
+]
 
 
 class X264Settings(NamedTuple):

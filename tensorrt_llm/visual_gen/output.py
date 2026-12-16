@@ -11,12 +11,12 @@ on every successful output and is ``None`` on error outputs.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, List, Optional, Union
+from typing import ClassVar, List, Optional, Union, get_args
 
 import torch
 
 from tensorrt_llm.llmapi.utils import set_api_status
-from tensorrt_llm.media.encoding import X264Settings, _x264_settings
+from tensorrt_llm.media.encoding import X264Preset, X264Settings, _x264_settings
 
 
 def _infer_format_from_path(
@@ -112,6 +112,8 @@ class VisualGenOutput:
         frame_rate: Optional[float] = None,
         audio_sample_rate: Optional[int] = None,
         quality: int = 95,
+        x264_preset: Optional[str] = None,
+        x264_crf: Optional[int] = None,
     ) -> Union[Path, List[Path]]:
         """Encode this output to disk.
 
@@ -131,6 +133,11 @@ class VisualGenOutput:
             audio_sample_rate: Override the audio sample rate. Defaults to
                 ``self.audio_sample_rate`` when not provided.
             quality: Quality for lossy image formats (1-100).
+            x264_preset: libx264 preset of an MP4 written by this call. Defaults
+                to the ``video_encoding_config`` of the VisualGen that made the
+                output.
+            x264_crf: libx264 constant rate factor (0-51) of an MP4 written by
+                this call, with the same default.
 
         Returns:
             :class:`pathlib.Path` when ``path`` is a single path, or a list
@@ -144,6 +151,14 @@ class VisualGenOutput:
             NotImplementedError: When the output is audio-only or contains
                 action data and a non-tensor format is requested.
         """
+        x264 = X264Settings(
+            preset=self._x264.preset if x264_preset is None else x264_preset,
+            crf=self._x264.crf if x264_crf is None else x264_crf,
+        )
+        if x264.preset not in get_args(X264Preset):
+            raise ValueError(f"x264_preset={x264.preset!r} is not a libx264 preset")
+        if isinstance(x264.crf, bool) or not isinstance(x264.crf, int) or not 0 <= x264.crf <= 51:
+            raise ValueError(f"x264_crf={x264.crf!r} is not an integer from 0 to 51")
         from tensorrt_llm.media.encoding import save_image, save_images, save_video, save_videos
         from tensorrt_llm.media.tensor_payload import is_tensor_format
 
@@ -194,7 +209,7 @@ class VisualGenOutput:
                 )
             asr = audio_sample_rate if audio_sample_rate is not None else self.audio_sample_rate
             asr_value = asr if asr is not None else 24000
-            token = _x264_settings.set(self._x264)
+            token = _x264_settings.set(x264)
             try:
                 if is_batch:
                     saved_list = save_videos(

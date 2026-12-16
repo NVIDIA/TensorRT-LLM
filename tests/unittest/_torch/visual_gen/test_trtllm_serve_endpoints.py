@@ -3409,6 +3409,154 @@ class TestVideoEncoderResponse:
         assert resp.headers["content-type"] == "video/x-msvideo"
 
 
+class TestVideoRequestX264:
+    """``x264_preset`` / ``x264_crf`` on a video request reach the MP4 save of
+    both video routes; unset fields leave the server's settings, and a request
+    whose output is not an MP4 is rejected."""
+
+    @pytest.fixture
+    def saves(self, monkeypatch, tmp_path):
+        """Resolve every encoder format to MP4 and record each save's keywords."""
+        from tensorrt_llm.serve import openai_video_routes
+
+        calls = []
+
+        @mock_target("tensorrt_llm.media.encoding:resolve_video_format")
+        def resolve_video_format(output_format) -> tuple[str, str]:
+            return "mp4", ".mp4"
+
+        @mock_target("tensorrt_llm.visual_gen.output:VisualGenOutput.save")
+        def save(
+            self: VisualGenOutput,
+            path: "str | Path | list[str | Path]",
+            *,
+            format: Optional[str] = None,
+            frame_rate: Optional[float] = None,
+            audio_sample_rate: Optional[int] = None,
+            quality: int = 95,
+            x264_preset: Optional[str] = None,
+            x264_crf: Optional[int] = None,
+        ) -> "Path | list[Path]":
+            calls.append({"format": format, "x264_preset": x264_preset, "x264_crf": x264_crf})
+            paths = [Path(f"{p}.mp4") for p in path] if isinstance(path, list) else [Path(path)]
+            for written in paths:
+                written.write_bytes(b"mp4")
+            return paths if isinstance(path, list) else paths[0]
+
+        monkeypatch.setattr(openai_video_routes, "resolve_video_format", resolve_video_format)
+        monkeypatch.setattr(VisualGenOutput, "save", save)
+        return calls
+
+    @staticmethod
+    def _body(**fields):
+        return {"prompt": "x264", "size": "32x32", "seconds": 1.0, "fps": 8, **fields}
+
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            ({}, (None, None)),
+            ({"x264_preset": "ultrafast", "x264_crf": 18}, ("ultrafast", 18)),
+            ({"x264_crf": 0}, (None, 0)),
+        ],
+        ids=["unset", "both", "crf-only"],
+    )
+    def test_sync_route_passes_the_request_settings_to_save(
+        self, video_client, saves, fields, expected
+    ):
+        resp = video_client.post(
+            "/v1/videos/sync",
+            json=self._body(format="mp4", response_format="path", **fields),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert [(c["format"], c["x264_preset"], c["x264_crf"]) for c in saves] == [
+            ("mp4", *expected)
+        ]
+
+    def test_async_route_passes_the_request_settings_to_save(self, video_client, saves):
+        resp = video_client.post(
+            "/v1/videos",
+            json=self._body(format="mp4", x264_preset="veryfast", x264_crf=30),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 202, resp.text
+        assert _drive_job_to_completion(video_client, resp.json()["id"]) == "completed"
+        assert [(c["format"], c["x264_preset"], c["x264_crf"]) for c in saves] == [
+            ("mp4", "veryfast", 30)
+        ]
+
+    @staticmethod
+    def _multipart(**fields):
+        # (None, text) parts make a multipart form without a file upload.
+        return {
+            key: (None, str(value)) for key, value in TestVideoRequestX264._body(**fields).items()
+        }
+
+    def test_multipart_integer_text_crf_is_accepted(self, video_client, saves):
+        resp = video_client.post(
+            "/v1/videos/sync",
+            files=self._multipart(
+                format="mp4", response_format="path", x264_preset="slow", x264_crf="28"
+            ),
+        )
+        assert resp.status_code == 200, resp.text
+        assert [(c["x264_preset"], c["x264_crf"]) for c in saves] == [("slow", 28)]
+
+    @pytest.mark.parametrize("crf", ["18.0", "18.5", "abc", "52"])
+    def test_multipart_crf_that_is_not_an_integer_in_range_is_rejected(
+        self, video_client, saves, crf
+    ):
+        resp = video_client.post(
+            "/v1/videos/sync", files=self._multipart(format="mp4", x264_crf=crf)
+        )
+        assert resp.status_code == 422, resp.text
+        _assert_llm_envelope(resp.json(), code=422, message_contains="x264_crf")
+        assert saves == []
+
+    @pytest.mark.parametrize("route", ["/v1/videos/sync", "/v1/videos"])
+    @pytest.mark.parametrize("fmt", ["avi", "safetensors"])
+    def test_settings_on_a_non_mp4_output_are_rejected(self, video_client, route, fmt):
+        resp = video_client.post(
+            route,
+            json=self._body(format=fmt, x264_crf=18),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 400
+        _assert_llm_envelope(resp.json(), code=400, message_contains="MP4 output only")
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"x264_preset": "turbo"},
+            {"x264_crf": 52},
+            {"x264_crf": -1},
+            {"x264_crf": True},
+            {"x264_crf": 1.5},
+            {"x264_crf": 18.0},
+            {"x264_crf": "18"},
+            {"x264_crf": "18.0"},
+        ],
+        ids=[
+            "preset",
+            "crf-high",
+            "crf-low",
+            "crf-bool",
+            "crf-float",
+            "crf-whole-float",
+            "crf-string",
+            "crf-float-string",
+        ],
+    )
+    def test_invalid_settings_are_rejected(self, video_client, fields):
+        resp = video_client.post(
+            "/v1/videos/sync",
+            json=self._body(format="mp4", **fields),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 422
+        _assert_llm_envelope(resp.json(), code=422, message_contains=next(iter(fields)))
+
+
 class TestVideoTimingValidation:
     """Numeric optionals on ``VideoGenerationRequest`` reject zero /
     negative values so divisions and frame-count math downstream can
