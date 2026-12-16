@@ -173,6 +173,8 @@ config-parse time rather than silently falling through to the default client.
   `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS` sets the expected draft count on eligible rows.
   Placeholder rows keep their natural counts in the engine. The measured average can be lower
   after parallel prefill or a disaggregated handoff with missing drafts.
+  With forced acceptance, every rejection sampling step uses an extra full-vocabulary tensor
+  to select proposal probabilities and bypasses the slot-indexed rejection override.
 
 ## Overview
 
