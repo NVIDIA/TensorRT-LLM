@@ -118,10 +118,13 @@ class Cache:
             :data:`VERSIONED_DISTRIBUTIONS`, so a loaded build was compiled from the same files.
         pool_key: What the type key of the cache's units names besides the GPU architecture, the
             Python ABI and the digest of ``source_tree``: ``"cuda"`` (the CUDA version),
-            ``"driver"`` (the GPU driver version) or distributions of
-            :data:`VERSIONED_DISTRIBUTIONS`.
+            ``"driver"`` (the GPU driver version), ``"gpu"`` (the GPU model name), or distributions
+            of :data:`VERSIONED_DISTRIBUTIONS`.
         node_files: Names of files, at any depth, that describe the cache of one node rather than
             a kernel, which the store leaves out.
+        newest_wins: When True, newer records overwrite older ones for the same unit, and a local
+            file rewritten after ``load`` is stored again so updated measurements supersede older
+            ones.
     """
 
     env: str
@@ -131,6 +134,7 @@ class Cache:
     ninja_sources: tuple[str, ...] = ()
     pool_key: tuple[str, ...] = ("cuda",)
     node_files: tuple[str, ...] = ()
+    newest_wins: bool = False
 
 
 #: The caches of the kernel cache directory. Each one's key covers what the cached code was built
@@ -167,6 +171,24 @@ CACHES = (
     Cache("TRTLLM_GEN_JIT_CACHE_DIR", "trtllm_gen", source_tree="include/trtllm_gen_kernels"),
     # The key covers the deep_gemm headers, but the CUTLASS headers only by their version.
     Cache("DG_JIT_CACHE_DIR", "deep_gemm", source_tree="deep_gemm/include"),
+    # Per-kernel AutoTuner timings keyed by op/shape/runner/tactic and per-kernel implementation
+    # hash; newer runs overwrite older timings for the same unit.
+    Cache(
+        "TRTLLM_AUTOTUNER_TIMING_CACHE_DIR",
+        "autotuner_timings",
+        pool_key=(
+            "gpu",
+            "driver",
+            "cuda",
+            "torch",
+            "triton",
+            "flashinfer-python",
+            "apache-tvm-ffi",
+            "nvidia-cutlass-dsl",
+            "nvidia-cutlass-dsl-libs-base",
+        ),
+        newest_wins=True,
+    ),
 )
 _CACHE_BY_ENV = {cache.env: cache for cache in CACHES}
 
@@ -174,8 +196,9 @@ _CACHE_BY_ENV = {cache.env: cache for cache in CACHES}
 #: directory does not hold, with the reason.
 NOT_KEPT = {
     "TLLM_AUTOTUNER_CACHE_PATH": (
-        "AutoTuner results: most tuned ops need every rank to pick the same tactic, and the nodes "
-        "of a job load the store at different times"
+        "AutoTuner winner-only results: most tuned ops need every rank to pick the same tactic, "
+        "and the nodes of a job load the store at different times; per-kernel timings use "
+        "TRTLLM_AUTOTUNER_TIMING_CACHE_DIR instead"
     ),
     "TORCH_EXTENSIONS_DIR": "ninja rebuilds an extension only when its sources are newer",
     "CUTE_DSL_CACHE_DIR": "its key is not checked; TRTLLM_CUTE_DSL_CACHE_DIR keeps the compiles",
@@ -570,17 +593,26 @@ def collect_units(root: Path, digests: Mapping[str, str]) -> dict[str, dict[str,
 def node_versions() -> dict[str, str] | None:
     """What the type keys of this node name, or None when it cannot tell.
 
-    The GPU architecture and driver, the CUDA version, the Python ABI and the versions of
-    :data:`VERSIONED_DISTRIBUTIONS`.
+    The GPU architecture, model name and driver, the CUDA version, the Python ABI and the versions
+    of :data:`VERSIONED_DISTRIBUTIONS`.
     """
-    gpu = _query_gpu("compute_cap", "driver_version")
+    gpu = _query_gpu("compute_cap", "driver_version", "name")
     architecture = _gpu_architecture(gpu[0]) if gpu else None
     cuda = _cuda_version()
     abi = sysconfig.get_config_var("SOABI")
-    if architecture is None or cuda is None or not abi or not re.fullmatch(r"[0-9.]+", gpu[1]):
+    gpu_name = gpu[2] if gpu and len(gpu) >= 3 else ""
+    if (
+        architecture is None
+        or cuda is None
+        or not abi
+        or not re.fullmatch(r"[0-9.]+", gpu[1])
+        or not gpu_name
+        or gpu_name.startswith("[")
+    ):
         return None
     return {
         "architecture": architecture,
+        "gpu": gpu_name,
         "driver": gpu[1],
         "cuda": cuda,
         "abi": abi,
@@ -724,13 +756,19 @@ def list_records(unit_type: UnitType) -> list[Record]:
     return records
 
 
-def pool_units(records: list[Record]) -> dict[str, dict[str, list]]:
-    """The files of each unit that a load copies: those of its oldest record not quarantined."""
+def pool_units(records: list[Record], *, newest_wins: bool = False) -> dict[str, dict[str, list]]:
+    """The files of each unit that a load copies.
+
+    Uses the oldest non-quarantined record by default, or the newest when ``newest_wins`` is True.
+    """
     units: dict[str, dict[str, list]] = {}
     for record in records:
         if not record.quarantined:
             for unit, files in record.units.items():
-                units.setdefault(unit, files)
+                if newest_wins:
+                    units[unit] = files
+                else:
+                    units.setdefault(unit, files)
     return units
 
 
@@ -790,7 +828,8 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
             records += len(found)
             adders += [record for record in found if record.units and not record.quarantined]
             objects = os.path.realpath(unit_type.path / OBJECTS)
-            plan += [(objects, dirs[name], files) for files in pool_units(found).values()]
+            selected = pool_units(found, newest_wins=unit_type.cache.newest_wins)
+            plan += [(objects, dirs[name], files) for files in selected.values()]
         if not plan:
             raise StoreError("the pool has no units for this node")
         newest = max(adders, key=lambda record: (record.data["published_at"], record.path.name))
@@ -975,6 +1014,35 @@ def _add_units(
     return _write_record(unit_type, publisher, record)
 
 
+def _unit_changed(
+    files: dict[str, Path],
+    recorded: dict[str, list],
+    loaded_at: int | None,
+    deadline: float,
+) -> bool:
+    """Whether a local unit's files differ from the entries currently in the pool."""
+    if set(files) != set(recorded):
+        return True
+    for rel, path in files.items():
+        size, sha256, mtime_ns, _ = recorded[rel]
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        if st.st_size != size:
+            return True
+        if st.st_mtime_ns != mtime_ns or (
+            loaded_at is not None and abs(st.st_mtime_ns - loaded_at) < 100_000_000
+        ):
+            try:
+                digest, _ = _read_file(path, deadline)
+            except OSError:
+                return False
+            if digest != sha256:
+                return True
+    return False
+
+
 def publish_units(
     store: Path,
     scope: str,
@@ -1012,12 +1080,19 @@ def publish_units(
     for variable, units in collect_units(source, digests).items():
         unit_type = types[variable]
         check_pool(store, unit_type)
-        present = pool_units(list_records(unit_type))
+        present = pool_units(list_records(unit_type), newest_wins=unit_type.cache.newest_wins)
         new = {}
         used = set()
         for unit, files in units.items():
             usage = [_file_usage(path, loaded_at) for path in files.values()]
             if unit in present:
+                if unit_type.cache.newest_wins and _unit_changed(
+                    files, present[unit], loaded_at, deadline
+                ):
+                    # Newer timings written after load_pool overwrite the older pool entry.
+                    new[unit] = files
+                    new_bytes += sum(u[0].st_size for u in usage if u is not None)
+                    continue
                 if any(u is not None and u[2] for u in usage):
                     used.add(unit)
                 continue
@@ -1070,11 +1145,22 @@ def prune_pool(unit_type: UnitType, keep: int) -> None:
     for record in records:
         if record.name in live_names:
             live.update(record.units, record.used)
+    latest_owner: dict[str, Path] = {}
+    if unit_type.cache.newest_wins:
+        for record in records:
+            if not record.quarantined:
+                for unit in record.units:
+                    latest_owner[unit] = record.path
     referenced = set()
     for record in records:
         units = record.units
         if record.name not in live_names:
-            units = {unit: files for unit, files in units.items() if unit in live}
+            units = {
+                unit: files
+                for unit, files in units.items()
+                if unit in live
+                and (not unit_type.cache.newest_wins or latest_owner.get(unit) == record.path)
+            }
             try:
                 if not units:
                     record.path.unlink()
