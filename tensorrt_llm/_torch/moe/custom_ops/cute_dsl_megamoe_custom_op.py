@@ -687,7 +687,8 @@ def _sm103_schedules(key: Optional[Tuple], shared: bool = False) -> Optional[Tup
     if plain is None:
         return None
     plain = _unpack_tactic(plain)
-    # The full policy keys the descriptor, JIT and workspace caches.
+    if key[1] == 4:
+        return None if shared else (plain, _with_combine_dedup(plain))
     optimized = (*plain[:3], (*plain[3], "sm103"), *plain[4:])
     if placement or shared:
         return plain, optimized
@@ -1768,7 +1769,7 @@ def _construct_megamoe_kernel(
         impl_values["sm103_flash"] = (
             policy[-1] == "sm103"
             or common.get("sm103_flash", False)
-            and (common["max_tokens_per_rank"] <= 256 or common.get("combine_dedup", False))
+            and common["max_tokens_per_rank"] <= 256
         )
         impl_values["schedule_policy"] = policy[:2]
     bucket = _sm107_tactic_bucket(int(common["max_tokens_per_rank"])) if sm_version == 107 else None
@@ -3727,9 +3728,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             )
 
         def tactic_space_key(self) -> Optional[Tuple]:
-            if self.schedule_candidates is not None:
-                return ("sm103_bf16_schedule_v4",)
-            return None
+            return ("sm103_bf16_schedule_v5",) if self.schedule_candidates else None
 
         def get_valid_tactics(
             self,
@@ -3950,7 +3949,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         def _build_kernel_once(self, tactic: Tuple):
             validate_megamoe_tactic(tactic, sm_version=self.sm_version)
-            if len(_unpack_tactic(tactic)[3]) == 3 and not self.schedule_candidates:
+            tagged = len(_unpack_tactic(tactic)[3]) == 3
+            if tagged and (not self.schedule_candidates or self.world_size == 4):
                 raise ValueError("SM103 schedule requires an eligible Flash bucket")
             cached = self.__class__.kernel_cache.get(self._tactic_cache_key(tactic))
             if cached is not None:
@@ -5038,6 +5038,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
             if any(tensor is None for tensor in shared_inputs):
                 raise ValueError("The fused shared expert needs all six shared tensors.")
             inputs.extend(shared_inputs)
+        # The workspace probe precedes shared fusion. EP4 has only the plain tactic after fusion.
+        if shared_intermediate_size is not None and world_size == 4:
+            tune_sm103_combine = False
         if tune_sm103_combine and (
             activation.shape[0] != max_tokens_per_rank
             or (shared_intermediate_size is None and bucket_output.shape[0] != max_tokens_per_rank)

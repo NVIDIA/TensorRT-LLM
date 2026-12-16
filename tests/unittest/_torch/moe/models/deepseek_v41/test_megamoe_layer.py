@@ -518,8 +518,8 @@ def _run(one_round: bool) -> list:
                     failures.clear()
                     allocate = op._get_or_alloc_local_workspace
 
-                    def fail_optimized(kernel, *args, **kwargs):
-                        if rank == 0 and (kernel.combine_dedup or kernel.hot_first_order):
+                    def fail_dedup(kernel, *args, **kwargs):
+                        if rank == 0 and kernel.combine_dedup:
                             fail_allocation()
                         return allocate(kernel, *args, **kwargs)
 
@@ -533,15 +533,9 @@ def _run(one_round: bool) -> list:
                         return op._unpack_tactic(entries[0])
 
                     with pytest.MonkeyPatch.context() as fault, autotune():
-                        fault.setattr(op, "_get_or_alloc_local_workspace", fail_optimized)
+                        fault.setattr(op, "_get_or_alloc_local_workspace", fail_dedup)
                         check()
-                    selected = winner()
-                    assert sum(mpi_allgather(bool(failures))) == 1
-                    assert len(selected[3]) == 2 and not selected[11]
-                    tuner.clear_cache()
-
-                    # Reject baseline on short capture and optimized on full capture (after two calls).
-                    captures = 0
+                    assert sum(mpi_allgather(bool(failures))) == 1 and not winner()[11]
 
                     def fail_plain(self, tactic, **kwargs):
                         nonlocal captures
@@ -551,14 +545,17 @@ def _run(one_round: bool) -> list:
                             and not op._unpack_tactic(tactic)[11]
                         ):
                             captures += 1
-                            if captures in (1, 4):
+                            if captures == fail_at:
                                 raise RuntimeError("injected graph capture failure")
                         return resolve(self, tactic, **kwargs)
 
-                    with pytest.MonkeyPatch.context() as fault, autotune():
-                        fault.setattr(runner, "_resolve_kernel_descriptor", fail_plain)
-                        check()
-                    assert sum(mpi_allgather(captures)) == 4 and winner()[11]
+                    for fail_at in (1, 3):  # First call of the short and full captures.
+                        tuner.clear_cache()
+                        captures = 0
+                        with pytest.MonkeyPatch.context() as fault, autotune():
+                            fault.setattr(runner, "_resolve_kernel_descriptor", fail_plain)
+                            check()
+                        assert sum(mpi_allgather(captures)) == fail_at and winner()[11]
                     check()
                     # Different live counts within this bucket must all hit dedup.
                     short = [counts[0], counts[0] - 7, 0, counts[0] - 1]

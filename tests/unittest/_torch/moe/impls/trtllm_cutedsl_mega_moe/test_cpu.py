@@ -600,29 +600,29 @@ def test_sm103_flash_dedup_candidate_and_workspace(
     )
     inputs = [SimpleNamespace(shape=(768, 5120))]
     runner = op.Sm100MegaMoENvfp4Runner(**problem)
-    baseline, plain, dedup = runner.get_valid_tactics(inputs, None)
+    baseline, dedup = runner.get_valid_tactics(inputs, None)
     assert baseline == runner._default_tactic(768)
-    assert runner._tactic_cache_key(baseline) != runner._tactic_cache_key(plain)
     assert not runner._build_kernel_once(baseline).implementation["sm103_flash"]
-    assert runner._build_kernel_once(plain).implementation["sm103_flash"]
     sweep = op.Sm100MegaMoENvfp4Runner(**problem, tactic_autotune=True)
     assert sweep.tactic_space_key() != runner.tactic_space_key()
     assert dedup not in sweep.get_valid_tactics(inputs, None)
     op.validate_megamoe_tactic(dedup, sm_version=103)
-    assert not op._unpack_tactic(runner._default_tactic(768))[11]
     kernel = runner._build_kernel_once(dedup)
     assert kernel.implementation["combine_dedup"]
-    assert kernel.implementation["sm103_flash"]
+    assert not kernel.implementation["sm103_flash"]
+    key = runner._tactic_lookup_key()
+    assert op._sm103_schedules(key, shared=True) is None
+    assert len(op._sm103_schedules((103, 16, 6, 24, *key[4:]))) == 3
     query = {k: v for k, v in problem.items() if k not in {"local_rank", "output_dtype"}}
     props = op.query_megamoe_kernel_properties(**query)
     assert props.supports_sm103_combine_tuning and props.shared_workspace_bytes == 1024
     for rows in (511, 512, 1536, 1537):
-        key = runner._tactic_lookup_key()
         assert bool(op._sm103_schedules((*key[:7], rows, *key[8:]))) == (512 <= rows <= 1536)
     for ep, slots, rows in ((32, 13, 256), (16, 27, 1024), (16, 27, 1536)):
         layout = dict(world_size=ep, num_experts_per_rank=slots, max_tokens_per_rank=rows)
         fused = op.Sm100MegaMoENvfp4Runner(**(problem | layout), shared_intermediate_size=2304)
         a, b = fused.get_valid_tactics(inputs, None)
+        assert fused._tactic_cache_key(a) != fused._tactic_cache_key(b)
         assert not fused._build_kernel_once(a).implementation["sm103_flash"]
         assert fused._build_kernel_once(b).implementation["sm103_flash"]
         assert not any(op._unpack_tactic(x)[11] for x in (a, b))
