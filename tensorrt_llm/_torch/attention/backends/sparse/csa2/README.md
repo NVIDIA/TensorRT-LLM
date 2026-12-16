@@ -410,10 +410,9 @@ sits between the mask and the finalize launch, so exact, self-sampling and
 temporal GVR TopK all select over the same masked scores; a temporal prior that
 lands on a masked column is dropped before the GVR kernel seeds its threshold.
 
-On SM100/SM103/SM107, split-row decode batches without temporal GVR hints skip that
-chain from more than 64 rows on the candidate source (of 8-position candidate
-blocks) and from 256 rows on other Full layers: one `block_select.py` launch
-selects from the scorer's maxima of every 32 visible positions and, on the
+On SM100/SM103/SM107, eligible split-row decode batches without temporal GVR
+hints skip that chain (see `block_select_batch` and `block_select_backend`).
+One BlockSelect launch uses the scorer's maxima of every 32 visible positions and, on the
 candidate source, also publishes the candidates. It ranks 32-position blocks,
 then 8-position blocks, then positions, ties lowest index first at every level,
 so it selects the masked TopK's positions up to the choice among exact ties at
@@ -450,6 +449,7 @@ Deterministic GVR and radix prefill keep their configured selectors.
 Native CUDA and CuTe DSL paths on SM103 also accelerate decode,
 context staging, and bounded replay while retaining the upstream CuTe DSL /
 DeepGEMM / PyTorch paths as fallbacks:
+FP32 BlockSelect with optional candidate publication (`csa2_block_select_sm103`),
 block-mapped Top-K (`csa2_sparse_topk_blocks_sm103`, width 16384 -> 512),
 single-CTA mapped radix Top-K (`csa2_mapped_radix_topk_sm103`, width <= 16384 -> 512),
 1-wave multi-CTA/SM ReindexSelect (`csa2_reindex_select_sm103` for batches above

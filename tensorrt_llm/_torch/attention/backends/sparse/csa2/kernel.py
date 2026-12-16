@@ -8687,7 +8687,6 @@ def stage_selected_rows(
         staged = metadata._csa2_staged_scales
         slot = metadata.__dict__.get("_csa2_staged_slot", 0)
         use_pdl = _pdl()
-        early = bank_extra != 0
         fixup_q = fixup_scale = None
         if q_fixup is not None:
             fixup_q, fixup_scale = q_fixup
@@ -8753,10 +8752,10 @@ def stage_selected_rows(
             int(slot),
             float(softmax_scale),
             not need_compact,
-            bool(early),
-            bool(use_pdl),
-            fixup_q,
-            fixup_scale,
+            early_trigger=False,  # CUDA triggers the dependent when all CTAs exit.
+            pdl_wait=use_pdl,
+            q_fixup_target=fixup_q,
+            q_fixup_scale=fixup_scale,
         )
         metadata._csa2_staged_slot = 1 - slot
         metadata._csa2_staged_group = token
