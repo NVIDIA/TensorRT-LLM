@@ -35,6 +35,9 @@ class BaseReasoningParser(ABC):
     # Special tokens detokenized without spaces between them, for markups that
     # put ordinary-text tag names directly between special tokens.
     compact_special_tokens: ClassVar[bool] = False
+    # Omit a terminal tokenizer EOS token from decoded text when this parser
+    # disables ``skip_special_tokens`` and does not strip EOS in text parsing.
+    omit_chat_eos: ClassVar[bool] = False
 
     # Opt in on parsers whose template prefills the reasoning marker into the
     # prompt and that select their mode from `enable_thinking`. Only those can

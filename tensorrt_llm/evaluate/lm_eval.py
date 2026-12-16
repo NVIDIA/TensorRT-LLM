@@ -387,6 +387,8 @@ class LmEvalWrapper(TemplateLM):
             # The reasoning delimiters are special tokens: keep them in the
             # text for _response_text, as trtllm-serve does for this parser.
             sampling_params.skip_special_tokens = False
+            if ReasoningParserFactory.omits_chat_eos(self.reasoning_parser):
+                sampling_params._omit_chat_eos = True
         return sampling_params
 
     def _response_text(self, output: RequestOutput) -> str:

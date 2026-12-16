@@ -228,6 +228,15 @@ class ReasoningParserFactory:
                     and getattr(entry[0], "needs_raw_special_tokens", False))
 
     @classmethod
+    def omits_chat_eos(cls, reasoning_parser: str) -> bool:
+        """Whether the registered parser omits terminal tokenizer EOS.
+
+        See ``BaseReasoningParser.omit_chat_eos``.
+        """
+        entry = REASONING_PARSERS.get(reasoning_parser.lower())
+        return bool(entry and getattr(entry[0], "omit_chat_eos", False))
+
+    @classmethod
     def structured_output_format(cls, reasoning_parser: str) -> _FormatBuilder:
         """Build a parser only for requests that need a structural tag."""
 

@@ -1618,6 +1618,52 @@ def test_gemma4_reasoning_parser_finish_unterminated_reasoning():
     assert result.reasoning_content == "<chan"
 
 
+def test_gemma4_needs_raw_special_tokens():
+    """Gemma 4 channel delimiters are special tokens and must stay in decoded text."""
+    from tensorrt_llm.sampling_params import SamplingParams
+    from tensorrt_llm.serve.openai_server import \
+        _configure_parser_special_token_decoding
+
+    assert ReasoningParserFactory.needs_raw_special_tokens("gemma4") is True
+    assert ReasoningParserFactory.needs_raw_special_tokens("GEMMA4") is True
+    assert ReasoningParserFactory.omits_chat_eos("gemma4") is True
+    assert ReasoningParserFactory.omits_chat_eos("GEMMA4") is True
+    assert ReasoningParserFactory.omits_chat_eos("deepseek-r1") is False
+
+    params = SamplingParams()
+    assert params.skip_special_tokens is True
+    assert params._omit_chat_eos is False
+    _configure_parser_special_token_decoding(
+        params,
+        reasoning_parser_name="gemma4",
+        tool_parser_name=None,
+        has_tools=False,
+    )
+    assert params.skip_special_tokens is False
+    assert params._omit_chat_eos is True
+    assert params.spaces_between_special_tokens is True
+
+    # Preserved delimiters keep thought text out of structured JSON content
+    # in both non-streaming and streaming paths.
+    sample = f'{G4_OPEN}thought\nplan{G4_CLOSE}{{"a": 1}}'
+    parser = ReasoningParserFactory.create_reasoning_parser("gemma4")
+    parsed = parser.parse(sample)
+    assert parsed.reasoning_content == "thought\nplan"
+    assert parsed.content == '{"a": 1}'
+
+    stream_parser = ReasoningParserFactory.create_reasoning_parser("gemma4")
+    content_chunks, reasoning_chunks = [], []
+    for ch in sample:
+        delta = stream_parser.parse_delta(ch)
+        content_chunks.append(delta.content)
+        reasoning_chunks.append(delta.reasoning_content)
+    tail = stream_parser.finish()
+    content_chunks.append(tail.content)
+    reasoning_chunks.append(tail.reasoning_content)
+    assert "".join(reasoning_chunks) == "thought\nplan"
+    assert "".join(content_chunks) == '{"a": 1}'
+
+
 # --- Inkling typed-content reasoning parser -----------------------------------
 INK_MM = "<|message_model|>"
 INK_CT = "<|content_text|>"

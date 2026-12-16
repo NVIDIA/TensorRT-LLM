@@ -37,11 +37,13 @@ class Gemma4ReasoningParser(BaseReasoningParser):
     channel blocks interleaved with content.
 
     Because ``<|channel>`` / ``<channel|>`` are registered special tokens in
-    the Gemma 4 tokenizer, callers must set ``skip_special_tokens=False`` (or
-    use a tool parser with ``needs_raw_special_tokens=True``) to ensure the
-    delimiters appear in the decoded text stream.
+    the Gemma 4 tokenizer, ``needs_raw_special_tokens = True`` directs the
+    serving layer to disable ``skip_special_tokens`` so the delimiters appear
+    in the decoded text stream even when no tools are attached.
     """
 
+    needs_raw_special_tokens = True
+    omit_chat_eos = True
     CHANNEL_OPEN = "<|channel>"
     CHANNEL_CLOSE = "<channel|>"
     reasoning_start = CHANNEL_OPEN
