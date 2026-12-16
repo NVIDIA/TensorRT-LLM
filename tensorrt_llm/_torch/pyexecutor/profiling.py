@@ -49,7 +49,7 @@ import time
 import uuid
 import weakref
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import Callable, Dict, Iterator, List, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Mapping, Optional, Union
 
 import torch
 
@@ -63,6 +63,9 @@ from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import get_glo
 from .host_stall import arm_executor_thread
 from .perf_metrics_manager import GpuTimestamp, timing_event
 from .runtime_hooks import runtime_hooks_of
+
+if TYPE_CHECKING:
+    from .py_executor import PyExecutor
 
 # Environment-variable names used by both the env-var-driven legacy
 # path and the runtime HTTP-endpoint path. They are duplicated as

@@ -29,8 +29,7 @@ from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as _fw
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
-
-from ..gemm import low_m_bf16_mm__decode as _lowm
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm import low_m_bf16_mm__decode as _lowm
 
 #: The GDN conv (width 4) over a tp4/tep4 rank's q|k|v channels.
 CONV_WIDTH = 4
