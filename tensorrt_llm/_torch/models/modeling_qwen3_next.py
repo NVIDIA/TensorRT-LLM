@@ -85,6 +85,7 @@ from ..moe.fused_moe.trtllm_gen.decode_front import (FUSED_FRONT_MAX_TOKENS,
 from ..moe.fused_moe.trtllm_gen.decode_moe import (LamportFc2Buffer,
                                                    rows_in_lamport)
 from ..recurrent_state_spec import (RecurrentStateSpec,
+                                    recurrent_state_cache_fields,
                                     recurrent_state_spec_from_mamba_params)
 from ..speculative import SpecMetadata
 from ..speculative.kept_rows import DraftKeptRows, gather_rows2
@@ -2432,6 +2433,11 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
         return "PYTHON"
 
     @staticmethod
+    @recurrent_state_cache_fields(
+        "num_hidden_layers", "layer_types", "full_attention_interval",
+        "linear_key_head_dim", "linear_conv_kernel_dim",
+        "linear_num_value_heads", "linear_num_key_heads",
+        "linear_value_head_dim")
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

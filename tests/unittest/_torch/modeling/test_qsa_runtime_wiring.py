@@ -245,7 +245,6 @@ def test_qsa_metadata_allows_a_pp_rank_without_local_sparse_layers(monkeypatch) 
 def test_qsa_hybrid_routes_to_sparse_v2_cache_manager(monkeypatch) -> None:
     from tensorrt_llm._torch.pyexecutor import _util
 
-    monkeypatch.setattr(_util, "is_hybrid_linear", lambda config: True)
     # The model declares another manager, so only the QSA route selects the sparse one.
     monkeypatch.setattr(
         _util, "resolve_recurrent_kv_cache_manager_cls", lambda config: MambaHybridCacheManagerV2
@@ -266,10 +265,7 @@ def test_qsa_hybrid_routes_to_sparse_v2_cache_manager(monkeypatch) -> None:
     assert manager_cls is Qwen4ExpHybridCacheManager
 
 
-def test_qsa_hybrid_rejects_kv_cache_manager_v1(monkeypatch) -> None:
-    from tensorrt_llm._torch.pyexecutor import _util
-
-    monkeypatch.setattr(_util, "is_hybrid_linear", lambda config: True)
+def test_qsa_hybrid_rejects_kv_cache_manager_v1() -> None:
     model_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(architectures=["Qwen4ExpForCausalLM"]),
         sparse_attention_config=QSASparseAttentionConfig(),
@@ -287,10 +283,7 @@ def test_qsa_hybrid_rejects_kv_cache_manager_v1(monkeypatch) -> None:
         )
 
 
-def test_qsa_rejects_non_hybrid_models(monkeypatch) -> None:
-    from tensorrt_llm._torch.pyexecutor import _util
-
-    monkeypatch.setattr(_util, "is_hybrid_linear", lambda config: False)
+def test_qsa_rejects_non_hybrid_models() -> None:
     model_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(),
         sparse_attention_config=QSASparseAttentionConfig(),

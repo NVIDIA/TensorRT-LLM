@@ -134,7 +134,11 @@ from ..moe.fused_moe import ConfigurableMoE, SiTuActivation, TRTLLMGenFusedMoE, 
 from ..moe.fused_moe.interface import MoESchedulerKind
 from ..moe.fused_moe.routing import DeepSeekV3MoeRoutingMethod
 from ..nccl_window_tensor_scope import nccl_window_tensor_scoped_module
-from ..recurrent_state_spec import RecurrentStateSpec, recurrent_state_spec_from_mamba_params
+from ..recurrent_state_spec import (
+    RecurrentStateSpec,
+    recurrent_state_cache_fields,
+    recurrent_state_spec_from_mamba_params,
+)
 from ..utils import AuxStreamType, Fp4QuantizedTensor
 from .modeling_kimi_k3_loader import (
     _KIMI_K3_MXFP8_SHARED_EXPERT_ENV,
@@ -3108,6 +3112,16 @@ class KimiLinearForCausalLM(
         return "PYTHON"
 
     @staticmethod
+    def resolve_recurrent_state_dtype(
+        pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+    ) -> torch.dtype:
+        """Apply the KDA cache dtype and rounding requirements."""
+        from ..modules.kimi_kda.cache_manager import resolve_kimi_state_dtype
+
+        return resolve_kimi_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)
+
+    @staticmethod
+    @recurrent_state_cache_fields("num_hidden_layers", "linear_attn_config")
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

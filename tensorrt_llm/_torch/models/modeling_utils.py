@@ -22,6 +22,8 @@ from tqdm import tqdm
 from tensorrt_llm._errors import (ConfigInputError, ModelLoadError,
                                   UnsupportedError)
 from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
+from tensorrt_llm._torch.recurrent_state_spec import \
+    recurrent_state_cache_fields
 from tensorrt_llm._utils import local_mpi_rank
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.models.convert_utils import split_matrix_tp
@@ -968,6 +970,7 @@ class DecoderModelForCausalLM(nn.Module,
         return None
 
     @staticmethod
+    @recurrent_state_cache_fields()
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,
@@ -1449,6 +1452,49 @@ def resolve_model_class(pretrained_config: Any) -> Optional[type]:
     return get_registered_model_class(architectures[0])
 
 
+def _resolve_recurrent_state_dtype_provider(
+        pretrained_config: Any) -> Optional[Callable]:
+    model_cls = resolve_model_class(pretrained_config)
+    if model_cls is not None:
+        return getattr(model_cls, "resolve_recurrent_state_dtype", None)
+
+    from ..modeling_v2._router_index import _get_recurrent_state_dtype_provider
+    return _get_recurrent_state_dtype_provider(pretrained_config)
+
+
+def resolve_recurrent_state_dtype(
+    pretrained_config: Any,
+    requested_dtype: torch.dtype | str | None = None,
+    stochastic_rounding: bool = False,
+    *,
+    fallback: torch.dtype | str | None = None,
+    target: type | None = None,
+    family_provider: Callable[[Any, torch.dtype | None, bool], torch.dtype]
+    | None = None,
+) -> torch.dtype:
+    """Resolve the SSM cache dtype before the model declares its state planes.
+
+    A provider receives a concrete dtype or None for an automatic request.
+    Direct cache builders supply their family provider for configs without a registered architecture.
+    A provider must not read the state spec because the spec builder calls this function.
+    """
+    from ..pyexecutor.config_utils import (_coerce_torch_dtype,
+                                           resolve_hf_torch_dtype,
+                                           resolve_ssm_cache_dtype)
+
+    dtype = _coerce_torch_dtype(requested_dtype)
+    resolve = (getattr(target, "resolve_recurrent_state_dtype", None)
+               if isinstance(target, type) else None)
+    if resolve is None:
+        resolve = _resolve_recurrent_state_dtype_provider(
+            pretrained_config) or family_provider
+    if resolve is not None:
+        return resolve(pretrained_config, dtype, stochastic_rounding)
+    return (dtype or resolve_ssm_cache_dtype(pretrained_config)
+            or resolve_hf_torch_dtype(pretrained_config)
+            or _coerce_torch_dtype(fallback) or torch.bfloat16)
+
+
 def _resolve_recurrent_state_spec_provider(
     pretrained_config: Any
 ) -> Optional[Callable[..., Optional['RecurrentStateSpec']]]:
@@ -1564,6 +1610,29 @@ def declares_recurrent_state(config: Any) -> bool:
     if hasattr(config, 'pretrained_config'):
         return get_model_config_recurrent_state_spec(config) is not None
     return resolve_recurrent_state_spec(config) is not None
+
+
+def validate_missing_recurrent_manager(model_config: ModelConfig) -> None:
+    """Reject incomplete registrations, including checkpoints with an explicit hybrid schedule."""
+    config = model_config.pretrained_config
+    configs = (config, getattr(config, "text_config",
+                               None), getattr(config, "llm_config", None))
+    if not declares_recurrent_state(model_config) and not any(
+            getattr(cfg, "hybrid_override_pattern", None)
+            or getattr(cfg, "linear_attn_config", None)
+            for cfg in configs if cfg is not None):
+        return
+    architectures = getattr(config, "architectures", None)
+    model_cls = resolve_model_class(config)
+    if model_cls is None:
+        raise ValueError(
+            "No model class is registered for this hybrid Mamba / "
+            f"linear-attention config (architectures={architectures!r}). "
+            "Register the recurrent state and its cache manager.")
+    raise ValueError(
+        f"{model_cls.__name__} declares no recurrent cache manager "
+        f"for this hybrid Mamba / linear-attention config (architectures={architectures!r}). "
+        "Declare it with get_recurrent_kv_cache_manager_cls.")
 
 
 def resolve_recurrent_kv_cache_manager_cls(

@@ -49,13 +49,12 @@ it for these questions:
 | Which V2 manager class holds the state | `get_kv_cache_manager_cls`, which asks the model class (`resolve_recurrent_kv_cache_manager_cls`) |
 | How a recurrent manager is constructed | `_create_kv_cache_manager`; see "Construction" below |
 
-The predicate `is_hybrid_linear` (`pyexecutor/config_utils.py`) is still read in three places:
-
-- The entry of `get_kv_cache_manager_cls` and `_validate_and_adjust_mamba_snapshot_config` in
-  `pyexecutor/model_loader.py`. Either can be given the composite config of Nemotron-H multimodal,
-  Qwen3.5 VL or MiniCPM-V 4.6. The predicate does not recognise these configs while their wrappers
-  declare state, so reading the declaration there changes the answer for these models.
-- `tools/layer_wise_benchmarks`, which constructs its cache managers on its own.
+Snapshot validation uses the declaration, including one that a composite model forwards.
+Manager selection uses the recurrent layer count across the whole model.
+A zero count selects the ordinary cache path. Construction still rejects a declaration without state geometry.
+Each pipeline rank uses `MambaStateLayout.mamba_pp_layers` for local storage.
+A rank with no local state keeps the same manager and participates in collective operations.
+The layer benchmark still uses `is_hybrid_linear` for its own manager selection.
 
 The per-family predicates remain elsewhere in shared code, for example where the arguments of a
 V1 hybrid manager are chosen ("Construction" below), and so do `isinstance` checks on the
@@ -107,10 +106,16 @@ Rules:
   the base declaration with `spec.with_plane_storage(...)`.
   `StatePlaneSpec.shape` and `local_shape` stay the real buffer geometry while
   `effective_logical_shape` retains the unpacked dimensions for group/section checks.
-- **Dtypes follow the quantization config.** The SSM dtype comes from
-  `quant_config.mamba_ssm_cache_dtype`, which `validate_and_set_mamba_ssm_cache_dtype` sets from
-  the KV cache configuration while the model config is loaded. A reader that runs before that
-  gets the family's default dtype, so it uses the layer kinds only.
+- **Resolve the dtype before building the declaration.** The loader and `build_mamba_kv_cache_params`
+  call `resolve_recurrent_state_dtype`. The resolver checks the target first, then the built-in
+  model class. For architectures without a built-in class, it checks the Modeling V2
+  `@recurrent_state_dtypes` registry. A provider receives the checkpoint config, the requested
+  torch dtype (`None` for automatic selection), and the stochastic rounding flag. It returns a
+  dtype or raises `ValueError`. Do not read the state declaration in this hook.
+  Without a provider, an explicit request takes precedence over the checkpoint cache dtype,
+  the model dtype, and the caller's fallback, in that order.
+  The loader checks the final planes before it updates `quant_config`. INT8 requires an
+  encoding on every SSM plane after the target applies its storage transform.
 - **`None` is not "no recurrent layers".** The hook returns `None` for an architecture that has no
   recurrent layers at all. A recurrent architecture whose configuration selects none returns a
   declaration without `RECURRENT` layers; it has no plane, so it carries no geometry.
@@ -173,7 +178,7 @@ What a reader does then:
 | Reader | Without a recurrent-state declaration |
 |---|---|
 | `extract_mamba_kv_cache_params` | Raises `ValueError` |
-| `get_kv_cache_manager_cls` | Raises `ValueError` for a config that `is_hybrid_linear` recognises |
+| `get_kv_cache_manager_cls` | Raises `ValueError` for an explicit hybrid schedule or a registered recurrent manager without a state declaration |
 | `_create_kv_cache_manager` | Builds the manager class through the branches of a model without recurrent state |
 | The layer counts and the "is it a recurrent architecture" readers | Answer as for a model without recurrent state |
 
@@ -218,9 +223,15 @@ base planes:
 
 Everything lives in the family's model file and family module.
 
-When a declaration reads a new config field, extend `_RECURRENT_SPEC_FINGERPRINT_FIELDS` in
-`model_config.py` and cover any new nested config path in `_recurrent_spec_cache_fingerprint`.
-Add a fixture to `test_recurrent_state_spec.py` that exercises the new dependency.
+List the checkpoint fields that affect geometry in `@recurrent_state_cache_fields(...)` on the declaration or storage transform.
+Put this decorator below `@staticmethod` or `@recurrent_state_specs(...)`.
+Use `base=Decoder.get_recurrent_state_spec` to include a fixed decoder's fields.
+An empty field list means the provider needs only the shared inputs or a registered nested provider.
+Omit the decorator if you cannot specify all dependencies. The runtime then resolves the declaration on each call.
+
+The cache tracks the target, provider functions, architecture, model type, dtype and stochastic rounding.
+It checks declared fields on the outer config, `text_config` and `llm_config`, including changes inside lists and dictionaries.
+Add a fixture to `test_recurrent_state_spec.py` for each new dependency.
 
 | Provided | Answers |
 |---|---|
@@ -509,15 +520,11 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
    from, and accept that config as well as the composite one. Forward
    `requires_kv_cache_manager_v2` as well when the model overrides it: model loading reads it on
    the wrapper class.
-4. Add the family's predicate to `is_hybrid_linear` in `pyexecutor/config_utils.py`, which the
-   entry of `get_kv_cache_manager_cls` and the snapshot validation of the loader read. That entry
-   rejects a config the predicate recognises unless both its state and manager class are declared.
-5. Return `True` from `requires_kv_cache_manager_v2` unless the V1 hybrid managers hold the
-   family's state. They hold it only for a family with a branch in
-   `legacy_recurrent_manager_arguments` (`mamba_cache_manager/legacy.py`); for any other family,
-   a setting that leads to a V1 manager fails at construction. For a model that returns `True`,
-   `get_kv_cache_manager_cls` returns the family class after the V1 rejections and does not reach
-   the later checks of the shared V2 route: block reuse with pool rebalancing, and the QSA route.
+4. Test snapshot validation and manager selection with the text config and each wrapper.
+   For sparse attention, declare the cache requirements in the sparse backend registry.
+   QSA selects a hybrid manager. DSA requires the selected manager to provide the DSA indexer K cache.
+5. Return `True` from `requires_kv_cache_manager_v2` unless the V1 hybrid managers hold the family's state.
+   Each supported V1 family has a branch in `legacy_recurrent_manager_arguments` (`mamba_cache_manager/legacy.py`).
 6. Declare memory beyond the base state as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
 7. When a verification forward writes state beside the base state that a rejection has to undo,
 

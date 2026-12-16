@@ -755,6 +755,7 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
 
 def get_glm5_next_cache_params(config, *, spec_config=None, quant_config=None):
     """Resolve GLM KDA geometry and its required FP32 recurrent state."""
+    from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextForCausalLM
     from tensorrt_llm._torch.pyexecutor.config_utils import (
         build_mamba_kv_cache_params,
         get_glm5_next_layer_masks,
@@ -771,6 +772,7 @@ def get_glm5_next_cache_params(config, *, spec_config=None, quant_config=None):
         head_dim=linear["head_dim"],
         mamba_mask=recurrent,
         target_full_attn_mask=attention,
+        family_provider=Glm5NextForCausalLM.resolve_recurrent_state_dtype,
         spec_config=spec_config,
         quant_config=quant_config,
     )

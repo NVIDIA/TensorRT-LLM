@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_cache_fields
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import LoadFormat
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -20,6 +21,7 @@ from ..._router_index import (
     input_processor_for,
     moe_eplb_mode,
     recurrent_kv_cache_managers,
+    recurrent_state_dtypes,
     recurrent_state_specs,
     routes,
 )
@@ -385,7 +387,26 @@ def input_processor(config: Any) -> type | None:
     return ShortcutInputProcessor
 
 
+@recurrent_state_dtypes(NemotronShortcutTextConfig.causal_lm_architecture)
+def recurrent_state_dtype(
+    config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """GDP accumulates in FP32 by default, including with quantized weights."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_ssm_cache_dtype
+
+    return requested_dtype or resolve_ssm_cache_dtype(config) or torch.float32
+
+
 @recurrent_state_specs(NemotronShortcutTextConfig.causal_lm_architecture)
+@recurrent_state_cache_fields(
+    "layer_types",
+    "gdp_num_heads",
+    "gdp_head_dim",
+    "gdp_key_head_dim",
+    "gdp_conv_kernel",
+    "gdp_conv_dim",
+    "gdp_conv_section_widths",
+)
 def recurrent_state_spec(config: Any, *, quant_config: Any = None) -> Any:
     from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
         get_nemotron_shortcut_cache_params,

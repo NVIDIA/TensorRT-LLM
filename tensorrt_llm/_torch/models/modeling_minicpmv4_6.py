@@ -31,6 +31,7 @@ import transformers
 from packaging.version import Version
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
 
+from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_cache_fields
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.mapping import Mapping
 
@@ -918,6 +919,7 @@ class MiniCPMV4_6Model(PreTrainedModel):
         return getattr(self.llm, "mamba_metadata_cls", None)
 
     @staticmethod
+    @recurrent_state_cache_fields()
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

@@ -61,16 +61,16 @@ from ..models.checkpoints.mx import model_loading as mx_loading
 from ..models.checkpoints.weight_load_plan import WeightLoadPlan
 from ..models.modeling_utils import (DecoderModelForCausalLM,
                                      ModelLoaderMetricNames,
-                                     get_registered_model_class, timing_metric)
+                                     get_registered_model_class,
+                                     resolve_recurrent_state_dtype,
+                                     timing_metric)
 from ..modules.embedding import Embedding, LMHead
 from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
-                           normalize_kda_state_cache_dtype,
-                           resolve_auto_ssm_cache_dtype,
-                           supports_fp4_mla_attention, uses_fp4_mla_attention)
+from .config_utils import (is_minimax_m3, is_mla, supports_fp4_mla_attention,
+                           uses_fp4_mla_attention)
 from .runtime_hooks import RuntimeHooks
 
 _KV_CACHE_MAP = {
@@ -126,7 +126,7 @@ def _validate_multimodal_encoder_parallelism(config: ModelConfig) -> None:
 def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
                                                llm_args: TorchLlmArgs) -> None:
     """Validate snapshot reuse after the model and V2 setting are resolved."""
-    if not is_hybrid_linear(config.pretrained_config):
+    if not config.declares_recurrent_state():
         return
 
     kv_cache_config = llm_args.kv_cache_config
@@ -153,13 +153,18 @@ def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
         kv_cache_config.enable_block_reuse = False
 
 
-def effective_mamba_ssm_cache_dtype(config: ModelConfig,
-                                    mamba_ssm_cache_dtype: str) -> torch.dtype:
-    """The recurrent-state cache dtype the engine runs with."""
-    if mamba_ssm_cache_dtype == "auto":
-        return resolve_auto_ssm_cache_dtype(config.pretrained_config,
-                                            config.torch_dtype)
-    return str_dtype_to_torch(mamba_ssm_cache_dtype)
+def effective_mamba_ssm_cache_dtype(
+        config: ModelConfig,
+        mamba_ssm_cache_dtype: str,
+        mamba_ssm_stochastic_rounding: bool = False) -> torch.dtype:
+    """Resolve the state cache dtype for routing and model loading."""
+    return resolve_recurrent_state_dtype(
+        config.pretrained_config,
+        mamba_ssm_cache_dtype,
+        mamba_ssm_stochastic_rounding,
+        fallback=getattr(config, "torch_dtype", None),
+        target=getattr(config, "modeling_v2_target", None),
+    )
 
 
 def validate_and_set_mamba_ssm_cache_dtype(
@@ -167,38 +172,19 @@ def validate_and_set_mamba_ssm_cache_dtype(
         mamba_ssm_cache_dtype: str,
         mamba_ssm_stochastic_rounding: bool = False,
         mamba_ssm_philox_rounds: int = 10) -> None:
-    mamba_ssm_cache_dtype = normalize_kda_state_cache_dtype(
-        config.pretrained_config,
-        effective_mamba_ssm_cache_dtype(config, mamba_ssm_cache_dtype),
-        mamba_ssm_stochastic_rounding)
-
     from ..models.modeling_utils import get_model_config_recurrent_state_spec
-    from .kv_cache.mamba_cache_manager.common import MambaRole
+    from ..recurrent_state_spec import validate_ssm_state_storage
 
-    quant_config = config.quant_config
-    if hasattr(quant_config, "model_copy"):
-        candidate_quant = quant_config.model_copy(
-            update={"mamba_ssm_cache_dtype": mamba_ssm_cache_dtype})
-    else:
-        import copy
-        candidate_quant = copy.copy(quant_config)
-        candidate_quant.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
-
+    dtype = effective_mamba_ssm_cache_dtype(config, mamba_ssm_cache_dtype,
+                                            mamba_ssm_stochastic_rounding)
+    candidate_quant = copy.copy(config.quant_config)
+    candidate_quant.mamba_ssm_cache_dtype = dtype
+    candidate_quant.mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
     spec = get_model_config_recurrent_state_spec(config,
                                                  quant_config=candidate_quant)
-    ssm_planes = (spec.planes_for_role(MambaRole.SSM_STATE)
-                  if spec is not None else ())
-    if any(plane.dtype != mamba_ssm_cache_dtype for plane in ssm_planes):
-        raise ValueError(
-            "SSM state plane dtype differs from the requested cache dtype")
-    if mamba_ssm_cache_dtype == torch.int8 and (not ssm_planes or any(
-            plane.encoding is None for plane in ssm_planes)):
-        raise ValueError(
-            "mamba_ssm_cache_dtype='int8' requires the model class to "
-            "declare an encoded recurrent-state plane via "
-            "get_recurrent_state_spec or transform_recurrent_state_spec")
+    validate_ssm_state_storage(spec, dtype)
 
-    config.quant_config.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
+    config.quant_config.mamba_ssm_cache_dtype = dtype
     config.quant_config.mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
     config.quant_config.mamba_ssm_philox_rounds = mamba_ssm_philox_rounds
 

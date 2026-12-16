@@ -48,6 +48,7 @@ from ..modules.rms_norm import RMSNorm
 from ..moe.fused_moe import MoEWeightLoadingMode, SimpleActivation, create_moe
 from ..peft.lora.layer import LoraLayer, LoraModuleType
 from ..recurrent_state_spec import (RecurrentStateSpec,
+                                    recurrent_state_cache_fields,
                                     recurrent_state_spec_from_mamba_params)
 from ..speculative import SpecMetadata
 from ..utils import AuxStreamType, EventType, Fp4QuantizedTensor
@@ -954,6 +955,9 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
         return "PYTHON"
 
     @staticmethod
+    @recurrent_state_cache_fields("hybrid_override_pattern", "ssm_state_size",
+                                  "conv_kernel", "mamba_num_heads", "n_groups",
+                                  "mamba_head_dim")
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

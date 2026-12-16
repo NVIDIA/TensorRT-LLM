@@ -62,6 +62,34 @@ def get_sparse_attn_kv_cache_manager(
         )
 
 
+def get_sparse_recurrent_cache_manager(
+    sparse_attention_config: "SparseAttentionConfig",
+    family_cls: type,
+    declared_cls: type | None,
+    use_v2: bool,
+) -> type:
+    """Check the sparse cache requirements against the manager that will hold the state."""
+    algorithm = sparse_attention_config.algorithm
+    if algorithm == "qsa":
+        family_cls = get_sparse_attn_kv_cache_manager(
+            sparse_attention_config, use_kv_cache_manager_v2=True
+        )
+    elif (
+        algorithm != "dsa"
+        or getattr(declared_cls or family_cls, "provides_dsa_indexer_k_cache", False) is not True
+    ):
+        raise ValueError(
+            f"Sparse attention algorithm {algorithm!r} is not supported with hybrid "
+            "Mamba / linear-attention models by the selected cache manager."
+        )
+    if not use_v2:
+        raise ValueError(
+            f"{algorithm.upper()} with hybrid Mamba / linear-attention models "
+            "requires use_kv_cache_manager_v2=True."
+        )
+    return family_cls
+
+
 def _resolve_minimax_m3_backend_cls(sparse_params: "SparseParams") -> Type["AttentionBackend"]:
     """Select the MiniMax-M3 sparse backend from the lowered params.
 

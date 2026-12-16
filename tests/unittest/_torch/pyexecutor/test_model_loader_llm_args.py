@@ -62,7 +62,7 @@ def test_modeling_v2_only_architecture_checks_its_target(monkeypatch, tmp_path, 
     checkpoint_loader = MagicMock()
     config = checkpoint_loader.load_config.return_value
     config.pretrained_config.architectures = ["ModelingV2OnlyForCausalLM"]
-    config.pretrained_config.hybrid_override_pattern = None
+    config.declares_recurrent_state.return_value = False
     args = TorchLlmArgs(model=str(tmp_path), **({name: True} if name else {}))
     if name is None:
         model_loader.ModelLoader.load_config_with_defaults(str(tmp_path), args, checkpoint_loader)
@@ -115,7 +115,7 @@ def test_v2_only_basic_feature_check_runs_after_model_defaults(monkeypatch, tmp_
     checkpoint_loader = MagicMock()
     config = checkpoint_loader.load_config.return_value
     config.pretrained_config.architectures = [arch]
-    config.pretrained_config.hybrid_override_pattern = None
+    config.declares_recurrent_state.return_value = False
     config.moe_tactic = None
     config.spec_config = None
     config.moe_load_balancer = None

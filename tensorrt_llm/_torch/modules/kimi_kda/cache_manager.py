@@ -1536,6 +1536,19 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     manager after the target layers.
     """
 
+    prefer_mixed_cache_without_reuse = True
+
+    @staticmethod
+    def validate_recurrent_transfer(backend: str | None, runtime: str | None) -> None:
+        """Only the Python NIXL transceiver can transfer KDA state."""
+        if runtime != "PYTHON" or backend != "NIXL":
+            raise ValueError(
+                "Kimi K3 disaggregated serving requires the Python transceiver. "
+                "Set backend='NIXL' with transceiver_runtime='PYTHON'. "
+                "The C++ transceiver cannot transfer KDA recurrent state "
+                f"(got backend={backend!r}, transceiver_runtime={runtime!r})."
+            )
+
     kda_context_only = False
     _kda_replay_region: KDAReplayRegion | None = None
     # Draft-owned attention layers kept after the target layers (layer_specs).
@@ -2324,6 +2337,15 @@ def validate_kimi_state_cache_dtype(
         )
 
 
+def resolve_kimi_state_dtype(
+    config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """Resolve the KDA state dtype and check the kernel rounding mode."""
+    dtype = requested_dtype or resolve_kimi_ssm_cache_dtype(config)
+    validate_kimi_state_cache_dtype(dtype, stochastic_rounding)
+    return dtype
+
+
 def resolve_kda_spec_options(
     spec_config: object,
     model: torch.nn.Module | None,
@@ -2370,6 +2392,7 @@ def get_kimi_cache_params(config, *, spec_config=None, quant_config=None):
         head_dim=linear["head_dim"],
         mamba_mask=recurrent,
         target_full_attn_mask=attention,
+        family_provider=resolve_kimi_state_dtype,
         spec_config=spec_config,
         quant_config=quant_config,
     )
@@ -2392,6 +2415,7 @@ __all__ = [
     "kda_mtp_replay_unsupported_reason",
     "resolve_kda_spec_options",
     "resolve_kimi_ssm_cache_dtype",
+    "resolve_kimi_state_dtype",
     "select_kda_replay_state",
     "uses_kda_mtp_replay",
     "validate_kda_replay_sleep",

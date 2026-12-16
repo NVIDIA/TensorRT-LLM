@@ -43,6 +43,8 @@ import torch
 import torch.nn as nn
 from transformers import PretrainedConfig, PreTrainedModel
 
+from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_cache_fields
+
 from ...inputs import (
     MultimodalPlaceholderMetadata,
     MultimodalPlaceholderPlacement,
@@ -484,7 +486,12 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
         """
         return True
 
+    resolve_recurrent_state_dtype = staticmethod(
+        KimiLinearForCausalLM.resolve_recurrent_state_dtype
+    )
+
     @staticmethod
+    @recurrent_state_cache_fields(base=KimiLinearForCausalLM.get_recurrent_state_spec)
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

@@ -2801,6 +2801,10 @@ class ModelConfig(Generic[TConfig]):
         target = getattr(self, "modeling_v2_target", None)
         fingerprint = _recurrent_spec_cache_fingerprint(pretrained, quant,
                                                         target)
+        if fingerprint is None:
+            object.__setattr__(self, "_recurrent_state_spec_cache", None)
+            return _resolve_model_config_recurrent_state_spec(
+                pretrained, quant, target)
         cached = getattr(self, "_recurrent_state_spec_cache", None)
         if (cached is not None and cached[0] is pretrained
                 and cached[1] is quant and cached[2] == fingerprint):
@@ -2814,44 +2818,6 @@ class ModelConfig(Generic[TConfig]):
     def declares_recurrent_state(self) -> bool:
         """Whether this model's architecture declares recurrent state."""
         return self.get_recurrent_state_spec() is not None
-
-
-_RECURRENT_SPEC_FINGERPRINT_FIELDS = (
-    "architectures",
-    "model_type",
-    "torch_dtype",
-    "dtype",
-    "mamba_ssm_cache_dtype",
-    "num_hidden_layers",
-    "hybrid_override_pattern",
-    "ssm_state_size",
-    "conv_kernel",
-    "mamba_num_heads",
-    "n_groups",
-    "mamba_head_dim",
-    "layer_types",
-    "full_attention_interval",
-    "linear_key_head_dim",
-    "linear_conv_kernel_dim",
-    "linear_num_value_heads",
-    "linear_num_key_heads",
-    "linear_value_head_dim",
-    "linear_attn_config",
-    "ple_layer_ids",
-    "hc_count",
-    "hidden_size",
-    "ple_conv_kernel_size",
-    "ngram_size",
-    "block_types",
-    "gdp_num_heads",
-    "gdp_num_groups",
-    "gdp_num_householder",
-    "gdp_head_dim",
-    "gdp_key_head_dim",
-    "gdp_conv_kernel",
-    "gdp_conv_dim",
-    "gdp_conv_section_widths",
-)
 
 
 def _freeze_fingerprint_value(value: Any) -> Any:
@@ -2868,28 +2834,51 @@ def _recurrent_spec_cache_fingerprint(
     pretrained_config: Any,
     quant_config: Optional[QuantConfig],
     modeling_v2_target: Optional[type] = None,
-) -> tuple:
-    """Value fingerprint for in-place mutations on the same config objects."""
-    from tensorrt_llm._torch.models.modeling_utils import \
-        _resolve_recurrent_state_spec_provider
+) -> Optional[tuple]:
+    """Track registration and in-place changes to the inputs of each state provider."""
+    from tensorrt_llm._torch.models.modeling_utils import (
+        _resolve_recurrent_state_dtype_provider,
+        _resolve_recurrent_state_spec_provider)
 
-    text_cfg = getattr(pretrained_config, "text_config", None)
-    llm_cfg = getattr(pretrained_config, "llm_config", None)
-
-    def _config_fields(cfg: Any) -> Optional[tuple]:
-        if cfg is None:
+    configs = (pretrained_config, getattr(pretrained_config, "text_config",
+                                          None),
+               getattr(pretrained_config, "llm_config", None))
+    providers = tuple(
+        _resolve_recurrent_state_spec_provider(cfg) if cfg is not None else None
+        for cfg in configs)
+    target = modeling_v2_target if isinstance(modeling_v2_target,
+                                              type) else None
+    hooks = (getattr(target, "get_recurrent_state_spec", None),
+             getattr(target, "transform_recurrent_state_spec", None))
+    fields = [
+        "architectures", "model_type", "torch_dtype", "dtype",
+        "mamba_ssm_cache_dtype"
+    ]
+    for provider in providers + hooks:
+        if provider is None:
+            continue
+        declared = getattr(provider, "recurrent_state_cache_fields", None)
+        if declared is None:
             return None
-        return (_resolve_recurrent_state_spec_provider(cfg), ) + tuple(
-            _freeze_fingerprint_value(getattr(cfg, field_name, None))
-            for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
+        fields.extend(declared)
+    field_names = tuple(dict.fromkeys(fields))
 
+    # A wrapper can read fields from the outer config or its language config.
+    values = tuple(
+        tuple(
+            _freeze_fingerprint_value(getattr(cfg, name, None))
+            for name in field_names) if cfg is not None else None
+        for cfg in configs)
     return (
-        getattr(quant_config, "mamba_ssm_cache_dtype", None)
-        if quant_config is not None else None,
-        _config_fields(pretrained_config),
-        _config_fields(text_cfg),
-        _config_fields(llm_cfg),
-        modeling_v2_target,
+        target,
+        hooks,
+        providers,
+        tuple(
+            _resolve_recurrent_state_dtype_provider(cfg)
+            if cfg is not None else None for cfg in configs),
+        getattr(quant_config, "mamba_ssm_cache_dtype", None),
+        getattr(quant_config, "mamba_ssm_stochastic_rounding", False),
+        values,
     )
 
 

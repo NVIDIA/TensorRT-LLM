@@ -61,7 +61,11 @@ from ..modules.multi_stream_utils import maybe_execute_in_parallel
 from ..modules.rms_norm import RMSNorm
 from ..pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
 from ..pyexecutor.config_utils import unwrap_glm5_next_text_config
-from ..recurrent_state_spec import RecurrentStateSpec, recurrent_state_spec_from_mamba_params
+from ..recurrent_state_spec import (
+    RecurrentStateSpec,
+    recurrent_state_cache_fields,
+    recurrent_state_spec_from_mamba_params,
+)
 from ..utils import AuxStreamType, get_model_extra_attrs
 from .checkpoints.hf.glm5_next_weight_mapper import (
     Glm5NextHfWeightMapper,
@@ -615,6 +619,28 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         return "PYTHON"
 
     @staticmethod
+    def resolve_recurrent_state_dtype(
+        pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+    ) -> torch.dtype:
+        """Accept legacy floating-point requests and store KDA state in FP32."""
+        if requested_dtype in (None, torch.float32):
+            return torch.float32
+        if requested_dtype in (torch.float16, torch.bfloat16):
+            logger.warning_once(
+                "GLM5-Next KDA recurrent state requires float32. "
+                f"Using float32 for mamba_ssm_cache_dtype={requested_dtype}. "
+                "Set mamba_ssm_cache_dtype to 'auto' or 'float32'.",
+                key=f"glm5_next_kda_ssm_cache_dtype_{requested_dtype}",
+            )
+            return torch.float32
+        raise ValueError(
+            "GLM5-next KDA recurrent-state cache supports float32 only; "
+            f"got mamba_ssm_cache_dtype={requested_dtype}. "
+            "Use 'auto' or 'float32'."
+        )
+
+    @staticmethod
+    @recurrent_state_cache_fields("num_hidden_layers", "linear_attn_config", "layer_types")
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

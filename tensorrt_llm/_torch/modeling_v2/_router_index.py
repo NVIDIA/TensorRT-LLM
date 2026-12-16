@@ -69,8 +69,12 @@ def without_feature_checks() -> Iterator[None]:
 
 
 if TYPE_CHECKING:
+    import torch
+
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    _StateDtypeResolver = Callable[[Any, torch.dtype | None, bool], torch.dtype]
 
 # architectures[0] -> the ``route`` that decides where it lands, filled by ``@routes``.
 _ROUTES: Dict[str, Callable[..., type]] = {}
@@ -171,6 +175,31 @@ def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
     if declare is None:
         return None
     return declare(pretrained_config, quant_config=quant_config)
+
+
+_RECURRENT_STATE_DTYPES: dict[str, _StateDtypeResolver] = {}
+
+
+def recurrent_state_dtypes(
+    *architectures: str,
+) -> Callable[[_StateDtypeResolver], _StateDtypeResolver]:
+    """Register a family dtype resolver for architectures without a built-in model."""
+
+    def register(fn: _StateDtypeResolver) -> _StateDtypeResolver:
+        for arch in architectures:
+            assert arch not in _RECURRENT_STATE_DTYPES, f"{arch} already declares a state dtype"
+            _RECURRENT_STATE_DTYPES[arch] = fn
+        return fn
+
+    return register
+
+
+def _get_recurrent_state_dtype_provider(config: Any) -> _StateDtypeResolver | None:
+    architectures = getattr(config, "architectures", None)
+    if not architectures:
+        return None
+    registered_routes()
+    return _RECURRENT_STATE_DTYPES.get(architectures[0])
 
 
 _RECURRENT_KV_CACHE_MANAGERS: Dict[str, Callable[..., type]] = {}

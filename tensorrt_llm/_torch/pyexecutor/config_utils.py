@@ -374,44 +374,12 @@ def resolve_ssm_cache_dtype(config):
     return None
 
 
-def resolve_auto_ssm_cache_dtype(config, fallback):
-    """Resolve the model's automatic recurrent-state dtype."""
-    if is_kimi_linear(config):
-        from ..modules.kimi_kda.cache_manager import \
-            resolve_kimi_ssm_cache_dtype
-        return resolve_kimi_ssm_cache_dtype(config)
-    if is_glm5_next(config):
-        return torch.float32
-    if is_nemotron_shortcut(config):
-        # GDP accumulates its recurrent state in FP32 even with quantized weights.
-        return resolve_ssm_cache_dtype(config) or torch.float32
-    return (resolve_ssm_cache_dtype(config) or resolve_hf_torch_dtype(config)
-            or fallback)
+def resolve_auto_ssm_cache_dtype(config: Any,
+                                 fallback: torch.dtype) -> torch.dtype:
+    """Resolve the automatic SSM cache dtype for callers with a checkpoint config."""
+    from ..models.modeling_utils import resolve_recurrent_state_dtype
 
-
-def normalize_kda_state_cache_dtype(
-        config,
-        mamba_ssm_cache_dtype: torch.dtype,
-        mamba_ssm_stochastic_rounding: bool = False) -> torch.dtype:
-    """Validate KDA cache settings and resolve the state dtype."""
-    if is_kimi_linear(config):
-        from ..modules.kimi_kda.cache_manager import \
-            validate_kimi_state_cache_dtype
-        validate_kimi_state_cache_dtype(mamba_ssm_cache_dtype,
-                                        mamba_ssm_stochastic_rounding)
-    elif is_glm5_next(config) and mamba_ssm_cache_dtype != torch.float32:
-        if mamba_ssm_cache_dtype in (torch.float16, torch.bfloat16):
-            logger.warning_once(
-                "GLM5-Next KDA recurrent state requires float32. "
-                f"Using float32 for mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}. "
-                "Set mamba_ssm_cache_dtype to 'auto' or 'float32'.",
-                key=f"glm5_next_kda_ssm_cache_dtype_{mamba_ssm_cache_dtype}")
-            return torch.float32
-        raise ValueError(
-            "GLM5-next KDA recurrent-state cache supports float32 only; "
-            f"got mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}. "
-            "Use 'auto' or 'float32'.")
-    return mamba_ssm_cache_dtype
+    return resolve_recurrent_state_dtype(config, fallback=fallback)
 
 
 def resolve_vocab_size(config) -> Optional[int]:
@@ -733,6 +701,7 @@ def build_mamba_kv_cache_params(config,
                                 head_dim,
                                 mamba_mask,
                                 target_full_attn_mask,
+                                family_provider=None,
                                 spec_config=None,
                                 quant_config=None) -> MambaKVCacheParams:
     """Normalize dtype and draft layout after model-owned geometry extraction."""
@@ -743,15 +712,14 @@ def build_mamba_kv_cache_params(config,
         from ..speculative.utils import get_num_spec_layers
         num_draft_layers = get_num_spec_layers(spec_config) or 0
 
-    mamba_ssm_cache_dtype = None
-    if quant_config is not None:
-        mamba_ssm_cache_dtype = _coerce_torch_dtype(
-            quant_config.mamba_ssm_cache_dtype)
-    if mamba_ssm_cache_dtype is None:
-        mamba_ssm_cache_dtype = resolve_auto_ssm_cache_dtype(
-            config, torch.bfloat16)
-    mamba_ssm_cache_dtype = normalize_kda_state_cache_dtype(
-        config, mamba_ssm_cache_dtype)
+    from ..models.modeling_utils import resolve_recurrent_state_dtype
+
+    mamba_ssm_cache_dtype = resolve_recurrent_state_dtype(
+        config,
+        getattr(quant_config, "mamba_ssm_cache_dtype", None),
+        getattr(quant_config, "mamba_ssm_stochastic_rounding", False),
+        family_provider=family_provider,
+    )
 
     return MambaKVCacheParams(
         state_size=state_size,

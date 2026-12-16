@@ -29,6 +29,10 @@ def get_nemotron_shortcut_cache_params(
     config: Any, *, spec_config: Any = None, quant_config: Any = None
 ) -> Any:
     """Express the packed Householder histories and one [head, V, K] state per GDP block."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.routing import (
+        recurrent_state_dtype,
+    )
+
     config = getattr(config, "text_config", None) or config
     attention, recurrent = get_nemotron_shortcut_layer_masks(config)
     value_width = config.gdp_num_heads * config.gdp_head_dim
@@ -45,6 +49,7 @@ def get_nemotron_shortcut_cache_params(
         head_dim=config.gdp_head_dim,
         mamba_mask=recurrent,
         target_full_attn_mask=attention,
+        family_provider=recurrent_state_dtype,
         spec_config=spec_config,
         quant_config=quant_config,
     )
