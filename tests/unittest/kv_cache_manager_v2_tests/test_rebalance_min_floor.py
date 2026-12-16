@@ -36,6 +36,7 @@ KV_BYTES = (
 NUM_LAYERS = 6  # layer 5 full attention, layers 0-4 sliding window (Gemma-3 pattern)
 FULL_LAYER, SWA_LAYER = 5, 0
 QUOTA = 256 << 20
+HOST_QUOTA = 8 << 20  # far too small for the pages a starved full-attention group evicts
 
 # One request at its last prefill chunk: the first of the two requests the executor passes after
 # clamping max_seq_len (without its one block of margin; the second is its last decode step).
@@ -56,7 +57,9 @@ def _floor_request(max_seq_len: int = MAX_SEQ_LEN, beam_width: int = 1) -> kvm.B
 
 
 class _Manager:
-    def __init__(self, pool_rebalance: kvm.PoolRebalanceConfig | None = None) -> None:
+    def __init__(
+        self, pool_rebalance: kvm.PoolRebalanceConfig | None = None, host_quota: int = 0
+    ) -> None:
         torch.zeros(1, device="cuda")  # the manager needs a current CUDA context
         layers = [
             kvm.AttentionLayerConfig(
@@ -68,7 +71,8 @@ class _Manager:
         ]
         config = kvm.KVCacheManagerConfig(
             tokens_per_block=TPB,
-            cache_tiers=[kvm.GpuCacheTierConfig(quota=QUOTA)],
+            cache_tiers=[kvm.GpuCacheTierConfig(quota=QUOTA)]
+            + ([kvm.HostCacheTierConfig(quota=host_quota)] if host_quota else []),
             layers=layers,
             max_util_for_resume=MAX_UTIL,
             # The executor's warmup constraint: one fresh context chunk.
@@ -183,11 +187,14 @@ class RebalanceMinFloorTest(unittest.TestCase):
     def test_adjust_that_throws_is_not_retried(self) -> None:
         """An adjust() that raises still uses up this target's one attempt.
 
-        A shrink that has to evict pages a suspended cache holds, with no lower level to evict
-        them to, raises OutOfPagesError. The executor only logs it, so need_adjustment must stay
-        false until the target is recomputed, or every check repeats the full rebalance pause.
+        A shrink that has to evict pages a suspended cache holds, with too little room in the host
+        tier for them, raises OutOfPagesError. The executor only logs it, so need_adjustment must
+        stay false until the target is recomputed, or every check repeats the full rebalance pause.
+        The host tier makes the shrink fail in eviction, after prepareForShrink, in every build:
+        with the GPU as the only tier it fails at the persistent-page check first, which raises a
+        RuntimeError instead when TLLM_DEBUG_MODE=1.
         """
-        m = _Manager()
+        m = _Manager(host_quota=HOST_QUOTA)
         cache = m.hold(MAX_SEQ_LEN)
         try:
             m.set_starving_target(m.full_pg)

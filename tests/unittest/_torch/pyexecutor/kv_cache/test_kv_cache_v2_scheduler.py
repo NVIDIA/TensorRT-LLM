@@ -7232,7 +7232,7 @@ class TestFreeUnadmitted:
 
         manager.free_unadmitted(_context_request(7))
 
-        assert closes.sampled == [7] and manager.impl.marks == []
+        assert closes.sampled == [7] and cast(_StatsExclusion, manager.impl).marks == []
         assert 7 not in manager.kv_cache_map
 
     def test_failed_free_keeps_the_cache_sampled(self) -> None:
