@@ -34,6 +34,7 @@ from tensorrt_llm._torch.modeling_v2.weight_layout.moe.gated_mlp import (
     build_unquantized_gated_mlp_layout,
 )
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.registry import build_moe_weight_layout
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import MoEWeightLayout
 from tensorrt_llm._torch.moe.core.cutlass.unquantized import (
     CutlassUnquantizedMoEWeights,
     pack_cutlass_unquantized_fc1_weight,
@@ -55,7 +56,7 @@ pytestmark = pytest.mark.cpu_only
 
 def test_cutlass_unquantized_moe_layout_and_fingerprint_checks() -> None:
     num_experts, hidden, inter = 2, 256, 128
-    layout = build_cutlass_unquantized_launch_layout(hidden, inter)
+    layout = build_cutlass_unquantized_launch_layout()
     registry_layout = build_moe_weight_layout(
         "cutlass_unquantized", hidden_size=hidden, inter_part=inter
     )
@@ -83,6 +84,10 @@ def test_cutlass_unquantized_moe_layout_and_fingerprint_checks() -> None:
         assert_cutlass_unquantized_weights_match_layout(
             replace(bundle, layout=gate_up_layout), layout
         )
+    with pytest.raises(AssertionError, match="layout must be MoEWeightLayout"):
+        assert_cutlass_unquantized_weights_match_layout(
+            bundle, cast(MoEWeightLayout, SimpleNamespace())
+        )
     with pytest.raises(AssertionError, match="weights.layout must be MoEWeightLayout"):
         assert_cutlass_unquantized_weights_match_layout(replace(bundle, layout=object()), layout)
     with pytest.raises(AssertionError, match="CutlassUnquantizedMoEWeights"):
@@ -101,7 +106,7 @@ def test_cutlass_unquantized_moe_layout_and_fingerprint_checks() -> None:
 
 def test_nvfp4_and_unquantized_gated_mlp_layouts_and_validation() -> None:
     hidden, inter = 256, 128
-    nvfp4_layout = build_nvfp4_gated_mlp_layout(hidden, inter)
+    nvfp4_layout = build_nvfp4_gated_mlp_layout()
     g = torch.Generator().manual_seed(202)
     gate_w = torch.randint(256, (inter, hidden // 2), dtype=torch.uint8, generator=g)
     up_w = torch.randint(256, (inter, hidden // 2), dtype=torch.uint8, generator=g)
@@ -117,8 +122,10 @@ def test_nvfp4_and_unquantized_gated_mlp_layouts_and_validation() -> None:
     )
 
     fc1_w = pack_nvfp4_gated_mlp_fc1_weight(gate_w, up_w)
+    assert torch.equal(fc1_w, torch.cat((gate_w, up_w), dim=0))
     fc1_s = pack_nvfp4_gated_mlp_fc1_scale(gate_s, up_s)
     fc2_w = pack_nvfp4_gated_mlp_fc2_weight(down_w)
+    assert torch.equal(fc2_w, down_w)
     fc2_s = pack_nvfp4_gated_mlp_fc2_scale(down_s)
 
     assert torch.equal(fc1_s, nvfp4_layout.fc1_scale.apply(torch.cat((gate_s, up_s), dim=0)))
@@ -151,7 +158,7 @@ def test_nvfp4_and_unquantized_gated_mlp_layouts_and_validation() -> None:
             nvfp4_layout,
         )
 
-    bf16_layout = build_unquantized_gated_mlp_layout(hidden, inter, act_dtype=torch.bfloat16)
+    bf16_layout = build_unquantized_gated_mlp_layout(act_dtype=torch.bfloat16)
     bf16_gate = torch.randn((inter, hidden), generator=g).bfloat16()
     bf16_up = torch.randn((inter, hidden), generator=g).bfloat16()
     bf16_down = torch.randn((hidden, inter), generator=g).bfloat16()
@@ -162,6 +169,8 @@ def test_nvfp4_and_unquantized_gated_mlp_layouts_and_validation() -> None:
         intermediate_size_per_partition=inter,
         layout=bf16_layout,
     )
+    assert torch.equal(bf16_bundle.fc1_weight, torch.cat((bf16_gate, bf16_up), dim=0).t())
+    assert torch.equal(bf16_bundle.fc2_weight, bf16_down.t())
     assert_unquantized_gated_mlp_weights_match_layout(bf16_bundle, bf16_layout)
     with pytest.raises(AssertionError, match="dense column-major"):
         assert_unquantized_gated_mlp_weights_match_layout(

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 import torch
@@ -27,7 +28,7 @@ from tensorrt_llm._torch.attention.core.mla import (
 
 from .. import transform as wt
 from ..common import ROW_MAJOR_2D
-from .spec import MlaWeightLayout, RegroupMlaKvB
+from .spec import MlaWeightLayout
 
 __all__ = [
     "assert_mla_attention_weights_match_layout",
@@ -45,50 +46,49 @@ def _identity_1d_transform(dtype: torch.dtype) -> wt.WeightTransform:
     return wt.WeightTransform(dtype, (), dtype)
 
 
+def _regroup_steps(h: int, k: int, v: int) -> tuple[wt.TransformPrimitive, ...]:
+    if k == v:
+        return (wt.ReshapePermute(((h, 2, k), (-1,)), (1, 0, 2, 3), preserve_shape=True),)
+    g = math.gcd(k, v)
+    per_head, k_chunks = (k + v) // g, k // g
+    perm = tuple(sorted(range(h * per_head), key=lambda i: i % per_head >= k_chunks))
+    return (
+        wt.ReshapePermute(((h * (k + v),), (-1,)), (0, 1)),
+        wt.LutPermute(perm, axis=-2, mode="chunks"),
+    )
+
+
 def build_mla_attention_weight_layout(
     *,
-    hidden_size: int,
     num_heads: int,
-    q_lora_rank: int | None,
-    kv_lora_rank: int,
     qk_nope_head_dim: int,
-    qk_rope_head_dim: int,
     v_head_dim: int,
+    has_q_lora: bool = True,
     dtype: torch.dtype = torch.bfloat16,
     kv_b_group_order: Literal["k_then_v", "interleaved"] = "k_then_v",
 ) -> MlaWeightLayout:
     """Build the post-TP ``MlaWeightLayout`` contract for rank-local MLA weights."""
-    if (
-        min(hidden_size, num_heads, kv_lora_rank, qk_nope_head_dim, qk_rope_head_dim, v_head_dim)
-        <= 0
-    ):
+    if min(num_heads, qk_nope_head_dim, v_head_dim) <= 0:
         raise ValueError(
-            "Expected positive MLA dimensions, got "
-            f"hidden={hidden_size}, heads={num_heads}, kv_lora={kv_lora_rank}, "
-            f"nope={qk_nope_head_dim}, rope={qk_rope_head_dim}, v={v_head_dim}"
+            "Expected positive (num_heads, qk_nope_head_dim, v_head_dim), got "
+            f"heads={num_heads}, nope={qk_nope_head_dim}, v={v_head_dim}"
         )
-    if q_lora_rank is not None and q_lora_rank <= 0:
-        raise ValueError(f"q_lora_rank must be positive when set, got {q_lora_rank}")
     if dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise TypeError(f"MLA attention layout requires bfloat16, float16, or float32, got {dtype}")
     if kv_b_group_order not in ("k_then_v", "interleaved"):
         raise ValueError(f"Unsupported kv_b_group_order {kv_b_group_order!r}")
 
     regroup_steps: tuple[wt.TransformPrimitive, ...] = (
-        (RegroupMlaKvB(num_heads, qk_nope_head_dim, v_head_dim),)
+        _regroup_steps(num_heads, qk_nope_head_dim, v_head_dim)
         if kv_b_group_order == "k_then_v"
         else (ROW_MAJOR_2D,)
     )
     return MlaWeightLayout(
         kv_b_group_order=kv_b_group_order,
         dtype=dtype,
-        q_lora_rank=q_lora_rank,
-        kv_lora_rank=kv_lora_rank,
-        qk_nope_head_dim=qk_nope_head_dim,
-        qk_rope_head_dim=qk_rope_head_dim,
-        v_head_dim=v_head_dim,
-        q_a_proj=_col_major_transform(dtype) if q_lora_rank is not None else None,
-        q_a_layernorm=_identity_1d_transform(dtype) if q_lora_rank is not None else None,
+        has_q_lora=has_q_lora,
+        q_a_proj=_col_major_transform(dtype) if has_q_lora else None,
+        q_a_layernorm=_identity_1d_transform(dtype) if has_q_lora else None,
         q_b_proj=_col_major_transform(dtype),
         kv_a_proj_with_mqa=_col_major_transform(dtype),
         kv_a_layernorm=_identity_1d_transform(dtype),
@@ -96,12 +96,12 @@ def build_mla_attention_weight_layout(
         kv_b_proj=wt.WeightTransform(dtype, (*regroup_steps, _COL_MAJOR_2D_VIEW), dtype),
         k_b_proj_trans=wt.WeightTransform(
             dtype,
-            (wt.StridedView("reshape", (num_heads, qk_nope_head_dim, kv_lora_rank)),),
+            (wt.StridedView("reshape", (num_heads, qk_nope_head_dim, -1)),),
             dtype,
         ),
         v_b_proj_trans=wt.WeightTransform(
             dtype,
-            (wt.StridedView("reshape", (num_heads, v_head_dim, kv_lora_rank)), _COL_MAJOR_2D_VIEW),
+            (wt.StridedView("reshape", (num_heads, v_head_dim, -1)), _COL_MAJOR_2D_VIEW),
             dtype,
         ),
         o_proj=_col_major_transform(dtype),
@@ -126,20 +126,12 @@ def assert_mla_attention_weights_match_layout(
                 f"MLA attention weight layout mismatch:\n{weights.layout.diff_summary(layout)}"
             )
 
-    assert weights.q_lora_rank == layout.q_lora_rank, (
-        f"q_lora_rank {weights.q_lora_rank} does not match layout {layout.q_lora_rank}"
+    assert layout.kv_b_group_order == "k_then_v", (
+        "MlaAttentionWeights requires regrouped 'k_then_v' kv_b storage, "
+        f"got expected layout order {layout.kv_b_group_order!r}"
     )
-    assert weights.kv_lora_rank == layout.kv_lora_rank, (
-        f"kv_lora_rank {weights.kv_lora_rank} does not match layout {layout.kv_lora_rank}"
-    )
-    assert weights.qk_nope_head_dim == layout.qk_nope_head_dim, (
-        f"qk_nope_head_dim {weights.qk_nope_head_dim} does not match layout {layout.qk_nope_head_dim}"
-    )
-    assert weights.qk_rope_head_dim == layout.qk_rope_head_dim, (
-        f"qk_rope_head_dim {weights.qk_rope_head_dim} does not match layout {layout.qk_rope_head_dim}"
-    )
-    assert weights.v_head_dim == layout.v_head_dim, (
-        f"v_head_dim {weights.v_head_dim} does not match layout {layout.v_head_dim}"
+    assert (weights.q_lora_rank is not None) == layout.has_q_lora, (
+        f"q_lora presence ({weights.q_lora_rank is not None}) does not match layout {layout.has_q_lora}"
     )
 
     hidden = weights.hidden_size

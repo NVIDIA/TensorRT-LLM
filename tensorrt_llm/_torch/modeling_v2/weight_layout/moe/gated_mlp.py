@@ -39,16 +39,8 @@ __all__ = [
 _NVFP4_SF_GROUP = 16
 
 
-def build_nvfp4_gated_mlp_layout(hidden_size: int, inter_part: int) -> MoEWeightLayout:
+def build_nvfp4_gated_mlp_layout() -> MoEWeightLayout:
     """Build the ``MoEWeightLayout`` contract for NVFP4 ``[gate ; up]`` shared/dense MLPs."""
-    if hidden_size <= 0 or inter_part <= 0:
-        raise ValueError(
-            f"Expected positive (hidden_size, inter_part), got ({hidden_size}, {inter_part})"
-        )
-    if hidden_size % _NVFP4_SF_GROUP or inter_part % _NVFP4_SF_GROUP:
-        raise ValueError(
-            f"NVFP4 gated MLP dimensions ({hidden_size}, {inter_part}) must divide by {_NVFP4_SF_GROUP}"
-        )
     weight = _transform(_U8, ROW_MAJOR_2D)
     scale = _transform(
         _FP8,
@@ -121,16 +113,10 @@ def assert_nvfp4_gated_mlp_weights_match_layout(
 
 
 def build_unquantized_gated_mlp_layout(
-    hidden_size: int,
-    inter_part: int,
     *,
     act_dtype: torch.dtype = _BF16,
 ) -> MoEWeightLayout:
     """Build the ``MoEWeightLayout`` contract for unquantized ``[gate ; up]`` shared MLPs."""
-    if hidden_size <= 0 or inter_part <= 0:
-        raise ValueError(
-            f"Expected positive (hidden_size, inter_part), got ({hidden_size}, {inter_part})"
-        )
     if act_dtype not in (_BF16, _FP16, _FP32):
         raise TypeError(
             f"Unquantized gated MLP requires bfloat16, float16, or float32, got {act_dtype}"

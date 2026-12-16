@@ -74,19 +74,13 @@ def _cutlass_unquantized(params: _LayoutParams) -> MoEWeightLayout:
 
 
 def build_cutlass_unquantized_launch_layout(
-    hidden_size: int,
-    inter_part: int,
     *,
     act_dtype: torch.dtype = _BF16,
     is_gated: bool = True,
     with_fc1_bias: bool = False,
     with_fc2_bias: bool = False,
 ) -> MoEWeightLayout:
-    """Build the post-TP ``MoEWeightLayout`` contract for CUTLASS unquantized MoE weights."""
-    if hidden_size <= 0 or inter_part <= 0:
-        raise ValueError(
-            f"Expected positive (hidden_size, inter_part), got ({hidden_size}, {inter_part})"
-        )
+    """Build the ``MoEWeightLayout`` contract for CUTLASS unquantized MoE weights."""
     if act_dtype not in (_BF16, _FP16):
         raise TypeError(f"Cutlass unquantized MoE requires bfloat16 or float16, got {act_dtype}")
     weight = _transform(act_dtype, ROW_MAJOR_2D)
@@ -106,11 +100,11 @@ def assert_cutlass_unquantized_weights_match_layout(
     weights: CutlassUnquantizedMoEWeights, layout: MoEWeightLayout
 ) -> None:
     """Assert that a ``CutlassUnquantizedMoEWeights`` bundle matches ``layout``'s contract."""
-    is_gated = layout.fc1_half_order != "single"
-    validate_cutlass_unquantized_packed_layout(weights, is_gated=is_gated)
     assert isinstance(layout, MoEWeightLayout), (
         f"layout must be MoEWeightLayout, got {type(layout).__name__}"
     )
+    is_gated = layout.fc1_half_order != "single"
+    validate_cutlass_unquantized_packed_layout(weights, is_gated=is_gated)
     if weights.layout is not None:
         assert isinstance(weights.layout, MoEWeightLayout), (
             f"weights.layout must be MoEWeightLayout, got {type(weights.layout).__name__}"

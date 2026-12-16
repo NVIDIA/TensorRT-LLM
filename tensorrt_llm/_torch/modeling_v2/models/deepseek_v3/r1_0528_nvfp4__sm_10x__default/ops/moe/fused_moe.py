@@ -172,6 +172,7 @@ class FusedMoe(OpWrapper):
         gated_slot_lora_ranks: Optional[torch.Tensor] = None,
         gated_slot_lora_weight_ptrs: Optional[torch.Tensor] = None,
         token_to_slot: Optional[torch.Tensor] = None,
+        *,
         weights: Optional[CutlassUnquantizedMoEWeights] = None,
     ) -> List[torch.Tensor]:
         """Run one MoE layer over pre-routed tokens.
@@ -268,8 +269,6 @@ class FusedMoe(OpWrapper):
             is_gated = activation_type == 5
             validate_cutlass_unquantized_packed_layout(weights, is_gated=is_gated)
             expected_layout = build_cutlass_unquantized_launch_layout(
-                weights.hidden_size,
-                weights.intermediate_size_per_partition,
                 act_dtype=weights.dtype,
                 is_gated=is_gated,
                 with_fc1_bias=weights.fc1_bias is not None,
@@ -298,15 +297,16 @@ class FusedMoe(OpWrapper):
         input: torch.Tensor,
         token_selected_experts: torch.Tensor,
         token_final_scales: Optional[torch.Tensor],
-        fc1_expert_weights: torch.Tensor,
+        fc1_expert_weights: Optional[torch.Tensor] = None,
         fc1_expert_biases: Optional[torch.Tensor] = None,
-        fc2_expert_weights: torch.Tensor = None,
+        fc2_expert_weights: Optional[torch.Tensor] = None,
         fc2_expert_biases: Optional[torch.Tensor] = None,
         output_dtype: torch.dtype = torch.bfloat16,
         quant_scales: Optional[List[torch.Tensor]] = None,
         *unused_args: object,
         ep_size: int = 1,
         ep_rank: int = 0,
+        weights: Optional[CutlassUnquantizedMoEWeights] = None,
         **unused_kwargs: object,
     ) -> torch.Tensor:
         """What the op computes, in plain torch, fp32 through both GEMMs.
@@ -321,6 +321,12 @@ class FusedMoe(OpWrapper):
         and everything outside contributes nothing, which is how expert
         parallelism tiles the routing space.
         """
+        if weights is not None:
+            fc1_expert_weights = weights.fc1_weight
+            fc2_expert_weights = weights.fc2_weight
+        assert fc1_expert_weights is not None and fc2_expert_weights is not None, (
+            "fc1_expert_weights and fc2_expert_weights (or weights bundle) are required"
+        )
         num_tokens, hidden = input.shape
         num_local = fc1_expert_weights.shape[0]
         out = torch.zeros(num_tokens, hidden, dtype=torch.float32, device=input.device)

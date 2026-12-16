@@ -520,13 +520,10 @@ class MlaAttentionWeightsSpec:
     def build_layout(self, d: SimpleNamespace) -> MlaWeightLayout:
         """Build the post-TP ``MlaWeightLayout`` contract for rank-local MLA layers."""
         return build_mla_attention_weight_layout(
-            hidden_size=d.hidden,
             num_heads=d.heads,
-            q_lora_rank=d.q_lora,
-            kv_lora_rank=d.kv_lora,
             qk_nope_head_dim=d.nope,
-            qk_rope_head_dim=d.rope_dim,
             v_head_dim=d.v_dim,
+            has_q_lora=d.q_lora is not None,
             dtype=d.dtype,
         )
 
@@ -622,9 +619,9 @@ class Nvfp4GatedMlpWeightsSpec:
             ),
         )
 
-    def build_layout(self, *, hidden: int, inter: int) -> MoEWeightLayout:
-        """Build the post-TP ``MoEWeightLayout`` contract for NVFP4 ``[gate ; up]`` MLPs."""
-        return build_nvfp4_gated_mlp_layout(hidden, inter)
+    def build_layout(self) -> MoEWeightLayout:
+        """Build the ``MoEWeightLayout`` contract for NVFP4 ``[gate ; up]`` MLPs."""
+        return build_nvfp4_gated_mlp_layout()
 
     def bind_layer(
         self,
@@ -635,9 +632,9 @@ class Nvfp4GatedMlpWeightsSpec:
         """Bind layer `layer_idx`'s dense MLP or shared-expert NVFP4 bundle."""
         is_dense = layer_idx < d.dense_layers
         inter = d.dense_inter if is_dense else d.shared_inter
-        mlp_layout = getattr(d, "dense_mlp_layout" if is_dense else "shared_mlp_layout", None)
+        mlp_layout = getattr(d, "mlp_layout", None)
         if mlp_layout is None:
-            mlp_layout = self.build_layout(hidden=d.hidden, inter=inter)
+            mlp_layout = self.build_layout()
         isc1 = w[f"l{layer_idx}_{self.key}_isc1"]
         isc2 = w[f"l{layer_idx}_{self.key}_isc2"]
         mlp = Nvfp4GatedMlpWeights(
@@ -685,13 +682,9 @@ class MtpMoEWeightsSpec:
             ),
         )
 
-    def build_launch_layout(
-        self, *, hidden: int, moe_inter: int, dtype: torch.dtype = torch.bfloat16
-    ) -> MoEWeightLayout:
-        """Build the post-TP ``MoEWeightLayout`` contract for BF16 MTP routed experts."""
+    def build_launch_layout(self, *, dtype: torch.dtype = torch.bfloat16) -> MoEWeightLayout:
+        """Build the ``MoEWeightLayout`` contract for BF16 MTP routed experts."""
         return build_cutlass_unquantized_launch_layout(
-            hidden,
-            moe_inter,
             act_dtype=dtype,
             is_gated=True,
             with_fc1_bias=False,
@@ -707,9 +700,7 @@ class MtpMoEWeightsSpec:
         """Bind MTP layer `layer_idx`'s BF16 routed-expert bundle and layout contract."""
         launch_layout = getattr(d, "mtp_moe_launch_layout", None)
         if launch_layout is None:
-            launch_layout = self.build_launch_layout(
-                hidden=d.hidden, moe_inter=d.moe_inter, dtype=d.dtype
-            )
+            launch_layout = self.build_launch_layout(dtype=d.dtype)
         moe = CutlassUnquantizedMoEWeights(
             fc1_weight=w[f"l{layer_idx}_{self.fc1_weight_name}"],
             fc2_weight=w[f"l{layer_idx}_{self.fc2_weight_name}"],
@@ -753,11 +744,9 @@ class MtpSharedMlpWeightsSpec:
             ),
         )
 
-    def build_layout(
-        self, *, hidden: int, shared_inter: int, dtype: torch.dtype = torch.bfloat16
-    ) -> MoEWeightLayout:
-        """Build the post-TP ``MoEWeightLayout`` contract for the BF16 MTP shared expert."""
-        return build_unquantized_gated_mlp_layout(hidden, shared_inter, act_dtype=dtype)
+    def build_layout(self, *, dtype: torch.dtype = torch.bfloat16) -> MoEWeightLayout:
+        """Build the ``MoEWeightLayout`` contract for the BF16 MTP shared expert."""
+        return build_unquantized_gated_mlp_layout(act_dtype=dtype)
 
     def bind_layer(
         self,
@@ -768,9 +757,7 @@ class MtpSharedMlpWeightsSpec:
         """Bind MTP layer `layer_idx`'s BF16 shared-expert bundle and layout contract."""
         shared_layout = getattr(d, "mtp_shared_layout", None)
         if shared_layout is None:
-            shared_layout = self.build_layout(
-                hidden=d.hidden, shared_inter=d.shared_inter, dtype=d.dtype
-            )
+            shared_layout = self.build_layout(dtype=d.dtype)
         shared = bind_unquantized_gated_mlp_weights(
             fc1_gate_up=w[f"l{layer_idx}_{self.fc1_weight_name}"],
             fc2_down=w[f"l{layer_idx}_{self.fc2_weight_name}"],
@@ -1306,36 +1293,22 @@ class DeepseekV3DefaultWeights:
         heads = heads_total // attn_tp
         dtype = core.model_config.torch_dtype
         attn_layout = build_mla_attention_weight_layout(
-            hidden_size=cfg.hidden_size,
             num_heads=heads,
-            q_lora_rank=cfg.q_lora_rank,
-            kv_lora_rank=cfg.kv_lora_rank,
             qk_nope_head_dim=cfg.qk_nope_head_dim,
-            qk_rope_head_dim=cfg.qk_rope_head_dim,
             v_head_dim=cfg.v_head_dim,
+            has_q_lora=cfg.q_lora_rank is not None,
             dtype=dtype,
         )
-        dense_mlp_layout = self.MLP_SPEC.build_layout(hidden=cfg.hidden_size, inter=dense_inter)
-        shared_mlp_layout = self.MLP_SPEC.build_layout(hidden=cfg.hidden_size, inter=shared_inter)
+        mlp_layout = self.MLP_SPEC.build_layout()
         moe_launch_layout = (
             self.MOE_SPEC.build_launch_layout(hidden=cfg.hidden_size, moe_inter=moe_inter)
             if cfg.hidden_size % 256 == 0
             else None
         )
         mtp_moe_launch_layout = (
-            self.MTP_MOE_SPEC.build_launch_layout(
-                hidden=cfg.hidden_size, moe_inter=moe_inter, dtype=dtype
-            )
-            if mtp_enabled
-            else None
+            self.MTP_MOE_SPEC.build_launch_layout(dtype=dtype) if mtp_enabled else None
         )
-        mtp_shared_layout = (
-            self.MTP_SHARED_SPEC.build_layout(
-                hidden=cfg.hidden_size, shared_inter=shared_inter, dtype=dtype
-            )
-            if mtp_enabled
-            else None
-        )
+        mtp_shared_layout = self.MTP_SHARED_SPEC.build_layout(dtype=dtype) if mtp_enabled else None
         return SimpleNamespace(
             num_layers=cfg.num_hidden_layers,
             hidden=cfg.hidden_size,
@@ -1362,8 +1335,7 @@ class DeepseekV3DefaultWeights:
             moe_tp_rank=m.moe_tp_rank,
             moe_inter=moe_inter,
             attn_layout=attn_layout,
-            dense_mlp_layout=dense_mlp_layout,
-            shared_mlp_layout=shared_mlp_layout,
+            mlp_layout=mlp_layout,
             moe_launch_layout=moe_launch_layout,
             mtp_moe_launch_layout=mtp_moe_launch_layout,
             mtp_shared_layout=mtp_shared_layout,

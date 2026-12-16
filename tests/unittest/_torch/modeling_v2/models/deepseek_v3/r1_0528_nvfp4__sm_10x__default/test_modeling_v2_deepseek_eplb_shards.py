@@ -535,9 +535,9 @@ def test_r1_layer_and_mtp_bind_attention_mlp_and_moe_layouts(nvfp4_layer, monkey
     assert layers[0].attn.layout is d.attn_layout
     assert layers[0].attn.k_b_proj_trans.data_ptr() == core.w["l0_kvb"].data_ptr()
     assert isinstance(layers[0].mlp, Nvfp4GatedMlpWeights)
-    assert layers[0].mlp.layout is d.dense_mlp_layout
+    assert layers[0].mlp.layout is d.mlp_layout
     assert isinstance(layers[i].mlp, Nvfp4GatedMlpWeights)
-    assert layers[i].mlp.layout is d.shared_mlp_layout
+    assert layers[i].mlp.layout is d.mlp_layout
 
     # MTP attention, bf16 routed experts, and bf16 shared expert carry their layout contracts.
     mtp = M._mtp_views(core)
@@ -560,13 +560,10 @@ def test_r1_layer_and_mtp_bind_attention_mlp_and_moe_layouts(nvfp4_layer, monkey
         attn=replace(
             layers[0].attn,
             layout=build_mla_attention_weight_layout(
-                hidden_size=d.hidden,
                 num_heads=d.heads,
-                q_lora_rank=d.q_lora,
-                kv_lora_rank=d.kv_lora,
                 qk_nope_head_dim=d.nope,
-                qk_rope_head_dim=d.rope_dim,
                 v_head_dim=d.v_dim,
+                has_q_lora=d.q_lora is not None,
                 dtype=d.dtype,
                 kv_b_group_order="interleaved",
             ),
@@ -576,7 +573,7 @@ def test_r1_layer_and_mtp_bind_attention_mlp_and_moe_layouts(nvfp4_layer, monkey
         M._validate_core_weight_contracts(core, [bad_attn, *layers[1:]])
 
     bad_mlp = layers[0]._replace(
-        mlp=replace(layers[0].mlp, layout=replace(d.dense_mlp_layout, fc1_half_order="up_gate")),
+        mlp=replace(layers[0].mlp, layout=replace(d.mlp_layout, fc1_half_order="up_gate")),
     )
     with pytest.raises(AssertionError, match="NVFP4 gated MLP weight layout mismatch"):
         M._validate_core_weight_contracts(core, [bad_mlp, *layers[1:]])

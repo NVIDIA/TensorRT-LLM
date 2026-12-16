@@ -903,10 +903,9 @@ def _validate_core_weight_contracts(
 ) -> None:
     """Verify every trunk and MTP Attention, MLP, and MoE bundle against its layout contract."""
     d = core.dims
-    for i, layer in enumerate(layer_weights):
+    for layer in layer_weights:
         assert_mla_attention_weights_match_layout(layer.attn, d.attn_layout)
-        mlp_layout = d.dense_mlp_layout if i < d.dense_layers else d.shared_mlp_layout
-        assert_nvfp4_gated_mlp_weights_match_layout(layer.mlp, mlp_layout)
+        assert_nvfp4_gated_mlp_weights_match_layout(layer.mlp, d.mlp_layout)
         if layer.moe is not None:
             assert_trtllm_gen_nvfp4_weights_match_layout(layer.moe, d.moe_launch_layout)
     if core._mtp is not None:

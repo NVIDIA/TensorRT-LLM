@@ -12,11 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Attention-specific layout data structures and pure-PyTorch primitives."""
+"""Attention-specific layout data structures."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -26,68 +25,18 @@ from .. import transform as wt
 
 __all__ = [
     "MlaWeightLayout",
-    "RegroupMlaKvB",
 ]
 
 _KvBGroupOrder = Literal["k_then_v", "interleaved"]
 
 
 @dataclass(frozen=True)
-class RegroupMlaKvB:
-    """Regroup ``[H * (nope + v), kv_lora]`` per-head ``[k_nope | v]`` into
-    ``[H * nope ; H * v, kv_lora]``."""
-
-    num_heads: int
-    qk_nope_head_dim: int
-    v_head_dim: int
-
-    def __post_init__(self) -> None:
-        if min(self.num_heads, self.qk_nope_head_dim, self.v_head_dim) <= 0:
-            raise ValueError(
-                "RegroupMlaKvB dimensions must be positive, got "
-                f"({self.num_heads}, {self.qk_nope_head_dim}, {self.v_head_dim})"
-            )
-
-    def apply(
-        self, x: torch.Tensor, ctx: Mapping[str, float | torch.Tensor] | None = None
-    ) -> torch.Tensor:
-        del ctx
-        expected_rows = self.num_heads * (self.qk_nope_head_dim + self.v_head_dim)
-        if x.ndim < 2 or x.size(-2) != expected_rows:
-            raise ValueError(
-                f"RegroupMlaKvB expected axis -2 of size {expected_rows}, got shape {tuple(x.shape)}"
-            )
-        pre = x.shape[:-2]
-        kv_lora = x.size(-1)
-        t3 = x.reshape(*pre, self.num_heads, self.qk_nope_head_dim + self.v_head_dim, kv_lora)
-        k_half = t3[..., : self.qk_nope_head_dim, :].reshape(
-            *pre, self.num_heads * self.qk_nope_head_dim, kv_lora
-        )
-        v_half = t3[..., self.qk_nope_head_dim :, :].reshape(
-            *pre, self.num_heads * self.v_head_dim, kv_lora
-        )
-        return torch.cat((k_half, v_half), dim=-2).contiguous()
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "op": "RegroupMlaKvB",
-            "num_heads": self.num_heads,
-            "qk_nope_head_dim": self.qk_nope_head_dim,
-            "v_head_dim": self.v_head_dim,
-        }
-
-
-@dataclass(frozen=True)
 class MlaWeightLayout:
-    """Reference recipes for one rank's MLA attention projections and absorption views."""
+    """Reference recipes for MLA attention projections and absorption views."""
 
     kv_b_group_order: _KvBGroupOrder
     dtype: torch.dtype
-    q_lora_rank: int | None
-    kv_lora_rank: int
-    qk_nope_head_dim: int
-    qk_rope_head_dim: int
-    v_head_dim: int
+    has_q_lora: bool
     q_a_proj: wt.WeightTransform | None
     q_a_layernorm: wt.WeightTransform | None
     q_b_proj: wt.WeightTransform
@@ -117,11 +66,7 @@ class MlaWeightLayout:
         return {
             "kv_b_group_order": self.kv_b_group_order,
             "dtype": str(self.dtype).removeprefix("torch."),
-            "q_lora_rank": self.q_lora_rank,
-            "kv_lora_rank": self.kv_lora_rank,
-            "qk_nope_head_dim": self.qk_nope_head_dim,
-            "qk_rope_head_dim": self.qk_rope_head_dim,
-            "v_head_dim": self.v_head_dim,
+            "has_q_lora": self.has_q_lora,
             **{
                 name: None if tf is None else tf.to_dict()
                 for name, tf in self._transforms().items()

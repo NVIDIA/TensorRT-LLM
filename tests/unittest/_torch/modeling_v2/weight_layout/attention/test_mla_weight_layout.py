@@ -94,13 +94,10 @@ def test_mla_layout_pack_and_bind_match_reference(
         v_dim=v_dim,
     )
     layout = build_mla_attention_weight_layout(
-        hidden_size=hidden,
         num_heads=heads,
-        q_lora_rank=q_lora,
-        kv_lora_rank=kv_lora,
         qk_nope_head_dim=nope,
-        qk_rope_head_dim=rope,
         v_head_dim=v_dim,
+        has_q_lora=q_lora is not None,
     )
     kv_b_raw = tensors["kv_b_raw"]
     assert kv_b_raw is not None
@@ -132,6 +129,22 @@ def test_mla_layout_pack_and_bind_match_reference(
     )
     assert_mla_attention_weights_match_layout(bundle, layout)
 
+    if q_lora is None:
+        assert bundle.q_a_proj is None and bundle.q_a_layernorm is None
+    else:
+        assert bundle.q_a_proj is not None and bundle.q_a_layernorm is not None
+        assert tensors["q_a_proj"] is not None and tensors["q_a_layernorm"] is not None
+        assert torch.equal(bundle.q_a_proj, tensors["q_a_proj"].t())
+        assert torch.equal(bundle.q_a_layernorm, tensors["q_a_layernorm"])
+    assert tensors["q_b_proj"] is not None
+    assert tensors["kv_a_proj_with_mqa"] is not None
+    assert tensors["kv_a_layernorm"] is not None
+    assert tensors["o_proj"] is not None
+    assert torch.equal(bundle.q_b_proj, tensors["q_b_proj"].t())
+    assert torch.equal(bundle.kv_a_proj_with_mqa, tensors["kv_a_proj_with_mqa"].t())
+    assert torch.equal(bundle.kv_a_layernorm, tensors["kv_a_layernorm"])
+    assert torch.equal(bundle.o_proj, tensors["o_proj"].t())
+
     # Zero-copy absorption views agree with the two regrouped halves of kv_b_proj.
     raw3 = kv_b_raw.reshape(heads, nope + v_dim, kv_lora)
     assert torch.equal(bundle.k_b_proj_trans, raw3[:, :nope, :])
@@ -162,7 +175,12 @@ def test_mla_validation_rejects_bad_bundles_strides_and_fingerprints() -> None:
     tensors = _make_mla_tensors(
         hidden=256, heads=8, q_lora=64, kv_lora=64, nope=16, rope=8, v_dim=16
     )
-    layout = build_mla_attention_weight_layout(**dims)
+    layout = build_mla_attention_weight_layout(
+        num_heads=8,
+        qk_nope_head_dim=16,
+        v_head_dim=16,
+        has_q_lora=True,
+    )
     kv_b_regrouped = pack_mla_kv_b_proj(
         tensors["kv_b_raw"], num_heads=8, qk_nope_head_dim=16, v_head_dim=16, kv_lora_rank=64
     )
@@ -207,8 +225,15 @@ def test_mla_validation_rejects_bad_bundles_strides_and_fingerprints() -> None:
         )
 
     # Interleaved vs k_then_v kv_b_proj shares identical tensor shapes; only the attached
-    # MlaWeightLayout fingerprint catches the regrouping mismatch.
-    interleaved_layout = build_mla_attention_weight_layout(**dims, kv_b_group_order="interleaved")
+    # MlaWeightLayout fingerprint catches the regrouping mismatch, and untagged bundles
+    # are rejected when validated against an expected interleaved layout.
+    interleaved_layout = build_mla_attention_weight_layout(
+        num_heads=8,
+        qk_nope_head_dim=16,
+        v_head_dim=16,
+        has_q_lora=True,
+        kv_b_group_order="interleaved",
+    )
     assert isinstance(layout, MlaWeightLayout)
     assert layout.fingerprint() != interleaved_layout.fingerprint()
     assert "kv_b_group_order" in layout.diff_summary(interleaved_layout)
@@ -216,5 +241,33 @@ def test_mla_validation_rejects_bad_bundles_strides_and_fingerprints() -> None:
         assert_mla_attention_weights_match_layout(
             replace(bundle, layout=interleaved_layout), layout
         )
+    with pytest.raises(AssertionError, match="requires regrouped 'k_then_v'"):
+        assert_mla_attention_weights_match_layout(replace(bundle, layout=None), interleaved_layout)
     with pytest.raises(AssertionError, match="weights.layout must be MlaWeightLayout"):
         assert_mla_attention_weights_match_layout(replace(bundle, layout=object()), layout)
+
+    # MlaWeightLayout stays invariant across hidden_size, q_lora_rank, kv_lora_rank, and rope_dim.
+    wider_tensors = _make_mla_tensors(
+        hidden=512, heads=8, q_lora=128, kv_lora=96, nope=16, rope=12, v_dim=16
+    )
+    wider_kv_b = pack_mla_kv_b_proj(
+        wider_tensors["kv_b_raw"], num_heads=8, qk_nope_head_dim=16, v_head_dim=16, kv_lora_rank=96
+    )
+    wider_bundle = bind_mla_attention_weights(
+        q_a_proj=wider_tensors["q_a_proj"],
+        q_a_layernorm=wider_tensors["q_a_layernorm"],
+        q_b_proj=wider_tensors["q_b_proj"],
+        kv_a_proj_with_mqa=wider_tensors["kv_a_proj_with_mqa"],
+        kv_a_layernorm=wider_tensors["kv_a_layernorm"],
+        kv_b_regrouped=wider_kv_b,
+        o_proj=wider_tensors["o_proj"],
+        hidden_size=512,
+        num_heads=8,
+        q_lora_rank=128,
+        kv_lora_rank=96,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=12,
+        v_head_dim=16,
+        layout=layout,
+    )
+    assert_mla_attention_weights_match_layout(wider_bundle, layout)
