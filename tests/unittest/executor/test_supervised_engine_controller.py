@@ -2395,28 +2395,38 @@ def test_mpi_comm_shared_pool_shutdown_waits_for_concurrent_rank0_submit(monkeyp
     comm_session.mpi_pool = FakePool()
 
     t_sub = threading.Thread(target=lambda: comm_session.submit(lambda: None), daemon=True)
-    t_sub.start()
-    assert in_worker_submit.wait(3)
+    t_sd: threading.Thread | None = None
+    try:
+        t_sub.start()
+        assert in_worker_submit.wait(3)
 
-    def do_shutdown():
-        comm_session.shutdown(wait=True)
-        shutdown_done.set()
+        def do_shutdown():
+            comm_session.shutdown(wait=True)
+            shutdown_done.set()
 
-    t_sd = threading.Thread(target=do_shutdown, daemon=True)
-    t_sd.start()
-    assert shutdown_waiting_on_lock.wait(3)
-    release_worker_submit.set()
-    t_sub.join(timeout=3)
-    assert not t_sub.is_alive()
-    # Shutdown must enter futures_wait with the still-pending rank0_future.
-    assert futures_wait_entered.wait(3)
-    assert waited_futures and rank0_future in waited_futures[0]
-    assert not rank0_future.done()
-    assert not shutdown_done.is_set()
-    rank0_future.set_result(None)
-    assert shutdown_done.wait(3)
-    t_sd.join(timeout=3)
-    assert not t_sd.is_alive()
+        t_sd = threading.Thread(target=do_shutdown, daemon=True)
+        t_sd.start()
+        assert shutdown_waiting_on_lock.wait(3)
+        release_worker_submit.set()
+        t_sub.join(timeout=3)
+        assert not t_sub.is_alive()
+        # Shutdown must enter futures_wait with the still-pending rank0_future.
+        assert futures_wait_entered.wait(3)
+        assert waited_futures and rank0_future in waited_futures[0]
+        assert not rank0_future.done()
+        assert not shutdown_done.is_set()
+        rank0_future.set_result(None)
+        assert shutdown_done.wait(3)
+        t_sd.join(timeout=3)
+        assert not t_sd.is_alive()
+    finally:
+        release_worker_submit.set()
+        if not rank0_future.done():
+            rank0_future.set_result(None)
+        if t_sub.ident is not None:
+            t_sub.join(timeout=3)
+        if t_sd is not None and t_sd.ident is not None:
+            t_sd.join(timeout=3)
 
 
 @pytest.mark.parametrize("external_dir", [False, True])
@@ -3351,30 +3361,39 @@ def test_mpi_comm_concurrent_shutdown_wait_blocks_until_rank0_futures_done():
     t1 = threading.Thread(
         target=lambda: (comm_session.shutdown(wait=True), caller1_done.set()), daemon=True
     )
-    t1.start()
-    # Wait until caller 1 has transitioned _shutting_down under lock.
-    deadline = time.monotonic() + 3.0
-    while not comm_session._shutting_down and time.monotonic() < deadline:
-        time.sleep(0.005)
-    assert comm_session._shutting_down
+    t2: threading.Thread | None = None
+    try:
+        t1.start()
+        # Wait until caller 1 has transitioned _shutting_down under lock.
+        deadline = time.monotonic() + 3.0
+        while not comm_session._shutting_down and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert comm_session._shutting_down
 
-    # wait=False returns immediately.
-    comm_session.shutdown(wait=False)
+        # wait=False returns immediately.
+        comm_session.shutdown(wait=False)
 
-    # Concurrent wait=True blocks until rank0_future completes.
-    t2 = threading.Thread(
-        target=lambda: (comm_session.shutdown(wait=True), caller2_done.set()), daemon=True
-    )
-    t2.start()
-    assert wait_started.wait(3)
-    assert not caller1_done.is_set()
-    assert not caller2_done.is_set()
+        # Concurrent wait=True blocks until rank0_future completes.
+        t2 = threading.Thread(
+            target=lambda: (comm_session.shutdown(wait=True), caller2_done.set()), daemon=True
+        )
+        t2.start()
+        assert wait_started.wait(3)
+        assert not caller1_done.is_set()
+        assert not caller2_done.is_set()
 
-    rank0_future.set_result(None)
-    assert caller1_done.wait(3)
-    assert caller2_done.wait(3)
-    t1.join(timeout=3)
-    t2.join(timeout=3)
+        rank0_future.set_result(None)
+        assert caller1_done.wait(3)
+        assert caller2_done.wait(3)
+        t1.join(timeout=3)
+        t2.join(timeout=3)
+    finally:
+        if not rank0_future.done():
+            rank0_future.set_result(None)
+        if t1.ident is not None:
+            t1.join(timeout=3)
+        if t2 is not None and t2.ident is not None:
+            t2.join(timeout=3)
 
 
 def test_supervised_dead_marker_uses_full_epoch_digest():
@@ -3424,15 +3443,23 @@ def test_supervised_dead_marker_uses_full_epoch_digest():
 
         attach_b = ctrl_b.build_attach_info(lane_id=0)
         attach_b.pop("dead_marker_path", None)
-        proxy_b = GenerationExecutorFrontendProxy(attach_b, frontend_id=0)
+        worker_b = _Worker()
+        worker_b.supervised_config = cfg_b
+        server_b = ZmqControlServer(worker_b, cfg_b.control_addr, cfg_b.rpc_hmac_key)
+        server_b.prepare_metadata()
+        server_b.start()
+        proxy_b: GenerationExecutorFrontendProxy | None = None
         try:
+            proxy_b = GenerationExecutorFrontendProxy(attach_b, frontend_id=0)
             assert proxy_b._engine_dead_marker == ctrl_b._dead_marker_path()
             assert proxy_b.check_health() is True
             assert proxy_b._fatal_error is None
             assert ctrl_b._write_dead_marker(1, b"engine B stopped")
             assert proxy_b.check_health() is False
         finally:
-            proxy_b.shutdown()
+            if proxy_b is not None:
+                proxy_b.shutdown()
+            server_b.close()
 
 
 def test_mpi_sessions_wait_false_then_concurrent_wait_true_blocks_all_waiters():
@@ -3625,7 +3652,7 @@ def test_mpi_sessions_new_instance_concurrent_first_shutdown():
 
     for cls in (MpiPoolSession, MpiCommSession):
         barrier = threading.Barrier(4)
-        session = cls.__new__(cls)
+        session: Any = cls.__new__(cls)
         session.n_workers = 2
         session._shutting_down = False
         if cls is MpiPoolSession:
@@ -3670,7 +3697,7 @@ def test_mpi_sessions_concurrent_shutdown_propagates_teardown_error():
                 assert release.wait(5)
                 raise RuntimeError("pool teardown boom")
 
-        session = cls.__new__(cls)
+        session: Any = cls.__new__(cls)
         session.n_workers = 2
         session._shutting_down = False
         if cls is MpiPoolSession:
@@ -3756,91 +3783,168 @@ def test_mpi_comm_abandon_wakes_in_flight_rank0_wait_without_abort():
 
     # Phase 2: shutdown_abort() becomes wait-owner and blocks on pending_rank0.
     wait_entered = threading.Event()
+    shutdown_returned = threading.Event()
+    watchdog_entered = threading.Event()
+    release_watchdog = threading.Event()
+    watchdog_done = threading.Event()
     orig_wait = comm_session._wait_rank0_futures
+    orig_shutdown = comm_session.shutdown
+    orig_abort_on_timeout = comm_session._abort_on_timeout
 
     def _observed_wait(futs):
         wait_entered.set()
         return orig_wait(futs)
 
+    def _observed_shutdown(wait=True):
+        try:
+            return orig_shutdown(wait=wait)
+        finally:
+            if threading.current_thread() is t:
+                shutdown_returned.set()
+
+    def _gated_abort_on_timeout(fut, timeout, reason=None):
+        watchdog_entered.set()
+        assert release_watchdog.wait(5)
+        try:
+            return orig_abort_on_timeout(fut, 0.0, reason)
+        finally:
+            watchdog_done.set()
+
     comm_session._wait_rank0_futures = _observed_wait
+    comm_session.shutdown = _observed_shutdown
+    comm_session._abort_on_timeout = _gated_abort_on_timeout
     sd_done = threading.Event()
     t = threading.Thread(
-        target=lambda: (comm_session.shutdown_abort(grace=0.4), sd_done.set()), daemon=True
+        target=lambda: (comm_session.shutdown_abort(grace=5.0), sd_done.set()), daemon=True
     )
-    t.start()
-    assert wait_entered.wait(3)
-    assert not sd_done.is_set()
+    try:
+        t.start()
+        assert wait_entered.wait(3)
+        assert watchdog_entered.wait(3)
+        assert not shutdown_returned.is_set()
 
-    # Phase 3: concurrent abandon() must wake the blocked wait-owner before grace expires.
-    comm_session.abandon()
-    assert sd_done.wait(3)
-    assert not abort_called.wait(0.5)
-    t.join(timeout=3)
+        # Phase 3: concurrent abandon() must wake the blocked wait-owner before watchdog fires.
+        comm_session.abandon()
+        assert shutdown_returned.wait(3)
+        assert not pending_rank0.done()
+        release_watchdog.set()
+        assert watchdog_done.wait(3)
+        assert sd_done.wait(3)
+        t.join(timeout=3)
+        assert not t.is_alive()
+        assert not abort_called.is_set()
+    finally:
+        release_watchdog.set()
+        if not pending_rank0.done():
+            pending_rank0.set_result(None)
+        t.join(timeout=3)
+        comm_session._wait_rank0_futures = orig_wait
+        comm_session.shutdown = orig_shutdown
+        comm_session._abort_on_timeout = orig_abort_on_timeout
 
 
-def test_mpi_sessions_abandon_during_join_deregisters_saved_manager_thread(monkeypatch):
+@pytest.mark.parametrize("session_cls_name", ["MpiPoolSession", "MpiCommSession"])
+def test_mpi_sessions_abandon_during_join_deregisters_saved_manager_thread(
+    monkeypatch, session_cls_name
+):
     """abandon() during a wedged join must wake shutdown_abort() cleanly and deregister the saved manager thread."""
     import sys
 
     from tensorrt_llm.executor.mpi_session import MpiCommSession, MpiPoolSession
 
-    for cls in (MpiPoolSession, MpiCommSession):
-        fake_reg: dict[object, int] = {}
-        monkeypatch.setitem(
-            sys.modules, "mpi4py.futures._lib", SimpleNamespace(THREADS_QUEUES=fake_reg)
-        )
-        join_entered = threading.Event()
-        join_release = threading.Event()
-        fake_thread = object()
-        fake_reg[fake_thread] = 1
+    cls = MpiPoolSession if session_cls_name == "MpiPoolSession" else MpiCommSession
+    fake_reg: dict[object, int] = {}
+    monkeypatch.setitem(
+        sys.modules, "mpi4py.futures._lib", SimpleNamespace(THREADS_QUEUES=fake_reg)
+    )
+    join_entered = threading.Event()
+    join_release = threading.Event()
+    shutdown_returned = threading.Event()
+    watchdog_entered = threading.Event()
+    release_watchdog = threading.Event()
+    watchdog_done = threading.Event()
+    fake_thread = object()
+    fake_reg[fake_thread] = 1
 
-        class _WedgedClearingJoinPool:
-            def __init__(self):
-                self._pool = SimpleNamespace(thread=fake_thread)
+    class _WedgedClearingJoinPool:
+        def __init__(self):
+            self._pool = SimpleNamespace(thread=fake_thread)
 
-            def shutdown(self, wait=True):
-                if not wait:
-                    return
-                # Match mpi4py: clear self._pool BEFORE blocking in pool.join().
-                self._pool = None
-                join_entered.set()
-                join_release.wait(10)
+        def shutdown(self, wait=True):
+            if not wait:
+                return
+            # Match mpi4py: clear self._pool BEFORE blocking in pool.join().
+            self._pool = None
+            join_entered.set()
+            join_release.wait(10)
 
-        session = cls.__new__(cls)
-        session.n_workers = 2
-        session._shutting_down = False
-        abort_called = threading.Event()
-        session.abort = abort_called.set
-        if cls is MpiPoolSession:
-            session._wait_shutdown = False
-            session._pool_dead = False
-            session.mpi_pool = _WedgedClearingJoinPool()
-        else:
-            session.owns_mpi_pool = True
-            session._abandoned = False
-            session._rank0_futures = set()
-            session._rank0_dispatcher = SimpleNamespace(lock=threading.Lock(), executor=Mock())
-            session.mpi_pool = _WedgedClearingJoinPool()
+    session: Any = cls.__new__(cls)
+    session.n_workers = 2
+    session._shutting_down = False
+    abort_called = threading.Event()
+    session.abort = abort_called.set
+    orig_abort_on_timeout = session._abort_on_timeout
 
-        session.shutdown(wait=False)
-        t = threading.Thread(target=lambda: session.shutdown_abort(grace=0.15), daemon=True)
+    def _gated_abort_on_timeout(fut, timeout, reason=None):
+        watchdog_entered.set()
+        assert release_watchdog.wait(5)
+        try:
+            return orig_abort_on_timeout(fut, 0.0, reason)
+        finally:
+            watchdog_done.set()
+
+    session._abort_on_timeout = _gated_abort_on_timeout
+    if cls is MpiPoolSession:
+        session._wait_shutdown = False
+        session._pool_dead = False
+        session.mpi_pool = _WedgedClearingJoinPool()
+    else:
+        session.owns_mpi_pool = True
+        session._abandoned = False
+        session._rank0_futures = set()
+        session._rank0_dispatcher = SimpleNamespace(lock=threading.Lock(), executor=Mock())
+        session.mpi_pool = _WedgedClearingJoinPool()
+
+    session.shutdown(wait=False)
+    orig_shutdown = session.shutdown
+
+    def _observed_shutdown(wait=True):
+        try:
+            return orig_shutdown(wait=wait)
+        finally:
+            if threading.current_thread() is t:
+                shutdown_returned.set()
+
+    session.shutdown = _observed_shutdown
+    t = threading.Thread(target=lambda: session.shutdown_abort(grace=5.0), daemon=True)
+    try:
         t.start()
         assert join_entered.wait(3)
-        assert session._shutdown_pool._pool is None
+        assert watchdog_entered.wait(3)
+        shutdown_pool: Any = session._shutdown_pool
+        assert shutdown_pool._pool is None
 
         # abandon() while pool.join() is STILL wedged (join_release NOT set) must
         # wake shutdown_abort() immediately, deregister fake_thread, and never call abort().
         session.abandon()
+        assert shutdown_returned.wait(3)
+        assert fake_thread not in fake_reg
+        release_watchdog.set()
+        assert watchdog_done.wait(3)
         t.join(timeout=3)
         assert not t.is_alive()
-        assert fake_thread not in fake_reg
-        assert not abort_called.wait(0.25)
-
+        assert not abort_called.is_set()
+    finally:
+        release_watchdog.set()
         join_release.set()
+        t.join(timeout=3)
+        session.shutdown = orig_shutdown
+        session._abort_on_timeout = orig_abort_on_timeout
 
 
-def test_mpi_session_watchdog_rechecks_abandon_and_done_before_abort(monkeypatch):
-    """If abandon() and fut completion race with watchdog timeout logging, abort() must not fire."""
+@pytest.mark.parametrize("trigger", ["abandon", "future_done"])
+def test_mpi_session_watchdog_rechecks_abandon_and_done_before_abort(monkeypatch, trigger):
+    """If abandon() or fut completion races with watchdog timeout logging, abort() must not fire."""
     from tensorrt_llm.executor import mpi_session as mpi_session_mod
     from tensorrt_llm.executor.mpi_session import MpiCommSession
 
@@ -3867,14 +3971,21 @@ def test_mpi_session_watchdog_rechecks_abandon_and_done_before_abort(monkeypatch
     fut: Future = Future()
     killer = threading.Thread(target=session._abort_on_timeout, args=(fut, 0.02), daemon=True)
     killer.start()
-    assert entered_log.wait(3)
-
-    session.abandon()
-    fut.set_result(None)
-    release_log.set()
-    killer.join(timeout=3)
-    assert not killer.is_alive()
-    assert not abort_called.is_set()
+    try:
+        assert entered_log.wait(3)
+        if trigger == "abandon":
+            session.abandon()
+        else:
+            fut.set_result(None)
+        release_log.set()
+        killer.join(timeout=3)
+        assert not killer.is_alive()
+        assert not abort_called.is_set()
+    finally:
+        release_log.set()
+        if not fut.done():
+            fut.set_result(None)
+        killer.join(timeout=3)
 
 
 def test_mpi_sessions_abandon_serializes_with_watchdog_abort_lock():
@@ -3884,11 +3995,25 @@ def test_mpi_sessions_abandon_serializes_with_watchdog_abort_lock():
     for cls in (MpiPoolSession, MpiCommSession):
         abort_entered = threading.Event()
         abort_release = threading.Event()
+        abandon_contended = threading.Event()
         abandon_done = threading.Event()
+        real_abort_lock = threading.Lock()
 
-        session = cls.__new__(cls)
+        class _ObservedAbortLock:
+            def __enter__(self):
+                if not real_abort_lock.acquire(blocking=False):
+                    abandon_contended.set()
+                    real_abort_lock.acquire()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                real_abort_lock.release()
+                return False
+
+        session: Any = cls.__new__(cls)
         session.n_workers = 2
         session._shutting_down = False
+        session._abort_lock = _ObservedAbortLock()
         if cls is MpiPoolSession:
             session._wait_shutdown = False
             session._pool_dead = False
@@ -3907,18 +4032,28 @@ def test_mpi_sessions_abandon_serializes_with_watchdog_abort_lock():
         session.abort = _blocking_abort
         fut: Future = Future()
         killer = threading.Thread(target=session._abort_on_timeout, args=(fut, 0.01), daemon=True)
-        killer.start()
-        assert abort_entered.wait(3)
+        t_ab: threading.Thread | None = None
+        try:
+            killer.start()
+            assert abort_entered.wait(3)
 
-        # While killer holds _abort_lock inside abort(), abandon() must block until abort completes.
-        t_ab = threading.Thread(target=lambda: (session.abandon(), abandon_done.set()), daemon=True)
-        t_ab.start()
-        assert not abandon_done.wait(0.1)
+            # While killer holds _abort_lock inside abort(), abandon() must block until abort completes.
+            t_ab = threading.Thread(
+                target=lambda: (session.abandon(), abandon_done.set()), daemon=True
+            )
+            t_ab.start()
+            assert abandon_contended.wait(3)
+            assert not abandon_done.is_set()
 
-        abort_release.set()
-        killer.join(timeout=3)
-        assert abandon_done.wait(3)
-        t_ab.join(timeout=3)
+            abort_release.set()
+            killer.join(timeout=3)
+            assert abandon_done.wait(3)
+            t_ab.join(timeout=3)
+        finally:
+            abort_release.set()
+            killer.join(timeout=3)
+            if t_ab is not None and t_ab.ident is not None:
+                t_ab.join(timeout=3)
 
 
 def test_mpi_sessions_nonblocking_shutdown_error_gc_produces_no_unraisable():
@@ -3938,7 +4073,7 @@ def test_mpi_sessions_nonblocking_shutdown_error_gc_produces_no_unraisable():
                 def shutdown(self, wait=True):
                     raise RuntimeError("nonblocking teardown boom")
 
-            session = cls.__new__(cls)
+            session: Any = cls.__new__(cls)
             session.n_workers = 2
             session._shutting_down = False
             if cls is MpiPoolSession:
@@ -4070,7 +4205,7 @@ def test_supervised_openai_server_get_server_info_succeeds_without_disagg():
     non_disagg = _FakeOpenAIServer(with_disagg=False)
     resp = asyncio.run(non_disagg.get_server_info())
     assert resp.status_code == 200
-    payload = json.loads(resp.body.decode("utf-8"))
+    payload = json.loads(bytes(resp.body).decode("utf-8"))
     assert payload["disaggregated_params"] == {}
     assert payload["startup_metrics"] == {}
     assert payload["max_batch_size"] == 8
@@ -4078,3 +4213,259 @@ def test_supervised_openai_server_get_server_info_succeeds_without_disagg():
     disagg = _FakeOpenAIServer(with_disagg=True)
     with pytest.raises(NotImplementedError, match="supervised"):
         asyncio.run(disagg.get_server_info())
+
+
+def test_mpi_sessions_abandon_before_join_still_stops_owned_resources():
+    """Abandoning before _run_interruptible_join must still issue shutdown(wait=False) on owned resources."""
+    from tensorrt_llm.executor.mpi_session import MpiCommSession, MpiPoolSession
+
+    class _RecordingExecutor:
+        def __init__(self):
+            self.calls: list[bool] = []
+
+        def shutdown(self, wait=True):
+            self.calls.append(bool(wait))
+
+    # 1. MpiPoolSession: abandon fires right before _run_interruptible_join.
+    pool_exec = _RecordingExecutor()
+    pool_session: Any = MpiPoolSession.__new__(MpiPoolSession)
+    pool_session.n_workers = 2
+    pool_session._wait_shutdown = False
+    pool_session._pool_dead = False
+    pool_session._shutting_down = False
+    pool_session.mpi_pool = pool_exec
+    orig_pool_join = pool_session._run_interruptible_join
+    abandon_injected = threading.Event()
+
+    def _pool_join_after_abandon(fn):
+        pool_session.abandon()
+        abandon_injected.set()
+        return orig_pool_join(fn)
+
+    pool_session._run_interruptible_join = _pool_join_after_abandon
+    pool_session.shutdown(wait=True)
+    assert abandon_injected.is_set()
+    assert pool_exec.calls == [False]
+
+    # 2. MpiCommSession (owned pool & dispatcher): both receive shutdown(wait=False), no blocking join.
+    comm_pool = _RecordingExecutor()
+    disp_exec = _RecordingExecutor()
+    comm_owned: Any = MpiCommSession.__new__(MpiCommSession)
+    comm_owned.n_workers = 2
+    comm_owned.owns_mpi_pool = True
+    comm_owned._shutting_down = False
+    comm_owned._abandoned = False
+    comm_owned._rank0_futures = set()
+    comm_owned._rank0_dispatcher = SimpleNamespace(lock=threading.Lock(), executor=disp_exec)
+    comm_owned.mpi_pool = comm_pool
+    orig_comm_join = comm_owned._run_interruptible_join
+
+    def _comm_join_after_abandon(fn):
+        comm_owned.abandon()
+        return orig_comm_join(fn)
+
+    comm_owned._run_interruptible_join = _comm_join_after_abandon
+    comm_owned.shutdown(wait=True)
+    assert comm_pool.calls == [False]
+    assert disp_exec.calls == [False]
+
+    # 3. MpiCommSession (shared pool & dispatcher): neither shared resource is shut down.
+    shared_pool = _RecordingExecutor()
+    shared_disp_exec = _RecordingExecutor()
+    comm_shared: Any = MpiCommSession.__new__(MpiCommSession)
+    comm_shared.n_workers = 2
+    comm_shared.owns_mpi_pool = False
+    comm_shared._shutting_down = False
+    comm_shared._abandoned = False
+    comm_shared._rank0_futures = set()
+    comm_shared._rank0_dispatcher = SimpleNamespace(
+        lock=threading.Lock(), executor=shared_disp_exec
+    )
+    comm_shared.mpi_pool = shared_pool
+    comm_shared.abandon()
+    comm_shared.shutdown(wait=True)
+    assert shared_pool.calls == []
+    assert shared_disp_exec.calls == []
+
+
+@pytest.mark.parametrize("owns_mpi_pool", [True, False])
+def test_mpi_comm_abandon_unblocks_interpreter_exit_with_wedged_rank0_worker(owns_mpi_pool):
+    """Real _Rank0Dispatcher worker blocked indefinitely must not hang interpreter exit after abandon()."""
+    import subprocess
+    import sys
+
+    script = f"""
+import threading
+from tensorrt_llm.executor.mpi_session import MpiCommSession, _Rank0Dispatcher
+
+started = threading.Event()
+never_set = threading.Event()
+
+dispatcher = _Rank0Dispatcher()
+session = MpiCommSession.__new__(MpiCommSession)
+session.n_workers = 2
+session.owns_mpi_pool = {owns_mpi_pool!r}
+session._shutting_down = False
+session._abandoned = False
+session._rank0_dispatcher = dispatcher
+session._rank0_futures = set()
+session.mpi_pool = None
+
+def _wedged_rank0():
+    started.set()
+    never_set.wait()
+
+fut = dispatcher.executor.submit(_wedged_rank0)
+session._rank0_futures.add(fut)
+assert started.wait(5), "rank0 worker did not start"
+
+session.abandon()
+session.shutdown(wait=True)
+if not {owns_mpi_pool!r}:
+    assert not getattr(dispatcher.executor, "_shutdown", False), "shared dispatcher must stay open"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+
+
+@pytest.mark.parametrize("owns_mpi_pool", [True, False])
+def test_mpi_comm_release_exit_joins_during_first_submit_deregisters_late_threads(
+    monkeypatch, owns_mpi_pool
+):
+    """release_exit_joins() racing with the first submit() must deregister lazily spawned worker threads."""
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tensorrt_llm.executor import mpi_session as mpi_session_mod
+    from tensorrt_llm.executor.mpi_session import MpiCommSession
+
+    fake_reg: dict[object, int] = {}
+    monkeypatch.setitem(
+        sys.modules, "mpi4py.futures._lib", SimpleNamespace(THREADS_QUEUES=fake_reg)
+    )
+    monkeypatch.setattr(mpi_session_mod, "_run_on_each_rank", lambda task, *a, **kw: task(*a, **kw))
+
+    pool_submit_entered = threading.Event()
+    release_pool_submit = threading.Event()
+    rank0_started = threading.Event()
+    rank0_release = threading.Event()
+    fake_pool_thread = object()
+
+    class _LazyThreadPool:
+        def __init__(self):
+            self._pool = None
+
+        def submit(self, fn, *args, **kwargs):
+            pool_submit_entered.set()
+            assert release_pool_submit.wait(5)
+            # Lazily create manager thread AFTER release_exit_joins() already ran.
+            self._pool = SimpleNamespace(thread=fake_pool_thread)
+            fake_reg[fake_pool_thread] = 1
+            f: Future = Future()
+            f.set_result(None)
+            return f
+
+        def shutdown(self, wait: bool = True) -> None:
+            pass
+
+    tpe = ThreadPoolExecutor(max_workers=1)
+    session: Any = MpiCommSession.__new__(MpiCommSession)
+    session.n_workers = 2
+    session.owns_mpi_pool = owns_mpi_pool
+    session._shutting_down = False
+    session._abandoned = False
+    session._rank0_futures = set()
+    session._rank0_dispatcher = SimpleNamespace(lock=threading.Lock(), executor=tpe)
+    session.mpi_pool = _LazyThreadPool()
+
+    def _blocking_rank0():
+        rank0_started.set()
+        rank0_release.wait(5)
+
+    submit_done = threading.Event()
+    t_sub = threading.Thread(
+        target=lambda: (session.submit(_blocking_rank0), submit_done.set()), daemon=True
+    )
+    try:
+        t_sub.start()
+        assert pool_submit_entered.wait(3)
+        # Non-owner calls release_exit_joins() BEFORE pool manager or rank-0 worker thread exists.
+        session.release_exit_joins()
+        release_pool_submit.set()
+        assert submit_done.wait(3)
+        assert rank0_started.wait(3)
+
+        cft = sys.modules.get("concurrent.futures.thread")
+        threads_queues = getattr(cft, "_threads_queues", {})
+        for th in list(tpe._threads):
+            assert th not in threads_queues
+        if owns_mpi_pool:
+            assert fake_pool_thread not in fake_reg
+        else:
+            assert fake_pool_thread in fake_reg
+    finally:
+        release_pool_submit.set()
+        rank0_release.set()
+        t_sub.join(timeout=3)
+        tpe.shutdown(wait=True)
+
+
+def test_rank0_executor_releases_result_and_recovers_from_start_failure(monkeypatch):
+    """_Rank0Executor must not retain task results while idle and must recover if Thread.start() fails."""
+    import gc
+    import weakref
+
+    from tensorrt_llm.executor.mpi_session import _Rank0Executor
+
+    # 1. Idle worker thread must not hold strong reference to the last returned result.
+    class _Payload:
+        pass
+
+    executor = _Rank0Executor()
+    try:
+        fut = executor.submit(_Payload)
+        ref = weakref.ref(fut.result(timeout=3))
+        del fut
+        # Without submitting any follow-up task, the idle worker must release the last result.
+        deadline = time.monotonic() + 3.0
+        while ref() is not None and time.monotonic() < deadline:
+            gc.collect()
+            time.sleep(0.005)
+        assert ref() is None
+    finally:
+        executor.shutdown(wait=True)
+
+    # 2. Failed Thread.start() must leave executor usable (no poison _thread) and shutdown-safe.
+    orig_start = threading.Thread.start
+    attempts = 0
+
+    def _flaky_start(self):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise RuntimeError("transient thread start failure")
+        return orig_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _flaky_start)
+    # 2a. Failed start followed immediately by shutdown(wait=True) must not raise.
+    failed_then_shutdown = _Rank0Executor()
+    with pytest.raises(RuntimeError, match="transient thread start failure"):
+        failed_then_shutdown.submit(lambda: 1)
+    assert failed_then_shutdown._thread is None
+    failed_then_shutdown.shutdown(wait=True)
+
+    # 2b. Failed start followed by a retry submit must start the worker and succeed.
+    failing_exec = _Rank0Executor()
+    try:
+        with pytest.raises(RuntimeError, match="transient thread start failure"):
+            failing_exec.submit(lambda: 42)
+        assert failing_exec._thread is None
+        assert failing_exec.submit(lambda: 42).result(timeout=3) == 42
+    finally:
+        failing_exec.shutdown(wait=True)

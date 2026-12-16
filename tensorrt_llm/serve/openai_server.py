@@ -4956,7 +4956,8 @@ class OpenAIServer(_VideoRoutesMixin):
         # may trigger an RPC sync call, blocking the server event loop. Since this server_info
         # is usually called only once before accepting requests, it's not a big concern.
         try:
-            disaggregated_params = self.generator.disaggregated_params
+            disaggregated_params = getattr(self.generator,
+                                           "disaggregated_params", {})
         except NotImplementedError:
             if self._has_cache_transceiver_config():
                 raise
