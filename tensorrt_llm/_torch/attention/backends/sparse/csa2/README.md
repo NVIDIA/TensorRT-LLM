@@ -404,7 +404,9 @@ the k-th logit (and the publication's blocks up to ties at the k-th block).
 
 TopK is exact by default: eligible prefill of at least 8192 score columns uses
 the single-pass self-sampling engine, narrower prefill and decode the radix
-TopK. `use_self_sampling_topk` alone selects that prefill engine, independently
+TopK. On SM103, eligible candidate consumers use the block-mapped kernel
+described below in place of non-deterministic self-sampling GVR during prefill.
+`use_self_sampling_topk` selects self-sampling GVR for prefill independently
 of `enable_heuristic_topk`, which selects GVR decode. `use_cute_dsl_topk`
 selects the CuTe DSL radix kernels over the CUDA radix TopK on SM100-family
 GPUs: the exact TopK, the candidate source's cluster block TopK for up to 64
@@ -420,7 +422,15 @@ and multi-query verification invalidate unsafe hints. Emission state resets
 before replay when row ownership changes and on target/draft transitions. Candidate-restricted Reindex does not consume temporal hints from
 an incompatible selection domain.
 
-On SM103 (GB300), native CUDA and CuTe DSL fast paths accelerate decode,
+On SM103 (GB300), candidate consumers can select directly from DeepGEMM
+BF16 logits during prefill with `csa2_sparse_topk_blocks_sm103`. This path
+requires 16384 columns, 8-position sparse blocks and a contiguous Top-512
+output. The kernel prefers lower candidate columns at the cutoff.
+Setting `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` restores the FP32 copy and
+self-sampling GVR, which can select different columns with the same score.
+Deterministic GVR and radix prefill keep their configured selectors.
+
+Native CUDA and CuTe DSL paths on SM103 also accelerate decode,
 context staging, and bounded replay while retaining the upstream CuTe DSL /
 DeepGEMM / PyTorch paths as fallbacks:
 block-mapped Top-K (`csa2_sparse_topk_blocks_sm103`, width 16384 -> 512),

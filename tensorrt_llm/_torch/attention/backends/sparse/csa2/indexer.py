@@ -721,7 +721,9 @@ class CSA2Indexer(Indexer):
         bound the TopK. Decode rows that one radix-select CTA holds run it and the mapping in one
         launch (``select_mapped_consumer_topk_``), ties at the k-th score lowest column first;
         larger decode batches on SM100/SM103 rank groups of 8 columns first.
-        The SM103 block mapper breaks prefill ties by the lowest candidate column.
+        The SM103 block mapper replaces only non-deterministic GVR prefill.
+        It favors lower columns at the cutoff. Keep the configured selector
+        for deterministic GVR and radix prefill to preserve their tie rules.
         """
         prefill_gvr = (
             is_prefill
