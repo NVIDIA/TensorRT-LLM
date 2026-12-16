@@ -594,12 +594,12 @@ def install() -> bool:
     code_dirs = [share_dir, os.path.join(share_dir, "kernels"), os.path.join(share_dir, "cute")]
     if not default and os.environ.get("DG_JIT_CACHE_DIR", deep_gemm) == deep_gemm:
         code_dirs.append(deep_gemm)
-    try:
-        for path in code_dirs:
+    for path in code_dirs:
+        try:
             os.makedirs(path, mode=0o700 if default else 0o755, exist_ok=True)
-    except OSError as e:
-        _not_shared(f"{path} cannot be made ({type(e).__name__}: {e})")
-        return False
+        except OSError as e:
+            _not_shared(f"{path} cannot be made ({type(e).__name__}: {e})")
+            return False
     untrusted = next((path for path in code_dirs if not _trusted_dir(path)), None)
     if untrusted is not None:
         if not default:

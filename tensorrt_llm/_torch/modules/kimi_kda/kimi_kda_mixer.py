@@ -21,7 +21,18 @@ import math
 import os
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Protocol,
+    Tuple,
+    Union,
+    cast,
+)
 
 import torch
 from fla.modules import ShortConvolution
@@ -75,6 +86,36 @@ class _KDAPrefillState:
     recurrent_in: torch.Tensor | None
     staged_state: torch.Tensor | None
     use_indexed_state: bool
+
+
+class _FlaRecurrentKda(Protocol):
+    """FLA recurrent kernel calls that request the final state."""
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        A_log: torch.Tensor | None = ...,
+        dt_bias: torch.Tensor | None = ...,
+        initial_state: torch.Tensor | None = ...,
+        output_final_state: Literal[True],
+        use_qk_l2norm_in_kernel: bool = ...,
+        use_gate_in_kernel: bool = ...,
+        use_beta_sigmoid_in_kernel: bool = ...,
+        lower_bound: float | None = ...,
+        state_v_first: bool = ...,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def _get_fla_recurrent_kda() -> _FlaRecurrentKda:
+    from fla.ops.kda import fused_recurrent_kda
+
+    # FLA's input_guard annotation also includes its one-argument decorator factory.
+    return cast(_FlaRecurrentKda, fused_recurrent_kda)
 
 
 def _meta_safe_cast_dtype(module: nn.Module, dtype: torch.dtype) -> None:
@@ -669,6 +710,7 @@ class KimiKDALinearAttention(nn.Module):
                 # accepted step after sampling.
                 verify_states = hidden_states[num_ctx_tokens:num_tokens]
                 verify_output = output[num_ctx_tokens:num_tokens] if output is not None else None
+                kept_rows = None
                 if ragged_verify:
                     # Request i verifies only its first n_i rows. Run the uniform layout
                     # with its last row repeated in the rows past n_i: only the golden
@@ -1335,7 +1377,7 @@ class KimiKDALinearAttention(nn.Module):
             new_conv_k = torch.cat([conv_k[:, :, 1:], k_proj.transpose(1, 2)], dim=-1)
             new_conv_v = torch.cat([conv_v[:, :, 1:], v_proj.transpose(1, 2)], dim=-1)
         else:
-            from fla.ops.kda import fused_recurrent_kda
+            fused_recurrent_kda = _get_fla_recurrent_kda()
 
             conv_q = _kda_expand_fla_conv_cache(conv_q)
             conv_k = _kda_expand_fla_conv_cache(conv_k)
@@ -1832,7 +1874,8 @@ class KimiKDALinearAttention(nn.Module):
         accepted step's state after sampling.
         """
         from einops import rearrange
-        from fla.ops.kda import fused_recurrent_kda
+
+        fused_recurrent_kda = _get_fla_recurrent_kda()
 
         intermediate_conv = layer_cache.intermediate_conv_window
         intermediate_ssm = layer_cache.intermediate_ssm

@@ -47,6 +47,7 @@ from _torch.moe.moe_test_utils import (
     iter_base_test_configs,
     mxfp8_fused_fc12_skip_reason,
     replay_tactics_and_check,
+    should_skip_cutedsl,
     should_skip_to_accelerate_ci,
     skip_if_insufficient_gpu_memory,
     supports_autotuner_capture,
@@ -65,6 +66,7 @@ from tensorrt_llm._torch.moe.fused_moe import (
     DeepSeekV3MoeRoutingMethod,
     DeepSeekV4MoeRoutingMethod,
     DefaultMoeRoutingMethod,
+    Llama4RenormalizeMoeRoutingMethod,
     RenormalizeMoeRoutingMethod,
     RenormalizeNaiveMoeRoutingMethod,
 )
@@ -2337,6 +2339,19 @@ def _ensure_single_proc_dist_for_megamoe(backend_type: MoeTestFamily, rank: int)
         rank=0,
         world_size=1,
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("top_k,expected_skip", [(1, False), (2, True)])
+def test_cutedsl_nvfp4_llama4_skip(top_k: int, expected_skip: bool) -> None:
+    model = MoeModelConfig(8, top_k, 512, 512)
+    reason = should_skip_cutedsl(
+        MoeTestFamily.CUTEDSL,
+        QuantAlgo.NVFP4,
+        model,
+        routing_method_cls=Llama4RenormalizeMoeRoutingMethod,
+    )
+    assert (reason is not None) == expected_skip
 
 
 @pytest.mark.cpu_only
@@ -10237,6 +10252,34 @@ def test_configurable_moe_exposes_the_backend_lora_state():
     assert getattr(moe, "_moe_lora_enabled", False) is True
     moe.backend = SimpleNamespace()
     assert getattr(moe, "_moe_lora_enabled", False) is False
+
+
+@pytest.mark.cpu_only
+def test_partial_fused_gate_up_preserves_missing_down_bias():
+    module = SimpleNamespace(
+        bias=True, tp_size=1, tp_rank=0, _add_raw_shared_weights_for_unmap=Mock()
+    )
+    weights = {
+        "gate_up_proj": torch.arange(8, dtype=torch.float32).reshape(1, 2, 4),
+        "gate_up_proj.bias": torch.tensor([[1.0, 2.0, 3.0, 4.0]]),
+    }
+    gate_up_bias = torch.zeros(1, 4)
+    down_bias = torch.tensor([[5.0, 6.0]])
+    original_down_bias = down_bias.clone()
+    UnquantizedFusedMoEMethod().load_expert_weights_to_dst(
+        module,
+        weights,
+        MoEWeightLoadingMode.FUSED_GATE_UP_PROJ,
+        load_expert_ids=[0],
+        dst_w3_w1_weights_tensor=torch.empty(1, 4, 2),
+        dst_w2_weights_tensor=torch.empty(1, 2, 2),
+        dst_w3_w1_bias_tensor=gate_up_bias,
+        dst_w2_bias_tensor=down_bias,
+        allow_partial_loading=True,
+    )
+    # The destination packs w3 before w1.
+    torch.testing.assert_close(gate_up_bias, torch.tensor([[3.0, 4.0, 1.0, 2.0]]))
+    torch.testing.assert_close(down_bias, original_down_bias)
 
 
 @pytest.mark.cpu_only

@@ -70,6 +70,7 @@ DISAGG = os.getenv('TLLM_MULTIMODAL_DISAGGREGATED', '0') == '1'
 
 try:
     # Available in transformers<5
+    # pyrefly: ignore [missing-module-attribute]
     from transformers.modeling_utils import load_sharded_checkpoint
 except ImportError:
     # Removed in transformers>=5; provide a minimal shim
@@ -1058,6 +1059,7 @@ class LlamaModel(DecoderModel):
 
         vocab_size = config.vocab_size
         # TODO smor- we load manually only if there is a single lora dir, need to come up with a better solution
+        weight = None
         self.has_custom_embed_tokens = False
         if hasattr(
                 model_config,
@@ -1089,7 +1091,7 @@ class LlamaModel(DecoderModel):
                 use_custom_cublas_mm=self.use_custom_cublas_mm,
             )
 
-        if self.has_custom_embed_tokens:
+        if weight is not None:
             with torch.no_grad():
                 if model_config.mapping.has_tp():
                     weight = split_matrix_tp(

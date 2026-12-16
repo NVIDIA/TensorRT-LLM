@@ -424,14 +424,16 @@ Which worker raises which phase when drafting:
 | `DFlashWorker`, `DSparkWorker`, `SAWorker` | Before the draft pass (`commits_recurrent_base_state = True`) | Not raised |
 | `PARDWorker`, `DraftTargetOneModelWorker`, `DSv4DSparkWorker`, `DSv41DSparkWorker` | Not raised (`commits_recurrent_base_state = False`; rejected on recurrent targets) | Not raised |
 
-Raising `AUXILIARY_STATE` does not mean a manager commits anything. `Qwen4ExpHybridCacheManager`
-holds and commits its PLE and QSA records only under the two workers that restore that state after a
-rejection, `MTPWorker` and `MTPEagleWorker`. Under `Eagle3OneModelWorker` and
-`Eagle3OneModelDynamicTreeWorker` the phase arrives, the manager holds no records, and the state
-stays as the verification wrote it. Under `MTPEagleDynamicTreeWorker`, which raises no auxiliary
-phase, the manager holds no records either.
+Each cache manager decides what to commit when a worker raises `AUXILIARY_STATE`.
+If the worker skips this phase, the auxiliary state stays as verification wrote it.
 
-A phase that is not raised leaves that state as the verification wrote it. Startup validation (`validate_recurrent_spec_config` in `ModelLoader._load_and_validate_config`, `SpecDecOneEngineForCausalLM.__init__`, and `MambaHybridCacheManager._validate_recurrent_spec_config`) rejects one-engine workers with `commits_recurrent_base_state = False`, sibling-capable branching trees (`dynamic_tree_max_topK > 1` with `max_total_draft_tokens > 1`) on families with `supports_tree_spec_acceptance = False`, mismatched linear verification widths, unsupported host drafters, and recurrent external draft models.
+Startup validation (`validate_recurrent_spec_config` in `ModelLoader._load_and_validate_config`,
+`SpecDecOneEngineForCausalLM.__init__`, and
+`MambaHybridCacheManager._validate_recurrent_spec_config`) rejects one-engine workers with
+`commits_recurrent_base_state = False`, sibling-capable branching trees
+(`dynamic_tree_max_topK > 1` with `max_total_draft_tokens > 1`) on families with
+`supports_tree_spec_acceptance = False`, mismatched linear verification widths, unsupported host
+drafters, and recurrent external draft models.
 
 Rules:
 
