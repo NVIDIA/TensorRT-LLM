@@ -765,7 +765,7 @@ def compute_stage_split_counts(
     durations: dict[str, float],
     target_seconds: int = TARGET_SHARD_SECONDS,
 ) -> dict[str, int]:
-    """Size each stage by duration, within the configured and available split counts."""
+    """Per-stage k = clamp(ceil(est_seconds / target_seconds), 1, min(stage.total_splits, len(entries)))."""
     block_by_key: dict[tuple[str, int], Block] = {
         (b.yaml_stem, b.block_index): b for b in yaml_index.blocks
     }
@@ -779,15 +779,6 @@ def compute_stage_split_counts(
         seconds = _estimate_entries_seconds(entries, durations, avg)
         max_splits = min(stage.total_splits, max(1, len(entries)))
         k = max(1, min(math.ceil(seconds / target_seconds), max_splits))
-        # Keep two lanes for long VisualGen-only selections after sibling tests drop out.
-        if (
-            k == 1
-            and max_splits >= 2
-            and seconds > target_seconds / 2
-            and re.fullmatch(r"DGX_B200-PyTorch-\d+", stage_name)
-            and all("visual_gen" in _entry_target(e).split("/") for e in entries)
-        ):
-            k = 2
         splits[stage_name] = k
     return splits
 

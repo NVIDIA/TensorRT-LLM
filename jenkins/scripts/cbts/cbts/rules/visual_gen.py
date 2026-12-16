@@ -36,7 +36,6 @@ schema, lazy-import, or serving validation keeps the baseline fallback.
 
 from __future__ import annotations
 
-import ast
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -46,14 +45,13 @@ from cbts.blocks import Stage, YAMLIndex, _entry_target, _target_in_filter_subtr
 from ._helpers import (
     block_filters_for_stem,
     is_perf_stem,
-    reconstruct_diff_pre_image,
     resolve_affected_stages,
     stages_by_yaml_stem,
 )
 from .base import PRInputs, Rule, RuleResult
 from .docs import CPU_TEST_YAML_STEM, is_docs_path
 from .modeling_v2 import _ImportGraph, _kept_entries, _module_name, _parse
-from .modeling_v2_source import PACKAGE, imported_names, routed_targets
+from .modeling_v2_source import PACKAGE, routed_targets
 
 # VG source-path prefixes the rule may claim, mirroring the VisualGen
 # section of `.github/CODEOWNERS`. Tests under tests/** are left to
@@ -70,8 +68,6 @@ _VG_SRC_PREFIXES: tuple[str, ...] = (
 
 _VG_SCHEMA_PATH = "tensorrt_llm/schemas/trtllm-serve-visual-gen-config.schema.json"
 _CATALOG = "tensorrt_llm/_torch/modeling_v2/catalog/"
-_LEGACY_MODELS = "tensorrt_llm/_torch/visual_gen/models/"
-_LEGACY_UNIT = "unittest/_torch/visual_gen/"
 _VG_V2 = "tensorrt_llm/_torch/visual_gen/modeling_v2"
 _VG_V2_PACKAGE = _VG_V2.replace("/", ".")
 _MODELS = f"{_VG_V2}/models/"
@@ -226,41 +222,6 @@ def _native_catalog_category(path: str) -> Optional[str]:
     return None
 
 
-def _pipeline_body_edit(path: Path, patch: str) -> bool:
-    """Check pipeline signatures and registration before narrowing implementation changes."""
-    if not patch:
-        return False
-
-    def interface(source: str) -> str:
-        tree = ast.parse(source)
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                node.body = []
-        # Only allow configuration types that the implementation uses inside methods.
-        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-        tree.body = [
-            stmt
-            for stmt in tree.body
-            if not (
-                isinstance(stmt, ast.ImportFrom)
-                and stmt.level == 0
-                and stmt.module == "tensorrt_llm.visual_gen.args"
-                and all(
-                    a.asname is None and a.name.endswith("Config") and a.name not in names
-                    for a in stmt.names
-                )
-            )
-        ]
-        return ast.dump(tree)
-
-    try:
-        current = path.read_text(encoding="utf-8")
-        previous = reconstruct_diff_pre_image(current, patch)
-        return bool(previous and interface(previous) == interface(current))
-    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
-        return False
-
-
 class VisualGenFamilyScope:
     """Source dependencies and mirrored test paths for a routed VisualGen family."""
 
@@ -404,98 +365,6 @@ class VisualGenRule(Rule):
             selected |= family.select(path)
         return selected
 
-    def _independent_units(self, claimed: set[str], pr: PRInputs) -> set[str]:
-        """Exclude only dedicated sibling unit files for an isolated pipeline change."""
-        if not self.root or len(claimed) != 1:
-            return set()
-        path = next(iter(claimed))
-        family = PurePosixPath(path).parent.name
-        if family not in {"flux3", "cosmos3"} or path != (
-            f"{_LEGACY_MODELS}{family}/pipeline_{family}.py"
-        ):
-            return set()
-
-        if not _pipeline_body_edit(self.root / path, pr.raw_diffs.get(path, "")):
-            return set()
-
-        package = _LEGACY_MODELS.rstrip("/").replace("/", ".")
-        model_root = self.root / _LEGACY_MODELS
-        # A shared helper can expose a model outside the model and unit-test trees.
-        for source in model_root.parent.rglob("*.py"):
-            if source.is_relative_to(model_root):
-                continue
-            tree = _parse(source)
-            if tree is None:
-                return set()
-            names, _ = imported_names(tree, ".".join(source.parent.relative_to(self.root).parts))
-            if any(
-                f"pipeline_{family}" in name.lower()
-                or (family in name.lower() and name.lower().endswith("pipeline"))
-                for name in names
-            ):
-                return set()
-        unit_root = self.root / "tests" / _LEGACY_UNIT
-        indirect: set[PurePosixPath] = set()
-
-        def parse(source: Path) -> Optional[ast.AST]:
-            tree = _parse(source)
-            if tree is not None and source.is_relative_to(unit_root):
-                # Re-exports, registry lookups and computed imports can bypass the graph.
-                names, computed = imported_names(tree, "")
-                if (
-                    computed
-                    or any(family in name.lower() for name in names)
-                    or any(
-                        (isinstance(node, ast.Attribute) and family in node.attr.lower())
-                        or (
-                            isinstance(node, ast.Constant)
-                            and isinstance(node.value, str)
-                            and family in node.value.lower().replace("-", "").replace("_", "")
-                        )
-                        for node in ast.walk(tree)
-                    )
-                ):
-                    indirect.add(PurePosixPath(source.relative_to(unit_root)))
-            return tree
-
-        graph = _ImportGraph(
-            self.root / _LEGACY_MODELS,
-            unit_root,
-            parse,
-            package=package,
-            catalog_roots={_VG_V2_PACKAGE: self.root / _VG_V2},
-        )
-        module = _module_name(PurePosixPath(path).relative_to(_LEGACY_MODELS), package)
-        if not graph.complete or module not in graph.files:
-            return set()
-        sources, consumers = graph.importers(module)
-        if any(src.parts[0] != family for src in sources):
-            return set()
-        if PurePosixPath(f"test_{family}_pipeline.py") not in consumers:
-            return set()
-        for helper in indirect:
-            consumers.add(helper)
-            consumers.update(graph.importers(helper.as_posix())[1])
-
-        # Keep shared tests, unknown families and dependency checks.
-        siblings = ("test_wan_", "test_wan22_", "test_ltx2_", "test_fastwan_", "test_qwen_image_")
-        excluded = set()
-        for rel in graph.tests.values():
-            if rel in consumers or not rel.name.startswith("test_"):
-                continue
-            if rel.parent in (PurePosixPath("."), PurePosixPath("multi_gpu")):
-                if not rel.name.startswith(siblings):
-                    continue
-            elif (
-                not rel.as_posix().startswith(
-                    ("modeling_v2/catalog/", "modeling_v2/models/minimax_h3/")
-                )
-                or rel.name == "test_dependencies.py"
-            ):
-                continue
-            excluded.add(f"{_LEGACY_UNIT}{rel}")
-        return excluded
-
     def apply(self, pr: PRInputs) -> Optional[RuleResult]:
         claimed: set[str] = set()
         selected: set[str] = set()
@@ -569,7 +438,6 @@ class VisualGenRule(Rule):
             ):
                 selected.add(f"{family.unit}/test_dependencies.py")
 
-        excluded = self._independent_units(claimed, pr) if all_vg and not shared else set()
         block_filters: dict[tuple[str, int], dict[str, set[str]]] = {}
         required_checks = {}
         if _VG_SCHEMA_PATH in claimed:
@@ -588,18 +456,6 @@ class VisualGenRule(Rule):
             entries = _vg_entries(block)
             if not all_vg:
                 entries = _kept_entries(entries, selected)
-            elif (
-                excluded
-                and block.yaml_stem in {"l0_b200", "l0_dgx_b200"}
-                and block.condition.get("terms", {}).get("stage") == "pre_merge"
-            ):
-                # A bundled entry can also run a second test file. Keep the entire entry.
-                entries = [
-                    entry
-                    for entry in entries
-                    if _entry_target(entry).split("::", 1)[0] not in excluded
-                    or entry.count(".py") > 1
-                ]
             for check, filters in check_filters_by_target.items():
                 for entry in block.tests:
                     if _covers_check(entry, check):
