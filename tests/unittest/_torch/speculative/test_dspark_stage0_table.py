@@ -304,9 +304,10 @@ def test_sm103_stage0_automatically_dispatches_and_falls_back(monkeypatch, nativ
     mix = torch.ones(1, 1, 4, 1)
     inputs = (hidden, ids, (freqs, freqs), mix)
     query, kv, rope = torch.empty(1), torch.empty(1), torch.empty(1)
-    fused = Mock(return_value=(inputs, (query, kv, None), rope) if native_available else None)
+    coeffs = (torch.ones(1, 4, 1), torch.ones(1, 4, 1), torch.ones(1, 4, 4))
+    fused = Mock(return_value=(inputs, (query, kv, coeffs), rope) if native_available else None)
     prepare = Mock(return_value=inputs)
-    gather = Mock(return_value=(query, kv, rope, None))
+    gather = Mock(return_value=(query, kv, rope, coeffs))
     model._forward_stage = Mock(return_value=(hidden, mix))
     monkeypatch.setattr(modeling_dspark, "get_sm_version", lambda: 103)
     monkeypatch.setattr(modeling_dspark, "_get_dspark_arch_str", lambda: "sm_103")
@@ -324,6 +325,8 @@ def test_sm103_stage0_automatically_dispatches_and_falls_back(monkeypatch, nativ
         main_kv_written=True,
     )
 
-    assert model._forward_stage.call_args.kwargs["stage0"] == (query, kv, None)
+    forwarded = model._forward_stage.call_args.kwargs["stage0"]
+    assert forwarded[0] is query and forwarded[1] is kv
+    assert forwarded[2] is coeffs
     fused.assert_called_once()
     assert prepare.call_count == gather.call_count == int(not native_available)

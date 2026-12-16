@@ -31,6 +31,21 @@ _TARGETS = {
 }
 
 
+def test_multistep_requires_opted_in_embedded_dspark(monkeypatch):
+    module = importlib.import_module(f"{_PKG}.step_hooks")
+    monkeypatch.setattr(module, "get_sm_version", lambda: 103)
+    config = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(is_dspark=lambda: True),
+        draft_is_embedded_in_target=True,
+    )
+    monkeypatch.delenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", raising=False)
+    assert step_hooks(config) is SPEC_STEP_HOOKS
+    monkeypatch.setenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", "1")
+    assert step_hooks(config).multistep_decode_graph
+    config.draft_is_embedded_in_target = False
+    assert step_hooks(config) is SPEC_STEP_HOOKS
+
+
 def test_hooks_are_the_builtin_models():
     assert STEP_HOOKS == builtin._DEEPSEEK_V4_RUNTIME_HOOKS
     assert SPEC_STEP_HOOKS == builtin._DEEPSEEK_V4_SPEC_RUNTIME_HOOKS

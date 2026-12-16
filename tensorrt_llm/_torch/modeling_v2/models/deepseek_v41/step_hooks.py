@@ -46,8 +46,10 @@ def step_hooks(spec_config) -> RuntimeHooks:
     """The built-in model's hooks for a model whose speculative config is ``spec_config`` (None: no speculation)."""
     if (
         spec_config is not None
-        and spec_config.spec_dec_mode.is_dspark()
         and os.environ.get("TRTLLM_DSPARK_MULTISTEP_GRAPH", "0") == "1"
+        and spec_config.spec_dec_mode.is_dspark()
+        # Follow-up reservations cover only the target's KV manager.
+        and spec_config.draft_is_embedded_in_target
         and get_sm_version() == 103
     ):
         return dataclasses.replace(SPEC_STEP_HOOKS, multistep_decode_graph=True)

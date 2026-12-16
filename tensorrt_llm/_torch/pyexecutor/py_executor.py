@@ -1462,6 +1462,7 @@ class PyExecutor:
         # the default, keeps the stock schedule).
         model_hooks = runtime_hooks_of(model_engine.model)
         self._enable_multistep_decode_graph = model_hooks.multistep_decode_graph
+        self._multistep_retry_pending = False
         self.first_content_emit_iters = max(
             1, model_hooks.first_content_emit_iters)
         if self.stream_interval > 1 and self.first_content_emit_iters > 1:
@@ -9602,7 +9603,7 @@ class PyExecutor:
                                        or self.disable_overlap_scheduler):
             return
         if previous_batch is not None:
-            self._update_requests(previous_batch.sample_state)
+            self._commit_overlap_samples(previous_batch)
             self._send_kv_async(
                 previous_batch.scheduled_requests.all_requests())
         self._flush_pending_transfer_responses()
@@ -10474,7 +10475,12 @@ class PyExecutor:
         # Pure TP shares the previous forward. Let the ordinary overlap path
         # publish the first token before adding a vote.
         previous = self.previous_batch
-        if previous is None or previous.scheduled_requests.context_requests:
+        # Harvest clears previous_batch even when one rank could not schedule
+        # the next step. Keep voting until all ranks can launch the retry.
+        if previous is None:
+            if not self._multistep_retry_pending:
+                return can_queue, 0
+        elif previous.scheduled_requests.context_requests:
             return can_queue, 0
 
         request = next(iter(batch.all_requests())) if can_queue else None
@@ -10495,6 +10501,10 @@ class PyExecutor:
         ],
                                             prefer_cpu=True)
         aligned = bool((rows[:, :3] == rows[0, :3]).all())
+        # An ordinary idle pass after a completed request needs no retry.
+        self._multistep_retry_pending = not aligned or (
+            not can_queue and
+            (previous is None or bool(previous.multistep_prefix)))
         if aligned and reserved and bool((rows[:, 3] == reserved).all()):
             logger.info_once(
                 "DSpark multi-step graph reserved the full KV window",
@@ -10604,6 +10614,11 @@ class PyExecutor:
         unused = 0
         for state in batch.multistep_prefix:
             self._update_requests(state)
+            # Only the final sample reaches the overlap failure handler.
+            if state.nonfinite_requests:
+                assert batch.sample_state is not None
+                batch.sample_state.nonfinite_requests.extend(
+                    state.nonfinite_requests)
             unused += width - int(state.host.new_tokens_lens[0])
         self._wait_for_model_engine_input_copy()
         self.kv_cache_manager.release_generation_graph(request, unused)
