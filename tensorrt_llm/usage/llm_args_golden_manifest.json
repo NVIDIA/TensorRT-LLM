@@ -770,11 +770,6 @@
     {
       "capture_policy": "bool",
       "kind": "value",
-      "path": "kv_cache_config.defer_decode_resize"
-    },
-    {
-      "capture_policy": "bool",
-      "kind": "value",
       "path": "kv_cache_config.defer_generation_only_release"
     },
     {
@@ -1027,9 +1022,9 @@
       "path": "kv_cache_config.pool_ratio"
     },
     {
-      "capture_policy": "int",
+      "capture_policy": "list[int]|none",
       "kind": "value",
-      "path": "kv_cache_config.remote_cache_config.donor.min_rank"
+      "path": "kv_cache_config.remote_cache_config.donor.ranks"
     },
     {
       "capture_policy": "int",

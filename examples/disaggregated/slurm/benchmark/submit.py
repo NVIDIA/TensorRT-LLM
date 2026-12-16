@@ -138,7 +138,7 @@ def resolve_remote_cache(worker_config: Dict[str, Any],
 
     Each role's kv_cache_config.remote_cache_config gets the job's rendezvous
     directory; a role with a `level` also gets `level.expected`: the number of
-    donating ranks (excluding ranks below `donor.min_rank` within each server's
+    donating ranks (restricted to `donor.ranks` when set within each server's
     MPI world) and the bytes all ranks with a level claim, which only the
     launcher can count. The claim is the sum of level.size: ranks round each
     layer group up to whole chunks, which the launcher cannot see, so a claim
@@ -153,7 +153,7 @@ def resolve_remote_cache(worker_config: Dict[str, Any],
 
     Raises:
         ValueError: Roles sharing a directory set different transports, a
-            donor sets an invalid `min_rank`, or a job-local remote level
+            donor sets an invalid `ranks` list, or a job-local remote level
             without explicit `expected` has 0 donating ranks.
     """
     remote = {}
@@ -181,14 +181,21 @@ def resolve_remote_cache(worker_config: Dict[str, Any],
         for role in roles:
             donor = remote[role].get('donor')
             if donor:
-                min_rank = donor.get('min_rank', 0)
-                if (isinstance(min_rank, bool) or not isinstance(min_rank, int)
-                        or min_rank < 0):
-                    raise ValueError(
-                        f"remote_cache_config.donor.min_rank for role {role!r} "
-                        f"must be a non-negative integer, got {min_rank!r}")
+                ranks = donor.get('ranks')
                 num_servers, world_size = role_layout[role]
-                num_donors += num_servers * max(0, world_size - min_rank)
+                if ranks is None:
+                    num_donors += num_servers * world_size
+                else:
+                    if (not isinstance(ranks, list) or not ranks or any(
+                            isinstance(r, bool) or not isinstance(r, int)
+                            or r < 0
+                            for r in ranks) or len(set(ranks)) != len(ranks)):
+                        raise ValueError(
+                            f"remote_cache_config.donor.ranks for role {role!r} "
+                            "must be a nonempty list of unique non-negative "
+                            f"integers, got {ranks!r}")
+                    num_donors += num_servers * sum(
+                        1 for r in ranks if r < world_size)
         claim_size = sum(role_layout[role][0] * role_layout[role][1] *
                          remote[role]['level']['size'] for role in roles
                          if remote[role].get('level'))
@@ -204,7 +211,7 @@ def resolve_remote_cache(worker_config: Dict[str, Any],
                     raise ValueError(
                         f"remote_cache_config.level for role {role!r} uses "
                         f"job-local directory {shared!r} with 0 donating ranks "
-                        "(check donor and donor.min_rank); set an external "
+                        "(check donor and donor.ranks); set an external "
                         "directory or level.expected if donors run outside "
                         "this job")
 

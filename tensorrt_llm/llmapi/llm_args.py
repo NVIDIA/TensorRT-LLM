@@ -7255,16 +7255,25 @@ class RemoteDonorConfig(StrictBaseModel):
         "(a remainder below one chunk is not donated; the rank logs the size "
         "it donates).")
 
-    min_rank: _StrictNonNegativeInt = Field(
-        default=0,
+    ranks: Optional[List[_StrictNonNegativeInt]] = Field(
+        default=None,
         status="prototype",
         description=
-        "Lowest per-server MPI rank (`mapping.rank`) that donates host memory "
-        "to remote cache levels (default 0: all ranks donate). Ranks below "
-        "this value skip donation and automatic host-tier sizing subtracts "
+        "Per-server MPI ranks (`mapping.rank`) that donate host memory to "
+        "remote cache levels (default None: all ranks donate). Ranks outside "
+        "this list skip donation, and automatic host-tier sizing subtracts "
         "only donating co-located ranks. When using "
         "`remote_cache_config.level.expected.num_donors`, set it to the count "
-        "of donating ranks (`mapping.rank >= min_rank`) across all servers.")
+        "of donating ranks across all servers.")
+
+    @field_validator("ranks", mode="after")
+    @classmethod
+    def _check_ranks(cls, value):
+        if value is not None and (not value or len(set(value)) != len(value)):
+            raise ValueError(
+                "remote_cache_config.donor.ranks must be a nonempty list "
+                f"without duplicates, got {value}")
+        return value
 
 
 class RemoteExpectedDonorsConfig(StrictBaseModel):
@@ -7679,24 +7688,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "without pipeline parallelism.")
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
-    defer_decode_resize: bool = Field(
-        default=False,
-        status="prototype",
-        description=
-        "Round decode KV cache capacity growth to block boundaries and defer "
-        "per-step history synchronization until the next block growth or exact "
-        "per-lifecycle SWA stale-block boundary (works for both full-attention "
-        "and SWA models). Requires KV cache manager v2 (rejected with a "
-        "ValueError when V1 is selected explicitly or via auto resolution). On "
-        "V2, active for base KV cache manager v2 and opted-in subclasses such "
-        "as CSA2CacheManager (SELF/SELFKONLY, non-draft, max_beam_width=1, "
-        "tokens_per_block>1, non-Batch-seated) when enable_block_reuse=False, "
-        "no cache tier below the GPU is configured (host_cache_size=0 and no "
-        "disk or remote cache tier), enable_kv_pool_rebalance=False, and "
-        "enable_swa_scratch_reuse=False; ignored with a warning on other V2 "
-        "configurations.")
-
-    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     disagg_gen_prealloc_tokens: _StrictNonNegativeInt = Field(
         default=0,
         status="prototype",
@@ -7707,7 +7698,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "credit instead of shrinking preallocated blocks, and falls back to "
         "the base target under tight GPU memory. Only used by KV cache "
         "manager v2 (non-draft, without block reuse, helix CP, sparse KV "
-        "offload, or history-managing KV compression).")
+        "offload, or history-managing KV compression); ignored with a warning "
+        "on unsupported generation worker configurations.")
 
     enable_kv_pool_rebalance: bool = Field(
         default=False,
@@ -8079,15 +8071,11 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
 
     @model_validator(mode='after')
     def validate_v2_host_scheduling_options(self) -> 'KvCacheConfig':
-        if self.use_kv_cache_manager_v2 is False:
-            if self.defer_decode_resize:
-                raise ValueError(
-                    "kv_cache_config.defer_decode_resize requires "
-                    "kv_cache_config.use_kv_cache_manager_v2=True.")
-            if self.disagg_gen_prealloc_tokens > 0:
-                raise ValueError(
-                    "kv_cache_config.disagg_gen_prealloc_tokens requires "
-                    "kv_cache_config.use_kv_cache_manager_v2=True.")
+        if (self.use_kv_cache_manager_v2 is False
+                and self.disagg_gen_prealloc_tokens > 0):
+            raise ValueError(
+                "kv_cache_config.disagg_gen_prealloc_tokens requires "
+                "kv_cache_config.use_kv_cache_manager_v2=True.")
         return self
 
     @model_validator(mode='after')

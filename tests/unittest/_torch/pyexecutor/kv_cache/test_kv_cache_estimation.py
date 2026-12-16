@@ -2998,7 +2998,6 @@ def _make_v2_field_creator(
     [
         {"remote_cache_config": {"directory": "/shared/dir", "donor": {"size": 1 << 30}}},
         {"defer_generation_only_release": True},
-        {"defer_decode_resize": True},
         {"disagg_gen_prealloc_tokens": 96},
     ],
 )

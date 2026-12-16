@@ -1032,15 +1032,15 @@ def _numa_node_available_bytes(node: int) -> int:
     return fields["MemFree"] + fields["FilePages"] - fields["Shmem"]
 
 
-def _donor_min_rank(remote_config: Optional[RemoteCacheConfig]) -> int:
-    if remote_config is None or remote_config.donor is None:
-        return 0
-    return int(remote_config.donor.min_rank)
+def _donor_ranks(remote_config: Optional[RemoteCacheConfig]) -> Optional[frozenset[int]]:
+    if remote_config is None or remote_config.donor is None or remote_config.donor.ranks is None:
+        return None
+    return frozenset(remote_config.donor.ranks)
 
 
 def _donor_skipped_for_rank(mapping: Mapping, remote_config: Optional[RemoteCacheConfig]) -> bool:
-    min_rank = _donor_min_rank(remote_config)
-    return min_rank > 0 and mapping.rank < min_rank
+    donor_ranks = _donor_ranks(remote_config)
+    return donor_ranks is not None and mapping.rank not in donor_ranks
 
 
 def _local_host_identity() -> str:
@@ -1064,7 +1064,7 @@ def _count_unstarted_local_donors(
 ) -> int:
     """Count co-located ranks on this host whose remote donation has not started yet.
 
-    Only called when ``remote_config.donor.min_rank > 0``: gathers
+    Only called when ``remote_config.donor.ranks`` is set: gathers
     ``(host_id, will_donate, donation_started)`` across all ranks after early
     donors finish ``wait_started()`` so both donating and skipped ranks measure
     post-donation host memory and subtract the exact unstarted local donation.
@@ -2762,15 +2762,16 @@ class KVCacheManagerV2(BaseResourceManager):
     _waiter_snapshot_points: Optional[Dict[int, set[int]]] = None
     # A subclass opts in, and its own subclasses inherit that; the base class always supports it.
     _supports_defer_decode_resize: bool = False
-    # Opt-in deferred decode resize and disaggregated preallocation state;
-    # declared on the class so stubs built without __init__ read safe defaults.
-    # __init__ replaces every map with a fresh per-instance dict.
-    _defer_decode_resize_requested: bool = False
+    # Deferred decode resize and disaggregated preallocation state; declared on
+    # the class so stubs built without __init__ read safe defaults.
+    # __init__ replaces every map with a fresh per-instance dict and resets
+    # _defer_decode_resize_flag to None so eligible instances auto-enable it.
     _enable_kv_pool_rebalance: bool = False
-    _defer_decode_resize_flag: Optional[bool] = None
+    _defer_decode_resize_flag: Optional[bool] = False
     _swa_life_cycles_cached: list[tuple[int, int]] | None = None
     _lazy_max_cap: Optional[int] = None
     _disagg_prealloc_tokens_cached: int = 0
+    _disagg_prealloc_warned: bool = False
     _logical_cap: dict[int, int] = {}
     _cpp_cap: dict[int, int] = {}
     _prealloc_floor_cpp: dict[int, int] = {}
@@ -3647,7 +3648,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 if donation_started:
                     # The co-located ranks started their donations as early as this one: measure with them resident.
                     remote_donor.wait_started()
-                if _donor_min_rank(remote_config) > 0:
+                if _donor_ranks(remote_config) is not None:
                     # Sync after early donors finish faulting in, before measuring mem_available.
                     unstarted_local_donors = _count_unstarted_local_donors(
                         mapping, remote_config, donation_started
@@ -4024,8 +4025,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._keep_growth_block = False
         # Per request, the slots kept above the rewound capacity; the next update gives them back.
         self._kept_growth_slack: dict[int, int] = {}
-        # Opt-in block-granular deferred decode resize / history sync state.
-        self._defer_decode_resize_requested = bool(kv_cache_config.defer_decode_resize)
+        # Automatic block-granular deferred decode resize / history sync state.
         self._enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         self._defer_decode_resize_flag: Optional[bool] = None
         self._swa_life_cycles_cached: list[tuple[int, int]] | None = None
@@ -4037,6 +4037,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._deferred_hist_len: dict[int, int] = {}
         # Opt-in disaggregated generation admission token preallocation credits.
         self._disagg_prealloc_tokens_cached: int = int(kv_cache_config.disagg_gen_prealloc_tokens)
+        self._disagg_prealloc_warned: bool = False
         self._disagg_prealloc_credit: dict[int, int] = {}
         self._disagg_prealloc_inflight_used: dict[int, int | list[int]] = {}
         # Defensive cap for get_num_available_tokens: when host cache is
@@ -7871,9 +7872,6 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _can_defer_decode_resize(self) -> bool:
         if self._defer_decode_resize_flag is None:
-            if not self._defer_decode_resize_requested:
-                self._defer_decode_resize_flag = False
-                return False
             ineligible_reason: Optional[str] = None
             if type(self) is not KVCacheManagerV2 and not self._supports_defer_decode_resize:
                 ineligible_reason = f"subclass {type(self).__name__}"
@@ -7909,14 +7907,28 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.mapping.rank == 0:
                 if self._defer_decode_resize_flag:
                     logger.info(
-                        f"KV cache manager v2: defer_decode_resize enabled "
+                        f"KV cache manager v2: automatic deferred decode resize enabled "
                         f"(swa_life_cycles={self._get_swa_life_cycles()}, tpb={self.tokens_per_block})"
                     )
                 else:
-                    logger.warning(
-                        f"KV cache manager v2: defer_decode_resize ignored ({ineligible_reason})"
+                    logger.debug(
+                        f"KV cache manager v2: automatic deferred decode resize disabled "
+                        f"({ineligible_reason})"
                     )
         return self._defer_decode_resize_flag
+
+    def _disagg_prealloc_ineligible_reason(self) -> Optional[str]:
+        if self.is_draft:
+            return "is_draft=True"
+        if self.enable_block_reuse:
+            return "enable_block_reuse=True"
+        if self._has_cp_helix:
+            return "helix context parallelism enabled"
+        if self._sparse_kv_offload is not None:
+            return "sparse KV offload enabled"
+        if self.kv_compression_manages_history:
+            return "kv_compression_manages_history=True"
+        return None
 
     def _get_disagg_prealloc_tokens(self) -> int:
         return self._disagg_prealloc_tokens_cached
@@ -9847,15 +9859,19 @@ class KVCacheManagerV2(BaseResourceManager):
         base_target = prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens
         target = base_target
         prealloc_added = 0
-        if (
-            not self.is_draft
-            and not self.enable_block_reuse
-            and not self._has_cp_helix
-            and self._sparse_kv_offload is None
-            and not self.kv_compression_manages_history
-        ):
-            extra_tokens = self._get_disagg_prealloc_tokens()
-            if extra_tokens > 0:
+        extra_tokens = self._get_disagg_prealloc_tokens()
+        if extra_tokens > 0:
+            ineligible_reason = self._disagg_prealloc_ineligible_reason()
+            if ineligible_reason is not None:
+                if not self._disagg_prealloc_warned:
+                    self._disagg_prealloc_warned = True
+                    if self.mapping.rank == 0:
+                        logger.warning(
+                            f"KV cache manager v2: disagg_gen_prealloc_tokens={extra_tokens} "
+                            f"ignored on disaggregated generation worker ({ineligible_reason})"
+                        )
+                extra_tokens = 0
+            else:
                 extra_tokens = min(extra_tokens, max(0, req.max_new_tokens))
             if extra_tokens > 0:
                 max_cap = (
@@ -12323,7 +12339,8 @@ class KVCacheManagerV2(BaseResourceManager):
             if _donor_skipped_for_rank(self.mapping, remote_config):
                 logger.info(
                     f"KVCM2 remote donor: skipping donation on rank "
-                    f"{self.mapping.rank} (< min_rank={_donor_min_rank(remote_config)})"
+                    f"{self.mapping.rank} (not in donor.ranks="
+                    f"{sorted(_donor_ranks(remote_config) or ())})"
                 )
             else:
                 # This rank's memory joins the pool before its own cache exists: clients wait for donors.

@@ -125,7 +125,6 @@ class KvCacheConfigV2:
     # KVCacheManagerV2.__init__() reads.
     enable_disagg_completion_reservation: bool = False
     # Mirror the KvCacheConfig fields that KVCacheManagerV2.__init__ reads.
-    defer_decode_resize: bool = False
     disagg_gen_prealloc_tokens: int = 0
 
 

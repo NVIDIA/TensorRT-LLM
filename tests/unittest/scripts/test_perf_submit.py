@@ -911,16 +911,16 @@ def test_example_server_config_copies_a_null_ctx_kv_transfer_timeout(
 
 
 @pytest.mark.cpu_only
-def test_resolve_remote_cache_accounts_for_donor_min_rank(
+def test_resolve_remote_cache_accounts_for_donor_ranks(
     example_submit_module: ModuleType,
 ) -> None:
-    """`level.expected.num_donors` counts only ranks `>= donor.min_rank` per server."""
+    """`level.expected.num_donors` counts only donating ranks in `donor.ranks` per server."""
     gib = 1 << 30
     worker_config = {
         "ctx": {
             "kv_cache_config": {
                 "remote_cache_config": {
-                    "donor": {"size": 64 * gib, "min_rank": 2},
+                    "donor": {"size": 64 * gib, "ranks": [0, 2, 6]},
                     "level": {"size": 32 * gib},
                 }
             }
@@ -928,20 +928,21 @@ def test_resolve_remote_cache_accounts_for_donor_min_rank(
         "gen": {
             "kv_cache_config": {
                 "remote_cache_config": {
-                    "donor": {"size": 64 * gib},
+                    "donor": {"size": 64 * gib, "ranks": [0, 2, 4, 6]},
                     "level": {"size": 16 * gib},
                 }
             }
         },
     }
-    # ctx: 2 servers * (4 - 2) = 4 donating ranks; gen: 3 servers * 8 = 24 donating ranks.
+    # ctx: 2 servers * 2 in-range ranks ({0, 2} < 4) = 4 donating ranks;
+    # gen: 3 servers * 4 in-range ranks ({0, 2, 4, 6} < 8) = 12 donating ranks.
     # claim_size still sums over all ranks: (2 * 4) * 32 GiB + (3 * 8) * 16 GiB = 640 GiB.
     example_submit_module.resolve_remote_cache(
         worker_config,
         {"ctx": (2, 4), "gen": (3, 8)},
         "/shared/kvcm2_remote",
     )
-    expected = {"num_donors": 28, "claim_size": 640 * gib}
+    expected = {"num_donors": 16, "claim_size": 640 * gib}
     assert worker_config["ctx"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"] == (
         expected
     )
@@ -949,13 +950,13 @@ def test_resolve_remote_cache_accounts_for_donor_min_rank(
         expected
     )
 
-    # Explicit level.expected override is preserved even when positive donors exist.
+    # Explicit ranks=None donates from all ranks, and explicit level.expected override is preserved.
     explicit_override = {"num_donors": 99, "claim_size": 99 * gib}
     worker_config_override = {
         "ctx": {
             "kv_cache_config": {
                 "remote_cache_config": {
-                    "donor": {"size": 64 * gib, "min_rank": 2},
+                    "donor": {"size": 64 * gib, "ranks": [2, 3]},
                     "level": {"size": 32 * gib, "expected": dict(explicit_override)},
                 }
             }
@@ -963,7 +964,7 @@ def test_resolve_remote_cache_accounts_for_donor_min_rank(
         "gen": {
             "kv_cache_config": {
                 "remote_cache_config": {
-                    "donor": {"size": 64 * gib},
+                    "donor": {"size": 64 * gib, "ranks": None},
                     "level": {"size": 16 * gib},
                 }
             }
@@ -978,10 +979,9 @@ def test_resolve_remote_cache_accounts_for_donor_min_rank(
         worker_config_override["ctx"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"]
         == explicit_override
     )
-    assert (
-        worker_config_override["gen"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"]
-        == expected
-    )
+    assert worker_config_override["gen"]["kv_cache_config"]["remote_cache_config"]["level"][
+        "expected"
+    ] == {"num_donors": 28, "claim_size": 640 * gib}
 
     # External rendezvous directory with 0 job-local donors is left untouched.
     worker_config_external = {
@@ -989,7 +989,7 @@ def test_resolve_remote_cache_accounts_for_donor_min_rank(
             "kv_cache_config": {
                 "remote_cache_config": {
                     "directory": "/external/shared_donors",
-                    "donor": {"size": 64 * gib, "min_rank": 8},
+                    "donor": {"size": 64 * gib, "ranks": [8]},
                     "level": {"size": 32 * gib},
                 }
             }
@@ -1024,7 +1024,7 @@ def test_resolve_remote_cache_accounts_for_donor_min_rank(
         "ctx": {
             "kv_cache_config": {
                 "remote_cache_config": {
-                    "donor": {"size": 64 * gib, "min_rank": 8},
+                    "donor": {"size": 64 * gib, "ranks": [8]},
                     "level": {"size": 32 * gib},
                 }
             }
@@ -1038,20 +1038,20 @@ def test_resolve_remote_cache_accounts_for_donor_min_rank(
             "/shared/kvcm2_remote",
         )
 
-    # Explicit null/bool/negative min_rank is rejected before writing worker YAML.
-    for bad_min_rank in (None, True, -1):
+    # Invalid donor.ranks values are rejected before writing worker YAML.
+    for bad_ranks in ([], [1, 1], [-1], [True], 2, "0,2"):
         worker_config_bad = {
             "ctx": {
                 "kv_cache_config": {
                     "remote_cache_config": {
-                        "donor": {"size": 64 * gib, "min_rank": bad_min_rank},
+                        "donor": {"size": 64 * gib, "ranks": bad_ranks},
                         "level": {"size": 32 * gib},
                     }
                 }
             },
             "gen": {"kv_cache_config": {}},
         }
-        with pytest.raises(ValueError, match="non-negative integer"):
+        with pytest.raises(ValueError, match="nonempty list of unique non-negative"):
             example_submit_module.resolve_remote_cache(
                 worker_config_bad,
                 {"ctx": (1, 4), "gen": (1, 4)},
