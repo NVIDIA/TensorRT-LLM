@@ -209,6 +209,8 @@ def test_greedy_rows_take_the_lowest_tied_argmax_and_the_one_hot(rows: int, voca
     for got in (probs, probs_wp):
         assert torch.equal(got[greedy], expected_probs[greedy])
         torch.testing.assert_close(got[~greedy].sum(-1), torch.ones_like(got[~greedy][:, 0]))
+        # A sampled row is not collapsed to one token: the three tied maxima share the nucleus.
+        assert ((got[~greedy] > 0).sum(-1) > 1).all()
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

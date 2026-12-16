@@ -15,6 +15,7 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.speculative.mtp import MTPSpecMetadata
 from tensorrt_llm._torch.speculative.target_logprobs import (
     OUTPUT_KEY,
+    UNAVAILABLE_KEY,
     publish_target_logprobs,
     target_logprobs,
 )
@@ -184,6 +185,10 @@ def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay():
     assert OUTPUT_KEY not in outputs
 
     meta.is_cuda_graph = True  # the sampled variant is captured while no request asks
+    # A vocabulary shard has the row count of dense logits, so only the flag tells them apart.
+    shard_outputs = {**outputs, "logits_vocab_shard": True}
+    publish_target_logprobs(shard_outputs, logits, meta, 0)
+    assert OUTPUT_KEY not in shard_outputs and UNAVAILABLE_KEY in shard_outputs
     publish_target_logprobs(outputs, logits, meta, 0)  # warm up (compiles outside the capture)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -312,6 +317,19 @@ def test_greedy_request_decodes_the_same_tokens_with_and_without_logprobs(tmp_pa
 
 
 @pytest.mark.cpu_only
+def test_dflash_declines_target_logprobs_when_its_head_is_vocabulary_parallel():
+    """A bound head hands the scorer vocabulary shards, so admission refuses the request; unbound, it does not."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    worker = DFlashWorker.__new__(DFlashWorker)
+    worker._vocab_parallel = None
+    assert worker.target_logprobs_unsupported_reason() is None
+    worker._vocab_parallel = SimpleNamespace(head=object())
+    assert "vocabulary" in worker.target_logprobs_unsupported_reason()
+
+
 def test_first_token_scalar_logprob_converts_to_dict_with_unknown_rank():
     """A scalar score from a speculative context worker keeps its value; its rank is unknown, not 1."""
     from types import SimpleNamespace
