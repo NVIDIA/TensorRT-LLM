@@ -91,6 +91,13 @@ enum class IpcNvlsRendezvousKind
     kTorchDist,
 };
 
+//! An unsupported NVLS transport agreed by every rank before exchanging allocation handles.
+class IpcNvlsUnsupportedError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
 //! An NVLS allocation failure agreed by every rank before exchanging allocation handles.
 class IpcNvlsAllocationError : public std::runtime_error
 {

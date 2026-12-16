@@ -25,7 +25,9 @@
 #include <ATen/ATen.h>
 #include <torch/csrc/distributed/c10d/Types.hpp>
 
+#include <algorithm>
 #include <ctime>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <utility>
@@ -218,11 +220,28 @@ public:
         std::shared_ptr<IpcCommunicator> communicator;
         CUresult allocationResult{};
         auto const handleType = detail::getIpcNvlsMemHandleType(&allocationResult);
-        auto const metadata = checkAllocationResult(allocationResult, {static_cast<int64_t>(handleType)});
-        for (size_t offset = 1; offset < metadata.size(); offset += 2)
+        // The kernel boot ID identifies a host across container hostname namespaces.
+        constexpr size_t kHostIdLength = 36;
+        std::vector<int64_t> localMetadata(1 + kHostIdLength);
+        localMetadata[0] = static_cast<int64_t>(handleType);
+        if (handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
+        {
+            std::ifstream hostIdFile("/proc/sys/kernel/random/boot_id");
+            std::string hostId;
+            std::getline(hostIdFile, hostId);
+            if (hostId.size() == kHostIdLength)
+            {
+                std::copy(hostId.begin(), hostId.end(), localMetadata.begin() + 1);
+            }
+        }
+        auto const metadata = checkAllocationResult(allocationResult, localMetadata);
+        bool sameHost = localMetadata[1] != 0;
+        for (size_t offset = 1; offset < metadata.size(); offset += localMetadata.size() + 1)
         {
             TLLM_CHECK_WITH_INFO(metadata[offset] == static_cast<int64_t>(handleType),
                 "TorchDist NVLS ranks selected different IPC handle types; check FABRIC permissions on every rank");
+            sameHost
+                = sameHost && std::equal(localMetadata.begin() + 1, localMetadata.end(), metadata.begin() + offset + 1);
         }
         if (handleType == CU_MEM_HANDLE_TYPE_FABRIC)
         {
@@ -230,6 +249,12 @@ public:
         }
         else
         {
+            if (!sameHost)
+            {
+                throw IpcNvlsUnsupportedError(
+                    "TorchDist NVLS POSIX-FD requires all ranks on the same verified host; "
+                    "cross-node groups require FABRIC handles");
+            }
             communicator = std::make_shared<IpcSocketProcessGroupCommunicator>(mProcessGroup);
         }
         auto* handle = detail::ipcNvlsAllocateWithCommunicator(bytes, std::move(communicator), *this);

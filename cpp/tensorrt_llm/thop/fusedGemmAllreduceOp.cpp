@@ -294,6 +294,14 @@ public:
                     }
                     throw;
                 }
+                catch (tensorrt_llm::runtime::IpcNvlsUnsupportedError const&)
+                {
+                    if (key.prepared)
+                    {
+                        return {nullptr, nullptr};
+                    }
+                    throw;
+                }
                 ++mNextSlot[groupKey];
                 ++mEntriesPerDevice[key.device_index];
             }
