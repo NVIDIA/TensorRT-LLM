@@ -377,6 +377,8 @@ def gen_sparse_attention(
         return
     if not q8.is_cuda:
         raise ValueError("gen_fmha Q must be a CUDA tensor")
+    if sinks is not None and not sinks.is_cuda:
+        raise ValueError("gen_fmha sinks must be a CUDA tensor")
     if mxfp8 is not None and len(mxfp8) != 4:
         raise ValueError(
             "gen_fmha mxfp8 must be a 4-tuple (out_fp8, out_scale, positions, rope_table)"

@@ -1385,7 +1385,7 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
                 )
             with pytest.raises(RuntimeError):
                 gen_fmha.gen_sparse_attention(q, fake_meta, sinks, packed_out._neg_view())
-            with pytest.raises(RuntimeError):
+            with pytest.raises(ValueError, match="CUDA"):
                 gen_fmha.gen_sparse_attention(q, fake_meta, sinks.cpu(), packed_out)
             with pytest.raises(RuntimeError):
                 gen_fmha.gen_sparse_attention(q, fake_meta, sinks.to(torch.bfloat16), packed_out)
