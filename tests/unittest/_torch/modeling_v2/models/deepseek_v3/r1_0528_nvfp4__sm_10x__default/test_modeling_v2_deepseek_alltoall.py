@@ -55,6 +55,7 @@ def _worker(case: dict) -> dict:
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
         modeling as T,
     )
+    from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import TrtllmGenNvfp4Weights
     from tensorrt_llm.mapping import Mapping
 
     rank = MPI.COMM_WORLD.Get_rank()
@@ -119,14 +120,18 @@ def _worker(case: dict) -> dict:
         weights = SimpleNamespace(
             router=router.t(),
             router_bias=bias,
-            moe_gscale=torch.tensor([g1], dtype=torch.float32, device="cuda"),
-            fc1_w=args["gemm1_weights"][window].contiguous(),
-            fc1_s=args["gemm1_weights_scale"][window].contiguous(),
-            fc2_w=args["gemm2_weights"][window].contiguous(),
-            fc2_s=args["gemm2_weights_scale"][window].contiguous(),
-            out1_scale=s1,
-            out1_gate_scale=sg,
-            out2_scale=s2,
+            moe=TrtllmGenNvfp4Weights(
+                fc1_weight=args["gemm1_weights"][window].contiguous(),
+                fc1_weight_scale=args["gemm1_weights_scale"][window].contiguous(),
+                fc2_weight=args["gemm2_weights"][window].contiguous(),
+                fc2_weight_scale=args["gemm2_weights_scale"][window].contiguous(),
+                fc1_alpha=sg,
+                fc1_scale_c=s1,
+                fc2_alpha=s2,
+                hidden_size=HIDDEN,
+                intermediate_size_per_partition=INTER,
+                input_quant_scale=torch.tensor([g1], dtype=torch.float32, device="cuda"),
+            ),
             eplb=None,
         )
         gathered = T._experts(core, weights, x_all, None)

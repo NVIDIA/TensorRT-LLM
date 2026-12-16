@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from test_modeling_v2_deepseek_default_shards import (
+    _TINY,
     _WS1,
     _assert_slot_scales_are_the_expert_products,
     _Checkpoint,
@@ -675,7 +676,12 @@ def test_a_forward_no_rank_holds_a_row_of_skips_the_exchange(monkeypatch):
         alltoall=SimpleNamespace(trunk=SimpleNamespace(max_num_tokens_per_rank=4)),
         rank=0,
     )
-    weights = SimpleNamespace(eplb=layer, router=None, router_bias=None, moe_gscale=None)
+    weights = SimpleNamespace(
+        eplb=layer,
+        router=None,
+        router_bias=None,
+        moe=SimpleNamespace(input_quant_scale=torch.ones(1)),
+    )
     out = M._experts_alltoall(core, weights, torch.zeros(0, hidden), (0, 0))
 
     assert out.shape == (0, hidden) and dispatched == []
