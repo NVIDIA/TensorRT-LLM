@@ -43,7 +43,8 @@ from tensorrt_llm.inputs.multimodal import MultimodalParams, _compute_mm_masks
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import (_MISSING_MROPE_POSITION_CHECK,
                                           BaseMultimodalInputProcessor,
-                                          InputProcessor, _mm_data_to_counts)
+                                          InputProcessor, _has_media_items,
+                                          _mm_data_to_counts)
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.metrics.enums import MetricNames
@@ -973,10 +974,7 @@ class BaseLLM:
 
     @staticmethod
     def _holds_no_media_items(mm_data: Any) -> bool:
-        # As for hashing, None and empty containers hold no media items.
-        return not any(
-            d is not None and not (isinstance(d, (list, tuple)) and not d)
-            for _, d in (mm_data or {}).items())
+        return not any(_has_media_items(d) for _, d in (mm_data or {}).items())
 
     @staticmethod
     def _has_empty_media_dict(inputs: Mapping[str, Any]) -> bool:
@@ -997,14 +995,14 @@ class BaseLLM:
     def _carries_media(params: MultimodalParams) -> bool:
         data = params.multimodal_data or {}
         return any(
-            data.get(key) is not None
+            _has_media_items(data.get(key))
             for key in (*MEDIA_MODALITIES, "multimodal_embedding",
                         "input_image_embeds", "input_audio_embeds"))
 
     @staticmethod
     def _validate_prepared_media(params: MultimodalParams) -> None:
         data = params.multimodal_data or {}
-        if (data.get("multimodal_embedding") is not None
+        if (_has_media_items(data.get("multimodal_embedding"))
                 or not BaseLLM._carries_media(params)):
             return
         metadata = params.item_metadata

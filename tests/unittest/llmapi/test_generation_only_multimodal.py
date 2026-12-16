@@ -367,7 +367,11 @@ def test_text_request_with_empty_media_needs_no_cache_identity(llm, monkeypatch)
         assert llm._executor.requests[-1]["cache_salt"] is None
 
 
-@pytest.mark.parametrize("data", [None, {}, {"mrope_config": {}}], ids=["none", "empty", "mrope"])
+@pytest.mark.parametrize(
+    "data",
+    [None, {}, {"mrope_config": {}}, {"video": []}],
+    ids=["none", "empty", "mrope", "empty-video"],
+)
 def test_placeholder_in_a_text_request_is_text(llm, monkeypatch, data):
     from tensorrt_llm.inputs.multimodal import MultimodalParams
 
@@ -385,7 +389,10 @@ def test_placeholder_in_a_text_request_is_text(llm, monkeypatch, data):
             # mRoPE state without vision spans.
             if data is None:
                 return [1, 91, 2], None
-            return [1, 91, 2], {"multimodal_data": {key: dict(state) for key in data}}
+            result = dict(data)
+            if "mrope_config" in result:
+                result["mrope_config"] = dict(state)
+            return [1, 91, 2], {"multimodal_data": result}
 
     # A context worker marks text only for a multimodal input processor.
     BaseMultimodalInputProcessor.register(LiteralProcessor)
@@ -419,7 +426,7 @@ def test_placeholder_in_a_text_request_is_text(llm, monkeypatch, data):
         ):
             submit(llm, inputs, disagg)
             assert llm._executor.requests[-1]["cache_salt"] is None
-    if data:
+    if data and "mrope_config" in data:
         # Padding gives a text prompt a position delta: with the last token
         # padded, the positions end at 1 and the delta is -1.
         ids = SharedTensorContainer.from_tensor_bytes(torch.tensor([0, 1, 1]).expand(3, 1, 3))

@@ -1685,6 +1685,13 @@ class _InputProcessorCallable(Protocol):
         ...
 
 
+def _has_media_items(value: object) -> bool:
+    """None and empty lists or tuples represent an absent modality."""
+    if isinstance(value, (list, tuple)):
+        return bool(value)
+    return value is not None
+
+
 def _validate_media_representations(modality: str, items: list | tuple) -> None:
     from .multimodal_data import VideoData
 
@@ -1981,24 +1988,26 @@ def create_input_processor_with_hash(
     def process_prompt_maybe_hash(
         inputs: TextPrompt, sampling_params: SamplingParams
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
-        mm_data = inputs.get("multi_modal_data", {})
+        # Hash, process and count the same items. Leave the caller's prompt intact.
+        raw_mm_data = inputs.get("multi_modal_data", {})
+        mm_data = {
+            modality: items
+            for modality, items in raw_mm_data.items()
+            if _has_media_items(items)
+        }
+        if len(mm_data) != len(raw_mm_data):
+            inputs = inputs.copy()
+            inputs["multi_modal_data"] = mm_data
         for modality in ("image", "video"):
             items = mm_data.get(modality)
             if isinstance(items, (list, tuple)) and len(items) > 1:
                 _validate_media_representations(modality, items)
-        # Any subset of the supported modalities is eligible for hashing.
-        # ``None`` and empty-container payloads are skipped so an empty bucket
-        # doesn't gate off hashing for the modalities that are actually present.
-        modalities = [
-            m for m, d in mm_data.items()
-            if d is not None and not (isinstance(d, (list, tuple)) and not d)
-        ]
         supported = getattr(input_processor, "multimodal_hashing_supported",
                             None)
         hashed = None
-        if (supported is not False and modalities
+        if (supported is not False and mm_data
                 and all(m in MEDIA_MODALITIES and can_count_tokens(m)
-                        for m in modalities)):
+                        for m in mm_data)):
             try:
                 hashed = apply_mm_hashes(mm_data,
                                          inputs.get("multi_modal_uuids"),

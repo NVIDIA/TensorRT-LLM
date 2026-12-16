@@ -802,13 +802,18 @@ _UUID_HASH_SNAPSHOT = {
 }
 
 
-def test_failed_first_prompt_does_not_disable_multimodal_hashing() -> None:
+@pytest.mark.parametrize("empty_video", [None, []], ids=["none", "empty-list"])
+@pytest.mark.parametrize("empty_first", [False, True], ids=["enabled", "probe"])
+def test_failed_first_prompt_does_not_disable_multimodal_hashing(
+    empty_video: list | None, empty_first: bool
+) -> None:
     class Processor(_KwargsHashFakeProcessor):
         multimodal_hashing_supported = None
         reject = True
         concurrent_probe = False
 
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
+            assert set(inputs["multi_modal_data"]) == {"image"}
             if self.reject:
                 raise ValueError("prompt too long")
             if self.concurrent_probe:
@@ -825,9 +830,15 @@ def test_failed_first_prompt_does_not_disable_multimodal_hashing() -> None:
         wrapped(inputs, None)
     assert processor.multimodal_hashing_supported is None
     processor.reject = False
-    _, extra = wrapped(inputs, None)
-    assert processor.multimodal_hashing_supported is True
-    assert extra["multimodal_input"].multimodal_hashes
+    # An empty video must not change the image identity on either request.
+    media = {**inputs["multi_modal_data"], "video": empty_video}
+    with_video = {**inputs, "multi_modal_data": media}
+    requests = (with_video, inputs) if empty_first else (inputs, with_video)
+    for request in requests:
+        _, extra = wrapped(request, None)
+        assert processor.multimodal_hashing_supported is True
+        assert extra["multimodal_input"].multimodal_hashes == [_CONTENT_HASH_SNAPSHOT["image"]]
+    assert with_video["multi_modal_data"]["video"] is empty_video
     # Two UUIDs for one image fail hashing only. That request runs without an
     # identity, and a single prompt does not latch hashing off.
     processor.multimodal_hashing_supported = None
