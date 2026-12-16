@@ -322,6 +322,8 @@ class DummyRequestFactory:
     ) -> ScheduledRequests | None:
         """Creates a dummy ScheduledRequests tailored for CUDA graph capture.
 
+        A provided ``max_seq_len`` uses global tokens.
+
         With ``context_token_nums``, the first rows are context requests of
         those lengths, created with ``context_request_kwargs``; the rest are
         generation requests. ``temperature_only`` (with ``force_non_greedy``)

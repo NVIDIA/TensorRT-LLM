@@ -1103,14 +1103,15 @@ def test_dynamic_warmup_graphs_match_replay_schedule(schedule: dict[int, int]) -
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "manager_cls,expected_length", [(KVCacheManager, 256), (KVCacheManagerV2, 1024)]
-)
-def test_helix_graph_warmup_uses_cache_token_units(manager_cls, expected_length: int) -> None:
+@pytest.mark.parametrize("manager_cls", [KVCacheManager, KVCacheManagerV2])
+@pytest.mark.parametrize(("max_seq_len", "threshold"), [(1024, 128), (2051, 2048)])
+def test_helix_graph_warmup_uses_cache_token_units(
+    manager_cls, max_seq_len: int, threshold: int
+) -> None:
     requests = Mock()
     requests.release_batch_context.return_value = contextlib.nullcontext(None)
     graphs = decoder_graphs(
-        decoder_config(max_seq_len=1024, cuda_graph_batch_sizes=[1]),
+        decoder_config(max_seq_len=max_seq_len, cuda_graph_batch_sizes=[1]),
         mapping=Mapping(world_size=4, cp_size=4, cp_config={"cp_type": "HELIX"}),
         cuda_graph_runner=Mock(
             enabled=True, is_warmup_only=False, short_long_seq_len_threshold=None
@@ -1120,8 +1121,14 @@ def test_helix_graph_warmup_uses_cache_token_units(manager_cls, expected_length:
     manager = Mock(spec=manager_cls, context_swa_layer_limit=None)
     resources = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
     graphs.run_cuda_graph_warmup(resources)
-    lengths = [c.args[3] for c in requests.create_cuda_graph_warmup_request.call_args_list]
-    assert lengths == [expected_length]
+    lengths = [call.args[3] for call in requests.create_cuda_graph_warmup_request.call_args_list]
+    assert lengths == [max_seq_len]
+
+    requests.create_cuda_graph_warmup_request.reset_mock()
+    graphs.cuda_graph_runner.short_long_seq_len_threshold = threshold
+    graphs.run_cuda_graph_warmup(resources)
+    lengths = [call.args[3] for call in requests.create_cuda_graph_warmup_request.call_args_list]
+    assert lengths == [max_seq_len, threshold - 1]
 
 
 @pytest.fixture
