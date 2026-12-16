@@ -25,7 +25,8 @@ from blake3 import blake3
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
                                                  BaseModalityData, VideoData,
-                                                 _hash_serialized_item)
+                                                 _hash_serialized_item,
+                                                 has_multimodal_input)
 from tensorrt_llm.logger import logger
 
 # Default hasher
@@ -1405,8 +1406,23 @@ class MultimodalParams:
         return bool(self.multimodal_input or self.multimodal_data)
 
 
-def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping]) -> None:
-    """Check every modality before loading media or merging overrides."""
+def select_multimodal_inputs(
+        params: Sequence[MultimodalParams]) -> list[MultimodalParams]:
+    """Select forward inputs carrying media or embeddings, skipping position metadata alone."""
+    return [
+        param for param in params if has_multimodal_input(param.multimodal_data)
+    ]
+
+
+def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping],
+                              *,
+                              from_server: bool = False) -> None:
+    """Check every modality before loading media or merging overrides.
+
+    Only the server's own configuration (`from_server`) can set
+    `video.enable_fast_seek`: the operator decides whether the inputs are
+    trusted enough to seek, not a request or a model's input processor.
+    """
     if not isinstance(media_io_kwargs, _Mapping):
         return
     for modality, options in media_io_kwargs.items():
@@ -1417,6 +1433,16 @@ def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping]) -> None:
                         f"media_io_kwargs.{modality}.{key} is unsupported. "
                         "Remove this key to use the default media representation."
                     )
+            if modality == "video" and "enable_fast_seek" in options:
+                if not from_server:
+                    raise ValueError(
+                        "media_io_kwargs.video.enable_fast_seek can only be set "
+                        "by the server's --media_io_kwargs, not by a request or "
+                        "a model's input processor. Remove this key.")
+                if not isinstance(options["enable_fast_seek"], bool):
+                    raise ValueError(
+                        "media_io_kwargs.video.enable_fast_seek must be a boolean."
+                    )
 
 
 @dataclass
@@ -1424,7 +1450,7 @@ class MultimodalServerConfig():
     media_io_kwargs: Optional[dict] = None
 
     def __post_init__(self) -> None:
-        _validate_media_io_kwargs(self.media_io_kwargs)
+        _validate_media_io_kwargs(self.media_io_kwargs, from_server=True)
 
 
 def _update_hash(hasher, item: object) -> None:

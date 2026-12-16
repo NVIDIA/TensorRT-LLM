@@ -1331,12 +1331,16 @@ def test_mm_admission_passes_malformed_metadata_to_validation():
 
 
 def test_mm_admission_respects_encoder_batch_size():
-    waiting = FCFSWaitingQueue([_waiting_item(1, [1, 1]), _waiting_item(2, [1])])
+    generation = _waiting_item(3, [1], request_type=RequestType.REQUEST_TYPE_GENERATION_ONLY)
+    waiting = FCFSWaitingQueue([generation, _waiting_item(1, [1, 1]), _waiting_item(2, [1])])
     executor = _executor_for_mm_admission([], max_batch_size=1)
+    executor._mm_encoder_work_possible = False
+    executor._open_mm_encoder_step_for([generation])
+    assert not executor._mm_encoder_work_possible
 
     admitted, _ = executor._pop_from_waiting_queue(waiting, 0)
 
-    assert [item.id for item in admitted] == [1]
+    assert [item.id for item in admitted] == [3, 1]
     assert [item.id for item in waiting] == [2]
 
 
@@ -1517,8 +1521,9 @@ def test_mrope_storage_is_retained_for_generation_and_released_at_termination() 
     assert request.py_multimodal_data == {}
     assert tensor_ref() is None
     assert storage_ref.expired()
-    assert executor.previous_batch is not None
-    assert executor.previous_batch.requests == [request]
+    previous_batch = executor.previous_batch
+    assert isinstance(previous_batch, SimpleNamespace)
+    assert previous_batch.requests == [request]
     assert not executor._response_channel.result_wait_queues
     assert request.py_request_terminated
 
@@ -1701,6 +1706,12 @@ def _make_v2_multimodal_scheduler(
     return scheduler, kv_allocated
 
 
+def _inner_v2_scheduler(scheduler: MultimodalScheduler) -> KVCacheV2Scheduler:
+    inner = scheduler.scheduler
+    assert isinstance(inner, KVCacheV2Scheduler)
+    return inner
+
+
 def _make_v2_request(request_id, prompt_len, item_rows=()):
     if not item_rows:
         return make_llm_request(request_id, prompt_len=prompt_len)
@@ -1755,10 +1766,12 @@ def test_default_wrapper_forwards_live_retiring_receive_probe_to_v2() -> None:
         encoder_max_num_tokens=4,
         encoder_batch_size=1,
     )
-    inner = scheduler.scheduler
+    inner = _inner_v2_scheduler(scheduler)
     inner._DEADLOCK_STALL_ITERS = 2
-    inner.kv_cache_manager.kv_connector_manager = None
-    inner.kv_cache_manager.has_pending_preemption.return_value = False
+    cache_manager = inner.kv_cache_manager
+    assert isinstance(cache_manager, Mock)
+    cache_manager.kv_connector_manager = None
+    cache_manager.has_pending_preemption.return_value = False
     probe = Mock(return_value=True)
     scheduler.set_retiring_gen_receives_probe(probe)
     request = _make_v2_request(1, 10)
@@ -1795,10 +1808,12 @@ def test_wrapper_forwards_async_transfer_manager_to_v2(scheduler_cls) -> None:
         encoder_batch_size=1,
         scheduler_cls=scheduler_cls,
     )
-    inner = scheduler.scheduler
+    inner = _inner_v2_scheduler(scheduler)
     inner._DEADLOCK_STALL_ITERS = 2
-    inner.kv_cache_manager.kv_connector_manager = None
-    inner.kv_cache_manager.has_pending_preemption.return_value = False
+    cache_manager = inner.kv_cache_manager
+    assert isinstance(cache_manager, Mock)
+    cache_manager.kv_connector_manager = None
+    cache_manager.has_pending_preemption.return_value = False
     transfer_manager = Mock()
     transfer_manager.has_any_inflight_requests.return_value = True
     scheduler.set_async_transfer_manager(transfer_manager)
@@ -1823,7 +1838,7 @@ def test_wrapper_forwards_ctx_demote_threshold() -> None:
         encoder_max_num_tokens=4,
         encoder_batch_size=1,
     )
-    scheduler.scheduler._ctx_demote_uncached_tokens = 7
+    _inner_v2_scheduler(scheduler)._ctx_demote_uncached_tokens = 7
     # PyExecutor reads this to decide whether the router publishes uncached-prefill estimates.
     assert scheduler.ctx_demote_uncached_tokens == 7
 
@@ -1922,7 +1937,7 @@ def test_v2_prompt_windows_finish_when_whole_request_outputs_exceed_cache_budget
 
     assert request.context_remaining_length == 0
     assert state.item_cache_keys == [None, None, None]
-    scheduler.scheduler.kv_cache_manager.free_resources(request)
+    _inner_v2_scheduler(scheduler).kv_cache_manager.free_resources(request)
     assert kv_allocated == {}
 
 
@@ -1938,7 +1953,7 @@ def test_eager_item_behind_a_reused_prefix_does_not_block_the_first_chunk() -> N
         context_chunk_unit_size=10,
         scheduler_cls=MultimodalEagerEncoderScheduler,
     )
-    manager = scheduler.scheduler.kv_cache_manager
+    manager = _inner_v2_scheduler(scheduler).kv_cache_manager
     text_request = _make_v2_request(1, 10)
     request = _make_v2_request(2, 30, [1, 1])
     mask = torch.zeros(30, dtype=torch.int64)
@@ -1990,7 +2005,7 @@ def test_reused_prefix_item_of_a_later_chunk_does_not_hold_back_an_earlier_chunk
         context_chunk_unit_size=10,
         scheduler_cls=MultimodalEagerEncoderScheduler,
     )
-    manager = scheduler.scheduler.kv_cache_manager
+    manager = _inner_v2_scheduler(scheduler).kv_cache_manager
     text_requests = [_make_v2_request(1, 20), _make_v2_request(2, 20)]
     earlier = _make_v2_request(3, 10, [1])
     later = _make_v2_request(4, 30, [1, 1])
@@ -2072,7 +2087,7 @@ def test_v2_prompt_window_wait_releases_kv_only_when_output_capacity_blocks(
     for request in (first, waiting):
         for cache_key in request.py_mm_encoder_state.pop_all_cache_keys():
             scheduler.encoder_cache.release(cache_key)
-        scheduler.scheduler.kv_cache_manager.free_resources(request)
+        _inner_v2_scheduler(scheduler).kv_cache_manager.free_resources(request)
     assert kv_allocated == {}
 
 
@@ -2102,7 +2117,7 @@ def test_v2_whole_request_pass_does_not_rewind_a_started_window_context():
     # progress but holds no encoder outputs while it waits for its later items.
     started.context_current_position = 20
     kv_allocated[started.request_id] = 20
-    scheduler.scheduler.kv_cache_manager.kv_cache_map[started.request_id] = Mock()
+    _inner_v2_scheduler(scheduler).kv_cache_manager.kv_cache_map[started.request_id] = Mock()
 
     output = scheduler.schedule_request([first, started], set())
     assert output.scheduled_mm_encoder_items == {1: [0]}
@@ -2113,7 +2128,7 @@ def test_v2_whole_request_pass_does_not_rewind_a_started_window_context():
     for request in (first, started):
         for cache_key in request.py_mm_encoder_state.pop_all_cache_keys():
             scheduler.encoder_cache.release(cache_key)
-        scheduler.scheduler.kv_cache_manager.free_resources(request)
+        _inner_v2_scheduler(scheduler).kv_cache_manager.free_resources(request)
     assert kv_allocated == {}
 
 

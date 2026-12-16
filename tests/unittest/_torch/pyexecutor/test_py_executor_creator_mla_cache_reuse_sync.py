@@ -456,6 +456,7 @@ def _run_create_py_executor(
         llm_args=llm_args,
         checkpoint_dir=None,
     )
+    assert isinstance(py_executor, _DummyPyExecutor)
     assert created_executors == [py_executor]
     kv_cache_manager = py_executor.resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER
@@ -630,6 +631,8 @@ def test_executor_startup_releases_encoder_profile_after_failure(
                     max_position_embeddings=128,
                 ),
                 attn_backend="TRTLLM",
+                # As the model loader copies it from the LLM arguments below.
+                disable_mm_encoder=profile_state == "disabled",
                 multimodal_config=MultimodalConfig(
                     encoder_cache_max_bytes=0,
                     encoder_data_parallel_size=1 if compiled_encoder else None,
@@ -1126,11 +1129,11 @@ def test_mla_sm121_fallback_preserves_cache_reuse_and_disables_chunked_prefill(
 
 
 @pytest.mark.parametrize(
-    "estimate, reuse_in_place",
-    [(False, False), (True, False), (True, True)],
-    ids=["direct", "estimated_rebuild", "estimated_in_place"],
+    "estimate, reuse_in_place, expand_ok",
+    [(False, False, True), (True, False, True), (True, True, True), (True, True, False)],
+    ids=["direct", "estimated_rebuild", "estimated_in_place", "estimated_in_place_declined"],
 )
-def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
+def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place, expand_ok):
     """Verify real creator timing across direct, rebuild, and in-place expansion allocation."""
     from tensorrt_llm._startup import _StartupTimer
 
@@ -1164,7 +1167,7 @@ def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
 
         def expand_managers(self, resources, final_max_seq_len):
             events.append(("expand", final_max_seq_len))
-            return True
+            return expand_ok
 
         def teardown_managers(self, resources):
             events.append(("teardown", None))
@@ -1193,11 +1196,14 @@ def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
         }
     ]
     if estimate and reuse_in_place:
-        assert events == [
+        expected_events = [
             ("allocate", True),
             ("profile", "memory_profiling", True),
             ("expand", 128),
         ]
+        if not expand_ok:
+            expected_events.extend([("teardown", None), ("allocate", False)])
+        assert events == expected_events
         assert allocation_phases == [
             "profiling_kv_cache_allocation",
             "profiling_executor_creation",

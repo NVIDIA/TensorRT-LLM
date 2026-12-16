@@ -2014,6 +2014,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/serve/openai_client.py",
         "tensorrt_llm/serve/openai_disagg_server.py",
         "tensorrt_llm/serve/openai_disagg_service.py",
+        "tensorrt_llm/serve/openai_protocol/",
         "tensorrt_llm/serve/openai_server.py",
         // The shared prompt-preparation core and its callers (chat, completions,
         // multimodal-encoder routes, count_tokens, KV-cache governor, Responses, router).

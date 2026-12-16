@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Python extensions for executor requests."""
 
+import itertools
 import operator
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
@@ -884,6 +885,9 @@ def release_undelivered_response(response: Any) -> None:
 
 class LlmResult:
     """LlmResult wraps `bindings.executor.Result` but detour some features to Python implementation"""
+    if TYPE_CHECKING:
+        generation_logits: torch.Tensor | None
+
     py_result_properties = frozenset(
         ('context_logits', 'context_prompt_logprob_rows',
          'context_prompt_last_logprobs', 'generation_logits', 'log_probs',
@@ -994,13 +998,35 @@ class LlmResponse:
                 py_result._context_logits = None
 
 
+# Creation order of requests, which is the order they arrive in.
+_ARRIVAL_SEQ = itertools.count()
+
+
 class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     """LlmRequest wraps `bindings.internal.batch_manager.LlmRequest`
     but detour some features to Python implementation"""
 
-    # Read-only property exposed by the native base class.
     if TYPE_CHECKING:
+        py_first_gen_tokens: list[int]
+        py_helix_prompt_tail: list[int]
+        py_kv_reuse_poisoned: bool
+        py_mrope_delta_cache_slot: int | None
+        py_mrope_position_delta: torch.Tensor | None
+        py_verify_len: int | None
 
+        # Exposed by the native base class.
+        def _register_child_request(
+            self, child: tensorrt_llm.bindings.internal.batch_manager.LlmRequest
+        ) -> None:
+            ...
+
+        @property
+        def _native_child_requests(
+            self
+        ) -> list[tensorrt_llm.bindings.internal.batch_manager.LlmRequest]:
+            ...
+
+        # Read-only property exposed by the native base class.
         @property
         def kv_cache_retention_config(
                 self) -> "tllm_executor.KvCacheRetentionConfig | None":
@@ -1109,6 +1135,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.reset_teardown_state(clear_terminal_intent=True)
         self.py_client_id = client_id
         self.py_request_id = self.request_id
+        self.py_arrival_seq = next(_ARRIVAL_SEQ)
         self.py_llm_request_type = self.llm_request_type
         self.py_min_length = self.sampling_config.min_tokens
         # Whether the sampler's in-graph fast tier can sample this request;
@@ -2296,6 +2323,30 @@ def get_draft_token_length(request: LlmRequest) -> int:
     if request.py_draft_tokens is not None:
         return len(request.py_draft_tokens)
     return 0
+
+
+def get_effective_draft_token_length(request: LlmRequest,
+                                     actual_draft_len: Optional[int] = None
+                                     ) -> int:
+    """Get the pre-padding draft token count for a request, clamped to its buffer.
+
+    Drafter-fed flows may pad ``py_draft_tokens`` to the static max for CUDA
+    graphs and record the real proposal count in
+    ``py_draft_tokens_effective_len``. Clamping to ``actual_draft_len`` guards
+    against a stale count when the draft buffer was cleared.
+
+    Args:
+        request: The LlmRequest to inspect.
+        actual_draft_len: Optional precomputed ``get_draft_token_length(request)``.
+
+    Returns:
+        The effective draft token count for this step.
+    """
+    draft_len = (get_draft_token_length(request)
+                 if actual_draft_len is None else actual_draft_len)
+    effective_len = request.py_draft_tokens_effective_len
+    return (min(effective_len, draft_len)
+            if effective_len is not None else draft_len)
 
 
 def get_request_tokens_per_gen_step(request: LlmRequest,

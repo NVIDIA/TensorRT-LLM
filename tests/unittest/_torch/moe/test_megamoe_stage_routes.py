@@ -445,7 +445,9 @@ def _compile_router_probe(rows, staged=False):
                 workspace = router.router_smem_workspace
                 storage = cutlass.utils.SmemAllocator().allocate(workspace.storage_class())
                 table = workspace.tensor(
-                    router.smem_adaptive_table_region, storage.buffer.data_ptr()
+                    router.smem_adaptive_table_region,
+                    # pyrefly: ignore [missing-attribute]  # CuTe allocates the workspace struct.
+                    storage.buffer.data_ptr(),
                 )
                 entries = router._adaptive_table_load(tables, thread_idx, threads)
                 router._adaptive_table_store(entries, table, thread_idx, threads)

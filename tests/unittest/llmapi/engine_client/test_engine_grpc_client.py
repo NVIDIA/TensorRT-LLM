@@ -12,9 +12,11 @@ import json
 import struct
 import threading
 import time
+from collections.abc import AsyncIterator, Awaitable
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TypeVar
 
 import grpc
 import pytest
@@ -23,9 +25,11 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.llmapi.engine_client.grpc import frame_decoder as frame_decoder_mod
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
     CapabilityCache,
+    LocalTokenizerFingerprint,
     check_param_domain,
     compare_tokenizer_fingerprint,
     compute_local_tokenizer_fingerprint,
@@ -269,19 +273,42 @@ def test_tokenizer_fingerprint_and_param_domains(tmp_path: Path) -> None:
     proxy = object.__new__(GenerationExecutorGrpcProxy)
     proxy._check_fingerprint = True
     proxy._verify_tokenizer_files = False
+    proxy._generation_eos_token_ids = ()
     proxy._tokenizer = tok
     proxy._hf_model_dir = str(tmp_path)
     proxy._tokenizer_dir = ""
-    files_only_proto = pb.capabilities_pb2.TokenizerFingerprint()
-    files_only_proto.CopyFrom(proto_fp)
+    files_only_proto = compute_local_tokenizer_fingerprint(tok).to_proto()
     files_only_proto.files_sha256 = b"\x00" * 32
     caps_files_only = _make_caps()
     caps_files_only.tokenizer.CopyFrom(files_only_proto)
     proxy._capabilities = CapabilityCache(caps_files_only)
-    proxy._verify_tokenizer_fingerprint()
+    # The generation config on disk declares an extra EOS, which must not be read.
+    from unittest.mock import patch
+
+    with patch.object(Path, "is_file", side_effect=AssertionError("unexpected file probe")):
+        asyncio.run(proxy._verify_session_tokenizer())
+    caps_files_only.tokenizer.eos_token_ids.append(9)
+    with pytest.raises(EngineStartupError, match="eos_token_ids"):
+        asyncio.run(proxy._verify_session_tokenizer())
+
+    # Combine the tokenizer's 2 with the cached generation EOS without probing either directory.
+    proxy._generation_eos_token_ids = (9,)
+    with patch.object(Path, "is_file", side_effect=AssertionError("unexpected file probe")):
+        asyncio.run(proxy._verify_session_tokenizer())
+    proxy._generation_eos_token_ids = (7,)
+    with pytest.raises(EngineStartupError, match="eos_token_ids"):
+        asyncio.run(proxy._verify_session_tokenizer())
+    proxy._generation_eos_token_ids = ()
     proxy._capabilities = CapabilityCache(caps_bad)
     with pytest.raises(EngineStartupError, match="vocab_size"):
-        proxy._verify_tokenizer_fingerprint()
+        asyncio.run(proxy._verify_session_tokenizer())
+    proxy._tokenizer = SimpleNamespace(vocab_size="invalid")
+    with pytest.raises(EngineStartupError, match="cannot fingerprint"):
+        asyncio.run(proxy._verify_session_tokenizer())
+
+    vocab_only = SimpleNamespace(get_vocab=lambda: {"a": 0, "b": 1})
+    assert compute_local_tokenizer_fingerprint(vocab_only).vocab_size == 2
+    assert compute_local_tokenizer_fingerprint(SimpleNamespace(n_vocab=3)).vocab_size == 3
 
     rng = pb.capabilities_pb2.FloatParamDomain(
         kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE,
@@ -349,7 +376,8 @@ def test_request_mapper_and_capability_validation() -> None:
     assert req.stop.end_id == 2
     assert req.stop.max_tokens == 16
     assert req.output.logprobs == 2
-    assert req.output.logprob_rank is False  # engine caps.logprobs.rank == False
+    assert req.output.HasField("logprob_rank") and not req.output.logprob_rank
+    assert not req.output.HasField("prompt_logprob_rank")  # Inherits generation rank.
     assert req.output.metrics.perf is True
     assert req.kv.cache_salt == "salt-1"
     assert req.trace.traceparent == "00-abc-def-01"
@@ -420,6 +448,42 @@ def test_request_mapper_and_capability_validation() -> None:
         mapper.prepare_request(
             handle=16, prompt_token_ids=[1, 2], sampling_params=sp_lp_unknown, validate=True
         )
+
+
+@pytest.mark.parametrize("prompt", [False, True])
+def test_request_mapper_logprob_rank_defaults(prompt: bool) -> None:
+    """Omitted rank defaults to true, so a mapper must opt out on rankless engines."""
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    cache = CapabilityCache(_make_caps())
+    params = SamplingParams(prompt_logprobs=2) if prompt else SamplingParams(logprobs=2)
+    req = (
+        RequestMapper(cache, tokenizer=_DummyTokenizer())
+        .prepare_request(handle=1, prompt_token_ids=[1], sampling_params=params)
+        .request
+    )
+    rank = "prompt_logprob_rank" if prompt else "logprob_rank"
+    assert req.output.HasField(rank) and not getattr(req.output, rank)
+    req.output.ClearField(rank)
+    with pytest.raises(EngineValidationError) as exc:
+        cache.validate_request(req)
+    assert exc.value.field == f"output.{rank}"
+    assert exc.value.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+
+
+@pytest.mark.parametrize("end_id", [-1, 128001, 7])
+def test_request_mapper_explicit_end_id_replaces_model_eos(end_id: int) -> None:
+    """An explicit end id suppresses model EOS defaults while preserving user stops."""
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    mapper = RequestMapper(CapabilityCache(_make_caps()), extra_eos_token_ids=[128001, 128009])
+    req = mapper.prepare_request(
+        handle=1,
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(end_id=end_id, stop_token_ids=[9]),
+    ).request
+    assert req.stop.end_id == end_id
+    assert [list(seq.tokens) for seq in req.stop.sequences] == [[9]]
 
 
 def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> None:
@@ -550,7 +614,7 @@ def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> No
 
     inner_tekken = _InnerTekken()
     outer_wrapper = _OuterMistralWrapper(inner_tekken)
-    entries_outer = tokenize_stop_sequences(outer_wrapper, stop_strings=["END"])
+    entries_outer = tokenize_stop_sequences(outer_wrapper, stop_strings=["END", "END"])
     assert entries_outer == [("END", (40, 41))]
     assert outer_wrapper.outer_calls == [("END", False)]
     assert inner_tekken.calls == []
@@ -559,6 +623,47 @@ def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> No
     entries_inner = tokenize_stop_sequences(inner_only_wrapper, stop_strings=["END"])
     assert entries_inner == [("END", (30, 31))]
     assert inner_tekken.calls == [("END", False, False)]
+
+
+def test_request_mapper_missing_tokenizer_and_unknown_vocab() -> None:
+    """A missing tokenizer or vocabulary limit must still produce field-specific errors."""
+    caps = _make_caps()
+    caps.model.vocab_size = 0
+    mapper = RequestMapper(CapabilityCache(caps))
+    with pytest.raises(EngineValidationError) as exc:
+        mapper.prepare_request(handle=1, prompt_token_ids=[-1])
+    assert exc.value.field == "prompt_tokens"
+    with pytest.raises(EngineValidationError) as exc:
+        mapper.prepare_request(
+            handle=1, prompt_token_ids=[1], sampling_params=SimpleNamespace(bad="x")
+        )
+    assert exc.value.field == "stop.bad_sequences"
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_request_mapper_conversation_id(supported: bool) -> None:
+    """Only the mapper may omit an unsupported conversation hint."""
+    caps = _make_caps()
+    caps.sched.conversation_id = supported
+    cache = CapabilityCache(caps)
+    req = (
+        RequestMapper(cache)
+        .prepare_request(
+            handle=1,
+            prompt_token_ids=[1],
+            conversation_params=ConversationParams(conversation_id="sess-1"),
+        )
+        .request
+    )
+    if supported:
+        assert req.sched.conversation_id == "sess-1"
+    else:
+        assert not req.sched.HasField("conversation_id")
+        req.sched.conversation_id = "sess-1"
+        with pytest.raises(EngineValidationError) as exc:
+            cache.validate_request(req)
+        assert exc.value.field == "sched.conversation_id"
+        assert exc.value.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
 
 
 def _make_sched_caps(
@@ -615,9 +720,62 @@ def test_request_mapper_omits_dp_targeting_without_attention_dp(
     assert not req.HasField("sched")
 
 
-def test_request_mapper_dp_targeting_kept_when_it_has_effect() -> None:
+@pytest.mark.parametrize(
+    "sched, field",
+    [
+        (SchedulingParams(attention_dp_rank=False), "sched.attention_dp_rank"),
+        (SchedulingParams(attention_dp_rank=-1), "sched.attention_dp_rank"),
+        (SimpleNamespace(attention_dp_relax=0), "sched.attention_dp_relax"),
+        (SimpleNamespace(agent_hierarchy=[("planner",)]), "sched.agent_hierarchy"),
+        (SimpleNamespace(agent_hierarchy=[("planner", 1 << 63)]), "sched.agent_hierarchy"),
+    ],
+)
+def test_request_mapper_validates_before_omitting_hints(
+    sched: SchedulingParams | SimpleNamespace, field: str
+) -> None:
+    """Malformed hints fail before the mapper can omit them or invoke protobuf."""
+    mapper = RequestMapper(CapabilityCache(_make_sched_caps(parallel=_NO_ADP)))
+    with pytest.raises(EngineValidationError) as exc:
+        mapper.prepare_request(
+            handle=1, prompt_token_ids=[1], scheduling_params=sched, validate=False
+        )
+    assert exc.value.field == field
+
+
+def test_request_mapper_dp_targeting_defaults() -> None:
+    """Relax defaults are harmless without DP, but an explicit opt-out can require support."""
+    caps = _make_sched_caps(parallel=_NO_ADP)
+    req = _map_sched(caps, SchedulingParams(attention_dp_rank=0), validate=True)
+    assert not req.HasField("sched")
+
+    caps.parallel.attention_dp_enabled = True
+    caps.parallel.attention_dp_size = 4
+    with pytest.raises(EngineValidationError) as exc:
+        _map_sched(caps, SchedulingParams(attention_dp_relax=False), validate=True)
+    assert exc.value.field == "sched.attention_dp_relax"
+
+
+@pytest.mark.parametrize(
+    "parallel",
+    [
+        _NO_ADP,
+        pb.capabilities_pb2.ParallelCapabilities(attention_dp_size=4, attention_dp_enabled=True),
+    ],
+)
+def test_request_mapper_dp_targeting_kept_when_it_has_effect(
+    parallel: pb.capabilities_pb2.ParallelCapabilities,
+) -> None:
+    """Engines that accept DP targeting receive rank zero unchanged, whatever their topology."""
+    caps = _make_sched_caps(parallel=parallel, dp_targeting=True)
+    sched = SchedulingParams(attention_dp_rank=0, attention_dp_relax=False)
+    req = _map_sched(caps, sched, validate=True)
+    assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
+    assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
+
+
+def test_request_mapper_rejects_unsupported_or_out_of_range_dp_rank() -> None:
+    """Nonzero ranks require targeting support and must fit the declared DP size."""
     sched_rank1 = SchedulingParams(attention_dp_rank=1, attention_dp_relax=False)
-    sched_rank0 = SchedulingParams(attention_dp_rank=0, attention_dp_relax=False)
 
     # A nonzero rank on an engine without attention DP is still sent, and rejected.
     no_adp_caps = _make_sched_caps(parallel=_NO_ADP)
@@ -626,16 +784,6 @@ def test_request_mapper_dp_targeting_kept_when_it_has_effect() -> None:
     assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
     with pytest.raises(ValueError, match="sched.attention_dp_rank is not supported"):
         _map_sched(no_adp_caps, sched_rank1, validate=True)
-
-    # Engines that accept DP targeting receive rank 0 unchanged, whatever their topology.
-    for parallel in (
-        pb.capabilities_pb2.ParallelCapabilities(attention_dp_size=4, attention_dp_enabled=True),
-        _NO_ADP,
-    ):
-        targeting_caps = _make_sched_caps(parallel=parallel, dp_targeting=True)
-        req = _map_sched(targeting_caps, sched_rank0, validate=True)
-        assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
-        assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
 
     with pytest.raises(ValueError, match=r"attention_dp_rank must be in \[0, 4\), got 4"):
         _map_sched(
@@ -774,6 +922,70 @@ def test_frame_decoder_tokens_logprobs_and_prompt_logprobs() -> None:
         decoder.decode(f_beam)
 
 
+def test_native_iteration_stats_include_disaggregated_request_and_rank_metrics() -> None:
+    """Preserve per-request transfer units and expose rank observations at the top level."""
+    from tensorrt_llm.executor.zmq_wire.control_stats import iteration_stats_from_native
+
+    observations = {
+        "kvTransferOutcomes": {"success": 1, "error": 2, "timeout": 3},
+        "conversationActivity": {"10m": {"unique": 4, "complete": 1}},
+    }
+    stat = pb.stats_pb2.IterationStats(kv_iter_stats_json=json.dumps(observations).encode())
+    transfer = stat.request_stats.add(engine_request_id=1).dis_serving
+    transfer.kv_transfer_ms = 1.25
+    transfer.kv_size_bytes = 2**35 + 3
+    stat.request_stats.add(engine_request_id=2)
+
+    row = iteration_stats_proto_to_native(stat)
+    requests = row["requestStats"]
+    assert isinstance(requests, list) and len(requests) == 2
+    assert requests[0]["disServingStats"] == {"kvCacheTransferMS": 1.25, "kvCacheSize": 2**35 + 3}
+    assert "disServingStats" not in requests[1]
+    assert "kvCacheIterationStats" not in row
+    for key, value in observations.items():
+        assert row[key] == value
+
+    # Engines following stats.proto pack untyped top-level metrics and queue-snapshot flags
+    # into native_extra_json.
+    wire_stat = iteration_stats_from_native(
+        {
+            "iter": 1,
+            **observations,
+            "isQueueSnapshot": True,
+            "hostStepTimeMS": 0.0,
+            "sharedPrefixAttnStats": {"hitCount": 3},
+            "unlistedExtra": 9,
+        }
+    )
+    assert wire_stat.HasField("native_extra_json") and not wire_stat.HasField("kv_iter_stats_json")
+    wire_row = iteration_stats_proto_to_native(wire_stat)
+    for key, value in observations.items():
+        assert wire_row[key] == value
+    assert wire_row["isQueueSnapshot"] is True
+    assert wire_row["sharedPrefixAttnStats"] == {"hitCount": 3}
+    assert "unlistedExtra" not in wire_row
+
+    # kv_iter_stats_json takes precedence over native_extra_json on overlapping non-null keys;
+    # explicit nulls, malformed payloads, and overly deep JSON objects are ignored cleanly.
+    merged_stat = pb.stats_pb2.IterationStats(
+        iter=2,
+        kv_iter_stats_json=json.dumps(
+            {"kvTransferOutcomes": {"success": 9}, "conversationActivity": None}
+        ).encode(),
+        native_extra_json=json.dumps(observations).encode(),
+    )
+    merged_row = iteration_stats_proto_to_native(merged_stat)
+    assert merged_row["kvTransferOutcomes"] == {"success": 9}
+    assert merged_row["conversationActivity"] == observations["conversationActivity"]
+    deep_payload = b'{"kvTransferOutcomes":' + b"[" * 40 + b"1" + b"]" * 40 + b"}"
+    for bad_extra in (b"7", b"\xff", deep_payload):
+        bad_row = iteration_stats_proto_to_native(
+            pb.stats_pb2.IterationStats(iter=3, native_extra_json=bad_extra)
+        )
+        assert bad_row["iter"] == 3
+        assert "kvTransferOutcomes" not in bad_row
+
+
 def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> None:
     async def _run() -> None:
         caps = _make_caps()
@@ -850,7 +1062,7 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
         class _SessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -961,8 +1173,10 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
             load = await ctrl.get_load()
             assert load_info_proto_to_iteration_stat(load)["numActiveRequests"] == 2
             stats_resp = await ctrl.get_iteration_stats()
+            assert isinstance(stats_resp, pb.control_pb2.GetIterationStatsResponse)
             assert iteration_stats_proto_to_native(stats_resp.stats[0])["iter"] == 7
             cap_resp = await ctrl.get_kv_capacity()
+            assert isinstance(cap_resp, pb.control_pb2.KvCapacityResponse)
             assert cap_resp.tokens_per_block == 32
 
             sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
@@ -1028,7 +1242,7 @@ def test_session_submit_ack_batch_seq_zero_does_not_crash_reader_loop() -> None:
         class _ZeroBatchSeqSessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -1162,7 +1376,7 @@ def test_session_client_frame_sink_mode_and_error_handling() -> None:
         class _SinkSessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -1306,7 +1520,10 @@ def test_session_client_frame_sink_mode_and_error_handling() -> None:
                 cancelled_on_server
             )
             drained_stats = sess.drain_iteration_stats()
-            assert len(drained_stats) == 1 and int(drained_stats[0].iter) == 1
+            assert len(drained_stats) == 1
+            stat = drained_stats[0]
+            assert isinstance(stat, pb.stats_pb2.IterationStats)
+            assert int(stat.iter) == 1
         finally:
             if sess is not None:
                 await sess.close(cancel_inflight=True)
@@ -1421,6 +1638,7 @@ def test_finalize_step_responses_direct_and_parity() -> None:
 
     ok_rsp, ok_proxy = finalized[0], via_proxy[0]
     assert ok_rsp.client_id == ok_proxy.client_id == 11
+    assert not isinstance(ok_rsp, ErrorResponse) and not isinstance(ok_proxy, ErrorResponse)
     assert ok_rsp.result is not None and ok_proxy.result is not None
     assert ok_rsp.result.is_final is True and ok_proxy.result.is_final is True
     assert ok_rsp.result.output_token_ids == ok_proxy.result.output_token_ids == [[5, 6]]
@@ -1434,6 +1652,7 @@ def test_finalize_step_responses_direct_and_parity() -> None:
 
     beam_rsp, beam_proxy = finalized[2], via_proxy[2]
     assert beam_rsp.client_id == beam_proxy.client_id == 13
+    assert not isinstance(beam_rsp, ErrorResponse) and not isinstance(beam_proxy, ErrorResponse)
     assert beam_rsp.result is not None and beam_proxy.result is not None
     assert (
         beam_rsp.result.output_token_ids
@@ -1457,7 +1676,7 @@ def test_session_client_frame_sink_unknown_finish_and_exception_isolation() -> N
         class _BadFinishSessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -1899,13 +2118,27 @@ def test_grpc_proxy_edge_cases_and_contracts(
             assert full_batch[-1]["iter"] == 1124
             assert proxy.get_stats(0) == []
 
-            # Repeated aget_stats(timeout=0) timeouts must never lose drained stats.
+            # Zero-timeout async polls use the same 0.25 s cross-thread grace as get_stats(0)
+            # and deliver all pushed stats without dropping rows.
             async def _check_aget_zero_no_drop() -> None:
                 seen_iters: list[int] = []
-                for it in range(2000, 2020):
-                    buffered_stats.append(pb.stats_pb2.IterationStats(iter=it))
-                    entries = [e async for e in proxy.aget_stats(timeout=0)]
-                    seen_iters.extend(int(e["iter"]) for e in entries)
+                wait_timeouts: list[float | None] = []
+                orig_wait_for = asyncio.wait_for
+
+                _T = TypeVar("_T")
+
+                async def _spy_wait_for(aw: Awaitable[_T], timeout: float | None = None) -> _T:
+                    wait_timeouts.append(timeout)
+                    return await orig_wait_for(aw, timeout=timeout)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(asyncio, "wait_for", _spy_wait_for)
+                    for it in range(2000, 2020):
+                        buffered_stats.append(pb.stats_pb2.IterationStats(iter=it))
+                        entries = [e async for e in proxy.aget_stats(timeout=0)]
+                        seen_iters.extend(int(e["iter"]) for e in entries)
+                assert len(wait_timeouts) == 20
+                assert all(t == pytest.approx(0.25) for t in wait_timeouts)
                 deadline_a = time.monotonic() + 2.0
                 while len(seen_iters) < 20 and time.monotonic() < deadline_a:
                     more = proxy.get_stats(0)
@@ -1915,34 +2148,42 @@ def test_grpc_proxy_edge_cases_and_contracts(
                 assert seen_iters == list(range(2000, 2020))
 
             asyncio.run(_check_aget_zero_no_drop())
+            assert rpc_calls == []
+
+            # A caller can abandon a completed handoff after a reconnect cleared the buffer.
+            buffered_stats.append(pb.stats_pb2.IterationStats(iter=2020))
+            assert proxy._loop is not None
+            submitted = proxy._submit_fetch_stats(proxy._loop, rpc_timeout=0.0)
+            assert submitted is not None
+            stats_future, abandon = submitted
+            assert [e["iter"] for e in stats_future.result(timeout=2.0)] == [2020]
+            proxy._session_gen += 1
+            proxy._pending_stats_deque.clear()
+            abandon()
+            assert not proxy._pending_stats_deque
 
             # GetIterationStats timeout salvage + busy-loop margin + rank=0 & multi-rank skew:
             # 1) When the proxy loop is briefly busy (0.3 s > 0.1 s RPC timeout), get_stats waits
             #    past the RPC deadline and returns the records in one RPC without dropping them.
             # 2) When a >1,024-record GetIterationStats reply finishes after caller timeout, the
             #    entire batch is buffered into _pending_stats_deque without eviction and delivered
-            #    on the next poll (including explicit rank=0 where since_iter stays None).
+            #    on the next poll, including explicit rank=0 on a single-rank engine.
             # 3) Multi-rank DP skew (>1,024 iters ahead on one rank) also advances without livelock.
             proxy._session = None
             proxy._last_iter_seen_by_rank.clear()
-            proxy._capabilities.update(
-                pb.capabilities_pb2.Capabilities(
-                    metrics=pb.capabilities_pb2.MetricsCapabilities(iteration_stats=True)
-                )
-            )
+            proxy._capabilities.update(_make_sched_caps(parallel=_NO_ADP))
             rpc_stats_rank0 = [
                 pb.stats_pb2.IterationStats(iter=3000 + i, rank=0) for i in range(1030)
             ]
-            rank0_rpc_calls = 0
+            rank0_cursors: list[int | None] = []
 
             async def _rank0_get_iter_stats(
                 *,
                 since_iter: int | None = None,
                 timeout: float | None = None,
             ) -> object:
-                nonlocal rank0_rpc_calls
                 del timeout
-                rank0_rpc_calls += 1
+                rank0_cursors.append(since_iter)
                 remaining = [
                     s for s in rpc_stats_rank0 if since_iter is None or int(s.iter) > since_iter
                 ]
@@ -1961,8 +2202,10 @@ def test_grpc_proxy_edge_cases_and_contracts(
             proxy._loop.call_soon_threadsafe(_hold_loop_300ms)
             assert busy_entered.wait(timeout=2.0)
             busy_batch = proxy.get_stats(timeout=0.1)
-            assert rank0_rpc_calls == 1
+            assert rank0_cursors == [None]
             assert [int(e["iter"]) for e in busy_batch] == list(range(3000, 4030))
+            assert proxy.get_stats(timeout=1.0) == []
+            assert rank0_cursors == [None, 4029]
 
             # Subsequent poll with new rank=0 records past 1,024 must not stall either, and if
             # the caller gives up past the wait margin, the late batch is salvaged whole.
@@ -1999,6 +2242,14 @@ def test_grpc_proxy_edge_cases_and_contracts(
 
             # Multi-rank DP skew: rank 0 lags at iter 100 while rank 1 advances >1,024 iters.
             proxy._last_iter_seen_by_rank.clear()
+            proxy._capabilities.update(
+                _make_sched_caps(
+                    parallel=pb.capabilities_pb2.ParallelCapabilities(
+                        attention_dp_enabled=True, attention_dp_size=3
+                    )
+                )
+            )
+            skew_cursors: list[int | None] = []
             skew_stats = [pb.stats_pb2.IterationStats(iter=100, rank=0)] + [
                 pb.stats_pb2.IterationStats(iter=100 + i, rank=1) for i in range(1, 1150)
             ]
@@ -2009,6 +2260,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
                 timeout: float | None = None,
             ) -> object:
                 del timeout
+                skew_cursors.append(since_iter)
                 return SimpleNamespace(
                     stats=[s for s in skew_stats if since_iter is None or int(s.iter) > since_iter]
                 )
@@ -2019,9 +2271,44 @@ def test_grpc_proxy_edge_cases_and_contracts(
             )
             first_skew = proxy.get_stats(timeout=1.0)
             assert len(first_skew) == 1150
+            skew_stats.append(pb.stats_pb2.IterationStats(iter=12, rank=2))
+            assert [e["iter"] for e in proxy.get_stats(timeout=1.0)] == [12]
             skew_stats.append(pb.stats_pb2.IterationStats(iter=1250, rank=1))
             next_skew = proxy.get_stats(timeout=1.0)
             assert [int(e["iter"]) for e in next_skew] == [1250]
+            assert skew_cursors == [None, None, 12]
+
+            # Aggregated (rank-unset) stats from an attention-DP engine advance as a single stream.
+            proxy._last_iter_seen_by_rank.clear()
+            proxy._capabilities.update(
+                _make_sched_caps(
+                    parallel=pb.capabilities_pb2.ParallelCapabilities(
+                        attention_dp_enabled=True, attention_dp_size=4
+                    )
+                )
+            )
+            agg_cursors: list[int | None] = []
+            agg_stats = [pb.stats_pb2.IterationStats(iter=50)]
+
+            async def _agg_get_iter_stats(
+                *,
+                since_iter: int | None = None,
+                timeout: float | None = None,
+            ) -> object:
+                del timeout
+                agg_cursors.append(since_iter)
+                return SimpleNamespace(
+                    stats=[s for s in agg_stats if since_iter is None or int(s.iter) > since_iter]
+                )
+
+            proxy._control = SimpleNamespace(
+                get_iteration_stats=_agg_get_iter_stats,
+                get_load=_rec_get_load,
+            )
+            assert [e["iter"] for e in proxy.get_stats(timeout=1.0)] == [50]
+            agg_stats.append(pb.stats_pb2.IterationStats(iter=51))
+            assert [e["iter"] for e in proxy.get_stats(timeout=1.0)] == [51]
+            assert agg_cursors == [None, 50]
         finally:
             proxy._session = None
             proxy._control = None
@@ -2169,7 +2456,10 @@ def test_grpc_proxy_edge_cases_and_contracts(
 
     # (a) Extra EOS hit via STOP_SEQUENCE -> rewritten to END_ID (stop_reason=None, untrimmed).
     proxy_stop = _make_stub_proxy()
-    sp_a = SamplingParams(max_tokens=8, end_id=2, pad_id=0, include_stop_str_in_output=False)
+    sp_a = SamplingParams(max_tokens=8)._setup(_DummyTokenizer(), None, None)
+    eos_mapper = RequestMapper(CapabilityCache(_make_caps()), extra_eos_token_ids=[2, 99])
+    mapped_a = eos_mapper.prepare_request(handle=201, prompt_token_ids=[1], sampling_params=sp_a)
+    assert [list(seq.tokens) for seq in mapped_a.request.stop.sequences] == [[99]]
     req_a = GenerationRequest(prompt_token_ids=[1], sampling_params=sp_a)
     req_a.set_id(1)
     res_a = GenerationResult(req_a, executor=proxy_stop)
@@ -2177,7 +2467,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
     proxy_stop._client_to_handle[1] = 201
     proxy_stop._handle_to_client[201] = 1
     proxy_stop._client_session_gen[1] = 1
-    proxy_stop._stop_entries_by_client[1] = ([(99, (99,))], set())
+    proxy_stop._stop_entries_by_client[1] = (mapped_a.stop_sequence_entries, set())
     proxy_stop._on_frame_rows(
         1,
         [
@@ -3009,13 +3299,13 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     )
     with pytest.raises(EngineRequestError) as row_exc:
         res_row.result(timeout=5.0)
-    assert isinstance(row_exc.value, RequestError)
     assert row_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     assert row_exc.value.field == "sampling.top_k"
     assert row_exc.value.status_code == HTTPStatus.BAD_REQUEST
     assert row_exc.value.engine_message == error_code_to_public_message(
         pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     )
+    assert isinstance(row_exc.value, RequestError)
     assert "10.23.45.67" not in str(row_exc.value)
     assert "/run/private/engine.sock" not in str(row_exc.value)
     assert isinstance(res_row.error, str) and "sampling.top_k" in res_row.error
@@ -3079,6 +3369,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     proxy_unspec = _make_proxy()
     res_unspec = _register(proxy_unspec, 1, 501)
     unspec_row = _error_row(501, engine_fatal=False)
+    assert isinstance(unspec_row.extra, pb.output_pb2.RowExtra)
     unspec_row.extra.error.code = pb.common_pb2.ERROR_CODE_UNSPECIFIED
     unspec_row.extra.error.ClearField("field")
     proxy_unspec._on_frame_rows(1, [unspec_row])
@@ -3145,6 +3436,15 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         )
     )
     assert proxy_ack_gone._engine_dead
+
+    failed = _make_proxy()
+    first = _register(failed, 1, 701)
+    second = _register(failed, 2, 702)
+    cause = RuntimeError("engine lost")
+    failed._fail_all_pending_results(EngineDeadError(cause))
+    err1, err2 = first.queue.get(timeout=1), second.queue.get(timeout=1)
+    assert isinstance(err1, EngineDeadError) and isinstance(err2, EngineDeadError)
+    assert err1 is not err2 and err1.root_cause is err2.root_cause is cause
 
     # Untyped str passed to _fail_all_pending_results is converted to a static INTERNAL error,
     # and _typed_row_errors maps post-processing decode failures vs untyped strings distinctly.
@@ -3426,6 +3726,12 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
         p._cap_notice_gen = 0
         p._server_info_cache = None
         p._capabilities = CapabilityCache()
+        p._check_fingerprint = True
+        p._verify_tokenizer_files = True
+        p._hf_model_dir = ""
+        p._tokenizer_dir = ""
+        p._generation_eos_token_ids = ()
+        p._tokenizer = None
         p.postproc_config = SimpleNamespace(num_postprocess_workers=0)
         return p
 
@@ -3543,10 +3849,67 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     stale._server_info_cache = object()
     stale._last_iter_seen_by_rank = {}
     stale._last_load_stat_key = None
-    stale._verify_tokenizer_fingerprint = lambda: None
-    stale._build_request_mapper = lambda: None
+    loop_thread = threading.current_thread()
+
+    stale._tokenizer = _DummyTokenizer()
+    stale._capabilities.update(_make_caps())
+    stale._capabilities.capabilities.tokenizer.eos_token_ids.append(2)
+
+    def _close_during_check() -> LocalTokenizerFingerprint | None:
+        assert threading.current_thread() is not loop_thread
+        stale._closing = True
+        return compute_local_tokenizer_fingerprint(_DummyTokenizer())
+
+    stale._compute_local_tokenizer_fingerprint = _close_during_check
+    stale._build_request_mapper = lambda: pytest.fail("rebuilding mapper during shutdown")
     asyncio.run(stale._on_session_reconnected())
     assert stale._server_info_cache is None
+    assert stale._closing
+
+    async def _change_during_verification(mode: str) -> None:
+        p = _make_proxy()
+        p._tokenizer = _DummyTokenizer()
+        p._verify_tokenizer_files = False
+        p._generation_eos_token_ids = (9,)
+        p._last_iter_seen_by_rank = {0: 100}
+        caps_init = _make_caps()
+        caps_init.tokenizer.eos_token_ids.extend([2, 9])
+        caps_init.tokenizer.files_sha256 = b"\x01" * 32
+        p._capabilities.update(caps_init)
+        loop = asyncio.get_running_loop()
+        orig_compute = p._compute_local_tokenizer_fingerprint
+
+        def _update() -> None:
+            caps = _make_caps()
+            if mode == "reordered_and_hash":
+                caps.tokenizer.eos_token_ids.extend([9, 2])
+                caps.tokenizer.files_sha256 = b"\x02" * 32
+            elif mode == "cleared":
+                caps.ClearField("tokenizer")
+            else:
+                caps.tokenizer.eos_token_ids.extend([2, 7])
+            p._capabilities.update(caps)
+            p._collect_new_iteration_stats([pb.stats_pb2.IterationStats(iter=1, rank=0)])
+
+        def _compute_and_refresh() -> LocalTokenizerFingerprint | None:
+            local_fp = orig_compute()
+            loop.call_soon_threadsafe(_update)
+            return local_fp
+
+        p._compute_local_tokenizer_fingerprint = _compute_and_refresh
+        if mode == "mismatch":
+            with pytest.raises(EngineStartupError, match="eos_token_ids"):
+                await p._on_session_reconnected()
+        elif mode == "cleared":
+            with pytest.raises(EngineStartupError, match="disappeared"):
+                await p._on_session_reconnected()
+        else:
+            await p._on_session_reconnected()
+        assert p._last_iter_seen_by_rank == {0: 1}
+
+    asyncio.run(_change_during_verification("reordered_and_hash"))
+    asyncio.run(_change_during_verification("mismatch"))
+    asyncio.run(_change_during_verification("cleared"))
 
     # A decode failure drops the fragment state of every sequence of that request.
     leaking = _make_proxy()
@@ -3981,7 +4344,7 @@ def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
     multi_err_rows = decoder.decode(f_err_and_sibling)
     assert [r.seq for r in multi_err_rows] == [0, 1]
     assert multi_err_rows[1].is_request_done is True
-    assert multi_err_rows[1].error is not None
+    assert isinstance(multi_err_rows[1].error, pb.common_pb2.ErrorInfo)
     assert multi_err_rows[1].error.message == "seq 1 done"
     assert multi_err_rows[1].all_token_ids == [42]
     assert decoder.get_state(24, 0) is None
@@ -4007,24 +4370,11 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     )
 
     # 1. Pure-stdlib helpers: strict logical-field allowlist & bounded client-message cleanup.
-    assert sanitize_logical_field_name("sampling.top_k") == "sampling.top_k"
-    assert sanitize_logical_field_name("mm.io.video.num_frames") == "mm.io.video.num_frames"
-    assert (
-        sanitize_logical_field_name(
-            "internal.corp.example",
-            allowed_fields={"sampling.top_k"},
-            allowed_prefixes=("mm.io.",),
-        )
-        is None
-    )
-    assert (
-        sanitize_logical_field_name(
-            "mm.io.video.num_frames",
-            allowed_fields={"sampling.top_k"},
-            allowed_prefixes=("mm.io.",),
-        )
-        == "mm.io.video.num_frames"
-    )
+    assert sanitize_logical_field_name("sampling.top_k") is None
+    assert sanitize_logical_field_name("db.internal.corp") is None
+    allowed = {"sampling.top_k"}
+    assert sanitize_logical_field_name("sampling.top_k", allowed_fields=allowed) == "sampling.top_k"
+    assert sanitize_logical_field_name("internal.corp.example", allowed_fields=allowed) is None
     for bad_field in (
         "",
         "   ",
@@ -4035,7 +4385,13 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
         "a" * 129,
         "sampling.top-k",
     ):
-        assert sanitize_logical_field_name(bad_field) is None
+        assert sanitize_logical_field_name(bad_field, allowed_fields={bad_field}) is None
+
+    for field, expected in (("stop.max_tokens", "stop.max_tokens"), ("10.0.0.1:50051", None)):
+        error = pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE, field=field, message="mismatch"
+        )
+        assert error_info_to_exception(error).field == expected
 
     assert sanitize_public_client_message("  bad\x00\nvalue\r\n ", fallback="fallback") == (
         "bad value"
@@ -4341,8 +4697,6 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
             ),
             validate=True,
         )
-    assert isinstance(cap_exc.value, RequestError)
-    assert isinstance(cap_exc.value, ValueError)
     assert cap_exc.value.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
     assert cap_exc.value.http_status == HTTPStatus.BAD_REQUEST
     assert cap_exc.value.field == "guided.structural_tag"
@@ -4352,6 +4706,8 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     assert cloned_val.code == cap_exc.value.code
     assert cloned_val.field == cap_exc.value.field
     assert str(cloned_val) == str(cap_exc.value)
+    assert isinstance(cap_exc.value, RequestError)
+    assert isinstance(cap_exc.value, ValueError)
 
     # Unregistered logits_processors and unsupported kv.hints.protocol_version errors must not
     # reflect untrusted remote Capabilities strings (engine_name / kv.hints.versions).
@@ -4418,7 +4774,7 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
         class _FailHandshakeSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 await request_iterator.__anext__()
@@ -4484,7 +4840,7 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
         class _AcceptOnlySvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -4545,6 +4901,7 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
             s1 = sess.submit(req1, validate=False)
             s2 = sess.submit(req2, validate=False)
 
+            assert isinstance(sess.state.limits, pb.session_pb2.SessionLimits)
             tight_limit = req1.ByteSize() // 2
             sess.state.limits.max_submit_bytes = tight_limit
 
@@ -4661,7 +5018,7 @@ def test_session_reconnect_does_not_retry_fatal_or_protocol_errors() -> None:
         class _HandshakeFailSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 nonlocal attempts
@@ -4811,5 +5168,134 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
             assert not sess._pending_batches
         finally:
             await channel.close()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("prompt_logprobs", [True, False])
+def test_frame_decoder_cancelled_continuation(prompt_logprobs: bool) -> None:
+    """Cancellation may interrupt a continuation, but normal completion may not."""
+    extra = pb.output_pb2.RowExtra()
+    if prompt_logprobs:
+        extra.prompt_info.prompt_logprobs.has_more = True
+    else:
+        extra.final_info.time_breakdown.has_more = True
+    first = wire_codec.FrameRow(
+        handle=1, tokens=[], row_flags=wire_codec.ROW_FLAG_FIRST_ROW, extra=extra
+    )
+    start = wire_codec.encode_frame([first], frame_seq=1)
+    decoder = FrameDecoder()
+    final = wire_codec.ROW_FLAG_SEQ_FINAL
+    done = final | wire_codec.ROW_FLAG_REQUEST_DONE
+    for flags in (final, done):
+        decoder.decode(start)
+        cancelled = wire_codec.FrameRow(
+            handle=1, tokens=[], finish=pb.common_pb2.FINISH_REASON_CANCELLED, row_flags=flags
+        )
+        (row,) = decoder.decode(wire_codec.encode_frame([cancelled], frame_seq=2))
+        assert row.finish == pb.common_pb2.FINISH_REASON_CANCELLED
+        assert decoder.get_state(1) is None
+
+    decoder.decode(start)
+    normal = wire_codec.FrameRow(
+        handle=1, tokens=[], finish=pb.common_pb2.FINISH_REASON_END_ID, row_flags=done
+    )
+    with pytest.raises(EngineProtocolError, match="Incomplete .* continuation"):
+        decoder.decode(wire_codec.encode_frame([normal], frame_seq=2))
+
+
+@pytest.mark.parametrize("use_sink", [False, True])
+def test_session_cancel_unsent_multiple_sequences(use_sink: bool) -> None:
+    """Each sequence gets a terminal row before the unsent request is retired."""
+
+    async def _run() -> None:
+        received: list[wire_codec.FrameRow] = []
+
+        def _sink(frame_seq: int, frame_rows: list[wire_codec.FrameRow]) -> None:
+            received.extend(frame_rows)
+
+        async with grpc.aio.insecure_channel("127.0.0.1:1") as channel:
+            session = SessionClient(channel, frame_sink=_sink if use_sink else None)
+            request = pb.request_pb2.Request(handle=1)
+            request.sampling.num_sequences = 3
+            stream = RequestStream(session, 1, pb.common_pb2.PHASE_AGGREGATED)
+            session._pending_submits.append((request, stream))
+            session._inflight[1] = stream
+            reason = pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+            assert session._cancel_unsent_submits(handles_to_cancel={1: reason}) == {1}
+            assert not session._pending_submits and not session._inflight
+            assert stream.accepted and stream.done and stream.cancelled_by_client
+            rows = received if use_sink else [row async for row in stream]
+            assert [row.seq for row in rows] == [0, 1, 2]
+            flags = wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_SEQ_FINAL
+            assert [row.row_flags for row in rows] == [
+                flags,
+                flags,
+                flags | wire_codec.ROW_FLAG_REQUEST_DONE,
+            ]
+            assert all(row.finish == pb.common_pb2.FINISH_REASON_CANCELLED for row in rows)
+            assert all(row.replace_from == wire_codec.NO_REPLACE_FROM for row in rows)
+
+    asyncio.run(_run())
+
+
+def test_session_retired_handle_forwards_only_engine_fatal_rows() -> None:
+    """A late engine failure must reach the sink even after request retirement."""
+
+    async def _run() -> None:
+        received: list[wire_codec.FrameRow] = []
+        async with grpc.aio.insecure_channel("127.0.0.1:1") as channel:
+            session = SessionClient(channel, frame_sink=lambda _, rows: received.extend(rows))
+            errors = [
+                wire_codec.FrameRow(
+                    handle=1,
+                    tokens=[],
+                    finish=pb.common_pb2.FINISH_REASON_ERROR,
+                    extra=pb.output_pb2.RowExtra(error=pb.common_pb2.ErrorInfo(engine_fatal=fatal)),
+                )
+                for fatal in (False, True)
+            ]
+            session._forward_rows_to_sink(1, errors)
+            assert received == [errors[1]]
+
+    asyncio.run(_run())
+
+
+def test_cancelled_wait_accepted_observes_late_rejection() -> None:
+    """Abandoning an ack must neither leak a future exception nor hide a live waiter's error."""
+    import gc
+    import weakref
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        messages: list[str] = []
+        loop.set_exception_handler(lambda _, context: messages.append(str(context["message"])))
+        try:
+            async with grpc.aio.insecure_channel("127.0.0.1:1") as channel:
+                session = SessionClient(channel)
+                for shared in (False, True):
+                    stream = RequestStream(session, 1, pb.common_pb2.PHASE_AGGREGATED)
+                    waiter = asyncio.create_task(stream.wait_accepted())
+                    other = asyncio.create_task(stream.wait_accepted()) if shared else None
+                    loop.call_soon(waiter.cancel)
+                    with pytest.raises(asyncio.CancelledError):
+                        await waiter
+                    assert stream._accepted_future is not None
+                    future_ref = weakref.ref(stream._accepted_future)
+                    rejection = EngineRequestError(pb.common_pb2.ERROR_CODE_OVERLOADED, "busy")
+                    stream._mark_rejected(rejection)
+                    if other is not None:
+                        with pytest.raises(EngineRequestError) as caught:
+                            await asyncio.wait_for(other, timeout=1.0)
+                        assert caught.value is rejection
+                    else:
+                        del stream, waiter
+                        await asyncio.sleep(0)  # Drain callbacks scheduled by set_exception.
+                        gc.collect()
+                        assert future_ref() is None
+            assert "Future exception was never retrieved" not in messages
+        finally:
+            loop.set_exception_handler(previous)
 
     asyncio.run(_run())
