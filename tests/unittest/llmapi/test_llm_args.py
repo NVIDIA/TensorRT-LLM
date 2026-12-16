@@ -1759,6 +1759,33 @@ def test_dspark_context_projection_requires_target_and_server_support(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("explicit", [False, True],
+                         ids=["inherited", "explicit"])
+def test_dspark_helix_uses_implicit_embedded_checkpoint(tmp_path: Path,
+                                                        explicit: bool) -> None:
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text('{"weight_map": {"mtp.0.weight": "model.safetensors"}}')
+    spec = DSparkDecodingConfig(max_draft_len=3, use_rejection_sampling=True)
+    if not explicit:
+        spec.model_fields_set.discard("use_rejection_sampling")
+    kwargs = dict(model=str(tmp_path),
+                  skip_tokenizer_init=True,
+                  context_parallel_size=2,
+                  cp_config=CpConfig(cp_type="HELIX"),
+                  speculative_config=spec)
+    if explicit:
+        with pytest.raises(ValueError, match="context parallelism is active"):
+            TorchLlmArgs(**kwargs)
+    else:
+        args = TorchLlmArgs(**kwargs)
+        resolved = args.speculative_config
+        assert isinstance(resolved, DSparkDecodingConfig)
+        assert resolved.speculative_model == args.model
+        assert resolved.draft_is_embedded_in_target
+        assert not resolved.use_rejection_sampling
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("supported,explicit", [(True, True), (False, True),
                                                 (False, False)])
 def test_dspark_helix_sampling_follows_resolved_target(tmp_path: Path,

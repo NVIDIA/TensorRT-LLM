@@ -10878,6 +10878,26 @@ class TorchLlmArgs(BaseLlmArgs):
                     exclude={"decoding_type"})
                 self.speculative_config = Eagle3DecodingConfig(**eagle_data)
 
+            if isinstance(self.speculative_config, DSparkDecodingConfig):
+                spec_cfg = self.speculative_config
+                if not spec_cfg.max_draft_len:
+                    raise ValueError("DSpark max_draft_len must be > 0; got "
+                                     f"{spec_cfg.max_draft_len}")
+                from .._torch.models.checkpoints.dspark_config import \
+                    resolve_dspark_checkpoint
+                resolve_dspark_checkpoint(spec_cfg, self.model)
+                # Helix needs the resolved checkpoint before it reads the
+                # cached draft type. An implicit draft uses the target's mtp.* weights.
+                if spec_cfg.speculative_model is None:
+                    spec_cfg.speculative_model = self.model
+                    if not spec_cfg.draft_is_embedded_in_target:
+                        raise ValueError(
+                            "speculative_config.speculative_model is unset, "
+                            "which means 'load the draft from the target "
+                            "checkpoint', but the target has no mtp.* draft "
+                            "weights. Point speculative_model at a standalone "
+                            "DSpark drafter checkpoint directory.")
+
             if self.speculative_config.use_rejection_sampling:
                 # Supported paths: Eagle3 one-model, MTP-Eagle one-model,
                 # vanilla MTP, PARD, DFlash, DraftTarget one-model. Classify by
@@ -11052,28 +11072,6 @@ class TorchLlmArgs(BaseLlmArgs):
 
             if isinstance(self.speculative_config, DSparkDecodingConfig):
                 spec_cfg = self.speculative_config
-                if not spec_cfg.max_draft_len:
-                    raise ValueError("DSpark max_draft_len must be > 0; got "
-                                     f"{spec_cfg.max_draft_len}")
-                from .._torch.models.checkpoints.dspark_config import \
-                    resolve_dspark_checkpoint
-                resolve_dspark_checkpoint(spec_cfg, self.model)
-                # Same convention as MTP (see resolve_mtp_checkpoint_source):
-                # an unset speculative_model means "the draft lives in the
-                # target checkpoint". For DSpark that is the embedded
-                # DeepSeek-V4-Pro flavour, whose draft is the target's mtp.*
-                # namespace. Defaulting rather than rejecting keeps the
-                # spec-dec API consistent across algorithms; pointing
-                # speculative_model at the target explicitly is equivalent.
-                if spec_cfg.speculative_model is None:
-                    spec_cfg.speculative_model = self.model
-                    if not spec_cfg.draft_is_embedded_in_target:
-                        raise ValueError(
-                            "speculative_config.speculative_model is unset, "
-                            "which means 'load the draft from the target "
-                            "checkpoint', but the target has no mtp.* draft "
-                            "weights. Point speculative_model at a standalone "
-                            "DSpark drafter checkpoint directory.")
                 # Warm the embedded-vs-standalone probe here, while we are in
                 # the main process and the checkpoint path is known local. The
                 # flag then travels with the config, so no rank repeats the
