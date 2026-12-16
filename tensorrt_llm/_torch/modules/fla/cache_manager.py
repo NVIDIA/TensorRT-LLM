@@ -1155,9 +1155,6 @@ class GDNMtpReplayState(GDNReplayState):
             conv_state_descriptors=self._conv_descriptors,
         )
 
-    def commit_all_layers(self, attention_metadata: object, num_decodes: int) -> None:
-        raise NotImplementedError("GDN MTP replay commits in update()")
-
     @override
     def get_replay_metadata(self) -> ReplayStateUpdateMetadata | None:
         if self.prev_num_accepted_tokens is None:
@@ -1506,7 +1503,7 @@ def _first_gdn_mtp_layer_unsupported_reason(model: torch.nn.Module | None) -> Op
     return None
 
 
-class _GDNReplayManagerMixin:
+class GDNReplayManagerMixin:
     """Shared GDN replay queries and pool helpers for Qwen3.5 and Qwen4Exp cache managers."""
 
     spec_config: object | None = None
@@ -1591,7 +1588,7 @@ class _GDNReplayManagerMixin:
     @property
     def use_gdn_cached_replay_all_layer_commit(self) -> bool:
         state = self._speculative_state
-        return isinstance(state, GDNCachedReplayState) and state.has_bound_states
+        return isinstance(state, GDNReplayState) and state.has_all_layer_commit
 
     def mamba_layer_cache(self, layer_idx: int) -> MambaLayerCache:
         if self._speculative_state is not None and self.spec_config is not None:
@@ -1607,7 +1604,7 @@ class _GDNReplayManagerMixin:
 
 
 class Qwen35HybridCacheManager(
-    _GDNReplayManagerMixin, InforwardSnapshotHost, MambaHybridCacheManagerV2
+    GDNReplayManagerMixin, InforwardSnapshotHost, MambaHybridCacheManagerV2
 ):
     """Qwen3.5/Qwen3Next recurrent state with GDN replay and in-forward snapshots.
 
@@ -1858,10 +1855,10 @@ __all__ = [
     "GDNIntermediateState",
     "GDNLayerCache",
     "GDNMtpReplayState",
+    "GDNReplayManagerMixin",
     "GDNReplayState",
     "GDNVerifyMode",
     "Qwen35HybridCacheManager",
-    "_GDNReplayManagerMixin",
     "create_gdn_state",
     "estimate_gdn_replay_bytes_per_slot",
     "gdn_mtp_replay_layer_unsupported_reason",

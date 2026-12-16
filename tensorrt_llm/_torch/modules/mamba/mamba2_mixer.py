@@ -792,6 +792,12 @@ class Mamba2Mixer(nn.Module):
                     # cache manager owns the persistent buffer; passing a (1,)
                     # view avoids allocating CUDA tensors per forward.
                     rand_seed = layer_cache.mamba_ssm_rand_seed
+                    if rand_seed is None:
+                        raise RuntimeError(
+                            "Mamba SSM stochastic rounding is enabled but the "
+                            "rand_seed buffer was not allocated; check that the "
+                            "cache manager receives "
+                            "mamba_ssm_stochastic_rounding=True.")
                     rand_seed.add_(1)
                     philox_kwargs['rand_seed'] = rand_seed[:1]
                     philox_kwargs['philox_rounds'] = self._philox_rounds
@@ -916,6 +922,12 @@ class Mamba2Mixer(nn.Module):
                     # in-place add_(1) is CUDA-graph-friendly.
                     rand_seed = (attn_metadata.kv_cache_manager.
                                  get_mamba_ssm_rand_seed())
+                    if rand_seed is None:
+                        raise RuntimeError(
+                            "Mamba SSM stochastic rounding is enabled but the "
+                            "rand_seed buffer was not allocated; check that the "
+                            "cache manager receives "
+                            "mamba_ssm_stochastic_rounding=True.")
                     rand_seed.add_(1)
                     ssu_kwargs['rand_seed'] = rand_seed[:1]
                     ssu_kwargs['philox_rounds'] = self._philox_rounds

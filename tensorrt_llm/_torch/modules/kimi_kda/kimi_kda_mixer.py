@@ -46,7 +46,7 @@ from ._kda_kernels import KDAKernelDispatch, fused_kda_post_conv, is_kda_verify_
 from .kimi_k3_mamba_metadata import KDAVerifyMode
 
 if TYPE_CHECKING:
-    from ..mamba.mamba2_metadata import Mamba2Metadata
+    from .kimi_k3_mamba_metadata import KimiK3MambaMetadata
 
 _KDA_INDEXED_STATE_POOL_ENABLED = os.environ.get("TLLM_KDA_ENABLE_INDEXED_STATE_POOL", "1") == "1"
 # Heuristic ported from SGLang's Blackwell cutoff:
@@ -921,7 +921,7 @@ class KimiKDALinearAttention(nn.Module):
         slot_indices: torch.Tensor,
         has_init: torch.Tensor,
         conv_pool: torch.Tensor,
-        mamba_metadata: Mamba2Metadata,
+        mamba_metadata: KimiK3MambaMetadata,
         num_prefills: int,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Convolve packed inputs and update the live convolution cache."""

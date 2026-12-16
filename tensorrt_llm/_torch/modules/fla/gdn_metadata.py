@@ -430,6 +430,7 @@ def gdn_metadata_for_batch(attn_metadata: AttentionMetadata) -> GDNMambaMetadata
 
 __all__ = [
     "GDNMambaMetadata",
+    "GDNVerifyMode",
     "InforwardSnapshotSplit",
     "gdn_metadata_for_batch",
 ]

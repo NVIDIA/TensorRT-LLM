@@ -1651,6 +1651,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         )
         if gdn_mtp_replay is None:
             raise RuntimeError("GDN MTP replay requires CUTLASS DSL")
+        if self.conv1d.bias is not None or self.activation not in ("silu", "swish"):
+            raise RuntimeError("GDN MTP replay requires a bias-free SiLU Conv4")
         if output is None:
             output = raw_x.new_empty(
                 num_decodes, draft_token_num, self.num_v_heads_per_tp, self.head_v_dim

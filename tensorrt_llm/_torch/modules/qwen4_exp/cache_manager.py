@@ -28,9 +28,9 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.params import QSASparsePa
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.modules.fla.cache_manager import (
     GDNIntermediateState,
+    GDNReplayManagerMixin,
     GDNReplayState,
     _first_gdn_mtp_layer_unsupported_reason,
-    _GDNReplayManagerMixin,
     create_gdn_state,
     estimate_gdn_replay_bytes_per_slot,
     uses_gdn_fused_verify,
@@ -204,7 +204,7 @@ def _qwen4_exp_ple_state_bytes_per_rank(
 
 
 class Qwen4ExpHybridCacheManager(
-    _GDNReplayManagerMixin, InforwardSnapshotHost, MambaHybridCacheManagerV2
+    GDNReplayManagerMixin, InforwardSnapshotHost, MambaHybridCacheManagerV2
 ):
     """Hybrid GDN/KV manager with lifecycle-coupled sparse side buffers.
 

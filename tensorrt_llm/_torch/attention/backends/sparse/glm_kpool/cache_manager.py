@@ -28,9 +28,9 @@ else:
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
+    KDAReplayManagerMixin,
     KDAReplayState,
     _is_disagg_context_server,
-    _KDAReplayManagerMixin,
     resolve_kda_spec_options,
 )
 from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDAReplayRegion
@@ -62,7 +62,7 @@ def glm_kpool_index_state_dim(model_config: ModelConfig) -> int:
     return glm_kpool_cache_row_dim(int(config.index_head_dim))
 
 
-class Glm5NextCacheManager(_KDAReplayManagerMixin, MambaHybridCacheManagerV2):
+class Glm5NextCacheManager(KDAReplayManagerMixin, MambaHybridCacheManagerV2):
     """Manage KDA state, latent KV and indexer buffers in one V2 lifecycle.
 
     KDA uses the inherited recurrent/conv pools; sparse MLA uses SELFKONLY pages.

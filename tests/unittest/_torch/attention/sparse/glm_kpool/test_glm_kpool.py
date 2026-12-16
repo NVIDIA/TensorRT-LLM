@@ -91,7 +91,9 @@ def test_indexer_static_cache_cost(
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
     monkeypatch.setattr(
-        _kda_kernels, "kda_mtp_replay_num_spec", lambda num_spec: num_spec if replay else None
+        _kda_kernels,
+        "kda_mtp_replay_num_spec",
+        lambda num_spec, **_kw: num_spec if replay else None,
     )
     config = Glm5NextTextConfig(
         architectures=["Glm5NextForCausalLM"],

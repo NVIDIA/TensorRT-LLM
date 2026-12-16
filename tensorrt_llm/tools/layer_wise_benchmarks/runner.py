@@ -1259,7 +1259,9 @@ class Runner:
                     )
 
                     kda_replay_num_spec = kda_mtp_replay_num_spec(
-                        spec_config.tokens_per_gen_step - 1
+                        spec_config.tokens_per_gen_step - 1,
+                        head_k_dim=mamba_params.state_size,
+                        head_dim=mamba_params.head_dim,
                     )
                     if kda_replay_num_spec is not None:
                         kimi_extra_kwargs["kda_replay_num_spec"] = kda_replay_num_spec

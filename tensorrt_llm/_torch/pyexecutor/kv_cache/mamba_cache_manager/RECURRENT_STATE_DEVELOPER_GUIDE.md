@@ -493,9 +493,9 @@ Rules:
   `GDNFlashInferRingReplayState` (32-row ring buffer and `cache_base`), and `GDNMtpReplayState`
   each allocate and bind only their own variant's fields. `KDAReplayState` stays concrete because
   KDA fused verify and its `modeling_v2` subclasses instantiate and type-check it directly.
-- **Shared family mixins.** `_GDNReplayManagerMixin` (`modules/fla/cache_manager.py`) is mixed into
+- **Shared family mixins.** `GDNReplayManagerMixin` (`modules/fla/cache_manager.py`) is mixed into
   `Qwen35HybridCacheManager` and `Qwen4ExpHybridCacheManager` (also owning `all_layer_state_pools()`
-  with cache invalidation on bind restore and shutdown); `_KDAReplayManagerMixin`
+  with cache invalidation on bind restore and shutdown); `KDAReplayManagerMixin`
   (`modules/kimi_kda/cache_manager.py`) is mixed into `KimiK3HybridCacheManager` and
   `Glm5NextCacheManager`. All readers (V1/V2 mixers, metadata, and `modeling_v2` targets) dispatch
   on `mamba2_verify_mode`, `gdn_verify_mode`, or `kda_verify_mode` directly; only the orthogonal

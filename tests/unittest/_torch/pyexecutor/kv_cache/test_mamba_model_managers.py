@@ -21,10 +21,10 @@ from tensorrt_llm._torch.modules.fla.cache_manager import (
     GDNIntermediateState,
     GDNLayerCache,
     GDNMtpReplayState,
+    GDNReplayManagerMixin,
     GDNReplayState,
     GDNVerifyMode,
     Qwen35HybridCacheManager,
-    _GDNReplayManagerMixin,
     gdn_mtp_replay_layer_unsupported_reason,
 )
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
@@ -38,10 +38,10 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KDAIntermediateLayerCache,
     KDAIntermediateState,
     KDAReplayLayerCache,
+    KDAReplayManagerMixin,
     KDAReplayState,
     KDAVerifyMode,
     KimiK3HybridCacheManager,
-    _KDAReplayManagerMixin,
     create_kda_replay_state,
     get_kda_replay_num_spec,
 )
@@ -104,8 +104,8 @@ def test_model_managers_inherit_the_common_lifecycle(manager_cls):
     mixins = (
         InforwardSnapshotHost,
         Fp4MlaLayoutHooks,
-        _GDNReplayManagerMixin,
-        _KDAReplayManagerMixin,
+        GDNReplayManagerMixin,
+        KDAReplayManagerMixin,
     )
     bases = tuple(base for base in manager_cls.__bases__ if base not in mixins)
     assert bases == (MambaHybridCacheManagerV2,)
@@ -2821,7 +2821,8 @@ def test_gdn_replay_variants_are_concrete_and_mutually_exclusive():
     assert ring_lc.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY
     assert cached_lc.old_x is not None and cached_lc.cache_base is None
     assert ring_lc.cache_base is not None and ring_lc.old_x is None
-    assert not hasattr(cached, "ring_k")
+    for attr in ("k_ring", "u_ring", "g_ring", "cache_base"):
+        assert not hasattr(cached, attr)
     assert not hasattr(ring, "old_x")
 
 
@@ -2913,7 +2914,11 @@ def test_unified_startup_gates_across_all_three_families(monkeypatch):
 
 @pytest.mark.cpu_only
 def test_v1_legacy_state_and_managers_expose_verify_mode_contract():
+    from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
+        CppMambaHybridCacheManager,
+        MambaCacheManager,
+        MixedMambaHybridCacheManager,
         PythonMambaCacheManager,
     )
 
@@ -2924,8 +2929,15 @@ def test_v1_legacy_state_and_managers_expose_verify_mode_contract():
     assert base.gdn_verify_mode is GDNVerifyMode.INTERMEDIATE
     assert base.kda_verify_mode is KDAVerifyMode.INTERMEDIATE
 
+    pnat = torch.zeros(2, dtype=torch.int32)
+    buf_idx = torch.zeros(2, dtype=torch.int32)
+    inter_idx = torch.arange(2, dtype=torch.int32)
     replay_spec = PythonMambaCacheManager.SpeculativeState(
-        conv=conv, temporal=ssm, old_x=torch.zeros(2, 2, 4, 2, 4)
+        conv=conv,
+        temporal=ssm,
+        old_x=torch.zeros(2, 2, 4, 2, 4),
+        prev_num_accepted_tokens=pnat,
+        cache_buf_idx=buf_idx,
     )
     assert replay_spec.mamba2_verify_mode is Mamba2VerifyMode.REPLAY
     assert replay_spec.gdn_verify_mode is GDNVerifyMode.CACHED_REPLAY
@@ -2936,6 +2948,64 @@ def test_v1_legacy_state_and_managers_expose_verify_mode_contract():
     )
     assert kda_spec.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
     assert kda_spec.uniform_verify_steps == 4
+
+    py_mgr = object.__new__(PythonMambaCacheManager)
+    py_mgr.mamba_cache = replay_spec
+    py_mgr._use_replay_state_update = True
+    py_mgr._use_kda_replay_update = False
+    py_mgr.replay_step_width = 3
+    py_mgr.replay_history_size = 4
+    py_mgr.intermediate_state_indices = inter_idx
+    assert py_mgr.mamba2_verify_mode is Mamba2VerifyMode.REPLAY
+    assert py_mgr.gdn_verify_mode is GDNVerifyMode.CACHED_REPLAY
+    assert py_mgr.kda_verify_mode is KDAVerifyMode.INTERMEDIATE
+    assert py_mgr.all_layer_state_pools() == (ssm, conv)
+    assert not py_mgr.gdn_replay_partitioned(CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE - 1)
+    assert py_mgr.gdn_replay_partitioned(CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE)
+
+    for wrapper_cls in (MambaCacheManager, MixedMambaHybridCacheManager):
+        wrapper = object.__new__(wrapper_cls)
+        wrapper._impl = py_mgr
+        assert wrapper.mamba2_verify_mode is Mamba2VerifyMode.REPLAY
+        assert wrapper.gdn_verify_mode is GDNVerifyMode.CACHED_REPLAY
+        assert wrapper.kda_verify_mode is KDAVerifyMode.INTERMEDIATE
+        assert wrapper.all_layer_state_pools() == (ssm, conv)
+        assert wrapper.intermediate_state_indices is inter_idx
+        assert not wrapper.gdn_replay_partitioned(CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE - 1)
+        assert wrapper.gdn_replay_partitioned(CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE)
+
+    py_mgr._use_replay_state_update = False
+    py_mgr._use_kda_replay_update = True
+    assert py_mgr.mamba2_verify_mode is Mamba2VerifyMode.INTERMEDIATE
+    assert py_mgr.gdn_verify_mode is GDNVerifyMode.INTERMEDIATE
+    assert py_mgr.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+
+    cpp_mgr = object.__new__(CppMambaHybridCacheManager)
+    cpp_mgr._use_replay_state_update = True
+    cpp_mgr._use_kda_replay_update = False
+    cpp_mgr.prev_num_accepted_tokens = pnat
+    cpp_mgr.cache_buf_idx = buf_idx
+    cpp_mgr.replay_step_width = 3
+    cpp_mgr.replay_history_size = 4
+    cpp_mgr.all_ssm_states = ssm
+    cpp_mgr.all_conv_states = conv
+    cpp_mgr.gdn_fused_verify = False
+    cpp_mgr.intermediate_state_indices = inter_idx
+    assert cpp_mgr.mamba2_verify_mode is Mamba2VerifyMode.REPLAY
+    assert cpp_mgr.gdn_verify_mode is GDNVerifyMode.CACHED_REPLAY
+    assert cpp_mgr.kda_verify_mode is KDAVerifyMode.INTERMEDIATE
+    assert cpp_mgr.all_layer_state_pools() == (ssm, conv)
+    assert cpp_mgr.intermediate_state_indices is inter_idx
+    assert not cpp_mgr.gdn_replay_partitioned(CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE - 1)
+    assert cpp_mgr.gdn_replay_partitioned(CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE)
+
+    cpp_mgr._use_replay_state_update = False
+    cpp_mgr._use_kda_replay_update = True
+    cpp_mgr.all_ssm_states = None
+    assert cpp_mgr.mamba2_verify_mode is Mamba2VerifyMode.INTERMEDIATE
+    assert cpp_mgr.gdn_verify_mode is GDNVerifyMode.INTERMEDIATE
+    assert cpp_mgr.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+    assert cpp_mgr.all_layer_state_pools() is None
 
 
 @pytest.mark.cpu_only

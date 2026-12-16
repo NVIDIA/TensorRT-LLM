@@ -392,6 +392,7 @@ class ReplayMamba2Metadata(Mamba2Metadata):
 
 
 __all__ = [
+    "Mamba2VerifyMode",
     "REPLAY_WORK_CACHE_BUF_IDX",
     "REPLAY_WORK_CACHE_SLOT",
     "REPLAY_WORK_ITEM_WIDTH",

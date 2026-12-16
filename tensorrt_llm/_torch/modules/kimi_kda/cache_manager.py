@@ -1539,15 +1539,13 @@ def get_kda_replay_num_spec(
     """Return the fused-verify replay width when its complete gate passes."""
     if spec_config is None or not manager_supports_replay:
         return None
-    from ._kda_kernels import is_kda_verify_shape_supported, kda_mtp_replay_num_spec
+    from ._kda_kernels import kda_mtp_replay_num_spec
 
-    if (
-        head_k_dim is not None
-        and head_dim is not None
-        and not is_kda_verify_shape_supported(head_k_dim, head_dim)
-    ):
-        return None
-    return kda_mtp_replay_num_spec(spec_config.tokens_per_gen_step - 1)
+    return kda_mtp_replay_num_spec(
+        spec_config.tokens_per_gen_step - 1,
+        head_k_dim=head_k_dim,
+        head_dim=head_dim,
+    )
 
 
 def _uses_fp4_mla_cache_layout(
@@ -1595,7 +1593,7 @@ def _insert_draft_pool_ratio(
     return ratio
 
 
-class _KDAReplayManagerMixin:
+class KDAReplayManagerMixin:
     """Shared KDA replay lifecycle, region hooks, and variant-mode queries."""
 
     spec_config: object | None = None
@@ -2028,9 +2026,7 @@ class _KDAReplayManagerMixin:
         self.on_state_transfer_complete(request_ids)
 
 
-class KimiK3HybridCacheManager(
-    Fp4MlaLayoutHooks, _KDAReplayManagerMixin, MambaHybridCacheManagerV2
-):
+class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayManagerMixin, MambaHybridCacheManagerV2):
     """KDA/MLA cache layout and K3-only replay lifecycle handling.
 
     With an NVFP4 KV cache the MLA latent cache takes the FP4 MLA V2 layout
@@ -2461,10 +2457,10 @@ __all__ = [
     "KDAMtpReplayLayerCache",
     "KDAMtpReplayState",
     "KDAReplayLayerCache",
+    "KDAReplayManagerMixin",
     "KDAReplayState",
     "KDAVerifyMode",
     "KimiK3HybridCacheManager",
-    "_KDAReplayManagerMixin",
     "allocate_kda_replay_fields",
     "create_kda_replay_state",
     "get_kda_replay_num_spec",
