@@ -32,6 +32,10 @@ names. The return of the layer ends the last segment. Then the model segment tha
 The tool probes the modules of some layers only. Each other layer is one segment, :data:`LAYER`. The tool does not
 probe the modules of a layer kind in ``whole_kinds``.
 
+A forward can also run its decoder layers as the iterations of a loop, without a module for each layer. Then the
+spec names the calls that start a layer (``layer_calls``) and the calls whose return ends the last layer
+(``layers_end``). Each layer ends where the next layer starts.
+
 A segment holds the work that the main stream of the forward ran and waited for between the two points. Thus a mark
 is a call on the main stream, at a point where the work on the auxiliary streams has joined the main stream.
 
@@ -142,6 +146,13 @@ class BreakdownSpec:
     layer, as ``layer(...)`` or ``layer.<method>(...)``. A call of one of these methods inside the same layer runs as
     a part of the outer call.
 
+    A forward that runs its layers as the iterations of a loop has no layer methods. Its spec names ``layer_calls``
+    instead of ``layer_forwards``. These are calls with the paths of a mark. The k-th call of one of them in a
+    forward ends the running layer and starts ``layers[k]``. The return of a call of ``layers_end`` ends the running
+    layer. The layer marks of such a spec name calls from ``model.`` or ``module.``, because its layers are not
+    objects that the forward calls. Each item of ``layers`` has a ``layer_idx``, and the ``when`` of a mark reads it
+    as :attr:`MarkContext.layer`.
+
     ``layer_kinds`` maps the index of each layer to its kind. The layers of one kind have one structure. The tool
     reports them together and probes the modules of a few layers of each kind. It times each layer of a kind in
     ``whole_kinds`` as one segment, because the modules of these layers take too little time. ``layer_marks`` and
@@ -162,7 +173,15 @@ class BreakdownSpec:
     model_segments: Sequence[str] = ()
     layer_segments: Sequence[Tuple[str, ...]] = ()
     layer_forwards: Sequence[str] = ("forward",)
+    layer_calls: Sequence[str] = ()
+    layers_end: Sequence[str] = ()
     whole_kinds: Sequence[str] = ()
+
+    def __post_init__(self) -> None:
+        if self.layer_calls and self.layer_forwards:
+            raise ValueError("a breakdown spec names layer_forwards or layer_calls, not both")
+        if bool(self.layer_calls) != bool(self.layers_end):
+            raise ValueError("a breakdown spec names layer_calls and layers_end together")
 
 
 def breakdown_module(model: torch.nn.Module, breakdown_dir: Optional[str]) -> Optional[ModuleType]:

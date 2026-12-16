@@ -19,6 +19,10 @@ where the previous segment ended. In the layer, a layer mark ends the running se
 names. The return of the layer ends its last segment. Then the model segment that ran before the layer runs again.
 The return of the forward ends the running segment, then :data:`FORWARD_END`. :data:`FORWARD_END` is empty unless a
 mark started it.
+
+For a spec with ``layer_calls``, the tool wraps no layer method. The entry of a layer call ends the running layer at a
+point and starts the next layer, before the marks of the call. The return of a ``layers_end`` call ends the running
+layer, before the marks of that return.
 """
 
 from __future__ import annotations
@@ -68,6 +72,10 @@ class _Call:
     model_marks: Dict[str, List[Mark]] = field(default_factory=lambda: {ENTRY: [], EXIT: []})
     # Whether a mark of the call has a ``when``, the only reader of the call counts.
     counted: bool = False
+    # Whether the call starts the next decoder layer (``layer_calls``) or its return ends the last one
+    # (``layers_end``).
+    starts_layer: bool = False
+    ends_layers: bool = False
 
 
 class _Forwards:
@@ -95,6 +103,8 @@ class _Forwards:
         self.model_counts: Dict[Tuple[str, str], int] = {}
         # How many calls of each path are running.
         self.depth: Dict[str, int] = {}
+        # How many decoder layers the layer calls started in the forward.
+        self.started_layers = 0
 
     def start(self, attn_metadata: Any, input_ids: Optional[torch.Tensor]) -> None:
         if self.running is not None:
@@ -109,6 +119,7 @@ class _Forwards:
         self.layer = None
         self.model_counts.clear()
         self.depth.clear()
+        self.started_layers = 0
 
     def end(self) -> None:
         if self.layer is not None:
@@ -152,15 +163,33 @@ class _Forwards:
             return
         depth = self.depth
         depth[call.path] = depth.get(call.path, 0) + 1
+        if call.starts_layer and depth[call.path] == 1:
+            self._start_next_layer()
         self._marks(call, ENTRY)
 
     def exit_call(self, call: _Call, returned: bool = True) -> None:
         if self.running is None:
             return
-        if returned:
-            self._marks(call, EXIT)
         depth = self.depth
+        if returned:
+            if call.ends_layers and depth.get(call.path) == 1 and self.layer is not None:
+                self.exit_layer(self.layer)
+            self._marks(call, EXIT)
         depth[call.path] = depth.get(call.path, 0) - 1
+
+    def _start_next_layer(self) -> None:
+        """End the running decoder layer and start the next one, at a call of ``layer_calls``."""
+        assert self.spec is not None
+        if self.layer is not None:
+            self.exit_layer(self.layer)
+        layers = self.spec.layers
+        if self.started_layers >= len(layers):
+            raise RuntimeError(
+                f"the forward started more decoder layers than the {len(layers)} of the breakdown spec "
+                f"(layer calls {list(self.spec.layer_calls)})"
+            )
+        self.enter_layer(layers[self.started_layers], {})
+        self.started_layers += 1
 
     def _marks(self, call: _Call, at: str) -> None:
         in_layer = self.layer is not None
@@ -315,6 +344,17 @@ def _calls(spec: BreakdownSpec) -> Dict[str, _Call]:
             for scope in (mark.within, mark.outside):
                 if scope is not None:
                     call(scope)
+    for path in spec.layer_calls:
+        call(path).starts_layer = True
+    for path in spec.layers_end:
+        call(path).ends_layers = True
+    if spec.layer_calls:
+        rooted = sorted(path for path in calls if path.split(".", 1)[0] == "layer")
+        if rooted:
+            raise ValueError(
+                f"breakdown mark paths {rooted}: a spec with layer_calls has no layer objects to call, so its "
+                "marks name calls from model. or module."
+            )
     for entry in calls.values():
         entry.counted = any(
             mark.when is not None
@@ -464,9 +504,14 @@ def check_forward(
             layers[segment.layer].append(segment.name)
     silent = sorted(set(spec.layer_kinds) - set(layers))
     if silent:
+        reached = (
+            f"the layer calls {list(spec.layer_calls)}"
+            if spec.layer_calls
+            else f"the layer methods {list(spec.layer_forwards)}"
+        )
         raise RuntimeError(
-            f"decoder layers {silent} ran no segment: the forward did not call them through the layer methods "
-            f"{list(spec.layer_forwards)} of the breakdown spec"
+            f"decoder layers {silent} ran no segment: the forward did not reach them through {reached} of the "
+            "breakdown spec"
         )
     for layer, names in sorted(layers.items()):
         if module_layers is not None and layer not in module_layers:
