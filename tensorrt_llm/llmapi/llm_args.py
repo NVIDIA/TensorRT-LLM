@@ -8393,7 +8393,8 @@ class DirectPeerCopyConfig(StrictBaseModel):
     sm_kernel_max_ctas: Optional[PositiveInt] = Field(
         default=None,
         description=
-        "The maximum number of CTAs that the SM kernel uses in this process. "
+        "The maximum number of CTAs that the SM kernel of a transfer agent "
+        "uses at a time. Each rank has one transfer agent. "
         "Each CTA usually occupies one SM. None uses the built-in default of 8 "
         "CTAs. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a "
         "concurrent GEMM by about 3%. More CTAs give more bandwidth (about "

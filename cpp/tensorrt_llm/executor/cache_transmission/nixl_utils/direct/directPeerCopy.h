@@ -111,8 +111,8 @@ public:
     [[nodiscard]] bool peerReady(std::string const& peer) const;
 
 private:
-    //! Stream 0 runs every SM kernel, so sm_kernel_max_ctas bounds the whole process. Streams 1 and 2 run the copy
-    //! engine.
+    //! Stream 0 runs every SM kernel of this transport, so sm_kernel_max_ctas bounds the CTAs of this agent at any
+    //! time. Streams 1 and 2 run the copy engine.
     static constexpr std::size_t kStreams = 3;
 
     //! A VRAM region registered with the agent: a copy source, and its export when it has one.
