@@ -22,7 +22,7 @@ for the overall CBTS architecture.
 | `agent_flow.py` | `AgentFlowRule` | `agentflowonly` | `agent-flow/**` (excl. docs and out-of-scope metadata) → the single `CPU-AgentFlow-UnitTest` stage; not test-db-driven |
 | `openengine.py` | `OpenEngineRule` | `openengineonly` | `tensorrt_llm/grpc/openengine/**` (excl. docs) → the `l0_cpu` block containing `unittest/grpc/openengine/` |
 | `docs.py` | `DocsRule` | `docsonly` | Outside noop paths: `docs/**` and verified Python docstring edits → `CPU-Build_Docs` plus documentation-related CPU tests; other `**/*.md` / `**/*.rst` → `CPU-Build_Docs` only |
-| `import_sanity.py` | `ImportSanityRule` | `importsanityonly` | Python import/definition edits; existing package sanity with runtime coverage retained for mixed files |
+| `import_sanity.py` | `ImportSanityRule` | `importsanityonly` | Unresolved import effects keep package sanity and all eligible CPU tests. Mixed files retain runtime coverage. |
 | `out_of_scope.py` | `OutOfScopeRule` | `noop` / `testsonly` | Reviewed metadata paths, root issue-template, developer-assistant, and agent-skill (`skills/`) folders, `.gitignore` at any depth, conventional clang filenames under `cpp/`, verified static-check-only `pyproject.toml` edits, QA/dev lists, timing caches, microbenchmarks, and CBTS infrastructure |
 
 ## VendorRule
@@ -59,7 +59,8 @@ without an import edit. Standalone callers must opt in to scheduling each sanity
 
 Sanity fallback sets `sanity_required=True`. Existing PackageSanityCheck stages run the full
 `tests/integration/test_lists/test-db/l0_sanity_check.yml`, even when another rule edits that
-list. Other rules' tests remain additive. There is no independent import inventory. Sanity is
+list. Import sanity also keeps the full `l0_cpu` list, including API stability tests, on each eligible architecture.
+Other rules cannot narrow either list. There is no independent import inventory. Sanity is
 basic functionality coverage, not a complete functional bound for unresolved import effects.
 
 ## PythonFormattingRule
@@ -71,8 +72,7 @@ directives. Missing or mismatched patches, syntax errors, empty pre-images,
 and explicit rename/mode changes retain their normal impact. Repeated patches
 for old/new rename paths are not classified as formatting.
 
-Verified files are excluded from source rules and contribute `scope=noop`;
-the entry point still retains the always-run CPU stages. A mixed PR continues
+Verified files are excluded from source rules and contribute `scope=noop` without adding CPU tests. A mixed PR continues
 through the normal rules for every remaining changed file.
 
 ## DocsRule
@@ -585,9 +585,8 @@ source-plus-test changes combine through the `testsonly` scope family.
 Claims changes outside product-test selection, including reviewed metadata, issue
 templates, developer-assistant configuration, QA/dev lists, timing caches,
 microbenchmarks, and verified static-check-only pyproject edits. These contribute
-`scope=noop` without CPU stages. Every rule owns its test contributions; the
-entry point never appends a generic CPU suite. Coverage Tier 2 retains its
-separate policy of preserving CPU tests; fallback uses the baseline pipeline.
+`scope=noop` without CPU stages. A noop contribution does not change another rule's CPU selection.
+Import sanity and coverage selection preserve all eligible CPU tests. Fallback uses the baseline pipeline.
 
 CBTS infrastructure changes contribute `scope=testsonly` with the registered
 `unittest/scripts` CPU suite, including CBTS regression tests. Missing CPU scripts

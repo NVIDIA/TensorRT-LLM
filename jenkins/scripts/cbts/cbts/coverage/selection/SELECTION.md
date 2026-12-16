@@ -114,7 +114,7 @@ Changing the default of an existing parameter keeps the function's runtime tests
 package sanity. This includes adding or removing a default on an existing parameter.
 New parameters still follow the signature-addition analysis.
 
-Statically unsupported pure import edits use PackageSanityCheck without needing a touch DB.
+Statically unsupported pure import edits keep PackageSanityCheck and all eligible `l0_cpu` tests without a touch DB.
 Supported edits remain residual until coverage validates their bound. If import impact cannot
 be bounded, the selector keeps the tests identified so far, retries that file's runtime
 qualnames independently and requests package sanity for the import portion.
@@ -126,8 +126,7 @@ coverage DB, supported residual edits retain the normal full-run fallback.
 Unresolved imports and shared pytest state set `sanity_required=True`. Groovy retains baseline-eligible
 PackageSanityCheck stages and their complete existing `l0_sanity_check.yml`. Other rules and
 coverage cannot narrow this shared suite while either condition requires it. No separate
-inventory or registration matching is maintained. Pure import sanity needs no named stage
-and does not itself require performance sanity.
+inventory or registration matching is maintained. Pure import sanity does not require performance sanity.
 
 Sanity fallback is a deliberate basic-functionality policy, not proof of complete functional
 coverage for unresolved import effects. A changed module constant can alter inference while
@@ -199,9 +198,9 @@ are missing. Selection treats them alike: either way the test's row set cannot b
 covers, so it runs. `taint_rows` carries the kind, the reason and the process for anyone reading the
 map by hand.
 
-Plus **CPU stages always run** (`ALWAYS_RUN_STAGE_PREFIX`): `main.py` adds them to
-`affected_stages`, and `coverage_tier` drops their families from `instrumented` so no block they
-serve is ever pruned.
+The coverage tier excludes CPU families (`ALWAYS_RUN_STAGE_PREFIX`) from `instrumented`.
+This preserves all eligible CPU stages and their test blocks. Tier 1 import sanity also
+keeps the full `l0_cpu` list and its original splits when other rules select individual tests.
 
 ## 7. From test sets to a narrowed test-db
 

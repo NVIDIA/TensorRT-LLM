@@ -60,7 +60,7 @@ from cbts.python_docstring_analysis import split_docstring_diff
 from cbts.rules._helpers import iter_diff_changes, strip_noop_diff_lines
 from cbts.rules.agent_flow import AgentFlowRule
 from cbts.rules.base import PRInputs, Rule, RuleResult, format_reason
-from cbts.rules.docs import DocsRule
+from cbts.rules.docs import CPU_TEST_YAML_STEM, DocsRule
 from cbts.rules.import_sanity import ImportSanityRule
 from cbts.rules.modeling_v2 import ModelingV2Rule
 from cbts.rules.openengine import OpenEngineRule
@@ -336,14 +336,15 @@ class Selector:
         for _, r in pairs:
             affected_stages |= r.affected_stages
 
-        # If rules fired but no stages resolved, return scope=None so
-        # downstream falls back to baseline. Exception: scope="noop" — the
-        # rule explicitly claimed files that need no test stages (e.g. QA
-        # test-list edits the pre-merge pipeline doesn't consume), so the
-        # empty stage set is intentional and gets preserved through to
-        # Groovy Layer 2. Import sanity also needs no named stages: the
-        # sanity_required gate retains PackageSanityCheck there.
+        # Jenkins retains eligible package sanity jobs through sanity_required.
+        # Import sanity also needs all eligible CPU splits for API contract checks.
         package_sanity = any(r.import_sanity_files and r.sanity_relevant for _, r in pairs)
+        if package_sanity:
+            affected_stages.update(
+                name for name, stage in self.stages.items() if stage.yaml_stem == CPU_TEST_YAML_STEM
+            )
+
+        # Noop and package sanity can both succeed without named stages.
         if not affected_stages and scope != "noop" and not package_sanity:
             return SelectionResult(
                 scope=None,
@@ -354,9 +355,8 @@ class Selector:
         block_filters: dict[tuple[str, int], dict[str, set[str]]] = {}
         for _, r in pairs:
             for key, prefix_to_waives in r.block_filters.items():
-                # Import changes require the full shared sanity suite even
-                # when another rule selects individual entries from it.
-                if package_sanity and key[0] == "l0_sanity_check":
+                # Other rules must not narrow either suite for import sanity.
+                if package_sanity and key[0] in ("l0_sanity_check", CPU_TEST_YAML_STEM):
                     continue
                 dst = block_filters.setdefault(key, {})
                 for prefix, waives in prefix_to_waives.items():
@@ -639,10 +639,17 @@ def _run(args: _Args) -> int:
             block_filters=result.block_filters,
         )
         result.test_db_dir_override = out_dir_name
+        # Stages without an override use the original test list and split count.
+        filtered_stems = {stem for stem, _ in result.block_filters}
+        filtered_stages = {
+            name
+            for name in result.affected_stages
+            if name in stages and stages[name].yaml_stem in filtered_stems
+        }
         result.affected_stage_test_counts = compute_stage_test_counts(
             yaml_index=yaml_index,
             stages=stages,
-            affected_stages=set(result.affected_stages),
+            affected_stages=filtered_stages,
             block_filters=result.block_filters,
         )
         # Size each narrowed stage's split count to ~2h/shard from .test_durations.
@@ -650,7 +657,7 @@ def _run(args: _Args) -> int:
         result.affected_stage_split_counts = compute_stage_split_counts(
             yaml_index=yaml_index,
             stages=stages,
-            affected_stages=set(result.affected_stages),
+            affected_stages=filtered_stages,
             block_filters=result.block_filters,
             durations=durations,
         )

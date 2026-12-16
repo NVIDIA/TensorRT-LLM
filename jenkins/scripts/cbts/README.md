@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **Import sanity** | `cbts/rules/import_sanity.py` | Bounded import/definition edits retain AST/coverage selection; unresolved import effects use the existing `l0_sanity_check` suite. Mixed runtime edits retain coverage. |
+| **Import sanity** | `cbts/rules/import_sanity.py` | Tier 1 applies to all authors. Unresolved import effects keep full `l0_sanity_check` and `l0_cpu` suites. Bounded imports and mixed runtime edits retain coverage selection. |
 | **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps residual Python changes to tests using the touch DB. Only files in the collection scope may contribute zero local cases when rows are absent. Shared pytest state and unresolved imports retain full package sanity alongside known hits. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
@@ -47,7 +47,7 @@ Rules registered in `cbts/command/main.py::RULE_CLASSES`:
 | Rule | Scope | Files |
 |---|---|---|
 | `PythonFormattingRule` | `noop` | Python files whose patch is a verified pure reformat: identical complete ASTs (docstrings and type comments included) and unchanged comments |
-| `ImportSanityRule` | `importsanityonly` | Python import/definition edits; preserves reliable AST bounds and uses package sanity for unresolved effects. |
+| `ImportSanityRule` | `importsanityonly` | Python import/definition edits; preserves reliable AST bounds and keeps package sanity and all eligible CPU tests for unresolved effects. |
 | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `TestsDefRule` | `testdefonly` | `tests/**/*` (.py via AST; data files via dir walk-up) |
 | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
@@ -78,8 +78,8 @@ See `cbts/rules/README.md` for per-rule logic.
 | `noop` | Rule(s) claimed files without contributing tests. No implicit CPU tests. CBTS infrastructure changes explicitly select CPU scripts tests with `testsonly` scope. |
 | `null` (fallback) | A rule cannot decide, scopes don't combine, or there are unhandled files. Groovy defers to baseline filter chain. |
 
-Actionable rules explicitly select their CPU stages and test entries; the entry
-point does not append a generic CPU suite to their decisions.
+Import sanity and coverage selection keep all eligible `l0_cpu` stages with their original splits.
+Other rules select their own CPU tests. A mixed rule cannot narrow `l0_cpu` when import sanity requires it.
 
 `_combine_scopes` (`cbts/command/main.py`): rules with `scope="noop"` give way to any
 actionable rule that also fired. Identical actionable scopes pass through;
