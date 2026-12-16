@@ -191,6 +191,7 @@ def _run_column_lm_head(
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_lm_head_float32_column_gather(
     mpi_pool_executor: MPIPoolExecutor,
+    mpi_pool_size: int,
     vocab_size: int,
     num_tokens: int,
     dtype: torch.dtype,
@@ -202,7 +203,7 @@ def test_lm_head_float32_column_gather(
     weight = (torch.randn(vocab_size, hidden_size, generator=generator) * 4 / hidden_size**0.5).to(
         dtype
     )
-    tensor_parallel_size = mpi_pool_executor.num_workers
+    tensor_parallel_size = mpi_pool_size
     assert tensor_parallel_size == 2
     arguments = [(tensor_parallel_size, hidden, weight)] * tensor_parallel_size
     results = mpi_pool_executor.map(_run_column_lm_head, *zip(*arguments))

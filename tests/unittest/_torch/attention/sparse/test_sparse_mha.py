@@ -594,6 +594,7 @@ def _run_page_sparse_mha(scenario: PageSparseMhaScenario) -> None:
             attention_scenario.nnz_q,
             attention_scenario.num_heads * attention_scenario.head_dim,
         )
+        assert isinstance(output, torch.Tensor)
         assert output.shape == expected_shape
         expected_output_dtype = (
             torch.float8_e4m3fn if attention_scenario.fp8_output else attention_scenario.dtype

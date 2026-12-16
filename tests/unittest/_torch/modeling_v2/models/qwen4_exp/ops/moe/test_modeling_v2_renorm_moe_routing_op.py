@@ -13,11 +13,13 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.renorm_moe_routing_op import (  # noqa: E501
     renorm_moe_routing_op as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "renorm_moe_routing_op requires a CUDA device"
@@ -108,8 +110,38 @@ def _check_sums(weights, s) -> None:
 
 # ── the certified cells ───────────────────────────────────────────────────
 
+#: The Qwen4 ModelCores' router, 256 experts and top 8 over bf16 logits, bf16 weights out: the
+#: full row on every rank at every layout.
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 {where}, {rows} rows: 256 experts, top 8, bf16 weights",
+        spec=dict(
+            tokens=rows,
+            num_experts=256,
+            topk=8,
+            logits_dtype=torch.bfloat16,
+            output_dtype=torch.bfloat16,
+            dist="randn",
+            capture=False,
+        ),
+    )
+    for rows, where in (
+        (1, "tp1/tp2/tp4 decode"),
+        (8192, "tp1/tp4/dep2/dep4 prefill step"),
+        (16384, "tp1 prefill step, the largest"),
+    )
+)
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: The shapes each Qwen4 ModelCore calls this entry with, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     s = cell.spec

@@ -34,6 +34,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import Encode
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import SchedulerOutput
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import (
     LLM,
     CudaGraphConfig,
@@ -514,6 +515,8 @@ def _assert_cuda_graph_state(llm: LLM, captured: bool, encoder_captured: bool = 
     EncoderDecoderRunner owns both the encoder stage graphs and the decoder
     graphs.
     """
+    assert isinstance(llm._executor, BaseWorker)
+    assert llm._executor.engine is not None
     model_engine = llm._executor.engine.model_engine
     assert model_engine.cuda_graph_runner.enabled == captured
     assert bool(model_engine.cuda_graph_runner.graphs) == captured

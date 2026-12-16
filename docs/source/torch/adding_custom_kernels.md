@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Integrating Custom Kernels in TensorRT-LLM
 
 This guide walks through adding or modifying GPU kernels and exposing them through the TensorRT-LLM PyTorch path. It covers source/JIT integration flows: **CUDA C++** kernels, **CuTe DSL** kernels, and **cuTile** (`cuda.tile`) kernels. The **trtllm-gen** path (with pre-built CUBIN integration) is **not** covered here.
@@ -32,9 +35,9 @@ This guide focuses on source-level integration where the kernel ships as either:
 
 Adding a new `torch.ops.trtllm.<name>` means producing four things:
 
-- **The kernel** — the kernel source code itself, in CUDA C++ or a Python DSL (CuTe / cuTile).  
-- **The binding** — a thin C++ or Python wrapper that registers the kernel as a Torch op, validates inputs, and launches it on the right stream.  
-- **The integration** — `torch.ops.trtllm.<name>(...)` from the existing forward path.  
+- **The kernel** — the kernel source code itself, in CUDA C++ or a Python DSL (CuTe / cuTile).
+- **The binding** — a thin C++ or Python wrapper that registers the kernel as a Torch op, validates inputs, and launches it on the right stream.
+- **The integration** — `torch.ops.trtllm.<name>(...)` from the existing forward path.
 - **The tests** — a unit test that compares the op output against a PyTorch reference.
 
 Sections 3 and 4 cover the kernel and binding; section 6 covers tests; section 5 walks through a complete example. The integration path into the module should follow one principle — **minimal, in-place change**:
@@ -90,14 +93,26 @@ void invokeMyKernel(/* ... */ cudaStream_t stream) {
 TRTLLM_NAMESPACE_END
 ```
 
-The top-level kernels [`CMakeLists.txt`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/CMakeLists.txt) already globs `*.cu` and `*.cpp` in this directory, so a new file is picked up automatically. (Subdirectories with their own `add_subdirectory(...)` are excluded from the glob — if you create one, register it in the parent `CMakeLists.txt` like the existing entries.)
+List each new kernel in a component's `SOURCES` in
+`cpp/tensorrt_llm/kernels/kernelComponents.cmake` or
+`residualKernelComponents.cmake`. Declare implementation dependencies with
+`LINK_LIBRARIES` and dependencies exposed by public headers with
+`PUBLIC_LINK_LIBRARIES`. Use `ON_DEMAND` to select only referenced archive
+members; otherwise the component's symbols are retained in `libtensorrt_llm.so`.
+The source-ownership audit checks `.cu` and `.cpp` files during configuration.
+
+For a new backend directory, add its `add_subdirectory(...)` to the kernels
+`CMakeLists.txt`. The audit discovers its targets recursively. A backend with
+its own source-selection rules must also appear in `DELEGATED_DIRECTORIES`;
+use `source_dir=build_dir` when its CMake file lives elsewhere. List intentionally
+inactive sources in `DISABLED_SOURCES`, rather than silently omitting them.
 
 ### 3.2 Torch op binding
 
 Bindings live under [`cpp/tensorrt_llm/thop/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/cpp/tensorrt_llm/thop). A binding is a single `.cpp` file that:
 
-1. Wraps the kernel launcher in a function that takes `torch::Tensor` arguments.  
-2. Validates shapes, dtypes, devices, and contiguity.  
+1. Wraps the kernel launcher in a function that takes `torch::Tensor` arguments.
+2. Validates shapes, dtypes, devices, and contiguity.
 3. Registers the op into the `trtllm` `torch.library` namespace and provides a CUDA implementation.
 
 ```cpp
@@ -134,7 +149,12 @@ TORCH_LIBRARY_IMPL(trtllm, CUDA, m) {
 }
 ```
 
-Then add the new file to the `th_common` library in [`cpp/tensorrt_llm/thop/CMakeLists.txt`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/CMakeLists.txt) (it is **not** globbed; new entries are listed explicitly).
+Then add the new file to its operator family's `SOURCES` and its kernel component
+to that family's `LINK_LIBRARIES` in [`cpp/tensorrt_llm/thop/CMakeLists.txt`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/CMakeLists.txt) (top-level operator sources are listed explicitly).
+Update `cpp/tests/unit_tests/thop/torch<Family>RegistrationTest.cpp` with the
+operator schema, overload, and dispatch key. The exact inventories reject
+unexpected cross-family registrations. Rebuild `thop-tests`, then run
+`ctest --test-dir cpp/build_RelWithDebInfo/tests/unit_tests/thop -R "^Torch.*Registration\\." --output-on-failure`.
 
 After rebuilding the wheel, the op is callable from Python as:
 
@@ -254,8 +274,8 @@ The same pattern (`@torch.library.custom_op("trtllm::...")`, `register_fake`, co
 
 ### 4.4 Runtime caveats
 
-- **Compute capability checks.** CuTe DSL kernels under a `kernels/blackwell/` package assume sm_100+, and those under a `kernels/rubin/` package assume sm_107+. The cuTile kernels under `tensorrt_llm/_torch/kernels/` assume sm_100+ too. Always probe with `tensorrt_llm._utils.get_sm_version()` (see `_should_use_torch_fallback` in `argmax.py`) and route to a fallback otherwise.  
-- **DLPack/CUDA Graphs.** When exporting tensors via DLPack, use the stream override that mimics the `CUDAGraphCompatibleWrapper` in `argmax.py` so the capture replays cleanly.  
+- **Compute capability checks.** CuTe DSL kernels under a `kernels/blackwell/` package assume sm_100+, and those under a `kernels/rubin/` package assume sm_107+. The cuTile kernels under `tensorrt_llm/_torch/kernels/` assume sm_100+ too. Always probe with `tensorrt_llm._utils.get_sm_version()` (see `_should_use_torch_fallback` in `argmax.py`) and route to a fallback otherwise.
+- **DLPack/CUDA Graphs.** When exporting tensors via DLPack, use the stream override that mimics the `CUDAGraphCompatibleWrapper` in `argmax.py` so the capture replays cleanly.
 - **JIT compile cache.** Always cache compiled kernels by the keys that affect codegen (dtype, last-dim size, hardware variant). `argmax.py` and the `cute_dsl_custom_ops.py` runners are good references.
 
 ### 4.5 Guiding autotuner tactics with nvMatmulHeuristics
@@ -283,8 +303,8 @@ To guide a new runner, return `_nvmmh_tactic_space_key()` from `tactic_space_key
 
 `indexer_k_cache_scatter_op` scatters DeepSeek FP8 indexer K-cache entries — per-token quantized keys plus per-block scales — into a paged K-cache in a single CUDA kernel launch.
 
-- **The kernel.** [`cpp/tensorrt_llm/kernels/IndexerKCacheScatter.h`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/IndexerKCacheScatter.h) declares `invokeIndexerKCacheScatter(...)`; [`cpp/tensorrt_llm/kernels/indexerKCacheScatter.cu`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/indexerKCacheScatter.cu) defines the `__global__` kernel and the host launcher. Picked up automatically by the `*.cu` glob in `cpp/tensorrt_llm/kernels/CMakeLists.txt`.  
-- **The binding.** [`cpp/tensorrt_llm/thop/IndexerKCacheScatterOp.cpp`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/IndexerKCacheScatterOp.cpp) validates inputs, fetches the stream, and calls the launcher; registers the op via `TORCH_LIBRARY_FRAGMENT(trtllm, m)` and `TORCH_LIBRARY_IMPL(trtllm, CUDA, m)`. A one-line addition to [`cpp/tensorrt_llm/thop/CMakeLists.txt`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/CMakeLists.txt) wires it into `th_common` (this directory is not globbed).  
+- **The kernel.** [`cpp/tensorrt_llm/kernels/IndexerKCacheScatter.h`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/IndexerKCacheScatter.h) declares `invokeIndexerKCacheScatter(...)`; [`cpp/tensorrt_llm/kernels/indexerKCacheScatter.cu`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/indexerKCacheScatter.cu) defines the `__global__` kernel and the host launcher. Listed explicitly in `tllm_kernel_cache_indexing` in `residualKernelComponents.cmake`.
+- **The binding.** [`cpp/tensorrt_llm/thop/IndexerKCacheScatterOp.cpp`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/IndexerKCacheScatterOp.cpp) validates inputs, fetches the stream, and calls the launcher; registers the op via `TORCH_LIBRARY_FRAGMENT(trtllm, m)` and `TORCH_LIBRARY_IMPL(trtllm, CUDA, m)`. A one-line addition to [`cpp/tensorrt_llm/thop/CMakeLists.txt`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/thop/CMakeLists.txt) wires it into `th_common_attention`; its component dependencies and registration inventory must also be declared.
 - **The integration.** In [`tensorrt_llm/_torch/attention/backends/sparse/dsa/indexer.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/attention/backends/sparse/dsa/indexer.py), `_update_k_cache` calls `torch.ops.trtllm.indexer_k_cache_scatter_op(...)` in place of the prior Python scatter loop.
 - **The tests.** [`tests/unittest/_torch/attention/sparse/dsa/test_dsa_indexer.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tests/unittest/_torch/attention/sparse/dsa/test_dsa_indexer.py) — `test_indexer_k_cache_scatter_custom_op` runs the CUDA op against a PyTorch reference on two layers of the same cache pool and asserts the outputs match.
 
@@ -315,17 +335,17 @@ indexerKCacheScatterUnifiedKernel<<<grid, block, 0, stream>>>(/* ... */);
 
 A custom kernel without tests is a regression waiting to happen. At minimum:
 
-1. **Unit test.** Add a test under `tests/unittest/_torch/...` that:  
-   - constructs typical inputs on CUDA;  
-   - runs your op (`torch.ops.trtllm.<name>`);  
-   - runs a Python reference (use plain PyTorch — `torch.scatter`, `torch.softmax`, etc.);  
-   - compares with `torch.testing.assert_close` (and an exact comparison if the kernel is integer/byte-deterministic).  
-2. **Shape, dtype, device coverage.** Parametrize at least:  
-   - typical and edge shapes (small N, large N, non-power-of-2 sizes);  
-   - every supported dtype (especially mixed-precision pairs like `bfloat16` weights × `float32` accumulator);  
-   - non-contiguous inputs if the kernel claims to support them; otherwise assert and document the contiguity requirement.  
-3. **Numerical correctness.** For reductions, fused activations, or attention variants, validate against a deliberately simple, slow PyTorch reference. Avoid comparing to another optimized kernel — that hides bugs that correlate between the two.  
-4. **Performance sanity check (optional but recommended).** A small benchmark in the test file (or in `examples/`) that prints wall-time for a representative shape gives reviewers a concrete improvement number.  
+1. **Unit test.** Add a test under `tests/unittest/_torch/...` that:
+   - constructs typical inputs on CUDA;
+   - runs your op (`torch.ops.trtllm.<name>`);
+   - runs a Python reference (use plain PyTorch — `torch.scatter`, `torch.softmax`, etc.);
+   - compares with `torch.testing.assert_close` (and an exact comparison if the kernel is integer/byte-deterministic).
+2. **Shape, dtype, device coverage.** Parametrize at least:
+   - typical and edge shapes (small N, large N, non-power-of-2 sizes);
+   - every supported dtype (especially mixed-precision pairs like `bfloat16` weights × `float32` accumulator);
+   - non-contiguous inputs if the kernel claims to support them; otherwise assert and document the contiguity requirement.
+3. **Numerical correctness.** For reductions, fused activations, or attention variants, validate against a deliberately simple, slow PyTorch reference. Avoid comparing to another optimized kernel — that hides bugs that correlate between the two.
+4. **Performance sanity check (optional but recommended).** A small benchmark in the test file (or in `examples/`) that prints wall-time for a representative shape gives reviewers a concrete improvement number.
 5. **Hardware availability.** Decorate tests that require Hopper or newer with the appropriate skip (e.g., `@skip_pre_hopper` / `@pytest.mark.skipif(not has_<dep>(), ...)`), as is done in `test_dsa_indexer.py`.
 
 Set `LLM_MODELS_ROOT` for any test that loads weights — most kernel-only unit tests do **not** need it, but full-model integration tests do (see [`AGENTS.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/AGENTS.md) and [`docs/source/developer-guide/ci-overview.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/developer-guide/ci-overview.md)).
@@ -334,10 +354,10 @@ Set `LLM_MODELS_ROOT` for any test that loads weights — most kernel-only unit 
 
 ## 7. Common mistakes
 
-- **Forgetting op registration.** The op must be visible on `torch.ops.trtllm.<name>` *and* have its module imported on Python startup. For C++ ops, `TORCH_LIBRARY_FRAGMENT` + `TORCH_LIBRARY_IMPL` is enough; for Python ops, make sure the wrapper module is imported via [`custom_ops/__init__.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/custom_ops/__init__.py).  
-- **Assuming contiguity.** The PyTorch tensor you receive may be a non-trivial view (e.g., a slice of a paged KV cache). Either handle strides in the kernel (as `indexerKCacheScatter.cu` does) or call `.contiguous()` in Python before the op.  
-- **Missing the thop CMake entry.** `cpp/tensorrt_llm/thop/` source files are listed explicitly in `CMakeLists.txt`. Forgetting to add yours leads to "undefined reference to" or "no implementation for op" errors that are easy to misdiagnose.  
-- **Schema / signature mismatch.** The Python call site, the C++ schema string in `m.def(...)`, and the C++ implementation must agree on argument count, argument names, optionality, and return type. A `Tensor(a!)` in the schema is required if you mutate that tensor in place.  
-- **Missing dtype / device / contiguity checks.** A kernel that does `reinterpret_cast<uint32_t*>(...)` is implicitly assuming element size and alignment. Always assert these in the binding (`TORCH_CHECK(t.element_size() == ..., ...)`, `TORCH_CHECK(t.is_contiguous(), ...)`).  
-- **Skipping the fake/meta registration.** Ops that don't have a fake registered will break under `torch.compile` and FakeTensor-based shape inference. Register one whenever the op returns a tensor.  
+- **Forgetting op registration.** The op must be visible on `torch.ops.trtllm.<name>` *and* have its module imported on Python startup. For C++ ops, `TORCH_LIBRARY_FRAGMENT` + `TORCH_LIBRARY_IMPL` is enough; for Python ops, make sure the wrapper module is imported via [`custom_ops/__init__.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/custom_ops/__init__.py).
+- **Assuming contiguity.** The PyTorch tensor you receive may be a non-trivial view (e.g., a slice of a paged KV cache). Either handle strides in the kernel (as `indexerKCacheScatter.cu` does) or call `.contiguous()` in Python before the op.
+- **Missing the thop CMake entry.** `cpp/tensorrt_llm/thop/` source files are listed explicitly in `CMakeLists.txt`. Forgetting to add yours leads to "undefined reference to" or "no implementation for op" errors that are easy to misdiagnose.
+- **Schema / signature mismatch.** The Python call site, the C++ schema string in `m.def(...)`, and the C++ implementation must agree on argument count, argument names, optionality, and return type. A `Tensor(a!)` in the schema is required if you mutate that tensor in place.
+- **Missing dtype / device / contiguity checks.** A kernel that does `reinterpret_cast<uint32_t*>(...)` is implicitly assuming element size and alignment. Always assert these in the binding (`TORCH_CHECK(t.element_size() == ..., ...)`, `TORCH_CHECK(t.is_contiguous(), ...)`).
+- **Skipping the fake/meta registration.** Ops that don't have a fake registered will break under `torch.compile` and FakeTensor-based shape inference. Register one whenever the op returns a tensor.
 - **JIT compile-cache key bugs.** For CuTe DSL / cuTile, an under-specified cache key (e.g., omitting dtype) produces correct results until someone changes the dtype of the call site. Include every parameter that influences codegen.
