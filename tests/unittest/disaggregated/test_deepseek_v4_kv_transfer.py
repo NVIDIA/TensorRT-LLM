@@ -453,21 +453,50 @@ def run_deepseek_v4_transfer_test(
 # Test configurations
 # ---------------------------------------------------------------------------
 # Representative transfer scenarios covering basic TP/PP/DP topologies, both
-# compress_ratios layouts, and both update_before/update_after modes without the
-# full 8 x 2 x 2 = 32 Cartesian cross-product.
+# compress_ratios layouts, and both update_before/update_after modes.
 TRANSFER_SCENARIOS = [
     # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, compress_ratios, update_before, id)
-    (1, 1, 1, 1, False, False, [1, 4, 128], True, "tp1_pp1-cr3-update_before"),
-    (1, 1, 1, 1, False, False, [128, 1, 4, 128], False, "tp1_pp1-cr4-update_after"),
-    (2, 1, 2, 1, False, False, [1, 4, 128], False, "tp2_pp1-cr3-update_after"),
-    (1, 2, 1, 2, False, False, [128, 1, 4, 128], True, "pp2_symmetric-cr4-update_before"),
-    (1, 2, 1, 1, False, False, [1, 4, 128], True, "pp2_to_pp1-cr3-update_before"),
-    (1, 2, 1, 1, False, False, [128, 1, 4, 128], False, "pp2_to_pp1-cr4-update_after"),
-    (2, 2, 2, 2, False, False, [128, 1, 4, 128], True, "tp2_pp2-cr4-update_before"),
-    (2, 1, 2, 1, True, True, [1, 4, 128], True, "tp2_dp_both-cr3-update_before"),
-    (2, 1, 1, 2, True, False, [128, 1, 4, 128], False, "ctx_dp_gen_pp2-cr4-update_after"),
-    (2, 2, 2, 2, True, True, [1, 4, 128], True, "tp2_pp2_dp_both-cr3-update_before"),
-    (2, 2, 2, 2, True, True, [128, 1, 4, 128], False, "tp2_pp2_dp_both-cr4-update_after"),
+    (1, 1, 1, 1, False, False, [1, 4, 128], True, "tp1_pp1-cr_1_4_128-update_before"),
+    (1, 1, 1, 1, False, False, [128, 1, 4, 128], False, "tp1_pp1-cr_128_1_4_128-update_after"),
+    (2, 1, 2, 1, False, False, [1, 4, 128], False, "tp2_pp1-cr_1_4_128-update_after"),
+    (
+        1,
+        2,
+        1,
+        2,
+        False,
+        False,
+        [128, 1, 4, 128],
+        True,
+        "pp2_symmetric-cr_128_1_4_128-update_before",
+    ),
+    (1, 2, 1, 1, False, False, [1, 4, 128], True, "pp2_to_pp1-cr_1_4_128-update_before"),
+    (1, 2, 1, 1, False, False, [128, 1, 4, 128], False, "pp2_to_pp1-cr_128_1_4_128-update_after"),
+    (2, 2, 2, 2, False, False, [128, 1, 4, 128], True, "tp2_pp2-cr_128_1_4_128-update_before"),
+    (2, 1, 2, 1, True, True, [1, 4, 128], True, "tp2_dp_both-cr_1_4_128-update_before"),
+    (
+        2,
+        1,
+        1,
+        2,
+        True,
+        False,
+        [128, 1, 4, 128],
+        False,
+        "ctx_dp_gen_pp2-cr_128_1_4_128-update_after",
+    ),
+    (2, 2, 2, 2, True, True, [1, 4, 128], True, "tp2_pp2_dp_both-cr_1_4_128-update_before"),
+    (
+        2,
+        2,
+        2,
+        2,
+        True,
+        True,
+        [128, 1, 4, 128],
+        False,
+        "tp2_pp2_dp_both-cr_128_1_4_128-update_after",
+    ),
 ]
 
 

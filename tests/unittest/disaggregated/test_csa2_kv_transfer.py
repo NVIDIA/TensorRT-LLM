@@ -476,12 +476,14 @@ def test_csa2_receiver_rejects_mismatched_swa_layout_before_registering(
 
 
 # Representative CED prefix-reuse scenarios covering all 11 (policy, remote_tail)
-# states, asymmetric TP (1->1, 2->1, 1->2), and both fp8/fp8_ds_mla layouts
-# without the full 3 x 11 x 2 = 66 Cartesian product.
+# states, the TP pairs 1->1, 2->1 and 1->2, and both fp8/fp8_ds_mla layouts.
 _CED_PREFIX_REUSE_SCENARIOS = [
-    # remote_tail=False (4 policies; hit at 1->1 also exercises draft_stages=3)
+    # remote_tail=False (4 policies; hit at 1->1 exercises draft_stages=3 for both layouts,
+    # and hit at 2->1 exercises local-tail Global prefix hit without draft layers)
     pytest.param(1, 1, "required", False, "fp8", id="tp1-required-local-fp8"),
+    pytest.param(1, 1, "hit", False, "fp8", id="tp1-hit-local-fp8"),
     pytest.param(1, 1, "hit", False, "fp8_ds_mla", id="tp1-hit-local-fp8_ds_mla"),
+    pytest.param(2, 1, "hit", False, "fp8_ds_mla", id="tp2_1-hit-local-fp8_ds_mla"),
     pytest.param(2, 1, "partial-eviction", False, "fp8", id="tp2_1-partial_eviction-local-fp8"),
     pytest.param(1, 2, "evicted", False, "fp8_ds_mla", id="tp1_2-evicted-local-fp8_ds_mla"),
     # remote_tail=True (all 7 policies across asymmetric TP and both dtypes)
