@@ -363,7 +363,8 @@ add_th_common_family(
   OBJECT_LIBRARIES
   fusedSamplingKernels_src
   mhcKernels_src
-  compressorKernels_src)
+  compressorKernels_src
+  engram_sm103_src)
 add_library(tllm::torch_decoding ALIAS th_common_decoding)
 if(TARGET dspark_markov_sm103_src)
   target_sources(th_common_decoding PRIVATE dsparkMarkovChainOp.cpp)
