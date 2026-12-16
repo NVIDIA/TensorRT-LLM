@@ -976,6 +976,48 @@ def test_model_config_caches_recurrent_state_spec_and_invalidates_on_mutation(mo
 
 
 @pytest.mark.cpu_only
+def test_state_cache_revalidates_rounding() -> None:
+    quant = QuantConfig(mamba_ssm_cache_dtype="bfloat16")
+    model = ModelConfig(pretrained_config=_text_config("kimi"), quant_config=quant)
+    assert model.get_recurrent_state_spec() is not None
+    model.quant_config.mamba_ssm_stochastic_rounding = True
+    with pytest.raises(ValueError, match="stochastic_rounding is not supported"):
+        model.get_recurrent_state_spec()
+
+
+@pytest.mark.cpu_only
+def test_nested_cache_tracks_only_the_selected_family() -> None:
+    config = _wrapper_config("NemotronH_Nano_VL_V2", mirrored=False)
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    original = model.get_recurrent_state_spec()
+    assert original is not None
+    config.llm_config.linear_attn_config = {"head_dim": 16}
+    assert model.get_recurrent_state_spec() is original
+    config.llm_config.hybrid_override_pattern = "MM**"
+    updated = model.get_recurrent_state_spec()
+    assert updated is not None and updated.recurrent_layer_mask == (True, True, False, False)
+
+
+@pytest.mark.cpu_only
+def test_target_without_cache_fields_bypasses_cached_declaration() -> None:
+    class Target:
+        @staticmethod
+        def get_recurrent_state_spec(config, *, quant_config=None):
+            return resolve_recurrent_state_spec(config.decoder, quant_config=quant_config)
+
+    config = _text_config("nemotron")
+    config.decoder = _text_config("gdn")
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    original = model.get_recurrent_state_spec()
+    model.modeling_v2_target = Target
+    assert model.get_num_mamba_layers() == 2
+    config.decoder.layer_types[0] = "full_attention"
+    assert model.get_num_mamba_layers() == 1
+    model.modeling_v2_target = None
+    assert model.get_recurrent_state_spec() == original
+
+
+@pytest.mark.cpu_only
 def test_model_config_caches_none_spec_for_non_recurrent_model(monkeypatch):
     import tensorrt_llm._torch.models.modeling_utils as modeling_utils_mod
 

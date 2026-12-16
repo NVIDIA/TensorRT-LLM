@@ -22,6 +22,8 @@ from tqdm import tqdm
 from tensorrt_llm._errors import (ConfigInputError, ModelLoadError,
                                   UnsupportedError)
 from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
+from tensorrt_llm._torch.recurrent_state_spec import \
+    recurrent_state_cache_fields
 from tensorrt_llm._utils import local_mpi_rank
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.models.convert_utils import split_matrix_tp
@@ -966,6 +968,7 @@ class DecoderModelForCausalLM(nn.Module,
         return None
 
     @staticmethod
+    @recurrent_state_cache_fields()
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,
@@ -1447,6 +1450,16 @@ def resolve_model_class(pretrained_config: Any) -> Optional[type]:
     return get_registered_model_class(architectures[0])
 
 
+def _resolve_recurrent_state_dtype_provider(
+        pretrained_config: Any) -> Optional[Callable]:
+    model_cls = resolve_model_class(pretrained_config)
+    if model_cls is not None:
+        return getattr(model_cls, "resolve_recurrent_state_dtype", None)
+
+    from ..modeling_v2._router_index import _get_recurrent_state_dtype_provider
+    return _get_recurrent_state_dtype_provider(pretrained_config)
+
+
 def resolve_recurrent_state_dtype(
     pretrained_config: Any,
     requested_dtype: torch.dtype | str | None = None,
@@ -1468,13 +1481,7 @@ def resolve_recurrent_state_dtype(
     resolve = (getattr(target, "resolve_recurrent_state_dtype", None)
                if isinstance(target, type) else None)
     if resolve is None:
-        model_cls = resolve_model_class(pretrained_config)
-        if model_cls is not None:
-            resolve = getattr(model_cls, "resolve_recurrent_state_dtype", None)
-        else:
-            from ..modeling_v2._router_index import \
-                _get_recurrent_state_dtype_provider
-            resolve = _get_recurrent_state_dtype_provider(pretrained_config)
+        resolve = _resolve_recurrent_state_dtype_provider(pretrained_config)
     if resolve is not None:
         return resolve(pretrained_config, dtype, stochastic_rounding)
     return (dtype or resolve_ssm_cache_dtype(pretrained_config)

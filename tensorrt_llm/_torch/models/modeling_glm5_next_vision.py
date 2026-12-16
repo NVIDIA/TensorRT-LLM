@@ -36,6 +36,7 @@ from PIL import Image
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
 
 from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
+from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_cache_fields
 from tensorrt_llm._utils import prefer_pinned
 
 from ...inputs import (
@@ -1146,6 +1147,7 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     resolve_recurrent_state_dtype = staticmethod(Glm5NextForCausalLM.resolve_recurrent_state_dtype)
 
     @staticmethod
+    @recurrent_state_cache_fields(base=Glm5NextForCausalLM.get_recurrent_state_spec)
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

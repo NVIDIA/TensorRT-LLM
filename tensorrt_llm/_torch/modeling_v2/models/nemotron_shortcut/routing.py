@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_cache_fields
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import LoadFormat
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -397,6 +398,15 @@ def recurrent_state_dtype(
 
 
 @recurrent_state_specs(NemotronShortcutTextConfig.causal_lm_architecture)
+@recurrent_state_cache_fields(
+    "layer_types",
+    "gdp_num_heads",
+    "gdp_head_dim",
+    "gdp_key_head_dim",
+    "gdp_conv_kernel",
+    "gdp_conv_dim",
+    "gdp_conv_section_widths",
+)
 def recurrent_state_spec(config: Any, *, quant_config: Any = None) -> Any:
     from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
         get_nemotron_shortcut_cache_params,

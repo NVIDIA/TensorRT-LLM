@@ -81,7 +81,10 @@ from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
-from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
+from tensorrt_llm._torch.recurrent_state_spec import (
+    RecurrentStateSpec,
+    recurrent_state_cache_fields,
+)
 
 from . import weights as _weights
 from .cache_manager import Qwen3827BSm120Tp1CacheManager
@@ -1094,6 +1097,7 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
     DecoderModelForCausalLM[Qwen3827BTp1ModelingV2, PretrainedConfig]
 ):
     @staticmethod
+    @recurrent_state_cache_fields("linear_value_head_dim", "linear_key_head_dim")
     def transform_recurrent_state_spec(
         spec: RecurrentStateSpec,
         pretrained_config: PretrainedConfig,

@@ -29,10 +29,10 @@ declaration is found and what else a recurrent family provides.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 import torch
 
@@ -48,9 +48,31 @@ __all__ = [
     "StatePlaneSpec",
     "build_mamba_layer_masks",
     "mamba_params_from_recurrent_state_spec",
+    "recurrent_state_cache_fields",
     "recurrent_state_spec_from_mamba_params",
     "validate_ssm_state_storage",
 ]
+
+
+_Provider = TypeVar("_Provider", bound=Callable)
+
+
+def recurrent_state_cache_fields(
+    *fields: str, base: Callable | None = None
+) -> Callable[[_Provider], _Provider]:
+    """Declare the checkpoint fields that affect a state provider or storage transform.
+
+    A wrapper can include the fields of a fixed decoder with ``base``.
+    Providers without a complete field declaration bypass the cache.
+    """
+
+    def register(provider: _Provider) -> _Provider:
+        inherited = () if base is None else getattr(base, "recurrent_state_cache_fields", None)
+        if inherited is not None:
+            setattr(provider, "recurrent_state_cache_fields", inherited + fields)
+        return provider
+
+    return register
 
 
 class LayerKind(Enum):

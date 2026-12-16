@@ -28,6 +28,7 @@ from PIL import Image
 
 from tensorrt_llm._torch.models.checkpoints import NemotronHHfWeightMapper
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
+from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_cache_fields
 from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
@@ -3110,6 +3111,7 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         return NemotronHForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
     @staticmethod
+    @recurrent_state_cache_fields(base=NemotronHForCausalLM.get_recurrent_state_spec)
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

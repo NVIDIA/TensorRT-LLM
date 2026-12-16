@@ -60,6 +60,7 @@ from ..pyexecutor.config_utils import get_qwen3_hybrid_layer_types
 from ..recurrent_state_spec import (
     RecurrentStateSpec,
     StatePlaneSpec,
+    recurrent_state_cache_fields,
     recurrent_state_spec_from_mamba_params,
 )
 from ..speculative import SpecMetadata
@@ -67,7 +68,11 @@ from ..utils import AuxStreamType, EventType, create_lm_head_tp_mapping
 from .checkpoints.base_weight_mapper import BaseWeightMapper
 from .modeling_qwen3 import Qwen3Attention
 from .modeling_qwen3_5 import _normalize_qwen35_exclude_modules, _normalize_qwen35_quant_config_dict
-from .modeling_qwen3_next import Qwen3NextSparseMoeBlock, _DeferredSharedExpertFinalize
+from .modeling_qwen3_next import (
+    Qwen3NextForCausalLM,
+    Qwen3NextSparseMoeBlock,
+    _DeferredSharedExpertFinalize,
+)
 from .modeling_qwen3vl import (
     Qwen3VisionModel,
     Qwen3VisionModelBase,
@@ -1204,6 +1209,14 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         return "V2"
 
     @staticmethod
+    @recurrent_state_cache_fields(
+        "ple_layer_ids",
+        "hc_count",
+        "hidden_size",
+        "ple_conv_kernel_size",
+        "ngram_size",
+        base=Qwen3NextForCausalLM.get_recurrent_state_spec,
+    )
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,
@@ -1458,6 +1471,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
         return "V2"
 
     @staticmethod
+    @recurrent_state_cache_fields(base=Qwen4ExpForCausalLM.get_recurrent_state_spec)
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

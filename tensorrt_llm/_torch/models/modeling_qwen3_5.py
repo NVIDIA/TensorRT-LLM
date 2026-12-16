@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
+from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_cache_fields
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -801,6 +802,7 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         return "PYTHON"
 
     @staticmethod
+    @recurrent_state_cache_fields(base=Qwen3NextForCausalLM.get_recurrent_state_spec)
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,

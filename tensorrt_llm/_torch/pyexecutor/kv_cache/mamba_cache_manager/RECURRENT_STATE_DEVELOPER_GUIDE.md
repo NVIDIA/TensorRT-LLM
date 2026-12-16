@@ -223,9 +223,15 @@ base planes:
 
 Everything lives in the family's model file and family module.
 
-When a declaration reads a new config field, extend `_RECURRENT_SPEC_FINGERPRINT_FIELDS` in
-`model_config.py` and cover any new nested config path in `_recurrent_spec_cache_fingerprint`.
-Add a fixture to `test_recurrent_state_spec.py` that exercises the new dependency.
+List the checkpoint fields that affect geometry in `@recurrent_state_cache_fields(...)` on the declaration or storage transform.
+Put this decorator below `@staticmethod` or `@recurrent_state_specs(...)`.
+Use `base=Decoder.get_recurrent_state_spec` to include a fixed decoder's fields.
+An empty field list means the provider needs only the shared inputs or a registered nested provider.
+Omit the decorator if you cannot specify all dependencies. The runtime then resolves the declaration on each call.
+
+The cache tracks the target, provider functions, architecture, model type, dtype and stochastic rounding.
+It checks declared fields on the outer config, `text_config` and `llm_config`, including changes inside lists and dictionaries.
+Add a fixture to `test_recurrent_state_spec.py` for each new dependency.
 
 | Provided | Answers |
 |---|---|
