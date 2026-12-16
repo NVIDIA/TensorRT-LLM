@@ -164,10 +164,9 @@ def _renderer_for(
 def openai_validation_error_renderer(detail_limit: Optional[int] = None) -> ErrorRenderer:
     """The OpenAI rendering of a request-validation error: 400 with ``{"error": <text>}``.
 
-    ``<text>`` is ``str(exc)``. With ``detail_limit``, a longer text is cut at that many
-    characters and the cut is noted (pydantic echoes each failing input verbatim, which can be
-    megabytes of base64; the error locations are what matters). The aggregated server sets a
-    limit; the disaggregated frontend sets none.
+    ``<text>`` is ``redact_validation_error(exc)``. With ``detail_limit``, a longer text is cut at
+    that many characters and the cut is noted so many validation errors cannot produce an
+    unbounded error body. The aggregated server sets a limit; the disaggregated frontend sets none.
     """
 
     def render(request: Optional[Request], exc: RequestValidationError) -> Response:

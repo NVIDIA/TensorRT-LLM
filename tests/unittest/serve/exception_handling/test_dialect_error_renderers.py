@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from tensorrt_llm.serve._base.routing import make_router
+from tensorrt_llm.serve.disagg_auth import redact_validation_error
 from tensorrt_llm.serve.exception_handling.register import (
     ANTHROPIC,
     OPENAI,
@@ -133,16 +134,18 @@ def _routes(app):
 
 def test_validation_bodies_per_dialect():
     exc = _validation_error()
+    text = redact_validation_error(exc)
+    assert "'input'" not in text
     registry = default_error_renderers()
 
     openai = registry.render(OPENAI, None, exc)
     assert (openai.status_code, openai.body) == (
         400,
-        JSONResponse(content={"error": str(exc)}).body,
+        JSONResponse(content={"error": text}).body,
     ), f"openai validation body changed: {openai.body!r}"
 
     anthropic = registry.render(ANTHROPIC, None, exc)
-    expected = {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}}
+    expected = {"type": "error", "error": {"type": "invalid_request_error", "message": text}}
     assert (anthropic.status_code, anthropic.body) == (400, JSONResponse(content=expected).body), (
         f"anthropic validation body changed: {anthropic.body!r}"
     )
@@ -168,7 +171,7 @@ def test_validation_bodies_per_dialect():
 
 def test_openai_validation_text_cap():
     exc = _validation_error()
-    text = str(exc)
+    text = redact_validation_error(exc)
     uncapped = openai_validation_error_renderer(None)(None, exc)
     assert uncapped.body == JSONResponse(content={"error": text}).body
 
