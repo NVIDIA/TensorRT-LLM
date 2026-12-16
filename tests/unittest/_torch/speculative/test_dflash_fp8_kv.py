@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CUDA tests of the DFlash draft context cache in FP8 (E4M3 codes with per-layer scales).
 
-The drafter writes ``e4m3(clamp(x / s, +-448))`` through ``modeling_dflash.dflash_store_fp8_kv``
-(the worker's context writes and the block append alike) and its non-causal windowed attention
+The context and block writes store ``e4m3(clamp(x / s, +-448))`` with the same per-layer scales.
+The worker appends the quantized context through FlashInfer. Non-causal windowed attention
 uses scaled TRTLLM-Gen decode plus the future-block merge. The DFlash 2 Beam drafter
 has five such layers, a 4096-token window, eight-row blocks and 10 query / 2 KV heads of 128
 per TP4 rank on 32-token pages.
@@ -218,6 +218,11 @@ def _bare_worker(tables, pool_layers, scales):
     worker._ctx_page_size = PAGE
     worker._ctx_kv_buf = pool_layers
     worker._ctx_kv_scales = tuple(scales)
+    rows, width = tables.shape
+    worker._ctx_block_indptr = (
+        torch.arange(rows + 1, dtype=torch.int32, device=tables.device) * width
+    )
+    worker._ctx_kv_last_page_len = tables.new_full((rows,), PAGE)
     worker._ctx_paged_append = None
     return worker
 
@@ -229,7 +234,7 @@ def test_worker_context_write_quantizes_each_layer_with_its_scale():
     layers = len(DRAFT_SCALES)
     n = 40
     _, tables = _fp8_pool([64, 64])
-    pool_layers = [_fp8_pool([64, 64])[0] for _ in range(layers)]
+    pool_layers = [_fp8_pool([64, 64], poison=0x7F)[0] for _ in range(layers)]
     worker = _bare_worker(tables, pool_layers, DRAFT_SCALES)
     k = (torch.randn(n, layers, HKV, D, device="cuda") * 100).to(torch.bfloat16)
     v = (torch.randn(n, layers, HKV, D, device="cuda") * 100).to(torch.bfloat16)
@@ -243,6 +248,8 @@ def test_worker_context_write_quantizes_each_layer_with_its_scale():
         got_v = raw[pages, 1, :, positions % PAGE]
         assert torch.equal(got_k, encode(k[:, layer], scale)), f"layer {layer} K"
         assert torch.equal(got_v, encode(v[:, layer], scale)), f"layer {layer} V"
+        # The append for the second request must preserve the rows before position 30.
+        assert (raw[tables[1, 0], :, :, :30] == 0x7F).all()
     # Wrong-layer ownership would differ: layers 3 (s=8) and 4 (s=4) codes are not layer 0's.
     raw3 = pool_layers[3].view(torch.uint8)
     pages = tables[rows, positions // PAGE].long()
@@ -331,11 +338,6 @@ def test_stale_tail_and_foreign_pages_contribute_nothing(ctx):
 # Exact read-outs, eagerly and from CUDA-graph replays
 # ---------------------------------------------------------------------------------------------
 #
-# The one-model runtime runs the draft step inside its captured generation graphs: the window
-# gather from the device context lengths and block table, then this read. `_CapturedRead`
-# captures that pair once and replays it after writing a request's query block, pool contents,
-# block table and context length into the graph's buffers.
-
 #: Q and the hot K are this value in every element: the hot logit is 128 * 36 / sqrt(128) ~ 407
 #: above every zero key's, whose softmax weight underflows to exactly 0.
 HOT = 6.0
@@ -355,7 +357,7 @@ def _pages_for(ctx: int) -> int:
 
 
 class _CapturedRead:
-    """The window gather and the FP8 windowed read captured in one CUDA graph."""
+    """The native FP8 decode and future-block merge captured in one CUDA graph."""
 
     def __init__(self, q, pool, tables, num_ctx, kv_scale: float):
         self.q = q.clone()
@@ -376,10 +378,7 @@ class _CapturedRead:
         torch.cuda.synchronize()
 
     def _read(self) -> torch.Tensor:
-        gather = dflash_window_gather(self.tables, self.num_ctx, BLOCK, WINDOW, PAGE)
-        return dflash_windowed_block_attention(
-            self.q, self.pool, gather, SCALE, kv_scale=self.kv_scale
-        )
+        return read_window(self.q, self.pool, self.tables, self.num_ctx, kv_scale=self.kv_scale)
 
     def replay(self, q, pool, tables, num_ctx) -> torch.Tensor:
         self.q.copy_(q)
@@ -389,11 +388,6 @@ class _CapturedRead:
         self.graph.replay()
         torch.cuda.synchronize()
         return self.out.clone()
-
-
-def _eager_read(q, pool, tables, num_ctx, kv_scale: float) -> torch.Tensor:
-    gather = dflash_window_gather(tables, num_ctx, BLOCK, WINDOW, PAGE)
-    return dflash_windowed_block_attention(q, pool, gather, SCALE, kv_scale=kv_scale)
 
 
 def _peaked_case(ctx: int, scale: float, hot: int, seed: int, pages_per_row: int):
@@ -426,7 +420,7 @@ def test_peaked_read_returns_the_hot_value_row(scale, execution):
     ]
     read = _CapturedRead(*cases[1][0], kv_scale=scale) if execution == "captured" else None
     for i, (inputs, expect) in enumerate(cases):
-        out = read.replay(*inputs) if read else _eager_read(*inputs, kv_scale=scale)
+        out = read.replay(*inputs) if read else read_window(*inputs, kv_scale=scale)
         for j in range(BLOCK):
             diff = (out[0, j].float() - expect.float()).abs().max().item()
             assert torch.equal(out[0, j], expect), f"case {i} row {j}: not the hot V row ({diff})"
@@ -480,7 +474,7 @@ def test_window_readout_attends_exactly_the_integer_key_set(ctx, execution):
         )
         out = read.replay(*inputs)
     else:
-        out = _eager_read(*inputs, kv_scale=scale)
+        out = read_window(*inputs, kv_scale=scale)
     _assert_window_weights(out, ctx, scale, f"{execution} ctx {ctx}")
 
 
@@ -492,8 +486,8 @@ def test_replayed_read_ignores_stale_tail_and_foreign_pages(ctx):
     the foreign page in place, the next replay leaves the oracle bounds; restoring the table
     restores the bitwise read."""
     scale = 4.0
-    q, pool, tables, gather, kc, vc, ref = _case(ctx, scale, seed=ctx)
-    clean = dflash_windowed_block_attention(q, pool, gather, SCALE, kv_scale=scale)
+    q, pool, tables, lengths, kc, vc, ref = _case(ctx, scale, seed=ctx)
+    clean = read_window(q, pool, tables, lengths, kv_scale=scale)
     pool2, tables2 = _fp8_pool([ctx, ctx], poison=0x7E)
     n = ctx + BLOCK
     _place(pool2, tables2, 0, range(n), kc, vc)
