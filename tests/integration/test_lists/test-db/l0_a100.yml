@@ -364,6 +364,7 @@ l0_a100:
   # Post-merge real-scheduler smoke for the gen-only benchmark insufficient-KV fail-fast;
   # the CPU tests under unittest/_torch/disaggregation guard the error chain pre-merge.
   - disaggregated/test_disaggregated.py::test_disaggregated_benchmark_gen_only_insufficient_kv
+  - unittest/_torch/modeling/test_modeling_nemotron_h.py
   - unittest/_torch/visual_gen/test_qwen_image_pipeline.py
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
 - condition:
