@@ -1236,4 +1236,45 @@ def test_eplb544_two_loads_at_same_path_and_rank_agreement(configs, tmp_path, mo
     )
     with pytest.raises(RuntimeError, match="placement mismatch across ranks"):
         WT.verify_eplb544_rank_agreement(mapping, d2.eplb544)
+
+    # With native NVFP4 MTP enabled on rank 15, the 6 draft scalar entries stay in the 512
+    # logical-expert space (never indexing 512..543), while trunk keeps 544 slots and draft
+    # weight shards keep 32 rank-local experts.
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    mapping_r15 = Mapping(
+        rank=15,
+        world_size=16,
+        tp_size=16,
+        pp_size=1,
+        moe_tp_size=1,
+        moe_ep_size=16,
+        enable_attention_dp=True,
+        gpus_per_node=4,
+    )
+    core_mtp = SimpleNamespace(
+        model_config=SimpleNamespace(
+            pretrained_config=text,
+            mapping=mapping_r15,
+            spec_config=MTPDecodingConfig(num_nextn_predict_layers=1),
+            torch_dtype=torch.bfloat16,
+            quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+            quant_config_dict=None,
+        ),
+        trunk_moe_backend="CUTEDSL",
+        cutedsl_rubin_layout=False,
+        moe_prefill_copy=False,
+    )
+    d_mtp = WT.MODEL_WEIGHTS.dims(core_mtp)
+    assert d_mtp.physical_experts == 544
+    assert d_mtp.mtp_local_experts == 32
+    m_mtp = WT.MODEL_WEIGHTS.manifest(d_mtp)
+    mtp_layer = text.num_hidden_layers
+    for name, suffix in WT._EXPERT_SCALARS:
+        entries = m_mtp[f"l{mtp_layer}_mtp_{name}"]
+        assert len(entries) == num_experts == 512
+        for e, (key_name, _) in enumerate(entries):
+            assert key_name.endswith(f".experts.{e}.{suffix}")
+    assert len(m_mtp[f"l{mtp_layer}_mtp_fc2_w"]) == 32
+    assert len(m_mtp["l0_fc2_s_g"]) == 544
     assert M is not None

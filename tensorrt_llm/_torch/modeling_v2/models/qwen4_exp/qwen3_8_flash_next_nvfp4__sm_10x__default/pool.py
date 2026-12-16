@@ -421,6 +421,8 @@ class KvPlanes(NamedTuple):
     v: torch.Tensor
     k_scale: torch.Tensor | None = None
     v_scale: torch.Tensor | None = None
+    scale_orig_quant: torch.Tensor | None = None
+    scale_quant_orig: torch.Tensor | None = None
 
 
 class RankPools(NamedTuple):

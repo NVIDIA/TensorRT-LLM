@@ -448,7 +448,6 @@ MAX_FAST_ROWS = 2048
 _FIXED_N_CHUNKS = 32
 _FIXED_CHUNK = MAX_FAST_ROWS // _FIXED_N_CHUNKS  # 64; both route kernels guard `t < M_IN`
 _ROUTE_CACHE: dict = {}
-_WS_CACHE: dict = {}
 _TRITON_WARMED: set = set()
 
 
@@ -501,7 +500,41 @@ def _get_route_kernels(
     return rfns
 
 
-def _get_workspace(
+def alloc_fp8_draft_moe_workspace(
+    dev: torch.device,
+    h: int,
+    i_dim: int,
+    local_num_experts: int,
+    top_k: int,
+    bm: int,
+    max_m: int = MAX_FAST_ROWS,
+    n_chunks: int = _FIXED_N_CHUNKS,
+) -> dict:
+    """Allocate a core-owned workspace for `fp8_draft_moe_fast` (freed when the core unloads)."""
+    dev_idx = dev.index or 0
+    ws_m = int(max_m)
+    ws_rows = ws_m * top_k
+    ws_mt = (ws_rows + bm - 1) // bm + local_num_experts
+    return dict(
+        wkey=(dev_idx, h, i_dim, local_num_experts, top_k, bm, n_chunks),
+        max_m=ws_m,
+        part=torch.empty((n_chunks, local_num_experts), dtype=torch.int32, device=dev),
+        tok_cnt=torch.empty((ws_m,), dtype=torch.int32, device=dev),
+        tok_ids=torch.empty((ws_rows,), dtype=torch.int32, device=dev),
+        tok_wts=torch.empty((ws_rows,), dtype=torch.float32, device=dev),
+        tok_map=torch.empty((ws_m, top_k), dtype=torch.int32, device=dev),
+        tile_exp=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
+        tile_m0=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
+        tile_mcnt=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
+        num_mtiles=torch.empty((1,), dtype=torch.int32, device=dev),
+        mid_q=torch.empty((ws_rows, i_dim), dtype=torch.float8_e4m3fn, device=dev),
+        mid_s=torch.empty((ws_rows, i_dim // 128), dtype=torch.float32, device=dev),
+        fc2_out=torch.empty((ws_rows, h), dtype=torch.bfloat16, device=dev),
+    )
+
+
+def _resolve_workspace(
+    ws: dict | None,
     dev: torch.device,
     h: int,
     i_dim: int,
@@ -512,30 +545,12 @@ def _get_workspace(
     n_chunks: int = _FIXED_N_CHUNKS,
 ) -> dict:
     dev_idx = dev.index or 0
-    wkey = (dev_idx, h, i_dim, local_num_experts, top_k, bm)
-    ws = _WS_CACHE.get(wkey)
-    if ws is None or ws["max_m"] < min_m:
-        ws_m = max(min_m, MAX_FAST_ROWS) if not torch.cuda.is_current_stream_capturing() else min_m
-        ws_rows = ws_m * top_k
-        ws_mt = (ws_rows + bm - 1) // bm + local_num_experts
-        ws = dict(
-            max_m=ws_m,
-            part=torch.empty((n_chunks, local_num_experts), dtype=torch.int32, device=dev),
-            tok_cnt=torch.empty((ws_m,), dtype=torch.int32, device=dev),
-            tok_ids=torch.empty((ws_rows,), dtype=torch.int32, device=dev),
-            tok_wts=torch.empty((ws_rows,), dtype=torch.float32, device=dev),
-            tok_map=torch.empty((ws_m, top_k), dtype=torch.int32, device=dev),
-            tile_exp=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
-            tile_m0=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
-            tile_mcnt=torch.empty((ws_mt,), dtype=torch.int32, device=dev),
-            num_mtiles=torch.empty((1,), dtype=torch.int32, device=dev),
-            mid_q=torch.empty((ws_rows, i_dim), dtype=torch.float8_e4m3fn, device=dev),
-            mid_s=torch.empty((ws_rows, i_dim // 128), dtype=torch.float32, device=dev),
-            fc2_out=torch.empty((ws_rows, h), dtype=torch.bfloat16, device=dev),
-        )
-        if not torch.cuda.is_current_stream_capturing():
-            _WS_CACHE[wkey] = ws
-    return ws
+    wkey = (dev_idx, h, i_dim, local_num_experts, top_k, bm, n_chunks)
+    if ws is not None and ws.get("wkey") == wkey and ws["max_m"] >= min_m:
+        return ws
+    return alloc_fp8_draft_moe_workspace(
+        dev, h, i_dim, local_num_experts, top_k, bm, max_m=min_m, n_chunks=n_chunks
+    )
 
 
 def precompile_fp8_draft_moe_fast(
@@ -546,17 +561,21 @@ def precompile_fp8_draft_moe_fast(
     top_k: int = 10,
     bm: int = 32,
     exact_requant_y1: bool = True,
-) -> None:
-    """Compile route kernels (fixed CHUNK=64 covering m <= 2048), allocate the 2048-row workspace
-    before KV-cache sizing, and warm the three Triton kernels once at load (idempotent)."""
+    ws: dict | None = None,
+) -> dict | None:
+    """Compile route kernels (fixed CHUNK=64 covering m <= 2048), allocate and return a
+    core-owned 2048-row workspace before KV-cache sizing, and warm the three Triton kernels
+    once at load (idempotent)."""
     if local_num_experts not in (16, 32, 64, 128) or bm <= 0:
-        return
+        return None
     dev_idx = device.index or 0
     _get_route_kernels(device, _FIXED_N_CHUNKS, _FIXED_CHUNK, local_num_experts, top_k, bm)
-    ws = _get_workspace(device, h, i_dim, local_num_experts, top_k, bm, MAX_FAST_ROWS)
+    ws = _resolve_workspace(
+        ws, device, h, i_dim, local_num_experts, top_k, bm, MAX_FAST_ROWS, n_chunks=_FIXED_N_CHUNKS
+    )
     tkey = (dev_idx, h, i_dim, top_k, bm, bool(exact_requant_y1))
     if tkey in _TRITON_WARMED:
-        return
+        return ws
     ws["num_mtiles"].zero_()
     ws["tok_cnt"][:1].zero_()
     xq = torch.empty((1, h), dtype=torch.float8_e4m3fn, device=device)
@@ -619,6 +638,7 @@ def precompile_fp8_draft_moe_fast(
         num_warps=4,
     )
     _TRITON_WARMED.add(tkey)
+    return ws
 
 
 def fp8_draft_moe_fast(
@@ -635,6 +655,7 @@ def fp8_draft_moe_fast(
     bm: int = 32,
     exact_requant_y1: bool = False,
     pre_routed: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ws: dict | None = None,
 ) -> torch.Tensor:
     """Drop-in 100% GPU CUDA-graph-safe fused FP8 block-scale draft MoE (CuTe route + Triton fused FC1_SwiGLU + FC2 + finalize)."""  # noqa: E501
     m, h = int(xq.shape[0]), int(xq.shape[1])
@@ -649,7 +670,7 @@ def fp8_draft_moe_fast(
     max_mt = (max_rows + bm - 1) // bm + local_num_experts
 
     rfns = _get_route_kernels(dev, n_chunks, chunk, local_num_experts, top_k, bm)
-    ws = _get_workspace(dev, h, i_dim, local_num_experts, top_k, bm, m, n_chunks=n_chunks)
+    ws = _resolve_workspace(ws, dev, h, i_dim, local_num_experts, top_k, bm, m, n_chunks=n_chunks)
 
     if pre_routed is not None:
         topk_ids, topk_wts = pre_routed

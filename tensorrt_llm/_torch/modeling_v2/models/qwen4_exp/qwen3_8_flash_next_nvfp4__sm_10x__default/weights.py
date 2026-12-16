@@ -1542,7 +1542,7 @@ class Qwen4ExpDefaultWeights:
                 f"mtp_{name}",
                 shape=lambda dims: (dims.num_experts,),
                 dtype=f32,
-                src=_experts(_mtp_mlp, suffix, window=_routing_space),
+                src=_experts(_mtp_mlp, suffix, window=_mtp_routing_space),
                 layers=_mtp_nvfp4_only,
             )
             for name, suffix in _EXPERT_SCALARS
@@ -1751,6 +1751,33 @@ class Qwen4ExpDefaultWeights:
         # one.
         shell = {n for n, _ in model.named_parameters() if not n.startswith("model.w.")}
         assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
+
+        # Optional per-layer paired KV calibration scales (k_scale / v_scale) on active
+        # full-attention layers and the MTP layer; absent checkpoints keep unit scales.
+        kv_calib: dict[int, tuple[float, float]] = {}
+        attn_calib_targets = [(i, f"{_LM}.layers.{i}.self_attn") for i in d.attn_layers]
+        if d.mtp_enabled:
+            attn_calib_targets.append((d.num_layers, f"{_MTP_LAYER}.self_attn"))
+        for layer_idx, prefix in attn_calib_targets:
+            for k_key, v_key in (
+                (f"{prefix}.k_proj.k_scale", f"{prefix}.v_proj.v_scale"),
+                (f"{prefix}.k_scale", f"{prefix}.v_scale"),
+            ):
+                has_k = k_key in weights
+                has_v = v_key in weights
+                if not has_k and not has_v:
+                    continue
+                assert has_k and has_v, (
+                    f"KV calibration requires paired k_scale and v_scale for {prefix} "
+                    f"(found k={has_k}, v={has_v})"
+                )
+                k_val = float(_read(weights[k_key], None).to(torch.float32).reshape([]).item())
+                v_val = float(_read(weights[v_key], None).to(torch.float32).reshape([]).item())
+                consumed.add(k_key)
+                consumed.add(v_key)
+                kv_calib[layer_idx] = (k_val, v_val)
+                break
+        core._kv_calib_scales = kv_calib
 
         torch.cuda.synchronize()
         leftover = set(weights.keys()) - consumed

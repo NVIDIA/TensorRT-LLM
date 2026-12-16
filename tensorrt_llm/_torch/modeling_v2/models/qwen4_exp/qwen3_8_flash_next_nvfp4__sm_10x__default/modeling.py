@@ -2429,9 +2429,10 @@ def _topk_cowrite_check(core, device, lean: bool = False) -> str:
         lens = (pos + 1).to(torch.int32)
         places = [{}]
         if limit > _TOPK_CLUSTER_MAX_ROWS:
-            places = [_topk_placement(scores, False)]
-            if rows in draft and _topk_placement(scores, True) != places[0]:
-                places.append(_topk_placement(scores, True))
+            c4_rows = getattr(core, "dp_topk_c4_rows", None)
+            places = [_topk_placement(scores, False, c4_rows=c4_rows)]
+            if rows in draft and _topk_placement(scores, True, c4_rows=c4_rows) != places[0]:
+                places.append(_topk_placement(scores, True, c4_rows=c4_rows))
         for place in places:
             outs = []
             forms = (
@@ -2486,7 +2487,6 @@ def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-@functools.lru_cache(maxsize=None)
 def _topk_c4_rows() -> tuple[int, int] | None:
     """`DP_TOPK_C4_ENV` as a `(first rows, last rows)` range, None when off."""
     raw = os.environ.get(DP_TOPK_C4_ENV, "").strip().lower()
@@ -2507,11 +2507,11 @@ def _topk_c4_rows() -> tuple[int, int] | None:
     return span
 
 
-def _topk_placement(scores, draft: bool) -> dict:
+def _topk_placement(scores, draft: bool, c4_rows: tuple[int, int] | None = None) -> dict:
     """`qsa_topk_expand_cluster`'s placement knobs for a generation launch of `scores`' rows
     (`_TOPK_PLACEMENT`; empty where the table has no row). Host side, on shapes only."""
     rows = scores.shape[0]
-    c4 = None if draft else _topk_c4_rows()
+    c4 = None if draft else c4_rows
     if c4 is not None and c4[0] <= rows <= c4[1]:
         return dict(cluster=4)
     for lo, hi, solo, row_map in _TOPK_PLACEMENT["draft" if draft else "trunk"]:
@@ -6396,7 +6396,6 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # Dense-attention cutoff: QSA resolves max(token_topk, seq_len_threshold); checked
         # against the engine's value because the CUDA-graph runner splits its short and long
         # decode families on it.
-        self.dense_threshold = self.token_topk
         sparse_cfg = getattr(model_config, "sparse_attention_config", None)
         assert getattr(sparse_cfg, "algorithm", None) == "qsa", (
             f"this target is a QSA sparse-attention assembly and the engine resolved "
@@ -6419,10 +6418,10 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             f"the engine lowered the QSA index geometry to {qsa_params!r}; the side caches "
             "are sized from the engine's copy and the kernels are called with this one"
         )
-        assert qsa_params.dense_seq_len_threshold == self.dense_threshold, (
-            f"the engine's resolved QSA cutoff is {qsa_params.dense_seq_len_threshold} and "
-            f"this forward branches at {self.dense_threshold}: the runner captures its short "
-            "decode graph family at the engine's number"
+        self.dense_threshold = int(qsa_params.dense_seq_len_threshold)
+        assert self.dense_threshold >= self.token_topk, (
+            f"the engine's resolved QSA cutoff is {self.dense_threshold}, smaller than "
+            f"this target's {self.token_topk}-token selection budget"
         )
         # IndexShare for the MTP draft loop (`index_share_for_mtp_iteration`), as the engine
         # resolved it: the same lowering sizes the metadata's shared selection buffers.
@@ -6579,6 +6578,11 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # draft layer's (`TEP_DRAFT_LAYER_ENV`).
         self.tep_fast = _tep_fast_decode(self)
         self.tep_draft_layer = _tep_draft_layer(self)
+        # Freeze the 4-CTA top-k placement range per core so later models do not inherit an
+        # earlier model's cached value (`DP_TOPK_C4_ENV`).
+        self.dp_topk_c4_rows = _topk_c4_rows()
+        # Core-owned workspace for `fp8_draft_moe_fast`, allocated at load and freed with the core.
+        self._draft_moe_fast_ws = None
         # An attention-DP rank's draft attention input in the one-rank form (`DP_MTP_ATTN_PACK_ENV`).
         self.dp_mtp_attn_pack = _dp_mtp_attn_pack(self)
         # The attention-DP decode forms, built after load (`post_load_weights`) on a GPU:
@@ -6674,9 +6678,12 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self._cos_sin: torch.Tensor | None = None
         self._hc_first: dict | None = None
         # The attention op's KV scales: fp32 [1] ones over an fp8 pool, fp32 [3] ones (q, K,
-        # V) over an NVFP4 one, None over bf16.
+        # V) over an NVFP4 one, None over bf16; per-layer calibrated overrides live in
+        # `_layer_kv_scales` when the checkpoint supplies paired `k_scale` / `v_scale`.
         self.kv_scale_orig_quant: torch.Tensor | None = None
         self.kv_scale_quant_orig: torch.Tensor | None = None
+        self._kv_calib_scales: dict[int, tuple[float, float]] = {}
+        self._layer_kv_scales: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         # The shared expert's stream (see `_moe_block`); made after load, because a stream
         # created inside a graph capture is not capturable.
         self._side_stream: torch.cuda.Stream | None = None
@@ -6727,12 +6734,35 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         `[rows, stream]` tensor, zero-padded to a multiple of 128 rows, so a site's first
         projection is one GEMM: the trunk's sites, keyed `(layer, tag)` and `"fhc"`, and with
         MTP the draft layer's, keyed `"mtp_ahc"`, `"mtp_mhc"` and `"mtp_fhc"`. The
-        checkpoint's parameters are rebound as row views of the padded tensors."""
-        w = self.w
+        checkpoint's parameters are rebound as row views of the padded tensors.
 
-        def fuse(*params):
+        Idempotent across repeat hook visits: reuses already-allocated packed tensors in place
+        so captured HC prefetch addresses remain valid."""
+        w = self.w
+        existing = getattr(self, "_hc_first", None) or {}
+
+        def fuse(key, *params):
             rows = sum(t.shape[0] for t in params)
             padded = -(-rows // 128) * 128
+            prev = existing.get(key)
+            if (
+                prev is not None
+                and tuple(prev.shape) == (padded, self.stream)
+                and prev.dtype == params[0].dtype
+                and prev.device == params[0].device
+            ):
+                both = prev
+                start = 0
+                for t in params:
+                    n = t.shape[0]
+                    dst = both[start : start + n]
+                    if t.data.data_ptr() != dst.data_ptr():
+                        dst.copy_(t.data)
+                        t.data = dst
+                    start += n
+                if padded > rows:
+                    both[rows:].zero_()
+                return both
             pad = torch.zeros(
                 [padded - rows, self.stream], dtype=params[0].dtype, device=params[0].device
             )
@@ -6744,17 +6774,18 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
                 start += n
             return both
 
-        self._hc_first = {
-            (i, tag): fuse(w[f"l{i}_{tag}_down"], w[f"l{i}_{tag}_inject"])
+        packed = {
+            (i, tag): fuse((i, tag), w[f"l{i}_{tag}_down"], w[f"l{i}_{tag}_inject"])
             for i in range(self.num_layers)
             for tag in ("ahc", "mhc")
         }
-        self._hc_first["fhc"] = fuse(w["fhc_down"])
+        packed["fhc"] = fuse("fhc", w["fhc_down"])
         if self.mtp_enabled:
             p = f"l{self.mtp_layer_idx}_mtp_"
-            self._hc_first["mtp_ahc"] = fuse(w[f"{p}ahc_down"], w[f"{p}ahc_inject"])
-            self._hc_first["mtp_mhc"] = fuse(w[f"{p}mhc_down"], w[f"{p}mhc_inject"])
-            self._hc_first["mtp_fhc"] = fuse(w[f"{p}fhc_down"])
+            packed["mtp_ahc"] = fuse("mtp_ahc", w[f"{p}ahc_down"], w[f"{p}ahc_inject"])
+            packed["mtp_mhc"] = fuse("mtp_mhc", w[f"{p}mhc_down"], w[f"{p}mhc_inject"])
+            packed["mtp_fhc"] = fuse("mtp_fhc", w[f"{p}fhc_down"])
+        self._hc_first = packed
 
     def _fuse_router_shared_projections(self) -> None:
         """Concatenate each layer's `router` and `sh_gu` weights into one contiguous storage
@@ -6902,6 +6933,13 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             scales = 3 if self.quant_mode == QM_NVFP4_KV_CACHE else 1
             self.kv_scale_quant_orig = torch.ones(scales, dtype=torch.float32, device=device)
             self.kv_scale_orig_quant = 1.0 / self.kv_scale_quant_orig
+            self._layer_kv_scales = {}
+            for layer_idx, (k_s, v_s) in getattr(self, "_kv_calib_scales", {}).items():
+                if self.quant_mode == QM_NVFP4_KV_CACHE:
+                    q_orig = torch.tensor([1.0, k_s, v_s], dtype=torch.float32, device=device)
+                else:
+                    q_orig = torch.tensor([max(k_s, v_s)], dtype=torch.float32, device=device)
+                self._layer_kv_scales[layer_idx] = (q_orig.reciprocal(), q_orig)
         self._build_dense_copies(device)
         # The CPU-only load checks build the targets over host weights; they launch nothing.
         if device.type == "cuda":
@@ -7099,28 +7137,47 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self._xlayer_pf = _xlayer_pf_build(self, device)
         if device.type == "cuda":
             _precompile_rng_v4(self, device)
-            if (
-                _DRAFT_MOE_FAST
+            _draft_fast_needed = (
+                (_DRAFT_MOE_FAST or getattr(self, "_draft_fp8_ag", None) is not None)
                 and self.mtp_enabled
                 and getattr(self, "_mtp", None) is not None
                 and self._mtp.moe_gscale is None
                 and self.mtp_local_experts in (16, 32, 64, 128)
                 and self.topk == 10
                 and self.moe_inter == 640
-            ):
+            )
+            if _draft_fast_needed and getattr(self, "_draft_moe_fast_ws", None) is None:
                 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp8_draft_moe_fast import (
                     precompile_fp8_draft_moe_fast,
                 )
 
-                precompile_fp8_draft_moe_fast(
-                    device,
-                    self.hidden,
-                    self.moe_inter,
-                    self.mtp_local_experts,
-                    self.topk,
-                    bm=_DRAFT_MOE_BM,
-                    exact_requant_y1=True,
-                )
+                prep_err = ""
+                ws_draft = None
+                try:
+                    ws_draft = precompile_fp8_draft_moe_fast(
+                        device,
+                        self.hidden,
+                        self.moe_inter,
+                        self.mtp_local_experts,
+                        self.topk,
+                        bm=_DRAFT_MOE_BM,
+                        exact_requant_y1=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 - agree across ranks before publishing
+                    ws_draft = None
+                    prep_err = f"{type(exc).__name__}: {exc}"
+                if getattr(self.mapping, "world_size", 1) > 1 and not self.one_rank:
+                    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+                    errs = [e for e in Distributed.get(self.mapping).tp_allgather(prep_err) if e]
+                    if errs:
+                        ws_draft = None
+                        raise RuntimeError(
+                            f"fp8_draft_moe_fast preparation failed across ranks: {errs[0]}"
+                        )
+                elif prep_err:
+                    raise RuntimeError(f"fp8_draft_moe_fast preparation failed: {prep_err}")
+                self._draft_moe_fast_ws = ws_draft
         if device.type == "cuda" and not one_rank:
             logger.info(_decode_forms(self))
 
@@ -7544,6 +7601,13 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         mm_missing = [name for name in _MAMBA_FIELDS if not hasattr(mm, name)]
         assert not mm_missing, f"mamba metadata fields missing: {mm_missing}"
         rank_pools = _pool.take_pools(cm, g, self.attn_layers, self.gdn_layers, self.ple_layer)
+        layer_kv_scales = getattr(self, "_layer_kv_scales", None)
+        if layer_kv_scales:
+            for layer_idx, (oq, qo) in layer_kv_scales.items():
+                if layer_idx in rank_pools.kv:
+                    rank_pools.kv[layer_idx] = rank_pools.kv[layer_idx]._replace(
+                        scale_orig_quant=oq, scale_quant_orig=qo
+                    )
         # The pool serves both state dtypes; this layout serves its own (routing declines the rest).
         served = _ONE_RANK_SSM_STATE_DTYPES if self.one_rank else _SSM_STATE_DTYPES
         state_dtype = rank_pools.ssm[self.gdn_layers[0]].dtype
@@ -7727,6 +7791,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             g, position_cache, compact_index=bool(getattr(cm, "hot_compact_index", False))
         )
         kv = _pool.kv_planes(cm, g, layer, index_cache)
+        draft_scales = getattr(self, "_layer_kv_scales", {}).get(layer)
+        if draft_scales is not None:
+            kv = kv._replace(scale_orig_quant=draft_scales[0], scale_quant_orig=draft_scales[1])
         share_slot = None
         if self.mtp_index_share:
             # The metadata sizes its shared selection buffers from the same resolved knob,
@@ -7882,7 +7949,7 @@ def _head_rows(core, gather_ids: torch.Tensor, final: torch.Tensor) -> torch.Ten
         and gather_ids.shape[0] <= _VERIFY_ROWS_GATHER_MAX
         and final.is_cuda
     )
-    if dp or (getattr(core, "tep_fast", False) is True and final.is_cuda):
+    if dp or getattr(core, "tep_fast", False) is True:
         return embed_rows(gather_ids, final, 1, False)
     return nn.functional.embedding(gather_ids, final)
 
@@ -8766,6 +8833,7 @@ def _mtp_moe_block(
                         bm=_DRAFT_MOE_BM,
                         exact_requant_y1=True,
                         pre_routed=None if route else (topk_ids, topk_w),
+                        ws=getattr(core, "_draft_moe_fast_ws", None),
                     )
                 )
             else:
@@ -8837,6 +8905,7 @@ def _mtp_moe_block(
             bm=_DRAFT_MOE_BM,
             exact_requant_y1=True,
             pre_routed=(all_ids, all_wts),
+            ws=getattr(core, "_draft_moe_fast_ws", None),
         )
         if tail is not None and not pad_rows:
             fused = tail(partial)
@@ -10268,55 +10337,38 @@ def _tep_finar_quarter(core, x, L) -> tuple:
     return part, gu[:, 2 * sh.inter_q : 2 * sh.inter_q + 1]
 
 
-def _tep_finar_selfcheck(core, op, device, rows: int, slot: int, shared: bool = False) -> tuple:
-    """One eager launch at `rows` rows on synthetic window outputs (slots of other ranks'
-    windows, a row with no local slot, -0.0 lanes, values over 2^-12..2^8) against the entry's
-    reference over every rank's operands. `(ok, lanes that differ from the runner's finalize +
-    core.tp_sum)`: the second is reported, not required (the engine's all-reduce strategy may sum
-    in another order). With `shared`, the launch with a synthetic fp32 shared-expert quarter
-    whose gate logits (0, 60, -200) have an exact sigmoid on both sides (0.5, 1, 0)."""
-    import torch.distributed as dist
-
+def _tep_finar_prepare_check(core, device, rows: int, shared: bool = False) -> tuple:
+    """Prepare one eager build-check case for `_tep_finar_build` BEFORE collective entry:
+    deterministic seeded operands for every rank, the local bitwise reference `want`, and a
+    distinct BF16 destination `out_buf` so no allocation happens inside `op(...)`."""
     world, rank = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD), core.mapping.tp_rank
-    g = torch.Generator(device="cpu").manual_seed(9100 + 97 * rows + rank)
-    owner = (torch.arange(rows).unsqueeze(1) * 3 + torch.arange(core.topk).unsqueeze(0)) % world
-    owner[0] = (rank + 1) % world
-    mine = owner == rank
-    count = int(mine.sum())
-    perm = torch.full([rows, core.topk], -1, dtype=torch.int32)
-    perm[mine] = torch.randperm(count + 3, generator=g)[:count].to(torch.int32)
-    scale = torch.exp2(torch.randint(-12, 9, [count + 3, 1], generator=g).float())
-    fc2 = (torch.randn([count + 3, core.hidden], generator=g) * scale).to(torch.bfloat16)
-    fc2[:, ::37] = -0.0
-    wts = (torch.rand([rows, core.topk], generator=g) * 0.5 + 0.01).to(torch.bfloat16)
-    fc2, wts, perm = fc2.to(device), wts.to(device), perm.to(device)
-    mine_ops = (fc2, wts, perm)
-    if shared:
-        quarter = (torch.randn([rows, core.hidden], generator=g) * 0.25).to(device)
-        gate = torch.zeros([rows, 8], dtype=torch.bfloat16)
-        gate[:, 3] = torch.tensor([0.0, 60.0, -200.0])[torch.arange(rows) % 3].to(torch.bfloat16)
-        mine_ops = mine_ops + (quarter, gate.to(device)[:, 3:4])
-    got = op(*mine_ops[:3], rows, slot, *mine_ops[3:])
-    everyone = [None] * world
-    dist.all_gather_object(everyone, tuple(t.cpu() for t in mine_ops))
-    want = tep_finalize_allreduce.reference([tuple(t.to(device) for t in ops) for ops in everyone])
-    local = _tep_finar_local(fc2, wts, perm)
-    if shared:
-        local = (local.float() + torch.sigmoid(mine_ops[4].float()) * mine_ops[3]).to(local.dtype)
-    stock = core.tp_sum(local)
-    torch.cuda.synchronize(device)
-    ok = tuple(got.shape) == (rows, core.hidden) and torch.equal(got, want)
-    return ok, int((got != stock).sum())
 
+    def _rank_ops(r: int) -> tuple:
+        g = torch.Generator(device="cpu").manual_seed(9100 + 97 * rows + r)
+        owner = (torch.arange(rows).unsqueeze(1) * 3 + torch.arange(core.topk).unsqueeze(0)) % world
+        owner[0] = (r + 1) % world
+        mine = owner == r
+        count = int(mine.sum())
+        perm = torch.full([rows, core.topk], -1, dtype=torch.int32)
+        perm[mine] = torch.randperm(count + 3, generator=g)[:count].to(torch.int32)
+        scale = torch.exp2(torch.randint(-12, 9, [count + 3, 1], generator=g).float())
+        fc2 = (torch.randn([count + 3, core.hidden], generator=g) * scale).to(torch.bfloat16)
+        fc2[:, ::37] = -0.0
+        wts = (torch.rand([rows, core.topk], generator=g) * 0.5 + 0.01).to(torch.bfloat16)
+        ops = (fc2.to(device), wts.to(device), perm.to(device))
+        if shared:
+            quarter = (torch.randn([rows, core.hidden], generator=g) * 0.25).to(device)
+            gate = torch.zeros([rows, 8], dtype=torch.bfloat16)
+            gate[:, 3] = torch.tensor([0.0, 60.0, -200.0])[torch.arange(rows) % 3].to(
+                torch.bfloat16
+            )
+            ops = ops + (quarter, gate.to(device)[:, 3:4])
+        return ops
 
-def _tep_finar_local(fc2, wts, perm) -> torch.Tensor:
-    """The runner's finalize of one rank's window, emulated exactly (fp32, slot order)."""
-    acc = torch.zeros((perm.shape[0], fc2.shape[1]), dtype=torch.float32, device=fc2.device)
-    for k in range(perm.shape[1]):
-        idx = perm[:, k].long()
-        rows = fc2[idx.clamp_min(0)].float()
-        acc = torch.where((idx >= 0)[:, None], acc + wts[:, k : k + 1].float() * rows, acc)
-    return acc.to(torch.bfloat16)
+    everyone = [_rank_ops(r) for r in range(world)]
+    want = tep_finalize_allreduce.reference(everyone)
+    out_buf = torch.empty((rows, core.hidden), dtype=torch.bfloat16, device=device)
+    return everyone[rank], out_buf, want
 
 
 def _tep_finar_rows(core, device) -> tuple:
@@ -10645,6 +10697,30 @@ def _xlayer_pf_build(core, device) -> "_XLayerPrefetch | None":
         "up_inproj_dB",
     )
     want_b = targets in ("optAB", "allAB", "denseB", "optAB_nohc", "up_inproj_dB")
+    if family == "dep":
+        if not want_a:
+            raise ValueError(
+                f"{XLAYER_PF_ENV}={raw!r}: DEP prefetch supports Site A only; Site B target "
+                f"{targets!r} has no DEP launch"
+            )
+        want_b = False
+        if getattr(core, "_rs_inject", None) is None:
+            logger.warning(
+                f"{XLAYER_PF_ENV}={raw!r} ignored: DEP Site A prefetch requires fused reduce-scatter"
+            )
+            return None
+    elif family == "a1":
+        tpsum = getattr(core, "_tep_tpsum", None)
+        if want_a and fin is None:
+            want_a = False
+        if want_b and tpsum is None:
+            want_b = False
+        if not want_a and not want_b:
+            logger.warning(
+                f"{XLAYER_PF_ENV}={raw!r} ignored: TEP Site A/B prefetch requires a matching "
+                "FINAR or TP-sum operator"
+            )
+            return None
     site_b_min_rows = 36 if targets in ("optAB", "optAB_nohc", "up_inproj_dB") else lo
 
     for i, L in enumerate(layers):
@@ -10954,7 +11030,7 @@ def _tep_tpsum_build(core, device):
     dist_comm = Distributed.get(core.mapping)
     try:
         op = None
-        check_bufs: list[tuple[torch.Tensor, list[torch.Tensor]]] = []
+        check_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         prep_err = ""
         try:
             ensure_cutedsl_torch_distributed(world)
@@ -10968,14 +11044,21 @@ def _tep_tpsum_build(core, device):
                 op = tep_tp_sum_build(
                     rank, get_env_enable_pdl(), early=True, world=world, mapping=core.mapping
                 )
-                gen = torch.Generator(device=device).manual_seed(4242 + rank)
+                # Build deterministic per-rank inputs, local reference, and distinct BF16
+                # destinations BEFORE collective entry so no allocation runs inside `op(x)`.
+                gens = [torch.Generator(device=device).manual_seed(4242 + r) for r in range(world)]
                 for rows in _TEP_TPSUM_CHECK_ROWS:
-                    x = torch.randn(rows, core.hidden, generator=gen, device=device).to(
-                        torch.bfloat16
-                    )
-                    x[:, rank::37] = -0.0
-                    gathered = [torch.empty_like(x) for _ in range(world)]
-                    check_bufs.append((x, gathered))
+                    all_x = []
+                    for r in range(world):
+                        xr = torch.randn(rows, core.hidden, generator=gens[r], device=device).to(
+                            torch.bfloat16
+                        )
+                        xr[:, r::37] = -0.0
+                        all_x.append(xr)
+                    x = all_x[rank]
+                    out_buf = torch.empty_like(x)
+                    want = _TEP_FINAR.tp_sum_reference(all_x)
+                    check_bufs.append((x, out_buf, want))
         except Exception as exc:  # noqa: BLE001 - collective readiness vote exits every rank together
             check_bufs.clear()
             prep_err = f"{type(exc).__name__}: {exc}"
@@ -10985,14 +11068,12 @@ def _tep_tpsum_build(core, device):
             raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV}: preparation failed: {prep_errs[0]}")
         with torch.cuda.device(device):
             diffs = []
-            for x, gathered in check_bufs:
-                got = op(x)
-                dist.all_gather(gathered, x)
-                want = _TEP_FINAR.tp_sum_reference(gathered)
+            for x, out_buf, want in check_bufs:
+                got = op(x, out=out_buf)
                 diffs.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
-            ok = torch.tensor([int(not any(diffs))], dtype=torch.int32, device=device)
-            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-        if not int(ok.item()):
+            torch.cuda.synchronize(device)
+        ok_all = dist_comm.tp_allgather(not any(diffs))
+        if not all(ok_all):
             raise RuntimeError(
                 f"{TEP_TPSUM_LAMPORT_ENV}: the plain Lamport sum differs from tp_sum_reference "
                 f"(this rank, rows {list(_TEP_TPSUM_CHECK_ROWS)}: lanes that differ {diffs}); "
@@ -11054,42 +11135,63 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     st = core._route_front
     import torch.distributed as dist
 
+    from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
 
     rank = core.mapping.tp_rank
-    ensure_cutedsl_torch_distributed(world)
-    if not dist.is_initialized() or dist.get_world_size() != world:
-        raise RuntimeError(f"{TEP_FINAR_ENV} found no {world}-rank torch group")
-    if dist.get_rank() != rank:
-        raise RuntimeError(f"{TEP_FINAR_ENV}: the torch WORLD rank order differs from the TP one")
+    dist_comm = Distributed.get(core.mapping)
+    shared = None
+    op = None
+    prepared_checks: list[tuple[int, int, tuple, torch.Tensor, torch.Tensor]] = []
+    prep_err = ""
+    try:
+        ensure_cutedsl_torch_distributed(world)
+        if not dist.is_initialized() or dist.get_world_size() != world:
+            raise RuntimeError(f"{TEP_FINAR_ENV} found no {world}-rank torch group")
+        if dist.get_rank() != rank:
+            raise RuntimeError(
+                f"{TEP_FINAR_ENV}: the torch WORLD rank order differs from the TP one"
+            )
+        with torch.cuda.device(device):
+            shared = _tep_finar_shared_build(core, rows, device)
+            op = tep_finar_build(
+                rank,
+                get_env_enable_pdl(),
+                early=mode == "early",
+                with_shared=shared is not None,
+                max_rows=_tep_finar_max_rows(core),
+                world=world,
+                mapping=core.mapping,
+            )
+            checks = [(r, False) for r in rows] + [
+                (r, True) for r in (shared.rows if shared else ())
+            ]
+            for i, (r, quarter) in enumerate(checks):
+                mine_ops, out_buf, want = _tep_finar_prepare_check(core, device, r, quarter)
+                prepared_checks.append((r, i % _TEP_FINAR.SLOTS, mine_ops, out_buf, want))
+    except Exception as exc:  # noqa: BLE001 - collective readiness vote exits every rank together
+        prepared_checks.clear()
+        prep_err = f"{type(exc).__name__}: {exc}"
+    prep_errs = [e for e in dist_comm.tp_allgather(prep_err) if e]
+    if prep_errs:
+        prepared_checks.clear()
+        raise RuntimeError(f"{TEP_FINAR_ENV}: preparation failed: {prep_errs[0]}")
     with torch.cuda.device(device):
-        shared = _tep_finar_shared_build(core, rows, device)
-        op = tep_finar_build(
-            rank,
-            get_env_enable_pdl(),
-            early=mode == "early",
-            with_shared=shared is not None,
-            max_rows=_tep_finar_max_rows(core),
-            world=world,
-            mapping=core.mapping,
-        )
-        checks = [(r, False) for r in rows] + [(r, True) for r in (shared.rows if shared else ())]
-        verdicts = [
-            _tep_finar_selfcheck(core, op, device, r, i % _TEP_FINAR.SLOTS, quarter)
-            for i, (r, quarter) in enumerate(checks)
-        ]
-        ok = torch.tensor([int(all(v[0] for v in verdicts))], dtype=torch.int32, device=device)
-        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-    if not int(ok.item()):
+        verdicts: list[bool] = []
+        for r, slot, mine_ops, out_buf, want in prepared_checks:
+            got = op(*mine_ops[:3], r, slot, *mine_ops[3:], out=out_buf)
+            verdicts.append(tuple(got.shape) == (r, core.hidden) and torch.equal(got, want))
+        torch.cuda.synchronize(device)
+    ok_all = dist_comm.tp_allgather(all(verdicts))
+    if not all(ok_all):
         raise RuntimeError(
             f"{TEP_FINAR_ENV}: the fused finalize all-reduce failed its build check on a rank "
-            f"(this rank, rows {list(rows)}: {[v[0] for v in verdicts]}); set {TEP_FINAR_ENV}=0"
+            f"(this rank, rows {list(rows)}: {verdicts}); set {TEP_FINAR_ENV}=0"
         )
     logger.info(
         f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {world}, "
         f"rows {list(rows)}, max_grid_rows={op.max_grid_rows}, "
-        f"{op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from "
-        f"the runner's finalize + tp_sum at the build check {[v[1] for v in verdicts]}"
+        f"{op.workspace_bytes / (1 << 20):.2f} MiB, bitwise checks passed ({len(verdicts)})"
         + (
             f"; shared-expert quarter ({TEP_FINAR_SHARED_ENV}=1) {shared.inter_q} of "
             f"{core.shared_inter} at rows {list(shared.rows)}, {len(shared.quarters)} layers"
@@ -12711,17 +12813,29 @@ def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
     if getattr(core, "_fc12_ready", False):
         return
     from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        dep_a2a_combine_fold as _a2a_fold_mod,
+    )
 
     dist = Distributed.get(core.mapping)
+    want_fc12 = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12", "0") == "1"
+    dual_copy = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY", "0") == "1"
     fb, fb_err = None, ""
-    try:
-        fb = _load_fc12_bridge()
-        core._fc12_bridge_mod = fb
-    except Exception as e:
-        fb_err = f"{type(e).__name__}: {e}"
+    if want_fc12:
+        try:
+            fb = _load_fc12_bridge()
+            core._fc12_bridge_mod = fb
+        except Exception as e:
+            fb_err = f"{type(e).__name__}: {e}"
     gate_max = fb.fc12_max_m() if fb is not None else 0
     local_fc12_rows = (
-        sorted(g for g in a2a.routed if g < gate_max and int(a2a.states[g].tactics[g][0]) == 128)
+        sorted(
+            g
+            for g in a2a.routed
+            if g < gate_max
+            and int(a2a.states[g].tactics[g][0]) == 128
+            and "fin" in a2a.fold_rows.get(g // core.dp_size, ())
+        )
         if fb is not None
         else []
     )
@@ -12735,25 +12849,54 @@ def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
         default=0,
     )
     local_max_g = max(max(a2a.routed, default=0), graph_max_g)
-    agreed = dist.tp_allgather((fb_err, local_fc12_rows, local_max_g))
-    fb_errs = [e for e, _, _ in agreed if e]
+    agreed = dist.tp_allgather(
+        (want_fc12, fb_err, gate_max, dual_copy, local_fc12_rows, local_max_g)
+    )
+    wants = [w for w, _, _, _, _, _ in agreed]
+    if not any(wants):
+        return
+    if not all(wants):
+        notes.append("DEP_FUSED_FC12 skipped: enablement disagrees across ranks")
+        return
+    fb_errs = [e for _, e, _, _, _, _ in agreed if e]
     if fb_errs:
         notes.append(f"DEP_FUSED_FC12 unavailable: {fb_errs[0]}")
         return
-    assert fb is not None
-    fc12_rows = sorted(set.intersection(*(set(r) for _, r, _ in agreed)))
-    if not fc12_rows:
-        notes.append(f"DEP_FUSED_FC12 skipped: no agreed routed rows < {gate_max} with tile=128")
-        return
-    max_g_served = max(mg for _, _, mg in agreed)
-    dual_copy = os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY", "0") == "1"
-    if max_g_served >= gate_max and not dual_copy:
+    gate_maxes = {gm for _, _, gm, _, _, _ in agreed}
+    if len(gate_maxes) > 1:
         notes.append(
-            f"DEP_FUSED_FC12 skipped: mixed buckets max_g={max_g_served} >= {gate_max}; "
+            f"DEP_FUSED_FC12 skipped: cutoff disagrees across ranks ({sorted(gate_maxes)})"
+        )
+        return
+    dual_copies = {dc for _, _, _, dc, _, _ in agreed}
+    if len(dual_copies) > 1:
+        notes.append("DEP_FUSED_FC12 skipped: dual_copy mode disagrees across ranks")
+        return
+    agreed_gate_max = next(iter(gate_maxes))
+    agreed_dual_copy = next(iter(dual_copies))
+    assert fb is not None
+    fc12_rows = sorted(set.intersection(*(set(r) for _, _, _, _, r, _ in agreed)))
+    if not fc12_rows:
+        notes.append(
+            f"DEP_FUSED_FC12 skipped: no agreed certified-fin routed rows < {agreed_gate_max} "
+            "with tile=128"
+        )
+        return
+    max_g_served = max(mg for _, _, _, _, _, mg in agreed)
+    if max_g_served >= agreed_gate_max and not agreed_dual_copy:
+        notes.append(
+            f"DEP_FUSED_FC12 skipped: mixed buckets max_g={max_g_served} >= {agreed_gate_max}; "
             "set TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY=1 to opt into dual weight copy"
         )
         return
+    in_place_votes = dist.tp_allgather(fb.resolve_fc12_in_place(max_g_served))
+    if len(set(in_place_votes)) > 1:
+        notes.append("DEP_FUSED_FC12 skipped: in_place mode disagrees across ranks")
+        return
+    agreed_in_place = bool(in_place_votes[0])
 
+    # Run reference vs candidate trials locally on synthetic received rows (`out=None`) with no
+    # collective inside the trial loop, so any single-rank exception cannot strand peers.
     L0 = core._decode._layers[0]
     err = ""
     worst_md = 0.0
@@ -12763,67 +12906,41 @@ def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
     try:
         for g in fc12_rows:
             r = g // core.dp_size
-            x_t = (torch.randn([r, core.hidden], generator=gen, device=device) * 0.7).to(
+            x_t = (torch.randn([g, core.hidden], generator=gen, device=device) * 0.7).to(
                 torch.bfloat16
             )
-            lg_t = torch.randn([r, core.num_experts], generator=gen, device=device).to(
+            lg_t = torch.randn([g, core.num_experts], generator=gen, device=device).to(
                 torch.bfloat16
             )
-            use_fdisp = a2a.fused_disp is not None and r in a2a.fused_disp_bufs
-            if use_fdisp:
-                rxq, rxsf, rids, rwts = a2a.fused_disp_bufs[r]
-                _l0_lut = (
-                    core._eplb544_luts[0]
-                    if getattr(core, "_eplb544_luts", None) is not None
-                    else None
-                )
-                gx, gsf, gid, gw = a2a.fused_disp.run_fused(
-                    lg_t,
-                    x_t,
-                    L0.moe_gscale,
-                    r,
-                    rxq,
-                    rxsf,
-                    rids,
-                    rwts,
-                    lut_buf=_l0_lut,
-                    zc_par=0,
-                )
-            else:
-                ids_r, wts_r = renorm_moe_routing_op(
-                    lg_t, topk=core.topk, output_dtype=torch.bfloat16
-                )
-                ids_r = _eplb544_map_ids(
-                    core, 0, ids_r.to(torch.int32), rank_phase=core.dp_rank
-                ).contiguous()
-                xq_r, xsf_r = fp4_quantize(x_t, L0.moe_gscale, _SF_VEC, False, False)
-                xsf_r = xsf_r.view(torch.uint8).view(r, core.hidden // _SF_VEC)
-                gx, gsf, gid, gw = a2a.comm.dispatch(
-                    xq_r, xsf_r, ids_r, wts_r.contiguous(), [r] * core.dp_size
-                )
-                gx = gx.view(xq_r.dtype)
-            # Reference: v34 dual-kernel -> fold_combine
+            ids_r, wts_r = renorm_moe_routing_op(lg_t, topk=core.topk, output_dtype=torch.bfloat16)
+            gid = _eplb544_map_ids(
+                core, 0, ids_r.to(torch.int32), rank_phase=core.dp_rank
+            ).contiguous()
+            gw = wts_r.contiguous()
+            gx, gsf = fp4_quantize(x_t, L0.moe_gscale, _SF_VEC, False, False)
+            gsf = gsf.view(torch.uint8).view(g, core.hidden // _SF_VEC)
+            # Reference: v34 dual-kernel -> local finalize (distinct buffer before reuse).
             core._fc12_ready = False
             unfin_ref = _dp_a2a_routed_front(core, a2a, L0, r, gx, gsf, gid, gw, None)
-            ref = a2a.fold.run(r, r, None, unfin_ref, None, None, core.eps, close_cpp=False).clone()
+            if unfin_ref is None:
+                err = f"reference routed front declined at g={g}"
+                break
+            ref = _a2a_fold_mod.finalize_reference(unfin_ref.g2, unfin_ref.w, unfin_ref.e2p).clone()
             torch.cuda.synchronize(device)
-            # Candidate: SM103 FC12 -> fold_combine across 2 consecutive epochs.
-            # Never break early on one rank: every rank finishes every collective round before
-            # `tp_allgather(err)` so no peer can strand inside `fold.run` or `dispatch`.
+            # Candidate: SM103 FC12 -> local finalize across 2 consecutive epochs.
             core._fc12_ready = True
             for _ep in range(2):
                 unfin_got = _dp_a2a_routed_front(core, a2a, L0, r, gx, gsf, gid, gw, None)
-                close_round = (not use_fdisp) and (_ep == 1)
-                got = a2a.fold.run(
-                    r, r, None, unfin_got, None, None, core.eps, close_cpp=close_round
-                )
-                if close_round:
-                    a2a.fold.join()
+                if unfin_got is None:
+                    err = f"candidate routed front declined at g={g} ep={_ep}"
+                    break
+                got = _a2a_fold_mod.finalize_reference(
+                    unfin_got.g2, unfin_got.w, unfin_got.e2p
+                ).clone()
                 torch.cuda.synchronize(device)
                 if not torch.isfinite(got).all():
-                    if not err:
-                        err = f"non-finite output at g={g} ep={_ep}"
-                    continue
+                    err = f"non-finite output at g={g} ep={_ep}"
+                    break
                 md = float((got.float() - ref.float()).abs().max().item())
                 ref_max = float(ref.float().abs().max().item())
                 cos = float(
@@ -12834,21 +12951,17 @@ def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
                 worst_md = max(worst_md, md)
                 worst_cos = min(worst_cos, cos)
                 if cos < 0.999 or md > max(0.35, 0.12 * ref_max):
-                    if not err:
-                        err = (
-                            f"mismatch at g={g} ep={_ep}: max_diff={md:.4g} "
-                            f"ref_max={ref_max:.4g} cos={cos:.6f}"
-                        )
+                    err = (
+                        f"mismatch at g={g} ep={_ep}: max_diff={md:.4g} "
+                        f"ref_max={ref_max:.4g} cos={cos:.6f}"
+                    )
+                    break
+            if err:
+                break
     except Exception as e:
         if not err:
             err = f"{type(e).__name__}: {e}"
     finally:
-        if a2a.comm._dispatch_state.get("phase") == "dispatched":
-            _st_d = a2a.comm._dispatch_state
-            a2a.fold.close(
-                int(_st_d["runtime_max_tokens_per_rank"]), int(_st_d["local_num_tokens"])
-            )
-            a2a.fold.join()
         core._fc12_ready = False
         fb.clear_fc12_repacked(core, L0)
 
@@ -12857,21 +12970,12 @@ def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
         notes.append(f"DEP_FUSED_FC12 rejected: {errs[0]}")
         return
 
-    # Agree on the repack mode across all ranks BEFORE any in-place weight write, and size
-    # every `(mma_n, tile)` runner across both routed buckets and fallback graph buckets
-    # (e.g. `moe_sort` buckets that still consume the repacked weights during capture).
-    in_place_votes = dist.tp_allgather(fb.resolve_fc12_in_place(max_g_served))
-    if len(set(in_place_votes)) > 1:
-        notes.append("DEP_FUSED_FC12 skipped: in_place mode disagrees across ranks")
-        return
-    agreed_in_place = bool(in_place_votes[0])
-
     graph_bs = getattr(core.model_config, "cuda_graph_batch_sizes", None) or ()
     graph_g_buckets = set(fc12_rows)
     for b in graph_bs:
         for mult in (1, core.max_verify_rows):
             g_b = int(b) * core.dp_size * int(mult)
-            if g_b > 0 and (agreed_in_place or g_b < gate_max):
+            if g_b > 0 and (agreed_in_place or g_b < agreed_gate_max):
                 graph_g_buckets.add(g_b)
     state_tiles = {g: int(a2a.states[g].views[g][0][2].shape[0]) for g in fc12_rows}
     local_caps = fb.fc12_runner_workspace_caps(
@@ -12910,7 +13014,7 @@ def _dp_a2a_fc12_build(core, a2a: _DpA2a, device, notes: list[str]) -> None:
         core._fc12_repacked = {}
         notes.append(f"DEP_FUSED_FC12 preload failed: {perrs[0]}")
         return
-    core._fc12_max_m = gate_max
+    core._fc12_max_m = agreed_gate_max
     core._fc12_ready = True
     if core.mapping.rank == 0:
         logger.info(
@@ -13037,12 +13141,7 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
     wide_rows = own_tables
     if want & {"fin", "inject"}:
         _dp_a2a_fold_build(core, a2a, want, own, device, notes)
-    if (
-        _dep_cutedsl_moe_enabled(core)
-        and os.environ.get("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12", "0") == "1"
-        and a2a.fold is not None
-        and a2a.routed
-    ):
+    if _dep_cutedsl_moe_enabled(core) and a2a.fold is not None:
         _dp_a2a_fc12_build(core, a2a, device, notes)
     folded = {f for forms in a2a.fold_rows.values() for f in forms}
     a2a.levers = frozenset(
@@ -13939,7 +14038,11 @@ def _selection(
         out is not None and topk_indices is not None and out.shape[1] == topk_indices.shape[1] + 1
     )
     if not _pq_sel and _topk_expand_cluster_supports(scores, max_rows=cluster_rows):
-        placement = _topk_placement(scores, draft) if cluster_rows > _TOPK_CLUSTER_MAX_ROWS else {}
+        placement = (
+            _topk_placement(scores, draft, c4_rows=getattr(core, "dp_topk_c4_rows", None))
+            if cluster_rows > _TOPK_CLUSTER_MAX_ROWS
+            else {}
+        )
         if not context and getattr(core, "topk_cowrite", False):
             placement["cowrite"] = True
             if getattr(core, "topk_lean", False):
@@ -14094,6 +14197,16 @@ def _score_and_select(
             )
 
 
+def _kv_orig_quant(core, kv):
+    scale = getattr(kv, "scale_orig_quant", None)
+    return core.kv_scale_orig_quant if scale is None else scale
+
+
+def _kv_quant_orig(core, kv):
+    scale = getattr(kv, "scale_quant_orig", None)
+    return core.kv_scale_quant_orig if scale is None else scale
+
+
 def _store_kv(core, kv, k, v, request_indices, logical_positions, block_table, tokens_per_block):
     """Append this step's K/V rows to the layer's paged pool: a plain move over a bf16 or fp8
     pool (an fp8 pool takes e4m3 unscaled, as the dense op does at the unit KV scales), the
@@ -14114,7 +14227,7 @@ def _store_kv(core, kv, k, v, request_indices, logical_positions, block_table, t
         logical_positions,
         block_table,
         tokens_per_block,
-        core.kv_scale_orig_quant,
+        _kv_orig_quant(core, kv),
     )
 
 
@@ -14197,7 +14310,7 @@ def _sparse_gqa_nvfp4_context(
                 kv.v,
                 kv.k_scale,
                 kv.v_scale,
-                core.kv_scale_quant_orig,
+                _kv_quant_orig(core, kv),
                 block_table,
                 slots,
                 counts,
@@ -14506,7 +14619,7 @@ def _sparse_gqa(
                 kv.v,
                 kv.k_scale,
                 kv.v_scale,
-                core.kv_scale_quant_orig,
+                _kv_quant_orig(core, kv),
                 block_table,
                 selected,
                 request_indices,
@@ -14521,7 +14634,7 @@ def _sparse_gqa(
             kv.v,
             kv.k_scale,
             kv.v_scale,
-            core.kv_scale_quant_orig,
+            _kv_quant_orig(core, kv),
             block_table,
             selected,
             request_indices,
@@ -14535,7 +14648,7 @@ def _sparse_gqa(
         kv.v,
         kv.k_scale,
         kv.v_scale,
-        core.kv_scale_quant_orig,
+        _kv_quant_orig(core, kv),
         block_table,
         selected,
         request_indices,
@@ -15362,6 +15475,7 @@ class PrefillTarget:
                 self._fp8_rt_scratch.clear()
                 self._fp8_rt_cache_step = None
         else:
+            kv = core._bound.pools.kv[i]
             thop_attention(
                 q=qkv,
                 output=attn_out[:num_tokens],
@@ -15370,8 +15484,8 @@ class PrefillTarget:
                 num_kv_heads=core.heads_kv,
                 head_size=core.head_dim,
                 quant_mode=core.quant_mode,
-                kv_scale_orig_quant=core.kv_scale_orig_quant,
-                kv_scale_quant_orig=core.kv_scale_quant_orig,
+                kv_scale_orig_quant=_kv_orig_quant(core, kv),
+                kv_scale_quant_orig=_kv_quant_orig(core, kv),
                 **step.attn,
                 **_CALL_CONSTANTS,
             )
@@ -16750,8 +16864,8 @@ class PrefillTarget:
                     num_kv_heads=core.heads_kv,
                     head_size=core.head_dim,
                     quant_mode=core.quant_mode,
-                    kv_scale_orig_quant=core.kv_scale_orig_quant,
-                    kv_scale_quant_orig=core.kv_scale_quant_orig,
+                    kv_scale_orig_quant=_kv_orig_quant(core, draft.kv),
+                    kv_scale_quant_orig=_kv_quant_orig(core, draft.kv),
                     **step,
                     **_CALL_CONSTANTS,
                 )
@@ -17032,7 +17146,7 @@ class DecodeTarget:
                 compress_mrope_section=_QSA_MROPE_SECTION,
                 k_scale_cache=kv.k_scale,
                 v_scale_cache=kv.v_scale,
-                kv_scale_orig_quant=None if kv.k_scale is None else core.kv_scale_orig_quant,
+                kv_scale_orig_quant=None if kv.k_scale is None else _kv_orig_quant(core, kv),
                 rows_per_request=rows_per_request,
                 index_scores=scores,
                 **c1_kw,
@@ -17153,6 +17267,7 @@ class DecodeTarget:
         else:
             main.wait_stream(side)
             qkv.copy_(qkv_view)
+            kv = pools.kv[i]
             out = thop_attention(
                 q=qkv,
                 output=attn_out,
@@ -17161,8 +17276,8 @@ class DecodeTarget:
                 num_kv_heads=core.heads_kv,
                 head_size=core.head_dim,
                 quant_mode=core.quant_mode,
-                kv_scale_orig_quant=core.kv_scale_orig_quant,
-                kv_scale_quant_orig=core.kv_scale_quant_orig,
+                kv_scale_orig_quant=_kv_orig_quant(core, kv),
+                kv_scale_quant_orig=_kv_quant_orig(core, kv),
                 **step,
                 **_CALL_CONSTANTS,
             )
@@ -17429,6 +17544,7 @@ class DecodeTarget:
                 )
             out = torch.reshape(attn, [num_tokens, core.q_width])
         else:
+            kv = pools.kv[i]
             out = thop_attention(
                 q=qkv,
                 output=attn_out,
@@ -17437,8 +17553,8 @@ class DecodeTarget:
                 num_kv_heads=core.heads_kv,
                 head_size=core.head_dim,
                 quant_mode=core.quant_mode,
-                kv_scale_orig_quant=core.kv_scale_orig_quant,
-                kv_scale_quant_orig=core.kv_scale_quant_orig,
+                kv_scale_orig_quant=_kv_orig_quant(core, kv),
+                kv_scale_quant_orig=_kv_quant_orig(core, kv),
                 **step,
                 **_CALL_CONSTANTS,
             )
@@ -17848,8 +17964,8 @@ class DecodeTarget:
                 num_kv_heads=core.heads_kv,
                 head_size=core.head_dim,
                 quant_mode=core.quant_mode,
-                kv_scale_orig_quant=core.kv_scale_orig_quant,
-                kv_scale_quant_orig=core.kv_scale_quant_orig,
+                kv_scale_orig_quant=_kv_orig_quant(core, draft.kv),
+                kv_scale_quant_orig=_kv_quant_orig(core, draft.kv),
                 **step,
                 **_CALL_CONSTANTS,
             )
@@ -18079,8 +18195,8 @@ class DecodeTarget:
             num_kv_heads=core.heads_kv,
             head_size=core.head_dim,
             quant_mode=core.quant_mode,
-            kv_scale_orig_quant=core.kv_scale_orig_quant,
-            kv_scale_quant_orig=core.kv_scale_quant_orig,
+            kv_scale_orig_quant=_kv_orig_quant(core, draft.kv),
+            kv_scale_quant_orig=_kv_quant_orig(core, draft.kv),
             **step,
             **_CALL_CONSTANTS,
         )
@@ -19132,8 +19248,8 @@ class DecodeTarget:
                 num_kv_heads=core.heads_kv,
                 head_size=core.head_dim,
                 quant_mode=core.quant_mode,
-                kv_scale_orig_quant=core.kv_scale_orig_quant,
-                kv_scale_quant_orig=core.kv_scale_quant_orig,
+                kv_scale_orig_quant=_kv_orig_quant(core, draft.kv),
+                kv_scale_quant_orig=_kv_quant_orig(core, draft.kv),
                 **step,
                 **_CALL_CONSTANTS,
             )
@@ -20524,6 +20640,12 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             raise NoTarget(
                 f"a {kv_cache_quant_algo} KV cache; the target stores K/V as the checkpoint's "
                 "bf16, as FP8 or as NVFP4"
+            )
+        sparse_cfg = getattr(model_config, "sparse_attention_config", None)
+        if getattr(sparse_cfg, "enable_heuristic_topk", False):
+            raise NoTarget(
+                "sparse_attention_config.enable_heuristic_topk=True: the NVFP4 target runs exact "
+                "QSA block top-k rather than Guess-Verify-Refine"
             )
         if model_config.torch_dtype != torch.bfloat16:
             raise NoTarget(

@@ -1018,9 +1018,9 @@ def test_tpsum_lamport_single_rank_oom_exits_all_ranks_before_collectives(monkey
     class _FakeOp:
         workspace_bytes = 1024
 
-        def __call__(self, x):
+        def __call__(self, x, out=None):
             op_calls.append(tl.rank)
-            return x
+            return x if out is None else out
 
     orig_empty_like = torch.empty_like
     orig_randn = torch.randn
@@ -1083,3 +1083,97 @@ def test_tpsum_lamport_single_rank_oom_exits_all_ranks_before_collectives(monkey
     assert any(r == 2 and "CUDA out of memory" in v for r, v in vote_calls)
     assert op_calls == []
     assert allgather_calls == []
+
+
+@pytest.mark.cpu_only
+def test_xlayer_pf_build_rejects_site_b_only_dep_target(monkeypatch):
+    """DEP prefetch supports Site A only: Site-B-only target raises, and missing `_rs_inject`
+    returns None without arming an unused prefetch."""
+    core = SimpleNamespace(
+        _decode=SimpleNamespace(_layers=[]),
+        hc_lowrank=4,
+        hc_count=4,
+        stream=16,
+        ple_layer=-1,
+        dp_size=4,
+        dp_rank=0,
+        _rs_inject=None,
+    )
+    monkeypatch.setenv(M.XLAYER_PF_ENV, "dep_ld:denseB")
+    with pytest.raises(ValueError, match="DEP prefetch supports Site A only"):
+        M._xlayer_pf_build(core, torch.device("cpu"))
+
+    monkeypatch.setenv(M.XLAYER_PF_ENV, "dep_ld:optAB")
+    assert M._xlayer_pf_build(core, torch.device("cpu")) is None
+
+
+@pytest.mark.cpu_only
+def test_fuse_hc_first_projections_reuses_packed_addresses_on_repeat_call():
+    """Repeat visits to `_fuse_hc_first_projections` reuse the packed buffer in place so captured
+    HC prefetch addresses stay stable."""
+    core = object.__new__(M.Qwen4ExpDefaultModelingV2)
+    core.num_layers = 1
+    core.stream = 16
+    core.mtp_enabled = False
+    core.w = torch.nn.ParameterDict(
+        {
+            "l0_ahc_down": torch.nn.Parameter(torch.ones(4, 16, dtype=torch.bfloat16)),
+            "l0_ahc_inject": torch.nn.Parameter(torch.full((4, 16), 2.0, dtype=torch.bfloat16)),
+            "l0_mhc_down": torch.nn.Parameter(torch.full((4, 16), 3.0, dtype=torch.bfloat16)),
+            "l0_mhc_inject": torch.nn.Parameter(torch.full((4, 16), 4.0, dtype=torch.bfloat16)),
+            "fhc_down": torch.nn.Parameter(torch.full((4, 16), 5.0, dtype=torch.bfloat16)),
+        }
+    )
+    core._fuse_hc_first_projections()
+    ptr_ahc = core._hc_first[(0, "ahc")].data_ptr()
+    ptr_fhc = core._hc_first["fhc"].data_ptr()
+    # Replace one parameter with a fresh tensor and re-run: packed storage address stays fixed.
+    core.w["l0_ahc_down"].data = torch.full((4, 16), 7.0, dtype=torch.bfloat16)
+    core._fuse_hc_first_projections()
+    assert core._hc_first[(0, "ahc")].data_ptr() == ptr_ahc
+    assert core._hc_first["fhc"].data_ptr() == ptr_fhc
+    assert float(core._hc_first[(0, "ahc")][0, 0]) == 7.0
+    assert core.w["l0_ahc_down"].data.data_ptr() == ptr_ahc
+
+
+@pytest.mark.cpu_only
+def test_topk_c4_rows_frozen_per_core_not_cached_globally(monkeypatch):
+    """Changing `DP_TOPK_C4_ENV` between two models produces distinct frozen ranges."""
+    monkeypatch.setenv(M.DP_TOPK_C4_ENV, "40:64")
+    r1 = M._topk_c4_rows()
+    monkeypatch.setenv(M.DP_TOPK_C4_ENV, "0")
+    r2 = M._topk_c4_rows()
+    assert r1 == (40, 64)
+    assert r2 is None
+    scores = torch.empty((48, 256))
+    assert M._topk_placement(scores, False, c4_rows=r1) == {"cluster": 4}
+    assert M._topk_placement(scores, False, c4_rows=r2) != {"cluster": 4}
+
+
+@pytest.mark.cpu_only
+def test_fp8_draft_moe_fast_drops_module_global_workspace_cache():
+    """`fp8_draft_moe_fast` keeps workspaces on the core rather than in a module-global dict."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import fp8_draft_moe_fast as fdm
+
+    assert not hasattr(fdm, "_WS_CACHE")
+    assert hasattr(fdm, "alloc_fp8_draft_moe_workspace")
+
+
+@pytest.mark.cpu_only
+def test_kv_scale_helpers_prefer_per_layer_calibrated_scales():
+    """Per-layer calibrated KV scales override the unit fallback without breaking unit defaults."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
+        pool as _pool,
+    )
+
+    unit = torch.ones(3, dtype=torch.float32)
+    cal_qo = torch.tensor([1.0, 2.0, 4.0], dtype=torch.float32)
+    cal_oq = cal_qo.reciprocal()
+    core = SimpleNamespace(kv_scale_orig_quant=unit, kv_scale_quant_orig=unit)
+    k = torch.empty(1)
+    kv_unit = _pool.KvPlanes(k=k, v=k)
+    kv_cal = _pool.KvPlanes(k=k, v=k, scale_orig_quant=cal_oq, scale_quant_orig=cal_qo)
+    assert M._kv_orig_quant(core, kv_unit) is unit
+    assert M._kv_quant_orig(core, kv_unit) is unit
+    assert M._kv_orig_quant(core, kv_cal) is cal_oq
+    assert M._kv_quant_orig(core, kv_cal) is cal_qo

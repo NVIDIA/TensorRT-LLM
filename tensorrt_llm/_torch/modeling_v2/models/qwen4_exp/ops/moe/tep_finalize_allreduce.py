@@ -1918,7 +1918,9 @@ class TepFinar:
             and gate.data_ptr() % 2 == 0
         )
 
-    def __call__(self, fc2, wts, perm, rows: int, slot: int, shared=None, gate=None, pf_cfg=None):
+    def __call__(
+        self, fc2, wts, perm, rows: int, slot: int, shared=None, gate=None, pf_cfg=None, out=None
+    ):
         with_shared = shared is not None or gate is not None
         if not (
             self.takes(fc2, wts, perm, rows)
@@ -1942,7 +1944,18 @@ class TepFinar:
             fc2 = self.empty_fc2
         if wts.data_ptr() % 4:
             wts = wts.clone()  # the kernel loads the weights in 32-bit pairs
-        out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=fc2.device)
+        if out is None:
+            out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=fc2.device)
+        elif not (
+            out.dtype == torch.bfloat16
+            and tuple(out.shape) == (rows, HIDDEN)
+            and out.is_contiguous()
+            and out.device == fc2.device
+            and out.data_ptr() % 16 == 0
+        ):
+            raise RuntimeError(
+                f"tep_finalize_allreduce: invalid destination out {out.dtype} {tuple(out.shape)}"
+            )
         p8 = self.peers + (0,) * (8 - len(self.peers))
         r = int(rows)
         pf_args = (0, 0, 0, 0, 0, 0)
@@ -2424,7 +2437,9 @@ class TepTpSum:
             and x.data_ptr() % 16 == 0
         )
 
-    def __call__(self, x: torch.Tensor, _slot=None, pf_cfg=None) -> torch.Tensor:
+    def __call__(
+        self, x: torch.Tensor, _slot=None, pf_cfg=None, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """`x`'s sum over the group. Collective: every rank calls it at the same point with the
         same rows; the slots come from per-regime device counters, safe in eager or graph replay."""
         if not self.takes(x):
@@ -2433,7 +2448,18 @@ class TepTpSum:
                 f"strides {tuple(x.stride())}"
             )
         rows = int(x.shape[0])
-        out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=x.device)
+        if out is None:
+            out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=x.device)
+        elif not (
+            out.dtype == torch.bfloat16
+            and tuple(out.shape) == (rows, HIDDEN)
+            and out.is_contiguous()
+            and out.device == x.device
+            and out.data_ptr() % 16 == 0
+        ):
+            raise RuntimeError(
+                f"tep tp_sum: invalid destination out {out.dtype} {tuple(out.shape)}"
+            )
         p8 = self.peers + (0,) * (8 - len(self.peers))
         pf_args = (0, 0, 0, 0, 0, 0)
         if pf_cfg is not None:
