@@ -12,6 +12,8 @@ GDN layers' metadata (``modules/fla/gdn_metadata.py``) holds a replay state of
 its own built from the same primitives.
 """
 
+from enum import Enum
+
 import torch
 import triton
 import triton.language as tl
@@ -21,6 +23,14 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._utils import prefer_pinned
 
 from .mamba2_metadata import Mamba2Metadata
+
+
+class Mamba2VerifyMode(str, Enum):
+    """Speculative verification variant selected for a Mamba2 cache manager."""
+
+    INTERMEDIATE = "intermediate"
+    REPLAY = "replay"
+
 
 REPLAY_WORK_POSITION_IN_DECODE_BATCH = 0
 REPLAY_WORK_CACHE_SLOT = 1
@@ -363,8 +373,12 @@ class ReplayMamba2Metadata(Mamba2Metadata):
     def _prepare_replay_work_items(
         self, kv_cache_manager, batch_size: int, num_contexts: int
     ) -> None:
-        get_replay_metadata = getattr(kv_cache_manager, "get_replay_state_update_metadata", None)
-        replay_metadata = get_replay_metadata() if get_replay_metadata is not None else None
+        if (
+            getattr(kv_cache_manager, "mamba2_verify_mode", Mamba2VerifyMode.INTERMEDIATE)
+            is not Mamba2VerifyMode.REPLAY
+        ):
+            return
+        replay_metadata = kv_cache_manager.get_replay_state_update_metadata()
         num_decodes = batch_size - num_contexts
         if replay_metadata is None or num_decodes == 0:
             return

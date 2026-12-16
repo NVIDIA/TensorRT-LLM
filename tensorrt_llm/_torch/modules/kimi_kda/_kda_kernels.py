@@ -536,13 +536,30 @@ def kda_mtp_max_num_spec() -> int:
     return MAX_NUM_SPEC
 
 
-def kda_mtp_replay_num_spec(num_spec: int) -> Optional[int]:
+def is_kda_verify_shape_supported(head_k_dim: int, head_dim: int) -> bool:
+    """Whether the optimized KDA verify kernels support this ``(head_k_dim, head_dim)`` shape."""
+    return head_k_dim == 128 and head_dim == 128
+
+
+def kda_mtp_replay_num_spec(
+    num_spec: int,
+    *,
+    head_k_dim: Optional[int] = None,
+    head_dim: Optional[int] = None,
+) -> Optional[int]:
     """Draft count to size the KDA replay caches for, or ``None``.
 
     ``None`` keeps the legacy intermediate verification buffers, so the
     module runs the sequential FLA verify: either the fused kernel cannot
-    run here, or ``num_spec`` exceeds what it supports.
+    run here, the head geometry is unsupported, or ``num_spec`` exceeds what
+    it supports.
     """
+    if (
+        head_k_dim is not None
+        and head_dim is not None
+        and not is_kda_verify_shape_supported(head_k_dim, head_dim)
+    ):
+        return None
     if not is_kda_mtp_verify_available():
         return None
     max_num_spec = kda_mtp_max_num_spec()

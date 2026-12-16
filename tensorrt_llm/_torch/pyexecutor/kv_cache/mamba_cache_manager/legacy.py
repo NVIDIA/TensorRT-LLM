@@ -30,11 +30,15 @@ if TYPE_CHECKING:
     from tensorrt_llm.models.modeling_utils import QuantConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
+from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNVerifyMode
 from tensorrt_llm._torch.modules.fla.replay_promotion import promote_conv_and_advance_replay_triton
+from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KDAVerifyMode
 from tensorrt_llm._torch.modules.mamba.cache_manager import (
     MIN_REPLAY_HISTORY_SIZE,
+    Mamba2VerifyMode,
     ReplayStateUpdateMetadata,
     _advance_replay_state,
+    uses_mamba_ssm_stochastic_rounding,
 )
 from tensorrt_llm._torch.modules.mamba.cache_manager import (
     allocate_mamba_seed_buffer as _allocate_mamba_seed_buffer,
@@ -123,6 +127,9 @@ def _resolve_legacy_replay_options(
     stochastic_rounding: bool,
     use_replay: bool | None,
     kda_num_spec: int | None = None,
+    *,
+    head_k_dim: int | None = None,
+    head_dim: int | None = None,
 ) -> tuple[str, bool, int | None]:
     """Resolve legacy replay policy before allocating model state.
 
@@ -133,7 +140,12 @@ def _resolve_legacy_replay_options(
         from tensorrt_llm._torch.modules.kimi_kda.cache_manager import select_kda_replay_state
 
         if kda_num_spec is None:
-            state = select_kda_replay_state(spec_config=spec_config, manager_cls=manager_cls)
+            state = select_kda_replay_state(
+                spec_config=spec_config,
+                manager_cls=manager_cls,
+                head_k_dim=head_k_dim,
+                head_dim=head_dim,
+            )
             if state is not None:
                 kda_num_spec = state.num_speculative_tokens
         model_type = "qwen3_next"
@@ -191,11 +203,23 @@ class PythonMambaCacheManager(BaseResourceManager):
             return type(self)(**kwargs)
 
         @property
-        def has_kda_replay_caches(self) -> bool:
-            """Whether the Kimi K3 KDA fused-verify replay caches are
-            allocated. The base (non-speculative) state never has them; the
-            speculative state overrides this."""
-            return False
+        def mamba2_verify_mode(self) -> Mamba2VerifyMode:
+            return Mamba2VerifyMode.INTERMEDIATE
+
+        @property
+        def gdn_verify_mode(self) -> GDNVerifyMode:
+            return GDNVerifyMode.INTERMEDIATE
+
+        @property
+        def kda_verify_mode(self) -> KDAVerifyMode:
+            return KDAVerifyMode.INTERMEDIATE
+
+        @property
+        def uniform_verify_steps(self) -> int:
+            raise RuntimeError(
+                "ragged speculative verification requires the KDA replay caches or the "
+                "cache manager's intermediate verification buffers"
+            )
 
     @dataclass(frozen=True, kw_only=True)
     class SpeculativeState(State):
@@ -257,10 +281,33 @@ class PythonMambaCacheManager(BaseResourceManager):
         old_dA_cumsum: torch.Tensor | None = None  # (layers, cache, 2, nheads, history) fp32
 
         @property
-        def has_kda_replay_caches(self) -> bool:
-            """True when the KDA fused-verify replay caches were allocated
-            (the fused ``trtllm::kda_mtp_decode`` verify path)."""
-            return self.kda_k_cache is not None
+        def mamba2_verify_mode(self) -> Mamba2VerifyMode:
+            if self.old_x is not None:
+                return Mamba2VerifyMode.REPLAY
+            return Mamba2VerifyMode.INTERMEDIATE
+
+        @property
+        def gdn_verify_mode(self) -> GDNVerifyMode:
+            if self.old_x is not None:
+                return GDNVerifyMode.CACHED_REPLAY
+            return GDNVerifyMode.INTERMEDIATE
+
+        @property
+        def kda_verify_mode(self) -> KDAVerifyMode:
+            if self.kda_k_cache is not None:
+                return KDAVerifyMode.FUSED_REPLAY
+            return KDAVerifyMode.INTERMEDIATE
+
+        @property
+        def uniform_verify_steps(self) -> int:
+            if self.kda_k_cache is not None:
+                return 1 + self.kda_k_cache.shape[1]
+            if self.intermediate_ssm is not None:
+                return self.intermediate_ssm.shape[1]
+            raise RuntimeError(
+                "ragged speculative verification requires the KDA replay caches or the "
+                "cache manager's intermediate verification buffers"
+            )
 
         def commit_conv_window(
             self,
@@ -864,13 +911,44 @@ class PythonMambaCacheManager(BaseResourceManager):
         """
         return self._mamba_ssm_rand_seed
 
+    inforward_snapshot_plan = None
+    replay_layer_group_id = None
+    gdn_fused_verify = False
+    use_gdn_cached_replay_all_layer_commit = False
+
+    def gdn_replay_partitioned(self, num_decodes: int) -> bool:
+        from tensorrt_llm._torch.modules.fla.cached_replay import (
+            CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE,
+        )
+
+        return not self.gdn_fused_verify and num_decodes >= CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
+
+    def all_layer_state_pools(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if self.mamba_cache.temporal.ndim < 2 or self.mamba_cache.conv.ndim < 2:
+            return None
+        return self.mamba_cache.temporal, self.mamba_cache.conv
+
+    @property
+    def mamba2_verify_mode(self) -> Mamba2VerifyMode:
+        if self.use_replay_state_update:
+            return Mamba2VerifyMode.REPLAY
+        return Mamba2VerifyMode.INTERMEDIATE
+
+    @property
+    def gdn_verify_mode(self) -> GDNVerifyMode:
+        if self.use_replay_state_update:
+            return GDNVerifyMode.CACHED_REPLAY
+        return GDNVerifyMode.INTERMEDIATE
+
+    @property
+    def kda_verify_mode(self) -> KDAVerifyMode:
+        if self._use_kda_replay_update:
+            return KDAVerifyMode.FUSED_REPLAY
+        return KDAVerifyMode.INTERMEDIATE
+
     @property
     def use_replay_state_update(self) -> bool:
         return self.get_replay_state_update_metadata() is not None
-
-    @property
-    def use_kda_replay_update(self) -> bool:
-        return self._use_kda_replay_update
 
     def get_replay_state_update_metadata(self) -> Optional[ReplayStateUpdateMetadata]:
         if (
@@ -1085,13 +1163,36 @@ class MambaCacheManager(BaseResourceManager, BaseMambaCacheManager):
         """Delegate to the underlying Python manager."""
         return self._impl.get_mamba_ssm_rand_seed()
 
+    inforward_snapshot_plan = None
+    replay_layer_group_id = None
+    gdn_fused_verify = False
+    use_gdn_cached_replay_all_layer_commit = False
+
+    @property
+    def intermediate_state_indices(self) -> Optional[torch.Tensor]:
+        return self._impl.intermediate_state_indices
+
+    def all_layer_state_pools(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        return self._impl.all_layer_state_pools()
+
+    def gdn_replay_partitioned(self, num_decodes: int) -> bool:
+        return self._impl.gdn_replay_partitioned(num_decodes)
+
+    @property
+    def mamba2_verify_mode(self) -> Mamba2VerifyMode:
+        return self._impl.mamba2_verify_mode
+
+    @property
+    def gdn_verify_mode(self) -> GDNVerifyMode:
+        return self._impl.gdn_verify_mode
+
+    @property
+    def kda_verify_mode(self) -> KDAVerifyMode:
+        return self._impl.kda_verify_mode
+
     @property
     def use_replay_state_update(self) -> bool:
         return self.get_replay_state_update_metadata() is not None
-
-    @property
-    def use_kda_replay_update(self) -> bool:
-        return self._impl.use_kda_replay_update
 
     def get_replay_state_update_metadata(self) -> Optional[ReplayStateUpdateMetadata]:
         return self._impl.get_replay_state_update_metadata()
@@ -1359,6 +1460,34 @@ class _LegacyMambaHybridCacheManager(MambaHybridCacheManager):
             )
         return PythonMambaCacheManager.State(conv=conv, temporal=ssm)
 
+    inforward_snapshot_plan = None
+    replay_layer_group_id = None
+
+    def all_layer_state_pools(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        ssm = getattr(self, "all_ssm_states", None)
+        conv = getattr(self, "all_conv_states", None)
+        if ssm is None or conv is None:
+            return None
+        return ssm, conv
+
+    @property
+    def mamba2_verify_mode(self) -> Mamba2VerifyMode:
+        if self.use_replay_state_update:
+            return Mamba2VerifyMode.REPLAY
+        return Mamba2VerifyMode.INTERMEDIATE
+
+    @property
+    def gdn_verify_mode(self) -> GDNVerifyMode:
+        if self.use_replay_state_update:
+            return GDNVerifyMode.CACHED_REPLAY
+        return GDNVerifyMode.INTERMEDIATE
+
+    @property
+    def kda_verify_mode(self) -> KDAVerifyMode:
+        if getattr(self, "_use_kda_replay_update", False):
+            return KDAVerifyMode.FUSED_REPLAY
+        return KDAVerifyMode.INTERMEDIATE
+
     @property
     def use_replay_state_update(self) -> bool:
         return self.get_replay_state_update_metadata() is not None
@@ -1386,10 +1515,6 @@ class _LegacyMambaHybridCacheManager(MambaHybridCacheManager):
 
     def get_mamba_ssm_rand_seed(self) -> Optional[torch.Tensor]:
         return getattr(self, "mamba_ssm_rand_seed", None)
-
-    @property
-    def use_kda_replay_update(self) -> bool:
-        return getattr(self, "_use_kda_replay_update", False)
 
 
 class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybridCacheManager):
@@ -1463,6 +1588,8 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
             mamba_ssm_stochastic_rounding,
             use_replay_state_update,
             kda_replay_num_spec,
+            head_k_dim=mamba_d_state,
+            head_dim=mamba_head_dim,
         )
         assert not kv_cache_config.enable_block_reuse, (
             "mamba hybrid cache requires block reuse to be disabled in KV cache config"
@@ -1669,6 +1796,8 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
             mamba_ssm_cache_dtype,
             mamba_ssm_stochastic_rounding,
             use_replay_state_update,
+            head_k_dim=mamba_d_state,
+            head_dim=mamba_head_dim,
         )
         total_layers = len(mamba_layer_mask)
         if layer_mask is None:
@@ -2445,8 +2574,8 @@ def legacy_recurrent_manager_arguments(
             # The manager keeps the rounding seeds whenever rounding can fire on the fp16 SSM
             # cache, which is the condition the mixer applies (`_stochastic_rounding_for_flashinfer`
             # and `_stochastic_rounding_for_replay` of `Mamba2Mixer`).
-            "mamba_ssm_stochastic_rounding": (
-                stochastic_rounding and mamba_params.mamba_ssm_cache_dtype == torch.float16
+            "mamba_ssm_stochastic_rounding": uses_mamba_ssm_stochastic_rounding(
+                stochastic_rounding, mamba_params.mamba_ssm_cache_dtype
             ),
         }
         return CacheTypeCpp.SELF, num_kv_heads, head_dim, family_kwargs

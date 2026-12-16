@@ -1261,7 +1261,11 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
         return_value=verify_kernel is True,
     ):
         state = manager._initialize_spec_state()
-    assert manager.use_kda_replay_update is (verify_kernel is True)
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
+    assert manager.kda_verify_mode is (
+        KDAVerifyMode.FUSED_REPLAY if verify_kernel is True else KDAVerifyMode.INTERMEDIATE
+    )
     if verify_kernel is True:
         assert isinstance(state, KDAReplayState)
         assert state.num_speculative_tokens == 3
