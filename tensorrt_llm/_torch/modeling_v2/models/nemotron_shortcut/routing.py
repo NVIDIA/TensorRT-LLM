@@ -282,6 +282,10 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget(
             "The text decoder requires single-node attention TP/DP or 2x4 eight-rank BF16 PP1."
         )
+    if compute_capability == archs.SM_90 and getattr(
+        llm_args, "enable_return_routed_experts", False
+    ):
+        raise NoTarget("SM90 Nemotron Shortcut does not support enable_return_routed_experts=True.")
     if admitted_8gpu:
         if getattr(llm_args, "enable_return_routed_experts", False):
             raise NoTarget("8-GPU BF16 does not support enable_return_routed_experts=True.")

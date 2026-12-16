@@ -10,7 +10,23 @@ from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._utils import get_sm_version
 
-from ....conftest import skip_no_hopper, skip_pre_blackwell, skip_pre_hopper
+try:
+    from ....conftest import skip_no_hopper, skip_pre_blackwell, skip_pre_hopper
+except ImportError:
+    # Standalone imports rooted at tests/integration/defs (e.g. unit-test comparator checks)
+    # cannot climb above `accuracy`; mirror the exact SM predicates from defs/conftest.py.
+    skip_pre_hopper = pytest.mark.skipif(
+        get_sm_version() < 90,
+        reason="This test is not supported in pre-Hopper architecture",
+    )
+    skip_pre_blackwell = pytest.mark.skipif(
+        get_sm_version() < 100,
+        reason="This test is not supported in pre-Blackwell architecture",
+    )
+    skip_no_hopper = pytest.mark.skipif(
+        get_sm_version() != 90,
+        reason="This test is only  supported in Hopper architecture",
+    )
 from .._env import scoped_env_overrides
 
 BF16_MEMORY_MIB = archs.MIN_FULL_LAYOUT_GIB * 1024

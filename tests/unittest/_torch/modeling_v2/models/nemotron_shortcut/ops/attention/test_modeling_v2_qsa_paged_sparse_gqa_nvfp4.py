@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import triton_qsa_paged_sparse_gqa
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention import (
     qsa_paged_sparse_gqa_nvfp4 as _entry,
 )
@@ -34,12 +35,16 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_
 __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-assert torch.cuda.is_available(), "qsa_paged_sparse_gqa_nvfp4 requires a CUDA device"
+if not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()):
+    pytest.skip(
+        f"qsa_paged_sparse_gqa_nvfp4 requires a {archs.served_names()} CUDA device",
+        allow_module_level=True,
+    )
 
 DEV = "cuda"
 op = (
     qsa_paged_sparse_gqa_nvfp4
-    if torch.cuda.get_device_capability()[0] >= 10
+    if archs.sm10x_served(torch.cuda.get_device_capability())
     else qsa_paged_sparse_gqa_nvfp4_sm90
 )
 ENGINE_MAX_SEQ_LEN = 8192
