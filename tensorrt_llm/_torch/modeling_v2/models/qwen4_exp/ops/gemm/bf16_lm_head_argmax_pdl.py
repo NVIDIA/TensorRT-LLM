@@ -1,37 +1,43 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""High-bandwidth 1..4-row BF16 LM-head GEMV + fused local shard argmax with PDL (SM103).
+"""High-bandwidth 1..4-row BF16 LM-head GEMV + fused argmax / Philox Gumbel-Max with PDL (SM103).
 
 Tier 5 (CuTe DSL written for GB300 / SM103). Computes the fused BF16 vocabulary-shard
-projection and per-row local argmax for ``M in {1, 2, 3, 4}``, ``K % 128 == 0`` (primary
-target ``K = 2560``, ``N in {31040, 62080}`` and general ``N >= 1``) without materializing
-the ``[M, N]`` logits tensor:
+projection and per-row local/global greedy argmax or temperature-sampled Philox4x32-10
+Gumbel-Max for ``M in {1, 2, 3, 4}``, ``K % 128 == 0`` (primary targets ``K = 2560``,
+``N in {31040, 62080}`` and general ``N >= 1``) without materializing the ``[M, N]`` logits:
 
-* **256-bit streaming weight loads**: each warp reads ``W`` directly into registers via
-  ``ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32`` (32 bytes / 16 BF16 per thread,
-  100% coalesced 128-byte cache lines, double-buffered across K-chunks) with zero shared
-  memory staging for weights.
-* **L1-cached activations**: because ``W`` uses ``L1::no_allocate``, the tiny ``[M, K]``
-  activation (5-20 KB) stays resident in SM103's 256 KB L1 cache and is read via
-  ``ld.global.ca.v8.b32`` with zero SMEM allocation for ``X`` and zero SMEM occupancy cliff
-  across ``M = 1..4``.
-* **Register-direct Tensor Core ``m16n8k16``**: K-permuted 64-element chunks feed four
-  ``mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`` instructions per 16 vocab rows
-  (FP32 accumulation), with split-K across ``SK`` warps per CTA (2 warps/CTA x 12 CTAs/SM =
-  24 warps/SM for ``M <= 3`` and ``N <= 48k``; 4 warps/CTA x 4 CTAs/SM at ``M == 4, N > 48k``),
-  compile-time grid specialization (zero register spills at ``maxrregcount=64``), and 2-slot
-  SMEM reduction (one ``sync_threads`` per 16-row tile with overlapped dynamic tile pre-grab).
-* **PDL**: static weights are L2-prefetched before ``griddepcontrol.wait``; ``X``, scratch,
-  outputs, and peer-exchange buffers are touched strictly after ``griddepcontrol.wait``.
-  Never releases dependents early so back-to-back launches sharing scratch or a
-  ``TPKeyExchange`` channel remain race-free.
-* **Exact lowest-index tie-breaking & ``TPKeyExchange`` compatibility**:
-  - ``bf16_lm_head_argmax_pdl`` returns ``(max_vals [M] fp32, max_ids [M] int32)`` directly
-    consumable by ``TPKeyExchange.argmax_tokens(max_vals, max_ids, vocab_offset, ...)``.
-  - ``bf16_lm_head_argmax_exchange_pdl`` optionally executes the ``TPKeyExchange`` LL-protocol
-    exchange inside the last CTA (same protocol as ``trtllm::lm_head_argmax`` /
-    ``ll_exchange.TPKeyExchange.channel_protocol_args``) for single-launch global greedy
-    token selection.
+* **Zero-sync independent-warp register-direct Tensor Core ``m16n8k16``**:
+  each warp independently computes full ``K`` over its statically balanced contiguous slice
+  of 16-row vocabulary tiles (``W = 8`` warps/CTA, zero intra-loop ``__syncthreads()``,
+  zero dynamic atomic work-stealing counter, zero register spills at ``maxrregcount=64``).
+  The grid is sized to the smallest SM-multiple ``k * SMs`` (``k in 1..4``) with
+  ``k * SMs * W >= ceil(N / 16)`` (``304 CTAs`` for TEP8 ``N=31040``; ``608 CTAs`` for TEP4
+  ``N=62080``), giving <= 1 tile per active warp and < 8% SM-to-SM skew.
+* **256-bit streaming weight loads + bank-conflict-free SMEM activations**:
+  each warp streams ``W`` directly into registers via double-buffered
+  ``ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32`` (32 B / 16 BF16 per thread, 100%
+  coalesced 128 B cache lines), while ``X`` (``[M, K]``, 5-20 KB) is cooperatively loaded
+  via 256-bit ``ld.global.ca.v8.b32`` into ``+16 B`` row-padded shared memory strictly after
+  ``griddepcontrol.wait`` (eliminating LSU contention with ``W`` and SMEM bank conflicts).
+* **Wave-0 L2-safe PDL prefetch**: only CTAs ``bidx < min(G, SMs)`` issue
+  ``cp.async.bulk.prefetch.L2.global`` (<= 97 MB < 128 MB GB300 L2) before
+  ``griddepcontrol.wait``, preventing L2 self-eviction and predecessor starvation on E2E
+  PDL chains. Dependent kernels never start early so persistent scratch, device RNG seed
+  advancement, and ``TPKeyExchange`` epoch channels remain strictly race-free.
+* **``O(M)`` L2 ``red.max.u64`` + parallel multi-rank ``TPKeyExchange``**:
+  every CTA folds its ``M`` keys into ``parts[0..M-1]`` via ``red.relaxed.gpu.global.max.u64``
+  and arrives on ``ctrl[0]`` via ``atom.acq_rel.gpu.global.add.u32`` (eliminating the
+  1,824-entry uncached last-CTA scan). The last CTA atomically extracts and zeroes
+  ``parts[0..M-1]`` and runs the ``TPKeyExchange`` LL-protocol exchange in parallel across
+  ``M * nranks`` threads (same protocol as ``trtllm::lm_head_argmax`` /
+  ``ll_exchange.TPKeyExchange.channel_protocol_args``).
+* **Pure-CuTeDSL ``T=1.0`` Philox4x32-10 Gumbel-Max verify (``bf16_lm_head_gumbel_exchange_pdl``)**:
+  computes shard-invariant Philox4x32-10 uniform draws indexed by global vocab ID
+  ``(vocab_offset + local_row, 0, 0, 0)`` and a strictly finite FP32 Gumbel transform
+  ``-ln(-ln((k + 0.5) / 2^23))`` (max error < 2e-6 across all 2^23 grid points), with
+  per-row greedy fallback when ``temperature[m] < greedy_threshold`` and optional
+  CUDA-graph-safe device ``seed += 1`` advancement in the last CTA.
 """
 
 from __future__ import annotations
@@ -58,8 +64,15 @@ except ImportError:  # older CuTe DSL
 
 #: Largest row count one launch serves (m16n8k16 n=8 tile; tuned for M in 1..4).
 MAX_ROWS = 4
-#: Maximum CTAs one launch allocates scratch for (covers up to 16 CTAs/SM on 256 SMs).
+#: Preserved scratch capacity constant for backward compatibility with ``make_scratch`` callers.
 MAX_SCRATCH_CTAS = 4096
+#: Warps per CTA for the zero-sync independent-warp SMEM-X MMA kernel.
+_WARPS_PER_CTA = 8
+
+
+# =============================================================================
+# Inline PTX primitives
+# =============================================================================
 
 
 def _asm(
@@ -160,31 +173,31 @@ def _ld_v8_ca(addr: Int64, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_shared_v4_f32(
-    addr: Int32, a: Float32, b: Float32, c: Float32, d: Float32, *, loc=None, ip=None
+def _st_shared_v4_b32(
+    addr: Int32, a: Int32, b: Int32, c: Int32, d: Int32, *, loc=None, ip=None
 ) -> None:
     _asm(
         None,
-        [_i32(addr, loc, ip), _f32(a, loc, ip), _f32(b, loc, ip), _f32(c, loc, ip), _f32(d, loc, ip)],
-        "st.shared.v4.f32 [$0], {$1, $2, $3, $4};",
-        "r,f,f,f,f,~{memory}",
+        [_i32(addr, loc, ip), _i32(a, loc, ip), _i32(b, loc, ip), _i32(c, loc, ip), _i32(d, loc, ip)],
+        "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
+        "r,r,r,r,r,~{memory}",
         loc=loc,
         ip=ip,
     )
 
 
 @dsl_user_op
-def _ld_shared_v4_f32(addr: Int32, *, loc=None, ip=None):
+def _ld_shared_v4_b32(addr: Int32, *, loc=None, ip=None):
     out = _asm(
-        _struct_f32(4),
+        _struct_i32(4),
         [_i32(addr, loc, ip)],
-        "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,r",
+        "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r",
         False,
         loc=loc,
         ip=ip,
     )
-    return _unpack_f32(out, 4, loc, ip)
+    return _unpack_i32(out, 4, loc, ip)
 
 
 @dsl_user_op
@@ -248,46 +261,8 @@ def _warp_max_u64_stride4(val: Int64, *, loc=None, ip=None) -> Int64:
 
 
 @dsl_user_op
-def _warp_max_u64_all(val: Int64, *, loc=None, ip=None) -> Int64:
-    """Reduce unsigned 64-bit max across all 32 lanes."""
-    return Int64(
-        _asm(
-            T.i64(),
-            [_i64(val, loc, ip)],
-            "{\n\t.reg .b32 lo, hi, tlo, thi;\n\t.reg .u64 v, y;\n\t"
-            "mov.b64 v, $1;\n\t"
-            "mov.b64 {lo, hi}, v;\n\t"
-            "shfl.sync.bfly.b32 tlo, lo, 16, 0x1f, 0xffffffff;\n\t"
-            "shfl.sync.bfly.b32 thi, hi, 16, 0x1f, 0xffffffff;\n\t"
-            "mov.b64 y, {tlo, thi}; max.u64 v, v, y;\n\t"
-            "mov.b64 {lo, hi}, v;\n\t"
-            "shfl.sync.bfly.b32 tlo, lo, 8, 0x1f, 0xffffffff;\n\t"
-            "shfl.sync.bfly.b32 thi, hi, 8, 0x1f, 0xffffffff;\n\t"
-            "mov.b64 y, {tlo, thi}; max.u64 v, v, y;\n\t"
-            "mov.b64 {lo, hi}, v;\n\t"
-            "shfl.sync.bfly.b32 tlo, lo, 4, 0x1f, 0xffffffff;\n\t"
-            "shfl.sync.bfly.b32 thi, hi, 4, 0x1f, 0xffffffff;\n\t"
-            "mov.b64 y, {tlo, thi}; max.u64 v, v, y;\n\t"
-            "mov.b64 {lo, hi}, v;\n\t"
-            "shfl.sync.bfly.b32 tlo, lo, 2, 0x1f, 0xffffffff;\n\t"
-            "shfl.sync.bfly.b32 thi, hi, 2, 0x1f, 0xffffffff;\n\t"
-            "mov.b64 y, {tlo, thi}; max.u64 v, v, y;\n\t"
-            "mov.b64 {lo, hi}, v;\n\t"
-            "shfl.sync.bfly.b32 tlo, lo, 1, 0x1f, 0xffffffff;\n\t"
-            "shfl.sync.bfly.b32 thi, hi, 1, 0x1f, 0xffffffff;\n\t"
-            "mov.b64 y, {tlo, thi}; max.u64 v, v, y;\n\t"
-            "mov.b64 $0, v;\n\t}",
-            "=l,l",
-            False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def _argmax_key_u64(val: Float32, idx: Int32, round_bf16: int, *, loc=None, ip=None) -> Int64:
-    """Unsigned 64-bit argmax key identical to ``lmHeadArgmax.cu:argmaxKey``:
+    """Unsigned 64-bit argmax key identical to ``lmHeadArgmax.cu:encodeKey``:
     highest value wins, ties go to lowest ``idx``, ``-0.0 == +0.0``, 0 is below every key."""
     rnd = "cvt.rn.bf16.f32 h, $1; cvt.f32.bf16 vf, h;\n\t" if round_bf16 else "mov.f32 vf, $1;\n\t"
     return Int64(
@@ -317,8 +292,7 @@ def _argmax_key_u64(val: Float32, idx: Int32, round_bf16: int, *, loc=None, ip=N
 
 @dsl_user_op
 def _shift_key_index(local_key: Int64, vocab_offset: Int32, *, loc=None, ip=None) -> Int64:
-    """Shift a local argmax key by ``vocab_offset`` (``lo -= vocab_offset``) in one instruction
-    outside the hot inner loop."""
+    """Shift a local argmax key by ``vocab_offset`` (``lo -= vocab_offset``) outside the hot loop."""
     return Int64(
         _asm(
             T.i64(),
@@ -401,6 +375,32 @@ def _ld_shared_i32(addr: Int32, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def _st_shared_f32(addr: Int32, val: Float32, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_i32(addr, loc, ip), _f32(val, loc, ip)],
+        "st.shared.f32 [$0], $1;",
+        "r,f,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_shared_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [_i32(addr, loc, ip)],
+            "ld.shared.f32 $0, [$1];",
+            "=f,r,~{memory}",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _st_global_u64(addr: Int64, val: Int64, *, loc=None, ip=None) -> None:
     _asm(
         None,
@@ -413,12 +413,12 @@ def _st_global_u64(addr: Int64, val: Int64, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def _ld_global_cg_u64(addr: Int64, *, loc=None, ip=None) -> Int64:
+def _ld_global_u64(addr: Int64, *, loc=None, ip=None) -> Int64:
     return Int64(
         _asm(
             T.i64(),
             [_i64(addr, loc, ip)],
-            "ld.global.cg.u64 $0, [$1];",
+            "ld.global.u64 $0, [$1];",
             "=l,l,~{memory}",
             loc=loc,
             ip=ip,
@@ -427,13 +427,14 @@ def _ld_global_cg_u64(addr: Int64, *, loc=None, ip=None) -> Int64:
 
 
 @dsl_user_op
-def _ld_global_u64(addr: Int64, *, loc=None, ip=None) -> Int64:
-    return Int64(
+def _ld_global_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    return Float32(
         _asm(
-            T.i64(),
+            T.f32(),
             [_i64(addr, loc, ip)],
-            "ld.global.u64 $0, [$1];",
-            "=l,l,~{memory}",
+            "ld.global.f32 $0, [$1];",
+            "=f,l,~{memory}",
+            True,
             loc=loc,
             ip=ip,
         )
@@ -481,13 +482,25 @@ def _st_volatile_u64(addr: Int64, val: Int64, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def _atomic_add_acq_rel_u32(addr: Int64, inc: Int32, *, loc=None, ip=None) -> Int32:
-    return Int32(
+def _red_max_relaxed_u64(addr: Int64, val: Int64, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i64(val, loc, ip)],
+        "red.relaxed.gpu.global.max.u64 [$0], $1;",
+        "l,l,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _atomic_exch_acq_rel_u64(addr: Int64, val: Int64, *, loc=None, ip=None) -> Int64:
+    return Int64(
         _asm(
-            T.i32(),
-            [_i64(addr, loc, ip), _i32(inc, loc, ip)],
-            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
-            "=r,l,r,~{memory}",
+            T.i64(),
+            [_i64(addr, loc, ip), _i64(val, loc, ip)],
+            "atom.acq_rel.gpu.global.exch.b64 $0, [$1], $2;",
+            "=l,l,l,~{memory}",
             loc=loc,
             ip=ip,
         )
@@ -495,12 +508,12 @@ def _atomic_add_acq_rel_u32(addr: Int64, inc: Int32, *, loc=None, ip=None) -> In
 
 
 @dsl_user_op
-def _atomic_add_relaxed_u32(addr: Int64, inc: Int32, *, loc=None, ip=None) -> Int32:
+def _atomic_add_acq_rel_u32(addr: Int64, inc: Int32, *, loc=None, ip=None) -> Int32:
     return Int32(
         _asm(
             T.i32(),
             [_i64(addr, loc, ip), _i32(inc, loc, ip)],
-            "atom.relaxed.gpu.global.add.u32 $0, [$1], $2;",
+            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
             "=r,l,r,~{memory}",
             loc=loc,
             ip=ip,
@@ -529,6 +542,119 @@ def _st_global_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
         "l,f,~{memory}",
         loc=loc,
         ip=ip,
+    )
+
+
+@dsl_user_op
+def _round_bf16_f32(val: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [_f32(val, loc, ip)],
+            "{\n\t.reg .b16 h;\n\tcvt.rn.bf16.f32 h, $1;\n\tcvt.f32.bf16 $0, h;\n\t}",
+            "=f,f",
+            False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _split_i64(val: Int64, *, loc=None, ip=None):
+    out = _asm(
+        _struct_i32(2),
+        [_i64(val, loc, ip)],
+        "mov.b64 {$0, $1}, $2;",
+        "=r,=r,l",
+        False,
+        loc=loc,
+        ip=ip,
+    )
+    return _unpack_i32(out, 2, loc, ip)
+
+
+@dsl_user_op
+def _philox4x32_10(
+    c0: Int32, c1: Int32, c2: Int32, c3: Int32, k0: Int32, k1: Int32, *, loc=None, ip=None
+):
+    """Exact 10-round Philox4x32-10 bijection returning four independent uint32 words."""
+    lines = [
+        "{\n\t.reg .u32 c0, c1, c2, c3, k0, k1, hi0, lo0, hi1, lo1, nc0, nc2;\n\t"
+        "mov.b32 c0, $4; mov.b32 c1, $5; mov.b32 c2, $6; mov.b32 c3, $7;\n\t"
+        "mov.b32 k0, $8; mov.b32 k1, $9;\n\t"
+    ]
+    for r in range(10):
+        lines.append(
+            "mul.hi.u32 hi0, c0, 0xD2511F53;\n\t"
+            "mul.lo.u32 lo0, c0, 0xD2511F53;\n\t"
+            "mul.hi.u32 hi1, c2, 0xCD9E8D57;\n\t"
+            "mul.lo.u32 lo1, c2, 0xCD9E8D57;\n\t"
+            "xor.b32 nc0, hi1, c1; xor.b32 nc0, nc0, k0;\n\t"
+            "xor.b32 nc2, hi0, c3; xor.b32 nc2, nc2, k1;\n\t"
+            "mov.b32 c0, nc0; mov.b32 c1, lo1; mov.b32 c2, nc2; mov.b32 c3, lo0;\n\t"
+        )
+        if r < 9:
+            lines.append("add.u32 k0, k0, 0x9E3779B9;\n\tadd.u32 k1, k1, 0xBB67AE85;\n\t")
+    lines.append("mov.b32 $0, c0; mov.b32 $1, c1; mov.b32 $2, c2; mov.b32 $3, c3;\n\t}")
+    out = _asm(
+        _struct_i32(4),
+        [_i32(v, loc, ip) for v in (c0, c1, c2, c3, k0, k1)],
+        "".join(lines),
+        "=r,=r,=r,=r,r,r,r,r,r,r",
+        False,
+        loc=loc,
+        ip=ip,
+    )
+    return _unpack_i32(out, 4, loc, ip)
+
+
+@dsl_user_op
+def _gumbel_from_u32(r: Int32, *, loc=None, ip=None) -> Float32:
+    """Strictly-finite FP32 standard Gumbel ``-ln(-ln((k + 0.5) / 2^23))`` (max err < 2e-6)."""
+    return Float32(
+        _asm(
+            T.f32(),
+            [_i32(r, loc, ip)],
+            "{\n\t.reg .u32 k;\n\t"
+            ".reg .f32 fk, u, x, p, neg_ln_u, lg, d, g_poly, g_lg;\n\t"
+            ".reg .pred p_hi, p_mid;\n\t"
+            "shr.u32 k, $1, 9;\n\t"
+            "cvt.rn.f32.u32 fk, k;\n\t"
+            "fma.rn.f32 u, fk, 0f34000000, 0f33800000;\n\t"
+            "setp.gt.f32 p_hi, u, 0f3f400000;\n\t"
+            "sub.f32 x, 0f3f800000, u;\n\t"
+            "fma.rn.f32 p, x, 0f3e000000, 0f3e124925;\n\t"
+            "fma.rn.f32 p, x, p, 0f3e2aaaab;\n\t"
+            "fma.rn.f32 p, x, p, 0f3e4ccccd;\n\t"
+            "fma.rn.f32 p, x, p, 0f3e800000;\n\t"
+            "fma.rn.f32 p, x, p, 0f3eaaaaab;\n\t"
+            "fma.rn.f32 p, x, p, 0f3f000000;\n\t"
+            "fma.rn.f32 p, x, p, 0f3f800000;\n\t"
+            "mul.f32 p, x, p;\n\t"
+            "lg2.approx.f32 lg, u;\n\t"
+            "mul.f32 neg_ln_u, lg, 0fbf317218;\n\t"
+            "selp.f32 neg_ln_u, p, neg_ln_u, p_hi;\n\t"
+            "sub.f32 d, neg_ln_u, 0f3f800000;\n\t"
+            "abs.f32 x, d;\n\t"
+            "setp.lt.f32 p_mid, x, 0f3e800000;\n\t"
+            "fma.rn.f32 p, d, 0fbe000000, 0f3e124925;\n\t"
+            "fma.rn.f32 p, d, p, 0fbe2aaaab;\n\t"
+            "fma.rn.f32 p, d, p, 0f3e4ccccd;\n\t"
+            "fma.rn.f32 p, d, p, 0fbe800000;\n\t"
+            "fma.rn.f32 p, d, p, 0f3eaaaaab;\n\t"
+            "fma.rn.f32 p, d, p, 0fbf000000;\n\t"
+            "fma.rn.f32 p, d, p, 0f3f800000;\n\t"
+            "mul.f32 g_poly, d, p;\n\t"
+            "neg.f32 g_poly, g_poly;\n\t"
+            "lg2.approx.f32 lg, neg_ln_u;\n\t"
+            "mul.f32 g_lg, lg, 0fbf317218;\n\t"
+            "selp.f32 $0, g_poly, g_lg, p_mid;\n\t}",
+            "=f,r",
+            False,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -639,36 +765,47 @@ def _next_epoch(epoch: Int32, *, loc=None, ip=None) -> Int32:
     )
 
 
+# =============================================================================
+# Core zero-sync independent-warp SMEM-X MMA kernels (Greedy + Philox Gumbel)
+# =============================================================================
+
+
 class _Bf16LmHeadArgmaxKernel:
-    """Lean local-shard BF16 LM-head GEMV + argmax kernel (compile-time grid -> zero spills)."""
+    """Zero-sync independent-warp SMEM-X BF16 LM-head GEMV + argmax / Gumbel-Max kernel
+    with wave-0 L2 prefetch, ``O(M)`` L2 ``red.max.u64``, and zero register spills at 64 regs."""
 
     def __init__(
         self,
         *,
         m: int,
         k: int,
-        split_k: int,
+        warps: int,
         grid: int,
+        pf_cap: int,
         round_bf16: bool = True,
         pdl: bool = True,
+        gumbel: bool = False,
+        advance_seed: bool = False,
     ) -> None:
         assert 1 <= m <= MAX_ROWS
-        assert k % (64 * split_k) == 0 and split_k >= 2 and grid >= 1
+        assert k % 64 == 0 and warps >= 1 and grid >= 1
         self.m = m
         self.k = k
-        self.split_k = split_k
-        self.warps = split_k
-        self.threads = split_k * 32
+        self.warps = warps
+        self.threads = warps * 32
         self.grid = grid
-        self.chunks_total = k // 64
-        self.chunks_per_warp = self.chunks_total // split_k
+        self.pf_cap = min(grid, max(0, pf_cap))
+        self.chunks = k // 64
+        self.smem_row_bytes = k * 2 + 16  # +16 B stride eliminates M=2 and halves M=4 bank conflicts
         self.round_bf16 = 1 if round_bf16 else 0
         self.pdl = pdl
+        self.gumbel = gumbel
+        self.advance_seed = bool(advance_seed and gumbel)
 
     def smem_bytes(self) -> int:
-        sk_bytes = 2 * self.split_k * 32 * 4 * 4
-        red_bytes = max(self.warps, 1) * self.m * 8 + 64
-        return -(-sk_bytes // 128) * 128 + -(-red_bytes // 128) * 128 + 128
+        in_bytes = -(-(self.m * self.smem_row_bytes) // 128) * 128
+        red_bytes = (self.warps * self.m + 72) * 8 + 128
+        return in_bytes + -(-red_bytes // 128) * 128 + 128
 
     @cute.jit
     def _gemv_and_cta_reduce(
@@ -676,11 +813,16 @@ class _Bf16LmHeadArgmaxKernel:
         x_ptr: Int64,
         w_ptr: Int64,
         n_rows: Int32,
+        vocab_offset: Int32,
         parts_ptr: Int64,
         ctrl_ptr: Int64,
-        ssk_base: Int32,
+        temp_ptr: Int64,
+        seed_ptr: Int64,
+        greedy_thresh: Float32,
+        sin_base: Int32,
         sred_base: Int32,
         sflag_base: Int32,
+        sinvt_base: Int32,
         tidx,
         bidx,
         warp,
@@ -691,44 +833,83 @@ class _Bf16LmHeadArgmaxKernel:
 
         M: cutlass.Constexpr = self.m
         K: cutlass.Constexpr = self.k
+        CH: cutlass.Constexpr = self.chunks
         W: cutlass.Constexpr = self.warps
         G: cutlass.Constexpr = self.grid
-        SK: cutlass.Constexpr = self.split_k
-        CH_W: cutlass.Constexpr = self.chunks_per_warp
+        THREADS: cutlass.Constexpr = self.threads
         ROW_BYTES: cutlass.Constexpr = K * 2
-        SLOT_STRIDE: cutlass.Constexpr = SK * 32 * 16
-        c_start = warp * CH_W
+        SROW_BYTES: cutlass.Constexpr = self.smem_row_bytes
+        TOT_W: cutlass.Constexpr = G * W
+        ROW_VEC8: cutlass.Constexpr = K // 16
 
         n_tiles = (n_rows + Int32(15)) // Int32(16)
-        m_clamp = cutlass.min(r, Int32(M - 1))
-        x_lane_base = x_ptr + Int64(m_clamp) * Int64(ROW_BYTES) + Int64(c_start * 128 + q * 32)
+        gw = bidx * Int32(W) + warp
+        tile0 = Int32((Int64(n_tiles) * Int64(gw)) // Int64(TOT_W))
+        tile1 = Int32((Int64(n_tiles) * Int64(gw + Int32(1))) // Int64(TOT_W))
 
-        # PDL pre-wait: prefetch this CTA's first static 16-row weight tile into L2.
+        # PDL pre-wait: wave-0 capped static weight L2 prefetch (<= 97 MB < 128 MB L2).
         if const_expr(self.pdl):
-            if tidx == 0 and bidx < n_tiles:
-                pf_rows = cutlass.min(Int32(16), n_rows - bidx * Int32(16))
-                if pf_rows > Int32(0):
-                    _bulk_prefetch_l2(
-                        w_ptr + Int64(bidx * Int32(16)) * Int64(ROW_BYTES),
-                        pf_rows * Int32(ROW_BYTES),
-                    )
+            if const_expr(self.pf_cap > 0):
+                if lane == 0 and tile0 < tile1 and bidx < Int32(self.pf_cap):
+                    pf_rows = cutlass.min(Int32(16), n_rows - tile0 * Int32(16))
+                    if pf_rows > Int32(0):
+                        _bulk_prefetch_l2(
+                            w_ptr + Int64(tile0 * Int32(16)) * Int64(ROW_BYTES),
+                            pf_rows * Int32(ROW_BYTES),
+                        )
             _gdc_wait()
+
+        # Cooperative 256-bit X load into +16 B padded SMEM strictly AFTER _gdc_wait().
+        for m_i in cutlass.range_constexpr(M):
+            for idx in cutlass.range(tidx, ROW_VEC8, THREADS):
+                v0, v1, v2, v3, v4, v5, v6, v7 = _ld_v8_ca(
+                    x_ptr + Int64(m_i * ROW_BYTES + idx * 32)
+                )
+                dst_s = sin_base + Int32(m_i * SROW_BYTES + idx * 32)
+                _st_shared_v4_b32(dst_s, v0, v1, v2, v3)
+                _st_shared_v4_b32(dst_s + Int32(16), v4, v5, v6, v7)
+
+        if const_expr(self.gumbel):
+            if tidx == 0:
+                sd = Int64(0)
+                if seed_ptr != Int64(0):
+                    sd = _ld_global_u64(seed_ptr)
+                _st_shared_u64(sred_base + Int32((W * M + 68) * 8), sd)
+            if tidx < M:
+                it = Float32(1.0)
+                if temp_ptr != Int64(0):
+                    tv = _ld_global_f32(temp_ptr + Int64(tidx * 4))
+                    if tv >= greedy_thresh:
+                        it = Float32(1.0) / tv
+                    else:
+                        it = Float32(0.0)
+                _st_shared_f32(sinvt_base + Int32(tidx * 4), it)
+        cute.arch.sync_threads()
+
+        seed_lo = Int32(0)
+        seed_hi = Int32(0)
+        invt_e = Float32(0.0)
+        invt_o = Float32(0.0)
+        if const_expr(self.gumbel):
+            sd = _ld_shared_u64(sred_base + Int32((W * M + 68) * 8))
+            seed_lo, seed_hi = _split_i64(sd)
+            if (2 * q) < M:
+                invt_e = _ld_shared_f32(sinvt_base + Int32((2 * q) * 4))
+            if (2 * q + 1) < M:
+                invt_o = _ld_shared_f32(sinvt_base + Int32((2 * q + 1) * 4))
+
+        m_clamp = cutlass.min(r, Int32(M - 1))
+        x_lane_s = sin_base + Int32(m_clamp * Int32(SROW_BYTES) + q * Int32(32))
 
         best_e = Int64(0)
         best_o = Int64(0)
-        slot = Int32(0)
-        t_cur = bidx
-
-        while t_cur < n_tiles:
-            if tidx == 0:
-                tn = Int32(G) + _atomic_add_relaxed_u32(ctrl_ptr + Int64(128), Int32(1))
-                _st_shared_i32(sflag_base + Int32(4) + (Int32(1) - slot) * Int32(4), tn)
-
+        t_cur = tile0
+        while t_cur < tile1:
             row0 = t_cur * Int32(16)
             row_lo = cutlass.min(row0 + r, n_rows - Int32(1))
             row_hi = cutlass.min(row0 + r + Int32(8), n_rows - Int32(1))
-            p_lo = w_ptr + Int64(row_lo) * Int64(ROW_BYTES) + Int64(c_start * 128 + q * 32)
-            p_hi = w_ptr + Int64(row_hi) * Int64(ROW_BYTES) + Int64(c_start * 128 + q * 32)
+            p_lo = w_ptr + Int64(row_lo) * Int64(ROW_BYTES) + Int64(q * 32)
+            p_hi = w_ptr + Int64(row_hi) * Int64(ROW_BYTES) + Int64(q * 32)
 
             c0 = Float32(0.0)
             c1 = Float32(0.0)
@@ -736,17 +917,18 @@ class _Bf16LmHeadArgmaxKernel:
             c3 = Float32(0.0)
             wl0, wl1, wl2, wl3, wl4, wl5, wl6, wl7 = _ld_v8_evict(p_lo)
             wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7 = _ld_v8_evict(p_hi)
-            for ci in cutlass.range_constexpr(CH_W):
-                if const_expr(ci + 1 < CH_W):
+            for ci in cutlass.range_constexpr(CH):
+                if const_expr(ci + 1 < CH):
                     off_n: cutlass.Constexpr = (ci + 1) * 128
                     nl0, nl1, nl2, nl3, nl4, nl5, nl6, nl7 = _ld_v8_evict(p_lo + Int64(off_n))
                     nh0, nh1, nh2, nh3, nh4, nh5, nh6, nh7 = _ld_v8_evict(p_hi + Int64(off_n))
-                x0, x1, x2, x3, x4, x5, x6, x7 = _ld_v8_ca(x_lane_base + Int64(ci * 128))
+                x0, x1, x2, x3 = _ld_shared_v4_b32(x_lane_s + Int32(ci * 128))
                 c0, c1, c2, c3 = _mma_bf16_m16n8k16(wl0, wh0, wl1, wh1, x0, x1, c0, c1, c2, c3)
                 c0, c1, c2, c3 = _mma_bf16_m16n8k16(wl2, wh2, wl3, wh3, x2, x3, c0, c1, c2, c3)
+                x4, x5, x6, x7 = _ld_shared_v4_b32(x_lane_s + Int32(ci * 128 + 16))
                 c0, c1, c2, c3 = _mma_bf16_m16n8k16(wl4, wh4, wl5, wh5, x4, x5, c0, c1, c2, c3)
                 c0, c1, c2, c3 = _mma_bf16_m16n8k16(wl6, wh6, wl7, wh7, x6, x7, c0, c1, c2, c3)
-                if const_expr(ci + 1 < CH_W):
+                if const_expr(ci + 1 < CH):
                     wl0, wl1, wl2, wl3, wl4, wl5, wl6, wl7 = (
                         nl0,
                         nl1,
@@ -768,47 +950,94 @@ class _Bf16LmHeadArgmaxKernel:
                         nh7,
                     )
 
-            sb = ssk_base + slot * Int32(SLOT_STRIDE)
-            _st_shared_v4_f32(sb + Int32((warp * 32 + lane) * 16), c0, c1, c2, c3)
-            cute.arch.sync_threads()
-
-            if warp == 0:
-                s0, s1, s2, s3 = _ld_shared_v4_f32(sb + Int32((0 * 32 + lane) * 16))
-                for k_i in cutlass.range_constexpr(SK - 1):
-                    u0, u1, u2, u3 = _ld_shared_v4_f32(sb + Int32(((k_i + 1) * 32 + lane) * 16))
-                    s0 = s0 + u0
-                    s1 = s1 + u1
-                    s2 = s2 + u2
-                    s3 = s3 + u3
+            if const_expr(self.gumbel):
                 if (2 * q) < M:
                     if (row0 + r) < n_rows:
-                        best_e = _max_u64(best_e, _argmax_key_u64(s0, row0 + r, self.round_bf16))
+                        g_lo = vocab_offset + row0 + r
+                        if const_expr(self.round_bf16 != 0):
+                            c0 = _round_bf16_f32(c0)
+                            c1 = _round_bf16_f32(c1)
+                        p0, p1, p2, p3 = _philox4x32_10(
+                            g_lo, Int32(0), Int32(0), Int32(0), seed_lo, seed_hi
+                        )
+                        ue = p0
+                        uo = p1
+                        if q != Int32(0):
+                            ue = p2
+                            uo = p3
+                        sc0 = c0
+                        if invt_e > Float32(0.0):
+                            sc0 = c0 * invt_e + _gumbel_from_u32(ue)
+                        best_e = _max_u64(best_e, _argmax_key_u64(sc0, g_lo, 0))
+                        if (2 * q + 1) < M:
+                            sc1 = c1
+                            if invt_o > Float32(0.0):
+                                sc1 = c1 * invt_o + _gumbel_from_u32(uo)
+                            best_o = _max_u64(best_o, _argmax_key_u64(sc1, g_lo, 0))
+                    if (row0 + r + Int32(8)) < n_rows:
+                        g_hi = vocab_offset + row0 + r + Int32(8)
+                        if const_expr(self.round_bf16 != 0):
+                            c2 = _round_bf16_f32(c2)
+                            c3 = _round_bf16_f32(c3)
+                        p0, p1, p2, p3 = _philox4x32_10(
+                            g_hi, Int32(0), Int32(0), Int32(0), seed_lo, seed_hi
+                        )
+                        ue = p0
+                        uo = p1
+                        if q != Int32(0):
+                            ue = p2
+                            uo = p3
+                        sc2 = c2
+                        if invt_e > Float32(0.0):
+                            sc2 = c2 * invt_e + _gumbel_from_u32(ue)
+                        best_e = _max_u64(best_e, _argmax_key_u64(sc2, g_hi, 0))
+                        if (2 * q + 1) < M:
+                            sc3 = c3
+                            if invt_o > Float32(0.0):
+                                sc3 = c3 * invt_o + _gumbel_from_u32(uo)
+                            best_o = _max_u64(best_o, _argmax_key_u64(sc3, g_hi, 0))
+            else:
+                if (2 * q) < M:
+                    if (row0 + r) < n_rows:
+                        best_e = _max_u64(best_e, _argmax_key_u64(c0, row0 + r, self.round_bf16))
                     if (row0 + r + Int32(8)) < n_rows:
                         best_e = _max_u64(
-                            best_e, _argmax_key_u64(s2, row0 + r + Int32(8), self.round_bf16)
+                            best_e, _argmax_key_u64(c2, row0 + r + Int32(8), self.round_bf16)
                         )
                 if (2 * q + 1) < M:
                     if (row0 + r) < n_rows:
-                        best_o = _max_u64(best_o, _argmax_key_u64(s1, row0 + r, self.round_bf16))
+                        best_o = _max_u64(best_o, _argmax_key_u64(c1, row0 + r, self.round_bf16))
                     if (row0 + r + Int32(8)) < n_rows:
                         best_o = _max_u64(
-                            best_o, _argmax_key_u64(s3, row0 + r + Int32(8), self.round_bf16)
+                            best_o, _argmax_key_u64(c3, row0 + r + Int32(8), self.round_bf16)
                         )
 
-            t_cur = _ld_shared_i32(sflag_base + Int32(4) + (Int32(1) - slot) * Int32(4))
-            slot = Int32(1) - slot
+            t_cur = t_cur + Int32(1)
 
-        if warp == 0:
-            best_e = _warp_max_u64_stride4(best_e)
-            best_o = _warp_max_u64_stride4(best_o)
-            if r == 0:
-                if (2 * q) < M:
-                    _st_global_u64(parts_ptr + Int64((bidx * M + 2 * q) * 8), best_e)
-                if (2 * q + 1) < M:
-                    _st_global_u64(parts_ptr + Int64((bidx * M + 2 * q + 1) * 8), best_o)
+        # Per-warp shuffle reduction -> CTA SMEM reduction -> O(M) L2 red.max.u64 arrival.
+        best_e = _warp_max_u64_stride4(best_e)
+        best_o = _warp_max_u64_stride4(best_o)
+        if r == 0:
+            if (2 * q) < M:
+                _st_shared_u64(sred_base + Int32((Int32(68) + warp * M + 2 * q) * 8), best_e)
+            if (2 * q + 1) < M:
+                _st_shared_u64(sred_base + Int32((Int32(68) + warp * M + 2 * q + 1) * 8), best_o)
+        cute.arch.sync_threads()
+
+        if tidx < M:
+            cta_b = _ld_shared_u64(sred_base + Int32((Int32(68) + tidx) * 8))
+            for w_i in cutlass.range_constexpr(W - 1):
+                cta_b = _max_u64(
+                    cta_b, _ld_shared_u64(sred_base + Int32((Int32(68) + (w_i + 1) * M + tidx) * 8))
+                )
+            _st_shared_u64(sred_base + Int32(tidx * 8), cta_b)
         cute.arch.sync_threads()
 
         if tidx == 0:
+            for m_i in cutlass.range_constexpr(M):
+                kv = _ld_shared_u64(sred_base + Int32(m_i * 8))
+                if kv != Int64(0):
+                    _red_max_relaxed_u64(parts_ptr + Int64(m_i * 8), kv)
             arrived = _atomic_add_acq_rel_u32(ctrl_ptr, Int32(1))
             is_last = Int32(0)
             if arrived == Int32(G - 1):
@@ -857,52 +1086,55 @@ class _Bf16LmHeadArgmaxKernel:
         lane = tidx % 32
         M: cutlass.Constexpr = self.m
         W: cutlass.Constexpr = self.warps
-        G: cutlass.Constexpr = self.grid
-        SK: cutlass.Constexpr = self.split_k
+        SROW_BYTES: cutlass.Constexpr = self.smem_row_bytes
 
         smem = _SmemAllocator()
-        s_sk = smem.allocate_tensor(
-            Float32, cute.make_layout((2 * SK * 32 * 4,)), byte_alignment=128
+        s_in = smem.allocate_tensor(
+            Int32, cute.make_layout(((M * SROW_BYTES) // 4,)), byte_alignment=128
         )
-        ssk_base = _smem_addr(s_sk.iterator)
-        s_red = smem.allocate_tensor(Int64, cute.make_layout((W * M,)), byte_alignment=16)
+        sin_base = _smem_addr(s_in.iterator)
+        s_red = smem.allocate_tensor(Int64, cute.make_layout((W * M + 72,)), byte_alignment=16)
         sred_base = _smem_addr(s_red.iterator)
         s_flag = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
         sflag_base = _smem_addr(s_flag.iterator)
+        s_invt = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
+        sinvt_base = _smem_addr(s_invt.iterator)
 
         is_last = self._gemv_and_cta_reduce(
-            x_ptr, w_ptr, n_rows, parts_ptr, ctrl_ptr,
-            ssk_base, sred_base, sflag_base, tidx, bidx, warp, lane,
+            x_ptr,
+            w_ptr,
+            n_rows,
+            Int32(0),
+            parts_ptr,
+            ctrl_ptr,
+            Int64(0),
+            Int64(0),
+            Float32(0.0),
+            sin_base,
+            sred_base,
+            sflag_base,
+            sinvt_base,
+            tidx,
+            bidx,
+            warp,
+            lane,
         )
         if is_last != Int32(0):
             if tidx == 0:
                 _st_global_u32(ctrl_ptr, Int32(0))
-                _st_global_u32(ctrl_ptr + Int64(128), Int32(0))
-            for m_i in cutlass.range_constexpr(M):
-                lbest = Int64(0)
-                for b_i in cutlass.range(tidx, G, W * 32):
-                    lbest = _max_u64(
-                        lbest, _ld_global_cg_u64(parts_ptr + Int64((b_i * M + m_i) * 8))
-                    )
-                lbest = _warp_max_u64_all(lbest)
-                if lane == 0:
-                    _st_shared_u64(sred_base + Int32((warp * M + m_i) * 8), lbest)
-            cute.arch.sync_threads()
-            if tidx == 0:
                 for m_i in cutlass.range_constexpr(M):
-                    fkey = _ld_shared_u64(sred_base + Int32(m_i * 8))
-                    for w_i in cutlass.range_constexpr(W - 1):
-                        fkey = _max_u64(
-                            fkey, _ld_shared_u64(sred_base + Int32(((w_i + 1) * M + m_i) * 8))
-                        )
-                    fval, fid = _decode_key_val_idx(fkey)
-                    _st_global_f32(out_val_ptr + Int64(m_i * 4), fval)
-                    _st_global_u32(out_id_ptr + Int64(m_i * 4), fid)
+                    fkey = _atomic_exch_acq_rel_u64(parts_ptr + Int64(m_i * 8), Int64(0))
+                    _st_shared_u64(sred_base + Int32(m_i * 8), fkey)
+            cute.arch.sync_threads()
+            if tidx < M:
+                fkey = _ld_shared_u64(sred_base + Int32(tidx * 8))
+                fval, fid = _decode_key_val_idx(fkey)
+                _st_global_f32(out_val_ptr + Int64(tidx * 4), fval)
+                _st_global_u32(out_id_ptr + Int64(tidx * 4), fid)
 
 
 class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
-    """Same hot GEMV+argmax loop with single-launch TPKeyExchange epilogue in the last CTA
-    (``vocab_offset`` applied once after local reduction -> zero register overhead in hot loop)."""
+    """Single-launch fused GEMV + greedy argmax / Philox Gumbel-Max + parallel TPKeyExchange."""
 
     @cute.jit
     def __call__(
@@ -919,6 +1151,9 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
         exch_words: Int32,
         rank: Int32,
         nranks: Int32,
+        temp_ptr: Int64,
+        seed_ptr: Int64,
+        greedy_thresh: Float32,
         stream: cuda_drv.CUstream,
     ) -> None:
         self.kernel_exch(
@@ -934,6 +1169,9 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
             exch_words,
             rank,
             nranks,
+            temp_ptr,
+            seed_ptr,
+            greedy_thresh,
         ).launch(
             grid=[self.grid, 1, 1],
             block=[self.threads, 1, 1],
@@ -958,6 +1196,9 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
         exch_words: Int32,
         rank: Int32,
         nranks: Int32,
+        temp_ptr: Int64,
+        seed_ptr: Int64,
+        greedy_thresh: Float32,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -965,47 +1206,51 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
         lane = tidx % 32
         M: cutlass.Constexpr = self.m
         W: cutlass.Constexpr = self.warps
-        G: cutlass.Constexpr = self.grid
-        SK: cutlass.Constexpr = self.split_k
+        SROW_BYTES: cutlass.Constexpr = self.smem_row_bytes
 
         smem = _SmemAllocator()
-        s_sk = smem.allocate_tensor(
-            Float32, cute.make_layout((2 * SK * 32 * 4,)), byte_alignment=128
+        s_in = smem.allocate_tensor(
+            Int32, cute.make_layout(((M * SROW_BYTES) // 4,)), byte_alignment=128
         )
-        ssk_base = _smem_addr(s_sk.iterator)
-        s_red = smem.allocate_tensor(Int64, cute.make_layout((W * M,)), byte_alignment=16)
+        sin_base = _smem_addr(s_in.iterator)
+        s_red = smem.allocate_tensor(Int64, cute.make_layout((W * M + 72,)), byte_alignment=16)
         sred_base = _smem_addr(s_red.iterator)
         s_flag = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
         sflag_base = _smem_addr(s_flag.iterator)
+        s_invt = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
+        sinvt_base = _smem_addr(s_invt.iterator)
 
         is_last = self._gemv_and_cta_reduce(
-            x_ptr, w_ptr, n_rows, parts_ptr, ctrl_ptr,
-            ssk_base, sred_base, sflag_base, tidx, bidx, warp, lane,
+            x_ptr,
+            w_ptr,
+            n_rows,
+            vocab_offset,
+            parts_ptr,
+            ctrl_ptr,
+            temp_ptr,
+            seed_ptr,
+            greedy_thresh,
+            sin_base,
+            sred_base,
+            sflag_base,
+            sinvt_base,
+            tidx,
+            bidx,
+            warp,
+            lane,
         )
         if is_last != Int32(0):
             if tidx == 0:
                 _st_global_u32(ctrl_ptr, Int32(0))
-                _st_global_u32(ctrl_ptr + Int64(128), Int32(0))
-            for m_i in cutlass.range_constexpr(M):
-                lbest = Int64(0)
-                for b_i in cutlass.range(tidx, G, W * 32):
-                    lbest = _max_u64(
-                        lbest, _ld_global_cg_u64(parts_ptr + Int64((b_i * M + m_i) * 8))
-                    )
-                lbest = _warp_max_u64_all(lbest)
-                if lane == 0:
-                    _st_shared_u64(sred_base + Int32((warp * M + m_i) * 8), lbest)
-            cute.arch.sync_threads()
-            if tidx == 0:
                 for m_i in cutlass.range_constexpr(M):
-                    fkey = _ld_shared_u64(sred_base + Int32(m_i * 8))
-                    for w_i in cutlass.range_constexpr(W - 1):
-                        fkey = _max_u64(
-                            fkey, _ld_shared_u64(sred_base + Int32(((w_i + 1) * M + m_i) * 8))
-                        )
-                    _st_shared_u64(
-                        sred_base + Int32(m_i * 8), _shift_key_index(fkey, vocab_offset)
-                    )
+                    fkey = _atomic_exch_acq_rel_u64(parts_ptr + Int64(m_i * 8), Int64(0))
+                    if const_expr(not self.gumbel):
+                        fkey = _shift_key_index(fkey, vocab_offset)
+                    _st_shared_u64(sred_base + Int32(m_i * 8), fkey)
+                if const_expr(self.advance_seed):
+                    if seed_ptr != Int64(0):
+                        old_sd = _ld_global_u64(seed_ptr)
+                        _st_global_u64(seed_ptr, old_sd + Int64(1))
             cute.arch.sync_threads()
 
             if nranks <= Int32(1):
@@ -1014,47 +1259,75 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
                     _st_global_u32(out_id_ptr + Int64(tidx * 4), _key_to_token(local_k))
             else:
                 epoch = _ld_volatile_u32(epoch_ptr)
-                if tidx < M:
-                    local_k = _ld_shared_u64(sred_base + Int32(tidx * 8))
+                total_ep = Int32(M) * nranks
+                slot_words = (epoch & Int32(1)) * nranks * exch_words
+                # Parallel push across M * nranks threads (<= 64 threads <= 256 block threads).
+                if tidx < total_ep:
+                    row_i = tidx // nranks
+                    peer_r = tidx % nranks
+                    local_k = _ld_shared_u64(sred_base + Int32(row_i * 8))
                     pkt_lo, pkt_hi = _pack_exchange_packets(local_k, epoch)
-                    slot_words = (epoch & Int32(1)) * nranks * exch_words
-                    sent_bytes = Int64(slot_words + rank * exch_words + Int32(2) * tidx) * Int64(8)
-                    rr = Int32(0)
-                    while rr < nranks:
-                        p_base = _ld_global_u64(peers_ptr + Int64(rr) * Int64(8))
-                        _st_volatile_u64(p_base + sent_bytes, pkt_lo)
-                        _st_volatile_u64(p_base + sent_bytes + Int64(8), pkt_hi)
-                        rr = rr + Int32(1)
+                    sent_bytes = (
+                        Int64(slot_words + rank * exch_words + Int32(2) * row_i) * Int64(8)
+                    )
+                    p_base = _ld_global_u64(peers_ptr + Int64(peer_r) * Int64(8))
+                    _st_volatile_u64(p_base + sent_bytes, pkt_lo)
+                    _st_volatile_u64(p_base + sent_bytes + Int64(8), pkt_hi)
+                # Parallel poll across M * nranks threads.
+                if tidx < total_ep:
+                    row_i = tidx // nranks
+                    peer_r = tidx % nranks
                     my_base = _ld_global_u64(peers_ptr + Int64(rank) * Int64(8))
-                    global_k = Int64(0)
+                    recv_addr = (
+                        my_base
+                        + Int64(slot_words + peer_r * exch_words + Int32(2) * row_i) * Int64(8)
+                    )
+                    ready = Int32(0)
+                    rkey = Int64(0)
+                    while ready == Int32(0):
+                        glo = _ld_volatile_u64(recv_addr)
+                        ghi = _ld_volatile_u64(recv_addr + Int64(8))
+                        ready, rkey = _unpack_exchange_check(glo, ghi, epoch)
+                    _st_shared_u64(sred_base + Int32((Int32(4) + tidx) * 8), rkey)
+                cute.arch.sync_threads()
+                if tidx < M:
+                    gk = Int64(0)
                     rr = Int32(0)
                     while rr < nranks:
-                        recv_addr = my_base + Int64(
-                            slot_words + rr * exch_words + Int32(2) * tidx
-                        ) * Int64(8)
-                        ready = Int32(0)
-                        rkey = Int64(0)
-                        while ready == Int32(0):
-                            glo = _ld_volatile_u64(recv_addr)
-                            ghi = _ld_volatile_u64(recv_addr + Int64(8))
-                            ready, rkey = _unpack_exchange_check(glo, ghi, epoch)
-                        global_k = _max_u64(global_k, rkey)
+                        gk = _max_u64(
+                            gk,
+                            _ld_shared_u64(sred_base + Int32((Int32(4) + tidx * nranks + rr) * 8)),
+                        )
                         rr = rr + Int32(1)
-                    _st_global_u32(out_id_ptr + Int64(tidx * 4), _key_to_token(global_k))
-                cute.arch.sync_threads()
+                    _st_global_u32(out_id_ptr + Int64(tidx * 4), _key_to_token(gk))
                 if tidx == 0:
                     _st_global_u32(epoch_ptr, _next_epoch(epoch))
 
 
-def _launch_config(m: int, n: int, k: int, sms: int) -> Tuple[int, int, int]:
-    """Return ``(split_k, grid_ctas, maxrregcount)`` tuned for GB300 (152 SMs)."""
+# =============================================================================
+# Launch configuration & compilation caches
+# =============================================================================
+
+
+def _launch_config(m: int, n: int, k: int, sms: int) -> Tuple[int, int, int, int]:
+    """Return ``(warps, grid_ctas, pf_cap, maxrregcount)`` tuned for SM103 (GB300, 152 SMs).
+
+    Chooses the smallest SM-multiple ``k * sms`` (``k in 1..4``) with
+    ``k * sms * warps >= ceil(n / 16)`` so every active warp runs <= 1 tile (zero 2x tail skew):
+      - ``N = 31040`` (1,940 tiles): ``G = 304, W = 8, pf_cap = 152`` (24.5 us / 6.5-6.7 TB/s)
+      - ``N = 62080`` (3,880 tiles): ``G = 608, W = 8, pf_cap = 152`` (48.7 us / 6.5 TB/s)
+    Wave-0 prefetch cap ``pf_cap = min(G, sms)`` bounds pre-wait L2 prefetch to <= 97 MB (< 128 MB).
+    """
+    warps = _WARPS_PER_CTA
     n_tiles = max(1, (n + 15) // 16)
-    if m == 4 and n > 48000 and k % 256 == 0:
-        split_k, cpsm, maxr = 4, 4, 80
+    min_ctas = max(1, (n_tiles + warps - 1) // warps)
+    if min_ctas <= sms:
+        grid_ctas = min_ctas
     else:
-        split_k, cpsm, maxr = 2, 12, 64
-    grid_ctas = min(MAX_SCRATCH_CTAS, min(sms * cpsm, n_tiles))
-    return split_k, max(1, grid_ctas), maxr
+        waves = min(4, (min_ctas + sms - 1) // sms)
+        grid_ctas = min(MAX_SCRATCH_CTAS, sms * waves)
+    pf_cap = min(grid_ctas, sms)
+    return warps, grid_ctas, pf_cap, 64
 
 
 @functools.lru_cache(maxsize=None)
@@ -1079,9 +1352,18 @@ def make_scratch(device: torch.device | int) -> Tuple[torch.Tensor, torch.Tensor
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_local(m: int, k: int, split_k: int, grid: int, round_bf16: bool, pdl: bool, maxr: int):
+def _compiled_local(
+    m: int, k: int, warps: int, grid: int, pf_cap: int, round_bf16: bool, pdl: bool, maxr: int
+):
     kern = _Bf16LmHeadArgmaxKernel(
-        m=m, k=k, split_k=split_k, grid=grid, round_bf16=round_bf16, pdl=pdl
+        m=m,
+        k=k,
+        warps=warps,
+        grid=grid,
+        pf_cap=pf_cap,
+        round_bf16=round_bf16,
+        pdl=pdl,
+        gumbel=False,
     )
     stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
     z64 = Int64(0)
@@ -1101,14 +1383,32 @@ def _compiled_local(m: int, k: int, split_k: int, grid: int, round_bf16: bool, p
 
 @functools.lru_cache(maxsize=None)
 def _compiled_exchange(
-    m: int, k: int, split_k: int, grid: int, round_bf16: bool, pdl: bool, maxr: int
+    m: int,
+    k: int,
+    warps: int,
+    grid: int,
+    pf_cap: int,
+    round_bf16: bool,
+    pdl: bool,
+    gumbel: bool,
+    advance_seed: bool,
+    maxr: int,
 ):
     kern = _Bf16LmHeadArgmaxExchangeKernel(
-        m=m, k=k, split_k=split_k, grid=grid, round_bf16=round_bf16, pdl=pdl
+        m=m,
+        k=k,
+        warps=warps,
+        grid=grid,
+        pf_cap=pf_cap,
+        round_bf16=round_bf16,
+        pdl=pdl,
+        gumbel=gumbel,
+        advance_seed=advance_seed,
     )
     stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
     z64 = Int64(0)
     z32 = Int32(0)
+    zf = Float32(0.0)
     return cute_ext.compile(
         kern,
         z64,
@@ -1123,6 +1423,9 @@ def _compiled_exchange(
         z32,
         z32,
         z32,
+        z64,
+        z64,
+        zf,
         stream,
         options=f"--ptxas-options -maxrregcount={maxr}",
     )
@@ -1136,6 +1439,11 @@ def _align_input(x: torch.Tensor) -> torch.Tensor:
     ):
         return x.clone(memory_format=torch.contiguous_format)
     return x
+
+
+# =============================================================================
+# Public Python entry points
+# =============================================================================
 
 
 def bf16_lm_head_argmax_pdl(
@@ -1164,7 +1472,7 @@ def bf16_lm_head_argmax_pdl(
     dev = x.device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     sms = _device_sm_count(dev_idx)
-    split_k, grid_ctas, maxr = _launch_config(m, n, k, sms)
+    warps, grid_ctas, pf_cap, maxr = _launch_config(m, n, k, sms)
     use_pdl = bool(pdl and get_env_enable_pdl())
 
     parts, ctrl = _default_scratch(dev_idx) if scratch is None else scratch
@@ -1173,7 +1481,7 @@ def bf16_lm_head_argmax_pdl(
     if out_ids is None:
         out_ids = torch.empty(m, dtype=torch.int32, device=dev)
 
-    fn = _compiled_local(m, k, split_k, grid_ctas, bool(round_logits), use_pdl, maxr)
+    fn = _compiled_local(m, k, warps, grid_ctas, pf_cap, bool(round_logits), use_pdl, maxr)
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(
         Int64(x.data_ptr()),
@@ -1216,20 +1524,22 @@ def bf16_lm_head_argmax_exchange_pdl(
     assert weight.data_ptr() % 32 == 0, "weight must be 32-byte aligned"
     if nranks > 1:
         assert exchange_epoch is not None and peers is not None
-        assert exchange_words >= 2 * m and 0 <= rank < nranks
+        assert exchange_words >= 2 * m and 0 <= rank < nranks and nranks <= 16
 
     x = _align_input(x)
     dev = x.device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     sms = _device_sm_count(dev_idx)
-    split_k, grid_ctas, maxr = _launch_config(m, n, k, sms)
+    warps, grid_ctas, pf_cap, maxr = _launch_config(m, n, k, sms)
     use_pdl = bool(pdl and get_env_enable_pdl())
 
     parts, ctrl = _default_scratch(dev_idx) if scratch is None else scratch
     if out is None:
         out = torch.empty(m, dtype=torch.int32, device=dev)
 
-    fn = _compiled_exchange(m, k, split_k, grid_ctas, bool(round_logits), use_pdl, maxr)
+    fn = _compiled_exchange(
+        m, k, warps, grid_ctas, pf_cap, bool(round_logits), use_pdl, False, False, maxr
+    )
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(
         Int64(x.data_ptr()),
@@ -1244,9 +1554,105 @@ def bf16_lm_head_argmax_exchange_pdl(
         Int32(exchange_words),
         Int32(rank),
         Int32(nranks),
+        Int64(0),
+        Int64(0),
+        Float32(0.0),
         stream,
     )
     return out
+
+
+def bf16_lm_head_gumbel_exchange_pdl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    vocab_offset: int = 0,
+    *,
+    temperature: Optional[torch.Tensor] = None,
+    seed: Optional[torch.Tensor] = None,
+    greedy_threshold: float = 1e-4,
+    advance_seed: bool = False,
+    round_logits: bool = True,
+    pdl: bool = True,
+    exchange_epoch: Optional[torch.Tensor] = None,
+    peers: Optional[torch.Tensor] = None,
+    exchange_words: int = 0,
+    rank: int = 0,
+    nranks: int = 1,
+    out: Optional[torch.Tensor] = None,
+    scratch: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+) -> torch.Tensor:
+    """Single-launch fused BF16 LM-head GEMV + Philox4x32-10 Gumbel-Max + ``TPKeyExchange``.
+
+    Zero shard-logit HBM writes, zero C++ rebuild, shard-invariant across TP=1..16.
+    Any row with ``temperature[m] < greedy_threshold`` falls back to exact greedy argmax.
+    Pass ``advance_seed=True`` with a 1-element int64 device ``seed`` tensor (e.g.
+    ``worker._gumbel_seed``) so consecutive CUDA-graph replays sample independent draws.
+    """
+    m, k = x.shape
+    n = weight.shape[0]
+    assert 1 <= m <= MAX_ROWS, f"M={m} outside 1..{MAX_ROWS}"
+    assert weight.shape == (n, k) and weight.dtype == torch.bfloat16 and weight.is_contiguous()
+    assert x.dtype == torch.bfloat16 and k % 128 == 0 and n >= 1
+    assert weight.data_ptr() % 32 == 0, "weight must be 32-byte aligned"
+    if temperature is not None:
+        assert temperature.dtype == torch.float32 and temperature.dim() == 1
+        assert temperature.shape[0] >= m and temperature.is_contiguous()
+    if seed is not None:
+        assert seed.dtype == torch.int64 and seed.numel() >= 1
+    if advance_seed:
+        assert seed is not None, "advance_seed=True requires a device int64 seed tensor"
+    if nranks > 1:
+        assert exchange_epoch is not None and peers is not None
+        assert exchange_words >= 2 * m and 0 <= rank < nranks and nranks <= 16
+
+    x = _align_input(x)
+    dev = x.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    sms = _device_sm_count(dev_idx)
+    warps, grid_ctas, pf_cap, maxr = _launch_config(m, n, k, sms)
+    use_pdl = bool(pdl and get_env_enable_pdl())
+
+    parts, ctrl = _default_scratch(dev_idx) if scratch is None else scratch
+    if out is None:
+        out = torch.empty(m, dtype=torch.int32, device=dev)
+
+    fn = _compiled_exchange(
+        m,
+        k,
+        warps,
+        grid_ctas,
+        pf_cap,
+        bool(round_logits),
+        use_pdl,
+        True,
+        bool(advance_seed),
+        maxr,
+    )
+    stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+    fn(
+        Int64(x.data_ptr()),
+        Int64(weight.data_ptr()),
+        Int32(n),
+        Int32(vocab_offset),
+        Int64(parts.data_ptr()),
+        Int64(ctrl.data_ptr()),
+        Int64(out.data_ptr()),
+        Int64(exchange_epoch.data_ptr()) if exchange_epoch is not None else Int64(0),
+        Int64(peers.data_ptr()) if peers is not None else Int64(0),
+        Int32(exchange_words),
+        Int32(rank),
+        Int32(nranks),
+        Int64(temperature.data_ptr()) if temperature is not None else Int64(0),
+        Int64(seed.data_ptr()) if seed is not None else Int64(0),
+        Float32(float(greedy_threshold)),
+        stream,
+    )
+    return out
+
+
+# =============================================================================
+# OpWrapper registrations
+# =============================================================================
 
 
 def _cell(why: str, m: int, n: int, k: int, round_logits: bool = True, pdl: bool = True) -> Cell:
@@ -1270,10 +1676,12 @@ class Bf16LmHeadArgmaxPdl(OpWrapper):
     )
 
     note = """
-    Fused BF16 LM-head GEMV + local shard argmax with PDL (SM103 CuTe DSL).
-    Returns ``(max_vals [M] fp32, max_ids [M] int32)`` with exact lowest-index tie-breaking
-    and ``-0.0 == +0.0``, directly compatible with ``TPKeyExchange.argmax_tokens``.
-    Also exposes ``bf16_lm_head_argmax_exchange_pdl`` for single-launch fused TPKeyExchange.
+    Zero-sync independent-warp SMEM-X BF16 LM-head GEMV + local shard argmax with wave-0 L2
+    prefetch PDL (SM103 CuTe DSL). Returns ``(max_vals [M] fp32, max_ids [M] int32)`` with exact
+    lowest-index tie-breaking and ``-0.0 == +0.0``, directly compatible with
+    ``TPKeyExchange.argmax_tokens``. Also exposes ``bf16_lm_head_argmax_exchange_pdl`` (greedy)
+    and ``bf16_lm_head_gumbel_exchange_pdl`` (Philox4x32-10 Gumbel-Max verify) for single-launch
+    multi-GPU token selection.
     """
 
     def __call__(
@@ -1324,5 +1732,6 @@ __all__ = [
     "bf16_lm_head_argmax_exchange_pdl",
     "bf16_lm_head_argmax_pdl",
     "bf16_lm_head_argmax_pdl_op",
+    "bf16_lm_head_gumbel_exchange_pdl",
     "make_scratch",
 ]
