@@ -1594,6 +1594,7 @@ def _make_qwen_media_processor(model):
         PreTrainedTokenizerFast,
         Qwen2_5_VLProcessor,
         Qwen2VLImageProcessor,
+        Qwen2VLProcessor,
         Qwen3VLProcessor,
         Qwen3VLVideoProcessor,
     )
@@ -1606,15 +1607,20 @@ def _make_qwen_media_processor(model):
         pad_token="[UNK]",
         additional_special_tokens=[image_token, video_token, "<|vision_start|>", "<|vision_end|>"],
     )
-    cls = Qwen3VLProcessor if model == "qwen3" else Qwen2_5_VLProcessor
+    cls = {"qwen2": Qwen2VLProcessor, "qwen2.5": Qwen2_5_VLProcessor, "qwen3": Qwen3VLProcessor}[
+        model
+    ]
     video_cls = Qwen3VLVideoProcessor if model == "qwen3" else Qwen2VLVideoProcessor
+    options = {} if model == "qwen2" else {"patch_size": 16}
     hf = cls(
-        image_processor=Qwen2VLImageProcessor(patch_size=16),
-        video_processor=video_cls(patch_size=16),
+        image_processor=Qwen2VLImageProcessor(**options),
+        video_processor=video_cls(**options),
         tokenizer=tokenizer,
     )
     processor, _ = _make_qwen_vl_embedding_processor(model, [])
     processor._processor = hf
+    processor.config.vision_config.patch_size = processor.processor.image_processor.patch_size
+    processor._tokenizer = tokenizer
     processor.config.image_token_id = hf.image_token_id
     processor.config.video_token_id = hf.video_token_id
     processor.config.vision_start_token_id = tokenizer.convert_tokens_to_ids("<|vision_start|>")
@@ -1949,6 +1955,71 @@ def test_qwen_invalid_video_metadata_is_request_local() -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen_video_hash_uses_processed_grid_before_and_after_image() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen2")
+    wrapped = create_input_processor_with_hash(processor)
+    frames = np.zeros((4, 224, 224, 3), dtype=np.uint8)
+    video = {
+        "prompt": "<|vision_start|><|video_pad|><|vision_end|>",
+        "multi_modal_data": {"video": [VideoData(frames, {})]},
+    }
+    image = {
+        "prompt": "<|vision_start|><|image_pad|><|vision_end|>",
+        "multi_modal_data": {"image": [Image.fromarray(frames[0])]},
+    }
+    with patch.object(processor, "get_num_tokens_per_video") as count_video:
+        ids, first = wrapped(video, SamplingParams())
+        _, middle = wrapped(image, SamplingParams())
+        repeated_ids, repeated = wrapped(video, SamplingParams())
+        count_video.assert_not_called()
+
+    assert "multimodal_input" in middle
+    assert repeated_ids == ids
+    assert repeated["multimodal_input"] == first["multimodal_input"]
+    grid = first["multimodal_data"]["video"]["video_grid_thw"]
+    count = int(grid.prod()) // processor.spatial_merge_unit
+    assert count == ids.count(processor.config.video_token_id)
+    assert first["multimodal_input"].multimodal_lengths == [count]
+
+    # The processed grid also gives the count for overrides.
+    override = {**video, "mm_processor_kwargs": {"do_normalize": False}}
+    unchanged_ids, changed = wrapped(override, SamplingParams())
+    assert unchanged_ids == ids
+    assert (
+        changed["multimodal_input"].multimodal_hashes != first["multimodal_input"].multimodal_hashes
+    )
+    resized_ids, resized = wrapped(
+        {**video, "mm_processor_kwargs": {"do_resize": False}}, SamplingParams()
+    )
+    assert resized["multimodal_input"].multimodal_lengths == [
+        resized_ids.count(processor.config.video_token_id)
+    ]
+    assert (
+        resized["multimodal_input"].multimodal_hashes != first["multimodal_input"].multimodal_hashes
+    )
+
+    # The pair can change the inferred scale. Its counters must match the grid.
+    dark = VideoData(np.ones_like(frames, dtype=np.float32), {})
+    bright = VideoData(dark.frames * 255, {})
+    _, alone = wrapped({**video, "multi_modal_data": {"video": [dark]}}, SamplingParams())
+    pair = {"prompt": video["prompt"] * 2, "multi_modal_data": {"video": [dark, bright]}}
+    _, together = wrapped(pair, SamplingParams())
+    assert alone["multimodal_input"].multimodal_lengths == [count]
+    assert together["multimodal_input"].multimodal_lengths == [count, count]
+
+    with patch.object(processor, "get_num_tokens_per_video", return_value=count + 1):
+        _, mismatch = wrapped(pair, SamplingParams())
+    assert "multimodal_input" not in mismatch
+    pair["multi_modal_data"]["video"] = [dark, dark]
+    _, matched = wrapped(pair, SamplingParams())
+    hashes = alone["multimodal_input"].multimodal_hashes
+    assert matched["multimodal_input"].multimodal_hashes == hashes * 2
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 @pytest.mark.parametrize(
     "image_kind,video_kind",
@@ -2157,15 +2228,6 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path(
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
     processor = _make_qwen_media_processor("qwen2.5")
-    tokenizer = processor.processor.tokenizer
-    processor._tokenizer = tokenizer
-    for key, token in (
-        ("image_token_id", "<|image_pad|>"),
-        ("video_token_id", "<|video_pad|>"),
-        ("vision_start_token_id", "<|vision_start|>"),
-        ("vision_end_token_id", "<|vision_end|>"),
-    ):
-        setattr(processor.config, key, tokenizer.convert_tokens_to_ids(token))
     frames = np.random.default_rng(0).integers(0, 256, (4, 64, 64, 3), dtype=np.uint8)
     prompt = (
         "<|vision_start|><|image_pad|><|vision_end|>x<|vision_start|><|video_pad|><|vision_end|>"

@@ -915,6 +915,10 @@ def test_unplaced_hashes_after_a_hashed_request_run_without_identity(partial_rec
     processor = Processor()
     wrapped = create_input_processor_with_hash(processor)
     default, resized = request((2,)), request((2,), size=1)
+    with patch.object(processor, "get_mm_item_metadata", return_value=None):
+        _, extra = wrapped({**default, "mm_processor_kwargs": {"custom": object()}}, None)
+        assert "multimodal_input" not in extra
+        assert processor.multimodal_hashing_supported is None
     # Images of 1 and 3 tokens by default, both resized to 2: the total
     # stays 4 and only the split between the items differs.
     pair = request((1, 3), size=2)
@@ -925,10 +929,17 @@ def test_unplaced_hashes_after_a_hashed_request_run_without_identity(partial_rec
     assert processor.multimodal_hashing_supported is True
     metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
     assert metadata.output_embedding_lengths == (2, 2)
-    # Without per-request settings a count that does not fit stays an error.
+    with patch.object(processor, "get_mm_item_metadata", return_value=None):
+        _, extra = wrapped(resized, None)
+        assert "multimodal_input" not in extra
+    # A stale estimate cannot replace a processed length.
     processor.get_num_tokens_per_image = lambda *, image: 3
-    with pytest.raises(AssertionError, match="does not match sum of per-unit lengths"):
-        wrapped(default, None)
+    _, extra = wrapped(default, None)
+    assert extra["multimodal_input"].multimodal_lengths == [2]
+    # Without a processed length the counter must still fit the prompt.
+    with patch.object(processor, "get_mm_item_metadata", return_value=None):
+        with pytest.raises(AssertionError, match="does not match sum of per-unit lengths"):
+            wrapped(default, None)
 
 
 def test_item_metadata_that_contradicts_the_prompt_stays_an_error() -> None:
@@ -993,7 +1004,11 @@ def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
     }
 
     # Exercise both the first hashing probe and a subsequent enabled request.
-    for _ in range(2):
+    for supported in (None, True):
+        with patch.object(processor, "get_mm_item_metadata", return_value=None):
+            _, extra = wrapped(inputs, None)
+            assert "multimodal_input" not in extra
+            assert processor.multimodal_hashing_supported is supported
         _, extra = wrapped(inputs, None)
         assert processor.multimodal_hashing_supported is True
         mm_input = extra["multimodal_input"]
@@ -1092,7 +1107,7 @@ def _process_mm_contract(
             return 2
 
         def get_num_tokens_per_audio(self, *, audio: AudioData) -> int:
-            return 2
+            raise AssertionError("The processor already supplied the audio length")
 
         def get_mm_token_ids(self) -> torch.Tensor | None:
             return torch.tensor(explicit_ids) if explicit_ids is not None else None
@@ -1302,14 +1317,14 @@ def test_ignored_video_metadata_keeps_hashing_enabled() -> None:
     _, first = process(inputs, None)
     inputs["mm_processor_kwargs"] = {"video_metadata": []}
     _, second = process(inputs, None)
-    assert processor.multimodal_hashing_supported is True
+    assert "multimodal_input" not in first
+    assert "multimodal_input" not in second
     assert first["multimodal_data"]["mm_processor_kwargs_hash"] is None
     assert second["multimodal_data"]["mm_processor_kwargs_hash"] is None
-    assert (
-        first["multimodal_input"].multimodal_hashes != second["multimodal_input"].multimodal_hashes
-    )
     inputs["mm_processor_kwargs"] = {}
     _, valid = process(inputs, None)
+    assert processor.multimodal_hashing_supported is True
+    assert "multimodal_input" in valid
     assert valid["multimodal_data"]["mm_processor_kwargs_hash"] is not None
 
 
@@ -1340,20 +1355,17 @@ def test_video_option_spellings_share_one_item_hash() -> None:
     assert keys({"fps": 10**400})[0] != keys({})[0]
 
 
-def test_disabled_encoder_cache_skips_mm_processor_kwargs_hash():
+def test_disabled_encoder_cache_keeps_settings_in_item_hashes() -> None:
     input_processor = create_input_processor_with_hash(_KwargsHashFakeProcessor())
-
-    with patch("tensorrt_llm.inputs.registry._hash_mm_processor_kwargs") as kwargs_hash:
-        _, extra = input_processor(
-            {
-                "prompt": "unused",
-                "multi_modal_data": {"image": [torch.tensor([1])]},
-                "mm_processor_kwargs": {"image_sizes": torch.tensor([1, 2])},
-            },
-            sampling_params=None,
-        )
-
-    kwargs_hash.assert_not_called()
+    inputs = {"prompt": "unused", "multi_modal_data": {"image": [torch.tensor([1])]}}
+    _, default = input_processor(inputs, sampling_params=None)
+    _, extra = input_processor(
+        {**inputs, "mm_processor_kwargs": {"image_sizes": torch.tensor([1, 2])}},
+        sampling_params=None,
+    )
+    assert (
+        extra["multimodal_input"].multimodal_hashes != default["multimodal_input"].multimodal_hashes
+    )
     assert "mm_processor_kwargs_hash" not in extra["multimodal_data"]
 
 
