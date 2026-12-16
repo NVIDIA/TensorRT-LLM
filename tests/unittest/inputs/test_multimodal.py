@@ -839,12 +839,13 @@ def test_failed_first_prompt_does_not_disable_multimodal_hashing(
         assert processor.multimodal_hashing_supported is True
         assert extra["multimodal_input"].multimodal_hashes == [_CONTENT_HASH_SNAPSHOT["image"]]
     assert with_video["multi_modal_data"]["video"] is empty_video
-    # Two UUIDs for one image fail hashing only. That request runs without an
-    # identity, and a single prompt does not latch hashing off.
-    processor.multimodal_hashing_supported = None
-    _, extra = wrapped(two_uuids, None)
-    assert "multimodal_input" not in extra
-    assert processor.multimodal_hashing_supported is None
+    # A UUID mismatch affects only the current request.
+    for supported in (True, None):
+        processor.multimodal_hashing_supported = supported
+        for uuids in (two_uuids["multi_modal_uuids"], {"image": [7]}):
+            _, extra = wrapped({**inputs, "multi_modal_uuids": uuids}, None)
+            assert "multimodal_input" not in extra
+            assert processor.multimodal_hashing_supported is supported
     # A concurrent probe's success stands.
     processor.concurrent_probe = True
     wrapped(two_uuids, None)
@@ -938,11 +939,11 @@ def test_unplaced_hashes_after_a_hashed_request_run_without_identity(partial_rec
     assert extra["multimodal_input"].multimodal_lengths == [2]
     # Without a processed length the counter must still fit the prompt.
     with patch.object(processor, "get_mm_item_metadata", return_value=None):
-        with pytest.raises(AssertionError, match="does not match sum of per-unit lengths"):
-            wrapped(default, None)
+        _, extra = wrapped(default, None)
+        assert "multimodal_input" not in extra
 
 
-def test_item_metadata_that_contradicts_the_prompt_stays_an_error() -> None:
+def test_failed_hash_placement_keeps_processor_metadata_validation() -> None:
     class Processor(_KwargsHashFakeProcessor):
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
             # The prompt has two embedding slots and the item declares one.
@@ -965,14 +966,16 @@ def test_item_metadata_that_contradicts_the_prompt_stays_an_error() -> None:
             refs = [("image", 0), ("image", 1)]
             return MultimodalItemMetadata(refs, output_embedding_lengths=[2, 2])
 
-    one = [np.array([1], dtype=np.uint8)]
-    for processor, images in ((Processor(), one), (SplitProcessor(), [*one, np.arange(3)])):
-        wrapped = create_input_processor_with_hash(processor)
-        inputs = {"prompt": "x", "multi_modal_data": {"image": images}}
-        # Per-request settings excuse only the token count.
-        for request in (inputs, {**inputs, "mm_processor_kwargs": {"size": {"longest_edge": 1}}}):
-            with pytest.raises(ValueError, match="do not match the prompt embedding slots"):
-                wrapped(request, None)
+    image = np.array([1], dtype=np.uint8)
+    for kwargs in ({}, {"mm_processor_kwargs": {"size": {"longest_edge": 1}}}):
+        # A failed placement leaves the original processor output unkeyed.
+        inputs = {"prompt": "x", "multi_modal_data": {"image": [image]}, **kwargs}
+        _, extra = create_input_processor_with_hash(Processor())(inputs, None)
+        assert "multimodal_input" not in extra
+        # A separate metadata hook must still agree with the prepared layout.
+        inputs = {**inputs, "multi_modal_data": {"image": [image, np.arange(3)]}}
+        with pytest.raises(ValueError, match="do not match the prompt embedding slots"):
+            create_input_processor_with_hash(SplitProcessor())(inputs, None)
 
 
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:

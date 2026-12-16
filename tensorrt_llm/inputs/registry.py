@@ -74,10 +74,6 @@ _MISSING_MROPE_POSITION_CHECK = (
     "An mRoPE input processor must implement check_mrope_positions")
 
 
-class _MediaTokenCountMismatch(ValueError):
-    """A count from processor defaults does not fit the request's prompt."""
-
-
 def _hash_mm_processor_kwargs(mm_processor_kwargs: Mapping[str, Any],
                               hash_lib=default_hasher,
                               *,
@@ -1881,7 +1877,7 @@ def create_input_processor_with_hash(
                                                multimodal_data=multimodal_data)
                 num_mm_tokens = [counts[m][i] for m, i in item_refs]
             if check_counts and int(mm_mask.sum()) != sum(num_mm_tokens):
-                raise _MediaTokenCountMismatch(
+                raise ValueError(
                     f"The prompt has {int(mm_mask.sum())} multimodal tokens; "
                     f"counted without mm_processor_kwargs: {num_mm_tokens}")
             _cache_mm_embed_cumsum(multimodal_data, embed_mask)
@@ -1902,7 +1898,7 @@ def create_input_processor_with_hash(
                 # A report that ends an item inside a run of embedding slots
                 # contradicts the prompt, and the merge keeps rejecting it.
                 if not split_run:
-                    raise _MediaTokenCountMismatch(
+                    raise ValueError(
                         f"The processed items fill {list(lengths)} embedding "
                         "slots; counted without mm_processor_kwargs: "
                         f"{multimodal_embedding_lengths}")
@@ -2005,8 +2001,6 @@ def create_input_processor_with_hash(
                                          inputs.get("multi_modal_uuids"),
                                          hash_lib)
             except Exception as error:
-                if supported:
-                    raise
                 keep_without_identity(error)
         # Processor errors fail the request, and it runs once either way.
         prompt_token_ids, extra_processed_inputs = input_processor(
@@ -2018,10 +2012,6 @@ def create_input_processor_with_hash(
                 inputs, hashed, prompt_token_ids, extra_processed_inputs,
                 has_float_group)
         except Exception as error:
-            # A count that cannot know the request's processor settings is
-            # not an error, also after other requests hashed.
-            if supported and not isinstance(error, _MediaTokenCountMismatch):
-                raise
             keep_without_identity(error)
         else:
             if supported is None and "multimodal_input" in extra_processed_inputs:
