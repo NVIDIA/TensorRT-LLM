@@ -604,8 +604,8 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     del reused_pool
     gc.collect()
 
-    # 2c. Backend claims: FlashInfer per-device XQA cache and CSA2 tile/family workspaces
-    #     are attributed under ATTENTION_WORKSPACE.
+    # 2c. Backend claims: FlashInfer XQA, CSA2, FMHA plan/shared-prefix, beam, GQA, and
+    #     mixed-precision workspaces are attributed under ATTENTION_WORKSPACE.
     from tensorrt_llm._torch.attention.backends import flashinfer as fi_backend_mod
 
     class _WeakObj:
@@ -618,21 +618,24 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     oa_data_addr = 0x6600_0000
     oa_scale_addr = 0x6800_0000
     fa4_split_addr = 0x6A00_0000
-    csa2_arena_addr = 0x7200_0000
-    fmha_plan_addr = 0x7400_0000
-    fmha_bs_route_addr = 0x7440_0000
-    fmha_bs_offsets_addr = 0x7480_0000
-    fmha_bs_dummy_addr = 0x74A0_0000
-    fmha_bs_sage_addr = 0x74C0_0000
-    fmha_bs_cap_route_addr = 0x74E0_0000
-    fmha_sp_prefix_q_addr = 0x7500_0000
-    fmha_sp_tail_split_addr = 0x7540_0000
-    beam_ws_addr = 0x7600_0000
-    gqa_split_addr = 0x7800_0000
-    gqa_rep_addr = 0x7A00_0000
-    gqa_partial_o_addr = 0x7B00_0000
-    gqa_partial_lse_addr = 0x7B40_0000
-    mp_overlay_addr = 0x7C00_0000
+    csa2_arena_addr = 0x8000_0000
+    fmha_plan_addr = 0x8020_0000
+    fmha_bs_route_addr = 0x8040_0000
+    fmha_bs_offsets_addr = 0x8060_0000
+    fmha_bs_dummy_addr = 0x8080_0000
+    fmha_bs_sage_addr = 0x80A0_0000
+    fmha_bs_cap_route_addr = 0x80C0_0000
+    fmha_sp_perm_addr = 0x80E0_0000
+    fmha_sp_shared_addr = 0x8100_0000
+    fmha_sp_empty_addr = 0x8120_0000
+    fmha_sp_prefix_q_addr = 0x8140_0000
+    fmha_sp_tail_split_addr = 0x8160_0000
+    beam_ws_addr = 0x8180_0000
+    gqa_split_addr = 0x81A0_0000
+    gqa_rep_addr = 0x81C0_0000
+    gqa_partial_o_addr = 0x81E0_0000
+    gqa_partial_lse_addr = 0x8200_0000
+    mp_overlay_addr = 0x8220_0000
     from tensorrt_llm._torch.attention.backends.fmha import beam_shared_prefix as beam_mod
     from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_generation as fa4_gen_mod
     from tensorrt_llm._torch.attention.backends.fmha import gqa_kv_replica as gqa_partial_mod
@@ -700,6 +703,9 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     )
     sp_state = SimpleNamespace(
         buffers=SimpleNamespace(
+            perm=_fake_cuda(fmha_sp_perm_addr, nbytes=size),
+            shared=_fake_cuda(fmha_sp_shared_addr, nbytes=size),
+            empty=_fake_cuda(fmha_sp_empty_addr, nbytes=size),
             prefix=SimpleNamespace(q=_fake_cuda(fmha_sp_prefix_q_addr, nbytes=size)),
             tail=SimpleNamespace(
                 split_workspace=(_fake_cuda(fmha_sp_tail_split_addr, nbytes=size),)
@@ -733,6 +739,9 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert (fmha_bs_dummy_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_bs_sage_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_bs_cap_route_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_sp_perm_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_sp_shared_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_sp_empty_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_sp_prefix_q_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_sp_tail_split_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (beam_ws_addr, ATTENTION_WORKSPACE) in backend_claims

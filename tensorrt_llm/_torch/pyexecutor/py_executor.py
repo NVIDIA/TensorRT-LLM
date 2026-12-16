@@ -4204,11 +4204,6 @@ class PyExecutor:
         if local_errors:
             raise local_errors[0]
         self._terminal_model_engines = ()
-        release_nvlink = getattr(self,
-                                 "_release_unused_nvlink_one_sided_workspaces",
-                                 None)
-        if callable(release_nvlink):
-            release_nvlink()
 
     def local_cleanup(self) -> None:
         """Rank-local teardown for executors without collective EP resources.
@@ -4220,37 +4215,6 @@ class PyExecutor:
             self.release_rank_local_caches()
         finally:
             self._terminal_model_engines = ()
-        release_nvlink = getattr(self,
-                                 "_release_unused_nvlink_one_sided_workspaces",
-                                 None)
-        if callable(release_nvlink):
-            try:
-                release_nvlink()
-            except Exception as error:
-                logger.error(
-                    f"Failed to release unused NVLinkOneSided workspaces during local cleanup: {error}"
-                )
-
-    @staticmethod
-    def _release_unused_nvlink_one_sided_workspaces() -> None:
-        """Sweep NVLinkOneSided workspaces orphaned by ``__del__`` finalizers.
-
-        Runs ``gc.collect()`` first so model-owned communicator instances
-        dropped alongside ``_terminal_model_engines`` finalize and decrement
-        their workspace refcounts to zero before releasing unused MNNVL pools.
-        """
-        nvlink_mod = sys.modules.get(
-            "tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided")
-        if nvlink_mod is None:
-            return
-        nvlink_cls = getattr(nvlink_mod, "NVLinkOneSided", None)
-        release_unused = getattr(nvlink_cls, "release_unused_workspaces", None)
-        if not callable(release_unused):
-            return
-        if getattr(nvlink_cls, "_WORKSPACES", None):
-            import gc
-            gc.collect()
-            release_unused()
 
     def release_rank_local_caches(self) -> None:
         """Release rank-local process caches and process-wide MegaMoE scratch buffers."""
