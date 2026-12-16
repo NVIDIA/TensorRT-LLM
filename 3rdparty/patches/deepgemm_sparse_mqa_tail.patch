@@ -18,7 +18,7 @@ index 9d8e781..edda567 100644
      asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(ret) : "f"(x));
      return ret;
 diff --git a/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh b/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh
-index ee061fd..2c10b30 100644
+index ee061fd..7463b2d 100644
 --- a/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh
 +++ b/deep_gemm/include/deep_gemm/impls/sm100_sparse_mqa_logits.cuh
 @@ -137,11 +137,12 @@ struct PagedSparseKVAccessor {
@@ -36,14 +36,13 @@ index ee061fd..2c10b30 100644
      using namespace sparse_mqa_detail;
      using namespace layout::sparse_mqa_logits;
  
-@@ -254,13 +255,18 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
+@@ -254,13 +255,17 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
  
          const auto header = reinterpret_cast<const MetadataHeader*>(metadata);
          DG_DEVICE_ASSERT(header->use_unaligned_ks == kUseUnalignedKs);
 +        if constexpr (kBalanceTail) {
-+            // The upstream grid dependency wait above orders both metadata and cursor reads.
-+            // Different schedules can have the same allocated byte count.
-+            DG_DEVICE_ASSERT(header->num_sms == kNumSMs and
++            // Validate the layout before interpreting the split and entry arrays.
++            DG_DEVICE_ASSERT(header->paged_fp4_64_block8 == 1 and header->num_sms == kNumSMs and
 +                             header->num_max_sparse_blocks == expected_num_sparse_blocks);
 +        }
          const uint32_t num_waves = header->num_waves;
@@ -58,7 +57,7 @@ index ee061fd..2c10b30 100644
  
              CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
              smem.empty_q_barriers[q_stage_idx].wait(q_phase ^ 1u);
-@@ -291,6 +297,40 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
+@@ -291,6 +296,38 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
                  cutlass::arch::cpasync_barrier_arrive_noinc(reinterpret_cast<uint64_t*>(&smem.full_metadata_barriers[kv_stage_idx]));
              }
              smem.empty_q_barriers[q_stage_idx].arrive();
@@ -79,9 +78,7 @@ index ee061fd..2c10b30 100644
 +            const uint32_t tasks = 2 * tail_waves * kNumSMs;
 +            // Each iteration claims a new task. There is no inter-CTA wait or
 +            // persistent counter state, and no CTA can claim more than tasks + 1 times.
-+            for (uint32_t attempt = 0; attempt <= tasks; ++attempt) {
-+                if (tasks == 0)
-+                    break;
++            for (uint32_t attempt = 0; attempt < tasks; ++attempt) {
 +                uint32_t task = 0;
 +                if (lane_idx == 0)
 +                    task = atomicAdd(tail_cursor, 1u);
@@ -100,13 +97,16 @@ index ee061fd..2c10b30 100644
  
          CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
 diff --git a/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh b/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh
-index 0189185..98098a8 100644
+index 0189185..b9bb5a2 100644
 --- a/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh
 +++ b/deep_gemm/include/deep_gemm/layout/sparse_mqa_logits.cuh
-@@ -25,7 +25,10 @@ struct alignas(16) MetadataHeader {
+@@ -24,8 +24,12 @@ CUTLASS_HOST_DEVICE constexpr uint32_t get_num_threads(const uint32_t num_math_w
+ struct alignas(16) MetadataHeader {
      uint32_t num_kv_splits;
      uint32_t num_waves;
-     uint32_t use_unaligned_ks;
+-    uint32_t use_unaligned_ks;
++    uint16_t use_unaligned_ks;
++    uint16_t paged_fp4_64_block8;
 +    uint16_t num_sms;
 +    uint16_t num_max_sparse_blocks;
  };
@@ -115,13 +115,14 @@ index 0189185..98098a8 100644
  struct alignas(16) KVSplitHeader {
      static constexpr uint32_t kContiguousFlag = 0x80000000u;
 diff --git a/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh b/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh
-index c11a403..e8cb659 100644
+index c11a403..52a7ee0 100644
 --- a/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh
 +++ b/deep_gemm/include/deep_gemm/scheduler/sm100_sparse_mqa_logits_metadata.cuh
-@@ -460,6 +460,8 @@ void sm100_sparse_mqa_logits_metadata(
+@@ -460,6 +460,9 @@ void sm100_sparse_mqa_logits_metadata(
          header->num_kv_splits = total_kv_splits;
          header->num_waves = num_waves;
          header->use_unaligned_ks = kUseUnalignedKs;
++        header->paged_fp4_64_block8 = kIsPaged and SPLIT_KV == 640 and PAGE_KV == 64 and SPARSE_BLOCK_KV == 8;
 +        header->num_sms = kNumSMs;
 +        header->num_max_sparse_blocks = NUM_MAX_SPARSE_BLOCKS;
          workspace_state->num_kv_splits = 0;

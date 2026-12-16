@@ -512,9 +512,7 @@ def _register_fake():
         "trtllm::csa2_fp4_paged_sparse_mqa_logits_sm103")
     def _(q: torch.Tensor, scales: torch.Tensor, pages: torch.Tensor,
           weights: torch.Tensor, schedule: torch.Tensor, blocks: int,
-          num_sms: int, enable_pdl: bool) -> Optional[torch.Tensor]:
-        if num_sms not in (148, 152):
-            return None
+          num_sms: int, enable_pdl: bool) -> torch.Tensor:
         width = blocks * 8
         stride = ((width + 511) // 512) * 512
         return q.new_empty((q.shape[0], stride),

@@ -155,21 +155,23 @@ void csa2CandBucketedTopkSm103(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-std::optional<at::Tensor> csa2SparsePagedMqaLogitsSm103(at::Tensor const& q, at::Tensor const& scales,
-    at::Tensor const& pages, at::Tensor const& weights, at::Tensor const& schedule, int64_t blocks, int64_t numSms,
-    bool enablePdl)
+int64_t csa2SparsePagedMqaScheduleBytes(int64_t rows, int64_t blocks, int64_t numSms)
 {
-    TORCH_CHECK(q.is_cuda(), "csa2_fp4_paged_sparse_mqa_logits_sm103 requires CUDA inputs");
-    c10::cuda::CUDAGuard const guard(q.device());
-    if (!csa2::sparsePagedMqaSupported() || (numSms != 148 && numSms != 152)
-        || numSms > at::cuda::getCurrentDeviceProperties()->multiProcessorCount)
+    if (rows < 1024 || rows > 8192 || blocks <= 0 || blocks > 2048 || blocks % 4 || !csa2::sparsePagedMqaSupported()
+        || (numSms != 148 && numSms != 152) || numSms > at::cuda::getCurrentDeviceProperties()->multiProcessorCount)
     {
-        return std::nullopt;
+        return 0;
     }
+    return csa2::sparsePagedMqaScheduleBytes(rows, blocks, numSms);
+}
 
-    TORCH_CHECK(q.dim() == 3 && q.size(0) >= 1024 && q.size(0) <= 8192 && q.size(1) == 32 && q.size(2) == 64
-            && q.is_contiguous() && q.scalar_type() == at::kChar && isAlignedPtr(q.data_ptr(), 16),
-        "csa2_fp4_paged_sparse_mqa_logits_sm103: expected aligned packed FP4 queries [1024..8192, 32, 64]");
+at::Tensor csa2SparsePagedMqaLogitsSm103(at::Tensor const& q, at::Tensor const& scales, at::Tensor const& pages,
+    at::Tensor const& weights, at::Tensor const& schedule, int64_t blocks, int64_t numSms, bool enablePdl)
+{
+    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.size(1) == 32 && q.size(2) == 64 && q.is_contiguous()
+            && q.scalar_type() == at::kChar && isAlignedPtr(q.data_ptr(), 16),
+        "csa2_fp4_paged_sparse_mqa_logits_sm103: expected aligned CUDA FP4 queries [rows, 32, 64]");
+    c10::cuda::CUDAGuard const guard(q.device());
     auto const rows = q.size(0);
     TORCH_CHECK(scales.device() == q.device() && scales.scalar_type() == at::kInt && scales.is_contiguous()
             && scales.dim() == 2 && scales.size(0) == rows && scales.size(1) == 32
@@ -185,15 +187,11 @@ std::optional<at::Tensor> csa2SparsePagedMqaLogitsSm103(at::Tensor const& q, at:
             && weights.size(0) == rows && weights.size(1) == 32 && weights.stride(1) == 1 && weights.stride(0) % 8 == 0
             && isAlignedPtr(weights.data_ptr(), 16),
         "csa2_fp4_paged_sparse_mqa_logits_sm103: expected aligned BF16 weights [rows, 32]");
-    TORCH_CHECK(blocks > 0 && blocks <= 2048 && blocks % 4 == 0,
-        "csa2_fp4_paged_sparse_mqa_logits_sm103: expected 1..2048 sparse blocks, in multiples of four");
+    auto const scheduleBytes = csa2SparsePagedMqaScheduleBytes(rows, blocks, numSms);
     TORCH_CHECK(schedule.device() == q.device() && schedule.scalar_type() == at::kByte && schedule.dim() == 1
-            && schedule.is_contiguous() && isAlignedPtr(schedule.data_ptr(), 16),
-        "csa2_fp4_paged_sparse_mqa_logits_sm103: expected matching DeepGEMM paged schedule");
-    if (schedule.numel() != csa2::sparsePagedMqaScheduleBytes(rows, blocks, numSms))
-    {
-        return std::nullopt;
-    }
+            && schedule.is_contiguous() && isAlignedPtr(schedule.data_ptr(), 16) && scheduleBytes > 0
+            && schedule.numel() == scheduleBytes,
+        "csa2_fp4_paged_sparse_mqa_logits_sm103: unsupported geometry or mismatched schedule");
     auto const width = blocks * 8;
     auto const stride = (width + 511) / 512 * 512;
     auto logits = at::empty({rows, stride}, q.options().dtype(at::kBFloat16));
@@ -717,6 +715,8 @@ TRTLLM_NAMESPACE_END
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def("csa2_indexer_sm103_supported() -> bool", &tensorrt_llm::torch_ext::csa2IndexerSm103Supported);
+    m.def("csa2_fp4_paged_sparse_mqa_schedule_bytes(int rows, int blocks, int num_sms) -> int",
+        &tensorrt_llm::torch_ext::csa2SparsePagedMqaScheduleBytes);
     m.def(
         "csa2_block_select_sm103(Tensor logits, Tensor maxima, Tensor valid, Tensor visible, Tensor(a!) output, "
         "Tensor(b!)? published, Tensor(c!)? sparse_ids, Tensor(d!)? sparse_counts, bool enable_pdl) -> ()");
@@ -725,7 +725,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "bool enable_pdl) -> ()");
     m.def(
         "csa2_fp4_paged_sparse_mqa_logits_sm103(Tensor q, Tensor scales, Tensor pages, Tensor weights, "
-        "Tensor schedule, int blocks, int num_sms, bool enable_pdl) -> Tensor?");
+        "Tensor schedule, int blocks, int num_sms, bool enable_pdl) -> Tensor");
     m.def(
         "csa2_sparse_topk_blocks_sm103(Tensor logits, Tensor counts, Tensor sparse_blocks, Tensor(a!) output, "
         "bool enable_pdl) -> ()");

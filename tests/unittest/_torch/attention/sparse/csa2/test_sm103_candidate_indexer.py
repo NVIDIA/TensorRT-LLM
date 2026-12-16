@@ -10,14 +10,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.csa2 import (
-    cand_bucketed_topk,
-    decode_select,
-    fp4_paged_sparse_mqa_logits,
-)
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import decode_select
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as csa2_indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import metadata as csa2_metadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.decode_select import fused_decode_select_
-from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     pack_index_queries_split,
@@ -59,15 +55,28 @@ def test_sparse_mqa_dispatch_guard(
     monkeypatch.setattr(
         torch.ops.trtllm, "csa2_fp4_paged_sparse_mqa_logits_sm103", op, raising=False
     )
-    monkeypatch.setattr(fp4_paged_sparse_mqa_logits, "sm103_indexer_supported", lambda device: True)
+    monkeypatch.setattr(csa2_indexer, "sm103_indexer_supported", lambda device: True)
     monkeypatch.setattr(torch.cuda, "device", nullcontext)
     monkeypatch.setitem(
         sys.modules, "tensorrt_llm.deep_gemm", SimpleNamespace(get_num_sms=lambda: sms)
     )
-    result = fp4_paged_sparse_mqa_logits.try_fp4_paged_sparse_mqa_logits(
-        q, q, pages, q, q, blocks, block_size
+    schedule_bytes = Mock(return_value=q.numel() if sms in (148, 152) else 0)
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "csa2_fp4_paged_sparse_mqa_schedule_bytes",
+        schedule_bytes,
+        raising=False,
     )
-    assert result is (q if native else None)
+
+    def score(q: torch.Tensor) -> torch.Tensor:
+        result = csa2_indexer.try_fp4_paged_sparse_mqa_logits(q, q, pages, q, q, blocks, block_size)
+        return pages if result is None else result
+
+    assert score(q) is (q if native else pages)
+    if native and rows == 1024:
+        assert torch.compile(score, backend="eager", fullgraph=True)(q) is pages
+        schedule_bytes.return_value += 1
+        assert score(q) is pages
     assert op.call_count == int(native)
 
 
@@ -89,14 +98,14 @@ def test_candidate_bucketed_topk_graph(
     )
     out = torch.empty((rows, k), device=device, dtype=torch.int32)
     calls = []
-    original = cand_bucketed_topk.try_cand_bucketed_topk_
+    original = decode_select.try_cand_bucketed_topk_
 
     def dispatch(*args: Any) -> bool:
         ran = original(*args)
         calls.append(ran)
         return ran
 
-    monkeypatch.setattr(cand_bucketed_topk, "try_cand_bucketed_topk_", dispatch)
+    monkeypatch.setattr(decode_select, "try_cand_bucketed_topk_", dispatch)
     if (width, k) == (4096, 512):
         short_visible = torch.full_like(visible[:1], 64)
         for scores, backed in (
@@ -164,7 +173,7 @@ def test_fp4_paged_sparse_mqa_logits_graph(
     cols = torch.arange(blocks * sparse_block, device=device)
     positions = (ids[..., None] * sparse_block + cols[:sparse_block].to(torch.int32)).flatten(1)
     layout = CSA2Layout((1, 1), (0,), (0, 1), 0, candidate_topk_blocks=blocks)
-    indexer = CSA2Indexer(layout, 1, 32, 128)
+    indexer = csa2_indexer.CSA2Indexer(layout, 1, 32, 128)
     metadata = object.__new__(csa2_metadata.CSA2TrtllmMetadata)
     metadata.kv_cache_manager = None
     metadata.is_cuda_graph = enable_pdl == "1"
@@ -177,7 +186,7 @@ def test_fp4_paged_sparse_mqa_logits_graph(
     csa2_metadata.csa2_side_stream(q.device)
     native_calls = []
     mapped_calls = []
-    native_score = fp4_paged_sparse_mqa_logits.try_fp4_paged_sparse_mqa_logits
+    native_score = csa2_indexer.try_fp4_paged_sparse_mqa_logits
     native_mapped_topk = decode_select.sm103_sparse_topk_blocks_
 
     def dispatch(*args: Any) -> torch.Tensor | None:
@@ -185,7 +194,7 @@ def test_fp4_paged_sparse_mqa_logits_graph(
         native_calls.append(out is not None)
         return out
 
-    monkeypatch.setattr(fp4_paged_sparse_mqa_logits, "try_fp4_paged_sparse_mqa_logits", dispatch)
+    monkeypatch.setattr(csa2_indexer, "try_fp4_paged_sparse_mqa_logits", dispatch)
 
     def mapped_topk(*args: Any, **kwargs: Any) -> torch.Tensor:
         mapped_calls.append(True)
