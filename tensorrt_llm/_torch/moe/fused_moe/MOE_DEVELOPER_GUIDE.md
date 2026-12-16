@@ -611,7 +611,7 @@ implementation ran, not a fallback.
 **Test organization**
 
 For ModelingV2, see [ModelingV2 MoE test rules](#modelingv2-moe-test-rules).
-For [V1 MoE tests](../../../../tests/unittest/_torch/moe/), identify the
+For [Modeling V1 MoE tests](../../../../tests/unittest/_torch/moe/), identify the
 behavior from the call path and assertions. Use the first option that fits.
 
 1. **Extend an existing test.** If only the inputs differ, add a parameter combination.
@@ -619,23 +619,25 @@ behavior from the call path and assertions. Use the first option that fits.
    function to the file that covers the same component or feature. Do not
    extend legacy test files such as `test_fused_moe.py`.
 3. **Create a new file.** Reuse existing test files, including those added
-   in the same PR, whenever possible. Keep related scenarios together and
-   split files only when they cover distinct responsibilities. Use the table
-   below to choose the path. If no row applies, use the MoE test root and
-   explain why in the PR.
+   in the same PR, whenever possible. Keep related scenarios together.
+   Split files only when they cover distinct responsibilities. Use the table
+   below to choose the path. If no row applies, use the MoE test root.
+   Explain this choice in the PR.
 
-| Layer | File |
-|-------|------|
-| Selection, identity, and leaf declaration tables | `test_moe_impl_identity.py` (pin each multi-leaf family's declarations once; do not restate declarations across tests) |
+Choose the test directory by the behavior under test, regardless of GPU count.
+
+| Behavior under test | File |
+|---------------------|------|
+| Selection, identity, rejection and leaf declaration tables | `test_moe_impl_identity.py`. Pin each multi-leaf family's declarations once. Do not repeat them in other tests. |
 | Generated catalog in `moe-perf-guide.md` | `test_moe_impl_catalog.py` |
 | Shared `MoEImplBase` execution contracts, including numerical parity | `test_moe_impl.py`. Existing staged post-load hook and NVFP4 streaming loader tests remain here. |
 | Shared weight loading, refit and quantization format tests | `test_moe_weight_loading.py`. Parameterize across implementations and formats that share the same behavior and assertions. |
 | `ConfigurableMoE` integration (Impl × Comm × EPLB) | `test_moe_module.py` |
-| Communication, routing, multi-GPU | `test_moe_comm.py`, `test_moe_routing.py`, `multi_gpu/` |
+| Communication and routing | `test_moe_comm.py`, `test_moe_routing.py`. Standalone multi-GPU communication tests currently live in `multi_gpu/`. |
 | Implementation-specific weight layouts, state management, dispatch, input staging and tuning | `impls/test_<provider>_<technique>_<kernel_name>.py`. Use the same file for impl IDs that share the first three segments. For example, `impls/test_trtllm_trtllm_gen_fused_moe.py` covers TRTLLM-Gen BF16 host and slot weight layouts. |
-| Standalone kernels and ops | `kernels/<serial\|parallel>/test_<kernel>.py` by CI execution mode. Default to `parallel/` for CPU-only files. |
-| Independent features, even with one supporting implementation | `features/test_<feature>.py` or `features/<feature>/test_<topic>.py` for multiple topics. This includes four-rank tests for per-layer dynamic EPLB, HALO and warmup placement.<br>For load balancing, host expert sharing and EPLB weight migration (including W4A16 block scales), use `features/test_moe_load_balancer.py`. |
-| Model V1 configuration, weight adaptation or component integration | `models/<model>/test_<topic>.py`. Borrowing a model shape alone does not make a test model-specific. |
+| Standalone kernels and ops | `kernels/<serial\|parallel>/test_<kernel>.py`. Use `parallel/` for tests that can safely share GPU resources. Use `serial/` for tests that require lower concurrency. Default to `parallel/` for CPU-only files. |
+| Independent features, even with one supporting implementation | `features/test_<feature>.py` or `features/<feature>/test_<topic>.py` for multiple topics. This includes four-rank tests for per-layer dynamic EPLB, HALO and warmup placement.<br>Use `features/test_moe_load_balancer.py` for `MoeLoadBalancer` tests. These cover host expert sharing and weight migration, including W4A16 block scales. |
+| Modeling V1 configuration, weight adaptation or component integration | `models/<model>/test_<topic>.py`. Borrowing a model shape alone does not make a test model-specific. |
 | Test helpers and references | Keep helpers with their callers, e.g. `features/halo_r_reference.py` for HALO planner and relay tests. Share across directories from a common import path. |
 
 **CI test selection**

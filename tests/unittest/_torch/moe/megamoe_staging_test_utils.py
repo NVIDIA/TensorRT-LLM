@@ -12,8 +12,8 @@ from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
 IMPL = mm.TrtllmCutedslMegaMoeNvfp4Impl
 
 
-@pytest.fixture(name="preparation_backend")
-def staging_backend(monkeypatch):
+@pytest.fixture
+def preparation_backend(monkeypatch: pytest.MonkeyPatch) -> mm.TrtllmCutedslMegaMoeNvfp4Impl:
     """The backend on CPU tensors, with only quantization and launch endpoints replaced."""
 
     class Quantize:

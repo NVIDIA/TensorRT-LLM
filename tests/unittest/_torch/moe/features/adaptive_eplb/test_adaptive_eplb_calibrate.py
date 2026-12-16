@@ -389,10 +389,14 @@ def test_natural_designs_pair_one_load_on_the_home_and_a_planned_layout():
     assert hot.tolist() == [1, 2] * 3 and (xs[::4] <= TILE).all() and (xs[1::4] <= TILE).all()
     assert (home[:, :, HOMES:] == 0).all()  # the home design leaves the spare slots empty
     assert ((home[:, :, :HOMES] > 0).mean() > 0.9) and ((plan[:, :, HOMES:] > 0).any((1, 2))).all()
-    for x in xs:  # the forced routes realize them: distinct slots per token on every rank
+    for x in xs:
+        routes = []
         for rank in range(EP):
             ids = calibrate.forced_routes(x, rank, K)
             assert ids.shape == (g.T, K) and all(len(set(row)) == K for row in ids.tolist())
+            routes.append(ids.ravel())
+        counts = np.bincount(np.concatenate(routes), minlength=x.size)
+        np.testing.assert_array_equal(counts, x.ravel())
     again, _ = calibrate.natural_designs(g, 6, np.random.default_rng(0), E)
     assert np.array_equal(xs, again)  # every rank draws the same designs
 
@@ -483,6 +487,7 @@ def test_a_calibration_fits_its_random_designs_alone_and_prices_the_replicas_the
 ):
     buckets, why, times = run(0.05)
     assert why is None
+    assert set(buckets) == {16, 32}
     for t, bucket in buckets.items():
         assert bucket["held"] and bucket["designs"] == 32 and bucket["natural_designs"] == 8
         assert len(times[str(t)]["model_us"]) == 40 and len(times[str(t)]["us"][0]) == 40
@@ -490,12 +495,15 @@ def test_a_calibration_fits_its_random_designs_alone_and_prices_the_replicas_the
         assert bucket["scale"] == pytest.approx(0.01, rel=0.05)
         assert bucket["replica_us"] == pytest.approx(0.05, rel=0.2)
     clean, why, _ = run(0.0)
-    assert why is None and all("replica_us" not in b for b in clean.values())
+    assert why is None
+    assert set(clean) == {16, 32}
+    assert all("replica_us" not in b for b in clean.values())
     # Without the natural designs the random designs fit alike: the fit takes them alone.
     alone = calibrate.natural_designs
     monkeypatch.setattr(calibrate, "natural_designs", lambda g, n, rng, e: alone(g, 0, rng, e))
     before, why, _ = run(0.05)
     assert why is None
+    assert set(before) == {16, 32}
     for t in buckets:
         assert {k: before[t][k] for k in FIT} == {k: buckets[t][k] for k in FIT}
         assert before[t]["natural_designs"] == 0 and "replica_us" not in before[t]

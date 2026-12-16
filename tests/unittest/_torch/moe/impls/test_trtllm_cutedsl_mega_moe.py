@@ -28,7 +28,7 @@ import types
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 from unittest.mock import Mock, patch
 
 import cloudpickle
@@ -38,24 +38,18 @@ from _torch.moe.megamoe_live_rows_test_utils import (
     _DSV4_SHAPE,
     _FUSED_SHARED,
     _REAL_REQUESTS,
-    _REQUESTS,
+    _ROWS_PER_RANK,
     _ROWS_PER_REQUEST,
     _SHAPE,
     _WORLD,
     _forward_kernels,
+    _live_row_word_and_count,
     _megamoe_layer,
     _published_counts,
     requires_blackwell,
 )
-from _torch.moe.megamoe_staging_test_utils import (
-    _garbage,
-    staging_backend,  # noqa: F401
-)
-from _torch.moe.megamoe_ugpu_test_utils import (
-    _localized,
-    _packed,
-    ugpu_env,  # noqa: F401
-)
+from _torch.moe.megamoe_staging_test_utils import _garbage, preparation_backend
+from _torch.moe.megamoe_ugpu_test_utils import _localized, _packed, env
 from _torch.moe.quantize_utils import NVFP4QuantizeUtil
 from torch import nn
 from transformers import PretrainedConfig
@@ -67,15 +61,15 @@ from tensorrt_llm._torch.moe.fused_moe import (
     SwigluActivation,
     create_moe,
 )
+from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
-from tensorrt_llm._utils import get_sm_version, mpi_rank, mpi_world_size
+from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4MegaMoECuteDslMethod
+from tensorrt_llm._utils import mpi_rank, mpi_world_size
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
-    from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4MegaMoECuteDslMethod
+__all__ = ["env", "preparation_backend"]
 
 needs_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(),
@@ -89,19 +83,10 @@ INTERMEDIATE_SIZE = 64
 _STREAMED_PARAMS = ("w3_w1_weight", "w3_w1_weight_scale", "w2_weight", "w2_weight_scale")
 
 
-def _load_classes() -> tuple[type[MoEWeightLoadingMode], type[NVFP4MegaMoECuteDslMethod]]:
-    from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
-    from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4MegaMoECuteDslMethod
-
-    return MoEWeightLoadingMode, NVFP4MegaMoECuteDslMethod
-
-
 class _StreamingMoEModule(nn.Module):
     """Minimal single-rank module for the quant-method load path."""
 
     def __init__(self, weight_loading_mode: MoEWeightLoadingMode, helper_slots: int = 0) -> None:
-        from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
-
         super().__init__()
         self.quant_config = QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
         self.num_experts = NUM_EXPERTS
@@ -203,9 +188,8 @@ def _fresh(
     _StreamingMoEModule,
     dict[str, torch.Tensor],
 ]:
-    mode_cls, method_cls = _load_classes()
-    module = _StreamingMoEModule(mode_cls.VANILLA)
-    method = method_cls()
+    module = _StreamingMoEModule(MoEWeightLoadingMode.VANILLA)
+    method = NVFP4MegaMoECuteDslMethod()
     with torch.device("cuda"):
         method.create_weights(module)
     return method, module, _make_vanilla_weights(seed)
@@ -217,9 +201,8 @@ def _load(
     bucket: dict[str, torch.Tensor],
     allow_partial_loading: bool,
 ) -> None:
-    mode_cls, _ = _load_classes()
     method.load_weights(
-        module, bucket, mode_cls.VANILLA, allow_partial_loading=allow_partial_loading
+        module, bucket, MoEWeightLoadingMode.VANILLA, allow_partial_loading=allow_partial_loading
     )
 
 
@@ -259,10 +242,9 @@ def _expected_fc1_norm_const() -> torch.Tensor:
 
 @needs_cuda
 def test_helper_slots_widen_only_seven_kernel_planes() -> None:
-    mode_cls, method_cls = _load_classes()
     helper_slots = 2
-    module = _SentinelAlphaMoEModule(mode_cls.VANILLA, helper_slots=helper_slots)
-    method = method_cls()
+    module = _SentinelAlphaMoEModule(MoEWeightLoadingMode.VANILLA, helper_slots=helper_slots)
+    method = NVFP4MegaMoECuteDslMethod()
     with torch.device("cuda"):
         method.create_weights(module)
 
@@ -327,10 +309,9 @@ def test_create_weights_supports_meta_init(helper_slots: int) -> None:
     """
     from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
 
-    mode_cls, method_cls = _load_classes()
-    module = _StreamingMoEModule(mode_cls.VANILLA, helper_slots=helper_slots)
+    module = _StreamingMoEModule(MoEWeightLoadingMode.VANILLA, helper_slots=helper_slots)
     with MetaInitMode():
-        method_cls().create_weights(module)
+        NVFP4MegaMoECuteDslMethod().create_weights(module)
 
     for name in ("mega_fc1_weight", "mega_fc1_weight_sf", "mega_fc2_weight", "mega_fc2_weight_sf"):
         assert getattr(module, name).is_meta
@@ -757,6 +738,9 @@ def test_default_turns_dedup_on_only_in_the_measured_ranges(op: types.ModuleType
         (4, 96): (8192, 32768),
         (8, 48): (4096, 16384),
     }
+    # The launch capacity determines dedup eligibility even when fewer rows are live.
+    key = op._sm107_dsv4_pro_problem_key(4, 96, 8192)
+    assert op._default_megamoe_tactic_for_key(key, num_tokens=8191)[11] is True
 
 
 @pytest.mark.parametrize(
@@ -897,7 +881,7 @@ def test_large_prefill_preserves_measured_and_out_of_range_defaults(op: types.Mo
 # Four-rank quantized combine defaults
 
 
-_WORLD_SIZE = _WORLD
+_WORLD_SIZE = 4
 _NUM_EXPERTS = 384
 _TOP_K = 6
 _HIDDEN_SIZE = 5120
@@ -905,8 +889,12 @@ _INTERMEDIATE_SIZE = 2304
 
 if torch.cuda.device_count() >= _WORLD:
     from _torch.moe.test_moe_module import moe_multi_gpu_executor  # noqa: F401
-    from mpi4py import MPI
+
+if torch.cuda.device_count() >= _WORLD_SIZE:
     from mpi4py.futures import MPIPoolExecutor
+
+if torch.cuda.device_count() >= min(_WORLD_SIZE, _WORLD):
+    from mpi4py import MPI
 
     cloudpickle.register_pickle_by_value(sys.modules[__name__])
     MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
@@ -1010,10 +998,7 @@ def _run_quantized_combine() -> None:
     not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD_SIZE,
     reason=f"Requires {_WORLD_SIZE} GPUs",
 )
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
-    reason="MegaMoE CuteDSL on SM100/SM103",
-)
+@requires_blackwell
 def test_megamoe_quantized_combine_tactics_bitwise() -> None:
     if mpi_world_size() == _WORLD_SIZE:
         _run_quantized_combine()
@@ -1050,7 +1035,7 @@ def _drop_worker_impl(real_requests_by_rank: tuple, combine_format: str, routing
     from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl
     from tensorrt_llm._torch.utils import model_extra_attrs
 
-    rows = _REQUESTS * _ROWS_PER_REQUEST
+    rows = _ROWS_PER_RANK
     shared = routing == _FUSED_SHARED
     dsv4 = routing == "dsv4" or shared
     num_experts = (_DSV4_SHAPE if dsv4 else _SHAPE)[0]
@@ -1090,13 +1075,7 @@ def _drop_worker_impl(real_requests_by_rank: tuple, combine_format: str, routing
             return output, _published_counts(fused_moe, rank, rows, kernels)
 
         real = real_requests_by_rank[rank]
-        requests = [SimpleNamespace(is_dummy=index >= real) for index in range(_REQUESTS)]
-        value = live_rows.forward_word(
-            requests,
-            num_contexts=0,
-            seq_lens=torch.full((_REQUESTS,), _ROWS_PER_REQUEST, dtype=torch.int32),
-        )
-        live = live_rows.live_row_count(value, rows)
+        value, live = _live_row_word_and_count(real)
         assert live == real * _ROWS_PER_REQUEST
 
         out_all, counts_all = forward(live_rows.ALL_ROWS)
@@ -1148,9 +1127,10 @@ def test_megamoe_cutedsl_drops_padding_rows(
 def test_bf16_inputs_stage_in_one_launch_as_in_two(rows, bucket, monkeypatch):
     """The fused prepare (``_stage_bf16_inputs``), replayed from a CUDA graph over new inputs, stages
     the bucket byte for byte as ``fp4_quantize.into`` + ``megamoe_stage_routes``."""
+    top_k = 6
     gen = torch.Generator().manual_seed(rows)
     shapes = dict(activation=(3584, torch.uint8), activation_sf=(448, torch.uint8))
-    shapes.update(topk_idx_local=(_TOP_K, torch.int64), topk_weights=(_TOP_K, torch.float32))
+    shapes.update(topk_idx_local=(top_k, torch.int64), topk_weights=(top_k, torch.float32))
     fused = SimpleNamespace(
         **{k: _garbage((bucket, n), t, gen, "cuda") for k, (n, t) in shapes.items()}
     )
@@ -1167,8 +1147,8 @@ def test_bf16_inputs_stage_in_one_launch_as_in_two(rows, bucket, monkeypatch):
     moe._activation_to_quantize = MegaMoECuteDsl._activation_to_quantize.__get__(moe)
     moe._shared_activation_target = MegaMoECuteDsl._shared_activation_target.__get__(moe)
     x = torch.zeros(rows, 7168, dtype=torch.bfloat16, device="cuda")
-    ids = torch.zeros(rows, _TOP_K, dtype=torch.int32, device="cuda")
-    weights = torch.zeros(rows, _TOP_K, device="cuda")
+    ids = torch.zeros(rows, top_k, dtype=torch.int32, device="cuda")
+    weights = torch.zeros(rows, top_k, device="cuda")
     word = torch.tensor([live_rows.encode(0, 1)], dtype=torch.int32, device="cuda")
     monkeypatch.setattr(live_rows, "current_word", lambda device: word)
     graph = torch.cuda.CUDAGraph()
@@ -1177,15 +1157,15 @@ def test_bf16_inputs_stage_in_one_launch_as_in_two(rows, bucket, monkeypatch):
     for value in (live_rows.NO_ROWS, live_rows.ALL_ROWS):
         word.fill_(value)
         x.copy_(torch.randn(rows, 7168, generator=gen) * 3)
-        ids.copy_(torch.randint(-1, 384, (rows, _TOP_K), generator=gen))
-        weights.copy_(torch.rand(rows, _TOP_K, generator=gen))
+        ids.copy_(torch.randint(-1, 384, (rows, top_k), generator=gen))
+        weights.copy_(torch.rand(rows, top_k, generator=gen))
         graph.replay()
         if rows:
             torch.ops.trtllm.fp4_quantize.into(
                 x, scale, separate.activation[:rows], separate.activation_sf[:rows], False
             )
         torch.ops.trtllm.megamoe_stage_routes(
-            ids, weights, separate.topk_idx_local, separate.topk_weights[:, :_TOP_K], word
+            ids, weights, separate.topk_idx_local, separate.topk_weights[:, :top_k], word
         )
         for name, want in vars(separate).items():
             assert torch.equal(getattr(fused, name).view(torch.uint8), want.view(torch.uint8)), name
@@ -1415,6 +1395,8 @@ def test_a_fused_shared_expert_launch_allocates_its_output_before_the_vote(
     )
     backends = [preparation_backend, copy.deepcopy(preparation_backend)]
     events = [[], []]
+    prepared_storage = {}
+    kernel_ptrs = {}
 
     def quantize(backend):
         def quantize_input(x):
@@ -1433,13 +1415,19 @@ def test_a_fused_shared_expert_launch_allocates_its_output_before_the_vote(
             events[local.rank].append("allocate")
             if local.rank == failure:
                 raise MemoryError("fused shared expert output")
+            output = empty(*shape, **kwargs)
+            # Keep the storage alive so a second allocation cannot reuse its address.
+            prepared_storage[local.rank] = output.untyped_storage()
+            return output
         return empty(*shape, **kwargs)
 
     def kernel(**kwargs):  # the op: its runner calls the enqueue hook right before the kernel
         op.megamoe_reached_enqueue()
         events[local.rank].append("kernel")
         exchange.wait()
-        events[local.rank].append(kwargs["combine_output"].shape)
+        output = kwargs["combine_output"]
+        events[local.rank].append(output.shape)
+        kernel_ptrs[local.rank] = output.untyped_storage().data_ptr()
 
     def agree(error):
         events[local.rank].append("vote")
@@ -1481,7 +1469,9 @@ def test_a_fused_shared_expert_launch_allocates_its_output_before_the_vote(
     assert not exchange.broken, results  # no rank waited in the exchange alone
     if failure is None:
         assert results == ["ok", "ok"]
-        assert events == [["allocate", "vote", "kernel", (8, 1, 64)]] * 2  # the prepared output
+        assert events == [["allocate", "vote", "kernel", (8, 1, 64)]] * 2
+        for rank in (0, 1):
+            assert kernel_ptrs[rank] == prepared_storage[rank].data_ptr()
     else:
         assert results[0] == results[1] and results[0].startswith("RuntimeError: AgreedFailure")
         assert events == [["allocate", "vote"]] * 2
@@ -1635,6 +1625,7 @@ def test_a_fresh_workspace_pairing_votes_before_the_barrier_fence(monkeypatch, f
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
     def synchronize():
+        events[local.rank].append("sync")
         if failure == "sync" and local.rank == 1:
             raise RuntimeError("CUDA error: an illegal memory access was encountered")
 
@@ -1704,13 +1695,15 @@ def test_a_fresh_workspace_pairing_votes_before_the_barrier_fence(monkeypatch, f
     if failure is None:
         assert results == ["ok", "ok"]
         cold, warm = (
-            ["allocate", "vote", "fence", "fence", "kernel"],
+            ["allocate", "sync", "vote", "fence", "sync", "fence", "kernel"],
             ["allocate", "vote", "kernel"],
         )
         assert events == [cold + warm] * 2
     else:
         assert results[0] == results[1] and results[0].startswith("RuntimeError: AgreedFailure")
-        assert events == [["allocate", "vote"]] * 2  # neither rank entered the fence
+        for rank in (0, 1):
+            expected = ["allocate", "vote"] if rank == failure else ["allocate", "sync", "vote"]
+            assert events[rank] == expected
 
 
 @pytest.mark.cpu_only

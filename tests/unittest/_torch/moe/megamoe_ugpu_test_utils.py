@@ -133,8 +133,8 @@ def packed_weights(experts=4):
 _PACKED_SHAPES = ((2, 1024, 512), (2, 65536), (2, 1024, 256), (2, 32768))
 
 
-@pytest.fixture(name="env")
-def ugpu_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+@pytest.fixture
+def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Replace the CUDA/driver boundaries; record placement calls."""
     driver = MockVmm(granularity=128)
     state = SimpleNamespace(driver=driver, placements=[])

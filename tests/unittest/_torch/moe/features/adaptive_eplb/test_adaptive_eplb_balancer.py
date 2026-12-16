@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import torch
 from _torch.moe.features.adaptive_eplb import adaptive_eplb_reference as reference
-from _torch.moe.features.adaptive_eplb._calibration import _calibration
+from _torch.moe.features.adaptive_eplb._calibration import EP_SIZE, NUM_SLOTS, _calibration
 
 from tensorrt_llm._torch.moe.fused_moe import moe_load_balancer as base
 from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import balancer as module
@@ -31,7 +31,7 @@ from tensorrt_llm.llmapi.llm_args import MoeAdaptiveLoadBalancerConfig
 
 pytestmark = pytest.mark.cpu_only
 
-NUM_EXPERTS, NUM_SLOTS, EP_SIZE, TOP_K = 8, 16, 4, 2  # two spare slots per rank: the fewest
+NUM_EXPERTS, TOP_K = 8, 2  # two spare slots per rank: the fewest
 ASSIGNMENTS = [(2 * r + j) % 8 for r in range(4) for j in range(4)]  # rank r, slot j < 4
 
 

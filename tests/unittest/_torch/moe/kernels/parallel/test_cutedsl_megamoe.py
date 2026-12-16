@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CuTe DSL MegaMoE kernel live rows and synchronization."""
+"""CPU checks for CuTe DSL MegaMoE live rows, kernel keys and tail ordering.
+
+These checks do not verify generated kernel numerics or GPU synchronization.
+"""
 
 import ast
 from pathlib import Path

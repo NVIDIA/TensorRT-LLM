@@ -7,7 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from _torch.moe.megamoe_staging_test_utils import staging_backend  # noqa: F401
+from _torch.moe.megamoe_staging_test_utils import preparation_backend
+
+__all__ = ["preparation_backend"]
 
 pytestmark = pytest.mark.cpu_only
 

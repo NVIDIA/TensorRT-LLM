@@ -698,6 +698,10 @@ class RouterRouteTest(unittest.TestCase):
         self.assertEqual(cum[0], 1 << 30)
         self.assertEqual(rr.copy_of((1 << 30) - 1, 2, cum), 0)
         self.assertEqual(rr.copy_of(1 << 30, 2, cum), 1)
+        tiny = build_tables([[0, 1]], [1.0, Q32 - 1], 1, 2)[3]
+        self.assertEqual(tiny[0], 1)
+        self.assertEqual(rr.copy_of(0, 2, tiny), 0)
+        self.assertEqual(rr.copy_of(1, 2, tiny), 1)
         full = build_tables([[0, 1]], [1.0, 0.0], 1, 2)[3]
         self.assertEqual(full[0], MAX)
         self.assertEqual(rr.copy_of(MAX, 2, full), 0)
@@ -727,7 +731,3 @@ class RouterRouteTest(unittest.TestCase):
                         self.assertEqual(got[k], 0)
             # A copy is off its share by at most a few rows at every bucket size.
             self.assertLessEqual(max(errors), max(4.0, 0.2 * tokens), tokens)
-
-
-if __name__ == "__main__":
-    unittest.main()

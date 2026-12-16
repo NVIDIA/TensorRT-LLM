@@ -13,6 +13,7 @@ from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import balancer as balancer
 from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import AdaptiveMoeLayerLoadBalancer
 from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import TimeModel
 from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.transport import LayerBlockLayout, SlotPlane
+from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
 from tensorrt_llm._torch.moe.kernels.megamoe_scheduler.sami.geometry import BundleLayout
 
@@ -758,6 +759,13 @@ def _separately_routed(balancer, router_takes, ids, weights, trace):
     """A ``FusedCommMoEScheduler`` over an adaptive layer whose routing runs apart from a fused
     route+quant, with ``balancer`` and a backend whose bucket router takes the staged ids when
     ``router_takes``; ``trace`` records what the forward calls."""
+
+    def run_moe(ctx: MoERunContext) -> str:
+        trace.append(("run_moe", ctx.token_selected_experts, ctx.route))
+        if ctx.route is not None:
+            trace.append(("staged", ctx.route().tolist()))
+        return "out"
+
     backend = SimpleNamespace(
         fused_route_quant_enabled=True,
         replica_plan_fuses_route_quant=True,
@@ -768,9 +776,7 @@ def _separately_routed(balancer, router_takes, ids, weights, trace):
         set_adaptive_launch_tokens=lambda tokens, output_dtype: trace.append(("bucket", tokens)),
         supports_fused_prepare=lambda: True,
         takes_before_launch=True,
-        run_moe=lambda ctx: (
-            trace.append(("run_moe", ctx.token_selected_experts, ctx.route)) or "out"
-        ),
+        run_moe=run_moe,
     )
     moe = SimpleNamespace(
         apply_router_weight_on_input=False,
@@ -789,7 +795,7 @@ def _separately_routed(balancer, router_takes, ids, weights, trace):
         _load_balancer_wait_for_statistic_allreduce=lambda: None,
         _load_balancer_uses_replica_plan=lambda: False,
         _load_balancer_route=lambda routes, use_dp, token_final_scales=None: (
-            trace.append("route") or routes
+            trace.append("route") or routes + 2
         ),
         _load_balancer_start_set_cpu_stage=lambda last: None,
         _load_balancer_done_set_cpu_stage=lambda last: None,
@@ -839,7 +845,7 @@ def test_a_separately_routed_adaptive_layer_skips_the_route_op_where_the_router_
         # The balancer's route op maps them, deferred into run_moe's staging, as on the head.
         assert trace[:3] == [("bucket", 2), "done_wait_gpu", "update_statistic"]
         assert trace[3][0] == "run_moe" and trace[3][1] is ids and trace[3][2] is not None
-        assert "launch_route" not in [t[0] for t in trace if isinstance(t, tuple)]
+        assert trace[4:] == ["route", ("staged", [[5, 3], [4, 2]])]
 
 
 def test_a_separately_routed_mixed_batch_counts_its_generation_rows_through_the_scheduler(
@@ -1074,8 +1080,10 @@ def test_a_router_record_that_is_dropped_is_counted_and_warned_about_once(monkey
     # A record that record_routed_rows consumed is not a drop, nor is a decode batch's (no record).
     layer.router_route(True, records_rows=True)
     layer.record_routed_rows(ids)
-    make_layer(None).router_route(True, records_rows=True)
-    assert layer.dropped_routed_rows == 0 and warnings == []
+    assert layer.dropped_routed_rows == 0
+    decode = make_layer(None)
+    decode.router_route(True, records_rows=True)
+    assert decode.dropped_routed_rows == 0 and warnings == []
     # A caller that skips record_routed_rows: the next router_route replaces the record.
     layer.router_route(True, records_rows=True)
     layer.router_route(True, records_rows=True)

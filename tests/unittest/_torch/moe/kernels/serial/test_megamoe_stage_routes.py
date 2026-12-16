@@ -16,6 +16,10 @@ from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import MegaMoE
 ROWS, TOP_K = 16, 6
 
 _NEEDS_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+_NEEDS_SM100_OR_NEWER = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0),
+    reason="FP4 quantization requires SM100 or newer",
+)
 _DEVICES = [
     pytest.param("cpu", marks=pytest.mark.cpu_only),
     pytest.param("cuda", marks=_NEEDS_CUDA),
@@ -32,8 +36,8 @@ _DEVICES = [
     [
         pytest.param(None, "cpu", marks=pytest.mark.cpu_only),
         pytest.param(None, "cuda", marks=_NEEDS_CUDA),
-        pytest.param(7168, "cuda", marks=_NEEDS_CUDA),
-        pytest.param(2080, "cuda", marks=_NEEDS_CUDA),
+        pytest.param(7168, "cuda", marks=_NEEDS_SM100_OR_NEWER),
+        pytest.param(2080, "cuda", marks=_NEEDS_SM100_OR_NEWER),
     ],
 )
 def test_stage_routes_matches_torch_copies_and_fills(device, id_dtype, out_dtype, rows, hidden):
@@ -171,10 +175,7 @@ def _stage_inputs_grid(launch) -> int:
     return grids[0]
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0),
-    reason="needs a Blackwell CUDA device",
-)
+@_NEEDS_SM100_OR_NEWER
 @pytest.mark.parametrize("bucket", [4096, 16384, 32768])
 def test_stage_inputs_one_launch_against_two_large_buckets(bucket):
     """Past one grid wave megamoe_stage_inputs still writes the bytes of the two-launch form, and its
@@ -237,10 +238,7 @@ def test_stage_inputs_one_launch_against_two_large_buckets(bucket):
     )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0),
-    reason="needs a Blackwell CUDA device",
-)
+@_NEEDS_SM100_OR_NEWER
 @pytest.mark.parametrize("rows", [16, 64])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 def test_route_quant_into_the_bucket_stages_what_the_copy_path_stages(rows, index_dtype):

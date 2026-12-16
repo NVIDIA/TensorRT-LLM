@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4 MegaMoE layers on four GPUs (attention DP, EP4, 384 experts) with and without an
-adaptive load balancer (512 slots, home route tables, no runtime), across decode and prefill sizes.
+"""Four-GPU MegaMoE tests with attention DP and EP4.
+
+The 384-expert DeepSeek-V4 test compares decode and prefill with and without adaptive EPLB.
+It uses 512 slots and home route tables with the adaptive runtime disabled.
+The 256-expert test checks live outputs, zero padding and routing statistics with a fused shared expert.
 """
 
 import ctypes
@@ -12,8 +15,9 @@ import signal
 import sys
 import threading
 import traceback
+from collections.abc import Callable
 from concurrent.futures import FIRST_EXCEPTION, wait
-from types import SimpleNamespace
+from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
 
@@ -24,9 +28,9 @@ from _torch.moe.megamoe_live_rows_test_utils import (
     _DSV4_SHAPE,
     _FUSED_SHARED,
     _REAL_REQUESTS,
-    _REQUESTS,
-    _ROWS_PER_REQUEST,
+    _ROWS_PER_RANK,
     _WORLD,
+    _live_row_word_and_count,
     _megamoe_layer,
     requires_blackwell,
 )
@@ -96,7 +100,7 @@ def _kill_pid_dir(pid_dir: str) -> None:
             pass
 
 
-def _run_pool(pid_dir: str, run) -> None:
+def _run_pool(pid_dir: str, run: Callable[[], None]) -> None:
     _configure_mpi_pickle()
     executor = MPIPoolExecutor(
         max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path, pid_dir)
@@ -722,7 +726,7 @@ def test_megamoe_adaptive_route_matches(tmp_path) -> None:
     _run_isolated_pool(tmp_path, _run)
 
 
-def _run_isolated_pool(tmp_path, run) -> None:
+def _run_isolated_pool(tmp_path: Path, run: Callable[[], None]) -> None:
     import subprocess
 
     if mpi_world_size() > 1:
@@ -799,12 +803,9 @@ def _adaptive_shared_worker() -> None:
 def _adaptive_shared_worker_impl(real_requests_by_rank: tuple) -> None:
     from tensorrt_llm._torch.utils import model_extra_attrs
 
-    rows, rank = _REQUESTS * _ROWS_PER_REQUEST, mpi_rank()
+    rows, rank = _ROWS_PER_RANK, mpi_rank()
     real = real_requests_by_rank[rank]
-    requests = [SimpleNamespace(is_dummy=index >= real) for index in range(_REQUESTS)]
-    seq_lens = torch.full((_REQUESTS,), _ROWS_PER_REQUEST, dtype=torch.int32)
-    value = live_rows.forward_word(requests, num_contexts=0, seq_lens=seq_lens)
-    live = live_rows.live_row_count(value, rows)
+    value, live = _live_row_word_and_count(real)
     word = live_rows.LiveRowWord()
 
     def forward(layer, x, logits, value) -> torch.Tensor:

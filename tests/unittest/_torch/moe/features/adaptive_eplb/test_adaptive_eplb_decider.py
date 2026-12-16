@@ -928,6 +928,12 @@ def test_an_update_that_installs_one_layer_and_retires_another_checks_both_kinds
     assert d.check.kinds == {(0, "install"), (0, "retire")}
     assert sorted(d.check.restore) == [0, 1]
 
+    d.rollback(rt.LayoutUpdate(window=1), slower=0.5)
+    install = d.penalty(0, replica[None], HOME[None])
+    retire = d.penalty(0, HOME[None], replica[None])
+    assert install[0] > 0
+    assert retire[0] > 0
+
 
 def test_steps_no_slower_keep_the_install_and_end_the_check():
     for ms in (-0.5, -0.1):  # faster; or as fast as predicted within the noise, resolved to it

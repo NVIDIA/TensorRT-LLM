@@ -3,18 +3,35 @@
 """Four-rank MegaMoE layer and observations for live-row tests."""
 
 import contextlib
+from collections.abc import Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._utils import get_sm_version, mpi_rank
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import AdaptiveMoeLoadBalancer
+    from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
+    from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod
+
+    _LayerState = tuple[ConfigurableMoE, torch.Tensor, torch.Tensor, BaseMoeRoutingMethod, int]
+    _AdaptiveLayerState = tuple[
+        ConfigurableMoE,
+        torch.Tensor,
+        torch.Tensor,
+        BaseMoeRoutingMethod,
+        int,
+        AdaptiveMoeLoadBalancer,
+    ]
+
 _BLACKWELL = torch.cuda.is_available() and get_sm_version() in (100, 103)
-requires_blackwell = pytest.mark.skipif(
-    not _BLACKWELL, reason="the MegaMoE Blackwell kernel's top-k reduce masks dropped routes"
-)
+requires_blackwell = pytest.mark.skipif(not _BLACKWELL, reason="MegaMoE CuteDSL on SM100/SM103")
 
 # One MegaMoE layer of the multi-GPU module tests' CI shape (experts, top-k, hidden, intermediate).
 _SHAPE = (60, 4, 2048, 1408)
@@ -22,6 +39,7 @@ _WORLD = 4
 # Requests of every rank's forward and rows per request: four, as a one-model MTP target
 # forward with three draft tokens.
 _REQUESTS, _ROWS_PER_REQUEST = 8, 4
+_ROWS_PER_RANK = _REQUESTS * _ROWS_PER_REQUEST
 # Real requests per rank: a full batch, graph padding behind five and behind three real
 # requests, and an attention-DP placeholder rank.
 _REAL_REQUESTS = (8, 5, 0, 3)
@@ -32,6 +50,14 @@ _DSV4_SHAPE = (256, 6, 2048, 1408)
 # intermediate size the fusion needs as a multiple of 256 (gate/up rows in 512-row clusters).
 _FUSED_SHARED = "dsv4_fused_shared"
 _SHARED_INTERMEDIATE = 1024
+
+
+def _live_row_word_and_count(real_requests: int) -> tuple[int, int]:
+    """Return the live-row word and live row count for one rank's padded batch."""
+    requests = [SimpleNamespace(is_dummy=index >= real_requests) for index in range(_REQUESTS)]
+    seq_lens = torch.full((_REQUESTS,), _ROWS_PER_REQUEST, dtype=torch.int32)
+    value = live_rows.forward_word(requests, num_contexts=0, seq_lens=seq_lens)
+    return value, live_rows.live_row_count(value, _ROWS_PER_RANK)
 
 
 @contextmanager
@@ -67,9 +93,7 @@ def _published_counts(
 
 
 @contextmanager
-def _megamoe_layer(
-    combine_format: str, routing: str, rows: int = _REQUESTS * _ROWS_PER_REQUEST, adaptive=False
-):
+def _megamoe_layer(combine_format: str, routing: str, rows: int = _ROWS_PER_RANK, adaptive=False):
     """One MegaMoE CuteDSL layer on this rank, the same inputs and weights on every rank; with
     ``adaptive``, under an adaptive load balancer with two spare slots per rank, its routes mapped
     in the dispatch router (home route tables), and the balancer is yielded too."""
@@ -81,7 +105,9 @@ def _megamoe_layer(
 
 
 @contextmanager
-def _create_megamoe_layer(routing: str, rows: int, adaptive: bool):
+def _create_megamoe_layer(
+    routing: str, rows: int, adaptive: bool
+) -> Iterator["_LayerState | _AdaptiveLayerState"]:
     from _torch.moe.moe_test_utils import MoeTestFamily
     from _torch.moe.quantize_utils import FP8BlockScalesQuantizeUtil, get_test_quant_params
     from _torch.moe.test_moe_module import (

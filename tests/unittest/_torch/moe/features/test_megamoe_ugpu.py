@@ -12,7 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MegaMoE uGPU weight layout, installation, rollback and release."""
+"""MegaMoE uGPU weight layout, installation, rollback and release.
+
+These CPU tests do not verify physical memory locality or GPU numerics.
+"""
 
 import gc
 import weakref
@@ -25,12 +28,14 @@ from _torch.moe.megamoe_ugpu_test_utils import (
     _backend,
     _localized,
     _packed,
+    env,
     packed_weights,
-    ugpu_env,  # noqa: F401
 )
 
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl, ugpu_weights
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as backend_module
+
+__all__ = ["env"]
 
 pytestmark = pytest.mark.cpu_only
 
