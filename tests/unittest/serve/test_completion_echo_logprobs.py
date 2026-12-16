@@ -26,7 +26,7 @@ from unittest.mock import patch
 
 import pytest
 from test_common.serve.app_factory import AggConfig, ServeTestEnv
-from test_common.serve.fakes import ScriptedOutput, ScriptedStep
+from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedStep
 
 from tensorrt_llm.llmapi.engine_client.result import Logprob
 from tensorrt_llm.logger import logger
@@ -591,7 +591,9 @@ def test_the_completion_route_rejects_echo_logprobs_on_an_encoder_decoder_model(
 
     assert response.status_code == 400, response.text
     assert "encoder-decoder" in response.text
-    assert server.generator.generate_calls == []
+    generator = server.generator
+    assert isinstance(generator, FakeLLM)
+    assert generator.generate_calls == []
 
 
 @pytest.mark.threadleak(enabled=False)
