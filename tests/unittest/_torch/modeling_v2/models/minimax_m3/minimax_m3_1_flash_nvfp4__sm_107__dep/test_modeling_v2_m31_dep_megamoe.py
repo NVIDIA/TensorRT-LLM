@@ -146,7 +146,7 @@ def _run_rank(world):
     launches, relaunches, results = [], [], []
 
     def observe(**kwargs):
-        launches.append((kwargs["num_tokens"], kwargs["staged"]))
+        launches.append((kwargs["num_tokens"], kwargs.get("fused_stage") is not None))
         return op(**kwargs)
 
     def track_recording():

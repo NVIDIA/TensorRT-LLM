@@ -343,7 +343,7 @@ def _run_glm_rank(world: int):
     trace = []
 
     def observe(**kwargs):
-        trace.append((kwargs["bucket"].kernel.capacity, kwargs["staged"]))
+        trace.append((kwargs["bucket"].kernel.capacity, kwargs.get("fused_stage") is not None))
         return op(**kwargs)
 
     # Compare after all collective launches so a mismatch cannot strand a peer.
