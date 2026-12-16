@@ -3,11 +3,13 @@
 #
 # E2E breakdown of GLM-5.3-Flash NVFP4 modeling_v2 on GB300 (4 GPUs per node). Each server config is
 # the engine of the modeling_v2 AgentX cases of gb300_glm53_flash_nvfp4_agentx_grace_blackwell: tp4
-# with the experts split by intermediate (con1), and tp4 + ep4 (con16 and con32). The tool builds that
-# engine with dummy weights. The engine keeps the parallel layout, the batch and token limits, the KV
-# cache manager, the MTP speculative decoding and the kernel environment of the case. The cases of a
-# config are the batches that the case usually runs. The tool times one forward of each case. No
-# server or client runs. Each config pins the MTP acceptance at the value of its perf-sanity case
+# with the experts split by intermediate (con1), and tp4 + ep4 (con16 and con32). After the load, the
+# target sets the scales of its step program from the scales of the checkpoint, so it cannot run on
+# dummy weights. Thus the tool loads the weights of the checkpoint (load_format: auto). The engine
+# keeps the parallel layout, the batch and token limits, the KV cache manager, the MTP speculative
+# decoding and the kernel environment of the case. The cases of a config are the batches that the
+# case usually runs. The tool times one forward of each case. No server or client runs. Each config
+# pins the MTP acceptance at the value of its perf-sanity case
 # (TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS). The tool requires this for decode cases, because it
 # rejects their random draft tokens otherwise.
 #
@@ -47,6 +49,7 @@ server_configs:
   server_env_var: NCCL_GRAPH_MIXING_SUPPORT=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.384 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
   modeling_v2: require
+  load_format: auto
   tensor_parallel_size: 4
   moe_tensor_parallel_size: 4
   moe_expert_parallel_size: 1
@@ -139,6 +142,7 @@ server_configs:
   server_env_var: NCCL_GRAPH_MIXING_SUPPORT=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.384 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
   modeling_v2: require
+  load_format: auto
   tensor_parallel_size: 4
   moe_tensor_parallel_size: 1
   moe_expert_parallel_size: 4
