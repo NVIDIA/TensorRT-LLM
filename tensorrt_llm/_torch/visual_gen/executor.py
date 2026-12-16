@@ -1354,7 +1354,8 @@ class DiffusionRemoteClient:
             self._give_back(popped)
             raise
 
-        # Only now has a caller received the outputs, and with them their MP4 directories.
+        # From here the responses go to their callers, so a worker-failure reclaim keeps their
+        # MP4 directories. The shutdown reclaim removes them anyway.
         for req_id, response in results.items():
             results[req_id] = self._unless_reclaimed(response)
             if isinstance(results[req_id].output, PipelineOutput):
@@ -1462,9 +1463,12 @@ class DiffusionRemoteClient:
             logger.error(traceback.format_exc())
 
     def _claim_encoded_video(self, output: PipelineOutput) -> None:
-        """Keep the directory of ``output``'s MP4 out of the reclaim: its waiter owns it now.
+        """Keep the directory of ``output``'s MP4 out of a worker-failure reclaim.
 
-        Directories their consumer has already removed are dropped from the record first.
+        The response is on its way to its caller, whose consumer removes the directory after
+        reading the MP4; until it arrives, the caller does not hold the file yet. The shutdown
+        reclaim removes the directory regardless. Directories their consumer has already removed
+        are dropped from the record first.
         """
         if output.encoded_video_path is None:
             return
@@ -1473,24 +1477,25 @@ class DiffusionRemoteClient:
         self._stream_encode_handed_off.add(os.path.dirname(output.encoded_video_path))
 
     def _reclaim_stream_encodes(self, *, remove_root: bool) -> None:
-        """Remove the encoder directories no waiter received; the worker group has stopped.
+        """Remove encoder directories once the worker group has stopped.
 
         Skipped while a local worker process is still alive, since its encoder may still write.
-        ``remove_root`` also removes the root if no delivered MP4 is left in it; a root that still
-        holds one stays, and is empty once their consumers have removed them.
+        Without ``remove_root``, after a worker failure while the server keeps running, the
+        directories of delivered MP4s stay for their consumers. With it, at shutdown once the
+        coordinator loop has stopped, the whole root goes, delivered MP4s included: a consumer
+        that has opened its MP4 keeps reading it, and one that has not fails instead of leaving
+        the file behind.
         """
         root = getattr(self, "_stream_encode_root", None)
         if root is None or any(
             process.is_alive() for process in getattr(self, "worker_processes", [])
         ):
             return
-        _reclaim_stream_encode_dirs(root, getattr(self, "_stream_encode_handed_off", set()))
         if remove_root:
-            try:
-                os.rmdir(root)
-            except OSError:
-                return
+            shutil.rmtree(root, ignore_errors=True)
             self._stream_encode_root = None
+            return
+        _reclaim_stream_encode_dirs(root, getattr(self, "_stream_encode_handed_off", set()))
 
     def _unless_reclaimed(self, response: DiffusionResponse) -> DiffusionResponse:
         """``response``, or the worker failure if its MP4 belongs to a failed worker group.

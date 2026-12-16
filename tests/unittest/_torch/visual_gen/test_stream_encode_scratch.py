@@ -375,33 +375,22 @@ def test_one_clients_reclaim_leaves_another_live_group_alone(tmp_path, loop) -> 
     assert (live / "video.mp4").read_bytes() == b"mp4"
 
 
-def test_the_final_reclaim_removes_the_root_when_no_delivered_mp4_is_left(tmp_path, loop) -> None:
+def test_the_final_reclaim_removes_the_whole_root_delivered_mp4_included(tmp_path, loop) -> None:
     root = tmp_path / "root"
-    _encoder_directory(root, "trtllm-stream-encode-orphan")
+    delivered = _encoder_directory(root, "trtllm-stream-encode-delivered")
     buffered = _encoder_directory(root, "trtllm-stream-encode-buffered")
+    _encoder_directory(root, "trtllm-stream-encode-orphan")
     client = _client(root, loop, [_Process(alive=False)])
-    _receive(client, loop, 7, buffered)
+    _receive(client, loop, 7, delivered)
+    _receive(client, loop, 8, buffered)
     _settle(loop)
+    _await(client, loop, 7)
+    assert str(delivered) in client._stream_encode_handed_off
 
     client._reclaim_stream_encodes(remove_root=True)
 
     assert not root.exists()
     assert client._stream_encode_root is None
-
-
-def test_the_final_reclaim_keeps_the_root_while_a_delivered_mp4_is_in_it(tmp_path, loop) -> None:
-    root = tmp_path / "root"
-    delivered = _encoder_directory(root, "trtllm-stream-encode-delivered")
-    _encoder_directory(root, "trtllm-stream-encode-orphan")
-    client = _client(root, loop, [_Process(alive=False)])
-    _receive(client, loop, 7, delivered)
-    _settle(loop)
-    _await(client, loop, 7)
-
-    client._reclaim_stream_encodes(remove_root=True)
-
-    assert [path.name for path in root.iterdir()] == [delivered.name]
-    assert (delivered / "video.mp4").read_bytes() == b"mp4"
 
 
 def test_the_delivered_record_drops_directories_their_consumer_removed(tmp_path, loop) -> None:
