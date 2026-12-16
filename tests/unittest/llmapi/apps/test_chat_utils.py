@@ -1438,15 +1438,18 @@ class TestEmbedsParts:
         assert torch.equal(loaded, embedding)
 
     @pytest.mark.asyncio
-    async def test_decoded_bytes_are_charged(self, mm_tracker):
+    @pytest.mark.parametrize("small", [False, True], ids=["archives", "minimum"])
+    async def test_decoded_bytes_are_charged(self, mm_tracker, small):
         import torch
 
-        data = _b64_tensor(torch.zeros(128, 256))
+        data = _b64_tensor(torch.zeros(1, 1) if small else torch.zeros(128, 256))
         archive = len(base64.b64decode(data))
         # Two parts pass the base64 check, whose allowance for line breaks
         # lets unwrapped text decode past the limit, but not the decoded one,
-        # which charges whole archives, not only their storage.
-        limit = 2 * archive - 1
+        # which charges whole archives, not only their storage. Small parts
+        # pass the base64 check's rounded minimum, but each decoded one
+        # counts as the whole minimum.
+        limit = 2 * (_chat_utils._MM_EMBEDS_MIN_PART_BYTES if small else archive) - 1
         assert 2 * len(data) <= base64_char_limit(limit, 2 * len(data), 2)
         mm_tracker._multimodal_server_config.embeds_max_bytes = limit
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
