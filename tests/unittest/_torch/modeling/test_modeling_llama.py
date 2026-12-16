@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
+import pytest
 import torch
 from _torch.helpers import create_mock_cuda_graph_runner
 from parameterized import parameterized
@@ -31,6 +32,19 @@ from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
+
+
+@pytest.mark.cpu_only
+def test_llama4_accepts_attached_embeddings_without_encoder() -> None:
+    from _torch.pyexecutor.multimodal_utils import (bare_mm_model,
+                                                    validate_mm_request)
+
+    from tensorrt_llm._torch.models.modeling_llama import \
+        Llama4ForConditionalGeneration
+
+    model = bare_mm_model(Llama4ForConditionalGeneration)
+    validate_mm_request(model, {"multimodal_embedding": torch.ones(1, 2)})
+
 
 LLAMA_3_1_8B_CONFIG = {
     "architectures": ["LlamaForCausalLM"],

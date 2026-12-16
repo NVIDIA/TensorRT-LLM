@@ -8,10 +8,15 @@ and `engine/test_multimodal.py` (the MultimodalItemScheduler component).
 """
 
 from collections.abc import Sequence
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import torch
+from _torch.pyexecutor.executor_test_utils import make_partial_executor
+from _torch.pyexecutor.llm_request_factory import make_llm_request as make_typed_request
 
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import MultimodalItemScheduler
 from tensorrt_llm._torch.pyexecutor.llm_request import (
@@ -21,11 +26,36 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 )
 from tensorrt_llm._torch.tensor_lru_cache import TensorLRUCache
 from tensorrt_llm.bindings import SamplingConfig
+from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
 )
 from tensorrt_llm.inputs.registry import BaseMultimodalDummyInputsBuilder
+
+
+def bare_mm_model(
+    model_cls: type[torch.nn.Module], *, disable_mm_encoder: bool = True
+) -> torch.nn.Module:
+    """Keep the model's admission hooks and capabilities without allocating its weights."""
+    model = object.__new__(model_cls)
+    torch.nn.Module.__init__(model)
+    model.model_config = ModelConfig(disable_mm_encoder=disable_mm_encoder)
+    return model
+
+
+def validate_mm_request(
+    model: torch.nn.Module,
+    data: dict,
+    kind: RequestType = RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+) -> None:
+    """Run the executor's admission checks with the model's own validation hooks."""
+    request = make_typed_request(0, kind, max_tokens=1)
+    request.py_multimodal_data = data
+    executor = make_partial_executor(
+        model_engine=SimpleNamespace(model=model), _validate_request_budget=Mock()
+    )
+    executor._validate_request(request)
 
 
 def bare_mm_item_scheduler(

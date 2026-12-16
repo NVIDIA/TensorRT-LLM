@@ -67,6 +67,18 @@ def test_nemotron_nano_multimodal_encoder_load_by_worker_role(monkeypatch, disag
         encoder.load_weights.assert_called_once_with(weights)
 
 
+def test_nemotron_h_without_encoder_accepts_embeddings_and_rejects_raw_audio() -> None:
+    from _torch.pyexecutor.multimodal_utils import bare_mm_model, validate_mm_request
+
+    from tensorrt_llm.bindings.executor import RequestType
+
+    model = bare_mm_model(NemotronHMultimodalModel)
+    validate_mm_request(model, {"multimodal_embedding": torch.ones(1, 2)})
+    audio = {"audio": {"input_audio_features": torch.ones(1, 1, 1)}}
+    with pytest.raises(ValueError, match="has no local multimodal encoder for audio"):
+        validate_mm_request(model, audio, RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)
+
+
 def _make_multimodal_params(
     *,
     image: Optional[Dict[str, Any]] = None,

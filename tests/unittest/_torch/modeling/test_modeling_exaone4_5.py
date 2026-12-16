@@ -10,8 +10,14 @@ from typing import List
 
 import pytest
 import torch
+from _torch.modeling.test_modeling_multimodal import (
+    MultimodalScenario,
+    TestModelingMultimodal,
+    check_multimodal_constructor_admission,
+    tiny_qwen_vision_config,
+    tiny_text_config,
+)
 from huggingface_hub.errors import StrictDataclassClassValidationError
-from test_modeling_multimodal import MultimodalScenario, TestModelingMultimodal
 from transformers import AutoProcessor
 from utils.llm_data import llm_models_root
 
@@ -223,6 +229,19 @@ def test_exaone4_construction_and_forward() -> None:
     assert not torch.allclose(logits[-1].float(), changed_logits[-1].float(), rtol=1e-2, atol=1e-2)
     bypass_logits = model.lm_head(model.model.norm(embeddings))
     assert not torch.allclose(logits[-1].float(), bypass_logits[-1].float(), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.cpu_only
+def test_multimodal_constructor_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    from _torch.pyexecutor.multimodal_utils import validate_mm_request
+
+    config = Exaone4_5Config(
+        text_config=dict(**tiny_text_config(), architectures=["Exaone4ForCausalLM"]),
+        vision_config=tiny_qwen_vision_config(monkeypatch),
+    )
+    model = check_multimodal_constructor_admission("Exaone4_5_ForConditionalGeneration", config)
+    with pytest.raises(ValueError, match="does not accept precomputed multimodal embeddings"):
+        validate_mm_request(model, {"multimodal_embedding": torch.ones(1, 2)})
 
 
 def test_exaone4_5_config_normalizes_trailing_mtp_layer_types():
