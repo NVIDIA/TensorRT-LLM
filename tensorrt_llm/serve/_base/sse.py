@@ -10,6 +10,7 @@ from tensorrt_llm._utils import nvtx_mark
 from tensorrt_llm.executor.request import PostprocParams
 from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
 
 
 async def chat_stream_generator(promise: RequestOutput,
@@ -37,5 +38,5 @@ async def chat_stream_generator(promise: RequestOutput,
         # Only failures are logged: a consumer that stops reading closes
         # the stream with GeneratorExit, and a client that disconnects
         # cancels it, and neither is an error of this stream.
-        logger.error(traceback.format_exc())
+        logger.error(sanitize_opaque_state_text(traceback.format_exc()))
         raise

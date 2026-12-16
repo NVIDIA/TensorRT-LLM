@@ -112,8 +112,9 @@ from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
 from tensorrt_llm.serve.decision.routes import mount_decision_endpoints
 from tensorrt_llm.serve.disagg_auth import (
-    request_requires_internal_disagg_auth, validate_internal_disagg_request,
-    validate_subagent_affinity)
+    is_context_only_disagg_params, redact_response_opaque_state,
+    request_requires_internal_disagg_auth, sanitize_opaque_state_text,
+    validate_internal_disagg_request, validate_subagent_affinity)
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
@@ -1578,8 +1579,15 @@ class OpenAIServer(_VideoRoutesMixin):
             raise ValueError("Disaggregated request types require "
                              "cache_transceiver_config to be configured")
         headers = None if raw_request is None else raw_request.headers
+        require_key = self._is_external_grpc_engine() or (
+            self._has_remote_disagg_transfer_backend()
+            and not self._has_local_cache_transceiver_config())
         validate_internal_disagg_request(
-            getattr(self, "_internal_disagg_auth_key", None), request, headers)
+            getattr(self, "_internal_disagg_auth_key", None),
+            request,
+            headers,
+            require_key=require_key,
+        )
 
     def _get_scheduling_params(
             self, request: Union[ChatCompletionRequest, CompletionRequest],
@@ -1591,14 +1599,25 @@ class OpenAIServer(_VideoRoutesMixin):
                 getattr(self, "server_role", None),
                 None if raw_request is None else raw_request.headers))
 
+    def _has_local_cache_transceiver_config(self) -> bool:
+        cfg = getattr(getattr(getattr(self, "generator", None), "args", None),
+                      "cache_transceiver_config", None)
+        backend = (cfg.get("backend") if isinstance(cfg, dict) else getattr(
+            cfg, "backend", None))
+        return backend is not None
+
+    def _has_remote_disagg_transfer_backend(self) -> bool:
+        generator = getattr(self, "generator", None)
+        unset = object()
+        remote_backend = getattr(generator, "disagg_transfer_backend", unset)
+        if remote_backend is unset:
+            remote_backend = getattr(getattr(generator, "_executor", None),
+                                     "disagg_transfer_backend", None)
+        return isinstance(remote_backend, str) and bool(remote_backend.strip())
+
     def _has_cache_transceiver_config(self) -> bool:
-        cache_transceiver_config = getattr(
-            getattr(self.generator, "args", None), "cache_transceiver_config",
-            None)
-        if isinstance(cache_transceiver_config, dict):
-            return cache_transceiver_config.get("backend") is not None
-        return (cache_transceiver_config is not None and getattr(
-            cache_transceiver_config, "backend", None) is not None)
+        return (self._has_local_cache_transceiver_config()
+                or self._has_remote_disagg_transfer_backend())
 
     @staticmethod
     def _attach_multimodal_data(
@@ -2658,6 +2677,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 f"disaggregated_params is not set in the response for request"
                 f" {disaggregated_params.disagg_request_id}")
 
+        if not is_context_only_disagg_params(disaggregated_params):
+            chat_response = redact_response_opaque_state(chat_response)
+
         await self._extract_metrics(promise, raw_request)
         return chat_response
 
@@ -3424,7 +3446,7 @@ class OpenAIServer(_VideoRoutesMixin):
         except ValueError as e:
             raise self._serving_error_for_exception(e) from e
         except Exception as e:
-            logger.error(traceback.format_exc())
+            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
             raise self._serving_error_for_exception(e) from e
         finally:
             _record_input_processing("total", input_started)
@@ -3581,6 +3603,8 @@ class OpenAIServer(_VideoRoutesMixin):
             if disaggregated_params and disaggregated_params.request_type and disaggregated_params.request_type == "context_only":
                 # Include prompt token ids for context-only requests
                 pp_result.prompt_token_ids = response.prompt_token_ids
+            if not is_context_only_disagg_params(disaggregated_params):
+                pp_result = redact_response_opaque_state(pp_result)
             await self._extract_metrics(response, raw_request)
             return pp_result
 
@@ -3627,14 +3651,14 @@ class OpenAIServer(_VideoRoutesMixin):
                         yield pp_res
                 await self._extract_metrics(output, raw_request)
             except Exception as e:
-                logger.error(traceback.format_exc())
+                logger.error(sanitize_opaque_state_text(traceback.format_exc()))
                 # StreamingResponse commits HTTP 200 before the first
                 # chunk, so we cannot change the status code.  Yield
                 # an SSE error event so the stream terminates cleanly
                 # instead of breaking the HTTP connection.
                 error_data = json.dumps({
                     "error": {
-                        "message": str(e),
+                        "message": sanitize_opaque_state_text(str(e)),
                         "type": "server_error",
                         "code": None,
                         "param": None,
@@ -3816,7 +3840,7 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            logger.error(traceback.format_exc())
+            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
             return self._create_error_response_for_exception(e)
         finally:
             # A later prompt can fail or be cancelled while earlier requests
@@ -3864,7 +3888,7 @@ class OpenAIServer(_VideoRoutesMixin):
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.error(traceback.format_exc())
+                logger.error(sanitize_opaque_state_text(traceback.format_exc()))
                 raise
 
         input_started = _start_input_processing()
@@ -3995,8 +4019,10 @@ class OpenAIServer(_VideoRoutesMixin):
         except ValueError as e:
             return self._create_error_response_for_exception(e)
         except Exception as e:
-            logger.error("Error in harmony chat completion: %s", e)
-            logger.debug("Error details: %s", traceback.format_exc())
+            logger.error("Error in harmony chat completion: %s",
+                         sanitize_opaque_state_text(str(e)))
+            logger.debug("Error details: %s",
+                         sanitize_opaque_state_text(traceback.format_exc()))
             return self._create_error_response_for_exception(
                 e, default_err_type="internal_error")
         finally:
@@ -4066,6 +4092,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     and request.disaggregated_params.request_type
                     == "context_only"):
                 response.prompt_token_ids = promise.prompt_token_ids
+            if not is_context_only_disagg_params(request.disaggregated_params):
+                response = redact_response_opaque_state(response)
 
             await self._extract_metrics(promise, raw_request)
             return response
@@ -4335,7 +4363,7 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            logger.error(traceback.format_exc())
+            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
             return self._create_error_response_for_exception(e)
 
         finally:
@@ -4358,6 +4386,7 @@ class OpenAIServer(_VideoRoutesMixin):
         if response is None:
             return self._create_response_id_not_found_error(response_id)
 
+        response = redact_response_opaque_state(response)
         return JSONResponse(content=response.model_dump(by_alias=True))
 
     async def openai_responses_delete_response(

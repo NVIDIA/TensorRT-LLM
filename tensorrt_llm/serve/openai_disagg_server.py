@@ -22,8 +22,9 @@ import signal
 import socket
 import traceback
 import uuid
+from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
-from typing import AsyncGenerator, Callable, Optional, get_type_hints
+from typing import Callable, Optional, get_type_hints
 
 import aiohttp
 import uvicorn
@@ -56,6 +57,11 @@ from tensorrt_llm.serve.cluster_storage import (
 from tensorrt_llm.serve.conversation_id import (extract_subagent_parent_id,
                                                 resolve_request_conversation_id)
 from tensorrt_llm.serve.coordinator_server import SHUTDOWN_POLL_S
+from tensorrt_llm.serve.disagg_auth import (redact_opaque_state_detail,
+                                            redact_response_opaque_state,
+                                            redact_validation_error,
+                                            redact_validation_errors,
+                                            sanitize_opaque_state_text)
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
 from tensorrt_llm.serve.exception_handling.register import (
@@ -232,9 +238,9 @@ def _upstream_error_message(error: aiohttp.ClientResponseError) -> str:
         if isinstance(payload, dict):
             inner = payload.get("error")
             if isinstance(inner, dict) and inner.get("message"):
-                return str(inner["message"])
+                return sanitize_opaque_state_text(str(inner["message"]))
             if payload.get("message"):
-                return str(payload["message"])
+                return sanitize_opaque_state_text(str(payload["message"]))
     # Not a body this server recognises. Report the status only: anything else
     # in `raw` may still carry the upstream URL.
     return f"context worker rejected the request with status {error.status}"
@@ -503,13 +509,11 @@ class OpenAIDisaggServer:
         # flooding the event loop when every request fails identically.
         self._val_err_n += 1
         if self._val_err_n == 1 or self._val_err_n % 1000 == 0:
-            try:
-                errs = exc.errors()
-                # Compact: [{loc, type, msg}] -- drops the (large) echoed input.
-                brief = [{"loc": e.get("loc"), "type": e.get("type"),
-                          "msg": e.get("msg")} for e in errs][:8]
-            except Exception:  # noqa: BLE001
-                brief = str(exc)[:500]
+            sanitized_detail = redact_validation_error(exc)
+            projected = redact_validation_errors(exc, limit=8)
+            brief: list[dict[str, object]] | str = (
+                projected if projected is not None else
+                sanitized_detail[:500].translate(_LOG_CONTROL_CHARACTERS))
             method = request.method.translate(_LOG_CONTROL_CHARACTERS)
             path = request.url.path.translate(_LOG_CONTROL_CHARACTERS)
             logger.warning(
@@ -771,9 +775,12 @@ class OpenAIDisaggServer:
             return StreamingResponse(
                 content=response_or_generator,
                 media_type="text/event-stream")
+        if isinstance(response_or_generator, AsyncGenerator):
+            raise TypeError(
+                "Unexpected async generator for non-streaming response")
         # by_alias: e.g. text.format.schema goes out under its wire name.
-        return JSONResponse(
-            content=response_or_generator.model_dump(by_alias=True))
+        response = redact_response_opaque_state(response_or_generator)
+        return JSONResponse(content=response.model_dump(by_alias=True))
 
     @staticmethod
     async def _start_stream(
@@ -903,8 +910,9 @@ class OpenAIDisaggServer:
             self._perf_metrics_collector.http_exceptions.inc()
             status = exception.status or 502
             logger.error(
-                f"Upstream HTTP error {status} {exception.message}: ",
-                traceback.format_exc())
+                f"Upstream HTTP error {status} "
+                f"{sanitize_opaque_state_text(str(exception.message))}: ",
+                sanitize_opaque_state_text(traceback.format_exc()))
             # exception.message is the worker's raw response body (up to 2048
             # chars, built in openai_client.post_json/_send_request). Forwarding
             # it verbatim publishes the worker's URL and internals to every
@@ -930,7 +938,14 @@ class OpenAIDisaggServer:
                                 detail=message) from exception
         elif isinstance(exception, HTTPException):
             self._perf_metrics_collector.http_exceptions.inc()
-            logger.error(f"HTTPException {exception.status_code} {exception.detail}: ", traceback.format_exc())
+            redacted_detail = redact_opaque_state_detail(exception.detail)
+            logger.error(
+                f"HTTPException {exception.status_code} {redacted_detail}: ",
+                sanitize_opaque_state_text(traceback.format_exc()))
+            if redacted_detail is not exception.detail:
+                raise HTTPException(status_code=exception.status_code,
+                                    detail=redacted_detail,
+                                    headers=exception.headers) from exception
             raise exception
         elif isinstance(exception, NoGenerationSeatError):
             # Overload (no generation seat in time, or shutdown): the client
@@ -947,8 +962,12 @@ class OpenAIDisaggServer:
             raise HTTPException(status_code=400, detail=str(exception)) from exception
         else:
             self._perf_metrics_collector.internal_errors.inc()
-            logger.error("Internal server error: ", traceback.format_exc())
-            raise HTTPException(status_code=500, detail=f"Internal server error {str(exception)}")
+            logger.error("Internal server error: ",
+                         sanitize_opaque_state_text(traceback.format_exc()))
+            raise HTTPException(
+                status_code=500,
+                detail="Internal server error "
+                f"{sanitize_opaque_state_text(str(exception))}")
 
 
     async def health(self) -> Response:

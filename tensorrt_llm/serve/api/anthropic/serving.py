@@ -45,6 +45,8 @@ from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicBatchDeleteResponse, AnthropicBatchList,
     AnthropicCountTokensRequest, AnthropicCountTokensResponse,
     AnthropicCreateBatchRequest, AnthropicMessagesRequest)
+from tensorrt_llm.serve.disagg_auth import (redact_validation_error,
+                                            sanitize_opaque_state_text)
 from tensorrt_llm.serve.openai_protocol import ChatCompletionResponse
 from tensorrt_llm.serve.render import (HarmonyConversionError, RenderResources,
                                        UnsupportedRenderError,
@@ -83,9 +85,12 @@ class AnthropicMessagesServing:
         """
         try:
             chat_request = convert_anthropic_request(request)
-        except (AnthropicRequestError, ValidationError) as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
+        except AnthropicRequestError as e:
+            return anthropic_error_response(sanitize_opaque_state_text(str(e)),
+                                            "invalid_request_error", 400)
+        except ValidationError as e:
+            return anthropic_error_response(redact_validation_error(e),
+                                            "invalid_request_error", 400)
         try:
             result = await self._backend.create_chat_completion(
                 chat_request, ctx)
@@ -93,8 +98,9 @@ class AnthropicMessagesServing:
             return anthropic_error_response("Internal server error",
                                             "api_error", 500)
         except DialectNeutralError as e:
-            return anthropic_chat_error_response(self._backend.error_message(e),
-                                                 e.status)
+            return anthropic_chat_error_response(
+                sanitize_opaque_state_text(self._backend.error_message(e)),
+                e.status)
         request_id = getattr(ctx.state, "disagg_request_id", None)
         if request_id is None:
             request_id = getattr(ctx.state, "executor_client_id", None)
@@ -133,10 +139,15 @@ class AnthropicMessagesServing:
         request = request.model_copy(update={"stream": False})
         try:
             chat_request = convert_anthropic_request(request)
-        except (AnthropicRequestError, ValidationError) as e:
+        except AnthropicRequestError as e:
             return "errored", {
                 "type": "invalid_request_error",
-                "message": str(e)
+                "message": sanitize_opaque_state_text(str(e))
+            }
+        except ValidationError as e:
+            return "errored", {
+                "type": "invalid_request_error",
+                "message": redact_validation_error(e)
             }
         # A batched request has no client connection behind it: the context
         # carries the seeded state and the converted request as its raw JSON.
@@ -151,7 +162,7 @@ class AnthropicMessagesServing:
                 "message": "Internal server error"
             }
         except DialectNeutralError as e:
-            message = self._backend.error_message(e)
+            message = sanitize_opaque_state_text(self._backend.error_message(e))
             too_long = prompt_too_long_message(message)
             if too_long is not None:
                 return "errored", {
@@ -198,11 +209,11 @@ class AnthropicCountTokensServing:
         try:
             chat_request = convert_anthropic_count_tokens_request(request)
         except AnthropicRequestError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
+            return anthropic_error_response(sanitize_opaque_state_text(str(e)),
+                                            "invalid_request_error", 400)
         except ValidationError as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
+            return anthropic_error_response(redact_validation_error(e),
+                                            "invalid_request_error", 400)
 
         try:
 

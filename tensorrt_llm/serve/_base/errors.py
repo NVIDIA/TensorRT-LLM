@@ -54,6 +54,7 @@ from tensorrt_llm.executor.utils import (
     is_context_length_exceeded_message,
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
 from tensorrt_llm.serve.openai_protocol import ErrorResponse
 
 if TYPE_CHECKING:
@@ -74,6 +75,7 @@ def error_body(
     as plain text, so recognize its message when no code is available. Otherwise use the
     HTTP status, including worker statuses without an HTTPStatus member such as 499.
     """
+    message = sanitize_opaque_state_text(message)
     code: Union[int, str] = int(status_code) if error_code is None else error_code
     if error_code is None and is_context_length_exceeded_message(message):
         code = CONTEXT_LENGTH_EXCEEDED_CODE
@@ -332,9 +334,9 @@ def _matching_rule(ladder: Sequence[ErrorRule], error: Exception) -> Optional[Er
 
 def _log(rule: ErrorRule, error: Exception) -> None:
     if rule.log == "message":
-        logger.error(str(error))
+        logger.error(sanitize_opaque_state_text(str(error)))
     elif rule.log == "traceback":
-        logger.error(traceback.format_exc())
+        logger.error(sanitize_opaque_state_text(traceback.format_exc()))
 
 
 def _rule_error(rule: ErrorRule, error: Exception) -> DialectNeutralError:

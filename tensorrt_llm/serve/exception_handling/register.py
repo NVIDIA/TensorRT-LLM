@@ -41,6 +41,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 from tensorrt_llm.serve._base.errors import DialectNeutralError, ServingError, error_body
+from tensorrt_llm.serve.disagg_auth import redact_validation_error, sanitize_opaque_state_text
 
 __all__ = [
     "ANTHROPIC",
@@ -170,7 +171,7 @@ def openai_validation_error_renderer(detail_limit: Optional[int] = None) -> Erro
     """
 
     def render(request: Optional[Request], exc: RequestValidationError) -> Response:
-        detail = str(exc)
+        detail = redact_validation_error(exc)
         if detail_limit is not None and len(detail) > detail_limit:
             detail = detail[:detail_limit] + " ... [truncated %d bytes]" % (
                 len(detail) - detail_limit
@@ -204,17 +205,17 @@ def _anthropic_error(message: str, status: int) -> Response:
 def _render_anthropic_validation_error(
     request: Optional[Request], exc: RequestValidationError
 ) -> Response:
-    return _anthropic_error(str(exc), 400)
+    return _anthropic_error(redact_validation_error(exc), 400)
 
 
 def _render_anthropic_serving_error(request: Optional[Request], error: ServingError) -> Response:
-    return _anthropic_error(error.body.message, error.status)
+    return _anthropic_error(sanitize_opaque_state_text(error.body.message), error.status)
 
 
 def _render_anthropic_neutral_error(
     request: Optional[Request], error: DialectNeutralError
 ) -> Response:
-    return _anthropic_error(error.message, error.status)
+    return _anthropic_error(sanitize_opaque_state_text(error.message), error.status)
 
 
 def default_error_renderers(
