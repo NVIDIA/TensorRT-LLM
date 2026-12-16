@@ -5305,7 +5305,7 @@ class PyExecutor:
                 draft_len = request.num_draft_tokens
             else:
                 verified = (windows[idx] - 1 if windows is not None else
-                            sample_state.runtime_draft_len or 0)
+                            scheduled_batch.gate_verify_draft_len)
                 draft_len = min(gate_widths.get(request.py_request_id, 0),
                                 verified)
                 if self.max_draft_len > 0:
@@ -14510,11 +14510,13 @@ class PyExecutor:
             *,
             microbatch_id: int | None = None) -> Optional[dict[str, object]]:
         """Run a model batch with routing capture and stream ordering."""
-        if (getattr(self, "speculation_gate", None) is not None
-                and self.enable_spec_decode
-                and not self.speculation_permanently_disabled and
-                self.model_engine.spec_config.spec_dec_mode.use_one_engine()
-                and get_force_num_accepted_tokens_float() != 0.0):
+        track_gate_widths = (
+            getattr(self, "speculation_gate", None) is not None
+            and self.enable_spec_decode
+            and not self.speculation_permanently_disabled
+            and self.model_engine.spec_config.spec_dec_mode.use_one_engine()
+            and get_force_num_accepted_tokens_float() != 0.0)
+        if track_gate_widths:
             # Overlap can prepare another step before this batch updates the gate.
             # Count received IDs only up to the width before local padding.
             scheduled_requests.gate_draft_lens = {
@@ -14625,6 +14627,9 @@ class PyExecutor:
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)
+                if track_gate_widths:
+                    # DSpark can produce a wider block than this forward verified.
+                    scheduled_requests.gate_verify_draft_len = self.runtime_draft_len
                 self._maybe_record_hang_diagnostic_phase(
                     "forward_returned",
                     scheduled_requests,

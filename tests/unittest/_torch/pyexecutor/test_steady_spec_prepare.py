@@ -496,6 +496,7 @@ def _step_state(preparer, inputs, attn_metadata, spec_metadata, b, t):
         "seq_lens",
         "request_ids",
         "draft_tokens",
+        "draft_prob_lens",
         "gather_ids",
     ):
         state[f"spec.{name}"] = getattr(spec_metadata, name)
@@ -578,6 +579,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
     t = draft_len + 1
     attention_dp = mode == "attention_dp_padded"
     opted_in = mode != "plain"
+    rejection = mode == "tp"
     first_mask = [False, True, False] if opted_in else None
     monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2" if first_mask else "0")
 
@@ -585,7 +587,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
         supports_steady_prepare = not attention_dp
 
     config = decoder_config(
-        spec_config=MTPDecodingConfig(max_draft_len=draft_len),
+        spec_config=MTPDecodingConfig(max_draft_len=draft_len, use_rejection_sampling=rejection),
         spec_decode_fast_paths=not attention_dp,
         enable_attention_dp=attention_dp,
         steady_decode_prepare=opted_in,
@@ -679,9 +681,11 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
             assert type(attn_metadata) is TrtllmAttentionMetadata
             spec_metadata = SteadyMetadata(
                 max_num_requests=len(rows),
+                num_seq_slots=SLOTS,
                 max_draft_len=draft_len,
                 max_total_draft_tokens=draft_len,
                 runtime_draft_len=draft_len,
+                use_rejection_sampling=rejection,
             )
             arms[arm] = (preparer, attn_metadata, spec_metadata)
         # Both arms start from the same metadata buffer contents.
@@ -803,6 +807,12 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch)
                 torch.cuda.synchronize()
                 if first_mask:
                     expected = first_mask if step == 0 or joining else [True] * len(requests)
+                    if rejection:
+                        # The first steady step verifies local proposals for every admitted row.
+                        assert spec_metadata.draft_prob_lens is not None
+                        assert spec_metadata.draft_prob_lens.tolist() == [
+                            draft_len if real else 0 for real in expected
+                        ], (arm, step)
                     assert spec_metadata.real_draft_rows is not None
                     # Every alias of the graph padding request must use the same count.
                     expected = expected + [True] * (len(rows) - len(requests))

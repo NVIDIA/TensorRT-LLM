@@ -324,13 +324,20 @@ def test_speculation_gate_scores_only_completed_proposals(monkeypatch: pytest.Mo
     update = PyExecutor._update_batch_acceptance_rate
     assert update(executor, received, state) == (False, 1.0)
     assert update(executor, empty, state) == (False, None)
+    # DSpark verifies one draft but produces three proposals for the next step.
+    engine.spec_config.spec_dec_mode = SpeculativeDecodingMode.DSPARK
+    engine.forward.return_value = {"logits": None, "runtime_draft_len": 1}
+    narrow = forward()
+    engine.forward.return_value = {"logits": None, "runtime_draft_len": 3}
+    full = forward()
+    assert update(executor, narrow, state) == (False, 1.0)
     # A matching padding token cannot raise the rate above one.
     request.py_num_accepted_draft_tokens = 2
     state.host.new_tokens_lens = [3]
     assert update(executor, widened, state) == (False, 1.0)
     # A shorter executed window also limits a full proposal.
     state.host.verify_lens = torch.tensor([3])
-    assert update(executor, forward(), state) == (False, 1.0)
+    assert update(executor, full, state) == (False, 1.0)
     assert not executor.speculation_permanently_disabled
 
 
