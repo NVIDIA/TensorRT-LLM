@@ -242,6 +242,22 @@ DBG_PRINT = int(os.environ.get("DBG_PRINT", "0")) != 0
 PRINT_TIME = int(os.environ.get("PRINT_TIME", "0")) != 0
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _freeze_imported_gc_objects() -> Iterator[None]:
+    """Exclude pre-test imported module graphs from per-test cyclic GC scans.
+
+    Objects allocated during each test remain tracked by the cyclic GC so
+    ``ref_cycle_check_context`` and explicit ``gc.collect()`` checks behave
+    identically without re-scanning ~1M immortal imported objects on every call.
+    """
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+
+
 @contextmanager
 def ref_cycle_check_context():
     """Context manager for reference cycle check."""

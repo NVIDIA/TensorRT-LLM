@@ -33,7 +33,7 @@ import threading
 import time
 import unittest
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Iterator, cast
 from unittest import mock
 
 import cuda.bindings.driver as drv
@@ -273,6 +273,17 @@ class TestRemoteMemDonor(_Transport, unittest.TestCase):
             if donor is not None:
                 donor.stop()  # a no-op once stopped
             shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _freeze_imported_gc_objects() -> Iterator[None]:
+    """Exclude pre-test imported module graphs from per-test cyclic GC scans."""
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
 
 
 @_per_transport
