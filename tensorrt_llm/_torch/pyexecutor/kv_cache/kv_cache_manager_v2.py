@@ -7815,8 +7815,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Used for a request skipped past a connector prefix whose pages could not
         be filled (`KvCacheConnectorWorker.reports_failed_loads`), and wherever
-        the manager drops a context cache. `revert_allocate_context` does the same
-        through `free_unadmitted`, so its aborted admission skips the pool-ratio tuner.
+        the manager drops a context cache. Like `revert_allocate_context`, it frees
+        through `free_unadmitted`, so the dropped cache skips the pool-ratio tuner:
+        the request replays, and its real cache is sampled when it completes.
 
         `free_resources` releases unstarted prefix loads, raises RuntimeError on
         a load still pending instead of risking a use-after-free, resets the
@@ -7827,7 +7828,7 @@ class KVCacheManagerV2(BaseResourceManager):
         Args:
             req: The context request to restart.
         """
-        self.free_resources(req)
+        self.free_unadmitted(req)
         rewind_context_after_cache_drop(req, self.tokens_per_block)
 
     def revert_allocate_context(self, req: LlmRequest) -> bool:
@@ -8630,14 +8631,14 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         if self._reserves_completion:
             if req.py_request_id in self.kv_cache_map:
-                self.free_resources(req)
+                self.free_unadmitted(req)
             self._wait_for_completion_headroom(req)
             return True
         if not self._disagg_completion_pool_counts:
             return False
         if req.py_request_id not in self.kv_cache_map:
             return False
-        self.free_resources(req)
+        self.free_unadmitted(req)
         return True
 
     def remeasure_disagg_completion_cap(self) -> None:
@@ -9059,7 +9060,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.completion_admission_blocked(req):
             if req.py_request_id in self.kv_cache_map:
                 # Its prefix match would pin pages the waiter needs.
-                self.free_resources(req)
+                self.free_unadmitted(req)
             return False
         reservations = self._host_history_reservations
         if reservations is None:
@@ -9132,7 +9133,7 @@ class KVCacheManagerV2(BaseResourceManager):
             limit = self._completion_blocks_required(req)
             if not self._can_reserve_completion(req.py_request_id, limit):
                 # No transfer has started; release a newly matched prefix too.
-                self.free_resources(req)
+                self.free_unadmitted(req)
                 self._wait_for_completion_headroom(req)
                 return False
         elif self._disagg_completion_pool_counts:
@@ -9140,7 +9141,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if not self._can_reserve_disagg_completion(req.py_request_id, limit):
                 # No transfer has started. Release a newly matched prefix too:
                 # suspension alone cannot reclaim uncommitted KV without a tier.
-                self.free_resources(req)
+                self.free_unadmitted(req)
                 return False
         target = prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens
         capacity = max(kv_cache.capacity, target)
@@ -11648,8 +11649,10 @@ class KVCacheManagerV2(BaseResourceManager):
         """Free ``request``'s cache in this pool without feeding the pool-ratio tuner.
 
         For a cache whose admission did not go through: a first context chunk that
-        was not scheduled, a paired target/draft claim one pool refused, or a context
-        resize reverted by dropping the cache. The request is admitted again later and
+        was not scheduled, a paired target/draft claim one pool refused or re-claimed,
+        a context cache dropped and rewound (``drop_context_allocation``,
+        ``revert_allocate_context``), or a disaggregated generation init refused or
+        failed. The request is admitted again later and
         its real cache is sampled when that one closes. Sampled, these closes would add
         the aborted attempt's small length on every retry of a waiting request, shrink
         the tuner's target for the pools it waits for, and can keep long prompts

@@ -7399,6 +7399,40 @@ class TestJointPairAdmission:
         assert closes.unsampled, "the refused admission held a cache"
         assert not target.kv_cache_map and not draft.kv_cache_map
 
+    def test_reconciled_draft_claim_is_unsampled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The draft claims a deeper prefix than the target; its re-claim at the common depth
+        discards the first draft cache, which must not feed the tuner, while the two caches
+        admitted at the common depth are sampled when they are released."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
+
+        closes = _Closes()
+        sched, target, draft = self._pair(closes, target_reuse=32, draft_reuse=64)
+        draft_claims = iter([64, 32])
+
+        def claim_draft(req, reuse_limit=None):
+            _give_cache(draft, req.py_request_id, closes)
+            return next(draft_claims)
+
+        draft.prepare_context_cache = claim_draft
+        target.tokens_per_block = 32
+        settled: list[int] = []
+        monkeypatch.setattr(
+            kv_cache_manager_v2,
+            "_settle_context_cursor",
+            lambda req, reuse, tokens_per_block: settled.append(reuse),
+        )
+        req = _context_request(3)
+        req.py_served_prefix_end = 0
+
+        assert sched._prepare_context_pair(req) is True
+
+        assert settled == [32]
+        assert closes.unsampled == [3] and closes.sampled == []
+        assert 3 in target.kv_cache_map and 3 in draft.kv_cache_map
+        for manager in (target, draft):
+            manager.free_resources(_finished_request(3, generation_only=False))
+        assert closes.unsampled == [3] and closes.sampled == [3, 3]
+
 
 class TestContextChunkCap:
     """scheduler_config.context_chunk_cap: cap prompt tokens per request while enough wait."""
