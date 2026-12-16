@@ -12,7 +12,6 @@
 # configuration: settings equal to today's defaults are pinned so that a changed default cannot
 # change it.
 modeling_v2: require
-checkpoint_format: beam_nvfp4
 beam_kv_cache_scale_file: beam-1.0-nvfp4-dflash2-kv-scales.json
 reasoning_parser: beam_harmony_text
 tensor_parallel_size: 4
@@ -22,12 +21,12 @@ moe_expert_parallel_size: 1
 enable_attention_dp: false
 attn_backend: TRTLLM
 disable_overlap_scheduler: false
-enable_chunked_prefill: false
+enable_chunked_prefill: true
 cuda_graph_config:
   batch_sizes: [1, 2, 4, 8, 16, 32, 64]
   enable_padding: true
 max_batch_size: 64
-max_seq_len: 69632
+max_seq_len: 1048576
 max_num_tokens: 8192
 kv_cache_config:
   enable_block_reuse: true
