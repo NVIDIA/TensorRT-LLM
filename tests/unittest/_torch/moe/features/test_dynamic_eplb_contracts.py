@@ -2066,7 +2066,7 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
     first, scalar, graph = runner_cls(), runner_cls(), runner_cls()
     first.max_tokens_per_rank = 8192
     first.helper_expert_count = 0
-    first.return_candidate = scalar.return_candidate = graph.return_candidate = None
+    first.schedule_candidates = scalar.schedule_candidates = graph.schedule_candidates = None
     scalar.max_tokens_per_rank = 1024
     scalar.helper_expert_count = 3
     graph.max_tokens_per_rank = 8192
@@ -2083,7 +2083,7 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
         assert halo_config.dynamic_tensor_specs == ((0, 0),)
         assert halo_config.tune_max_num_tokens == runner.max_tokens_per_rank
     combine = runner_cls()
-    combine.return_candidate = object()
+    combine.schedule_candidates = object()
     bounded = combine.get_tuning_config()
     assert not getattr(bounded, "dynamic_tensor_specs", ())
     assert bounded.inputs_pre_hook == combine._prepare_return_profile
@@ -2131,7 +2131,7 @@ def _autotune_helpers(torch):
         "_sm107_dsv4_pro_problem_key",
         "_sm107_default_combine_dedup",
         "_sm103_flash",
-        "_sm103_combine_dedup_tactic",
+        "_sm103_schedules",
         "_with_combine_dedup",
         "_sm107_tactic_bucket",
         "_sm107_glm52_problem_key",

@@ -485,8 +485,7 @@ def _run(one_round: bool) -> list:
             routed = separate.compute_routed_output(x, None, None, counts, True).clone()
             if tuned_defaults and label.startswith("hi"):
                 bits = routed.view(torch.int16)
-                # Use normal distributed warmup with no benchmark sweep. Limit this
-                # check to the live bucket so CI need not compile the whole ladder.
+                # Limit distributed warmup to the live bucket.
                 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
                 from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl
 
@@ -495,8 +494,7 @@ def _run(one_round: bool) -> list:
                 with pytest.MonkeyPatch.context() as patch:
                     patch.setattr(mega_moe_cute_dsl, "_MEGAMOE_PRIME_LADDER", False)
 
-                    # A failed local allocation must stop every peer before
-                    # rendezvous. Retrying the same cold bucket must succeed.
+                    # Stop peers before rendezvous on a local allocation failure.
                     def fail_allocation(*args, **kwargs):
                         raise torch.cuda.OutOfMemoryError("injected profiling allocation failure")
 
@@ -508,45 +506,47 @@ def _run(one_round: bool) -> list:
                     failed = False
                     allocate = op._get_or_alloc_local_workspace
 
-                    def fail_dedup(kernel, *args, **kwargs):
+                    def fail_optimized(kernel, *args, **kwargs):
                         nonlocal failed
-                        if rank == 0 and kernel.combine_dedup:
+                        if rank == 0 and (kernel.combine_dedup or kernel.hot_first_order):
                             failed = True
                             fail_allocation()
                         return allocate(kernel, *args, **kwargs)
 
-                    def winner() -> bool:
+                    def winner():
                         entries = [
                             v[1]
                             for k, v in tuner.profiling_cache.cache.items()
                             if k[0].startswith(op.MEGAMOE_TUNING_OP_PREFIX)
                         ]
                         assert len(set(mpi_allgather(repr(entries)))) == 1 and len(entries) == 1
-                        return op._unpack_tactic(entries[0])[-1]
+                        return op._unpack_tactic(entries[0])
 
                     with pytest.MonkeyPatch.context() as fault, autotune():
-                        fault.setattr(op, "_get_or_alloc_local_workspace", fail_dedup)
-                        separate.compute_routed_output(x, None, None, counts, True)
-                    assert sum(mpi_allgather(failed)) == 1 and not winner()
+                        fault.setattr(op, "_get_or_alloc_local_workspace", fail_optimized)
+                        base = separate.compute_routed_output(x, None, None, counts, True)
+                    assert sum(mpi_allgather(failed)) == 1 and winner()[3][-1] == "baseline"
+                    _assert_on_all_ranks(
+                        None if torch.equal(base.view(torch.int16), bits) else "baseline differs"
+                    )
                     tuner.clear_cache()
-                    # Reject the first (plain) tactic on rank zero during
-                    # capture. Every peer must skip it before graph replay.
-                    failed = False
 
-                    def fail_once(self, *args, **kwargs):
-                        nonlocal failed
-                        if rank == 0 and not failed and torch.cuda.is_current_stream_capturing():
-                            failed = True
+                    # Reject both plain schedules during capture on one rank.
+                    def fail_plain(self, tactic, **kwargs):
+                        if (
+                            rank == 0
+                            and torch.cuda.is_current_stream_capturing()
+                            and not op._unpack_tactic(tactic)[11]
+                        ):
                             raise RuntimeError("injected graph capture failure")
-                        return resolve(self, *args, **kwargs)
+                        return resolve(self, tactic, **kwargs)
 
                     with pytest.MonkeyPatch.context() as fault, autotune():
                         fault.setattr(
-                            op.Sm100MegaMoENvfp4Runner, "_resolve_kernel_descriptor", fail_once
+                            op.Sm100MegaMoENvfp4Runner, "_resolve_kernel_descriptor", fail_plain
                         )
                         cold = separate.compute_routed_output(x, None, None, counts, True).clone()
-                    assert sum(mpi_allgather(failed)) == 1
-                    assert winner()
+                    assert winner()[11]
                     hot = separate.compute_routed_output(x, None, None, counts, True).clone()
                     for result in (cold, hot):
                         _assert_on_all_ranks(

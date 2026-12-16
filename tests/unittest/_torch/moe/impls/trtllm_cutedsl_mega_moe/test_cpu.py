@@ -601,8 +601,11 @@ def test_sm103_flash_dedup_candidate_and_workspace(
     inputs = [SimpleNamespace(shape=(768, 5120))]
     runner = op.Sm100MegaMoENvfp4Runner(**problem)
     candidates = runner.get_valid_tactics(inputs, None)
-    (dedup,) = [t for t in candidates if op._unpack_tactic(t)[11]]
-    assert candidates == [runner._default_tactic(768), dedup]
+    baseline, plain, dedup = candidates
+    assert plain == runner._default_tactic(768)
+    assert runner._tactic_cache_key(baseline) != runner._tactic_cache_key(plain)
+    assert not runner._build_kernel_once(baseline).implementation["sm103_flash"]
+    assert runner._build_kernel_once(plain).implementation["sm103_flash"]
     sweep = op.Sm100MegaMoENvfp4Runner(**problem, tactic_autotune=True)
     assert sweep.tactic_space_key() != runner.tactic_space_key()
     assert dedup not in sweep.get_valid_tactics(inputs, None)
@@ -614,10 +617,13 @@ def test_sm103_flash_dedup_candidate_and_workspace(
     query = {k: v for k, v in problem.items() if k not in {"local_rank", "output_dtype"}}
     props = op.query_megamoe_kernel_properties(**query)
     assert props.supports_sm103_combine_tuning and props.shared_workspace_bytes == 1024
-    for rows in (512, 1536):
-        assert op._sm103_combine_dedup_tactic(
-            runner.unique_id()[:7] + (rows,) + runner.unique_id()[8:]
-        )
+    for ep, slots, rows in ((32, 13, 256), (16, 27, 1024), (16, 27, 1536)):
+        layout = dict(world_size=ep, num_experts_per_rank=slots, max_tokens_per_rank=rows)
+        fused = op.Sm100MegaMoENvfp4Runner(**(problem | layout), shared_intermediate_size=2304)
+        a, b = fused.get_valid_tactics(inputs, None)
+        assert not fused._build_kernel_once(a).implementation["sm103_flash"]
+        assert fused._build_kernel_once(b).implementation["sm103_flash"]
+        assert not any(op._unpack_tactic(x)[11] for x in (a, b))
     for option in (
         dict(num_experts_per_rank=97),
         dict(shared_intermediate_size=2304),

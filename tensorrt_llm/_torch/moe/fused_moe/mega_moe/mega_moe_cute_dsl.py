@@ -2014,12 +2014,16 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             get_megamoe_symm_provider,
         )
 
+        from ..moe_load_balancer import SingleLayerMoeLoadBalancer
+
         if self._ep_pg is None:
             raise MegaMoeCuteDslUnavailable(
                 "MegaMoECuteDsl multi-rank requires a torch.distributed EP "
                 "ProcessGroup. Use Ray / DeviceMesh (mapping.moe_ep_group_pg) "
                 "or initialize torch.distributed before model build."
             )
+        balancer = self.layer_load_balancer
+        static = isinstance(balancer, SingleLayerMoeLoadBalancer) and balancer.is_static_routing()
         top_k = self.routing_method.experts_per_token
         full_T = self._maxt_buckets[-1]
         # ConfigurableMoE attaches the balancer after construction. Keep its calibration ladder.
@@ -2066,7 +2070,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             self._symm_providers[max_T] = provider
             if (
                 getattr(properties, "supports_sm103_combine_tuning", False)
-                and self.layer_load_balancer is None
+                and (balancer is None or static)
                 and not self.tactic_autotune
             ):
                 self._sm103_combine_buckets.add(max_T)
@@ -3215,10 +3219,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 hot_expert_weight_ready_generation_tensor=generation_tensor,
                 **adaptive_kwargs,
             )
-            if (
-                launch_max_T in getattr(self, "_sm103_combine_buckets", ())
-                and self._shared_expert is None
-            ):
+            if launch_max_T in getattr(self, "_sm103_combine_buckets", ()):
                 # Only a complete DEP group can measure peer kernels in lockstep.
                 tuner = AutoTuner.get()
                 if tuner.tuning_group_size() == world_size:

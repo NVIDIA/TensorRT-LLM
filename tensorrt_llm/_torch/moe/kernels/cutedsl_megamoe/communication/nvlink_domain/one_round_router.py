@@ -3,13 +3,19 @@
 
 """One-round routing for small MegaMoE buckets on SM100 and SM103.
 
-Each source CTA writes one inbox record per valid pick on the owning rank. A system fence precedes its
-count publication to each destination. CTA 0 on the destination counts and sorts these records by expert.
-It publishes sizes, padded pool bases, token metadata and top-k scores using the metadata router's flags.
+In push mode, dispatch works as follows.
 
-In push mode the source also sends the activation and scale row once per distinct owning rank. In SM103
-pull mode only the records travel in this round. After metadata publication, token_in fetches rows directly
-from the source staging buffers. Both modes populate the same FC1 pools.
+  push       every source CTA walks a slice of this rank's tokens. For each (token, top-k slot) whose expert is
+             valid it writes one record into the owning rank's inbox, and for each distinct owning rank it writes
+             the token's NVFP4 row and scale row once into that rank's per-source plane. Then one system fence and
+             one counter per (source CTA, destination), whose value is the record count + 1.
+  sort       CTA 0 of the destination waits until every (source, CTA) counter is non-zero, counting-sorts the
+             records it received by local expert, and publishes the same outputs the metadata-push router
+             publishes: local expert sizes, padded pool bases, ``TokenSrcMetadata`` and FC1 top-k scores per pool
+             row, then the sizes-ready and metadata-ready flags.
+
+In SM103 pull mode, each source sends only the inbox records. After the sort, ``token_in`` fetches activation
+and scale rows from the source staging buffers. Both modes populate the same FC1 pools.
 
 The inbox counts need no reset between calls: one producer per word, tagged with the per-workspace call epoch every
 rank advances once per call, in two banks by epoch parity, so a word belongs to call N exactly when its epoch field

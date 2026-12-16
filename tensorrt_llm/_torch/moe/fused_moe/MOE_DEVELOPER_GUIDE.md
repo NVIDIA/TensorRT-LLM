@@ -319,9 +319,10 @@ For multi-rank autotuning, MegaMoE CuTeDSL allocates a separate symmetric
 scratch buffer on demand in the [profiling pre-hook](../custom_ops/cute_dsl_megamoe_custom_op.py).
 With `DistributedTuningStrategy.MERGE`, all EP ranks enter the hook in
 lockstep only when a tuning cache miss requires profiling.
-The full sweep uses eager timing. V1 also compares plain and deduplicated BF16 returns
-during distributed SM103 Flash warmup at EP4, EP16 and EP32. Only plain buckets with
-512 to 1536 rows qualify. Temporary graphs time both tactics on symmetric scratch.
+The full sweep uses eager timing. V1 warmup compares baseline and SM103 Flash schedules
+on temporary graphs with symmetric scratch. The 384-slot layout at EP4, EP16 and EP32 also
+tests dedup at 512 to 1536 rows without shared fusion. Static placement at EP32 with 416 slots
+and EP16 with 432 slots compares only plain BF16 returns.
 Each extra bucket consumes staging memory and can add a kernel compilation.
 Ranks vote before eager enqueue and replay. They skip a failed candidate together.
 A replay submission failure stops tuning. After serving capture, the comparison only reads the cache.
