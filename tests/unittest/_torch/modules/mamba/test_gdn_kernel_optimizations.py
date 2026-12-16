@@ -439,6 +439,28 @@ def test_gdn_gating_strided_views():
 
 
 @skip_no_cuda
+@pytest.mark.no_xdist
+def test_gdn_gating_strided_view_rows_past_int32():
+    """(batch - 1) * stride_a_row = 94787 * 22656 passes INT32_MAX: the last rows of
+    a view sliced out of the packed projection are read at int64 offsets."""
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import fused_gdn_gating
+
+    batch, row_width, num_heads = 94788, 22656, 32
+    free, _ = torch.cuda.mem_get_info()
+    if free < 8e9:
+        pytest.skip(f"needs 8 GB of free GPU memory, {free / 1e9:.1f} GB free")
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    packed = torch.randn(batch, row_width, dtype=torch.bfloat16, device=device)
+    a_view = packed[:, :num_heads]
+    A_log = torch.randn(num_heads, dtype=torch.float32, device=device)
+    dt_bias = torch.randn(num_heads, dtype=torch.float32, device=device)
+
+    g = fused_gdn_gating(A_log, a_view, dt_bias)
+    assert torch.equal(g[-4:], fused_gdn_gating(A_log, a_view[-4:].contiguous(), dt_bias))
+
+
+@skip_no_cuda
 def test_transpose_helpers_strided_views():
     """The prefill transpose helper must read column-slice views in place."""
     from tensorrt_llm._torch.modules.mamba.fuse_elementwise_ops import (
