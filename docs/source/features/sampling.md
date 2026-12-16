@@ -195,7 +195,8 @@ modes.
 * An embedding bias (`embedding_bias`, or `logit_bias` of the OpenAI API) is added to the
   logits before the penalties, and bad words (`bad`, `bad_token_ids`) are excluded from
   sampling after them: a single-token bad word always, a longer one when the sequence
-  (prompt included) ends with all of its tokens but the last.
+  (prompt included) ends with all of its tokens but the last. A request with a bias value
+  that is not finite in float32 (beyond about 3.4e38 in magnitude) is rejected at admission.
 
   * With one-model speculative decoding both must be enabled at deploy time with
     `enable_penalty: true` in the speculative decoding config, the flag that also enables

@@ -105,3 +105,38 @@ def test_sampling_buffers_match_the_per_request_expansion(seed):
         assert metadata.top_k_max == max(
             (v[1] for v in normalized if 0 < v[1] < disable), default=0
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_logit_shift_flags_follow_the_sampler_temperatures():
+    """With enable_penalty, the slot flags that gate the edited-logits shift come from the
+    temperatures this step's sampler buffers hold: shifted exactly below 1."""
+    rng = random.Random(0)
+    metadata = _metadata()
+    metadata.enable_penalty = True
+    metadata.vocab_size = 16
+    metadata.prepare_logit_edit_buffers()
+    state = metadata.logit_edit_state
+    held = {}
+    for step in range(8):
+        requests = []
+        for slot in sorted(rng.sample(range(8), rng.randrange(1, 9))):
+            if slot not in held or rng.random() < 0.5:
+                # A new occupant, its sampling parameters not yet normalized.
+                temperature = rng.choice([None, 0.5, 1.0, 2.0, 3e38])
+                request = _Request(slot, temperature=temperature)
+                request.py_embedding_bias = None
+                request.py_bad_words = None
+                request.is_context_init_state = False
+                held[slot] = request
+            requests.append(held[slot])
+
+        metadata.populate_sampling_params_for_one_model(requests)
+
+        if metadata.is_all_greedy_sample:
+            expected = [True] * len(requests)
+        else:
+            temperatures = metadata.request_temperatures[: len(requests)].cpu()
+            expected = (temperatures < 1.0).tolist()
+        slots = torch.tensor([request.py_seq_slot for request in requests])
+        assert state.shift_rows[slots.cuda(), 0].cpu().tolist() == expected, f"step {step}"

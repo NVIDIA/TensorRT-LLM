@@ -576,6 +576,33 @@ def test_slot_tables_admit_edits_at_their_capacity():
     assert logit_edits.rejection_reason(sparse_bias, words) is None
     assert logit_edits.rejection_reason(bias.tolist(), words) is None
     assert logit_edits.rejection_reason(None, None) is None
+    # Zero entries and repeats of a token are not counted, so more raw entries than the table
+    # holds still fit when they collapse to its capacity.
+    extra = tuple((token, 0.0) for token in range(logit_edits.MAX_BIAS_TOKENS, 2048))
+    assert logit_edits.rejection_reason(sparse_bias + ((0, 2.0),) * 8 + extra, None) is None
+    assert logit_edits.rejection_reason(torch.zeros(2048), None) is None
+    # A token whose last entry is zero is not biased.
+    overwritten = tuple((token, 1.0) for token in range(logit_edits.MAX_BIAS_TOKENS, 2048))
+    assert logit_edits.rejection_reason(sparse_bias + overwritten + extra, None) is None
+    # The tables load exactly the entries admission counted.
+    state = logit_edits.LogitEditState.create(slot_capacity=1, vocab_size=2048, device="cpu")
+    request = types.SimpleNamespace(
+        py_seq_slot=0,
+        py_embedding_bias=sparse_bias + ((0, 2.0),) + overwritten + extra,
+        py_bad_words=None,
+        is_context_init_state=True,
+        is_last_context_chunk=True,
+        get_tokens=lambda beam: [1],
+    )
+    state.observe([request])
+    assert state.bias_ids[0].tolist() == list(range(logit_edits.MAX_BIAS_TOKENS))
+    assert state.bias_values[0].tolist() == [2.0] + [1.0] * (logit_edits.MAX_BIAS_TOKENS - 1)
+    # Past admission, the table loader still refuses more entries than a row holds.
+    request.py_embedding_bias = tuple(
+        (token, 1.0) for token in range(logit_edits.MAX_BIAS_TOKENS + 1)
+    )
+    with pytest.raises(AssertionError, match="exceeds the per-slot bias table"):
+        state._bias_entries(request)
 
 
 # Target logprobs: the LLM API refuses before the stream opens and the executor refuses what bypasses it, both

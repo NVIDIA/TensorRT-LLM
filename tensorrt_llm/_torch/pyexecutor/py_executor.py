@@ -458,6 +458,11 @@ PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
 # max_input_len truncation.
 _UNBOUNDED_PAUSE_MAX_INPUT_LEN = 0x7fffffff
 
+# The magnitude from which a value rounds to inf in float32: float32 max plus half its spacing
+# there (2**128 - 2**103, exact in float64). The bound of an embedding bias value, which every
+# submission route narrows to float32 (read per bias entry).
+_FLOAT32_OVERFLOW = 2.0**128 - 2.0**103
+
 # Period of the native MPI progress thread that pipeline-parallel ranks run;
 # a value <= 0 disables the thread, and a value above the maximum is malformed.
 PP_MPI_PROGRESS_INTERVAL_US_ENV_VAR_NAME = "TLLM_PP_MPI_PROGRESS_INTERVAL_US"
@@ -10532,16 +10537,14 @@ class PyExecutor:
             # Targets without lm_head can expose their unpadded output vocabulary.
             vocab_size = getattr(self.model_engine.model,
                                  "embedding_bias_vocab_size", None)
-        if vocab_size is None:
-            return
 
         for idx, val in embedding_bias:
-            if not 0 <= idx < vocab_size:
+            # Without a known vocabulary the indices go unchecked; the values never do.
+            if vocab_size is not None and not 0 <= idx < vocab_size:
                 raise ValueError(
                     f"Embedding bias index must be in [0, {vocab_size - 1}]")
-            # The bias tables hold float32, where a larger finite value becomes inf.
-            if not math.isfinite(val) or abs(val) > torch.finfo(
-                    torch.float32).max:
+            # The bias tables hold float32.
+            if not math.isfinite(val) or abs(val) >= _FLOAT32_OVERFLOW:
                 raise ValueError(
                     "Embedding bias values must be finite in float32")
 

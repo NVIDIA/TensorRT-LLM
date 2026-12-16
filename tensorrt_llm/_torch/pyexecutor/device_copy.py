@@ -129,6 +129,8 @@ class CopySite(CopySiteEnum):
     SPEC_RNG_OFFSETS = ("spec.rng_offsets", Direction.H2D)
     # SpecMetadata: the per-request divisors of the target-logprob kernel.
     SPEC_LOGPROB_DIVISORS = ("spec.logprob_divisors", Direction.H2D)
+    # LogitEditState: which slots' edited target logits are shifted by their row maximum.
+    SPEC_LOGIT_SHIFT_ROWS = ("spec.logit_shift_rows", Direction.H2D)
 
 
 class PrologueOp(Protocol):
