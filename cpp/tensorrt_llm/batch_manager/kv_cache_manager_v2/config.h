@@ -42,6 +42,10 @@ struct GpuCacheTierConfig
     size_t quota = 0; // bytes
     // Place KV pages in per-locality-domain physical memory when the device exposes locality domains.
     bool enableLocalityDomains = false;
+    // 0 places every page of a request on the request's locality domain. Otherwise a request's tokens are cut into
+    // splits of this many tokens from token 0, and split s of a request on domain h is placed on domain
+    // (s + h) % domains. A multiple of tokensPerBlock, so that each block has one domain.
+    int localityDomainSplitTokens = 0;
 
     [[nodiscard]] CacheTier tier() const noexcept
     {
@@ -52,6 +56,8 @@ struct GpuCacheTierConfig
     {
         if (quota == 0)
             throw std::invalid_argument("GpuCacheTierConfig: quota must be > 0");
+        TLLM_CHECK_WITH_INFO(
+            localityDomainSplitTokens >= 0, "GpuCacheTierConfig: locality_domain_split_tokens must be non-negative");
     }
 };
 

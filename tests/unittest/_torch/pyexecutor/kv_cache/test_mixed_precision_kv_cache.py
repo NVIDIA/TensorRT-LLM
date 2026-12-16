@@ -108,7 +108,7 @@ def pool_pages(manager, layer_idx=0):
     )
 
 
-def _request(request_id, tokens):
+def _request(request_id, tokens, locality_domain_id=None):
     """A request that prefills `tokens` and generates one token."""
     return LlmRequest(
         request_id=request_id,
@@ -116,12 +116,13 @@ def _request(request_id, tokens):
         input_tokens=tokens,
         sampling_config=SamplingConfig(1),
         is_streaming=False,
+        locality_domain_id=locality_domain_id,
     )
 
 
-def _cache_prompt(manager, tokens):
+def _cache_prompt(manager, tokens, locality_domain_id=None):
     """Compute and commit `tokens` as request 1, then free it, so a later request can reuse them."""
-    source = _request(1, tokens)
+    source = _request(1, tokens, locality_domain_id)
     assert manager.prepare_context(source) and manager.resize_context(source, len(tokens))
     source.move_to_next_context_chunk()
     manager.try_commit_blocks(source)
@@ -404,6 +405,27 @@ def test_default_reuse_backs_off_a_rematch_that_ends_inside_a_block(make_manager
     pages = torch.full((2, 1, 8), -1, dtype=torch.int32)
     manager.fill_mixed_precision_page_tables([2], 0, pages.numpy())
     assert pages[1, 0, 0] >= 0 and pages[1, 0, 1] == kv.BAD_PAGE_INDEX and pages[1, 0, 2] >= 0
+    manager.free_resources(reader)
+
+
+def test_rematch_takes_a_placed_request_out_of_its_domain_count_once(make_manager, monkeypatch):
+    """A rematch without the last-N window closes the request's first cache and creates another.
+    Placement balances locality domains by live and placed requests, so the second cache must not
+    take the place of another request still waiting."""
+    monkeypatch.setenv("TRT_LLM_MOCK_LOCALIZATION_SUPPORT", "1")
+    manager = make_manager(enable_locality_domains=True)
+    assert manager.num_locality_domains == 2
+    tokens = list(range(640))
+    _cache_prompt(manager, tokens, manager.pick_locality_domain())
+    # The reader and a request still waiting follow the prefix to its domain.
+    prompt = tokens[:576] + [9999]
+    domain = manager.pick_locality_domain(prompt)
+    assert manager.pick_locality_domain(prompt) == domain
+    reader = _request(2, prompt, domain)
+    assert manager.prepare_context(reader)
+    # The window at 576 tokens misses a page, so reuse rematched at 512.
+    assert manager.kv_cache_map[2].num_committed_tokens == 512
+    assert manager._locality_domain_pending[domain] == 1
     manager.free_resources(reader)
 
 

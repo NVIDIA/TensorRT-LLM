@@ -17,6 +17,9 @@ with its fields and every method that is the engine's, with Helix context parall
 * ``on_update_kv_lens``: the generation step's decode metadata through the family entries, without
   the schedules the targets' indexer does not read.
 * ``update_for_spec_dec``: a draft forward that reads no target metadata skips the device rebuild.
+* ``set_decode_graph_variant`` and ``decode_graph_variant``: the ``die_logits`` decode graph variant
+  the family DSA backend declares (``rubin_die_logits_schedule``). A graph of value 1 runs the
+  die-aware indexer logits, so its ``prepare`` refreshes the requests' homes before every replay.
 * ``__post_init__`` and ``warmup_selfsampling_topk``: the targets' Top-K is the deterministic
   self-sampling GVR on sm_107 too, whatever the sparse attention config's Top-K keys say; the
   warmup compiles that engine and the key-sharded Top-K's eligibility follows it.
@@ -62,6 +65,7 @@ from ._rubin_dsa_indexer_plan import (
 from .dsa_metadata import HelixDSAMetadataMixin
 from .fused_dsa_decode_metadata import fused_dsa_decode_metadata
 from .get_paged_mqa_logits_metadata import SCHEDULE_BLOCK_KV, get_paged_mqa_logits_metadata
+from .rubin_die_logits_schedule import DIE_LOGITS_VARIANT, prepare_die_home
 from .rubin_fused_dsa_helix_decode_metadata import rubin_fused_dsa_helix_decode_metadata
 from .rubin_gvr_topk_decode import rubin_gvr_topk_warmup
 from .rubin_mqa_logits_metadata import rubin_mqa_logits_metadata
@@ -353,6 +357,8 @@ class RubinDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
         "on_update_kv_lens",
         "update_for_spec_dec",
         "warmup_selfsampling_topk",
+        "set_decode_graph_variant",
+        "decode_graph_variant",
     )
 
     def __post_init__(self):
@@ -371,6 +377,10 @@ class RubinDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
         # Under forced acceptance: whether each generation row verifies placeholder drafts, in batch order
         # (see prepare_generation_placeholder_rows); allocated by the first step.
         self.generation_placeholder_rows: Optional[torch.Tensor] = None
+        # The die_logits value of the CUDA graph this metadata serves (None: eager), and the
+        # generation requests' homes the die-aware logits read (see prepare_die_home).
+        self.die_logits_graph: Optional[int] = None
+        self.die_home: Optional[torch.Tensor] = None
 
     def prepare(self):
         """The engine's step preparation with the family's indexer plan."""
@@ -382,6 +392,8 @@ class RubinDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
             self.kv_cache_params.num_cached_tokens_per_seq, dtype=torch.int, device="cpu"
         )
         prepare_generation_placeholder_rows(self)
+        if self.die_logits_graph:
+            prepare_die_home(self)
         if self.enable_helix:
             kv_lens = self._helix_local_kv_lens(cached_token_lens)
         else:
@@ -506,6 +518,16 @@ class RubinDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
         else:
             TrtllmAttentionMetadata.on_update_kv_lens(self)
             self._invalidate_pool_view_cache()
+
+    def set_decode_graph_variant(self, name: str, value: Optional[int]) -> None:
+        if name != DIE_LOGITS_VARIANT:
+            return super().set_decode_graph_variant(name, value)
+        self.die_logits_graph = value
+
+    def decode_graph_variant(self, name: str) -> Optional[int]:
+        if name != DIE_LOGITS_VARIANT:
+            return super().decode_graph_variant(name)
+        return self.die_logits_graph
 
     def warmup_selfsampling_topk(
         self, next_n: int, batch_sizes: Optional[List[int]] = None

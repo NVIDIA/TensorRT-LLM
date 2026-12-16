@@ -229,7 +229,8 @@ public:
     // Matches under the shared lock. Once a remote level has failed, the first probe after it takes the exclusive lock
     // to unlink that level's pages, as createKvCache does, so that no probe counts them.
     int probeReuse(ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
-    // GPU-resident pages of the same match, counted per locality domain.
+    // GPU-resident pages of the same match, counted per locality domain a request placed there would find them on:
+    // under per-split placement, a page counts for the domain whose splits map its block to where the page is.
     std::vector<int> probeReuseDomains(
         ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
 
@@ -288,6 +289,8 @@ public:
 
     int tokensPerBlock() const noexcept;
     int numLocalityDomains() const noexcept;
+    // Blocks per locality-domain split, 0 without per-split placement (see GpuCacheTierConfig).
+    int localityDomainSplitBlocks() const noexcept;
     // Contiguous mapped extents of a buffer as (address, page count) pairs. A single pair unless
     // the GPU tier is localized, whose pools are mapped in interleaved per-domain chunks.
     std::vector<std::pair<MemAddress, size_t>> getMappedBufferViews(LayerId layerId, DataRole role) const;

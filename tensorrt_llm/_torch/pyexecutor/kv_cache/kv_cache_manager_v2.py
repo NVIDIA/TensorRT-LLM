@@ -2815,6 +2815,7 @@ class KVCacheManagerV2(BaseResourceManager):
         is_disagg: bool = False,
         enable_stats: bool = False,
         enable_locality_domains: bool = False,
+        locality_domain_split_tokens: int = 0,
         num_reserved_index_slots: int = 1,
         disable_overlap_scheduler: bool = False,
         kv_events_config: Optional[KVEventsConfig] = None,
@@ -3503,7 +3504,11 @@ class KVCacheManagerV2(BaseResourceManager):
         logger.info(f"KV cache manager v2 device quota set to {quota / (1 << 30)}GiB")
 
         cache_tiers: List[CacheTierConfig] = [
-            GpuCacheTierConfig(quota=int(quota), enable_locality_domains=enable_locality_domains)
+            GpuCacheTierConfig(
+                quota=int(quota),
+                enable_locality_domains=enable_locality_domains,
+                locality_domain_split_tokens=locality_domain_split_tokens,
+            )
         ]
         # A remote-tier failure on one rank, raised once every rank has agreed on the init status.
         remote_init_error: Optional[Exception] = None
@@ -5782,6 +5787,7 @@ class KVCacheManagerV2(BaseResourceManager):
         tiers[0] = GpuCacheTierConfig(
             quota=final_gpu_quota,
             enable_locality_domains=getattr(tiers[0], "enable_locality_domains", False),
+            locality_domain_split_tokens=getattr(tiers[0], "locality_domain_split_tokens", 0),
         )
 
         # Resize existing host tier to match final config / GPU quota if present.
@@ -7348,6 +7354,17 @@ class KVCacheManagerV2(BaseResourceManager):
         value = getattr(getattr(self, "impl", None), "num_locality_domains", 1)
         return value if isinstance(value, int) else 1
 
+    @property
+    def locality_domain_split_tokens(self) -> int:
+        """Tokens per locality-domain split, 0 when a request's pages all go to its home domain.
+
+        When nonzero, split ``s = pos // locality_domain_split_tokens`` of a request whose home
+        domain is ``h`` (``get_locality_domain``) is placed on domain ``(s + h) % num_locality_domains``,
+        as a preference: a page may land on the other domain when its own is full.
+        """
+        value = getattr(getattr(self, "impl", None), "locality_domain_split_blocks", 0)
+        return value * self.tokens_per_block if isinstance(value, int) else 0
+
     def pick_locality_domain(
         self,
         input_tokens: Sequence[int] | None = None,
@@ -7402,6 +7419,12 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         return locality_domain_id
 
+    def get_locality_domains(self, request_ids: Sequence[int]) -> List[int]:
+        """Home locality domain of each request, in order; all 0 without locality domains."""
+        if self.num_locality_domains <= 1:
+            return [0] * len(request_ids)
+        return [self.get_locality_domain(request_id) for request_id in request_ids]
+
     def _request_locality_domain_id(self, req: LlmRequest) -> int | None:
         """Return the request-owned locality domain id after validating the invariant."""
         locality_domain_id = getattr(req, "py_locality_domain_id", None)
@@ -7427,6 +7450,12 @@ class KVCacheManagerV2(BaseResourceManager):
             f"got {locality_domain_id}"
         )
         return locality_domain_id
+
+    def _count_as_placed(self, req: LlmRequest) -> None:
+        """Count *req* among its domain's placed requests again after its cache closed early;
+        the next ``_create_kv_cache`` takes it back out."""
+        if self.num_locality_domains > 1 and not req.is_dummy:
+            self._locality_domain_pending[self._request_locality_domain_id(req)] += 1
 
     def get_num_available_tokens(
         self, *, token_num_upper_bound: int, batch_size: int = 1, max_num_draft_tokens: int = 0
@@ -8270,6 +8299,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     window_limit := self._mixed_precision_reuse_limit(req, kv_cache, back_off)
                 ) is not None:
                     self._remove_kv_cache(req.py_request_id)
+                    self._count_as_placed(req)
                     tokens = self._context_reuse_tokens(req, window_limit)
                     num_lookup_tokens = len(tokens)
                     kv_cache = create(tokens)
@@ -9278,6 +9308,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _release_preempted(self, req: LlmRequest) -> None:
         self.free_resources(req)
+        self._count_as_placed(req)
         # Ask the connector again on re-admission rather than reusing the
         # memoised offer, since the store now has more of this prefix than it
         # did when the request was first admitted.
@@ -13192,7 +13223,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self, input_tokens, lora_task_id=None, cache_salt=None
     ) -> list[int]:
         """Cached prefix length of *input_tokens*, credited to each locality domain by its share of the
-        matched prefix's GPU-resident pages."""
+        matched prefix's GPU-resident pages. Under per-split placement a page is credited to the home
+        domain whose splits put its block where the page is."""
         if len(input_tokens) == 0:
             return [0] * self.num_locality_domains
         scope = ReuseScope(lora_id=lora_task_id, salt=self._derive_reuse_salt(cache_salt))

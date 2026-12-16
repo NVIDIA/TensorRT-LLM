@@ -22,6 +22,7 @@
 #include "kv_cache_manager_v2/storageManager.h" // for StorageManager
 
 #include "tensorrt_llm/common/assert.h"
+#include <map>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
@@ -540,6 +541,8 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     uint64_t const visit = storeMgr->nextVisitStamp();
     std::vector<SharedPtr<Page>> pages;
     pages.reserve(targets.size());
+    // The locality domain a page restored from a colder level lands on: its block's, or for SSM state the cache's.
+    std::map<std::optional<LocalityDomainId>, std::vector<SharedPtr<Page>>> coldPagesByDomain;
     for (auto const& target : targets)
     {
         auto const& page = target.page;
@@ -549,6 +552,14 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         {
             page->visitStamp = visit;
             pages.push_back(page);
+            if (page->cacheLevel != kHotLevel)
+            {
+                bool const isBlockPage
+                    = target.ordinal != kBadBlockOrdinal && !storeMgr->lifeCycles().isSsm(target.lifeCycle);
+                coldPagesByDomain[isBlockPage ? kvCache.blockLocalityDomainId(target.ordinal)
+                                              : kvCache.localityDomainId()]
+                    .push_back(page);
+            }
         }
     }
 
@@ -570,15 +581,28 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
               CacheLevel dstLevel) { kvCache._recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
     DropRecorder const dropRecorder = [&kvCache](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
     { kvCache._recordDroppedPages(pages, cacheLevel); };
-    if (!pages.empty())
+    if (coldPagesByDomain.size() > 1)
+    {
+        TypedVec<LocalityDomainId, TypedVec<PoolGroupIndex, SlotCount>> requirements(
+            LocalityDomainId{storeMgr->numLocalityDomains()},
+            TypedVec<PoolGroupIndex, SlotCount>(storeMgr->numPoolGroups(kHotLevel), 0));
+        for (auto const& [domain, domainPages] : coldPagesByDomain)
+            for (auto const& page : domainPages)
+                ++requirements.at(*domain)[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
+        storeMgr->prepareFreeSlots(kHotLevel, requirements, migrationRecorder, dropRecorder);
+        for (auto const& [domain, domainPages] : coldPagesByDomain)
+            storeMgr->batchedMigrate(kHotLevel, domainPages, migrationRecorder, domain);
+    }
+    else if (!pages.empty())
     {
         TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(kHotLevel), 0);
         for (auto const& page : pages)
             if (page->cacheLevel != kHotLevel)
                 ++requirements[storeMgr->getPoolGroupIndex(kHotLevel, page->lifeCycle)];
-        storeMgr->prepareFreeSlots(
-            kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
-        storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
+        auto const domain
+            = coldPagesByDomain.size() == 1 ? coldPagesByDomain.begin()->first : kvCache.localityDomainId();
+        storeMgr->prepareFreeSlots(kHotLevel, requirements, migrationRecorder, dropRecorder, domain);
+        storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, domain);
     }
 
     // Wait for all ready events on KvCache's stream (deduplicated).

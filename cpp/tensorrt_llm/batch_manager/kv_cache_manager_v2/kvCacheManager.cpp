@@ -1023,10 +1023,13 @@ std::vector<int> KvCacheManager::probeReuseDomains(
 {
     KVCM2_REJECT_IF_POISONED();
     auto const apiLock = lockShared();
-    std::vector<int> counts(static_cast<size_t>(numLocalityDomains()), 0);
+    int const numDomains = numLocalityDomains();
+    int const splitBlocks = mStorage->localityDomainSplitBlocks();
+    std::vector<int> counts(static_cast<size_t>(numDomains), 0);
     auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
     for (Block const* block : match.blocks)
     {
+        int const blockSplit = splitBlocks > 0 ? block->ordinal().value() / splitBlocks : 0;
         for (LifeCycleId lifeCycle{0}; lifeCycle < block->storage.size(); ++lifeCycle)
         {
             CommittedPage const* page = block->getPage(lifeCycle);
@@ -1034,9 +1037,11 @@ std::vector<int> KvCacheManager::probeReuseDomains(
             {
                 continue;
             }
+            // SSM snapshots stay on the cache's own domain at every block ordinal.
+            int const split = mStorage->lifeCycles().isSsm(lifeCycle) ? 0 : blockSplit;
             if (auto const domain = page->localityDomainId(); domain.has_value())
             {
-                ++counts.at(static_cast<size_t>(domain->value()));
+                ++counts.at(static_cast<size_t>(((domain->value() - split) % numDomains + numDomains) % numDomains));
             }
         }
     }
@@ -1319,6 +1324,11 @@ int KvCacheManager::tokensPerBlock() const noexcept
 int KvCacheManager::numLocalityDomains() const noexcept
 {
     return mStorage->numLocalityDomains();
+}
+
+int KvCacheManager::localityDomainSplitBlocks() const noexcept
+{
+    return mStorage->localityDomainSplitBlocks();
 }
 
 std::vector<std::pair<MemAddress, size_t>> KvCacheManager::getMappedBufferViews(LayerId layerId, DataRole role) const

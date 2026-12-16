@@ -1854,12 +1854,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     nb::class_<kv::GpuCacheTierConfig>(m, "GpuCacheTierConfig")
         .def(
             "__init__",
-            [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains) {
-                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains};
+            [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains, int localityDomainSplitTokens) {
+                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains, localityDomainSplitTokens};
             },
-            nb::arg("quota"), nb::arg("enable_locality_domains") = false)
+            nb::arg("quota"), nb::arg("enable_locality_domains") = false, nb::arg("locality_domain_split_tokens") = 0)
         .def_rw("quota", &kv::GpuCacheTierConfig::quota)
         .def_rw("enable_locality_domains", &kv::GpuCacheTierConfig::enableLocalityDomains)
+        .def_rw("locality_domain_split_tokens", &kv::GpuCacheTierConfig::localityDomainSplitTokens)
         .def_prop_ro("tier", &kv::GpuCacheTierConfig::tier)
         .def("validate", &kv::GpuCacheTierConfig::validate) DEF_COPY(kv::GpuCacheTierConfig);
 
@@ -2481,6 +2482,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 auto const localityDomainId = self.localityDomainId();
                 return localityDomainId ? std::optional<int>{localityDomainId->value()} : std::nullopt;
             })
+        .def(
+            "block_locality_domain_id",
+            [](kv::KvCache const& self, int ordinal)
+            {
+                auto const localityDomainId = self.blockLocalityDomainId(kv::BlockOrdinal{ordinal});
+                return localityDomainId ? std::optional<int>{localityDomainId->value()} : std::nullopt;
+            },
+            nb::arg("ordinal"))
         .def(
             "plan_committed_block_drop", [](kv::KvCache& self) { return self.planCommittedBlockDrop(); },
             nb::call_guard<nb::gil_scoped_release>())
@@ -4091,6 +4100,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("tokens_per_block", &kv::KvCacheManager::tokensPerBlock)
         .def_prop_ro("num_locality_domains", &kv::KvCacheManager::numLocalityDomains)
+        .def_prop_ro("locality_domain_split_blocks", &kv::KvCacheManager::localityDomainSplitBlocks)
         .def("get_mapped_buffer_views", &kv::KvCacheManager::getMappedBufferViews, nb::arg("layer_id"), nb::arg("role"),
             nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("event_manager",

@@ -32,6 +32,7 @@
 #include "tensorrt_llm/common/assert.h"
 #include <algorithm>
 #include <array>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <unordered_set>
@@ -50,6 +51,50 @@ int64_t sumSlotBytes(StorageManager const& storage, CacheLevel level, LifeCycleI
         pageSize += static_cast<int64_t>(size);
     }
     return pageSize;
+}
+
+// Reorders a life cycle's GPU slots so that popping them off the back yields, for each entry of popDomains in turn, a
+// slot on that entry's locality domain while the domain has one left. An entry without a domain, or whose domain ran
+// out, takes what the other entries leave.
+void orderSlotsForPops(StorageManager const& storage, LifeCycleId lifeCycle, std::vector<Slot>& slots,
+    std::vector<std::optional<LocalityDomainId>> const& popDomains)
+{
+    TLLM_CHECK_DEBUG(slots.size() == popDomains.size());
+    TypedVec<LocalityDomainId, std::vector<Slot>> byDomain(LocalityDomainId{storage.numLocalityDomains()});
+    for (auto& slot : slots)
+    {
+        auto const domain = storage.localityDomainOf(kHotLevel, lifeCycle, slot.slotId()).value_or(LocalityDomainId{0});
+        byDomain.at(domain).push_back(std::move(slot));
+    }
+    std::vector<Slot> popOrder(popDomains.size());
+    std::vector<size_t> unmatched;
+    for (size_t i = 0; i < popDomains.size(); ++i)
+    {
+        if (popDomains[i].has_value() && !byDomain.at(*popDomains[i]).empty())
+        {
+            popOrder[i] = std::move(byDomain.at(*popDomains[i]).back());
+            byDomain.at(*popDomains[i]).pop_back();
+        }
+        else
+        {
+            unmatched.push_back(i);
+        }
+    }
+    auto bucket = byDomain.begin();
+    for (size_t const i : unmatched)
+    {
+        while (bucket->empty())
+        {
+            ++bucket;
+        }
+        popOrder[i] = std::move(bucket->back());
+        bucket->pop_back();
+    }
+    slots.clear();
+    for (auto it = popOrder.rbegin(); it != popOrder.rend(); ++it)
+    {
+        slots.push_back(std::move(*it));
+    }
 }
 
 } // namespace
@@ -804,7 +849,28 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
                       CacheLevel dstLevel) { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
             DropRecorder const dropRecorder = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
             { _recordDroppedPages(pages, cacheLevel); };
-            if (anyResident)
+            if (anyResident && _placesBlocksBySplit())
+            {
+                // In the order the slots are popped below: private pages, the deferred copy, then scratch.
+                TypedVec<LifeCycleId, std::vector<LocalityDomainId>> popDomains(numLc);
+                for (LifeCycleId lc{0}; lc < numLc; ++lc)
+                {
+                    auto& domains = popDomains[lc];
+                    for (auto const ordinal : privateOrdinals[lc])
+                    {
+                        domains.push_back(*blockLocalityDomainId(ordinal));
+                    }
+                    if (deferredOrdinals[lc].has_value())
+                    {
+                        domains.push_back(mManager->lifeCycles().isSsm(lc)
+                                ? *mLocalityDomainId
+                                : *blockLocalityDomainId(*deferredOrdinals[lc]));
+                    }
+                    domains.resize(slotCountToSizeT(numSlotsNeeded[lc]), *mLocalityDomainId);
+                }
+                tmpSlots = _newGpuSlotsByPopOrder(popDomains);
+            }
+            else if (anyResident)
             {
                 tmpSlots = storageMgr.newGpuSlots(numSlotsNeeded, migrationRecorder, dropRecorder, localityDomainId());
             }
@@ -1513,6 +1579,85 @@ void KvCache::_recordMigratedSlots(
     }
 }
 
+std::optional<LocalityDomainId> KvCache::blockLocalityDomainId(BlockOrdinal ordinal) const
+{
+    if (!_placesBlocksBySplit())
+    {
+        return mLocalityDomainId;
+    }
+    auto const& storage = mManager->storage();
+    return LocalityDomainId{(ordinal.value() / storage.localityDomainSplitBlocks() + mLocalityDomainId->value())
+        % storage.numLocalityDomains()};
+}
+
+TypedVec<LifeCycleId, TypedVec<LocalityDomainId, SlotCount>> KvCache::_resizeSlotsPerDomain(
+    TypedVec<LifeCycleId, std::vector<std::optional<LocalityDomainId>>> const& popDomains,
+    TypedVec<LifeCycleId, std::vector<ScratchSlotLock>> const& excessScratchSlots,
+    TypedVec<LifeCycleId, SlotCount> const& allocCounts) const
+{
+    auto const& storage = mManager->storage();
+    LocalityDomainId const numDomains{storage.numLocalityDomains()};
+    TypedVec<LifeCycleId, TypedVec<LocalityDomainId, SlotCount>> counts(
+        popDomains.size(), TypedVec<LocalityDomainId, SlotCount>(numDomains, 0));
+    for (LifeCycleId lc{0}; lc < popDomains.size(); ++lc)
+    {
+        auto& lcCounts = counts[lc];
+        for (auto const& domain : popDomains[lc])
+        {
+            if (domain.has_value())
+                ++lcCounts.at(*domain);
+        }
+        for (auto const& lock : excessScratchSlots[lc])
+        {
+            auto const domain = storage.localityDomainOf(kHotLevel, lc, lock.slot().slotId());
+            if (domain.has_value() && lcCounts.at(*domain) > 0)
+                --lcCounts.at(*domain);
+        }
+        // Excess scratch slots left on a domain nobody wants serve the entries the cut leaves without a new slot.
+        SlotCount surplus = std::accumulate(lcCounts.begin(), lcCounts.end(), SlotCount{0}) - allocCounts[lc];
+        TLLM_CHECK_DEBUG(surplus >= 0);
+        for (LocalityDomainId domain{0}; domain < numDomains && surplus > 0; ++domain)
+        {
+            SlotCount const cut = std::min(surplus, lcCounts[domain]);
+            lcCounts[domain] -= cut;
+            surplus -= cut;
+        }
+    }
+    return counts;
+}
+
+bool KvCache::_placesBlocksBySplit() const
+{
+    return mLocalityDomainId.has_value() && mManager->storage().localityDomainSplitBlocks() > 0;
+}
+
+TypedVec<LifeCycleId, std::vector<Slot>> KvCache::_newGpuSlotsByPopOrder(
+    TypedVec<LifeCycleId, std::vector<LocalityDomainId>> const& popDomains)
+{
+    auto& storage = mManager->storage();
+    TypedVec<LifeCycleId, TypedVec<LocalityDomainId, SlotCount>> counts(
+        popDomains.size(), TypedVec<LocalityDomainId, SlotCount>(LocalityDomainId{storage.numLocalityDomains()}, 0));
+    for (LifeCycleId lc{0}; lc < popDomains.size(); ++lc)
+    {
+        for (auto const domain : popDomains[lc])
+        {
+            ++counts[lc].at(domain);
+        }
+    }
+    MigrationRecorder const migrationRecorder
+        = [this](std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots, CacheLevel srcLevel,
+              CacheLevel dstLevel) { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
+    DropRecorder const dropRecorder = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
+    { _recordDroppedPages(pages, cacheLevel); };
+    auto slots = storage.newGpuSlotsPerDomain(counts, migrationRecorder, dropRecorder);
+    for (LifeCycleId lc{0}; lc < popDomains.size(); ++lc)
+    {
+        orderSlotsForPops(storage, lc, slots[lc],
+            std::vector<std::optional<LocalityDomainId>>(popDomains[lc].begin(), popDomains[lc].end()));
+    }
+    return slots;
+}
+
 void KvCache::_recordDroppedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
 {
     if (!_shouldRecordManagerStats() || pages.empty()
@@ -1637,6 +1782,8 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
     }
 
     auto& storageMgr = mManager->storage();
+    std::optional<LocalityDomainId> const domain
+        = mManager->lifeCycles().isSsm(lcIdx) ? localityDomainId() : blockLocalityDomainId(treeBlock->ordinal());
 
     for (CacheLevel lvl = srcPage->cacheLevel; lvl < storageMgr.numCacheLevels(); ++lvl)
     {
@@ -1644,7 +1791,7 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
         Slot newSlot;
         try
         {
-            auto slots = storageMgr.newSlotsForPoolGroup(lvl, pgIdx, 1, {}, {}, localityDomainId());
+            auto slots = storageMgr.newSlotsForPoolGroup(lvl, pgIdx, 1, {}, {}, domain);
             newSlot = std::move(slots[0]);
         }
         catch (OutOfPagesError const&)
@@ -2114,6 +2261,30 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
         for (LifeCycleId lc{0}; lc < numLc; ++lc)
             netAllocCounts[lc] = numNewSlots[lc] + static_cast<SlotCount>(deltaScratchSlots[lc]);
 
+        // Under per-split placement, the domain each slot is wanted on, in the order the slots are popped below:
+        // surplus to release (no preference), new scratch, then new pages by ordinal and beam.
+        bool const placesBlocksBySplit = _placesBlocksBySplit();
+        TypedVec<LifeCycleId, std::vector<std::optional<LocalityDomainId>>> popDomains(
+            placesBlocksBySplit ? numLc : LifeCycleId{0});
+        if (placesBlocksBySplit)
+        {
+            for (LifeCycleId lc{0}; lc < numLc; ++lc)
+            {
+                auto& domains = popDomains[lc];
+                domains.assign(slotCountToSizeT(std::max(SlotCount{0}, -netAllocCounts[lc])), std::nullopt);
+                domains.insert(
+                    domains.end(), static_cast<size_t>(std::max(0, deltaScratchSlots[lc])), mLocalityDomainId);
+                if (mManager->lifeCycles().isSsm(lc))
+                    continue;
+                for (BlockOrdinal ord = oldNumBlocks; ord < newNumBlocks; ++ord)
+                {
+                    bool const noPage = enableScratch ? scratchRanges[lc].contains(ord) : staleRanges[lc].contains(ord);
+                    if (!noPage)
+                        domains.insert(domains.end(), toSizeT(mBeamWidth), blockLocalityDomainId(ord));
+                }
+            }
+        }
+
         // Allocate new slots.
         TypedVec<LifeCycleId, std::vector<Slot>> newSlots;
         bool anyPositive = std::any_of(netAllocCounts.begin(), netAllocCounts.end(), [](SlotCount c) { return c > 0; });
@@ -2131,8 +2302,17 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 DropRecorder const dropRecorder
                     = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
                 { _recordDroppedPages(pages, cacheLevel); };
-                newSlots
-                    = mManager->storage().newGpuSlots(allocCounts, migrationRecorder, dropRecorder, localityDomainId());
+                if (placesBlocksBySplit)
+                {
+                    newSlots = mManager->storage().newGpuSlotsPerDomain(
+                        _resizeSlotsPerDomain(popDomains, excessScratchSlots, allocCounts), migrationRecorder,
+                        dropRecorder);
+                }
+                else
+                {
+                    newSlots = mManager->storage().newGpuSlots(
+                        allocCounts, migrationRecorder, dropRecorder, localityDomainId());
+                }
             }
             catch (OutOfPagesError const&)
             {
@@ -2172,6 +2352,8 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
             for (auto& lock : excessScratchSlots[lc])
                 combined.push_back(lock.detachSlot());
             excessScratchSlots[lc].clear();
+            if (placesBlocksBySplit)
+                orderSlotsForPops(mManager->storage(), lc, combined, popDomains[lc]);
         }
 
         // Release excess if net is negative.
@@ -2483,7 +2665,34 @@ void KvCache::_appendBeams(BeamIndex oldBeamWidth, BeamIndex newBeamWidth)
               CacheLevel dstLevel) { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
     DropRecorder const dropRecorder = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
     { _recordDroppedPages(pages, cacheLevel); };
-    auto newSlots = storage.newGpuSlots(slotCounts, migrationRecorder, dropRecorder, localityDomainId());
+    TypedVec<LifeCycleId, std::vector<Slot>> newSlots;
+    if (_placesBlocksBySplit())
+    {
+        // In the order the copy loops below pop the slots: by ordinal and beam, then the SSM state of each beam.
+        TypedVec<LifeCycleId, std::vector<LocalityDomainId>> popDomains(numLc);
+        for (BlockOrdinal ordinal = firstGenerationBlock; ordinal < mBlocks.size(); ++ordinal)
+        {
+            auto const& block = mBlocks[ordinal];
+            if (block.isCommitted())
+                continue;
+            for (LifeCycleId lc{0}; lc < numLc; ++lc)
+            {
+                if (blockPageGetPage(block.pages[kDefaultBeamIndex][lc]))
+                    popDomains[lc].insert(
+                        popDomains[lc].end(), static_cast<size_t>(numNewBeams), *blockLocalityDomainId(ordinal));
+            }
+        }
+        for (auto lcId : mManager->lifeCycles().ssmLifeCycleIds())
+        {
+            if (sourceSsmPages[lcId])
+                popDomains[lcId].insert(popDomains[lcId].end(), static_cast<size_t>(numNewBeams), *mLocalityDomainId);
+        }
+        newSlots = _newGpuSlotsByPopOrder(popDomains);
+    }
+    else
+    {
+        newSlots = storage.newGpuSlots(slotCounts, migrationRecorder, dropRecorder, localityDomainId());
+    }
 
     // Page-index rows must exist before locking the copied pages because lock()
     // immediately publishes the page index through updateBasePageIndex().
@@ -3139,8 +3348,8 @@ std::optional<int> KvCache::acquireSsmSnapshotSlot()
                   CacheLevel dstLevel) { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
         DropRecorder const dropRecorder = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
         { _recordDroppedPages(pages, cacheLevel); };
-        auto slots = storageMgr.newSlotsForPoolGroup(
-            kHotLevel, storageMgr.getPoolGroupIndex(kHotLevel, *ssmLcId), 1, migrationRecorder, dropRecorder);
+        auto slots = storageMgr.newSlotsForPoolGroup(kHotLevel, storageMgr.getPoolGroupIndex(kHotLevel, *ssmLcId), 1,
+            migrationRecorder, dropRecorder, localityDomainId());
         slot = std::move(slots.at(0));
     }
     catch (OutOfPagesError const&)
