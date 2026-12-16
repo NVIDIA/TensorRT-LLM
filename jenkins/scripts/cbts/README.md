@@ -66,6 +66,7 @@ See `cbts/rules/README.md` for per-rule logic.
 
 | Scope | Meaning |
 |---|---|
+| `importsanityonly` | Unresolved import effects keep package sanity and all eligible CPU tests. |
 | `waiveonly` | `WaivesRule` fired solo: PR only edits `waives.txt`. |
 | `testdefonly` | `TestsDefRule` fired solo: PR only edits files under `tests/**/*`. |
 | `testlistonly` | `TestListRule` fired solo: PR only adds entries under `tests/integration/test_lists/test-db/*.yml`. |
@@ -75,7 +76,7 @@ See `cbts/rules/README.md` for per-rule logic.
 | `agentflowonly` | `AgentFlowRule` fired solo: PR only touches `agent-flow/**` source or test files (excl. docs). Runs `CPU-AgentFlow-UnitTest`. |
 | `openengineonly` | `OpenEngineRule` fired solo: PR only touches `tensorrt_llm/grpc/openengine/**` source files (excl. docs). Narrows to the registered OpenEngine unit tests: the stub-based ones on matching `CPU-Generic-*` stages, plus `test_capability_conformance.py` on `A10-PyTorch-*`, which needs a GPU. |
 | `docsonly` | `DocsRule` fired solo: all documentation changes run `CPU-Build_Docs`; changes under `docs/**` also run registered documentation-related CPU tests on matching `CPU-Generic-*` stages. Docs-only orchestration skips the SBSA track, so its resolved ARM stage is not launched. |
-| `testsonly` | Multiple rules from the testsonly family fired (`waiveonly`, `testdefonly`, `testlistonly`, `visualgenonly`, `specdeconly`, `modelingv2only`, `agentflowonly`, `openengineonly`, `docsonly`); their narrows union. |
+| `testsonly` | Multiple rules from the testsonly family fired (`importsanityonly`, `waiveonly`, `testdefonly`, `testlistonly`, `visualgenonly`, `specdeconly`, `modelingv2only`, `agentflowonly`, `openengineonly`, `docsonly`); their narrows union. |
 | `noop` | Rule(s) claimed files without contributing tests. No implicit CPU tests. CBTS infrastructure changes explicitly select CPU scripts tests with `testsonly` scope. |
 | `null` (fallback) | A rule cannot decide, scopes don't combine, or there are unhandled files. Groovy defers to baseline filter chain. |
 
@@ -115,6 +116,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │   │   ├── base.py        Rule ABC + PRInputs + RuleResult
 │   │   ├── _helpers.py    diff iteration + lookup-into-block_filters + stages_by_yaml_stem
 │   │   ├── import_sanity.py
+│   │   ├── vendor.py
 │   │   ├── waives.py
 │   │   ├── tests_def.py
 │   │   ├── test_list.py
@@ -402,13 +404,9 @@ CBTS defers to the existing filter chain when:
   but cannot decide; e.g. testdef blast-radius cap, testlist structural
   YAML edit)
 - Combined scope is `None` (incompatible mix)
-- Tier 2 declines for non-Python residual files, paths outside collection with no rows,
-  unreadable or unparsable pytest dependencies, import effects without a bound or
-  sanity fallback, missing patches,
-  unparsable source, or closure changes with no wider row set. A small AST
-  allowlist maps literal bindings, newly added builtin imports, and plain
-  declarations to consumers/callers after a repository reference check (see
-  `cbts/coverage/selection/SELECTION.md` §3-4).
+- Tier 2 declines unmapped non-Python files and uncovered paths outside collection.
+  Missing patches, invalid Python, and unreadable pytest dependencies can also stop selection.
+  Import effects require a bound or a sanity suite. See [selection gates](cbts/coverage/selection/SELECTION.md#3-the-decline-gates).
 - No touch DB artifact could be resolved — Tier 2 never runs
 - The Tier-2 residual cannot be applied without conflicts to the selected coverage DB (the
   freshest complete build on a PR head's first run, then pinned for that head)

@@ -267,6 +267,37 @@ class RepositoryReferenceIndex:
         self._module_cache[text] = modules
         return modules
 
+    def test_importers(self, defining_paths: set[str]) -> set[str]:
+        """Find direct test imports in one pass, including modules absent from the checkout."""
+        targets = {_module_name(path)[0] for path in defining_paths}
+        if not targets:
+            return set()
+        # A vendor update can change hundreds of modules. Parse each candidate only once.
+        prefixes = {name.rpartition(".")[0] or name for name in targets}
+        importers: set[str] = set()
+        for path in (self.repo_root / "tests").rglob("test_*.py"):
+            relative = path.relative_to(self.repo_root).as_posix()
+            try:
+                source = path.read_text(encoding="utf-8")
+                if not any(prefix in source for prefix in prefixes):
+                    continue
+                tree = ast.parse(source)
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                continue
+            name, is_package = _module_name(relative)
+            module = _ParsedModule(relative, name, is_package, source, tree)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    if self._imported_modules(node, module) & targets:
+                        importers.add(relative)
+                        break
+                elif isinstance(node, ast.Call) and self._is_dynamic_import(node) and node.args:
+                    arg = node.args[0]
+                    if isinstance(arg, ast.Constant) and arg.value in targets:
+                        importers.add(relative)
+                        break
+        return importers
+
     def static_importer_paths(self, defining_path: str) -> set[str]:
         """Find explicit imports of a test module for additive test selection."""
         target_module, _ = _module_name(defining_path)

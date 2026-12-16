@@ -38,7 +38,9 @@ Normal selection handles the source edits. The vendor tool checks content integr
 For other mapped updates, retain the metadata in the compatibility check and request
 Tier 2 even when no Python file changed. Combine all tests that touched either the
 old or new managed paths with the tests from other rules and Python changes.
-Include module imports and single-node multi-GPU tests. Each vendor needs at least
+Include module imports and single-node multi-GPU tests. Keep registered tests that
+directly import a changed managed module, even if it has no attributed rows.
+Each vendor needs at least
 one test-attributed row across its two scopes. Unknown patches, missing lock images,
 changes to the vendor key set, and ambiguous mappings leave metadata unclaimed.
 
@@ -49,8 +51,7 @@ consumer, local-caller and external-reference analysis takes precedence: support
 remain in the coverage residual until their complete impact bound is validated. A successful
 bound retains the affected tests and does not request package sanity by itself.
 
-Unsupported pure import files are claimed with `importsanityonly`, without requiring a touch
-DB. Unsupported mixed files retain runtime coverage. If a statically supported import cannot
+The rule claims unsupported pure import edits with `importsanityonly` without a touch DB. Unsupported mixed files retain runtime coverage. If a statically supported import cannot
 be bounded during reference/coverage resolution, only its import obligation falls back to
 sanity. The runtime retry keeps previously identified tests and checks runtime qualnames,
 including old bodies of deleted functions. Changing an existing parameter's default keeps

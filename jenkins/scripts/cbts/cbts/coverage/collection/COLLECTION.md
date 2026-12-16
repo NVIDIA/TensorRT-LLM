@@ -128,7 +128,7 @@ This section is what forces the concessions on the consumer side.
 
 `_on_py_start` drops `<lambda>` and `<genexpr>` frames (`_SKIP_QUALNAMES`): selection has no
 static-analysis path to resolve a changed line to either, so a recorded row would have no consumer; see
-`../selection/SELECTION.md` §4.1 for why. This is conservative, not a hard limit.
+`../selection/SELECTION.md` §2 for why. This is conservative, not a hard limit.
 
 Note: list/set/dict comprehensions need no entry here either, for an unrelated reason - PEP 709 inlines
 them into the enclosing frame on Python 3.12+, so no code object exists for either side to see.
