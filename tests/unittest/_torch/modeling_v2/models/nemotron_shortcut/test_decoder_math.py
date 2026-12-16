@@ -159,33 +159,50 @@ def test_fixed_rows_logits_ignore_cobatched_rows() -> None:
 
 @pytest.mark.cpu_only
 def test_decoder_allreduce_strategy_selection(monkeypatch):
+    from mpi4py import MPI
+
+    import tensorrt_llm._utils as utils
+    import tensorrt_llm.bindings as bindings
+    import tensorrt_llm.bindings.BuildInfo as build_info
+    from tensorrt_llm._torch.distributed import ops as dist_ops
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
     from tensorrt_llm.functional import AllReduceStrategy
     from tensorrt_llm.mapping import Mapping
 
+    AR = AllReduceStrategy
     warnings = []
     monkeypatch.setattr(
         dec_mod.logger,
         "warning_once",
         lambda *message, key: warnings.append((" ".join(message), key)),
     )
+    monkeypatch.setattr(utils, "mpi_disabled", lambda: False)
+    monkeypatch.delenv("TRT_LLM_NO_LIB_INIT", raising=False)
+    ws = torch.empty(0, dtype=torch.int64)
+    ws_calls = []
 
-    def run(strategy, *, attn_dp=False, det=False):
+    def build(strategy, *, attn_dp=False, det=False, world=4, gpn=8):
+        ws_calls.clear()
+        cfg = _text_config(
+            num_attention_heads=world,
+            gdp_num_heads=world,
+            gdp_num_groups=world,
+            n_routed_experts=world,
+        )
         mc = ModelConfig(
-            pretrained_config=_text_config(),
+            pretrained_config=cfg,
             mapping=Mapping(
-                world_size=4, tp_size=4, moe_tp_size=2, moe_ep_size=2, enable_attention_dp=attn_dp
+                world_size=world,
+                tp_size=world,
+                moe_tp_size=2,
+                moe_ep_size=world // 2,
+                enable_attention_dp=attn_dp,
+                gpus_per_node=gpn,
             ),
             allreduce_strategy=strategy,
         )
-        seen = []
-
-        def fake_args(mapping, strategy=0):
-            seen.append(strategy)
-            return {"strategy": strategy, "group": list(mapping.tp_group), "process_group": None}
-
-        monkeypatch.setattr(dec_mod, "allreduce_group_args", fake_args)
+        monkeypatch.setattr(dist_ops, "get_allreduce_workspace", lambda m: ws_calls.append(m) or ws)
         monkeypatch.setattr(dec_mod, "force_all_reduce_deterministic", lambda: det)
         monkeypatch.setattr(
             torch.cuda,
@@ -193,8 +210,10 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
             lambda _: SimpleNamespace(multi_processor_count=1),
         )
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-        dec_mod.ShortcutDecoder(mc)
-        return seen
+        return dec_mod.ShortcutDecoder(mc).allreduce_args
+
+    def run(*args, **kwargs):
+        return [build(*args, **kwargs)["strategy"]]
 
     assert run(AllReduceStrategy.AUTO) == [int(AllReduceStrategy.AUTO)]
     assert run(AllReduceStrategy.ONESHOT) == [int(AllReduceStrategy.ONESHOT)]
@@ -209,6 +228,72 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
     assert not warnings
     with pytest.raises(ValueError, match="allreduce_strategy=UB"):
         run(AllReduceStrategy.UB)
+
+    assert run(None) == [int(AR.AUTO)] and run(0) == [int(AR.NCCL)]
+    assert run(AR.NCCL_SYMMETRIC) == [int(AR.NCCL_SYMMETRIC)] and not warnings
+    for s in (AR.AUTO, AR.NCCL):
+        ar = build(s, world=8, gpn=4)
+        assert ar["strategy"] == int(AR.NCCL) and ar["workspace"] is None and not ws_calls
+    assert not warnings
+    for s in (AR.ONESHOT, AR.MNNVL, AR.NCCL_SYMMETRIC):
+        ar = build(s, world=8, gpn=4)
+        assert ar["strategy"] == int(AR.NCCL) and ar["workspace"] is None and not ws_calls
+        assert f"allreduce_strategy={s.name} as NCCL across nodes" in warnings[0][0]
+        warnings.clear()
+    assert run(AR.MNNVL, attn_dp=True, world=8, gpn=4) == [int(AR.NCCL)]
+    assert run(AR.SYMM_MEM, det=True, world=8, gpn=4) == [int(AR.NCCL)] and not warnings
+
+    sym = build(AR.NCCL_SYMMETRIC, world=8, gpn=8)
+    assert sym["strategy"] == int(AR.NCCL) and sym["workspace"] is None and not ws_calls
+    assert "NCCL_SYMMETRIC as NCCL for 8-rank attention-TP" in warnings[0][0]
+    warnings.clear()
+
+    def set_mpi(*, g=8, p=8, cs=8, cr=0, loc=8, init=True, forbid=False):
+        def _loc():
+            assert not forbid
+            return loc
+
+        monkeypatch.setattr(build_info, "ENABLE_MULTI_DEVICE", True)
+        monkeypatch.setattr(MPI, "Is_initialized", lambda: init)
+        monkeypatch.setattr(MPI, "Is_finalized", lambda: False)
+        monkeypatch.setattr(utils, "global_mpi_size", lambda: g)
+        monkeypatch.setattr(utils, "mpi_world_size", lambda: p)
+        monkeypatch.setattr(utils, "mpi_rank", lambda: 0)
+        monkeypatch.setattr(
+            bindings, "MpiComm", SimpleNamespace(size=lambda: cs, rank=lambda: cr, local_size=_loc)
+        )
+
+    set_mpi(loc=8)
+    ar1 = build(AR.AUTO, world=8, gpn=8)
+    assert ar1["strategy"] == int(AR.AUTO) and ar1["workspace"] is ws and len(ws_calls) == 1
+    set_mpi(g=12, loc=4, forbid=True)
+    split_ar = build(AR.AUTO, world=8, gpn=8)
+    assert split_ar["strategy"] == int(AR.NCCL) and split_ar["workspace"] is None and not ws_calls
+    assert "AUTO as NCCL in a split MPI session" in warnings[0][0]
+    warnings.clear()
+    with pytest.raises(RuntimeError, match="unsplit MPI"):
+        build(AR.ONESHOT, world=8, gpn=8)
+    assert not ws_calls
+    bad = (
+        {"loc": 4},
+        {"g": 4, "forbid": True},
+        {"cs": 12, "forbid": True},
+        {"cr": 1, "forbid": True},
+        {"p": 1, "forbid": True},
+        {"init": False, "forbid": True},
+    )
+    for kw in bad:
+        set_mpi(**kw)
+        with pytest.raises(RuntimeError, match="Single-node 8-rank TP"):
+            build(AR.AUTO, world=8, gpn=8)
+        assert not ws_calls
+    set_mpi(loc=8, forbid=True)
+    with monkeypatch.context() as mp:
+        # torch.classes.loaded_libraries is a read-only property backed by torch.ops.loaded_libraries.
+        mp.setattr(torch.ops, "loaded_libraries", set())
+        with pytest.raises(RuntimeError, match="initialized MPI"):
+            build(AR.AUTO, world=8, gpn=8)
+        assert not ws_calls
 
 
 @pytest.mark.cpu_only

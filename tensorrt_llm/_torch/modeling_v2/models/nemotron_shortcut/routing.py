@@ -27,7 +27,7 @@ from . import archs
 from .deployment import check_vision_config
 from .expert_placement import placement_slots
 
-# (world size, attention DP, MoE TP, MoE EP), all on a single node.
+# (world size, attention DP, MoE TP, MoE EP).
 _FOUR_RANK_LAYOUTS = {
     (4, False, 1, 4),
     (4, False, 2, 2),
@@ -36,6 +36,7 @@ _FOUR_RANK_LAYOUTS = {
     (4, True, 2, 2),
     (4, True, 4, 1),
 }
+_EIGHT_RANK_BF16_LAYOUTS = {(8, dp, mtp, 8 // mtp) for dp in (False, True) for mtp in (1, 2, 4, 8)}
 _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
     (1, False, 1, 1),
     (2, False, 1, 2),
@@ -115,13 +116,20 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     quant = model_config.quant_config.quant_algo
     if not _fits_full_layouts(compute_capability):
         # With GB200 HBM, or on SM107 parts with less than MIN_FULL_LAYOUT_GIB, the
-        # checkpoint weights need two ranks for NVFP4 and four for MXFP8.
+        # checkpoint weights need two ranks for NVFP4 and four for MXFP8; SM100 runs
+        # BF16 only on eight GPUs (2x4).
         min_gib = archs.MIN_FULL_LAYOUT_GIB
         if quant is None:
-            raise NoTarget(
-                f"The BF16 Nemotron Shortcut checkpoint requires four SM103 or SM107 GPUs "
-                f"with at least {min_gib} GiB of memory each."
-            )
+            if compute_capability == archs.SM_100:
+                if mapping.world_size < 8:
+                    raise NoTarget(
+                        "BF16 Nemotron Shortcut checkpoint requires eight GPUs (2x4) on SM100."
+                    )
+            else:
+                raise NoTarget(
+                    f"The BF16 Nemotron Shortcut checkpoint requires four SM103 or SM107 GPUs "
+                    f"with at least {min_gib} GiB of memory each."
+                )
         if quant == QuantAlgo.MXFP8 and mapping.world_size < 4:
             raise NoTarget(
                 f"The MXFP8 Nemotron Shortcut checkpoint requires four GPUs on SM100 or on "
@@ -166,15 +174,59 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget(
             "The text decoder requires FP32 recurrent state without stochastic rounding."
         )
+    # MV2-EXCEPTION(routing): 2x4 BF16 TP8 uses NCCL (1x8 SM103 stays AUTO).
+    is_8gpu_bf16 = (
+        compute_capability in ((10, 0), (10, 3))
+        and quant is None
+        and mapping.pp_size == 1
+        and mapping.tp_size == 8
+        and mapping.world_size == 8
+    )
+    bf16_2x4 = is_8gpu_bf16 and mapping.gpus_per_node == 4
+    admitted_8gpu = bf16_2x4 or (
+        is_8gpu_bf16 and compute_capability == (10, 3) and mapping.gpus_per_node == 8
+    )
+    if is_8gpu_bf16:
+        from tensorrt_llm._utils import mpi_disabled
+
+        if getattr(llm_args, "orchestrator_type", None) in ("ray", "rpc") or mpi_disabled():
+            raise NoTarget(
+                "8-GPU BF16 requires the default MPI orchestrator (see NVIDIA/TensorRT-LLM#23559)."
+            )
+        if not admitted_8gpu:
+            raise NoTarget(
+                f"8-GPU BF16 supports only 2x4 (SM100/SM103) and 1x8 (SM103); "
+                f"got {compute_capability}, gpus_per_node={mapping.gpus_per_node}."
+            )
     if (
         mapping.world_size != mapping.tp_size
         or mapping.attn_cp_size != 1
         or mapping.moe_tp_size * mapping.moe_ep_size != mapping.world_size
         or mapping.enable_lm_head_tp_in_adp
         or mapping.dwdp_enabled
-        or mapping.is_multi_node()
+        or (mapping.is_multi_node() and not bf16_2x4)
     ):
-        raise NoTarget("The text decoder requires single-node attention TP or DP with MoE TP/EP.")
+        raise NoTarget(
+            "The text decoder requires single-node attention TP/DP or 2x4 eight-rank BF16 PP1."
+        )
+    if admitted_8gpu:
+        if getattr(llm_args, "enable_return_routed_experts", False):
+            raise NoTarget("8-GPU BF16 does not support enable_return_routed_experts=True.")
+        if spec is not None:
+            if getattr(spec, "use_relaxed_acceptance_for_thinking", False):
+                raise NoTarget(
+                    "8-GPU BF16 MTP does not support use_relaxed_acceptance_for_thinking."
+                )
+            if spec.draft_len_schedule is not None or spec.max_concurrency is not None:
+                raise NoTarget("8-GPU BF16 MTP requires a fixed draft length.")
+            if (
+                mapping.enable_attention_dp
+                and spec.acceptance_rate_window_size
+                and spec.acceptance_rate_threshold is not None
+            ):
+                raise NoTarget(
+                    "8-GPU BF16 attention-DP MTP does not support acceptance-rate cutoffs."
+                )
     if not mapping.enable_attention_dp and mapping.tp_size > 1:
         for raw in (
             getattr(llm_args, "allreduce_strategy", None),
@@ -188,7 +240,8 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                     f"allreduce_strategy={name} is not supported by the direct all-reduce path."
                 )
     lb = model_config.moe_load_balancer
-    online_eplb = moe_eplb_mode(model_config) == "online"
+    eplb_mode = moe_eplb_mode(model_config)
+    online_eplb = eplb_mode == "online"
     try:
         placement_slots(
             model_config,
@@ -198,6 +251,8 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         )
     except (ValueError, KeyError) as error:
         raise NoTarget(f"Invalid expert placement: {error}") from error
+    if admitted_8gpu and eplb_mode == "static" and lb is not None and lb.num_slots is None:
+        raise NoTarget("8-GPU BF16 static EPLB requires explicit num_slots.")
     if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
         if mapping.enable_attention_dp and mapping.world_size > 2:
             raise NoTarget(
@@ -299,7 +354,8 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                 f"quant={quant}, layout={layout}."
             )
     if quant is None:
-        if layout not in _FOUR_RANK_LAYOUTS:
+        allowed = _EIGHT_RANK_BF16_LAYOUTS if admitted_8gpu else _FOUR_RANK_LAYOUTS
+        if layout not in allowed:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
         if media:
             from .bf16__sm_10x__default.multimodal import ShortcutBf16ForConditionalGeneration
