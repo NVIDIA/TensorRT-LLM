@@ -20,6 +20,7 @@
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/opUtils.h"
 #include "tensorrt_llm/runtime/cudaStream.h"
+#include "tensorrt_llm/runtime/utils/mpiTags.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 
 #include <c10/cuda/CUDAGuard.h>
@@ -32,6 +33,7 @@
 #include <mutex>
 #include <nccl.h>
 #include <nvml.h>
+#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -194,27 +196,27 @@ public:
     static CudaDeviceGetPciBusIdFunc exchangeDevicePciBusIdFunc(
         NCCLWindowAllocator& allocator, CudaDeviceGetPciBusIdFunc func)
     {
-        std::lock_guard<std::mutex> lock(allocator.mMutex);
+        std::lock_guard<std::mutex> lock(allocator.mCapabilityHooksMutex);
         return std::exchange(allocator.mDevicePciBusIdFunc, func);
     }
 
     static CudaDeviceGetByPciBusIdFunc exchangeDeviceByPciBusIdFunc(
         NCCLWindowAllocator& allocator, CudaDeviceGetByPciBusIdFunc func)
     {
-        std::lock_guard<std::mutex> lock(allocator.mMutex);
+        std::lock_guard<std::mutex> lock(allocator.mCapabilityHooksMutex);
         return std::exchange(allocator.mDeviceByPciBusIdFunc, func);
     }
 
     static CudaDeviceCanAccessPeerFunc exchangeCanAccessPeerFunc(
         NCCLWindowAllocator& allocator, CudaDeviceCanAccessPeerFunc func)
     {
-        std::lock_guard<std::mutex> lock(allocator.mMutex);
+        std::lock_guard<std::mutex> lock(allocator.mCapabilityHooksMutex);
         return std::exchange(allocator.mCanAccessPeerFunc, func);
     }
 
     static NvmlPeerAccessFunc exchangeNvmlPeerAccessFunc(NCCLWindowAllocator& allocator, NvmlPeerAccessFunc func)
     {
-        std::lock_guard<std::mutex> lock(allocator.mMutex);
+        std::lock_guard<std::mutex> lock(allocator.mCapabilityHooksMutex);
         return std::exchange(allocator.mNvmlPeerAccessFunc, func);
     }
 
@@ -222,6 +224,23 @@ public:
     {
         std::lock_guard<std::mutex> lock(allocator.mMutex);
         return std::exchange(allocator.mWindowRegisterFunc, func);
+    }
+
+    static std::optional<bool> storedCommWindowSupported(ncclComm_t comm)
+    {
+        auto& manager = NcclCommResourceManager::getInstance();
+        std::lock_guard<std::mutex> lock(manager.mMutex);
+        auto const it = manager.mHostCommunicators.find(comm);
+        if (it == manager.mHostCommunicators.end())
+        {
+            return std::nullopt;
+        }
+        return it->second.windowSupported;
+    }
+
+    static bool isCommWindowSupported(ncclComm_t comm)
+    {
+        return NcclCommResourceManager::getInstance().isCommWindowSupported(comm);
     }
 };
 } // namespace tensorrt_llm::common::nccl_util
@@ -1399,6 +1418,105 @@ TEST(PgUtilsTest, InitPgValidatesAndPreservesLocalWorldRanksAtomically)
     EXPECT_TRUE(tensorrt_llm::pg_utils::get_local_world_ranks().empty());
 }
 #endif
+
+TEST_F(NCCLWindowAllocatorTest, RegistrationCapabilityProbesDoNotBlockOnAllocatorMutex)
+{
+    auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
+    auto const expectedWorldSupported = nccl_util::NCCLWindowAllocatorTestAccess::storedCommWindowSupported(*mComm);
+    EXPECT_TRUE(expectedWorldSupported.has_value());
+
+    auto comm = createSplitComm(*mComm, 0, mRank);
+    std::vector<int> ranks(static_cast<size_t>(mWorldSize));
+    std::iota(ranks.begin(), ranks.end(), 0);
+
+    // Hold mMutex on rank 0 as an in-flight window allocation holding mMutex across a host collective would,
+    // while another thread on rank 0 and all peers register a new communicator.
+    std::unique_lock<std::mutex> heldLock;
+    if (mRank == 0)
+    {
+        heldLock = nccl_util::NCCLWindowAllocatorTestAccess::holdAllocatorLock(allocator);
+    }
+    auto regFuture = std::async(
+        std::launch::async, [&comm, &ranks]() { nccl_util::registerHostCommunicator(*comm, MPI_COMM_WORLD, ranks); });
+    bool const completedWhileHeld = (regFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    if (heldLock.owns_lock())
+    {
+        heldLock.unlock();
+    }
+    regFuture.get();
+    EXPECT_TRUE(completedWhileHeld) << "registerHostCommunicator blocked on NCCLWindowAllocator::mMutex";
+    EXPECT_EQ(nccl_util::NCCLWindowAllocatorTestAccess::storedCommWindowSupported(*comm), expectedWorldSupported);
+    if (expectedWorldSupported.has_value())
+    {
+        EXPECT_EQ(nccl_util::NCCLWindowAllocatorTestAccess::isCommWindowSupported(*comm), *expectedWorldSupported);
+    }
+
+    if (mWorldSize >= 4)
+    {
+        // Verify strict-subgroup registration ({0, 1, 2}) does not reuse kNcclWindowAllocation and stores the
+        // same capability as an uncontended registration. Probing rank 1's incoming setup message with MPI_Probe
+        // inspects its tag without consuming it or relying on MPI send buffering, so a shared-tag regression fails
+        // cleanly even under rendezvous-only transports.
+        bool const inSub = (mRank == 0 || mRank == 1);
+        auto subComm = createSplitComm(*mComm, inSub ? 0 : 1, mRank);
+        if (inSub)
+        {
+            nccl_util::registerHostCommunicator(*subComm, MPI_COMM_WORLD, {0, 1});
+        }
+        bool const inSetup = (mRank == 0 || mRank == 1 || mRank == 2);
+        auto baselineSetupComm = createSplitComm(*mComm, inSetup ? 0 : 1, mRank);
+        std::optional<bool> expectedSetupSupported;
+        if (inSetup)
+        {
+            nccl_util::registerHostCommunicator(*baselineSetupComm, MPI_COMM_WORLD, {0, 1, 2});
+            expectedSetupSupported
+                = nccl_util::NCCLWindowAllocatorTestAccess::storedCommWindowSupported(*baselineSetupComm);
+            EXPECT_TRUE(expectedSetupSupported.has_value());
+        }
+        auto setupComm = createSplitComm(*mComm, inSetup ? 0 : 1, mRank);
+
+        MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
+        int const allocTag = static_cast<int>(mpi::MpiTag::kNcclWindowAllocation);
+        if (mRank == 0)
+        {
+            MPI_Status probeStatus{};
+            MPICHECK(MPI_Probe(/*source=*/1, MPI_ANY_TAG, MPI_COMM_WORLD, &probeStatus));
+            EXPECT_NE(probeStatus.MPI_TAG, allocTag) << "strict-subgroup registration reused kNcclWindowAllocation";
+
+            std::unique_lock<std::mutex> lock;
+            if (completedWhileHeld)
+            {
+                lock = nccl_util::NCCLWindowAllocatorTestAccess::holdAllocatorLock(allocator);
+            }
+            nccl_util::registerHostCommunicator(*setupComm, MPI_COMM_WORLD, {0, 1, 2});
+        }
+        else if (mRank == 1 || mRank == 2)
+        {
+            nccl_util::registerHostCommunicator(*setupComm, MPI_COMM_WORLD, {0, 1, 2});
+        }
+
+        if (mRank == 0)
+        {
+            EXPECT_FALSE(nccl_util::hostAllTrue(*subComm, true));
+        }
+        else if (mRank == 1)
+        {
+            EXPECT_FALSE(nccl_util::hostAllTrue(*subComm, false));
+        }
+
+        if (inSetup)
+        {
+            EXPECT_EQ(
+                nccl_util::NCCLWindowAllocatorTestAccess::storedCommWindowSupported(*setupComm), expectedSetupSupported)
+                << "stored window capability diverged from uncontended registration";
+            if (expectedSetupSupported.has_value())
+            {
+                EXPECT_EQ(nccl_util::NCCLWindowAllocatorTestAccess::isCommWindowSupported(*setupComm),
+                    *expectedSetupSupported);
+            }
+        }
+    }
+}
 
 TEST_F(NCCLWindowAllocatorTest, SubgroupWindowCapabilityUsesCommunicatorMembersOnly)
 {

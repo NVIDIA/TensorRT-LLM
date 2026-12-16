@@ -538,6 +538,9 @@ private:
     // Requests below the recorded size may still succeed and already-pooled buffers are always
     // reused before consulting this cache.
     std::unordered_map<ncclComm_t, size_t> mMinSymmetricFailureSize;
+    // Guards capability-probe hooks independently of mMutex so communicator registration never blocks
+    // on an in-flight window allocation holding mMutex across a host collective.
+    mutable std::mutex mCapabilityHooksMutex;
     CudaDeviceGetPciBusIdFunc mDevicePciBusIdFunc{&cudaDeviceGetPCIBusId};
     CudaDeviceGetByPciBusIdFunc mDeviceByPciBusIdFunc{&cudaDeviceGetByPCIBusId};
     CudaDeviceCanAccessPeerFunc mCanAccessPeerFunc{&cudaDeviceCanAccessPeer};

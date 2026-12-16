@@ -31,6 +31,7 @@ from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.mapping import DeviceMeshTopology, Mapping
 
 _PG_OP_SHAPES: tuple[tuple[int, int], ...] = ((16, 128), (64, 1024))
+_NCCL_WINDOW_ALLOCATION_TAG = 1030
 _CP_TENSOR_SHAPES: tuple[tuple[int, int], ...] = ((16, 128), (32, 512))
 _CP_BROADCAST_OBJECTS: tuple[Any, ...] = (
     {
@@ -198,6 +199,14 @@ class PgOpTest(_DistributedRayWorkerBase):
 
     def run_window_preallocate(self) -> tuple[bool, int]:
         assert self.mapping is not None
+        recv_work = None
+        recv_tensor = torch.full((1, ), -1, dtype=torch.int32)
+        if self.rank == 0:
+            recv_work = torch.distributed.irecv(recv_tensor,
+                                                src=1,
+                                                tag=_NCCL_WINDOW_ALLOCATION_TAG)
+        torch.distributed.barrier()
+
         tensor = torch.empty((16, 128), dtype=torch.bfloat16, device="cuda")
         prealloc_op = attrgetter(
             "ops.trtllm.preallocate_nccl_window_buffer.bytes")(torch)
@@ -207,6 +216,16 @@ class PgOpTest(_DistributedRayWorkerBase):
             1,
             tensor.nbytes,
         ))
+
+        if self.rank == 1:
+            send_tensor = torch.zeros((1, ), dtype=torch.int32)
+            torch.distributed.send(send_tensor,
+                                   dst=0,
+                                   tag=_NCCL_WINDOW_ALLOCATION_TAG)
+        elif self.rank == 0:
+            assert recv_work is not None
+            recv_work.wait()
+            assert int(recv_tensor.item()) == 0
         return ok, self.gpu
 
     def run_compiled_collective(

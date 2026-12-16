@@ -236,5 +236,6 @@ def test_nccl_utils_subgroup(build_google_tests, nprocs: int,
             build_dir=build_dir,
             nprocs=nprocs,
             timeout=300,
-            gtest_filter="*SubgroupWindowCapabilityUsesCommunicatorMembersOnly*",
+            gtest_filter=
+            "*SubgroupWindowCapabilityUsesCommunicatorMembersOnly*:*RegistrationCapabilityProbesDoNotBlockOnAllocatorMutex*",
         )
