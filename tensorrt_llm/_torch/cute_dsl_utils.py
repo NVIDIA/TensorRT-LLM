@@ -128,13 +128,21 @@ if platform.system() != "Windows":
 if IS_CUTLASS_DSL_AVAILABLE:
     install_cute_dsl_file_cache()
 
+_cute_dsl_process_target: str | None = None
 
-@functools.cache
+
 def cute_dsl_target_matches(capability: tuple[int, int]) -> bool:
-    """Whether the process's CuTe DSL target is the device's architecture-specific target."""
+    """Whether the process target can run the H3 kernel on this device."""
+    global _cute_dsl_process_target
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        return False
+    # The eager kernel-selection checks initialize the target. Compiled blocks
+    # then compare a string without tracing into the CuTe DSL singleton.
+    if _cute_dsl_process_target is None:
+        _cute_dsl_process_target = BaseDSL._get_dsl().get_arch_enum().name
     major, minor = capability
-    return IS_CUTLASS_DSL_AVAILABLE and (BaseDSL._get_dsl().get_arch_enum().name
-                                         == f"sm_{major}{minor}a")
+    return _cute_dsl_process_target == f"sm_{major}{minor}a" or (
+        capability == (10, 0) and _cute_dsl_process_target == "sm_100f")
 
 
 class _GraphSafeDlpack:

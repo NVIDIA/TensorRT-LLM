@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch import cute_dsl_utils
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
     qkv_qk_rope_cute as qkv_qk_rope_cute_module,
 )
@@ -124,23 +125,49 @@ def test_h3_qkv_compile_uses_process_target_and_selects_exact_reduction(
 
 
 @pytest.mark.cpu_only
-def test_h3_qkv_local_and_push_require_matching_process_target(monkeypatch) -> None:
-    sm103 = torch.device("cuda", 0)
-    sm107 = torch.device("cuda", 1)
-    capabilities = {sm103: (10, 3), sm107: (10, 7)}
+@pytest.mark.parametrize(
+    ("target", "available_devices"),
+    [
+        ("sm_100a", {100}),
+        ("sm_100f", {100}),
+        ("sm_103a", {103}),
+        ("sm_107a", {107}),
+        ("sm_90a", set()),
+    ],
+)
+def test_h3_qkv_local_and_push_require_matching_process_target(
+    monkeypatch, target, available_devices
+) -> None:
+    capabilities = {
+        torch.device("cuda", 0): (10, 0),
+        torch.device("cuda", 1): (10, 3),
+        torch.device("cuda", 2): (10, 7),
+    }
     monkeypatch.setattr(qkv_qk_rope_cute_module, "_CUTE_DSL_AVAILABLE", True)
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(cute_dsl_utils, "_cute_dsl_process_target", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", capabilities.__getitem__)
+    target_reads = []
+
+    def get_arch_enum():
+        target_reads.append(target)
+        return SimpleNamespace(name=target)
+
     monkeypatch.setattr(
-        qkv_qk_rope_cute_module, "cute_dsl_target_matches", lambda cap: cap == (10, 3)
+        cute_dsl_utils,
+        "BaseDSL",
+        SimpleNamespace(_get_dsl=lambda: SimpleNamespace(get_arch_enum=get_arch_enum)),
+        raising=False,
     )
 
     for available in (
         qkv_qk_rope_cute_module.qkv_qk_rope_cute_available,
         push_module.qkv_qk_rope_push_available,
     ):
-        assert available(sm103)
-        assert not available(sm107)
+        for device, (major, minor) in capabilities.items():
+            assert available(device) == (major * 10 + minor in available_devices)
+    assert target_reads == [target]
 
 
 @pytest.mark.cpu_only
@@ -364,6 +391,12 @@ def test_h3_qkv_push_stores_the_local_kernel_bits_into_each_owner():
     push_module.run_push(x, w, wq, wk, cos, sin, destinations)
 
     assert h3_qkv_qk_norm_rope.available(x.device)
+    compiled_gate = torch.compile(
+        lambda tensor: tensor + int(h3_qkv_qk_norm_rope.available(tensor.device)),
+        backend="eager",
+        fullgraph=True,
+    )
+    assert torch.equal(compiled_gate(x), x + 1)
     references = [h3_qkv_qk_norm_rope(x, w, wq, wk, cos, sin)]
     if get_sm_version() in EXACT_SMS:
         references.append(qkv_qk_rope_cute_module._fallback_qkv_qk_epilogue(x, w, wq, wk, cos, sin))
