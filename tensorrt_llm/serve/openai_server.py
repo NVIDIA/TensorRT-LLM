@@ -79,6 +79,7 @@ from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
 from tensorrt_llm.runtime.kv_cache_hash import \
     get_effective_kv_cache_event_hash_algo
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
 from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
 from tensorrt_llm.serve._base.serving import BaseServing
@@ -668,7 +669,7 @@ def _resolve_dir_path(path: str,
 
 
 def _resolve_unsigned_profile_output_dir(output_dir: str) -> str:
-    root_env = os.environ.get("TLLM_TORCH_PROFILER_DIR")
+    root_env = envs.TLLM_TORCH_PROFILER_DIR
     if not root_env:
         raise ValueError("output_dir needs runtime-control request signing "
                          "or TLLM_TORCH_PROFILER_DIR")
@@ -1118,8 +1119,7 @@ class OpenAIServer:
                     "/v1/models", "/energy_metrics"
                 }),
                 passive_prefixes=("/prometheus/metrics", ))
-        self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS",
-                                                  "0") == "1"
+        self.app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS
 
         @self.app.exception_handler(RequestValidationError)
         async def validation_exception_handler(request, exc):
@@ -1269,15 +1269,14 @@ class OpenAIServer:
             self.chat_template = None
 
         # Enable response storage for Responses API
-        self.enable_store = (len(
-            os.getenv("TRTLLM_RESPONSES_API_DISABLE_STORE", ""))
-                             < 1) and not self.postproc_worker_enabled
+        self.enable_store = (not envs.TRTLLM_RESPONSES_API_DISABLE_STORE
+                             ) and not self.postproc_worker_enabled
 
         self.conversation_store = ConversationHistoryStore()
 
         # gpt-oss
         self.harmony_adapter: HarmonyAdapter | None = None
-        disable_harmony = os.getenv("DISABLE_HARMONY_ADAPTER", "0") == "1"
+        disable_harmony = envs.DISABLE_HARMONY_ADAPTER
         if disable_harmony or self.model_config is None:
             self.use_harmony = False
         else:
@@ -1726,7 +1725,7 @@ class OpenAIServer:
         require runtime-control request signing on both endpoints.
         """
         api_key = (getattr(self, "_runtime_control_api_key", None)
-                   or os.getenv("TRTLLM_RUNTIME_CONTROL_API_KEY"))
+                   or envs.TRTLLM_RUNTIME_CONTROL_API_KEY)
         dependencies = None
         if api_key:
             self._runtime_control_api_key = api_key
@@ -1770,7 +1769,7 @@ class OpenAIServer:
         elif not full_mode_in(getattr(args, "memory_monitor_config", None)):
             return
         api_key = (self._runtime_control_api_key
-                   or os.getenv("TRTLLM_RUNTIME_CONTROL_API_KEY"))
+                   or envs.TRTLLM_RUNTIME_CONTROL_API_KEY)
         if not api_key:
             api_name = ("VisualGen.get_memory_report()"
                         if is_visual_gen else "LLM.get_memory_report()")
@@ -2602,22 +2601,20 @@ class OpenAIServer:
                 promise: RequestOutput,
                 postproc_params: PostprocParams) -> AsyncGenerator[str, None]:
             try:
-                if not self.postproc_worker_enabled:
-                    post_processor, args = postproc_params.post_processor, postproc_params.postproc_args
                 first_response = await anext(promise)
                 raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
                 )
                 pp_results = first_response.outputs[
-                    0]._postprocess_result if self.postproc_worker_enabled else post_processor(
-                        first_response, args)
+                    0]._postprocess_result if self.postproc_worker_enabled else postproc_params.post_processor(
+                        first_response, postproc_params.postproc_args)
                 for pp_res in pp_results:
                     yield pp_res
                 # Making sure we can handle the situation where there is only one response
                 res = first_response
                 async for res in promise:
                     pp_results = res.outputs[
-                        0]._postprocess_result if self.postproc_worker_enabled else post_processor(
-                            res, args)
+                        0]._postprocess_result if self.postproc_worker_enabled else postproc_params.post_processor(
+                            res, postproc_params.postproc_args)
                     for pp_res in pp_results:
                         yield pp_res
                 yield "data: [DONE]\n\n"
@@ -2968,6 +2965,7 @@ class OpenAIServer:
                     dtype=np.int32).tolist()
 
             rendered_prompt = None
+            mm_data = mm_embeddings = None
             if request.prompt_token_ids is not None:
                 prompt = request.prompt_token_ids
             else:
@@ -3614,6 +3612,7 @@ class OpenAIServer:
                     request_media_io_kwargs=request.media_io_kwargs,
                 )
 
+            mm_data = mm_embeddings = None
             if request.prompt_token_ids is not None:
                 prompt = request.prompt_token_ids
             else:
@@ -3825,7 +3824,7 @@ class OpenAIServer:
                 tokenizer=self.tokenizer,
             )
             # TODO: better way to enable metrics
-            if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
+            if len(envs.TRTLLM_KVCACHE_TIME_OUTPUT_PATH) > 0:
                 sampling_params.return_perf_metrics = True
             self._validate_internal_disagg_request(request, raw_request)
             disaggregated_params = to_llm_disaggregated_params(
@@ -3945,21 +3944,22 @@ class OpenAIServer:
         async def create_streaming_generator(promise: RequestOutput,
                                              postproc_params: PostprocParams):
             try:
-                if not self.postproc_worker_enabled:
-                    post_processor, args = postproc_params.post_processor, postproc_params.postproc_args
                 first_response = await anext(promise)
                 raw_request.state.server_first_token_time = (
                     self._adjusted_steady_clock.now())
-                pp_results = (first_response.outputs[0]._postprocess_result if
-                              self.postproc_worker_enabled else post_processor(
-                                  first_response, args))
+                pp_results = (first_response.outputs[0]._postprocess_result
+                              if self.postproc_worker_enabled else
+                              postproc_params.post_processor(
+                                  first_response,
+                                  postproc_params.postproc_args))
                 for pp_res in pp_results:
                     yield pp_res
                 res = first_response
                 async for res in promise:
                     pp_results = (res.outputs[0]._postprocess_result
                                   if self.postproc_worker_enabled else
-                                  post_processor(res, args))
+                                  postproc_params.post_processor(
+                                      res, postproc_params.postproc_args))
                     for pp_res in pp_results:
                         yield pp_res
                 yield "data: [DONE]\n\n"
@@ -4031,7 +4031,7 @@ class OpenAIServer:
             sampling_params.detokenize = False  # Harmony adapter handles detokenization
             # The server-level effective flag already enables engine metrics
             # for header or JSONL output.
-            if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
+            if len(envs.TRTLLM_KVCACHE_TIME_OUTPUT_PATH) > 0:
                 sampling_params.return_perf_metrics = True
             self._validate_internal_disagg_request(request, raw_request)
             disaggregated_params = to_llm_disaggregated_params(

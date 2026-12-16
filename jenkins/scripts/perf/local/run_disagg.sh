@@ -150,7 +150,6 @@ else
 fi
 # host/ → host# (enroot URI form). No-op if user already passed enroot form.
 image=${image//artifactory.nvidia.com\//artifactory.nvidia.com#}
-image=${image//urm.nvidia.com\//urm.nvidia.com#}
 
 echo "=== Configuration ==="
 echo "config_file      : $config_file"

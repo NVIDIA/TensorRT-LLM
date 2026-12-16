@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
+
+from tensorrt_llm.serve import envs
 
 
 def _new_media_dir(root: Path) -> Path:
@@ -35,7 +36,7 @@ def _resolve_media_dir() -> Path:
     holds directories owned by other users, so the fallback takes a name
     nobody else can hold rather than a fixed one.
     """
-    explicit = os.getenv("TRTLLM_MEDIA_STORAGE_PATH")
+    explicit = envs.TRTLLM_MEDIA_STORAGE_PATH
     if explicit:
         path = Path(explicit)
         path.mkdir(parents=True, exist_ok=True)

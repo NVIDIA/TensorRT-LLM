@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
+from tensorrt_llm._torch.kda_prefill_schedule import KdaPrefillSchedule
 from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -79,8 +80,13 @@ def test_prepare_refreshes_offsets_without_changing_storage() -> None:
         metadata.kda_seq_order.data_ptr(),
         metadata.kda_cu_chunks.data_ptr(),
     )
+    previous_offsets = metadata.kda_cu_seqlens_cpu
     metadata.prepare(_make_attention_metadata([64, 18]))
+    assert metadata.kda_cu_seqlens_cpu is not previous_offsets
     assert metadata.kda_max_seqlen == 64
+    assert metadata.kda_cu_seqlens_cpu.tolist() == [0, 64, 82]
+    assert metadata.kda_seq_order.tolist() == [0, 1]
+    assert metadata.kda_cu_chunks.tolist() == [0, 4, 6]
     expected = torch.tensor([0, 64, 82], dtype=torch.int64, device="cuda")
     torch.testing.assert_close(metadata.query_start_loc_long, expected)
     torch.testing.assert_close(metadata.query_start_loc, expected.int())
@@ -93,6 +99,16 @@ def test_prepare_refreshes_offsets_without_changing_storage() -> None:
     )
     metadata.prepare(_make_attention_metadata([]))
     assert metadata.kda_max_seqlen == 0
+    assert metadata.kda_cu_seqlens_cpu is None
+
+
+def test_prefill_schedule_at_capacity() -> None:
+    schedule = KdaPrefillSchedule(3)
+    order, offsets = schedule.prepare([5, 40, 17])
+    assert order.tolist() == [1, 2, 0]
+    assert offsets.tolist() == [0, 1, 4, 6]
+    with pytest.raises(ValueError, match="max_batch_size=4"):
+        KdaPrefillSchedule(4).prepare([1] * 5)
 
 
 def test_prepare_schedule_excludes_decode_requests() -> None:
@@ -254,7 +270,8 @@ def test_k3_prepare_materializes_stable_aligned_generation_indices() -> None:
 
         def __init__(self) -> None:
             self._state_indices_buffer = DeviceCopyBuffer(
-                torch.tensor([9, 4, 7], dtype=torch.int32, device="cuda")
+                torch.tensor([9, 4, 7], dtype=torch.int32, device="cuda"),
+                site=CopySite.RECURRENT_STATE_INDICES,
             )
 
         def get_state_indices(self, request_ids: list[int], is_padding: list[bool]) -> torch.Tensor:
@@ -360,7 +377,8 @@ def test_k3_prepare_materializes_stable_aligned_generation_replay_indices() -> N
 
         def __init__(self) -> None:
             self._state_indices_buffer = DeviceCopyBuffer(
-                torch.tensor([9, 4, 7], dtype=torch.int32, device="cuda")
+                torch.tensor([9, 4, 7], dtype=torch.int32, device="cuda"),
+                site=CopySite.RECURRENT_STATE_INDICES,
             )
             self.replay_slots = {10: 3, 11: 0, 12: 5}
 
@@ -433,7 +451,8 @@ def test_k3_prepare_interleaves_generation_slots_for_the_mtp_replay(mtp_replay: 
 
         def __init__(self) -> None:
             self._state_indices_buffer = DeviceCopyBuffer(
-                torch.tensor([9, 4, 7], dtype=torch.int32, device="cuda")
+                torch.tensor([9, 4, 7], dtype=torch.int32, device="cuda"),
+                site=CopySite.RECURRENT_STATE_INDICES,
             )
             self.replay_slots = {10: 3, 11: 0, 12: 5}
 
