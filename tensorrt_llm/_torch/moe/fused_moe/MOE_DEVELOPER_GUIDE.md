@@ -573,7 +573,7 @@ Native source paths in this table are relative to `cpp/tensorrt_llm/`.
 
 `kernels/cutlass_kernels/CMakeLists.txt` defines the CUTLASS MoE targets.
 Shared headers and mixed kernel directories remain outside `moe/` because other components also use them.
-Read the [kernel build guide](../../../../cpp/tensorrt_llm/kernels/README.md) for source ownership and archive rules.
+Read the [custom kernel guide](../../../../docs/source/torch/adding_custom_kernels.md#31-kernel-source) and [C++ test README](../../../../cpp/tests/README.md#kernel-components-and-torch-operator-families) for source ownership and archive rules.
 
 ### Identity, inheritance, and naming rules
 
