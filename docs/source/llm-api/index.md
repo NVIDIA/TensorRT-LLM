@@ -299,29 +299,24 @@ killed while it writes an entry leaves a `.tmp.<pid>.<hex>` file, which the cach
 and which can be deleted.
 
 The directories are created by their respective consumers when needed.
-TensorRT-LLM does not add cache locking or cleanup, except for the per-rank
+TensorRT-LLM does not add cache locking or cleanup, except for the per-worker
 and JIT-share isolation mechanisms described below. The configured values are
 forwarded to dynamically spawned MPI workers.
 
-Set `TLLM_RANK_LOCAL_CACHE=1` before importing TensorRT-LLM to isolate
-`TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` per rank on node-local disk
-(default `/tmp/trtllm_rank_cache_<uid>`; to use a node-local per-job `TMPDIR`,
-point `TLLM_RANK_LOCAL_CACHE_BASE` at a dedicated subdirectory such as
-`$TMPDIR/trtllm_rank_cache`). The base must be node-local, owned by the user,
-not group- or world-writable, on an executable mount, and under trusted parent
-directories; otherwise the process keeps the shared caches. Unlike the
-defaults table above, this opt-in overrides individually configured
-`TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` values. Each new tree starts
-with an empty Inductor cache and, when `TRITON_CACHE_DIR` or
-`TRTLLM_CACHE_DIR` is set, seeds settled validated entries from that shared
-Triton path (up to 300 s; override with `TLLM_RANK_LOCAL_CACHE_SEED=<abs_dir>`,
-`1` for default, or `0` to disable) while local rank 0 (or any unranked process
-creating a tree) write-once publishes newly compiled entries back every 60 s
-for 45 minutes. Same-rank helpers without launcher variables adopt their
-parent's verified local tree without re-copying; under Ray, workers on the
-driver's node adopt its tree while workers on remote nodes build checked local
-trees of their own. Active trees hold per-process file locks and are pruned on
-later startups once all their processes have exited.
+Set `TRTLLM_LOCAL_CACHE_DIR=<path>` before importing TensorRT-LLM to isolate
+`TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` per worker on node-local disk.
+Each worker claims an exclusive `flock`-protected `worker-<N>/{triton,inductor}`
+slot under `<path>` (or `<path>/trtllm_local_cache_<uid>` when `<path>` is a
+sticky directory such as `/tmp`). Slots are reused across launches once earlier
+workers exit, and compiler subprocesses inherit the resolved paths. Explicit
+`TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` settings take precedence; when
+`TRTLLM_CACHE_DIR` is also set, the other unified caches continue to resolve
+under `TRTLLM_CACHE_DIR`. The local root must be owned by the user, not group-
+or world-writable (`0700`, created automatically when absent or under a sticky
+directory), on an executable mount, and under trusted ancestors; otherwise
+TensorRT-LLM warns and falls back to the default or `TRTLLM_CACHE_DIR` paths.
+Spawned MPI pool and Ray workers drop the parent's auto-managed paths so each
+worker claims its own local slot while preserving explicit overrides.
 
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
 `TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its

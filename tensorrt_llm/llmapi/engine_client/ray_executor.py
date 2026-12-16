@@ -162,14 +162,19 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             "RAY_NODE_IP_ADDRESS",
         }
 
-        runtime_env["env_vars"] = {
+        env_vars = {
             k: v
             for k, v in os.environ.items() if k not in _NODE_LOCAL_VARS
         }
-        runtime_env["env_vars"].update({
+        # Drop driver-managed local cache paths so each Ray worker claims its
+        # own local slot on its own node while preserving explicit overrides.
+        from tensorrt_llm._local_cache import strip_managed_env
+        strip_managed_env(env_vars)
+        env_vars.update({
             "TLLM_DISABLE_MPI": "1",
             "MASTER_ADDR": self.master_address,  # head-IP for NCCL/Gloo
         })
+        runtime_env["env_vars"] = env_vars
         if ray_worker_nsight_options:
             runtime_env["nsight"] = ray_worker_nsight_options
 
