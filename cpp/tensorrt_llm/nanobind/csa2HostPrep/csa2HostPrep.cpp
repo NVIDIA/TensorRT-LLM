@@ -109,6 +109,7 @@ constexpr int64_t pyFloorDiv(int64_t numerator, int64_t denominator)
     return numerator / denominator - (remainder != 0 && (remainder < 0) != (denominator < 0));
 }
 
+//! Keep the page checks in sync with CSA2TrtllmMetadata._steady_pages_moved.
 //! Return 1 for a steady batch, 0 for a discontinuity, or -1 to defer to NumPy.
 //! Only the caller-owned moved array is written, and only a return of 1 publishes it.
 int decodePageChanges(I64Array starts, I64Array capacities, I64Array lengths, U64Array versions, I64Array oldStarts,

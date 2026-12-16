@@ -36,7 +36,8 @@ namespace tensorrt_llm::nanobind::gen_host
 namespace
 {
 
-//! Admit the leading, single-beam generation requests in scheduler order.
+//! Admit leading generation requests in scheduler order. The caller guarantees beam width 1.
+//! Keep the token charge in sync with KVCacheV2Scheduler._try_schedule_generation.
 //! Return the admitted count, their token charge, and the token count of the
 //! first attempted allocation that failed. Python owns allocation and all
 //! subsequent retries. The GIL protects request attributes and the callback.

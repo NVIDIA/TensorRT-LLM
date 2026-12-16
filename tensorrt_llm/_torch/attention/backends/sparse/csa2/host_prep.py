@@ -3,9 +3,9 @@
 """Python wrappers around ``tensorrt_llm.bindings.internal.csa2_host_prep``.
 
 Provides native host helpers for CSA2 page tables and attention metadata.
-Every wrapper declines cleanly (returning
-``None``, ``0``, or ``False``) when inputs do not match the expected contiguous
-CPU layout so the caller can fall back to its Python/NumPy path.
+Each wrapper documents its fallback status for unsupported inputs.
+For ``decode_page_changes``, ``None`` requests the NumPy check and ``False``
+indicates a discontinuity that requires full preparation.
 """
 
 from __future__ import annotations

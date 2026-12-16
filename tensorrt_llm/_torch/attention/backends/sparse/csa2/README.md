@@ -832,6 +832,9 @@ the page tables when a request joins, rows are remapped, or a request's page
 storage may have changed. It validates the write pages for joining and changed
 requests before those tables are used.
 
+CSA2 uses `decode_page_changes` by default to check the advance and page boundaries in one CPU pass.
+A discontinuity requires full preparation. NumPy performs the same check when the binding is unavailable or declines the inputs.
+
 `set_source_batch()` permits encoder source lengths to differ from decoder
 query lengths. Compressor output capacity follows source rows; incomplete
 outputs are zero-filled with position zero and write slot -1. Supplied source

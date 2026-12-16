@@ -96,8 +96,8 @@ def _finished_request(request_id: int, generation_only: bool = True) -> Mock:
 @pytest.mark.parametrize("generation_only", [False, True])
 def test_release_closes_immediately_by_default(generation_only: bool) -> None:
     manager, cache = _manager_for_release(7)
-    manager._allocated_draft_lens[7] = 2
-    manager._inflight_draft_lens[7] = [2, 2]
+    manager._allocated_draft_lens.update({7: 2, 8: 3})
+    manager._inflight_draft_lens.update({7: [2, 2], 8: [3]})
 
     manager.free_resources(_finished_request(7, generation_only))
 
@@ -105,8 +105,8 @@ def test_release_closes_immediately_by_default(generation_only: bool) -> None:
     manager.impl.clear_stats_excluded.assert_called_once_with(7)
     manager.index_mapper.remove_sequence.assert_called_once_with(7)
     assert 7 not in manager.kv_cache_map
-    assert not manager._allocated_draft_lens
-    assert not manager._inflight_draft_lens
+    assert manager._allocated_draft_lens == {8: 3}
+    assert manager._inflight_draft_lens == {8: [3]}
     assert not manager._deferred_closes
 
 
@@ -714,13 +714,15 @@ def _make_native_prefix_request(
     return request
 
 
-def _observe_native_prefix(scheduler, enabled: bool):
+def _observe_native_prefix(
+    scheduler: KVCacheV2Scheduler, enabled: bool
+) -> list[tuple[int, int, int | None]]:
     native = scheduler._schedule_generation_prefix
     assert (native is not None) == enabled
     results = []
     if native is not None:
 
-        def observe(*args):
+        def observe(*args: object) -> tuple[int, int, int | None]:
             result = native(*args)
             results.append(result)
             return result
@@ -735,6 +737,8 @@ def _observe_native_prefix(scheduler, enabled: bool):
         (0, 3, None, None, [], None),
         (4, 2, None, None, [0, 1], None),
         (4, 3, None, None, [0, 1, 2], (2, 5, None)),
+        (4, 4, None, None, [0, 1, 2, 3], (3, 9, None)),
+        (4, 4, 0, None, [], None),
         (4, 4, 1, None, [0], None),
         (4, 4, 5, None, [0, 1], (1, 2, None)),
         (4, 4, None, 0, [], None),
@@ -751,7 +755,7 @@ def test_native_generation_prefix_scheduler_parity(
     expected: list[int],
     native_result: tuple[int, int, int | None] | None,
 ) -> None:
-    def run(enabled: bool):
+    def run(enabled: bool) -> tuple[list[int], list[int], list[int], list[list[int]]]:
         monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
         target = make_kv_cache_manager(enable_joint_kv_cache_reuse=True)
         target.max_beam_width = 1
@@ -776,6 +780,7 @@ def test_native_generation_prefix_scheduler_parity(
         return (
             ids(output.generation_requests),
             ids(output.paused_requests),
+            ids(output.recompute_paused_requests),
             [
                 [entry.args[0].py_request_id for entry in calls_to_method]
                 for calls_to_method in calls
@@ -786,10 +791,69 @@ def test_native_generation_prefix_scheduler_parity(
     assert run(True) == baseline
     assert baseline[0] == expected
     if draft_refusal is None:
-        assert baseline[2][-1] == []
+        assert baseline[3][-1] == []
     else:
         # The first refusal and each retry after evicting a tail request roll back.
-        assert baseline[2][-1] == [draft_refusal] * (count - draft_refusal)
+        assert baseline[3][-1] == [draft_refusal] * (count - draft_refusal)
+
+
+@pytest.mark.parametrize("beam_width,peft", [(2, False), (1, True)])
+def test_generation_prefix_excludes_beam_search_and_peft(
+    monkeypatch: pytest.MonkeyPatch, beam_width: int, peft: bool
+) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", "1")
+    manager = make_kv_cache_manager()
+    manager.max_beam_width = beam_width
+    scheduler = make_scheduler(
+        manager, peft_cache_manager=make_peft_cache_manager(8) if peft else None
+    )
+    assert scheduler._schedule_generation_prefix is None
+
+
+@pytest.mark.parametrize("context_first", [False, True], ids=["inflight", "context_first"])
+def test_generation_prefix_skips_ineligible_pass(
+    monkeypatch: pytest.MonkeyPatch, context_first: bool
+) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", "1")
+    manager = make_kv_cache_manager()
+    manager.max_beam_width = 1
+    scheduler = make_scheduler(manager)
+    results = _observe_native_prefix(scheduler, True)
+    requests = [_make_native_prefix_request(rid, 0) for rid in range(3)]
+    if context_first:
+        requests[0] = _make_native_prefix_request(0, 0, LlmRequestState.CONTEXT_INIT)
+
+    output = scheduler.schedule_request(requests, set() if context_first else {1})
+
+    assert not results
+    expected = [1, 2] if context_first else [0, 2]
+    assert ids(output.generation_requests) == expected
+    assert ids(output.context_requests) == ([0] if context_first else [])
+    assert manager.try_allocate_generation.call_args_list == [call(requests[i]) for i in expected]
+
+
+@pytest.mark.parametrize("refused", [0, 2], ids=["head", "native"])
+def test_generation_prefix_respects_evicted_tail(
+    monkeypatch: pytest.MonkeyPatch, refused: int
+) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", "1")
+    manager = make_kv_cache_manager()
+    manager.max_beam_width = 1
+    manager.try_allocate_generation.side_effect = lambda req: (
+        req.py_request_id != refused or manager.suspend_request.called
+    )
+    scheduler = make_scheduler(manager, max_batch_size=4, max_num_tokens=8)
+    results = _observe_native_prefix(scheduler, True)
+    requests = [_make_native_prefix_request(rid, 1) for rid in range(4)]
+
+    output = scheduler.schedule_request(requests, set())
+
+    assert results == ([(1, 2, 2)] if refused == 2 else [])
+    assert ids(output.generation_requests) == [0, 1, 2]
+    assert ids(output.paused_requests) == [3]
+    manager.suspend_request.assert_called_once_with(requests[3])
+    attempts = [0, 1, 2, 2] if refused == 2 else [0, 0, 1, 2]
+    assert manager.try_allocate_generation.call_args_list == [call(requests[i]) for i in attempts]
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])

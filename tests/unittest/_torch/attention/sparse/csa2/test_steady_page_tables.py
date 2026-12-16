@@ -13,7 +13,12 @@ import numpy as np
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.csa2 import cache_manager, kernel, sm103_support
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import (
+    cache_manager,
+    host_prep,
+    kernel,
+    sm103_support,
+)
 from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
     BAD_PAGE_INDEX,
     CSA2CacheManager,
@@ -643,6 +648,19 @@ def test_steady_spec_steps_match_full_prepare(monkeypatch, scratch, seed, block)
     hits, joins = [], []
     predicate = CSA2TrtllmMetadata._steady_generation_step
 
+    native = host_prep.decode_page_changes
+    masks = []
+
+    def check_pages(*args) -> np.ndarray | bool | None:
+        if len(hits) % 2:
+            return None
+        result = native(*args)
+        assert result is not None
+        masks.append(isinstance(result, np.ndarray))
+        return result
+
+    monkeypatch.setattr(host_prep, "decode_page_changes", check_pages)
+
     def counted(self, snapshot):
         hit = predicate(self, snapshot)
         hits.append(hit is not None)
@@ -693,6 +711,7 @@ def test_steady_spec_steps_match_full_prepare(monkeypatch, scratch, seed, block)
                 for r in active
                 if rng.random() < 0.97
             )
+        assert any(masks) and any(hits[1::2])
         assert sum(hits) > len(hits) // 2 and any(joins), (sum(hits), len(hits), sum(joins))
     finally:
         for request in active:

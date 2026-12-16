@@ -30,13 +30,6 @@ The single-step flow of PyExecutor involves:
 - Running the decoder using the model forward outputs for the scheduled requests.
 - Adding output tokens for each request and handling finished requests.
 
-Set `TLLM_V2_GEN_HOST_CPP=1` before starting the engine to opt into the native
-host scheduler for single-beam generation requests with KV Cache Manager V2.
-The scheduler attempts the first request's KV allocation in Python and enters
-the native loop after that allocation succeeds. The Python scheduler handles
-requests outside the generation prefix, allocation recovery, and configurations
-with PEFT or in-flight requests. The option defaults to off.
-
 ## Multimodal Request Data
 
 See the [multimodal developer guide](../developer-guide/multimodal.md) for
@@ -67,6 +60,18 @@ The scheduler operates in two steps:
 Both CapacityScheduler and MicroBatchScheduler currently use C++ bindings.
 However, since the interfaces are implemented in Python, customization is possible.
 The document [scheduler.md](./scheduler.md) explains how to implement customized scheduling logic.
+
+### Native generation admission with KV Cache Manager V2
+
+Set `TLLM_V2_GEN_HOST_CPP=1` before you start the engine to enable native generation admission.
+The option defaults to off. It requires the `gen_host` binding, single-beam requests and a scheduler without PEFT.
+The startup log reports whether the scheduler can use native generation admission.
+
+Python schedules the first request. Native generation admission can then process consecutive generation requests within the remaining budget.
+The first request must be in `GENERATION_IN_PROGRESS`, with at least two more requests and two free request slots.
+Python handles allocation failures and all requests after the generation prefix.
+The scheduler skips native generation admission when any request ID is already in flight.
+This often occurs with pipeline parallelism.
 
 ## ResourceManager
 

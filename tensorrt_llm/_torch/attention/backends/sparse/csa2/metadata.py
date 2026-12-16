@@ -2944,7 +2944,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         uploads.flush()
         self._resolve_owner_tables(prepared_ends, False)
 
-    def _steady_generation_step(self, snapshot):
+    def _steady_generation_step(
+        self, snapshot: tuple
+    ) -> tuple[slice | np.ndarray, np.ndarray] | None:
         """Previous rows and their page-change mask for a steady step, or None.
 
         The same generation requests and cache lifetimes with the same query
@@ -3002,6 +3004,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         allocated capacity crossed a page boundary since its previous ``rows``, or its
         page-storage version moved, so its page tables may have changed. A request that
         joined the batch (row -1) always has."""
+        # Keep this NumPy fallback in sync with decodePageChanges in csa2HostPrep.cpp.
         previous = self._csa2_steady_snapshot
         block = self.kv_cache_manager.tokens_per_block
         window = self.kv_cache_manager.layout.window_size
